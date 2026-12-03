@@ -442,6 +442,9 @@ impl std::error::Error for OpenError {
 /// the window's text engine, which is handed to the UI thread after it, and
 /// returns the root node's body. The window's first frame writes everything.
 ///
+/// With the `clock` feature it also starts a thread that loads the clock's
+/// zone data (`kui_time::prewarm`) while the GPU device comes up.
+///
 /// # Errors
 ///
 /// Size limits that cannot hold, no GPU device, no event loop, a window
@@ -452,6 +455,14 @@ where
     R: FnOnce(&mut SetupCx<'_>) -> B + 'static,
 {
     let attributes = window_attributes(&options)?;
+    // The clock's zone data, off the main thread while the GPU comes up:
+    // Jiff's bundled tzdb and the system zone, so a clock's first frame
+    // parses nothing. A process that cannot start a thread goes on; its
+    // first clock resolves the zone itself.
+    #[cfg(feature = "clock")]
+    let _ = std::thread::Builder::new()
+        .name("kui-time-prewarm".to_owned())
+        .spawn(kui_time::prewarm);
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: if cfg!(target_os = "macos") {
             wgpu::Backends::METAL

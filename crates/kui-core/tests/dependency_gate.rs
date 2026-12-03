@@ -16,7 +16,8 @@
 //! - **The facade** (F-212): `kui` depends on exactly the KUI crates it
 //!   joins and on nothing else ([`FACADE_DIRECT`] under every feature,
 //!   [`FACADE_DIRECT_DEFAULT`] by default, with `kui-tokio` only behind its
-//!   `tokio` feature); `kui-reference`'s one
+//!   `tokio` feature and `kui-time` behind its default `clock`, which also
+//!   turns on `kui-app`'s optional `kui-time` edge); `kui-reference`'s one
 //!   KUI dependency, normal and dev alike, is `kui`, and no other crate
 //!   depends on `kui` (M1 exit 1). Neither the core nor the host reaches
 //!   either.
@@ -40,7 +41,10 @@
 //!   and `kui-text` are shared by the core, the renderer and the host, so
 //!   none reaches a GPU, window or objc2 crate ([`gpu_or_window`]), and each
 //!   reaches only the KUI crates below it ([`LEAVES`]): `kui-types` none,
-//!   `kui-records` and `kui-text` only `kui-types`. The ban names crates, so
+//!   `kui-records` and `kui-text` only `kui-types`. `kui-time` (the clock's
+//!   zones and formats, MT-8) is std and Jiff: no KUI crate. Neither the
+//!   core nor the host reaches it or Jiff; the widgets may (MT-18's clock).
+//!   The ban names crates, so
 //!   each leaf's direct dependencies are also held to an exact list
 //!   ([`LEAF_DIRECT`]): a new one fails until it is reviewed against this
 //!   rule and listed.
@@ -50,7 +54,8 @@
 //!   its text engine, the host and its frame crate, the widgets whose theme
 //!   switches it measures), the counters and the perf schema, and no other
 //!   KUI crate, through any feature, but `kui-app` behind
-//!   `first-light-glyphs` alone (the glyph read's raster source): the bench's
+//!   `first-light-glyphs` alone (the glyph read's raster source), with
+//!   `kui-time` when kui-app's `clock` is on: the bench's
 //!   default build and its plain `first-light` build do not link it. (The
 //!   bench's own test, `tests/headless.rs`, holds its window crates to
 //!   kui-host and first light.)
@@ -88,8 +93,8 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-/// Crates the core must never reach: the window, the GPU, AppKit, the host
-/// and the crates above the core.
+/// Crates the core must never reach: the window, the GPU, AppKit, the host,
+/// the crates above the core, and the clock's crate and its Jiff (MT-8).
 const CORE_FORBIDDEN: &[&str] = &[
     "kui-host",
     "kui-render",
@@ -108,8 +113,10 @@ const CORE_FORBIDDEN: &[&str] = &[
     "kui-reference",
     "kui-theme-rubber",
     "kui-theme-trough",
+    "kui-time",
     "kui-tokio",
     "kui-widgets",
+    "jiff",
 ];
 
 /// The KUI crates `kui-core`'s closure may reach: the plain data and the
@@ -117,7 +124,8 @@ const CORE_FORBIDDEN: &[&str] = &[
 /// is a review of the core line.
 const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
-/// Crates the host must never reach: the core and the crates above it.
+/// Crates the host must never reach: the core, the crates above it, and the
+/// clock's crate (MT-8).
 const HOST_FORBIDDEN: &[&str] = &[
     "kui-core",
     "kui-app",
@@ -127,6 +135,7 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-reference",
     "kui-theme-rubber",
     "kui-theme-trough",
+    "kui-time",
     "kui-tokio",
     "kui-widgets",
 ];
@@ -137,14 +146,15 @@ const RUNTIME_CRATES: &[&str] = &["kui-tokio", "tokio", "tokio-util", "mio"];
 
 /// The crates that reach no tokio, `kui-tokio` or `mio`, through any
 /// feature: the core, the host, the frame clock, the app, the widgets, the
-/// looks, the leaves and the renderer. The app owns its runtime; KUI's
-/// frame path never sees one.
+/// looks, the leaves (the clock's crate among them) and the renderer. The
+/// app owns its runtime; KUI's frame path never sees one.
 const NO_RUNTIME: &[&str] = &[
     "kui-core",
     "kui-host",
     "kui-app",
     "kui-widgets",
     "kui-text",
+    "kui-time",
     "kui-types",
     "kui-records",
     "kui-render",
@@ -161,6 +171,7 @@ const NO_FUTURES: &[&str] = &[
     "kui-core",
     "kui-widgets",
     "kui-text",
+    "kui-time",
     "kui-types",
     "kui-records",
 ];
@@ -186,8 +197,8 @@ const TOKIO_DIRECT: &[&str] = &[
 ];
 
 /// The facade's direct normal dependencies under all features (including the
-/// default-on `default-theme` feature and the optional `tokio`): exactly
-/// these, all KUI crates, since it only re-exports them.
+/// default-on `default-theme` and `clock` features and the optional
+/// `tokio`): exactly these, all KUI crates, since it only re-exports them.
 const FACADE_DIRECT: &[&str] = &[
     "kui-app",
     "kui-core",
@@ -195,6 +206,7 @@ const FACADE_DIRECT: &[&str] = &[
     "kui-records",
     "kui-text",
     "kui-theme-rubber",
+    "kui-time",
     "kui-tokio",
     "kui-types",
     "kui-widgets",
@@ -202,7 +214,8 @@ const FACADE_DIRECT: &[&str] = &[
 
 /// The facade's direct normal dependencies in its default build: every one
 /// of [`FACADE_DIRECT`] but `kui-tokio`, which only the `tokio` feature
-/// brings (k-design R8, ruling 5).
+/// brings (k-design R8, ruling 5). `kui-time` is here while `clock` is on
+/// by default (MT-8).
 const FACADE_DIRECT_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
@@ -210,12 +223,13 @@ const FACADE_DIRECT_DEFAULT: &[&str] = &[
     "kui-records",
     "kui-text",
     "kui-theme-rubber",
+    "kui-time",
     "kui-types",
     "kui-widgets",
 ];
 
-/// The facade's direct normal dependencies when `default-theme` is turned off
-/// (`--no-default-features`).
+/// The facade's direct normal dependencies when `default-theme` and `clock`
+/// are turned off (`--no-default-features`).
 const FACADE_DIRECT_NO_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
@@ -226,9 +240,15 @@ const FACADE_DIRECT_NO_DEFAULT: &[&str] = &[
     "kui-widgets",
 ];
 
-/// The KUI crates `kui-widgets`' closure may reach: the core and the
-/// crates the core may reach.
-const WIDGETS_ALLOWED: &[&str] = &["kui-core", "kui-records", "kui-text", "kui-types"];
+/// The KUI crates `kui-widgets`' closure may reach: the core, the crates
+/// the core may reach, and the clock's crate (MT-8; its edge is MT-18's).
+const WIDGETS_ALLOWED: &[&str] = &[
+    "kui-core",
+    "kui-records",
+    "kui-text",
+    "kui-time",
+    "kui-types",
+];
 
 /// The KUI crates `kui-dashboard`'s closure may reach: the widgets and the
 /// core's closure. It names no look, so no theme crate.
@@ -255,6 +275,7 @@ const LEAVES: &[(&str, &[&str])] = &[
     ("kui-types", &[]),
     ("kui-records", &["kui-types"]),
     ("kui-text", &["kui-types"]),
+    ("kui-time", &[]),
 ];
 
 /// Each leaf crate's direct normal dependencies: exactly these. A change
@@ -277,6 +298,8 @@ const LEAF_DIRECT: &[(&str, &[&str])] = &[
             "unicode-segmentation",
         ],
     ),
+    // Jiff: zone rules, the bundled tzdb and the system zone (MT-8).
+    ("kui-time", &["jiff"]),
 ];
 
 /// Each renderer crate and the KUI crates its closure may reach.
@@ -293,6 +316,9 @@ const RENDERERS: &[(&str, &[&str])] = &[
             "kui-records",
             "kui-render",
             "kui-text",
+            // Through kui-app, when its `clock` is on (this every-feature
+            // graph turns it on): the clock's zone data, prewarmed at start.
+            "kui-time",
             "kui-types",
             // The glyph read's raster source (F-351): it needs kui-text and
             // kui-render, which may not reach each other, so it lives above
