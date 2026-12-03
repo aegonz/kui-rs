@@ -98,6 +98,8 @@ struct TextLeaf {
     group_text: Option<String>,
     fixed_size: Option<Size>,
     measure_text: bool,
+    /// Paint through `text_str_unbounded`.
+    unbounded: bool,
 }
 
 impl TextLeaf {
@@ -114,6 +116,7 @@ impl TextLeaf {
             group_text: None,
             fixed_size: None,
             measure_text: true,
+            unbounded: false,
         }
     }
 }
@@ -142,7 +145,9 @@ impl Body for TextLeaf {
             Some(st) => rd.local(&rd.state(st).text).as_str(),
             None => self.static_text.as_str(),
         };
-        if self.use_args {
+        if self.unbounded {
+            cx.text_str_unbounded(self.at, text, self.style, self.align, self.paint);
+        } else if self.use_args {
             cx.text(
                 self.at,
                 format_args!("{text}"),
@@ -764,6 +769,51 @@ fn empty_blank_clipped_and_italic_text_paint_cleanly() {
     );
     assert_eq!(g_clip.len(), displayed_count, "only displayed_runs emitted");
     assert!(segment_glyphs(&delta, n_italic).is_some());
+    assert_eq!(phases.recheck_paint(), []);
+}
+
+/// `text_str_unbounded` draws a text whole past a box narrower than it,
+/// every glyph of its unbounded shape, where `text_str` in the same
+/// ellipsizing style cuts it (the control). An empty text draws nothing.
+#[test]
+fn text_str_unbounded_draws_whole_past_a_narrow_box() {
+    let (cfg, styles) = text_config();
+    let mut phases = Phases::new(cfg, || {}, FixedWidthColumn { width: 40.0 });
+    phases.set_viewport(400, 300, 1.0);
+    let root = phases.root();
+    let text = "Orderbookdepth";
+    let mut mount = |leaf: TextLeaf| {
+        phases
+            .lease()
+            .mount(Some(root), At::End, seg_spec(true), leaf)
+            .unwrap()
+    };
+    let n_whole = mount(TextLeaf {
+        unbounded: true,
+        ..TextLeaf::new(text, styles[ELLIPSIS])
+    });
+    let n_cut = mount(TextLeaf::new(text, styles[ELLIPSIS]));
+    let n_empty = mount(TextLeaf {
+        unbounded: true,
+        ..TextLeaf::new("", styles[ELLIPSIS])
+    });
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let all: usize = phases
+        .text_mut()
+        .unwrap()
+        .shape(text, styles[ELLIPSIS], None, 1.0)
+        .unwrap()
+        .displayed_runs()
+        .iter()
+        .map(|r| r.located().len())
+        .sum();
+    assert_eq!(all, text.len(), "one glyph a letter");
+    let (_, whole) = segment_glyphs(&delta, n_whole).unwrap();
+    let (_, cut) = segment_glyphs(&delta, n_cut).unwrap();
+    assert_eq!(whole.len(), all, "every glyph, past the 40 pt box");
+    assert!(cut.len() < all, "the control: text_str cuts it");
+    assert!(segment_glyphs(&delta, n_empty).is_none());
     assert_eq!(phases.recheck_paint(), []);
 }
 

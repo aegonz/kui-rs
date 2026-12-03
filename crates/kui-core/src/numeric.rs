@@ -724,7 +724,9 @@ impl Steps {
         self
     }
 
-    /// `v` moved onto the grid, `dir` deciding a value that is off it.
+    /// `v` moved onto the grid, `dir` deciding a value that is off it. A snap
+    /// whose result no `i64` holds returns `v` as it is, off the grid
+    /// ([`Self::on_step`] says so).
     #[must_use]
     pub fn snap(&self, v: Fixed, dir: Snap) -> Fixed {
         let Some((grid, x, scale)) = self.grid(v) else {
