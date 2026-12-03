@@ -1621,7 +1621,7 @@ impl PaintCx<'_> {
     /// sample time.
     #[inline]
     pub fn repaint_next_frame(&mut self) {
-        let ns = self.scratch.time.sample_ns;
+        let ns = self.scratch.time.sample_ns();
         self.ask(ns);
     }
 

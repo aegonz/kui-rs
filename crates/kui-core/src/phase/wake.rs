@@ -79,9 +79,6 @@ pub(crate) struct Wakes {
     /// The scroll epoch (`Tree::offset_epoch`) the cull bits were last
     /// tested at.
     pub(crate) seen_epoch: u64,
-    /// The last sampled frame's sample: what a wake due by the next frame
-    /// is due at.
-    pub(crate) last_sample_ns: i64,
     /// The window's viewport, in points, for the view tests.
     pub(crate) viewport: Size,
     pub(crate) stats: WakeStats,
@@ -99,7 +96,6 @@ impl Wakes {
             stale: false,
             pending: 0,
             seen_epoch: 0,
-            last_sample_ns: 0,
             viewport: Size::new(0.0, 0.0),
             stats: WakeStats::default(),
         }
@@ -296,11 +292,10 @@ impl Wakes {
     }
 
     /// The pending entries in view whose wake was due at the last sampled
-    /// frame's sample: the nodes that ask for every frame. A wake asked a
-    /// little after each sample (under a refresh) also takes every frame
-    /// but is not named.
-    pub(crate) fn due_nodes(&self) -> Vec<NodeId> {
-        let sample = self.last_sample_ns;
+    /// frame's sample, `sample`: the nodes that ask for every frame. A wake
+    /// asked a little after each sample (under a refresh) also takes every
+    /// frame but is not named.
+    pub(crate) fn due_nodes(&self, sample: i64) -> Vec<NodeId> {
         (self.at.iter().zip(&self.culled).zip(&self.nodes))
             .filter(|&((&at, &culled), _)| at != NONE && !culled && at <= sample)
             .map(|(_, &node)| node)
