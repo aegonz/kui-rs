@@ -10,14 +10,19 @@
 //!   changed); a start takes the settled row started longest ago; `forget`
 //!   and `learn`'s refusals.
 //! - A panicking handler fails every pending row `Lost` and the next start
-//!   `Closed`; a stale ack settles nothing, and the server's last ack folds
-//!   into a full inbox; a timeout fails its own row `TimedOut` and no other.
-//! - B1: with the runtime's one worker held, every refusal comes back in its
-//!   own frame, and removing the state returns at once.
+//!   `Closed` (taking no other key's row), and an answer in hand at the
+//!   panic still lands; a stale ack settles nothing, and the server's last
+//!   ack folds into a full inbox; an answer a full inbox refused is pushed
+//!   once it drains; a timeout fails its own row `TimedOut` and no other.
+//! - The end: with the calls dropped, or the scope's soft cancel, the call
+//!   in flight still answers; after the soft cancel a start fails `Closed`.
+//! - B1: with the runtime's one worker held, every refusal (`Backlog`) comes
+//!   back in its own frame, and removing the state returns at once.
 //! - F-497: a start inside a frame holds its parked server's wake, unless
 //!   the calls are made with `direct_wake`.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -25,7 +30,8 @@ use kui_app::testing::{Env, Harness};
 use kui_core::cells::Local;
 use kui_core::inbox::{Inbox, InboxTx, Never};
 use kui_core::phase::{Config, StateId, Untracked};
-use kui_tokio::{Ack, Applied, Calls, Failure, Refused, Remote, ReqId, Rows, Scope, Serve};
+use kui_tokio::calls::{Ack, Applied, Calls, Row, Rows};
+use kui_tokio::{Failure, Refused, Remote, ReqId, Scope, Serve};
 use kui_types::FramePath;
 
 const SOON: Duration = Duration::from_secs(2);
@@ -46,7 +52,8 @@ kui_core::state! {
     /// serves them, and the app's own join of stream events to rows.
     struct Desk {
         rows: Local<Rows<Key, String, String>>,
-        calls: Untracked<Calls<Key, String, String, String>>,
+        /// `None` once a test drops the calls.
+        calls: Untracked<Option<Calls<Key, String, String, String>>>,
         tasks: Untracked<Scope>,
         /// Every apply's result, in order.
         applied: Untracked<Vec<Applied<Key>>>,
@@ -91,9 +98,9 @@ fn on_ack(s: &mut Desk, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String
 /// id, or hold it until one does.
 fn on_event(s: &mut Desk, marks: &mut kui_core::phase::Marks, event: &mut (u32, String)) {
     let (id, text) = std::mem::take(event);
-    let row = s.rows.edit_if(marks, |rows| {
-        (rows.row(Order(id)).map(kui_tokio::Row::key), false)
-    });
+    let row = s
+        .rows
+        .edit_if(marks, |rows| (rows.row(Order(id)).map(Row::key), false));
     match row {
         Some(key) => s.fills.get_mut().push((key, text)),
         None => s.held.get_mut().push((id, text)),
@@ -128,18 +135,34 @@ impl Rig {
         F: FnMut(Key, String) -> Fut + Send + 'static,
         Fut: Future<Output = Result<String, String>> + Send + 'static,
     {
+        Self::with_grace(runtime, rows, opts, direct, Duration::ZERO, handler)
+    }
+
+    /// As [`Self::new`], its scope ended with `grace`.
+    fn with_grace<F, Fut>(
+        runtime: &tokio::runtime::Runtime,
+        rows: usize,
+        opts: Serve,
+        direct: bool,
+        grace: Duration,
+        handler: F,
+    ) -> Self
+    where
+        F: FnMut(Key, String) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<String, String>> + Send + 'static,
+    {
         let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
         let (st, events) = harness.edit(|lease| {
-            let (calls, table, acks, server) = kui_tokio::calls(lease.changes(), rows);
+            let (calls, table, acks, server) = kui_tokio::calls::table(lease.changes(), rows);
             let calls = if direct { calls.direct_wake() } else { calls };
             let (stream, events) = Inbox::new(lease.changes(), 16, Never);
-            let mut tasks = Scope::new(runtime.handle());
+            let mut tasks = Scope::new(runtime.handle()).with_grace(grace);
             tasks
                 .spawn(move |cancel| server.serve(cancel, opts, handler))
                 .expect("an open scope");
             let st = lease.insert_state(|cx| Desk {
                 rows: cx.local(table),
-                calls: Untracked::new(calls),
+                calls: Untracked::new(Some(calls)),
                 tasks: Untracked::new(tasks),
                 applied: Untracked::new(Vec::new()),
                 held: Untracked::new(Vec::new()),
@@ -162,22 +185,37 @@ impl Rig {
         self.harness
             .edit(|lease| {
                 lease.update(st, |s, marks| {
-                    s.calls
-                        .get_mut()
-                        .try_start(&mut s.rows, marks, key, body.to_owned())
+                    s.calls.get_mut().as_mut().expect("the calls").try_start(
+                        &mut s.rows,
+                        marks,
+                        key,
+                        body.to_owned(),
+                    )
                 })
             })
             .expect("the state")
     }
 
-    fn cancel(&mut self, key: Key) -> bool {
+    fn cancel(&mut self, key: Key) -> Result<Option<ReqId>, Refused> {
         let st = self.st;
         self.harness
             .edit(|lease| {
                 lease.update(st, |s, marks| {
-                    s.calls.get_mut().cancel(&mut s.rows, marks, key)
+                    s.calls
+                        .get_mut()
+                        .as_mut()
+                        .expect("the calls")
+                        .cancel(&mut s.rows, marks, key)
                 })
             })
+            .expect("the state")
+    }
+
+    /// Runs `f` on the desk in an edit.
+    fn update<R>(&mut self, f: impl FnOnce(&mut Desk) -> R) -> R {
+        let st = self.st;
+        self.harness
+            .edit(|lease| lease.update(st, |s: &mut Desk, _| f(s)))
             .expect("the state")
     }
 
@@ -209,11 +247,34 @@ impl Rig {
         self.read(|s, lease| s.applied.get(lease).clone())
     }
 
+    /// Steps the window until the server's last ack is applied.
+    fn gone(&mut self) {
+        let until = Instant::now() + SOON;
+        while !self
+            .applied()
+            .iter()
+            .any(|applied| matches!(applied, Applied::Gone(_)))
+        {
+            assert!(Instant::now() < until, "no last ack: {:?}", self.applied());
+            self.harness.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn event(&mut self, id: u32, text: &str) {
         self.events
             .try_push((id, text.to_owned()))
             .expect("room in the stream inbox");
         self.harness.step();
+    }
+}
+
+/// Waits until `log` holds `n` entries.
+fn logged<T>(log: &Mutex<Vec<T>>, n: usize) {
+    let until = Instant::now() + SOON;
+    while log.lock().expect("the log").len() < n {
+        assert!(Instant::now() < until, "fewer than {n} logged");
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -316,7 +377,7 @@ fn entry_cancel_and_re_arm_on_three_contracts_in_flight_none_waits() {
         assert!(Instant::now() < until, "B's call never started");
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(rig.cancel(Press(2)));
+    assert_eq!(rig.cancel(Press(2)), Ok(Some(ReqId::new(2))));
     assert_eq!(
         rig.found(Press(2)),
         Some(Remote::Idle),
@@ -410,7 +471,10 @@ fn each_keys_calls_reach_the_server_in_order_and_its_row_shows_the_last() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 std::thread::sleep(Duration::from_millis(5));
-                assert!(rig.cancel(Press(1)), "pending until its ack is applied");
+                assert!(
+                    matches!(rig.cancel(Press(1)), Ok(Some(_))),
+                    "pending until its ack is applied"
+                );
                 let again = format!("1-{round:02}b");
                 rig.start(Press(1), &again).expect("a free row");
                 let row = rig.settled(Press(1));
@@ -484,7 +548,7 @@ fn an_event_before_the_201_is_held_then_adopted() {
         (
             s.held.get(lease).clone(),
             s.fills.get(lease).clone(),
-            rows.row(Order(7)).map(kui_tokio::Row::key),
+            rows.row(Order(7)).map(Row::key),
         )
     });
     assert!(held.is_empty(), "held: {held:?}");
@@ -522,8 +586,21 @@ fn a_duplicate_is_busy_a_full_table_full_and_the_oldest_settled_row_is_taken() {
     assert_eq!(rig.start(Press(3), "c"), Err(Refused::Full));
     assert_eq!(rig.found(Press(3)), None, "a refusal changes nothing");
     assert_eq!(rig.read(|s, lease| s.rows.get(lease).pending()), 2);
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).evicts(Press(3))),
+        None
+    );
     gates.open(Press(1), 1);
     assert_eq!(rig.settled(Press(1)), ready(1, "a!"));
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).evicts(Press(3))),
+        Some(Press(1))
+    );
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).evicts(Press(2))),
+        None,
+        "a key's own row"
+    );
     assert_eq!(rig.start(Press(3), "c"), Ok(ReqId::new(3)), "takes 1's row");
     assert_eq!(rig.found(Press(1)), None);
     gates.open(Press(2), 1);
@@ -531,6 +608,15 @@ fn a_duplicate_is_busy_a_full_table_full_and_the_oldest_settled_row_is_taken() {
     assert_eq!(rig.settled(Press(2)), ready(2, "b!"));
     assert_eq!(rig.settled(Press(3)), ready(3, "c!"));
     // Both settled: 2 was started first, so 4 takes its row.
+    let stamps = rig.read(|s, lease| {
+        let rows = s.rows.get(lease);
+        (
+            rows.evicts(Press(4)),
+            rows.iter().map(Row::started).collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(stamps.0, Some(Press(2)));
+    assert_eq!(stamps.1, [ReqId::new(3), ReqId::new(2)], "table order");
     assert_eq!(rig.start(Press(4), "d"), Ok(ReqId::new(4)));
     assert_eq!(rig.found(Press(2)), None);
     assert_eq!(rig.found(Press(3)), Some(ready(3, "c!")));
@@ -611,8 +697,22 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
         Err(Refused::Busy),
         "found by its second key"
     );
-    assert!(rig.cancel(Order(7)), "cancelled by its second key");
+    assert_eq!(
+        rig.cancel(Order(7)),
+        Ok(Some(ReqId::new(1))),
+        "cancelled by its second key"
+    );
     assert_eq!(rig.found(Press(1)), Some(Remote::Idle));
+    assert_eq!(rig.cancel(Order(7)), Ok(None), "nothing pending");
+    // A start by the second key runs the handler with the row's first key.
+    gates.open(Press(1), 1);
+    assert_eq!(rig.start(Order(7), "again"), Ok(ReqId::new(3)));
+    assert_eq!(rig.settled(Press(1)), ready(3, "again!"));
+    assert_eq!(
+        started.lock().expect("the log").last(),
+        Some(&(Press(1), "again".to_owned()))
+    );
+    assert_eq!(rig.applied(), [Applied::Settled(Press(1))]);
 }
 
 /// A panicking handler ends the server: every pending row fails `Lost`
@@ -651,6 +751,18 @@ fn a_panicking_handler_fails_every_pending_row_lost_and_the_next_start_closed() 
     assert_eq!(rig.start(Press(3), "after"), Err(Refused::Closed));
     assert_eq!(
         rig.found(Press(3)).and_then(|c| c.error().cloned()),
+        Some(Failure::Closed),
+        "an unused row shows the failure"
+    );
+    // The table is full of settled rows: a new key would take 1's, so its
+    // start changes nothing; 1's own start fails its row `Closed`.
+    let lost = rig.found(Press(1));
+    assert_eq!(rig.start(Press(4), "never sent"), Err(Refused::Closed));
+    assert_eq!(rig.found(Press(4)), None);
+    assert_eq!(rig.found(Press(1)), lost, "no other key's row taken");
+    assert_eq!(rig.start(Press(1), "again"), Err(Refused::Closed));
+    assert_eq!(
+        rig.found(Press(1)).and_then(|a| a.error().cloned()),
         Some(Failure::Closed)
     );
 }
@@ -717,7 +829,11 @@ fn a_stale_ack_settles_nothing_and_the_last_ack_folds_into_a_full_inbox() {
     };
     assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(1)));
     taken(1);
-    assert!(rig.cancel(Press(1)), "pending until its ack is applied");
+    assert_eq!(
+        rig.cancel(Press(1)),
+        Ok(Some(ReqId::new(1))),
+        "pending until its ack is applied"
+    );
     assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(2)));
     taken(2);
     assert_eq!(rig.start(Press(2), "panic"), Ok(ReqId::new(3)));
@@ -735,6 +851,166 @@ fn a_stale_ack_settles_nothing_and_the_last_ack_folds_into_a_full_inbox() {
     );
 }
 
+/// An answer a full inbox refused lands once a frame drains it. One row (an
+/// inbox of one ack): the first answer fills the inbox; the row is
+/// cancelled and started again, and the second answer is refused and kept
+/// as the sender's spare. The frame that applies the first ack (stale)
+/// wakes the server, which pushes the second, and the row settles with it.
+#[test]
+fn an_answer_a_full_inbox_refused_lands_once_a_frame_drains_it() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&started);
+    let mut rig = Rig::new(
+        &runtime,
+        1,
+        Serve::default(),
+        false,
+        move |_, body: String| {
+            log.lock().expect("the log").push(body.clone());
+            async move { Ok(body) }
+        },
+    );
+    assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
+    assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(2)));
+    logged(&started, 2);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.settled(Press(1)), ready(2, "second"));
+    assert_eq!(
+        rig.applied(),
+        [Applied::Stale, Applied::Settled(Press(1))],
+        "the first ack stale, the refused second pushed again"
+    );
+}
+
+/// An answer the server holds when a handler panics still lands. One gate
+/// opens two calls at once, so the server's next poll takes row 0's answer
+/// and then row 1's handler panics in the same poll; the server's drop
+/// pushes row 0's answer before its last ack.
+#[test]
+fn an_answer_in_hand_when_a_handler_panics_still_lands() {
+    let runtime = workers(2);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let open = Arc::clone(&gate);
+    let started = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&started);
+    let mut rig = Rig::new(
+        &runtime,
+        2,
+        Serve::default(),
+        false,
+        move |_, body: String| {
+            log.lock().expect("the log").push(body.clone());
+            let gate = Arc::clone(&gate);
+            async move {
+                gate.acquire().await.expect("an open gate").forget();
+                assert!(body != "panic", "the handler panics, as asked");
+                Ok(body)
+            }
+        },
+    );
+    assert_eq!(rig.start(Press(1), "answer"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(2), "panic"), Ok(ReqId::new(2)));
+    logged(&started, 2);
+    std::thread::sleep(Duration::from_millis(20));
+    open.add_permits(2);
+    assert_eq!(rig.settled(Press(1)), ready(1, "answer"));
+    let lost = rig.settled(Press(2));
+    assert_eq!(lost.error(), Some(&Failure::Lost), "{lost:?}");
+}
+
+/// The calls dropped with a call in flight: the server takes nothing more,
+/// lets the call answer, and only then ends, so the row settles with its
+/// answer, not `Lost`.
+#[test]
+fn dropping_the_calls_lets_the_call_in_flight_answer() {
+    let runtime = workers(2);
+    let gates = Arc::new(Gates::default());
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let (dropped, gone) = mpsc::channel();
+    let mut rig = Rig::new(
+        &runtime,
+        2,
+        Serve::default(),
+        false,
+        gated(&gates, &started, &dropped),
+    );
+    assert_eq!(rig.start(Press(1), "order"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    let calls = rig.update(|s| s.calls.get_mut().take());
+    assert!(calls.is_some());
+    drop(calls);
+    std::thread::sleep(Duration::from_millis(20));
+    gates.open(Press(1), 1);
+    assert_eq!(rig.settled(Press(1)), ready(1, "order!"));
+    rig.gone();
+    assert_eq!(rig.found(Press(1)), Some(ready(1, "order!")));
+    assert!(gone.try_recv().is_err(), "the call ran to its answer");
+}
+
+/// The scope's soft cancel (its drop or cancel with a grace) lets the call
+/// in flight answer, as K1's server lets its run finish: the queue closes,
+/// so a start after it fails `Closed` and never runs, and the row in flight
+/// settles with its answer, not `Lost`.
+#[test]
+fn a_soft_cancel_lets_the_call_in_flight_answer_and_a_later_start_fails_closed() {
+    let runtime = workers(2);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let open = Arc::clone(&gate);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&polls);
+    let started = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&started);
+    let mut rig = Rig::with_grace(
+        &runtime,
+        2,
+        Serve::default(),
+        false,
+        Duration::from_secs(5),
+        move |_, body: String| {
+            log.lock().expect("the log").push(body.clone());
+            let gate = Arc::clone(&gate);
+            let polls = Arc::clone(&counted);
+            let mut answer = Box::pin(async move {
+                gate.acquire().await.expect("an open gate").forget();
+                Ok(format!("{body}!"))
+            });
+            std::future::poll_fn(move |cx| {
+                polls.fetch_add(1, Ordering::SeqCst);
+                answer.as_mut().poll(cx)
+            })
+        },
+    );
+    assert_eq!(rig.start(Press(1), "order"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    std::thread::sleep(Duration::from_millis(20));
+    let before = polls.load(Ordering::SeqCst);
+    rig.update(|s| s.tasks.get_mut().cancel());
+    // The cancel's wake: the server closes its queue, then polls the call.
+    let until = Instant::now() + SOON;
+    while polls.load(Ordering::SeqCst) == before {
+        assert!(Instant::now() < until, "the call was not polled again");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(rig.start(Press(2), "late"), Err(Refused::Closed));
+    assert_eq!(
+        rig.found(Press(2)).and_then(|b| b.error().cloned()),
+        Some(Failure::Closed)
+    );
+    open.add_permits(1);
+    assert_eq!(rig.settled(Press(1)), ready(1, "order!"));
+    rig.gone();
+    assert_eq!(rig.found(Press(1)), Some(ready(1, "order!")));
+    assert_eq!(
+        *started.lock().expect("the log"),
+        ["order"],
+        "the late start never ran"
+    );
+}
+
 kui_core::state! {
     /// A desk whose server never runs.
     struct Wedged {
@@ -745,10 +1021,11 @@ kui_core::state! {
 }
 
 /// B1 (R8): the runtime's one worker is held, so the server never runs. A
-/// table of two rows (a queue of four): 200 frames on a thread marked `Ui`,
-/// each trying a start and a cancel. Two starts and two cancels land, then
-/// every start and cancel is refused, each in its own frame; removing the
-/// state returns at once.
+/// table of three rows (a queue of eight): one frame fills the queue, with
+/// keys 0 and 1 pending and key 2's row settled; then 200 frames on a
+/// thread marked `Ui` each try a cancel and a start, each refused
+/// `Backlog` in its own frame, changing nothing; removing the state returns
+/// at once.
 #[test]
 fn a_wedged_runtime_never_stalls_the_ui() {
     let runtime = workers(1);
@@ -761,7 +1038,7 @@ fn a_wedged_runtime_never_stalls_the_ui() {
     held.recv_timeout(SOON).expect("the worker is held");
     let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
     let st = harness.edit(|lease| {
-        let (calls, table, acks, server) = kui_tokio::calls(lease.changes(), 2);
+        let (calls, table, acks, server) = kui_tokio::calls::table(lease.changes(), 3);
         let mut tasks = Scope::new(runtime.handle());
         tasks
             .spawn(move |cancel| {
@@ -780,6 +1057,24 @@ fn a_wedged_runtime_never_stalls_the_ui() {
         });
         st
     });
+    let filled = harness
+        .edit(|lease| {
+            lease.update(st, |s: &mut Wedged, marks| {
+                let calls = s.calls.get_mut();
+                let mut sent = vec![
+                    calls.try_start(&mut s.rows, marks, Press(0), "a".into()),
+                    calls.try_start(&mut s.rows, marks, Press(1), "b".into()),
+                ];
+                for _ in 0..3 {
+                    sent.push(calls.try_start(&mut s.rows, marks, Press(2), "c".into()));
+                    let cancelled = calls.cancel(&mut s.rows, marks, Press(2));
+                    sent.push(cancelled.map(|req| req.expect("pending")));
+                }
+                sent
+            })
+        })
+        .expect("the state");
+    assert!(filled.iter().all(Result::is_ok), "{filled:?}");
     let ui = FramePath::Ui.enter();
     let mut outcomes = Vec::new();
     for frame in 0..200_u32 {
@@ -787,13 +1082,10 @@ fn a_wedged_runtime_never_stalls_the_ui() {
         let outcome = harness
             .edit(|lease| {
                 lease.update(st, |s: &mut Wedged, marks| {
-                    let key = Press(frame % 2);
-                    let started = s
-                        .calls
-                        .get_mut()
-                        .try_start(&mut s.rows, marks, key, "q".into());
-                    let cancelled = s.calls.get_mut().cancel(&mut s.rows, marks, key);
-                    (started.is_ok(), cancelled)
+                    let calls = s.calls.get_mut();
+                    let cancelled = calls.cancel(&mut s.rows, marks, Press(frame % 2));
+                    let started = calls.try_start(&mut s.rows, marks, Press(2), "q".into());
+                    (cancelled, started)
                 })
             })
             .expect("the state");
@@ -805,18 +1097,20 @@ fn a_wedged_runtime_never_stalls_the_ui() {
         outcomes.push(outcome);
         harness.step();
     }
-    assert_eq!(
-        outcomes[..2],
-        [(true, true), (true, true)],
-        "two starts and two cancels land"
-    );
     assert!(
-        outcomes[2..]
+        outcomes
             .iter()
-            .all(|&outcome| outcome == (false, false)),
-        "a full queue refuses every later start and cancel: {:?}",
-        &outcomes[..6]
+            .all(|&outcome| outcome == (Err(Refused::Backlog), Err(Refused::Backlog))),
+        "a full queue refuses every cancel and start: {:?}",
+        &outcomes[..4]
     );
+    let (pending, idle) = {
+        let lease = harness.core_mut().lease();
+        let rows = lease.state(st).expect("the state").rows.get(&lease);
+        (rows.pending(), rows.get(Press(2)).cloned())
+    };
+    assert_eq!(pending, 2, "the refused cancels changed nothing");
+    assert_eq!(idle, Some(Remote::Idle));
     let removed = Instant::now();
     harness.edit(|lease| assert!(lease.remove_state(st)));
     assert!(

@@ -29,8 +29,9 @@ use kui_core::cells::Local;
 use kui_core::inbox::{Inbox, Never};
 use kui_core::phase::{Config, Untracked};
 use kui_counters::alloc::{Counting, Snapshot};
+use kui_tokio::calls::{Calls, Rows};
 use kui_tokio::outbox::{self, Rejected};
-use kui_tokio::{Call, Calls, Failure, Remote, Rows, Scope, Sender, Serve};
+use kui_tokio::{Call, Failure, Remote, Scope, Sender, Serve};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -656,7 +657,7 @@ fn keyed_rounds(plant: Option<u64>) -> (u64, u64, u64) {
         .expect("a runtime");
     let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
     let st = harness.edit(|lease| {
-        let (calls, rows, acks, server) = kui_tokio::calls(lease.changes(), 4);
+        let (calls, rows, acks, server) = kui_tokio::calls::table(lease.changes(), 4);
         let mut scope = Scope::new(runtime.handle());
         scope
             .spawn(move |cancel| {
