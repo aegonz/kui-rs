@@ -1610,7 +1610,8 @@ impl PaintCx<'_> {
     /// that asks nothing clears it, so each Paint restates what it still
     /// waits for. A recheck's ask is dropped. The wake fires whatever the
     /// motion settings; a covered window, a lost device or the node out of
-    /// view asks for no frame for it.
+    /// view (hidden by its parent's Measure included) asks for no frame
+    /// for it.
     #[inline]
     pub fn repaint_at(&mut self, at: FrameInstant) {
         let ns = self.scratch.time.ns(at.instant());

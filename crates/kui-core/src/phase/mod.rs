@@ -1264,6 +1264,7 @@ impl Tree {
     fn store_wake(&mut self, node: NodeId, slot: u32) {
         let Self {
             table,
+            entries,
             rects,
             child_offsets,
             offset_epoch,
@@ -1277,7 +1278,7 @@ impl Tree {
         debug_assert_eq!(wakes.nodes[slot as usize], node);
         let viewport = wakes.viewport;
         let turn = wakes.store(slot, ask, || {
-            Phases::node_in_view(table, rects, child_offsets, viewport, node)
+            Phases::node_in_view(table, entries, rects, child_offsets, viewport, node)
         });
         if turn != 0 {
             // The first pending entry was tested at this scroll: the next
@@ -2682,6 +2683,7 @@ impl Phases {
         let due = due && self.tree.is_sampled_frame();
         let Tree {
             table,
+            entries,
             rects,
             child_offsets,
             offset_epoch,
@@ -2695,26 +2697,34 @@ impl Phases {
                 dirty(table, work, node, PAINT);
                 true
             } else {
-                Self::node_in_view(table, rects, child_offsets, viewport, node)
+                Self::node_in_view(table, entries, rects, child_offsets, viewport, node)
             }
         })
     }
 
-    /// Whether `node`'s layout rect intersects every ancestor clipping container
-    /// (`child_row().is_some()`, such as a scroll viewport) and the window's
-    /// logical `viewport` (`N6`: out-of-view loops request zero frames).
+    /// Whether `node` is measured and its layout rect intersects every
+    /// ancestor clipping container (`child_row().is_some()`, such as a scroll
+    /// viewport) and the window's logical `viewport` (`N6`: out-of-view loops
+    /// request zero frames).
+    ///
+    /// A node its parent's run did not measure is hidden (unmeasured: no
+    /// committed entry, size 0, its offset kept) and out of view wherever
+    /// its kept origin lies (F-607): a hidden clock, every-frame waker or
+    /// loop asks for no frame. Hiding and showing it again both list it as
+    /// resized, which re-tests the culling.
     ///
     /// Unconfigured headless viewports (`viewport == 0x0` with no clipping
     /// ancestor) treat mounted nodes as visible so layout-free unit tests keep
     /// running.
     fn node_in_view(
         table: &NodeTable,
+        entries: &[Entry],
         rects: &[[f32; 4]],
         child_offsets: &[[f32; 2]],
         viewport: Size,
         node: NodeId,
     ) -> bool {
-        if !table.contains(node) {
+        if !table.contains(node) || entries[node.index() as usize].committed.is_none() {
             return false;
         }
         let self_rect = rects[node.index() as usize];
@@ -2786,6 +2796,7 @@ impl Phases {
         let viewport = self.layout.root.max;
         let Tree {
             table,
+            entries,
             rects,
             child_offsets,
             offset_epoch,
@@ -2794,7 +2805,7 @@ impl Phases {
         } = &mut self.tree;
         let epoch = *offset_epoch;
         let _ = anim.update_visibility(|node| {
-            Self::node_in_view(table, rects, child_offsets, viewport, node)
+            Self::node_in_view(table, entries, rects, child_offsets, viewport, node)
         });
         anim.table.mark_vis_synced(epoch);
         self.tree.sync_anim_flags();
@@ -2809,6 +2820,7 @@ impl Phases {
         let viewport = self.layout.root.max;
         let Tree {
             table,
+            entries,
             rects,
             child_offsets,
             offset_epoch,
@@ -2817,7 +2829,7 @@ impl Phases {
         } = &mut self.tree;
         let epoch = *offset_epoch;
         let (_, band_changed) = anim.update_visibility(|node| {
-            Self::node_in_view(table, rects, child_offsets, viewport, node)
+            Self::node_in_view(table, entries, rects, child_offsets, viewport, node)
         });
         anim.table.mark_vis_synced(epoch);
         let wrote_band = if band_changed && self.tree.has_band() {
