@@ -31,7 +31,7 @@ impl Harness {
             self.settled(),
             "idle floor: the window still builds, runs its link or arms a deadline after 16 \
              refreshes (every-frame Paint wakers: {:?}): {self:?}",
-            self.core().phases().every_frame_wakers()
+            self.core().phases().every_frame_wakers(self.period())
         );
         for refresh in 0..refreshes {
             let step = self.step();
@@ -39,7 +39,7 @@ impl Harness {
                 step.builds == 0 && step.frames == 0,
                 "idle floor: refresh {refresh} of {refreshes} built or presented (every-frame \
                  Paint wakers: {:?}): {step:?}",
-                self.core().phases().every_frame_wakers()
+                self.core().phases().every_frame_wakers(self.period())
             );
             assert!(
                 !self.link_running() && self.armed().is_none(),

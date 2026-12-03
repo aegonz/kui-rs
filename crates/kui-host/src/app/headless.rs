@@ -399,6 +399,24 @@ where
         );
     }
 
+    /// The display's refresh period changes to `period` (the window moved
+    /// to another display, or this one changed mode): the window gets
+    /// [`WindowEvent::FrameIntervalChanged`], and from the vsync the clock
+    /// stands at, the ticks, the vsyncs and the surface's readings are a
+    /// `period` apart. Out of the refresh path: a run with no change pays
+    /// nothing for it.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::send`].
+    pub fn change_period(&mut self, period: Duration) {
+        self.period = period;
+        let surface = self.window_loop.presenter_mut();
+        surface.origin = self.vsync;
+        surface.period = period;
+        self.send(WindowEvent::FrameIntervalChanged { interval: period });
+    }
+
     /// Deliver the link's tick for the current vsync, iterate until the
     /// loop parks, then deliver each deadline it armed before the next
     /// vsync, iterating after each.

@@ -494,7 +494,8 @@ impl Harness {
     /// Start the device's raster worker over `fonts` and queue the window
     /// engine's prewarm keys behind every first use, as a window with text
     /// does as it opens: glyph rasters its slots wait for land from then
-    /// on, each wait past a frame with a Paint wake. Until then the window
+    /// on, each wait past a frame with a `WakeReason::PAINT` signal. Until
+    /// then the window
     /// waits for no raster and its slots stay pending, so a test sees a
     /// frame before the landing and one after. False when another holds
     /// the device's worker (the device is the process's; a harness's
@@ -541,6 +542,12 @@ impl Harness {
     /// it.
     pub fn now(&self) -> Instant {
         self.driver.now()
+    }
+
+    /// The display's refresh period: the window's, or the last
+    /// [`Self::change_period`]'s.
+    pub const fn period(&self) -> Duration {
+        self.driver.period()
     }
 
     /// Whether the loop keeps its link running.
@@ -916,6 +923,14 @@ impl Harness {
     /// Send the window `event`; the next step delivers it.
     pub fn send(&self, event: WindowEvent) {
         self.driver.send(event);
+    }
+
+    /// The display's refresh period changes to `period`: the window gets
+    /// `FrameIntervalChanged` at the next step, and the steps from the
+    /// clock's vsync on are `period` apart
+    /// ([`HeadlessLoop::change_period`]).
+    pub fn change_period(&mut self, period: Duration) {
+        self.driver.change_period(period);
     }
 
     /// A paced window's display reaches the glass `depth` refreshes after

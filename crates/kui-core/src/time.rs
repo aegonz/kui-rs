@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 /// An instant on the frame clock: when a frame is expected on the glass.
 ///
-/// Ordered; a [`Duration`] added moves it later; one minus another is the
-/// time between them, zero when the other is later (saturating).
+/// Ordered; a [`Duration`] added moves it later, at most 292 years (an
+/// instant whose wake never comes due); one minus another is the time
+/// between them, zero when the other is later (saturating).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FrameInstant(Instant);
@@ -37,6 +38,13 @@ impl FrameInstant {
 
 /// No Paint wake: the largest time.
 pub(crate) const NO_WAKE: i64 = i64::MAX;
+
+/// The most a [`Duration`] added to a [`FrameInstant`] moves it:
+/// [`NO_WAKE`] nanoseconds (292 years), so [`PaintTime::ns`] of the sum
+/// from a base at or before the instant is `NO_WAKE - 1`, a wake that
+/// never comes due.
+#[allow(clippy::cast_sign_loss)]
+const FAR: Duration = Duration::from_nanos(NO_WAKE as u64);
 
 /// What Paint reads of the frame's time (held in the painter's scratch,
 /// which every `PaintCx` already points at): the window's base instant,
@@ -107,13 +115,12 @@ impl PaintTime {
 impl Add<Duration> for FrameInstant {
     type Output = Self;
 
-    /// `by` later.
-    ///
-    /// # Panics
-    ///
-    /// As [`Instant`]'s addition does, past the clock's range.
+    /// `by` later, at most 292 years: a longer `by` (a good-till-cancelled
+    /// ticket's `Duration::MAX`) gives an instant whose wake never comes
+    /// due, never a panic (an abort in release). A clock 292 years from
+    /// its own end, which no platform's has, would keep `self`.
     fn add(self, by: Duration) -> Self {
-        Self(self.0 + by)
+        Self(self.0.checked_add(by.min(FAR)).unwrap_or(self.0))
     }
 }
 
@@ -138,6 +145,19 @@ mod tests {
         assert_eq!(later - t, Duration::from_millis(5));
         assert_eq!(t - later, Duration::ZERO, "saturating");
         assert_eq!(later.instant() - t.instant(), Duration::from_millis(5));
+    }
+
+    /// A sum past the clock's range saturates at a far instant whose wake
+    /// never comes due: no panic (an abort in release).
+    #[test]
+    fn an_add_past_the_clock_saturates_to_no_wake() {
+        let base = Instant::now();
+        let t = FrameInstant::from_input(base);
+        let far = t + Duration::MAX;
+        assert_eq!(far, t + FAR);
+        assert!(far > t + Duration::from_hours(100 * 365 * 24));
+        assert!(far + Duration::MAX > far, "still later");
+        assert_eq!(PaintTime::new(base).ns(far.instant()), NO_WAKE - 1);
     }
 
     #[test]

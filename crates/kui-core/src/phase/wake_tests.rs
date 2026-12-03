@@ -367,7 +367,7 @@ fn a_restated_past_wake_paints_every_frame() {
         assert_eq!(w.paints(node), 1 + frame);
         assert_eq!(w.next(), Some(5 * MS), "still due, frame {frame}");
     }
-    assert_eq!(w.phases.every_frame_wakers(), [node]);
+    assert_eq!(w.phases.every_frame_wakers(8 * MS), [node]);
     w.set_ask(node, Ask::Nothing, false);
     w.frame(40 * MS);
     assert_eq!(
@@ -453,7 +453,7 @@ fn stores_run_on_the_kept_path_once_a_paint() {
         10,
         "every Paint on the kept path"
     );
-    assert_eq!(w.phases.every_frame_wakers(), [node]);
+    assert_eq!(w.phases.every_frame_wakers(8 * MS), [node]);
 }
 
 /// A `WAKES` node that is not a segment root paints climbed at its mount,
@@ -501,21 +501,31 @@ fn a_recheck_asks_nothing_and_reads_its_sample() {
     let stats = w.phases.wake_stats();
     let start = w.start;
     let at = move |offset: Duration| FrameInstant::from_input(start + offset);
+    let left = |w: &W| w.phases.tree.paint.scratch.ask;
     assert!(w.phases.recheck_paint_at(at(999 * MS)).is_empty());
+    assert_eq!(left(&w), wake::NONE, "a recheck's ask is dropped");
     assert_eq!(
         w.phases.recheck_paint_at(at(Duration::from_millis(1_200))),
         [clock],
         "its records differ past its wake"
     );
+    assert_eq!(left(&w), wake::NONE, "a recheck's ask is dropped");
     assert_eq!(w.phases.wake_stats(), stats, "a recheck stores nothing");
     assert_eq!(w.next(), Some(Duration::from_secs(1)));
     // Asked too late: the next second's records differ before its wake.
+    // The recheck's ask (the next second, 2 s at 1.2 s) leaks into no
+    // store: the Paint after it stores its own 2 s only.
     w.set_ask(clock, Ask::At(Duration::from_secs(2)), true);
     w.frame(300 * MS);
+    assert_eq!(w.wake(clock), Some(Duration::from_secs(2)));
     assert_eq!(
         w.phases.recheck_paint_at(at(Duration::from_millis(1_200))),
         [clock]
     );
+    assert_eq!(left(&w), wake::NONE, "a recheck's ask is dropped");
+    w.set_ask(clock, Ask::At(Duration::from_secs(3)), true);
+    w.frame(400 * MS);
+    assert_eq!(w.wake(clock), Some(Duration::from_secs(3)), "none leaked");
 }
 
 /// Out of view, a pending wake asks for no frame and no fire marks it; a
@@ -724,22 +734,4 @@ fn an_unsampled_frame_fires_no_due_wake() {
     assert_eq!(w.phases.wake_stats().fired, fired);
     w.frame(20 * MS);
     assert_eq!((w.paints(node), w.paints(hidden)), (paints + 1, 2));
-}
-
-/// An unsampled frame's time stands still (at the window's base before
-/// any sampled frame): nothing fires there, and a sampled frame then takes
-/// the wake.
-#[test]
-fn an_unsampled_frame_fires_nothing() {
-    let mut w = W::new();
-    let node = w.mount(Ask::At(Duration::ZERO));
-    w.delta.reset();
-    w.phases.frame(false, &mut w.delta);
-    let fired = w.phases.wake_stats().fired;
-    w.delta.reset();
-    w.phases.frame(false, &mut w.delta);
-    assert_eq!((w.paints(node), w.phases.wake_stats().fired), (1, fired));
-    w.set_ask(node, Ask::Nothing, false);
-    w.frame(MS);
-    assert_eq!(w.paints(node), 2);
 }
