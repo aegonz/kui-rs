@@ -29,7 +29,7 @@ use crate::node::NodeId;
 pub(crate) const NONE: i64 = crate::time::NO_WAKE;
 
 /// A node with no wake entry ([`Wakes::slot`]).
-pub(crate) const NO_SLOT: u16 = u16::MAX;
+pub(crate) const NO_SLOT: u32 = u32::MAX;
 
 /// Entries reserved at a window's creation: its first `WAKES` mounts
 /// allocate nothing (a mount past them grows the lists).
@@ -60,7 +60,7 @@ pub(crate) struct Wakes {
     /// Each node's entry, by node index, or [`NO_SLOT`]: read only for a
     /// `WAKES` node's Paint and unmount. Reserved for the window's nodes;
     /// it grows only at a `WAKES` mount past its length.
-    slot_of: Vec<u16>,
+    slot_of: Vec<u32>,
     /// Each entry's node.
     pub(crate) nodes: Vec<NodeId>,
     /// Each entry's wake, or [`NONE`].
@@ -148,23 +148,21 @@ impl Wakes {
 
     /// `node`'s entry, or [`NO_SLOT`].
     #[inline]
-    pub(crate) fn slot(&self, node: NodeId) -> u16 {
+    pub(crate) fn slot(&self, node: NodeId) -> u32 {
         self.slot_of
             .get(node.index() as usize)
             .copied()
             .unwrap_or(NO_SLOT)
     }
 
-    /// A new entry for mounted `node`, or none when the table is full (a
-    /// debug build stops).
+    /// A new entry for mounted `node`. Slots are `u32`s, as node indexes
+    /// are: one per node, never full.
     pub(crate) fn add(&mut self, node: NodeId) {
-        let slot = match u16::try_from(self.nodes.len()) {
-            Ok(slot) if slot != NO_SLOT => slot,
-            _ => {
-                debug_assert!(false, "over {NO_SLOT} WAKES nodes in one window");
-                return;
-            }
-        };
+        let slot = u32::try_from(self.nodes.len()).unwrap_or(NO_SLOT);
+        if slot == NO_SLOT {
+            debug_assert!(false, "a wake entry for every node index");
+            return;
+        }
         let index = node.index() as usize;
         if self.slot_of.len() <= index {
             self.slot_of.resize(index + 1, NO_SLOT);
@@ -183,7 +181,7 @@ impl Wakes {
             return;
         }
         self.slot_of[node.index() as usize] = NO_SLOT;
-        let index = usize::from(slot);
+        let index = slot as usize;
         let at = self.at.swap_remove(index);
         let culled = self.culled.swap_remove(index);
         self.nodes.swap_remove(index);
@@ -202,8 +200,8 @@ impl Wakes {
     /// clears). `in_view` tests the node when the wake turns pending.
     /// Returns the change in pending entries' count: `1` (from none), `-1`
     /// (to none) or `0`.
-    pub(crate) fn store(&mut self, slot: u16, ask: i64, in_view: impl FnOnce() -> bool) -> i8 {
-        let index = usize::from(slot);
+    pub(crate) fn store(&mut self, slot: u32, ask: i64, in_view: impl FnOnce() -> bool) -> i8 {
+        let index = slot as usize;
         let old = self.at[index];
         self.at[index] = ask;
         if old == ask {

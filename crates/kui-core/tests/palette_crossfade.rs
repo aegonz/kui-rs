@@ -563,8 +563,8 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     // M10: pin exact `size_of::<Phases>()` (no silent struct growth). The
     // overflow counter's count and last offender are test-only. The
     // window's menu words take 32 B of `Marks`, and its bar 8 B of `Config`.
-    // The Paint wakes take 8 B of `Tree`: the boxed table (each entry's
-    // slot is in its node's painter entry).
+    // The Paint wakes take 8 B of `Tree`: the boxed table, which holds
+    // each node's slot.
     #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
