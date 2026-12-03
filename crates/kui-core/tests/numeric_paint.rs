@@ -135,13 +135,21 @@ struct SlotLeaf {
     text: String,
     figures: u8,
     style: StyleId,
-    width: f32,
+    /// The box's width; `None` measures `text` (a box exactly its width).
+    width: Option<f32>,
     fit: Arc<AtomicBool>,
 }
 
 impl Body for SlotLeaf {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        cx.constraints().constrain(Size::new(self.width, 20.0))
+        let size = match self.width {
+            Some(width) => Size::new(width, 20.0),
+            None => {
+                let text = NumBuf::from_ascii(self.text.as_bytes()).expect("ASCII");
+                cx.numeric(Num::from_buf(text), self.style).size
+            }
+        };
+        cx.constraints().constrain(size)
     }
 
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
@@ -905,9 +913,6 @@ fn numeric_fallbacks_shape_unbounded_for_non_numeric_and_morx_faces() {
     }
 }
 
-/// Wrapping numeric styles and rejected bytes (`"USD 100"`) fall back cleanly
-/// to unbounded shaping, while blank space-only buffers and unmeasured nodes
-/// draw nothing.
 /// `text_str_in_slot` fits a figure the table places by its width, in an
 /// ellipsizing style, at 1x (whole-pixel pitch) and 2x: `n` zeros fit a
 /// slot of `n` in a box narrower than them (drawn whole, past the box), so
@@ -947,7 +952,7 @@ fn a_slot_fits_a_table_figure_by_its_width() {
                     text: text.clone(),
                     figures: n,
                     style: numeric,
-                    width,
+                    width: Some(width),
                     fit: Arc::clone(&fit),
                 };
                 let node = phases
@@ -968,6 +973,59 @@ fn a_slot_fits_a_table_figure_by_its_width() {
     }
 }
 
+/// A figure in a box exactly its own width fits, at fractional scales too:
+/// `000.` in a slot of three, wider than the three zeros, in a box its
+/// Measure made from the same table placement. The box comes back from
+/// points to whole pixels, so it is no narrower than the figure.
+#[test]
+fn a_slot_fits_a_figure_in_a_box_of_its_own_width() {
+    let mut styles = DeclaredStyles::new();
+    let numeric = styles.declare(&TextStyle::default().font_size(14.0).numeric().single_line());
+    for scale in [1.25, 1.5, 1.75, 3.0] {
+        let mut phases = Phases::new(
+            Config {
+                nodes: 16,
+                ..Config::default()
+            }
+            .with_text(TextConfig::new(plex_library(), styles.clone())),
+            || {},
+            (),
+        );
+        phases.set_viewport(800, 200, scale);
+        wait_for_numeric_table(&plex_library(), &mut phases, numeric);
+        let root = phases.root();
+        let leaves: Vec<_> = ["000.", "0.000", "-000"]
+            .into_iter()
+            .map(|text| {
+                let fit = Arc::new(AtomicBool::new(false));
+                let leaf = SlotLeaf {
+                    text: text.to_owned(),
+                    figures: 3,
+                    style: numeric,
+                    width: None,
+                    fit: Arc::clone(&fit),
+                };
+                let node = phases
+                    .lease()
+                    .mount(Some(root), At::End, seg_spec(false), leaf)
+                    .unwrap();
+                (node, fit, text)
+            })
+            .collect();
+        let mut delta = FrameDelta::new();
+        phases.frame(true, &mut delta);
+        for (node, fit, text) in &leaves {
+            let what = format!("{text:?} in a box of its width at {scale}x");
+            assert!(fit.load(Ordering::Relaxed), "{what}");
+            assert_eq!(glyph_count(&delta, *node), text.len(), "{what}");
+        }
+        assert_eq!(phases.recheck_paint(), []);
+    }
+}
+
+/// Wrapping numeric styles and rejected bytes (`"USD 100"`) fall back cleanly
+/// to unbounded shaping, while blank space-only buffers and unmeasured nodes
+/// draw nothing.
 #[test]
 fn numeric_wrapping_rejected_byte_blank_and_unmeasured_behave_cleanly() {
     let mut styles = DeclaredStyles::new();

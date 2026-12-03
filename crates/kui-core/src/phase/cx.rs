@@ -2187,12 +2187,14 @@ impl PaintCx<'_> {
     /// a parent narrower than the slot (it draws whole past the box), and a
     /// text the table does not place (a letter, a wrapping style, a table
     /// not landed yet), whose width needs a shape, so its caller's count of
-    /// characters decides its fit.
+    /// characters decides its fit. With `figures` 0 the box alone is the
+    /// limit.
     ///
     /// # Panics
     ///
     /// In a debug build when `at` is non-finite, the window has no text engine,
     /// or `style` is unknown.
+    #[must_use = "`false` drew nothing: the caller draws its overflow mark"]
     pub fn text_str_in_slot(
         &mut self,
         at: [f32; 2],

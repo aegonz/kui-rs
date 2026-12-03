@@ -1015,12 +1015,15 @@ impl<Source> Label<Source> {
     /// ink instead: a number never ellipsizes. Characters are counted as
     /// [`LabelSlot::fits`] counts them (Unicode scalar values), and a value
     /// the numeric table places must also fit by width: the wider of the
-    /// slot's figures and the label's box. KUI's text and number values
-    /// check their length; a foreign [`LabelValue`] that keeps the default
-    /// [`LabelValue::paint_in_slot`] draws as its
-    /// [`LabelValue::paint_value`] does, never the mark. Sets
-    /// the glyph reserve to `chars`; a later [`Self::reserve`] changes it.
-    /// `0` measures the value again and leaves the glyph reserve as it is.
+    /// slot's figures and the label's box. The width rule counts on tabular
+    /// figures (no digit wider than `0`, as in the bundled Plex Sans), and a
+    /// sign or `%` takes its own width: a `%` is about one and a half
+    /// figures in Plex Sans, so `+0.42%` needs a slot of 7. KUI's text and
+    /// number values check their length; a foreign [`LabelValue`] that
+    /// keeps the default [`LabelValue::paint_in_slot`] draws as its
+    /// [`LabelValue::paint_value`] does, never the mark. Sets the glyph
+    /// reserve to `chars`; a later [`Self::reserve`] changes it. `0`
+    /// measures the value again and leaves the glyph reserve as it is.
     #[must_use]
     pub const fn fixed_chars(mut self, chars: u8) -> Self {
         #[expect(clippy::cast_possible_truncation, reason = "MAX_NUM_BYTES is 48")]
