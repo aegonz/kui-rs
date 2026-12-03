@@ -14,6 +14,8 @@
 //!   newest-wins slot).
 //! - [`call`]: a request the UI starts and a task answers, its state a
 //!   [`Remote`] the view reads (K1r).
+//! - [`calls`]: calls by key, several at once, each row its own [`Remote`]
+//!   (MT-5).
 //! - [`link`]: a server stream held open for a want and reopened when it
 //!   ends, its state one word (K2, MT-D1).
 //! - `adapt`: a link's transports, each behind its feature: `adapt::tonic`
@@ -27,6 +29,7 @@
 //! frame-path thread.
 
 mod call;
+mod calls;
 mod qos;
 mod scope;
 mod send;
@@ -44,6 +47,7 @@ pub mod outbox;
 pub mod readings;
 
 pub use call::{Call, Refused, Reply, Serve, Server, call};
+pub use calls::{Ack, Applied, Calls, CallsServer, Row, Rows, calls};
 pub use kui_core::remote::{Failure, Remote, ReqId};
 pub use scope::{Cancel, Cancelled, Scope};
 pub use send::{Ready, Sender};

@@ -1,0 +1,242 @@
+//! The keyed calls' rows for `cargo perfcheck` (MT-5), on one thread: a
+//! headless window whose state holds a table of eight rows, served on a
+//! current-thread runtime this thread drives.
+//!
+//! - `calls/start`: the UI thread's cost of one `Calls::try_start` inside a
+//!   frame's scope, the server's wake held as in a frame: the key's row
+//!   scan, the queue's send and the rows' edit. Eight keys are started a
+//!   batch, timed together; between batches (untimed) the scope's end wakes
+//!   the server, which answers all eight, and a frame applies them.
+//! - `calls/round_trip`: one key's start in a frame's scope, the scope's
+//!   end waking the parked server, and the server's poll: the start taken,
+//!   a ready handler run and its ack pushed. The frame that applies the ack
+//!   is untimed.
+//!
+//! Each row prints one `[alloc-totals]` record over a fixed sample after a
+//! warm-up, the frames that apply the acks included, so its counts are
+//! exact; the gate holds them (MT-5's exit: none). Wall time is advisory
+//! (ADR-001), reviewed against an A/A band.
+
+use std::future::{Ready, poll_fn, ready};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use kui_app::testing::{Env, Harness};
+use kui_core::cells::Local;
+use kui_core::phase::{Config, StateId, Untracked};
+use kui_counters::alloc::{Counting, Snapshot};
+use kui_perf_schema::AllocTotals;
+use kui_tokio::{Calls, Rows, Scope, Serve};
+use tokio::runtime::Runtime;
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+/// The table's rows, and `calls/start`'s keys a batch.
+const ROWS: u32 = 8;
+/// Starts before each allocation sample.
+const WARMUP: u64 = 512;
+/// Starts in each allocation sample.
+const SAMPLE: u64 = 4_096;
+
+kui_core::state! {
+    /// An order table of plain data.
+    struct Desk {
+        rows: Local<Rows<u32, u64, ()>>,
+        calls: Untracked<Calls<u32, u64, u64, ()>>,
+        scope: Untracked<Scope>,
+    }
+}
+
+/// A row's timed run: `iters` of it, and the time they took.
+type Run = fn(&mut Row, u64) -> Duration;
+
+/// The window, its table and the runtime that serves it.
+struct Row {
+    harness: Harness,
+    st: StateId<Desk>,
+    /// Calls the server has taken; each answers in the poll that takes it.
+    answered: Arc<AtomicU64>,
+    asked: u64,
+    rt: Runtime,
+}
+
+impl Row {
+    fn new() -> Self {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let answered = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&answered);
+        let handler = move |key: u32, n: u64| -> Ready<Result<u64, ()>> {
+            count.fetch_add(1, Ordering::Relaxed);
+            ready(Ok(n + u64::from(key)))
+        };
+        let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+        let st = harness.edit(|lease| {
+            let (calls, rows, acks, server) = kui_tokio::calls(lease.changes(), ROWS as usize);
+            let mut scope = Scope::new(rt.handle());
+            scope
+                .spawn(move |cancel| server.serve(cancel, Serve::default(), handler))
+                .expect("an open scope");
+            let st = lease.insert_state(|cx| Desk {
+                rows: cx.local(rows),
+                calls: Untracked::new(calls),
+                scope: Untracked::new(scope),
+            });
+            lease.own_inbox(acks, st, |s: &mut Desk, marks, ack| {
+                ack.apply(&mut s.rows, marks);
+            });
+            st
+        });
+        let row = Self {
+            harness,
+            st,
+            answered,
+            asked: 0,
+            rt,
+        };
+        // The server's first poll makes its table; let it park.
+        row.run_until(0);
+        row
+    }
+
+    /// Runs the runtime on this thread until the server has answered
+    /// `goal` calls.
+    fn run_until(&self, goal: u64) {
+        let answered = &self.answered;
+        self.rt.block_on(poll_fn(|cx| {
+            if answered.load(Ordering::Relaxed) >= goal {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }));
+    }
+
+    /// Starts keys `0..n` in one frame's scope and returns the time the
+    /// starts took; then (untimed) the scope's end wakes the server, which
+    /// answers them, and a frame applies the acks.
+    fn batch(&mut self, n: u32) -> Duration {
+        let (st, base) = (self.st, self.asked);
+        let frame = kui_types::wake_defer::scope();
+        let spent = self
+            .harness
+            .edit(|lease| {
+                lease.update(st, |s: &mut Desk, marks| {
+                    let start = Instant::now();
+                    for key in 0..n {
+                        let started = s.calls.get_mut().try_start(
+                            &mut s.rows,
+                            marks,
+                            key,
+                            base + u64::from(key),
+                        );
+                        assert!(started.is_ok(), "key {key}: {started:?}");
+                    }
+                    start.elapsed()
+                })
+            })
+            .expect("the state");
+        drop(frame);
+        self.asked += u64::from(n);
+        self.run_until(self.asked);
+        self.harness.step();
+        spent
+    }
+
+    /// `calls/start`: `iters` starts in batches of [`ROWS`], the time the
+    /// starts took.
+    fn starts(&mut self, iters: u64) -> Duration {
+        let mut spent = Duration::ZERO;
+        let mut done = 0;
+        while done < iters {
+            let n = (iters - done).min(u64::from(ROWS)) as u32;
+            spent += self.batch(n);
+            done += u64::from(n);
+        }
+        spent
+    }
+
+    /// `calls/round_trip`: `iters` round trips of key 0, the time from
+    /// each start to its ack in the inbox.
+    fn round_trips(&mut self, iters: u64) -> Duration {
+        let st = self.st;
+        let mut spent = Duration::ZERO;
+        for _ in 0..iters {
+            let n = self.asked;
+            let start = Instant::now();
+            let frame = kui_types::wake_defer::scope();
+            let started = self
+                .harness
+                .edit(|lease| {
+                    lease.update(st, |s: &mut Desk, marks| {
+                        s.calls.get_mut().try_start(&mut s.rows, marks, 0, n)
+                    })
+                })
+                .expect("the state");
+            drop(frame);
+            self.asked += 1;
+            self.run_until(self.asked);
+            spent += start.elapsed();
+            assert!(started.is_ok(), "{started:?}");
+            self.harness.step();
+        }
+        spent
+    }
+
+    /// The counts of [`SAMPLE`] starts after [`WARMUP`], with the frames
+    /// that apply their acks; checks every row settled.
+    fn sample(&mut self, run: Run) -> AllocTotals {
+        run(self, WARMUP);
+        let start = Snapshot::now();
+        run(self, SAMPLE);
+        let counts = Snapshot::now().since(start).region(0);
+        let lease = self.harness.core_mut().lease();
+        let rows = lease.state(self.st).expect("the state").rows.get(&lease);
+        assert_eq!(rows.pending(), 0, "every call settled");
+        AllocTotals {
+            iters: SAMPLE,
+            allocs: counts.allocs,
+            deallocs: counts.deallocs,
+            alloc_bytes: counts.alloc_bytes,
+            dealloc_bytes: counts.dealloc_bytes,
+        }
+    }
+}
+
+fn calls(c: &mut Criterion) {
+    let mut group = c.benchmark_group("calls");
+    let rows: [(&str, Run); 2] = [("start", Row::starts), ("round_trip", Row::round_trips)];
+    for (id, run) in rows {
+        // Made on the first call: listing the row builds nothing.
+        let mut row: Option<Row> = None;
+        group.bench_function(id, move |b| {
+            let row = row.get_or_insert_with(|| {
+                let mut row = Row::new();
+                let totals = row.sample(run);
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line(&format!("calls/{id}"), &totals)
+                );
+                row
+            });
+            b.iter_custom(|iters| run(row, iters));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    name = benches;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3))
+        .sample_size(20);
+    targets = calls
+);
+criterion_main!(benches);
