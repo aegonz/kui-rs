@@ -521,10 +521,10 @@ fn a_lost_device_builds_nothing_for_wakes() {
     );
 }
 
-/// After a content loss answered by a FULL delta, an overdue wake fires
-/// once, and the window then rests.
+/// A content loss answered by a FULL delta, with a wake pending: the wake
+/// fires once at its time, and the window then rests.
 #[test]
-fn a_content_loss_fires_an_overdue_wake_once() {
+fn a_content_loss_keeps_a_pending_wake_to_one_fire() {
     let env = Env::PANEL
         .with_viewport(Viewport {
             width: 64,
