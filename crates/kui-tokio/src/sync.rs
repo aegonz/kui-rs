@@ -1,9 +1,11 @@
-//! The atomics, `Arc` and `UnsafeCell` the outbox is built on: std's in
-//! every build, loom's when the loom models compile the outbox's modules
-//! (`cfg(all(test, loom))`), as kui-core's `cells/sync.rs` does.
+//! The atomics, `Arc` and `UnsafeCell` the outbox and the link's probe are
+//! built on: std's in every build, loom's when the loom models compile
+//! their modules (`cfg(all(test, loom))`), as kui-core's `cells/sync.rs`
+//! does.
 //!
-//! The models (`tests/loom_outbox.rs`) include `src/sync.rs` and
-//! `src/outbox/*.rs` by path, so loom explores the shipped source. The
+//! The models (`tests/loom_outbox.rs`, `tests/loom_probe.rs`) include
+//! `src/sync.rs` and `src/outbox/*.rs`, or `src/link/probe.rs` and
+//! `src/link/state.rs`, by path, so loom explores the shipped source. The
 //! library's own build, the one the models' crate links against, gets
 //! std's types even with `--cfg loom`.
 //!
@@ -18,15 +20,18 @@
 #[cfg(not(all(test, loom)))]
 pub(crate) use std::sync::{
     Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
+// Each model crate uses its own part of these: the outbox's, or the
+// probe's.
 #[cfg(all(test, loom))]
+#[allow(unused_imports)]
 pub(crate) use loom::{
     cell::UnsafeCell,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 

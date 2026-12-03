@@ -214,7 +214,7 @@ warnings = "deny"
 # the two cfgs are declared here.
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(loom)',
-    'cfg(loom_mutant, values("signal_skips_unpark", "relaxed_registration", "signal_skips_acquire", "signal_skips_release", "wait_checks_before_registering", "wait_skips_recheck", "signal_always_unparks", "take_skips_seq_recheck", "relaxed_word_stores", "presented_skips_seq_recheck", "presented_relaxed_values", "relaxed_seq_store", "read_before_acquire", "gate_load_separate", "wake_before_publish", "close_skips_retract", "close_skips_tail_bit", "empty_check_before_senders", "skipped_recheck", "drain_skips_wait", "notify_by_load", "wake_erases_closed", "steal_by_load", "arm_busy_skips_wake", "steal_busy_skips_wake", "newest_set_swaps"))',
+    'cfg(loom_mutant, values("signal_skips_unpark", "relaxed_registration", "signal_skips_acquire", "signal_skips_release", "wait_checks_before_registering", "wait_skips_recheck", "signal_always_unparks", "take_skips_seq_recheck", "relaxed_word_stores", "presented_skips_seq_recheck", "presented_relaxed_values", "relaxed_seq_store", "read_before_acquire", "gate_load_separate", "wake_before_publish", "close_skips_retract", "close_skips_tail_bit", "empty_check_before_senders", "skipped_recheck", "drain_skips_wait", "notify_by_load", "wake_erases_closed", "steal_by_load", "arm_busy_skips_wake", "steal_busy_skips_wake", "newest_set_swaps", "probe_word_from_ui", "probe_ack_skips_closed", "probe_relaxed_ack", "probe_ack_before_clear", "probe_word_before_ack", "probe_rx_before_ack"))',
 ] }
 
 [workspace.lints.clippy]
