@@ -16,7 +16,8 @@
 //!   run `0` Build, `0` Measure, and `0` Paint.
 //!
 //! **A live figure reads in Paint only.** [`Label::fixed_chars`] reserves a
-//! slot of `n` figures at mount, so Measure reads nothing of the source and a
+//! slot of `n` figures at mount ([`Label::fixed_like`]: a template's width),
+//! so Measure reads nothing of the source and a
 //! tick re-runs Paint alone (`0` Build, `0` Measure, `0` Place). KUI's own
 //! values (its integers, floats, [`Fixed`], [`Num`], [`NumBuf`] and texts)
 //! never ellipsize in a slot: one that fits draws unbounded, whole even in a
@@ -26,12 +27,14 @@
 //! mark. Measure shapes the mark at mount, so the frame that first shows it
 //! finds the shape cached unless the shape cache has evicted it since (that
 //! draw then shapes it once). An app's own [`LabelValue`] draws in a slot as
-//! its [`LabelValue::paint_in_slot`] says.
+//! its [`LabelValue::paint_in_slot`] says ([`LabelSlot::paint_text`] draws
+//! a text as KUI's own values do).
 //!
 //! `Label` requires an installed theme (`Look::scope()`), subscribes to no
 //! feel cells (feel switches skip it), and resolves ink through the palette
 //! (scheme and palette switches update it with `0` lane runs).
 
+use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -71,14 +74,19 @@ const DEFAULT_FLOAT_RESERVE: u32 = 32;
 const MARK: &str = "####";
 
 /// A [`Label::fixed_chars`] slot, as Paint draws a value into it: how many
-/// characters fit, and the ink of the overflow mark drawn instead of a value
-/// that does not fit.
+/// characters fit, how wide a value may be, and the ink of the overflow mark
+/// drawn instead of a value that does not fit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LabelSlot {
     /// The characters that fit; `0` is no slot.
     pub chars: u8,
     /// The overflow mark's ink ([`Token::Warning`]).
     pub mark: Paint,
+    /// The slot's room in points, the width a value the numeric table
+    /// places fits in ([`PaintCx::text_str_in_slot`]): the widest of the
+    /// label's box, its template (or `chars` zeros) and its mark, as its
+    /// Measure placed them.
+    pub room: f32,
 }
 
 impl LabelSlot {
@@ -86,6 +94,7 @@ impl LabelSlot {
     pub const NONE: Self = Self {
         chars: 0,
         mark: Paint::CLEAR,
+        room: 0.0,
     };
 
     /// Whether a value of `chars` characters fits: always with no slot.
@@ -94,7 +103,7 @@ impl LabelSlot {
     /// sees as one: a text with a combining mark counts the mark, so it may
     /// draw the overflow mark though its letters would fit. A value that
     /// fits by count must also fit by width when the numeric table places it
-    /// ([`PaintCx::text_str_in_slot`]: a `%` is wider than a figure); a
+    /// (within [`Self::room`]: a `%` is wider than a figure); a
     /// shaped one fits by count alone, so a fitting text with a character
     /// wider than a figure (`—`, a wide letter) draws past the slot by the
     /// difference, whole.
@@ -119,9 +128,15 @@ impl LabelSlot {
         cx.text_str_unbounded(at, self.mark_text(), style, align, self.mark);
     }
 
-    /// Draw `text` when it fits, unbounded (a number never ellipsizes, and
-    /// the slot holds its room), else the mark.
-    fn paint_str(
+    /// Draw `text` anchored at `at` in `style`, aligned by `align`, tinted
+    /// with `paint`, as KUI's own values draw in a slot: when it fits by
+    /// count ([`Self::fits`]) and, placed from the numeric table, by width
+    /// (within [`Self::room`], [`PaintCx::text_str_in_slot`]), unbounded (a
+    /// number never ellipsizes, and the slot holds its room), else the
+    /// overflow mark ([`Self::paint_mark`]). With no slot it draws unbounded,
+    /// whatever its length. An app's own [`LabelValue::paint_in_slot`] is
+    /// this one call, with the value's text.
+    pub fn paint_text(
         self,
         cx: &mut PaintCx<'_>,
         at: [f32; 2],
@@ -153,7 +168,7 @@ impl LabelSlot {
         if self.chars == 0 {
             cx.text_str_unbounded(at, text, style, align, paint);
         } else if !(self.fits(chars)
-            && cx.text_str_in_slot(at, text, style, self.chars, align, paint))
+            && cx.text_str_in_slot(at, text, style, self.room, align, paint))
         {
             self.paint_mark(cx, at, style, align);
         }
@@ -177,7 +192,7 @@ impl LabelSlot {
         };
         fmt::Write::write_fmt(&mut text, args).expect("a Display implementation returned an error");
         match text.as_str() {
-            Some(text) => self.paint_str(cx, at, text, style, align, paint),
+            Some(text) => self.paint_text(cx, at, text, style, align, paint),
             None => self.paint_mark(cx, at, style, align),
         }
     }
@@ -261,6 +276,8 @@ pub trait LabelValue: 'static {
     /// never cuts it), else the slot's overflow mark
     /// ([`LabelSlot::paint_mark`]). KUI's values check; the default draws as
     /// [`Self::paint_value`] does, for a type that cannot tell its length.
+    /// A value that can write its text checks in one call:
+    /// [`LabelSlot::paint_text`].
     ///
     /// A newtype that wraps a KUI value must delegate this method as well
     /// as the other two: with the default, it draws bounded, as its
@@ -327,7 +344,7 @@ macro_rules! impl_str_label_value {
                 slot: LabelSlot,
             ) {
                 let $v = self;
-                slot.paint_str(cx, at, $as_str, style, align, paint);
+                slot.paint_text(cx, at, $as_str, style, align, paint);
             }
         }
     )*};
@@ -377,7 +394,7 @@ impl<const N: usize> LabelValue for InlineText<N> {
         paint: Paint,
         slot: LabelSlot,
     ) {
-        slot.paint_str(cx, at, self.as_str(), style, align, paint);
+        slot.paint_text(cx, at, self.as_str(), style, align, paint);
     }
 }
 
@@ -891,7 +908,7 @@ impl<T: LabelValue> LabelSource for Memo<T> {
 ///
 /// Construct with [`Label::text`], [`Label::of`], or [`Label::memo`], then
 /// optionally refine with [`Self::ink`], [`Self::align`], [`Self::reserve`],
-/// and [`Self::fixed_chars`].
+/// and [`Self::fixed_chars`] or [`Self::fixed_like`].
 ///
 /// ```
 /// use kui_core::layout::Align2;
@@ -926,6 +943,9 @@ pub struct Label<Source = Text> {
     /// The figures the label's box holds whatever its value
     /// ([`Self::fixed_chars`]); `0` measures the value.
     pub fixed_chars: u8,
+    /// The text a slot's width is measured from ([`Self::fixed_like`]):
+    /// ASCII, of `fixed_chars` bytes. Empty: `fixed_chars` zeros.
+    pub template: &'static str,
 }
 
 impl Label<Text> {
@@ -943,6 +963,7 @@ impl Label<Text> {
             align: Align2::LEFT_TOP,
             reserve_glyphs,
             fixed_chars: 0,
+            template: "",
         }
     }
 
@@ -961,6 +982,7 @@ impl Label<Text> {
             align: Align2::LEFT_TOP,
             reserve_glyphs: L::Cell::DEFAULT_RESERVE,
             fixed_chars: 0,
+            template: "",
         }
     }
 
@@ -976,6 +998,7 @@ impl Label<Text> {
             align: Align2::LEFT_TOP,
             reserve_glyphs: T::DEFAULT_RESERVE,
             fixed_chars: 0,
+            template: "",
         }
     }
 }
@@ -1014,16 +1037,25 @@ impl<Source> Label<Source> {
     /// draws the mark `####` (cut to a narrower slot) in [`Token::Warning`]
     /// ink instead: a number never ellipsizes. Characters are counted as
     /// [`LabelSlot::fits`] counts them (Unicode scalar values), and a value
-    /// the numeric table places must also fit by width: the wider of the
-    /// slot's figures and the label's box. The width rule counts on tabular
-    /// figures (no digit wider than `0`, as in the bundled Plex Sans), and a
-    /// sign or `%` takes its own width: a `%` is about one and a half
-    /// figures in Plex Sans, so `+0.42%` needs a slot of 7. KUI's text and
-    /// number values check their length; a foreign [`LabelValue`] that
-    /// keeps the default [`LabelValue::paint_in_slot`] draws as its
-    /// [`LabelValue::paint_value`] does, never the mark. Sets the glyph
-    /// reserve to `chars`; a later [`Self::reserve`] changes it. `0`
-    /// measures the value again and leaves the glyph reserve as it is.
+    /// the numeric table places must also fit by width: within the slot's
+    /// room ([`LabelSlot::room`]), the widest of its zeros, its mark and the
+    /// label's box. The width rule counts on tabular figures (no digit wider
+    /// than `0`, as in the bundled Plex Sans).
+    ///
+    /// Sizing a slot by count, in Plex Sans: a value with no `%` that fits
+    /// by count fits by width; add one figure for a `%`, which is wider than
+    /// a figure. Below 1.5x and up to 24 px, figures snap to whole pixels,
+    /// so a value just under its slot's width can fit at 2x and not at 1x
+    /// (`+0.42%` in a slot of 6 at 14 pt draws the mark at 1x and fits at
+    /// 2x): size a slot for the smallest scale the app runs at, or by the
+    /// widest value it shows with [`Self::fixed_like`].
+    ///
+    /// KUI's text and number values check their length; a foreign
+    /// [`LabelValue`] that keeps the default [`LabelValue::paint_in_slot`]
+    /// draws as its [`LabelValue::paint_value`] does, never the mark. Sets
+    /// the glyph reserve to `chars`; a later [`Self::reserve`] changes it.
+    /// `0` measures the value again and leaves the glyph reserve as it is.
+    /// It replaces a [`Self::fixed_like`] template.
     #[must_use]
     pub const fn fixed_chars(mut self, chars: u8) -> Self {
         #[expect(clippy::cast_possible_truncation, reason = "MAX_NUM_BYTES is 48")]
@@ -1033,6 +1065,38 @@ impl<Source> Label<Source> {
             chars
         };
         self.fixed_chars = chars;
+        self.template = "";
+        if chars > 0 {
+            self.reserve_glyphs = chars as u32;
+        }
+        self
+    }
+
+    /// Hold a slot as wide as `template` whatever the value: its widest
+    /// value, `"+000.00%"` for a signed percent with two decimals. Measure
+    /// places the template from the numeric table, as Paint places a value,
+    /// so a value fits by width when it is no wider than the template (or
+    /// the overflow mark, or the label's box, when wider), at every scale:
+    /// `+12.34%` and `-99.99%` fit `"+000.00%"`, with no figure guessed for
+    /// the `%`. A value fits by count when it has at most as many characters
+    /// as the template. Otherwise as [`Self::fixed_chars`] of the template's
+    /// length, which this sets, with the glyph reserve; an empty template
+    /// is no slot.
+    ///
+    /// # Panics
+    ///
+    /// When `template` is not ASCII or is longer than [`MAX_NUM_BYTES`]
+    /// bytes (at compile time in a `const`).
+    #[must_use]
+    pub const fn fixed_like(mut self, template: &'static str) -> Self {
+        assert!(
+            template.is_ascii() && template.len() <= MAX_NUM_BYTES,
+            "a slot's template is ASCII, of at most MAX_NUM_BYTES bytes"
+        );
+        #[expect(clippy::cast_possible_truncation, reason = "at most MAX_NUM_BYTES, 48")]
+        let chars = template.len() as u8;
+        self.fixed_chars = chars;
+        self.template = template;
         if chars > 0 {
             self.reserve_glyphs = chars as u32;
         }
@@ -1040,12 +1104,21 @@ impl<Source> Label<Source> {
     }
 }
 
-/// `chars` zeros: the width a [`Label::fixed_chars`] slot reserves.
-fn slot_zeros(chars: u8) -> Num {
+/// What a slot of `chars` characters is measured from: `template`, or
+/// `chars` zeros (a tabular face's figure width) when it is empty (or is
+/// not a [`Num`]'s ASCII, which only a hand-set field can be).
+fn slot_template(chars: u8, template: &str) -> Num {
     const ZEROS: [u8; MAX_NUM_BYTES] = [b'0'; MAX_NUM_BYTES];
-    let zeros = NumBuf::from_ascii(&ZEROS[..usize::from(chars).min(MAX_NUM_BYTES)])
-        .expect("ASCII within MAX_NUM_BYTES");
-    Num::from_buf(zeros)
+    let text = if template.is_empty() {
+        None
+    } else {
+        NumBuf::from_ascii(template.as_bytes())
+    };
+    let text = text.unwrap_or_else(|| {
+        NumBuf::from_ascii(&ZEROS[..usize::from(chars).min(MAX_NUM_BYTES)])
+            .expect("ASCII within MAX_NUM_BYTES")
+    });
+    Num::from_buf(text)
 }
 
 impl<Source: LabelSource> Widget for Label<Source> {
@@ -1067,12 +1140,16 @@ impl<Source: LabelSource> Widget for Label<Source> {
     }
 
     fn make() -> LabelBody<Source> {
-        LabelBody(PhantomData)
+        LabelBody(PhantomData, Cell::new(0.0))
     }
 }
 
-/// [`Label`]'s zero-sized body: Measure and Paint only.
-pub struct LabelBody<Source = Text>(PhantomData<fn() -> Source>);
+/// [`Label`]'s body: Measure and Paint only.
+///
+/// It keeps the width its Measure reserved for a slot, in points, for
+/// Paint's fit ([`LabelSlot::room`]): it depends only on the slot, the
+/// style and the scale, and Measure runs again when one of them changes.
+pub struct LabelBody<Source = Text>(PhantomData<fn() -> Source>, Cell<f32>);
 
 impl<Source: LabelSource> Body for LabelBody<Source> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -1081,18 +1158,22 @@ impl<Source: LabelSource> Body for LabelBody<Source> {
             label.source.measure_source(rd, cx, label.style)
         } else {
             // The slot, not the value: Measure reads nothing of the source.
-            let zeros = cx.numeric(slot_zeros(label.fixed_chars), label.style);
+            let template = slot_template(label.fixed_chars, label.template);
+            let template = cx.numeric(template, label.style);
             // `#` is wider than a figure in most faces: the slot holds the
             // mark too, and measuring it shapes it now (unbounded, as Paint
             // draws it), so the frame that first draws it finds it in the
             // shape cache, unless the cache has evicted it since.
             let mark = cx.numeric(mark_num(label.fixed_chars), label.style);
+            let reserved = template.size.width.max(mark.size.width);
+            // Paint's room: the layout may give the label less than this.
+            self.1.set(reserved);
             TextSize {
                 size: Size {
-                    width: zeros.size.width.max(mark.size.width),
-                    ..zeros.size
+                    width: reserved,
+                    ..template.size
                 },
-                ..zeros
+                ..template
             }
         };
         let size = cx.constraints().constrain(measured.size);
@@ -1118,15 +1199,18 @@ impl<Source: LabelSource> Body for LabelBody<Source> {
             return;
         }
         let paint = look.paint(label.ink);
+        let size = cx.size();
         let slot = if label.fixed_chars == 0 {
             LabelSlot::NONE
         } else {
             LabelSlot {
                 chars: label.fixed_chars,
                 mark: look.paint(Token::Warning),
+                // In a parent narrower than the slot the box is narrower
+                // than what Measure reserved; the reservation holds.
+                room: size.width.max(self.1.get()),
             }
         };
-        let size = cx.size();
         let at = [
             label.align.horizontal.to_factor() * size.width,
             label.align.vertical.to_factor() * size.height,

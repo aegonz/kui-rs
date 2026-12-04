@@ -2,6 +2,7 @@
 //! `NumBuf`, 1x integer digit pitch, stable measured ink envelopes, fallbacks,
 //! `F-398` scale transitions, and `Memo<NumBuf>` sub-precision backdating.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -129,8 +130,9 @@ impl Body for TextLeaf {
 }
 
 /// A value in a slot of `figures` figures, drawn through
-/// `PaintCx::text_str_in_slot` in a box `width` points wide; `fit` keeps
-/// what the verb returned.
+/// `PaintCx::text_str_in_slot` in a box `width` points wide, as `Label`
+/// draws one: its room is the wider of its box and the zeros its Measure
+/// placed; `fit` keeps what the verb returned.
 struct SlotLeaf {
     text: String,
     figures: u8,
@@ -138,10 +140,31 @@ struct SlotLeaf {
     /// The box's width; `None` measures `text` (a box exactly its width).
     width: Option<f32>,
     fit: Arc<AtomicBool>,
+    /// The slot's zeros, as Measure placed them.
+    zeros: Cell<f32>,
+}
+
+impl SlotLeaf {
+    fn new(text: &str, figures: u8, style: StyleId, width: Option<f32>) -> (Self, Arc<AtomicBool>) {
+        let fit = Arc::new(AtomicBool::new(false));
+        let leaf = Self {
+            text: text.to_owned(),
+            figures,
+            style,
+            width,
+            fit: Arc::clone(&fit),
+            zeros: Cell::new(0.0),
+        };
+        (leaf, fit)
+    }
 }
 
 impl Body for SlotLeaf {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let zeros = "0".repeat(self.figures.into());
+        let zeros = NumBuf::from_ascii(zeros.as_bytes()).expect("ASCII");
+        self.zeros
+            .set(cx.numeric(Num::from_buf(zeros), self.style).size.width);
         let size = match self.width {
             Some(width) => Size::new(width, 20.0),
             None => {
@@ -153,11 +176,12 @@ impl Body for SlotLeaf {
     }
 
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let room = cx.size().width.max(self.zeros.get());
         let fit = cx.text_str_in_slot(
             [0.0, 0.0],
             &self.text,
             self.style,
-            self.figures,
+            room,
             Align2::LEFT_TOP,
             Paint::slot(1),
         );
@@ -947,14 +971,7 @@ fn a_slot_fits_a_table_figure_by_its_width() {
                 (format!("{zeros}."), 600.0, Some(figures + 1)),
                 ("WWWW".to_owned(), 1.0, Some(4)),
             ] {
-                let fit = Arc::new(AtomicBool::new(false));
-                let leaf = SlotLeaf {
-                    text: text.clone(),
-                    figures: n,
-                    style: numeric,
-                    width: Some(width),
-                    fit: Arc::clone(&fit),
-                };
+                let (leaf, fit) = SlotLeaf::new(&text, n, numeric, Some(width));
                 let node = phases
                     .lease()
                     .mount(Some(root), At::End, seg_spec(false), leaf)
@@ -976,7 +993,9 @@ fn a_slot_fits_a_table_figure_by_its_width() {
 /// A figure in a box exactly its own width fits, at fractional scales too:
 /// `000.` in a slot of three, wider than the three zeros, in a box its
 /// Measure made from the same table placement. The box comes back from
-/// points to whole pixels, so it is no narrower than the figure.
+/// points to whole pixels, so it is no narrower than the figure:
+/// `0.000.000` at 1.75x places at 117 px, and its box comes back as
+/// 116.99999 px, so only the room's rounding fits it.
 #[test]
 fn a_slot_fits_a_figure_in_a_box_of_its_own_width() {
     let mut styles = DeclaredStyles::new();
@@ -994,17 +1013,10 @@ fn a_slot_fits_a_figure_in_a_box_of_its_own_width() {
         phases.set_viewport(800, 200, scale);
         wait_for_numeric_table(&plex_library(), &mut phases, numeric);
         let root = phases.root();
-        let leaves: Vec<_> = ["000.", "0.000", "-000"]
+        let leaves: Vec<_> = ["000.", "0.000", "-000", "0.000.000"]
             .into_iter()
             .map(|text| {
-                let fit = Arc::new(AtomicBool::new(false));
-                let leaf = SlotLeaf {
-                    text: text.to_owned(),
-                    figures: 3,
-                    style: numeric,
-                    width: None,
-                    fit: Arc::clone(&fit),
-                };
+                let (leaf, fit) = SlotLeaf::new(text, 3, numeric, None);
                 let node = phases
                     .lease()
                     .mount(Some(root), At::End, seg_spec(false), leaf)
@@ -1019,6 +1031,81 @@ fn a_slot_fits_a_figure_in_a_box_of_its_own_width() {
             assert!(fit.load(Ordering::Relaxed), "{what}");
             assert_eq!(glyph_count(&delta, *node), text.len(), "{what}");
         }
+        assert_eq!(phases.recheck_paint(), []);
+    }
+}
+
+/// One node as wide as its window that draws two slots, each in the room of five
+/// zeros its Measure placed, as a row of cells in one custom body does.
+struct RowLeaf {
+    style: StyleId,
+    zeros: Cell<f32>,
+    fits: Arc<[AtomicBool; 2]>,
+}
+
+impl Body for RowLeaf {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let zeros = NumBuf::from_ascii(b"00000").expect("ASCII");
+        self.zeros
+            .set(cx.numeric(Num::from_buf(zeros), self.style).size.width);
+        cx.constraints().constrain(Size::new(800.0, 20.0))
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let room = self.zeros.get();
+        for (fit, (x, text)) in self.fits.iter().zip([(0.0, "+1234"), (100.0, "+123%")]) {
+            let drawn = cx.text_str_in_slot(
+                [x, 0.0],
+                text,
+                self.style,
+                room,
+                Align2::LEFT_TOP,
+                Paint::slot(1),
+            );
+            fit.store(drawn, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A slot's room is the one its caller passes, never the node's box: in a
+/// node 800 pixels wide, two slots of five zeros each, `+1234` fits its
+/// slot, and `+123%`, as many characters but wider (a `%` is wider than a
+/// figure), draws nothing (`false`), at 1x and 2x.
+#[test]
+fn a_slot_fits_its_own_room_not_the_nodes_box() {
+    let mut styles = DeclaredStyles::new();
+    let numeric = styles.declare(&TextStyle::default().font_size(14.0).numeric().single_line());
+    for scale in [1.0, 2.0] {
+        let mut phases = Phases::new(
+            Config {
+                nodes: 16,
+                ..Config::default()
+            }
+            .with_text(TextConfig::new(plex_library(), styles.clone())),
+            || {},
+            (),
+        );
+        phases.set_viewport(800, 200, scale);
+        wait_for_numeric_table(&plex_library(), &mut phases, numeric);
+        let root = phases.root();
+        let fits = Arc::new([AtomicBool::new(false), AtomicBool::new(true)]);
+        let leaf = RowLeaf {
+            style: numeric,
+            zeros: Cell::new(0.0),
+            fits: Arc::clone(&fits),
+        };
+        let node = phases
+            .lease()
+            .mount(Some(root), At::End, seg_spec(false), leaf)
+            .unwrap();
+        let mut delta = FrameDelta::new();
+        phases.frame(true, &mut delta);
+        let at = format!("at {scale}x");
+        let width = phases.rect(node).expect("mounted")[2];
+        assert_eq!(width, 800.0 / scale, "the window's width {at}");
+        let drawn = fits.each_ref().map(|fit| fit.load(Ordering::Relaxed));
+        assert_eq!(drawn, [true, false], "+1234 and +123% {at}");
+        assert_eq!(glyph_count(&delta, node), 5, "+1234's figures alone {at}");
         assert_eq!(phases.recheck_paint(), []);
     }
 }
