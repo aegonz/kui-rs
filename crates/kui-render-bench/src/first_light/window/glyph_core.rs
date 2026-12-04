@@ -12,7 +12,7 @@
 //!   its glyph records, a scan of every delta: the headless scene test
 //!   checks that no run is transformed), and the landing frames: the
 //!   renderer's glyph waker signals the frame thread's wake slot with a
-//!   Paint wake, as kui-app's window does, and the core asks for a frame
+//!   `WakeReason::PAINT` signal, as kui-app's window does, and the core asks for a frame
 //!   while a landing waits.
 //! - **The echo's key presses** (`--echo-arm input`, [`post_keys`]): a
 //!   thread posts a key press through the window's own event channel at
@@ -48,7 +48,7 @@ const GLYPH_COSTS: &str = "per frame: the scene's slot assignments and line rewr
     record buffer), one copy of the window's counters after the apply and its difference from \
     the previous copy, and the renderer's `metrics` clock reads (the first-use wait's two among \
     them); no bars and no crosshair. Per late landing: the raster worker calls the renderer's \
-    glyph waker, which signals the frame thread's wake slot (a Paint wake). With --echo-arm \
+    glyph waker, which signals the frame thread's wake slot (a WakeReason::PAINT signal). With --echo-arm \
     input: a thread posts one key press per edit through the window's event channel.";
 
 /// The read's device-wide part: the raster worker and the fonts.

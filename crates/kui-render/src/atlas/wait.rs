@@ -41,7 +41,7 @@ pub(crate) struct GlyphWaiter {
     /// under the atlas lock by a writer, cleared under it by the window.
     pub(super) landed: AtomicBool,
     /// What the window's thread is woken with when rasters it waits on
-    /// land after its frame stopped waiting (kui-app's glue: a Paint wake).
+    /// land after its frame stopped waiting (kui-app's glue: a `WakeReason::PAINT` signal).
     waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
