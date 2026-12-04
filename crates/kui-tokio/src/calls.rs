@@ -451,11 +451,13 @@ pub enum Applied<K> {
 /// An answer in the ack inbox. Pooled: the inbox keeps it for the next.
 ///
 /// The value an apply displaces (or a late answer read in place) stays in
-/// it until a later answer's fill frees it, on the worker. Not always: one
-/// no later answer reaches (the server has gone, or no answer has come
-/// since) is still in the pool when the inbox drops, and drops there, on
-/// the UI thread. A value whose drop costs (a large buffer, a lock) is
-/// taken out ([`Self::take_late`]) and dropped where the app chooses.
+/// it until a later answer's fill frees it, on the worker. Not always: the
+/// inbox reuses its slots from the front, so a value a burst left in a
+/// back slot waits for a burst that long, and one no later answer reaches
+/// (the server has gone) is still in the pool when the inbox drops, and
+/// drops there, on the UI thread. A value whose drop costs (a large
+/// buffer, a lock) is taken out ([`Self::take_late`]) and dropped where
+/// the app chooses.
 #[derive(Debug)]
 pub struct Ack<T, E> {
     row: u32,
@@ -635,10 +637,11 @@ pub struct Calls<K, Req, T, E> {
 /// normal use an answer never waits on the worker, a cancelled call's
 /// included.
 ///
-/// A row whose request's outcome is unknown turns unsure and stays kept
-/// until [`Rows::forget`], in every table: one whose calls have no effect
-/// to reconcile ([`Calls::release_cancelled`]) forgets it once it turns
-/// unsure.
+/// A row whose request settles with an unknown outcome (`TimedOut`,
+/// `Lost`, `Disconnected`, or pending at the server's end) turns unsure
+/// and stays kept until [`Rows::forget`], in every table: one whose calls
+/// have no effect to reconcile ([`Calls::release_cancelled`]) forgets it
+/// once it turns unsure.
 ///
 /// # Panics
 ///
@@ -767,8 +770,9 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
     /// A re-arm of `key`'s own row while it waits for a cancelled request's
     /// answer sends a second request on the row: both may have had their
     /// effect. One row's answers come in request order, so the cancelled
-    /// request's answer lands first (stale, read through [`Ack::late`]) and
-    /// its id is learnt. A `false` from [`Rows::learn`] on any later answer,
+    /// request's answer lands first (stale, read through [`Ack::late`]),
+    /// and the desk learns the id it names (a `Lost` or `Closed` names
+    /// none). A `false` from [`Rows::learn`] on any later answer,
     /// the re-arm's `Settled` one included, names a second effect: keep the
     /// row ([`Rows::keep`]) and reconcile it.
     ///
@@ -985,7 +989,7 @@ fn work<Fut>(works: Pin<&mut [Option<Fut>]>, at: usize) -> Pin<&mut Option<Fut>>
 
 /// Whether a slot holds a call's own answer: one a handler gave (or its
 /// timeout), not the `Closed` of a start no handler saw. Read only by the
-/// loom models' count.
+/// loom models' count, in a round's cancel ([`stop`]).
 const fn ran<T, E>(done: Option<&Result<T, Failure<E>>>) -> bool {
     !matches!(done, None | Some(Err(Failure::Closed)))
 }
@@ -1370,9 +1374,6 @@ impl<K, Req, T: Send, E: Send> Drop for Server<K, Req, T, E> {
             };
             if command.body.is_none() {
                 if slot.req == command.req {
-                    if ran(slot.done.as_ref()) {
-                        crate::sync::reach(crate::sync::Branch::CancelMetHeld);
-                    }
                     slot.done.get_or_insert(Err(Failure::Lost));
                     slot.free(at, &mut self.owed);
                 }
@@ -1956,7 +1957,7 @@ mod tests {
         );
         server.slots[0].req = ReqId::new(5);
         server.slots[0].done = Some(Ok(7));
-        for (row, req, body) in [(0, 5, None), (1, 3, Some(Drains))] {
+        for (row, req, body) in [(0, 5, None), (1, 12, Some(Drains))] {
             let sent = calls.queue.try_send(Command {
                 row,
                 req: ReqId::new(req),
@@ -1977,7 +1978,7 @@ mod tests {
                 (1, 10, Some(Ok(0)), false),
                 (1, 11, Some(Ok(0)), false),
                 (0, 5, Some(Ok(7)), false),
-                (1, 3, Some(Err(Failure::Closed)), true)
+                (1, 12, Some(Err(Failure::Closed)), true)
             ],
             "the held answer kept by the drop's cancel"
         );

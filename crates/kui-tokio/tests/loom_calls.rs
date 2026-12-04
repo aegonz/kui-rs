@@ -24,16 +24,18 @@
 //! The server's thread pushes it and the UI's thread drains it while they
 //! race; neither holds the lock across a loom operation, so the lock never
 //! blocks a loom thread, and loom explores the drain before or after each
-//! of the server's queue operations. The handler's calls are futures that
-//! answer at their first poll (key 1) or never (key 2); in one model the
-//! first call answers at its second poll instead. The server runs
-//! `serve`'s rounds (`Server::turn`, then `Server::flush`), with or
-//! without the soft cancel's close between two, then drops as the serve's
-//! end does, its calls first. The UI makes its starts and cancels, drains
-//! the inbox (in the one-row models also once between its second and third
-//! call, so a re-arm can meet a row a late answer already marked), and
-//! keeps its `Calls` until the threads join; the model drains the rest
-//! after.
+//! of the server's queue operations. Each start has its own body (its key
+//! plus ten times its place among the UI's calls), so each value and each
+//! body the handler saw names one request. The handler's calls are futures
+//! that answer `10 + body` at their first poll (key 1) or never (key 2); in
+//! one model the first call answers at its second poll instead. The
+//! server runs `serve`'s rounds (`Server::turn`, then `Server::flush`),
+//! with or without the soft cancel's close between two, then drops as
+//! the serve's end does, its calls first. The UI makes its starts and
+//! cancels, drains the inbox (in the one-row models also once between its
+//! second and third call, so a re-arm can meet a row a late answer already
+//! marked), and keeps its `Calls` until the threads join; the model drains
+//! the rest after.
 //!
 //! - Two rows (the queue holds all four commands): key 1's start and
 //!   cancel, then key 2's. Key 1's cancel meets its answer or its start;
@@ -64,7 +66,7 @@
 //! threads never meet the close would pass a broken copy of it. One is
 //! counted on the server's side: a cancel that found its call's answer
 //! held in the slot (`Branch::CancelMetHeld`, through `crate::reached`).
-//! Every value answered is the handler's for that request's body.
+//! Every value answered is the handler's for that request's own body.
 
 #![cfg(loom)]
 
@@ -106,12 +108,31 @@ const fn off_frame_path() {}
 /// outcome, and ignore the queue's.
 mod reached {
     use crate::sync::Branch;
-    use crate::{Seen, outcomes};
+    use crate::{Cell, Seen, outcomes};
+
+    thread_local! {
+        /// Whether this run's server met a held answer: set at the
+        /// meeting, cleared at each run's start ([`crate::model`]). loom
+        /// runs the threads on the test's own thread, so the flag is the
+        /// run's.
+        static MET: Cell<bool> = const { Cell::new(false) };
+    }
 
     pub(crate) fn count(branch: Branch) {
         if branch == Branch::CancelMetHeld {
+            MET.with(|met| met.set(true));
             outcomes::count(Seen::CancelMetHeld);
         }
+    }
+
+    /// Clear the flag, for a new run.
+    pub(crate) fn clear() {
+        MET.with(|met| met.set(false));
+    }
+
+    /// Whether this run's server met a held answer.
+    pub(crate) fn met() -> bool {
+        MET.with(Cell::get)
     }
 }
 
@@ -216,11 +237,11 @@ impl Future for Answer {
 type Table = Rows<u32, u32, ()>;
 type Acks = Inbox<calls::Ack<u32, ()>>;
 
-/// One UI call and what it returned (the key is the body, so a start
-/// names its body and a cancel only its answer).
+/// One UI call and what it returned (a start names its body, whose key is
+/// [`key_of`] it, and a cancel only its answer).
 #[derive(Debug)]
 enum Op {
-    /// A start, with its body (and key).
+    /// A start, with its body.
     Start(u32, Result<ReqId, Refused>),
     /// A cancel.
     Cancel(Result<Option<ReqId>, Refused>),
@@ -244,14 +265,26 @@ const TWO_KEYS: &[(u32, bool)] = &[(1, true), (1, false), (2, true), (2, false)]
 /// One row: key 1's start, cancel, start and cancel.
 const ONE_KEY: &[(u32, bool)] = &[(1, true), (1, false), (1, true), (1, false)];
 
-/// The UI's thread: `ops` in order, each refusal checked to change
-/// nothing.
-fn ui(calls: &mut Calls<u32, u32, u32, ()>, rows: &mut Table, ops: &[(u32, bool)]) -> Vec<Op> {
+/// A body's key: its last digit.
+const fn key_of(body: u32) -> u32 {
+    body % 10
+}
+
+/// The UI's thread: `ops` in order, the first of them at place `at` among
+/// the model's calls, each refusal checked to change nothing. A start's
+/// body is its key plus ten times its place.
+fn ui(
+    calls: &mut Calls<u32, u32, u32, ()>,
+    rows: &mut Table,
+    ops: &[(u32, bool)],
+    at: usize,
+) -> Vec<Op> {
     let mut log = Vec::new();
-    for &(key, start) in ops {
+    for (place, &(key, start)) in (at..).zip(ops) {
         let before = format!("{rows:?}");
         let op = if start {
-            Op::Start(key, calls.start_in(rows, key, key))
+            let body = key + 10 * u32::try_from(place).expect("a few calls");
+            Op::Start(body, calls.start_in(rows, key, body))
         } else {
             Op::Cancel(calls.cancel_in(rows, key))
         };
@@ -285,7 +318,7 @@ fn serve(mut server: Server<u32, u32, u32, ()>, setup: &Setup) -> Vec<u32> {
             seen.push(body);
             if setup.first_later && seen.len() == 1 {
                 Answer::Second(false, 10 + body)
-            } else if body == 1 {
+            } else if key_of(body) == 1 {
                 Answer::Now(10 + body)
             } else {
                 Answer::Never
@@ -347,17 +380,18 @@ fn unknown(answer: &Result<u32, Failure<()>>) -> bool {
 
 /// One model run: the UI's calls against the server's rounds.
 fn model(setup: &'static Setup) {
+    reached::clear();
     let changes = Changes::new(64, || {});
     let (calls, rows, acks, server) =
         table_sized::<u32, u32, u32, ()>(&changes, setup.rows, setup.inbox);
     let ui = thread::spawn(move || {
         let (mut calls, mut rows, mut acks) = (calls, rows, acks);
         let (first, rest) = setup.ops.split_at(setup.drain_at);
-        let mut log = ui(&mut calls, &mut rows, first);
+        let mut log = ui(&mut calls, &mut rows, first, 0);
         let mut drained = Vec::new();
         if !rest.is_empty() {
             drained = apply_all(&mut acks, &mut rows);
-            log.extend(ui(&mut calls, &mut rows, rest));
+            log.extend(ui(&mut calls, &mut rows, rest, setup.drain_at));
         }
         drained.extend(apply_all(&mut acks, &mut rows));
         (calls, rows, acks, log, drained)
@@ -396,9 +430,11 @@ fn check(setup: &Setup, log: &[Op], seen: &[u32], answers: &Answers, rows: &Tabl
             "the handler ran body {body}, never sent: {log:?}"
         );
     }
+    // With an inbox that fills, the drop may lose answers.
+    let strict = setup.inbox >= setup.rows * 3;
     // Each answer names a request sent, once; one key's in request order.
     let mut last_of_key: Vec<(u32, ReqId)> = Vec::new();
-    for (at, (req, answer, _)) in answers.iter().enumerate() {
+    for (at, (req, answer, gone)) in answers.iter().enumerate() {
         let Some(answer) = answer else { continue };
         let body = body_of(*req)
             .unwrap_or_else(|| panic!("an answer to {req:?}, never sent: {answers:?} {log:?}"));
@@ -408,15 +444,16 @@ fn check(setup: &Setup, log: &[Op], seen: &[u32], answers: &Answers, rows: &Tabl
                 .any(|(r, a, _)| r == req && a.is_some()),
             "{req:?} answered twice: {answers:?}"
         );
-        match last_of_key.iter_mut().find(|(key, _)| *key == body) {
+        match last_of_key.iter_mut().find(|(key, _)| *key == key_of(body)) {
             Some((_, last)) => {
                 assert!(
                     *last < *req,
-                    "key {body}'s answers out of order: {answers:?}"
+                    "key {}'s answers out of order: {answers:?}",
+                    key_of(body)
                 );
                 *last = *req;
             }
-            None => last_of_key.push((body, *req)),
+            None => last_of_key.push((key_of(body), *req)),
         }
         if *answer == Err(Failure::Closed) {
             outcomes::count(Seen::StartClosed);
@@ -424,24 +461,43 @@ fn check(setup: &Setup, log: &[Op], seen: &[u32], answers: &Answers, rows: &Tabl
         if let Ok(value) = answer {
             assert_eq!(*value, 10 + body, "{req:?}'s value: {answers:?}");
         }
-        // A request no handler saw is answered `Closed`, a cancelled one
-        // too, never `Lost`; with one body a key (two keys), `Closed`
-        // names exactly the requests no handler saw.
-        if !seen.contains(&body) {
-            assert_eq!(
+        // `Closed` names exactly the requests no handler saw, a cancelled
+        // one too; never one it saw. The one other answer for a request no
+        // handler saw is the last ack's `Lost` on its row, when the drop
+        // lost that start's `Closed` to a full inbox.
+        if seen.contains(&body) {
+            assert_ne!(
                 *answer,
                 Err(Failure::Closed),
-                "{req:?} never ran: {answers:?}"
-            );
-        } else if *answer == Err(Failure::Closed) {
-            assert!(
-                setup.ops != TWO_KEYS,
                 "Closed for {req:?}, which ran: {seen:?}"
+            );
+        } else {
+            let swept = *gone && !strict && *answer == Err(Failure::Lost);
+            assert!(
+                swept || *answer == Err(Failure::Closed),
+                "{req:?} never ran: {answers:?}"
             );
         }
     }
-    // By count, for one key's repeated body: each `Closed` a request no
-    // handler saw, each `Lost` one it saw.
+    // A cancel that met a held answer kept it. In the held model only the
+    // first call can be held (its answer waits a poll; the inbox of three
+    // never fills, so the re-arm's answer goes in the round that ran it),
+    // so the first request's answer is its own value, read late, never
+    // `Lost`.
+    if setup.first_later && reached::met() {
+        let (first, body) = sent[0];
+        let answer = answers
+            .iter()
+            .find(|(r, a, _)| *r == first && a.is_some())
+            .and_then(|(_, a, _)| a.as_ref());
+        assert_eq!(
+            answer,
+            Some(&Ok(10 + body)),
+            "the held answer, kept: {answers:?} {log:?}"
+        );
+    }
+    // By count: each `Closed` a request no handler saw, each `Lost` one it
+    // saw.
     let count = |want: &Failure<()>| {
         answers
             .iter()
@@ -458,13 +514,12 @@ fn check(setup: &Setup, log: &[Op], seen: &[u32], answers: &Answers, rows: &Tabl
     );
     // Each request sent: one answer, the last ack's `Lost` on its pending
     // row, or (only with an inbox that fills) none, its row then unsure.
-    let strict = setup.inbox >= setup.rows * 3;
     for (req, body) in &sent {
         let acked = answers
             .iter()
             .filter(|(r, a, _)| r == req && a.is_some())
             .count();
-        let row = rows.row(*body).expect("its row");
+        let row = rows.row(key_of(*body)).expect("its row");
         let swept = matches!(
             row.remote(),
             Remote::Failed { req: r, error: Failure::Lost, .. } if r == req
@@ -509,7 +564,7 @@ fn check_rows(rows: &Table, answers: &Answers, sent: &[(ReqId, u32)], log: &[Op]
     let body_of = |req: ReqId| sent.iter().find(|(r, _)| *r == req).map(|(_, b)| *b);
     for row in rows.iter() {
         let key = row.key();
-        let mine = |req: &ReqId| body_of(*req) == Some(key);
+        let mine = |req: &ReqId| body_of(*req).map(key_of) == Some(key);
         let unknown_answer = answers
             .iter()
             .any(|(r, a, _)| mine(r) && a.as_ref().is_some_and(unknown));
@@ -639,8 +694,9 @@ fn a_full_inbox_at_the_drop_loses_answers_only_to_an_unsure_row() {
 /// One row, the table's inbox, the first call answering at its second
 /// poll: a cancel can meet its held answer while the re-arm's answer waits
 /// in the slot, so one push carries both, and they still come in request
-/// order. The model requires that meeting (counted by the server) and the
-/// held value read late.
+/// order. The model requires that meeting (counted by the server) and a
+/// cancelled call's value read late; a run in which a cancel met a held
+/// answer must read the first request's own value, never `Lost`.
 #[test]
 fn one_rows_held_answer_and_its_re_arms_answer_come_in_order() {
     static SETUP: Setup = Setup {
