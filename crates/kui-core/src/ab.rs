@@ -20,6 +20,7 @@ use kui_records::{
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_types::Color;
 
+use crate::anim::{Activity, Curve};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{Button, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text};
@@ -30,8 +31,8 @@ use crate::node::{
 use crate::numeric::{Num, NumBuf};
 use crate::paint::{PaintStats, SlotStats};
 use crate::phase::{
-    Body, BuildCx, Config, Lease, Marks, MeasureCx, Memo, PROPS, PaintCx, Phases, PlaceCx, PropsCx,
-    Rd, StateId, TextConfig, WakeStats, lane,
+    Body, BuildCx, Config, Lease, MEASURE, Marks, MeasureCx, Memo, PROPS, PaintCx, Phases, PlaceCx,
+    PropsCx, Rd, StateId, TextConfig, WakeStats, lane,
 };
 use crate::slots::At;
 use crate::visits::Visits;
@@ -1801,6 +1802,11 @@ pub enum PaintWakeKind {
     /// `core/paint_scroll`: the same scroll over 64 children without
     /// `WAKES` (the scroll rows' control).
     ScrollPlain,
+    /// `core/paint_wake_resize_pending`: 128 `WAKES` nodes pending an hour
+    /// out, 64 nodes each with a one-shot in flight (an hour long), and a
+    /// label in a fixed box whose width alternates each frame: it resizes
+    /// and nothing moves, nothing hides or shows (F-621).
+    ResizePending,
 }
 
 /// The nodes of [`PaintWakeKind::Many`].
@@ -1809,6 +1815,8 @@ const WAKE_NODES: usize = 128;
 const WAKE_SCROLLED: usize = 64;
 /// The scroll rows' sample period: the panel's refresh.
 const WAKE_PERIOD_NS: u64 = 8_333_333;
+/// [`PaintWakeKind::ResizePending`]'s nodes with a one-shot in flight.
+const WAKE_ONESHOTS: usize = 64;
 
 /// A tile of a [`PaintWakeLoad`]: a fixed rect, and its ask.
 struct WakeTile {
@@ -1826,7 +1834,7 @@ impl Body for WakeTile {
         match self.kind {
             PaintWakeKind::Frame | PaintWakeKind::Many => cx.repaint_next_frame(),
             PaintWakeKind::Sparse if self.every => cx.repaint_next_frame(),
-            PaintWakeKind::Sparse | PaintWakeKind::ScrollPending => {
+            PaintWakeKind::Sparse | PaintWakeKind::ScrollPending | PaintWakeKind::ResizePending => {
                 cx.repaint_at(cx.sample_time() + std::time::Duration::from_hours(1));
             }
             PaintWakeKind::Scroll | PaintWakeKind::ScrollPlain => {}
@@ -1871,6 +1879,45 @@ impl Body for WakePort {
     }
 }
 
+/// [`PaintWakeKind::ResizePending`]'s label: its width alternates
+/// between 40 and 41 points with `wide`.
+struct WakeLabel {
+    wide: bool,
+}
+
+impl Body for WakeLabel {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(40.0 + f32::from(u8::from(self.wide)), 12.0)
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let width = 40.0 + f32::from(u8::from(self.wide));
+        cx.fill_rect([0.0, 0.0, width, 12.0], Fill::slot(2));
+    }
+}
+
+/// The label's box: 80 × 16 points whatever its child measures, so the
+/// label's resize stops there.
+struct WakeBox;
+
+impl Body for WakeBox {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if let Some(child) = cx.first_child() {
+            let _ = cx.measure(child, Constraints::loose(Size::new(80.0, 16.0)));
+        }
+        Size::new(80.0, 16.0)
+    }
+}
+
+/// A [`PaintWakeKind::ResizePending`] node whose Props reads its one-shot.
+struct WakeShot;
+
+impl Body for WakeShot {
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        std::hint::black_box(cx.anim_value(0));
+    }
+}
+
 /// `core/paint_wake_*`'s and `core/paint_scroll`'s window and frame.
 ///
 /// A window of the default config at the owner's panel's size and scale,
@@ -1883,6 +1930,8 @@ pub struct PaintWakeLoad {
     start: Instant,
     /// The scroll rows' port.
     port: Option<NodeId>,
+    /// [`PaintWakeKind::ResizePending`]'s label.
+    label: Option<NodeId>,
 }
 
 impl PaintWakeLoad {
@@ -1911,7 +1960,9 @@ impl PaintWakeLoad {
         };
         let (parent, tiles, port) = match kind {
             PaintWakeKind::Frame => (root, 1, None),
-            PaintWakeKind::Many | PaintWakeKind::Sparse => (root, WAKE_NODES, None),
+            PaintWakeKind::Many | PaintWakeKind::Sparse | PaintWakeKind::ResizePending => {
+                (root, WAKE_NODES, None)
+            }
             PaintWakeKind::Scroll | PaintWakeKind::ScrollPending | PaintWakeKind::ScrollPlain => {
                 let spec = MountSpec {
                     rows: 1,
@@ -1934,6 +1985,42 @@ impl PaintWakeLoad {
                 .mount(Some(parent), At::End, tile, WakeTile { kind, every })
                 .expect("the tiles fit the window");
         }
+        let label = (kind == PaintWakeKind::ResizePending).then(|| {
+            for _ in 0..WAKE_ONESHOTS {
+                let shot = lease
+                    .mount(
+                        Some(root),
+                        At::End,
+                        MountSpec::new(NodeKind::new(3)),
+                        WakeShot,
+                    )
+                    .expect("the shots fit the window");
+                assert!(lease.retarget_track(
+                    shot,
+                    0,
+                    Activity::Decorative,
+                    0.0,
+                    1.0,
+                    std::time::Duration::from_hours(1),
+                    Curve::Linear,
+                ));
+            }
+            let in_box = lease
+                .mount(
+                    Some(root),
+                    At::End,
+                    MountSpec::new(NodeKind::new(4)),
+                    WakeBox,
+                )
+                .expect("the box fits the window");
+            let label = MountSpec::new(NodeKind::new(5)).segment(SegmentSpec {
+                overlay: false,
+                root: true,
+            });
+            lease
+                .mount(Some(in_box), At::End, label, WakeLabel { wide: false })
+                .expect("the label fits the window")
+        });
         let start = Instant::now();
         let mut delta = FrameDelta::new();
         phases.frame_sampled(true, start, &mut delta);
@@ -1943,6 +2030,7 @@ impl PaintWakeLoad {
             delta,
             start,
             port,
+            label,
         }
     }
 
@@ -1959,6 +2047,13 @@ impl PaintWakeLoad {
                 body.y = y;
             }
             lease.dirty(port, LaneBits::from_bits(1 << PROPS));
+        }
+        if let Some(label) = self.label {
+            let mut lease = self.phases.lease();
+            if let Some(body) = lease.body_mut::<WakeLabel>(label) {
+                body.wide = k % 2 == 0;
+            }
+            lease.dirty(label, LaneBits::from_bits(1 << MEASURE));
         }
         let at = self.start + std::time::Duration::from_nanos((k + 1) * WAKE_PERIOD_NS);
         let frame = self.phases.frame_sampled(false, at, &mut self.delta);
@@ -2532,10 +2627,10 @@ mod tests {
         EQUAL, FocusLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad, LABELS, LayoutLoad,
         LayoutStep, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind,
         PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad,
-        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_SCROLLED, grid_lines,
-        resize_width, strip_quads,
+        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED,
+        grid_lines, resize_width, strip_quads,
     };
-    use crate::phase::{MEASURE, PAINT, PLACE};
+    use crate::phase::{MEASURE, PAINT, PLACE, PROPS};
 
     fn fonts() -> Arc<FontLibrary> {
         static FONTS: OnceLock<Arc<FontLibrary>> = OnceLock::new();
@@ -2804,6 +2899,40 @@ mod tests {
             );
             assert_eq!(written, shown * frames, "{kind:?}: no segment written");
         }
+    }
+
+    /// `core/paint_wake_resize_pending`'s counts per frame, warm: the
+    /// label resizes (its and its box's Measure and Place run, its Paint),
+    /// the 64 one-shots' Props run, no wake fires or stores, and each of
+    /// the 128 pending wakes is tested again (a resize re-culls them all).
+    #[test]
+    fn paint_wake_resize_pending_counts_what_it_claims() {
+        let frames = 60;
+        let mut load = PaintWakeLoad::new(PaintWakeKind::ResizePending);
+        load.frame(0);
+        let (visits, before) = (load.visits(), load.wake_stats());
+        for k in 1..=frames {
+            load.frame(k);
+        }
+        let (visits, after) = (load.visits().since(visits), load.wake_stats());
+        assert_eq!(
+            (
+                visits.lane(MEASURE),
+                visits.lane(PLACE),
+                visits.lane(PAINT),
+                visits.lane(PROPS)
+            ),
+            (
+                2 * frames,
+                2 * frames,
+                frames,
+                WAKE_ONESHOTS as u64 * frames
+            ),
+            "{visits:?}"
+        );
+        assert_eq!((after.fired, after.stores), (before.fired, before.stores));
+        assert_eq!(after.climbs - before.climbs, WAKE_NODES as u64 * frames);
+        assert_eq!(load.phases.active_animations(), WAKE_ONESHOTS);
     }
 
     /// Warm `PaintTextLoad` frames repaint and publish the 30 cycling labels
