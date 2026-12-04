@@ -1465,7 +1465,9 @@ impl<'a> Band<'a> {
     /// soon as the owner's rect leaves the port).
     ///
     /// A finite one-shot on an owner hidden by an ancestor's Measure is
-    /// refused unless a frame already owed may show it (F-622); one hidden
+    /// refused unless a frame is already owed, for any reason, after whose
+    /// layout the owner is checked again (F-622; show first, then play, to
+    /// see it on show); one hidden
     /// after its first publish leaves the band and asks for no frame until
     /// shown, when it goes on at its own start.
     pub fn play(&mut self, owner: NodeId, slot: u8, rec: EmitterRec) -> bool {

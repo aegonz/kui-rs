@@ -2192,6 +2192,44 @@ fn oneshot_registration_on_an_unlaid_node_follows_the_frame_owed() {
     assert_eq!(phases.pending_class_at(t4 + ms(16)), DemandClass::None);
 }
 
+/// F-622 (re-review finding 1): a shot staged on a hidden node while a frame
+/// is owed for another reason (the gate's Measure, still hiding it) waits
+/// for that frame's hidden check, which snaps it: one frame, then idle.
+#[test]
+fn a_oneshot_staged_hidden_with_a_frame_owed_snaps_in_that_frame() {
+    let ms = |n: u64| Duration::from_millis(n);
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (gate, child) = gated_leaf(&mut phases, &runs);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let t0 = Instant::now();
+    show_gate(&mut phases, gate, false);
+    delta.reset();
+    phases.frame_sampled(false, t0, &mut delta);
+
+    show_gate(&mut phases, gate, false);
+    assert!(phases.lease().retarget_track(
+        child,
+        0,
+        Activity::Decorative,
+        0.0,
+        1.0,
+        ms(400),
+        Curve::Linear,
+    ));
+    let t1 = t0 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t1, &mut delta);
+    assert!(
+        (opacity_of(&mut phases, child) - 1.0).abs() < f32::EPSILON,
+        "still hidden after the owed frame: its end value"
+    );
+    assert_eq!(phases.active_animations(), 0, "snapped and retired");
+    assert!(!phases.wants_frame_at(t1 + ms(16)), "then idle");
+}
+
 /// F-622 (review finding 6): a hidden Essential shot beside a shown delayed
 /// Decorative one: the deadline and the class are the shown one's alone.
 /// Then cancel, unmount, a motion mode and a cover churn the hidden ones

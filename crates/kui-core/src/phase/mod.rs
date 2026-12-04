@@ -2470,15 +2470,12 @@ impl Phases {
         // when no frame is owed, as under a cover (review S3); with one owed
         // (it may show the owner), the hidden check after its layout drops
         // the play if the owner is still hidden.
-        if self.tree.entries[owner.index() as usize]
+        let unlaid_oneshot = self.tree.entries[owner.index() as usize]
             .committed
             .is_none()
-            && !rec.is_looping()
-        {
-            if !self.wants_frame_base() {
-                return false;
-            }
-            self.tree.anim.table.mark_hidden_dirty();
+            && !rec.is_looping();
+        if unlaid_oneshot && !self.wants_frame_base() {
+            return false;
         }
         let mode = self.tree.motion_mode();
         let occluded = self.tree.is_occluded();
@@ -2492,6 +2489,9 @@ impl Phases {
                 if is_ambient {
                     anim.table.seed_ambient_user_input(last_activity);
                     anim.table.mark_vis_dirty();
+                }
+                if unlaid_oneshot {
+                    anim.table.mark_hidden_dirty();
                 }
                 self.tree.sync_anim_flags();
                 true
@@ -4653,7 +4653,9 @@ impl Lease<'_> {
     ///
     /// On a node hidden by an ancestor's Measure it asks for no frame
     /// (F-622) and lands on its end value, never playing late, unless a
-    /// frame already owed shows the node (show, then stage, in one turn).
+    /// frame is already owed, for any reason: then the hidden check after
+    /// that frame's layout decides. To play it on show, show first, then
+    /// stage.
     #[expect(
         clippy::too_many_arguments,
         reason = "one call per retarget; a builder would cost the hot funnel a struct"
@@ -4722,7 +4724,9 @@ impl Lease<'_> {
     ///
     /// On a node hidden by an ancestor's Measure it asks for no frame
     /// (F-622) and lands on its end value, never playing late, unless a
-    /// frame already owed shows the node (show, then stage, in one turn).
+    /// frame is already owed, for any reason: then the hidden check after
+    /// that frame's layout decides. To play it on show, show first, then
+    /// stage.
     pub fn retarget_spring(
         &mut self,
         node: NodeId,
