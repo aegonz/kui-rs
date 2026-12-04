@@ -1935,18 +1935,24 @@ mod tests {
         );
     }
 
-    /// The drop's cancel of a call whose answer waits in its slot (the
-    /// inbox full at the first push) keeps that answer, never `Lost`
-    /// (F-617); the second push sends it once a drain made room.
+    /// The drop's cancel of a call whose answer waits in its slot keeps
+    /// that answer, never `Lost` (F-617); the second push sends it once a
+    /// drain made room. The inbox is full and a refused answer waits as the
+    /// sender's spare, so the drop's first push stops at that spare's retry
+    /// and leaves the slot's answer for the cancel to meet. (With no spare
+    /// waiting, the first push would move the answer out of the slot and
+    /// the cancel would find the slot free.)
     #[test]
     fn the_drops_cancel_of_a_held_answer_keeps_it() {
         let changes = Changes::new(64, || {});
         let (mut calls, _rows, acks, mut server) =
-            table_sized::<u32, Drains, u32, ()>(&changes, 2, 2);
-        assert!(server.send(1, ReqId::new(8), Ok(0)).is_ok());
+            table_sized::<u32, Drains, u32, ()>(&changes, 2, 3);
+        for req in 8..=10 {
+            assert!(server.send(1, ReqId::new(req), Ok(0)).is_ok(), "{req}");
+        }
         assert!(
-            server.send(1, ReqId::new(9), Ok(0)).is_ok(),
-            "the inbox is full"
+            server.send(1, ReqId::new(11), Ok(0)).is_err(),
+            "the inbox is full: the fourth answer waits as the spare"
         );
         server.slots[0].req = ReqId::new(5);
         server.slots[0].done = Some(Ok(7));
@@ -1968,6 +1974,8 @@ mod tests {
             [
                 (1, 8, Some(Ok(0)), false),
                 (1, 9, Some(Ok(0)), false),
+                (1, 10, Some(Ok(0)), false),
+                (1, 11, Some(Ok(0)), false),
                 (0, 5, Some(Ok(7)), false),
                 (1, 3, Some(Err(Failure::Closed)), true)
             ],
