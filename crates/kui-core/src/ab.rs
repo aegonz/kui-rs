@@ -22,7 +22,7 @@ use kui_types::Color;
 
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
-use crate::input::{Input, Pending, Point, Stamp};
+use crate::input::{Button, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text};
 use crate::layout::{Align2, Constraints, Flex, Grid, ParentData, Size, Track};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
@@ -1349,6 +1349,130 @@ impl HitLoad {
     }
 }
 
+/// `core/focus_1k`'s window and frame.
+///
+/// A window whose root lays out 1,000 tiles that take the pointer and the
+/// focus, in rows of 32. Per frame, on an even frame, a click (a down and
+/// its up) on a tile spread over the board, which focuses it; on an odd
+/// one, a Tab key's press and release, which moves the focus to the next
+/// tile, its scan passing every tile before it in tree order. Then the
+/// frame, and the hover's re-test after the present.
+pub struct FocusLoad {
+    phases: Phases,
+    pending: Pending,
+    delta: FrameDelta,
+    /// The one clock sample every dispatch takes.
+    now: Instant,
+}
+
+impl FocusLoad {
+    /// The tiles.
+    const TILES: usize = 1_000;
+    /// The tiles in a row.
+    const COLUMNS: usize = 32;
+
+    /// `core/focus_1k`: the window, laid out once.
+    ///
+    /// # Panics
+    ///
+    /// Never: the root takes every tile.
+    #[must_use]
+    pub fn focus_1k() -> Self {
+        let config = Config {
+            cells: 64,
+            nodes: Self::TILES + 64,
+            rows: 64,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(
+            config,
+            || {},
+            Board {
+                columns: Self::COLUMNS,
+            },
+        );
+        let rows = (Self::TILES / Self::COLUMNS + 1) as u32;
+        phases.set_viewport(
+            Self::COLUMNS as u32 * PITCH as u32,
+            rows * PITCH as u32,
+            1.0,
+        );
+        let root = phases.root();
+        for _ in 0..Self::TILES {
+            let spec = MountSpec {
+                flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+                ..MountSpec::new(NodeKind::new(1))
+            };
+            phases
+                .lease()
+                .mount(Some(root), At::End, spec, Tile)
+                .expect("the root takes tiles");
+        }
+        let mut load = Self {
+            phases,
+            pending: Pending::new(),
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 4 << 10,
+                segments: 8,
+                runs: 8,
+                edits: 8,
+                ids: 8,
+            }),
+            now: Instant::now(),
+        };
+        load.frame(0);
+        load
+    }
+
+    /// Frame `k`; returns whether it showed plus whether a node has the
+    /// focus, summed into nothing the frame reads.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let stamp = Stamp::at(self.now);
+        if k.is_multiple_of(2) {
+            let tile = ((k / 2) as usize).wrapping_mul(7_919) % Self::TILES;
+            let (column, row) = (tile % Self::COLUMNS, tile / Self::COLUMNS);
+            let at = Point::new(column as f32 * PITCH + 5.0, row as f32 * PITCH + 5.0);
+            for pressed in [true, false] {
+                let (button, modifiers) = (Button::Primary, Modifiers::NONE);
+                self.pending.push(if pressed {
+                    Input::Down {
+                        button,
+                        at,
+                        modifiers,
+                        stamp,
+                    }
+                } else {
+                    Input::Up {
+                        button,
+                        at,
+                        modifiers,
+                        stamp,
+                    }
+                });
+            }
+        } else {
+            for pressed in [true, false] {
+                self.pending.push(Input::Key {
+                    key: Key::Named(NamedKey::Tab),
+                    scancode: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                    text: Text::EMPTY,
+                    command: None,
+                    stamp,
+                });
+            }
+        }
+        self.phases.dispatch(&mut self.pending, self.now);
+        let shown = self.phases.frame(false, &mut self.delta).shown;
+        self.delta.reset();
+        self.phases.rehover(self.now);
+        u64::from(shown) + u64::from(self.phases.focused().is_some())
+    }
+}
+
 /// `core/reconcile_*`'s window and frames, and the reconcile bars'
 /// (`tests/reconcile_bars.rs`).
 ///
@@ -2405,11 +2529,11 @@ mod tests {
 
     use super::{
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
-        EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad, LABELS, LayoutLoad, LayoutStep,
-        NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad,
-        PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad,
-        TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_SCROLLED, grid_lines, resize_width,
-        strip_quads,
+        EQUAL, FocusLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad, LABELS, LayoutLoad,
+        LayoutStep, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind,
+        PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad,
+        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_SCROLLED, grid_lines,
+        resize_width, strip_quads,
     };
     use crate::phase::{MEASURE, PAINT, PLACE};
 
@@ -2905,6 +3029,31 @@ mod tests {
             assert_eq!(load.frame(k), 1, "frame {k}");
             let order: Vec<_> = load.phases.nodes().children(root).unwrap().iter().collect();
             assert_eq!(order == load.order, k % 2 == 1, "frame {k}");
+        }
+    }
+
+    /// The focus load's click focuses the tile it lands on, and its Tab
+    /// the next tile in tree order, wrapping from the last to the first.
+    /// The tiles draw nothing, so no frame shows.
+    #[test]
+    fn the_focus_load_clicks_a_tile_then_tabs_to_the_next() {
+        let mut load = FocusLoad::focus_1k();
+        let root = load.phases.root();
+        let tiles: Vec<_> = load.phases.nodes().children(root).unwrap().iter().collect();
+        assert_eq!(tiles.len(), FocusLoad::TILES);
+        // The constructor's frame 0 clicked before the first layout, on
+        // nothing; frame 1's Tab starts at the first tile.
+        assert_eq!(load.phases.focused(), None);
+        assert_eq!(load.frame(1), 1);
+        assert_eq!(load.phases.focused(), Some(tiles[0]));
+        // Frame 2k clicks tile k * 7,919 mod 1,000, and frame 2k + 1's Tab
+        // moves to the next one, the first after the last.
+        for (k, clicked) in [(1, 919), (321, 999)] {
+            assert_eq!(load.frame(2 * k), 1, "frame {}", 2 * k);
+            assert_eq!(load.phases.focused(), Some(tiles[clicked]));
+            assert_eq!(load.frame(2 * k + 1), 1, "frame {}", 2 * k + 1);
+            let next = (clicked + 1) % FocusLoad::TILES;
+            assert_eq!(load.phases.focused(), Some(tiles[next]));
         }
     }
 

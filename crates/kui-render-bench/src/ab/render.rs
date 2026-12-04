@@ -578,6 +578,7 @@ mod tests {
                 "core/hit_100k",
                 "core/hit_100k_append",
                 "core/hit_10k_move",
+                "core/focus_1k",
                 "core/reconcile_10k_equal",
                 "core/reconcile_10k_one",
                 "core/reconcile_10k_move",
