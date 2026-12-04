@@ -197,8 +197,9 @@ impl Wakes {
     /// clears). Returns the change in pending entries' count: `1` (from
     /// none), `-1` (to none) or `0`. An entry that turned pending (`1`) is
     /// culled by its caller's view test, [`Self::cull_pending`]: the test
-    /// is built only then, never on a restate or a move (F-620: a closure
-    /// passed in cost about 2 instructions a store).
+    /// is built only then, never on a restate or a move (F-620: the
+    /// closure passed in before cost about 14 instructions a store on
+    /// `core/paint_wake_128`).
     #[inline]
     pub(crate) fn store(&mut self, slot: u32, ask: i64) -> i8 {
         let index = slot as usize;
