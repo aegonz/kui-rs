@@ -978,7 +978,8 @@ impl Harness {
     }
 
     /// The next wake of the window's parked thread by `at`, on a clock
-    /// with no refresh ticks (a covered window: its link is stopped), and
+    /// with no refresh ticks (its link is stopped: a covered window, or a
+    /// visible one parked on a deadline), and
     /// the loop's iterations until it parks: the reasons pending at it, or
     /// `None` with the clock at `at` ([`HeadlessLoop::wake_once`]).
     ///
