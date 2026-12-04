@@ -54,6 +54,13 @@
 //!   a lease each frame (8 places down, then back) before the pointer's
 //!   move: what a drag that reorders a list costs the hit index, which
 //!   follows the move, and the column's layout.
+//! - `core/focus_1k`: a window of 1,000 tiles that take the pointer and
+//!   the focus, in rows of 32. Per frame, a click on a tile spread over
+//!   the board, which focuses it (its down and up, the focus events and
+//!   the click), or, on alternate frames, a Tab key's press and release,
+//!   which moves the focus to the next tile, its scan passing every tile
+//!   before it in tree order; then the frame, and the hover's re-test
+//!   after the present.
 //! - `core/reconcile_10k_{equal,one,move,move_down}`: a root that
 //!   reconciles 10,000 keyed children, each bound to a `u64` its Paint
 //!   reads. Per frame the root's Build re-runs and compares every child:
@@ -109,9 +116,9 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_core::ab::{
-    CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, GridLoad, HitLoad,
-    LayoutLoad, LayoutStep, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad,
-    PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
+    CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, FocusLoad, GridLoad,
+    HitLoad, LayoutLoad, LayoutStep, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind,
+    PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -169,6 +176,9 @@ const HITS: [&str; 4] = [
     "core/hit_10k_move",
 ];
 
+/// The click and Tab workload.
+const FOCUS: &str = "core/focus_1k";
+
 /// The reconcile workloads: all children equal, one unequal, one moved
 /// up, one moved down.
 const RECONCILE: [&str; 4] = [
@@ -214,7 +224,7 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 39] = [
+pub const NAMES: [&str; 40] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -235,6 +245,7 @@ pub const NAMES: [&str; 39] = [
     HITS[1],
     HITS[2],
     HITS[3],
+    FOCUS,
     RECONCILE[0],
     RECONCILE[1],
     RECONCILE[2],
@@ -282,6 +293,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
+    }
+    if name == FOCUS {
+        let mut load = FocusLoad::focus_1k();
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
     }
     if name == RECONCILE[0] {
         let mut load = ReconcileLoad::new(SIBLINGS);
