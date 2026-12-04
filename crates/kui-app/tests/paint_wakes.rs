@@ -304,73 +304,154 @@ fn a_wake_across_a_refresh_change_fires_once_at_or_after_it() {
     );
 }
 
+/// What one paced wake across a rate change measured.
+#[derive(Debug)]
+struct RateChange {
+    /// Builds from the change to the wake's Paint and after it.
+    builds: u64,
+    /// Of them, builds that presented nothing.
+    clean: u64,
+    /// The fire frame's sample after the wake.
+    late: Duration,
+    /// The fire frame's sample after the new grid's last vsync.
+    phase: Duration,
+}
+
+/// A paced window on `env` parked on a wake `by` after a Paint's sample,
+/// its display changing to `to` 12 refreshes later. Its link is stopped,
+/// so its thread sleeps to the armed deadline, and nothing else wakes it:
+/// it is woken as hardware wakes it ([`Harness::wake_once`]; a refresh
+/// step would iterate on a tick a stopped link never sends, and a wake
+/// already due would build early there), then stepped a refresh at a
+/// time. Returns the measurement, the harness, the waker and the new
+/// grid's origin.
+fn rate_change(
+    name: &str,
+    env: Env,
+    by: Duration,
+    to: Duration,
+) -> (RateChange, Harness, NodeId, FrameInstant) {
+    let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+    let node = nodes[0];
+    set_ask(&mut harness, node, Ask::After(by), true);
+    harness.step();
+    let Some(&Waker {
+        ask: Ask::Once(at), ..
+    }) = harness.body::<Waker>(node)
+    else {
+        panic!("{name}: the waker asked");
+    };
+    harness.steps(12);
+    assert!(
+        !harness.link_running() && harness.armed().is_some(),
+        "{name}: parked on its wake"
+    );
+    let grid = FrameInstant::from_input(harness.change_period(to));
+    assert_eq!(harness.period(), to);
+    let before = paints(&harness, node);
+    let (builds, clean) = (harness.core().builds(), harness.core().clean());
+    let far = harness.now() + 2 * S;
+    while paints(&harness, node) == before && !harness.link_running() {
+        assert!(
+            harness.wake_once(far).is_some(),
+            "{name}: woken by its deadline"
+        );
+    }
+    // To 1.5 s past the change: the wake is under 1.1 s out.
+    let refreshes = u32::try_from((3 * S / 2).as_nanos() / to.as_nanos()).expect("a count");
+    harness.steps(refreshes);
+    assert_eq!(paints(&harness, node), before + 1, "{name}: fired once");
+    let fired = *samples(&harness, node).last().expect("a Paint");
+    assert!(fired >= at, "{name}: at or after its wake");
+    let phase = Duration::from_nanos(
+        u64::try_from((fired - grid).as_nanos() % to.as_nanos()).expect("under a period"),
+    );
+    let measured = RateChange {
+        builds: harness.core().builds() - builds,
+        clean: harness.core().clean() - clean,
+        late: fired - at,
+        phase,
+    };
+    (measured, harness, node, grid)
+}
+
 /// F-620 (a): a rate change on the paced displays while the window is
-/// parked on a wake a second out: the panel (adaptive, depth 2) dropping
-/// from 120 to 75 Hz, and a fixed display (depth 1) rising from 75 to
-/// 165 Hz. The window loop's `follow` resets the pacer's grid at the
-/// change. The wake fires once, in one build and one Paint, on a frame
-/// sampling at or after it, under one refresh of the slower grid late;
-/// the run prints what it measured. As measured (F-620): 120 -> 75 Hz
-/// fires 12.08 ms after its wake, on the first 75 Hz refresh at or after
-/// it; 75 -> 165 Hz fires 7.34 ms after, one 165 Hz refresh past the
-/// first at or after it, since the parked window armed its deadline on
-/// the old grid with the old lead (`period`, `lead` and `target` move only
-/// in a build). Each fire frame samples the pacer's estimate (`follow`
-/// cleared the grid, so the first `now + work + m` anchors it), 0.42 and
-/// 0.49 ms past a new-grid vsync; once a reading teaches the pacer the
-/// new grid, an every-frame waker samples on it.
+/// parked on a wake about a second out, at 14 wake phases 1 ms apart: the
+/// panel (adaptive, depth 2) dropping from 120 to 75 Hz, and a fixed
+/// display (depth 1) rising from 75 to 165 Hz. The window loop's `follow`
+/// clears the pacer's grid at the change.
+///
+/// The wake fires once, in one Paint, on a frame sampling at or after it.
+/// That frame samples the pacer's estimate, not a new-grid vsync: the
+/// parked window armed its deadline on the old grid with the old lead
+/// (`present_at_or_after(at) - lead`; `period`, `lead` and `target` move
+/// only in a build), and the pacer, its grid cleared, anchors its first
+/// plan at `now + work + m`. So the fire samples at the first old-grid
+/// present at or after the wake, less the old lead, plus the new one. On
+/// a drop the lead grows, and the wake fires in one build. On a rise it
+/// shrinks: where the old grid's round-up is under the lead's fall, the
+/// first frame samples before the wake and draws nothing (one clean
+/// build, no present), and the wake fires a provisional refresh later.
+/// As measured (deterministic clock): 120 -> 75 Hz, one build at every
+/// phase, 4.08 to 12.08 ms late, the fire sampling 0.42 or 8.75 ms past a
+/// new-grid vsync; 75 -> 165 Hz, two builds (one clean) at 6 of the 14
+/// phases, 0.88 to 7.88 ms late, the fire sampling 1.02 ms past one. Once
+/// a reading teaches the pacer the new grid, an every-frame waker samples
+/// on it.
 #[test]
 fn a_paced_wake_across_a_refresh_change_fires_once_at_or_after_it() {
-    for (name, from, to, kind, depth) in [
+    // (name, from, to, kind, depth, phases with two builds, worst lateness
+    // in ns: the old period plus the lead's change, new less old)
+    for (name, from, to, kind, depth, doubled, worst) in [
         (
             "120 -> 75 Hz adaptive",
             HZ_120,
             HZ_75,
             RefreshKind::Adaptive,
             2,
+            0,
+            12_083_293,
         ),
-        ("75 -> 165 Hz fixed", HZ_75, HZ_165, RefreshKind::Fixed, 1),
+        (
+            "75 -> 165 Hz fixed",
+            HZ_75,
+            HZ_165,
+            RefreshKind::Fixed,
+            1,
+            6,
+            7_876_560,
+        ),
     ] {
         let env = Env::PANEL.with_period(from).paced(kind, GPU, depth);
-        let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
-        let node = nodes[0];
-        set_ask(&mut harness, node, Ask::After(S), true);
-        harness.step();
-        let Some(&Waker {
-            ask: Ask::Once(at), ..
-        }) = harness.body::<Waker>(node)
-        else {
-            panic!("{name}: the waker asked");
-        };
-        harness.steps(12);
-        let grid = FrameInstant::from_input(harness.change_period(to));
-        assert_eq!(harness.period(), to);
-        let before = paints(&harness, node);
-        // To 1.5 s past the change: the wake is under 1 s out.
-        let refreshes = u32::try_from((3 * S / 2).as_nanos() / to.as_nanos()).expect("a count");
-        let run = harness.steps(refreshes);
-        assert_eq!(
-            paints(&harness, node),
-            before + 1,
-            "{name}: fired once: {run:?}"
-        );
-        let fired = *samples(&harness, node).last().expect("a Paint");
-        assert!(fired >= at, "{name}: at or after its wake");
-        let late = fired - at;
-        let phase = Duration::from_nanos(
-            u64::try_from((fired - grid).as_nanos() % to.as_nanos()).expect("under a period"),
-        );
+        let mut runs = Vec::new();
+        for k in 0..14_u32 {
+            let (run, ..) = rate_change(name, env, S + k * MS, to);
+            println!("{name}, wake +{k} ms: {run:?}");
+            assert!(
+                run.builds == 1 || (run.builds == 2 && run.clean == 1),
+                "{name}, +{k} ms: the wake's frame, at most one clean before it: {run:?}"
+            );
+            runs.push(run);
+        }
+        let two = runs.iter().filter(|run| run.builds == 2).count();
+        let late = |pick: fn(&RateChange) -> Duration| runs.iter().map(pick).max();
+        let earliest = runs.iter().map(|run| run.late).min();
+        let phases = runs.iter().map(|run| run.phase).min();
         println!(
-            "{name}: builds {}, presents {}, fired {late:?} after its wake, {phase:?} past a new-grid vsync",
-            run.builds, run.frames
+            "{name}: two builds at {two} of 14 phases; late {earliest:?} to {:?}; \
+             the fire past a new-grid vsync {phases:?} to {:?}",
+            late(|run| run.late),
+            late(|run| run.phase)
         );
-        assert_eq!(run.builds, 1, "{name}: the wake's frame alone: {run:?}");
-        assert!(
-            late < from.max(to),
-            "{name}: under one refresh of the slower grid: {late:?} late"
+        assert_eq!(two, doubled, "{name}: phases with a clean build first");
+        assert_eq!(
+            late(|run| run.late),
+            Some(Duration::from_nanos(worst)),
+            "{name}: the worst lateness"
         );
         // A reading teaches the pacer the new grid: once it settles, an
         // every-frame waker samples every new refresh, on the new grid.
+        let (_, mut harness, node, grid) = rate_change(name, env, S, to);
         set_ask(&mut harness, node, Ask::NextFrame, true);
         harness.steps(PACER_SETTLES);
         let from = paints(&harness, node);

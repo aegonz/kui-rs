@@ -48,8 +48,8 @@ const GLYPH_COSTS: &str = "per frame: the scene's slot assignments and line rewr
     record buffer), one copy of the window's counters after the apply and its difference from \
     the previous copy, and the renderer's `metrics` clock reads (the first-use wait's two among \
     them); no bars and no crosshair. Per late landing: the raster worker calls the renderer's \
-    glyph waker, which signals the frame thread's wake slot (a WakeReason::PAINT signal). With --echo-arm \
-    input: a thread posts one key press per edit through the window's event channel.";
+    glyph waker, which signals the frame thread's wake slot (a WakeReason::PAINT signal). With \
+    --echo-arm input: a thread posts one key press per edit through the window's event channel.";
 
 /// The read's device-wide part: the raster worker and the fonts.
 pub(super) struct GlyphDevice {

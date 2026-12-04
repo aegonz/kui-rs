@@ -120,10 +120,10 @@ impl Add<Duration> for FrameInstant {
     /// due, never a panic (an abort in release). A Paint wake asked there
     /// stays pending and armed: it builds no frame, and the window parks on
     /// a deadline about 292 years out (a floor that asserts idle reads it as
-    /// a wake pending). Only a clock within 292
-    /// years of its own end could fail the add (std's `Instant` holds 2^63
-    /// seconds on every platform): a debug build stops there, and a release
-    /// build keeps `self`, a wake due now (the next frame), the busy side.
+    /// a wake pending). Only a clock within 292 years of its own end could
+    /// fail the add (std's `Instant` holds 2^63 seconds on every platform):
+    /// a debug build stops there, and a release build keeps `self`, a wake
+    /// due now (the next frame), the busy side.
     fn add(self, by: Duration) -> Self {
         Self(self.0.checked_add(by.min(FAR)).unwrap_or_else(|| {
             debug_assert!(false, "{self:?} + {by:?}: the clock's range ends");

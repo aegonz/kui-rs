@@ -2,9 +2,8 @@
 //! a word through the glyph path before the device has a raster worker
 //! (its slots wait, and the frame shows nothing for them), then the
 //! worker starts, its landing wakes the window with a `WakeReason::PAINT`
-//! signal, and one
-//! more frame (neither Paint nor Props runs) draws the word, as a fresh
-//! window draws it; then the window is idle. Needs a Metal adapter: no
+//! signal, and one more frame (neither Paint nor Props runs) draws the
+//! word, as a fresh window draws it; then the window is idle. Needs a Metal adapter: no
 //! adapter is a failure. One test: the device is the process's, and the
 //! word's keys are resident on it from the landing on.
 

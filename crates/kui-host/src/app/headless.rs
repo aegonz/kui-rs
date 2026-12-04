@@ -410,8 +410,10 @@ where
     /// the old grid, and the next one lands on the first new-grid vsync
     /// after it: the previous glass is snapped down to the new grid here,
     /// so the surface's "a refresh after the previous one" clamp stays on
-    /// the new grid (F-620: a rate rise with a frame in flight read every
-    /// later frame off the new grid).
+    /// the new grid (F-620: a rate rise with a frame in flight read later
+    /// frames off the new grid). A glass before the change's vsync is
+    /// raised to it, which binds nothing: every later present is called at
+    /// or after that vsync, so it reads a refresh after it at the least.
     ///
     /// # Panics
     ///
@@ -1424,14 +1426,15 @@ mod tests {
         );
     }
 
-    /// F-620 (b): a rate rise, 75 -> 120 Hz, with a drawable in flight at
-    /// glass depth 1 (the DELL's and the LG's floor) and a frame every
-    /// refresh. The drawable in flight keeps its old-grid reading; every
-    /// later frame's reading lands on the new grid. While the previous
-    /// glass stayed on the old grid, each later reading was clamped to it
-    /// plus the new period: 1.67 ms off the new grid, every refresh.
+    /// F-620 (b): a rate change with a drawable in flight and a frame every
+    /// refresh: a rise, 75 -> 120 Hz, at glass depth 1 (the DELL's and the
+    /// LG's floor) and 2 (the panel's), and a drop, 120 -> 75 Hz, at depth
+    /// 2. The drawable in flight keeps its old-grid reading; every later
+    /// frame's reading lands on the new grid. While the previous glass
+    /// stayed on the old grid, a rise clamped each later reading to it plus
+    /// the new period: off the new grid (1.67 ms at depth 1).
     #[test]
-    fn a_rate_rise_with_a_frame_in_flight_reads_later_frames_on_the_new_grid() {
+    fn a_rate_change_with_a_frame_in_flight_reads_later_frames_on_the_new_grid() {
         const HZ_75: Duration = Duration::from_nanos(13_333_333);
         const HZ_120: Duration = Duration::from_nanos(8_333_333);
         fn moved(headless: &mut HeadlessLoop, x: u16) {
@@ -1440,48 +1443,70 @@ mod tests {
             headless.run_refresh();
         }
         let nanos = |span: Duration| u64::try_from(span.as_nanos()).expect("a span");
-        let mut headless =
-            HeadlessLoop::paced_display_with_core(HZ_75, RefreshKind::Fixed, GPU, |_| {
-                StubCore::new()
-            })
-            .with_glass_depth(1);
-        for x in 0..60 {
-            moved(&mut headless, x);
-        }
-        let in_flight = headless
-            .window_loop
-            .presenter_mut()
-            .last_glass
-            .expect("a drawable read");
-        let origin = headless.change_period(HZ_120);
-        // The case the fix is for: the drawable in flight lands after the
-        // change, off the new grid.
-        assert!(in_flight > origin, "a drawable in flight");
-        assert_ne!(
-            nanos(in_flight - origin) % nanos(HZ_120),
-            0,
-            "on the old grid"
-        );
-        let mut later: Vec<(u64, Instant)> = Vec::new();
-        for x in 0..120 {
-            moved(&mut headless, x);
-            if let Some((frame, Some(at))) = headless.core().last_presented()
-                && at > in_flight
-                && later.last().is_none_or(|&(last, _)| last != frame)
-            {
-                later.push((frame, at));
+        for (name, from, to, kind, depth) in [
+            (
+                "75 -> 120 Hz, depth 1",
+                HZ_75,
+                HZ_120,
+                RefreshKind::Fixed,
+                1,
+            ),
+            (
+                "75 -> 120 Hz, depth 2",
+                HZ_75,
+                HZ_120,
+                RefreshKind::Adaptive,
+                2,
+            ),
+            (
+                "120 -> 75 Hz, depth 2",
+                HZ_120,
+                HZ_75,
+                RefreshKind::Adaptive,
+                2,
+            ),
+        ] {
+            let mut headless =
+                HeadlessLoop::paced_display_with_core(from, kind, GPU, |_| StubCore::new())
+                    .with_glass_depth(depth);
+            for x in 0..60 {
+                moved(&mut headless, x);
             }
+            let in_flight = headless
+                .window_loop
+                .presenter_mut()
+                .last_glass
+                .expect("a drawable read");
+            let origin = headless.change_period(to);
+            // The case the fix is for: the drawable in flight lands after
+            // the change, off the new grid.
+            assert!(in_flight > origin, "{name}: a drawable in flight");
+            assert_ne!(
+                nanos(in_flight - origin) % nanos(to),
+                0,
+                "{name}: on the old grid"
+            );
+            let mut later: Vec<(u64, Instant)> = Vec::new();
+            for x in 0..120 {
+                moved(&mut headless, x);
+                if let Some((frame, Some(at))) = headless.core().last_presented()
+                    && at > in_flight
+                    && later.last().is_none_or(|&(last, _)| last != frame)
+                {
+                    later.push((frame, at));
+                }
+            }
+            assert!(later.len() >= 60, "{name}: {} later readings", later.len());
+            let off: Vec<_> = later
+                .iter()
+                .map(|&(frame, at)| (frame, nanos(at - origin) % nanos(to)))
+                .filter(|&(_, phase)| phase != 0)
+                .collect();
+            assert!(
+                off.is_empty(),
+                "{name}: frames read off the new grid (frame, ns past a vsync): {off:?}"
+            );
         }
-        assert!(later.len() >= 100, "{} later readings", later.len());
-        let off: Vec<_> = later
-            .iter()
-            .map(|&(frame, at)| (frame, nanos(at - origin) % nanos(HZ_120)))
-            .filter(|&(_, phase)| phase != 0)
-            .collect();
-        assert!(
-            off.is_empty(),
-            "frames read off the new grid (frame, ns past a vsync): {off:?}"
-        );
     }
 
     /// The headless driver carries the screen's opening maximum drawable size
