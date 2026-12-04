@@ -1522,8 +1522,12 @@ fn kui_tokio_takes_tonic_only_under_its_feature() {
     let defaults = build_graph(&read_metadata(&[]));
     assert!(
         !direct(&defaults, "kui-tokio").contains("tonic"),
-        "kui-tokio's default build reaches tonic: its own default features, or a \
-         member that turns on the facade's `tonic`; the asks for it: {:?}",
+        "kui-tokio's default build reaches tonic: its own default features, a \
+         member that asks for it, or a member that turns on the facade's `tonic`. \
+         The asks for kui-tokio's tonic: {:?}; for the facade's: {:?} (kui's \
+         `feature tonic` and `target tonic`, and kui-tokio's `target \
+         link_tonic`, are always there: look past them)",
+        feature_asks(metadata(), "kui-tokio", "tonic"),
         feature_asks(metadata(), "kui", "tonic")
     );
 }
@@ -1533,7 +1537,9 @@ fn kui_tokio_takes_tonic_only_under_its_feature() {
 /// (`krate/feature`, `krate?/feature`, or one of `krate`'s own features
 /// naming it), or one of `krate`'s targets whose required-features name it.
 /// kui-tokio's `readings` (S2), kui-types' `metrics` (F-584) and the
-/// facade's `tonic` (F-616) are read with it.
+/// facade's `tonic` (F-616) are read with it. A renamed dependency's edge is
+/// matched by its package's name, but a feature names it by its alias
+/// (`alias/feature`), which this misses; no member renames a KUI crate.
 fn feature_asks(metadata: &Value, krate: &str, feature: &str) -> Vec<(String, String)> {
     let (strong, weak) = (format!("{krate}/{feature}"), format!("{krate}?/{feature}"));
     let mut asks = Vec::new();
