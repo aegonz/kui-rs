@@ -65,7 +65,8 @@ impl Body for Waker {
         self.paints += 1;
         let start = FrameInstant::from_input(self.start);
         let seconds = (cx.sample_time() - start).as_secs();
-        let at = |offset| FrameInstant::from_input(self.start + offset);
+        // Saturating: `Ask::At(Duration::MAX)` is a far wake.
+        let at = |offset| start + offset;
         match self.ask {
             Ask::Nothing => {}
             Ask::NextFrame => cx.repaint_next_frame(),
@@ -206,11 +207,16 @@ impl W {
 
     /// A shown gate under the root.
     fn gate(&mut self) -> NodeId {
+        let root = self.phases.lease().root();
+        self.gate_under(root)
+    }
+
+    /// A shown gate under `parent`.
+    fn gate_under(&mut self, parent: NodeId) -> NodeId {
         let mut lease = self.phases.lease();
-        let root = lease.root();
         lease
             .mount(
-                Some(root),
+                Some(parent),
                 At::End,
                 MountSpec::new(NodeKind::new(4)),
                 Gate { show: true },
@@ -613,8 +619,16 @@ fn a_hidden_wake_asks_no_frame_and_paints_when_shown() {
             assert_eq!(w.next(), None, "{name}: still culled");
             w.set_ask(node, Ask::Nothing, false);
             w.show(gate, true);
+            let fired = w.phases.wake_stats().fired;
             w.frame(Duration::from_secs(2));
             assert_eq!(w.paints(node), paints + 1, "{name}: painted when shown");
+            // The resize marks that Paint too: the wake itself fired, back
+            // in view (F-620).
+            assert_eq!(
+                w.phases.wake_stats().fired,
+                fired + 1,
+                "{name}: fired when shown"
+            );
             assert_eq!(w.next(), None, "{name}: its Paint asked nothing");
             w.frame(Duration::from_secs(2) + 8 * MS);
             assert_eq!(w.paints(node), paints + 1, "{name}: once");
@@ -659,6 +673,57 @@ fn a_hidden_wake_asked_again_resumes_when_shown() {
     }
     assert_eq!(w.paints(every), paints + 3, "every frame again");
     assert_eq!(w.next(), Some(40 * MS));
+}
+
+/// A wake hidden under a scroll port (port, gate, waker), then scrolled in
+/// a sampled frame past its time with its kept origin, (10, 20) in the
+/// port, still inside it: the scroll's re-cull keeps it culled, so no
+/// frame comes for it and no Paint runs. Shown again past its time, it
+/// fires in the showing frame, once (F-620).
+#[test]
+fn a_hidden_wake_scrolled_past_its_time_stays_culled() {
+    let mut w = W::new();
+    let port = w.port(30.0);
+    let gate = w.gate_under(port);
+    let node = w.mount_under(Some(gate), Ask::At(Duration::from_secs(1)));
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(Duration::from_secs(1)), "pending in view");
+    w.show(gate, false);
+    w.frame(100 * MS);
+    assert_eq!(w.next(), None, "hidden: culled");
+    let paints = w.paints(node);
+    w.scroll(port, 10.0);
+    w.frame(Duration::from_millis(1_100));
+    assert_eq!(w.next(), None, "hidden, scrolled: culled");
+    assert_eq!(w.paints(node), paints, "hidden, scrolled: no Paint");
+    w.frame(Duration::from_millis(1_200));
+    assert_eq!(w.paints(node), paints, "hidden: no Paint past its time");
+    w.set_ask(node, Ask::Nothing, false);
+    w.show(gate, true);
+    let fired = w.phases.wake_stats().fired;
+    w.frame(Duration::from_secs(2));
+    assert_eq!(w.paints(node), paints + 1, "painted when shown");
+    assert_eq!(w.phases.wake_stats().fired, fired + 1, "fired when shown");
+    assert_eq!(w.next(), None, "its Paint asked nothing");
+}
+
+/// A `Duration::MAX` ask (a good-till-cancelled ticket's) saturates to a
+/// wake never due: it stays pending, and no frame, however late, fires it
+/// (F-620).
+#[test]
+fn a_duration_max_ask_stays_pending_and_never_comes_due() {
+    let mut w = W::new();
+    let node = w.mount(Ask::At(Duration::MAX));
+    w.frame(Duration::ZERO);
+    let far = w.next().expect("pending, never due");
+    assert!(far > Duration::from_hours(100 * 365 * 24), "{far:?}");
+    assert_eq!(w.wake(node), Some(far));
+    for hours in 1..=4 {
+        w.frame(Duration::from_hours(hours));
+    }
+    assert_eq!(w.paints(node), 1, "the mount's Paint alone");
+    assert_eq!(w.phases.wake_stats().fired, 0, "never fired");
+    assert_eq!(w.next(), Some(far), "still pending");
 }
 
 /// A wake first asked while its node is hidden (its Paint ran in the

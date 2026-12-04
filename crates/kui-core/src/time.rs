@@ -117,7 +117,10 @@ impl Add<Duration> for FrameInstant {
 
     /// `by` later, at most 292 years: a longer `by` (a good-till-cancelled
     /// ticket's `Duration::MAX`) gives an instant whose wake never comes
-    /// due, never a panic (an abort in release). Only a clock within 292
+    /// due, never a panic (an abort in release). A Paint wake asked there
+    /// stays pending and armed: it builds no frame, and the window parks on
+    /// a deadline about 292 years out (a floor that asserts idle reads it as
+    /// a wake pending). Only a clock within 292
     /// years of its own end could fail the add (std's `Instant` holds 2^63
     /// seconds on every platform): a debug build stops there, and a release
     /// build keeps `self`, a wake due now (the next frame), the busy side.
@@ -152,10 +155,11 @@ mod tests {
         assert_eq!(later.instant() - t.instant(), Duration::from_millis(5));
     }
 
-    /// A sum past the clock's range saturates at a far instant whose wake
-    /// never comes due: no panic (an abort in release).
+    /// A sum past the clock's range saturates at a far instant: a wake
+    /// asked there is pending, never due (not none). No panic (an abort in
+    /// release).
     #[test]
-    fn an_add_past_the_clock_saturates_to_no_wake() {
+    fn an_add_past_the_clock_saturates_to_a_wake_never_due() {
         let base = Instant::now();
         let t = FrameInstant::from_input(base);
         let far = t + Duration::MAX;
