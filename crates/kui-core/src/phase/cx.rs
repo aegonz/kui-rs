@@ -1557,9 +1557,9 @@ enum Bound {
     /// A width in device pixels it is shaped at (`None`: unbounded); a
     /// table figure in a `Visible` style draws past it whole.
     Width(Option<u32>),
-    /// Unbounded, in a slot of this many figures
+    /// Unbounded, in a slot of this room in points
     /// ([`PaintCx::text_str_in_slot`]).
-    Slot(u8),
+    Slot(f32),
 }
 
 /// Paint's writer: the frame's records, and queued writes (cells only
@@ -2176,19 +2176,26 @@ impl PaintCx<'_> {
         self.text_str_with_width(at, text, style, Bound::Width(None), align, paint);
     }
 
-    /// [`Self::text_str_unbounded`] for a value in a slot of `figures`
-    /// figures (a `Label::fixed_chars` slot), fitted by its width when the
-    /// [`NumericFace`](kui_text::NumericFace) table places it: a value
-    /// placed wider than both `figures` zeros (the width the slot's Measure
-    /// reserved from the table) and the node's box draws nothing and
-    /// returns `false`, so its caller draws its overflow mark instead of a
-    /// figure that spills past the slot. Every other text draws, unbounded,
-    /// and returns `true`: a value within its box, one within its figures in
-    /// a parent narrower than the slot (it draws whole past the box), and a
-    /// text the table does not place (a letter, a wrapping style, a table
-    /// not landed yet), whose width needs a shape, so its caller's count of
-    /// characters decides its fit. With `figures` 0 the box alone is the
-    /// limit.
+    /// [`Self::text_str_unbounded`] for a value in one slot `room` points
+    /// wide (a `Label::fixed_chars` or `Label::fixed_like` slot), fitted by
+    /// its width when the [`NumericFace`](kui_text::NumericFace) table
+    /// places it: a value placed wider than `room` draws nothing and returns
+    /// `false`, so its caller draws its overflow mark instead of a figure
+    /// that spills past the slot. Every other text draws, unbounded, and
+    /// returns `true`: a value within `room` (whole even past a narrower
+    /// box), and a text the table does not place (a letter, a wrapping
+    /// style, a table not landed yet), whose width needs a shape, so its
+    /// caller's count of characters decides its fit.
+    ///
+    /// `room` is one slot's, not the node's: the width the caller's Measure
+    /// reserved for the slot (`Label` passes the wider of its box and the
+    /// width it reserved: its template's, placed from the table as this
+    /// verb places the value, or its overflow mark's when wider). The
+    /// node's box plays no part, so a node that draws several slots passes
+    /// each its own room. The room comes back from points to whole device
+    /// pixels (rounded, as the table's widths are whole pixels), so a room
+    /// Measure made from a placement holds that placement. A negative room
+    /// is `0`.
     ///
     /// # Panics
     ///
@@ -2200,7 +2207,7 @@ impl PaintCx<'_> {
         at: [f32; 2],
         text: &str,
         style: StyleId,
-        figures: u8,
+        room: f32,
         align: Align2,
         paint: Paint,
     ) -> bool {
@@ -2212,7 +2219,7 @@ impl PaintCx<'_> {
             "{:?} drew text at {at:?}: coordinates must be finite",
             self.node
         );
-        self.text_str_with_width(at, text, style, Bound::Slot(figures), align, paint)
+        self.text_str_with_width(at, text, style, Bound::Slot(room.max(0.0)), align, paint)
     }
 
     /// Draw `v` formatted in `style`, anchored at `at` (local points) by
@@ -2257,7 +2264,7 @@ impl PaintCx<'_> {
     /// Emit `bytes` directly from `style`'s landed numeric table when eligible
     /// and within `bound` (a width: a `Visible` style draws past it from the
     /// table, and only an ellipsizing one falls back; a slot: a figure wider
-    /// than it and the node's box is `Handled(false)`, drawn nothing).
+    /// than its room is `Handled(false)`, drawn nothing).
     /// Records `(self.node, style)` in `WindowText::numeric_waiters` (when
     /// not rechecking) if an eligible style's table has not yet landed.
     #[inline(never)]
@@ -2270,12 +2277,6 @@ impl PaintCx<'_> {
         align: Align2,
         paint: Paint,
     ) -> text::NumericOutcome<bool> {
-        let box_px = match bound {
-            Bound::Width(_) => 0.0,
-            // Whole pixels, as the table's widths are: the box came back
-            // from points, where a pixel width can pick up a rounding error.
-            Bound::Slot(_) => (self.size.width * self.scale).round(),
-        };
         let scale = self.scale;
         let base = self.base;
         let row = self.row;
@@ -2316,14 +2317,12 @@ impl PaintCx<'_> {
                     return text::NumericOutcome::Fallback;
                 }
             }
-            // Past its box, a figure must still fit the slot's figures:
-            // wider, it would spill into its neighbour, so its slot's mark
-            // draws instead.
-            Bound::Slot(figures) => {
-                if info.width_px > box_px
-                    && text::zeros_width_px(table, figures, text_style, scale)
-                        .is_some_and(|zeros| info.width_px > zeros)
-                {
+            // A figure wider than its slot's room would spill into its
+            // neighbour, so its slot's mark draws instead. The room is whole
+            // pixels, as the table's widths are: it came back from points,
+            // where a pixel width can pick up a rounding error.
+            Bound::Slot(room) => {
+                if info.width_px > (room * scale).round() {
                     return text::NumericOutcome::Handled(false);
                 }
             }

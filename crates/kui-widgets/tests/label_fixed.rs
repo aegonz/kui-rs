@@ -13,18 +13,22 @@ use std::sync::{Arc, Barrier, OnceLock};
 use kui_counters::alloc::{Counting, Snapshot};
 
 use kui_core::cells::Local;
-use kui_core::layout::Flex;
+use kui_core::layout::{Align2, Flex};
 use kui_core::node::NodeId;
-use kui_core::numeric::Fixed;
+use kui_core::numeric::{Fixed, Num, NumBuf};
 use kui_core::phase::{
-    BUILD, Body, Config, Lens, LensAt, LensAtMut, MEASURE, Marks, PAINT, PLACE, Phases, Rd,
-    StateId, TextConfig, lane,
+    BUILD, Body, Config, Lens, LensAt, LensAtMut, MEASURE, Marks, MeasureCx, PAINT, PLACE, PaintCx,
+    Phases, Rd, StateId, TextConfig, TextSize, lane,
 };
 use kui_core::visits::Visits;
-use kui_records::{DeltaCapacity, FrameDelta, GlyphKeyBits, GlyphRec, Paint32, SlotRef};
-use kui_text::{DeclaredStyles, FontLibrary, NumericStatus, StyleId, TextOverflow, TextStyle};
+use kui_records::{DeltaCapacity, FrameDelta, GlyphKeyBits, GlyphRec, Paint, Paint32, SlotRef};
+use kui_text::{
+    DeclaredStyles, FontLibrary, GlyphPlace, NumericStatus, StyleId, SystemFonts, TextOverflow,
+    TextStyle,
+};
 use kui_widgets::{
-    Component, FieldSource, FieldState, Label, LabelBody, Text, TextField, Theme, Token, Ui,
+    Component, FieldSource, FieldState, Label, LabelBody, LabelSlot, LabelValue, Text, TextField,
+    Theme, Token, Ui,
 };
 
 #[global_allocator]
@@ -477,6 +481,9 @@ kui_core::state! {
         long: Local<Text>,
         /// In a slot of 5: a figure with `%`, wider than a figure.
         pct: Local<Text>,
+        /// In a slot of 5: a signed percent, KUI's own number, through
+        /// `NumBuf`'s slot path.
+        num: Local<Num>,
     }
 }
 
@@ -497,6 +504,7 @@ impl Component for MixedView {
             ui.add(Label::of(Mixed::price(st), n).fixed_chars(3));
             ui.add(Label::of(Mixed::long(st), n).fixed_chars(49));
             ui.add(Label::of(Mixed::pct(st), n).fixed_chars(5));
+            ui.add(Label::of(Mixed::num(st), n).fixed_chars(5));
             ui.add(Label::text(Text::from("####"), n).ink(Token::Warning));
         });
     }
@@ -521,6 +529,7 @@ struct MixedWindow {
     three: NodeId,
     long: NodeId,
     pct: NodeId,
+    num: NodeId,
     /// The reference `####`, drawn as text.
     mark: NodeId,
     numeric: StyleId,
@@ -548,6 +557,7 @@ fn mixed_window_on(width: u32, fonts: Arc<FontLibrary>, land: bool) -> MixedWind
             price: cx.local(fx(7, 0)),
             long: cx.local(ones(48)),
             pct: cx.local(Text::from("+1234")),
+            num: cx.local(Num::signed_percent(12.0, 0)),
         });
         (themes, st)
     };
@@ -566,6 +576,7 @@ fn mixed_window_on(width: u32, fonts: Arc<FontLibrary>, land: bool) -> MixedWind
         name: texts[0],
         long: texts[1],
         pct: texts[2],
+        num: nodes_of::<LabelBody<Lens<Mixed, Local<Num>>>>(&phases)[0],
         one: prices[0],
         three: prices[1],
         mark: nodes_of::<LabelBody<Text>>(&phases)[0],
@@ -688,8 +699,11 @@ fn every_checked_value_that_fits_draws_whole_in_a_squeezed_parent() {
 /// count, so a value with `%` no longer spills past its slot: `+123%` has
 /// the five characters a slot of five holds, but `%` is wider than a
 /// figure, so it passes the slot and draws the mark, glyph for glyph the
-/// reference `####`, in a wide parent and in a squeezed one. `+1234`, as wide as the slot, draws, and so does `+12%`.
-/// The control: a shaped text fits by count alone (`XYZ` in a slot of 3,
+/// reference `####`, in a wide parent and in a squeezed one. `+1234`, as
+/// wide as the slot, draws, and so does `+12%`. KUI's own signed percent
+/// (`Num::signed_percent`, drawn through `NumBuf`'s slot path) fits by
+/// width the same way: `+123%` draws the mark, `+12%` its figures. The
+/// control: a shaped text fits by count alone (`XYZ` in a slot of 3,
 /// though `X` is wider than a figure).
 #[test]
 fn a_table_figure_wider_than_its_slot_draws_the_mark() {
@@ -705,24 +719,38 @@ fn a_table_figure_wider_than_its_slot_draws_the_mark() {
             5,
             "+1234 in 5, {width} pt"
         );
+        assert_eq!(
+            keyed_glyphs(&w.phases, w.num).len(),
+            4,
+            "the number +12% in 5, {width} pt"
+        );
         let _ = w.write(|m, marks| {
             m.pct.set(marks, Text::from("+123%"));
+            m.num.set(marks, Num::signed_percent(123.0, 0));
         });
         assert_eq!(
             keyed_glyphs(&w.phases, w.pct),
             reference,
             "+123% in 5, {width} pt"
         );
+        assert_eq!(
+            keyed_glyphs(&w.phases, w.num),
+            reference,
+            "the number +123% in 5, {width} pt"
+        );
         let _ = w.write(|m, marks| {
             m.pct.set(marks, Text::from("+12%"));
+            m.num.set(marks, Num::signed_percent(12.0, 0));
             m.name.set(marks, Text::from("XYZ"));
         });
-        let drawn = keyed_glyphs(&w.phases, w.pct);
-        assert_eq!(drawn.len(), 4, "+12% in 5, {width} pt");
-        assert!(
-            drawn.iter().all(|g| g.1 != reference[0].1),
-            "in its own ink"
-        );
+        for node in [w.pct, w.num] {
+            let drawn = keyed_glyphs(&w.phases, node);
+            assert_eq!(drawn.len(), 4, "+12% in 5, {width} pt");
+            assert!(
+                drawn.iter().all(|g| g.1 != reference[0].1),
+                "in its own ink"
+            );
+        }
         assert_eq!(
             keyed_glyphs(&w.phases, w.name).len(),
             3,
@@ -773,11 +801,12 @@ fn a_slot_drawn_before_its_table_lands_fits_by_count_then_by_width() {
 
 /// Slotted ticks in a parent narrower than every slot allocate nothing and
 /// shape nothing: an integer, an `f64` (written through its `Display`), a
-/// `Fixed` in slots of one and three, and a percent text, drawing their
-/// figures whole or, on every fourth tick, the overflow mark whole, both
-/// unbounded (the percent too wide for its slot, the others too long). Each tick
-/// runs the four labels' Paint alone; the frames are counted by this
-/// thread's allocator, the glyphs checked after each.
+/// `Fixed` in slots of one and three, a percent text and a signed percent
+/// number, drawing their figures whole or, on every fourth tick, the
+/// overflow mark whole, both unbounded (the percents too wide for their
+/// slots, the others too long). Each tick runs the labels' Paint alone;
+/// the frames are counted by this thread's allocator, the glyphs checked
+/// after each.
 #[test]
 fn slotted_ticks_in_a_squeezed_parent_allocate_and_shape_nothing() {
     let warning = {
@@ -787,24 +816,26 @@ fn slotted_ticks_in_a_squeezed_parent_allocate_and_shape_nothing() {
     let mut w = mixed_window(6);
     let values = |k: u32| {
         if k % 4 == 3 {
-            (10_000 + k, 1_234.567_8, fx(125, 1), "+123%")
+            (10_000 + k, 1_234.567_8, fx(125, 1), "+123%", 123.0)
         } else {
             (
                 1_000 + k,
                 f64::from(k) + 0.25,
                 fx(i64::from(k % 10), 0),
                 "+1234",
+                f64::from(k),
             )
         }
     };
     let tick = |w: &mut MixedWindow, k: u32| {
-        let (count, ratio, price, pct) = values(k);
+        let (count, ratio, price, pct, num) = values(k);
         let before = Snapshot::now();
         let v = w.write(|m, marks| {
             m.count.set(marks, count);
             m.ratio.set(marks, ratio);
             m.price.set(marks, price);
             m.pct.set(marks, Text::from(pct));
+            m.num.set(marks, Num::signed_percent(num, 0));
         });
         (Snapshot::now().since(before).allocs(), v)
     };
@@ -816,9 +847,10 @@ fn slotted_ticks_in_a_squeezed_parent_allocate_and_shape_nothing() {
     for k in 8..72 {
         let (made, v) = tick(&mut w, k);
         allocs += made;
-        // The percent label repaints when it turns `+123%` and back.
+        // The percent text repaints when it turns `+123%` and back; the
+        // number changes every tick.
         let pct_paints = u64::from(k % 4 == 3 || k % 4 == 0);
-        assert_eq!(lanes(v), [0, 0, 0, 4 + pct_paints], "tick {k}");
+        assert_eq!(lanes(v), [0, 0, 0, 5 + pct_paints], "tick {k}");
         let drawn = |node| glyphs(&w.phases, node);
         let marked = |node, n: usize| {
             let g = drawn(node);
@@ -830,12 +862,15 @@ fn slotted_ticks_in_a_squeezed_parent_allocate_and_shape_nothing() {
             assert!(marked(w.one, 1), "the mark in 1, tick {k}");
             assert!(marked(w.three, 3), "the mark in 3, tick {k}");
             assert!(marked(w.pct, 4), "the mark for +123% in 5, tick {k}");
+            assert!(marked(w.num, 4), "the mark for the number +123%, tick {k}");
         } else {
             let ratio = (f64::from(k) + 0.25).to_string().len();
             assert_eq!(drawn(w.count).len(), 4, "tick {k}");
             assert_eq!(drawn(w.ratio).len(), ratio, "tick {k}");
             assert_eq!((drawn(w.one).len(), drawn(w.three).len()), (1, 1));
             assert_eq!(drawn(w.pct).len(), 5, "+1234 in 5, tick {k}");
+            let num = format!("+{k}%").len();
+            assert_eq!(drawn(w.num).len(), num, "+{k}% in 5, tick {k}");
         }
     }
     assert_eq!(allocs, 0, "64 slotted ticks allocate nothing");
@@ -844,6 +879,337 @@ fn slotted_ticks_in_a_squeezed_parent_allocate_and_shape_nothing() {
         shapes,
         "no tick shapes"
     );
+}
+
+/// An app's own value, a signed whole percent, written into a stack
+/// buffer: in a slot it draws as KUI's own values do, in one call to
+/// `LabelSlot::paint_text`.
+#[derive(Clone, Copy, PartialEq)]
+struct Pct(i32);
+
+impl Pct {
+    fn text(self) -> NumBuf {
+        Num::signed_percent(f64::from(self.0), 0).format()
+    }
+}
+
+impl LabelValue for Pct {
+    fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
+        cx.text(self.text().as_str(), style)
+    }
+
+    fn paint_value(
+        &self,
+        cx: &mut PaintCx<'_>,
+        at: [f32; 2],
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+    ) {
+        cx.text_str(at, self.text().as_str(), style, align, paint);
+    }
+
+    fn paint_in_slot(
+        &self,
+        cx: &mut PaintCx<'_>,
+        at: [f32; 2],
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+        slot: LabelSlot,
+    ) {
+        slot.paint_text(cx, at, self.text().as_str(), style, align, paint);
+    }
+}
+
+kui_core::state! {
+    struct Slots {
+        /// Every [`Spec`] label's value.
+        text: Local<Text>,
+        /// An app's own value, in a slot of 5.
+        pct: Local<Pct>,
+    }
+}
+
+/// How a [`SlotsView`] label holds its slot.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Spec {
+    Chars(u8),
+    Like(&'static str),
+}
+
+/// A label for each spec, all showing `text`; the app's [`Pct`] in a slot
+/// of 5; the reference `####` in Warning ink, drawn as text in a slot of 4
+/// (unbounded, as the mark draws).
+#[derive(PartialEq)]
+struct SlotsView {
+    st: StateId<Slots>,
+    numeric: StyleId,
+    specs: &'static [Spec],
+}
+
+impl Component for SlotsView {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let (st, n) = (self.st, self.numeric);
+        ui.column(Flex::column().gap(4.0), |ui| {
+            for (key, spec) in (0..).zip(self.specs) {
+                let label = Label::of(Slots::text(st), n);
+                ui.keyed(key, |ui| {
+                    ui.add(match *spec {
+                        Spec::Chars(chars) => label.fixed_chars(chars),
+                        Spec::Like(template) => label.fixed_like(template),
+                    });
+                });
+            }
+            ui.add(Label::of(Slots::pct(st), n).fixed_chars(5));
+            // In a slot, so it draws unbounded, whole in a squeezed parent.
+            ui.add(
+                Label::text(Text::from("####"), n)
+                    .ink(Token::Warning)
+                    .fixed_chars(4),
+            );
+        });
+    }
+}
+
+/// A [`SlotsView`] window, after its first frame with the numeric table
+/// landed.
+struct SlotsWindow {
+    phases: Phases,
+    st: StateId<Slots>,
+    delta: FrameDelta,
+    /// Each spec's label, in order.
+    specs: Vec<NodeId>,
+    pct: NodeId,
+    /// The reference `####`, drawn as text.
+    mark: NodeId,
+    numeric: StyleId,
+}
+
+/// [`SlotsView`] on `fonts` in a window (every label's parent) `width`
+/// points wide at `scale`, its labels showing `text`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a test window's size in device pixels"
+)]
+fn slots_window(
+    fonts: &Arc<FontLibrary>,
+    width: u32,
+    scale: f32,
+    specs: &'static [Spec],
+    text: &'static str,
+) -> SlotsWindow {
+    let (cfg, numeric, _) = config_on(Arc::clone(fonts));
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    let px = |pt: u32| (pt as f32 * scale).round() as u32;
+    unrooted.set_viewport(px(width), px(400), scale);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Slots {
+            text: cx.local(Text::from(text)),
+            pct: cx.local(Pct(12)),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(SlotsView { st, numeric, specs }));
+    wait_for_numeric_on(fonts, &mut phases, numeric);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    delta.reset();
+    phases.frame(true, &mut delta);
+    SlotsWindow {
+        specs: nodes_of::<LabelBody<Lens<Slots, Local<Text>>>>(&phases),
+        pct: nodes_of::<LabelBody<Lens<Slots, Local<Pct>>>>(&phases)[0],
+        mark: nodes_of::<LabelBody<Text>>(&phases)[0],
+        numeric,
+        st,
+        phases,
+        delta,
+    }
+}
+
+impl SlotsWindow {
+    fn write(&mut self, write: impl FnOnce(&mut Slots, &mut Marks)) {
+        self.phases.lease().update(self.st, write);
+        let _ = step(&mut self.phases, &mut self.delta);
+    }
+
+    /// Show `text` in every spec's label.
+    fn show(&mut self, text: &'static str) {
+        self.write(|s, marks| {
+            let _ = s.text.set(marks, Text::from(text));
+        });
+    }
+
+    /// What `node` drew: `Some(n)`, `n` glyphs of its value, in its own ink;
+    /// `None`, the mark, glyph for glyph the reference `####` (cut to a
+    /// narrower slot).
+    fn drawn(&self, node: NodeId) -> Option<usize> {
+        let reference = keyed_glyphs(&self.phases, self.mark);
+        let drawn = keyed_glyphs(&self.phases, node);
+        if !drawn.is_empty() && drawn.iter().all(|g| g.1 == reference[0].1) {
+            assert!(reference.starts_with(&drawn), "the mark, glyph for glyph");
+            None
+        } else {
+            Some(drawn.len())
+        }
+    }
+
+    /// What each spec's label drew ([`Self::drawn`]).
+    fn verdicts(&self) -> Vec<Option<usize>> {
+        self.specs.iter().map(|&node| self.drawn(node)).collect()
+    }
+
+    /// `node`'s committed width, in points.
+    fn width(&self, node: NodeId) -> f32 {
+        self.phases.rect(node).expect("mounted")[2]
+    }
+}
+
+/// A slot's room is the widest of its zeros, its mark and its box, so a
+/// value narrower than the mark fits in a parent narrower than the slot: in
+/// a slot of 4 (zeros 32 px, the mark 40 px at 14 pt and 1x) `+12%` (37 px),
+/// `-12%` and `1.5%` draw, and in a slot of 3 (zeros 24 px, the mark 30 px)
+/// `12%` and `-5%` do, in a 30 pt parent at 1x and 2x, as in a wide one.
+/// The control: a value wider than the mark draws the mark (`%%%%` in 4,
+/// `%%%` in 3), and `%%%`, within the mark's 40 px, fits the slot of 4.
+#[test]
+fn a_value_narrower_than_its_slots_mark_draws_in_a_squeezed_parent() {
+    const SPECS: &[Spec] = &[Spec::Chars(4), Spec::Chars(3)];
+    for scale in [1.0, 2.0] {
+        for width in [800, 30] {
+            let mut w = slots_window(&library(), width, scale, SPECS, "+12%");
+            let at = format!("in a {width} pt parent at {scale}x");
+            for (text, verdicts) in [
+                ("+12%", [Some(4), None]),
+                ("-12%", [Some(4), None]),
+                ("1.5%", [Some(4), None]),
+                ("12%", [Some(3), Some(3)]),
+                ("-5%", [Some(3), Some(3)]),
+                ("%%%%", [None, None]),
+                ("%%%", [Some(3), None]),
+            ] {
+                w.show(text);
+                assert_eq!(w.verdicts(), verdicts, "{text} in 4 and 3, {at}");
+            }
+            assert_eq!(w.phases.recheck_paint(), []);
+        }
+    }
+}
+
+/// The verdict of a value that fills a slot sized by count depends on the
+/// scale: below 1.5x and up to 24 px figures snap to whole pixels, so at
+/// 14 pt `12.5%` (41 px) passes a slot of 5 (40 px) and `+0.42%` (49 px) a
+/// slot of 6 (48 px) at 1x, and both fit at 2x (MT-6 review M-5's rule:
+/// the mark, never a spill). A slot sized by a template holds the same
+/// values at both scales: `+0.42%` fits `fixed_like("+0.00%")` and `12.5%`
+/// fits `fixed_like("00.0%")`, whose Measure reserves the template's own
+/// width (49 and 41 px at 1x, one pixel more than the zeros of their
+/// length). The template's width is the limit: `+1234%`, as many
+/// characters as `+0.00%`, is wider and draws the mark, and so does a value
+/// longer than its template.
+#[test]
+fn a_slot_by_count_depends_on_the_scale_and_a_template_does_not() {
+    const SPECS: &[Spec] = &[
+        Spec::Chars(5),
+        Spec::Chars(6),
+        Spec::Like("+0.00%"),
+        Spec::Like("00.0%"),
+    ];
+    for scale in [1.0_f32, 2.0] {
+        let mut w = slots_window(&library(), 800, scale, SPECS, "1");
+        let at = format!("at {scale}x");
+        if scale == 1.0 {
+            let widths: Vec<f32> = w.specs.iter().map(|&node| w.width(node)).collect();
+            assert_eq!(widths, [40.0, 48.0, 49.0, 41.0], "the slots' widths {at}");
+        }
+        let one_x = scale < 1.5;
+        w.show("12.5%");
+        let fills_five = if one_x { None } else { Some(5) };
+        assert_eq!(
+            w.verdicts(),
+            [fills_five, Some(5), Some(5), Some(5)],
+            "12.5% {at}"
+        );
+        w.show("+0.42%");
+        let fills_six = if one_x { None } else { Some(6) };
+        assert_eq!(
+            w.verdicts(),
+            [None, fills_six, Some(6), None],
+            "+0.42% {at}"
+        );
+        w.show("+1234%");
+        assert_eq!(w.verdicts()[2], None, "+1234% in +0.00% {at}");
+        w.show("+10.00%");
+        assert_eq!(w.verdicts()[2], None, "+10.00% in +0.00% {at}");
+        w.show("-9.99%");
+        assert_eq!(w.verdicts()[2], Some(6), "-9.99% in +0.00% {at}");
+        assert_eq!(w.phases.recheck_paint(), []);
+    }
+}
+
+#[path = "../../kui-text/tests/support/otf.rs"]
+mod otf;
+
+/// A face without `0` (kui-text's planted face, `0` falling back to IBM
+/// Plex Sans beside it) keeps the width rule: its table places `+`, the
+/// other figures and `%`, but not `0`, so Measure shapes the slot's zeros
+/// (Plex's, 42 px for five at 14 pt and 1x), and the face's figures (9 px
+/// each) are wider. `+123%` (46 px) draws the mark in a slot of 5, never
+/// spilling into its neighbour, in a wide parent and a squeezed one; `+12%`
+/// (37 px) and `1234` draw their value, not the mark. (The planted face has
+/// no outlines, so its figures draw no glyph; the mark's `#` is Plex's.)
+#[test]
+fn a_face_without_zero_keeps_the_width_rule() {
+    let fonts = Arc::new(
+        FontLibrary::builder()
+            .system_fonts(SystemFonts::None)
+            .font_data(otf::with_rule(otf::Rule::MissingZero))
+            .font_data(kui_text::testing::PLEX_SANS)
+            .default_family(otf::RULE_FAMILY)
+            .build(),
+    );
+    const SPECS: &[Spec] = &[Spec::Chars(5)];
+    for width in [800, 6] {
+        let mut w = slots_window(&fonts, width, 1.0, SPECS, "+12%");
+        {
+            let engine = w.phases.text().expect("text");
+            let face = engine.numeric(w.numeric).expect("the table landed");
+            let mut out = [GlyphPlace::default(); 8];
+            assert!(face.place(b"0", 14.0, &mut out).is_none(), "no 0");
+            assert!(face.place(b"+123%", 14.0, &mut out).is_some(), "+123%");
+        }
+        let at = format!("in a {width} pt parent");
+        let marked = |w: &SlotsWindow| w.drawn(w.specs[0]).is_none();
+        assert!(!marked(&w), "+12% {at}: its value");
+        w.show("+123%");
+        assert!(marked(&w), "+123% {at}: the mark");
+        w.show("1234");
+        assert!(!marked(&w), "1234 {at}: its value");
+        assert_eq!(w.phases.recheck_paint(), []);
+    }
+}
+
+/// An app's own value drawn by `LabelSlot::paint_text` (one call) fits as
+/// KUI's own values do: by count, then by width, else the mark. In a slot
+/// of 5, `+12%` draws; `+123%`, five characters but wider than the slot,
+/// draws the mark, and so does `+12345%`, too long; in a wide parent and a
+/// squeezed one.
+#[test]
+fn an_apps_own_value_fits_its_slot_in_one_call() {
+    for width in [800, 6] {
+        let mut w = slots_window(&library(), width, 1.0, &[], "");
+        let at = format!("in a {width} pt parent");
+        assert_eq!(w.drawn(w.pct), Some(4), "+12% {at}");
+        for (pct, drawn) in [(123, None), (12_345, None), (-9, Some(3)), (99, Some(4))] {
+            w.write(|s, marks| {
+                let _ = s.pct.set(marks, Pct(pct));
+            });
+            assert_eq!(w.drawn(w.pct), drawn, "{pct}% {at}");
+        }
+        assert_eq!(w.phases.recheck_paint(), []);
+    }
 }
 
 /// A slot change is a props change: the slotted labels measure again (to
