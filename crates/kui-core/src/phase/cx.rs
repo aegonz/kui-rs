@@ -2194,8 +2194,8 @@ impl PaintCx<'_> {
     /// node's box plays no part, so a node that draws several slots passes
     /// each its own room. The room comes back from points to whole device
     /// pixels (rounded, as the table's widths are whole pixels), so a room
-    /// Measure made from a placement holds that placement. A negative room
-    /// is `0`.
+    /// Measure made from a placement holds that placement. A negative or NaN
+    /// room is `0`.
     ///
     /// # Panics
     ///

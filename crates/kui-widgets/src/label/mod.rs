@@ -1083,6 +1083,11 @@ impl<Source> Label<Source> {
     /// length, which this sets, with the glyph reserve; an empty template
     /// is no slot.
     ///
+    /// The width rule is the numeric table's: a value with a character the
+    /// table does not place (`$`, a letter) is shaped and fits by count
+    /// alone, as in [`Self::fixed_chars`], and a template with one is
+    /// measured shaped.
+    ///
     /// # Panics
     ///
     /// When `template` is not ASCII or is longer than [`MAX_NUM_BYTES`]
@@ -1148,7 +1153,8 @@ impl<Source: LabelSource> Widget for Label<Source> {
 ///
 /// It keeps the width its Measure reserved for a slot, in points, for
 /// Paint's fit ([`LabelSlot::room`]): it depends only on the slot, the
-/// style and the scale, and Measure runs again when one of them changes.
+/// style, the scale and whether the style's numeric table has landed, and
+/// Measure runs again when one of them changes.
 pub struct LabelBody<Source = Text>(PhantomData<fn() -> Source>, Cell<f32>);
 
 impl<Source: LabelSource> Body for LabelBody<Source> {

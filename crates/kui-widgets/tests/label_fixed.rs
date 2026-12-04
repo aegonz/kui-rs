@@ -13,7 +13,7 @@ use std::sync::{Arc, Barrier, OnceLock};
 use kui_counters::alloc::{Counting, Snapshot};
 
 use kui_core::cells::Local;
-use kui_core::layout::{Align2, Flex};
+use kui_core::layout::{Align2, Cross, Flex};
 use kui_core::node::NodeId;
 use kui_core::numeric::{Fixed, Num, NumBuf};
 use kui_core::phase::{
@@ -946,12 +946,19 @@ struct SlotsView {
     st: StateId<Slots>,
     numeric: StyleId,
     specs: &'static [Spec],
+    /// Every label as wide as the window.
+    stretch: bool,
 }
 
 impl Component for SlotsView {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let (st, n) = (self.st, self.numeric);
-        ui.column(Flex::column().gap(4.0), |ui| {
+        let cross = if self.stretch {
+            Cross::Stretch
+        } else {
+            Cross::Start
+        };
+        ui.column(Flex::column().gap(4.0).cross(cross), |ui| {
             for (key, spec) in (0..).zip(self.specs) {
                 let label = Label::of(Slots::text(st), n);
                 ui.keyed(key, |ui| {
@@ -987,7 +994,8 @@ struct SlotsWindow {
 }
 
 /// [`SlotsView`] on `fonts` in a window (every label's parent) `width`
-/// points wide at `scale`, its labels showing `text`.
+/// points wide at `scale`, its labels showing `text`, each as wide as the
+/// window when `stretch`.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -999,6 +1007,7 @@ fn slots_window(
     scale: f32,
     specs: &'static [Spec],
     text: &'static str,
+    stretch: bool,
 ) -> SlotsWindow {
     let (cfg, numeric, _) = config_on(Arc::clone(fonts));
     let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
@@ -1013,7 +1022,12 @@ fn slots_window(
         });
         (themes, st)
     };
-    let mut phases = unrooted.root(themes.root(SlotsView { st, numeric, specs }));
+    let mut phases = unrooted.root(themes.root(SlotsView {
+        st,
+        numeric,
+        specs,
+        stretch,
+    }));
     wait_for_numeric_on(fonts, &mut phases, numeric);
     let mut delta = FrameDelta::with_capacity(CAP);
     delta.reset();
@@ -1079,7 +1093,7 @@ fn a_value_narrower_than_its_slots_mark_draws_in_a_squeezed_parent() {
     const SPECS: &[Spec] = &[Spec::Chars(4), Spec::Chars(3)];
     for scale in [1.0, 2.0] {
         for width in [800, 30] {
-            let mut w = slots_window(&library(), width, scale, SPECS, "+12%");
+            let mut w = slots_window(&library(), width, scale, SPECS, "+12%", false);
             let at = format!("in a {width} pt parent at {scale}x");
             for (text, verdicts) in [
                 ("+12%", [Some(4), None]),
@@ -1101,14 +1115,14 @@ fn a_value_narrower_than_its_slots_mark_draws_in_a_squeezed_parent() {
 /// The verdict of a value that fills a slot sized by count depends on the
 /// scale: below 1.5x and up to 24 px figures snap to whole pixels, so at
 /// 14 pt `12.5%` (41 px) passes a slot of 5 (40 px) and `+0.42%` (49 px) a
-/// slot of 6 (48 px) at 1x, and both fit at 2x (MT-6 review M-5's rule:
-/// the mark, never a spill). A slot sized by a template holds the same
-/// values at both scales: `+0.42%` fits `fixed_like("+0.00%")` and `12.5%`
-/// fits `fixed_like("00.0%")`, whose Measure reserves the template's own
-/// width (49 and 41 px at 1x, one pixel more than the zeros of their
-/// length). The template's width is the limit: `+1234%`, as many
-/// characters as `+0.00%`, is wider and draws the mark, and so does a value
-/// longer than its template.
+/// slot of 6 (48 px) at 1x, and both fit at 1.75x and 2x (the rule: the
+/// mark, never a spill). A slot sized by a template holds the same values
+/// at every scale: `+0.42%` fits `fixed_like("+0.00%")` and `12.5%` fits
+/// `fixed_like("00.0%")`, whose Measure reserves the template's own width
+/// (49 and 41 px at 1x, one pixel more than the zeros of their length).
+/// The template's width is the limit: `+1234%`, as many characters as
+/// `+0.00%`, is wider and draws the mark, and so does a value longer than
+/// its template. Each verdict holds in a wide parent and a squeezed one.
 #[test]
 fn a_slot_by_count_depends_on_the_scale_and_a_template_does_not() {
     const SPECS: &[Spec] = &[
@@ -1117,10 +1131,13 @@ fn a_slot_by_count_depends_on_the_scale_and_a_template_does_not() {
         Spec::Like("+0.00%"),
         Spec::Like("00.0%"),
     ];
-    for scale in [1.0_f32, 2.0] {
-        let mut w = slots_window(&library(), 800, scale, SPECS, "1");
-        let at = format!("at {scale}x");
-        if scale == 1.0 {
+    for (scale, width) in [1.0_f32, 1.75, 2.0]
+        .into_iter()
+        .flat_map(|scale| [(scale, 800), (scale, 6)])
+    {
+        let mut w = slots_window(&library(), width, scale, SPECS, "1", false);
+        let at = format!("at {scale}x in a {width} pt parent");
+        if scale == 1.0 && width == 800 {
             let widths: Vec<f32> = w.specs.iter().map(|&node| w.width(node)).collect();
             assert_eq!(widths, [40.0, 48.0, 49.0, 41.0], "the slots' widths {at}");
         }
@@ -1172,7 +1189,7 @@ fn a_face_without_zero_keeps_the_width_rule() {
     );
     const SPECS: &[Spec] = &[Spec::Chars(5)];
     for width in [800, 6] {
-        let mut w = slots_window(&fonts, width, 1.0, SPECS, "+12%");
+        let mut w = slots_window(&fonts, width, 1.0, SPECS, "+12%", false);
         {
             let engine = w.phases.text().expect("text");
             let face = engine.numeric(w.numeric).expect("the table landed");
@@ -1181,12 +1198,13 @@ fn a_face_without_zero_keeps_the_width_rule() {
             assert!(face.place(b"+123%", 14.0, &mut out).is_some(), "+123%");
         }
         let at = format!("in a {width} pt parent");
-        let marked = |w: &SlotsWindow| w.drawn(w.specs[0]).is_none();
-        assert!(!marked(&w), "+12% {at}: its value");
+        // `Some(0)`: the value, whose outline-less figures draw no glyph;
+        // `None`: the mark.
+        assert_eq!(w.drawn(w.specs[0]), Some(0), "+12% {at}: its value");
         w.show("+123%");
-        assert!(marked(&w), "+123% {at}: the mark");
+        assert_eq!(w.drawn(w.specs[0]), None, "+123% {at}: the mark");
         w.show("1234");
-        assert!(!marked(&w), "1234 {at}: its value");
+        assert_eq!(w.drawn(w.specs[0]), Some(0), "1234 {at}: its value");
         assert_eq!(w.phases.recheck_paint(), []);
     }
 }
@@ -1199,7 +1217,7 @@ fn a_face_without_zero_keeps_the_width_rule() {
 #[test]
 fn an_apps_own_value_fits_its_slot_in_one_call() {
     for width in [800, 6] {
-        let mut w = slots_window(&library(), width, 1.0, &[], "");
+        let mut w = slots_window(&library(), width, 1.0, &[], "", false);
         let at = format!("in a {width} pt parent");
         assert_eq!(w.drawn(w.pct), Some(4), "+12% {at}");
         for (pct, drawn) in [(123, None), (12_345, None), (-9, Some(3)), (99, Some(4))] {
@@ -1210,6 +1228,150 @@ fn an_apps_own_value_fits_its_slot_in_one_call() {
         }
         assert_eq!(w.phases.recheck_paint(), []);
     }
+}
+
+/// A label stretched wider than its slot fits a value to its box: the box is
+/// part of the slot's room. `+123%` (45 px at 14 pt and 1x), wider than a
+/// slot of 5 (40 px), draws whole in a label 800 points wide.
+#[test]
+fn a_stretched_box_is_part_of_the_room() {
+    const SPECS: &[Spec] = &[Spec::Chars(5)];
+    let mut w = slots_window(&library(), 800, 1.0, SPECS, "+123%", true);
+    assert_eq!(w.width(w.specs[0]), 800.0, "stretched");
+    assert_eq!(w.verdicts(), [Some(5)], "+123% in a stretched slot of 5");
+    assert_eq!(w.phases.recheck_paint(), []);
+}
+
+/// `fixed_like` sets the count to the template's length and the glyph
+/// reserve with it; a later `fixed_chars` clears the template.
+#[test]
+fn fixed_chars_after_fixed_like_clears_the_template() {
+    let style = DeclaredStyles::new().declare(&TextStyle::default());
+    let like = Label::text("1", style).fixed_like("+0.00%");
+    assert_eq!(
+        (like.fixed_chars, like.template, like.reserve_glyphs),
+        (6, "+0.00%", 6)
+    );
+    let chars = like.fixed_chars(5);
+    assert_eq!((chars.fixed_chars, chars.template), (5, ""));
+}
+
+/// A template is ASCII: a `Num` holds its text.
+#[test]
+#[should_panic(expected = "a slot's template is ASCII")]
+fn a_template_that_is_not_ascii_panics() {
+    let style = DeclaredStyles::new().declare(&TextStyle::default());
+    let _ = Label::text("1", style).fixed_like("€0.00");
+}
+
+kui_core::state! {
+    struct Fresh {
+        text: Local<Text>,
+        /// The label's slot: `fixed_like("00.0%")`, else `fixed_chars(5)`.
+        like: Local<bool>,
+    }
+}
+
+/// One slotted label, its slot read from [`Fresh`]; the reference `####`.
+#[derive(PartialEq)]
+struct FreshView {
+    st: StateId<Fresh>,
+    numeric: StyleId,
+}
+
+impl Component for FreshView {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let (st, n) = (self.st, self.numeric);
+        let like = *rd.local(&rd.state(st).like);
+        let label = Label::of(Fresh::text(st), n);
+        ui.column(Flex::column().gap(4.0), |ui| {
+            ui.add(if like {
+                label.fixed_like("00.0%")
+            } else {
+                label.fixed_chars(5)
+            });
+            ui.add(
+                Label::text(Text::from("####"), n)
+                    .ink(Token::Warning)
+                    .fixed_chars(4),
+            );
+        });
+    }
+}
+
+/// The room a label keeps from its Measure is the one its last Measure
+/// reserved, never an older, wider one: `12.5%` (41 px at 14 pt and 1x) in
+/// a slot of 5 in a 6 pt parent, in three steps, each drawing the value
+/// with a wider room and then the mark with the 40 px one. (i) Drawn before
+/// its table lands, the zeros are shaped (42 px) and the value fits by
+/// count; the landing measures again, to the placed zeros. (ii) At 2x the
+/// slot is 42 pt (84 px) and the value (84 px) fits; back at 1x it does not.
+/// (iii) Rebound to `fixed_like("00.0%")` (41 px) it fits; rebound to
+/// `fixed_chars(5)` it does not. The table's worker is held on a barrier
+/// until the first frame ran, on a font library of this test's own.
+#[test]
+fn a_kept_room_is_the_last_measures() {
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let barrier = Arc::new(Barrier::new(2));
+    kui_text::testing::hold_numeric_proof(&fonts, Some(Arc::clone(&barrier)));
+    let (cfg, numeric, _) = config_on(Arc::clone(&fonts));
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(6, 400, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Fresh {
+            text: cx.local(Text::from("12.5%")),
+            like: cx.local(false),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(FreshView { st, numeric }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    delta.reset();
+    phases.frame(true, &mut delta);
+    let label = nodes_of::<LabelBody<Lens<Fresh, Local<Text>>>>(&phases)[0];
+    let mark = nodes_of::<LabelBody<Text>>(&phases)[0];
+    // `Some(n)`: the value's `n` glyphs; `None`: the mark.
+    let drawn = |phases: &Phases| {
+        let reference = keyed_glyphs(phases, mark);
+        let drawn = keyed_glyphs(phases, label);
+        (drawn != reference).then_some(drawn.len())
+    };
+    let mut verdicts = vec![("shaped", drawn(&phases))];
+    barrier.wait();
+    kui_text::testing::hold_numeric_proof(&fonts, None);
+    wait_for_numeric_on(&fonts, &mut phases, numeric);
+    let _ = step(&mut phases, &mut delta);
+    verdicts.push(("landed", drawn(&phases)));
+    phases.set_viewport(12, 800, 2.0);
+    let _ = step(&mut phases, &mut delta);
+    verdicts.push(("2x", drawn(&phases)));
+    phases.set_viewport(6, 400, 1.0);
+    let _ = step(&mut phases, &mut delta);
+    verdicts.push(("1x again", drawn(&phases)));
+    for (like, what) in [
+        (true, "fixed_like(\"00.0%\")"),
+        (false, "fixed_chars(5) again"),
+    ] {
+        phases.lease().update(st, |f, marks| {
+            let _ = f.like.set(marks, like);
+        });
+        let _ = step(&mut phases, &mut delta);
+        verdicts.push((what, drawn(&phases)));
+    }
+    assert_eq!(
+        verdicts,
+        [
+            ("shaped", Some(5)),
+            ("landed", None),
+            ("2x", Some(5)),
+            ("1x again", None),
+            ("fixed_like(\"00.0%\")", Some(5)),
+            ("fixed_chars(5) again", None),
+        ]
+    );
+    assert_eq!(phases.recheck_paint(), []);
 }
 
 /// A slot change is a props change: the slotted labels measure again (to
