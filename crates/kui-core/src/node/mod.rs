@@ -169,7 +169,9 @@ pub struct NodeFlags(u32);
 impl NodeFlags {
     /// No flag.
     pub const NONE: Self = Self(0);
-    /// The node can take keyboard focus; focus traversal stops on it.
+    /// The node can take keyboard focus; focus traversal stops on it while
+    /// it is laid out with area or awaits its first layout, not while it is
+    /// hidden (a parent's run did not measure it).
     pub const FOCUSABLE: Self = Self(1);
     /// The node handles key events that bubble through it from the
     /// focused node, and hears each key first while it holds the pointer's

@@ -652,8 +652,9 @@ pub(crate) const BUILDS_PER_FRAME: u8 = 2;
 /// first time, and again while Measure requests Builds.
 pub const MAX_ROUNDS: u8 = 8;
 
-/// When a node last built: the frame's number (0: never), the round, and
-/// its entry in that frame, from 1; and its Measure's ask, in the stamp's
+/// When a node last built: the frame's number (0: never since its mount),
+/// the round, and its entry in that frame, from 1; and its Measure's ask
+/// and whether it built before the frame count wrapped, in the stamp's
 /// padding. Kept beside the node's layout entry
 /// ([`measure::Dry::built`]), where Measure's
 /// [`MeasureCx::request_build`] reads it.
@@ -664,6 +665,9 @@ pub(crate) struct Built {
     pub(crate) entry: u8,
     /// Its ask, while listed or retried this frame.
     pub(crate) ask: Ask,
+    /// It built before the frame count last wrapped, which forgot its
+    /// stamp ([`Self::since_mount`]).
+    wrapped: bool,
 }
 
 impl Built {
@@ -672,9 +676,21 @@ impl Built {
         if self.frame == frame { self.entry } else { 0 }
     }
 
+    /// Whether it has built since its mount, which resets the stamp. A
+    /// mount marks the node's Build, and a frame builds before it
+    /// measures, so this is whether a frame has laid it out, or passed it
+    /// over (its parent's run did not measure it): input reads it to tell
+    /// a node awaiting its first layout from a hidden one (see
+    /// `dispatch`'s module doc). The frame is never 0 once built: the
+    /// count skips 0 when it wraps.
+    pub(crate) const fn since_mount(&self) -> bool {
+        self.frame != 0 || self.wrapped
+    }
+
     /// Forget the frame's stamp (the frame count wrapped), keeping the
-    /// ask, which counts rounds.
+    /// ask, which counts rounds, and whether it built since its mount.
     pub(crate) const fn forget_frames(&mut self) {
+        self.wrapped |= self.frame != 0;
         self.frame = 0;
         self.round = 0;
         self.entry = 0;
@@ -4459,10 +4475,13 @@ impl Lease<'_> {
     /// hover re-test, before any input not yet dispatched, input that
     /// arrived before the ask included. The last ask before it lands wins.
     /// A node that is not [`NodeFlags::FOCUSABLE`] or not mounted by then
-    /// changes nothing, and a focus event's handler cannot ask. It asks for
-    /// no frame: the focus handlers' writes do. The focus it moves is the
-    /// program's ([`crate::input::FocusCause::Program`]), from a handler or
-    /// outside one.
+    /// changes nothing, nor does a hidden one (a parent's run did not
+    /// measure it) unless a frame is wanted, which may show it: then it
+    /// lands on trust, and the hover re-test after that frame moves it on
+    /// if the node is still hidden. A focus event's handler cannot ask. It
+    /// asks for no frame: the focus handlers' writes do. The focus it moves
+    /// is the program's ([`crate::input::FocusCause::Program`]), from a
+    /// handler or outside one.
     pub fn focus(&mut self, to: Option<NodeId>) {
         self.phases.ask_focus(to);
     }

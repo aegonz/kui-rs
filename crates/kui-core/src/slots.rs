@@ -398,6 +398,9 @@ impl<'a> Preorder<'a> {
 impl Iterator for Preorder<'_> {
     type Item = NodeId;
 
+    // A hint: one step of a scan over every node (Tab's, F-619), which
+    // the optimiser stopped inlining once the walk had one more caller.
+    #[inline]
     fn next(&mut self) -> Option<NodeId> {
         let current = self.next;
         if current == NIL {

@@ -1180,6 +1180,239 @@ fn tab_stops_at_a_node_not_laid_out_yet() {
     assert_eq!(w.phases.focused(), Some(ok));
 }
 
+/// A node its parent hides (the parent's run does not measure it, as a
+/// tab pane does) is no Tab stop, both ways, and neither is a node mounted
+/// under it since the last frame, though that one awaits its first layout;
+/// shown again, both are stops. Focused when hidden, with no ancestor that
+/// takes the focus, it falls to none (F-619).
+#[test]
+fn tab_passes_a_hidden_node() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let fa = w.add(root, "fa", [0.0, 0.0, 100.0, 20.0], field());
+    let pane = w.add(root, "pane", [0.0, 30.0, 200.0, 100.0], PLAIN);
+    let inner = w.add(pane, "inner", [0.0, 0.0, 100.0, 20.0], field());
+    let fb = w.add(root, "fb", [0.0, 140.0, 100.0, 20.0], field());
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(inner), "shown, it is a stop");
+    w.hide(pane, 0, true);
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.focused(), None, "no ancestor takes it");
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fa));
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fb), "hidden, Tab passes it");
+    press(&mut w, TAB, Modifiers::SHIFT);
+    assert_eq!(w.phases.focused(), Some(fa), "and Shift-Tab does");
+    let late = w.add(inner, "late", [0.0, 0.0, 50.0, 20.0], field());
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fb), "nor a node new under it");
+    w.hide(pane, 0, false);
+    w.frame();
+    w.phases.rehover(w.now);
+    press(&mut w, TAB, Modifiers::SHIFT);
+    assert_eq!(w.phases.focused(), Some(late), "shown again");
+    press(&mut w, TAB, Modifiers::SHIFT);
+    assert_eq!(w.phases.focused(), Some(inner));
+}
+
+/// Tab's first stop with no focus, and its wrap past the last stop, pass
+/// hidden nodes too, both ways, and so do nodes mounted two levels under a
+/// hidden one since the last frame (F-619).
+#[test]
+fn tab_starts_and_wraps_past_hidden_nodes() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let front = w.add(root, "front", [0.0, 0.0, 200.0, 40.0], PLAIN);
+    let first = w.add(front, "first", [0.0, 0.0, 100.0, 20.0], field());
+    let fa = w.add(root, "fa", [0.0, 50.0, 100.0, 20.0], field());
+    let fb = w.add(root, "fb", [0.0, 80.0, 100.0, 20.0], field());
+    let back = w.add(root, "back", [0.0, 110.0, 200.0, 40.0], PLAIN);
+    w.add(back, "last", [0.0, 0.0, 100.0, 20.0], field());
+    w.hide(front, 0, true);
+    w.hide(back, 0, true);
+    w.frame();
+    w.phases.rehover(w.now);
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fa), "the first stop shown");
+    w.phases.lease().focus(None);
+    press(&mut w, TAB, Modifiers::SHIFT);
+    assert_eq!(w.phases.focused(), Some(fb), "the last stop shown");
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fa), "Tab wraps past both");
+    press(&mut w, TAB, Modifiers::SHIFT);
+    assert_eq!(w.phases.focused(), Some(fb), "and Shift-Tab does");
+    let group = w.add(first, "group", [0.0, 0.0, 100.0, 20.0], PLAIN);
+    w.add(group, "deep", [0.0, 0.0, 50.0, 20.0], field());
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fa), "nor a node two levels new");
+}
+
+/// A hidden node stays hidden across the frame count's wrap, which forgets
+/// every Build stamp: Tab still passes it, and shown again it is a stop.
+#[test]
+fn a_hidden_node_stays_hidden_across_the_frame_counts_wrap() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let fa = w.add(root, "fa", [0.0, 0.0, 100.0, 20.0], field());
+    let pane = w.add(root, "pane", [0.0, 30.0, 200.0, 100.0], PLAIN);
+    let inner = w.add(pane, "inner", [0.0, 0.0, 100.0, 20.0], field());
+    let fb = w.add(root, "fb", [0.0, 140.0, 100.0, 20.0], field());
+    w.frame();
+    w.hide(pane, 0, true);
+    w.frame();
+    w.phases.number = u32::MAX;
+    w.frame();
+    assert_eq!(w.phases.number, 1, "the count wrapped");
+    click(&mut w, 10.0, 10.0);
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fb), "still hidden");
+    w.hide(pane, 0, false);
+    w.frame();
+    w.phases.lease().focus(Some(fa));
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(inner), "shown again");
+}
+
+/// A focused node its parent hides keeps the focus no longer: at the hover
+/// re-test after the frame that hid it, the focus falls to the deepest
+/// `FOCUSABLE` ancestor that is not hidden (a hidden one is passed), as on
+/// an unmount, and the keys go there; a re-test skipped after that frame
+/// is made up at the next. A focus asked for a hidden node is refused
+/// while no frame is wanted, and lands on trust while one is: kept when
+/// that frame shows the node, a re-test before it included, and taken
+/// back after it when it does not. A node focused while it awaits its
+/// first layout, which that layout then passes over, falls back at the
+/// re-test after it, a re-test before it included (F-619).
+#[test]
+fn a_hidden_focus_falls_to_the_deepest_shown_focusable_ancestor() {
+    let mut w = Win::new();
+    let root = w.root();
+    let card = w.add(
+        root,
+        "card",
+        [0.0, 0.0, 500.0, 500.0],
+        how(FOCUSABLE | KEYS, false),
+    );
+    let pane = w.add(
+        card,
+        "pane",
+        [0.0, 0.0, 300.0, 300.0],
+        how(FOCUSABLE, false),
+    );
+    let group = w.add(pane, "group", [10.0, 10.0, 200.0, 200.0], PLAIN);
+    let inner = w.add(group, "field", [10.0, 10.0, 100.0, 30.0], field());
+    w.frame();
+    click(&mut w, 25.0, 25.0);
+    assert_eq!(w.phases.focused(), Some(inner));
+    w.phases.rehover(w.now);
+    w.take();
+    w.hide(card, 0, true);
+    w.frame();
+    assert_eq!(w.phases.focused(), Some(inner), "until the re-test");
+    // No re-test after the hiding frame: the next one makes it up.
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(
+        Win::only(&w.take(), "gained"),
+        ["card gained Program hidden @0 0"]
+    );
+    assert_eq!(w.phases.focused(), Some(card));
+    assert_eq!(
+        press(&mut w, Key::Character('x'), Modifiers::NONE),
+        [r#"card key Character('x') "x" @0 0"#]
+    );
+    w.phases.lease().focus(Some(inner));
+    assert!(w.send(&[]).is_empty(), "no frame is wanted: no focus");
+    assert_eq!(w.phases.focused(), Some(card));
+    // Shown and asked for in one go, as a tab shows its page and focuses
+    // its field: the focus lands on trust, and stays. A frame with no
+    // re-test after it first, so the re-test before the next frame runs.
+    w.hide(card, 1, true);
+    w.frame();
+    w.hide(card, 0, false);
+    w.phases.lease().focus(Some(inner));
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(inner), "on trust");
+    w.phases.rehover(w.now);
+    assert_eq!(
+        w.phases.focused(),
+        Some(inner),
+        "a re-test before the frame"
+    );
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.focused(), Some(inner), "the frame showed it");
+    // The trust is spent once shown: a hide in a frame whose count has the
+    // grant's low byte (256 frames on) moves the focus as any other.
+    w.phases.number += 254;
+    // Asked for while a frame is wanted that does not show it.
+    w.hide(card, 0, true);
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.focused(), Some(card));
+    w.hide(card, 1, true);
+    w.phases.lease().focus(Some(inner));
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(inner), "on trust");
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.focused(), Some(card), "still hidden: taken back");
+    w.take();
+    // A node mounted where the card does not measure it, and focused at
+    // once: it awaits its first layout, so the focus lands, and stays at a
+    // re-test before the frame; the frame passes it over.
+    w.hide(card, 1, true);
+    w.frame();
+    let late = w.add(card, "late", [0.0, 400.0, 100.0, 30.0], field());
+    w.phases.lease().focus(Some(late));
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(late));
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.focused(), Some(late), "it awaits its first layout");
+    w.frame();
+    w.phases.rehover(w.now);
+    // Shown with a ring: the last input that tells was a key press.
+    assert_eq!(
+        Win::only(&w.take(), "gained"),
+        ["card gained Program visible @0 0"]
+    );
+    assert_eq!(w.phases.focused(), Some(card));
+}
+
+/// An ask for the node that has the focus, once a frame hid it, takes no
+/// trust: the re-test owed to that frame moves the focus on (F-619).
+#[test]
+fn an_ask_for_the_hidden_focus_itself_takes_no_trust() {
+    let mut w = Win::new();
+    let root = w.root();
+    let card = w.add(
+        root,
+        "card",
+        [0.0, 0.0, 500.0, 500.0],
+        how(FOCUSABLE | KEYS, false),
+    );
+    let inner = w.add(card, "field", [10.0, 10.0, 100.0, 30.0], field());
+    w.frame();
+    click(&mut w, 25.0, 25.0);
+    assert_eq!(w.phases.focused(), Some(inner));
+    w.phases.rehover(w.now);
+    w.hide(card, 0, true);
+    w.frame();
+    // A frame is wanted, and the ask lands before the re-test owed.
+    w.hide(card, 1, true);
+    w.phases.lease().focus(Some(inner));
+    w.send(&[]);
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.focused(), Some(card));
+}
+
 /// A program's move follows the last input that tells, not the focus it
 /// moves from: after Tab, a list's arrow key that moves the focus through
 /// its lease shows the ring; after a click on nothing focusable, a move
