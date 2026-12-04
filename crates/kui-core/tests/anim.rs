@@ -1926,6 +1926,157 @@ fn a_loop_hidden_by_its_parents_measure_requests_zero_frames_until_shown() {
     );
 }
 
+/// A gate with one animated leaf under it, laid out (F-622).
+fn gated_leaf(phases: &mut Phases, runs: &Arc<AtomicUsize>) -> (NodeId, NodeId) {
+    let mut lease = phases.lease();
+    let root = lease.root();
+    let gate = lease
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(78)),
+            GateBody { show: true },
+        )
+        .unwrap();
+    let child = lease
+        .mount(
+            Some(gate),
+            At::End,
+            anim_spec(1),
+            FixedBoxBody {
+                inner: AnimRowBody::new(Arc::clone(runs)),
+                size: Size::new(80.0, 32.0),
+            },
+        )
+        .unwrap();
+    (gate, child)
+}
+
+fn opacity_of(phases: &mut Phases, child: NodeId) -> f32 {
+    phases
+        .lease()
+        .body_mut::<FixedBoxBody>(child)
+        .expect("a leaf")
+        .inner
+        .last_opacity
+}
+
+/// F-622: a one-shot in flight on a node its parent stops measuring asks
+/// for no frame and has no deadline (idle renders nothing). Shown again in
+/// flight, it goes on at its time, never from its start; shown after its
+/// end, it lands on its end value and retires.
+#[test]
+fn a_oneshot_hidden_by_its_parents_measure_asks_no_frame_and_goes_on_at_its_time() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (gate, child) = gated_leaf(&mut phases, &runs);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+
+    let ms = |n: u64| Duration::from_millis(n);
+    let t0 = Instant::now();
+    assert!(phases.lease().retarget_track(
+        child,
+        0,
+        Activity::Decorative,
+        0.0,
+        1.0,
+        ms(400),
+        Curve::Linear,
+    ));
+    delta.reset();
+    phases.frame_sampled(false, t0, &mut delta);
+    let t1 = t0 + ms(50);
+    assert!(phases.wants_frame_at(t1), "shown: the one-shot runs");
+    delta.reset();
+    phases.frame_sampled(false, t1, &mut delta);
+
+    show_gate(&mut phases, gate, false);
+    let t2 = t1 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t2, &mut delta);
+    let later = t2 + ms(50);
+    assert!(!phases.wants_frame_at(later), "hidden: no frame");
+    assert_eq!(
+        phases.next_anim_deadline(later),
+        None,
+        "hidden: no deadline"
+    );
+    assert_eq!(phases.active_animations(), 1, "hidden: kept, not retired");
+
+    // Shown in flight: its value at that time, not its start's.
+    show_gate(&mut phases, gate, true);
+    let t3 = t0 + ms(200);
+    delta.reset();
+    phases.frame_sampled(false, t3, &mut delta);
+    let shown = opacity_of(&mut phases, child);
+    assert!(
+        (0.45..0.6).contains(&shown),
+        "shown again at 200 of 400 ms: {shown}, not replayed from 0"
+    );
+    assert!(phases.wants_frame_at(t3 + ms(16)), "shown again: it runs");
+
+    // Hidden past its end: no frame; shown, it lands on its end and retires.
+    show_gate(&mut phases, gate, false);
+    let t4 = t3 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t4, &mut delta);
+    assert!(!phases.wants_frame_at(t0 + ms(1_000)), "hidden: no frame");
+    assert_eq!(phases.next_anim_deadline(t0 + ms(1_000)), None);
+    show_gate(&mut phases, gate, true);
+    let t5 = t0 + ms(2_000);
+    delta.reset();
+    phases.frame_sampled(false, t5, &mut delta);
+    assert!(
+        (opacity_of(&mut phases, child) - 1.0).abs() < f32::EPSILON,
+        "ended: its end value"
+    );
+    assert_eq!(phases.active_animations(), 0, "ended: retired");
+    assert!(!phases.wants_frame_at(t5 + ms(16)), "ended: idle");
+}
+
+/// F-622: a one-shot staged on a node already hidden asks for no frame,
+/// and shown later it lands on its end value: it never plays late (as one
+/// staged under a cover, review S3).
+#[test]
+fn a_oneshot_staged_on_a_hidden_node_asks_no_frame_and_never_plays_late() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (gate, child) = gated_leaf(&mut phases, &runs);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let ms = |n: u64| Duration::from_millis(n);
+    let t0 = Instant::now();
+    show_gate(&mut phases, gate, false);
+    delta.reset();
+    phases.frame_sampled(false, t0, &mut delta);
+
+    assert!(phases.lease().retarget_track(
+        child,
+        0,
+        Activity::Decorative,
+        0.0,
+        1.0,
+        ms(400),
+        Curve::Linear,
+    ));
+    let t1 = t0 + ms(16);
+    assert!(!phases.wants_frame_at(t1), "staged while hidden: no frame");
+    assert_eq!(phases.next_anim_deadline(t1), None, "staged while hidden");
+
+    show_gate(&mut phases, gate, true);
+    let t2 = t0 + ms(100);
+    delta.reset();
+    phases.frame_sampled(false, t2, &mut delta);
+    assert!(
+        (opacity_of(&mut phases, child) - 1.0).abs() < f32::EPSILON,
+        "shown: its end value, not a late play"
+    );
+    assert_eq!(phases.active_animations(), 0, "shown: retired");
+}
+
 #[test]
 fn idle_timeout_deadline_surfaced_for_slow_or_static_loop() {
     let mut phases = Phases::new(Config::default(), || {}, ());

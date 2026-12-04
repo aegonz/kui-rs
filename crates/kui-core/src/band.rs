@@ -103,8 +103,10 @@ struct BandEntry {
     /// `true` until this looping entry has been observed on its first frame
     /// after registration or un-occlusion.
     needs_initial: bool,
-    /// `true` while `owner` is scrolled or clipped out of view (`N6`: culled
-    /// loops request zero frames and are omitted from the published band).
+    /// A loop: `true` while `owner` is scrolled or clipped out of view
+    /// (`N6`: culled loops request zero frames and are omitted from the
+    /// published band). A finite one-shot: `true` while `owner` is hidden by
+    /// an ancestor's Measure (F-622: no frame, not published).
     culled: bool,
     rec: EmitterRec,
 }
@@ -164,6 +166,8 @@ pub(crate) struct BandTable {
     ambient_count: usize,
     /// Number of non-culled looping emitters currently in view (`N6`).
     visible_ambient_count: usize,
+    /// Finite one-shots whose owner is hidden (F-622).
+    hidden_oneshots: usize,
     live_particles: u32,
     next_seq: u64,
     evicted_oneshots: u64,
@@ -200,6 +204,7 @@ impl BandTable {
             entries: Vec::with_capacity(MAX_WINDOW_EMITTERS),
             ambient_count: 0,
             visible_ambient_count: 0,
+            hidden_oneshots: 0,
             live_particles: 0,
             next_seq: 0,
             evicted_oneshots: 0,
@@ -257,6 +262,19 @@ impl BandTable {
     #[inline]
     pub(crate) const fn has_oneshots(&self) -> bool {
         self.entries.len() > self.ambient_count
+    }
+
+    /// Whether a finite one-shot is live on a shown owner (F-622): only
+    /// those ask for frames and are published.
+    #[inline]
+    const fn has_shown_oneshots(&self) -> bool {
+        self.entries.len() > self.ambient_count + self.hidden_oneshots
+    }
+
+    /// Whether a play waits for its first publish (and its stamp).
+    #[inline]
+    pub(crate) const fn has_unstamped(&self) -> bool {
+        self.has_unstamped
     }
 
     #[inline]
@@ -334,9 +352,11 @@ impl BandTable {
         let mut earliest_end = u64::MAX;
         let mut has_unstamped = false;
         let mut visible_ambient = 0usize;
+        let mut hidden_oneshots = 0usize;
         let mut earliest_due: Option<Instant> = None;
         let mut any_initial = false;
         for e in &self.entries {
+            hidden_oneshots += usize::from(!e.is_ambient && e.culled);
             if !e.stamped {
                 has_unstamped = true;
             }
@@ -357,6 +377,7 @@ impl BandTable {
         self.earliest_end_ns = earliest_end;
         self.has_unstamped = has_unstamped;
         self.visible_ambient_count = visible_ambient;
+        self.hidden_oneshots = hidden_oneshots;
         self.earliest_loop_due = earliest_due;
         self.any_loop_needs_initial = any_initial;
     }
@@ -405,6 +426,43 @@ impl BandTable {
         changed
     }
 
+    /// Hide or show each finite one-shot by `is_hidden(owner)` (F-622): an
+    /// owner a parent's Measure stopped measuring. A hidden one-shot not yet
+    /// drawn is dropped, as under a cover (review S3), so it never plays
+    /// late; a drawn one leaves the published band and asks for no frame,
+    /// and expires in `prune_expired` on any frame that runs. On show it
+    /// is published again at its own start, so it goes on at its time.
+    /// Returns whether the published set changes.
+    pub(crate) fn update_hidden(&mut self, mut is_hidden: impl FnMut(NodeId) -> bool) -> bool {
+        if !self.has_oneshots() {
+            return false;
+        }
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let e = &mut self.entries[i];
+            if !e.is_ambient {
+                let hidden = is_hidden(e.owner);
+                if hidden && !e.stamped {
+                    self.remove_at(i);
+                    changed = true;
+                    continue;
+                }
+                if hidden != e.culled {
+                    e.culled = hidden;
+                    changed = true;
+                }
+            }
+            i += 1;
+        }
+        if changed {
+            self.dirty = true;
+            self.recompute_caches();
+            self.debug_assert_invariants();
+        }
+        changed
+    }
+
     /// Wake looping band emitters previously hidden by an unsampled
     /// [`Phases::frame`] when a timed `frame_sampled` resumes (`N2b`).
     pub(crate) fn resume_from_unsampled(&mut self, mode: MotionMode) {
@@ -440,9 +498,11 @@ impl BandTable {
         {
             let mut ambient = 0usize;
             let mut visible_ambient = 0usize;
+            let mut hidden_oneshots = 0usize;
             let mut particles = 0u32;
             let mut earliest_end = u64::MAX;
             for e in &self.entries {
+                hidden_oneshots += usize::from(!e.is_ambient && e.culled);
                 if e.is_ambient {
                     ambient += 1;
                     if !e.culled {
@@ -460,6 +520,10 @@ impl BandTable {
             debug_assert_eq!(
                 self.visible_ambient_count, visible_ambient,
                 "BandTable::visible_ambient_count drifted"
+            );
+            debug_assert_eq!(
+                self.hidden_oneshots, hidden_oneshots,
+                "BandTable::hidden_oneshots drifted"
             );
             debug_assert_eq!(
                 self.live_particles, particles,
@@ -714,6 +778,8 @@ impl BandTable {
         self.live_particles -= removed.particles;
         if removed.is_ambient {
             self.ambient_count -= 1;
+        } else if removed.culled {
+            self.hidden_oneshots -= 1;
         }
         removed
     }
@@ -924,7 +990,7 @@ impl BandTable {
         if occluded {
             return false;
         }
-        if self.dirty || self.has_oneshots() {
+        if self.dirty || self.has_shown_oneshots() {
             return true;
         }
         if self.visible_ambient_count == 0 {
@@ -951,7 +1017,7 @@ impl BandTable {
         if occluded {
             return DemandClass::None;
         }
-        if self.has_oneshots() {
+        if self.has_shown_oneshots() {
             return DemandClass::Decorative;
         }
         if self.dirty {
@@ -1008,7 +1074,7 @@ impl BandTable {
         if occluded {
             return None;
         }
-        if self.dirty || self.has_oneshots() {
+        if self.dirty || self.has_shown_oneshots() {
             return Some(now);
         }
         if self.visible_ambient_count == 0 {
@@ -1234,7 +1300,10 @@ impl BandTable {
         };
 
         if ambient_visible {
-            self.advance_loop_schedule(sample_time, frame_drawing || wrote || self.has_oneshots());
+            self.advance_loop_schedule(
+                sample_time,
+                frame_drawing || wrote || self.has_shown_oneshots(),
+            );
         }
         wrote
     }
@@ -1256,7 +1325,7 @@ impl BandTable {
     }
 
     const fn visible_count(&self, include_ambient: bool) -> usize {
-        let oneshots = self.entries.len() - self.ambient_count;
+        let oneshots = self.entries.len() - self.ambient_count - self.hidden_oneshots;
         if include_ambient {
             oneshots + self.visible_ambient_count
         } else {
@@ -1280,7 +1349,7 @@ fn emit_band_segment(
 ) {
     order.clear();
     for (idx, e) in entries.iter().enumerate() {
-        if !e.is_ambient || (include_ambient && !e.culled) {
+        if !e.culled && (!e.is_ambient || include_ambient) {
             order.push((e.seq, idx as u32));
         }
     }
@@ -1316,7 +1385,7 @@ fn emit_band_segment_readonly(
 ) {
     let mut count = 0usize;
     for e in entries {
-        if !e.is_ambient || (include_ambient && !e.culled) {
+        if !e.culled && (!e.is_ambient || include_ambient) {
             count += 1;
         }
     }
@@ -1327,7 +1396,7 @@ fn emit_band_segment_readonly(
         let mut order = [(0u64, 0u32); MAX_WINDOW_EMITTERS];
         let mut n = 0usize;
         for (idx, e) in entries.iter().enumerate() {
-            if !e.is_ambient || (include_ambient && !e.culled) {
+            if !e.culled && (!e.is_ambient || include_ambient) {
                 order[n] = (e.seq, idx as u32);
                 n += 1;
             }
