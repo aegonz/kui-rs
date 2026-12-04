@@ -434,19 +434,23 @@ fn a_paced_wake_across_a_refresh_change_fires_once_at_or_after_it() {
             runs.push(run);
         }
         let two = runs.iter().filter(|run| run.builds == 2).count();
-        let late = |pick: fn(&RateChange) -> Duration| runs.iter().map(pick).max();
-        let earliest = runs.iter().map(|run| run.late).min();
-        let phases = runs.iter().map(|run| run.phase).min();
+        let range = |pick: fn(&RateChange) -> Duration| {
+            let all = || runs.iter().map(pick);
+            (
+                all().min().unwrap_or_default(),
+                all().max().unwrap_or_default(),
+            )
+        };
+        let (late, phase) = (range(|run| run.late), range(|run| run.phase));
         println!(
-            "{name}: two builds at {two} of 14 phases; late {earliest:?} to {:?}; \
-             the fire past a new-grid vsync {phases:?} to {:?}",
-            late(|run| run.late),
-            late(|run| run.phase)
+            "{name}: two builds at {two} of 14 phases; late {:?} to {:?}; \
+             the fire past a new-grid vsync {:?} to {:?}",
+            late.0, late.1, phase.0, phase.1
         );
         assert_eq!(two, doubled, "{name}: phases with a clean build first");
         assert_eq!(
-            late(|run| run.late),
-            Some(Duration::from_nanos(worst)),
+            late.1,
+            Duration::from_nanos(worst),
             "{name}: the worst lateness"
         );
         // A reading teaches the pacer the new grid: once it settles, an
