@@ -1128,19 +1128,22 @@ impl BandTable {
         if planned_ns < self.earliest_end_ns {
             return;
         }
-        let mut pruned = false;
+        let (mut pruned, mut pruned_shown) = (false, false);
         let mut i = 0;
         while i < self.entries.len() {
             let e = self.entries[i];
             if !e.is_ambient && e.stamped && planned_ns >= e.end_ns {
                 self.remove_at(i);
                 pruned = true;
+                pruned_shown |= !e.culled;
             } else {
                 i += 1;
             }
         }
         if pruned {
-            self.dirty = true;
+            // A hidden one-shot was not published (F-622): its expiry
+            // rewrites nothing.
+            self.dirty |= pruned_shown;
             self.recompute_caches();
             self.debug_assert_invariants();
         }
@@ -1460,6 +1463,11 @@ impl<'a> Band<'a> {
     /// animated origin row while its layout rect is off-screen stays culled)
     /// and the emitter's reach (a ring wider than its owner disappears as
     /// soon as the owner's rect leaves the port).
+    ///
+    /// A finite one-shot on an owner hidden by an ancestor's Measure is
+    /// refused unless a frame already owed may show it (F-622); one hidden
+    /// after its first publish leaves the band and asks for no frame until
+    /// shown, when it goes on at its own start.
     pub fn play(&mut self, owner: NodeId, slot: u8, rec: EmitterRec) -> bool {
         self.phases.band_play(owner, slot, rec)
     }

@@ -1559,6 +1559,9 @@ pub(crate) struct AnimTable {
     /// One-shots, staged ones included, whose node is hidden (F-622): `0`
     /// keeps the demand reads on their O(1) caches.
     hidden_oneshot_count: usize,
+    /// A one-shot or band play on a node with no layout waits for the
+    /// hidden check after the next frame's layout (F-622).
+    hidden_dirty: bool,
     /// Staged one-shots' records in staging order (review N3), stamped and
     /// cleared by the next frame's `prepare_props`. Pre-reserved like
     /// `entries`, so a steady frame never grows it.
@@ -1640,6 +1643,7 @@ impl AnimTable {
             staged: Vec::with_capacity(nodes.clamp(Self::INITIAL_CAP, 256)),
             pending_count: 0,
             hidden_oneshot_count: 0,
+            hidden_dirty: false,
             caches_stale: false,
             node_heads: vec![NONE_LINK; nodes],
             ambient_count: 0,
@@ -2865,6 +2869,7 @@ impl AnimTable {
     /// show it goes on at its time, never from its start. Returns whether
     /// any one-shot changed.
     pub(crate) fn update_hidden(&mut self, mut is_hidden: impl FnMut(NodeId) -> bool) -> bool {
+        self.hidden_dirty = false;
         if !self.has_oneshots() {
             return false;
         }
@@ -2891,13 +2896,12 @@ impl AnimTable {
     }
 
     /// The one-shot just registered on `(node, channel)` starts hidden
-    /// (F-622): its node has no layout. `laid_out`: a frame measured the
-    /// node before, so a parent's Measure hid it, and a staged shot snaps
-    /// at once; otherwise it awaits its first layout, and the visibility
-    /// check after that layout (marked here) shows it or snaps it.
+    /// (F-622): its node has no layout and no frame is owed that could show
+    /// it, so a staged shot snaps at once and never plays late. Shown, it
+    /// is re-checked by the resize that shows it.
     #[cold]
     #[inline(never)]
-    pub(crate) fn hide_new(&mut self, node: NodeId, channel: u16, laid_out: bool) {
+    pub(crate) fn hide_new(&mut self, node: NodeId, channel: u16) {
         let Some(idx) = self.find(node, channel) else {
             return;
         };
@@ -2905,14 +2909,25 @@ impl AnimTable {
         match &mut e.kind {
             AnimKind::Ambient { .. } => return,
             AnimKind::OneShot { .. } => {}
-            AnimKind::Pending { snap, .. } => *snap |= laid_out,
+            AnimKind::Pending { snap, .. } => *snap = true,
         }
         if !e.hidden {
             e.hidden = true;
             self.hidden_oneshot_count += 1;
         }
-        self.vis_dirty = true;
         self.debug_assert_invariants();
+    }
+
+    /// A one-shot was registered on a node with no layout while a frame is
+    /// owed (F-622): that frame's layout may show it (a pane shown in the
+    /// same turn), so the hidden check after it decides.
+    pub(crate) const fn mark_hidden_dirty(&mut self) {
+        self.hidden_dirty = true;
+    }
+
+    /// Whether a registration waits for the hidden check after layout.
+    pub(crate) const fn hidden_dirty(&self) -> bool {
+        self.hidden_dirty
     }
 
     /// Whether a stamped one-shot is due at `at` (an unsampled frame: all).

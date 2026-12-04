@@ -2077,6 +2077,215 @@ fn a_oneshot_staged_on_a_hidden_node_asks_no_frame_and_never_plays_late() {
     assert_eq!(phases.active_animations(), 0, "shown: retired");
 }
 
+/// F-622 (review findings 1, 2, 6): the registration rules. A shot staged
+/// on a pane never laid out, with no frame owed, asks for nothing and
+/// never plays late; staged right after the show in one turn, it plays;
+/// staged while shown and hidden before its frame, it snaps in that frame;
+/// all four lease paths start hidden.
+#[test]
+fn oneshot_registration_on_an_unlaid_node_follows_the_frame_owed() {
+    let ms = |n: u64| Duration::from_millis(n);
+    let stage = |phases: &mut Phases, child: NodeId| {
+        assert!(phases.lease().retarget_track(
+            child,
+            0,
+            Activity::Decorative,
+            0.0,
+            1.0,
+            ms(400),
+            Curve::Linear,
+        ));
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let runs = Arc::new(AtomicUsize::new(0));
+
+    // A pane never shown: its leaf has never had a layout.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let (gate, child) = gated_leaf(&mut phases, &runs);
+    show_gate(&mut phases, gate, false);
+    phases
+        .lease()
+        .body_mut::<GateBody>(gate)
+        .expect("a gate")
+        .show = false;
+    phases.frame(true, &mut delta);
+    let t0 = Instant::now();
+    delta.reset();
+    phases.frame_sampled(false, t0, &mut delta);
+    stage(&mut phases, child);
+    assert!(
+        !phases.wants_frame_at(t0 + ms(16)),
+        "never laid out: no frame"
+    );
+    assert_eq!(phases.next_anim_deadline(t0 + ms(16)), None);
+    show_gate(&mut phases, gate, true);
+    delta.reset();
+    phases.frame_sampled(false, t0 + ms(10_000), &mut delta);
+    assert!(
+        (opacity_of(&mut phases, child) - 1.0).abs() < f32::EPSILON,
+        "first shown 10 s later: its end value, not a late play"
+    );
+    assert_eq!(phases.active_animations(), 0);
+
+    // Show, then stage, in one turn: the frame that shows it plays it.
+    show_gate(&mut phases, gate, false);
+    let t1 = t0 + ms(10_100);
+    delta.reset();
+    phases.frame_sampled(false, t1, &mut delta);
+    show_gate(&mut phases, gate, true);
+    stage(&mut phases, child);
+    let t2 = t1 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t2, &mut delta);
+    let first = opacity_of(&mut phases, child);
+    assert!(
+        first < 0.1,
+        "shown and staged in one turn: it plays ({first})"
+    );
+    assert!(phases.wants_frame_at(t2 + ms(16)), "it runs");
+
+    // Staged while shown, hidden before its frame: that frame snaps it.
+    stage(&mut phases, child);
+    show_gate(&mut phases, gate, false);
+    let t3 = t2 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t3, &mut delta);
+    assert!(
+        (opacity_of(&mut phases, child) - 1.0).abs() < f32::EPSILON,
+        "hidden before its frame: its end value"
+    );
+    assert_eq!(phases.active_animations(), 0, "snapped and retired");
+
+    // The four lease paths on the hidden leaf: none asks for a frame.
+    let t4 = t3 + ms(16);
+    {
+        let mut lease = phases.lease();
+        assert!(lease.register_track(
+            child,
+            3,
+            Activity::Essential,
+            Track::new(0.0, 1.0, t4, ms(200), Curve::Linear),
+        ));
+        assert!(lease.register_spring(
+            child,
+            4,
+            Activity::Essential,
+            Spring::new(0.0, 0.0, 100.0, t4, SpringConfig::SNAPPY),
+        ));
+        assert!(lease.retarget_spring(
+            child,
+            5,
+            Activity::Essential,
+            0.0,
+            100.0,
+            SpringConfig::SNAPPY
+        ));
+    }
+    stage(&mut phases, child);
+    assert_eq!(phases.active_animations(), 4);
+    assert!(
+        !phases.wants_frame_at(t4 + ms(16)),
+        "four hidden shots: no frame"
+    );
+    assert_eq!(phases.next_anim_deadline(t4 + ms(16)), None);
+    assert_eq!(phases.pending_class_at(t4 + ms(16)), DemandClass::None);
+}
+
+/// F-622 (review finding 6): a hidden Essential shot beside a shown delayed
+/// Decorative one: the deadline and the class are the shown one's alone.
+/// Then cancel, unmount, a motion mode and a cover churn the hidden ones
+/// under the tables' debug invariants.
+#[test]
+fn hidden_and_shown_oneshots_mix_in_the_demand_reads() {
+    let ms = |n: u64| Duration::from_millis(n);
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (gate, hidden) = gated_leaf(&mut phases, &runs);
+    let shown = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                anim_spec(2),
+                FixedBoxBody {
+                    inner: AnimRowBody::new(Arc::clone(&runs)),
+                    size: Size::new(80.0, 32.0),
+                },
+            )
+            .unwrap()
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let t0 = Instant::now();
+    show_gate(&mut phases, gate, false);
+    delta.reset();
+    phases.frame_sampled(false, t0, &mut delta);
+    {
+        let mut lease = phases.lease();
+        assert!(lease.register_track(
+            hidden,
+            0,
+            Activity::Essential,
+            Track::new(0.0, 1.0, t0, ms(400), Curve::Linear),
+        ));
+        assert!(lease.register_track(
+            shown,
+            0,
+            Activity::Decorative,
+            Track::new(0.0, 1.0, t0 + ms(100), ms(400), Curve::Linear),
+        ));
+    }
+    assert_eq!(
+        phases.next_anim_deadline(t0 + ms(10)),
+        Some(t0 + ms(100)),
+        "the shown delayed shot's start, not the hidden one's"
+    );
+    assert!(
+        !phases.wants_frame_at(t0 + ms(10)),
+        "only the hidden one is due"
+    );
+    assert_eq!(phases.pending_class_at(t0 + ms(10)), DemandClass::None);
+    assert_eq!(
+        phases.pending_class_at(t0 + ms(150)),
+        DemandClass::Decorative,
+        "the hidden Essential shot adds no class"
+    );
+
+    // Churn the hidden one: replace it in flight, cancel it, register again,
+    // then a motion mode, a cover and an unmount (debug asserts hold the
+    // counts).
+    assert!(phases.lease().retarget_track(
+        hidden,
+        0,
+        Activity::Essential,
+        0.0,
+        1.0,
+        ms(400),
+        Curve::Linear,
+    ));
+    assert!(phases.lease().cancel_animation(hidden, 0));
+    assert!(phases.lease().register_track(
+        hidden,
+        1,
+        Activity::Essential,
+        Track::new(0.0, 1.0, t0, ms(400), Curve::Linear),
+    ));
+    phases.set_motion_mode(MotionMode::Off);
+    phases.set_motion_mode(MotionMode::Full);
+    phases.set_occluded(true);
+    phases.set_occluded(false);
+    assert!(
+        !phases.wants_frame_at(t0 + ms(10)),
+        "still only the hidden one is due"
+    );
+    phases.lease().unmount(gate).unwrap();
+    assert_eq!(phases.active_animations(), 1, "the shown one stays");
+}
+
 #[test]
 fn idle_timeout_deadline_surfaced_for_slow_or_static_loop() {
     let mut phases = Phases::new(Config::default(), || {}, ());

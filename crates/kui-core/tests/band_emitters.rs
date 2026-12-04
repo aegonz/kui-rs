@@ -1491,14 +1491,8 @@ impl Body for PropsPlayLeaf {
     }
 }
 
-/// F-622: a band one-shot whose owner its parent stops measuring leaves the
-/// band in the hiding frame and asks for no frame. Shown again in flight,
-/// it is published again at its own start (it goes on at its time, never
-/// restarted); shown after its end, it is gone and asks for nothing. A
-/// play on the hidden owner, from a lease or from its own `Props`, is
-/// dropped before it is drawn.
-#[test]
-fn a_band_oneshot_hidden_by_its_parents_measure_asks_no_frame_and_goes_on_when_shown() {
+/// A window with a [`BandGate`] and a [`PropsPlayLeaf`] under it (F-622).
+fn gated_band_leaf() -> (Phases, NodeId, NodeId) {
     let mut phases = Phases::new(Config::default(), || {}, ());
     phases.set_viewport(320, 240, 1.0);
     let (gate, child) = {
@@ -1522,11 +1516,25 @@ fn a_band_oneshot_hidden_by_its_parents_measure_asks_no_frame_and_goes_on_when_s
             .unwrap();
         (gate, child)
     };
-    let show = |phases: &mut Phases, show: bool| {
-        let mut lease = phases.lease();
-        lease.body_mut::<BandGate>(gate).expect("a gate").show = show;
-        lease.dirty(gate, LaneBits::from_bits(1 << MEASURE));
-    };
+    (phases, gate, child)
+}
+
+fn show_band_gate(phases: &mut Phases, gate: NodeId, show: bool) {
+    let mut lease = phases.lease();
+    lease.body_mut::<BandGate>(gate).expect("a gate").show = show;
+    lease.dirty(gate, LaneBits::from_bits(1 << MEASURE));
+}
+
+/// F-622: a band one-shot whose owner its parent stops measuring leaves the
+/// band in the hiding frame and asks for no frame. Shown again in flight,
+/// it is published again at its own start (it goes on at its time, never
+/// restarted); shown after its end, it is gone and asks for nothing. A
+/// play on the hidden owner, from a lease or from its own `Props`, is
+/// dropped before it is drawn.
+#[test]
+fn a_band_oneshot_hidden_by_its_parents_measure_asks_no_frame_and_goes_on_when_shown() {
+    let (mut phases, gate, child) = gated_band_leaf();
+    let show = |phases: &mut Phases, show: bool| show_band_gate(phases, gate, show);
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
 
@@ -1585,6 +1593,37 @@ fn a_band_oneshot_hidden_by_its_parents_measure_asks_no_frame_and_goes_on_when_s
     );
     assert!(!phases.wants_frame_at(later), "hidden: still no frame");
 
+    // A play on a leaf mounted under the hidden gate in the same turn: a
+    // frame is owed (its mount), so it is accepted, and the hidden check
+    // after that frame's layout drops it.
+    {
+        let mut lease = phases.lease();
+        let fresh = lease
+            .mount(
+                Some(gate),
+                At::End,
+                MountSpec::new(NodeKind::new(92)),
+                SizedLeaf(Size::new(10.0, 10.0)),
+            )
+            .unwrap();
+        assert!(
+            lease.band().play(fresh, 0, ring_rec(800, 35)),
+            "a frame is owed: accepted"
+        );
+    }
+    step_frame(&mut phases, false, later, ns1 + 40_000_000, &mut delta);
+    assert!(
+        band_records_in(&delta, seg_id).is_none(),
+        "still hidden after its first layout: dropped"
+    );
+    let later = later + ms(20);
+    assert_eq!(
+        phases.next_anim_deadline(later),
+        None,
+        "dropped: no deadline"
+    );
+    assert!(!phases.wants_frame_at(later), "dropped: no frame");
+
     show(&mut phases, true);
     let (t2, ns2) = (t1 + ms(100), ns1 + 100_000_000);
     step_frame(&mut phases, false, t2, ns2, &mut delta);
@@ -1609,6 +1648,36 @@ fn a_band_oneshot_hidden_by_its_parents_measure_asks_no_frame_and_goes_on_when_s
     let later = t4 + ms(20);
     assert_eq!(phases.next_anim_deadline(later), None, "ended: no deadline");
     assert!(!phases.wants_frame_at(later), "ended: no frame");
+}
+
+/// F-622 (review finding 4): beside a shown loop (the band stays
+/// published), a hidden one-shot's expiry rewrites nothing.
+#[test]
+fn a_hidden_band_oneshots_expiry_rewrites_nothing() {
+    let (mut phases, gate, child) = gated_band_leaf();
+    let show = |phases: &mut Phases, show: bool| show_band_gate(phases, gate, show);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let ms = |n: u64| Duration::from_millis(n);
+    let (t4, ns4) = (Instant::now(), 1_000_000_000_u64);
+    assert!(phases.lease().band().play(gate, 0, ring_rec(0, 36)));
+    assert!(phases.lease().band().play(child, 0, ring_rec(800, 37)));
+    let seg_id = phases.band_segment_id().unwrap();
+    let (t5, ns5) = (t4 + ms(100), ns4 + 100_000_000);
+    step_frame(&mut phases, false, t5, ns5, &mut delta);
+    let recs = band_records_in(&delta, seg_id).expect("the loop and the one-shot");
+    assert_eq!(recs.len(), 2);
+    show(&mut phases, false);
+    let (t6, ns6) = (t5 + ms(16), ns5 + 16_000_000);
+    step_frame(&mut phases, false, t6, ns6, &mut delta);
+    let recs = band_records_in(&delta, seg_id).expect("hidden: the loop alone");
+    assert_eq!(recs.len(), 1);
+    let (t7, ns7) = (t5 + ms(1_000), ns5 + 1_000_000_000);
+    step_frame(&mut phases, false, t7, ns7, &mut delta);
+    assert!(
+        band_records_in(&delta, seg_id).is_none(),
+        "the hidden one-shot expired: the band is not rewritten"
+    );
 }
 
 #[test]

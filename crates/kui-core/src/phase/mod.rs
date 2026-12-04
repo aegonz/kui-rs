@@ -2466,15 +2466,19 @@ impl Phases {
         if !self.tree.table.contains(owner) {
             return false;
         }
-        // F-622: a finite one-shot on a hidden owner is refused, as under a
-        // cover (review S3). One awaiting its owner's first layout is
-        // checked after that layout.
-        let e = &self.tree.entries[owner.index() as usize];
-        if e.committed.is_none() && !rec.is_looping() {
-            if e.run != 0 {
+        // F-622: a finite one-shot on an owner with no layout is refused
+        // when no frame is owed, as under a cover (review S3); with one owed
+        // (it may show the owner), the hidden check after its layout drops
+        // the play if the owner is still hidden.
+        if self.tree.entries[owner.index() as usize]
+            .committed
+            .is_none()
+            && !rec.is_looping()
+        {
+            if !self.wants_frame_base() {
                 return false;
             }
-            self.tree.anim.table.mark_vis_dirty();
+            self.tree.anim.table.mark_hidden_dirty();
         }
         let mode = self.tree.motion_mode();
         let occluded = self.tree.is_occluded();
@@ -2546,14 +2550,17 @@ impl Phases {
         self.keep_hits();
         self.begin(full);
         self.lay_out(full, delta);
-        // Loops and one-shots alike: a hide or a show lists the node as
-        // resized (F-622).
-        if self.tree.has_anim_or_band()
+        if self.tree.has_ambient()
             && (!self.layout.moved.is_empty()
                 || !self.layout.resized.is_empty()
                 || self.tree.anim.table.needs_vis_sync(self.tree.offset_epoch))
         {
             self.sync_loop_visibility();
+        } else if self.tree.has_anim_or_band()
+            && (!self.layout.resized.is_empty() || self.tree.anim.table.hidden_dirty())
+        {
+            // One-shots: a hide or a show lists the node as resized (F-622).
+            self.sync_hidden();
         }
         // Pending Paint wakes' culling, and a sampled frame takes every
         // wake due by its sample. One bit in a window with no wake pending.
@@ -2832,6 +2839,7 @@ impl Phases {
     /// Cold slow path (`N6`): update out-of-view culling for looping animations
     /// and overlay-band loops whenever layout, viewport, scroll offsets
     /// (`offset_epoch`), or loop registrations change.
+    /// It also runs the one-shots' hidden check (F-622).
     #[cold]
     #[inline(never)]
     fn sync_loop_visibility(&mut self) {
@@ -2867,15 +2875,41 @@ impl Phases {
     }
 
     /// A one-shot just registered on `(node, channel)` on a node with no
-    /// layout starts hidden (F-622): it asks for no frame. One load for a
-    /// node with a layout.
+    /// layout (F-622): one load for a node with a layout.
     #[inline]
     fn hide_if_unlaid(&mut self, node: NodeId, channel: u16) {
-        let e = &self.tree.entries[node.index() as usize];
-        if e.committed.is_none() {
-            let laid_out = e.run != 0;
-            self.tree.anim.table.hide_new(node, channel, laid_out);
+        if self.tree.entries[node.index() as usize].committed.is_none() {
+            self.hide_unlaid(node, channel);
         }
+    }
+
+    /// With no frame owed, nothing can show the node before the shot would
+    /// play: it starts hidden, and a staged one snaps (it never plays late).
+    /// With a frame owed (a pane shown in the same turn, a node awaiting
+    /// its first layout), the hidden check after that frame's layout
+    /// decides: shown, it plays; still hidden, it snaps.
+    #[cold]
+    #[inline(never)]
+    fn hide_unlaid(&mut self, node: NodeId, channel: u16) {
+        if self.wants_frame_base() {
+            self.tree.anim.table.mark_hidden_dirty();
+        } else {
+            self.tree.anim.table.hide_new(node, channel);
+        }
+    }
+
+    /// Cold slow path (F-622): the hidden check of one-shots alone, after a
+    /// layout that resized a node (a hide or a show lists it) or a
+    /// registration on a node with no layout, in a frame whose loops need
+    /// no visibility sync.
+    #[cold]
+    #[inline(never)]
+    fn sync_hidden(&mut self) {
+        let Tree { entries, anim, .. } = &mut self.tree;
+        let hidden = |node: NodeId| Self::unlaid(entries, node);
+        let _ = anim.table.update_hidden(hidden);
+        let _ = anim.band.update_hidden(hidden);
+        self.tree.sync_anim_flags();
     }
 
     /// Cold slow path (`N6`): after `Props` bumps `offset_epoch` (e.g. a
@@ -4586,6 +4620,10 @@ impl Lease<'_> {
     /// The track keeps its own `start`: an explicit schedule. A start from
     /// an event belongs in [`Self::retarget_track`], which the core stamps at
     /// the frame (review N3).
+    ///
+    /// On a node hidden by an ancestor's Measure it asks for no frame
+    /// (F-622): any frame that runs samples it at its time, and shown again it
+    /// goes on at its time, never from its start.
     pub fn register_track(
         &mut self,
         node: NodeId,
@@ -4612,6 +4650,10 @@ impl Lease<'_> {
     /// its first step, never a jump one or two periods in. A live one-shot on
     /// the channel keeps C0 continuity (`from` is that motion sampled at the
     /// stamping time); otherwise it starts from `fallback_from`.
+    ///
+    /// On a node hidden by an ancestor's Measure it asks for no frame
+    /// (F-622) and lands on its end value, never playing late, unless a
+    /// frame already owed shows the node (show, then stage, in one turn).
     #[expect(
         clippy::too_many_arguments,
         reason = "one call per retarget; a builder would cost the hot funnel a struct"
@@ -4649,6 +4691,10 @@ impl Lease<'_> {
     /// The spring keeps its own start: an explicit schedule. A start from an
     /// event belongs in [`Self::retarget_spring`], which the core stamps at
     /// the frame (review N3).
+    ///
+    /// On a node hidden by an ancestor's Measure it asks for no frame
+    /// (F-622): any frame that runs samples it at its time, and shown again it
+    /// goes on at its time, never from its start.
     pub fn register_spring(
         &mut self,
         node: NodeId,
@@ -4673,6 +4719,10 @@ impl Lease<'_> {
     /// the start at the next sampled frame (review N3), preserving both
     /// position and velocity of a live one-shot at that time, or starting from
     /// `(fallback_pos, 0)` otherwise.
+    ///
+    /// On a node hidden by an ancestor's Measure it asks for no frame
+    /// (F-622) and lands on its end value, never playing late, unless a
+    /// frame already owed shows the node (show, then stage, in one turn).
     pub fn retarget_spring(
         &mut self,
         node: NodeId,
