@@ -2690,7 +2690,8 @@ impl PropsCx<'_> {
     /// Both finite one-shots (`life_ms <= MAX_ONESHOT_LIFE_MS`) and looping
     /// emitters ([`EmitterRec::looping`]) are supported. Any caller `start_ns` on `rec`
     /// is ignored and stamped by `kui-core` from `delta.target.host_ns` when
-    /// published in this frame.
+    /// published in this frame. A finite one-shot on a node hidden by an
+    /// ancestor's Measure is dropped before it is drawn (F-622).
     pub fn play_band(&mut self, slot: u8, rec: EmitterRec) -> bool {
         let node = self.node;
         let (table, band) = (&mut *self.table, &mut self.anim.band);
