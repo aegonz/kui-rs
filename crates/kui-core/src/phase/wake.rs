@@ -194,12 +194,13 @@ impl Wakes {
     }
 
     /// Store `slot`'s wake `ask` (its node's Paint returned it; [`NONE`]
-    /// clears). `in_view` tests the node when the wake turns pending.
-    /// Returns the change in pending entries' count: `1` (from none), `-1`
-    /// (to none) or `0`. Inlined into its one caller, so a store that does
-    /// not turn pending builds no closure for the view test it skips.
+    /// clears). Returns the change in pending entries' count: `1` (from
+    /// none), `-1` (to none) or `0`. An entry that turned pending (`1`) is
+    /// culled by its caller's view test, [`Self::cull_pending`]: the test
+    /// is built only then, never on a restate or a move (F-620: a closure
+    /// passed in cost about 2 instructions a store).
     #[inline]
-    pub(crate) fn store(&mut self, slot: u32, ask: i64, in_view: impl FnOnce() -> bool) -> i8 {
+    pub(crate) fn store(&mut self, slot: u32, ask: i64) -> i8 {
         let index = slot as usize;
         let old = self.at[index];
         self.at[index] = ask;
@@ -211,28 +212,39 @@ impl Wakes {
             }
             return 0;
         }
+        if old == NONE {
+            // Not culled while none: the view test sets it.
+            self.pending += 1;
+            return 1;
+        }
         let old_culled = self.culled[index];
-        let turn = match (old == NONE, ask == NONE) {
-            (true, _) => {
-                self.pending += 1;
-                self.stats.climbs += 1;
-                self.culled[index] = !in_view();
-                1
-            }
-            (false, true) => {
-                self.pending -= 1;
-                self.culled[index] = false;
-                -1
-            }
-            (false, false) => 0,
+        let turn = if ask == NONE {
+            self.pending -= 1;
+            self.culled[index] = false;
+            -1
+        } else {
+            0
         };
-        let culled = self.culled[index];
-        if ask != NONE && !culled && ask < self.earliest {
+        if ask != NONE && !old_culled && ask < self.earliest {
             self.earliest = ask;
-        } else if old != NONE && !old_culled && old == self.earliest {
+        } else if !old_culled && old == self.earliest {
             self.stale = true;
         }
         turn
+    }
+
+    /// Cull `slot`'s entry, which [`Self::store`] just turned pending, by
+    /// its node's view test, `in_view`; in view, its wake may be the
+    /// earliest.
+    #[inline]
+    pub(crate) fn cull_pending(&mut self, slot: u32, in_view: bool) {
+        let index = slot as usize;
+        self.stats.climbs += 1;
+        self.culled[index] = !in_view;
+        let ask = self.at[index];
+        if in_view && ask < self.earliest {
+            self.earliest = ask;
+        }
     }
 
     /// Mark the due entries at this frame's sample, `sample`, with `mark`,
@@ -315,6 +327,16 @@ mod tests {
         NodeId::for_test(index)
     }
 
+    /// Store `ask` at `slot` as `store_wake` does: an entry that turns
+    /// pending is culled by its view test, `in_view`.
+    fn put(wakes: &mut Wakes, slot: u32, ask: i64, in_view: bool) -> i8 {
+        let turn = wakes.store(slot, ask);
+        if turn > 0 {
+            wakes.cull_pending(slot, in_view);
+        }
+        turn
+    }
+
     /// A table with `count` entries, for nodes 1 to `count`.
     fn table(count: u32) -> Wakes {
         let mut wakes = Wakes::new(8);
@@ -328,18 +350,18 @@ mod tests {
     fn stores_keep_the_earliest_exact() {
         let mut wakes = table(2);
         let (a, b) = (wakes.slot(node(1)), wakes.slot(node(2)));
-        assert_eq!(wakes.store(a, 50, || true), 1);
-        assert_eq!(wakes.store(b, 30, || true), 1);
+        assert_eq!(put(&mut wakes, a, 50, true), 1);
+        assert_eq!(put(&mut wakes, b, 30, true), 1);
         assert_eq!((wakes.earliest(), wakes.pending), (30, 2));
         // The minimum raised: owed, then exact.
-        assert_eq!(wakes.store(b, 70, || true), 0);
+        assert_eq!(put(&mut wakes, b, 70, true), 0);
         assert!(wakes.stale);
         assert_eq!(wakes.earliest(), 50);
         wakes.settle();
         assert_eq!(wakes.earliest, 50);
         // Cleared, and the other culled at its turn to pending.
-        assert_eq!(wakes.store(a, NONE, || true), -1);
-        assert_eq!(wakes.store(a, 10, || false), 1);
+        assert_eq!(put(&mut wakes, a, NONE, true), -1);
+        assert_eq!(put(&mut wakes, a, 10, false), 1);
         wakes.settle();
         assert_eq!((wakes.earliest, wakes.pending), (70, 2));
     }
@@ -348,7 +370,7 @@ mod tests {
     fn fire_marks_the_due_and_keeps_the_rest() {
         let mut wakes = table(3);
         for k in 0..3 {
-            wakes.store(k, i64::from(k) * 10, || true);
+            put(&mut wakes, k, i64::from(k) * 10, true);
         }
         assert!(wakes.due(10));
         let mut marked = Vec::new();
@@ -375,7 +397,8 @@ mod tests {
     #[test]
     fn remove_moves_the_last_entry_in() {
         let mut wakes = table(2);
-        wakes.store(wakes.slot(node(1)), 5, || true);
+        let slot = wakes.slot(node(1));
+        put(&mut wakes, slot, 5, true);
         wakes.remove(node(1));
         assert_eq!((wakes.slot(node(1)), wakes.slot(node(2))), (NO_SLOT, 0));
         assert_eq!((wakes.pending, wakes.earliest()), (0, NONE));

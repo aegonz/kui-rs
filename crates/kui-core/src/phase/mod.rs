@@ -1292,16 +1292,24 @@ impl Tree {
         let ask = std::mem::replace(&mut paint.scratch.ask, wake::NONE);
         wakes.stats.stores += 1;
         debug_assert_eq!(wakes.nodes[slot as usize], node);
-        let viewport = wakes.viewport;
-        let turn = wakes.store(slot, ask, || {
-            Phases::node_in_view(table, entries, rects, child_offsets, viewport, node)
-        });
+        let turn = wakes.store(slot, ask);
         if turn != 0 {
-            // The first pending entry was tested at this scroll: the next
-            // frame's sync owes it nothing (while one is pending, every
-            // sync keeps the epoch).
-            if turn > 0 && wakes.pending == 1 {
-                wakes.seen_epoch = *offset_epoch;
+            if turn > 0 {
+                let in_view = Phases::node_in_view(
+                    table,
+                    entries,
+                    rects,
+                    child_offsets,
+                    wakes.viewport,
+                    node,
+                );
+                wakes.cull_pending(slot, in_view);
+                // The first pending entry was tested at this scroll: the
+                // next frame's sync owes it nothing (while one is pending,
+                // every sync keeps the epoch).
+                if wakes.pending == 1 {
+                    wakes.seen_epoch = *offset_epoch;
+                }
             }
             *anim_state = wake_bits(*anim_state, wakes);
         }
