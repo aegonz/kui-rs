@@ -1540,7 +1540,8 @@ impl WindowRenderer {
     /// Call `waker` when glyph rasters this window's slots wait for land
     /// after the apply that assigned them stopped waiting: once per wait
     /// past a frame, from the raster worker's thread, outside every lock.
-    /// The window's owner asks for a frame there (kui-app: a Paint wake),
+    /// The window's owner asks for a frame there (kui-app: a
+    /// `WakeReason::PAINT` signal),
     /// whose apply lands them. The worker may call it once more after the
     /// window is dropped (it holds the waker while it calls). False when
     /// the window has a waker already (it keeps that one).
