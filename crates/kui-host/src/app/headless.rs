@@ -406,14 +406,28 @@ where
     /// a `period` apart. Returns that vsync, the new grid's origin. Out of
     /// the refresh path: a run with no change pays nothing for it.
     ///
+    /// Under a glass depth, a drawable still in flight keeps its reading on
+    /// the old grid, and the next one lands on the first new-grid vsync
+    /// after it: the previous glass is snapped down to the new grid here,
+    /// so the surface's "a refresh after the previous one" clamp stays on
+    /// the new grid (F-620: a rate rise with a frame in flight read every
+    /// later frame off the new grid).
+    ///
     /// # Panics
     ///
     /// As [`Self::send`].
     pub fn change_period(&mut self, period: Duration) -> Instant {
         self.period = period;
+        let origin = self.vsync;
         let surface = self.window_loop.presenter_mut();
-        surface.origin = self.vsync;
+        surface.origin = origin;
         surface.period = period;
+        if let Some(last) = surface.last_glass {
+            let nanos = |span: Duration| u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
+            let step = nanos(period).max(1);
+            let refreshes = nanos(last.saturating_duration_since(origin)) / step;
+            surface.last_glass = Some(origin + Duration::from_nanos(refreshes * step));
+        }
         self.send(WindowEvent::FrameIntervalChanged { interval: period });
         self.vsync
     }
@@ -1407,6 +1421,66 @@ mod tests {
         assert!(
             after[after.len() - 30..].iter().all(|pace| *pace == read),
             "{after:?}"
+        );
+    }
+
+    /// F-620 (b): a rate rise, 75 -> 120 Hz, with a drawable in flight at
+    /// glass depth 1 (the DELL's and the LG's floor) and a frame every
+    /// refresh. The drawable in flight keeps its old-grid reading; every
+    /// later frame's reading lands on the new grid. While the previous
+    /// glass stayed on the old grid, each later reading was clamped to it
+    /// plus the new period: 1.67 ms off the new grid, every refresh.
+    #[test]
+    fn a_rate_rise_with_a_frame_in_flight_reads_later_frames_on_the_new_grid() {
+        const HZ_75: Duration = Duration::from_nanos(13_333_333);
+        const HZ_120: Duration = Duration::from_nanos(8_333_333);
+        fn moved(headless: &mut HeadlessLoop, x: u16) {
+            headless.next_refresh();
+            headless.pointer_move(f32::from(x), 0.0);
+            headless.run_refresh();
+        }
+        let nanos = |span: Duration| u64::try_from(span.as_nanos()).expect("a span");
+        let mut headless =
+            HeadlessLoop::paced_display_with_core(HZ_75, RefreshKind::Fixed, GPU, |_| {
+                StubCore::new()
+            })
+            .with_glass_depth(1);
+        for x in 0..60 {
+            moved(&mut headless, x);
+        }
+        let in_flight = headless
+            .window_loop
+            .presenter_mut()
+            .last_glass
+            .expect("a drawable read");
+        let origin = headless.change_period(HZ_120);
+        // The case the fix is for: the drawable in flight lands after the
+        // change, off the new grid.
+        assert!(in_flight > origin, "a drawable in flight");
+        assert_ne!(
+            nanos(in_flight - origin) % nanos(HZ_120),
+            0,
+            "on the old grid"
+        );
+        let mut later: Vec<(u64, Instant)> = Vec::new();
+        for x in 0..120 {
+            moved(&mut headless, x);
+            if let Some((frame, Some(at))) = headless.core().last_presented()
+                && at > in_flight
+                && later.last().is_none_or(|&(last, _)| last != frame)
+            {
+                later.push((frame, at));
+            }
+        }
+        assert!(later.len() >= 100, "{} later readings", later.len());
+        let off: Vec<_> = later
+            .iter()
+            .map(|&(frame, at)| (frame, nanos(at - origin) % nanos(HZ_120)))
+            .filter(|&(_, phase)| phase != 0)
+            .collect();
+        assert!(
+            off.is_empty(),
+            "frames read off the new grid (frame, ns past a vsync): {off:?}"
         );
     }
 
