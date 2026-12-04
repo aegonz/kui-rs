@@ -309,6 +309,14 @@ pub(crate) struct Layout {
     /// Build's Measure, and a dry run, whose ask is refused, may measure
     /// otherwise).
     pub(crate) stale_sizes: bool,
+    /// A Measure hid a node that had a layout (a parent's run did not
+    /// measure a committed child), or the focus went to a node with no
+    /// layout, since the input last checked: the hover re-test after the
+    /// frame ends the press, capture and wheel sequence on a hidden node
+    /// and moves a hidden focus ([`super::Phases::rehover`]). It stays set
+    /// across frames until that re-test runs, and the re-test sets it again
+    /// while the focus still has no layout.
+    pub(crate) hid: bool,
     /// The bytes [`MeasureCx::text_args`] formats into: kept, so a label
     /// grows it once.
     pub(crate) scratch: String,
@@ -342,6 +350,7 @@ impl Layout {
             round: 1,
             asked: 0,
             stale_sizes: false,
+            hid: false,
             scratch: String::new(),
             textless: 0,
             #[cfg(any(test, feature = "counters"))]
@@ -821,7 +830,8 @@ pub(crate) fn request_build(nest: &mut Nest<'_>, node: NodeId) -> bool {
 /// paints nothing and never climbs; a dry hit of this run among them is run
 /// for real first (rule 4). Offsets stay: Place leaves an unmeasured
 /// child where it was, so showing it again moves nothing that did not
-/// move. O(the children), and the subtree once.
+/// move. Input hears of it at the re-test after the frame
+/// ([`Layout::hid`]). O(the children), and the subtree once.
 fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {
     let table = nest.table;
     let Some(children) = table.children(parent) else {
@@ -833,6 +843,7 @@ fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {
         if entry.run == run || entry.committed.is_none() {
             continue;
         }
+        nest.layout.hid = true;
         for node in table.preorder(child).into_iter().flatten() {
             let i = node.index() as usize;
             if nest.entries[i].committed.is_none() {

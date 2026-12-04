@@ -611,8 +611,9 @@ pub enum Event<'a> {
     /// go, with no activation, and hears nothing more of that press.
     /// - The pointer's press, when the node holds its capture, or else
     ///   handled it: the OS took the pointer, the window lost key focus, or
-    ///   the press's target unmounted (once another node took the capture,
-    ///   that node), and the up that follows is swallowed.
+    ///   the press's target unmounted or was hidden (once another node took
+    ///   the capture, that node), and the up that follows is swallowed. A
+    ///   press that became a drag is not cancelled when its source hides.
     /// - The pointer's capture this node holds, when another node takes
     ///   it: the up goes to that node.
     /// - A key's first down the node handled, when the window lost key focus:
@@ -633,8 +634,8 @@ pub enum Event<'a> {
     ///   an enter or a leave) is `Pointer`, and a cancel's is
     ///   [`FocusCause::Program`];
     /// - a lease's ask ([`crate::phase::Lease::focus`], from a handler or
-    ///   outside one) and the fallback when the focused node unmounts are
-    ///   `Program`.
+    ///   outside one) and the fallback when the focused node unmounts or
+    ///   hides are `Program`.
     ///
     /// `visible` is the core's advice on showing a focus ring, after CSS's
     /// `:focus-visible` heuristic as browsers apply it: true when `by` is
@@ -803,7 +804,7 @@ pub enum FocusCause {
     /// not visible.
     Pointer,
     /// The program: a lease's ask, the fallback when the focused node
-    /// unmounts, or a cancel's handler. Its focus is visible when the last
+    /// unmounts or hides, or a cancel's handler. Its focus is visible when the last
     /// input that tells was a key press (see [`Event::FocusGained`]).
     Program,
 }

@@ -50,19 +50,19 @@
 //! **Capture.** [`EventCx::capture`] in a down's handler sends the
 //! pointer's moves and ups to that node, in its own coordinates, with no
 //! hit test, until the last button is up, [`EventCx::release`], or the
-//! node unmounts. The hover chain is frozen while it lasts, and re-tested
-//! when it ends.
+//! node unmounts or hides (see "Hidden nodes"). The hover chain is frozen
+//! while it lasts, and re-tested when it ends.
 //!
 //! **Cancel.** [`Event::Cancel`] goes to the captor, or else to the node
 //! that handled the press: when the OS takes the pointer
 //! ([`Input::Cancel`]), when the window loses key focus with a button down
-//! ([`Input::Blur`]), and when the press's target unmounts. It ends the
-//! capture, and the ups of the buttons held then are swallowed. A captor
+//! ([`Input::Blur`]), and when the press's target unmounts or hides. It
+//! ends the capture, and the ups of the buttons held then are swallowed. A captor
 //! that another node takes the pointer from (at a drag's start or a long
 //! press) hears it then, since its up goes to the new captor; from then on
 //! the press is the new captor's: a later cancel passes the old one over,
 //! a drag that follows starts at the new captor, and only the new captor's
-//! unmount cancels the press. When the window loses key focus, each node that handled
+//! unmount (or hiding) cancels the press. When the window loses key focus, each node that handled
 //! a key's first down whose release has not come hears it too, once (a
 //! node the pointer's cancel reached included), and the rest of that
 //! press, its repeats and its release, is swallowed until the key is
@@ -78,6 +78,7 @@
 //! focused node unmounts, the focus falls to the deepest live `FOCUSABLE`
 //! node on its last path, or to none: at the next input, or at the hover
 //! re-test after the frame ([`Phases::rehover`]), whichever comes first.
+//! When it hides, the focus falls at that re-test (see "Hidden nodes").
 //! A handler takes the focus for its own node with [`EventCx::focus`],
 //! and any code with a lease moves it, or clears it, with
 //! [`super::Lease::focus`]: from a handler once its input is delivered,
@@ -101,11 +102,12 @@
 //! handler neither takes nor gives back the pointer. An unhandled Tab, or
 //! Shift-Tab, moves the focus to the next, or previous, `FOCUSABLE` node in
 //! tree order within the focused node's root, passing a node laid out at
-//! zero size (a node mounted since the last frame, not laid out yet, is a
-//! stop; only the node's own size counts, not its ancestors'), wrapping
-//! once (with no focus: the first, or last, in the last root with `KEYS`,
-//! or else in the window's first root). So a modal root keeps the focus
-//! that is in it. That is O(the root's nodes), on that key's frame only.
+//! zero size (only the node's own size counts, not its ancestors') and a
+//! hidden one (a node mounted since the last frame, not laid out yet, is a
+//! stop unless an ancestor is hidden), wrapping once (with no focus: the
+//! first, or last, in the last root with `KEYS`, or else in the window's
+//! first root). So a modal root keeps the focus that is in it. That is
+//! O(the root's nodes), on that key's frame only.
 //!
 //! **Gestures.** They follow the first button of a press, on its target,
 //! by the OS's stamps, and bubble up the target's `POINTER` ancestors as
@@ -120,7 +122,8 @@
 //! in order among the input (before an input stamped at or after its
 //! deadline), or at the first dispatch whose `now` reaches it
 //! ([`Phases::next_deadline`] asks for that frame), once, and no click
-//! follows it. The up, a drag, a cancel or the target's unmount disarm it.
+//! follows it. The up, a drag, a cancel or the target's unmount or hiding
+//! disarm it.
 //! A cancel also goes to the nodes that handled the long press and the
 //! drag's start, each node once.
 //!
@@ -155,7 +158,8 @@
 //! ([`Input::Cancel`]) sends the sequence's node a `Cancelled` wheel (up
 //! from the node it began over, while it has none) and drops the rest of
 //! the sequence, and so does the keeping node's unmount (with no event);
-//! the next sequence begins afresh. A wheel click (no phase) is
+//! the next sequence begins afresh. Its node hiding ends it too (see
+//! "Hidden nodes"). A wheel click (no phase) is
 //! hit-tested each time and goes up to the first node that takes it, and
 //! a captor takes every wheel but the rest of a sequence that lost its
 //! node or that no node kept.
@@ -178,6 +182,34 @@
 //! lift with no momentum after it, with a `Cancelled` wheel when the next
 //! sequence starts (kui-app's `CoreWindow`), so the latch never takes the
 //! next sequence's momentum.
+//!
+//! **Hidden nodes** (F-619). A container hides a child by not measuring it
+//! in its run: the child and its subtree lose their layout (size 0) and
+//! keep their place in the tree. Hidden is out of view for input, as it is
+//! for Paint wakes and loops. A hidden node takes no hit (it has no area)
+//! and is no Tab stop. A focus asked for it lands only while a frame is
+//! wanted, on trust: that frame may show it (a handler shows a tab's page
+//! and focuses its field in one input), and the re-test after it judges
+//! it. A node mounted since the last frame awaits its first layout: it is
+//! a Tab stop and takes the focus unless an ancestor is hidden, and once a
+//! frame has passed it over without measuring it, it is hidden. At the
+//! hover re-test after a frame that hid a node, or while the focus has no
+//! layout ([`Phases::rehover`]), input that a hidden node holds ends as on
+//! its unmount, and the node, still
+//! mounted, hears it: a press whose target is hidden is cancelled
+//! ([`Event::Cancel`], as above); a capture whose captor is hidden ends; a
+//! wheel sequence whose node is hidden (the one it keeps to, or the one it
+//! began over) hears `Cancelled`, as when the OS takes the pointer, and the
+//! rest of it goes nowhere; and a hidden focus falls to the deepest
+//! `FOCUSABLE` ancestor that is not hidden, or to none. The exception is a
+//! drag: once a node has handled a press's [`Event::DragStart`], hiding its
+//! source (a dashboard hides the tile it drags while a ghost follows the
+//! pointer) ends neither the press nor the capture, nor a wheel sequence
+//! the captor keeps, and the drag ends at its up (the drop) or a cancel, as
+//! any other. Showing a node again gives nothing back: the focus stays
+//! where it fell. A container that keeps rows mounted but unmeasured (a
+//! virtual list) hides them in this sense, so a focus or a press on a row
+//! that scrolls out of view ends; recycle or unmount rows instead.
 //!
 //! **The cursor.** After each dispatch that delivered input, each hover
 //! re-test, and the re-test after a frame that rebound a `CURSOR` node to
@@ -227,6 +259,12 @@
 //! held, at most 8, kept inline. A key reads the captor's flags when there
 //! is one, and with a `KEYS` captor walks its ancestors once for its
 //! origin; each hop of the focus path compares its node with the captor.
+//! A frame that hid a node, or a focus with no layout, costs the re-test
+//! after it a check of the press, the captor, the wheel's node and the
+//! focus: O(1) each for a node that had a layout. A focus move reads the
+//! new focus's layout once. No key, press, wheel or move checks more than
+//! before; Tab tests only its pick for hidden, and scans again only when
+//! the pick is hidden.
 //! Nothing here allocates once the chain, the scan's path, the focus and
 //! gesture paths and the index's stack have held as many entries as they
 //! hold now; the chain and the paths hold 64 from the start, and the stack
@@ -501,6 +539,11 @@ pub(super) struct InputState {
     offset_epoch: u64,
     /// The node with key focus.
     focus: Option<NodeId>,
+    /// The frame count's low byte when a program's ask put the focus on a
+    /// hidden node: the re-tests before the next frame see the same byte
+    /// and leave it there. A byte, so `Phases` keeps its size: the re-test
+    /// after the next frame judges it, long before the byte comes round.
+    trusted: Option<u8>,
     /// The focused node, then its ancestors up to its root, each at its
     /// origin in the window: rebuilt when the focus moves and for each
     /// key, and kept for the fallback when the focused node unmounts.
@@ -579,6 +622,7 @@ impl InputState {
             restructures: 0,
             offset_epoch: 0,
             focus: None,
+            trusted: None,
             focus_path: Vec::with_capacity(DEPTH),
             asked: Asked::No,
             armed: false,
@@ -806,9 +850,10 @@ impl<'a> EventCx<'a> {
     /// Take the key focus for this node once this input is delivered:
     /// [`Event::FocusLost`] goes to the node that had it, then
     /// [`Event::FocusGained`] to this one. Only a
-    /// [`NodeFlags::FOCUSABLE`] node takes it, and a focus event's handler
-    /// cannot, nor through its lease (so two nodes cannot pass it back and
-    /// forth). It wins over a [`Lease::focus`] in the same handler. The
+    /// [`NodeFlags::FOCUSABLE`] node takes it, and a hidden one only on
+    /// trust, while a frame is wanted (see the module doc); a focus event's
+    /// handler cannot, nor through its lease (so two nodes cannot pass it
+    /// back and forth). It wins over a [`Lease::focus`] in the same handler. The
     /// focus takes this input's cause ([`Event::FocusGained`]).
     pub const fn focus(&mut self) {
         if !self.moving_focus {
@@ -946,12 +991,49 @@ fn has_area(&[_, _, width, height]: &[f32; 4]) -> bool {
     width > 0.0 && height > 0.0
 }
 
-/// Whether Tab may stop at `node`: it has area in the last frame's
-/// layout, or it was mounted since and has no layout yet (a modal opened
-/// in the same batch as the Tab).
+/// Whether Tab's scan may stop at `node`: it has area in the last frame's
+/// layout, or it has no layout: it was mounted since and awaits its first
+/// layout (a modal opened in the same batch as the Tab), or it is hidden,
+/// which only the pick is tested for ([`Phases::tab`]).
 fn tab_stop(tree: &Tree, node: NodeId) -> bool {
     let index = node.index() as usize;
     tree.entries[index].committed.is_none() || has_area(&tree.rects[index])
+}
+
+/// [`tab_stop`] less the hidden nodes: the stops of Tab's second scan
+/// ([`Phases::tab_past_hidden`]).
+fn shown_tab_stop(tree: &Tree, node: NodeId) -> bool {
+    let index = node.index() as usize;
+    match tree.entries[index].committed {
+        Some(_) => has_area(&tree.rects[index]),
+        None => !hidden(tree, node),
+    }
+}
+
+/// Whether `node` is hidden: a frame passed it over (its parent's run did
+/// not measure it, or an ancestor's did not), so it draws nothing and
+/// takes no input (see the module doc). A node awaiting its first layout
+/// (mounted since the last frame) is not hidden by itself, but is under a
+/// hidden ancestor. Hiding a node clears its whole subtree's layout, so the
+/// walk up stops at the first node with a layout (shown) or that a frame
+/// passed over without one (hidden): O(1) for a node that had a layout,
+/// O(the new nodes above it) for one that awaits its first. Out of line:
+/// Tab calls it for its pick when that has no layout (and its rare second
+/// scan for each node with none), and only a hide, a mount or a focus ask
+/// reach it otherwise.
+#[cold]
+#[inline(never)]
+fn hidden(tree: &Tree, node: NodeId) -> bool {
+    for up in tree.table.ancestors(node) {
+        let index = up.index() as usize;
+        if tree.entries[index].committed.is_some() {
+            return false;
+        }
+        if tree.dry[index].built.since_mount() {
+            return true;
+        }
+    }
+    false
 }
 
 /// `node`'s origin under `base` when `at` lies in its rect (one node
@@ -1148,7 +1230,10 @@ impl Phases {
     /// restructure between frames waits for the frame it asks for, on
     /// fresh rects; one that asks for none (a flags change) is re-tested at
     /// once. A press whose target unmounted is cancelled here too, and a
-    /// focus that unmounted falls back (see the module doc). A lease's
+    /// focus that unmounted falls back; after a frame that hid a node, or
+    /// since one that did, or while the focus has no layout, input a hidden
+    /// node holds ends, and a hidden focus falls back (see the module doc).
+    /// A lease's
     /// focus ask lands first, whatever else is new. A frame that rebound a
     /// `CURSOR` node to unequal props and moved, resized and restructured
     /// nothing asks for the cursor again on the standing chain, with no hit
@@ -1177,6 +1262,7 @@ impl Phases {
             && !offset_changed
             && self.layout.moved.is_empty()
             && self.layout.resized.is_empty()
+            && !self.layout.hid
         {
             if rebound {
                 // The chain stands: only its answers may have changed.
@@ -1187,6 +1273,11 @@ impl Phases {
         let stamp = Stamp::at(now);
         debug_assert!(self.settled(), "a focus ask or a press unarmed");
         self.check_live(stamp, now);
+        // A hide, or a focus with no layout, which the frame may have
+        // passed over (or the check before it may have left on trust).
+        if std::mem::take(&mut self.layout.hid) {
+            self.check_hidden(stamp, now);
+        }
         if self.input.captor.is_none()
             && let Some(at) = self.input.pointer
         {
@@ -1212,7 +1303,7 @@ impl Phases {
     }
 
     /// The node with key focus. It can be stale until the next input or
-    /// [`Self::rehover`] runs its fallback.
+    /// [`Self::rehover`] runs its fallback, and hidden until that re-test.
     pub const fn focused(&self) -> Option<NodeId> {
         self.input.focus
     }
@@ -1260,11 +1351,27 @@ impl Phases {
     }
 
     /// The focus asked for: to its node if that node is still mounted and
-    /// `FOCUSABLE` (else nothing changes), or to none.
+    /// `FOCUSABLE` (else nothing changes), or to none. A hidden node takes
+    /// it on trust, and only while a frame is wanted, which may show it:
+    /// the re-test after that frame judges it ([`Self::check_hidden`]). The
+    /// trust sees only a show that frame lays out (not one a cell written
+    /// from another thread brings later), and a node it does not show
+    /// loses the focus to its deepest shown `FOCUSABLE` ancestor, not back
+    /// to the node that had it before the ask.
     fn take_asked(&mut self, stamp: Stamp, now: Instant) {
         match std::mem::replace(&mut self.input.asked, Asked::No) {
             Asked::To(node, by) if has(&self.tree.table, node, NodeFlags::FOCUSABLE) => {
-                self.set_focus(Some(node), by, stamp, now);
+                let shown = self.tree.entries[node.index() as usize].committed.is_some()
+                    || !hidden(&self.tree, node);
+                if shown || self.wants_frame() {
+                    // Trust is for a move: an ask for the focus itself,
+                    // once hidden, does not renew it.
+                    let moves = self.input.focus != Some(node);
+                    self.set_focus(Some(node), by, stamp, now);
+                    if !shown && moves {
+                        self.input.trusted = Some(self.number as u8);
+                    }
+                }
             }
             Asked::Clear => self.set_focus(None, FocusCause::Program, stamp, now),
             _ => {}
@@ -1829,6 +1936,56 @@ impl Phases {
         }
     }
 
+    /// After a frame that hid a node, or while the focus has no layout: a
+    /// press, a capture or a wheel sequence whose node is hidden ends, and a
+    /// hidden focus falls to the deepest `FOCUSABLE` ancestor that is not
+    /// hidden, or to none (see the module doc). A press that became a drag
+    /// (a node handled its start) goes on, and so does a wheel sequence its
+    /// captor keeps: its source may hide itself while the drag lasts. A
+    /// focus with no layout that awaits its first, or that an ask put on a
+    /// hidden node since the last frame, is left for the re-test after the
+    /// next frame. Out of line: only those re-tests reach it.
+    #[cold]
+    #[inline(never)]
+    fn check_hidden(&mut self, stamp: Stamp, now: Instant) {
+        if self.input.drag_by.is_none() {
+            let tree = &self.tree;
+            if self.input.press.is_some_and(|node| hidden(tree, node)) {
+                self.cancel(stamp, now);
+            } else if self.input.captor.is_some_and(|node| hidden(tree, node)) {
+                self.end_capture(stamp, now);
+            }
+        }
+        // The cancel's handlers may have ended the sequence, or unmounted
+        // its node: an unmounted node is not hidden (`hidden` finds no
+        // ancestors), and the next wheel drops it as before.
+        if let Latch::To(node) | Latch::Begun { node, .. } = self.input.latch
+            && (self.input.drag_by.is_none() || self.input.captor != Some(node))
+            && hidden(&self.tree, node)
+        {
+            self.end_latch(stamp, now);
+        }
+        let tree = &self.tree;
+        let Some(focus) = self.input.focus else {
+            return;
+        };
+        if tree.entries[focus.index() as usize].committed.is_some() {
+            // Shown: a trust it came by is spent, or a hide in a frame
+            // whose count has the same low byte would read as trusted.
+            self.input.trusted = None;
+            return;
+        }
+        if self.input.trusted == Some(self.number as u8) || !hidden(tree, focus) {
+            // It awaits its first layout, or the frame that may show it:
+            // the next re-test checks it again.
+            self.layout.hid = true;
+            return;
+        }
+        let to = (tree.table.ancestors(focus).skip(1))
+            .find(|&node| has(&tree.table, node, NodeFlags::FOCUSABLE) && !hidden(tree, node));
+        self.set_focus(to, FocusCause::Program, stamp, now);
+    }
+
     /// A down on `target` focuses the deepest `FOCUSABLE` node among its
     /// ancestors, itself first; with none, the focus stays.
     fn focus_down(&mut self, target: NodeId, stamp: Stamp, now: Instant) {
@@ -2229,6 +2386,12 @@ impl Phases {
         // A focus event's handler cannot ask, through its lease either.
         let asked = self.input.asked;
         self.input.focus = to;
+        // A focus with no layout (it awaits its first, or it is hidden on
+        // trust) is checked at each re-test until it has one.
+        if to.is_some_and(|node| self.tree.entries[node.index() as usize].committed.is_none()) {
+            self.layout.hid = true;
+        }
+        self.input.trusted = None;
         self.input.focus_path.clear();
         if let Some(node) = from {
             let hop = Hop {
@@ -2467,9 +2630,19 @@ impl Phases {
 
     /// Tab: the focus to the next `FOCUSABLE` node in tree order within
     /// the focused node's root, or the previous one when `back`, passing
-    /// nodes laid out at zero size, wrapping once. With no focus: the
-    /// first, or last, in the last root with `KEYS`, or else in the
-    /// window's first root.
+    /// nodes laid out at zero size and hidden ones, wrapping once. With no
+    /// focus: the first, or last, in the last root with `KEYS`, or else in
+    /// the window's first root.
+    ///
+    /// The scan takes every node with no layout as a stop ([`tab_stop`]),
+    /// as it did before hidden nodes were passed, so its loop tests no more
+    /// than that (a test for hidden in the loop cost the `core/focus_1k`
+    /// workload 8 % more instructions a frame, F-619). Only its pick is
+    /// tested: a hidden pick (one a parent's run passed over, or one under
+    /// such a node: Tab into a tab's hidden page) asks for a second scan
+    /// that passes every hidden node. Both pick the same node whenever the
+    /// first pick is not hidden, since the second scan's stops are the
+    /// first's less the hidden ones.
     fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
         let table = &self.tree.table;
         let focus = self.input.focus;
@@ -2501,13 +2674,60 @@ impl Phases {
                 }
             }
         }
-        let to = if back {
+        let mut to = if back {
             before.or(last)
         } else {
             after.or(first)
         };
+        if let Some(node) = to
+            && self.tree.entries[node.index() as usize].committed.is_none()
+            && hidden(&self.tree, node)
+        {
+            to = self.tab_past_hidden(back);
+        }
         if to.is_some() {
             self.set_focus(to, FocusCause::Keyboard, stamp, now);
+        }
+    }
+
+    /// Tab's second scan, when the first picked a hidden node: the same
+    /// scan with [`shown_tab_stop`]'s stops. A copy of the first's loop, so
+    /// that loop stays as it was before hidden nodes were passed.
+    #[cold]
+    #[inline(never)]
+    fn tab_past_hidden(&self, back: bool) -> Option<NodeId> {
+        let table = &self.tree.table;
+        let focus = self.input.focus;
+        let scope = match focus {
+            Some(node) => table.ancestors(node).last(),
+            None => Some(self.key_root().unwrap_or(self.root)),
+        };
+        let order = scope.and_then(|root| table.preorder(root))?;
+        let (mut first, mut last, mut before, mut after) = (None, None, None, None);
+        let mut past = false;
+        for node in order {
+            if Some(node) == focus {
+                if back && before.is_some() {
+                    break;
+                }
+                past = true;
+            } else if has(table, node, NodeFlags::FOCUSABLE) && shown_tab_stop(&self.tree, node) {
+                first = first.or(Some(node));
+                last = Some(node);
+                if !past {
+                    before = Some(node);
+                } else if after.is_none() {
+                    after = Some(node);
+                    if !back {
+                        break;
+                    }
+                }
+            }
+        }
+        if back {
+            before.or(last)
+        } else {
+            after.or(first)
         }
     }
 

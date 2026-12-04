@@ -61,6 +61,9 @@ pub(super) struct Pad {
     /// (it has nothing to scroll). `[false, false]` is a scroller at its
     /// edge both ways.
     pub(super) scrolls: Option<[bool; 2]>,
+    /// The children it does not measure, by order (bit `k`: child `k`):
+    /// a container that hides them, as a tab pane does ([`Win::hide`]).
+    pub(super) skips: u64,
     log: Log,
 }
 
@@ -136,11 +139,15 @@ fn short(event: &Event<'_>) -> String {
 impl Body for Pad {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let mut child = cx.first_child();
+        let mut k = 0;
         while let Some(at) = child {
-            cx.measure(
-                at,
-                Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
-            );
+            if self.skips & 1 << k == 0 {
+                cx.measure(
+                    at,
+                    Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+                );
+            }
+            k += 1;
             child = cx.next_sibling(at);
         }
         self.size
@@ -326,6 +333,7 @@ impl Win {
             cursor: None,
             edge: None,
             scrolls: None,
+            skips: 0,
             log: Arc::clone(log),
         }
     }
@@ -366,6 +374,19 @@ impl Win {
             .kids
             .push([rect[0], rect[1]]);
         Ok(node)
+    }
+
+    /// Hide `parent`'s child `k` (by order), or show it: `parent` stops
+    /// measuring it, or measures it again, from the next frame.
+    pub(super) fn hide(&mut self, parent: NodeId, k: u32, hidden: bool) {
+        let mut lease = self.phases.lease();
+        let pad = lease.body_mut::<Pad>(parent).unwrap();
+        if hidden {
+            pad.skips |= 1 << k;
+        } else {
+            pad.skips &= !(1 << k);
+        }
+        lease.dirty(parent, LaneBits::from_bits(1 << MEASURE));
     }
 
     /// Mount another root.

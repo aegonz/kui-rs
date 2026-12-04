@@ -1855,3 +1855,135 @@ fn only_a_press_or_a_focus_ask_arms_the_checks() {
     w.send(&[Input::Cancel { stamp: stamp() }]);
     assert!(!w.phases.armed(), "a cancel ended it");
 }
+
+/// A press on a node its parent hides mid-press ends at the hover re-test
+/// after the frame that hid it, as on an unmount, and the node, still
+/// mounted, hears the cancel: its capture ends, the rest of the press
+/// reaches it no more, and the up is swallowed with no click (F-619).
+#[test]
+fn a_press_on_a_node_hidden_mid_press_is_cancelled() {
+    let mut w = Win::new();
+    let root = w.root();
+    let pane = w.add(root, "pane", [0.0, 0.0, 500.0, 500.0], PLAIN);
+    w.add(pane, "knob", [100.0, 100.0, 100.0, 50.0], CAPTURES);
+    w.frame();
+    // The re-test after the mounts' frame: the hide's frame restructures
+    // nothing, so only the hide's own flag brings the re-test to the press.
+    w.phases.rehover(w.now);
+    assert_eq!(
+        w.send(&[down(110.0, 110.0)]),
+        ["knob enter", "knob down 10 10"]
+    );
+    w.hide(pane, 0, true);
+    w.frame();
+    assert!(w.take().is_empty(), "until the re-test");
+    w.phases.rehover(w.now);
+    assert_eq!(w.take(), ["knob cancel", "knob leave"]);
+    assert_eq!(w.phases.captor(), None);
+    assert!(
+        w.send(&[mv(120.0, 110.0), up(120.0, 110.0)]).is_empty(),
+        "no move, no up, no click"
+    );
+}
+
+/// A press that became a drag goes on when its source hides itself, as a
+/// dashboard hides the tile it drags while a ghost follows the pointer:
+/// the capture holds, the moves and the wheel sequence it keeps reach the
+/// hidden tile, and the drag ends at its up, the drop, with no cancel
+/// (F-619).
+#[test]
+fn a_drag_whose_source_hides_goes_on_to_its_drop() {
+    let mut w = Win::new();
+    let root = w.root();
+    let pane = w.add(root, "pane", [0.0, 0.0, 500.0, 500.0], PLAIN);
+    let tile = w.add(pane, "tile", [100.0, 100.0, 100.0, 50.0], HANDLES);
+    w.phases.lease().body_mut::<Pad>(tile).unwrap().drags = true;
+    w.frame();
+    w.phases.rehover(w.now);
+    w.send(&[down(110.0, 110.0)]);
+    assert_eq!(
+        w.send(&[mv(120.0, 110.0)]),
+        ["tile drag 10 10 to 20 10", "tile move 20 10"]
+    );
+    assert_eq!(w.send(&[scroll(1.0, WheelPhase::Began)]).len(), 1);
+    w.hide(pane, 0, true);
+    w.frame();
+    w.phases.rehover(w.now);
+    assert!(w.take().is_empty(), "no cancel");
+    assert_eq!(w.phases.captor(), Some(tile));
+    assert_eq!(w.send(&[scroll(1.0, WheelPhase::Changed)]).len(), 1);
+    assert_eq!(
+        w.send(&[mv(300.0, 300.0), up(300.0, 300.0)]),
+        ["tile move 200 200", "tile up 200 200", "tile leave"],
+        "the drop, then the chain re-tested"
+    );
+    assert_eq!(w.phases.captor(), None);
+}
+
+/// A wheel sequence whose node its parent hides mid-sequence ends at the
+/// hover re-test after that frame: the node hears `Cancelled`, as when the
+/// OS takes the pointer, and the rest of the sequence goes nowhere; shown
+/// again, the next sequence reaches it (F-619).
+#[test]
+fn a_scroll_on_a_node_hidden_mid_sequence_ends() {
+    let mut w = Win::new();
+    let root = w.root();
+    let pane = w.add(root, "pane", [0.0, 0.0, 500.0, 500.0], PLAIN);
+    w.add(pane, "list", [0.0, 0.0, 400.0, 400.0], HANDLES);
+    w.frame();
+    w.phases.rehover(w.now);
+    w.send(&[mv(150.0, 150.0)]);
+    w.take();
+    assert_eq!(
+        w.send(&[scroll(1.0, WheelPhase::Began)]),
+        ["list wheel 1 at 150 150 Began"]
+    );
+    w.hide(pane, 0, true);
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(
+        w.take(),
+        ["list wheel 0 at 150 150 Cancelled", "list leave"]
+    );
+    for phase in [
+        WheelPhase::Changed,
+        WheelPhase::Ended,
+        WheelPhase::MomentumBegan,
+        WheelPhase::Momentum,
+        WheelPhase::MomentumEnded,
+    ] {
+        assert!(w.send(&[scroll(1.0, phase)]).is_empty(), "{phase:?}");
+    }
+    w.hide(pane, 0, false);
+    w.frame();
+    w.phases.rehover(w.now);
+    w.take();
+    assert_eq!(
+        w.send(&[scroll(1.0, WheelPhase::Began)]),
+        ["list wheel 1 at 150 150 Began"]
+    );
+}
+
+/// A wheel sequence begun with no motion yet (a trackpad's touch) on a node
+/// its parent hides ends too: the node it began over hears `Cancelled`, and
+/// the rest of the sequence goes nowhere (F-619).
+#[test]
+fn a_scroll_begun_with_no_motion_on_a_hidden_node_ends() {
+    let mut w = Win::new();
+    let root = w.root();
+    let pane = w.add(root, "pane", [0.0, 0.0, 500.0, 500.0], PLAIN);
+    w.add(pane, "list", [0.0, 0.0, 400.0, 400.0], HANDLES);
+    w.frame();
+    w.phases.rehover(w.now);
+    w.send(&[mv(150.0, 150.0)]);
+    w.take();
+    w.send(&[scroll(0.0, WheelPhase::Began)]);
+    w.hide(pane, 0, true);
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(
+        w.take(),
+        ["list wheel 0 at 150 150 Cancelled", "list leave"]
+    );
+    assert!(w.send(&[scroll(1.0, WheelPhase::Changed)]).is_empty());
+}
