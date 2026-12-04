@@ -428,7 +428,19 @@ fn a_panicking_handler_answers_lost_and_the_next_start_is_refused_closed() {
     assert_eq!(found(&mut harness, st), lost);
     assert_eq!(start(&mut harness, st, "c"), Err(Refused::Closed));
     assert_eq!(found(&mut harness, st), lost);
-    // F-615: a refused start uses up no request id.
+    let with = harness
+        .edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.call
+                    .get_mut()
+                    .start_with(&mut s.found, marks, |body| "d".clone_into(body))
+            })
+        })
+        .expect("the state");
+    assert_eq!(with, Err(Refused::Closed));
+    assert_eq!(found(&mut harness, st), lost);
+    // F-615: a refused start uses up no request id (`start`, `try_start`
+    // and `start_with` alike).
     let call = harness.edit(|lease| {
         let s = lease.state(st).expect("the state");
         format!("{:?}", s.call.get(lease))

@@ -6,17 +6,20 @@
 //! The view reads the remote, so each change rebuilds it, and it logs what
 //! each build saw. The password is typed as key presses into a password
 //! field (`TextField::secure`), the node that takes text: the reducer reads
-//! the real text from its value and clears it, and the value hands out no
-//! selected text. The click's start finds the server parked: its wake is
-//! held by the frame and made off it (F-497), and no outbox wake on the
-//! window's thread is made directly (the count sees kui-tokio's outboxes and
-//! calls only, not a scope's spawn or cancel). Once the server has gone, a
-//! click sends nothing: the view shows the refusal and the field keeps the
+//! the real text from its value and clears it once the request has gone,
+//! and the value hands out no selected text. The click's start finds the
+//! server parked: its wake is held by the frame and made off it (F-497),
+//! and no outbox wake on the window's thread is made directly (the count
+//! sees kui-tokio's outboxes and calls only, not a scope's spawn or
+//! cancel). A click while a request is pending sends nothing and shows
+//! "Try again" until the reply lands. Once the server has gone, a click
+//! sends nothing: the view shows the refusal and the field keeps the
 //! password.
 
 mod common;
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::collect_window_rects;
@@ -83,8 +86,13 @@ fn sign_in(login: &mut Login, marks: &mut Marks) {
     });
 }
 
-/// What each build of the view saw.
+/// What each build of the view saw: the remote's state, or the refusal's
+/// label it laid out.
 static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// While set, the server's handler holds its reply, so a second click
+/// meets the request still pending.
+static HOLD: AtomicBool = AtomicBool::new(false);
 
 fn seen() -> Vec<&'static str> {
     SEEN.lock().expect("the log").clone()
@@ -97,9 +105,13 @@ struct LoginView {
 
 impl Component for LoginView {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let refused = *rd.local(&rd.state(self.st).refused);
+        let refused = match *rd.local(&rd.state(self.st).refused) {
+            Some(Refused::Closed) => Some("Sign-in is unavailable"),
+            Some(_) => Some("Try again"),
+            None => None,
+        };
         let shown = match (refused, rd.local(&rd.state(self.st).session)) {
-            (Some(_), _) => "refused",
+            (Some(label), _) => label,
             (None, Remote::Idle) => "idle",
             (None, Remote::Pending { .. }) => "pending",
             (None, Remote::Ready { .. }) => "ready",
@@ -115,10 +127,8 @@ impl Component for LoginView {
                         .secure(true),
                 );
                 ui.add(Button::labeled("Sign In", AppStyles::IDS.body, sign_in));
-                if refused == Some(Refused::Closed) {
-                    ui.add(Label::text("Sign-in is unavailable", AppStyles::IDS.body));
-                } else if refused.is_some() {
-                    ui.add(Label::text("Try again", AppStyles::IDS.body));
+                if let Some(label) = refused {
+                    ui.add(Label::text(label, AppStyles::IDS.body));
                 }
             });
         });
@@ -164,16 +174,35 @@ fn click_sign_in(harness: &mut Harness, shown: &str) {
     assert_eq!(seen()[before..], [shown], "the click's own frame shows it");
 }
 
-/// Step until the view has seen something other than pending.
-fn reply(harness: &mut Harness) -> &'static str {
+/// Step until the view has seen something other than `waiting` (the
+/// request pending, or a refusal shown while it is).
+fn reply(harness: &mut Harness, waiting: &str) -> &'static str {
     let until = Instant::now() + Duration::from_secs(2);
     loop {
         harness.step();
         let last = *seen().last().expect("a build");
-        if last != "pending" {
+        if last != waiting {
             return last;
         }
         assert!(Instant::now() < until, "no reply reached the view");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// End the server through its scope's hard cancel, and wait until its
+/// task has gone.
+fn end_server(harness: &mut Harness, st: StateId<Login>) {
+    harness
+        .edit(|lease| lease.update(st, |s: &mut Login, _| s.tasks.get_mut().cancel()))
+        .expect("the state");
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let lease = harness.core_mut().lease();
+        let live = lease.state(st).expect("the state").tasks.get(&lease).live();
+        if live == 0 {
+            return;
+        }
+        assert!(Instant::now() < until, "the server's task lived on");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -200,6 +229,9 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
             tasks
                 .spawn(move |cancel| {
                     server.serve(cancel, opts, |creds: Credentials| async move {
+                        while HOLD.load(Ordering::Acquire) {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
                         // The network's round trip.
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         if creds.password == "secret" {
@@ -217,8 +249,15 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
                 auth: Untracked::new(auth),
                 tasks: Untracked::new(tasks),
             });
+            // A reply ends the pending request, and with it a `Busy`
+            // refusal's "Try again".
             cx.own_inbox(replies, st, |s: &mut Login, marks, reply| {
                 reply.apply(&mut s.session, marks);
+                s.refused.edit_if(marks, |shown| {
+                    let changed = shown.is_some();
+                    *shown = None;
+                    ((), changed)
+                });
             });
             LoginView { st }
         })
@@ -235,7 +274,7 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
     // field was cleared when it was sent.
     type_password(&mut harness, st, "guess");
     click_sign_in(&mut harness, "pending");
-    assert_eq!(reply(&mut harness), "failed");
+    assert_eq!(reply(&mut harness, "pending"), "failed");
     {
         let lease = harness.core_mut().lease();
         let login = lease.state(st).expect("the state");
@@ -249,17 +288,30 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
         );
     }
 
-    // The right one: pending, then ready with the session.
+    // The right one: pending. The handler holds its reply, so a second
+    // click meets the request pending: refused `Busy`, it sends nothing and
+    // shows "Try again" until the reply lands, which shows ready with the
+    // session and clears the refusal.
+    HOLD.store(true, Ordering::Release);
     type_password(&mut harness, st, "secret");
     click_sign_in(&mut harness, "pending");
-    assert_eq!(reply(&mut harness), "ready");
+    click_sign_in(&mut harness, "Try again");
+    {
+        let lease = harness.core_mut().lease();
+        let login = lease.state(st).expect("the state");
+        assert_eq!(*login.refused.get(&lease), Some(Refused::Busy));
+        assert!(login.session.get(&lease).is_pending());
+    }
+    HOLD.store(false, Ordering::Release);
+    assert_eq!(reply(&mut harness, "Try again"), "ready");
     let signed_in = Some(Session {
         user: "trader".to_owned(),
     });
     {
         let lease = harness.core_mut().lease();
-        let session = lease.state(st).expect("the state").session.get(&lease);
-        assert_eq!(session.value(), signed_in.as_ref());
+        let login = lease.state(st).expect("the state");
+        assert_eq!(login.session.get(&lease).value(), signed_in.as_ref());
+        assert_eq!(*login.refused.get(&lease), None, "the reply cleared it");
     }
 
     // The starts' wakes were held by their frames and made off them, and no
@@ -275,22 +327,10 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
     // The server gone (its scope's hard cancel ended its task): a click
     // sends nothing. Its frame shows the refusal, the session keeps what it
     // showed, and the field keeps the password for a retry.
-    harness
-        .edit(|lease| lease.update(st, |s: &mut Login, _| s.tasks.get_mut().cancel()))
-        .expect("the state");
-    let until = Instant::now() + Duration::from_secs(2);
-    loop {
-        let lease = harness.core_mut().lease();
-        let live = lease.state(st).expect("the state").tasks.get(&lease).live();
-        if live == 0 {
-            break;
-        }
-        assert!(Instant::now() < until, "the server's task lived on");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    end_server(&mut harness, st);
     harness.step();
     type_password(&mut harness, st, "again");
-    click_sign_in(&mut harness, "refused");
+    click_sign_in(&mut harness, "Sign-in is unavailable");
     let lease = harness.core_mut().lease();
     let login = lease.state(st).expect("the state");
     assert_eq!(*login.refused.get(&lease), Some(Refused::Closed));

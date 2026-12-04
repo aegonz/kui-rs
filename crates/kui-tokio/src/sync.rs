@@ -68,8 +68,11 @@ pub(crate) enum Branch {
     /// The consumer, polled with a new waker while armed with another, took
     /// the cell back with a notice of its own.
     ArmStole,
-    /// A keyed call's cancel found that call's own answer (a handler ran)
-    /// held in its slot, not yet pushed, and kept it, to be pushed stale.
+    /// A keyed call's cancel, taken in a server round, found that call's
+    /// own answer (a handler ran) held in its slot, not yet pushed, and
+    /// kept it, to be pushed stale. (The server's drop keeps such an
+    /// answer the same way, uncounted: no model reaches it there, and a
+    /// unit test covers it.)
     CancelMetHeld,
 }
 

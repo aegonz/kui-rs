@@ -295,7 +295,9 @@ impl Row {
     /// `calls/cancel_running`: `iters` cycles of key 0: its start, taken by
     /// the server and left running, a cancel that drops it (the server owes
     /// its `Lost`), the frame that applies that `Lost` stale and reads it
-    /// late, and the edit that forgets the row it made unsure.
+    /// late, and the edit that forgets the row it made unsure. Its zero
+    /// allocations are the steady state's: an `owed` made with no room
+    /// would grow in the warm-up, unseen here (a unit test pins its size).
     fn cancel_runnings(&mut self, iters: u64) -> Duration {
         let st = self.st;
         let mut spent = Duration::ZERO;
