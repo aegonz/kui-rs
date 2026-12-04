@@ -1847,7 +1847,7 @@ fn a_loop_hidden_by_its_parents_measure_requests_zero_frames_until_shown() {
                 port_spec,
                 ClipPortBody {
                     offset_y: offset_st,
-                    child_y: 0.0,
+                    child_y: 30.0,
                 },
             )
             .unwrap();
@@ -1901,7 +1901,10 @@ fn a_loop_hidden_by_its_parents_measure_requests_zero_frames_until_shown() {
     phases.frame_sampled(false, t2, &mut delta);
     assert_eq!(runs.load(Ordering::Relaxed), 0, "hidden: no Props");
 
-    // A scroll in Props, still inside the port: the loop stays culled.
+    // A scroll in Props: the hidden child's kept origin, (10, 20) in the
+    // port, stays inside it, so only the hidden check keeps the loop culled
+    // (F-620: at a child_y of 0 the scroll moved it out, and the step
+    // passed without the check).
     phases
         .lease()
         .update(offset_st, |st, marks| st.y.set(marks, 10.0));
