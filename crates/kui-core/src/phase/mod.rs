@@ -2466,6 +2466,16 @@ impl Phases {
         if !self.tree.table.contains(owner) {
             return false;
         }
+        // F-622: a finite one-shot on a hidden owner is refused, as under a
+        // cover (review S3). One awaiting its owner's first layout is
+        // checked after that layout.
+        let e = &self.tree.entries[owner.index() as usize];
+        if e.committed.is_none() && !rec.is_looping() {
+            if e.run != 0 {
+                return false;
+            }
+            self.tree.anim.table.mark_vis_dirty();
+        }
         let mode = self.tree.motion_mode();
         let occluded = self.tree.is_occluded();
         let scale = self.layout.scale;
@@ -2536,7 +2546,9 @@ impl Phases {
         self.keep_hits();
         self.begin(full);
         self.lay_out(full, delta);
-        if self.tree.has_ambient()
+        // Loops and one-shots alike: a hide or a show lists the node as
+        // resized (F-622).
+        if self.tree.has_anim_or_band()
             && (!self.layout.moved.is_empty()
                 || !self.layout.resized.is_empty()
                 || self.tree.anim.table.needs_vis_sync(self.tree.offset_epoch))
@@ -2837,8 +2849,33 @@ impl Phases {
         let _ = anim.update_visibility(|node| {
             Self::node_in_view(table, entries, rects, child_offsets, viewport, node)
         });
+        let hidden = |node: NodeId| Self::unlaid(entries, node);
+        let _ = anim.table.update_hidden(hidden);
+        let _ = anim.band.update_hidden(hidden);
         anim.table.mark_vis_synced(epoch);
         self.tree.sync_anim_flags();
+    }
+
+    /// Whether `node` has no layout: a parent's Measure hid it (or one of
+    /// its ancestors), or it awaits its first. After a frame's layout, it is
+    /// hidden (F-622).
+    #[inline]
+    fn unlaid(entries: &[Entry], node: NodeId) -> bool {
+        entries
+            .get(node.index() as usize)
+            .is_none_or(|e| e.committed.is_none())
+    }
+
+    /// A one-shot just registered on `(node, channel)` on a node with no
+    /// layout starts hidden (F-622): it asks for no frame. One load for a
+    /// node with a layout.
+    #[inline]
+    fn hide_if_unlaid(&mut self, node: NodeId, channel: u16) {
+        let e = &self.tree.entries[node.index() as usize];
+        if e.committed.is_none() {
+            let laid_out = e.run != 0;
+            self.tree.anim.table.hide_new(node, channel, laid_out);
+        }
     }
 
     /// Cold slow path (`N6`): after `Props` bumps `offset_epoch` (e.g. a
@@ -3709,6 +3746,12 @@ impl Phases {
         publish_band_after: bool,
         delta: &mut FrameDelta,
     ) -> bool {
+        // F-622: a Props body's one-shot on a hidden node is dropped before
+        // its first publish (Props has no layout to refuse it by).
+        if self.tree.anim.band.has_unstamped() {
+            let Tree { entries, anim, .. } = &mut self.tree;
+            let _ = anim.band.update_hidden(|node| Self::unlaid(entries, node));
+        }
         if accepted_ambient {
             self.tree
                 .anim
@@ -4558,6 +4601,7 @@ impl Lease<'_> {
             .anim
             .table
             .register_track(node, channel, activity, track);
+        self.phases.hide_if_unlaid(node, channel);
         self.phases.tree.sync_anim_flags();
         true
     }
@@ -4594,6 +4638,7 @@ impl Lease<'_> {
             duration,
             curve,
         );
+        self.phases.hide_if_unlaid(node, channel);
         self.phases.tree.sync_anim_flags();
         true
     }
@@ -4619,6 +4664,7 @@ impl Lease<'_> {
             .anim
             .table
             .register_spring(node, channel, activity, spring);
+        self.phases.hide_if_unlaid(node, channel);
         self.phases.tree.sync_anim_flags();
         true
     }
@@ -4644,6 +4690,7 @@ impl Lease<'_> {
             .anim
             .table
             .stage_spring(node, channel, activity, fallback_pos, to, config);
+        self.phases.hide_if_unlaid(node, channel);
         self.phases.tree.sync_anim_flags();
         true
     }

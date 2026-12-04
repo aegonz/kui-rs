@@ -1473,6 +1473,144 @@ fn a_band_loop_hidden_by_its_parents_measure_leaves_the_band_until_shown() {
     assert!(phases.next_anim_deadline(t2).is_some());
 }
 
+/// A leaf that plays a finite band one-shot from its own `Props` while
+/// `play` is set (F-622).
+struct PropsPlayLeaf {
+    play: bool,
+}
+
+impl Body for PropsPlayLeaf {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(80.0, 32.0)
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        if self.play {
+            let _ = cx.play_band(1, ring_rec(800, 34));
+        }
+    }
+}
+
+/// F-622: a band one-shot whose owner its parent stops measuring leaves the
+/// band in the hiding frame and asks for no frame. Shown again in flight,
+/// it is published again at its own start (it goes on at its time, never
+/// restarted); shown after its end, it is gone and asks for nothing. A
+/// play on the hidden owner, from a lease or from its own `Props`, is
+/// dropped before it is drawn.
+#[test]
+fn a_band_oneshot_hidden_by_its_parents_measure_asks_no_frame_and_goes_on_when_shown() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let (gate, child) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let gate = lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(90)),
+                BandGate { show: true },
+            )
+            .unwrap();
+        let child = lease
+            .mount(
+                Some(gate),
+                At::End,
+                MountSpec::new(NodeKind::new(91)),
+                PropsPlayLeaf { play: false },
+            )
+            .unwrap();
+        (gate, child)
+    };
+    let show = |phases: &mut Phases, show: bool| {
+        let mut lease = phases.lease();
+        lease.body_mut::<BandGate>(gate).expect("a gate").show = show;
+        lease.dirty(gate, LaneBits::from_bits(1 << MEASURE));
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+
+    let t0 = Instant::now();
+    let ns0 = 1_000_000_000_u64;
+    let ms = |n: u64| Duration::from_millis(n);
+    assert!(phases.lease().band().play(child, 0, ring_rec(800, 33)));
+    let seg_id = phases.band_segment_id().unwrap();
+    step_frame(&mut phases, false, t0, ns0, &mut delta);
+    let recs = band_records_in(&delta, seg_id).expect("shown: the one-shot is published");
+    assert_eq!(recs.len(), 1);
+    let start = recs[0].start_time_ns();
+    assert!(phases.wants_frame_at(t0 + ms(16)), "shown: it runs");
+
+    show(&mut phases, false);
+    let (t1, ns1) = (t0 + ms(100), ns0 + 100_000_000);
+    step_frame(&mut phases, false, t1, ns1, &mut delta);
+    assert_eq!(
+        delta.removed(),
+        &[seg_id],
+        "hidden: removed in the hiding frame"
+    );
+    let later = t1 + ms(20);
+    assert_eq!(
+        phases.next_anim_deadline(later),
+        None,
+        "hidden: no deadline"
+    );
+    assert!(!phases.wants_frame_at(later), "hidden: no frame");
+
+    // Plays on the hidden owner: refused from a lease, dropped from Props.
+    assert!(
+        !phases.lease().band().play(child, 1, ring_rec(800, 34)),
+        "hidden: a lease's play is refused"
+    );
+    {
+        let mut lease = phases.lease();
+        lease.body_mut::<PropsPlayLeaf>(child).expect("a leaf").play = true;
+        lease.dirty(child, LaneBits::from_bits(1 << PROPS));
+    }
+    step_frame(&mut phases, false, later, ns1 + 20_000_000, &mut delta);
+    assert!(
+        band_records_in(&delta, seg_id).is_none(),
+        "hidden: a Props play is not drawn"
+    );
+    phases
+        .lease()
+        .body_mut::<PropsPlayLeaf>(child)
+        .expect("a leaf")
+        .play = false;
+    let later = later + ms(20);
+    assert_eq!(
+        phases.next_anim_deadline(later),
+        None,
+        "hidden: still no deadline"
+    );
+    assert!(!phases.wants_frame_at(later), "hidden: still no frame");
+
+    show(&mut phases, true);
+    let (t2, ns2) = (t1 + ms(100), ns1 + 100_000_000);
+    step_frame(&mut phases, false, t2, ns2, &mut delta);
+    let recs =
+        band_records_in(&delta, seg_id).expect("shown again: published in the showing frame");
+    assert_eq!(recs.len(), 1, "only the one played while shown");
+    assert_eq!(recs[0].start_time_ns(), start, "it goes on at its time");
+    assert!(phases.wants_frame_at(t2 + ms(16)), "shown again: it runs");
+
+    // Hidden again until after its end: shown, it is gone.
+    show(&mut phases, false);
+    let (t3, ns3) = (t2 + ms(20), ns2 + 20_000_000);
+    step_frame(&mut phases, false, t3, ns3, &mut delta);
+    assert!(!phases.wants_frame_at(t3 + ms(20)), "hidden: no frame");
+    show(&mut phases, true);
+    let (t4, ns4) = (t0 + ms(2_000), ns0 + 2_000_000_000);
+    step_frame(&mut phases, false, t4, ns4, &mut delta);
+    assert!(
+        band_records_in(&delta, seg_id).is_none(),
+        "ended while hidden: never drawn again"
+    );
+    let later = t4 + ms(20);
+    assert_eq!(phases.next_anim_deadline(later), None, "ended: no deadline");
+    assert!(!phases.wants_frame_at(later), "ended: no frame");
+}
+
 #[test]
 fn band_loop_step_uses_sum_bound_and_recomputes_on_scale_change() {
     let mut phases = Phases::new(Config::default(), || {}, ());

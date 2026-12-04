@@ -1281,6 +1281,10 @@ struct AnimEntry {
     activity: Activity,
     prev_for_node: u32,
     next_for_node: u32,
+    /// A one-shot whose node is hidden by an ancestor's Measure (F-622):
+    /// it asks for no frame, and a staged one snaps. Always `false` for a
+    /// loop, which culls itself through [`AnimKind::Ambient`]'s `culled`.
+    hidden: bool,
     kind: AnimKind,
 }
 
@@ -1552,6 +1556,9 @@ pub(crate) struct AnimTable {
     /// Number of staged one-shots not stamped yet (review N3): each is due on
     /// the next frame.
     pending_count: usize,
+    /// One-shots, staged ones included, whose node is hidden (F-622): `0`
+    /// keeps the demand reads on their O(1) caches.
+    hidden_oneshot_count: usize,
     /// Staged one-shots' records in staging order (review N3), stamped and
     /// cleared by the next frame's `prepare_props`. Pre-reserved like
     /// `entries`, so a steady frame never grows it.
@@ -1632,6 +1639,7 @@ impl AnimTable {
             entries: Vec::with_capacity(nodes.clamp(Self::INITIAL_CAP, 256)),
             staged: Vec::with_capacity(nodes.clamp(Self::INITIAL_CAP, 256)),
             pending_count: 0,
+            hidden_oneshot_count: 0,
             caches_stale: false,
             node_heads: vec![NONE_LINK; nodes],
             ambient_count: 0,
@@ -1924,6 +1932,7 @@ impl AnimTable {
         self.paused_rest_written_count = 0;
         self.essential_oneshot_count = 0;
         self.pending_count = 0;
+        self.hidden_oneshot_count = 0;
         self.min_oneshot_start = None;
         self.min_oneshot_ties = 0;
         self.next_loop_due = None;
@@ -1931,6 +1940,7 @@ impl AnimTable {
         self.needs_initial_count = 0;
         for i in 0..self.entries.len() {
             let entry = self.entries[i];
+            self.hidden_oneshot_count += usize::from(entry.hidden);
             self.cache_add(&entry.kind, entry.activity);
         }
         self.caches_stale = false;
@@ -2311,6 +2321,7 @@ impl AnimTable {
         if matches!(removed.kind, AnimKind::Ambient { .. }) {
             self.ambient_count -= 1;
         }
+        self.hidden_oneshot_count -= usize::from(removed.hidden);
         self.cache_sub(&removed.kind, removed.activity);
 
         // Fix back-pointers of the entry moved from the tail into `idx`.
@@ -2365,6 +2376,9 @@ impl AnimTable {
             let old = self.entries[idx];
             self.cache_sub(&old.kind, old.activity);
             let was_ambient = matches!(old.kind, AnimKind::Ambient { .. });
+            // A new motion starts shown: its lease hides it again (F-622).
+            self.hidden_oneshot_count -= usize::from(old.hidden);
+            self.entries[idx].hidden = false;
             self.entries[idx].activity = activity;
             self.entries[idx].kind = kind;
             if was_ambient && !is_ambient {
@@ -2397,6 +2411,7 @@ impl AnimTable {
             activity,
             prev_for_node: NONE_LINK,
             next_for_node: old_head,
+            hidden: false,
             kind,
         });
         if old_head != NONE_LINK {
@@ -2419,6 +2434,7 @@ impl AnimTable {
             let mut unwritten_paused = 0usize;
             let mut essential_oneshots = 0usize;
             let mut pending = 0usize;
+            let mut hidden = 0usize;
             let (mut min_start, mut min_ties) = (None, 0);
             let (mut loop_due, mut due_ties) = (None, 0);
             let mut paused = 0usize;
@@ -2441,6 +2457,11 @@ impl AnimTable {
                         "next->prev back-pointer drift"
                     );
                 }
+                hidden += usize::from(e.hidden);
+                debug_assert!(
+                    !e.hidden || !matches!(e.kind, AnimKind::Ambient { .. }),
+                    "a loop is never hidden, only culled"
+                );
                 match e.kind {
                     AnimKind::OneShot { value } => {
                         if e.activity == Activity::Essential {
@@ -2480,6 +2501,10 @@ impl AnimTable {
                 }
             }
             debug_assert_eq!(self.pending_count, pending, "pending_count drifted");
+            debug_assert_eq!(
+                self.hidden_oneshot_count, hidden,
+                "hidden_oneshot_count drifted"
+            );
             debug_assert_eq!(
                 self.paused_rest_written_count, paused,
                 "paused count drifted"
@@ -2787,9 +2812,107 @@ impl AnimTable {
     }
 
     /// Whether a one-shot is due at `at`: a staged one always (it starts at
-    /// the next frame), a stamped one once its start has come.
+    /// the next frame), a stamped one once its start has come. A hidden
+    /// one is never due (F-622).
     fn has_due_oneshot(&self, at: Option<Instant>) -> bool {
+        if self.hidden_oneshot_count > 0 {
+            return self.shown_oneshot_due(at);
+        }
         self.has_oneshots() && (self.pending_count > 0 || self.stamped_oneshot_due(at))
+    }
+
+    /// [`Self::has_due_oneshot`] while some one-shot is hidden (F-622): the
+    /// caches count hidden ones too, so this walks the entries. A hidden
+    /// one-shot lingers only while no frame runs: any frame samples it, and
+    /// retires it once it ended.
+    #[cold]
+    #[inline(never)]
+    fn shown_oneshot_due(&self, at: Option<Instant>) -> bool {
+        self.entries.iter().any(|e| {
+            !e.hidden
+                && match e.kind {
+                    AnimKind::OneShot { value } => at.is_none_or(|t| value.start() <= t),
+                    AnimKind::Pending { .. } => true,
+                    AnimKind::Ambient { .. } => false,
+                }
+        })
+    }
+
+    /// The earliest start of a shown one-shot, `now` for a staged one, or
+    /// `None` when every one-shot is hidden (F-622; the walk of
+    /// [`Self::shown_oneshot_due`]).
+    #[cold]
+    #[inline(never)]
+    fn shown_oneshot_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut dl: Option<Instant> = None;
+        for e in &self.entries {
+            let at = match e.kind {
+                _ if e.hidden => continue,
+                AnimKind::OneShot { value } => value.start().max(now),
+                AnimKind::Pending { .. } => return Some(now),
+                AnimKind::Ambient { .. } => continue,
+            };
+            dl = Some(dl.map_or(at, |cur| cur.min(at)));
+        }
+        dl
+    }
+
+    /// Hide or show each one-shot by `is_hidden(node)` (F-622): a node a
+    /// parent's Measure stopped measuring, so it is drawn nowhere. A hidden
+    /// one-shot asks for no frame; any frame that runs still samples it at
+    /// its time and retires it once it ended, and a staged one snaps to its
+    /// end value, as under a cover (review S3), so it never plays late. On
+    /// show it goes on at its time, never from its start. Returns whether
+    /// any one-shot changed.
+    pub(crate) fn update_hidden(&mut self, mut is_hidden: impl FnMut(NodeId) -> bool) -> bool {
+        if !self.has_oneshots() {
+            return false;
+        }
+        let (mut hid, mut shown) = (0, 0);
+        for e in &mut self.entries {
+            let snap = match &mut e.kind {
+                AnimKind::Ambient { .. } => continue,
+                AnimKind::OneShot { .. } => None,
+                AnimKind::Pending { snap, .. } => Some(snap),
+            };
+            let hidden = is_hidden(e.node);
+            if hidden && let Some(snap) = snap {
+                *snap = true;
+            }
+            if hidden != e.hidden {
+                e.hidden = hidden;
+                hid += usize::from(hidden);
+                shown += usize::from(!hidden);
+            }
+        }
+        self.hidden_oneshot_count = self.hidden_oneshot_count + hid - shown;
+        self.debug_assert_invariants();
+        hid + shown > 0
+    }
+
+    /// The one-shot just registered on `(node, channel)` starts hidden
+    /// (F-622): its node has no layout. `laid_out`: a frame measured the
+    /// node before, so a parent's Measure hid it, and a staged shot snaps
+    /// at once; otherwise it awaits its first layout, and the visibility
+    /// check after that layout (marked here) shows it or snaps it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn hide_new(&mut self, node: NodeId, channel: u16, laid_out: bool) {
+        let Some(idx) = self.find(node, channel) else {
+            return;
+        };
+        let e = &mut self.entries[idx];
+        match &mut e.kind {
+            AnimKind::Ambient { .. } => return,
+            AnimKind::OneShot { .. } => {}
+            AnimKind::Pending { snap, .. } => *snap |= laid_out,
+        }
+        if !e.hidden {
+            e.hidden = true;
+            self.hidden_oneshot_count += 1;
+        }
+        self.vis_dirty = true;
+        self.debug_assert_invariants();
     }
 
     /// Whether a stamped one-shot is due at `at` (an unsampled frame: all).
@@ -2852,11 +2975,12 @@ impl AnimTable {
         if self.oneshot_demand(at) {
             if self.essential_oneshot_count == 0 {
                 class = DemandClass::Decorative;
-            } else if let Some(t) = at {
+            } else if at.is_some() || self.hidden_oneshot_count > 0 {
                 let mut essential_due = false;
                 for entry in &self.entries {
                     let due = match &entry.kind {
-                        AnimKind::OneShot { value } => value.start() <= t,
+                        _ if entry.hidden => false,
+                        AnimKind::OneShot { value } => at.is_none_or(|t| value.start() <= t),
                         AnimKind::Pending { .. } => true,
                         AnimKind::Ambient { .. } => false,
                     };
@@ -2912,6 +3036,8 @@ impl AnimTable {
         let oneshot_dl = if !self.has_oneshots() || self.occluded {
             // Review S3: a covered window has no one-shot deadline.
             None
+        } else if self.hidden_oneshot_count > 0 {
+            self.shown_oneshot_deadline(now)
         } else if self.pending_count > 0 {
             Some(now)
         } else {
