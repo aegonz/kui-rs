@@ -564,7 +564,9 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     // overflow counter's count and last offender are test-only. The
     // window's menu words take 32 B of `Marks`, and its bar 8 B of `Config`.
     // The Paint wakes take 8 B of `Tree`: the boxed table, which holds
-    // each node's slot.
+    // each node's slot. F-621's two hide/show bits on `Layout` and the
+    // hidden-check counter fit padding in the default build and take 8 B
+    // under the mutants feature (3432 -> 3440).
     #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
@@ -574,8 +576,8 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     #[cfg(all(feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
-        3432,
-        "Phases size under mutants feature must stay pinned at 3432 B"
+        3440,
+        "Phases size under mutants feature must stay pinned at 3440 B"
     );
 }
 
