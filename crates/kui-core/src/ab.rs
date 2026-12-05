@@ -31,8 +31,8 @@ use crate::node::{
 use crate::numeric::{Num, NumBuf};
 use crate::paint::{PaintStats, SlotStats};
 use crate::phase::{
-    Body, BuildCx, Config, Lease, MEASURE, Marks, MeasureCx, Memo, PROPS, PaintCx, Phases, PlaceCx,
-    PropsCx, Rd, StateId, TextConfig, WakeStats, lane,
+    Body, BuildCx, Config, Lease, MEASURE, Marks, MeasureCx, Memo, PLACE, PROPS, PaintCx, Phases,
+    PlaceCx, PropsCx, Rd, StateId, TextConfig, WakeStats, lane,
 };
 use crate::slots::At;
 use crate::visits::Visits;
@@ -1807,6 +1807,10 @@ pub enum PaintWakeKind {
     /// label in a fixed box whose width alternates each frame: it resizes
     /// and nothing moves, nothing hides or shows (F-621).
     ResizePending,
+    /// `core/paint_wake_move_all`: 128 `WAKES` nodes pending an hour out
+    /// in one group, which its parent moves a point each frame: the moved
+    /// node holds every pending wake (F-621).
+    MoveAll,
 }
 
 /// The nodes of [`PaintWakeKind::Many`].
@@ -1834,7 +1838,10 @@ impl Body for WakeTile {
         match self.kind {
             PaintWakeKind::Frame | PaintWakeKind::Many => cx.repaint_next_frame(),
             PaintWakeKind::Sparse if self.every => cx.repaint_next_frame(),
-            PaintWakeKind::Sparse | PaintWakeKind::ScrollPending | PaintWakeKind::ResizePending => {
+            PaintWakeKind::Sparse
+            | PaintWakeKind::ScrollPending
+            | PaintWakeKind::ResizePending
+            | PaintWakeKind::MoveAll => {
                 cx.repaint_at(cx.sample_time() + std::time::Duration::from_hours(1));
             }
             PaintWakeKind::Scroll | PaintWakeKind::ScrollPlain => {}
@@ -1909,6 +1916,26 @@ impl Body for WakeBox {
     }
 }
 
+/// [`PaintWakeKind::MoveAll`]'s parent: it places its child, the group of
+/// tiles, at (`x`, 0).
+struct WakeShift {
+    x: f32,
+}
+
+impl Body for WakeShift {
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, self.x, 0.0);
+        }
+    }
+}
+
+/// [`PaintWakeKind::MoveAll`]'s group: the default layout, its tiles at
+/// its origin.
+struct WakeGroup;
+
+impl Body for WakeGroup {}
+
 /// A [`PaintWakeKind::ResizePending`] node whose Props reads its one-shot.
 struct WakeShot;
 
@@ -1932,6 +1959,8 @@ pub struct PaintWakeLoad {
     port: Option<NodeId>,
     /// [`PaintWakeKind::ResizePending`]'s label.
     label: Option<NodeId>,
+    /// [`PaintWakeKind::MoveAll`]'s group's parent.
+    shift: Option<NodeId>,
 }
 
 impl PaintWakeLoad {
@@ -1958,8 +1987,29 @@ impl PaintWakeLoad {
                 root: true,
             })
         };
+        let mut shift = None;
         let (parent, tiles, port) = match kind {
             PaintWakeKind::Frame => (root, 1, None),
+            PaintWakeKind::MoveAll => {
+                let at = lease
+                    .mount(
+                        Some(root),
+                        At::End,
+                        MountSpec::new(NodeKind::new(6)),
+                        WakeShift { x: 0.0 },
+                    )
+                    .expect("the shift fits the window");
+                shift = Some(at);
+                let group = lease
+                    .mount(
+                        Some(at),
+                        At::End,
+                        MountSpec::new(NodeKind::new(7)),
+                        WakeGroup,
+                    )
+                    .expect("the group fits the window");
+                (group, WAKE_NODES, None)
+            }
             PaintWakeKind::Many | PaintWakeKind::Sparse | PaintWakeKind::ResizePending => {
                 (root, WAKE_NODES, None)
             }
@@ -2031,12 +2081,14 @@ impl PaintWakeLoad {
             start,
             port,
             label,
+            shift,
         }
     }
 
     /// Frame `k`, sampled `k + 1` refreshes after the first; returns the
     /// segments it wrote, plus one when it showed something. A scroll
-    /// row's port moves a point, back and forth over 64.
+    /// row's port moves a point, back and forth over 64; the move row's
+    /// group moves a point, back and forth over 1.
     #[inline]
     pub fn frame(&mut self, k: u64) -> u64 {
         if let Some(port) = self.port {
@@ -2051,9 +2103,16 @@ impl PaintWakeLoad {
         if let Some(label) = self.label {
             let mut lease = self.phases.lease();
             if let Some(body) = lease.body_mut::<WakeLabel>(label) {
-                body.wide = k % 2 == 0;
+                body.wide = k.is_multiple_of(2);
             }
             lease.dirty(label, LaneBits::from_bits(1 << MEASURE));
+        }
+        if let Some(shift) = self.shift {
+            let mut lease = self.phases.lease();
+            if let Some(body) = lease.body_mut::<WakeShift>(shift) {
+                body.x = if k.is_multiple_of(2) { 1.0 } else { 0.0 };
+            }
+            lease.dirty(shift, LaneBits::from_bits(1 << PLACE));
         }
         let at = self.start + std::time::Duration::from_nanos((k + 1) * WAKE_PERIOD_NS);
         let frame = self.phases.frame_sampled(false, at, &mut self.delta);
@@ -2933,6 +2992,29 @@ mod tests {
         assert_eq!((after.fired, after.stores), (before.fired, before.stores));
         assert_eq!(after.climbs - before.climbs, WAKE_NODES as u64 * frames);
         assert_eq!(load.phases.active_animations(), WAKE_ONESHOTS);
+    }
+
+    /// `core/paint_wake_move_all`'s counts per frame, warm: the shift's
+    /// Place runs and moves the group, no wake fires or stores, and each
+    /// of the 128 pending wakes is tested again once (the moved group
+    /// holds them all: the whole re-cull, F-621).
+    #[test]
+    fn paint_wake_move_all_counts_what_it_claims() {
+        let frames = 60;
+        let mut load = PaintWakeLoad::new(PaintWakeKind::MoveAll);
+        load.frame(0);
+        let (visits, before) = (load.visits(), load.wake_stats());
+        for k in 1..=frames {
+            load.frame(k);
+        }
+        let (visits, after) = (load.visits().since(visits), load.wake_stats());
+        assert_eq!(
+            (visits.lane(MEASURE), visits.lane(PLACE), visits.lane(PAINT)),
+            (0, frames, 0),
+            "{visits:?}"
+        );
+        assert_eq!((after.fired, after.stores), (before.fired, before.stores));
+        assert_eq!(after.climbs - before.climbs, WAKE_NODES as u64 * frames);
     }
 
     /// Warm `PaintTextLoad` frames repaint and publish the 30 cycling labels

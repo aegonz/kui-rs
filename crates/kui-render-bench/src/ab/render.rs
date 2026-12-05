@@ -593,6 +593,7 @@ mod tests {
                 "core/paint_wake_scroll_pending",
                 "core/paint_scroll",
                 "core/paint_wake_resize_pending",
+                "core/paint_wake_move_all",
                 "core/chain_tick_pct10",
                 "core/chain_tick_pct100",
                 "core/chain_tick_sub",
