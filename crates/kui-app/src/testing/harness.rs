@@ -559,6 +559,12 @@ impl Harness {
         self.driver.armed()
     }
 
+    /// Deadlines the loop armed on its link so far
+    /// ([`HeadlessLoop::arms`]).
+    pub fn arms(&self) -> u64 {
+        self.driver.arms()
+    }
+
     /// The harness's own frame-timings hub (`metrics`). It is never
     /// registered, so no process-wide report reads it.
     #[cfg(feature = "metrics")]

@@ -353,6 +353,13 @@ where
         self.link.lock().armed
     }
 
+    /// Deadlines the loop armed on its link so far: a re-arm at the same
+    /// instant is not sent, so this counts the times the armed deadline
+    /// moved.
+    pub fn arms(&self) -> u64 {
+        self.link.lock().arms
+    }
+
     /// Move the clock to the next vsync (a paced present held past it
     /// keeps the clock where it is).
     pub fn next_refresh(&mut self) {
@@ -569,6 +576,7 @@ fn whole_second_after(now: Instant) -> Instant {
 struct LinkLog {
     running: bool,
     armed: Option<Instant>,
+    arms: u64,
 }
 
 /// The fake link: it records what the loop asks; the driver ticks and
@@ -585,7 +593,9 @@ impl LinkControl for HeadlessLink {
     }
 
     fn arm_deadline(&self, at: Instant) {
-        self.0.lock().armed = Some(at);
+        let mut log = self.0.lock();
+        log.armed = Some(at);
+        log.arms += 1;
     }
 
     fn disarm_deadline(&self) {

@@ -126,9 +126,13 @@ pub struct CoreWindow {
     target: Instant,
     /// The last build's lead, from its clock sample to its planned present:
     /// a timed animation wake comes that much before the present it aims at.
+    /// After the pacer left its grid, its first frame's lead
+    /// ([`UiCore::grid_reset`]).
     lead: Duration,
     /// The last build's refresh period: the presents after [`Self::target`]
-    /// lie a period apart.
+    /// lie a period apart. Zero while no grid is known (before the first
+    /// build, and from a [`UiCore::grid_reset`] to the next build): a wake
+    /// is then aimed at its own time.
     period: Duration,
     /// The device was lost, as the last frame read it:
     /// [`UiCore::next_wake`] reads this, not the device's atomic flag. A loss
@@ -1527,7 +1531,8 @@ impl CoreWindow {
     /// before it presents there. Waking a lead before `at` itself would
     /// build, between two refreshes, a frame that presents a refresh before
     /// `at` and shows nothing. `at` itself when it is not past the last
-    /// target.
+    /// target, or with no grid known (a zero period: the pacer's first plan
+    /// on a new display aims at its own need, F-629).
     fn present_at_or_after(&self, at: Instant) -> Instant {
         let Some(ahead) = at
             .checked_duration_since(self.target)
@@ -1870,6 +1875,18 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         false
     }
 
+    /// The pacer left its grid (a new display, rate or kind): until the
+    /// next build no grid is known, and a timed wake is aimed at its own
+    /// time less the pacer's first lead there, so a wake parked across the
+    /// change fires in the first frame there, sampling it, in one build;
+    /// the old grid and lead would wake it up to a refresh late, or early
+    /// into a clean build on a rate rise (F-629, MT-D4 §4). The deadline is
+    /// re-armed by the wake check that follows; with no wake, none is.
+    fn grid_reset(&mut self, lead: Duration) {
+        self.lead = lead;
+        self.period = Duration::ZERO;
+    }
+
     /// None while covered: a covered window does no work, and its core has
     /// stopped its loops and its band ([`Phases::set_occluded`]). With the
     /// device lost or the resync asks spent, only the input's next deadline:
@@ -1888,7 +1905,9 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// loop's next perceptible step, a delayed start, a clock's next tick):
     /// it is built a lead before the first present on the refresh grid at or
     /// after the deadline, so no frame between two refreshes presents a
-    /// refresh early and shows nothing. Else the first frame at the input's
+    /// refresh early and shows nothing; on a new display with no frame
+    /// there yet, the pacer's first lead before the deadline itself
+    /// ([`UiCore::grid_reset`]). Else the first frame at the input's
     /// next deadline (an armed long press, which that frame's dispatch
     /// fires), whichever comes first, or none: an idle window asks for
     /// nothing.
