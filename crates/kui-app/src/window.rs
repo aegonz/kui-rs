@@ -1532,7 +1532,9 @@ impl CoreWindow {
     /// build, between two refreshes, a frame that presents a refresh before
     /// `at` and shows nothing. `at` itself when it is not past the last
     /// target, or with no grid known (a zero period: the pacer's first plan
-    /// on a new display aims at its own need, F-629).
+    /// on a new display aims at its own need, F-629). That frame samples
+    /// `at`, but its target is off the display's grid, so its present,
+    /// still on a vsync, can lead `at` by part of a refresh (MT-D4 §4).
     fn present_at_or_after(&self, at: Instant) -> Instant {
         let Some(ahead) = at
             .checked_duration_since(self.target)

@@ -353,9 +353,9 @@ where
         self.link.lock().armed
     }
 
-    /// Deadlines the loop armed on its link so far: a re-arm at the same
-    /// instant is not sent, so this counts the times the armed deadline
-    /// moved.
+    /// Deadlines the loop armed on its link so far. The loop sends no
+    /// re-arm at the instant already armed, so this counts the times the
+    /// deadline moved, or was armed again after a disarm or a fire.
     pub fn arms(&self) -> u64 {
         self.link.lock().arms
     }
@@ -426,6 +426,36 @@ where
     ///
     /// As [`Self::send`].
     pub fn change_period(&mut self, period: Duration) -> Instant {
+        let origin = self.move_grid(period);
+        self.send(WindowEvent::FrameIntervalChanged { interval: period });
+        origin
+    }
+
+    /// The window moved to `display` (`max_drawable_px` its maximum
+    /// drawable size), as the main thread reports a move between screens:
+    /// the window gets [`WindowEvent::DisplayChanged`], and the ticks, the
+    /// vsyncs and the readings move to `display`'s period from the last
+    /// vsync, as in [`Self::change_period`]. Returns that vsync.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::send`].
+    pub fn change_display(
+        &mut self,
+        display: PaceDisplay,
+        max_drawable_px: Option<(u32, u32)>,
+    ) -> Instant {
+        let origin = self.move_grid(Duration::from_nanos(display.period_ns));
+        self.send(WindowEvent::DisplayChanged {
+            display,
+            max_drawable_px,
+        });
+        origin
+    }
+
+    /// Move the vsync grid to `period` from the last vsync (see
+    /// [`Self::change_period`]). Returns that vsync.
+    fn move_grid(&mut self, period: Duration) -> Instant {
         self.period = period;
         let origin = self.vsync;
         let surface = self.window_loop.presenter_mut();
@@ -437,8 +467,7 @@ where
             let refreshes = nanos(last.saturating_duration_since(origin)) / step;
             surface.last_glass = Some(origin + Duration::from_nanos(refreshes * step));
         }
-        self.send(WindowEvent::FrameIntervalChanged { interval: period });
-        self.vsync
+        origin
     }
 
     /// Deliver the link's tick for the current vsync, iterate until the

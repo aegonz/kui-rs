@@ -4866,11 +4866,18 @@ mod tests {
     fn the_first_lead_after_a_follow_is_the_first_plans_own() {
         let first = |pacer: &mut Pacer, display: PaceDisplay, now: u64| {
             pacer.follow(display);
+            // A copy that is never asked: the ask moves nothing.
+            let mut unasked = pacer.clone();
             let lead = pacer.first_lead_ns(WORK).expect("fresh after a follow");
             let PaceDecision::Start(start) = pacer.decide(now, WORK) else {
                 panic!("{display:?}: the first frame starts at once")
             };
             assert_eq!(start.target_ns - now, lead, "{display:?}: its own lead");
+            assert_eq!(
+                unasked.decide(now, WORK),
+                PaceDecision::Start(start),
+                "{display:?}: the same plan as a pacer never asked"
+            );
             assert_eq!(pacer.first_lead_ns(WORK), None, "a frame was planned");
             lead
         };
