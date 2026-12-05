@@ -2882,7 +2882,10 @@ impl Phases {
     /// what moved could be as many as those pending, or when the walk
     /// passes its budget (the whole pass is idempotent over the wakes
     /// already re-tested); otherwise only the wakes this layout can have
-    /// moved are ([`Self::recull_moved`]).
+    /// moved are ([`Self::recull_moved`]). Out of line, as the whole
+    /// re-cull was before: inlined, its loops widen the boundary's frame
+    /// for every frame with a wake pending, a relaid one or not.
+    #[inline(never)]
     fn recull_after_layout(&mut self, sample: i64) {
         let wakes = &self.tree.wakes;
         let pending = wakes.pending as usize;
