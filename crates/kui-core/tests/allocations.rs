@@ -190,7 +190,8 @@ fn the_paint_frames_allocate_nothing() {
 
 /// Warm Paint wake frames (`core/paint_wake_*`, `core/paint_scroll`): a
 /// wake fired, its Paint run and its next stored, one or 128 at a time,
-/// one due among 128 pending, a scroll's view tests, a resize's re-cull
+/// one due among 128 pending, a scroll's view tests, alone or with 128
+/// pending outside the port (the scoped walk, F-630), a resize's re-cull
 /// beside one-shots in flight, and a move's of all 128, allocate nothing.
 #[test]
 fn the_paint_wake_frames_allocate_nothing() {
@@ -201,6 +202,7 @@ fn the_paint_wake_frames_allocate_nothing() {
         PaintWakeKind::Scroll,
         PaintWakeKind::ScrollPending,
         PaintWakeKind::ScrollPlain,
+        PaintWakeKind::ScrollOutside,
         PaintWakeKind::ResizePending,
         PaintWakeKind::MoveAll,
     ] {
