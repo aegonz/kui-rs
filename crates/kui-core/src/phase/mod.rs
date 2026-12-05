@@ -1404,7 +1404,8 @@ impl Tree {
                 node,
             );
             debug_assert_eq!(
-                wakes.culled[slot], !in_view,
+                wakes.is_culled(slot),
+                !in_view,
                 "{node:?}'s cull bit is stale after the scoped re-cull"
             );
         }
