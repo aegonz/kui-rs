@@ -967,12 +967,16 @@ fn a_timeout_fails_its_own_row_and_no_other() {
     assert_eq!(rig.settled(Press(1)), ready(3, "again!"));
 }
 
-/// A guard whose drop panics: the call that holds it panics as it drops.
+/// A guard whose drop panics (unless a panic already unwinds): the call
+/// that holds it panics as it drops.
 struct PanicsInDrop;
 
 impl Drop for PanicsInDrop {
     fn drop(&mut self) {
-        panic!("a timed-out call's drop panics, as asked");
+        assert!(
+            std::thread::panicking(),
+            "a timed-out call's drop panics, as asked"
+        );
     }
 }
 
