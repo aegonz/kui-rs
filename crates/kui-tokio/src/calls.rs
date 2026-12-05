@@ -710,8 +710,8 @@ where
                 fresh: false,
             })
             .collect(),
-        // No room yet: `serve` reserves it on the worker (F-623), so the
-        // table allocates nothing for it on the UI thread.
+        // No room yet: `serve` reserves it on the worker, so the table
+        // allocates nothing for it on the UI thread.
         owed: VecDeque::new(),
     };
     (calls, table, inbox, server)
@@ -912,9 +912,11 @@ pub struct Server<K, Req, T: Send, E: Send> {
     /// together with its cancel (answered through its slot, then moved here
     /// by the cancel); and the `Lost` of a start the server refused to run.
     /// Made empty; [`Self::serve`] reserves room for one answer a row as it
-    /// starts, on the worker, so a round's first cancels allocate nothing.
-    /// Past that it grows on the worker only, and keeps its largest
-    /// capacity for the server's life.
+    /// starts, on the worker, so the server's first cancels allocate
+    /// nothing. Past that it grows where the server runs (on the worker; a
+    /// server dropped before its first poll allocates in its drop for the
+    /// cancels it finds queued), and keeps its largest capacity for the
+    /// server's life.
     ///
     /// Not capped (a cap would drop a 201): it holds one entry for each
     /// call cancelled since the last flush, so between two drains of the
@@ -1013,13 +1015,13 @@ fn stop<Fut, T, E>(
         if ran(slot.done.as_ref()) {
             crate::sync::reach(crate::sync::Branch::CancelMetHeld);
         }
-        // Kept before the call's future drops, as in `poll_works` (F-623):
-        // a drop that panics leaves this answer in the slot, for the
-        // server's drop to push, instead of leaving the request to the last
-        // ack's sweep.
+        // Owed before the call's future drops, as `poll_works` keeps its
+        // answer: a drop that panics leaves this answer in `owed` and the
+        // slot free, as any cancel does, for the server's drop to push,
+        // instead of leaving the request to the last ack's sweep.
         slot.done.get_or_insert(Err(Failure::Lost));
-        work(works, at).set(None);
         slot.free(at, owed);
+        work(works, at).set(None);
     }
 }
 
@@ -1052,8 +1054,8 @@ where
         Fut: Future<Output = Result<T, E>> + Send,
     {
         crate::off_frame_path();
-        // Room for a cancel's answer on every row, made here on the worker
-        // (F-623): the worker's first cancels allocate nothing.
+        // Room for a cancel's answer on every row, made here on the worker:
+        // the worker's first cancels allocate nothing.
         self.owed.reserve(self.slots.len());
         let mut works: Pin<Box<[Option<Fut>]>> =
             Box::into_pin((0..self.slots.len()).map(|_| None).collect());
@@ -1334,9 +1336,9 @@ fn expire<Fut, T, E>(
         let now = Instant::now();
         for (at, slot) in slots.iter_mut().enumerate() {
             if slot.deadline.is_some_and(|deadline| deadline <= now) {
-                // Kept before the call's future drops, as in `poll_works`
-                // (F-623): a drop that panics leaves `TimedOut` in the
-                // slot, for the server's drop to push.
+                // Kept before the call's future drops, as in `poll_works`:
+                // a drop that panics leaves `TimedOut` in the slot, for the
+                // server's drop to push.
                 slot.deadline = None;
                 slot.done = Some(Err(Failure::TimedOut));
                 work(works.as_mut(), at).set(None);
@@ -1839,7 +1841,8 @@ mod tests {
         assert_eq!(seen(&mut acks), [(0, 1, Some(Ok(5)), true)]);
     }
 
-    /// A call that never answers and whose future's drop panics.
+    /// A call that never answers and whose future's drop panics (unless a
+    /// panic already unwinds, so a failed assert reports, not aborts).
     struct Stuck;
 
     impl Future for Stuck {
@@ -1852,15 +1855,20 @@ mod tests {
 
     impl Drop for Stuck {
         fn drop(&mut self) {
-            panic!("a running call's drop panics, as asked");
+            assert!(
+                std::thread::panicking(),
+                "a running call's drop panics, as asked"
+            );
         }
     }
 
-    /// A cancel keeps the call's `Lost` before its future drops (F-623): a
-    /// drop that panics there leaves that answer in the slot, and the
-    /// server's drop pushes it, with the last ack folded in; the row does
-    /// not wait for the last ack's sweep. (`tests/calls.rs` has the timeout's
-    /// case, whose timer needs a runtime.)
+    /// A cancel owes the call's `Lost` and frees its slot before the call's
+    /// future drops (F-623): a drop that panics there leaves that answer in
+    /// `owed`, as any cancel does, and the server's drop pushes it, then
+    /// answers the start queued behind the cancel `Closed` through the free
+    /// slot, with the last ack folded in. The request does not wait for the
+    /// last ack's sweep. (`tests/calls.rs` has the timeout's case, whose
+    /// timer needs a runtime.)
     #[test]
     fn a_cancelled_call_whose_future_panics_in_the_drop_still_answers_lost() {
         let changes = Changes::new(64, || {});
@@ -1868,15 +1876,15 @@ mod tests {
         let mut works: Pin<Box<[Option<Stuck>]>> = Box::into_pin(Box::new([None]));
         let mut handler = |_: u32, _: u32| Stuck;
         let mut cx = Context::from_waker(Waker::noop());
-        for body in [Some(5), None] {
+        for (req, body) in [(1, Some(5)), (1, None), (2, Some(6))] {
             let sent = calls.queue.try_send(Command {
                 row: 0,
-                req: ReqId::new(1),
+                req: ReqId::new(req),
                 key: 0,
                 body,
             });
             assert!(sent.is_ok(), "room in the queue");
-            if body.is_some() {
+            if req == 1 && body.is_some() {
                 assert!(server.turn(&mut cx, works.as_mut(), &mut handler, Serve::default()));
                 assert!(works[0].is_some(), "the call runs");
             }
@@ -1886,8 +1894,16 @@ mod tests {
         }));
         assert!(panicked.is_err(), "the cancelled call's drop panicked");
         assert!(works[0].is_none(), "the call dropped");
+        assert_eq!(owed(&server), [(0, 1, Err(Failure::Lost))]);
+        assert_eq!(server.slots[0].req, ReqId::NONE, "the slot is free");
         drop(server);
-        assert_eq!(seen(&mut acks), [(0, 1, Some(Err(Failure::Lost)), true)]);
+        assert_eq!(
+            seen(&mut acks),
+            [
+                (0, 1, Some(Err(Failure::Lost)), false),
+                (0, 2, Some(Err(Failure::Closed)), true)
+            ]
+        );
     }
 
     /// The drop with the inbox full: a cancelled running call's `Lost`

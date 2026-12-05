@@ -13,9 +13,9 @@
 //! MT-5: 1,000 rounds of three keyed calls in flight at once, their heap
 //! values re-armed per key, allocate and free nothing on the UI thread
 //! either, with their wakes held. F-623: `table()` allocates nothing for
-//! the server's owed answers on the UI thread; the serve reserves them on
-//! its worker, so the poll that takes four cancels at once allocates
-//! nothing there either.
+//! the server's owed answers on the UI thread; the serve reserves one a row
+//! on its worker, so the poll that takes a cancel of every row at once
+//! allocates nothing there either.
 //! Counted by `kui-counters`' allocator for the measuring thread (other
 //! threads do not reach its counts), allocations and frees both.
 //!
@@ -773,14 +773,18 @@ impl Drop for Dropped {
 
 /// F-623 (b): `table()` reserves no room for the server's owed answers on
 /// the UI thread; the serve reserves one a row on its worker, as it starts.
-/// So the poll that takes four cancels of running calls at once (four
-/// `Lost`s owed) allocates nothing on the worker. Key 0's call answers
-/// first, so the ack inbox has had its first push (macOS's std mutex boxes
-/// its lock at the first one) before the counted polls begin.
+/// So the poll that takes a cancel of every row's running call at once
+/// (five `Lost`s owed: past `VecDeque`'s first growth, to four) allocates
+/// nothing on the worker. Key 0's call answers first, so the ack inbox has
+/// had its first push (macOS's std mutex boxes its lock at the first one)
+/// before the counted polls begin; key 5 then takes its row. The cancels
+/// are made in one frame whose wake is held, so one take gets all five.
 ///
-/// The table's allocations on the UI thread are pinned: the queue's and
-/// the ack inbox's buffers and shared ends, the rows and the server's
-/// slots, and none for the owed answers (one more before F-623).
+/// The table's allocations on the UI thread are pinned at nine: the queue's
+/// shared ring and its slots (2); the ack inbox's shared end, its two
+/// buffers and its two waker lists (5); the rows (1); the server's slots
+/// (1). None for the owed answers (one more before F-623). A change to any
+/// of those parts moves this count.
 #[test]
 fn a_tables_owed_answers_are_reserved_on_its_worker() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -799,19 +803,22 @@ fn a_tables_owed_answers_are_reserved_on_its_worker() {
             std::thread::yield_now();
         }
     };
+    let start = |harness: &mut Harness, keys: std::ops::Range<u32>| {
+        harness.edit(|lease| {
+            lease.update(st, |s, marks| {
+                for key in keys {
+                    s.calls
+                        .get_mut()
+                        .try_start(&mut s.rows, marks, key, u64::from(key) + 10)
+                        .expect("a free row");
+                }
+            });
+        });
+    };
     wait(&mut harness, "the serve's first poll", &|_| {
         polls.polls.load(Ordering::Acquire) > 0
     });
-    harness.edit(|lease| {
-        lease.update(st, |s, marks| {
-            for key in 0..5 {
-                s.calls
-                    .get_mut()
-                    .try_start(&mut s.rows, marks, key, u64::from(key) + 10)
-                    .expect("a free row");
-            }
-        });
-    });
+    start(&mut harness, 0..5);
     wait(
         &mut harness,
         "key 0's answer and the other calls' start",
@@ -822,38 +829,49 @@ fn a_tables_owed_answers_are_reserved_on_its_worker() {
                 && rows.get(0).and_then(Remote::value) == Some(&10)
         },
     );
+    start(&mut harness, 5..6);
+    wait(&mut harness, "key 5's start", &|_| {
+        polls.started.load(Ordering::Relaxed) == 6
+    });
     polls.measuring.store(true, Ordering::Release);
+    let frame = kui_types::wake_defer::scope();
     harness.edit(|lease| {
         lease.update(st, |s, marks| {
-            for key in 1..5 {
+            for key in 1..6 {
                 let cancelled = s.calls.get_mut().cancel(&mut s.rows, marks, key);
                 assert!(matches!(cancelled, Ok(Some(_))), "{cancelled:?}");
             }
         });
     });
-    wait(&mut harness, "the four cancels' late answers", &|harness| {
+    drop(frame);
+    wait(&mut harness, "the five cancels' late answers", &|harness| {
         let lease = harness.core_mut().lease();
-        *lease.state(st).expect("the state").late.get(&lease) == 4
+        *lease.state(st).expect("the state").late.get(&lease) == 5
+    });
+    // The counted poll set `counting` before its pushes and clears it after
+    // it has added its count.
+    wait(&mut harness, "the counted poll's end", &|_| {
+        !polls.counting.load(Ordering::Acquire)
     });
     assert_eq!(
         polls.dropped.load(Ordering::Relaxed),
-        4,
-        "the four cancels were taken in counted polls"
+        5,
+        "the five cancels were taken in counted polls"
     );
     assert_eq!(
         polls.allocs.load(Ordering::Relaxed),
         0,
-        "the polls that took the four cancels allocated on the worker"
+        "the polls that took the five cancels allocated on the worker"
     );
     assert_eq!(
         table,
         (9, 0),
-        "table() on the UI thread, with nothing for the owed answers"
+        "table() on the UI thread: the queue, the inbox, the rows and the slots, nothing for the owed answers"
     );
 }
 
 /// A table of five rows served on `runtime`'s worker, its polls counted
-/// into `polls`: key 0's call answers at once, the others never. Returns
+/// into `polls`: key 0's call answers at once, every other key's never. Returns
 /// `table()`'s allocations and frees on this thread, and the state.
 fn owing(
     harness: &mut Harness,
@@ -892,10 +910,12 @@ fn owing(
                     let before = Snapshot::now();
                     let poll = serve.as_mut().poll(cx);
                     let allocs = Snapshot::now().since(before).allocs();
-                    worker.counting.store(false, Ordering::Relaxed);
                     if counted {
                         worker.allocs.fetch_add(allocs, Ordering::Relaxed);
                     }
+                    // Published with the count: the test reads it after
+                    // seeing this store.
+                    worker.counting.store(false, Ordering::Release);
                     worker.polls.fetch_add(1, Ordering::Release);
                     poll
                 })
