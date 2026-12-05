@@ -58,6 +58,14 @@ pub(crate) struct Wakes {
     /// `WAKES` node's Paint and unmount. Reserved for the window's nodes;
     /// it grows only at a `WAKES` mount past its length.
     slot_of: Vec<u32>,
+    /// The entries in each node's subtree, its own included, by node index
+    /// (0 past the end): a move of a node, or a resize of one that clips,
+    /// can change the view of these only (F-621). Exact: a mount in a
+    /// reused slot starts at 0 (a new node has no descendants and keeps
+    /// its parent for life), an entry's mount adds one up its ancestors,
+    /// and an unmount takes its subtree's count off them. Reserved as
+    /// `slot_of` is.
+    below: Vec<u32>,
     /// Each entry's node.
     pub(crate) nodes: Vec<NodeId>,
     /// Each entry's wake, or [`NONE`].
@@ -78,17 +86,23 @@ pub(crate) struct Wakes {
     pub(crate) seen_epoch: u64,
     /// The window's viewport, in points, for the view tests.
     pub(crate) viewport: Size,
+    /// The viewport changed since the last whole re-cull: the next one
+    /// tests every pending entry, not only those under what moved
+    /// (F-621).
+    pub(crate) view_stale: bool,
     pub(crate) stats: WakeStats,
 }
 
 impl Wakes {
     /// An empty table for a window of `nodes` nodes, an entry reserved
     /// for each, as the per-node lists are: no `WAKES` mount within the
-    /// window's nodes allocates (17 bytes a node; 68 KiB at the default
-    /// 4,096).
+    /// window's nodes allocates (25 bytes a node: 4 each for the slot and
+    /// the count below, 8 each for the node and the wake, 1 for the cull
+    /// bit; 100 KiB at the default 4,096).
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
             slot_of: Vec::with_capacity(nodes),
+            below: Vec::with_capacity(nodes),
             nodes: Vec::with_capacity(nodes),
             at: Vec::with_capacity(nodes),
             culled: Vec::with_capacity(nodes),
@@ -97,6 +111,7 @@ impl Wakes {
             pending: 0,
             seen_epoch: 0,
             viewport: Size::new(0.0, 0.0),
+            view_stale: false,
             stats: WakeStats::default(),
         }
     }
@@ -168,6 +183,34 @@ impl Wakes {
         self.nodes.push(node);
         self.at.push(NONE);
         self.culled.push(false);
+    }
+
+    /// The entries in `node`'s subtree, its own included (F-621).
+    #[inline]
+    pub(crate) fn below(&self, node: NodeId) -> u32 {
+        self.below.get(node.index() as usize).copied().unwrap_or(0)
+    }
+
+    /// Unmounted `node`'s slot holds no entry below: a node mounted there
+    /// starts at 0.
+    #[inline]
+    pub(crate) fn forget_below(&mut self, node: NodeId) {
+        if let Some(below) = self.below.get_mut(node.index() as usize) {
+            *below = 0;
+        }
+    }
+
+    /// `node`, an entry's node or one of its ancestors, holds `by` more
+    /// entries below it (F-621; `by` is negative at an unmount).
+    pub(crate) fn add_below(&mut self, node: NodeId, by: i64) {
+        let index = node.index() as usize;
+        if self.below.len() <= index {
+            self.below.resize(index + 1, 0);
+        }
+        let below = &mut self.below[index];
+        let next = i64::from(*below) + by;
+        debug_assert!(next >= 0, "{node:?} holds fewer entries than it loses");
+        *below = u32::try_from(next).unwrap_or(0);
     }
 
     /// Remove unmounted `node`'s entry, if it holds one: the last entry
@@ -281,6 +324,7 @@ impl Wakes {
         mut visit: impl FnMut(NodeId, bool) -> bool,
     ) -> bool {
         self.seen_epoch = epoch;
+        self.view_stale = false;
         let mut marked = false;
         for ((&at, culled), &node) in self.at.iter().zip(&mut self.culled).zip(&self.nodes) {
             if at == NONE {
@@ -305,6 +349,37 @@ impl Wakes {
             }
         }
         marked
+    }
+
+    /// `node`'s entry, when it holds one with a wake pending (and is the
+    /// node mounted at its index).
+    #[inline]
+    pub(crate) fn pending_slot(&self, node: NodeId) -> Option<u32> {
+        let slot = self.slot(node);
+        (slot != NO_SLOT && self.nodes[slot as usize] == node && self.at[slot as usize] != NONE)
+            .then_some(slot)
+    }
+
+    /// Test pending `slot`'s view again, as [`Self::recull`] does each
+    /// entry's at the boundary (no mark): `in_view` is its node's test.
+    /// For the re-cull of what a layout moved or resized (F-621).
+    pub(crate) fn retest(&mut self, slot: u32, in_view: bool) {
+        let index = slot as usize;
+        let at = self.at[index];
+        debug_assert_ne!(at, NONE, "a retest of an entry with no wake");
+        self.stats.climbs += 1;
+        let out = !in_view;
+        if out == self.culled[index] {
+            return;
+        }
+        self.culled[index] = out;
+        if out {
+            if at == self.earliest {
+                self.stale = true;
+            }
+        } else if at < self.earliest {
+            self.earliest = at;
+        }
     }
 
     /// The pending entries in view whose wake is due within `within`

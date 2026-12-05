@@ -839,3 +839,625 @@ fn an_unsampled_frame_fires_no_due_wake() {
     w.frame(20 * MS);
     assert_eq!((w.paints(node), w.paints(hidden)), (paints + 1, 2));
 }
+
+/// A 200-point-wide box of `height` points that places its child at
+/// (10, 50): as a clip (a child row), a height under 50 clips it out.
+struct Clip {
+    height: f32,
+}
+
+impl Body for Clip {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if let Some(child) = cx.first_child() {
+            let _ = cx.measure(child, cx.constraints());
+        }
+        Size::new(200.0, self.height)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, 10.0, 50.0);
+        }
+    }
+}
+
+/// A 10 × 10 box that places every child at (`x`, 0), past its own
+/// bounds (it clips nothing), each measured in its own loose constraints.
+struct Offset {
+    x: f32,
+}
+
+impl Body for Offset {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let loose = cx.constraints().loosen();
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            let _ = cx.measure(at, loose);
+            child = cx.next_sibling(at);
+        }
+        Size::new(10.0, 10.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.place(at, self.x, 0.0);
+            child = cx.next_sibling(at);
+        }
+    }
+}
+
+/// A plain node whose width alternates with `wide`: it resizes, and
+/// nothing else moves.
+struct Label {
+    wide: bool,
+}
+
+impl Body for Label {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(if self.wide { 41.0 } else { 40.0 }, 12.0)
+    }
+}
+
+/// A 200 × 20 clip that places its children in a column 16 points apart:
+/// a third child is out of view.
+struct Column;
+
+impl Body for Column {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let _ = cx.stack();
+        Size::new(200.0, 20.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        let mut y = 0.0;
+        while let Some(at) = child {
+            cx.place(at, 0.0, y);
+            y += 16.0;
+            child = cx.next_sibling(at);
+        }
+    }
+}
+
+/// A segment root's spec of `kind`, a clip (one child row) when `clips`.
+fn drawn(kind: u16, clips: bool) -> MountSpec {
+    let spec = MountSpec::new(NodeKind::new(kind)).segment(SegmentSpec {
+        overlay: false,
+        root: true,
+    });
+    if clips {
+        MountSpec {
+            rows: 1,
+            ..spec.child_row(0)
+        }
+    } else {
+        spec
+    }
+}
+
+impl W {
+    /// A [`Clip`] of `height` under the root, a clip when `clips`.
+    fn clip_as(&mut self, height: f32, clips: bool) -> NodeId {
+        let root = self.phases.root();
+        self.clip_under(root, height, clips)
+    }
+
+    fn clip_under(&mut self, parent: NodeId, height: f32, clips: bool) -> NodeId {
+        let mut lease = self.phases.lease();
+        lease
+            .mount(Some(parent), At::End, drawn(6, clips), Clip { height })
+            .expect("the clip mounts")
+    }
+
+    fn clip(&mut self, height: f32) -> NodeId {
+        self.clip_as(height, true)
+    }
+
+    fn set_height(&mut self, clip: NodeId, height: f32) {
+        let mut lease = self.phases.lease();
+        lease.body_mut::<Clip>(clip).expect("a clip").height = height;
+        lease.dirty(clip, LaneBits::from_bits(1 << MEASURE));
+    }
+
+    fn offset(&mut self, x: f32) -> NodeId {
+        let root = self.phases.root();
+        self.offset_under(root, x)
+    }
+
+    fn offset_under(&mut self, parent: NodeId, x: f32) -> NodeId {
+        let mut lease = self.phases.lease();
+        lease
+            .mount(
+                Some(parent),
+                At::End,
+                MountSpec::new(NodeKind::new(7)),
+                Offset { x },
+            )
+            .expect("the box mounts")
+    }
+
+    fn set_x(&mut self, offset: NodeId, x: f32) {
+        let mut lease = self.phases.lease();
+        lease.body_mut::<Offset>(offset).expect("an offset box").x = x;
+        lease.dirty(offset, LaneBits::from_bits(1 << PLACE));
+    }
+
+    /// A node under `parent` that paints and holds no wake: a move of it
+    /// is listed in `paint_moved`.
+    fn painter(&mut self, parent: NodeId) -> NodeId {
+        let mut lease = self.phases.lease();
+        lease
+            .mount(Some(parent), At::End, drawn(9, false), Plain)
+            .expect("the painter mounts")
+    }
+
+    /// A [`Column`] under the root.
+    fn column(&mut self) -> NodeId {
+        let mut lease = self.phases.lease();
+        let root = lease.root();
+        lease
+            .mount(Some(root), At::End, drawn(10, true), Column)
+            .expect("the column mounts")
+    }
+
+    fn label(&mut self) -> NodeId {
+        let mut lease = self.phases.lease();
+        let root = lease.root();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(8)),
+                Label { wide: false },
+            )
+            .expect("the label mounts")
+    }
+
+    fn widen(&mut self, label: NodeId, wide: bool) {
+        let mut lease = self.phases.lease();
+        lease.body_mut::<Label>(label).expect("a label").wide = wide;
+        lease.dirty(label, LaneBits::from_bits(1 << MEASURE));
+    }
+
+    fn climbs(&self) -> u64 {
+        self.phases.wake_stats().climbs
+    }
+
+    /// The wake entries in `node`'s subtree.
+    fn below(&self, node: NodeId) -> u32 {
+        self.phases.tree.wakes.below(node)
+    }
+}
+
+const fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// F-621: a node that resizes or moves with no wake below it tests no
+/// pending wake's view.
+#[test]
+fn a_resize_or_move_far_from_every_wake_tests_none() {
+    let mut w = W::new();
+    for _ in 0..3 {
+        w.mount(Ask::At(secs(1)));
+    }
+    let label = w.label();
+    let offset = w.offset(0.0);
+    w.painter(offset);
+    w.frame(Duration::ZERO);
+    let climbs = w.climbs();
+    for frame in 2..8_u32 {
+        w.widen(label, frame.is_multiple_of(2));
+        w.set_x(offset, frame as f32);
+        w.frame(frame * MS);
+        assert_eq!(w.phases.layout.resized, [label], "frame {frame}");
+        assert_eq!(w.phases.layout.paint_moved.len(), 1, "frame {frame}");
+    }
+    assert_eq!(w.climbs(), climbs, "no wake is under the label or the box");
+    assert_eq!(w.next(), Some(secs(1)));
+}
+
+/// F-621: a move of a wake's ancestor (not of the wake's node) culls the
+/// wake it carries out of view, and carries it back; a moved node's
+/// wakes are each tested once.
+#[test]
+fn a_moved_ancestor_re_culls_the_wakes_below() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let inner = w.plain(port);
+    let node = w.mount_under(Some(inner), Ask::At(secs(1)));
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(secs(1)));
+    let climbs = w.climbs();
+    w.place_child(port, 200.0);
+    w.frame(100 * MS);
+    assert_eq!(
+        w.phases.layout.moved,
+        [inner],
+        "the wake's node did not move"
+    );
+    assert_eq!(w.next(), Some(secs(2)), "culled by the move");
+    assert_eq!(w.climbs(), climbs + 1, "the one wake below, once");
+    w.set_ask(node, Ask::Nothing, false);
+    w.place_child(port, 20.0);
+    w.frame(Duration::from_millis(1_500));
+    assert_eq!(w.paints(node), 2, "moved back past its time: painted");
+}
+
+/// F-621: a clip that shrinks culls the wake under it; grown back, the
+/// wake comes back. A size bounds its descendants' view through a clip.
+#[test]
+fn a_resized_clip_re_culls_the_wakes_below() {
+    let mut w = W::new();
+    let clip = w.clip(100.0);
+    let node = w.mount_under(Some(clip), Ask::At(secs(1)));
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(secs(1)));
+    w.set_height(clip, 40.0);
+    w.frame(100 * MS);
+    assert_eq!(
+        w.phases.layout.resized,
+        [clip],
+        "the wake's node kept its size"
+    );
+    assert_eq!(w.next(), None, "clipped out");
+    w.set_height(clip, 100.0);
+    w.frame(200 * MS);
+    assert_eq!(w.next(), Some(secs(1)), "back in view");
+    assert_eq!(w.paints(node), 1);
+}
+
+/// F-621: a clip two levels above a wake culls it when it shrinks; grown
+/// back after the wake's time, the wake is due and in view again and
+/// paints in that frame. The clip's walk tests the one wake below it.
+#[test]
+fn a_clip_two_levels_up_culls_and_brings_back_a_due_wake() {
+    let mut w = W::new();
+    let clip = w.clip(100.0);
+    let inner = w.plain(clip);
+    let node = w.mount_under(Some(inner), Ask::At(secs(1)));
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    let climbs = w.climbs();
+    w.set_height(clip, 40.0);
+    w.frame(100 * MS);
+    assert_eq!(w.phases.layout.resized, [clip]);
+    assert_eq!(w.next(), Some(secs(2)), "clipped out");
+    assert_eq!(w.climbs(), climbs + 1, "the one wake below, once");
+    w.set_ask(node, Ask::Nothing, false);
+    w.set_height(clip, 100.0);
+    w.frame(Duration::from_millis(1_500));
+    assert_eq!(w.paints(node), 2, "back in view past its time: painted");
+    assert_eq!(w.climbs(), climbs + 2);
+}
+
+/// F-621: a box that clips nothing bounds no descendant's view: its
+/// resize tests no wake below it.
+#[test]
+fn a_resized_box_that_clips_nothing_tests_no_wake_below() {
+    let mut w = W::new();
+    let boxed = w.clip_as(100.0, false);
+    w.mount_under(Some(boxed), Ask::At(secs(1)));
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    let climbs = w.climbs();
+    w.set_height(boxed, 40.0);
+    w.frame(100 * MS);
+    assert_eq!(w.phases.layout.resized, [boxed]);
+    assert_eq!(w.next(), Some(secs(1)), "nothing clips it");
+    assert_eq!(w.climbs(), climbs);
+}
+
+/// F-621: a moved node and a moved descendant test the wake below both
+/// once: the ancestor's walk steps over the descendant, whose own listing
+/// walks it.
+#[test]
+fn a_moved_node_and_its_moved_descendant_test_each_wake_once() {
+    let mut w = W::new();
+    let outer = w.offset(0.0);
+    let inner = w.offset_under(outer, 0.0);
+    w.mount_under(Some(inner), Ask::At(secs(1)));
+    w.mount(Ask::At(secs(2)));
+    w.mount(Ask::At(secs(3)));
+    w.frame(Duration::ZERO);
+    let climbs = w.climbs();
+    w.set_x(outer, 200.0);
+    w.set_x(inner, 200.0);
+    w.frame(MS);
+    assert_eq!(w.phases.layout.paint_moved.len(), 2, "the box and the wake");
+    assert_eq!(w.next(), Some(secs(2)), "moved past the window");
+    assert_eq!(w.climbs(), climbs + 1);
+}
+
+/// F-621: a clip that moves and resizes in one frame tests the wake below
+/// it once: its move's walk covers its resize's.
+#[test]
+fn a_clip_that_moves_and_resizes_tests_its_wake_once() {
+    let mut w = W::new();
+    let shift = w.offset(0.0);
+    let clip = w.clip_under(shift, 100.0, true);
+    w.mount_under(Some(clip), Ask::At(secs(1)));
+    w.mount(Ask::At(secs(2)));
+    w.mount(Ask::At(secs(3)));
+    w.frame(Duration::ZERO);
+    let climbs = w.climbs();
+    w.set_x(shift, 5.0);
+    w.set_height(clip, 40.0);
+    w.frame(MS);
+    assert_eq!(
+        (
+            &w.phases.layout.paint_moved[..],
+            &w.phases.layout.resized[..]
+        ),
+        (&[clip][..], &[clip][..])
+    );
+    assert_eq!(w.next(), Some(secs(2)), "clipped out");
+    assert_eq!(w.climbs(), climbs + 1);
+}
+
+/// F-621: a new viewport tests every pending wake: a wake placed past a
+/// box that does not resize leaves the view when the window narrows.
+#[test]
+fn a_new_viewport_re_culls_every_wake() {
+    let mut w = W::new();
+    let offset = w.offset(150.0);
+    w.mount_under(Some(offset), Ask::At(secs(1)));
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(secs(1)));
+    w.phases.set_viewport(100, 240, 1.0);
+    w.frame(100 * MS);
+    assert_eq!(w.next(), None, "past the narrower window");
+    w.phases.set_viewport(320, 240, 1.0);
+    w.frame(200 * MS);
+    assert_eq!(w.next(), Some(secs(1)), "in view again");
+}
+
+/// F-621: a new scale over the same logical viewport keeps the culling
+/// exact: a wake past the window stays culled, and comes back when moved
+/// in.
+#[test]
+fn a_new_scale_alone_keeps_the_culling_exact() {
+    let mut w = W::new();
+    let offset = w.offset(400.0);
+    w.mount_under(Some(offset), Ask::At(secs(1)));
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(secs(2)), "past the window");
+    w.phases.set_viewport(640, 480, 2.0);
+    w.frame(100 * MS);
+    assert_eq!(w.next(), Some(secs(2)), "still past it");
+    w.set_x(offset, 0.0);
+    w.frame(200 * MS);
+    assert_eq!(w.next(), Some(secs(1)), "moved in");
+}
+
+/// F-621: a wake hidden inside a clip and shown again is tested by its own
+/// listing each time (a hide or a show lists each node of the subtree).
+#[test]
+fn a_wake_shown_again_inside_a_clip_comes_back() {
+    let mut w = W::new();
+    let clip = w.clip(100.0);
+    let gate = w.gate_under(clip);
+    let node = w.mount_under(Some(gate), Ask::At(secs(1)));
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    let climbs = w.climbs();
+    w.show(gate, false);
+    w.frame(100 * MS);
+    assert_eq!(w.phases.layout.resized, [node]);
+    assert_eq!(w.next(), Some(secs(2)), "hidden");
+    w.show(gate, true);
+    w.frame(200 * MS);
+    assert_eq!(w.next(), Some(secs(1)), "shown");
+    assert_eq!(w.climbs(), climbs + 2, "its own listing, each time");
+}
+
+/// F-621: one frame that hides a wake and shows another tests each once.
+#[test]
+fn a_hide_and_a_show_in_one_frame_test_each_wake_once() {
+    let mut w = W::new();
+    let (first_gate, second_gate) = (w.gate(), w.gate());
+    let first = w.mount_under(Some(first_gate), Ask::At(secs(1)));
+    let second = w.mount_under(Some(second_gate), Ask::At(secs(2)));
+    w.mount(Ask::At(secs(3)));
+    w.frame(Duration::ZERO);
+    w.show(second_gate, false);
+    w.frame(MS);
+    assert_eq!(w.next(), Some(secs(1)));
+    let climbs = w.climbs();
+    w.show(first_gate, false);
+    w.show(second_gate, true);
+    w.frame(2 * MS);
+    assert_eq!(w.phases.layout.resized.len(), 2, "{first:?} and {second:?}");
+    assert_eq!(
+        w.next(),
+        Some(secs(2)),
+        "the first hidden, the second shown"
+    );
+    assert_eq!(w.climbs(), climbs + 2);
+}
+
+/// F-621: a wake mounted late under nodes that held none counts in each
+/// of them: a move of the chain's top tests it.
+#[test]
+fn a_wake_mounted_late_under_a_chain_counts_in_each_node() {
+    let mut w = W::new();
+    let offset = w.offset(0.0);
+    let top = w.plain(offset);
+    let mid = w.plain(top);
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    assert_eq!((w.below(top), w.below(mid)), (0, 0));
+    w.mount_under(Some(mid), Ask::At(secs(1)));
+    w.frame(MS);
+    assert_eq!((w.below(offset), w.below(top), w.below(mid)), (1, 1, 1));
+    assert_eq!(w.next(), Some(secs(1)));
+    let climbs = w.climbs();
+    w.set_x(offset, 400.0);
+    w.frame(2 * MS);
+    assert_eq!(w.phases.layout.paint_moved, [top]);
+    assert_eq!(w.next(), Some(secs(2)), "moved past the window");
+    assert_eq!(w.climbs(), climbs + 1);
+}
+
+/// F-621: an unmounted wake leaves its ancestors' counts: a move of the
+/// group it left tests no wake.
+#[test]
+fn an_unmounted_wake_leaves_its_ancestors_counts() {
+    let mut w = W::new();
+    let shift = w.offset(0.0);
+    let group = w.plain(shift);
+    let waker = w.mount_under(Some(group), Ask::At(secs(1)));
+    w.painter(group);
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    let root = w.phases.root();
+    assert_eq!((w.below(root), w.below(shift), w.below(group)), (2, 1, 1));
+    w.phases.lease().unmount(waker).expect("unmounts");
+    w.frame(MS);
+    assert_eq!((w.below(root), w.below(shift), w.below(group)), (1, 0, 0));
+    let climbs = w.climbs();
+    w.set_x(shift, 5.0);
+    w.frame(2 * MS);
+    assert_eq!(w.phases.layout.paint_moved, [group]);
+    assert_eq!(w.climbs(), climbs, "no wake below the group");
+}
+
+/// F-621: a node mounted in a freed slot holds no wake: a move of it
+/// tests none.
+#[test]
+fn a_node_in_a_freed_slot_holds_no_wake() {
+    let mut w = W::new();
+    let shift = w.offset(0.0);
+    let group = w.plain(shift);
+    let waker = w.mount_under(Some(group), Ask::At(secs(1)));
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    w.phases.lease().unmount(group).expect("unmounts");
+    let reused = w.plain(shift);
+    w.painter(reused);
+    assert!(
+        [group.index(), waker.index()].contains(&reused.index()),
+        "a freed slot"
+    );
+    w.frame(MS);
+    assert_eq!(w.below(reused), 0);
+    let climbs = w.climbs();
+    w.set_x(shift, 5.0);
+    w.frame(2 * MS);
+    assert_eq!(w.phases.layout.paint_moved, [reused]);
+    assert_eq!(w.climbs(), climbs, "no wake below the new box");
+}
+
+/// F-621: a reorder that moves a wake in its clip re-culls it.
+#[test]
+fn a_sibling_reorder_re_culls_the_wake_it_moves() {
+    let mut w = W::new();
+    let column = w.column();
+    let node = w.mount_under(Some(column), Ask::At(secs(1)));
+    w.painter(column);
+    w.painter(column);
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(secs(1)));
+    let climbs = w.climbs();
+    w.phases.lease().move_to(node, At::End).expect("moves");
+    w.frame(MS);
+    assert_eq!(w.next(), Some(secs(2)), "third in the column: clipped out");
+    assert_eq!(w.climbs(), climbs + 1);
+    w.phases.lease().move_to(node, At::Start).expect("moves");
+    w.frame(2 * MS);
+    assert_eq!(w.next(), Some(secs(1)), "first again");
+}
+
+/// F-621: a frame that moves a wake out of its port and scrolls it back
+/// in leaves it in view: the scroll re-tests every pending wake.
+#[test]
+fn a_move_and_a_scroll_in_one_frame_leave_the_culling_exact() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let node = w.mount_under(Some(port), Ask::At(secs(1)));
+    w.mount(Ask::At(secs(2)));
+    w.frame(Duration::ZERO);
+    w.place_child(port, 200.0);
+    w.scroll(port, 150.0);
+    w.frame(100 * MS);
+    assert_eq!(w.next(), Some(secs(1)), "at 50 in the port");
+    w.set_ask(node, Ask::Nothing, false);
+    w.frame(secs(1));
+    assert_eq!(w.paints(node), 2);
+}
+
+/// F-621: the lists' bound: 32 listed nodes a pending wake take the
+/// scoped re-cull, 33 the whole one.
+#[test]
+fn long_lists_take_the_whole_re_cull() {
+    for (painters, tested) in [(32, 0), (33, 1)] {
+        let mut w = W::new();
+        w.mount(Ask::At(secs(1)));
+        let offset = w.offset(0.0);
+        for _ in 0..painters {
+            w.painter(offset);
+        }
+        w.frame(Duration::ZERO);
+        let climbs = w.climbs();
+        w.set_x(offset, 5.0);
+        w.frame(MS);
+        assert_eq!(w.phases.layout.paint_moved.len(), painters);
+        assert_eq!(w.climbs(), climbs + tested, "{painters} listed");
+    }
+}
+
+/// F-621: a moved node holding more wake entries than are pending takes
+/// the whole re-cull (the wake elsewhere is tested too), with no walk;
+/// one entry fewer than pending, the scoped one.
+#[test]
+fn a_move_reaching_every_pending_wake_takes_the_whole_re_cull() {
+    for (idle, tested) in [(true, 3), (false, 2)] {
+        let mut w = W::new();
+        let shift = w.offset(0.0);
+        let group = w.plain(shift);
+        for _ in 0..2 {
+            w.mount_under(Some(group), Ask::At(secs(1)));
+        }
+        if idle {
+            for _ in 0..2 {
+                w.mount_under(Some(group), Ask::Nothing);
+            }
+        }
+        w.mount(Ask::At(secs(2)));
+        w.frame(Duration::ZERO);
+        assert_eq!(w.phases.tree.wakes.pending, 3);
+        let climbs = w.climbs();
+        w.set_x(shift, 400.0);
+        w.frame(MS);
+        assert_eq!(w.phases.layout.paint_moved, [group]);
+        assert_eq!(w.next(), Some(secs(2)), "moved past the window");
+        assert_eq!(w.climbs(), climbs + tested, "an idle entry: {idle}");
+    }
+}
+
+/// F-621: the walks' budget: 8 visits a spared test take the scoped
+/// re-cull; one more, the whole one after the wakes the walk tested.
+#[test]
+fn a_walk_past_its_budget_takes_the_whole_re_cull() {
+    for (painters, tested) in [(6, 1), (7, 3)] {
+        let mut w = W::new();
+        let shift = w.offset(0.0);
+        let group = w.plain(shift);
+        w.mount_under(Some(group), Ask::At(secs(1)));
+        for _ in 0..painters {
+            w.painter(group);
+        }
+        w.mount(Ask::At(secs(2)));
+        w.frame(Duration::ZERO);
+        let climbs = w.climbs();
+        w.set_x(shift, 400.0);
+        w.frame(MS);
+        assert_eq!(w.phases.layout.paint_moved, [group]);
+        assert_eq!(w.next(), Some(secs(2)), "moved past the window");
+        assert_eq!(w.climbs(), climbs + tested, "{painters} painters");
+    }
+}

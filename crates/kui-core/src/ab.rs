@@ -2962,8 +2962,9 @@ mod tests {
 
     /// `core/paint_wake_resize_pending`'s counts per frame, warm: the
     /// label resizes (its and its box's Measure and Place run, its Paint),
-    /// the 64 one-shots' Props run, no wake fires or stores, and each of
-    /// the 128 pending wakes is tested again (a resize re-culls them all).
+    /// the 64 one-shots' Props run, no wake fires or stores, and no
+    /// pending wake's view is tested again: none is under the label
+    /// (F-621; the whole re-cull tested all 128 each frame).
     #[test]
     fn paint_wake_resize_pending_counts_what_it_claims() {
         let frames = 60;
@@ -2990,7 +2991,7 @@ mod tests {
             "{visits:?}"
         );
         assert_eq!((after.fired, after.stores), (before.fired, before.stores));
-        assert_eq!(after.climbs - before.climbs, WAKE_NODES as u64 * frames);
+        assert_eq!(after.climbs, before.climbs, "no view test");
         assert_eq!(load.phases.active_animations(), WAKE_ONESHOTS);
     }
 

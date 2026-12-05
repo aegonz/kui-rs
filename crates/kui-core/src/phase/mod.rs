@@ -797,6 +797,57 @@ fn moved_above(table: &NodeTable, entries: &[Entry], frame: u32, node: NodeRef<'
     false
 }
 
+/// The listed nodes per pending wake (moved nodes that paint, and
+/// resized ones) past which the boundary re-tests every pending wake
+/// instead of reading the lists (F-621): a view test climbs to the root
+/// (about 230 instructions, measured on `core/paint_wake_scroll_pending`),
+/// a listed node costs a load and an add or two (estimated 6-8).
+const RECULL_LIST_PER_WAKE: usize = 32;
+
+/// The nodes the scoped re-cull's walks may visit per view test it spares
+/// against the whole pass (F-621): a visit is a step, a count load and a
+/// slot load (estimated 20-30 instructions), a test about 230 (measured).
+const RECULL_WALK_PER_SPARED: usize = 8;
+
+/// The geometry a view test reads: the node table, the layout entries,
+/// rects and child offsets.
+type Geometry<'a> = (&'a NodeTable, &'a [Entry], &'a [[f32; 4]], &'a [[f32; 2]]);
+
+/// Re-test the view of each pending wake in `root`'s subtree (F-621). The
+/// walk steps over a subtree with no entry ([`wake::Wakes::below`]) and
+/// over a node below `root` that moved this frame: its own listing walks
+/// it. Returns false once it has visited `budget` nodes.
+fn retest_below(
+    (table, entries, rects, child_offsets): Geometry<'_>,
+    wakes: &mut wake::Wakes,
+    frame: u32,
+    root: NodeId,
+    budget: &mut usize,
+) -> bool {
+    if wakes.below(root) == 0 {
+        return true;
+    }
+    let Some(mut nodes) = table.preorder(root) else {
+        return true;
+    };
+    while let Some(id) = nodes.next() {
+        let Some(left) = budget.checked_sub(1) else {
+            return false;
+        };
+        *budget = left;
+        if wakes.below(id) == 0 || (id != root && entries[id.index() as usize].moved == frame) {
+            nodes.skip_children();
+            continue;
+        }
+        if let Some(slot) = wakes.pending_slot(id) {
+            let viewport = wakes.viewport;
+            let in_view = Phases::node_in_view(table, entries, rects, child_offsets, viewport, id);
+            wakes.retest(slot, in_view);
+        }
+    }
+    true
+}
+
 /// Whether a flags change from `old` to `new` changes what a hit test
 /// finds: `POINTER` takes hits, and the chain it finds asks its `CURSOR`
 /// nodes. (`OVERLAY`, which orders the roots, is fixed at mount.)
@@ -994,6 +1045,12 @@ impl Tree {
             // segment never paints, so it holds no entry.
             if paints {
                 self.wakes.add(node);
+                // It and each ancestor hold one more entry below: a move
+                // of one, or a resize of one that clips, re-tests it
+                // (F-621).
+                for id in self.table.ancestors(node) {
+                    self.wakes.add_below(id, 1);
+                }
             }
         }
         let depth = self.table.node(node).map_or(0, NodeRef::depth);
@@ -1148,6 +1205,15 @@ impl Tree {
     ) -> Result<u32, NodeError> {
         gone.clear();
         let parent = self.table.node(node).and_then(NodeRef::parent);
+        // Its subtree's wake entries leave its ancestors' counts (F-621).
+        let below = self.wakes.below(node);
+        if below > 0
+            && let Some(parent) = parent
+        {
+            for id in self.table.ancestors(parent) {
+                self.wakes.add_below(id, -i64::from(below));
+            }
+        }
         let Self {
             table,
             paint,
@@ -1164,6 +1230,8 @@ impl Tree {
         })?;
         for &node in gone.iter() {
             edges.unmount(&self.table, node, visits);
+            // A node mounted in its slot holds no entry below (F-621).
+            self.wakes.forget_below(node);
             self.bodies[node.index() as usize] = None;
             self.child_offsets[node.index() as usize] = [0.0; 2];
             self.hits.gone(node);
@@ -1304,15 +1372,46 @@ impl Tree {
                     node,
                 );
                 wakes.cull_pending(slot, in_view);
-                // The first pending entry was tested at this scroll: the
-                // next frame's sync owes it nothing (while one is pending,
-                // every sync keeps the epoch).
+                // The first pending entry was tested at this scroll and
+                // this viewport: the next frame's sync owes it nothing
+                // (while one is pending, every sync keeps the epoch and the
+                // viewport).
                 if wakes.pending == 1 {
                     wakes.seen_epoch = *offset_epoch;
+                    wakes.view_stale = false;
                 }
             }
             *anim_state = wake_bits(*anim_state, wakes);
         }
+    }
+
+    /// Debug builds, after the boundary's scoped re-cull: each pending
+    /// wake's cull bit is a fresh view test's, and the earliest is exact
+    /// unless owed (F-621).
+    #[cfg(debug_assertions)]
+    fn debug_assert_culls_fresh(&self) {
+        let wakes = &self.wakes;
+        for (slot, &node) in wakes.nodes.iter().enumerate() {
+            if wakes.at[slot] == wake::NONE {
+                continue;
+            }
+            let in_view = Phases::node_in_view(
+                &self.table,
+                &self.entries,
+                &self.rects,
+                &self.child_offsets,
+                wakes.viewport,
+                node,
+            );
+            debug_assert_eq!(
+                wakes.culled[slot], !in_view,
+                "{node:?}'s cull bit is stale after the scoped re-cull"
+            );
+        }
+        debug_assert!(
+            wakes.stale || wakes.earliest == wakes.min(),
+            "the earliest wake is not exact after the scoped re-cull"
+        );
     }
 
     /// Cold slow path: drop animation, looping, and overlay-band emitter
@@ -1885,6 +1984,9 @@ impl Phases {
         self.layout.root = root;
         self.layout.scale = scale;
         self.layout.rescale |= rescale;
+        // A new logical viewport owes the pending wakes the whole re-cull
+        // (F-621); a new scale alone lists every node it measures.
+        self.tree.wakes.view_stale |= self.tree.wakes.viewport != root.max;
         self.tree.wakes.viewport = root.max;
         if self.tree.has_ambient() {
             self.tree.anim.table.mark_vis_dirty();
@@ -2686,11 +2788,19 @@ impl Phases {
     #[inline(never)]
     fn wakes_at_boundary(&mut self) {
         let sample = self.tree.paint.scratch.time.sample_ns();
-        if !self.layout.moved.is_empty()
+        // A wake entry needs a segment, so only the moves of nodes that
+        // paint or hold one (`paint_moved`) can move a wake (F-621).
+        let relaid = !self.layout.paint_moved.is_empty()
             || !self.layout.resized.is_empty()
-            || self.tree.wakes.seen_epoch != self.tree.offset_epoch
-        {
-            self.recull_wakes(false, sample);
+            || self.tree.wakes.seen_epoch != self.tree.offset_epoch;
+        // A new viewport resizes the root, which is tight to it, so the
+        // re-cull it owes runs (F-621).
+        debug_assert!(
+            relaid || !self.tree.wakes.view_stale,
+            "a new viewport with a wake pending and no resize"
+        );
+        if relaid {
+            self.recull_after_layout(sample);
         }
         if self.tree.is_sampled_frame() && self.tree.wakes.due(sample) {
             self.fire_wakes(sample);
@@ -2745,6 +2855,119 @@ impl Phases {
                 Self::node_in_view(table, entries, rects, child_offsets, viewport, node)
             }
         })
+    }
+
+    /// The pending wakes' culling after a layout that moved or resized
+    /// nodes, or a new scroll epoch (F-621). Every pending wake is tested
+    /// ([`Self::recull_wakes`]) after a new epoch or viewport, when the
+    /// lists are long against the pending wakes, when the entries below
+    /// what moved could be as many as those pending, or when the walk
+    /// passes its budget (the whole pass is idempotent over the wakes
+    /// already re-tested); otherwise only the wakes this layout can have
+    /// moved are ([`Self::recull_moved`]).
+    fn recull_after_layout(&mut self, sample: i64) {
+        let wakes = &self.tree.wakes;
+        let pending = wakes.pending as usize;
+        let listed = self.layout.paint_moved.len() + self.layout.resized.len();
+        let whole = wakes.seen_epoch != self.tree.offset_epoch
+            || wakes.view_stale
+            || listed > RECULL_LIST_PER_WAKE.saturating_mul(pending);
+        let reach = if whole { pending } else { self.recull_reach() };
+        if reach >= pending
+            || !self.recull_moved((pending - reach).saturating_mul(RECULL_WALK_PER_SPARED))
+        {
+            self.recull_wakes(false, sample);
+        }
+    }
+
+    /// The wake entries the scoped re-cull would test (F-621): those below
+    /// each moved node that paints, a resized node's own, and those below a
+    /// resized node that clips and did not move. A moved node's count
+    /// includes a moved descendant's, so it errs high: toward the whole
+    /// pass.
+    fn recull_reach(&self) -> usize {
+        let Tree {
+            table,
+            entries,
+            wakes,
+            ..
+        } = &self.tree;
+        let frame = self.layout.frame;
+        let mut reach = 0usize;
+        for &node in &self.layout.paint_moved {
+            reach = reach.saturating_add(wakes.below(node) as usize);
+        }
+        for &node in &self.layout.resized {
+            let below = wakes.below(node);
+            if below == 0 {
+                continue;
+            }
+            let walks = entries[node.index() as usize].moved != frame
+                && table
+                    .node(node)
+                    .is_some_and(|node| node.child_row().is_some());
+            let own = usize::from(wakes.slot(node) != wake::NO_SLOT);
+            reach = reach.saturating_add(if walks { below as usize } else { own });
+        }
+        reach
+    }
+
+    /// Test again the view of each pending wake this frame's layout can
+    /// have moved (F-621): those under a moved node that paints, a resized
+    /// node's own, and those under a resized node that clips and did not
+    /// move. `node_in_view` reads a node's rect and commit, its ancestors'
+    /// offsets and child offsets, a clipping ancestor's size and the
+    /// viewport. Place lists every new offset (in `paint_moved` for a node
+    /// that paints or holds one, as every wake does), a run or an
+    /// unmeasure every new size or commit (a hide or a show lists each
+    /// node of the subtree), and the child offsets and the viewport take
+    /// the whole re-cull; a clip is fixed at mount and a node keeps its
+    /// parent for life. The walks step over subtrees with no entry
+    /// ([`wake::Wakes::below`]) and over a moved node below their root,
+    /// which its own listing walks. Returns false, with some wakes
+    /// re-tested, once the walks visit `budget` nodes: the caller then
+    /// re-tests them all. Debug builds check the result against a fresh
+    /// test of every pending wake.
+    #[cold]
+    #[inline(never)]
+    fn recull_moved(&mut self, mut budget: usize) -> bool {
+        let Tree {
+            table,
+            entries,
+            rects,
+            child_offsets,
+            wakes,
+            ..
+        } = &mut self.tree;
+        let frame = self.layout.frame;
+        let geometry = (&*table, &**entries, &**rects, &**child_offsets);
+        for &node in &self.layout.paint_moved {
+            if !retest_below(geometry, wakes, frame, node, &mut budget) {
+                return false;
+            }
+        }
+        for &node in &self.layout.resized {
+            if wakes.below(node) == 0 {
+                continue;
+            }
+            let moved = entries[node.index() as usize].moved == frame;
+            if !moved
+                && table
+                    .node(node)
+                    .is_some_and(|node| node.child_row().is_some())
+            {
+                if !retest_below(geometry, wakes, frame, node, &mut budget) {
+                    return false;
+                }
+            } else if !moved && let Some(slot) = wakes.pending_slot(node) {
+                let in_view =
+                    Self::node_in_view(table, entries, rects, child_offsets, wakes.viewport, node);
+                wakes.retest(slot, in_view);
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.tree.debug_assert_culls_fresh();
+        true
     }
 
     /// Whether `node` is measured and its layout rect intersects every
