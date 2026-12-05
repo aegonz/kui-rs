@@ -799,15 +799,24 @@ fn moved_above(table: &NodeTable, entries: &[Entry], frame: u32, node: NodeRef<'
 
 /// The listed nodes per pending wake (moved nodes that paint, and
 /// resized ones) past which the boundary re-tests every pending wake
-/// instead of reading the lists (F-621): a view test climbs to the root
-/// (about 230 instructions, measured on `core/paint_wake_scroll_pending`),
-/// a listed node costs a load and an add or two (estimated 6-8).
-const RECULL_LIST_PER_WAKE: usize = 32;
+/// instead of reading the lists (F-621). Measured on a temporary sweep of
+/// `core/paint_wake_move_all` (256 and 1,024 listed nodes beside 128
+/// pending wakes one or two levels below the root, the scoped pass forced
+/// against the whole one): a listed node costs about 21 instructions (3.5
+/// cycles), a view test about 189 (24 cycles), so the two cross at 9
+/// listed nodes a wake (6.5 by cycles). Set at a quarter of that. A
+/// deeper wake's test climbs further and costs more, so both bounds err
+/// toward the whole pass. The worst frame reads the lists at the bound,
+/// spends the walks' budget testing up to half the pending wakes, then
+/// takes the whole pass: under two whole passes.
+const RECULL_LIST_PER_WAKE: usize = 2;
 
 /// The nodes the scoped re-cull's walks may visit per view test it spares
-/// against the whole pass (F-621): a visit is a step, a count load and a
-/// slot load (estimated 20-30 instructions), a test about 230 (measured).
-const RECULL_WALK_PER_SPARED: usize = 8;
+/// against the whole pass (F-621). Measured on the same sweep (a moved
+/// group of 256 and 1,024 nodes holding one of 128 pending wakes): a visit
+/// costs about 49 instructions (7.4 cycles), so a walk and the tests it
+/// spares cross at 3.8 visits a test (3.2 by cycles). Set at a quarter.
+const RECULL_WALK_PER_SPARED: usize = 1;
 
 /// The geometry a view test reads: the node table, the layout entries,
 /// rects and child offsets.
@@ -1378,7 +1387,7 @@ impl Tree {
                 // viewport).
                 if wakes.pending == 1 {
                     wakes.seen_epoch = *offset_epoch;
-                    wakes.view_stale = false;
+                    wakes.tested_viewport = wakes.viewport;
                 }
             }
             *anim_state = wake_bits(*anim_state, wakes);
@@ -1386,8 +1395,8 @@ impl Tree {
     }
 
     /// Debug builds, after the boundary's scoped re-cull: each pending
-    /// wake's cull bit is a fresh view test's, and the earliest is exact
-    /// unless owed (F-621).
+    /// wake's culling (its live wake none) is a fresh view test's, and the
+    /// earliest is exact unless owed (F-621).
     #[cfg(debug_assertions)]
     fn debug_assert_culls_fresh(&self) {
         let wakes = &self.wakes;
@@ -1406,7 +1415,7 @@ impl Tree {
             debug_assert_eq!(
                 wakes.is_culled(slot),
                 !in_view,
-                "{node:?}'s cull bit is stale after the scoped re-cull"
+                "{node:?}'s culling is stale after the scoped re-cull"
             );
         }
         debug_assert!(
@@ -1985,9 +1994,9 @@ impl Phases {
         self.layout.root = root;
         self.layout.scale = scale;
         self.layout.rescale |= rescale;
-        // A new logical viewport owes the pending wakes the whole re-cull
-        // (F-621); a new scale alone lists every node it measures.
-        self.tree.wakes.view_stale |= self.tree.wakes.viewport != root.max;
+        // A logical viewport other than the one the pending wakes were
+        // tested at owes them the whole re-cull (F-621); a new scale alone
+        // lists every node it measures.
         self.tree.wakes.viewport = root.max;
         if self.tree.has_ambient() {
             self.tree.anim.table.mark_vis_dirty();
@@ -2379,6 +2388,13 @@ impl Phases {
         (earliest != wake::NONE).then(|| self.tree.paint.scratch.time.at(earliest))
     }
 
+    /// The one-shots' hidden checks run so far (the timing rows' tests
+    /// read it).
+    #[cfg(test)]
+    pub(crate) const fn hidden_checks(&self) -> u32 {
+        self.tree.anim.table.hidden_checks
+    }
+
     /// The Paint wake table's counts so far.
     #[must_use]
     pub fn wake_stats(&self) -> WakeStats {
@@ -2669,7 +2685,7 @@ impl Phases {
             self.sync_loop_visibility();
         } else if self.tree.has_anim_or_band() && self.hidden_check_owed() {
             // One-shots: their hidden state changes only on a hide or a
-            // show (F-622), which the layout flags (F-621 (d)).
+            // show (F-622), which the layout flags (F-621).
             self.sync_hidden();
         }
         #[cfg(debug_assertions)]
@@ -2798,7 +2814,7 @@ impl Phases {
         // A new viewport resizes the root, which is tight to it, so the
         // re-cull it owes runs (F-621).
         debug_assert!(
-            relaid || !self.tree.wakes.view_stale,
+            relaid || !self.tree.wakes.view_stale(),
             "a new viewport with a wake pending and no resize"
         );
         if relaid {
@@ -2872,7 +2888,7 @@ impl Phases {
         let pending = wakes.pending as usize;
         let listed = self.layout.paint_moved.len() + self.layout.resized.len();
         let whole = wakes.seen_epoch != self.tree.offset_epoch
-            || wakes.view_stale
+            || wakes.view_stale()
             || listed > RECULL_LIST_PER_WAKE.saturating_mul(pending);
         let reach = if whole { pending } else { self.recull_reach() };
         if reach >= pending
@@ -2884,9 +2900,9 @@ impl Phases {
 
     /// The wake entries the scoped re-cull would test (F-621): those below
     /// each moved node that paints, a resized node's own, and those below a
-    /// resized node that clips and did not move. A moved node's count
-    /// includes a moved descendant's, so it errs high: toward the whole
-    /// pass.
+    /// resized node that clips, did not move and is not hidden. A moved
+    /// node's count includes a moved descendant's, so it errs high: toward
+    /// the whole pass.
     fn recull_reach(&self) -> usize {
         let Tree {
             table,
@@ -2904,10 +2920,7 @@ impl Phases {
             if below == 0 {
                 continue;
             }
-            let walks = entries[node.index() as usize].moved != frame
-                && table
-                    .node(node)
-                    .is_some_and(|node| node.child_row().is_some());
+            let walks = Self::walks_clip(table, &entries[node.index() as usize], frame, node);
             let own = usize::from(wakes.slot(node) != wake::NO_SLOT);
             reach = reach.saturating_add(if walks { below as usize } else { own });
         }
@@ -2916,8 +2929,9 @@ impl Phases {
 
     /// Test again the view of each pending wake this frame's layout can
     /// have moved (F-621): those under a moved node that paints, a resized
-    /// node's own, and those under a resized node that clips and did not
-    /// move. `node_in_view` reads a node's rect and commit, its ancestors'
+    /// node's own, and those under a resized node that clips, did not move
+    /// and is not hidden (a hidden one lists each node it hid).
+    /// `node_in_view` reads a node's rect and commit, its ancestors'
     /// offsets and child offsets, a clipping ancestor's size and the
     /// viewport. Place lists every new offset (in `paint_moved` for a node
     /// that paints or holds one, as every wake does), a run or an
@@ -2943,8 +2957,13 @@ impl Phases {
         } = &mut self.tree;
         let frame = self.layout.frame;
         let geometry = (&*table, &**entries, &**rects, &**child_offsets);
+        let start = budget;
         for &node in &self.layout.paint_moved {
+            if wakes.below(node) == 0 {
+                continue;
+            }
             if !retest_below(geometry, wakes, frame, node, &mut budget) {
+                wakes.stats.walked += start as u64;
                 return false;
             }
         }
@@ -2952,24 +2971,37 @@ impl Phases {
             if wakes.below(node) == 0 {
                 continue;
             }
-            let moved = entries[node.index() as usize].moved == frame;
-            if !moved
-                && table
-                    .node(node)
-                    .is_some_and(|node| node.child_row().is_some())
-            {
+            let entry = &entries[node.index() as usize];
+            if Self::walks_clip(table, entry, frame, node) {
                 if !retest_below(geometry, wakes, frame, node, &mut budget) {
+                    wakes.stats.walked += start as u64;
                     return false;
                 }
-            } else if !moved && let Some(slot) = wakes.pending_slot(node) {
+            } else if entry.moved != frame
+                && let Some(slot) = wakes.pending_slot(node)
+            {
                 let in_view =
                     Self::node_in_view(table, entries, rects, child_offsets, wakes.viewport, node);
                 wakes.retest(slot, in_view);
             }
         }
+        wakes.stats.walked += (start - budget) as u64;
         #[cfg(debug_assertions)]
         self.tree.debug_assert_culls_fresh();
         true
+    }
+
+    /// Whether the scoped re-cull walks resized `node`'s subtree (F-621):
+    /// it clips (its size bounds its descendants' views), it did not move
+    /// this frame (its listing in `paint_moved` walks it), and it is not
+    /// hidden (a hide lists each node it hid, its wakes' own listings).
+    #[inline]
+    fn walks_clip(table: &NodeTable, entry: &Entry, frame: u32, node: NodeId) -> bool {
+        entry.moved != frame
+            && entry.committed.is_some()
+            && table
+                .node(node)
+                .is_some_and(|node| node.child_row().is_some())
     }
 
     /// Whether `node` is measured and its layout rect intersects every
@@ -3093,7 +3125,7 @@ impl Phases {
         });
         // One-shots' hidden state changes only on a hide or a show, which
         // the layout flags, or at a registration on a node with no layout
-        // (F-621 (d)).
+        // (F-621).
         if owed {
             let hidden = |node: NodeId| Self::unlaid(entries, node);
             let _ = anim.table.update_hidden(hidden);
@@ -3103,7 +3135,7 @@ impl Phases {
         self.tree.sync_anim_flags();
     }
 
-    /// Whether the one-shots' hidden check is owed (F-621 (d)): a one-shot's
+    /// Whether the one-shots' hidden check is owed (F-621): a one-shot's
     /// hidden state is whether its node has no layout, which changes only
     /// when this frame's layout hid a node, or showed one while a one-shot
     /// is hidden (a show of a node with none hidden changes nothing, every
@@ -3119,7 +3151,7 @@ impl Phases {
 
     /// Debug builds, at the Place→Paint boundary, after the hidden check
     /// ran or was skipped: every one-shot's hidden state is its node's, so
-    /// a skipped check would have changed nothing (F-621 (d)).
+    /// a skipped check would have changed nothing (F-621).
     #[cfg(debug_assertions)]
     fn debug_assert_hidden_fresh(&self) {
         let entries = &self.tree.entries;
@@ -3169,9 +3201,9 @@ impl Phases {
     }
 
     /// Cold slow path (F-622): the hidden check of one-shots alone, after a
-    /// layout that resized a node (a hide or a show lists it) or a
-    /// registration on a node with no layout, in a frame whose loops need
-    /// no visibility sync.
+    /// layout that hid a node, or showed one while a one-shot is hidden
+    /// (F-621), or a registration on a node with no layout, in a frame
+    /// whose loops need no visibility sync.
     #[cold]
     #[inline(never)]
     fn sync_hidden(&mut self) {
@@ -4420,7 +4452,7 @@ impl Phases {
                 continue;
             }
             resized.push(node);
-            // A hide or a show (F-621 (d)).
+            // A hide or a show (F-621).
             *hides |= end.is_none();
             *shows |= start.size.is_none();
             dirty(table, work, node, PLACE);

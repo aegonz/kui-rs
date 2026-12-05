@@ -39,8 +39,12 @@ pub struct WakeStats {
     /// Stores: Paints of a `WAKES` node.
     pub stores: u64,
     /// View tests (`node_in_view` climbs): one when a wake turns pending,
-    /// one per pending entry when the view or a scroll moves.
+    /// then one per pending entry under what a layout moved or resized,
+    /// or every pending entry on a new viewport or scroll or when the
+    /// scoped re-cull takes the whole pass (F-621).
     pub climbs: u64,
+    /// Nodes the scoped re-cull's walks visited (F-621).
+    pub walked: u64,
     /// Paints marked by due wakes.
     pub fired: u64,
     /// Scans of the table at a boundary (a wake was due, or the earliest
@@ -74,7 +78,7 @@ pub(crate) struct Wakes {
     /// Each entry's wake while it is pending and its node in view, else
     /// [`NONE`]: always `at` or `NONE`, and `NONE` when `at` is. A pending
     /// entry whose `live` is `NONE` is culled: its wake asks for no frame.
-    /// The fire scan and the earliest read this array alone (F-621 (c)).
+    /// The fire scan and the earliest read this array alone (F-621).
     pub(crate) live: Vec<i64>,
     /// The earliest wake among pending entries in view, or [`NONE`];
     /// exact unless `stale`. After a fire, the earliest of those not due.
@@ -84,15 +88,17 @@ pub(crate) struct Wakes {
     pub(crate) stale: bool,
     /// Entries with a wake.
     pub(crate) pending: u32,
-    /// The scroll epoch (`Tree::offset_epoch`) the cull bits were last
-    /// tested at.
+    /// The scroll epoch (`Tree::offset_epoch`) the pending entries' views
+    /// were last tested at.
     pub(crate) seen_epoch: u64,
     /// The window's viewport, in points, for the view tests.
     pub(crate) viewport: Size,
-    /// The viewport changed since the last whole re-cull: the next one
-    /// tests every pending entry, not only those under what moved
-    /// (F-621).
-    pub(crate) view_stale: bool,
+    /// The viewport every pending entry's view was last tested at (a
+    /// whole re-cull, or the first pending entry's own test): while
+    /// `viewport` differs, the next re-cull tests every pending entry, not
+    /// only those under what moved (F-621). A viewport changed and changed
+    /// back between two frames owes nothing.
+    pub(crate) tested_viewport: Size,
     pub(crate) stats: WakeStats,
 }
 
@@ -114,7 +120,7 @@ impl Wakes {
             pending: 0,
             seen_epoch: 0,
             viewport: Size::new(0.0, 0.0),
-            view_stale: false,
+            tested_viewport: Size::new(0.0, 0.0),
             stats: WakeStats::default(),
         }
     }
@@ -135,6 +141,13 @@ impl Wakes {
         }
     }
 
+    /// The viewport differs from the one every pending entry's view was
+    /// last tested at (F-621).
+    #[inline]
+    pub(crate) fn view_stale(&self) -> bool {
+        self.viewport != self.tested_viewport
+    }
+
     /// One scan, branch-free: the earliest pending wake in view.
     pub(crate) fn min(&self) -> i64 {
         self.live.iter().fold(NONE, |min, &live| min.min(live))
@@ -148,7 +161,7 @@ impl Wakes {
     }
 
     /// Debug builds: `index`'s live wake is its wake or [`NONE`], and
-    /// `NONE` when it has none (F-621 (c)).
+    /// `NONE` when it has none (F-621).
     #[inline]
     fn debug_assert_live(&self, index: usize) {
         let (at, live) = (self.at[index], self.live[index]);
@@ -320,7 +333,7 @@ impl Wakes {
     /// and set the earliest to that of the rest. The values stay: each
     /// marked Paint stores its next.
     ///
-    /// One pass over `live` (F-621 (c)): in each whole block of 64 entries, a
+    /// One pass over `live` (F-621): in each whole block of 64 entries, a
     /// branch-free scan gathers the due entries as the bits of a mask and
     /// folds the earliest wake after the sample, then each set bit marks
     /// its node; the last entries, fewer than 64, take a plain loop (a
@@ -370,7 +383,7 @@ impl Wakes {
         mut visit: impl FnMut(NodeId, bool) -> bool,
     ) -> bool {
         self.seen_epoch = epoch;
-        self.view_stale = false;
+        self.tested_viewport = self.viewport;
         let mut marked = false;
         for ((&at, live), &node) in self.at.iter().zip(&mut self.live).zip(&self.nodes) {
             if at == NONE {
@@ -381,6 +394,8 @@ impl Wakes {
             if out == (*live == NONE) {
                 continue;
             }
+            // `NONE` or the entry's wake: `live` keeps its invariant
+            // ([`Self::debug_assert_live`]).
             *live = if out { NONE } else { at };
             if out {
                 if at == self.earliest {
@@ -535,7 +550,7 @@ mod tests {
         assert_eq!(wakes.nodes, [node(2)]);
     }
 
-    /// F-621 (c): a culled entry does not fire however due, and keeps its
+    /// F-621: a culled entry does not fire however due, and keeps its
     /// wake; back in view, it is live again and fires.
     #[test]
     fn a_culled_due_entry_does_not_fire() {
@@ -561,7 +576,7 @@ mod tests {
         assert_eq!(marked, [node(1), node(2)]);
     }
 
-    /// F-621 (c): a removal moves the last entry's live wake (here none:
+    /// F-621: a removal moves the last entry's live wake (here none:
     /// it is culled) into the freed slot with its wake.
     #[test]
     fn remove_keeps_the_live_wakes_aligned() {
@@ -582,7 +597,7 @@ mod tests {
         assert_eq!(marked, [node(2)]);
     }
 
-    /// F-621 (c): the fire scan's blocks of 64 and its short tail: due
+    /// F-621: the fire scan's blocks of 64 and its short tail: due
     /// entries on both sides of each block's edges and in the tail fire in
     /// entry order, a culled due one does not, and the earliest of the
     /// rest is the minimum over every block (here in the first one).
@@ -613,7 +628,7 @@ mod tests {
         assert_eq!(wakes.earliest, 500, "the rest's, in the first block");
     }
 
-    /// F-621 (c): a fired wake its Paint restates is due again: the
+    /// F-621: a fired wake its Paint restates is due again: the
     /// earliest the fire set (the rest's) drops back to it.
     #[test]
     fn a_restated_fired_wake_is_due_again() {
@@ -628,7 +643,7 @@ mod tests {
         assert!(wakes.due(11));
     }
 
-    /// F-621 (c): a sample capped just below no-wake fires every live wake
+    /// F-621: a sample capped just below no-wake fires every live wake
     /// and never an entry with none or culled; the due list's bound, which
     /// saturates to no-wake, leaves them out too.
     #[test]

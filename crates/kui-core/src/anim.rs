@@ -1563,7 +1563,7 @@ pub(crate) struct AnimTable {
     /// hidden check after the next frame's layout (F-622).
     hidden_dirty: bool,
     /// The hidden checks run ([`Self::update_hidden`]), for the tests of
-    /// what runs one (F-621 (d)).
+    /// what runs one (F-621).
     #[cfg(test)]
     pub(crate) hidden_checks: u32,
     /// Staged one-shots' records in staging order (review N3), stamped and
@@ -2906,14 +2906,14 @@ impl AnimTable {
     }
 
     /// Whether a one-shot is hidden (F-622): only then can a show change one
-    /// (F-621 (d)).
+    /// (F-621).
     pub(crate) const fn has_hidden_oneshots(&self) -> bool {
         self.hidden_oneshot_count > 0
     }
 
     /// Whether [`Self::update_hidden`] would change nothing: each
     /// one-shot's hidden state is `is_hidden(node)`'s, and a hidden staged
-    /// one snaps (F-621 (d), debug builds).
+    /// one snaps (F-621, debug builds).
     #[cfg(debug_assertions)]
     pub(crate) fn hidden_is_fresh(&self, mut is_hidden: impl FnMut(NodeId) -> bool) -> bool {
         self.entries.iter().all(|e| {

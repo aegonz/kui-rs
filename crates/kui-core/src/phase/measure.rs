@@ -281,11 +281,11 @@ pub(crate) struct Layout {
     /// This frame's nodes whose size changed ([`super::Phases::resized`]).
     pub(crate) resized: Vec<NodeId>,
     /// One of them was committed at the frame's start and is not at its
-    /// end: a hide, which can hide a one-shot (F-621 (d)).
+    /// end: a hide, which can hide a one-shot (F-621).
     pub(crate) hides: bool,
     /// One of them was not committed at the frame's start and is at its
     /// end: a show or a first layout, which can show a hidden one-shot
-    /// (F-621 (d)).
+    /// (F-621).
     pub(crate) shows: bool,
     /// This frame's nodes whose offset changed ([`super::Phases::moved`]).
     pub(crate) moved: Vec<NodeId>,

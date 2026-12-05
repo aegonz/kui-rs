@@ -2971,6 +2971,7 @@ mod tests {
         let mut load = PaintWakeLoad::new(PaintWakeKind::ResizePending);
         load.frame(0);
         let (visits, before) = (load.visits(), load.wake_stats());
+        let checks = load.phases.hidden_checks();
         for k in 1..=frames {
             load.frame(k);
         }
@@ -2992,13 +2993,22 @@ mod tests {
         );
         assert_eq!((after.fired, after.stores), (before.fired, before.stores));
         assert_eq!(after.climbs, before.climbs, "no view test");
+        assert_eq!(
+            after.walked, before.walked,
+            "no walk: nothing listed holds a wake"
+        );
         assert_eq!(load.phases.active_animations(), WAKE_ONESHOTS);
+        assert_eq!(
+            load.phases.hidden_checks(),
+            checks,
+            "no hidden check: nothing hid or showed"
+        );
     }
 
     /// `core/paint_wake_move_all`'s counts per frame, warm: the shift's
     /// Place runs and moves the group, no wake fires or stores, and each
     /// of the 128 pending wakes is tested again once (the moved group
-    /// holds them all: the whole re-cull, F-621).
+    /// holds them all: the whole re-cull, with no walk first, F-621).
     #[test]
     fn paint_wake_move_all_counts_what_it_claims() {
         let frames = 60;
@@ -3016,6 +3026,7 @@ mod tests {
         );
         assert_eq!((after.fired, after.stores), (before.fired, before.stores));
         assert_eq!(after.climbs - before.climbs, WAKE_NODES as u64 * frames);
+        assert_eq!(after.walked, before.walked, "no walk");
     }
 
     /// Warm `PaintTextLoad` frames repaint and publish the 30 cycling labels
