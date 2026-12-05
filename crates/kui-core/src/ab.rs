@@ -1822,11 +1822,40 @@ const WAKE_PERIOD_NS: u64 = 8_333_333;
 /// [`PaintWakeKind::ResizePending`]'s nodes with a one-shot in flight.
 const WAKE_ONESHOTS: usize = 64;
 
+/// What a [`WakeTile`]'s Paint asks, decided at mount: the tile's Paint
+/// runs inside the measured frames, so it reads one byte, not the row's
+/// kind. (A match over the eight kinds, with two more checks a frame in
+/// [`PaintWakeLoad::frame`], cost `core/paint_wake_frame` 12 instructions
+/// a frame on the same product, F-621.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileAsk {
+    /// The next frame: [`PaintWakeKind::Frame`] and
+    /// [`PaintWakeKind::Many`]'s tiles, and the sparse row's first.
+    NextFrame,
+    /// An hour out: the rows whose wakes stay pending.
+    Hour,
+    /// Nothing: the scroll rows with none pending.
+    Nothing,
+}
+
+impl TileAsk {
+    /// The ask of `kind`'s tile; `first`, the first tile mounted.
+    const fn of(kind: PaintWakeKind, first: bool) -> Self {
+        match kind {
+            PaintWakeKind::Frame | PaintWakeKind::Many => Self::NextFrame,
+            PaintWakeKind::Sparse if first => Self::NextFrame,
+            PaintWakeKind::Sparse
+            | PaintWakeKind::ScrollPending
+            | PaintWakeKind::ResizePending
+            | PaintWakeKind::MoveAll => Self::Hour,
+            PaintWakeKind::Scroll | PaintWakeKind::ScrollPlain => Self::Nothing,
+        }
+    }
+}
+
 /// A tile of a [`PaintWakeLoad`]: a fixed rect, and its ask.
 struct WakeTile {
-    kind: PaintWakeKind,
-    /// A [`PaintWakeKind::Sparse`] tile that asks for every frame.
-    every: bool,
+    ask: TileAsk,
 }
 
 impl Body for WakeTile {
@@ -1835,16 +1864,12 @@ impl Body for WakeTile {
     }
 
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        match self.kind {
-            PaintWakeKind::Frame | PaintWakeKind::Many => cx.repaint_next_frame(),
-            PaintWakeKind::Sparse if self.every => cx.repaint_next_frame(),
-            PaintWakeKind::Sparse
-            | PaintWakeKind::ScrollPending
-            | PaintWakeKind::ResizePending
-            | PaintWakeKind::MoveAll => {
+        match self.ask {
+            TileAsk::NextFrame => cx.repaint_next_frame(),
+            TileAsk::Hour => {
                 cx.repaint_at(cx.sample_time() + std::time::Duration::from_hours(1));
             }
-            PaintWakeKind::Scroll | PaintWakeKind::ScrollPlain => {}
+            TileAsk::Nothing => {}
         }
         cx.fill_rect([0.0, 0.0, 40.0, 12.0], Fill::slot(2));
     }
@@ -1945,6 +1970,20 @@ impl Body for WakeShot {
     }
 }
 
+/// The node a [`PaintWakeLoad`]'s frame changes before its phases run.
+/// One field for the three, so a row that drives none (the Paint-only
+/// rows) reads one discriminant a frame, as before F-621's rows.
+#[derive(Debug, Clone, Copy)]
+enum WakeDriven {
+    /// The scroll rows' port: its scroll moves a point.
+    Port(NodeId),
+    /// [`PaintWakeKind::ResizePending`]'s label: its width alternates.
+    Label(NodeId),
+    /// [`PaintWakeKind::MoveAll`]'s group's parent: it moves the group a
+    /// point.
+    Shift(NodeId),
+}
+
 /// `core/paint_wake_*`'s and `core/paint_scroll`'s window and frame.
 ///
 /// A window of the default config at the owner's panel's size and scale,
@@ -1955,12 +1994,8 @@ pub struct PaintWakeLoad {
     phases: Phases,
     delta: FrameDelta,
     start: Instant,
-    /// The scroll rows' port.
-    port: Option<NodeId>,
-    /// [`PaintWakeKind::ResizePending`]'s label.
-    label: Option<NodeId>,
-    /// [`PaintWakeKind::MoveAll`]'s group's parent.
-    shift: Option<NodeId>,
+    /// The node each frame changes, if any.
+    driven: Option<WakeDriven>,
 }
 
 impl PaintWakeLoad {
@@ -1987,8 +2022,7 @@ impl PaintWakeLoad {
                 root: true,
             })
         };
-        let mut shift = None;
-        let (parent, tiles, port) = match kind {
+        let (parent, tiles, mut driven) = match kind {
             PaintWakeKind::Frame => (root, 1, None),
             PaintWakeKind::MoveAll => {
                 let at = lease
@@ -1999,7 +2033,6 @@ impl PaintWakeLoad {
                         WakeShift { x: 0.0 },
                     )
                     .expect("the shift fits the window");
-                shift = Some(at);
                 let group = lease
                     .mount(
                         Some(at),
@@ -2008,7 +2041,7 @@ impl PaintWakeLoad {
                         WakeGroup,
                     )
                     .expect("the group fits the window");
-                (group, WAKE_NODES, None)
+                (group, WAKE_NODES, Some(WakeDriven::Shift(at)))
             }
             PaintWakeKind::Many | PaintWakeKind::Sparse | PaintWakeKind::ResizePending => {
                 (root, WAKE_NODES, None)
@@ -2026,16 +2059,16 @@ impl PaintWakeLoad {
                 let port = lease
                     .mount(Some(root), At::End, spec, WakePort { y: 0.0 })
                     .expect("the port fits the window");
-                (port, WAKE_SCROLLED, Some(port))
+                (port, WAKE_SCROLLED, Some(WakeDriven::Port(port)))
             }
         };
         for index in 0..tiles {
-            let every = index == 0;
+            let ask = TileAsk::of(kind, index == 0);
             lease
-                .mount(Some(parent), At::End, tile, WakeTile { kind, every })
+                .mount(Some(parent), At::End, tile, WakeTile { ask })
                 .expect("the tiles fit the window");
         }
-        let label = (kind == PaintWakeKind::ResizePending).then(|| {
+        if kind == PaintWakeKind::ResizePending {
             for _ in 0..WAKE_ONESHOTS {
                 let shot = lease
                     .mount(
@@ -2067,10 +2100,11 @@ impl PaintWakeLoad {
                 overlay: false,
                 root: true,
             });
-            lease
+            let label = lease
                 .mount(Some(in_box), At::End, label, WakeLabel { wide: false })
-                .expect("the label fits the window")
-        });
+                .expect("the label fits the window");
+            driven = Some(WakeDriven::Label(label));
+        }
         let start = Instant::now();
         let mut delta = FrameDelta::new();
         phases.frame_sampled(true, start, &mut delta);
@@ -2079,9 +2113,7 @@ impl PaintWakeLoad {
             phases,
             delta,
             start,
-            port,
-            label,
-            shift,
+            driven,
         }
     }
 
@@ -2091,34 +2123,49 @@ impl PaintWakeLoad {
     /// group moves a point, back and forth over 1.
     #[inline]
     pub fn frame(&mut self, k: u64) -> u64 {
-        if let Some(port) = self.port {
-            let mut lease = self.phases.lease();
-            #[allow(clippy::cast_precision_loss)]
-            let y = (k % 128).abs_diff(64) as f32;
-            if let Some(body) = lease.body_mut::<WakePort>(port) {
-                body.y = y;
+        match self.driven {
+            None => {}
+            Some(WakeDriven::Port(port)) => {
+                let mut lease = self.phases.lease();
+                #[allow(clippy::cast_precision_loss)]
+                let y = (k % 128).abs_diff(64) as f32;
+                if let Some(body) = lease.body_mut::<WakePort>(port) {
+                    body.y = y;
+                }
+                lease.dirty(port, LaneBits::from_bits(1 << PROPS));
             }
-            lease.dirty(port, LaneBits::from_bits(1 << PROPS));
-        }
-        if let Some(label) = self.label {
-            let mut lease = self.phases.lease();
-            if let Some(body) = lease.body_mut::<WakeLabel>(label) {
-                body.wide = k.is_multiple_of(2);
-            }
-            lease.dirty(label, LaneBits::from_bits(1 << MEASURE));
-        }
-        if let Some(shift) = self.shift {
-            let mut lease = self.phases.lease();
-            if let Some(body) = lease.body_mut::<WakeShift>(shift) {
-                body.x = if k.is_multiple_of(2) { 1.0 } else { 0.0 };
-            }
-            lease.dirty(shift, LaneBits::from_bits(1 << PLACE));
+            Some(WakeDriven::Label(label)) => self.drive_label(label, k),
+            Some(WakeDriven::Shift(shift)) => self.drive_shift(shift, k),
         }
         let at = self.start + std::time::Duration::from_nanos((k + 1) * WAKE_PERIOD_NS);
         let frame = self.phases.frame_sampled(false, at, &mut self.delta);
         let written = self.delta.segments().len() as u64 + u64::from(frame.shown);
         self.delta.reset();
         written
+    }
+
+    /// Frame `k`'s change of [`PaintWakeKind::ResizePending`]'s label: its
+    /// width alternates. Out of line, as [`Self::drive_shift`] is: inlined,
+    /// the three changes' dirty calls merge into one that takes the lane
+    /// as a value, which the scroll rows' port then pays too (F-621).
+    #[inline(never)]
+    fn drive_label(&mut self, label: NodeId, k: u64) {
+        let mut lease = self.phases.lease();
+        if let Some(body) = lease.body_mut::<WakeLabel>(label) {
+            body.wide = k.is_multiple_of(2);
+        }
+        lease.dirty(label, LaneBits::from_bits(1 << MEASURE));
+    }
+
+    /// Frame `k`'s change of [`PaintWakeKind::MoveAll`]'s shift: it moves
+    /// the group a point. Out of line ([`Self::drive_label`]).
+    #[inline(never)]
+    fn drive_shift(&mut self, shift: NodeId, k: u64) {
+        let mut lease = self.phases.lease();
+        if let Some(body) = lease.body_mut::<WakeShift>(shift) {
+            body.x = if k.is_multiple_of(2) { 1.0 } else { 0.0 };
+        }
+        lease.dirty(shift, LaneBits::from_bits(1 << PLACE));
     }
 
     /// The window's lane visits so far.

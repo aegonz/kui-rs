@@ -335,30 +335,31 @@ impl Wakes {
     ///
     /// One pass over `live` (F-621): in each whole block of 64 entries, a
     /// branch-free scan gathers the due entries as the bits of a mask and
-    /// folds the earliest wake after the sample, then each set bit marks
-    /// its node; the last entries, fewer than 64, take a plain loop (a
-    /// table of a few wakes pays no mask). Entry order throughout. An
-    /// entry with no wake or culled holds [`NONE`], past every sample: a
-    /// sample is capped below it ([`crate::time::PaintTime::ns`]).
+    /// folds the earliest wake after the sample ([`scan_block`], out of
+    /// line), then each set bit marks its node; the last entries, fewer
+    /// than 64, take a plain loop (a table of a few wakes pays no mask).
+    /// Entry order throughout. An entry with no wake or culled holds
+    /// [`NONE`], past every sample: a sample is capped below it
+    /// ([`crate::time::PaintTime::ns`]).
     pub(crate) fn fire(&mut self, sample: i64, mut mark: impl FnMut(NodeId)) {
         debug_assert!(sample < NONE, "a sample at no-wake would fire them all");
         debug_assert_eq!(self.live.len(), self.nodes.len());
         let mut rest = NONE;
-        let (blocks, tail) = self.live.as_chunks::<64>();
-        let (node_blocks, node_tail) = self.nodes.as_chunks::<64>();
-        for (live, nodes) in blocks.iter().zip(node_blocks) {
-            let mut due = 0u64;
-            for (bit, &live) in live.iter().enumerate() {
-                due |= u64::from(live <= sample) << bit;
-                rest = rest.min(if live > sample { live } else { NONE });
-            }
-            while due != 0 {
-                mark(nodes[(due.trailing_zeros() & 63) as usize]);
-                self.stats.fired += 1;
-                due &= due - 1;
+        let whole = self.live.len() & !63;
+        if whole != 0 {
+            let (blocks, _) = self.live.as_chunks::<64>();
+            let (node_blocks, _) = self.nodes.as_chunks::<64>();
+            for (live, nodes) in blocks.iter().zip(node_blocks) {
+                let (mut due, after) = scan_block(live, sample);
+                rest = rest.min(after);
+                while due != 0 {
+                    mark(nodes[(due.trailing_zeros() & 63) as usize]);
+                    self.stats.fired += 1;
+                    due &= due - 1;
+                }
             }
         }
-        for (&live, &node) in tail.iter().zip(node_tail) {
+        for (&live, &node) in self.live[whole..].iter().zip(&self.nodes[whole..]) {
             if live <= sample {
                 mark(node);
                 self.stats.fired += 1;
@@ -460,6 +461,23 @@ impl Wakes {
             .map(|(_, &node)| node)
             .collect()
     }
+}
+
+/// [`Wakes::fire`]'s scan of one block of 64 live wakes at `sample`,
+/// branch-free: the due entries as the bits of a mask (bit `i`, entry
+/// `i`), and the earliest wake after the sample, or [`NONE`]. Out of line,
+/// a leaf: inlined, its vector registers and spill space were saved and
+/// restored by the boundary on every frame with a wake pending, a table
+/// of one wake's included (`core/paint_wake_frame`, F-621).
+#[inline(never)]
+fn scan_block(live: &[i64; 64], sample: i64) -> (u64, i64) {
+    let mut due = 0u64;
+    let mut rest = NONE;
+    for (bit, &live) in live.iter().enumerate() {
+        due |= u64::from(live <= sample) << bit;
+        rest = rest.min(if live > sample { live } else { NONE });
+    }
+    (due, rest)
 }
 
 #[cfg(test)]
