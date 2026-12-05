@@ -1246,6 +1246,34 @@ impl Pacer {
         display.drawables()
     }
 
+    /// The lead of the first frame planned since [`Self::follow`] reset the
+    /// grid, from its start to its target: a frame deciding at `t` with
+    /// `work_ns` of work aims at `t + work_ns + m` exactly, since the grid
+    /// has no anchor yet (that plan anchors it at its own target) and m is
+    /// the call lead its plan takes (rule 5), here with no G-time
+    /// predicted. Returns `work_ns + m`, at least 0.
+    ///
+    /// `None` with no display or no period, and once a frame was planned
+    /// since the follow, or a G-time predicted: the next plan then rounds
+    /// on a grid or plans from the prediction, and this is not its lead.
+    /// The host gives it to its core when it follows a new display, rate or
+    /// kind, so a wake parked on the old grid is aimed at the first frame
+    /// on the new one (F-629). Moves nothing: with no G-time predicted the
+    /// reserve's schedule writes nothing.
+    pub fn first_lead_ns(&mut self, work_ns: u64) -> Option<u64> {
+        let fresh = self.plan.is_none()
+            && self.last_target_ns.is_none()
+            && self.gpu_predicted.is_none()
+            && self.display.is_some_and(|display| display.period_ns > 0);
+        if !fresh {
+            return None;
+        }
+        // `plan_at`'s first plan: with no previous target it is not after
+        // idle, so the lead is planned warm.
+        let (m, _) = self.lead(false);
+        Some(add_signed(work_ns, m))
+    }
+
     /// What to do at `now_ns`, for a frame whose work from its start to
     /// its present call takes `work_ns` (the host's estimate).
     pub fn decide(&mut self, now_ns: u64, work_ns: u64) -> PaceDecision {
@@ -4825,6 +4853,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// F-629: after a follow, [`Pacer::first_lead_ns`] is the first plan's
+    /// own lead: a frame deciding at once aims exactly that far ahead, the
+    /// work plus the new key's ceiling (the follow restarts its learning),
+    /// or plus a fixed-lead arm's m, on every plan. A pacer with a history
+    /// (a last target, unread frames, G-times predicted) gives it as a
+    /// fresh one does. Once a frame is planned it is `None`, until the next
+    /// follow; with no display it is `None`.
+    #[test]
+    fn the_first_lead_after_a_follow_is_the_first_plans_own() {
+        let first = |pacer: &mut Pacer, display: PaceDisplay, now: u64| {
+            pacer.follow(display);
+            let lead = pacer.first_lead_ns(WORK).expect("fresh after a follow");
+            let PaceDecision::Start(start) = pacer.decide(now, WORK) else {
+                panic!("{display:?}: the first frame starts at once")
+            };
+            assert_eq!(start.target_ns - now, lead, "{display:?}: its own lead");
+            assert_eq!(pacer.first_lead_ns(WORK), None, "a frame was planned");
+            lead
+        };
+        let ceiling = |display: PaceDisplay| WORK + display.period_ns * 3 / 4;
+        assert_eq!(Pacer::new().first_lead_ns(WORK), None, "no display");
+        for (name, plan) in [
+            ("call", PacePlan::Call),
+            ("gpu end", PacePlan::GpuEnd),
+            ("one-sided", PacePlan::OneSided),
+        ] {
+            let mut sim = Sim::gpu_end(DELL, 1, 250 * US as i64, 0, 2 * MS);
+            sim.pacer.set_plan(plan);
+            sim.run(200);
+            assert_eq!(sim.pacer.first_lead_ns(WORK), None, "{name}: mid-run");
+            assert!(sim.pacer.gpu_prediction().is_some(), "{name}: predicted");
+            let now = sim.now + 100 * MS;
+            let mut pacer = sim.pacer;
+            for (k, display) in [LG, PANEL, DELL].into_iter().enumerate() {
+                let at = now + k as u64 * 100 * MS;
+                assert_eq!(
+                    first(&mut pacer, display, at),
+                    ceiling(display),
+                    "{name}: on {display:?}, the work and the key's ceiling"
+                );
+            }
+        }
+        let mut armed = call_pacer();
+        armed.set_fixed_lead(Some(2 * MS as i64));
+        assert_eq!(first(&mut armed, PANEL, BASE), WORK + 2 * MS, "the arm's m");
     }
 
     /// The panel's path as 2026-11-20's frames read it (F-155): two

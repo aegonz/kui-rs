@@ -5,7 +5,7 @@
 //! for, so each produced frame is presented. It counts what the loop asked
 //! of it, and allocates nothing after it is made.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kui_frame::timings::{FrameTimings, RenderOutcome};
 use kui_frame::{ControlFlow, PaceReading, PaceStart, Pacer, SlotOutcome};
@@ -24,6 +24,8 @@ pub struct StubCore {
     presented_calls: u64,
     skipped: u64,
     replanned: u64,
+    grid_resets: u64,
+    last_grid_lead: Option<Duration>,
     last_presented: Option<(u64, Option<Instant>)>,
     last_pace: Option<PaceStart>,
     last_link_target: Option<u64>,
@@ -55,6 +57,8 @@ impl StubCore {
             presented_calls: 0,
             skipped: 0,
             replanned: 0,
+            grid_resets: 0,
+            last_grid_lead: None,
             last_presented: None,
             last_pace: None,
             last_link_target: None,
@@ -132,6 +136,16 @@ impl StubCore {
         self.replanned
     }
 
+    /// The loop's [`UiCore::grid_reset`]s so far.
+    pub const fn grid_resets(&self) -> u64 {
+        self.grid_resets
+    }
+
+    /// The lead the newest [`UiCore::grid_reset`] gave.
+    pub const fn last_grid_lead(&self) -> Option<Duration> {
+        self.last_grid_lead
+    }
+
     /// The newest presented reading: its frame and its time.
     pub const fn last_presented(&self) -> Option<(u64, Option<Instant>)> {
         self.last_presented
@@ -169,6 +183,11 @@ impl<T> UiCore<T> for StubCore {
 
     fn next_wake(&mut self, _now: Instant) -> ControlFlow {
         self.next_wake
+    }
+
+    fn grid_reset(&mut self, lead: Duration) {
+        self.grid_resets += 1;
+        self.last_grid_lead = Some(lead);
     }
 
     fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
