@@ -156,7 +156,7 @@ pub use wake::WakeStats;
 
 use crate::anim::{Activity, AnimState, Curve, LoopSpec, MotionMode, Spring, SpringConfig, Track};
 use crate::band::{Band, BandPlay, BandStats};
-use cx::PropsFrame;
+use cx::{AFTER_PAINT, AFTER_SCROLL, PropsFrame};
 
 use crate::cells::{CellId, Changes, Feed, Rows};
 use crate::inbox::{Budget, Inbox};
@@ -734,7 +734,9 @@ pub(crate) struct Tree {
     /// `(-scroll_x, -scroll_y)` for a scroll container's `child_row`).
     child_offsets: Vec<[f32; 2]>,
     /// Bumped whenever any node's `child_offsets` entry changes so
-    /// [`Phases::rehover`] re-tests hover at a stationary pointer.
+    /// [`Phases::rehover`] re-tests hover at a stationary pointer, and the
+    /// loops' and wakes' culling is tested again (the wakes', below the
+    /// node alone: the wake table logs it, F-630).
     offset_epoch: u64,
     entries: Vec<Entry>,
     /// Each node's layout state off the commit path: its dry-query state,
@@ -852,6 +854,84 @@ fn retest_below(
             let viewport = wakes.viewport;
             let in_view = Phases::node_in_view(table, entries, rects, child_offsets, viewport, id);
             wakes.retest(slot, in_view);
+        }
+    }
+    true
+}
+
+/// The wakes a scroll's walk brings back into view due, by slot, which
+/// [`Phases::recull_after_scroll`] marks after the walk (F-630): at most
+/// [`OWED`], on the stack. A scroll brings in a row or two a frame; a
+/// jump that brings in more takes the whole re-cull.
+struct Owed {
+    slots: [u32; OWED],
+    len: usize,
+}
+
+/// The wakes an [`Owed`] holds.
+const OWED: usize = 16;
+
+impl Owed {
+    const fn new() -> Self {
+        Self {
+            slots: [0; OWED],
+            len: 0,
+        }
+    }
+
+    /// List `slot`; false when full.
+    fn push(&mut self, slot: u32) -> bool {
+        let Some(at) = self.slots.get_mut(self.len) else {
+            return false;
+        };
+        *at = slot;
+        self.len += 1;
+        true
+    }
+
+    fn slots(&self) -> &[u32] {
+        &self.slots[..self.len]
+    }
+}
+
+/// Re-test the view of each pending wake below `port`, a node whose child
+/// offset changed in this frame's Props (F-630): no other wake's view
+/// changed, nor the port's own. The walk steps over a subtree with no
+/// entry ([`wake::Wakes::below`]) but, unlike [`retest_below`], not over a
+/// node that moved this frame: the boundary tested its wakes before the
+/// scroll. A wake back in view whose wake is due at `due` (a sampled
+/// frame's sample) stays culled and is listed in `owed`, whose caller
+/// marks it: a mark writes the table the walk reads. Returns false once it
+/// has visited `budget` nodes, or with `owed` full.
+fn retest_scrolled(
+    (table, entries, rects, child_offsets): Geometry<'_>,
+    wakes: &mut wake::Wakes,
+    port: NodeId,
+    due: Option<i64>,
+    budget: &mut usize,
+    owed: &mut Owed,
+) -> bool {
+    let Some(mut nodes) = table.preorder(port) else {
+        return true;
+    };
+    while let Some(id) = nodes.next() {
+        let Some(left) = budget.checked_sub(1) else {
+            return false;
+        };
+        *budget = left;
+        if wakes.below(id) == 0 {
+            nodes.skip_children();
+            continue;
+        }
+        if id == port {
+            continue;
+        }
+        if let Some(slot) = wakes.pending_slot(id) {
+            let viewport = wakes.viewport;
+            let in_view = Phases::node_in_view(table, entries, rects, child_offsets, viewport, id);
+            if wakes.retest_owing(slot, in_view, due) && !owed.push(slot) {
+                return false;
+            }
         }
     }
     true
@@ -1394,11 +1474,12 @@ impl Tree {
         }
     }
 
-    /// Debug builds, after the boundary's scoped re-cull: each pending
-    /// wake's culling (its live wake none) is a fresh view test's, and the
-    /// earliest is exact unless owed (F-621).
+    /// Debug builds, after a scoped re-cull: each pending wake's culling
+    /// (its live wake none) is a fresh view test's (F-621), and, with
+    /// `exact` (no Paint marked: a marked wake's store makes it exact,
+    /// F-630), the earliest is exact unless owed.
     #[cfg(debug_assertions)]
-    fn debug_assert_culls_fresh(&self) {
+    fn debug_assert_culls_fresh(&self, exact: bool) {
         let wakes = &self.wakes;
         for (slot, &node) in wakes.nodes.iter().enumerate() {
             if wakes.at[slot] == wake::NONE {
@@ -1419,7 +1500,7 @@ impl Tree {
             );
         }
         debug_assert!(
-            wakes.stale || wakes.earliest == wakes.min(),
+            !exact || wakes.stale || wakes.earliest == wakes.min(),
             "the earliest wake is not exact after the scoped re-cull"
         );
     }
@@ -2826,17 +2907,91 @@ impl Phases {
     }
 
     /// The wake work after Props, in a window with a wake pending: a
-    /// scroll in Props re-tests the pending wakes' culling, and marks the
+    /// scroll in Props re-tests the culling of the pending wakes below the
+    /// nodes it scrolled ([`Self::recull_after_scroll`]), and marks the
     /// Paint of each one back in view and due; the earliest is made exact.
     /// Returns whether one was marked.
     #[inline(never)]
     fn wakes_after_props(&mut self) -> bool {
         let marked = self.tree.wakes.seen_epoch != self.tree.offset_epoch && {
             let sample = self.tree.paint.scratch.time.sample_ns();
-            self.recull_wakes(true, sample)
+            self.recull_after_scroll(sample)
         };
         self.tree.wakes.settle();
         marked
+    }
+
+    /// The pending wakes' culling after a scroll in Props (F-630). A
+    /// node's child offset moves the views of its descendants alone, so
+    /// only the wakes below the nodes whose offset changed since the last
+    /// test ([`wake::Wakes::scrolled_since`]) are tested, and the Paint of
+    /// each back in view with its wake due at this sampled frame's sample,
+    /// `sample`, is marked. Every pending wake is tested
+    /// ([`Self::recull_wakes`]) when more offsets changed than the log
+    /// keeps, on a new viewport, when the entries below the scrolled nodes
+    /// could be as many as those pending, when the walks pass their budget
+    /// (`RECULL_WALK_PER_SPARED` visits a test spared, as F-621's), or when
+    /// more wakes come back due than [`Owed`] holds; the whole pass is
+    /// idempotent over the wakes already tested, and marks those the walk
+    /// left owed. Returns whether a Paint was marked.
+    #[cold]
+    #[inline(never)]
+    fn recull_after_scroll(&mut self, sample: i64) -> bool {
+        let epoch = self.tree.offset_epoch;
+        let wakes = &self.tree.wakes;
+        let pending = wakes.pending as usize;
+        let Some(ports) = wakes.scrolled_since(epoch).filter(|_| !wakes.view_stale()) else {
+            return self.recull_wakes(true, sample);
+        };
+        // A port listed twice (two changes in one frame) is walked once.
+        let mut reach = 0usize;
+        for (k, &port) in ports.iter().enumerate() {
+            if !ports[..k].contains(&port) {
+                reach = reach.saturating_add(wakes.below_at(port) as usize);
+            }
+        }
+        if reach >= pending {
+            return self.recull_wakes(true, sample);
+        }
+        let due = self.tree.is_sampled_frame().then_some(sample);
+        let Tree {
+            table,
+            entries,
+            rects,
+            child_offsets,
+            work,
+            wakes,
+            ..
+        } = &mut self.tree;
+        let mut owed = Owed::new();
+        if reach != 0 {
+            let geometry = (&*table, &**entries, &**rects, &**child_offsets);
+            let start = (pending - reach).saturating_mul(RECULL_WALK_PER_SPARED);
+            let mut budget = start;
+            for (k, &port) in ports.iter().enumerate() {
+                if ports[..k].contains(&port) || wakes.below_at(port) == 0 {
+                    continue;
+                }
+                let Some(port) = table.id_at(port) else {
+                    continue;
+                };
+                if !retest_scrolled(geometry, wakes, port, due, &mut budget, &mut owed) {
+                    wakes.stats.walked += start as u64;
+                    return self.recull_wakes(true, sample);
+                }
+            }
+            wakes.stats.walked += (start - budget) as u64;
+        }
+        wakes.seen_epoch = epoch;
+        // The walks read the table; the marks write it.
+        for &slot in owed.slots() {
+            let node = wakes.nodes[slot as usize];
+            wakes.take_back(slot);
+            dirty(table, work, node, PAINT);
+        }
+        #[cfg(debug_assertions)]
+        self.tree.debug_assert_culls_fresh(owed.slots().is_empty());
+        !owed.slots().is_empty()
     }
 
     /// Mark the Paint of every wake due by this frame's sample, `sample`.
@@ -2990,7 +3145,7 @@ impl Phases {
         }
         wakes.stats.walked += (start - budget) as u64;
         #[cfg(debug_assertions)]
-        self.tree.debug_assert_culls_fresh();
+        self.tree.debug_assert_culls_fresh(true);
         true
     }
 
@@ -3993,7 +4148,7 @@ impl Phases {
                 self.ask_owner();
             }
             self.levels[0].reset();
-            let repaint;
+            let after;
             {
                 let Self {
                     rows,
@@ -4029,7 +4184,7 @@ impl Phases {
                     frame: &props_frame,
                     table,
                     anim,
-                    repaint: false,
+                    after: 0,
                     commands: &mut marks.commands,
                 };
                 body.props(
@@ -4043,12 +4198,19 @@ impl Phases {
                     ),
                     &mut cx,
                 );
-                repaint = cx.repaint;
+                after = cx.after;
             }
-            // WM1's `PropsCx::request_paint`: the node's Paint runs in the
-            // frame's post-Props Paint pass, before publish.
-            if repaint {
-                dirty(&mut self.tree.table, &mut self.tree.work, node, PAINT);
+            if after != 0 {
+                // WM1's `PropsCx::request_paint`: the node's Paint runs in
+                // the frame's post-Props Paint pass, before publish.
+                if after & AFTER_PAINT != 0 {
+                    dirty(&mut self.tree.table, &mut self.tree.work, node, PAINT);
+                }
+                // A scroll: the wakes below the node are tested again after
+                // Props, and only they (F-630).
+                if after & AFTER_SCROLL != 0 {
+                    self.tree.wakes.note_scroll(node, self.tree.offset_epoch);
+                }
             }
             let computed = self.memos.computed();
             if computed {

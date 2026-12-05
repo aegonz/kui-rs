@@ -2559,6 +2559,14 @@ pub(crate) struct PropsFrame {
     pub(crate) has_anim: bool,
 }
 
+/// [`PropsCx::after`]: the node's Paint runs after Props
+/// ([`PropsCx::request_paint`]).
+pub(crate) const AFTER_PAINT: u8 = 1;
+/// [`PropsCx::after`]: the node's child offset changed
+/// ([`PropsCx::set_child_offset`]): only the views of wakes below it moved
+/// (F-630).
+pub(crate) const AFTER_SCROLL: u8 = 2;
+
 /// Props' writer: the frame's records, planned animation sample time,
 /// per-node animation sampling, and overlay-band emitter controls. No queued
 /// writes: nothing runs after Props that could read them.
@@ -2578,9 +2586,12 @@ pub struct PropsCx<'a> {
     /// (which record their own touch: review P3).
     pub(crate) table: &'a mut NodeTable,
     pub(crate) anim: &'a mut AnimState,
-    /// Set by [`Self::request_paint`]: the Props pass marks the node's Paint
-    /// after the call, and the frame's post-Props Paint pass runs it.
-    pub(crate) repaint: bool,
+    /// What the Props pass does after the call, one byte read once a
+    /// call: [`AFTER_PAINT`], set by [`Self::request_paint`], marks the
+    /// node's Paint, which the frame's post-Props Paint pass runs;
+    /// [`AFTER_SCROLL`], set by [`Self::set_child_offset`], logs the node
+    /// for the wakes' re-cull (F-630).
+    pub(crate) after: u8,
     /// The window's menu words ([`Self::set_command_enabled`]).
     pub(crate) commands: &'a mut CommandBits,
 }
@@ -2752,7 +2763,8 @@ impl PropsCx<'_> {
     ///
     /// A change bumps the tree's offset epoch so [`super::Phases::rehover`]
     /// re-tests the hover chain and cursor at the stationary pointer without
-    /// rebuilding layout or hit indexes.
+    /// rebuilding layout or hit indexes, and the Paint wakes' culling is
+    /// tested again below this node alone (F-630).
     pub fn set_child_offset(&mut self, dx: f32, dy: f32) {
         debug_assert!(
             dx.is_finite() && dy.is_finite(),
@@ -2766,6 +2778,7 @@ impl PropsCx<'_> {
         if *self.child_offset != next {
             *self.child_offset = next;
             *self.offset_epoch += 1;
+            self.after |= AFTER_SCROLL;
         }
     }
 
@@ -2777,7 +2790,7 @@ impl PropsCx<'_> {
     /// depend on it before `AC5` (`bind_row` `on_end: Some(PAINT)`) replaces it.
     #[doc(hidden)]
     pub fn request_paint(&mut self) {
-        self.repaint = true;
+        self.after |= AFTER_PAINT;
     }
 
     /// Read an [`super::Untracked`] state field during `Props` for terminal
