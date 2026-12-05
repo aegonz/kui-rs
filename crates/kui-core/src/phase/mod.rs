@@ -2666,12 +2666,13 @@ impl Phases {
                 || self.tree.anim.table.needs_vis_sync(self.tree.offset_epoch))
         {
             self.sync_loop_visibility();
-        } else if self.tree.has_anim_or_band()
-            && (!self.layout.resized.is_empty() || self.tree.anim.table.hidden_dirty())
-        {
-            // One-shots: a hide or a show lists the node as resized (F-622).
+        } else if self.tree.has_anim_or_band() && self.hidden_check_owed() {
+            // One-shots: their hidden state changes only on a hide or a
+            // show (F-622), which the layout flags (F-621 (d)).
             self.sync_hidden();
         }
+        #[cfg(debug_assertions)]
+        self.debug_assert_hidden_fresh();
         // Pending Paint wakes' culling, and a sampled frame takes every
         // wake due by its sample. One bit in a window with no wake pending.
         if self.tree.wakes_pending() {
@@ -3075,6 +3076,7 @@ impl Phases {
     #[inline(never)]
     fn sync_loop_visibility(&mut self) {
         let viewport = self.layout.root.max;
+        let owed = self.hidden_check_owed();
         let Tree {
             table,
             entries,
@@ -3088,11 +3090,47 @@ impl Phases {
         let _ = anim.update_visibility(|node| {
             Self::node_in_view(table, entries, rects, child_offsets, viewport, node)
         });
-        let hidden = |node: NodeId| Self::unlaid(entries, node);
-        let _ = anim.table.update_hidden(hidden);
-        let _ = anim.band.update_hidden(hidden);
+        // One-shots' hidden state changes only on a hide or a show, which
+        // the layout flags, or at a registration on a node with no layout
+        // (F-621 (d)).
+        if owed {
+            let hidden = |node: NodeId| Self::unlaid(entries, node);
+            let _ = anim.table.update_hidden(hidden);
+            let _ = anim.band.update_hidden(hidden);
+        }
         anim.table.mark_vis_synced(epoch);
         self.tree.sync_anim_flags();
+    }
+
+    /// Whether the one-shots' hidden check is owed (F-621 (d)): a one-shot's
+    /// hidden state is whether its node has no layout, which changes only
+    /// when this frame's layout hid a node, or showed one while a one-shot
+    /// is hidden (a show of a node with none hidden changes nothing, every
+    /// first layout included), or at a registration on a node with no
+    /// layout, which waits for the check.
+    fn hidden_check_owed(&self) -> bool {
+        let anim = &self.tree.anim;
+        self.layout.hides
+            || anim.table.hidden_dirty()
+            || (self.layout.shows
+                && (anim.table.has_hidden_oneshots() || anim.band.has_hidden_oneshots()))
+    }
+
+    /// Debug builds, at the Place→Paint boundary, after the hidden check
+    /// ran or was skipped: every one-shot's hidden state is its node's, so
+    /// a skipped check would have changed nothing (F-621 (d)).
+    #[cfg(debug_assertions)]
+    fn debug_assert_hidden_fresh(&self) {
+        let entries = &self.tree.entries;
+        let hidden = |node: NodeId| Self::unlaid(entries, node);
+        debug_assert!(
+            self.tree.anim.table.hidden_is_fresh(hidden),
+            "a one-shot's hidden state changed with no hide or show"
+        );
+        debug_assert!(
+            self.tree.anim.band.hidden_is_fresh(hidden),
+            "a band one-shot's hidden state changed with no hide or show"
+        );
     }
 
     /// Whether `node` has no layout: a parent's Measure hid it (or one of
@@ -3505,6 +3543,8 @@ impl Phases {
         self.layout.stale_sizes = false;
         self.layout.touched.clear();
         self.layout.resized.clear();
+        self.layout.hides = false;
+        self.layout.shows = false;
         self.layout.moved.clear();
         self.layout.paint_moved.clear();
         let Tree { table, work, .. } = &mut self.tree;
@@ -4343,6 +4383,8 @@ impl Phases {
         let Layout {
             touched,
             resized,
+            hides,
+            shows,
             rescaled,
             ..
         } = &mut self.layout;
@@ -4377,6 +4419,9 @@ impl Phases {
                 continue;
             }
             resized.push(node);
+            // A hide or a show (F-621 (d)).
+            *hides |= end.is_none();
+            *shows |= start.size.is_none();
             dirty(table, work, node, PLACE);
             dirty(table, work, node, PAINT);
             if let Some(parent) = parent {
