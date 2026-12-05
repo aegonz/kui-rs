@@ -899,14 +899,18 @@ impl Owed {
 /// changed, nor the port's own. The walk steps over a subtree with no
 /// entry ([`wake::Wakes::below`]) but, unlike [`retest_below`], not over a
 /// node that moved this frame: the boundary tested its wakes before the
-/// scroll. A wake back in view whose wake is due at `due` (a sampled
-/// frame's sample) stays culled and is listed in `owed`, whose caller
-/// marks it: a mark writes the table the walk reads. Returns false once it
-/// has visited `budget` nodes, or with `owed` full.
+/// scroll. It tests the own entry of another of the listed `ports` below
+/// `port` and steps over its subtree, which that port's own walk tests:
+/// each wake is tested once, and listed in `owed` once, with nested ports.
+/// A wake back in view whose wake is due at `due` (a sampled frame's
+/// sample) stays culled and is listed in `owed`, whose caller marks it: a
+/// mark writes the table the walk reads. Returns false once it has visited
+/// `budget` nodes, or with `owed` full.
 fn retest_scrolled(
     (table, entries, rects, child_offsets): Geometry<'_>,
     wakes: &mut wake::Wakes,
     port: NodeId,
+    ports: &[u32; wake::SCROLL_LOG],
     due: Option<i64>,
     budget: &mut usize,
     owed: &mut Owed,
@@ -932,6 +936,9 @@ fn retest_scrolled(
             if wakes.retest_owing(slot, in_view, due) && !owed.push(slot) {
                 return false;
             }
+        }
+        if ports.contains(&id.index()) {
+            nodes.skip_children();
         }
     }
     true
@@ -2940,10 +2947,16 @@ impl Phases {
         let epoch = self.tree.offset_epoch;
         let wakes = &self.tree.wakes;
         let pending = wakes.pending as usize;
+        // A new viewport takes the whole pass at the boundary, before Props:
+        // the check is defensive.
         let Some(ports) = wakes.scrolled_since(epoch).filter(|_| !wakes.view_stale()) else {
             return self.recull_wakes(true, sample);
         };
-        // A port listed twice (two changes in one frame) is walked once.
+        // A port listed twice (two changes in one frame) is walked once. An
+        // index whose node is gone holds no entry below (`forget_below`), so
+        // it is never walked. A port below another listed one counts its
+        // entries twice (its walk and the outer one's step over it): a
+        // smaller budget, or the whole pass, never a missed test.
         let mut reach = 0usize;
         for (k, &port) in ports.iter().enumerate() {
             if !ports[..k].contains(&port) {
@@ -2975,8 +2988,8 @@ impl Phases {
                 let Some(port) = table.id_at(port) else {
                     continue;
                 };
-                if !retest_scrolled(geometry, wakes, port, due, &mut budget, &mut owed) {
-                    wakes.stats.walked += start as u64;
+                if !retest_scrolled(geometry, wakes, port, &ports, due, &mut budget, &mut owed) {
+                    wakes.stats.walked += (start - budget) as u64;
                     return self.recull_wakes(true, sample);
                 }
             }
