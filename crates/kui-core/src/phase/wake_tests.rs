@@ -1820,6 +1820,36 @@ fn two_scrolls_in_a_frame_are_scoped_and_three_take_the_whole_re_cull() {
     }
 }
 
+/// F-630: a scrolled port holding as many wake entries as are pending
+/// (here with idle ones) takes the whole re-cull, with no walk; holding
+/// fewer, the scoped one.
+#[test]
+fn a_scroll_reaching_every_pending_wake_takes_the_whole_re_cull() {
+    for (idle, tested, walk) in [(true, 6, 0), (false, 2, 4)] {
+        let mut w = W::new();
+        let port = w.port(20.0);
+        let group = w.plain(port);
+        for _ in 0..2 {
+            w.mount_under(Some(group), Ask::At(secs(1)));
+        }
+        if idle {
+            for _ in 0..4 {
+                w.mount_under(Some(group), Ask::Nothing);
+            }
+        }
+        w.mount(Ask::At(secs(2)));
+        w.far(3);
+        w.frame(Duration::ZERO);
+        assert_eq!(w.phases.tree.wakes.pending, 6);
+        let (climbs, walked) = (w.climbs(), w.walked());
+        w.scroll(port, 200.0);
+        w.frame(MS);
+        assert_eq!(w.next(), Some(secs(2)), "{idle}: scrolled out");
+        assert_eq!(w.climbs(), climbs + tested, "an idle entry: {idle}");
+        assert_eq!(w.walked(), walked + walk, "the port, its group, its wakes");
+    }
+}
+
 /// F-630: the scroll walks' budget, as F-621's: `RECULL_WALK_PER_SPARED`
 /// visits a spared test (here the port, its group, its wake and its
 /// painters, beside four wakes elsewhere) take the scoped re-cull; one
