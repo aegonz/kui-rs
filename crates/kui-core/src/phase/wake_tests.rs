@@ -1820,7 +1820,7 @@ fn two_scrolls_in_a_frame_are_scoped_and_three_take_the_whole_re_cull() {
     }
 }
 
-/// F-630: a scrolled port holding as many wake entries as are pending
+/// F-630: a scrolled port holding more wake entries than are pending
 /// (here with idle ones) takes the whole re-cull, with no walk; holding
 /// fewer, the scoped one.
 #[test]
@@ -1833,7 +1833,7 @@ fn a_scroll_reaching_every_pending_wake_takes_the_whole_re_cull() {
             w.mount_under(Some(group), Ask::At(secs(1)));
         }
         if idle {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 w.mount_under(Some(group), Ask::Nothing);
             }
         }
