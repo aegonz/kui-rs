@@ -1802,6 +1802,11 @@ pub enum PaintWakeKind {
     /// `core/paint_scroll`: the same scroll over 64 children without
     /// `WAKES` (the scroll rows' control).
     ScrollPlain,
+    /// `core/paint_wake_scroll_outside`: the scroll over 64 children with
+    /// a wake pending an hour out, beside a group of 128 `WAKES` nodes
+    /// pending an hour out outside the port: each scroll tests the 64
+    /// children's view alone (F-630; the whole re-cull tested all 192).
+    ScrollOutside,
     /// `core/paint_wake_resize_pending`: 128 `WAKES` nodes pending an hour
     /// out, 64 nodes each with a one-shot in flight (an hour long), and a
     /// label in a fixed box whose width alternates each frame: it resizes
@@ -1846,6 +1851,7 @@ impl TileAsk {
             PaintWakeKind::Sparse if first => Self::NextFrame,
             PaintWakeKind::Sparse
             | PaintWakeKind::ScrollPending
+            | PaintWakeKind::ScrollOutside
             | PaintWakeKind::ResizePending
             | PaintWakeKind::MoveAll => Self::Hour,
             PaintWakeKind::Scroll | PaintWakeKind::ScrollPlain => Self::Nothing,
@@ -2046,7 +2052,10 @@ impl PaintWakeLoad {
             PaintWakeKind::Many | PaintWakeKind::Sparse | PaintWakeKind::ResizePending => {
                 (root, WAKE_NODES, None)
             }
-            PaintWakeKind::Scroll | PaintWakeKind::ScrollPending | PaintWakeKind::ScrollPlain => {
+            PaintWakeKind::Scroll
+            | PaintWakeKind::ScrollPending
+            | PaintWakeKind::ScrollPlain
+            | PaintWakeKind::ScrollOutside => {
                 let spec = MountSpec {
                     rows: 1,
                     ..MountSpec::new(NodeKind::new(2))
@@ -2067,6 +2076,9 @@ impl PaintWakeLoad {
             lease
                 .mount(Some(parent), At::End, tile, WakeTile { ask })
                 .expect("the tiles fit the window");
+        }
+        if kind == PaintWakeKind::ScrollOutside {
+            Self::mount_outside(&mut lease, root, tile);
         }
         if kind == PaintWakeKind::ResizePending {
             for _ in 0..WAKE_ONESHOTS {
@@ -2114,6 +2126,25 @@ impl PaintWakeLoad {
             delta,
             start,
             driven,
+        }
+    }
+
+    /// [`PaintWakeKind::ScrollOutside`]'s wakes outside the port: a group
+    /// under `root` of 128 `tile`s pending an hour out.
+    fn mount_outside(lease: &mut Lease<'_>, root: NodeId, tile: MountSpec) {
+        let group = lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(7)),
+                WakeGroup,
+            )
+            .expect("the group fits the window");
+        for _ in 0..WAKE_NODES {
+            let ask = TileAsk::Hour;
+            lease
+                .mount(Some(group), At::End, tile, WakeTile { ask })
+                .expect("the tiles fit the window");
         }
     }
 
@@ -3050,6 +3081,39 @@ mod tests {
             checks,
             "no hidden check: nothing hid or showed"
         );
+    }
+
+    /// `core/paint_wake_scroll_outside`'s counts per frame, warm: the
+    /// port's Props scrolls it, no wake fires or stores, and only the 64
+    /// pending wakes below the port are tested again, by a walk of the
+    /// port and its children; the 128 outside it are not (F-630; the
+    /// whole re-cull tested all 192 each frame).
+    #[test]
+    fn paint_wake_scroll_outside_counts_what_it_claims() {
+        let frames = 60;
+        let mut load = PaintWakeLoad::new(PaintWakeKind::ScrollOutside);
+        load.frame(0);
+        let (visits, before) = (load.visits(), load.wake_stats());
+        let mut written = 0;
+        for k in 1..=frames {
+            written += load.frame(k);
+        }
+        let (visits, after) = (load.visits().since(visits), load.wake_stats());
+        assert_eq!(
+            (
+                visits.lane(MEASURE),
+                visits.lane(PLACE),
+                visits.lane(PROPS),
+                visits.lane(PAINT)
+            ),
+            (0, 0, frames, 0),
+            "{visits:?}"
+        );
+        assert_eq!((after.fired, after.stores), (before.fired, before.stores));
+        let scrolled = WAKE_SCROLLED as u64;
+        assert_eq!(after.climbs - before.climbs, scrolled * frames);
+        assert_eq!(after.walked - before.walked, (scrolled + 1) * frames);
+        assert_eq!(written, frames, "the scroll shows its row");
     }
 
     /// `core/paint_wake_move_all`'s counts per frame, warm: the shift's
