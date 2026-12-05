@@ -465,12 +465,15 @@ impl Wakes {
 
 /// [`Wakes::fire`]'s scan of one block of 64 live wakes at `sample`,
 /// branch-free: the due entries as the bits of a mask (bit `i`, entry
-/// `i`), and the earliest wake after the sample, or [`NONE`]. Out of line,
-/// a leaf: inlined, its vector registers and spill space were saved and
-/// restored by the boundary on every frame with a wake pending, a table
-/// of one wake's included (`core/paint_wake_frame`, F-621).
+/// `i`), and the earliest wake after the sample, or [`NONE`]. `sample` is
+/// below [`NONE`], which an entry with no wake or culled holds, so such
+/// an entry is never due. Out of line, a leaf: inlined, its vector
+/// registers and spill space were saved and restored by the boundary on
+/// every frame with a wake pending, a table of one wake's included
+/// (`core/paint_wake_frame`, F-621).
 #[inline(never)]
 fn scan_block(live: &[i64; 64], sample: i64) -> (u64, i64) {
+    debug_assert!(sample < NONE, "a sample at no-wake would fire them all");
     let mut due = 0u64;
     let mut rest = NONE;
     for (bit, &live) in live.iter().enumerate() {
@@ -644,6 +647,44 @@ mod tests {
             "in entry order, the culled one waits"
         );
         assert_eq!(wakes.earliest, 500, "the rest's, in the first block");
+    }
+
+    /// F-621: a table of whole blocks only (64 and 128 entries) has an
+    /// empty tail: the blocks alone mark each due entry once, in entry
+    /// order, a culled due one waits, and the earliest of the rest is the
+    /// last block's.
+    #[test]
+    fn fire_over_whole_blocks_only_marks_each_due_once() {
+        for count in [64u32, 128] {
+            let due: Vec<u32> = [0, 63, 64, 127]
+                .into_iter()
+                .filter(|&slot| slot < count)
+                .collect();
+            let (culled, low) = (count - 24, count - 14);
+            let mut wakes = Wakes::new(count as usize);
+            for k in 1..=count {
+                wakes.add(node(k));
+            }
+            for slot in 0..count {
+                let at = match slot {
+                    _ if due.contains(&slot) => 5,
+                    _ if slot == low => 500,
+                    _ => 1_000 + i64::from(slot),
+                };
+                put(&mut wakes, slot, at, slot != culled);
+            }
+            put(&mut wakes, culled, NONE, true);
+            put(&mut wakes, culled, 3, false);
+            let mut marked = Vec::new();
+            wakes.fire(5, |node| marked.push(node));
+            let expected: Vec<NodeId> = due.iter().map(|&slot| node(slot + 1)).collect();
+            assert_eq!(marked, expected, "{count}: each once, in entry order");
+            assert_eq!(wakes.stats.fired, due.len() as u64, "{count}");
+            assert_eq!(
+                wakes.earliest, 500,
+                "{count}: the rest's, in the last block"
+            );
+        }
     }
 
     /// F-621: a fired wake its Paint restates is due again: the
