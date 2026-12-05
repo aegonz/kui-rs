@@ -296,8 +296,9 @@ impl Row {
     /// the server and left running, a cancel that drops it (the server owes
     /// its `Lost`), the frame that applies that `Lost` stale and reads it
     /// late, and the edit that forgets the row it made unsure. Its zero
-    /// allocations are the steady state's: an `owed` made with no room
-    /// would grow in the warm-up, unseen here (a unit test pins its size).
+    /// allocations are the steady state's: an `owed` the serve did not
+    /// reserve would grow in the warm-up, unseen here (`tests/allocations.rs`
+    /// counts the first cancels, F-623).
     fn cancel_runnings(&mut self, iters: u64) -> Duration {
         let st = self.st;
         let mut spent = Duration::ZERO;

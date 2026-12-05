@@ -12,14 +12,17 @@
 //! a scope that fills all 32 hold slots and overflows (bar 3, A11).
 //! MT-5: 1,000 rounds of three keyed calls in flight at once, their heap
 //! values re-armed per key, allocate and free nothing on the UI thread
-//! either, with their wakes held.
+//! either, with their wakes held. F-623: `table()` allocates nothing for
+//! the server's owed answers on the UI thread; the serve reserves them on
+//! its worker, so the poll that takes four cancels at once allocates
+//! nothing there either.
 //! Counted by `kui-counters`' allocator for the measuring thread (other
 //! threads do not reach its counts), allocations and frees both.
 //!
 //! The controls: a planted `Box` is counted, its free too; a `try_send` by
 //! value frees the payload it displaces, which shows as one free.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -728,4 +731,189 @@ fn keyed_rounds(plant: Option<u64>) -> (u64, u64, u64) {
         Some("2: 1064, a payload well past any inline size")
     );
     (total.allocs(), total.deallocs(), deferred)
+}
+
+kui_core::state! {
+    /// A table of five rows, and the late answers its cancels brought.
+    struct Owing {
+        rows: Local<Rows<u32, u64, ()>>,
+        calls: Untracked<Calls<u32, u64, u64, ()>>,
+        scope: Untracked<Scope>,
+        late: Untracked<u64>,
+    }
+}
+
+/// A serve's polls on its worker, and its calls.
+#[derive(Default)]
+struct Polls {
+    /// Polls ended.
+    polls: AtomicU64,
+    /// Set by the test: a poll that begins now is counted.
+    measuring: AtomicBool,
+    /// Inside a counted poll.
+    counting: AtomicBool,
+    /// The counted polls' allocations on the worker.
+    allocs: AtomicU64,
+    /// Calls the handler made.
+    started: AtomicU64,
+    /// Calls dropped inside a counted poll.
+    dropped: AtomicU64,
+}
+
+/// A call's guard: counts the call's drop inside a counted poll.
+struct Dropped(Arc<Polls>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        if self.0.counting.load(Ordering::Relaxed) {
+            self.0.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// F-623 (b): `table()` reserves no room for the server's owed answers on
+/// the UI thread; the serve reserves one a row on its worker, as it starts.
+/// So the poll that takes four cancels of running calls at once (four
+/// `Lost`s owed) allocates nothing on the worker. Key 0's call answers
+/// first, so the ack inbox has had its first push (macOS's std mutex boxes
+/// its lock at the first one) before the counted polls begin.
+///
+/// The table's allocations on the UI thread are pinned: the queue's and
+/// the ack inbox's buffers and shared ends, the rows and the server's
+/// slots, and none for the owed answers (one more before F-623).
+#[test]
+fn a_tables_owed_answers_are_reserved_on_its_worker() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let polls = Arc::new(Polls::default());
+    let (table, st) = owing(&mut harness, &runtime, &polls);
+    let until = Instant::now() + Duration::from_secs(5);
+    let wait = |harness: &mut Harness, what: &str, done: &dyn Fn(&mut Harness) -> bool| {
+        while !done(harness) {
+            assert!(Instant::now() < until, "{what} never happened");
+            harness.step();
+            std::thread::yield_now();
+        }
+    };
+    wait(&mut harness, "the serve's first poll", &|_| {
+        polls.polls.load(Ordering::Acquire) > 0
+    });
+    harness.edit(|lease| {
+        lease.update(st, |s, marks| {
+            for key in 0..5 {
+                s.calls
+                    .get_mut()
+                    .try_start(&mut s.rows, marks, key, u64::from(key) + 10)
+                    .expect("a free row");
+            }
+        });
+    });
+    wait(
+        &mut harness,
+        "key 0's answer and the other calls' start",
+        &|harness| {
+            let lease = harness.core_mut().lease();
+            let rows = lease.state(st).expect("the state").rows.get(&lease);
+            polls.started.load(Ordering::Relaxed) == 5
+                && rows.get(0).and_then(Remote::value) == Some(&10)
+        },
+    );
+    polls.measuring.store(true, Ordering::Release);
+    harness.edit(|lease| {
+        lease.update(st, |s, marks| {
+            for key in 1..5 {
+                let cancelled = s.calls.get_mut().cancel(&mut s.rows, marks, key);
+                assert!(matches!(cancelled, Ok(Some(_))), "{cancelled:?}");
+            }
+        });
+    });
+    wait(&mut harness, "the four cancels' late answers", &|harness| {
+        let lease = harness.core_mut().lease();
+        *lease.state(st).expect("the state").late.get(&lease) == 4
+    });
+    assert_eq!(
+        polls.dropped.load(Ordering::Relaxed),
+        4,
+        "the four cancels were taken in counted polls"
+    );
+    assert_eq!(
+        polls.allocs.load(Ordering::Relaxed),
+        0,
+        "the polls that took the four cancels allocated on the worker"
+    );
+    assert_eq!(
+        table,
+        (9, 0),
+        "table() on the UI thread, with nothing for the owed answers"
+    );
+}
+
+/// A table of five rows served on `runtime`'s worker, its polls counted
+/// into `polls`: key 0's call answers at once, the others never. Returns
+/// `table()`'s allocations and frees on this thread, and the state.
+fn owing(
+    harness: &mut Harness,
+    runtime: &tokio::runtime::Runtime,
+    polls: &Arc<Polls>,
+) -> ((u64, u64), kui_core::phase::StateId<Owing>) {
+    harness.edit(|lease| {
+        let mut made = None;
+        let table = counted(|| {
+            made = Some(kui_tokio::calls::table::<u32, u64, u64, ()>(
+                lease.changes(),
+                5,
+            ));
+        });
+        let (calls, rows, acks, server) = made.expect("the table");
+        let mut scope = Scope::new(runtime.handle());
+        let worker = Arc::clone(polls);
+        scope
+            .spawn(move |cancel| async move {
+                let calls = Arc::clone(&worker);
+                let serve = server.serve(cancel, Serve::default(), move |key: u32, n: u64| {
+                    calls.started.fetch_add(1, Ordering::Relaxed);
+                    let guard = Dropped(Arc::clone(&calls));
+                    async move {
+                        let _guard = guard;
+                        if key != 0 {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(n)
+                    }
+                });
+                let mut serve = std::pin::pin!(serve);
+                std::future::poll_fn(|cx| {
+                    let counted = worker.measuring.load(Ordering::Acquire);
+                    worker.counting.store(counted, Ordering::Relaxed);
+                    let before = Snapshot::now();
+                    let poll = serve.as_mut().poll(cx);
+                    let allocs = Snapshot::now().since(before).allocs();
+                    worker.counting.store(false, Ordering::Relaxed);
+                    if counted {
+                        worker.allocs.fetch_add(allocs, Ordering::Relaxed);
+                    }
+                    worker.polls.fetch_add(1, Ordering::Release);
+                    poll
+                })
+                .await;
+            })
+            .expect("an open scope");
+        let st = lease.insert_state(|cx| Owing {
+            rows: cx.local(rows),
+            calls: Untracked::new(calls),
+            scope: Untracked::new(scope),
+            late: Untracked::new(0),
+        });
+        lease.own_inbox(acks, st, |s: &mut Owing, marks, ack| {
+            let _ = ack.apply(&mut s.rows, marks);
+            if ack.take_late().is_some() {
+                *s.late.get_mut() += 1;
+            }
+        });
+        (table, st)
+    })
 }
