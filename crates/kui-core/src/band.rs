@@ -463,6 +463,25 @@ impl BandTable {
         changed
     }
 
+    /// Whether a one-shot is hidden (F-622): only then can a show change one
+    /// (F-621 (d)).
+    pub(crate) const fn has_hidden_oneshots(&self) -> bool {
+        self.hidden_oneshots > 0
+    }
+
+    /// Whether [`Self::update_hidden`] would change nothing: each
+    /// one-shot's cull bit is `is_hidden(owner)`'s, and none hidden is
+    /// unstamped (F-621 (d), debug builds).
+    #[cfg(debug_assertions)]
+    pub(crate) fn hidden_is_fresh(&self, mut is_hidden: impl FnMut(NodeId) -> bool) -> bool {
+        self.entries.iter().all(|e| {
+            e.is_ambient || {
+                let hidden = is_hidden(e.owner);
+                hidden == e.culled && (e.stamped || !hidden)
+            }
+        })
+    }
+
     /// Wake looping band emitters previously hidden by an unsampled
     /// [`Phases::frame`] when a timed `frame_sampled` resumes (`N2b`).
     pub(crate) fn resume_from_unsampled(&mut self, mode: MotionMode) {

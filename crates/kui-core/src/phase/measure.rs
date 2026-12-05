@@ -280,6 +280,13 @@ pub(crate) struct Layout {
     pub(crate) touched: Vec<Touched>,
     /// This frame's nodes whose size changed ([`super::Phases::resized`]).
     pub(crate) resized: Vec<NodeId>,
+    /// One of them was committed at the frame's start and is not at its
+    /// end: a hide, which can hide a one-shot (F-621 (d)).
+    pub(crate) hides: bool,
+    /// One of them was not committed at the frame's start and is at its
+    /// end: a show or a first layout, which can show a hidden one-shot
+    /// (F-621 (d)).
+    pub(crate) shows: bool,
     /// This frame's nodes whose offset changed ([`super::Phases::moved`]).
     pub(crate) moved: Vec<NodeId>,
     /// The ones of them that paint or hold a node that paints
@@ -342,6 +349,8 @@ impl Layout {
             frame: 0,
             touched: Vec::new(),
             resized: Vec::new(),
+            hides: false,
+            shows: false,
             moved: Vec::new(),
             paint_moved: Vec::new(),
             commits: Vec::new(),

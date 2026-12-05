@@ -1028,6 +1028,24 @@ impl W {
     fn below(&self, node: NodeId) -> u32 {
         self.phases.tree.wakes.below(node)
     }
+
+    /// The one-shots' hidden checks run so far.
+    const fn checks(&self) -> u32 {
+        self.phases.tree.anim.table.hidden_checks
+    }
+
+    /// Start an hour-long one-shot on `node`.
+    fn shot(&mut self, node: NodeId) {
+        assert!(self.phases.lease().retarget_track(
+            node,
+            0,
+            Activity::Decorative,
+            0.0,
+            1.0,
+            Duration::from_hours(1),
+            Curve::Linear,
+        ));
+    }
 }
 
 const fn secs(n: u64) -> Duration {
@@ -1460,4 +1478,94 @@ fn a_walk_past_its_budget_takes_the_whole_re_cull() {
         assert_eq!(w.next(), Some(secs(2)), "moved past the window");
         assert_eq!(w.climbs(), climbs + tested, "{painters} painters");
     }
+}
+
+/// F-621 (d): a resize that neither hides nor shows runs no hidden check,
+/// with an ambient loop (its visibility sync runs the check) or without;
+/// a hide does, and a show with a one-shot hidden does.
+#[test]
+fn a_resize_alone_runs_no_hidden_check() {
+    for with_loop in [false, true] {
+        let mut w = W::new();
+        let label = w.label();
+        let gate = w.gate();
+        let target = w.plain(gate);
+        let root = w.phases.root();
+        let looper = w.plain(root);
+        w.frame(Duration::ZERO);
+        w.shot(target);
+        assert!(!with_loop || w.phases.lease().register_ambient(looper, 0, w.start));
+        w.frame(MS);
+        assert_eq!(w.phases.tree.has_ambient(), with_loop);
+        let checks = w.checks();
+        for frame in 2..8_u32 {
+            w.widen(label, frame.is_multiple_of(2));
+            w.frame(frame * MS);
+            assert_eq!(w.phases.layout.resized, [label], "frame {frame}");
+        }
+        assert_eq!(w.checks(), checks, "loop {with_loop}: a resize alone");
+        w.show(gate, false);
+        w.frame(10 * MS);
+        assert_eq!(w.checks(), checks + 1, "loop {with_loop}: hidden");
+        assert!(
+            with_loop || !w.phases.wants_frame_at(w.start + 20 * MS),
+            "the shot asks none"
+        );
+        w.show(gate, true);
+        w.frame(30 * MS);
+        assert_eq!(w.checks(), checks + 2, "loop {with_loop}: shown");
+        assert!(w.phases.wants_frame_at(w.start + 40 * MS), "the shot runs");
+        // The flags are the frame's: resizes after them run none.
+        for frame in 31..34_u32 {
+            w.widen(label, frame.is_multiple_of(2));
+            w.frame(frame * MS);
+        }
+        assert_eq!(w.checks(), checks + 2, "loop {with_loop}: resizes again");
+    }
+}
+
+/// F-621 (d): a frame whose layout only shows a new node runs no hidden
+/// check while no one-shot is hidden, and runs it while one is.
+#[test]
+fn a_first_layout_runs_the_hidden_check_only_with_a_shot_hidden() {
+    let mut w = W::new();
+    let gate = w.gate();
+    let target = w.plain(gate);
+    w.frame(Duration::ZERO);
+    w.shot(target);
+    w.frame(MS);
+    let checks = w.checks();
+    let root = w.phases.root();
+    w.plain(root);
+    w.frame(2 * MS);
+    assert!(w.phases.layout.shows, "a first layout");
+    assert_eq!(w.checks(), checks, "none hidden: none to show");
+    w.show(gate, false);
+    w.frame(3 * MS);
+    assert_eq!(w.checks(), checks + 1, "hidden");
+    w.plain(root);
+    w.frame(4 * MS);
+    assert_eq!(w.checks(), checks + 2, "one hidden: a show may show it");
+    assert!(!w.phases.wants_frame_at(w.start + 20 * MS), "still hidden");
+}
+
+/// F-621 (d): a one-shot played on a node mounted under a hidden gate in
+/// the same turn is checked after a layout that hides and shows nothing
+/// (the registration marks the check), and asks no frame.
+#[test]
+fn a_shot_on_a_node_with_no_layout_is_checked_with_nothing_relaid() {
+    let mut w = W::new();
+    let gate = w.gate();
+    w.show(gate, false);
+    w.frame(Duration::ZERO);
+    let checks = w.checks();
+    let target = w.plain(gate);
+    w.shot(target);
+    w.frame(MS);
+    assert!(!w.phases.layout.hides && !w.phases.layout.shows);
+    assert_eq!(w.checks(), checks + 1);
+    assert!(
+        !w.phases.wants_frame_at(w.start + 20 * MS),
+        "hidden: no frame"
+    );
 }

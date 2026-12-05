@@ -1562,6 +1562,10 @@ pub(crate) struct AnimTable {
     /// A one-shot or band play on a node with no layout waits for the
     /// hidden check after the next frame's layout (F-622).
     hidden_dirty: bool,
+    /// The hidden checks run ([`Self::update_hidden`]), for the tests of
+    /// what runs one (F-621 (d)).
+    #[cfg(test)]
+    pub(crate) hidden_checks: u32,
     /// Staged one-shots' records in staging order (review N3), stamped and
     /// cleared by the next frame's `prepare_props`. Pre-reserved like
     /// `entries`, so a steady frame never grows it.
@@ -1644,6 +1648,8 @@ impl AnimTable {
             pending_count: 0,
             hidden_oneshot_count: 0,
             hidden_dirty: false,
+            #[cfg(test)]
+            hidden_checks: 0,
             caches_stale: false,
             node_heads: vec![NONE_LINK; nodes],
             ambient_count: 0,
@@ -2870,6 +2876,10 @@ impl AnimTable {
     /// any one-shot changed.
     pub(crate) fn update_hidden(&mut self, mut is_hidden: impl FnMut(NodeId) -> bool) -> bool {
         self.hidden_dirty = false;
+        #[cfg(test)]
+        {
+            self.hidden_checks += 1;
+        }
         if !self.has_oneshots() {
             return false;
         }
@@ -2893,6 +2903,28 @@ impl AnimTable {
         self.hidden_oneshot_count = self.hidden_oneshot_count + hid - shown;
         self.debug_assert_invariants();
         hid + shown > 0
+    }
+
+    /// Whether a one-shot is hidden (F-622): only then can a show change one
+    /// (F-621 (d)).
+    pub(crate) const fn has_hidden_oneshots(&self) -> bool {
+        self.hidden_oneshot_count > 0
+    }
+
+    /// Whether [`Self::update_hidden`] would change nothing: each
+    /// one-shot's hidden state is `is_hidden(node)`'s, and a hidden staged
+    /// one snaps (F-621 (d), debug builds).
+    #[cfg(debug_assertions)]
+    pub(crate) fn hidden_is_fresh(&self, mut is_hidden: impl FnMut(NodeId) -> bool) -> bool {
+        self.entries.iter().all(|e| {
+            let snap = match e.kind {
+                AnimKind::Ambient { .. } => return true,
+                AnimKind::OneShot { .. } => true,
+                AnimKind::Pending { snap, .. } => snap,
+            };
+            let hidden = is_hidden(e.node);
+            hidden == e.hidden && (snap || !hidden)
+        })
     }
 
     /// The one-shot just registered on `(node, channel)` starts hidden
