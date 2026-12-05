@@ -16,7 +16,8 @@
 //!   full inbox; an answer a full inbox refused is pushed once it drains; a
 //!   timeout fails its own row `TimedOut` and no other. Each full inbox is
 //!   filled first with answered start and cancel pairs (the inbox holds
-//!   `3 * rows` acks).
+//!   `3 * rows` acks). F-623: a timed-out call whose drop panics still
+//!   answers its row `TimedOut`.
 //! - The end: with the calls dropped, or the scope's soft cancel, the call
 //!   in flight still answers; after the soft cancel a start is refused
 //!   `Closed`.
@@ -964,6 +965,31 @@ fn a_timeout_fails_its_own_row_and_no_other() {
     gates.open(Press(1), 1);
     assert_eq!(rig.start(Press(1), "again"), Ok(ReqId::new(3)));
     assert_eq!(rig.settled(Press(1)), ready(3, "again!"));
+}
+
+/// A guard whose drop panics: the call that holds it panics as it drops.
+struct PanicsInDrop;
+
+impl Drop for PanicsInDrop {
+    fn drop(&mut self) {
+        panic!("a timed-out call's drop panics, as asked");
+    }
+}
+
+/// F-623: a timeout keeps the call's `TimedOut` before its future drops, so
+/// a drop that panics there (ending the server) still answers the row
+/// `TimedOut`, its own answer, instead of the last ack's `Lost`.
+#[test]
+fn a_timed_out_call_whose_drop_panics_still_answers_timed_out() {
+    let runtime = workers(1);
+    let opts = Serve::default().timeout(Duration::from_millis(20));
+    let mut rig = Rig::new(&runtime, 1, opts, false, |_, _: String| async move {
+        let _guard = PanicsInDrop;
+        std::future::pending::<()>().await;
+        Ok(String::new())
+    });
+    assert_eq!(rig.start(Press(1), "stuck"), Ok(ReqId::new(1)));
+    assert_eq!(rig.failed(Press(1)), Failure::TimedOut);
 }
 
 /// A stale ack settles nothing, and the server's last ack folds into a full
