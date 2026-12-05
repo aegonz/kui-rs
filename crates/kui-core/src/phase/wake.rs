@@ -33,17 +33,26 @@ pub(crate) const NONE: i64 = crate::time::NO_WAKE;
 /// A node with no wake entry ([`Wakes::slot`]).
 pub(crate) const NO_SLOT: u32 = u32::MAX;
 
+/// The changes of a child offset whose nodes the table keeps
+/// ([`Wakes::scrolled_since`], F-630): a frame's scroll is one change,
+/// a nested port's scroll handed on to its outer port two.
+pub(crate) const SCROLL_LOG: usize = 2;
+
+/// No node in [`Wakes::scrolled_since`]'s list: past every node index.
+pub(crate) const NO_PORT: u32 = u32::MAX;
+
 /// The wake table's counts so far (tests and the timing tool read them).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WakeStats {
     /// Stores: Paints of a `WAKES` node.
     pub stores: u64,
     /// View tests (`node_in_view` climbs): one when a wake turns pending,
-    /// then one per pending entry under what a layout moved or resized,
-    /// or every pending entry on a new viewport or scroll or when the
-    /// scoped re-cull takes the whole pass (F-621).
+    /// then one per pending entry under what a layout moved or resized
+    /// (F-621) or under a node whose child offset changed (a scroll,
+    /// F-630), or every pending entry on a new viewport or when a scoped
+    /// re-cull takes the whole pass.
     pub climbs: u64,
-    /// Nodes the scoped re-cull's walks visited (F-621).
+    /// Nodes the scoped re-culls' walks visited (F-621, F-630).
     pub walked: u64,
     /// Paints marked by due wakes.
     pub fired: u64,
@@ -59,6 +68,13 @@ pub struct WakeStats {
 /// `Tree`).
 #[derive(Debug)]
 pub(crate) struct Wakes {
+    /// The node index whose Props bumped the scroll epoch
+    /// (`Tree::offset_epoch`) to `e`, at `e % SCROLL_LOG`, or [`NO_PORT`]
+    /// (F-630): a change of a node's child offset moves the views of its
+    /// descendants alone. A Props call that changes its node's offset
+    /// twice is logged once, at its last change: the slot of its first
+    /// keeps an older node, which costs a walk, never a missed one.
+    scrolled: [u32; SCROLL_LOG],
     /// Each node's entry, by node index, or [`NO_SLOT`]: read only for a
     /// `WAKES` node's Paint and unmount. Reserved for the window's nodes;
     /// it grows only at a `WAKES` mount past its length.
@@ -110,6 +126,7 @@ impl Wakes {
     /// 128 KiB at the default 4,096).
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
+            scrolled: [NO_PORT; SCROLL_LOG],
             slot_of: Vec::with_capacity(nodes),
             below: Vec::with_capacity(nodes),
             nodes: Vec::with_capacity(nodes),
@@ -219,7 +236,37 @@ impl Wakes {
     /// The entries in `node`'s subtree, its own included (F-621).
     #[inline]
     pub(crate) fn below(&self, node: NodeId) -> u32 {
-        self.below.get(node.index() as usize).copied().unwrap_or(0)
+        self.below_at(node.index())
+    }
+
+    /// The entries in the subtree of the node at index `index`, its own
+    /// included: 0 for [`NO_PORT`].
+    #[inline]
+    pub(crate) fn below_at(&self, index: u32) -> u32 {
+        self.below.get(index as usize).copied().unwrap_or(0)
+    }
+
+    /// `node`'s Props changed its child offset, bumping the scroll epoch
+    /// to `epoch` (F-630).
+    #[inline]
+    pub(crate) fn note_scroll(&mut self, node: NodeId, epoch: u64) {
+        self.scrolled[(epoch % SCROLL_LOG as u64) as usize] = node.index();
+    }
+
+    /// The nodes, by index, whose child offset changed since the pending
+    /// entries' views were last tested, the scroll epoch being `epoch`
+    /// now: one per change, [`NO_PORT`] past them (F-630). `None` when
+    /// they are more than the log keeps.
+    #[inline]
+    pub(crate) fn scrolled_since(&self, epoch: u64) -> Option<[u32; SCROLL_LOG]> {
+        if epoch.wrapping_sub(self.seen_epoch) > SCROLL_LOG as u64 {
+            return None;
+        }
+        let mut ports = [NO_PORT; SCROLL_LOG];
+        for (port, change) in ports.iter_mut().zip(self.seen_epoch + 1..=epoch) {
+            *port = self.scrolled[(change % SCROLL_LOG as u64) as usize];
+        }
+        Some(ports)
     }
 
     /// Unmounted `node`'s slot holds no entry below: a node mounted there
@@ -443,6 +490,35 @@ impl Wakes {
         } else if at < self.earliest {
             self.earliest = at;
         }
+    }
+
+    /// Test pending `slot`'s view again after a scroll (F-630), as
+    /// [`Self::retest`] does, except that an entry back in view whose wake
+    /// is due at the sample `due` (a sampled frame's) stays culled: it
+    /// returns true, and its caller marks its Paint and takes it back
+    /// ([`Self::take_back`]), as [`Self::recull`] marks such an entry.
+    #[inline]
+    pub(crate) fn retest_owing(&mut self, slot: u32, in_view: bool, due: Option<i64>) -> bool {
+        let index = slot as usize;
+        if in_view && self.live[index] == NONE && due.is_some_and(|sample| self.at[index] <= sample)
+        {
+            self.stats.climbs += 1;
+            return true;
+        }
+        self.retest(slot, in_view);
+        false
+    }
+
+    /// Take `slot`, back in view and due ([`Self::retest_owing`]), live
+    /// again: its caller marks its Paint, which stores its next wake, so
+    /// the earliest is left as [`Self::recull`] leaves it (F-630).
+    #[inline]
+    pub(crate) fn take_back(&mut self, slot: u32) {
+        let index = slot as usize;
+        debug_assert_eq!(self.live[index], NONE, "a take back of a live entry");
+        self.live[index] = self.at[index];
+        self.stats.fired += 1;
+        self.debug_assert_live(index);
     }
 
     /// The pending entries in view whose wake is due within `within`
@@ -700,6 +776,55 @@ mod tests {
         assert_eq!(wakes.store(a, 10), 0, "a restate");
         assert_eq!(wakes.earliest, 10);
         assert!(wakes.due(11));
+    }
+
+    /// F-630: the scroll log lists the nodes of the changes since the
+    /// last test, one per change, up to two; more are `None`. A node that
+    /// changed twice is listed at its last change.
+    #[test]
+    fn the_scroll_log_lists_the_last_two_changes() {
+        let mut wakes = table(0);
+        assert_eq!(wakes.scrolled_since(0), Some([NO_PORT; SCROLL_LOG]));
+        wakes.note_scroll(node(3), 1);
+        assert_eq!(wakes.scrolled_since(1), Some([3, NO_PORT]));
+        wakes.note_scroll(node(5), 2);
+        assert_eq!(wakes.scrolled_since(2), Some([3, 5]));
+        wakes.note_scroll(node(7), 3);
+        assert_eq!(wakes.scrolled_since(3), None, "three changes");
+        wakes.seen_epoch = 1;
+        assert_eq!(wakes.scrolled_since(3), Some([5, 7]));
+        wakes.seen_epoch = 3;
+        assert_eq!(wakes.scrolled_since(3), Some([NO_PORT; SCROLL_LOG]));
+        // Node 9 changed twice (to 4 and 5), logged once, at 5: change
+        // 4's slot keeps change 2's node, 5, an extra walk.
+        wakes.note_scroll(node(9), 5);
+        assert_eq!(wakes.scrolled_since(5), Some([5, 9]));
+    }
+
+    /// F-630: a retest after a scroll takes an entry back in view live,
+    /// unless its wake is due at a sampled frame's sample: that one stays
+    /// culled (owed) until its caller takes it back, which fires it.
+    #[test]
+    fn a_due_entry_back_in_view_is_owed_until_taken_back() {
+        let mut wakes = table(3);
+        put(&mut wakes, 0, 10, false);
+        put(&mut wakes, 1, 50, false);
+        put(&mut wakes, 2, 40, true);
+        assert!(!wakes.retest_owing(0, true, None), "unsampled: back");
+        assert_eq!((wakes.live[0], wakes.earliest), (10, 10));
+        put(&mut wakes, 0, NONE, true);
+        put(&mut wakes, 0, 10, false);
+        wakes.settle();
+        assert!(!wakes.retest_owing(1, true, Some(20)), "not due: back");
+        assert_eq!((wakes.live[1], wakes.earliest), (50, 40));
+        assert!(wakes.retest_owing(0, true, Some(20)), "due: owed");
+        assert_eq!(wakes.live[0], NONE, "owed: still culled");
+        assert!(!wakes.retest_owing(2, false, Some(20)), "out");
+        assert!(wakes.stale, "the earliest left");
+        let fired = wakes.stats.fired;
+        wakes.take_back(0);
+        assert_eq!((wakes.live[0], wakes.stats.fired), (10, fired + 1));
+        assert_eq!(wakes.stats.climbs, 5 + 3, "five turns, three retests");
     }
 
     /// F-621: a sample capped just below no-wake fires every live wake

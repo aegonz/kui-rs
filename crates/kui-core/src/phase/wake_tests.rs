@@ -1423,7 +1423,8 @@ fn a_sibling_reorder_re_culls_the_wake_it_moves() {
 }
 
 /// F-621: a frame that moves a wake out of its port and scrolls it back
-/// in leaves it in view: the scroll re-tests every pending wake.
+/// in leaves it in view: the scroll re-tests the wakes below the port,
+/// the moved one included (here every pending wake: the whole pass).
 #[test]
 fn a_move_and_a_scroll_in_one_frame_leave_the_culling_exact() {
     let mut w = W::new();
@@ -1686,4 +1687,212 @@ fn a_shot_on_a_node_with_no_layout_is_checked_with_nothing_relaid() {
         !w.phases.wants_frame_at(w.start + 20 * MS),
         "hidden: no frame"
     );
+}
+
+/// F-630: a scroll tests the pending wakes below its port alone: the
+/// wakes elsewhere are not tested, and one scrolled out is culled, then
+/// back in view.
+#[test]
+fn a_scroll_tests_only_the_wakes_below_its_port() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let group = w.plain(port);
+    for _ in 0..3 {
+        w.mount_under(Some(group), Ask::At(secs(1)));
+    }
+    w.far(8);
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(secs(1)));
+    let (climbs, walked) = (w.climbs(), w.walked());
+    w.scroll(port, 200.0);
+    w.frame(MS);
+    assert_eq!(w.climbs(), climbs + 3, "the three below the port");
+    assert_eq!(w.walked(), walked + 5, "the port, its group, its wakes");
+    assert_eq!(w.next(), Some(secs(9)), "scrolled out: culled");
+    w.scroll(port, 0.0);
+    w.frame(2 * MS);
+    assert_eq!(w.climbs(), climbs + 6);
+    assert_eq!(w.next(), Some(secs(1)), "scrolled back");
+}
+
+/// F-630: a port with no wake below it scrolls with wakes pending
+/// elsewhere: no view is tested and nothing is walked.
+#[test]
+fn a_scroll_with_no_wake_below_tests_none() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    w.painter(port);
+    w.far(3);
+    w.frame(Duration::ZERO);
+    let (climbs, walked) = (w.climbs(), w.walked());
+    for frame in 1..=4u16 {
+        w.scroll(port, 10.0 * f32::from(frame));
+        w.frame(u32::from(frame) * MS);
+    }
+    assert_eq!(w.climbs(), climbs, "no wake below the port");
+    assert_eq!(w.walked(), walked, "no walk");
+    assert_eq!(w.next(), Some(secs(9)));
+}
+
+/// F-630: a wake scrolled out past its time and scrolled back in beside
+/// wakes elsewhere (the scoped re-cull) paints in the scrolling frame,
+/// once, its wake fired; scrolled back in an unsampled frame, it paints
+/// in the next sampled one.
+#[test]
+fn a_due_wake_scrolled_back_paints_in_the_scrolling_frame() {
+    for sampled in [true, false] {
+        let mut w = W::new();
+        let port = w.port(20.0);
+        let node = w.mount_under(Some(port), Ask::At(secs(1)));
+        w.far(4);
+        w.frame(Duration::ZERO);
+        w.scroll(port, 200.0);
+        w.frame(100 * MS);
+        assert_eq!(w.next(), Some(secs(9)), "{sampled}: culled");
+        w.frame(Duration::from_millis(1_500));
+        assert_eq!(w.paints(node), 1, "{sampled}: out of view past its time");
+        w.set_ask(node, Ask::Nothing, false);
+        let (climbs, fired) = (w.climbs(), w.phases.wake_stats().fired);
+        w.scroll(port, 0.0);
+        if sampled {
+            w.frame(secs(2));
+        } else {
+            w.delta.reset();
+            w.phases.frame(false, &mut w.delta);
+            assert_eq!(w.paints(node), 1, "unsampled: not painted");
+            assert_eq!(w.next(), Some(secs(1)), "unsampled: back, due");
+            w.frame(secs(2));
+        }
+        assert_eq!(w.paints(node), 2, "{sampled}: painted");
+        assert_eq!(w.climbs(), climbs + 1, "{sampled}: the one below the port");
+        assert_eq!(w.phases.wake_stats().fired, fired + 1, "{sampled}");
+        assert_eq!(
+            w.next(),
+            Some(secs(9)),
+            "{sampled}: its Paint asked nothing"
+        );
+        w.frame(secs(2) + 8 * MS);
+        assert_eq!(w.paints(node), 2, "{sampled}: once");
+    }
+}
+
+/// F-630: a frame that moves a wake out of its port and scrolls it back
+/// in, beside wakes elsewhere: the boundary tests the moved wake before
+/// the scroll and the scroll's walk tests it again (a moved node is not
+/// stepped over), so it stays in view.
+#[test]
+fn a_move_and_a_scroll_in_one_frame_walk_the_moved_wake() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let node = w.mount_under(Some(port), Ask::At(secs(1)));
+    w.far(4);
+    w.frame(Duration::ZERO);
+    let climbs = w.climbs();
+    w.place_child(port, 200.0);
+    w.scroll(port, 150.0);
+    w.frame(100 * MS);
+    assert_eq!(w.climbs(), climbs + 2, "the move's test, then the scroll's");
+    assert_eq!(w.next(), Some(secs(1)), "at 50 in the port");
+    w.set_ask(node, Ask::Nothing, false);
+    w.frame(secs(1));
+    assert_eq!(w.paints(node), 2);
+}
+
+/// F-630: the log keeps two changes: two ports scrolled in one frame test
+/// the wakes below each; three take the whole re-cull.
+#[test]
+fn two_scrolls_in_a_frame_are_scoped_and_three_take_the_whole_re_cull() {
+    for (count, tested) in [(2, 2), (3, 3 + 8)] {
+        let mut w = W::new();
+        let ports: Vec<NodeId> = (0..count).map(|_| w.port(20.0)).collect();
+        for &port in &ports {
+            w.mount_under(Some(port), Ask::At(secs(1)));
+        }
+        w.far(8);
+        w.frame(Duration::ZERO);
+        let climbs = w.climbs();
+        for &port in &ports {
+            w.scroll(port, 10.0);
+        }
+        w.frame(MS);
+        assert_eq!(w.climbs(), climbs + tested, "{count} ports");
+        assert_eq!(w.next(), Some(secs(1)), "{count} ports: in view");
+    }
+}
+
+/// F-630: the scroll walks' budget, as F-621's: `RECULL_WALK_PER_SPARED`
+/// visits a spared test (here the port, its group, its wake and its
+/// painters, beside four wakes elsewhere) take the scoped re-cull; one
+/// more, the whole one after the wake the walk tested.
+#[test]
+fn a_scroll_walk_past_its_budget_takes_the_whole_re_cull() {
+    let spared = 4;
+    let budget = spared * super::RECULL_WALK_PER_SPARED;
+    for (painters, tested) in [(budget - 3, 1), (budget - 2, 2 + spared)] {
+        let mut w = W::new();
+        let port = w.port(20.0);
+        let group = w.plain(port);
+        w.mount_under(Some(group), Ask::At(secs(1)));
+        for _ in 0..painters {
+            w.painter(group);
+        }
+        for _ in 0..spared {
+            w.mount(Ask::At(secs(2)));
+        }
+        w.frame(Duration::ZERO);
+        let (climbs, walked) = (w.climbs(), w.walked());
+        w.scroll(port, 200.0);
+        w.frame(MS);
+        assert_eq!(w.next(), Some(secs(2)), "{painters} painters: scrolled out");
+        assert_eq!(w.climbs(), climbs + tested as u64, "{painters} painters");
+        assert_eq!(w.walked(), walked + budget as u64, "the whole budget");
+    }
+}
+
+/// F-630: a scroll that brings back more due wakes than the walk lists
+/// takes the whole re-cull; at the bound or past it, each paints in the
+/// scrolling frame, once.
+#[test]
+fn a_scroll_bringing_back_many_due_wakes_paints_each_once() {
+    let owed = super::OWED;
+    for count in [owed, owed + 1] {
+        let mut w = W::new();
+        let port = w.port(20.0);
+        let group = w.plain(port);
+        let nodes: Vec<NodeId> = (0..count)
+            .map(|_| w.mount_under(Some(group), Ask::At(secs(1))))
+            .collect();
+        let far = count + 2;
+        w.far(far);
+        w.frame(Duration::ZERO);
+        w.scroll(port, 200.0);
+        w.frame(100 * MS);
+        w.frame(Duration::from_millis(1_500));
+        for &node in &nodes {
+            w.set_ask(node, Ask::Nothing, false);
+        }
+        let (climbs, fired) = (w.climbs(), w.phases.wake_stats().fired);
+        w.scroll(port, 0.0);
+        w.frame(secs(2));
+        for &node in &nodes {
+            assert_eq!(w.paints(node), 2, "{count}: painted in the scrolling frame");
+        }
+        // Past the bound: the walk's tests up to the one it cannot list,
+        // then every pending wake's.
+        let tested = if count > owed {
+            owed + 1 + count + far
+        } else {
+            count
+        };
+        assert_eq!(w.climbs(), climbs + tested as u64, "{count}");
+        assert_eq!(
+            w.phases.wake_stats().fired,
+            fired + count as u64,
+            "{count}: each fired once"
+        );
+        w.frame(secs(2) + 8 * MS);
+        for &node in &nodes {
+            assert_eq!(w.paints(node), 2, "{count}: once");
+        }
+    }
 }
