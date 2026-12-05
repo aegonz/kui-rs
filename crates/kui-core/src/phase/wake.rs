@@ -810,6 +810,11 @@ mod tests {
         put(&mut wakes, 0, 10, false);
         put(&mut wakes, 1, 50, false);
         put(&mut wakes, 2, 40, true);
+        assert!(
+            !wakes.retest_owing(0, false, Some(20)),
+            "out, due: not owed"
+        );
+        assert_eq!(wakes.live[0], NONE, "out: culled");
         assert!(!wakes.retest_owing(0, true, None), "unsampled: back");
         assert_eq!((wakes.live[0], wakes.earliest), (10, 10));
         put(&mut wakes, 0, NONE, true);
@@ -824,7 +829,7 @@ mod tests {
         let fired = wakes.stats.fired;
         wakes.take_back(0);
         assert_eq!((wakes.live[0], wakes.stats.fired), (10, fired + 1));
-        assert_eq!(wakes.stats.climbs, 5 + 3, "five turns, three retests");
+        assert_eq!(wakes.stats.climbs, 5 + 4, "five turns, four retests");
     }
 
     /// F-621: a sample capped just below no-wake fires every live wake
