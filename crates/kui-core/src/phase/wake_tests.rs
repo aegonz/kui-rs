@@ -84,10 +84,28 @@ impl Body for Waker {
 }
 
 /// A 200 × 100 port at the top left whose Props scrolls its child by
-/// `y` and which places its child at `child_y`.
+/// `y` and which places its child at `child_y`, counting its Paints.
+/// With `paint_first`, its Props asks for its Paint too, before its
+/// scroll (`Some(true)`) or after it; with `twice`, it changes its child
+/// offset twice, the last change to `y`.
 struct Port {
     y: f32,
     child_y: f32,
+    paint_first: Option<bool>,
+    twice: bool,
+    paints: u32,
+}
+
+impl Port {
+    const fn new(child_y: f32) -> Self {
+        Self {
+            y: 0.0,
+            child_y,
+            paint_first: None,
+            twice: false,
+            paints: 0,
+        }
+    }
 }
 
 impl Body for Port {
@@ -105,12 +123,25 @@ impl Body for Port {
     }
 
     fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        if self.paint_first == Some(true) {
+            cx.request_paint();
+        }
+        if self.twice {
+            cx.set_child_offset(0.0, -self.y - 1.0);
+        }
         cx.set_child_offset(0.0, -self.y);
+        if self.paint_first == Some(false) {
+            cx.request_paint();
+        }
         if let Some(row0) = cx.row(0) {
             let mut row = RowLocal::new(None, RowKind::Scroll).with_translation(0.0, -self.y);
             row.params = [0.0, 0.0, 200.0, 100.0];
             cx.delta().write_row(row0, row);
         }
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        self.paints += 1;
     }
 }
 
@@ -189,6 +220,12 @@ impl W {
 
     /// A port under the root with its child placed at `child_y`.
     fn port(&mut self, child_y: f32) -> NodeId {
+        let root = self.phases.lease().root();
+        self.port_under(root, child_y)
+    }
+
+    /// A port under `parent` with its child placed at `child_y`.
+    fn port_under(&mut self, parent: NodeId, child_y: f32) -> NodeId {
         let spec = MountSpec {
             rows: 1,
             ..MountSpec::new(NodeKind::new(2))
@@ -199,9 +236,8 @@ impl W {
                 .child_row(0)
         };
         let mut lease = self.phases.lease();
-        let root = lease.root();
         lease
-            .mount(Some(root), At::End, spec, Port { y: 0.0, child_y })
+            .mount(Some(parent), At::End, spec, Port::new(child_y))
             .expect("the port mounts")
     }
 
@@ -298,6 +334,29 @@ impl W {
         let mut lease = self.phases.lease();
         lease.body_mut::<Port>(port).expect("a port").y = y;
         lease.dirty(port, LaneBits::from_bits(1 << PROPS));
+    }
+
+    /// Set what `port`'s Props does beside its scroll: see [`Port`].
+    fn port_asks(&mut self, port: NodeId, paint_first: Option<bool>, twice: bool) {
+        let mut lease = self.phases.lease();
+        let body = lease.body_mut::<Port>(port).expect("a port");
+        body.paint_first = paint_first;
+        body.twice = twice;
+    }
+
+    fn port_paints(&self, port: NodeId) -> u32 {
+        self.phases.body::<Port>(port).expect("a port").paints
+    }
+
+    /// The nodes, by index, of the last two changes logged as scrolls,
+    /// the latest last (F-630).
+    fn logged(&mut self) -> [u32; 2] {
+        let epoch = self.phases.tree.offset_epoch;
+        let wakes = &mut self.phases.tree.wakes;
+        let seen = std::mem::replace(&mut wakes.seen_epoch, epoch - 2);
+        let ports = wakes.scrolled_since(epoch).expect("two changes");
+        wakes.seen_epoch = seen;
+        ports
     }
 }
 
@@ -1892,7 +1951,8 @@ fn a_scroll_bringing_back_many_due_wakes_paints_each_once() {
         let nodes: Vec<NodeId> = (0..count)
             .map(|_| w.mount_under(Some(group), Ask::At(secs(1))))
             .collect();
-        let far = count + 2;
+        // A walk budget past the walk: an overflow's count is its visits.
+        let far = count + 4;
         w.far(far);
         w.frame(Duration::ZERO);
         w.scroll(port, 200.0);
@@ -1901,12 +1961,15 @@ fn a_scroll_bringing_back_many_due_wakes_paints_each_once() {
         for &node in &nodes {
             w.set_ask(node, Ask::Nothing, false);
         }
-        let (climbs, fired) = (w.climbs(), w.phases.wake_stats().fired);
+        let (climbs, walked, fired) = (w.climbs(), w.walked(), w.phases.wake_stats().fired);
         w.scroll(port, 0.0);
         w.frame(secs(2));
         for &node in &nodes {
             assert_eq!(w.paints(node), 2, "{count}: painted in the scrolling frame");
         }
+        // The port, its group and its wakes, up to the one the list could
+        // not hold: the last, past the bound.
+        assert_eq!(w.walked(), walked + count as u64 + 2, "{count}: walked");
         // Past the bound: the walk's tests up to the one it cannot list,
         // then every pending wake's.
         let tested = if count > owed {
@@ -1924,5 +1987,124 @@ fn a_scroll_bringing_back_many_due_wakes_paints_each_once() {
         for &node in &nodes {
             assert_eq!(w.paints(node), 2, "{count}: once");
         }
+    }
+}
+
+/// F-630: nested ports logged in one re-cull, in either order (the outer
+/// one first: both scrolled in one frame; the inner one first: it
+/// scrolled in the two frames before and the outer one changes twice in
+/// this one): each wake is tested once, by its own port's walk, and a due
+/// wake under the inner port brought back paints once, its wake fired
+/// once.
+#[test]
+fn nested_ports_test_each_wake_once() {
+    for outer_first in [true, false] {
+        let mut w = W::new();
+        let outer = w.port(20.0);
+        let inner = w.port_under(outer, 0.0);
+        let node = w.mount_under(Some(inner), Ask::At(secs(1)));
+        w.far(8);
+        w.frame(Duration::ZERO);
+        // Out of view by the inner port's scroll, or the outer one's.
+        if outer_first {
+            w.scroll(inner, 200.0);
+            w.frame(100 * MS);
+        } else {
+            w.scroll(outer, 200.0);
+            w.frame(100 * MS);
+            w.scroll(inner, 10.0);
+            w.frame(200 * MS);
+            w.scroll(inner, 0.0);
+            w.frame(300 * MS);
+        }
+        assert_eq!(w.next(), Some(secs(9)), "{outer_first}: culled");
+        w.frame(Duration::from_millis(1_500));
+        assert_eq!(
+            w.paints(node),
+            1,
+            "{outer_first}: out of view past its time"
+        );
+        w.set_ask(node, Ask::Nothing, false);
+        let (climbs, walked, fired) = (w.climbs(), w.walked(), w.phases.wake_stats().fired);
+        if outer_first {
+            // Props pops its work list last in, first out: the outer
+            // port's runs first.
+            w.scroll(inner, 0.0);
+            w.scroll(outer, 10.0);
+        } else {
+            w.port_asks(outer, None, true);
+            w.scroll(outer, 0.0);
+        }
+        w.frame(secs(2));
+        let order = if outer_first {
+            [outer, inner]
+        } else {
+            [inner, outer]
+        };
+        assert_eq!(
+            w.logged(),
+            order.map(NodeId::index),
+            "{outer_first}: the log"
+        );
+        assert_eq!(w.paints(node), 2, "{outer_first}: painted");
+        assert_eq!(w.climbs(), climbs + 1, "{outer_first}: tested once");
+        // Each port and the inner one's child: the outer walk tests the
+        // inner port's own entry and steps over its subtree.
+        assert_eq!(w.walked(), walked + 4, "{outer_first}: walked");
+        assert_eq!(w.phases.wake_stats().fired, fired + 1, "{outer_first}");
+        w.frame(secs(2) + 8 * MS);
+        assert_eq!(w.paints(node), 2, "{outer_first}: once");
+    }
+}
+
+/// F-630: a port logged twice (it scrolled in the two frames before and
+/// changes its offset twice in this one) is walked once: a due wake below
+/// it brought back is tested once and paints once.
+#[test]
+fn a_port_logged_twice_is_walked_once() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let node = w.mount_under(Some(port), Ask::At(secs(1)));
+    w.far(8);
+    w.frame(Duration::ZERO);
+    w.scroll(port, 200.0);
+    w.frame(100 * MS);
+    w.scroll(port, 210.0);
+    w.frame(200 * MS);
+    w.frame(Duration::from_millis(1_500));
+    w.set_ask(node, Ask::Nothing, false);
+    let (climbs, walked, fired) = (w.climbs(), w.walked(), w.phases.wake_stats().fired);
+    w.port_asks(port, None, true);
+    w.scroll(port, 0.0);
+    w.frame(secs(2));
+    assert_eq!(w.logged(), [port.index(); 2], "the log");
+    assert_eq!(w.paints(node), 2, "painted");
+    assert_eq!(w.climbs(), climbs + 1, "tested once");
+    assert_eq!(w.walked(), walked + 2, "the port and its wake, once");
+    assert_eq!(w.phases.wake_stats().fired, fired + 1);
+}
+
+/// F-630: a Props that asks for its Paint and scrolls, in either order,
+/// does both: its node paints after Props and the wake below it is
+/// tested (scrolled out); a scroll alone paints nothing.
+#[test]
+fn a_props_that_paints_and_scrolls_does_both() {
+    for paint_first in [None, Some(true), Some(false)] {
+        let mut w = W::new();
+        let port = w.port(20.0);
+        w.mount_under(Some(port), Ask::At(secs(1)));
+        w.far(4);
+        w.frame(Duration::ZERO);
+        let (climbs, paints) = (w.climbs(), w.port_paints(port));
+        w.port_asks(port, paint_first, false);
+        w.scroll(port, 200.0);
+        w.frame(MS);
+        assert_eq!(
+            w.port_paints(port),
+            paints + u32::from(paint_first.is_some()),
+            "{paint_first:?}: its Paint"
+        );
+        assert_eq!(w.climbs(), climbs + 1, "{paint_first:?}: the wake tested");
+        assert_eq!(w.next(), Some(secs(9)), "{paint_first:?}: scrolled out");
     }
 }
