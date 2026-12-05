@@ -938,6 +938,17 @@ impl Harness {
         self.driver.change_period(period)
     }
 
+    /// The window moves to `display`: it gets `DisplayChanged` at the next
+    /// step, and the steps from the last vsync on are its period apart.
+    /// Returns that vsync ([`HeadlessLoop::change_display`]).
+    pub fn change_display(
+        &mut self,
+        display: kui_frame::PaceDisplay,
+        max_drawable_px: Option<(u32, u32)>,
+    ) -> Instant {
+        self.driver.change_display(display, max_drawable_px)
+    }
+
     /// A paced window's display reaches the glass `depth` refreshes after
     /// the first vsync after a present call from the next frame on
     /// ([`HeadlessLoop::set_glass_depth`]).

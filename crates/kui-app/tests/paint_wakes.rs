@@ -5,7 +5,7 @@
 //! frame comes for a wake while the window is covered, the device is lost
 //! or the node is out of view, and none of the motion settings stops one.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kui_app::Viewport;
 use kui_app::testing::{Env, Harness, Step};
@@ -17,7 +17,7 @@ use kui_core::phase::{
 };
 use kui_core::slots::At;
 use kui_core::time::FrameInstant;
-use kui_frame::{ControlFlow, RefreshKind};
+use kui_frame::{ControlFlow, PaceDisplay, RefreshKind};
 use kui_host::app::window_loop::UiCore;
 use kui_host::event::WindowEvent;
 use kui_records::{RowKind, RowLocal};
@@ -305,6 +305,43 @@ fn a_wake_across_a_refresh_change_fires_once_at_or_after_it() {
     );
 }
 
+/// The DELL: 165 Hz, fixed rate, another display than the panel's.
+const DELL: PaceDisplay = PaceDisplay {
+    id: 2,
+    period_ns: 6_057_669,
+    kind: RefreshKind::Fixed,
+};
+
+/// How a test's display changes: its rate (`FrameIntervalChanged`), or
+/// the window moves to another display (`DisplayChanged`, as the runner
+/// reports every move between screens).
+#[derive(Clone, Copy, Debug)]
+enum DisplayChange {
+    Rate(Duration),
+    Display(PaceDisplay),
+}
+
+impl DisplayChange {
+    /// The new period.
+    fn period(self) -> Duration {
+        match self {
+            Self::Rate(period) => period,
+            Self::Display(display) => Duration::from_nanos(display.period_ns),
+        }
+    }
+
+    /// Make the change. Returns the new grid's origin.
+    fn apply(self, harness: &mut Harness) -> Instant {
+        match self {
+            Self::Rate(period) => harness.change_period(period),
+            Self::Display(display) => {
+                let max = harness.env().max_drawable_px;
+                harness.change_display(display, max)
+            }
+        }
+    }
+}
+
 /// What one paced wake across a rate change measured.
 #[derive(Debug)]
 struct RateChange {
@@ -321,7 +358,7 @@ struct RateChange {
 }
 
 /// A paced window on `env` parked on a wake `by` after a Paint's sample,
-/// its display changing to `to` 12 refreshes later. Its link is stopped,
+/// its display changing by `change` 12 refreshes later. Its link is stopped,
 /// so its thread sleeps to the armed deadline, and nothing else wakes it:
 /// it is woken as hardware wakes it ([`Harness::wake_once`]; a refresh
 /// step would iterate on a tick a stopped link never sends, and a wake
@@ -332,8 +369,9 @@ fn rate_change(
     name: &str,
     env: Env,
     by: Duration,
-    to: Duration,
+    change: DisplayChange,
 ) -> (RateChange, Harness, NodeId, FrameInstant) {
+    let to = change.period();
     let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
     let node = nodes[0];
     set_ask(&mut harness, node, Ask::After(by), true);
@@ -349,7 +387,7 @@ fn rate_change(
         !harness.link_running() && harness.armed().is_some(),
         "{name}: parked on its wake"
     );
-    let grid = FrameInstant::from_input(harness.change_period(to));
+    let grid = FrameInstant::from_input(change.apply(&mut harness));
     assert_eq!(harness.period(), to);
     let before = paints(&harness, node);
     let (builds, clean) = (harness.core().builds(), harness.core().clean());
@@ -388,10 +426,11 @@ fn rate_change(
 /// F-620 (a), F-629: a rate change on the paced displays while the window
 /// is parked on a wake about a second out, at 14 wake phases 1 ms apart:
 /// the panel (adaptive, depth 2) dropping from 120 to 75 Hz and rising
-/// from 120 to 165 Hz, and a fixed display (depth 1) rising from 75 to
-/// 165 Hz. The window loop's `follow` clears the pacer's grid at the
-/// change and tells the core the lead of the pacer's first frame there
-/// ([`UiCore::grid_reset`]).
+/// from 120 to 165 Hz, the window moving from the panel to the DELL (165
+/// Hz, fixed: `DisplayChanged`, as the runner reports a move), and a fixed
+/// display (depth 1) rising from 75 to 165 Hz. The window loop's `follow`
+/// clears the pacer's grid at the change and tells the core the lead of
+/// the pacer's first frame there ([`UiCore::grid_reset`]).
 ///
 /// The change's own iteration re-arms the deadline once, at the wake less
 /// that lead, rounded to no grid (none is known on the new display until
@@ -411,27 +450,42 @@ fn rate_change(
 /// phases (where the old grid's round-up was under the lead's fall).
 #[test]
 fn a_paced_wake_across_a_refresh_change_fires_once_at_or_after_it() {
-    for (name, from, to, kind, depth) in [
+    let adaptive = RefreshKind::Adaptive;
+    for (name, from, change, kind, depth) in [
         (
-            "120 -> 75 Hz adaptive",
+            "120 -> 75 Hz",
             HZ_120,
+            DisplayChange::Rate(HZ_75),
+            adaptive,
+            2,
+        ),
+        (
+            "120 -> 165 Hz",
+            HZ_120,
+            DisplayChange::Rate(HZ_165),
+            adaptive,
+            2,
+        ),
+        (
+            "panel -> DELL",
+            HZ_120,
+            DisplayChange::Display(DELL),
+            adaptive,
+            2,
+        ),
+        (
+            "75 -> 165 Hz fixed",
             HZ_75,
-            RefreshKind::Adaptive,
-            2,
+            DisplayChange::Rate(HZ_165),
+            RefreshKind::Fixed,
+            1,
         ),
-        (
-            "120 -> 165 Hz adaptive",
-            HZ_120,
-            HZ_165,
-            RefreshKind::Adaptive,
-            2,
-        ),
-        ("75 -> 165 Hz fixed", HZ_75, HZ_165, RefreshKind::Fixed, 1),
     ] {
         let env = Env::PANEL.with_period(from).paced(kind, GPU, depth);
+        let to = change.period();
         let mut runs = Vec::new();
         for k in 0..14_u32 {
-            let (run, ..) = rate_change(name, env, S + k * MS, to);
+            let (run, ..) = rate_change(name, env, S + k * MS, change);
             println!("{name}, wake +{k} ms: {run:?}");
             assert_eq!(run.rearms, 1, "{name}, +{k} ms: one re-arm: {run:?}");
             assert_eq!(
@@ -457,7 +511,7 @@ fn a_paced_wake_across_a_refresh_change_fires_once_at_or_after_it() {
         assert_eq!(late.1, Duration::ZERO, "{name}: the fire samples the wake");
         // A reading teaches the pacer the new grid: once it settles, an
         // every-frame waker samples every new refresh, on the new grid.
-        let (_, mut harness, node, grid) = rate_change(name, env, S, to);
+        let (_, mut harness, node, grid) = rate_change(name, env, S, change);
         set_ask(&mut harness, node, Ask::NextFrame, true);
         harness.steps(PACER_SETTLES);
         let from = paints(&harness, node);
@@ -476,6 +530,58 @@ fn a_paced_wake_across_a_refresh_change_fires_once_at_or_after_it() {
             0,
             "{name}: on the new grid"
         );
+    }
+}
+
+/// F-629: a change landing with the wake already inside the new lead (the
+/// old deadline still ahead, `ahead` before the wake) builds the wake's
+/// frame in the change's own wake, aimed a new lead out: at or after the
+/// wake, in one build, under a new period late. Before F-629 the window
+/// stayed parked to its old deadline and fired a new lead past it.
+#[test]
+fn a_paced_wake_inside_the_new_lead_fires_in_the_changes_own_wake() {
+    let env = Env::PANEL.paced(RefreshKind::Adaptive, GPU, 2);
+    for (name, to) in [("120 -> 75 Hz", HZ_75), ("120 -> 165 Hz", HZ_165)] {
+        for ahead in [MS, 3 * MS, 5 * MS] {
+            let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+            let node = nodes[0];
+            set_ask(&mut harness, node, Ask::After(S), true);
+            harness.step();
+            let Some(&Waker {
+                ask: Ask::Once(at), ..
+            }) = harness.body::<Waker>(node)
+            else {
+                panic!("{name}: the waker asked");
+            };
+            harness.steps(12);
+            let now = harness.now();
+            let until = now + (at - FrameInstant::from_input(now)) - ahead;
+            assert_eq!(
+                harness.wake_once(until),
+                None,
+                "{name}, {ahead:?}: parked to {ahead:?} before the wake"
+            );
+            let (paints_before, builds) = (paints(&harness, node), harness.core().builds());
+            harness.change_period(to);
+            assert!(
+                harness.wake_once(harness.now()).is_some(),
+                "{name}: the change"
+            );
+            assert_eq!(
+                paints(&harness, node),
+                paints_before + 1,
+                "{name}, {ahead:?}: fired in the change's own wake"
+            );
+            harness.steps(60);
+            assert_eq!(paints(&harness, node), paints_before + 1, "{name}: once");
+            assert_eq!(harness.core().builds(), builds + 1, "{name}: one build");
+            let fired = *samples(&harness, node).last().expect("a Paint");
+            assert!(fired >= at, "{name}, {ahead:?}: at or after its wake");
+            assert!(
+                fired - at < to,
+                "{name}, {ahead:?}: under a new period late"
+            );
+        }
     }
 }
 

@@ -168,8 +168,9 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     /// its grid at that target). A core parked on a timed wake answers its
     /// next [`Self::next_wake`] from it: `lead` before the wake, rounded to
     /// no grid, so the first frame there samples the wake itself, in one
-    /// build. Called once a change, before that wake check, off the frame
-    /// path. By default the core keeps nothing.
+    /// build. Called at the open (the opening display) and once a change,
+    /// before that wake check, off the frame path. By default the core
+    /// keeps nothing.
     fn grid_reset(&mut self, lead: Duration) {
         let _ = lead;
     }
