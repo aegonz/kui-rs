@@ -14,7 +14,8 @@
 //! entry whose node is out of view (scrolled, moved or clipped out, or
 //! hidden: its parent's run did not measure it) is culled (its wake asks
 //! for no frame) while it is pending; a node back in view paints in that
-//! frame when its wake is due.
+//! frame when its wake is due. The wakes that may fire are kept apart, in
+//! one array (`live`), so the fire scan and the earliest read nothing else.
 //!
 //! Times are nanoseconds from the window's base instant
 //! ([`crate::time::PaintTime`]), signed (a test clock may sample before
@@ -70,9 +71,11 @@ pub(crate) struct Wakes {
     pub(crate) nodes: Vec<NodeId>,
     /// Each entry's wake, or [`NONE`].
     pub(crate) at: Vec<i64>,
-    /// Each pending entry's node is out of view: its wake asks for no
-    /// frame. False for an entry with no wake.
-    pub(crate) culled: Vec<bool>,
+    /// Each entry's wake while it is pending and its node in view, else
+    /// [`NONE`]: always `at` or `NONE`, and `NONE` when `at` is. A pending
+    /// entry whose `live` is `NONE` is culled: its wake asks for no frame.
+    /// The fire scan and the earliest read this array alone (F-621 (c)).
+    pub(crate) live: Vec<i64>,
     /// The earliest wake among pending entries in view, or [`NONE`];
     /// exact unless `stale`. After a fire, the earliest of those not due.
     pub(crate) earliest: i64,
@@ -96,16 +99,16 @@ pub(crate) struct Wakes {
 impl Wakes {
     /// An empty table for a window of `nodes` nodes, an entry reserved
     /// for each, as the per-node lists are: no `WAKES` mount within the
-    /// window's nodes allocates (25 bytes a node: 4 each for the slot and
-    /// the count below, 8 each for the node and the wake, 1 for the cull
-    /// bit; 100 KiB at the default 4,096).
+    /// window's nodes allocates (32 bytes a node: 4 each for the slot and
+    /// the count below, 8 each for the node, the wake and the live wake;
+    /// 128 KiB at the default 4,096).
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
             slot_of: Vec::with_capacity(nodes),
             below: Vec::with_capacity(nodes),
             nodes: Vec::with_capacity(nodes),
             at: Vec::with_capacity(nodes),
-            culled: Vec::with_capacity(nodes),
+            live: Vec::with_capacity(nodes),
             earliest: NONE,
             stale: false,
             pending: 0,
@@ -132,13 +135,27 @@ impl Wakes {
         }
     }
 
-    /// One scan: the earliest pending wake in view.
+    /// One scan, branch-free: the earliest pending wake in view.
     pub(crate) fn min(&self) -> i64 {
-        (self.at.iter().zip(&self.culled))
-            .filter(|&(_, &culled)| !culled)
-            .map(|(&at, _)| at)
-            .min()
-            .unwrap_or(NONE)
+        self.live.iter().fold(NONE, |min, &live| min.min(live))
+    }
+
+    /// Whether entry `index` has a wake and its node is out of view (the
+    /// debug cross-check and tests read it).
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn is_culled(&self, index: usize) -> bool {
+        self.at[index] != NONE && self.live[index] == NONE
+    }
+
+    /// Debug builds: `index`'s live wake is its wake or [`NONE`], and
+    /// `NONE` when it has none (F-621 (c)).
+    #[inline]
+    fn debug_assert_live(&self, index: usize) {
+        let (at, live) = (self.at[index], self.live[index]);
+        debug_assert!(
+            live == at || live == NONE,
+            "entry {index}'s live wake {live} is neither its wake {at} nor none"
+        );
     }
 
     /// Recompute the earliest, when owed.
@@ -182,7 +199,8 @@ impl Wakes {
         self.slot_of[index] = slot;
         self.nodes.push(node);
         self.at.push(NONE);
-        self.culled.push(false);
+        self.live.push(NONE);
+        self.debug_assert_live(self.live.len() - 1);
     }
 
     /// The entries in `node`'s subtree, its own included (F-621).
@@ -223,14 +241,15 @@ impl Wakes {
         self.slot_of[node.index() as usize] = NO_SLOT;
         let index = slot as usize;
         let at = self.at.swap_remove(index);
-        let culled = self.culled.swap_remove(index);
+        let live = self.live.swap_remove(index);
         self.nodes.swap_remove(index);
         if let Some(&moved) = self.nodes.get(index) {
             self.slot_of[moved.index() as usize] = slot;
+            self.debug_assert_live(index);
         }
         if at != NONE {
             self.pending -= 1;
-            if !culled && at == self.earliest {
+            if live != NONE && live == self.earliest {
                 self.stale = true;
             }
         }
@@ -250,28 +269,33 @@ impl Wakes {
         self.at[index] = ask;
         if old == ask {
             // A fired value restated sits below the earliest fire set (the
-            // rest's): it is due again next frame.
-            if ask < self.earliest && !self.culled[index] {
-                self.earliest = ask;
+            // rest's): it is due again next frame. Its live wake is kept.
+            let live = self.live[index];
+            if live < self.earliest {
+                self.earliest = live;
             }
+            self.debug_assert_live(index);
             return 0;
         }
         if old == NONE {
-            // Not culled while none: the view test sets it.
+            // Not live until its view test sets it.
             self.pending += 1;
+            self.debug_assert_live(index);
             return 1;
         }
-        let old_culled = self.culled[index];
-        let turn = if ask == NONE {
+        let old_live = self.live[index];
+        let (turn, live) = if ask == NONE {
             self.pending -= 1;
-            self.culled[index] = false;
-            -1
+            (-1, NONE)
         } else {
-            0
+            // Pending still: in view as it was.
+            (0, if old_live == NONE { NONE } else { ask })
         };
-        if ask != NONE && !old_culled && ask < self.earliest {
-            self.earliest = ask;
-        } else if !old_culled && old == self.earliest {
+        self.live[index] = live;
+        self.debug_assert_live(index);
+        if live < self.earliest {
+            self.earliest = live;
+        } else if old_live != NONE && old_live == self.earliest {
             self.stale = true;
         }
         turn
@@ -284,27 +308,49 @@ impl Wakes {
     pub(crate) fn cull_pending(&mut self, slot: u32, in_view: bool) {
         let index = slot as usize;
         self.stats.climbs += 1;
-        self.culled[index] = !in_view;
-        let ask = self.at[index];
-        if in_view && ask < self.earliest {
-            self.earliest = ask;
+        let live = if in_view { self.at[index] } else { NONE };
+        self.live[index] = live;
+        self.debug_assert_live(index);
+        if live < self.earliest {
+            self.earliest = live;
         }
     }
 
     /// Mark the due entries at this frame's sample, `sample`, with `mark`,
     /// and set the earliest to that of the rest. The values stay: each
     /// marked Paint stores its next.
+    ///
+    /// One pass over `live` (F-621 (c)): in each whole block of 64 entries, a
+    /// branch-free scan gathers the due entries as the bits of a mask and
+    /// folds the earliest wake after the sample, then each set bit marks
+    /// its node; the last entries, fewer than 64, take a plain loop (a
+    /// table of a few wakes pays no mask). Entry order throughout. An
+    /// entry with no wake or culled holds [`NONE`], past every sample: a
+    /// sample is capped below it ([`crate::time::PaintTime::ns`]).
     pub(crate) fn fire(&mut self, sample: i64, mut mark: impl FnMut(NodeId)) {
+        debug_assert!(sample < NONE, "a sample at no-wake would fire them all");
+        debug_assert_eq!(self.live.len(), self.nodes.len());
         let mut rest = NONE;
-        for ((&at, &culled), &node) in self.at.iter().zip(&self.culled).zip(&self.nodes) {
-            if at == NONE || culled {
-                continue;
+        let (blocks, tail) = self.live.as_chunks::<64>();
+        let (node_blocks, node_tail) = self.nodes.as_chunks::<64>();
+        for (live, nodes) in blocks.iter().zip(node_blocks) {
+            let mut due = 0u64;
+            for (bit, &live) in live.iter().enumerate() {
+                due |= u64::from(live <= sample) << bit;
+                rest = rest.min(if live > sample { live } else { NONE });
             }
-            if at <= sample {
+            while due != 0 {
+                mark(nodes[(due.trailing_zeros() & 63) as usize]);
+                self.stats.fired += 1;
+                due &= due - 1;
+            }
+        }
+        for (&live, &node) in tail.iter().zip(node_tail) {
+            if live <= sample {
                 mark(node);
                 self.stats.fired += 1;
             } else {
-                rest = rest.min(at);
+                rest = rest.min(live);
             }
         }
         self.earliest = rest;
@@ -326,16 +372,16 @@ impl Wakes {
         self.seen_epoch = epoch;
         self.view_stale = false;
         let mut marked = false;
-        for ((&at, culled), &node) in self.at.iter().zip(&mut self.culled).zip(&self.nodes) {
+        for ((&at, live), &node) in self.at.iter().zip(&mut self.live).zip(&self.nodes) {
             if at == NONE {
                 continue;
             }
             self.stats.climbs += 1;
             let out = !visit(node, false);
-            if out == *culled {
+            if out == (*live == NONE) {
                 continue;
             }
-            *culled = out;
+            *live = if out { NONE } else { at };
             if out {
                 if at == self.earliest {
                     self.stale = true;
@@ -369,10 +415,11 @@ impl Wakes {
         debug_assert_ne!(at, NONE, "a retest of an entry with no wake");
         self.stats.climbs += 1;
         let out = !in_view;
-        if out == self.culled[index] {
+        if out == (self.live[index] == NONE) {
             return;
         }
-        self.culled[index] = out;
+        self.live[index] = if out { NONE } else { at };
+        self.debug_assert_live(index);
         if out {
             if at == self.earliest {
                 self.stale = true;
@@ -387,9 +434,14 @@ impl Wakes {
     /// period): the nodes that ask for every frame, one that asks a little
     /// after each sample included (its wake rounds up to the next present).
     pub(crate) fn due_nodes(&self, sample: i64, within: i64) -> Vec<NodeId> {
+        #[cfg(debug_assertions)]
+        for index in 0..self.live.len() {
+            self.debug_assert_live(index);
+        }
         let by = sample.saturating_add(within);
-        (self.at.iter().zip(&self.culled).zip(&self.nodes))
-            .filter(|&((&at, &culled), _)| at != NONE && !culled && at <= by)
+        // `by` saturates to `NONE` itself: an entry not live stays out.
+        (self.live.iter().zip(&self.nodes))
+            .filter(|&(&live, _)| live != NONE && live <= by)
             .map(|(_, &node)| node)
             .collect()
     }
@@ -461,7 +513,7 @@ mod tests {
     #[test]
     fn a_window_reserves_an_entry_for_each_node() {
         let mut wakes = Wakes::new(300);
-        let caps = |w: &Wakes| (w.nodes.capacity(), w.at.capacity(), w.culled.capacity());
+        let caps = |w: &Wakes| (w.nodes.capacity(), w.at.capacity(), w.live.capacity());
         let reserved = caps(&wakes);
         assert!(reserved.0 >= 300 && reserved.1 >= 300 && reserved.2 >= 300);
         for k in 1..=300 {
@@ -481,5 +533,114 @@ mod tests {
         // A node that holds no entry: nothing moves.
         wakes.remove(node(5));
         assert_eq!(wakes.nodes, [node(2)]);
+    }
+
+    /// F-621 (c): a culled entry does not fire however due, and keeps its
+    /// wake; back in view, it is live again and fires.
+    #[test]
+    fn a_culled_due_entry_does_not_fire() {
+        let mut wakes = table(2);
+        let (a, b) = (wakes.slot(node(1)), wakes.slot(node(2)));
+        put(&mut wakes, a, 10, true);
+        put(&mut wakes, b, 20, false);
+        assert_eq!(wakes.live, [10, NONE]);
+        let mut marked = Vec::new();
+        wakes.fire(30, |node| marked.push(node));
+        assert_eq!(marked, [node(1)], "the culled one waits");
+        assert_eq!(wakes.at, [10, 20], "and keeps its wake");
+        assert_eq!(wakes.store(b, 25), 0);
+        assert_eq!(
+            wakes.live,
+            [10, NONE],
+            "a new wake while culled stays culled"
+        );
+        wakes.retest(b, true);
+        assert_eq!(wakes.live, [10, 25]);
+        marked.clear();
+        wakes.fire(30, |node| marked.push(node));
+        assert_eq!(marked, [node(1), node(2)]);
+    }
+
+    /// F-621 (c): a removal moves the last entry's live wake (here none:
+    /// it is culled) into the freed slot with its wake.
+    #[test]
+    fn remove_keeps_the_live_wakes_aligned() {
+        let mut wakes = table(3);
+        put(&mut wakes, 0, 5, true);
+        put(&mut wakes, 1, 15, true);
+        put(&mut wakes, 2, 25, false);
+        wakes.remove(node(1));
+        assert_eq!(wakes.nodes, [node(3), node(2)]);
+        assert_eq!(
+            (&wakes.at[..], &wakes.live[..]),
+            (&[25, 15][..], &[NONE, 15][..])
+        );
+        assert!(wakes.is_culled(0) && !wakes.is_culled(1));
+        assert_eq!(wakes.earliest(), 15, "the removed one held it");
+        let mut marked = Vec::new();
+        wakes.fire(30, |node| marked.push(node));
+        assert_eq!(marked, [node(2)]);
+    }
+
+    /// F-621 (c): the fire scan's blocks of 64 and its short tail: due
+    /// entries on both sides of each block's edges and in the tail fire in
+    /// entry order, a culled due one does not, and the earliest of the
+    /// rest is the minimum over every block (here in the first one).
+    #[test]
+    fn fire_marks_due_wakes_across_blocks_in_order() {
+        const DUE: [u32; 6] = [0, 63, 64, 127, 128, 139];
+        let mut wakes = Wakes::new(140);
+        for k in 1..=140 {
+            wakes.add(node(k));
+        }
+        for slot in 0..140u32 {
+            let at = match slot {
+                _ if DUE.contains(&slot) => 5,
+                30 => 500,
+                _ => 1_000 + i64::from(slot),
+            };
+            put(&mut wakes, slot, at, slot != 100);
+        }
+        put(&mut wakes, 100, NONE, true);
+        put(&mut wakes, 100, 3, false);
+        let mut marked = Vec::new();
+        wakes.fire(5, |node| marked.push(node));
+        assert_eq!(
+            marked,
+            DUE.map(|slot| node(slot + 1)),
+            "in entry order, the culled one waits"
+        );
+        assert_eq!(wakes.earliest, 500, "the rest's, in the first block");
+    }
+
+    /// F-621 (c): a fired wake its Paint restates is due again: the
+    /// earliest the fire set (the rest's) drops back to it.
+    #[test]
+    fn a_restated_fired_wake_is_due_again() {
+        let mut wakes = table(2);
+        let (a, b) = (wakes.slot(node(1)), wakes.slot(node(2)));
+        put(&mut wakes, a, 10, true);
+        put(&mut wakes, b, 50, true);
+        wakes.fire(10, |_| {});
+        assert_eq!(wakes.earliest, 50, "the rest's");
+        assert_eq!(wakes.store(a, 10), 0, "a restate");
+        assert_eq!(wakes.earliest, 10);
+        assert!(wakes.due(11));
+    }
+
+    /// F-621 (c): a sample capped just below no-wake fires every live wake
+    /// and never an entry with none or culled; the due list's bound, which
+    /// saturates to no-wake, leaves them out too.
+    #[test]
+    fn a_capped_sample_fires_only_live_wakes() {
+        let mut wakes = table(3);
+        let cap = NONE - 1;
+        put(&mut wakes, 0, cap, true);
+        put(&mut wakes, 1, 7, false);
+        let mut marked = Vec::new();
+        wakes.fire(cap, |node| marked.push(node));
+        assert_eq!(marked, [node(1)]);
+        assert_eq!(wakes.earliest, NONE);
+        assert_eq!(wakes.due_nodes(cap, 1_000), [node(1)]);
     }
 }
