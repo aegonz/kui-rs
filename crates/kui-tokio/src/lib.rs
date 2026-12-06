@@ -16,6 +16,9 @@
 //!   [`Remote`] the view reads (K1r).
 //! - [`calls`]: calls by key, several at once, each row its own [`Remote`]
 //!   (MT-5).
+//! - [`latest_table`]: a keyed, fixed-capacity table of small `Copy` values
+//!   written by one thread and read lock-free from any number of threads
+//!   (MT-34).
 //! - [`link`]: a server stream held open for a want and reopened when it
 //!   ends, its state one word (K2, MT-D1).
 //! - `adapt`: a link's transports, each behind its feature: `adapt::tonic`
@@ -37,6 +40,7 @@ mod sync;
 #[cfg(feature = "tonic")]
 pub mod adapt;
 pub mod calls;
+pub mod latest_table;
 pub mod link;
 pub mod outbox;
 
@@ -48,6 +52,7 @@ pub mod readings;
 
 pub use call::{Call, Refused, Reply, Serve, Server, call};
 pub use kui_core::remote::{Failure, Remote, ReqId};
+pub use latest_table::{LatestTable, LatestTableTx, OutOfRange};
 pub use scope::{Cancel, Cancelled, Scope};
 pub use send::{Ready, Sender};
 
@@ -88,4 +93,11 @@ pub(crate) fn off_frame_path() {
 #[cfg(all(test, loom))]
 mod reached {
     pub(crate) fn count(_: crate::sync::Branch) {}
+}
+
+/// The loom model crate includes `kui-core`'s `seqlock.rs` against loom; the
+/// library's own unit-test build uses `kui-core`'s type directly.
+#[cfg(all(test, loom))]
+mod seqlock {
+    pub(crate) use kui_core::cells::WordGroup;
 }

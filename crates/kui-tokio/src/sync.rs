@@ -1,7 +1,7 @@
-//! The atomics, `Arc` and `UnsafeCell` the outbox and the link's probe are
-//! built on: std's in every build, loom's when the loom models compile
-//! their modules (`cfg(all(test, loom))`), as kui-core's `cells/sync.rs`
-//! does.
+//! The atomics, `Arc` and `UnsafeCell` the outbox, the link's probe and
+//! the latest table are built on: std's in every build, loom's when the loom
+//! models compile their modules (`cfg(all(test, loom))`), as kui-core's
+//! `cells/sync.rs` does.
 //!
 //! The models (`tests/loom_outbox.rs`, `tests/loom_probe.rs`) include
 //! `src/sync.rs` and `src/outbox/*.rs`, or `src/link/probe.rs` and
@@ -23,12 +23,13 @@ pub(crate) use std::sync::{
     atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
-// Each model crate uses its own part of these: the outbox's, or the
-// probe's.
+// Each model crate uses its own part of these: the outbox's, the probe's,
+// the calls', or the latest table's.
 #[cfg(all(test, loom))]
 #[allow(unused_imports)]
 pub(crate) use loom::{
     cell::UnsafeCell,
+    hint::spin_loop,
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
