@@ -2108,3 +2108,88 @@ fn a_props_that_paints_and_scrolls_does_both() {
         assert_eq!(w.next(), Some(secs(9)), "{paint_first:?}: scrolled out");
     }
 }
+
+/// F-633: in a multi-block window with one active wake in block 0 and
+/// far wakes in later blocks, fire skips the later blocks every frame;
+/// raising or culling block 1's earliest heals it on the next fire
+/// without keeping a stale lower bound, and later frames skip it again.
+#[test]
+fn fire_skips_blocks_with_no_due_wake_across_frames() {
+    let mut w = W::new();
+    let gate = w.gate();
+    let active = w.mount(Ask::NextFrame);
+    for _ in 1..64 {
+        w.mount(Ask::At(secs(60)));
+    }
+    // Block 1: slot 64 (at 10 s), slot 65 (under gate, at 15 s), slot 66 (at 20 s), rest 60 s.
+    let b1_first = w.mount(Ask::At(secs(10)));
+    let b1_gated = w.mount_under(Some(gate), Ask::At(secs(15)));
+    let _b1_third = w.mount(Ask::At(secs(20)));
+    for _ in 67..140 {
+        w.mount(Ask::At(secs(60)));
+    }
+    w.frame(Duration::ZERO);
+    assert_eq!(w.phases.tree.wakes.block_earliest.len(), 2);
+
+    // Steady frames: only block 0 is scanned (block 1 skipped).
+    let before = w.phases.wake_blocks_scanned();
+    for frame in 1..=5 {
+        w.frame(frame * 8 * MS);
+    }
+    assert_eq!(
+        w.phases.wake_blocks_scanned() - before,
+        5,
+        "one block scanned per frame; block 1 skipped"
+    );
+    assert_eq!(w.paints(active), 6);
+
+    // Raise block 1's earliest (slot 64: 10 s -> 30 s) while block 0 is still active:
+    // frame 6's fire runs before Paint (skips block 1), then Paint stores 30 s and marks
+    // block 1 stale; frame 7's fire heals block 1 to 15 s (slot 65); frame 8 skips it again.
+    w.set_ask(b1_first, Ask::At(secs(30)), true);
+    let before = w.phases.wake_blocks_scanned();
+    w.frame(6 * 8 * MS);
+    assert_eq!(
+        w.phases.wake_blocks_scanned() - before,
+        1,
+        "frame 6 fires before Paint raises slot 64"
+    );
+    assert_eq!(w.phases.tree.wakes.block_earliest[1], wake::BLOCK_STALE);
+    let before = w.phases.wake_blocks_scanned();
+    w.frame(7 * 8 * MS);
+    assert_eq!(
+        w.phases.wake_blocks_scanned() - before,
+        2,
+        "frame 7 scans block 0 + stale block 1"
+    );
+    let expected_15 = w.phases.tree.paint.scratch.time.ns(w.start + secs(15));
+    assert_eq!(w.phases.tree.wakes.block_earliest[1], expected_15);
+    let before = w.phases.wake_blocks_scanned();
+    w.frame(8 * 8 * MS);
+    assert_eq!(
+        w.phases.wake_blocks_scanned() - before,
+        1,
+        "healed block 1 skipped again"
+    );
+
+    // Hide slot 65 (15 s -> culled): layout re-cull runs BEFORE fire, marking
+    // block 1 stale; frame 9's fire heals it to 20 s, and clearing active makes
+    // `next()` report exact 20 s (never stale 10 s or 15 s).
+    w.show(gate, false);
+    w.set_ask(active, Ask::Nothing, false);
+    w.frame(9 * 8 * MS);
+    assert_eq!(w.next(), Some(secs(20)), "exact earliest from block 1");
+    let hidden_paints = w.paints(b1_gated);
+    w.frame(secs(16));
+    assert_eq!(
+        w.paints(b1_gated),
+        hidden_paints,
+        "hidden wake never fired past its time"
+    );
+
+    // Show slot 65 again (15 s < 20 s, already overdue at 16 s): fires in the
+    // showing frame and restates its 15 s wake.
+    w.show(gate, true);
+    w.frame(secs(17));
+    assert_eq!(w.next(), Some(secs(15)), "re-shown wake lowers block 1");
+}

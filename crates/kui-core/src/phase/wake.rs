@@ -30,6 +30,12 @@ use crate::node::NodeId;
 /// No wake.
 pub(crate) const NONE: i64 = crate::time::NO_WAKE;
 
+/// A whole 64-entry block's earliest wake is owed a recompute (an entry that
+/// held it was cleared, raised, culled or removed; F-633). Lower than every
+/// sample (`BLOCK_STALE <= sample`), so [`Wakes::fire`] never skips a stale
+/// block and heals it on the next scan.
+pub(crate) const BLOCK_STALE: i64 = i64::MIN;
+
 /// A node with no wake entry ([`Wakes::slot`]).
 pub(crate) const NO_SLOT: u32 = u32::MAX;
 
@@ -96,6 +102,12 @@ pub(crate) struct Wakes {
     /// entry whose `live` is `NONE` is culled: its wake asks for no frame.
     /// The fire scan and the earliest read this array alone (F-621).
     pub(crate) live: Vec<i64>,
+    /// The earliest live wake in each whole 64-entry block (`live.len() / 64`
+    /// entries), or [`BLOCK_STALE`] when owed a recompute (F-633): exact
+    /// unless stale, and after a fire, the earliest of those not due, as
+    /// `earliest` is. [`Wakes::fire`] skips any block whose earliest is past
+    /// the sample.
+    pub(crate) block_earliest: Vec<i64>,
     /// The earliest wake among pending entries in view, or [`NONE`];
     /// exact unless `stale`. After a fire, the earliest of those not due.
     pub(crate) earliest: i64,
@@ -116,14 +128,30 @@ pub(crate) struct Wakes {
     /// back between two frames owes nothing.
     pub(crate) tested_viewport: Size,
     pub(crate) stats: WakeStats,
+    /// Whole blocks scanned by [`Self::fire`] (tests read it to prove blocks
+    /// with nothing due are skipped; absent from release builds).
+    #[cfg(test)]
+    pub(crate) blocks_scanned: u64,
+    /// Whole blocks scanned by [`Self::resettle`] (tests read it).
+    #[cfg(test)]
+    pub(crate) resettle_blocks_scanned: u64,
+    /// Test hook (F-636): force the whole re-cull pass instead of scoped
+    /// layout or scroll walks.
+    #[cfg(test)]
+    pub(crate) force_whole_recull: bool,
+    /// Test hook (F-636): force the plain linear fire scan instead of the
+    /// block-skip scan.
+    #[cfg(test)]
+    pub(crate) force_plain_fire: bool,
 }
 
 impl Wakes {
     /// An empty table for a window of `nodes` nodes, an entry reserved
     /// for each, as the per-node lists are: no `WAKES` mount within the
-    /// window's nodes allocates (32 bytes a node: 4 each for the slot and
-    /// the count below, 8 each for the node, the wake and the live wake;
-    /// 128 KiB at the default 4,096).
+    /// window's nodes allocates (32 bytes a node plus 8 bytes per 64-entry
+    /// block: 4 each for the slot and the count below, 8 each for the node,
+    /// the wake and the live wake, and 8 per block for the block earliest;
+    /// 128.5 KiB at the default 4,096).
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
             scrolled: [NO_PORT; SCROLL_LOG],
@@ -132,6 +160,7 @@ impl Wakes {
             nodes: Vec::with_capacity(nodes),
             at: Vec::with_capacity(nodes),
             live: Vec::with_capacity(nodes),
+            block_earliest: Vec::with_capacity(nodes / 64),
             earliest: NONE,
             stale: false,
             pending: 0,
@@ -139,6 +168,14 @@ impl Wakes {
             viewport: Size::new(0.0, 0.0),
             tested_viewport: Size::new(0.0, 0.0),
             stats: WakeStats::default(),
+            #[cfg(test)]
+            blocks_scanned: 0,
+            #[cfg(test)]
+            resettle_blocks_scanned: 0,
+            #[cfg(test)]
+            force_whole_recull: false,
+            #[cfg(test)]
+            force_plain_fire: false,
         }
     }
 
@@ -188,6 +225,64 @@ impl Wakes {
         );
     }
 
+    /// Debug builds: every non-stale whole block's earliest equals the
+    /// minimum of its 64 live wakes (F-633).
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_assert_blocks(&self) {
+        debug_assert_eq!(
+            self.block_earliest.len(),
+            self.live.len() / 64,
+            "block_earliest length differs from whole block count"
+        );
+        let (blocks, _) = self.live.as_chunks::<64>();
+        for (block, (live, &earliest)) in blocks.iter().zip(&self.block_earliest).enumerate() {
+            if earliest == BLOCK_STALE {
+                continue;
+            }
+            let exact = live.iter().fold(NONE, |min, &x| min.min(x));
+            debug_assert_eq!(
+                earliest, exact,
+                "block {block}'s earliest {earliest} differs from its live min {exact}"
+            );
+        }
+    }
+
+    /// Lower `index`'s whole block's earliest to `live` when earlier (F-633).
+    /// A stale block holds [`BLOCK_STALE`] (`i64::MIN`), below every wake, so
+    /// it stays stale until scanned.
+    #[inline]
+    fn lower_block(&mut self, index: usize, live: i64) {
+        if let Some(block) = self.block_earliest.get_mut(index >> 6)
+            && live < *block
+        {
+            *block = live;
+        }
+    }
+
+    /// Mark `index`'s whole block stale when `old_live` held its earliest
+    /// (F-633).
+    #[inline]
+    fn stale_block(&mut self, index: usize, old_live: i64) {
+        if let Some(block) = self.block_earliest.get_mut(index >> 6)
+            && old_live == *block
+        {
+            *block = BLOCK_STALE;
+        }
+    }
+
+    /// Update `index`'s whole block's earliest when its live wake changes
+    /// from `old_live` (not [`NONE`]) to `live` (F-633).
+    #[inline]
+    fn update_block(&mut self, index: usize, old_live: i64, live: i64) {
+        if let Some(block) = self.block_earliest.get_mut(index >> 6) {
+            if live < *block {
+                *block = live;
+            } else if old_live == *block {
+                *block = BLOCK_STALE;
+            }
+        }
+    }
+
     /// Recompute the earliest, when owed.
     #[inline]
     pub(crate) fn settle(&mut self) {
@@ -199,7 +294,28 @@ impl Wakes {
     #[cold]
     #[inline(never)]
     fn resettle(&mut self) {
-        self.earliest = self.min();
+        debug_assert_eq!(self.block_earliest.len(), self.live.len() / 64);
+        let mut min = NONE;
+        let whole = self.live.len() & !63;
+        if whole != 0 {
+            let (blocks, _) = self.live.as_chunks::<64>();
+            for (live, earliest) in blocks.iter().zip(&mut self.block_earliest) {
+                let mut block_min = *earliest;
+                if block_min == BLOCK_STALE {
+                    #[cfg(test)]
+                    {
+                        self.resettle_blocks_scanned += 1;
+                    }
+                    block_min = live.iter().fold(NONE, |m, &x| m.min(x));
+                    *earliest = block_min;
+                }
+                min = min.min(block_min);
+            }
+        }
+        for &live in &self.live[whole..] {
+            min = min.min(live);
+        }
+        self.earliest = min;
         self.stale = false;
         self.stats.scans += 1;
     }
@@ -230,6 +346,11 @@ impl Wakes {
         self.nodes.push(node);
         self.at.push(NONE);
         self.live.push(NONE);
+        if self.live.len() & 63 == 0 {
+            let block = &self.live[self.live.len() - 64..];
+            let min = block.iter().fold(NONE, |min, &live| min.min(live));
+            self.block_earliest.push(min);
+        }
         self.debug_assert_live(self.live.len() - 1);
     }
 
@@ -303,9 +424,20 @@ impl Wakes {
         let at = self.at.swap_remove(index);
         let live = self.live.swap_remove(index);
         self.nodes.swap_remove(index);
+        if self.live.len() & 63 == 63 {
+            self.block_earliest.pop();
+        }
         if let Some(&moved) = self.nodes.get(index) {
             self.slot_of[moved.index() as usize] = slot;
             self.debug_assert_live(index);
+            let moved_live = self.live[index];
+            if let Some(block) = self.block_earliest.get_mut(index >> 6) {
+                if moved_live < *block {
+                    *block = moved_live;
+                } else if live != NONE && live == *block && moved_live > live {
+                    *block = BLOCK_STALE;
+                }
+            }
         }
         if at != NONE {
             self.pending -= 1;
@@ -334,6 +466,7 @@ impl Wakes {
             if live < self.earliest {
                 self.earliest = live;
             }
+            self.lower_block(index, live);
             self.debug_assert_live(index);
             return 0;
         }
@@ -344,21 +477,29 @@ impl Wakes {
             return 1;
         }
         let old_live = self.live[index];
-        let (turn, live) = if ask == NONE {
+        if ask == NONE {
             self.pending -= 1;
-            (-1, NONE)
-        } else {
-            // Pending still: in view as it was.
-            (0, if old_live == NONE { NONE } else { ask })
-        };
-        self.live[index] = live;
-        self.debug_assert_live(index);
-        if live < self.earliest {
-            self.earliest = live;
-        } else if old_live != NONE && old_live == self.earliest {
-            self.stale = true;
+            if old_live != NONE {
+                self.live[index] = NONE;
+                if old_live == self.earliest {
+                    self.stale = true;
+                }
+                self.stale_block(index, old_live);
+            }
+            self.debug_assert_live(index);
+            return -1;
         }
-        turn
+        if old_live != NONE {
+            self.live[index] = ask;
+            if ask < self.earliest {
+                self.earliest = ask;
+            } else if old_live == self.earliest {
+                self.stale = true;
+            }
+            self.update_block(index, old_live, ask);
+        }
+        self.debug_assert_live(index);
+        0
     }
 
     /// Cull `slot`'s entry, which [`Self::store`] just turned pending, by
@@ -374,30 +515,62 @@ impl Wakes {
         if live < self.earliest {
             self.earliest = live;
         }
+        self.lower_block(index, live);
     }
 
     /// Mark the due entries at this frame's sample, `sample`, with `mark`,
     /// and set the earliest to that of the rest. The values stay: each
     /// marked Paint stores its next.
     ///
-    /// One pass over `live` (F-621): in each whole block of 64 entries, a
-    /// branch-free scan gathers the due entries as the bits of a mask and
-    /// folds the earliest wake after the sample ([`scan_block`], out of
-    /// line), then each set bit marks its node; the last entries, fewer
-    /// than 64, take a plain loop (a table of a few wakes pays no mask).
-    /// Entry order throughout. An entry with no wake or culled holds
-    /// [`NONE`], past every sample: a sample is capped below it
+    /// One pass over `live` (F-621, F-633): in each whole block of 64 entries,
+    /// if the block's earliest wake is past `sample` the block is skipped and
+    /// its earliest folds straight into the rest; otherwise a branch-free scan
+    /// gathers the due entries as the bits of a mask and folds the earliest
+    /// wake after the sample ([`scan_block`], out of line), stores that as the
+    /// block's new earliest, and marks each set bit's node. The last entries,
+    /// fewer than 64, take a plain loop (a table of a few wakes pays no mask).
+    /// Entry order throughout. An entry with no wake or culled holds [`NONE`],
+    /// past every sample: a sample is capped below it
     /// ([`crate::time::PaintTime::ns`]).
     pub(crate) fn fire(&mut self, sample: i64, mut mark: impl FnMut(NodeId)) {
         debug_assert!(sample < NONE, "a sample at no-wake would fire them all");
         debug_assert_eq!(self.live.len(), self.nodes.len());
+        debug_assert_eq!(self.block_earliest.len(), self.live.len() / 64);
+        #[cfg(test)]
+        if self.force_plain_fire {
+            let mut rest = NONE;
+            for (&live, &node) in self.live.iter().zip(&self.nodes) {
+                if live <= sample {
+                    mark(node);
+                    self.stats.fired += 1;
+                } else {
+                    rest = rest.min(live);
+                }
+            }
+            self.earliest = rest;
+            self.stale = false;
+            self.stats.scans += 1;
+            return;
+        }
         let mut rest = NONE;
         let whole = self.live.len() & !63;
         if whole != 0 {
             let (blocks, _) = self.live.as_chunks::<64>();
             let (node_blocks, _) = self.nodes.as_chunks::<64>();
-            for (live, nodes) in blocks.iter().zip(node_blocks) {
+            for ((live, nodes), earliest) in
+                blocks.iter().zip(node_blocks).zip(&mut self.block_earliest)
+            {
+                let block_min = *earliest;
+                if block_min > sample {
+                    rest = rest.min(block_min);
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    self.blocks_scanned += 1;
+                }
                 let (mut due, after) = scan_block(live, sample);
+                *earliest = after;
                 rest = rest.min(after);
                 while due != 0 {
                     mark(nodes[(due.trailing_zeros() & 63) as usize]);
@@ -433,11 +606,21 @@ impl Wakes {
         self.seen_epoch = epoch;
         self.tested_viewport = self.viewport;
         let mut marked = false;
-        for ((&at, live), &node) in self.at.iter().zip(&mut self.live).zip(&self.nodes) {
+        let Self {
+            nodes,
+            at: ats,
+            live: lives,
+            block_earliest,
+            earliest,
+            stale,
+            stats,
+            ..
+        } = self;
+        for (index, ((&at, live), &node)) in ats.iter().zip(lives).zip(&*nodes).enumerate() {
             if at == NONE {
                 continue;
             }
-            self.stats.climbs += 1;
+            stats.climbs += 1;
             let out = !visit(node, false);
             if out == (*live == NONE) {
                 continue;
@@ -446,15 +629,27 @@ impl Wakes {
             // ([`Self::debug_assert_live`]).
             *live = if out { NONE } else { at };
             if out {
-                if at == self.earliest {
-                    self.stale = true;
+                if at == *earliest {
+                    *stale = true;
+                }
+                if let Some(block) = block_earliest.get_mut(index >> 6)
+                    && at == *block
+                {
+                    *block = BLOCK_STALE;
                 }
             } else if due && at <= sample {
                 visit(node, true);
-                self.stats.fired += 1;
+                stats.fired += 1;
                 marked = true;
-            } else if at < self.earliest {
-                self.earliest = at;
+            } else {
+                if at < *earliest {
+                    *earliest = at;
+                }
+                if let Some(block) = block_earliest.get_mut(index >> 6)
+                    && at < *block
+                {
+                    *block = at;
+                }
             }
         }
         marked
@@ -487,8 +682,12 @@ impl Wakes {
             if at == self.earliest {
                 self.stale = true;
             }
-        } else if at < self.earliest {
-            self.earliest = at;
+            self.stale_block(index, at);
+        } else {
+            if at < self.earliest {
+                self.earliest = at;
+            }
+            self.lower_block(index, at);
         }
     }
 
@@ -527,8 +726,11 @@ impl Wakes {
     /// after each sample included (its wake rounds up to the next present).
     pub(crate) fn due_nodes(&self, sample: i64, within: i64) -> Vec<NodeId> {
         #[cfg(debug_assertions)]
-        for index in 0..self.live.len() {
-            self.debug_assert_live(index);
+        {
+            debug_assert_eq!(self.block_earliest.len(), self.live.len() / 64);
+            for index in 0..self.live.len() {
+                self.debug_assert_live(index);
+            }
         }
         let by = sample.saturating_add(within);
         // `by` saturates to `NONE` itself: an entry not live stays out.
@@ -625,9 +827,18 @@ mod tests {
     #[test]
     fn a_window_reserves_an_entry_for_each_node() {
         let mut wakes = Wakes::new(300);
-        let caps = |w: &Wakes| (w.nodes.capacity(), w.at.capacity(), w.live.capacity());
+        let caps = |w: &Wakes| {
+            (
+                w.nodes.capacity(),
+                w.at.capacity(),
+                w.live.capacity(),
+                w.block_earliest.capacity(),
+            )
+        };
         let reserved = caps(&wakes);
-        assert!(reserved.0 >= 300 && reserved.1 >= 300 && reserved.2 >= 300);
+        assert!(
+            reserved.0 >= 300 && reserved.1 >= 300 && reserved.2 >= 300 && reserved.3 >= 300 / 64
+        );
         for k in 1..=300 {
             wakes.add(node(k));
         }
@@ -846,5 +1057,269 @@ mod tests {
         assert_eq!(marked, [node(1)]);
         assert_eq!(wakes.earliest, NONE);
         assert_eq!(wakes.due_nodes(cap, 1_000), [node(1)]);
+    }
+
+    /// F-633: whole blocks whose earliest wake is past the sample are skipped
+    /// by `fire`, preserving exact firing order and keeping `earliest` exact
+    /// from skipped blocks too.
+    #[test]
+    fn fire_skips_blocks_with_nothing_due_and_keeps_earliest() {
+        let mut wakes = table(260);
+        for slot in 0..260u32 {
+            let (at, in_view) = match slot {
+                12 => (500, true),
+                70 => (10, true),
+                150 => (300, true),
+                192..256 => (5, false), // block 3: all culled -> NONE
+                258 => (8, true),       // tail: due
+                _ => (1_000 + i64::from(slot), true),
+            };
+            put(&mut wakes, slot, at, in_view);
+        }
+        wakes.debug_assert_blocks();
+        assert_eq!(wakes.block_earliest, [500, 10, 300, NONE]);
+        let mut marked = Vec::new();
+        wakes.fire(10, |node| marked.push(node));
+        assert_eq!(marked, [node(71), node(259)], "exact entry order");
+        assert_eq!(
+            wakes.blocks_scanned, 1,
+            "only block 1 scanned; blocks 0, 2, 3 skipped"
+        );
+        assert_eq!(
+            wakes.earliest, 300,
+            "the rest's earliest, from skipped block 2"
+        );
+        assert_eq!(wakes.block_earliest, [500, 1_064, 300, NONE]);
+        // Simulate Paint restating the fired entries.
+        assert_eq!(wakes.store(70, 10), 0);
+        assert_eq!(wakes.store(258, 8), 0);
+        wakes.debug_assert_blocks();
+        assert_eq!(wakes.block_earliest[1], 10);
+        assert_eq!(wakes.earliest, 8);
+    }
+
+    /// F-633: raising, clearing, or culling a block's minimum marks only that
+    /// block stale; the next `fire` scans and heals it, and later fires skip
+    /// it again without keeping a stale lower bound in `earliest`.
+    #[test]
+    fn stale_block_is_healed_on_fire_and_skipped_after() {
+        let mut wakes = table(128);
+        for slot in 0..128u32 {
+            let at = match slot {
+                0 => 10,
+                64 => 500,
+                65 => 800,
+                66 => 900,
+                _ => 5_000,
+            };
+            put(&mut wakes, slot, at, true);
+        }
+        assert_eq!(wakes.block_earliest, [10, 500]);
+        // Raise slot 64 (block 1's minimum, NOT global minimum 10):
+        // self.stale stays false, block 1 becomes BLOCK_STALE.
+        assert_eq!(wakes.store(64, 1_200), 0);
+        assert!(!wakes.stale);
+        assert_eq!(wakes.block_earliest[1], BLOCK_STALE);
+
+        let mut marked = Vec::new();
+        wakes.fire(10, |n| marked.push(n));
+        assert_eq!(marked, [node(1)]);
+        assert_eq!(wakes.blocks_scanned, 2, "block 0 due, block 1 healed");
+        assert_eq!(wakes.block_earliest[1], 800);
+        assert_eq!(wakes.earliest, 800, "exact, not stale 500");
+
+        // Restate slot 0: next fire skips healed block 1.
+        assert_eq!(wakes.store(0, 10), 0);
+        wakes.debug_assert_blocks();
+        marked.clear();
+        wakes.fire(10, |n| marked.push(n));
+        assert_eq!(marked, [node(1)]);
+        assert_eq!(wakes.blocks_scanned, 3, "block 1 skipped now");
+        assert_eq!(wakes.earliest, 800);
+
+        // Clear slot 65 (new block 1 minimum) -> stale, healed to 900.
+        assert_eq!(wakes.store(0, 10), 0);
+        assert_eq!(wakes.store(65, NONE), -1);
+        assert_eq!(wakes.block_earliest[1], BLOCK_STALE);
+        wakes.fire(10, |_| {});
+        assert_eq!(wakes.blocks_scanned, 5, "block 0 + stale block 1");
+        assert_eq!(wakes.block_earliest[1], 900);
+        assert_eq!(wakes.earliest, 900);
+
+        // Cull slot 66 via retest -> stale, healed to 1_200 (slot 64); uncull lowers it.
+        assert_eq!(wakes.store(0, 10), 0);
+        wakes.retest(66, false);
+        assert_eq!(wakes.block_earliest[1], BLOCK_STALE);
+        wakes.fire(10, |_| {});
+        assert_eq!(wakes.block_earliest[1], 1_200);
+        assert_eq!(wakes.earliest, 1_200);
+        assert_eq!(wakes.store(0, 10), 0);
+        wakes.retest(66, true);
+        assert_eq!(wakes.block_earliest[1], 900);
+        wakes.debug_assert_blocks();
+        wakes.fire(10, |_| {});
+        assert_eq!(wakes.blocks_scanned, 8, "only block 0 scanned");
+        assert_eq!(wakes.earliest, 900);
+
+        // Whole recull: culling slot 66 marks block 1 stale; unculling lowers.
+        assert_eq!(wakes.store(0, 10), 0);
+        wakes.recull(1, false, 10, |n, _| n != node(67));
+        assert_eq!(wakes.block_earliest[1], BLOCK_STALE);
+        wakes.fire(10, |_| {});
+        assert_eq!(wakes.block_earliest[1], 1_200);
+        assert_eq!(wakes.store(0, 10), 0);
+        wakes.recull(2, false, 10, |_, _| true);
+        assert_eq!(wakes.block_earliest[1], 900);
+        wakes.debug_assert_blocks();
+    }
+
+    /// F-633: crossing the 64-entry boundary in `add` captures existing wakes
+    /// into the new block's earliest, and shrinking back in `remove` drops it.
+    #[test]
+    fn add_and_remove_across_block_boundary_keep_blocks_aligned() {
+        let mut wakes = table(63);
+        put(&mut wakes, 10, 50, true);
+        put(&mut wakes, 62, 20, true);
+        assert!(wakes.block_earliest.is_empty());
+
+        wakes.add(node(64));
+        assert_eq!(wakes.block_earliest, [20]);
+        wakes.debug_assert_blocks();
+
+        // Add a 65th node in the tail due at 5: firing at 5 skips block 0.
+        wakes.add(node(65));
+        put(&mut wakes, 64, 5, true);
+        let mut marked = Vec::new();
+        wakes.fire(5, |n| marked.push(n));
+        assert_eq!(marked, [node(65)]);
+        assert_eq!(wakes.blocks_scanned, 0, "block 0 skipped");
+        assert_eq!(wakes.earliest, 20);
+        assert_eq!(wakes.store(64, 5), 0);
+
+        // Removing the tail node keeps block 0.
+        wakes.remove(node(65));
+        assert_eq!(wakes.block_earliest, [20]);
+        wakes.debug_assert_blocks();
+
+        // Removing a node drops length 64 -> 63: block 0 is popped.
+        wakes.remove(node(64));
+        assert!(wakes.block_earliest.is_empty());
+        wakes.debug_assert_blocks();
+    }
+
+    /// F-633: `remove` swapping a tail entry into a whole block lowers that
+    /// block's earliest when the moved wake is earlier, and invalidates it
+    /// when the removed entry held the block's earliest.
+    #[test]
+    fn remove_updates_or_invalidates_target_block_earliest() {
+        let mut wakes = table(130);
+        for slot in 0..128u32 {
+            put(&mut wakes, slot, 100 + i64::from(slot), true);
+        }
+        // Tail slots 128 and 129:
+        put(&mut wakes, 128, 250, true);
+        put(&mut wakes, 129, 15, true);
+        assert_eq!(wakes.block_earliest, [100, 164]);
+
+        // Case 1: removing slot 5 (live=105) swaps in slot 129 (live=15) -> lowers block 0 to 15.
+        wakes.remove(node(6));
+        assert_eq!(wakes.block_earliest[0], 15);
+        wakes.debug_assert_blocks();
+
+        // Case 2: removing the node now at slot 5 (node 130, live=15, block 0's min)
+        // swaps in slot 128 (live=250 > 15) -> marks block 0 stale, healed on settle/fire.
+        wakes.remove(node(130));
+        assert_eq!(wakes.block_earliest[0], BLOCK_STALE);
+        wakes.settle();
+        assert_eq!(wakes.block_earliest[0], 100);
+        assert_eq!(wakes.earliest, 100);
+        wakes.debug_assert_blocks();
+
+        // Case 3: removed slot has NONE (culled/empty), moved tail entry is earlier than block min.
+        wakes.add(node(131));
+        put(&mut wakes, 128, 12, true);
+        assert_eq!(wakes.store(10, NONE), -1);
+        wakes.remove(node(11));
+        assert_eq!(wakes.block_earliest[0], 12);
+        wakes.debug_assert_blocks();
+    }
+
+    /// F-633: `resettle` scans only stale blocks and folds exact ones directly.
+    #[test]
+    fn resettle_scans_only_stale_blocks_and_heals_them() {
+        let mut wakes = table(192);
+        for slot in 0..192u32 {
+            let at = match slot {
+                10 => 100,
+                70 => 50,
+                71 => 150,
+                140 => 200,
+                _ => 5_000,
+            };
+            put(&mut wakes, slot, at, true);
+        }
+        assert_eq!(wakes.block_earliest, [100, 50, 200]);
+        assert_eq!(wakes.store(70, NONE), -1);
+        assert!(wakes.stale);
+        assert_eq!(wakes.block_earliest, [100, BLOCK_STALE, 200]);
+
+        wakes.settle();
+        assert_eq!(
+            wakes.resettle_blocks_scanned, 1,
+            "only stale block 1 scanned"
+        );
+        assert_eq!(wakes.block_earliest, [100, 150, 200]);
+        assert_eq!(wakes.earliest, 100);
+        wakes.debug_assert_blocks();
+    }
+
+    /// F-633: a fired wake restated with the same timestamp (`old == ask`)
+    /// lowers its block's earliest back so the next fire does not skip it.
+    #[test]
+    fn restate_lowers_block_earliest_after_fire() {
+        let mut wakes = table(128);
+        put(&mut wakes, 0, 10, true);
+        for slot in 1..128u32 {
+            put(&mut wakes, slot, 500 + i64::from(slot), true);
+        }
+        let mut marked = Vec::new();
+        wakes.fire(10, |n| marked.push(n));
+        assert_eq!(marked, [node(1)]);
+        assert_eq!(wakes.block_earliest[0], 501);
+        // Restate identical value: `old == ask`.
+        assert_eq!(wakes.store(0, 10), 0);
+        assert_eq!(wakes.block_earliest[0], 10);
+        wakes.debug_assert_blocks();
+
+        marked.clear();
+        wakes.fire(10, |n| marked.push(n));
+        assert_eq!(marked, [node(1)], "re-fired, not skipped");
+        assert_eq!(wakes.blocks_scanned, 2, "block 1 skipped both times");
+    }
+
+    /// F-633: a wake at `i64::MIN` (which shares `BLOCK_STALE`'s bit pattern)
+    /// is never skipped and settles to `i64::MIN`.
+    #[test]
+    fn block_earliest_handles_i64_min_wake() {
+        let mut wakes = table(128);
+        for slot in 0..128u32 {
+            put(
+                &mut wakes,
+                slot,
+                if slot == 64 { i64::MIN } else { 500 },
+                true,
+            );
+        }
+        let mut marked = Vec::new();
+        wakes.fire(i64::MIN, |n| marked.push(n));
+        assert_eq!(marked, [node(65)]);
+        assert_eq!(wakes.blocks_scanned, 1, "block 0 skipped, block 1 scanned");
+        assert_eq!(wakes.earliest, 500);
+        assert_eq!(wakes.store(64, i64::MIN), 0);
+        assert_eq!(wakes.earliest, i64::MIN);
+        wakes.stale = true;
+        wakes.settle();
+        assert_eq!(wakes.earliest, i64::MIN);
+        assert_eq!(wakes.block_earliest, [500, i64::MIN]);
     }
 }
