@@ -33,6 +33,7 @@ use kui_core::inbox::{Inbox, Never};
 use kui_core::phase::{Config, Untracked};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_tokio::calls::{Calls, Rows};
+use kui_tokio::latest_table::LatestTable;
 use kui_tokio::outbox::{self, Rejected};
 use kui_tokio::{Call, Failure, Remote, Scope, Sender, Serve};
 
@@ -936,4 +937,59 @@ fn owing(
         });
         (table, st)
     })
+}
+
+/// MT-34: steady-state writes (`set`, `set_all`, `clear`, `clear_all`) and
+/// lock-free reads (`get`, both populated, empty, and out-of-range keys) on
+/// 1-word and 4-word `LatestTable`s allocate and free nothing on either the
+/// writer or reader thread. Includes a positive control that plants one box.
+#[test]
+fn latest_table_steady_writes_and_reads_allocate_and_free_nothing() {
+    fn exercise(plant: bool) -> (u64, u64) {
+        let (table_1w, mut tx_1w) = LatestTable::<u16, u64>::new(64);
+        let (table_4w, mut tx_4w) = LatestTable::<u16, [u64; 4]>::new(64);
+        // Warm-up outside counted region.
+        for k in 0..64_u16 {
+            tx_1w.set(k, u64::from(k)).expect("in range");
+            tx_4w.set(k, [u64::from(k); 4]).expect("in range");
+        }
+        let batch = [(0_u16, [99_u64; 4]), (1, [100; 4]), (63, [101; 4])];
+        let mut checksum = 0_u64;
+        let counts = counted(|| {
+            for round in 0..2_000_u64 {
+                let key = (round & 63) as u16;
+                tx_1w.set(key, round + 1).expect("in range");
+                tx_4w.set(key, [round + 1; 4]).expect("in range");
+                checksum = checksum.wrapping_add(table_1w.get(key).unwrap_or(0));
+                checksum = checksum.wrapping_add(table_4w.get(key).map_or(0, |w| w[0]));
+                // Out-of-range read and write also allocate nothing.
+                assert!(table_4w.get(99).is_none());
+                assert!(tx_4w.set(99, [0; 4]).is_err());
+                if round % 256 == 0 {
+                    tx_4w.set_all(&batch).expect("in range");
+                    let _ = tx_1w.clear(key);
+                    assert!(table_1w.get(key).is_none());
+                    tx_1w.set(key, round + 2).expect("in range");
+                }
+            }
+            tx_1w.clear_all();
+            tx_4w.clear_all();
+            if plant {
+                drop(std::hint::black_box(Box::new(42_u64)));
+            }
+        });
+        std::hint::black_box(checksum);
+        counts
+    }
+
+    assert_eq!(
+        exercise(false),
+        (0, 0),
+        "steady LatestTable writes and reads allocated or freed"
+    );
+    assert_eq!(
+        exercise(true),
+        (1, 1),
+        "positive control: planted box must count once"
+    );
 }
