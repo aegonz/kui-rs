@@ -1510,6 +1510,9 @@ impl Tree {
             !exact || wakes.stale || wakes.earliest == wakes.min(),
             "the earliest wake is not exact after the scoped re-cull"
         );
+        if exact {
+            wakes.debug_assert_blocks();
+        }
     }
 
     /// Cold slow path: drop animation, looping, and overlay-band emitter
@@ -2483,6 +2486,13 @@ impl Phases {
         self.tree.anim.table.hidden_checks
     }
 
+    /// Whole 64-entry wake blocks scanned by fire so far (the timing rows'
+    /// tests read it; F-633).
+    #[cfg(test)]
+    pub(crate) const fn wake_blocks_scanned(&self) -> u64 {
+        self.tree.wakes.blocks_scanned
+    }
+
     /// The Paint wake table's counts so far.
     #[must_use]
     pub fn wake_stats(&self) -> WakeStats {
@@ -2819,6 +2829,8 @@ impl Phases {
             !(self.tree.wakes_pending() && self.tree.wakes.stale),
             "the earliest Paint wake is owed after the frame's last store"
         );
+        #[cfg(debug_assertions)]
+        self.tree.wakes.debug_assert_blocks();
         let Tree {
             table,
             rects,
@@ -2944,6 +2956,10 @@ impl Phases {
     #[cold]
     #[inline(never)]
     fn recull_after_scroll(&mut self, sample: i64) -> bool {
+        #[cfg(test)]
+        if self.tree.wakes.force_whole_recull {
+            return self.recull_wakes(true, sample);
+        }
         let epoch = self.tree.offset_epoch;
         let wakes = &self.tree.wakes;
         let pending = wakes.pending as usize;
@@ -3055,6 +3071,11 @@ impl Phases {
     /// for every frame with a wake pending, a relaid one or not.
     #[inline(never)]
     fn recull_after_layout(&mut self, sample: i64) {
+        #[cfg(test)]
+        if self.tree.wakes.force_whole_recull {
+            self.recull_wakes(false, sample);
+            return;
+        }
         let wakes = &self.tree.wakes;
         let pending = wakes.pending as usize;
         let listed = self.layout.paint_moved.len() + self.layout.resized.len();

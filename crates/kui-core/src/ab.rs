@@ -3008,17 +3008,18 @@ mod tests {
     #[test]
     fn paint_wake_loads_count_what_they_claim() {
         let frames = 60;
-        for (kind, nodes, climbs, shown) in [
-            (PaintWakeKind::Frame, 1, 0, 0),
-            (PaintWakeKind::Many, WAKE_NODES as u64, 0, 0),
-            (PaintWakeKind::Sparse, 1, 0, 0),
-            (PaintWakeKind::Scroll, 0, 0, 1),
-            (PaintWakeKind::ScrollPending, 0, WAKE_SCROLLED as u64, 1),
-            (PaintWakeKind::ScrollPlain, 0, 0, 1),
+        for (kind, nodes, climbs, shown, blocks) in [
+            (PaintWakeKind::Frame, 1, 0, 0, 0),
+            (PaintWakeKind::Many, WAKE_NODES as u64, 0, 0, 2),
+            (PaintWakeKind::Sparse, 1, 0, 0, 1),
+            (PaintWakeKind::Scroll, 0, 0, 1, 0),
+            (PaintWakeKind::ScrollPending, 0, WAKE_SCROLLED as u64, 1, 0),
+            (PaintWakeKind::ScrollPlain, 0, 0, 1, 0),
         ] {
             let mut load = PaintWakeLoad::new(kind);
             load.frame(0);
             let (visits, before) = (load.visits(), load.wake_stats());
+            let before_blocks = load.phases.wake_blocks_scanned();
             let mut written = 0;
             for k in 1..=frames {
                 written += load.frame(k);
@@ -3033,6 +3034,11 @@ mod tests {
                 after.climbs - before.climbs,
                 climbs * frames,
                 "{kind:?}: view tests"
+            );
+            assert_eq!(
+                load.phases.wake_blocks_scanned() - before_blocks,
+                blocks * frames,
+                "{kind:?}: whole blocks scanned"
             );
             assert_eq!(written, shown * frames, "{kind:?}: no segment written");
         }
