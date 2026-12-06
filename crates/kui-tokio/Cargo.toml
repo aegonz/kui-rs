@@ -59,11 +59,11 @@ libc = "0.2.186"
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "net", "io-util"] }
 
 # Only the tests that run outside loom use these. The loom models
-# (`tests/loom_outbox.rs`, `tests/loom_probe.rs`, `tests/loom_calls.rs`)
-# include the outbox's, the link probe's or the keyed calls' source by
-# path and name none of them, so a `--cfg loom` build (the floor's loom
-# step) does not compile the window, GPU and host crates the harness
-# brings.
+# (`tests/loom_outbox.rs`, `tests/loom_probe.rs`, `tests/loom_calls.rs`,
+# `tests/loom_latest_table.rs`) include the outbox's, the link probe's,
+# the keyed calls' or the latest table's source by path and name none of
+# them, so a `--cfg loom` build (the floor's loom step) does not compile
+# the window, GPU and host crates the harness brings.
 [target.'cfg(not(loom))'.dev-dependencies]
 # The headless window (`Harness`) for the steady-frame and lifetime proofs.
 kui-app = { workspace = true, features = ["testing"] }
@@ -79,10 +79,11 @@ tonic = { workspace = true, features = ["channel", "server", "codegen"] }
 bytes.workspace = true
 
 # The loom models of the outbox (`tests/loom_outbox.rs`), of the link
-# probe's wake handling (`tests/loom_probe.rs`) and of the keyed calls
-# (`tests/loom_calls.rs`), which only a `RUSTFLAGS="--cfg loom"` build
-# compiles. The version kui-core's and kui-frame's models use, so the lock
-# file gains no package.
+# probe's wake handling (`tests/loom_probe.rs`), of the keyed calls
+# (`tests/loom_calls.rs`) and of the multi-reader latest table
+# (`tests/loom_latest_table.rs`), which only a `RUSTFLAGS="--cfg loom"`
+# build compiles. The version kui-core's and kui-frame's models use, so
+# the lock file gains no package.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
 
@@ -96,6 +97,13 @@ harness = false
 # `calls/round_trip` (MT-5), and `calls/cancel_late` (F-609).
 [[bench]]
 name = "calls"
+harness = false
+
+# The multi-reader latest table's rows for `cargo perfcheck`:
+# `latest_table/read_1w`, `latest_table/read_4w` and
+# `latest_table/write_4w` (MT-34).
+[[bench]]
+name = "latest_table"
 harness = false
 
 # The tonic adapter's tests: a fake gRPC server streams through a link.
