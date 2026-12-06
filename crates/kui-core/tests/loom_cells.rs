@@ -37,6 +37,7 @@ mod cells {
     pub(crate) mod changed;
     pub(crate) mod latest;
     pub(crate) mod marks;
+    pub(crate) mod seqlock;
     pub(crate) mod shared;
     pub(crate) mod sync;
 

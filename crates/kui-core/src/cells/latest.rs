@@ -25,7 +25,8 @@ use std::marker::PhantomData;
 
 use super::changed::{CellId, Changes, InWindow};
 use super::marks::{CellMarks, Sub, SubscribeError, new_marks};
-use super::sync::{Arc, AtomicU64, Ordering, spin_loop};
+use super::seqlock::WordGroup;
+use super::sync::Arc;
 
 /// A `Copy` value that fits one 64-bit word.
 pub trait Word: Copy + Send + 'static {
@@ -158,12 +159,7 @@ impl<T: Word, const N: usize> Words for [T; N] {
 }
 
 pub(crate) struct Inner {
-    /// Even when no store is in progress; each store adds 2. Unused for
-    /// one word.
-    seq: AtomicU64,
-    words: [AtomicU64; 4],
-    /// The words the value uses, 1 to 4.
-    n: usize,
+    slot: WordGroup,
     pub(crate) marks: CellMarks,
 }
 
@@ -171,38 +167,12 @@ impl Inner {
     /// The newest whole store's words. Spins while a store of more than
     /// one word is in progress.
     pub(crate) fn read(&self) -> [u64; 4] {
-        let n = self.n;
-        if n == 1 {
-            return [self.words[0].load(Ordering::Acquire), 0, 0, 0];
-        }
-        loop {
-            let seq = self.seq.load(Ordering::Acquire);
-            if seq & 1 == 0 {
-                let mut words = [0; 4];
-                for (word, cell) in words[..n].iter_mut().zip(&self.words) {
-                    *word = cell.load(Ordering::Acquire);
-                }
-                if self.seq.load(Ordering::Relaxed) == seq {
-                    return words;
-                }
-            }
-            spin_loop();
-        }
+        self.slot.read()
     }
 
-    /// Store the value's words; `seq` is the last store's (the writer keeps
-    /// it).
-    fn write(&self, seq: u64, words: [u64; 4]) {
-        let n = self.n;
-        if n == 1 {
-            self.words[0].store(words[0], Ordering::Release);
-            return;
-        }
-        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-        for (cell, word) in self.words[..n].iter().zip(words) {
-            cell.store(word, Ordering::Release);
-        }
-        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    /// Store the value's words through the shared word-group seqlock.
+    fn write(&self, words: [u64; 4]) {
+        self.slot.write(words);
     }
 }
 
@@ -224,7 +194,6 @@ pub struct Latest<T: Words> {
 /// The one writer of a [`Latest`].
 pub struct LatestTx<T: Words> {
     inner: Arc<Inner>,
-    seq: u64,
     last: [u64; 4],
     value: PhantomData<fn(T)>,
 }
@@ -261,14 +230,11 @@ impl<T: Words> Latest<T> {
         };
         let words = value.to_words();
         let inner = Arc::new(Inner {
-            seq: AtomicU64::new(0),
-            words: words.map(AtomicU64::new),
-            n: T::WORDS,
+            slot: WordGroup::new(T::WORDS, words),
             marks,
         });
         let tx = LatestTx {
             inner: Arc::clone(&inner),
-            seq: 0,
             last: words,
             value: PhantomData,
         };
@@ -356,8 +322,7 @@ impl<T: Words> LatestTx<T> {
             return false;
         }
         self.last = words;
-        self.inner.write(self.seq, words);
-        self.seq = self.seq.wrapping_add(2);
+        self.inner.write(words);
         self.inner.marks.set();
         true
     }
@@ -404,10 +369,11 @@ mod tests {
         assert_eq!(ids, [cell.id()]);
         // One word goes without the lock.
         let (price, mut tick) = Latest::new(&changes, 1.5_f64);
+        let seq_before = price.inner.slot.seq_relaxed();
         assert!(tick.store(2.5));
         assert_eq!(
-            (price.read_now(), price.inner.seq.load(Ordering::Relaxed)),
-            (2.5, 0)
+            (price.read_now(), price.inner.slot.seq_relaxed()),
+            (2.5, seq_before)
         );
     }
 
