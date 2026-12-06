@@ -44,6 +44,7 @@ mod local;
 mod marks;
 #[cfg(not(all(test, loom)))]
 mod rows;
+mod seqlock;
 mod shared;
 pub(crate) mod sync;
 
@@ -55,6 +56,7 @@ pub use local::Local;
 pub use marks::{MAX_WINDOWS, SubscribeError};
 #[cfg(not(all(test, loom)))]
 pub use rows::Rows;
+pub use seqlock::WordGroup;
 #[cfg(feature = "mutants")]
 pub use shared::StoreMutant;
 pub use shared::{Shared, SharedTx, writer_waits};
