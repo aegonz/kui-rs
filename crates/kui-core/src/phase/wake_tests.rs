@@ -2193,3 +2193,36 @@ fn fire_skips_blocks_with_no_due_wake_across_frames() {
     w.frame(secs(17));
     assert_eq!(w.next(), Some(secs(15)), "re-shown wake lowers block 1");
 }
+
+/// F-633: whole-block scan counts for the three wake shapes: 1 active wake
+/// (< 64 entries) scans 0 whole blocks, 128 active wakes scan 2, and 1
+/// active wake beside 127 far wakes scans 1 block per frame (skipping block 1).
+#[test]
+fn wake_table_shapes_scan_only_due_blocks() {
+    let frames = 20u32;
+    for (name, total, active, blocks_per_frame) in [
+        ("frame", 1usize, 1usize, 0u64),
+        ("many_128", 128, 128, 2),
+        ("sparse_128", 128, 1, 1),
+    ] {
+        let mut w = W::new();
+        for index in 0..total {
+            let ask = if index < active {
+                Ask::NextFrame
+            } else {
+                Ask::At(secs(3_600))
+            };
+            w.mount(ask);
+        }
+        w.frame(Duration::ZERO);
+        let before = w.phases.wake_blocks_scanned();
+        for frame in 1..=frames {
+            w.frame(frame * 8 * MS);
+        }
+        assert_eq!(
+            w.phases.wake_blocks_scanned() - before,
+            blocks_per_frame * u64::from(frames),
+            "{name}: whole blocks scanned"
+        );
+    }
+}

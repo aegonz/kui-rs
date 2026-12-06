@@ -271,14 +271,19 @@ impl Wakes {
     }
 
     /// Update `index`'s whole block's earliest when its live wake changes
-    /// from `old_live` (not [`NONE`]) to `live` (F-633).
+    /// from `old_live` (not [`NONE`]) to `live` (`live != old_live`, F-633).
+    /// When `live == *block`, `old_live` cannot equal `*block`, so nothing
+    /// changes.
     #[inline]
     fn update_block(&mut self, index: usize, old_live: i64, live: i64) {
         if let Some(block) = self.block_earliest.get_mut(index >> 6) {
-            if live < *block {
+            let min = *block;
+            if live > min {
+                if old_live == min {
+                    *block = BLOCK_STALE;
+                }
+            } else if live < min {
                 *block = live;
-            } else if old_live == *block {
-                *block = BLOCK_STALE;
             }
         }
     }
@@ -491,10 +496,12 @@ impl Wakes {
         }
         if old_live != NONE {
             self.live[index] = ask;
-            if ask < self.earliest {
+            if ask > self.earliest {
+                if old_live == self.earliest {
+                    self.stale = true;
+                }
+            } else if ask < self.earliest {
                 self.earliest = ask;
-            } else if old_live == self.earliest {
-                self.stale = true;
             }
             self.update_block(index, old_live, ask);
         }
