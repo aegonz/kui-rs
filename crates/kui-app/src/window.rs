@@ -125,10 +125,11 @@ pub struct CoreWindow {
     /// else the scheduler slot's, never earlier than the one before. The
     /// build samples every animation at it and stamps its delta with it.
     target: Instant,
-    /// The last build's lead, from its clock sample to its planned present:
-    /// a timed animation wake comes that much before the present it aims at.
-    /// After the pacer left its grid, its first frame's lead
-    /// ([`UiCore::grid_reset`]).
+    /// The last build's lead to its planned present: a timed animation wake
+    /// comes that much before the present it aims at. Paced, from the
+    /// build's clock sample; on the scheduler's slots, from the earlier of
+    /// its sample and its slot's L(k). After the loop dropped the grid, the
+    /// first frame's lead ([`UiCore::grid_reset`]).
     lead: Duration,
     /// The last build's refresh period: the presents after [`Self::target`]
     /// lie a period apart. Zero while no grid is known (before the first
@@ -1995,12 +1996,13 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         // The scheduler's own lead, not the held target's: a target held
         // past a lower one does not stretch it. On the scheduler's slots it
         // is at least the slot's planned lead, its target less L(k) (the
-        // estimate and m), and at least `first_lead`: a frame started late in
-        // its slot (a timed wake's first fire after a grid reset, a key
+        // estimate and the reserve, at most the slot): a frame started late
+        // in its slot (a timed wake's first fire after a grid reset, a key
         // press) would hand its short lead to every later timed wake, each
-        // then starting too late to make its refresh (F-650 R2). It stays
+        // then starting too late to make its refresh (F-650). It stays
         // within the slot, so a later wake still labels the slot of its own
-        // refresh. A paced frame keeps its own: the pacer planned it.
+        // refresh. The `first_lead` floor is a guard: the reserve alone
+        // passes it. A paced frame keeps its own: the pacer planned it.
         let planned = frame.produce.info.target;
         self.lead = match frame.pace {
             Some(_) => planned.saturating_duration_since(self.now),

@@ -484,7 +484,7 @@ where
     /// `phase` after the clock's reading on, whatever `display` reports: a
     /// display that reports no period (`period_ns == 0`) hides from the loop
     /// a grid that may differ from the old one in period and phase, and the
-    /// loop learns it only from the ticks of its restarted link (F-650 R1).
+    /// loop learns it only from the ticks of its restarted link (F-650).
     /// The window gets [`WindowEvent::DisplayChanged`]; the ticks, the
     /// vsyncs and the readings move to the new grid as in
     /// [`Self::change_period`]. Returns the new grid's first vsync. Out of
