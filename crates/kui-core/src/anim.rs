@@ -3994,6 +3994,12 @@ impl AnimState {
 
     /// Update out-of-view culling for both `AnimTable` and `BandTable` loops
     /// (`N6`). Returns `(anim_changed, band_changed)`.
+    ///
+    /// Out of line (F-631): inlined into its one caller, the whole sync, it
+    /// kept the view test's six arguments in saved registers and moved each
+    /// into place per loop; out of line it loads them in pairs, three
+    /// instructions a loop fewer (`core/loop_move_all`).
+    #[inline(never)]
     pub(crate) fn update_visibility(
         &mut self,
         mut is_visible: impl FnMut(NodeId) -> bool,
