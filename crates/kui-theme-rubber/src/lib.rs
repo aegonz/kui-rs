@@ -1188,7 +1188,7 @@ const STRIP_KEY_PRESSED: &[Layer] = &[
 /// outside `FocusRing`.
 static RUBBER_STRIP_KEY: Recipe = Recipe {
     radius: Corners::all(11.0),
-    border_w: 0.0,
+    border_w: 1.0,
     seam_w: 0.0,
     states: [
         StateLook {
