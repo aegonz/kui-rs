@@ -19,7 +19,7 @@ use core::fmt;
 
 use kui_types::sound::SoundBank;
 
-use crate::resample::resample_clip;
+use crate::resample::{resample_clip, resampled_frame_count};
 use crate::state::{MAX_BANKS, Protocol};
 use crate::sync::{Arc, AtomicPtr, AtomicU32, AtomicU64, Mutex, Ordering, UnsafeCell};
 use crate::wav::decode_wav;
@@ -566,17 +566,29 @@ impl BankStore {
             bank_addr,
             clips: source_clips.into_boxed_slice(),
         });
-        let pcm_bank = Arc::new(PcmBank {
+        let mut target_rate = rate;
+        let mut pcm_bank = Arc::new(PcmBank {
             bank,
             bank_addr,
             clips: clips.into_boxed_slice(),
         });
 
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.install_locked(protocol, &mut inner, source_bank, pcm_bank)
+        // Re-check `active_sample_rate` under `self.inner` so a concurrent
+        // `commit_rate_swap` cannot leave old-rate PCM installed at the new rate.
+        loop {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current_rate = self.active_sample_rate.load(Ordering::Acquire).max(1);
+            if current_rate != target_rate {
+                drop(inner);
+                target_rate = current_rate;
+                pcm_bank = resample_source_bank(&source_bank, target_rate)?;
+                continue;
+            }
+            return self.install_locked(protocol, &mut inner, source_bank, pcm_bank);
+        }
     }
 
     fn install_locked(
@@ -698,6 +710,16 @@ impl BankStore {
                 ptr: old_raw,
             }),
         );
+    }
+
+    /// Returns the monotonic source-bank version (bumped on every `load` or
+    /// `unload`) so the control thread can detect stale rate-change resamples
+    /// before interrupting live output.
+    pub(crate) fn source_version(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source_version
     }
 
     /// Snapshots all loaded source-rate banks for the rate-change resample
@@ -864,6 +886,23 @@ pub(crate) fn resample_source_bank(
     source: &SourceBank,
     target_rate: u32,
 ) -> Result<Arc<PcmBank>, LoadError> {
+    // Reject banks that will exceed the 10 s per-clip or 16 MiB bank caps at
+    // `target_rate` before allocating or running the sinc resampler.
+    let mut predicted_bytes = 0usize;
+    for sc in source.clips.iter() {
+        let out_frames = resampled_frame_count(sc.clip.len(), sc.sample_rate, target_rate)?;
+        let channels = if sc.clip.is_mono() { 1usize } else { 2usize };
+        let clip_bytes = out_frames
+            .saturating_mul(channels)
+            .saturating_mul(core::mem::size_of::<f32>());
+        predicted_bytes = predicted_bytes.saturating_add(clip_bytes);
+        if predicted_bytes > MAX_BANK_BYTES {
+            return Err(LoadError::BankTooLarge {
+                bytes: predicted_bytes,
+                max_bytes: MAX_BANK_BYTES,
+            });
+        }
+    }
     let mut clips = Vec::with_capacity(source.clips.len());
     let mut total_bytes = 0usize;
     for sc in source.clips.iter() {

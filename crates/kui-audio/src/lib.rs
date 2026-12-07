@@ -7,8 +7,7 @@
 //! - [`WindowSlot`] tracks a window's visibility bit without pushing onto the
 //!   command ring.
 //! - Platform backends (`platform::macos` AUHAL and `platform::stub`) land in
-//!   AU-1c; WAV decoding and offline resampling land in AU-1b; `Scope::Always`
-//!   lands in AU-3.
+//!   AU-1c; `Scope::Always` lands in AU-3.
 
 #![deny(unsafe_code)]
 
@@ -261,14 +260,23 @@ impl Audio {
     /// At most 16 banks may be loaded simultaneously. Enforces the 10 s per-clip
     /// and 16 MiB per-bank caps.
     pub fn load(&self, bank: &'static SoundBank) -> Result<(), LoadError> {
-        self.shared.banks.load_wav(&self.shared.protocol, bank)
+        let res = self.shared.banks.load_wav(&self.shared.protocol, bank);
+        if res.is_ok() {
+            self.shared.protocol.unpark_control();
+        }
+        res
     }
 
     /// Loads pre-decoded PCM clips for `bank` at the active output sample rate.
     pub fn load_pcm(&self, bank: &'static SoundBank, clips: Vec<PcmClip>) -> Result<(), LoadError> {
-        self.shared
+        let res = self
+            .shared
             .banks
-            .load_pcm(&self.shared.protocol, bank, clips)
+            .load_pcm(&self.shared.protocol, bank, clips);
+        if res.is_ok() {
+            self.shared.protocol.unpark_control();
+        }
+        res
     }
 
     /// Unloads `bank`. Voices already playing finish from the retired table;
@@ -277,6 +285,7 @@ impl Audio {
     /// its memory is freed immediately.
     pub fn unload(&self, bank: &'static SoundBank) {
         self.shared.banks.unload(&self.shared.protocol, bank);
+        self.shared.protocol.unpark_control();
     }
 
     /// Returns a `Send + Sync + Clone` non-blocking handle to this audio core.
@@ -581,6 +590,23 @@ fn spawn_resample_job(
     })
 }
 
+struct PreparedRateSwap {
+    target_rate: u32,
+    source_version: u64,
+    entries: [Option<Arc<PcmBank>>; MAX_BANKS],
+}
+
+#[derive(Default)]
+struct RateSwapState {
+    pending_rate: Option<u32>,
+    job: Option<ResampleJob>,
+    prepared: Option<PreparedRateSwap>,
+    /// Last `(target_rate, source_version)` whose resample failed (e.g.
+    /// `BankTooLarge` at a higher device rate or worker panic) so control
+    /// settles instead of respawning in a spin loop.
+    failed: Option<(u32, u64)>,
+}
+
 fn try_start_unit(
     shared: &Shared,
     backend: &mut dyn AudioBackend,
@@ -590,17 +616,16 @@ fn try_start_unit(
     let proto = &shared.protocol;
     let banks = &shared.banks;
     let t0 = Instant::now();
-    let step = proto.control_start(started, || {
-        banks.mark_unit_starting();
-        let res = backend.start();
-        if res.is_err() {
-            banks.mark_unit_stopped();
-        }
-        res
-    });
+    // Mark the unit starting BEFORE `Stopped -> Starting` is published so no
+    // concurrent `unload` can reclaim a live table while a start/IO transition
+    // is in flight.
+    banks.mark_unit_starting();
+    let step = proto.control_start(started, || backend.start());
     if step == ControlStep::Ok {
         proto.stats.record_start_ns(t0.elapsed().as_nanos() as u64);
         idle.on_started(proto);
+    } else if !*started {
+        banks.mark_unit_stopped();
     }
     step
 }
@@ -651,33 +676,55 @@ fn run_stop_handshake(
     }
 }
 
+/// Outcome of trying to apply a [`PreparedRateSwap`] to the current run state.
+enum ApplySwapOutcome {
+    /// Control thread observed `RunState::Closed` and must exit to drop.
+    Drop,
+    /// Swap committed; `pending_rate` is satisfied.
+    Committed,
+    /// `source_version` changed; re-resample at `pending_rate`.
+    StaleSources,
+    /// Transient run state (`Starting`/`Stopping`/`Quiesced`); hold prepared
+    /// entries and retry once the run state settles without re-resampling.
+    Defer(PreparedRateSwap),
+}
+
 /// Applies a completed rate-change resample job according to the current run
-/// state (MT-D5 §2.9). Returns `(should_drop, retry_resample)`.
+/// state (MT-D5 §2.9).
 fn apply_prepared_rate_swap(
     shared: &Shared,
     backend: &mut dyn AudioBackend,
     started: &mut bool,
     idle: &mut IdleTracker,
-    target_rate: u32,
-    source_version: u64,
-    entries: [Option<Arc<PcmBank>>; MAX_BANKS],
-) -> (bool, bool) {
+    prepared: PreparedRateSwap,
+) -> ApplySwapOutcome {
     let proto = &shared.protocol;
     let banks = &shared.banks;
 
+    // Avoid interrupting live output if `load`/`unload` already invalidated
+    // this snapshot while the background worker was resampling.
+    if banks.source_version() != prepared.source_version {
+        return ApplySwapOutcome::StaleSources;
+    }
+
     match proto.load_state() {
-        RunState::Closed => (true, false),
+        RunState::Closed => ApplySwapOutcome::Drop,
         RunState::Stopped | RunState::NoOutput => {
-            if !banks.commit_rate_swap(proto, target_rate, source_version, entries) {
-                return (false, true);
+            if !banks.commit_rate_swap(
+                proto,
+                prepared.target_rate,
+                prepared.source_version,
+                prepared.entries,
+            ) {
+                return ApplySwapOutcome::StaleSources;
             }
-            backend.set_format_rate(target_rate);
-            (false, false)
+            backend.set_format_rate(prepared.target_rate);
+            ApplySwapOutcome::Committed
         }
         RunState::Running => {
             match proto.control_begin_rate_swap() {
-                ControlStep::Drop => return (true, false),
-                ControlStep::Retry => return (false, true),
+                ControlStep::Drop => return ApplySwapOutcome::Drop,
+                ControlStep::Retry => return ApplySwapOutcome::Defer(prepared),
                 ControlStep::Ok => {}
             }
             if *started {
@@ -687,9 +734,14 @@ fn apply_prepared_rate_swap(
                 proto.stats.stops.fetch_add(1, Ordering::Relaxed);
             }
 
-            let committed = banks.commit_rate_swap(proto, target_rate, source_version, entries);
+            let committed = banks.commit_rate_swap(
+                proto,
+                prepared.target_rate,
+                prepared.source_version,
+                prepared.entries,
+            );
             if committed {
-                backend.set_format_rate(target_rate);
+                backend.set_format_rate(prepared.target_rate);
             }
 
             banks.mark_unit_starting();
@@ -698,19 +750,31 @@ fn apply_prepared_rate_swap(
                 *started = true;
                 proto.stats.starts.fetch_add(1, Ordering::Relaxed);
                 match proto.control_finish_rate_swap() {
-                    ControlStep::Drop => return (true, false),
+                    ControlStep::Drop => return ApplySwapOutcome::Drop,
                     ControlStep::Ok | ControlStep::Retry => {}
                 }
                 idle.on_started(proto);
-                (false, !committed)
+                if committed {
+                    ApplySwapOutcome::Committed
+                } else {
+                    ApplySwapOutcome::StaleSources
+                }
             } else {
                 banks.mark_unit_stopped();
                 let should_drop = proto.control_rate_swap_failed() == ControlStep::Drop;
                 idle.on_stopped();
-                (should_drop, false)
+                if should_drop {
+                    ApplySwapOutcome::Drop
+                } else if committed {
+                    ApplySwapOutcome::Committed
+                } else {
+                    ApplySwapOutcome::StaleSources
+                }
             }
         }
-        RunState::Starting | RunState::Stopping | RunState::Quiesced => (false, true),
+        RunState::Starting | RunState::Stopping | RunState::Quiesced => {
+            ApplySwapOutcome::Defer(prepared)
+        }
     }
 }
 
@@ -721,7 +785,7 @@ fn handle_device_events(
     backend: &mut dyn AudioBackend,
     started: &mut bool,
     idle: &mut IdleTracker,
-    pending_rate: &mut Option<u32>,
+    rate_state: &mut RateSwapState,
     deferred_events: &mut VecDeque<DeviceEvent>,
 ) -> bool {
     let proto = &shared.protocol;
@@ -753,7 +817,15 @@ fn handle_device_events(
             },
             DeviceEvent::RateChanged(new_rate) => {
                 if new_rate > 0 && new_rate <= MAX_SAMPLE_RATE {
-                    *pending_rate = Some(new_rate);
+                    rate_state.pending_rate = Some(new_rate);
+                    rate_state.failed = None;
+                    if rate_state
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|p| p.target_rate != new_rate)
+                    {
+                        rate_state.prepared = None;
+                    }
                 }
             }
         }
@@ -761,20 +833,30 @@ fn handle_device_events(
     false
 }
 
-/// Polls any active resample worker and dispatches a new one if `pending_rate`
-/// differs from the active rate. Returns `true` if `Closed` was observed.
+/// Polls any active resample worker, applies any prepared swap when safe, and
+/// dispatches a new worker if `pending_rate` differs from the active rate.
+/// Returns `true` if `Closed` was observed.
 fn drive_rate_resampler(
     shared: &Arc<Shared>,
     backend: &mut dyn AudioBackend,
     started: &mut bool,
     idle: &mut IdleTracker,
-    pending_rate: &mut Option<u32>,
-    resample_job: &mut Option<ResampleJob>,
+    rate_state: &mut RateSwapState,
 ) -> bool {
-    if resample_job
+    // If a previously failed rate swap has a newer `source_version` (e.g. an
+    // oversized bank was unloaded), re-arm it once.
+    if let Some((failed_rate, failed_ver)) = rate_state.failed
+        && shared.banks.source_version() != failed_ver
+    {
+        rate_state.failed = None;
+        rate_state.pending_rate.get_or_insert(failed_rate);
+    }
+
+    if rate_state
+        .job
         .as_ref()
         .is_some_and(|job| job.done.load(Ordering::Acquire))
-        && let Some(job) = resample_job.take()
+        && let Some(job) = rate_state.job.take()
     {
         let _ = job.handle.join();
         let res = job
@@ -782,32 +864,53 @@ fn drive_rate_resampler(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if *pending_rate == Some(job.target_rate)
-            && let Some(Ok(entries)) = res
-        {
-            let (drop_now, retry) = apply_prepared_rate_swap(
-                shared,
-                backend,
-                started,
-                idle,
-                job.target_rate,
-                job.source_version,
-                entries,
-            );
-            if drop_now {
-                return true;
-            }
-            if !retry {
-                *pending_rate = None;
+        if rate_state.pending_rate == Some(job.target_rate) {
+            match res {
+                Some(Ok(entries)) => {
+                    rate_state.prepared = Some(PreparedRateSwap {
+                        target_rate: job.target_rate,
+                        source_version: job.source_version,
+                        entries,
+                    });
+                }
+                Some(Err(_)) | None => {
+                    if shared.banks.source_version() == job.source_version {
+                        rate_state.failed = Some((job.target_rate, job.source_version));
+                        rate_state.pending_rate = None;
+                    }
+                }
             }
         }
     }
 
-    if let Some(target_rate) = *pending_rate {
+    if let Some(prepared) = rate_state.prepared.take() {
+        let active = shared.banks.active_sample_rate.load(Ordering::Acquire);
+        if rate_state.pending_rate == Some(prepared.target_rate) && prepared.target_rate != active {
+            match apply_prepared_rate_swap(shared, backend, started, idle, prepared) {
+                ApplySwapOutcome::Drop => return true,
+                ApplySwapOutcome::Committed => {
+                    rate_state.pending_rate = None;
+                }
+                ApplySwapOutcome::StaleSources => {}
+                ApplySwapOutcome::Defer(held) => {
+                    rate_state.prepared = Some(held);
+                }
+            }
+        }
+    }
+
+    if let Some(target_rate) = rate_state.pending_rate {
         if target_rate == shared.banks.active_sample_rate.load(Ordering::Acquire) {
-            *pending_rate = None;
-        } else if resample_job.is_none() {
-            *resample_job = spawn_resample_job(shared, target_rate, backend.on_resample_hook());
+            rate_state.pending_rate = None;
+            rate_state.prepared = None;
+        } else if rate_state.job.is_none() && rate_state.prepared.is_none() {
+            let cur_ver = shared.banks.source_version();
+            if rate_state.failed == Some((target_rate, cur_ver)) {
+                rate_state.pending_rate = None;
+            } else {
+                rate_state.job =
+                    spawn_resample_job(shared, target_rate, backend.on_resample_hook());
+            }
         }
     }
     false
@@ -823,8 +926,7 @@ fn run_control_thread(
     let banks = &shared.banks;
     let mut started = false;
     let mut idle = IdleTracker::new(proto.io_activity_seq.load(Ordering::Relaxed));
-    let mut pending_rate: Option<u32> = None;
-    let mut resample_job: Option<ResampleJob> = None;
+    let mut rate_state = RateSwapState::default();
     let mut deferred_events: VecDeque<DeviceEvent> = VecDeque::new();
 
     loop {
@@ -833,7 +935,7 @@ fn run_control_thread(
             &mut *backend,
             &mut started,
             &mut idle,
-            &mut pending_rate,
+            &mut rate_state,
             &mut deferred_events,
         ) {
             break;
@@ -844,10 +946,17 @@ fn run_control_thread(
             &mut *backend,
             &mut started,
             &mut idle,
-            &mut pending_rate,
-            &mut resample_job,
+            &mut rate_state,
         ) {
             break;
+        }
+        if rate_state.prepared.is_some()
+            && matches!(
+                proto.load_state(),
+                RunState::Stopped | RunState::NoOutput | RunState::Running
+            )
+        {
+            continue;
         }
 
         banks.reclaim_retired(proto);
@@ -921,7 +1030,7 @@ fn run_control_thread(
         }
     }
 
-    if let Some(job) = resample_job.take() {
+    if let Some(job) = rate_state.job.take() {
         let _ = job.handle.join();
     }
 

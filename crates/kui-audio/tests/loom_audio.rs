@@ -924,7 +924,9 @@ fn loom_bank_held_voice_generation_prevents_reclaim() {
 #[test]
 fn loom_bank_unload_while_stopped_vs_start_never_frees_live_table() {
     let saw_stopped_immediate_free = StdArc::new(StdAtomicUsize::new(0));
+    let saw_io_during_start_or_run = StdArc::new(StdAtomicUsize::new(0));
     let m_imm = StdArc::clone(&saw_stopped_immediate_free);
+    let m_io = StdArc::clone(&saw_io_during_start_or_run);
 
     loom::model(move || {
         let proto = Arc::new(Protocol::new(4, RunState::Stopped));
@@ -938,7 +940,8 @@ fn loom_bank_unload_while_stopped_vs_start_never_frees_live_table() {
             .expect("initial load while stopped");
         assert_eq!(banks.retired_table_count(), 0);
 
-        // Thread 1: unload while output is initially Stopped (may race start!).
+        // Thread 1: unload while output is initially Stopped (may race start
+        // and an independent IO thread observing `Starting` / `Running`).
         let u_proto = Arc::clone(&proto);
         let u_banks = Arc::clone(&banks);
         let u_imm = StdArc::clone(&m_imm);
@@ -949,31 +952,58 @@ fn loom_bank_unload_while_stopped_vs_start_never_frees_live_table() {
             }
         });
 
-        // Thread 2: control starts the unit (`mark_unit_starting` + `Running`)
-        // and runs the first IO callback reading `io_table_ptr`.
+        // Thread 2: control starts the unit — marks `unit_running = true`
+        // BEFORE `cas_state(Stopped, Starting)` (broken mutant delays
+        // `mark_unit_starting()` until inside `start_unit`, AFTER the CAS!).
         let c_proto = Arc::clone(&proto);
         let c_banks = Arc::clone(&banks);
-        let t_start_io = thread::spawn(move || {
+        let t_start = thread::spawn(move || {
             let mut started = false;
-            let step = c_proto.control_start(&mut started, || {
+            let step = if cfg!(all(
+                loom,
+                loom_mutant = "audio_bank_mark_starting_after_cas"
+            )) {
+                c_proto.control_start(&mut started, || {
+                    c_banks.mark_unit_starting();
+                    Ok(())
+                })
+            } else {
                 c_banks.mark_unit_starting();
-                Ok(())
-            });
+                let s = c_proto.control_start(&mut started, || Ok(()));
+                if s != ControlStep::Ok && !started {
+                    c_banks.mark_unit_stopped();
+                }
+                s
+            };
             assert_eq!(step, ControlStep::Ok);
+        });
 
-            let ptr = c_banks.load_io_table_ptr();
-            // SAFETY: `ptr` MUST be live; `unload` must never have freed it!
-            let cur_gen = unsafe { BankStore::table_generation(ptr) };
-            let tbl = unsafe { &*ptr };
-            let bank_addr = core::ptr::from_ref(&LOOM_BANK) as usize as u64;
-            if let Some((_b, clip)) = tbl.lookup(0, bank_addr, 0) {
-                assert_eq!(clip.channels().0[0], 0.25);
+        // Thread 3: independent IO thread reading `io_table_ptr` as soon as
+        // `RunState` enters `Starting` or `Running`.
+        let io_proto = Arc::clone(&proto);
+        let io_banks = Arc::clone(&banks);
+        let io_seen = StdArc::clone(&m_io);
+        let t_io = thread::spawn(move || {
+            if matches!(
+                io_proto.load_state(),
+                RunState::Starting | RunState::Running
+            ) {
+                let ptr = io_banks.load_io_table_ptr();
+                // SAFETY: `ptr` MUST be live; `unload` must never have freed it!
+                let cur_gen = unsafe { BankStore::table_generation(ptr) };
+                let tbl = unsafe { &*ptr };
+                let bank_addr = core::ptr::from_ref(&LOOM_BANK) as usize as u64;
+                if let Some((_b, clip)) = tbl.lookup(0, bank_addr, 0) {
+                    assert_eq!(clip.channels().0[0], 0.25);
+                }
+                io_banks.record_io_ack(cur_gen, None);
+                io_seen.fetch_add(1, StdOrdering::Relaxed);
             }
-            c_banks.record_io_ack(cur_gen, None);
         });
 
         t_unload.join().expect("unload");
-        t_start_io.join().expect("start_io");
+        t_start.join().expect("start");
+        t_io.join().expect("io");
 
         banks.mark_unit_stopped();
         banks.reclaim_retired(&proto);
@@ -983,5 +1013,9 @@ fn loom_bank_unload_while_stopped_vs_start_never_frees_live_table() {
     assert!(
         saw_stopped_immediate_free.load(StdOrdering::Relaxed) > 0,
         "control: immediate stopped-mode reclaim path must be explored"
+    );
+    assert!(
+        saw_io_during_start_or_run.load(StdOrdering::Relaxed) > 0,
+        "control: independent IO callback during Starting/Running must be explored"
     );
 }
