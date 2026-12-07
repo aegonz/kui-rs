@@ -76,8 +76,9 @@ use std::time::Duration;
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use kui_core::ab::{
-    BoxedLoad, FocusTabsLoad, HiddenOneshotLoad, KeyRouteLoad, LayoutLoad, LayoutStep,
-    LoopOutsideKind, LoopOutsideLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad,
+    BoxedLoad, FocusTabsLoad, HiddenOneshotLoad, KeyRouteHotkeysLoad, KeyRouteLoad, LayoutLoad,
+    LayoutStep, LoopOutsideKind, LoopOutsideLoad, PaintKind, PaintLoad, PaintWakeKind,
+    PaintWakeLoad, TextLoad,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
@@ -238,7 +239,51 @@ fn core_alloc(c: &mut Criterion) {
         });
     });
     key_route_row(&mut group);
+    key_route_hotkeys_row(
+        &mut group,
+        "key_route_typing",
+        "core/key_route_typing",
+        KeyRouteHotkeysLoad::typing,
+    );
+    key_route_hotkeys_row(
+        &mut group,
+        "key_route_both",
+        "core/key_route_both",
+        KeyRouteHotkeysLoad::both,
+    );
     group.finish();
+}
+
+/// MT-24 key-route arm (`core/key_route_typing` or `core/key_route_both`):
+/// exact allocation counts over [`SAMPLE_FRAMES`] frames after [`WAKE_WARMUP`],
+/// then one frame timed.
+fn key_route_hotkeys_row(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    name: &'static str,
+    row_id: &'static str,
+    make: fn() -> KeyRouteHotkeysLoad,
+) {
+    let mut route: Option<(KeyRouteHotkeysLoad, u64)> = None;
+    group.bench_function(name, move |b| {
+        let (load, k) = match &mut route {
+            Some(load) => load,
+            empty => {
+                let mut load = make();
+                let totals = sample(WAKE_WARMUP, |k| {
+                    black_box(load.frame(k));
+                });
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line(row_id, &totals)
+                );
+                empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
+            }
+        };
+        b.iter(|| {
+            *k += 1;
+            black_box(load.frame(*k))
+        });
+    });
 }
 
 /// The key-route row `core/key_route`: its counts over [`SAMPLE_FRAMES`]

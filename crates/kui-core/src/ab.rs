@@ -24,7 +24,8 @@ use crate::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{
-    Button, Event, Handled, Input, Key, KeyCode, Modifiers, NamedKey, Pending, Point, Stamp, Text,
+    Button, Event, Handled, Input, Key, KeyCode, Modifiers, NamedKey, Pass, Pending, Point, Stamp,
+    Text,
 };
 use crate::layout::{
     Align2, BoxProps, Constraints, Cross as LayoutCross, Flex, Grid, ParentData, Size, SizedBox,
@@ -2429,6 +2430,305 @@ impl KeyRouteLoad {
 impl Default for KeyRouteLoad {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Focused field node for `core/key_route_typing` (handles plain keys) and
+/// `core/key_route_both` (declines so the press reaches `Pass::LastStop`).
+struct KeyRouteFieldNode {
+    handles: bool,
+    keys: u64,
+}
+
+impl Body for KeyRouteFieldNode {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut child = cx.first_child();
+        while let Some(id) = child {
+            cx.measure(id, Constraints::tight(Size::new(64.0, 64.0)));
+            child = cx.next_sibling(id);
+        }
+        Size::new(64.0, 64.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        while let Some(id) = child {
+            cx.place(id, 0.0, 0.0);
+            child = cx.next_sibling(id);
+        }
+    }
+
+    fn event(&mut self, _cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if matches!(event, Event::Key { .. }) {
+            self.keys += 1;
+            if self.handles {
+                return Handled::Yes;
+            }
+        }
+        Handled::No
+    }
+}
+
+/// Preempt lookup strategy inside the benchmark `HOTKEYS` node (`MT-D2 §6.1`).
+enum PreemptTable {
+    /// Sorted 32-row table probed by binary search (the contract's ≤ 32-row cap).
+    Binary32([(u16, u8); 32]),
+    /// Planted sensitivity control: linear scan over 4,096 rows on every `Pass::Preempt`.
+    Linear4096(Box<[(u16, u8)]>),
+}
+
+/// Benchmark `HOTKEYS` node mounted in `core/key_route_typing` and
+/// `core/key_route_both` (`MT-D2 §6.1`).
+struct KeyRouteHotkeysNode {
+    table: PreemptTable,
+    preempts: u64,
+    last_stops: u64,
+    probes: u64,
+}
+
+impl KeyRouteHotkeysNode {
+    fn binary_32() -> Self {
+        // 32 distinct sorted (KeyCode, Modifiers) preempt chords, none matching plain KEY_X.
+        let mut rows = [(0_u16, 0_u8); 32];
+        for (i, row) in rows.iter_mut().enumerate() {
+            *row = (0x3A + (i as u16), 1 << 3); // F1..F24 + shifted chords with SUPER
+        }
+        Self {
+            table: PreemptTable::Binary32(rows),
+            preempts: 0,
+            last_stops: 0,
+            probes: 0,
+        }
+    }
+
+    fn planted_linear_4096() -> Self {
+        let rows: Vec<(u16, u8)> = (0..4_096_u16).map(|i| (0x0100 + i, 1 << 3)).collect();
+        Self {
+            table: PreemptTable::Linear4096(rows.into_boxed_slice()),
+            preempts: 0,
+            last_stops: 0,
+            probes: 0,
+        }
+    }
+}
+
+impl Body for KeyRouteHotkeysNode {
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if let Event::Key {
+            pressed: true,
+            modifiers,
+            ..
+        } = *event
+        {
+            match cx.pass() {
+                Pass::Preempt => {
+                    self.preempts += 1;
+                    let needle = (
+                        cx.key_code().map_or(0, |c| c.0),
+                        u8::from(modifiers.contains(Modifiers::SUPER)) << 3
+                            | u8::from(modifiers.contains(Modifiers::SHIFT)),
+                    );
+                    let matched = match &self.table {
+                        PreemptTable::Binary32(rows) => rows
+                            .binary_search_by(|row| {
+                                self.probes += 1;
+                                row.cmp(&needle)
+                            })
+                            .is_ok(),
+                        PreemptTable::Linear4096(rows) => {
+                            let mut hit = false;
+                            for row in rows {
+                                self.probes += 1;
+                                if *row == needle {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                            hit
+                        }
+                    };
+                    if matched {
+                        return Handled::Yes;
+                    }
+                }
+                Pass::LastStop => {
+                    self.last_stops += 1;
+                }
+                Pass::Route | Pass::Direct => {}
+            }
+        }
+        Handled::No
+    }
+}
+
+/// MT-24's key-route benchmark arms (`MT-D2 §6.1`):
+/// - [`Self::typing`]: `core/key_route_typing` — `H` mounted with
+///   `hotkeys_preempt: true` (32 sorted preempt rows) while typing into a
+///   focused `TEXT_ENTRY` field that handles the key (`Preempt` miss →
+///   focused field handles `Route` + `Direct` release).
+/// - [`Self::both`]: `core/key_route_both` — `H` mounted with
+///   `hotkeys_preempt: true` (32 sorted preempt rows) on an unhandled press
+///   that hits both `Pass::Preempt` and `Pass::LastStop`.
+/// - [`Self::planted_linear_scan`]: sensitivity control with a planted
+///   4,096-row linear scan inside `H`'s `Pass::Preempt` match.
+pub struct KeyRouteHotkeysLoad {
+    phases: Phases,
+    pending: Pending,
+    hotkeys: NodeId,
+    leaf: NodeId,
+    now: Instant,
+}
+
+impl KeyRouteHotkeysLoad {
+    /// `core/key_route_typing`: `H` mounted (`hotkeys_preempt: true`) while
+    /// typing into a focused `TEXT_ENTRY` field.
+    ///
+    /// # Panics
+    ///
+    /// Never: the tree has 9 nodes and capacity for 64.
+    #[must_use]
+    pub fn typing() -> Self {
+        Self::build(true, KeyRouteHotkeysNode::binary_32())
+    }
+
+    /// `core/key_route_both`: `H` mounted (`hotkeys_preempt: true`) with an
+    /// unhandled press traversing `Preempt` → `Route` → `LastStop`.
+    ///
+    /// # Panics
+    ///
+    /// Never: the tree has 9 nodes and capacity for 64.
+    #[must_use]
+    pub fn both() -> Self {
+        Self::build(false, KeyRouteHotkeysNode::binary_32())
+    }
+
+    /// Planted sensitivity control (`MT-D2 §6.1`): `core/key_route_typing`
+    /// with a 4,096-row linear scan in `H`'s preempt match.
+    ///
+    /// # Panics
+    ///
+    /// Never: the tree has 9 nodes and capacity for 64.
+    #[must_use]
+    pub fn planted_linear_scan() -> Self {
+        Self::build(true, KeyRouteHotkeysNode::planted_linear_4096())
+    }
+
+    fn build(field_handles: bool, hotkeys_body: KeyRouteHotkeysNode) -> Self {
+        let config = Config {
+            cells: 16,
+            nodes: 64,
+            rows: 16,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, KeyRouteNode { keys: 0 });
+        phases.set_viewport(64, 64, 1.0);
+        let root = phases.root();
+        phases
+            .lease()
+            .set_flags(root, NodeFlags::KEYS)
+            .expect("root takes KEYS");
+        let mut parent = root;
+        for depth in 0..KeyRouteLoad::WRAPPERS {
+            let flags = if depth.is_multiple_of(2) {
+                NodeFlags::KEYS
+            } else {
+                NodeFlags::NONE
+            };
+            let spec = MountSpec {
+                flags,
+                ..MountSpec::new(NodeKind::new(1))
+            };
+            parent = phases
+                .lease()
+                .mount(Some(parent), At::End, spec, KeyRouteNode { keys: 0 })
+                .expect("wrapper mounts");
+        }
+        let hotkeys = phases
+            .lease()
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec {
+                    flags: NodeFlags::HOTKEYS,
+                    hotkeys_preempt: true,
+                    ..MountSpec::new(NodeKind::new(3))
+                },
+                hotkeys_body,
+            )
+            .expect("hotkeys mounts");
+        let leaf_flags = if field_handles {
+            NodeFlags::POINTER
+                | NodeFlags::FOCUSABLE
+                | NodeFlags::CLICK_FOCUS
+                | NodeFlags::TEXT_ENTRY
+        } else {
+            NodeFlags::POINTER | NodeFlags::FOCUSABLE
+        };
+        let leaf = phases
+            .lease()
+            .mount(
+                Some(parent),
+                At::End,
+                MountSpec {
+                    flags: leaf_flags,
+                    ..MountSpec::new(NodeKind::new(2))
+                },
+                KeyRouteFieldNode {
+                    handles: field_handles,
+                    keys: 0,
+                },
+            )
+            .expect("leaf mounts");
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 4 << 10,
+            segments: 8,
+            runs: 8,
+            edits: 8,
+            ids: 8,
+        });
+        let now = Instant::now();
+        let _ = phases.frame(false, &mut delta);
+        delta.reset();
+        phases.rehover(now);
+        phases.lease().focus(Some(leaf));
+        let mut pending = Pending::new();
+        phases.dispatch(&mut pending, now);
+        Self {
+            phases,
+            pending,
+            hotkeys,
+            leaf,
+            now,
+        }
+    }
+
+    /// Frame `k`: dispatch one physical key press and release (`KeyCode::KEY_X`)
+    /// through the hotkey-equipped tree; returns a combined delivery count.
+    #[inline]
+    pub fn frame(&mut self, _k: u64) -> u64 {
+        let stamp = Stamp::at(self.now);
+        for pressed in [true, false] {
+            self.pending.push(Input::Key {
+                key: Key::Character('x'),
+                code: Some(KeyCode::KEY_X),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+                text: Text::EMPTY,
+                command: None,
+                stamp,
+            });
+        }
+        self.phases.dispatch(&mut self.pending, self.now);
+        let h = self
+            .phases
+            .body::<KeyRouteHotkeysNode>(self.hotkeys)
+            .map_or(0, |n| n.preempts + n.last_stops);
+        let l = self
+            .phases
+            .body::<KeyRouteFieldNode>(self.leaf)
+            .map_or(0, |n| n.keys);
+        h + l
     }
 }
 
@@ -5143,6 +5443,67 @@ mod tests {
             "unhandled press reaches root; its unrecorded release goes to no node"
         );
         assert_eq!(load.frame(1), 2);
+    }
+
+    /// MT-24's key-route arms (`MT-D2 §6.1`):
+    /// - `typing`: `Preempt` binary-search miss + focused `TEXT_ENTRY` field handles press + `Direct` release (`0` `LastStop`).
+    /// - `both`: `Preempt` miss + full focus path (`root` reached) + `LastStop` delivery.
+    /// - `planted_linear_scan`: scans all 4,096 rows per press vs ≤ 6 binary-search probes.
+    #[test]
+    fn the_key_route_hotkeys_loads_deliver_preempt_typing_both_and_planted_scan() {
+        use super::{KeyRouteHotkeysLoad, KeyRouteHotkeysNode, KeyRouteNode};
+        let mut typing = KeyRouteHotkeysLoad::typing();
+        assert_eq!(
+            typing.frame(0),
+            3,
+            "1 Preempt + field press + field release"
+        );
+        let h_typing = typing
+            .phases
+            .body::<KeyRouteHotkeysNode>(typing.hotkeys)
+            .unwrap();
+        assert_eq!((h_typing.preempts, h_typing.last_stops), (1, 0));
+        assert!(
+            h_typing.probes <= 6,
+            "32-row binary search takes <= 6 probes: {}",
+            h_typing.probes
+        );
+        assert_eq!(
+            typing
+                .phases
+                .body::<KeyRouteNode>(typing.phases.root())
+                .unwrap()
+                .keys,
+            0,
+            "focused field handled press so root saw nothing"
+        );
+
+        let mut both = KeyRouteHotkeysLoad::both();
+        assert_eq!(both.frame(0), 3, "1 Preempt + 1 LastStop + leaf route");
+        let h_both = both
+            .phases
+            .body::<KeyRouteHotkeysNode>(both.hotkeys)
+            .unwrap();
+        assert_eq!((h_both.preempts, h_both.last_stops), (1, 1));
+        assert_eq!(
+            both.phases
+                .body::<KeyRouteNode>(both.phases.root())
+                .unwrap()
+                .keys,
+            1,
+            "unhandled press traversed the full route to root before LastStop"
+        );
+
+        let mut planted = KeyRouteHotkeysLoad::planted_linear_scan();
+        assert_eq!(planted.frame(0), 3);
+        let h_planted = planted
+            .phases
+            .body::<KeyRouteHotkeysNode>(planted.hotkeys)
+            .unwrap();
+        assert_eq!(
+            h_planted.probes, 4_096,
+            "planted 4,096-row linear scan probes every row on Preempt miss"
+        );
     }
 
     /// An equal frame re-runs the root alone and compares every child,

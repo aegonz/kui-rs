@@ -175,9 +175,9 @@ use std::sync::Arc;
 use kui_core::ab::{
     BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
     DecoratedTextLoad, FocusLoad, FocusTabsLoad, FreshKind, FreshPaintLoad, GridLoad,
-    HiddenOneshotLoad, HitLoad, KeyRouteLoad, LayoutLoad, LayoutStep, LoopOutsideKind,
-    LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad,
-    PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
+    HiddenOneshotLoad, HitLoad, KeyRouteHotkeysLoad, KeyRouteLoad, LayoutLoad, LayoutStep,
+    LoopOutsideKind, LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind,
+    PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -272,6 +272,8 @@ const HITS: &[&str] = &[
 const FOCUS: &str = "core/focus_1k";
 const FOCUS_TABS: &str = "core/focus_tabs_1k";
 const KEY_ROUTE: &str = "core/key_route";
+const KEY_ROUTE_TYPING: &str = "core/key_route_typing";
+const KEY_ROUTE_BOTH: &str = "core/key_route_both";
 
 /// The reconcile workloads: all children equal, one unequal, one moved
 /// up, one moved down.
@@ -380,6 +382,8 @@ pub const NAMES: &[&str] = &[
     FOCUS,
     FOCUS_TABS,
     KEY_ROUTE,
+    KEY_ROUTE_TYPING,
+    KEY_ROUTE_BOTH,
     RECONCILE[0],
     RECONCILE[1],
     RECONCILE[2],
@@ -466,6 +470,18 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == KEY_ROUTE {
         let mut load = KeyRouteLoad::new();
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == KEY_ROUTE_TYPING {
+        let mut load = KeyRouteHotkeysLoad::typing();
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == KEY_ROUTE_BOTH {
+        let mut load = KeyRouteHotkeysLoad::both();
         return measure(name, advisory, |k| {
             black_box(load.frame(k));
         });
