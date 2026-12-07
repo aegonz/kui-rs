@@ -188,5 +188,5 @@ pub use text::{InlineText, InlineTextFull, Text};
 pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use toggle::{OnToggle, Toggle, ToggleBody, toggle_state};
-pub use ui::{Next, Ui};
+pub use ui::{Hinted, IntoNode, Lay, Next, Node, ParentBuilder, ParentNode, Ui};
 pub use widget::{AppRoot, Component, Root, View, Widget};
