@@ -1651,6 +1651,7 @@ dependencies = [
  "kui-counters",
  "kui-oracle",
  "kui-records",
+ "kui-text",
  "kui-theme-rubber",
  "kui-types",
  "kui-widgets",

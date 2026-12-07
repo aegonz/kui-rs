@@ -87,6 +87,7 @@
 //!     _: (RunError, Viewport, Track, Lens<Counter, Local<u32>>, Theme, Root<Bar>),
 //!     _: (AppearanceCx<'_>, SystemAppearance, SystemColorScheme),
 //!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText, Finish),
+//!     _: (Keymap, KeymapRow, KeymapState, KeymapStatus, Legend, ModText, Tone),
 //!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
 //!     _: (Button, Label, TextField<Lens<Counter, FieldState>>),
 //!     _: (Remote<u64, String>, Failure<String>, ProcessActivity),
@@ -338,9 +339,9 @@ pub mod prelude {
     // (kui-widgets). The theme's other nouns are `kui::theme`'s; `State`
     // stays in `kui::body` alone so the two globs never clash.
     pub use kui_widgets::{
-        Button, Divider, Elevation, FieldState, FieldValue, Finish, GridLayout, InlineText, Label,
-        Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, TextField, Theme, Toggle, Token,
-        Tracks,
+        Button, Divider, Elevation, FieldState, FieldValue, Finish, GridLayout, InlineText, Keymap,
+        KeymapRow, KeymapState, KeymapStatus, Label, Legend, ModText, Scroll, ScrollAxes,
+        ScrollState, Spacer, Surface, Text, TextField, Theme, Toggle, Token, Tone, Tracks,
     };
     // The containers a view lays its nodes out in, how they align and fit
     // their children, and a child's place in its parent's layout
