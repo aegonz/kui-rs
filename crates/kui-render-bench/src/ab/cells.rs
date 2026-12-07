@@ -88,6 +88,9 @@
 //!   cycle Tabs forward and backward across hidden pages (`tab_past_hidden`),
 //!   then focuses a field on the active page and switches tabs so a hide
 //!   and show run with `check_hidden` focus fallback (F-626).
+//! - `core/key_route`: a focused leaf 8 levels deep beneath alternating
+//!   `KEYS` and plain ancestors with no `HOTKEYS` node mounted; per frame
+//!   one unhandled key press and release along the key route (MT-D2 §6.1).
 //! - `core/reconcile_10k_{equal,one,move,move_down}`: a root that
 //!   reconciles 10,000 keyed children, each bound to a `u64` its Paint
 //!   reads. Per frame the root's Build re-runs and compares every child:
@@ -172,9 +175,9 @@ use std::sync::Arc;
 use kui_core::ab::{
     BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
     DecoratedTextLoad, FocusLoad, FocusTabsLoad, FreshKind, FreshPaintLoad, GridLoad,
-    HiddenOneshotLoad, HitLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
-    NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad,
-    RowsLoad, TextLoad, TextStep,
+    HiddenOneshotLoad, HitLoad, KeyRouteLoad, LayoutLoad, LayoutStep, LoopOutsideKind,
+    LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad,
+    PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -265,9 +268,10 @@ const HITS: &[&str] = &[
     "core/hit_10k_move",
 ];
 
-/// The click and Tab workloads.
+/// The click, Tab, and key-route workloads.
 const FOCUS: &str = "core/focus_1k";
 const FOCUS_TABS: &str = "core/focus_tabs_1k";
+const KEY_ROUTE: &str = "core/key_route";
 
 /// The reconcile workloads: all children equal, one unequal, one moved
 /// up, one moved down.
@@ -375,6 +379,7 @@ pub const NAMES: &[&str] = &[
     HITS[3],
     FOCUS,
     FOCUS_TABS,
+    KEY_ROUTE,
     RECONCILE[0],
     RECONCILE[1],
     RECONCILE[2],
@@ -451,6 +456,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == FOCUS_TABS {
         let mut load = FocusTabsLoad::focus_tabs_1k();
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == KEY_ROUTE {
+        let mut load = KeyRouteLoad::new();
         return measure(name, advisory, |k| {
             black_box(load.frame(k));
         });
