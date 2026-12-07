@@ -560,7 +560,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CHAINS, HITS, LAYOUT, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_CUT, TEXT_CUT_JUMP,
+        CHAINS, HITS, LAYOUT, LOOPS, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_CUT, TEXT_CUT_JUMP,
         TEXT_CUTS, WAKES,
     };
 
@@ -576,7 +576,8 @@ mod tests {
             .chain(RECONCILE.iter().copied())
             .chain(PAINTS.iter().map(|row| row.0))
             .chain(WAKES.iter().map(|row| row.0))
-            .chain(CHAINS.iter().map(|row| row.0));
+            .chain(CHAINS.iter().map(|row| row.0))
+            .chain(LOOPS.iter().map(|row| row.0));
         for name in rows {
             let listed = NAMES.iter().filter(|&&listed| listed == name).count();
             assert_eq!(listed, 1, "{name} is listed {listed} times in NAMES");
