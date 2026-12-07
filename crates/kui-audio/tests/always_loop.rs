@@ -544,10 +544,10 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
     // output auto-starts (because `always_live`) and resumes mixing!
     src.set_device_alive(10, false);
     assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
-    assert_eq!(
-        src.last_sleeping_allowed(),
-        Some(true),
-        "the unit's stop at the loss hands SleepingIsAllowed back to 1"
+    assert!(
+        wait_sleeping_allowed(&src, true, Duration::from_secs(1)),
+        "the unit's stop at the loss hands SleepingIsAllowed back to 1, got {:?}",
+        src.last_sleeping_allowed()
     );
 
     src.set_device_alive(10, true);
@@ -615,6 +615,7 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
         src.wait_until_sample_rate(96_000, Duration::from_secs(2)),
         "rate change while Always plays hidden must commit 96 kHz"
     );
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l4, _, r4) = src.drive_callback(t, t, true);
     assert!(
@@ -955,6 +956,20 @@ fn open_property_source(idle_tail: Duration) -> (Audio, FakePropertySource) {
     .expect("open FakePropertySource")
 }
 
+/// Polls until the last `SleepingIsAllowed` write is `want`. The run state
+/// changes before the control thread's `stop` writes the property, so a read
+/// right after a state wait can still see the previous value.
+fn wait_sleeping_allowed(src: &FakePropertySource, want: bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if src.last_sleeping_allowed() == Some(want) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    src.last_sleeping_allowed() == Some(want)
+}
+
 /// Plays `sound` under `scope`, loses the device, stops the loop during
 /// `NoOutput`, brings the device back (nothing wanted: `Stopped`), then plays
 /// an alert and returns the first callback's left channel.
@@ -1099,6 +1114,7 @@ fn always_rate_swap_scales_position_and_drops_a_loop_whose_bank_is_gone() {
     // 1024, so the next callback starts at 0.25 (0.125 if left unscaled).
     src.set_device_rate(10, 96_000);
     assert!(src.wait_until_sample_rate(96_000, Duration::from_secs(2)));
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l, _, r) = src.drive_callback(t, t, true);
     assert!(!r.is_silence);
@@ -1113,6 +1129,7 @@ fn always_rate_swap_scales_position_and_drops_a_loop_whose_bank_is_gone() {
     audio.unload(&RAMP_BANK);
     src.set_device_rate(10, 48_000);
     assert!(src.wait_until_sample_rate(48_000, Duration::from_secs(2)));
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
     let cuts_before = audio.stats().hard_cuts;
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (_, _, r) = src.drive_callback(t, t, true);
