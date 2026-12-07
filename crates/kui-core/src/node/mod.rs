@@ -233,7 +233,7 @@ impl NodeFlags {
     pub const PAINTS: Self = Self(1 << 9);
     /// The flags fixed at mount: [`NodeTable::set_flags`] keeps them.
     pub const AT_MOUNT: Self =
-        Self(Self::OVERLAY.0 | Self::ORIGIN.0 | Self::PAINTS.0 | Self::WAKES.0);
+        Self(Self::OVERLAY.0 | Self::ORIGIN.0 | Self::PAINTS.0 | Self::WAKES.0 | Self::WALL.0);
     /// The node edits text. While it has the focus, the host routes keys
     /// through its text system, and the text and editing commands the
     /// system produces come to it as [`crate::input::Event::Text`]. A
@@ -249,8 +249,13 @@ impl NodeFlags {
     /// ([`MountSpec::segment`]): a debug build stops without one, and an
     /// ask from a node mounted without it stops a debug build (a release
     /// build drops and counts it). Bits 11 to 13 are reserved for the input
-    /// flags; 15 for wall time.
+    /// flags.
     pub const WAKES: Self = Self(1 << 14);
+    /// The node reads wall time from its Paint
+    /// ([`crate::phase::PaintCx::wall_ns`], [`crate::phase::PaintCx::at_wall`]):
+    /// implies [`Self::WAKES`] and keeps the window's wall anchor alive while
+    /// mounted. Fixed at mount; needs a segment ([`MountSpec::segment`]).
+    pub const WALL: Self = Self(1 << 15);
 
     /// The bits `bits`.
     #[must_use]
@@ -990,6 +995,9 @@ impl NodeTable {
         let mut flags = NodeFlags::from_bits(
             spec.flags.bits() & !(NodeFlags::ORIGIN.bits() | NodeFlags::PAINTS.bits()),
         );
+        if flags.contains(NodeFlags::WALL) {
+            flags.insert(NodeFlags::WAKES);
+        }
         if parent != NIL && self.flags[parent as usize].contains(NodeFlags::OVERLAY) {
             flags.insert(NodeFlags::OVERLAY);
         }

@@ -24,8 +24,11 @@
 //!
 //! [`NodeFlags::WAKES`]: crate::node::NodeFlags::WAKES
 
+use std::fmt;
+
 use crate::layout::Size;
 use crate::node::NodeId;
+use crate::time::{WallAnchor, WallSource};
 
 /// No wake.
 pub(crate) const NONE: i64 = crate::time::NO_WAKE;
@@ -68,6 +71,34 @@ pub struct WakeStats {
     /// Asks from a node mounted without `WAKES`, dropped (a debug build
     /// stops at the first).
     pub dropped: u64,
+}
+
+/// The window's wall-time anchor, injected source, and mounted `WALL` readers
+/// (held inside boxed [`Wakes`] so `Phases` does not grow; MT-7b).
+pub(crate) struct Wall {
+    source: Option<Box<dyn WallSource>>,
+    anchor: Option<WallAnchor>,
+    readers: Vec<NodeId>,
+}
+
+impl fmt::Debug for Wall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Wall")
+            .field("has_source", &self.source.is_some())
+            .field("anchor", &self.anchor)
+            .field("readers", &self.readers.len())
+            .finish()
+    }
+}
+
+impl Wall {
+    const fn new() -> Self {
+        Self {
+            source: None,
+            anchor: None,
+            readers: Vec::new(),
+        }
+    }
 }
 
 /// The window's wake entries and their earliest pending time (boxed in
@@ -143,6 +174,10 @@ pub(crate) struct Wakes {
     /// block-skip scan.
     #[cfg(test)]
     pub(crate) force_plain_fire: bool,
+    /// Wall-time anchor, source, and mounted `WALL` readers (MT-7b). Kept at
+    /// the tail of boxed `Wakes` so wake fields stay packed together and
+    /// `size_of::<Phases>()` is unchanged.
+    pub(crate) wall: Wall,
 }
 
 impl Wakes {
@@ -176,7 +211,59 @@ impl Wakes {
             force_whole_recull: false,
             #[cfg(test)]
             force_plain_fire: false,
+            wall: Wall::new(),
         }
+    }
+
+    /// Record a mounted `WALL` reader (with a segment).
+    pub(crate) fn add_wall(&mut self, node: NodeId) {
+        self.wall.readers.push(node);
+    }
+
+    /// Remove an unmounted `WALL` reader, if present; returns whether any
+    /// `WALL` readers remain. Drops the anchor once none remain (MT-D4 A1).
+    pub(crate) fn remove_wall(&mut self, node: NodeId) -> bool {
+        if let Some(pos) = self.wall.readers.iter().position(|&id| id == node) {
+            self.wall.readers.swap_remove(pos);
+            if self.wall.readers.is_empty() {
+                self.wall.anchor = None;
+            }
+        }
+        !self.wall.readers.is_empty()
+    }
+
+    /// Mounted `WALL` readers.
+    #[must_use]
+    pub(crate) fn wall_readers(&self) -> u32 {
+        u32::try_from(self.wall.readers.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The held wall anchor, or `None` when none is held (MT-D4 A1).
+    #[must_use]
+    pub(crate) const fn wall_anchor(&self) -> Option<WallAnchor> {
+        self.wall.anchor
+    }
+
+    /// Install a new [`WallSource`], dropping any anchor taken from a prior
+    /// source.
+    pub(crate) fn set_wall_source(&mut self, source: Box<dyn WallSource>) {
+        self.wall.source = Some(source);
+        self.wall.anchor = None;
+    }
+
+    /// Read one fresh [`WallAnchor`] pair from the installed [`WallSource`].
+    pub(crate) fn read_wall_pair(&mut self) -> Option<WallAnchor> {
+        self.wall.source.as_mut().map(|source| source.pair())
+    }
+
+    /// Replace the held wall anchor, returning the previous one.
+    pub(crate) const fn replace_wall_anchor(&mut self, anchor: WallAnchor) -> Option<WallAnchor> {
+        self.wall.anchor.replace(anchor)
+    }
+
+    /// All currently mounted `WALL` readers.
+    pub(crate) fn wall_reader_nodes(&self) -> &[NodeId] {
+        &self.wall.readers
     }
 
     /// Whether the boundary owes a scan: a wake is due at this frame's

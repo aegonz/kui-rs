@@ -1868,7 +1868,7 @@ fn find_forbidden_color_literals(source: &str) -> Vec<(usize, &'static str)> {
             }
             continue;
         }
-        if trimmed == "#[cfg(test)]" {
+        if trimmed == "#[cfg(test)]" || trimmed.starts_with("#[cfg(all(test,") {
             pending_cfg_test = true;
             continue;
         }
@@ -2075,5 +2075,140 @@ fn kui_widgets_holds_no_named_rubber_look() {
         offenders.is_empty(),
         "crates/kui-widgets/src/ must hold no named look, hardcoded colour literal, or public theme bundle:\n{}",
         offenders.join("\n")
+    );
+}
+
+/// Scan non-comment, non-`#[cfg(test)]` Rust source lines for `patterns` (MT-D4 test 21).
+fn find_clock_reads(source: &str, patterns: &[&'static str]) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    let mut pending_cfg_test = false;
+    let mut skip_braces: usize = 0;
+
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if skip_braces > 0 {
+            for b in trimmed.bytes() {
+                if b == b'{' {
+                    skip_braces += 1;
+                } else if b == b'}' {
+                    skip_braces -= 1;
+                }
+            }
+            continue;
+        }
+        if trimmed == "#[cfg(test)]" || trimmed.starts_with("#[cfg(all(test,") {
+            pending_cfg_test = true;
+            continue;
+        }
+        if pending_cfg_test {
+            if trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//") {
+                continue;
+            }
+            let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+            let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+            if opens > 0 {
+                skip_braces = opens.saturating_sub(closes);
+                pending_cfg_test = false;
+                continue;
+            }
+            if trimmed.ends_with(';') || trimmed.ends_with(',') {
+                pending_cfg_test = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        // Strip inline `//` comments so doc/comment mentions never trigger.
+        let code = trimmed.split("//").next().unwrap_or("");
+        for &pat in patterns {
+            if code.contains(pat) {
+                hits.push((idx + 1, pat));
+            }
+        }
+    }
+    hits
+}
+
+/// MT-D4 §5.2 test 21: `kui-core` never reads the system wall clock
+/// (`SystemTime`), and production `Instant::now` reads stay pinned to the
+/// existing ingest budget and once-per-window epoch/base initializers.
+#[test]
+fn kui_core_reads_no_wall_clock_and_no_extra_instant_now() {
+    // Positive controls for the scanner.
+    assert_eq!(
+        find_clock_reads(
+            "let _ = SystemTime::now();",
+            &["SystemTime", "Instant::now"]
+        ),
+        vec![(1, "SystemTime")]
+    );
+    assert_eq!(
+        find_clock_reads("let _ = Instant::now();", &["SystemTime", "Instant::now"]),
+        vec![(1, "Instant::now")]
+    );
+    assert!(
+        find_clock_reads(
+            "// SystemTime::now() and Instant::now() in comments\n#[cfg(test)]\nmod tests {\n    fn f() { let _ = (SystemTime::now(), Instant::now()); }\n}\n",
+            &["SystemTime", "Instant::now"]
+        )
+        .is_empty()
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let core_src = root.join("crates/kui-core/src");
+    let mut files = Vec::new();
+    collect_rs_files(&core_src, &mut files);
+    files.sort();
+    assert!(
+        files.len() >= 20,
+        "expected >= 20 source files in crates/kui-core/src, found {}",
+        files.len()
+    );
+
+    // Exact allowlist of production `Instant::now` sites in kui-core:
+    // - inbox.rs: ingest budget check
+    // - anim.rs: once-per-window AnimTable epoch
+    // - paint/mod.rs: once-per-window PaintTime base
+    let allowed_instant: &[(&str, usize)] = &[
+        ("crates/kui-core/src/inbox.rs", 1),
+        ("crates/kui-core/src/anim.rs", 1),
+        ("crates/kui-core/src/paint/mod.rs", 1),
+    ];
+
+    let mut sys_hits = Vec::new();
+    let mut instant_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for file in &files {
+        let rel = file.strip_prefix(&root).unwrap_or(file);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        // Skip dedicated test files (`*_tests.rs`, `tests.rs`) and `ab.rs` (timing harness).
+        if rel_str.ends_with("_tests.rs")
+            || rel_str.ends_with("/tests.rs")
+            || rel_str == "crates/kui-core/src/ab.rs"
+        {
+            continue;
+        }
+        let src = std::fs::read_to_string(file).expect("read core source file");
+        for (line, pat) in find_clock_reads(&src, &["SystemTime", "Instant::now"]) {
+            if pat == "SystemTime" {
+                sys_hits.push(format!("{rel_str}:{line}: forbidden `SystemTime`"));
+            } else {
+                *instant_counts.entry(rel_str.clone()).or_default() += 1;
+            }
+        }
+    }
+    assert!(
+        sys_hits.is_empty(),
+        "crates/kui-core/src must never read SystemTime:\n{}",
+        sys_hits.join("\n")
+    );
+    let expected: std::collections::BTreeMap<String, usize> = allowed_instant
+        .iter()
+        .map(|&(path, count)| (path.to_owned(), count))
+        .collect();
+    assert_eq!(
+        instant_counts, expected,
+        "unexpected production Instant::now() calls in crates/kui-core/src"
     );
 }

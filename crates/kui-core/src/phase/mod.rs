@@ -169,7 +169,7 @@ use crate::node::{
 };
 use crate::paint::{PaintStats, Painter, StoredSegment};
 use crate::slots::At;
-use crate::time::FrameInstant;
+use crate::time::{FrameInstant, WALL_REANCHOR, WallAnchor, WallSource};
 use crate::visits::Visits;
 use cx::{Log, Queue};
 use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS, Reader};
@@ -707,6 +707,8 @@ impl Built {
 /// - bit 7: `anim.needs_frame_pass()` (`ANIM_NEEDS_FRAME`)
 /// - bit 8: some Paint wake is pending (`WAKES_PENDING`): only then does a
 ///   frame do wake work (the view tests, the boundary's fire, [`wake`])
+/// - bit 9: some `NodeFlags::WALL` node is mounted (`WALL_READERS`): only
+///   then does a frame check or maintain the window's wall anchor (MT-7b)
 const ANIM_HAS_ANY: u16 = 1 << 0;
 const ANIM_HAS_AMBIENT: u16 = 1 << 1;
 const ANIM_SAMPLED_BIT: u16 = 1 << 2;
@@ -716,6 +718,7 @@ const ANIM_HAS_BAND: u16 = 1 << 5;
 const ANIM_OCCLUDED: u16 = 1 << 6;
 const ANIM_NEEDS_FRAME: u16 = 1 << 7;
 const WAKES_PENDING: u16 = 1 << 8;
+const WALL_READERS: u16 = 1 << 9;
 
 /// The node table, each node's body, rect and layout state (its Build
 /// stamp in it), the work lists, and the painter.
@@ -1147,6 +1150,10 @@ impl Tree {
                 for id in self.table.ancestors(node) {
                     self.wakes.add_below(id, 1);
                 }
+                if flags.is_some_and(|flags| flags.contains(NodeFlags::WALL)) {
+                    self.wakes.add_wall(node);
+                    self.anim_state |= WALL_READERS;
+                }
             }
         }
         let depth = self.table.node(node).map_or(0, NodeRef::depth);
@@ -1310,6 +1317,7 @@ impl Tree {
                 self.wakes.add_below(id, -i64::from(below));
             }
         }
+        let had_wall = self.has_wall_readers();
         let Self {
             table,
             paint,
@@ -1324,6 +1332,9 @@ impl Tree {
             }
             removed(node);
         })?;
+        if had_wall && !self.has_wall_readers() {
+            self.paint.scratch.time.wall_ns = None;
+        }
         for &node in gone.iter() {
             edges.unmount(&self.table, node, visits);
             // A node mounted in its slot holds no entry below (F-621).
@@ -1433,6 +1444,12 @@ impl Tree {
     #[inline]
     const fn wakes_pending(&self) -> bool {
         self.anim_state & WAKES_PENDING != 0
+    }
+
+    /// Some `NodeFlags::WALL` node is mounted (MT-7b).
+    #[inline]
+    const fn has_wall_readers(&self) -> bool {
+        self.anim_state & WALL_READERS != 0
     }
 
     /// Store the Paint wake that `node`'s Paint just asked (the earliest,
@@ -2519,12 +2536,79 @@ impl Phases {
     /// Paint and its wake, a time-reading node must not be: its records
     /// must not change at any sample before the wake it asked for.
     pub fn recheck_paint_at(&mut self, sample: FrameInstant) -> Vec<NodeId> {
+        let wall_ns = self
+            .tree
+            .wakes
+            .wall_anchor()
+            .map(|anchor| anchor.wall_ns_at(sample));
         let time = &mut self.tree.paint.scratch.time;
-        let kept = time.sample;
+        let kept_sample = time.sample;
+        let kept_wall = time.wall_ns;
         time.sample = sample.instant();
+        time.wall_ns = wall_ns;
         let differ = self.recheck_paint();
-        self.tree.paint.scratch.time.sample = kept;
+        let time = &mut self.tree.paint.scratch.time;
+        time.sample = kept_sample;
+        time.wall_ns = kept_wall;
         differ
+    }
+
+    /// Install the window's [`WallSource`]: `kui-core` reads no wall clock of
+    /// its own (MT-D4 §2.1). Drops any anchor held from a prior source.
+    pub fn set_wall_source(&mut self, source: Box<dyn WallSource>) {
+        self.tree.wakes.set_wall_source(source);
+        self.tree.paint.scratch.time.wall_ns = None;
+    }
+
+    /// Read a fresh [`WallAnchor`] pair now, off the frame path (MT-D4 A3):
+    /// replaces the held anchor on every call, and marks every mounted
+    /// [`NodeFlags::WALL`] node's Paint only when the mapping moved past A4's
+    /// bar (`WALL_JUMP + (new.at - old.at) / 2000`). Does nothing with no
+    /// mounted wall reader (A1).
+    pub fn reanchor_wall(&mut self) {
+        if !self.tree.has_wall_readers() {
+            return;
+        }
+        let Some(new) = self.tree.wakes.read_wall_pair() else {
+            return;
+        };
+        let old = self.tree.wakes.replace_wall_anchor(new);
+        if old.is_some_and(|old| new.moved_from(old)) {
+            self.mark_wall_readers();
+        }
+    }
+
+    /// Bump [`PaintCx::zone_epoch`] and mark every mounted [`NodeFlags::WALL`]
+    /// node's Paint (MT-D4 §2.3).
+    pub fn zone_changed(&mut self) {
+        let time = &mut self.tree.paint.scratch.time;
+        time.zone_epoch = time.zone_epoch.wrapping_add(1);
+        if self.tree.has_wall_readers() {
+            self.mark_wall_readers();
+        }
+    }
+
+    /// The window's held [`WallAnchor`], or `None` when no [`NodeFlags::WALL`]
+    /// reader is mounted (A1) or before the first anchor read.
+    #[must_use]
+    pub fn wall_anchor(&self) -> Option<WallAnchor> {
+        self.tree.wakes.wall_anchor()
+    }
+
+    /// Mounted [`NodeFlags::WALL`] readers (with a segment).
+    #[must_use]
+    pub fn wall_readers(&self) -> u32 {
+        self.tree.wakes.wall_readers()
+    }
+
+    /// Mark every mounted `WALL` node's Paint lane (A4 jump or zone change).
+    fn mark_wall_readers(&mut self) {
+        let Tree {
+            table, work, wakes, ..
+        } = &mut self.tree;
+        for &node in wakes.wall_reader_nodes() {
+            dirty(table, work, node, PAINT);
+        }
     }
 
     /// Whether a palette cross-fade is live, so the next frame writes the
@@ -2793,6 +2877,11 @@ impl Phases {
         if self.tree.wakes_pending() {
             self.wakes_at_boundary();
         }
+        // Wall anchor refresh and per-frame UTC ns for mounted WALL readers
+        // (MT-D4 A2, A5, Am-1). One bit in a window with no WALL reader.
+        if self.tree.has_wall_readers() {
+            self.wall_at_boundary();
+        }
         // The Place→Paint boundary: every placement is made, so `moved()`
         // names this frame's moves, each once, for Paint's records.
         // N5: always run `lanes_with_anim` on `full` frames when any band
@@ -2923,6 +3012,34 @@ impl Phases {
         if self.tree.is_sampled_frame() && self.tree.wakes.due(sample) {
             self.fire_wakes(sample);
         }
+    }
+
+    /// The Place→Paint boundary's wall-time work, in a window with at least
+    /// one mounted `WALL` reader (MT-D4 A2, A4, A5, Am-1). Out of line so
+    /// frames without `WALL` readers and `wakes_at_boundary` pay nothing.
+    #[inline(never)]
+    fn wall_at_boundary(&mut self) {
+        if !self.tree.is_sampled_frame() {
+            self.tree.paint.scratch.time.wall_ns = None;
+            return;
+        }
+        let sample = FrameInstant::from_input(self.tree.paint.scratch.time.sample);
+        let need_read = self
+            .tree
+            .wakes
+            .wall_anchor()
+            .is_none_or(|anchor| sample - anchor.at >= WALL_REANCHOR);
+        if need_read && let Some(new) = self.tree.wakes.read_wall_pair() {
+            let old = self.tree.wakes.replace_wall_anchor(new);
+            if old.is_some_and(|old| new.moved_from(old)) {
+                self.mark_wall_readers();
+            }
+        }
+        self.tree.paint.scratch.time.wall_ns = self
+            .tree
+            .wakes
+            .wall_anchor()
+            .map(|anchor| anchor.wall_ns_at(sample));
     }
 
     /// The wake work after Props, in a window with a wake pending: a
@@ -4825,12 +4942,16 @@ const fn wake_bits(anim_state: u16, wakes: &wake::Wakes) -> u16 {
 }
 
 /// Unmounted `node`'s wake entry leaves the table; the entry moved into
-/// its slot keeps its wake.
+/// its slot keeps its wake. If `node` was a `WALL` reader, remove it and
+/// drop the anchor once none remain (A1).
 #[cold]
 #[inline(never)]
 fn unmount_wake(wakes: &mut wake::Wakes, anim_state: &mut u16, node: NodeId) {
     wakes.remove(node);
     *anim_state = wake_bits(*anim_state, wakes);
+    if !wakes.wall_reader_nodes().is_empty() && !wakes.remove_wall(node) {
+        *anim_state &= !WALL_READERS;
+    }
 }
 
 /// Whether `node` is mounted and declared a segment.
