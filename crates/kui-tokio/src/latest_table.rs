@@ -107,7 +107,7 @@ fn check_capacity(capacity: usize) {
             && u32::try_from(capacity).is_ok()
             && capacity
                 .checked_mul(std::mem::size_of::<Slot>())
-                .is_some_and(|bytes| bytes <= isize::MAX as usize),
+                .is_some_and(|bytes| isize::try_from(bytes).is_ok()),
         "a latest table holds 1 to u32::MAX keys"
     );
 }

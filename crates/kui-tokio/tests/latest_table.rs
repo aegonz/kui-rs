@@ -71,7 +71,7 @@ fn fixed_capacity_contract_empty_unknown_clear_and_no_truncation() {
     let q1 = QuoteRow {
         bid_e4: 100_0000,
         ask_e4: 100_0500,
-        sizes: 10 | (20 << 32),
+        sizes: 0x000a | (0x0014 << 32),
         stamp_ns: 1,
     };
     assert_eq!(
@@ -104,7 +104,7 @@ fn fixed_capacity_contract_empty_unknown_clear_and_no_truncation() {
     let q2 = QuoteRow {
         bid_e4: 200_0000,
         ask_e4: 200_1000,
-        sizes: 5 | (8 << 32),
+        sizes: 0x0005 | (0x0008 << 32),
         stamp_ns: 2,
     };
     assert_eq!(
