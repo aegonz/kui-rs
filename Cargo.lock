@@ -1419,6 +1419,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-audio"
+version = "0.32.1"
+dependencies = [
+ "criterion",
+ "kui-counters",
+ "kui-frame",
+ "kui-perf-schema",
+ "kui-types",
+ "loom",
+]
+
+[[package]]
 name = "kui-core"
 version = "0.32.1"
 dependencies = [

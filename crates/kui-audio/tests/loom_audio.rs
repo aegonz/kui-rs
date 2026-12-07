@@ -1,0 +1,620 @@
+//! Loom models of `kui-audio`'s lock-free ring, seven-value run-state machine,
+//! IO stop handshake, drop races and app-loop slot atomics (MT-D5 §5 AU-1a
+//! tests 1, 2 and 8).
+//!
+//! Includes `src/sync.rs`, `src/ring.rs` and `src/state.rs` by path so loom
+//! explores the exact shipped source under `cfg(all(test, loom))`.
+//!
+//! Run at the gate bound (`LOOM_MAX_PREEMPTIONS=3`):
+//!
+//! ```text
+//! CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg loom" \
+//!   LOOM_MAX_PREEMPTIONS=3 cargo test --locked --release -p kui-audio --test loom_audio
+//! ```
+//!
+//! Broken-copy mutants (`--cfg loom_mutant="<name>"` added to `RUSTFLAGS`):
+//! - `audio_seq_before_payload` (test 1: sequence stored before payload)
+//! - `audio_stop_no_reread` (test 2.1: control stops without re-reading state)
+//! - `audio_stop_deadline_no_cas` (test 2.2: control stops at deadline without CAS)
+//! - `audio_io_plain_quiesced` (test 2.3: IO plain-stores Quiesced)
+//! - `audio_io_drains_after_quiesced` (test 2.4: IO drains after Quiesced)
+//! - `audio_stop_no_fence_after_stopped` (test 2.5: fence after Stopped CAS removed)
+//! - `audio_producer_no_fence` (test 2.6: producer's fence removed)
+//! - `audio_wanted_ring_only` (test 2: start check reads only the ring)
+//! - `audio_quiesced_always_stops` (test 2: wake on Quiesced always stops)
+//! - `audio_start_plain_running` (test 2 drop.1: plain Running store after start)
+//! - `audio_stop_plain_stopped` (test 2 drop.2: plain Stopped store after stop)
+//! - `audio_loops_separate_count` (test 8: separate count zeroed by stop_loops)
+
+#![cfg(loom)]
+
+#[allow(dead_code)]
+#[path = "../src/sync.rs"]
+mod sync;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/ring.rs"]
+mod ring;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/state.rs"]
+mod state;
+
+use std::sync::Arc as StdArc;
+use std::sync::atomic::{
+    AtomicBool as StdAtomicBool, AtomicUsize as StdAtomicUsize, Ordering as StdOrdering,
+};
+
+use kui_types::sound::Source;
+use loom::sync::Arc;
+use loom::sync::atomic::{AtomicBool, Ordering};
+use loom::thread;
+
+use crate::ring::{Command, Ring};
+use crate::state::{ControlStep, IoAction, Protocol, RunState, Sent, StopOutcome};
+
+fn alert_cmd(tag: u16) -> Command {
+    Command::play(0, 0x1000, tag, 0, false, Source::App)
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Two producers, one consumer; no lost/duplicated command; full refuses
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_ring_two_producers_one_consumer() {
+    let saw_full = StdArc::new(StdAtomicBool::new(false));
+    let saw_full_m = StdArc::clone(&saw_full);
+
+    loom::model(move || {
+        let ring = Arc::new(Ring::new(2));
+
+        let r1 = Arc::clone(&ring);
+        let sf1 = StdArc::clone(&saw_full_m);
+        let p1 = thread::spawn(move || {
+            let mut accepted = Vec::new();
+            for tag in [1_u16, 2] {
+                if r1.push(alert_cmd(tag)).is_ok() {
+                    accepted.push(tag);
+                } else {
+                    sf1.store(true, StdOrdering::Relaxed);
+                }
+            }
+            accepted
+        });
+
+        let r2 = Arc::clone(&ring);
+        let sf2 = StdArc::clone(&saw_full_m);
+        let p2 = thread::spawn(move || {
+            let mut accepted = Vec::new();
+            for tag in [3_u16, 4] {
+                if r2.push(alert_cmd(tag)).is_ok() {
+                    accepted.push(tag);
+                } else {
+                    sf2.store(true, StdOrdering::Relaxed);
+                }
+            }
+            accepted
+        });
+
+        let mut popped = Vec::new();
+        for _ in 0..4 {
+            if let Some(cmd) = ring.pop() {
+                assert_eq!(cmd.bank_addr, 0x1000);
+                popped.push(cmd.slot);
+            }
+            thread::yield_now();
+        }
+
+        let mut expected = p1.join().expect("p1");
+        expected.extend(p2.join().expect("p2"));
+
+        while let Some(cmd) = ring.pop() {
+            assert_eq!(cmd.bank_addr, 0x1000);
+            popped.push(cmd.slot);
+        }
+
+        expected.sort_unstable();
+        popped.sort_unstable();
+        assert_eq!(
+            popped, expected,
+            "every accepted command popped exactly once"
+        );
+        assert!(ring.pop().is_none(), "ring must be empty after final drain");
+    });
+
+    assert!(
+        saw_full.load(StdOrdering::Relaxed),
+        "control: ring full branch must be reached"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 2a: Three-thread stop (producer, IO, control) — never strands an alert
+//          and never clears a placed voice (covers broken copies 1..6 + Quiesced)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn loom_three_thread_stop_never_strands_alert_or_clears_voice() {
+    let saw_io_reclaim = StdArc::new(StdAtomicBool::new(false));
+    let saw_quiesced_abandon = StdArc::new(StdAtomicBool::new(false));
+    let saw_stopped_restart = StdArc::new(StdAtomicBool::new(false));
+    let saw_deadline_abort = StdArc::new(StdAtomicBool::new(false));
+
+    let m_reclaim = StdArc::clone(&saw_io_reclaim);
+    let m_abandon = StdArc::clone(&saw_quiesced_abandon);
+    let m_restart = StdArc::clone(&saw_stopped_restart);
+    let m_deadline = StdArc::clone(&saw_deadline_abort);
+
+    loom::model(move || {
+        let proto = Arc::new(Protocol::new(4, RunState::Running));
+        let unit_on = Arc::new(AtomicBool::new(true));
+        let voice_live = Arc::new(AtomicBool::new(false));
+        let alert_played = Arc::new(AtomicBool::new(false));
+        // Tracks whether producer unparked after reading `!= Running`.
+        let producer_woke = Arc::new(AtomicBool::new(false));
+        let producer_read_quiesced = Arc::new(AtomicBool::new(false));
+
+        // Thread 1: Producer pushes one alert.
+        let p_proto = Arc::clone(&proto);
+        let p_woke = Arc::clone(&producer_woke);
+        let p_q = Arc::clone(&producer_read_quiesced);
+        let producer = thread::spawn(move || {
+            let st = p_proto.load_state();
+            assert!(!matches!(st, RunState::NoOutput | RunState::Closed));
+            assert!(p_proto.ring.push(alert_cmd(42)).is_ok());
+            if !cfg!(loom_mutant = "audio_producer_no_fence") {
+                loom::sync::atomic::fence(Ordering::SeqCst);
+            }
+            let post = p_proto.load_state();
+            if post == RunState::Quiesced {
+                p_q.store(true, Ordering::Release);
+            }
+            if post != RunState::Running {
+                p_woke.store(true, Ordering::Release);
+            }
+        });
+
+        // Thread 2: IO callback runs once while unit is on.
+        let io_proto = Arc::clone(&proto);
+        let io_unit = Arc::clone(&unit_on);
+        let io_voice = Arc::clone(&voice_live);
+        let io_played = Arc::clone(&alert_played);
+        let io_reclaim = StdArc::clone(&m_reclaim);
+        let io = thread::spawn(move || {
+            let was_stopping = io_proto.load_state() == RunState::Stopping;
+            match io_proto.io_enter_callback(false) {
+                IoAction::DrainAndMix => {
+                    if was_stopping && io_proto.load_state() == RunState::Running {
+                        io_reclaim.store(true, StdOrdering::Relaxed);
+                    }
+                    if let Some(cmd) = io_proto.ring.pop() {
+                        assert_eq!(cmd.slot, 42);
+                        io_voice.store(true, Ordering::Release);
+                        thread::yield_now();
+                        assert!(
+                            io_unit.load(Ordering::Acquire),
+                            "unit was stopped while a placed voice was live!"
+                        );
+                        io_played.store(true, Ordering::Release);
+                        io_voice.store(false, Ordering::Release);
+                    }
+                }
+                IoAction::Silence | IoAction::MixOnlyClosed => {}
+            }
+        });
+
+        // Thread 3: Control thread executes the idle-stop handshake.
+        let mut started = true;
+        assert_eq!(proto.control_begin_stop(), ControlStep::Ok);
+
+        // First poll (before deadline, e.g. woken by producer or timer).
+        let stop_fn = || {
+            assert!(
+                !voice_live.load(Ordering::Acquire),
+                "control stopped unit while IO had a placed voice!"
+            );
+            unit_on.store(false, Ordering::Release);
+        };
+        let mut saw_q_before_poll = proto.load_state() == RunState::Quiesced;
+        let mut outcome = proto.control_poll_stopping(false, &mut started, stop_fn);
+        if outcome == StopOutcome::WaitMore {
+            thread::yield_now();
+            let pre = proto.load_state();
+            let was_stopping = pre == RunState::Stopping;
+            saw_q_before_poll = pre == RunState::Quiesced;
+            outcome = proto.control_poll_stopping(true, &mut started, stop_fn);
+            if was_stopping && outcome == StopOutcome::Aborted {
+                m_deadline.store(true, StdOrdering::Relaxed);
+            }
+        }
+        if saw_q_before_poll
+            && outcome == StopOutcome::Aborted
+            && proto.stats.stops.load(Ordering::Relaxed) == 0
+        {
+            m_abandon.store(true, StdOrdering::Relaxed);
+        }
+        if outcome == StopOutcome::RestartWanted {
+            m_restart.store(true, StdOrdering::Relaxed);
+            assert_eq!(
+                proto.control_start(&mut started, || {
+                    unit_on.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                ControlStep::Ok
+            );
+        }
+
+        producer.join().expect("producer");
+        io.join().expect("io");
+
+        // Post-Stopped Dekker invariant (broken copy 5: fence after Stopped CAS
+        // removed): if control concluded `Stopped` (!wanted after Stopped), the
+        // producer cannot have observed `Quiesced` after its fence (any push
+        // before Stopped must be seen as `RestartWanted`, or else see `Stopped`).
+        if outcome == StopOutcome::Stopped {
+            assert!(
+                !producer_read_quiesced.load(Ordering::Acquire),
+                "post-Stopped start check missed a command whose producer read Quiesced!"
+            );
+        }
+
+        // If control ended in `Stopped` and producer saw `Stopped` (unparked),
+        // control wakes and restarts the unit.
+        if outcome == StopOutcome::Stopped
+            && producer_woke.load(Ordering::Acquire)
+            && proto.wanted()
+        {
+            assert_eq!(
+                proto.control_start(&mut started, || {
+                    unit_on.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                ControlStep::Ok
+            );
+        }
+
+        // Global liveness invariant: either IO already played the alert, or the
+        // unit is Running (never Stopped/Quiesced) with the alert still in the
+        // ring for the next callback.
+        if !alert_played.load(Ordering::Acquire) {
+            assert!(
+                unit_on.load(Ordering::Acquire),
+                "alert stranded on a stopped unit!"
+            );
+            assert_eq!(
+                proto.load_state(),
+                RunState::Running,
+                "unplayed alert left state {:?} instead of Running",
+                proto.load_state()
+            );
+            let popped = proto.ring.pop();
+            assert_eq!(
+                popped.map(|c| c.slot),
+                Some(42),
+                "unplayed alert vanished from ring"
+            );
+        }
+    });
+
+    assert!(
+        saw_io_reclaim.load(StdOrdering::Relaxed),
+        "control: IO Stopping -> Running reclaim interleaving not reached"
+    );
+    assert!(
+        saw_quiesced_abandon.load(StdOrdering::Relaxed),
+        "control: Quiesced -> Running abandon interleaving not reached"
+    );
+    assert!(
+        saw_deadline_abort.load(StdOrdering::Relaxed),
+        "control: deadline Stopping -> Running abort interleaving not reached"
+    );
+    let _ = saw_stopped_restart.load(StdOrdering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Test 2b: `visible()` racing the stop (with a live app loop)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_visible_racing_stop_never_leaves_wanted_stopped() {
+    loom::model(|| {
+        let proto = Arc::new(Protocol::new(4, RunState::Running));
+        // Claim an app loop slot (loop is live, currently parked because mask == 0).
+        let _id = proto.claim_app_loop_slot().expect("loop slot");
+        let woken = Arc::new(AtomicBool::new(false));
+
+        let v_proto = Arc::clone(&proto);
+        let v_woken = Arc::clone(&woken);
+        let ui = thread::spawn(move || {
+            v_proto.resume_at_ns.store(1234, Ordering::Release);
+            let prev = v_proto.visible_mask.0.fetch_or(1, Ordering::AcqRel);
+            if prev == 0 {
+                loom::sync::atomic::fence(Ordering::SeqCst);
+                if v_proto.any_app_loop_live() && v_proto.load_state() != RunState::Running {
+                    v_woken.store(true, Ordering::Release);
+                }
+            }
+        });
+
+        let io_proto = Arc::clone(&proto);
+        let io = thread::spawn(move || {
+            let _ = io_proto.io_enter_callback(false);
+        });
+
+        let mut started = true;
+        assert_eq!(proto.control_begin_stop(), ControlStep::Ok);
+        let mut out = proto.control_poll_stopping(false, &mut started, || {});
+        if out == StopOutcome::WaitMore {
+            thread::yield_now();
+            out = proto.control_poll_stopping(true, &mut started, || {});
+        }
+        if out == StopOutcome::RestartWanted {
+            assert_eq!(
+                proto.control_start(&mut started, || Ok(())),
+                ControlStep::Ok
+            );
+        }
+
+        ui.join().expect("ui");
+        io.join().expect("io");
+
+        if out == StopOutcome::Stopped && woken.load(Ordering::Acquire) && proto.wanted() {
+            assert_eq!(
+                proto.control_start(&mut started, || Ok(())),
+                ControlStep::Ok
+            );
+        }
+
+        assert_eq!(
+            proto.load_state(),
+            RunState::Running,
+            "visible() with live loop must end Running"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Test 2c: `hold_warm(true)` racing the stop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_hold_warm_racing_stop_never_leaves_wanted_stopped() {
+    loom::model(|| {
+        let proto = Arc::new(Protocol::new(4, RunState::Running));
+        let woken = Arc::new(AtomicBool::new(false));
+
+        let w_proto = Arc::clone(&proto);
+        let w_woken = Arc::clone(&woken);
+        let app = thread::spawn(move || {
+            w_proto.hold_warm.0.store(true, Ordering::Release);
+            loom::sync::atomic::fence(Ordering::SeqCst);
+            if w_proto.load_state() != RunState::Running {
+                w_woken.store(true, Ordering::Release);
+            }
+        });
+
+        let io_proto = Arc::clone(&proto);
+        let io = thread::spawn(move || {
+            let _ = io_proto.io_enter_callback(false);
+        });
+
+        let mut started = true;
+        assert_eq!(proto.control_begin_stop(), ControlStep::Ok);
+        let mut out = proto.control_poll_stopping(false, &mut started, || {});
+        if out == StopOutcome::WaitMore {
+            thread::yield_now();
+            out = proto.control_poll_stopping(true, &mut started, || {});
+        }
+        if out == StopOutcome::RestartWanted {
+            assert_eq!(
+                proto.control_start(&mut started, || Ok(())),
+                ControlStep::Ok
+            );
+        }
+
+        app.join().expect("app");
+        io.join().expect("io");
+
+        if out == StopOutcome::Stopped && woken.load(Ordering::Acquire) && proto.wanted() {
+            assert_eq!(
+                proto.control_start(&mut started, || Ok(())),
+                ControlStep::Ok
+            );
+        }
+
+        assert_eq!(
+            proto.load_state(),
+            RunState::Running,
+            "hold_warm(true) must end Running"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Test 2d: Drop racing start and stop (covers drop broken copies 1 & 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_drop_racing_cold_start_ends_closed() {
+    loom::model(|| {
+        let proto = Arc::new(Protocol::new(4, RunState::Stopped));
+        let unit_on = Arc::new(AtomicBool::new(false));
+
+        // Control thread performing a cold start.
+        let c_proto = Arc::clone(&proto);
+        let c_unit = Arc::clone(&unit_on);
+        let ctrl = thread::spawn(move || {
+            let mut started = false;
+            let step = c_proto.control_start(&mut started, || {
+                c_unit.store(true, Ordering::Release);
+                thread::yield_now();
+                Ok(())
+            });
+            if step != ControlStep::Drop {
+                // At most one producer wake before drop's wake.
+                for _ in 0..2 {
+                    if c_proto.load_state() == RunState::Closed {
+                        break;
+                    }
+                    thread::park();
+                }
+            }
+            if step == ControlStep::Drop || c_proto.load_state() == RunState::Closed {
+                c_proto.control_drop_path(&mut started, |was_started| {
+                    if was_started {
+                        c_unit.store(false, Ordering::Release);
+                    }
+                });
+            }
+        });
+        proto.register_control_thread(ctrl.thread().clone());
+
+        // Producer running concurrently.
+        let p_proto = Arc::clone(&proto);
+        let prod = thread::spawn(move || {
+            let res = p_proto.push_command(alert_cmd(7));
+            assert!(matches!(res, Sent::Queued | Sent::NoOutput));
+        });
+
+        // Dropping thread writes Closed, unparks and joins control.
+        proto.drop_close();
+        ctrl.join().expect("control join must return");
+        prod.join().expect("producer");
+
+        assert_eq!(
+            proto.load_state(),
+            RunState::Closed,
+            "plain Running store must not overwrite Closed"
+        );
+        assert!(
+            !unit_on.load(Ordering::Acquire),
+            "started unit must be stopped on drop"
+        );
+        assert_eq!(
+            proto.push_command(alert_cmd(8)),
+            Sent::NoOutput,
+            "post-Closed push must answer NoOutput"
+        );
+    });
+}
+
+#[test]
+fn loom_drop_racing_quiesced_stop_and_deadline_ends_closed() {
+    for &at_deadline in &[false, true] {
+        loom::model(move || {
+            let initial = if at_deadline {
+                RunState::Stopping
+            } else {
+                RunState::Quiesced
+            };
+            let proto = Arc::new(Protocol::new(4, initial));
+            let unit_on = Arc::new(AtomicBool::new(true));
+
+            let c_proto = Arc::clone(&proto);
+            let c_unit = Arc::clone(&unit_on);
+            let ctrl = thread::spawn(move || {
+                let mut started = true;
+                let out = c_proto.control_poll_stopping(at_deadline, &mut started, || {
+                    c_unit.store(false, Ordering::Release);
+                    thread::yield_now();
+                });
+                if out != StopOutcome::Drop {
+                    // At most one producer wake before drop's wake.
+                    for _ in 0..2 {
+                        if c_proto.load_state() == RunState::Closed {
+                            break;
+                        }
+                        thread::park();
+                    }
+                }
+                if out == StopOutcome::Drop || c_proto.load_state() == RunState::Closed {
+                    c_proto.control_drop_path(&mut started, |was_started| {
+                        if was_started {
+                            c_unit.store(false, Ordering::Release);
+                        }
+                    });
+                }
+            });
+            proto.register_control_thread(ctrl.thread().clone());
+
+            let p_proto = Arc::clone(&proto);
+            let prod = thread::spawn(move || {
+                let res = p_proto.push_command(alert_cmd(9));
+                assert!(matches!(res, Sent::Queued | Sent::NoOutput));
+            });
+
+            proto.drop_close();
+            ctrl.join().expect("control join must return");
+            prod.join().expect("producer");
+
+            assert_eq!(
+                proto.load_state(),
+                RunState::Closed,
+                "plain Stopped store or deadline CAS must not overwrite Closed"
+            );
+            assert!(!unit_on.load(Ordering::Acquire));
+            assert_eq!(proto.push_command(alert_cmd(10)), Sent::NoOutput);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 8 (loom): `stop_loops(Scope::App)` races `start_loop` and `stop_loop`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_stop_loops_races_start_loop_and_stop_loop() {
+    let saw_surviving_loop = StdArc::new(StdAtomicUsize::new(0));
+    let m_surviving = StdArc::clone(&saw_surviving_loop);
+
+    loom::model(move || {
+        let proto = Arc::new(Protocol::new(4, RunState::Running));
+        let pre_id = proto.claim_app_loop_slot().expect("pre-started loop");
+
+        let p1 = Arc::clone(&proto);
+        let t_start = thread::spawn(move || p1.claim_app_loop_slot());
+
+        let p2 = Arc::clone(&proto);
+        let t_stop_one = thread::spawn(move || {
+            p2.release_app_loop_slot(pre_id);
+        });
+
+        let p3 = Arc::clone(&proto);
+        let t_stop_all = thread::spawn(move || {
+            p3.stop_all_app_loops();
+        });
+
+        let new_id = t_start.join().expect("start").expect("slot must be free");
+        t_stop_one.join().expect("stop_one");
+        t_stop_all.join().expect("stop_all");
+
+        // Count actual live bits across the 4 slots.
+        let mut live_bits = 0usize;
+        for slot in &proto.app_loops {
+            if (slot.load(Ordering::Acquire) & 1) != 0 {
+                live_bits += 1;
+            }
+        }
+        assert_eq!(
+            proto.any_app_loop_live(),
+            live_bits > 0,
+            "any_app_loop_live() must match actual live slot bits (live_bits={live_bits})"
+        );
+        // `pre_id` was definitely stopped by `t_stop_one` (or `t_stop_all`).
+        assert!(!proto.is_loop_live(pre_id));
+        if proto.is_loop_live(new_id) {
+            m_surviving.fetch_add(1, StdOrdering::Relaxed);
+            assert!(
+                proto.any_app_loop_live(),
+                "a surviving loop after stop_loops must report any_app_loop_live() == true"
+            );
+        }
+    });
+
+    assert!(
+        saw_surviving_loop.load(StdOrdering::Relaxed) > 0,
+        "control: interleaving where start_loop lands after stop_loops must be explored"
+    );
+}
