@@ -31,6 +31,12 @@
 //! - `core/oneshot_hidden_64`, the timing check's row of the same name
 //!   (`kui_core::ab::HiddenOneshotLoad`, F-627): 64 live one-shots under a
 //!   hidden pane beside one visible sibling whose `Props` runs every frame.
+//! - `core/loop_scroll_outside`, `core/loop_move_outside` and
+//!   `core/loop_toggle`, the timing check's rows of those names
+//!   (`kui_core::ab::LoopOutsideLoad`, F-631): 128 loops beside a scrolled
+//!   port or a moved group, or the last of them cancelled and registered
+//!   again by turns. A loop's count upkeep writes within the reserve, so
+//!   each allocates nothing.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
@@ -44,7 +50,8 @@ use std::time::Duration;
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use kui_core::ab::{
-    FocusTabsLoad, HiddenOneshotLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad,
+    FocusTabsLoad, HiddenOneshotLoad, LoopOutsideKind, LoopOutsideLoad, PaintKind, PaintLoad,
+    PaintWakeKind, PaintWakeLoad, TextLoad,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
@@ -125,6 +132,13 @@ fn core_alloc(c: &mut Criterion) {
     );
     focus_tabs_row(&mut group);
     hidden_oneshot_row(&mut group);
+    for (id, kind) in [
+        ("loop_scroll_outside", LoopOutsideKind::Scroll),
+        ("loop_move_outside", LoopOutsideKind::Move),
+        ("loop_toggle", LoopOutsideKind::Toggle),
+    ] {
+        loop_row(&mut group, id, kind);
+    }
     group.finish();
 }
 
@@ -229,6 +243,33 @@ fn hidden_oneshot_row(group: &mut BenchmarkGroup<'_, WallTime>) {
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line("core/oneshot_hidden_64", &totals)
+                );
+                empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
+            }
+        };
+        b.iter(|| {
+            *k += 1;
+            black_box(load.frame(*k))
+        });
+    });
+}
+
+/// The loop row `core/<id>`, `kind`'s window (F-631): its counts over
+/// [`SAMPLE_FRAMES`] frames after [`WAKE_WARMUP`], then one frame timed.
+fn loop_row(group: &mut BenchmarkGroup<'_, WallTime>, id: &str, kind: LoopOutsideKind) {
+    let name = format!("core/{id}");
+    let mut loops: Option<(LoopOutsideLoad, u64)> = None;
+    group.bench_function(id, move |b| {
+        let (load, k) = match &mut loops {
+            Some(load) => load,
+            empty => {
+                let mut load = LoopOutsideLoad::new(kind);
+                let totals = sample(WAKE_WARMUP, |k| {
+                    black_box(load.frame(k));
+                });
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line(&name, &totals)
                 );
                 empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
             }

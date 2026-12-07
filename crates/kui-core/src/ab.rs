@@ -20,7 +20,7 @@ use kui_records::{
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_types::Color;
 
-use crate::anim::{Activity, Curve};
+use crate::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{Button, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text};
@@ -3202,6 +3202,233 @@ impl Default for HiddenOneshotLoad {
     }
 }
 
+/// The loops of a [`LoopOutsideLoad`], outside what its frames change.
+pub const LOOP_NODES: usize = 128;
+
+/// What a [`LoopOutsideLoad`]'s frame changes beside its loops (F-631).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopOutsideKind {
+    /// `core/loop_scroll_outside`: a port scrolled a point a frame over 64
+    /// plain tiles, beside [`LOOP_NODES`] loops outside it: each scroll
+    /// owes the loops' visibility sync.
+    Scroll,
+    /// `core/loop_move_outside`: a group of 64 plain tiles its parent
+    /// moves a point a frame, beside [`LOOP_NODES`] loops outside it: each
+    /// move owes the loops' visibility sync.
+    Move,
+    /// `core/loop_toggle`: the last of [`LOOP_NODES`] loops, cancelled and
+    /// registered again by turns: a registration's upkeep, and the whole
+    /// visibility sync it owes.
+    Toggle,
+}
+
+/// A loop of a [`LoopOutsideLoad`]: a fixed rect whose Props reads its
+/// loop.
+struct LoopTile;
+
+impl Body for LoopTile {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(40.0, 12.0)
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        std::hint::black_box(cx.loop_value(0));
+    }
+}
+
+/// The loops' spec: a triangle over an hour, in half steps, so a loop
+/// draws once and then waits for its next step past every measured frame.
+fn loop_spec() -> LoopSpec {
+    LoopSpec::new(
+        LoopWave::Triangle { from: 0.0, to: 1.0 },
+        std::time::Duration::from_hours(1),
+        PerceptualQuantum::Custom(0.5),
+    )
+}
+
+/// The node a [`LoopOutsideLoad`]'s frame changes.
+#[derive(Debug, Clone, Copy)]
+enum LoopDriven {
+    /// [`LoopOutsideKind::Scroll`]'s port.
+    Port(NodeId),
+    /// [`LoopOutsideKind::Move`]'s group's parent.
+    Shift(NodeId),
+    /// [`LoopOutsideKind::Toggle`]'s loop.
+    Loop(NodeId),
+}
+
+/// `core/loop_scroll_outside`'s, `core/loop_move_outside`'s and
+/// `core/loop_toggle`'s window and frame (F-631).
+///
+/// A window of the default config at the owner's panel's size and scale,
+/// with [`LOOP_NODES`] looping animations registered on tiles two groups
+/// below the root, all in view and drawn in the first (FULL) frame, whose
+/// frames are sampled a refresh apart. A loop's next step is past every
+/// measured frame, so a warm frame runs no loop's Props.
+pub struct LoopOutsideLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    start: Instant,
+    driven: LoopDriven,
+}
+
+impl LoopOutsideLoad {
+    /// The window and its first frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the nodes fit the default window.
+    #[must_use]
+    pub fn new(kind: LoopOutsideKind) -> Self {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(3024, 1964, 2.0);
+        let start = Instant::now();
+        let driven = Self::mount(&mut phases.lease(), kind, start);
+        let mut delta = FrameDelta::new();
+        phases.frame_sampled(true, start, &mut delta);
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            start,
+            driven,
+        }
+    }
+
+    /// Mount `kind`'s tree and register its loops anchored at `start`;
+    /// returns the node its frames change.
+    fn mount(lease: &mut Lease<'_>, kind: LoopOutsideKind, start: Instant) -> LoopDriven {
+        let root = lease.root();
+        let tile = MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        });
+        let plain = |lease: &mut Lease<'_>, parent: NodeId| {
+            for _ in 0..WAKE_SCROLLED {
+                let ask = TileAsk::Nothing;
+                lease
+                    .mount(Some(parent), At::End, tile, WakeTile { ask })
+                    .expect("the tiles fit the window");
+            }
+        };
+        let driven = match kind {
+            LoopOutsideKind::Scroll => {
+                let spec = MountSpec {
+                    rows: 1,
+                    ..MountSpec::new(NodeKind::new(2))
+                        .segment(SegmentSpec {
+                            overlay: false,
+                            root: true,
+                        })
+                        .child_row(0)
+                };
+                let port = lease
+                    .mount(Some(root), At::End, spec, WakePort { y: 0.0 })
+                    .expect("the port fits the window");
+                plain(lease, port);
+                Some(LoopDriven::Port(port))
+            }
+            LoopOutsideKind::Move => {
+                let shift = lease
+                    .mount(
+                        Some(root),
+                        At::End,
+                        MountSpec::new(NodeKind::new(6)),
+                        WakeShift { x: 0.0 },
+                    )
+                    .expect("the shift fits the window");
+                let group = lease
+                    .mount(
+                        Some(shift),
+                        At::End,
+                        MountSpec::new(NodeKind::new(7)),
+                        WakeGroup,
+                    )
+                    .expect("the group fits the window");
+                plain(lease, group);
+                Some(LoopDriven::Shift(shift))
+            }
+            LoopOutsideKind::Toggle => None,
+        };
+        let mut group = root;
+        for _ in 0..2 {
+            group = lease
+                .mount(
+                    Some(group),
+                    At::End,
+                    MountSpec::new(NodeKind::new(7)),
+                    WakeGroup,
+                )
+                .expect("the group fits the window");
+        }
+        let mut last = root;
+        for _ in 0..LOOP_NODES {
+            last = lease
+                .mount(
+                    Some(group),
+                    At::End,
+                    MountSpec::new(NodeKind::new(8)),
+                    LoopTile,
+                )
+                .expect("the loops fit the window");
+            assert!(lease.register_loop(last, 0, start, loop_spec()));
+        }
+        driven.unwrap_or(LoopDriven::Loop(last))
+    }
+
+    /// Frame `k`, sampled `k + 1` refreshes after the first; returns the
+    /// prop rows it wrote, plus one when it showed something. The scroll
+    /// row's port moves a point, back and forth over 64; the move row's
+    /// group a point, back and forth over 1; the toggle row's loop is
+    /// cancelled on even frames and registered again on odd ones.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        {
+            let mut lease = self.phases.lease();
+            match self.driven {
+                LoopDriven::Port(port) => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let y = (k % 128).abs_diff(64) as f32;
+                    if let Some(body) = lease.body_mut::<WakePort>(port) {
+                        body.y = y;
+                    }
+                    lease.dirty(port, LaneBits::from_bits(1 << PROPS));
+                }
+                LoopDriven::Shift(shift) => {
+                    if let Some(body) = lease.body_mut::<WakeShift>(shift) {
+                        body.x = if k.is_multiple_of(2) { 1.0 } else { 0.0 };
+                    }
+                    lease.dirty(shift, LaneBits::from_bits(1 << PLACE));
+                }
+                LoopDriven::Loop(looper) => {
+                    if k.is_multiple_of(2) {
+                        lease.cancel_animation(looper, 0);
+                    } else {
+                        lease.register_loop(looper, 0, self.start, loop_spec());
+                    }
+                }
+            }
+        }
+        let at = self.start + std::time::Duration::from_nanos((k + 1) * WAKE_PERIOD_NS);
+        let frame = self.phases.frame_sampled(false, at, &mut self.delta);
+        let written = self.delta.rows().len() as u64 + u64::from(frame.shown);
+        self.delta.reset();
+        written
+    }
+
+    /// The window's phases.
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
+    }
+
+    /// The window's lane visits so far.
+    #[must_use]
+    pub const fn visits(&self) -> Visits {
+        self.phases.visits()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, OnceLock};
@@ -3211,10 +3438,11 @@ mod tests {
     use super::{
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
         EQUAL, FocusLoad, FocusTabsLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS,
-        HiddenOneshotLoad, HitLoad, LABELS, LayoutLoad, LayoutStep, NOTE_EVERY,
-        PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad,
-        PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad,
-        TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED, grid_lines, resize_width, strip_quads,
+        HiddenOneshotLoad, HitLoad, LABELS, LOOP_NODES, LayoutLoad, LayoutStep, LoopOutsideKind,
+        LoopOutsideLoad, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind,
+        PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad,
+        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED,
+        grid_lines, resize_width, strip_quads,
     };
     use crate::node::NodeId;
     use crate::phase::{MEASURE, PAINT, PLACE, PROPS};
@@ -3962,5 +4190,71 @@ mod tests {
             "1 ticker prop row written + 1 frame shown per frame (0 hidden row writes)"
         );
         assert_eq!(load.phases().active_animations(), HIDDEN_ONESHOTS);
+    }
+
+    /// `core/loop_scroll_outside`'s and `core/loop_move_outside`'s counts
+    /// per frame, warm: the port's Props scrolls it, or the shift's Place
+    /// moves the group, and no loop's Props runs (each waits for its next
+    /// step, an hour's eighth out); the 128 loops stay registered (F-631).
+    #[test]
+    fn loop_outside_loads_change_what_they_claim_and_run_no_loop() {
+        let frames = 60;
+        for (kind, lanes) in [
+            (LoopOutsideKind::Scroll, (0, 0, frames, 0)),
+            (LoopOutsideKind::Move, (0, frames, 0, 0)),
+        ] {
+            let mut load = LoopOutsideLoad::new(kind);
+            assert_eq!(load.phases().active_animations(), LOOP_NODES, "{kind:?}");
+            load.frame(0);
+            let before = load.visits();
+            let mut written = 0;
+            for k in 1..=frames {
+                written += load.frame(k);
+            }
+            let visits = load.visits().since(before);
+            assert_eq!(
+                (
+                    visits.lane(MEASURE),
+                    visits.lane(PLACE),
+                    visits.lane(PROPS),
+                    visits.lane(PAINT)
+                ),
+                lanes,
+                "{kind:?}: {visits:?}"
+            );
+            if kind == LoopOutsideKind::Scroll {
+                assert_eq!(written, 2 * frames, "the scroll shows its row");
+            }
+            assert_eq!(load.phases().active_animations(), LOOP_NODES, "{kind:?}");
+        }
+    }
+
+    /// `core/loop_toggle`'s counts, warm: an even frame cancels the last
+    /// loop and runs nothing; an odd one registers it again, and its Props
+    /// runs once for the loop's first draw (F-631).
+    #[test]
+    fn loop_toggle_load_cancels_and_registers_by_turns() {
+        let mut load = LoopOutsideLoad::new(LoopOutsideKind::Toggle);
+        assert_eq!(load.phases().active_animations(), LOOP_NODES);
+        load.frame(0);
+        load.frame(1);
+        for k in 2..=61 {
+            let before = load.visits();
+            load.frame(k);
+            let visits = load.visits().since(before);
+            let odd = u64::from(!k.is_multiple_of(2));
+            assert_eq!(
+                (
+                    visits.lane(MEASURE),
+                    visits.lane(PLACE),
+                    visits.lane(PROPS),
+                    visits.lane(PAINT)
+                ),
+                (0, 0, odd, 0),
+                "frame {k}: {visits:?}"
+            );
+            let live = LOOP_NODES - usize::from(k.is_multiple_of(2));
+            assert_eq!(load.phases().active_animations(), live, "frame {k}");
+        }
     }
 }
