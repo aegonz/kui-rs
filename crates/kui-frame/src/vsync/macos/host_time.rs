@@ -1,13 +1,22 @@
-//! Host time to `Instant` conversion.
+//! Host time to `Instant` conversion (macOS uptime clock domain).
 //!
-//! Display-link timestamps are host time in seconds (`CADisplayLink`'s
-//! `timestamp` and `targetTimestamp`); audio clock seams (e.g. CoreAudio
-//! `AudioTimeStamp.mHostTime`) report `mach_absolute_time` ticks in the
-//! same clock domain and convert via [`mach_ticks_to_host_ns`]. On macOS
-//! `Instant` counts the same ticks but is opaque, so a [`HostClock`] pairs
-//! one `Instant` with one host-time reading and converts by difference. The
-//! pair is resampled every [`HostClock::RESAMPLE_AFTER`] to bound drift
-//! (docs/perf/2026-09-v0-presented-time-spike.md, "Clock domain").
+//! All three macOS timing surfaces share one underlying monotonic uptime clock
+//! (`mach_absolute_time` ticks, skipping system sleep):
+//! - Display-link timestamps (`CADisplayLink`'s `timestamp` and
+//!   `targetTimestamp` / `CACurrentMediaTime`) report host time in seconds.
+//! - CoreAudio (`AudioTimeStamp.mHostTime`) and direct `mach_absolute_time()`
+//!   reads report raw ticks, converted to host nanoseconds by [`ticks_to_ns`]
+//!   with the timebase from [`mach_timebase`] (or [`mach_ticks_to_host_ns`]
+//!   off realtime threads).
+//! - Rust's `std::time::Instant` on macOS counts the same ticks behind an
+//!   opaque representation, and [`crate::timings::stamp_ns`] measures
+//!   nanoseconds since [`crate::timings::timing_epoch`] in that uptime domain.
+//!
+//! A [`HostClock`] pairs one `Instant` with one host-time reading (bracketed to
+//! [`HostClock::MAX_BRACKET_NS`]) and converts in both directions via
+//! [`HostClock::to_instant`] and [`HostClock::to_host_ns`]. The pair is
+//! resampled every [`HostClock::RESAMPLE_AFTER`] to bound drift
+//! (docs/perf/2026-09-v0-presented-time-spike.md, "Clock domain"; MT-D5 §2.5).
 #![allow(unsafe_code)]
 
 use std::sync::OnceLock;
@@ -43,6 +52,11 @@ impl HostClock {
     /// their midpoint. Up to eight attempts are made, stopping at the first
     /// bracket of at most [`Self::MAX_BRACKET_NS`]; the narrowest one wins.
     pub fn sample() -> Self {
+        Self::sample_with_bracket().0
+    }
+
+    /// Like [`Self::sample`], also returning the winning bracket width in ns.
+    pub fn sample_with_bracket() -> (Self, u64) {
         let (mut best_width, mut best) = Self::bracketed();
         for _ in 1..Self::ATTEMPTS {
             if best_width <= Self::MAX_BRACKET_NS {
@@ -54,7 +68,7 @@ impl HostClock {
                 best = candidate;
             }
         }
-        best
+        (best, best_width)
     }
 
     fn bracketed() -> (u64, Self) {
@@ -75,6 +89,23 @@ impl HostClock {
         } else {
             let back = Duration::from_nanos(self.anchor_host_ns - host_ns);
             self.anchor.checked_sub(back).unwrap_or(self.anchor)
+        }
+    }
+
+    /// The host time (ns) of an `Instant`, the inverse of [`Self::to_instant`].
+    ///
+    /// Used by `kui-audio` at each output start to map
+    /// [`crate::timings::timing_epoch`] into the `mach_absolute_time` host-ns
+    /// domain (`epoch_host_ns = pair.to_host_ns(timing_epoch())`, MT-D5 §2.5).
+    pub fn to_host_ns(self, instant: Instant) -> u64 {
+        if instant >= self.anchor {
+            let ahead = instant.saturating_duration_since(self.anchor);
+            let ahead_ns = u64::try_from(ahead.as_nanos()).unwrap_or(u64::MAX);
+            self.anchor_host_ns.saturating_add(ahead_ns)
+        } else {
+            let behind = self.anchor.saturating_duration_since(instant);
+            let behind_ns = u64::try_from(behind.as_nanos()).unwrap_or(u64::MAX);
+            self.anchor_host_ns.saturating_sub(behind_ns)
         }
     }
 
@@ -105,6 +136,15 @@ pub fn secs_to_host_ns(seconds: f64) -> u64 {
     } else {
         0
     }
+}
+
+/// Returns the cached `(numer, denom)` ratio from `mach_timebase_info`.
+///
+/// Realtime audio callbacks call this once at open and store `(numer, denom)`
+/// so the callback converts ticks via the const [`ticks_to_ns`] without
+/// touching `OnceLock` on the IO thread (MT-D5 §2.5).
+pub fn mach_timebase() -> (u32, u32) {
+    timebase()
 }
 
 /// `mach_absolute_time` ticks (e.g. CoreAudio `AudioTimeStamp.mHostTime`
@@ -244,6 +284,30 @@ mod tests {
         assert!(
             !clock.is_stale_at_host_ns(1),
             "a host time before the pair is not a stale pair"
+        );
+    }
+
+    #[test]
+    fn to_host_ns_inverts_to_instant_forward_and_backward() {
+        let base = Instant::now() + Duration::from_secs(1);
+        let clock = HostClock::from_pair(base, 5_000_000_000);
+        let fwd = base + Duration::from_millis(25);
+        let back = base - Duration::from_millis(12);
+        assert_eq!(clock.to_host_ns(base), 5_000_000_000);
+        assert_eq!(clock.to_host_ns(fwd), 5_025_000_000);
+        assert_eq!(clock.to_host_ns(back), 4_988_000_000);
+        assert_eq!(clock.to_instant(clock.to_host_ns(fwd)), fwd);
+        assert_eq!(clock.to_instant(clock.to_host_ns(back)), back);
+
+        let (numer, denom) = mach_timebase();
+        assert!(numer > 0 && denom > 0);
+        let (sampled, _width) = HostClock::sample_with_bracket();
+        let now = Instant::now();
+        let host_from_instant = sampled.to_host_ns(now);
+        let host_now = host_now_ns();
+        assert!(
+            host_from_instant.abs_diff(host_now) < 5_000_000,
+            "{host_from_instant} vs {host_now}"
         );
     }
 }

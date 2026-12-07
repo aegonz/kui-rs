@@ -265,6 +265,7 @@ fn rate_change_resample_worker_zero_allocations_on_io_thread() {
             b_enter.wait();
             b_release.wait();
         })),
+        scripted_clock: None,
     };
     let cfg = AudioConfig {
         ring: 64,

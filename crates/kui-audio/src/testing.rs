@@ -1,18 +1,27 @@
 //! Deterministic headless test harness (`FakeOutput`) and mixer comparison
 //! hooks (MT-D5 §2.1, §2.5, §5).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kui_frame::timings::stamp_ns;
+
 use crate::core::{AudioCore, RenderResult};
-use crate::state::{ControlStep, DeviceReturnOutcome, RunState, StopOutcome};
+use crate::platform::{
+    FLAG_DEFAULT_DEVICE, FLAG_DEVICE_ALIVE, FLAG_RATE_CHANGED, FLAG_SERVICE_RESTARTED, HalBackend,
+    HalClient, ListenerSignals,
+};
+use crate::state::{ControlStep, DeviceReturnOutcome, OutputLatency, RunState, StopOutcome};
 use crate::{Audio, AudioBackend, AudioConfig, AudioError, DeviceEvent, Shared};
 
 #[cfg(target_arch = "aarch64")]
 pub use crate::mixer::{clamp_neon, mix_add_neon, mix_add_ramp_neon};
 pub use crate::mixer::{clamp_scalar, mix_add_ramp_scalar, mix_add_scalar};
+#[cfg(target_os = "macos")]
+pub use crate::platform::macos::{MacosTimingSnapshot, StopBarrierReport};
+pub use crate::platform::{UiSoundPref, interpret_ui_sound_pref};
 
 /// Configuration for [`FakeOutput`].
 pub struct FakeOutputConfig {
@@ -28,6 +37,9 @@ pub struct FakeOutputConfig {
     /// Optional hook invoked on the rate-change resample worker thread before
     /// resampling finishes (for deterministic concurrency tests).
     pub on_resample: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    /// Optional scripted monotonic clock (stamp-domain ns) used by the control
+    /// thread for deterministic stall-restart testing (MT-D5 §5 AU-1c test 11).
+    pub scripted_clock: Option<Arc<AtomicU64>>,
 }
 
 impl Default for FakeOutputConfig {
@@ -38,6 +50,7 @@ impl Default for FakeOutputConfig {
             initial_no_output: false,
             on_start: None,
             on_resample: None,
+            scripted_clock: None,
         }
     }
 }
@@ -144,6 +157,7 @@ struct FakeBackend {
     fake: Arc<FakeShared>,
     on_start: Option<Box<dyn Fn() + Send>>,
     on_resample: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    scripted_clock: Option<Arc<AtomicU64>>,
 }
 
 impl AudioBackend for FakeBackend {
@@ -177,6 +191,12 @@ impl AudioBackend for FakeBackend {
 
     fn on_resample_hook(&self) -> Option<Arc<dyn Fn(u32) + Send + Sync>> {
         self.on_resample.clone()
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.scripted_clock
+            .as_ref()
+            .map_or_else(|| stamp_ns(Instant::now()), |c| c.load(Ordering::Acquire))
     }
 
     fn buffer_period(&self) -> Duration {
@@ -222,6 +242,7 @@ impl FakeOutput {
             fake: Arc::clone(&fake),
             on_start: fake_cfg.on_start,
             on_resample: fake_cfg.on_resample,
+            scripted_clock: fake_cfg.scripted_clock,
         };
         let audio = Audio::open_with_backend(config, initial, Box::new(backend))?;
         let out = Self {
@@ -496,6 +517,24 @@ impl FakeOutput {
         banks.reclaim_retired(&self.shared.protocol);
     }
 
+    /// Simulates a device/rate/alive notification arriving on the control
+    /// thread without changing the current run state or sample rate (for
+    /// verifying stall-restart suppression within 300 ms of a device event).
+    pub fn inject_device_activity(&self) {
+        self.fake
+            .pending_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(DeviceEvent::DeviceActivity);
+        self.shared.protocol.unpark_control();
+    }
+
+    /// Explicitly wakes the control thread (for deterministic scripted-clock
+    /// stall-restart tests).
+    pub fn wake_control(&self) {
+        self.shared.protocol.unpark_control();
+    }
+
     /// Manual control step: simulate device return `NoOutput -> Stopped` (and
     /// start if wanted).
     pub fn manual_device_returned(&self) -> bool {
@@ -504,4 +543,536 @@ impl FakeOutput {
             _ => false,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fake CoreAudio HAL property source (MT-D5 §5 AU-1c tests 5 and 6)
+// ---------------------------------------------------------------------------
+
+/// Scripted hardware device properties for [`FakePropertySource`].
+#[derive(Clone, Copy, Debug)]
+pub struct FakeDeviceSpec {
+    pub id: u32,
+    pub alive: bool,
+    pub sample_rate: u32,
+    pub buffer_frames: u32,
+    pub latency: OutputLatency,
+}
+
+impl Default for FakeDeviceSpec {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            alive: true,
+            sample_rate: 48_000,
+            buffer_frames: 128,
+            latency: OutputLatency {
+                device_ns: 1_000_000,
+                stream_ns: 500_000,
+                unit_ns: 0,
+                safety_offset_ns: 250_000,
+                out_latency_ns: 1_500_000,
+                buffer_frames: 128,
+                sample_rate: 48_000,
+            },
+        }
+    }
+}
+
+struct FakeHalState {
+    default_device: Option<u32>,
+    devices: BTreeMap<u32, FakeDeviceSpec>,
+    ui_sounds_pref: Option<UiSoundPref>,
+    system_listener_regs: usize,
+    device_attaches: BTreeMap<u32, usize>,
+    device_detaches: BTreeMap<u32, usize>,
+    buffer_requests: BTreeMap<u32, usize>,
+    latency_reads: BTreeMap<u32, usize>,
+    sleeping_writes: usize,
+    last_sleeping_allowed: Option<bool>,
+    applied_rates: Vec<u32>,
+}
+
+struct FakeHalShared {
+    state: Mutex<FakeHalState>,
+    signals: ListenerSignals,
+    gate: FakeShared,
+}
+
+struct FakeHal {
+    shared: Arc<FakeHalShared>,
+}
+
+impl HalClient for FakeHal {
+    fn signals(&self) -> &ListenerSignals {
+        &self.shared.signals
+    }
+
+    fn default_output_device(&self) -> Option<u32> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .default_device
+    }
+
+    fn device_is_alive(&self, device: u32) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .devices
+            .get(&device)
+            .is_some_and(|d| d.alive)
+    }
+
+    fn nominal_sample_rate(&self, device: u32) -> Option<u32> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .devices
+            .get(&device)
+            .map(|d| d.sample_rate)
+    }
+
+    fn request_buffer_frames(&mut self, device: u32, wanted: u32) -> u32 {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *st.buffer_requests.entry(device).or_insert(0) += 1;
+        st.devices
+            .get(&device)
+            .map_or(wanted, |d| d.buffer_frames)
+            .max(1)
+    }
+
+    fn read_latency(&self, device: u32, sample_rate: u32, buffer_frames: u32) -> OutputLatency {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *st.latency_reads.entry(device).or_insert(0) += 1;
+        let mut lat = st
+            .devices
+            .get(&device)
+            .map(|d| d.latency)
+            .unwrap_or_default();
+        lat.sample_rate = sample_rate;
+        lat.buffer_frames = buffer_frames;
+        self.shared
+            .gate
+            .out_latency_ns
+            .store(lat.out_latency_ns, Ordering::Release);
+        lat
+    }
+
+    fn register_system_listeners(&mut self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .system_listener_regs += 1;
+    }
+
+    fn attach_device_listeners(&mut self, device: u32) {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *st.device_attaches.entry(device).or_insert(0) += 1;
+    }
+
+    fn detach_device_listeners(&mut self, device: u32) {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *st.device_detaches.entry(device).or_insert(0) += 1;
+    }
+
+    fn set_sleeping_is_allowed(&mut self, allowed: bool) {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.sleeping_writes += 1;
+        st.last_sleeping_allowed = Some(allowed);
+    }
+
+    fn read_ui_sounds(&self) -> bool {
+        let pref = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ui_sounds_pref;
+        interpret_ui_sound_pref(pref)
+    }
+
+    fn apply_stream_format(&mut self, sample_rate: u32) -> Result<(), ()> {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.applied_rates.push(sample_rate);
+        self.shared
+            .gate
+            .sample_rate
+            .store(sample_rate.max(1), Ordering::Release);
+        Ok(())
+    }
+
+    fn start_unit(&mut self) -> Result<(), ()> {
+        self.shared.gate.mark_started();
+        Ok(())
+    }
+
+    fn stop_unit(&mut self) {
+        self.shared.gate.started.store(false, Ordering::Release);
+        self.shared.gate.stop_barrier(false);
+    }
+
+    fn dispose_unit(&mut self) {
+        self.shared.gate.stop_barrier(true);
+        self.shared.gate.disposed.store(true, Ordering::Release);
+    }
+}
+
+/// Deterministic fake CoreAudio HAL property source (MT-D5 §5 AU-1c tests 5–6).
+///
+/// Drives the exact production `HalBackend` listener, latency,
+/// `SleepingIsAllowed`, UI-sound, and service-restart state machine.
+pub struct FakePropertySource {
+    audio_shared: Arc<Shared>,
+    hal_shared: Arc<FakeHalShared>,
+    core: AudioCore,
+    frames: usize,
+}
+
+impl FakePropertySource {
+    /// Opens an [`Audio`] backed by the production HAL listener router against
+    /// `initial_device` (or no device when `None`).
+    pub fn open(
+        config: AudioConfig,
+        initial_device: Option<FakeDeviceSpec>,
+        ui_sounds_pref: Option<UiSoundPref>,
+    ) -> Result<(Audio, Self), AudioError> {
+        let mut devices = BTreeMap::new();
+        let default_device = initial_device.map(|d| {
+            devices.insert(d.id, d);
+            d.id
+        });
+        let initial_rate = initial_device.map_or(48_000, |d| d.sample_rate.max(1));
+        let fake_cfg = FakeOutputConfig {
+            sample_rate: initial_rate,
+            ..Default::default()
+        };
+        let mut captured_hal: Option<Arc<FakeHalShared>> = None;
+        let audio = Audio::open_with_factory(config, |shared| {
+            let hal_shared = Arc::new(FakeHalShared {
+                state: Mutex::new(FakeHalState {
+                    default_device,
+                    devices,
+                    ui_sounds_pref,
+                    system_listener_regs: 0,
+                    device_attaches: BTreeMap::new(),
+                    device_detaches: BTreeMap::new(),
+                    buffer_requests: BTreeMap::new(),
+                    latency_reads: BTreeMap::new(),
+                    sleeping_writes: 0,
+                    last_sleeping_allowed: None,
+                    applied_rates: Vec::new(),
+                }),
+                signals: ListenerSignals::new(Arc::clone(&shared)),
+                gate: FakeShared::new(config, &fake_cfg),
+            });
+            captured_hal = Some(Arc::clone(&hal_shared));
+            let hal = FakeHal { shared: hal_shared };
+            let (state, backend) = HalBackend::new(hal, shared, config.frames);
+            (state, Box::new(backend))
+        })?;
+        let hal_shared = captured_hal.expect("factory always runs");
+        let out = Self {
+            audio_shared: Arc::clone(&audio.shared),
+            hal_shared,
+            core: AudioCore::new(initial_rate),
+            frames: config.frames as usize,
+        };
+        Ok((audio, out))
+    }
+
+    /// Simulates a `kAudioDeviceProcessorOverload` callback on the IO thread.
+    pub fn fire_overload(&self) {
+        self.hal_shared.signals.on_overload();
+    }
+
+    /// Replaces the current default output device and notifies the default-device listener.
+    pub fn switch_default_device(&self, next: Option<FakeDeviceSpec>) {
+        {
+            let mut st = self
+                .hal_shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.default_device = next.map(|d| {
+                st.devices.insert(d.id, d);
+                d.id
+            });
+        }
+        self.hal_shared
+            .signals
+            .on_property_flag(FLAG_DEFAULT_DEVICE);
+    }
+
+    /// Updates a device's alive flag and notifies the `DeviceIsAlive` listener.
+    pub fn set_device_alive(&self, device_id: u32, alive: bool) {
+        {
+            let mut st = self
+                .hal_shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(dev) = st.devices.get_mut(&device_id) {
+                dev.alive = alive;
+            }
+        }
+        self.hal_shared.signals.on_property_flag(FLAG_DEVICE_ALIVE);
+    }
+
+    /// Updates a device's nominal sample rate and notifies the rate listener.
+    pub fn set_device_rate(&self, device_id: u32, sample_rate: u32) {
+        {
+            let mut st = self
+                .hal_shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(dev) = st.devices.get_mut(&device_id) {
+                dev.sample_rate = sample_rate;
+            }
+        }
+        self.hal_shared.signals.on_property_flag(FLAG_RATE_CHANGED);
+    }
+
+    /// Notifies `kAudioHardwarePropertyServiceRestarted`.
+    pub fn fire_service_restarted(&self) {
+        self.hal_shared
+            .signals
+            .on_property_flag(FLAG_SERVICE_RESTARTED);
+    }
+
+    /// Updates the scripted `com.apple.sound.uiaudio.enabled` value.
+    pub fn set_ui_sounds_pref(&self, pref: Option<UiSoundPref>) {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ui_sounds_pref = pref;
+    }
+
+    /// Drives one stereo IO callback through the production `AudioCore`.
+    pub fn drive_callback(
+        &mut self,
+        entry_ns: u64,
+        buf_hw_ns: u64,
+        valid: bool,
+    ) -> (Vec<f32>, Vec<f32>, RenderResult) {
+        let mut left = vec![0.0_f32; self.frames];
+        let mut right = vec![0.0_f32; self.frames];
+        let Some(_guard) = self.hal_shared.gate.try_enter_callback() else {
+            return (
+                left,
+                right,
+                RenderResult {
+                    is_silence: true,
+                    active_voices: 0,
+                    drained: 0,
+                },
+            );
+        };
+        let latency = self.hal_shared.gate.out_latency_ns.load(Ordering::Acquire);
+        let res = self.core.render(
+            &self.audio_shared,
+            entry_ns,
+            buf_hw_ns,
+            valid,
+            latency,
+            self.frames,
+            &mut left,
+            &mut right,
+        );
+        (left, right, res)
+    }
+
+    pub fn system_listener_regs(&self) -> usize {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .system_listener_regs
+    }
+
+    pub fn device_listener_attaches(&self, device_id: u32) -> usize {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .device_attaches
+            .get(&device_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn device_listener_detaches(&self, device_id: u32) -> usize {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .device_detaches
+            .get(&device_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn buffer_size_requests(&self, device_id: u32) -> usize {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .buffer_requests
+            .get(&device_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn latency_reads(&self, device_id: u32) -> usize {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latency_reads
+            .get(&device_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn sleeping_allowed_writes(&self) -> usize {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sleeping_writes
+    }
+
+    pub fn last_sleeping_allowed(&self) -> Option<bool> {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_sleeping_allowed
+    }
+
+    pub fn wait_until_state(&self, target: RunState, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.audio_shared.protocol.load_state() == target {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.audio_shared.protocol.load_state() == target
+    }
+
+    pub fn wait_until_sample_rate(&self, target: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self
+                .audio_shared
+                .banks
+                .active_sample_rate
+                .load(Ordering::Acquire)
+                == target
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.audio_shared
+            .banks
+            .active_sample_rate
+            .load(Ordering::Acquire)
+            == target
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS real-device diagnostic hooks (MT-D5 §5 AU-1c tests 1–4, 6, 9, 10)
+// ---------------------------------------------------------------------------
+
+/// Enables or disables real-device callback timing capture on `audio`
+/// (disabled by default so production callbacks never read `Instant::now()`).
+#[cfg(target_os = "macos")]
+pub fn enable_macos_timing(audio: &Audio, on: bool) {
+    audio
+        .shared
+        .macos_diag
+        .record_timing
+        .store(on, Ordering::Release);
+}
+
+/// Resets real-device callback timing counters on `audio`.
+#[cfg(target_os = "macos")]
+pub fn reset_macos_timing(audio: &Audio) {
+    audio.shared.macos_diag.reset_timing();
+}
+
+/// Reads the current real-device macOS callback timing snapshot from `audio`.
+#[cfg(target_os = "macos")]
+pub fn macos_timing_snapshot(audio: &Audio) -> MacosTimingSnapshot {
+    let d = &audio.shared.macos_diag;
+    MacosTimingSnapshot {
+        callbacks: d.callbacks.load(Ordering::Acquire),
+        last_start_bracket_ns: d.last_start_bracket_ns.load(Ordering::Acquire),
+        timing_samples: d.timing_samples.load(Ordering::Acquire),
+        min_lead_ns: d.min_lead_ns.load(Ordering::Acquire),
+        max_lead_ns: d.max_lead_ns.load(Ordering::Acquire),
+        max_entry_err_ns: d.max_entry_err_ns.load(Ordering::Acquire),
+        first_drain_entry_ns: d.first_drain_entry_ns.load(Ordering::Acquire),
+        first_drain_lead_ns: d.first_drain_lead_ns.load(Ordering::Acquire),
+    }
+}
+
+/// Reads an arbitrary macOS `CFPreferencesCopyAppValue` preference key through
+/// `kui-audio`'s exact UI-sound preference reader (for AU-1c test 6 absent-key
+/// verification).
+#[cfg(target_os = "macos")]
+pub fn read_macos_cf_ui_sound_pref(key: &str, app_domain: &str) -> bool {
+    crate::platform::macos::read_cf_ui_sound_pref(key, app_domain)
+}
+
+/// Runs `cycles` real-device `AudioOutputUnitStop` barrier cycles while a
+/// live-voice callback spins for `spin_ns` (MT-D5 §5 AU-1c test 10, gain `0.0`).
+#[cfg(target_os = "macos")]
+pub fn macos_probe_stop_barrier(
+    cycles: usize,
+    spin_ns: u64,
+    bank: &'static kui_types::sound::SoundBank,
+    clip: crate::PcmClip,
+) -> Option<StopBarrierReport> {
+    crate::platform::macos::probe_stop_barrier(cycles, spin_ns, bank, clip)
+}
+
+/// Reads the macOS built-in output device's latency breakdown without changing
+/// the system's default output device (MT-D5 §5 AU-1c test 9).
+#[cfg(target_os = "macos")]
+pub fn macos_builtin_output_latency() -> Option<crate::OutputLatency> {
+    crate::platform::macos::read_builtin_output_latency()
 }

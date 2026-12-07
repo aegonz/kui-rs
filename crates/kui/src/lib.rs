@@ -40,6 +40,9 @@
 //!   zone's UTC offset cached between its transitions and a time of day
 //!   written as ASCII into a fixed buffer, for a clock or a time column;
 //!   [`App`]'s run loads the zone data on a worker at start.
+//! - With the `audio` feature (off by default), `kui::audio` (kui-audio):
+//!   lock-free audio cues, 32-voice scalar + NEON mixer, offline WAV/sinc bank
+//!   loader and macOS CoreAudio AUHAL output.
 //!
 //! Glob the modules, never `kui::*`: that would bring [`core`] into scope,
 //! and a path that starts `core::` would then mean kui-core rather than
@@ -278,6 +281,8 @@ mod bootstrap;
 pub use bootstrap::{App, DEFAULT_CLEAR_SLOT, Setup};
 
 pub use kui_app as app;
+#[cfg(feature = "audio")]
+pub use kui_audio as audio;
 pub use kui_core as core;
 pub use kui_dashboard as dashboard;
 pub use kui_records as records;

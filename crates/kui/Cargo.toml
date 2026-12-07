@@ -40,6 +40,9 @@ tonic = ["tokio", "kui-tokio?/tonic"]
 # kui-reference turns them on.
 table = []
 actions = []
+# KUI's audio cue engine, as `kui::audio` (kui-audio: lock-free ring, 32-voice
+# mixer, WAV/sinc bank loader and macOS AUHAL output). Off by default.
+audio = ["dep:kui-audio"]
 # KUI's clock time, as `kui::time` (kui-time: a zone's offset cached between
 # its transitions and a time of day written as ASCII), with its zone data
 # prewarmed at start (kui-app's `clock`). On by default.
@@ -48,6 +51,7 @@ clock = ["dep:kui-time", "kui-app/clock"]
 # Exactly these KUI crates (kui-core's `tests/dependency_gate.rs`).
 [dependencies]
 kui-app.workspace = true
+kui-audio = { workspace = true, optional = true }
 kui-core.workspace = true
 kui-dashboard.workspace = true
 kui-records.workspace = true

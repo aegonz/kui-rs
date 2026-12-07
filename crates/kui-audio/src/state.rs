@@ -119,6 +119,24 @@ impl RunState {
     }
 }
 
+/// Snapshot of cached output latency terms in nanoseconds (MT-D5 §2.5, §5
+/// AU-1c test 9).
+///
+/// `out_latency_ns = device_ns + stream_ns + unit_ns`. `safety_offset_ns` is
+/// reported separately for diagnostics and intentionally excluded from
+/// `out_latency_ns` because CoreAudio's IO timestamp `mHostTime` is already
+/// the time at which the first frame passes to the hardware.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputLatency {
+    pub device_ns: u64,
+    pub stream_ns: u64,
+    pub unit_ns: u64,
+    pub safety_offset_ns: u64,
+    pub out_latency_ns: u64,
+    pub buffer_frames: u32,
+    pub sample_rate: u32,
+}
+
 /// Snapshot of relaxed diagnostic counters for [`crate::Audio::stats`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -147,6 +165,7 @@ pub struct AudioStats {
     pub overloads: u64,
     pub starts: u64,
     pub stops: u64,
+    pub stall_restarts: u64,
     pub cold_start_ns_max: u64,
     pub last_start_ns: u64,
 }
@@ -172,6 +191,7 @@ pub(crate) struct StatsAtomics {
     pub(crate) overloads: AtomicU64,
     pub(crate) starts: AtomicU64,
     pub(crate) stops: AtomicU64,
+    pub(crate) stall_restarts: AtomicU64,
     pub(crate) cold_start_ns_max: AtomicU64,
     pub(crate) last_start_ns: AtomicU64,
 }
@@ -198,6 +218,7 @@ impl StatsAtomics {
             overloads: AtomicU64::new(0),
             starts: AtomicU64::new(0),
             stops: AtomicU64::new(0),
+            stall_restarts: AtomicU64::new(0),
             cold_start_ns_max: AtomicU64::new(0),
             last_start_ns: AtomicU64::new(0),
         }
@@ -230,6 +251,7 @@ impl StatsAtomics {
             overloads: self.overloads.load(Ordering::Relaxed),
             starts: self.starts.load(Ordering::Relaxed),
             stops: self.stops.load(Ordering::Relaxed),
+            stall_restarts: self.stall_restarts.load(Ordering::Relaxed),
             cold_start_ns_max: self.cold_start_ns_max.load(Ordering::Relaxed),
             last_start_ns: self.last_start_ns.load(Ordering::Relaxed),
         }
@@ -325,6 +347,7 @@ pub(crate) struct Protocol {
     pub(crate) last_entry_ns: AtomicU64,
     pub(crate) last_active_ns: AtomicU64,
     pub(crate) start_epoch: AtomicU64,
+    pub(crate) control_wakes: AtomicU64,
     pub(crate) control_thread: OnceLock<Thread>,
     pub(crate) gain_bits: [AtomicU32; 2],
     pub(crate) muted: [AtomicBool; 2],
@@ -351,6 +374,7 @@ impl Protocol {
             last_entry_ns: AtomicU64::new(0),
             last_active_ns: AtomicU64::new(0),
             start_epoch: AtomicU64::new(0),
+            control_wakes: AtomicU64::new(0),
             control_thread: OnceLock::new(),
             gain_bits: [AtomicU32::new(one_bits), AtomicU32::new(one_bits)],
             muted: [AtomicBool::new(false), AtomicBool::new(false)],
