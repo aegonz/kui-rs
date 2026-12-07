@@ -1341,7 +1341,7 @@ mod tests {
         motion: KEY_SCALE_RELEASE,
         ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
     };
-    static RUBBER_MICRO: Recipe = Recipe {
+    static SCALED_MICRO: Recipe = Recipe {
         press: Press {
             scale: 0.982,
             dy: 0.0,
@@ -1349,7 +1349,7 @@ mod tests {
         motion: [Transition::INSTANT; MOTIONS],
         ..*probe::FEEL.recipe(Part::MicroKey, Finish::Neutral)
     };
-    static TROUGH_MICRO: Recipe = Recipe {
+    static UNSCALED_MICRO: Recipe = Recipe {
         press: Press {
             scale: 1.0,
             dy: 0.5,
@@ -1362,17 +1362,17 @@ mod tests {
         motion: [Transition::INSTANT; MOTIONS],
         ..*probe::FEEL.recipe(Part::StripKey, Finish::Neutral)
     };
-    static RUBBER_LIKE: Feel = probe::FEEL
-        .derive("rubber-like")
+    static SCALED_FEEL: Feel = probe::FEEL
+        .derive("scaled-feel")
         .part(Part::Key, &ANIM_KEY)
         .part(Part::FocusRing, &FADE_FOCUS_RING)
-        .part(Part::MicroKey, &RUBBER_MICRO)
+        .part(Part::MicroKey, &SCALED_MICRO)
         .part(Part::StripKey, &STRIP_KEY_RECIPE);
-    static TROUGH_LIKE: Feel = probe::FEEL
-        .derive("trough-like")
+    static UNSCALED_FEEL: Feel = probe::FEEL
+        .derive("unscaled-feel")
         .part(Part::Key, &ANIM_KEY)
         .part(Part::FocusRing, &FADE_FOCUS_RING)
-        .part(Part::MicroKey, &TROUGH_MICRO)
+        .part(Part::MicroKey, &UNSCALED_MICRO)
         .part(Part::StripKey, &STRIP_KEY_RECIPE);
 
     #[derive(Clone, Copy, PartialEq)]
@@ -1595,7 +1595,7 @@ mod tests {
     /// the outside `FocusRing` on standalone `MicroKey` and `StripKey`.
     #[test]
     fn nothing_animates_but_the_outside_focus_ring() {
-        for feel in [&RUBBER_LIKE, &TROUGH_LIKE] {
+        for feel in [&SCALED_FEEL, &UNSCALED_FEEL] {
             // (a) Segments and ExecPad: 0 tracks, 0 frames, 0 Props, flush SegmentRing inside box.
             for (part, checked) in [
                 (Part::GroupSegment, Some(false)),
@@ -1624,7 +1624,7 @@ mod tests {
             }
 
             // (b) Standalone MicroKey and StripKey: FocusRing fade on focus-in, outside box;
-            // MicroKey under RUBBER_LIKE dirties Props once on press & release (scale != 1.0).
+            // MicroKey under SCALED_FEEL dirties Props once on press & release (scale != 1.0).
             for part in [Part::MicroKey, Part::StripKey] {
                 let (focus_anims, focus_wants, _focus_props, press_props, rel_props, quads) =
                     drive_part(feel, part, None);
@@ -1642,7 +1642,7 @@ mod tests {
                     "FocusRing grows outside box"
                 );
                 let expect_scale_props =
-                    std::ptr::eq(feel, &raw const RUBBER_LIKE) && part == Part::MicroKey;
+                    std::ptr::eq(feel, &raw const SCALED_FEEL) && part == Part::MicroKey;
                 let want = u64::from(expect_scale_props);
                 assert_eq!(press_props, want, "{} {part:?} press props", feel.name);
                 assert_eq!(rel_props, want, "{} {part:?} release props", feel.name);
