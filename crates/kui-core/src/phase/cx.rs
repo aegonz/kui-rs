@@ -1025,6 +1025,17 @@ impl MeasureCx<'_> {
         self.nest.entries[child.index() as usize].data
     }
 
+    /// `child`'s node-level [`BoxProps`] ([`BoxProps::NONE`] when unboxed).
+    #[inline]
+    #[must_use]
+    pub fn box_props(&self, child: NodeId) -> BoxProps {
+        self.debug_child(child, "box props");
+        self.nest
+            .boxes
+            .as_deref()
+            .map_or(BoxProps::NONE, |b| b.props(child.index() as usize))
+    }
+
     /// The constraints of `child`'s last commit: `None` before its first
     /// and once unmeasured.
     ///
@@ -1398,6 +1409,7 @@ pub struct PlaceCx<'a> {
     pub(crate) table: &'a NodeTable,
     pub(crate) rects: &'a mut [[f32; 4]],
     pub(crate) entries: &'a mut [Entry],
+    pub(crate) boxes: Option<&'a measure::BoxStore>,
     pub(crate) moved: &'a mut Vec<NodeId>,
     pub(crate) paint_moved: &'a mut Vec<NodeId>,
     pub(crate) visits: &'a mut Visits,
@@ -1493,6 +1505,19 @@ impl PlaceCx<'_> {
             self.node
         );
         self.entries[child.index() as usize].data
+    }
+
+    /// `child`'s node-level [`BoxProps`] ([`BoxProps::NONE`] when unboxed).
+    #[inline]
+    #[must_use]
+    pub fn box_props(&self, child: NodeId) -> BoxProps {
+        debug_assert!(
+            self.table.node(child).and_then(NodeRef::parent) == Some(self.node),
+            "{:?} read the box props of {child:?}, which is not its child",
+            self.node
+        );
+        self.boxes
+            .map_or(BoxProps::NONE, |b| b.props(child.index() as usize))
     }
 
     /// The node's first child.

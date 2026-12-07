@@ -16,8 +16,8 @@ use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Never, Tail, TryPushError};
 use kui_core::latest_map::LatestMap;
 use kui_core::layout::{
-    Align2, AlignSelf, BoxProps, Constraints, Cross, EdgeInsets, Flex, ParentData, SelfAlign, Size,
-    Stack, StackFit,
+    Align2, AlignSelf, BoxProps, Constraints, Cross, EdgeInsets, Flex, Main, ParentData, SelfAlign,
+    Size, Stack, StackFit, Wrap,
 };
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use kui_core::phase::{
@@ -1049,5 +1049,170 @@ fn box_props_and_layout_boxed_1k_allocate_nothing() {
     assert_eq!(
         measured, 0,
         "warm BoxProps edits and slab reuse must allocate nothing"
+    );
+}
+
+/// `Wrap`, overflowing `Flex` with `shrink` + `BoxProps::min` floors, and `Stack`
+/// with `POSITIONED` children + mixed single-axis stretch allocate nothing across
+/// steady viewport resizes (`F-430`).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wrap_shrink_and_positioned_relayout_allocate_nothing() {
+    struct Leaf(f32, f32);
+    impl Body for Leaf {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(self.0, self.1))
+        }
+    }
+
+    let mut phases = Phases::new(
+        Config::default(),
+        || {},
+        Flex::column()
+            .cross(Cross::Stretch)
+            .padding(EdgeInsets::all(6.0)),
+    );
+    phases.set_viewport(320, 260, 1.0);
+    let spec = MountSpec::new(NodeKind::new(1));
+    {
+        let mut lease = phases.lease();
+        let root = lease.root();
+
+        // 1. Wrap with 10 items, forced BREAK, gap, line_gap, padding, align_content.
+        let wrap = lease
+            .mount(
+                Some(root),
+                At::End,
+                spec,
+                Wrap::row()
+                    .gap(6.0)
+                    .line_gap(4.0)
+                    .main(Main::SpaceBetween)
+                    .align_content(Main::SpaceAround)
+                    .padding(EdgeInsets::symmetric(8.0, 4.0)),
+            )
+            .expect("wrap");
+        for k in 0..10_u32 {
+            let child = lease
+                .mount(
+                    Some(wrap),
+                    At::End,
+                    spec,
+                    Leaf(48.0 + (k % 3) as f32 * 16.0, 18.0 + (k % 2) as f32 * 6.0),
+                )
+                .expect("wrap child");
+            if k == 5 {
+                lease
+                    .set_parent_data(child, ParentData::line_break())
+                    .expect("break");
+            }
+        }
+
+        // 2. Overflowing Flex with 8 shrinkable children (some hitting BoxProps::min),
+        //    plus a rigid child, a flex child, and a deferred-stretch child.
+        let shrink_row = lease
+            .mount(Some(root), At::End, spec, Flex::row().gap(4.0))
+            .expect("shrink_row");
+        for k in 0..8_u32 {
+            let child = lease
+                .mount(
+                    Some(shrink_row),
+                    At::End,
+                    spec,
+                    Leaf(60.0 + k as f32 * 5.0, 20.0),
+                )
+                .expect("shrink child");
+            let pd = ParentData::shrink((k % 3 + 1) as u8);
+            lease
+                .set_parent_data(
+                    child,
+                    if k == 7 {
+                        pd.with_align_self(AlignSelf::Stretch)
+                    } else {
+                        pd
+                    },
+                )
+                .expect("shrink pd");
+            if k % 2 == 0 {
+                lease
+                    .set_box_props(child, BoxProps::min_size(Size::new(35.0, 0.0)))
+                    .expect("min box");
+            }
+        }
+        let flex_kid = lease
+            .mount(Some(shrink_row), At::End, spec, Leaf(10.0, 24.0))
+            .expect("flex kid");
+        lease
+            .set_parent_data(flex_kid, ParentData::flex(1))
+            .expect("flex pd");
+
+        // 3. Stack with flow child, mixed single-axis stretch, and POSITIONED children.
+        let stack = lease
+            .mount(
+                Some(root),
+                At::End,
+                spec,
+                Stack::new()
+                    .align(Align2::CENTER_CENTER)
+                    .padding(EdgeInsets::all(4.0)),
+            )
+            .expect("stack");
+        let hdr = lease
+            .mount(Some(stack), At::End, spec, Leaf(90.0, 36.0))
+            .expect("hdr");
+        lease
+            .set_parent_data(
+                hdr,
+                ParentData::align(SelfAlign::new(AlignSelf::Stretch, AlignSelf::End)),
+            )
+            .expect("hdr pd");
+        let bg = lease
+            .mount(Some(stack), At::End, spec, Leaf(4.0, 4.0))
+            .expect("bg");
+        lease
+            .set_parent_data(bg, ParentData::align_self(AlignSelf::Stretch))
+            .expect("bg pd");
+        let badge = lease
+            .mount(Some(stack), At::End, spec, Leaf(20.0, 14.0))
+            .expect("badge");
+        lease
+            .set_parent_data(badge, ParentData::positioned())
+            .expect("badge pd");
+        lease
+            .set_box_props(badge, BoxProps::NONE.with_top(-4.0).with_right(-4.0))
+            .expect("badge inset");
+        let bar = lease
+            .mount(Some(stack), At::End, spec, Leaf(10.0, 8.0))
+            .expect("bar");
+        lease
+            .set_parent_data(bar, ParentData::positioned())
+            .expect("bar pd");
+        lease
+            .set_box_props(
+                bar,
+                BoxProps::NONE
+                    .with_left(8.0)
+                    .with_right(8.0)
+                    .with_bottom(2.0),
+            )
+            .expect("bar inset");
+    }
+
+    let mut delta = FrameDelta::new();
+    for k in 0..8_u32 {
+        phases.set_viewport(240 + (k % 5) * 35, 220 + (k % 3) * 20, 1.0);
+        phases.frame(false, &mut delta);
+        delta.reset();
+    }
+    let measured = allocations(|| {
+        for k in 8..408_u32 {
+            phases.set_viewport(220 + (k % 180), 200 + (k % 80), 1.0);
+            phases.frame(false, &mut delta);
+            delta.reset();
+        }
+    });
+    assert_eq!(
+        measured, 0,
+        "warm Wrap, Flex shrink, and Stack POSITIONED relayout must allocate nothing"
     );
 }

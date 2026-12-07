@@ -348,7 +348,7 @@ pub mod prelude {
     // (kui-core).
     pub use kui_core::layout::{
         Align, Align2, AlignSelf, BoxProps, Cross, EdgeInsets, Flex, Hints, Main, MainSize,
-        ParentData, SelfAlign, SizedBox, Stack, StackFit, Track,
+        ParentData, SelfAlign, SizedBox, Stack, StackFit, Track, Wrap,
     };
 }
 

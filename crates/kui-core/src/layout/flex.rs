@@ -21,7 +21,7 @@ pub enum Axis {
 
 impl Axis {
     /// `size`'s extent along the axis.
-    const fn main(self, size: Size) -> f32 {
+    pub(super) const fn main(self, size: Size) -> f32 {
         match self {
             Self::Row => size.width,
             Self::Column => size.height,
@@ -29,7 +29,7 @@ impl Axis {
     }
 
     /// `size`'s extent across the axis.
-    const fn cross(self, size: Size) -> f32 {
+    pub(super) const fn cross(self, size: Size) -> f32 {
         match self {
             Self::Row => size.height,
             Self::Column => size.width,
@@ -37,7 +37,7 @@ impl Axis {
     }
 
     /// The size `main` along the axis by `cross` across it.
-    const fn size(self, main: f32, cross: f32) -> Size {
+    pub(super) const fn size(self, main: f32, cross: f32) -> Size {
         match self {
             Self::Row => Size::new(main, cross),
             Self::Column => Size::new(cross, main),
@@ -46,7 +46,7 @@ impl Axis {
 
     /// The constraints `main` (min, max) along the axis and `cross`
     /// across it.
-    const fn constraints(self, main: (f32, f32), cross: (f32, f32)) -> Constraints {
+    pub(super) const fn constraints(self, main: (f32, f32), cross: (f32, f32)) -> Constraints {
         Constraints {
             min: self.size(main.0, cross.0),
             max: self.size(main.1, cross.1),
@@ -202,7 +202,7 @@ impl Flex {
 
 /// Resolve a child's cross alignment against the container's [`Cross`].
 #[inline]
-const fn child_cross(container: Cross, align: SelfAlign, axis: Axis) -> Cross {
+pub(super) const fn child_cross(container: Cross, align: SelfAlign, axis: Axis) -> Cross {
     if align.is_auto() {
         return container;
     }
@@ -319,6 +319,74 @@ const SEEN_NON_STRETCH: u8 = 1 << 0;
 const SEEN_NON_STRETCH_FLEX: u8 = 1 << 1;
 const SEEN_RIGID_STRETCH: u8 = 1 << 2;
 const SEEN_STRETCH_FLEX: u8 = 1 << 3;
+const SEEN_SHRINK: u8 = 1 << 4;
+const SEEN_SHRINK_STRETCH: u8 = 1 << 5;
+
+/// Inline stack capacity for shrinkable children in one [`Flex`] run (falls
+/// back to a temporary `Vec` only past 32 shrinkable siblings in one row).
+const INLINE_SHRINK: usize = 32;
+
+/// Cached natural/floor/target metrics for one shrinkable child (`F-430`).
+#[derive(Clone, Copy, Default)]
+struct ShrinkItem {
+    nat: u64,
+    min: u64,
+    weight: u64,
+    target: u64,
+    clamped: bool,
+    deferred_stretch: bool,
+}
+
+/// Proportional deficit solver (`shrink * natural`) with one `BoxProps::min`
+/// floor clamp pass and one redistribution pass (`F-430`).
+fn solve_shrink_targets(items: &mut [ShrinkItem], deficit: u64, total_weight: u64) {
+    let mut shares = Shares::new(deficit, total_weight, || items.iter().map(|it| it.weight));
+    let mut clamped_any = false;
+    let mut absorbed = 0_u64;
+    let mut rem_weight = 0_u64;
+    for it in items.iter_mut() {
+        let cut = shares.next(it.weight);
+        let room = it.nat - it.min;
+        if cut > room {
+            it.target = it.min;
+            it.clamped = true;
+            clamped_any = true;
+            absorbed = absorbed.saturating_add(room);
+        } else {
+            it.target = it.nat - cut;
+            rem_weight = rem_weight.saturating_add(it.weight);
+        }
+    }
+    if clamped_any && rem_weight > 0 {
+        let rem_deficit = deficit.saturating_sub(absorbed);
+        let mut rem_shares = Shares::new(rem_deficit, rem_weight, || {
+            items
+                .iter()
+                .map(|it| if it.clamped { 0 } else { it.weight })
+        });
+        for it in items.iter_mut() {
+            if it.clamped {
+                continue;
+            }
+            let cut = rem_shares.next(it.weight);
+            it.target = it.nat.saturating_sub(cut).max(it.min);
+        }
+    }
+}
+
+/// Main-axis commit bounds for one shrinkable child.
+#[inline]
+fn shrink_main_bounds(shrunk: bool, target: u64, fit: Fit, scale: f32) -> (f32, f32) {
+    if !shrunk {
+        (0.0, f32::INFINITY)
+    } else {
+        let extent = target as f32 / scale;
+        match fit {
+            Fit::Tight => (extent, extent),
+            Fit::Loose => (0.0, extent),
+        }
+    }
+}
 
 /// Summary of the flex and deferred-stretch children found in pass 1.
 struct Pass1 {
@@ -341,28 +409,32 @@ impl Flex {
         self.cross == Cross::Baseline && self.axis == Axis::Row
     }
 
+    /// Shrink `c` by `self.padding`, returning `(inner, pad_main, pad_cross, pad_top)`.
+    #[inline]
+    fn padded_constraints(&self, c: Constraints, scale: f32) -> (Constraints, u64, u64, u64) {
+        if self.padding.is_zero() {
+            return (c, 0, 0, 0);
+        }
+        let [left, top, right, bottom] = inset_pixels(self.padding, scale);
+        let (pad_x, pad_y) = (left + right, top + bottom);
+        let inner = shrink_constraints(c, pad_x, pad_y, scale);
+        let (pad_main, pad_cross) = match self.axis {
+            Axis::Row => (pad_x, pad_y),
+            Axis::Column => (pad_y, pad_x),
+        };
+        (inner, pad_main, pad_cross, top)
+    }
+
     /// Measure, keeping the baseline line only for a baseline row
     /// (`LINE`), so another flex pays nothing for it.
     fn measure_as<const LINE: bool>(&self, cx: &mut MeasureCx<'_>) -> Size {
         let (c, scale, axis) = (cx.constraints(), cx.scale(), self.axis);
-        let (inner, pad_main, pad_cross, pad_top) = if self.padding.is_zero() {
-            (c, 0, 0, 0)
-        } else {
-            let [left, top, right, bottom] = inset_pixels(self.padding, scale);
-            let (pad_x, pad_y) = (left + right, top + bottom);
-            let inner = shrink_constraints(c, pad_x, pad_y, scale);
-            let (pad_main, pad_cross) = match axis {
-                Axis::Row => (pad_x, pad_y),
-                Axis::Column => (pad_y, pad_x),
-            };
-            (inner, pad_main, pad_cross, top)
-        };
+        let (inner, pad_main, pad_cross, pad_top) = self.padded_constraints(c, scale);
         let main_max = axis.main(inner.max);
         let cross_min = axis.cross(inner.min);
         let cross_max = axis.cross(inner.max);
         let bounded = main_max.is_finite();
         let cross_tight = cross_min == cross_max;
-        let default_stretch = self.cross == Cross::Stretch;
         let gap = device_px(self.gap, scale);
 
         let mut tally = Tally::ZERO;
@@ -394,6 +466,17 @@ impl Flex {
                 };
                 continue;
             }
+            if data.shrink != 0 && bounded {
+                seen |= SEEN_SHRINK
+                    | if effective == Cross::Stretch && !cross_tight {
+                        SEEN_SHRINK_STRETCH
+                    } else if effective == Cross::Stretch {
+                        0
+                    } else {
+                        SEEN_NON_STRETCH
+                    };
+                continue;
+            }
             let cross = if effective == Cross::Stretch {
                 if !cross_tight {
                     seen |= SEEN_RIGID_STRETCH;
@@ -414,9 +497,20 @@ impl Flex {
             seen,
         };
         let gaps = gap * count.saturating_sub(1);
-        let has_deferred = !cross_tight && p1.has(SEEN_RIGID_STRETCH | SEEN_STRETCH_FLEX);
-
-        if !has_deferred {
+        let has_deferred =
+            !cross_tight && p1.has(SEEN_RIGID_STRETCH | SEEN_STRETCH_FLEX | SEEN_SHRINK_STRETCH);
+        if p1.has(SEEN_SHRINK) {
+            self.measure_with_shrink::<LINE>(
+                cx,
+                &p1,
+                &mut tally,
+                main_max,
+                (cross_min, cross_max),
+                cross_tight,
+                gaps,
+                scale,
+            );
+        } else if !has_deferred {
             if p1.weight > 0 {
                 self.commit_flex_direct::<LINE>(
                     cx,
@@ -445,8 +539,29 @@ impl Flex {
             MainSize::Max if bounded => main_max,
             _ => (tally.used + gaps) as f32 / scale,
         };
+        self.finish_size::<LINE>(
+            cx, c, &p1, &tally, length, cross_max, pad_main, pad_cross, pad_top, scale,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_size<const LINE: bool>(
+        &self,
+        cx: &mut MeasureCx<'_>,
+        c: Constraints,
+        p1: &Pass1,
+        tally: &Tally,
+        length: f32,
+        cross_max: f32,
+        pad_main: u64,
+        pad_cross: u64,
+        pad_top: u64,
+        scale: f32,
+    ) -> Size {
         let all_stretch = !p1.has(SEEN_NON_STRETCH | SEEN_NON_STRETCH_FLEX)
-            && (p1.has(SEEN_RIGID_STRETCH | SEEN_STRETCH_FLEX) || default_stretch);
+            && (p1.has(SEEN_RIGID_STRETCH | SEEN_STRETCH_FLEX | SEEN_SHRINK_STRETCH)
+                || self.cross == Cross::Stretch);
         let thickness = if all_stretch && cross_max.is_finite() {
             cross_max
         } else if LINE {
@@ -456,11 +571,298 @@ impl Flex {
             tally.thickest
         };
         if pad_main == 0 && pad_cross == 0 {
-            c.constrain(axis.size(length, thickness))
+            c.constrain(self.axis.size(length, thickness))
         } else {
             let outer_main = (device_px(length, scale) + pad_main) as f32 / scale;
             let outer_cross = (device_px(thickness, scale) + pad_cross) as f32 / scale;
-            c.constrain(axis.size(outer_main, outer_cross))
+            c.constrain(self.axis.size(outer_main, outer_cross))
+        }
+    }
+
+    /// Out-of-line opt-in `shrink` path (`F-430`, ADR-056 §6.1 / §6.4):
+    /// dry-queries each shrinkable child's natural size once, computes
+    /// proportional `shrink * natural` deficit cuts with one `BoxProps::min`
+    /// floor clamp pass, and commits every remaining child strictly once
+    /// (preserving flex shares and deferred CSS line stretching). Kept cold
+    /// and out of line so rows with no `shrink > 0` child pay nothing.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn measure_with_shrink<const LINE: bool>(
+        &self,
+        cx: &mut MeasureCx<'_>,
+        p1: &Pass1,
+        tally: &mut Tally,
+        main_max: f32,
+        (cross_min, cross_max): (f32, f32),
+        cross_tight: bool,
+        gaps: u64,
+        scale: f32,
+    ) {
+        let axis = self.axis;
+        let mut inline = [ShrinkItem::default(); INLINE_SHRINK];
+        let mut heap: Vec<ShrinkItem> = Vec::new();
+        let (n_shrink, total_nat, total_weight, rigid_stretch_used) =
+            self.collect_shrink_items(cx, cross_max, cross_tight, scale, &mut inline, &mut heap);
+        let items: &mut [ShrinkItem] = if heap.is_empty() {
+            &mut inline[..n_shrink]
+        } else {
+            &mut heap
+        };
+
+        // 2. Proportional deficit distribution (`shrink * natural`) with one
+        //    `BoxProps::min` floor clamp + single redistribution pass.
+        let avail = device_px(main_max, scale);
+        let needed = tally
+            .used
+            .saturating_add(rigid_stretch_used)
+            .saturating_add(total_nat)
+            .saturating_add(gaps);
+        let deficit = needed.saturating_sub(avail);
+        let shrunk = deficit > 0 && total_weight > 0;
+        if shrunk {
+            solve_shrink_targets(items, deficit, total_weight);
+        }
+
+        // 3. Commit all non-deferred-stretch shrinkable children now (so their
+        //    sizes feed `tally.used`, `tally.thickest`, and baselines).
+        let mut shrink_deferred_main = 0_u64;
+        let mut idx = 0_usize;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let data = cx.parent_data(child);
+            if data.flex > 0 || data.shrink == 0 {
+                continue;
+            }
+            let item = items[idx];
+            idx += 1;
+            if item.deferred_stretch {
+                shrink_deferred_main = shrink_deferred_main.saturating_add(item.target);
+                continue;
+            }
+            let effective = child_cross(self.cross, data.align, axis);
+            let cross = if cross_tight && effective == Cross::Stretch {
+                (cross_max, cross_max)
+            } else {
+                (0.0, cross_max)
+            };
+            let main = shrink_main_bounds(shrunk, item.target, data.fit, scale);
+            let size = cx.measure(child, axis.constraints(main, cross));
+            tally.record::<LINE>(cx, axis, scale, child, size, effective);
+        }
+
+        // 4. Commit remaining flex and deferred-stretch children.
+        let has_deferred =
+            !cross_tight && p1.has(SEEN_RIGID_STRETCH | SEEN_STRETCH_FLEX | SEEN_SHRINK_STRETCH);
+        if !has_deferred {
+            if p1.weight > 0 {
+                self.commit_flex_direct::<LINE>(
+                    cx,
+                    p1,
+                    tally,
+                    main_max,
+                    cross_max,
+                    cross_tight,
+                    gaps,
+                    scale,
+                );
+            }
+            return;
+        }
+        self.commit_shrink_deferred::<LINE>(
+            cx,
+            p1,
+            tally,
+            items,
+            shrunk,
+            avail,
+            rigid_stretch_used,
+            shrink_deferred_main,
+            (cross_min, cross_max),
+            gaps,
+            scale,
+        );
+    }
+
+    /// Dry-query shrinkable children (and any rigid deferred-stretch children)
+    /// once to collect their natural sizes, `BoxProps::min` floors, and weights.
+    fn collect_shrink_items(
+        &self,
+        cx: &mut MeasureCx<'_>,
+        cross_max: f32,
+        cross_tight: bool,
+        scale: f32,
+        inline: &mut [ShrinkItem; INLINE_SHRINK],
+        heap: &mut Vec<ShrinkItem>,
+    ) -> (usize, u64, u64, u64) {
+        let axis = self.axis;
+        let (mut n_shrink, mut total_nat, mut total_weight, mut rigid_stretch_used) =
+            (0_usize, 0_u64, 0_u64, 0_u64);
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let data = cx.parent_data(child);
+            if data.flex > 0 {
+                continue;
+            }
+            let effective = child_cross(self.cross, data.align, axis);
+            if data.shrink == 0 {
+                if !cross_tight && effective == Cross::Stretch {
+                    let dry = cx.size_of(
+                        child,
+                        axis.constraints((0.0, f32::INFINITY), (0.0, cross_max)),
+                    );
+                    rigid_stretch_used += device_px(axis.main(dry), scale);
+                }
+                continue;
+            }
+            let cross = if cross_tight && effective == Cross::Stretch {
+                (cross_max, cross_max)
+            } else {
+                (0.0, cross_max)
+            };
+            let dry = cx.size_of(child, axis.constraints((0.0, f32::INFINITY), cross));
+            let nat = device_px(axis.main(dry), scale);
+            let min = device_px(axis.main(cx.box_props(child).min), scale).min(nat);
+            let weight = u64::from(data.shrink).saturating_mul(nat);
+            let item = ShrinkItem {
+                nat,
+                min,
+                weight,
+                target: nat,
+                clamped: false,
+                deferred_stretch: !cross_tight && effective == Cross::Stretch,
+            };
+            total_nat = total_nat.saturating_add(nat);
+            total_weight = total_weight.saturating_add(weight);
+            if heap.is_empty() && n_shrink < INLINE_SHRINK {
+                inline[n_shrink] = item;
+            } else {
+                if heap.is_empty() {
+                    heap.reserve(INLINE_SHRINK * 2);
+                    heap.extend_from_slice(&inline[..n_shrink]);
+                }
+                heap.push(item);
+            }
+            n_shrink += 1;
+        }
+        (n_shrink, total_nat, total_weight, rigid_stretch_used)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn commit_shrink_deferred<const LINE: bool>(
+        &self,
+        cx: &mut MeasureCx<'_>,
+        p1: &Pass1,
+        tally: &mut Tally,
+        items: &[ShrinkItem],
+        shrunk: bool,
+        avail: u64,
+        rigid_stretch_used: u64,
+        shrink_deferred_main: u64,
+        (cross_min, cross_max): (f32, f32),
+        gaps: u64,
+        scale: f32,
+    ) {
+        let axis = self.axis;
+        let free = avail.saturating_sub(
+            tally
+                .used
+                .saturating_add(rigid_stretch_used)
+                .saturating_add(shrink_deferred_main)
+                .saturating_add(gaps),
+        );
+        if p1.has(SEEN_NON_STRETCH_FLEX) {
+            let mut shares = flex_shares(cx, free, p1.flexes, p1.weight, p1.equal);
+            let mut next = cx.first_child();
+            while let Some(child) = next {
+                next = cx.next_sibling(child);
+                let data = cx.parent_data(child);
+                if data.flex == 0 {
+                    continue;
+                }
+                let slot = if p1.equal { 1 } else { u64::from(data.flex) };
+                let extent = shares.next(slot) as f32 / scale;
+                let effective = child_cross(self.cross, data.align, axis);
+                if effective == Cross::Stretch {
+                    continue;
+                }
+                let main = match data.fit {
+                    Fit::Tight => (extent, extent),
+                    Fit::Loose => (0.0, extent),
+                };
+                let size = cx.measure(child, axis.constraints(main, (0.0, cross_max)));
+                tally.record::<LINE>(cx, axis, scale, child, size, effective);
+            }
+        }
+
+        let any_non_stretch = p1.has(SEEN_NON_STRETCH | SEEN_NON_STRETCH_FLEX);
+        let stretch_cross = if any_non_stretch {
+            let line = tally
+                .line_thickness::<LINE>(scale)
+                .max(cross_min)
+                .min(cross_max);
+            (line, line)
+        } else if cross_max.is_finite() {
+            (cross_max, cross_max)
+        } else {
+            (0.0, f32::INFINITY)
+        };
+
+        let mut idx = 0_usize;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let data = cx.parent_data(child);
+            if data.flex > 0 {
+                continue;
+            }
+            let effective = child_cross(self.cross, data.align, axis);
+            if data.shrink > 0 {
+                let item = items[idx];
+                idx += 1;
+                if !item.deferred_stretch {
+                    continue;
+                }
+                let main = shrink_main_bounds(shrunk, item.target, data.fit, scale);
+                let size = cx.measure(child, axis.constraints(main, stretch_cross));
+                tally.record::<LINE>(cx, axis, scale, child, size, effective);
+            } else if effective == Cross::Stretch {
+                let size = cx.measure(child, axis.constraints((0.0, f32::INFINITY), stretch_cross));
+                tally.record::<LINE>(cx, axis, scale, child, size, effective);
+            }
+        }
+
+        if p1.has(SEEN_STRETCH_FLEX) {
+            let flex_free = if p1.has(SEEN_NON_STRETCH_FLEX) {
+                free
+            } else {
+                avail.saturating_sub(tally.used.saturating_add(gaps))
+            };
+            let mut shares = flex_shares(cx, flex_free, p1.flexes, p1.weight, p1.equal);
+            let mut next = cx.first_child();
+            while let Some(child) = next {
+                next = cx.next_sibling(child);
+                let data = cx.parent_data(child);
+                if data.flex == 0 {
+                    continue;
+                }
+                let slot = if p1.equal { 1 } else { u64::from(data.flex) };
+                let extent = shares.next(slot) as f32 / scale;
+                let effective = child_cross(self.cross, data.align, axis);
+                if effective != Cross::Stretch {
+                    continue;
+                }
+                let main = match data.fit {
+                    Fit::Tight => (extent, extent),
+                    Fit::Loose => (0.0, extent),
+                };
+                let size = cx.measure(child, axis.constraints(main, stretch_cross));
+                tally.record::<LINE>(cx, axis, scale, child, size, effective);
+            }
         }
     }
 

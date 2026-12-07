@@ -2159,3 +2159,488 @@ fn child_named_hints_applies_and_clears_box_props_and_parent_data() {
     assert_eq!(phases.rect(child), Some([0.0, 43.0, 30.0, 15.0]));
     assert_eq!(phases.box_slab_counts(), (2, 1));
 }
+
+/// `Wrap` breaks lines greedily in whole device pixels, honors `gap`,
+/// `line_gap`, `padding`, and `ParentData::BREAK` on both row and column
+/// axes at scales `1.0`, `1.5`, and `2.0`, committing each child strictly once.
+#[test]
+fn wrap_greedy_breaks_gaps_padding_and_break_flag_at_three_scales() {
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let on_grid = |v: f32| {
+            let p = v * scale;
+            assert!((p - p.round()).abs() < 1e-3, "{v} off grid at {scale}");
+            p.round() as i64
+        };
+        let px_of = |v: f32| on_grid(snap(v, scale));
+
+        // Row wrap inside a loose AlignBox: 140 pt max width, padding (6, 4, 6, 4),
+        // gap 8, line_gap 5 -> inner max = 128 pt.
+        // Kids: a(50x18), b(50x24) -> line 1 = 108 <= 128;
+        //       c(40x16) -> 108 + 8 + 40 = 156 > 128 -> breaks to line 2;
+        //       d(30x20, BREAK) -> would fit (40 + 8 + 30 = 78 <= 128) but BREAK forces line 3!
+        let mut lay = Lay::new((140.0 * scale) as u32, (200.0 * scale) as u32, scale);
+        let align = lay.mount(None, AlignBox::default());
+        let pad = EdgeInsets::symmetric(6.0, 4.0);
+        let wrap = lay.mount(Some(align), Wrap::row().gap(8.0).line_gap(5.0).padding(pad));
+        let a = lay.leaf(wrap, 0);
+        let b = lay.leaf(wrap, 1);
+        let c = lay.leaf(wrap, 2);
+        let d = lay.flexed(wrap, 3, ParentData::line_break());
+        lay.want(0, 50.0, 18.0);
+        lay.want(1, 50.0, 24.0);
+        lay.want(2, 40.0, 16.0);
+        lay.want(3, 30.0, 20.0);
+        lay.frame();
+
+        for id in [a, b, c, d] {
+            assert_eq!(
+                lay.measures(id),
+                1,
+                "each wrap child committed once at {scale}"
+            );
+        }
+        let [px_l, px_t, px_r, px_b] = [
+            px_of(pad.left),
+            px_of(pad.top),
+            px_of(pad.right),
+            px_of(pad.bottom),
+        ];
+        let gap = px_of(8.0);
+        let lgap = px_of(5.0);
+        let (ra, rb, rc, rd, rw) = (
+            lay.rect(a),
+            lay.rect(b),
+            lay.rect(c),
+            lay.rect(d),
+            lay.rect(wrap),
+        );
+        // Line 1: a and b side by side.
+        assert_eq!((on_grid(ra[0]), on_grid(ra[1])), (px_l, px_t), "{scale}");
+        assert_eq!(
+            (on_grid(rb[0]), on_grid(rb[1])),
+            (px_l + on_grid(ra[2]) + gap, px_t),
+            "{scale}"
+        );
+        // Line 2: c wrapped greedily below line 1 (thickness = max(18, 24) = 24).
+        let line2_y = px_t + on_grid(rb[3]) + lgap;
+        assert_eq!((on_grid(rc[0]), on_grid(rc[1])), (px_l, line2_y), "{scale}");
+        // Line 3: d forced onto a new line by ParentData::BREAK.
+        let line3_y = line2_y + on_grid(rc[3]) + lgap;
+        assert_eq!((on_grid(rd[0]), on_grid(rd[1])), (px_l, line3_y), "{scale}");
+        // Outer wrap hugs widest line (a + gap + b) + horizontal padding and total height + vertical padding.
+        assert_eq!(
+            on_grid(rw[2]),
+            px_l + on_grid(ra[2]) + gap + on_grid(rb[2]) + px_r,
+            "{scale}"
+        );
+        assert_eq!(on_grid(rw[3]), line3_y + on_grid(rd[3]) + px_b, "{scale}");
+
+        // Column wrap: vertical runs stacking rightward (100 pt tall, gap 6, line_gap 10).
+        let mut lay = Lay::new((200.0 * scale) as u32, (100.0 * scale) as u32, scale);
+        let align = lay.mount(None, AlignBox::default());
+        let wrap = lay.mount(Some(align), Wrap::column().gap(6.0).line_gap(10.0));
+        let k0 = lay.leaf(wrap, 0);
+        let k1 = lay.leaf(wrap, 1);
+        let k2 = lay.leaf(wrap, 2);
+        lay.want(0, 22.0, 45.0);
+        lay.want(1, 30.0, 45.0); // 45 + 6 + 45 = 96 <= 100 -> col 1
+        lay.want(2, 18.0, 20.0); // 96 + 6 + 20 = 122 > 100 -> col 2
+        lay.frame();
+        let (r0, r1, r2, rw) = (lay.rect(k0), lay.rect(k1), lay.rect(k2), lay.rect(wrap));
+        assert_eq!((on_grid(r0[0]), on_grid(r0[1])), (0, 0), "{scale}");
+        assert_eq!(
+            (on_grid(r1[0]), on_grid(r1[1])),
+            (0, on_grid(r0[3]) + px_of(6.0)),
+            "{scale}"
+        );
+        assert_eq!(
+            (on_grid(r2[0]), on_grid(r2[1])),
+            (on_grid(r1[2]) + px_of(10.0), 0),
+            "{scale}"
+        );
+        assert_eq!(
+            (on_grid(rw[2]), on_grid(rw[3])),
+            (
+                on_grid(r1[2]) + px_of(10.0) + on_grid(r2[2]),
+                on_grid(r0[3]) + px_of(6.0) + on_grid(r1[3])
+            ),
+            "{scale}"
+        );
+    }
+}
+
+/// `Wrap` distributes free main space per line (`main`), free cross space across
+/// lines (`align_content`), per-child `SelfAlign`, and `Cross::Baseline`.
+#[test]
+fn wrap_main_align_content_self_align_and_baseline() {
+    // 1. All 6 `align_content` distributions on two lines of height 20 + 20 in 100 tall viewport.
+    let cases = [
+        (Main::Start, [0.0, 20.0]),
+        (Main::End, [60.0, 80.0]),
+        (Main::Center, [30.0, 50.0]),
+        (Main::SpaceBetween, [0.0, 80.0]),
+        (Main::SpaceAround, [15.0, 65.0]),
+        (Main::SpaceEvenly, [20.0, 60.0]),
+    ];
+    for (ac, want_y) in cases {
+        let mut lay = Lay::new(100, 100, 1.0);
+        let wrap = lay.mount(None, Wrap::row().align_content(ac));
+        let a = lay.leaf(wrap, 0);
+        let b = lay.flexed(wrap, 0, ParentData::line_break());
+        lay.want(0, 40.0, 20.0);
+        lay.frame();
+        assert_eq!(lay.offsets(&[a, b], true), want_y, "{ac:?}");
+    }
+
+    // 2. Per-line `main` distribution (SpaceBetween) + per-child `SelfAlign` within a line.
+    let mut lay = Lay::new(100, 60, 1.0);
+    let wrap = lay.mount(
+        None,
+        Wrap::row().main(Main::SpaceBetween).cross(Cross::Start),
+    );
+    let a = lay.flexed(wrap, 0, ParentData::align_self(AlignSelf::End));
+    let b = lay.flexed(wrap, 1, ParentData::align_self(AlignSelf::Center));
+    let c = lay.leaf(wrap, 2); // tallest on line 1 (30)
+    lay.want(0, 20.0, 10.0);
+    lay.want(1, 20.0, 10.0);
+    lay.want(2, 20.0, 30.0);
+    lay.frame();
+    // Free main = 100 - 60 = 40 -> x = [0, 40, 80].
+    assert_eq!(lay.offsets(&[a, b, c], false), [0.0, 40.0, 80.0]);
+    // Line thickness = 30 -> y: End = 20, Center = 10, Start = 0.
+    assert_eq!(lay.offsets(&[a, b, c], true), [20.0, 10.0, 0.0]);
+
+    // 3. `Cross::Baseline` on horizontal `Wrap` aligns baselines per line and propagates
+    //    its first-line baseline (24) to an enclosing baseline `Flex` row.
+    let mut lay = Lay::new(200, 100, 1.0);
+    let st = lay.st;
+    let align = lay.mount(None, AlignBox::default());
+    let outer = lay.mount(Some(align), Flex::row().cross(Cross::Baseline));
+    let wrap = lay.mount(
+        Some(outer),
+        Wrap::row().cross(Cross::Baseline).line_gap(4.0),
+    );
+    lay.phases
+        .lease()
+        .set_box_props(wrap, BoxProps::max_size(Size::new(100.0, 100.0)))
+        .expect("wrap width");
+    let b0 = lay.mount(Some(wrap), Based { st, k: 0, base: 3 }); // 40x30, baseline 24 (above=24, below=6)
+    let b1 = lay.mount(Some(wrap), Based { st, k: 1, base: 4 }); // 40x12, baseline 10 (y=14)
+    let b2 = lay.mount(Some(wrap), Based { st, k: 2, base: 5 }); // 60x20 -> wraps to line 2!
+    let b3 = lay.leaf(wrap, 6); // 20x10, no baseline -> bottom on line 2's baseline (14) -> y = 34 + (14-10)=38
+    let peer = lay.mount(Some(outer), Based { st, k: 1, base: 4 }); // baseline 10 beside wrap's baseline 24 -> y=14!
+    lay.want(0, 40.0, 30.0);
+    lay.want(1, 40.0, 12.0);
+    lay.want(2, 60.0, 20.0);
+    lay.want(3, 24.0, 0.0);
+    lay.want(4, 10.0, 0.0);
+    lay.want(5, 14.0, 0.0);
+    lay.want(6, 20.0, 10.0);
+    lay.frame();
+    assert_eq!(lay.rect(b0)[1], 0.0);
+    assert_eq!(lay.rect(b1)[1], 14.0);
+    assert_eq!(lay.rect(b2)[1], 34.0);
+    assert_eq!(lay.rect(b3)[1], 38.0);
+    assert_eq!(lay.rect(peer)[1], 14.0, "wrap's first-line baseline is 24");
+}
+
+/// Opt-in `Flex` `shrink` weights deficit cuts by `shrink * natural_size`,
+/// enforces `BoxProps::min` floors with one redistribution pass, leaves
+/// non-overflowing rows unshrunk, and re-runs on dynamic `BoxProps::min` edits.
+#[test]
+fn flex_shrink_proportional_weighting_and_min_floor_at_three_scales() {
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let on_grid = |v: f32| {
+            let p = v * scale;
+            assert!((p - p.round()).abs() < 1e-3, "{v} off grid at {scale}");
+            p.round() as i64
+        };
+        let px_of = |v: f32| on_grid(snap(v, scale));
+
+        // 1. No overflow -> shrinkable children stay at their natural widths.
+        let mut lay = Lay::new((300.0 * scale) as u32, (40.0 * scale) as u32, scale);
+        let row = lay.mount(None, Flex::row());
+        let a = lay.flexed(row, 0, ParentData::shrink(1));
+        let b = lay.flexed(row, 1, ParentData::shrink(2));
+        lay.want(0, 80.0, 20.0);
+        lay.want(1, 100.0, 20.0);
+        lay.frame();
+        assert_eq!(
+            on_grid(lay.rect(a)[2]),
+            px_of(80.0),
+            "no overflow at {scale}"
+        );
+        assert_eq!(
+            on_grid(lay.rect(b)[2]),
+            px_of(100.0),
+            "no overflow at {scale}"
+        );
+
+        // 2. Proportional weighting by `shrink * natural_size`:
+        //    a: nat=60, shrink=1 -> weight=60
+        //    b: nat=120, shrink=1 -> weight=120  (1:2 ratio solely from natural size!)
+        //    c: nat=60, shrink=2 -> weight=120   (1:2 ratio solely from shrink factor!)
+        //    total_nat = 240 in 190 -> deficit = 50 -> cuts = 10, 20, 20 -> widths = 50, 100, 40.
+        let mut lay = Lay::new((190.0 * scale) as u32, (40.0 * scale) as u32, scale);
+        let row = lay.mount(None, Flex::row());
+        let a = lay.flexed(row, 0, ParentData::shrink(1));
+        let b = lay.flexed(row, 1, ParentData::shrink(1));
+        let c = lay.flexed(row, 2, ParentData::shrink(2));
+        lay.want(0, 60.0, 20.0);
+        lay.want(1, 120.0, 20.0);
+        lay.want(2, 60.0, 20.0);
+        lay.frame();
+        assert_eq!(on_grid(lay.rect(a)[2]), px_of(50.0), "a at {scale}");
+        assert_eq!(on_grid(lay.rect(b)[2]), px_of(100.0), "b at {scale}");
+        assert_eq!(on_grid(lay.rect(c)[2]), px_of(40.0), "c at {scale}");
+        assert_eq!(
+            on_grid(lay.rect(a)[2]) + on_grid(lay.rect(b)[2]) + on_grid(lay.rect(c)[2]),
+            px_of(190.0),
+            "exact fit at {scale}"
+        );
+
+        // 3. `BoxProps::min` floor + single redistribution pass + dynamic min edit:
+        //    a: nat=100, shrink=2, min=85; b: nat=100, shrink=1, min=0; avail=140 (deficit=60).
+        //    Pass 1: a cut=40 -> 60 < 85 -> clamped to snap(85); redistribution takes the rest from b.
+        let mut lay = Lay::new((140.0 * scale) as u32, (40.0 * scale) as u32, scale);
+        let row = lay.mount(None, Flex::row());
+        let a = lay.flexed(row, 0, ParentData::shrink(2));
+        let b = lay.flexed(row, 1, ParentData::shrink(1));
+        lay.want(0, 100.0, 20.0);
+        lay.want(1, 100.0, 20.0);
+        lay.phases
+            .lease()
+            .set_box_props(a, BoxProps::min_size(Size::new(85.0, 0.0)))
+            .expect("min box");
+        lay.frame();
+        assert_eq!(on_grid(lay.rect(a)[2]), px_of(85.0), "min floor at {scale}");
+        assert_eq!(
+            on_grid(lay.rect(b)[2]),
+            px_of(140.0) - px_of(85.0),
+            "redistributed at {scale}"
+        );
+
+        // Dynamic BoxProps::min edit (85 -> 95) re-runs Flex via dry_used walk!
+        lay.phases
+            .lease()
+            .set_box_props(a, BoxProps::min_size(Size::new(95.0, 0.0)))
+            .expect("min edit");
+        lay.frame();
+        assert_eq!(
+            on_grid(lay.rect(a)[2]),
+            px_of(95.0),
+            "updated min at {scale}"
+        );
+        assert_eq!(
+            on_grid(lay.rect(b)[2]),
+            px_of(140.0) - px_of(95.0),
+            "updated b at {scale}"
+        );
+
+        // 4. `min == 0` with `cut > nat` clamps cleanly at 0 and redistributes excess cut:
+        //    a: nat=20, shrink=10 (w=200); b: nat=100, shrink=1 (w=100); avail=60 (deficit=60).
+        //    Pass 1: cut_a=40 > 20 -> clamps to 0 (absorbed 20); redistribution cuts b by 40 -> 60.
+        let mut lay = Lay::new((60.0 * scale) as u32, (40.0 * scale) as u32, scale);
+        let row = lay.mount(None, Flex::row());
+        let a = lay.flexed(row, 0, ParentData::shrink(10));
+        let b = lay.flexed(row, 1, ParentData::shrink(1));
+        lay.want(0, 20.0, 10.0);
+        lay.want(1, 100.0, 10.0);
+        lay.frame();
+        assert_eq!(on_grid(lay.rect(a)[2]), 0, "clamped at 0 at {scale}");
+        assert_eq!(
+            on_grid(lay.rect(b)[2]),
+            px_of(60.0),
+            "absorbed excess at {scale}"
+        );
+    }
+
+    // 5. All-floored overflow + interaction with deferred CSS Cross::Stretch and flex children.
+    let mut lay = Lay::new(120, 100, 1.0);
+    let align = lay.mount(None, AlignBox::default());
+    let row = lay.mount(Some(align), Flex::row().cross(Cross::Start));
+    let shrunk = lay.flexed(
+        row,
+        0,
+        ParentData::shrink(1).with_align_self(AlignSelf::Stretch),
+    );
+    let rigid = lay.leaf(row, 1);
+    let flex = lay.flexed(row, 2, ParentData::flex(1));
+    lay.want(0, 100.0, 10.0);
+    lay.want(1, 60.0, 32.0);
+    lay.want(2, 10.0, 12.0);
+    lay.phases
+        .lease()
+        .set_box_props(shrunk, BoxProps::min_size(Size::new(70.0, 0.0)))
+        .expect("min");
+    lay.frame();
+    // Needed 160 in 120 -> deficit 40 -> shrunk wants 60, clamped to min 70;
+    // rigid stays 60; flex gets 0 free; shrunk stretches vertically to rigid's 32.
+    assert_eq!(lay.rect(shrunk), [0.0, 0.0, 70.0, 32.0]);
+    assert_eq!(lay.rect(rigid), [70.0, 0.0, 60.0, 32.0]);
+    assert_eq!(lay.rect(flex)[2], 0.0);
+}
+
+/// `Stack` excludes `ParentData::POSITIONED` children from its size, constrains
+/// opposite-inset axes tight to `(inner - a - b).max(0)`, places from inner
+/// padded edges with signed whole device pixels (negative offsets allowed), and
+/// falls back to alignment on unset axes at scales `1.0`, `1.5`, and `2.0`.
+#[test]
+fn stack_positioned_insets_excluded_from_sizing_at_three_scales() {
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let on_grid = |v: f32| {
+            let p = v * scale;
+            assert!((p - p.round()).abs() < 1e-3, "{v} off grid at {scale}");
+            p.round() as i64
+        };
+        let px_of = |v: f32| on_grid(snap(v, scale));
+
+        let mut lay = Lay::new((300.0 * scale) as u32, (200.0 * scale) as u32, scale);
+        let align = lay.mount(None, AlignBox::default());
+        let pad = EdgeInsets {
+            left: 6.0,
+            top: 4.0,
+            right: 8.0,
+            bottom: 6.0,
+        };
+        let stack = lay.mount(
+            Some(align),
+            Stack::new().align(Align2::CENTER_CENTER).padding(pad),
+        );
+        // Flow child: 80x40 -> stack sizes to (80 + 14) x (40 + 10) = 94 x 50.
+        let flow = lay.leaf(stack, 0);
+        // Huge positioned child (220x150) must NOT grow the stack!
+        let badge = lay.flexed(stack, 1, ParentData::positioned());
+        // Opposite horizontal insets (left=10, right=10) constrain width tight to 80 - 20 = 60;
+        // unset vertical axis falls back to Stack's CENTER alignment.
+        let bar = lay.flexed(stack, 2, ParentData::positioned());
+        lay.want(0, 80.0, 40.0);
+        lay.want(1, 220.0, 150.0);
+        lay.want(2, 12.0, 10.0);
+        lay.phases
+            .lease()
+            .set_box_props(badge, BoxProps::NONE.with_top(-4.0).with_right(-4.0))
+            .expect("badge inset");
+        lay.phases
+            .lease()
+            .set_box_props(bar, BoxProps::NONE.with_left(10.0).with_right(10.0))
+            .expect("bar inset");
+        lay.frame();
+
+        let [pl, pt, pr, pb] = [
+            px_of(pad.left),
+            px_of(pad.top),
+            px_of(pad.right),
+            px_of(pad.bottom),
+        ];
+        let (rs, rf, rbadge, rbar) = (
+            lay.rect(stack),
+            lay.rect(flow),
+            lay.rect(badge),
+            lay.rect(bar),
+        );
+        // Stack size ignores the 220x150 positioned badge completely!
+        assert_eq!(on_grid(rs[2]), pl + on_grid(rf[2]) + pr, "{scale}");
+        assert_eq!(on_grid(rs[3]), pt + on_grid(rf[3]) + pb, "{scale}");
+        // Badge sits at right=-4, top=-4 from inner padded edges:
+        // x = pl + inner_w - (-4) - badge_w = pl + 80 + 4 - 220 = pl - 136; y = pt - 4.
+        assert_eq!(
+            on_grid(rbadge[0]),
+            pl + on_grid(rf[2]) - (-px_of(4.0)) - on_grid(rbadge[2]),
+            "badge right=-4 at {scale}"
+        );
+        assert_eq!(
+            on_grid(rbadge[1]),
+            pt - px_of(4.0),
+            "badge top=-4 at {scale}"
+        );
+        assert_eq!(
+            on_grid(rbadge[2]),
+            px_of(220.0),
+            "unconstrained badge width at {scale}"
+        );
+        // Bar constrained tight horizontally to inner_w - 10 - 10 = 60, centered vertically in 40 -> pt + 15.
+        assert_eq!(on_grid(rbar[0]), pl + px_of(10.0), "{scale}");
+        assert_eq!(
+            on_grid(rbar[2]),
+            on_grid(rf[2]) - px_of(10.0) - px_of(10.0),
+            "opposite inset tight width at {scale}"
+        );
+        let free_y = on_grid(rf[3]) - on_grid(rbar[3]);
+        assert_eq!(
+            on_grid(rbar[1]),
+            pt + (free_y - free_y / 2),
+            "unset axis alignment fallback at {scale}"
+        );
+
+        // Dynamic single-inset edit moves badge without re-measuring badge itself!
+        let before_badge_m = lay.measures(badge);
+        lay.phases
+            .lease()
+            .set_box_props(badge, BoxProps::NONE.with_top(2.0).with_left(3.0))
+            .expect("move badge");
+        lay.frame();
+        assert_eq!(on_grid(lay.rect(badge)[0]), pl + px_of(3.0), "{scale}");
+        assert_eq!(on_grid(lay.rect(badge)[1]), pt + px_of(2.0), "{scale}");
+        assert_eq!(
+            lay.measures(badge),
+            before_badge_m,
+            "single-inset move must not re-measure badge at {scale}"
+        );
+    }
+
+    // All-positioned stack under loose constraints shrinks to padding only.
+    let mut lay = Lay::new(200, 120, 1.0);
+    let align = lay.mount(None, AlignBox::default());
+    let stack = lay.mount(Some(align), Stack::new().padding(EdgeInsets::all(5.0)));
+    let p = lay.flexed(stack, 0, ParentData::positioned());
+    lay.want(0, 90.0, 50.0);
+    lay.frame();
+    assert_eq!(lay.rect(stack), [0.0, 0.0, 10.0, 10.0]);
+    assert_eq!(lay.rect(p), [5.0, 5.0, 90.0, 50.0]);
+}
+
+/// PR 8 & PR 9a polish: (1) mixed single-axis `SelfAlign::Stretch` in a loose
+/// `Stack` contributes its non-stretched axis to 2D-stretched siblings;
+/// (2) removing `BoxProps` from an unmeasured node clears its index immediately.
+#[test]
+fn stack_mixed_single_axis_stretch_and_unmeasured_box_remove_polish() {
+    // 1. PR 8 polish: (Stretch, End) leaf (40x25) + (Stretch, Stretch) leaf (10x10)
+    //    under 2D-loose (0..300 x 0..200) -> width stretches to 300, height stretches to 25 (NOT 200!).
+    let mut lay = Lay::new(300, 200, 1.0);
+    let align = lay.mount(None, AlignBox::default());
+    let stack = lay.mount(Some(align), Stack::new());
+    let header = lay.flexed(
+        stack,
+        0,
+        ParentData::align(SelfAlign::new(AlignSelf::Stretch, AlignSelf::End)),
+    );
+    let bg = lay.flexed(stack, 1, ParentData::align_self(AlignSelf::Stretch));
+    lay.want(0, 40.0, 25.0);
+    lay.want(1, 10.0, 10.0);
+    lay.frame();
+    assert_eq!(lay.rect(stack), [0.0, 0.0, 300.0, 25.0]);
+    assert_eq!(lay.rect(header), [0.0, 0.0, 300.0, 25.0]);
+    assert_eq!(lay.rect(bg), [0.0, 0.0, 300.0, 25.0]);
+
+    // 2. PR 9a polish: add then remove BoxProps on a freshly mounted, never-measured
+    //    node before any frame -> slab slot recycled AND no lingering BOX_REBOX bit.
+    let mut lay = Lay::new(200, 100, 1.0);
+    let row = lay.mount(None, Flex::row());
+    let leaf = lay.leaf(row, 0);
+    lay.want(0, 50.0, 20.0);
+    lay.phases
+        .lease()
+        .set_box_props(leaf, BoxProps::width(120.0))
+        .expect("add");
+    let old = lay
+        .phases
+        .lease()
+        .set_box_props(leaf, BoxProps::NONE)
+        .expect("remove before first measure");
+    assert_eq!(old, BoxProps::width(120.0));
+    assert_eq!(lay.phases.box_slab_counts(), (1, 1));
+    lay.frame();
+    assert_eq!(lay.rect(leaf), [0.0, 0.0, 50.0, 20.0]);
+    assert_eq!(lay.phases.box_slab_counts(), (1, 1));
+}

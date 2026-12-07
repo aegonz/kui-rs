@@ -230,7 +230,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use kui_core::cells::{CellId, Changes, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::inbox::{Budget, Inbox, InboxTx, Never};
 use kui_core::input::Point;
-use kui_core::layout::{Align2, Constraints, Cross, Fit, Main, Size, fit, snap, snap_size};
+use kui_core::layout::{
+    Align, Align2, AlignSelf, Constraints, Cross, Fit, Main, Size, StackFit, fit, snap, snap_size,
+};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
     SegmentSpec, Unmounted,
@@ -588,7 +590,8 @@ impl fmt::Debug for ModelText {
 /// stacks its measured children in a column.
 mod rules {
     use kui_core::layout::{
-        AlignSelf, BoxProps, Constraints, Cross, EdgeInsets, Flex, Main, ParentData, Size,
+        Align2, AlignSelf, BoxProps, Constraints, Cross, EdgeInsets, Flex, Main, ParentData, Size,
+        Stack, StackFit, Wrap,
     };
 
     /// Whether a column never measures a child of `kind` (a row measures
@@ -663,8 +666,9 @@ mod rules {
     /// new index is new data. Indices `0..5` preserve `kind % 5` flex classes
     /// for wrapping/cut text kinds (`1`, `3`, `10`, `11`); `5..10` exercise
     /// per-child `SelfAlign` overrides (`Start`, `Center`, `End`, `Stretch`,
-    /// and a flexing child overriding a stretching row).
-    pub(super) const DATA: [ParentData; 10] = [
+    /// and a flexing child overriding a stretching row); `10..14` exercise
+    /// `F-430` (`shrink(1)`, `shrink(2)`, `BREAK`, and `POSITIONED`).
+    pub(super) const DATA: [ParentData; 14] = [
         ParentData::NONE,
         ParentData::flex(1),
         ParentData::flex(2),
@@ -675,24 +679,30 @@ mod rules {
         ParentData::align_self(AlignSelf::End),
         ParentData::align_self(AlignSelf::Stretch),
         ParentData::flex(1).with_align_self(AlignSelf::Center),
+        ParentData::shrink(1),
+        ParentData::shrink(2),
+        ParentData::line_break(),
+        ParentData::positioned(),
     ];
 
     /// A node's parent data at mount, as an index into [`DATA`]: none for
-    /// a sidebar, otherwise by its kind.
+    /// a sidebar, `POSITIONED` for `kind == 12` (ignored by `Flex`/`Wrap`,
+    /// exercised on `Stack` roots), otherwise `kind % 10`.
     pub(super) const fn data(kind: u16) -> u8 {
         if sidebar(kind) {
             0
+        } else if kind == 12 {
+            13
         } else {
-            (kind % DATA.len() as u16) as u8
+            (kind % 10) as u8
         }
     }
 
     /// The node-level [`BoxProps`] [`super::Op::Box`] sets, by index. Distinct,
     /// so a new index is a new box (`0` = `BoxProps::NONE`, removing the box).
-    /// Covers fixed widths (including wider-than-tight to exercise Flutter
-    /// parent-wins and `BoxOnHit`), fixed height, tight fixed box, loose
-    /// min/max range, off-grid max bounds (text re-wrap), and aspect ratio.
-    pub(super) const BOXES: [BoxProps; 8] = [
+    /// `0..8` cover size bounds and aspect ratio; `8..12` cover `F-430`
+    /// positioned insets (single/negative/opposite, inset-only and combined with `min`).
+    pub(super) const BOXES: [BoxProps; 12] = [
         BoxProps::NONE,
         BoxProps::width(110.0),
         BoxProps::width(240.0),
@@ -701,7 +711,89 @@ mod rules {
         BoxProps::min_size(Size::new(60.0, 20.0)).with_max_size(Size::new(180.0, 90.0)),
         BoxProps::max_size(Size::new(95.5, 64.5)),
         BoxProps::aspect(2.0),
+        BoxProps::NONE.with_left(12.0).with_top(8.0),
+        BoxProps::NONE.with_right(-4.0).with_top(-4.0),
+        BoxProps::NONE
+            .with_left(14.0)
+            .with_right(14.0)
+            .with_bottom(6.0),
+        BoxProps::min_size(Size::new(50.0, 20.0))
+            .with_left(10.0)
+            .with_right(10.0)
+            .with_top(6.0)
+            .with_bottom(6.0),
     ];
+
+    /// Which container a root of `kind` lays out as: `0..8` `Flex`, `8..10` `Wrap`, `10..12` `Stack`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum RootKind {
+        Flex,
+        Wrap,
+        Stack,
+    }
+
+    /// Root container kind by `kind % 5`: `0..3` `Flex` (10/16), `3` `Wrap` (3/16), `4` `Stack` (3/16).
+    pub(super) const fn root_kind(kind: u16) -> RootKind {
+        match kind % 5 {
+            0..3 => RootKind::Flex,
+            3 => RootKind::Wrap,
+            _ => RootKind::Stack,
+        }
+    }
+
+    /// A root of `kind`'s wrap container.
+    pub(super) fn wrap(kind: u16) -> Wrap {
+        let cross = [Cross::Start, Cross::End, Cross::Center, Cross::Start];
+        let pads = [
+            EdgeInsets::ZERO,
+            EdgeInsets::symmetric(3.5, 2.0),
+            EdgeInsets {
+                left: 4.0,
+                top: 1.5,
+                right: 2.5,
+                bottom: 3.0,
+            },
+        ];
+        Wrap::row()
+            .cross(cross[usize::from(kind % 4)])
+            .gap([0.0, 1.3, 4.0][usize::from(kind % 3)])
+            .line_gap([0.0, 2.5, 5.0][usize::from((kind / 3) % 3)])
+            .padding(pads[usize::from((kind / 4) % 3)])
+    }
+
+    /// A root of `kind`'s stack container.
+    pub(super) fn stack_box(kind: u16) -> Stack {
+        let fits = [StackFit::Loose, StackFit::Expand];
+        let pads = [
+            EdgeInsets::ZERO,
+            EdgeInsets::symmetric(3.5, 2.0),
+            EdgeInsets {
+                left: 4.0,
+                top: 1.5,
+                right: 2.5,
+                bottom: 3.0,
+            },
+        ];
+        Stack::new()
+            .fit(fits[usize::from(kind % 2)])
+            .padding(pads[usize::from((kind / 4) % 3)])
+    }
+
+    /// A stack root's default alignment, by its Place reads' `sum`.
+    pub(super) const fn stack_align(sum: u64) -> Align2 {
+        const ALIGNS: [Align2; 9] = [
+            Align2::LEFT_TOP,
+            Align2::CENTER_TOP,
+            Align2::RIGHT_TOP,
+            Align2::LEFT_CENTER,
+            Align2::CENTER_CENTER,
+            Align2::RIGHT_CENTER,
+            Align2::LEFT_BOTTOM,
+            Align2::CENTER_BOTTOM,
+            Align2::RIGHT_BOTTOM,
+        ];
+        ALIGNS[(sum % 9) as usize]
+    }
 
     /// A root of `kind`'s row: its cross alignment by `kind % 4`, its gap
     /// by `kind % 3`, and its padding by `(kind / 4) % 3` (off the grid at
@@ -907,6 +999,57 @@ fn split(free: u64, weights: &[u64]) -> Vec<u64> {
 /// lengths are finite and not negative).
 fn pixels(value: f32, scale: f32) -> u64 {
     (value * scale).round() as u64
+}
+
+/// Signed whole device pixels for positioned insets.
+fn signed_pixels(value: f32, scale: f32) -> i64 {
+    (value * scale).round() as i64
+}
+
+/// Space before each of `count` items under `dist` with `free` spare pixels.
+fn main_before(dist: Main, free: u64, count: usize) -> Vec<u64> {
+    let mut before = vec![0; count];
+    if count == 0 {
+        return before;
+    }
+    match dist {
+        Main::Start => {}
+        Main::End => before[0] = free,
+        Main::Center => before[0] = free - free / 2,
+        Main::SpaceBetween => before[1..].copy_from_slice(&split(free, &vec![1; count - 1])),
+        Main::SpaceAround => {
+            let mut weights = vec![2; count + 1];
+            (weights[0], weights[count]) = (1, 1);
+            before.copy_from_slice(&split(free, &weights)[..count]);
+        }
+        Main::SpaceEvenly => before.copy_from_slice(&split(free, &vec![1; count + 1])[..count]),
+    }
+    before
+}
+
+const fn stack_lead(align: Align, free: u64) -> u64 {
+    match align {
+        Align::Min => 0,
+        Align::Center => free - free / 2,
+        Align::Max => free,
+    }
+}
+
+const fn stack_resolve_align(default: Align, self_align: AlignSelf) -> Align {
+    match self_align {
+        AlignSelf::Auto => default,
+        AlignSelf::Start | AlignSelf::Stretch | AlignSelf::Baseline => Align::Min,
+        AlignSelf::Center => Align::Center,
+        AlignSelf::End => Align::Max,
+    }
+}
+
+const fn stack_stretches(fit: StackFit, self_align: AlignSelf) -> bool {
+    match self_align {
+        AlignSelf::Stretch => true,
+        AlignSelf::Auto => matches!(fit, StackFit::Expand),
+        AlignSelf::Start | AlignSelf::Center | AlignSelf::End | AlignSelf::Baseline => false,
+    }
 }
 
 /// A source a node reads.
@@ -1765,7 +1908,7 @@ impl Runner {
             if request {
                 self.requests.push(key);
             }
-            if model.node(key).two_pass() {
+            if model.charges(key) {
                 let mut log = self.logs[level].clone();
                 log.dedup();
                 self.charged.push((key, log));
@@ -2081,12 +2224,18 @@ impl Reference {
             .sum()
     }
 
-    /// Whether `key` is a two-pass parent that measures.
+    /// Whether `key` is a parent that may perform dry queries during Measure
+    /// (a two-pass non-root parent, or a root `Flex` which dry-queries
+    /// shrinkable children).
     fn charges(&self, key: Key) -> bool {
         self.nodes
             .get(key as usize)
             .and_then(Option::as_ref)
-            .is_some_and(|node| node.two_pass() && !node.hidden)
+            .is_some_and(|node| {
+                (node.parent.is_none()
+                    && rules::root_kind(node.spec.kind.get()) == rules::RootKind::Flex)
+                    || (node.two_pass() && !node.hidden)
+            })
     }
 
     /// Whether no node is mounted.
@@ -2876,7 +3025,11 @@ impl Reference {
         let node = self.node(key);
         m.read(&self.measure_names(key));
         if node.parent.is_none() {
-            return self.row(key, c, m);
+            return match rules::root_kind(node.spec.kind.get()) {
+                rules::RootKind::Flex => self.row(key, c, m),
+                rules::RootKind::Wrap => self.wrap(key, c, m),
+                rules::RootKind::Stack => self.stack_box(key, c, m),
+            };
         }
         let sum = sum(&node.reads[MEASURE as usize], &self.values, node.props);
         let mut children = Size::ZERO;
@@ -2915,8 +3068,8 @@ impl Reference {
     }
 
     /// A root's row measured under `c` (tight: the viewport), Flutter's
-    /// way with per-child `SelfAlign`, CSS line stretch, and `Flex::padding`,
-    /// written out apart from `kui_core::layout::Flex`.
+    /// way with per-child `SelfAlign`, CSS line stretch, `Flex::padding`,
+    /// and `F-430` opt-in `shrink`, written out apart from `kui_core::layout::Flex`.
     fn row(&self, key: Key, c: Constraints, m: &mut impl Measurer) -> Size {
         let scale = self.screen.scale();
         let node = self.node(key);
@@ -2939,15 +3092,23 @@ impl Reference {
             .snap(scale)
         };
         let mut used = 0;
+        let mut has_shrink = false;
         for &child in &node.children {
             let d = data(child);
             if d.flex == 0 {
+                if d.shrink != 0 {
+                    has_shrink = true;
+                    continue;
+                }
                 let stretch = rules::child_cross(flex.cross, d) == Cross::Stretch;
                 let size = m.commit(self, Id::Node(child), under(0.0, f32::INFINITY, stretch));
                 used += pixels(size.width, scale);
             }
         }
         let gaps = pixels(flex.gap, scale) * (node.children.len() as u64).saturating_sub(1);
+        if has_shrink {
+            used += self.row_shrink(key, flex, inner_w, used, gaps, under, m);
+        }
         let free = inner_w.saturating_sub(used + gaps);
         let weights: Vec<u64> = node
             .children
@@ -2964,6 +3125,173 @@ impl Reference {
             let extent = share as f32 / scale;
             let min = if d.fit == Fit::Tight { extent } else { 0.0 };
             m.commit(self, Id::Node(child), under(min, extent, stretch));
+        }
+        c.max
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row_shrink(
+        &self,
+        key: Key,
+        flex: kui_core::layout::Flex,
+        inner_w: u64,
+        used: u64,
+        gaps: u64,
+        under: impl Fn(f32, f32, bool) -> Constraints,
+        m: &mut impl Measurer,
+    ) -> u64 {
+        let scale = self.screen.scale();
+        let node = self.node(key);
+        let mut shrink_kids = Vec::new();
+        let mut total_nat = 0_u64;
+        for &child in &node.children {
+            let d = rules::DATA[usize::from(self.node(child).data)];
+            if d.flex > 0 || d.shrink == 0 {
+                continue;
+            }
+            let stretch = rules::child_cross(flex.cross, d) == Cross::Stretch;
+            let dry = m.ask(self, Id::Node(child), under(0.0, f32::INFINITY, stretch));
+            let nat = pixels(dry.width, scale);
+            let bp = rules::BOXES[usize::from(self.node(child).boxp)];
+            let min = pixels(bp.min.width, scale).min(nat);
+            let weight = u64::from(d.shrink).saturating_mul(nat);
+            total_nat = total_nat.saturating_add(nat);
+            shrink_kids.push((child, d, stretch, nat, min, weight, nat, false));
+        }
+        let total_weight: u64 = shrink_kids.iter().map(|it| it.5).sum();
+        let deficit = used
+            .saturating_add(total_nat)
+            .saturating_add(gaps)
+            .saturating_sub(inner_w);
+        let shrunk = deficit > 0 && total_weight > 0;
+        if shrunk {
+            let weights: Vec<u64> = shrink_kids.iter().map(|it| it.5).collect();
+            let cuts = split(deficit, &weights);
+            let mut clamped_any = false;
+            let mut absorbed = 0_u64;
+            for (it, cut) in shrink_kids.iter_mut().zip(cuts) {
+                let room = it.3 - it.4;
+                if cut > room {
+                    it.6 = it.4;
+                    it.7 = true;
+                    clamped_any = true;
+                    absorbed = absorbed.saturating_add(room);
+                } else {
+                    it.6 = it.3 - cut;
+                }
+            }
+            let rem_weights: Vec<u64> = shrink_kids
+                .iter()
+                .map(|it| if it.7 { 0 } else { it.5 })
+                .collect();
+            if clamped_any && rem_weights.iter().sum::<u64>() > 0 {
+                let rem_cuts = split(deficit.saturating_sub(absorbed), &rem_weights);
+                for (it, cut) in shrink_kids.iter_mut().zip(rem_cuts) {
+                    if !it.7 {
+                        it.6 = it.3.saturating_sub(cut).max(it.4);
+                    }
+                }
+            }
+        }
+        let mut added = 0_u64;
+        for (child, d, stretch, _, _, _, target, _) in shrink_kids {
+            let (min_w, max_w) = if !shrunk {
+                (0.0, f32::INFINITY)
+            } else {
+                let extent = target as f32 / scale;
+                match d.fit {
+                    Fit::Tight => (extent, extent),
+                    Fit::Loose => (0.0, extent),
+                }
+            };
+            let size = m.commit(self, Id::Node(child), under(min_w, max_w, stretch));
+            added += pixels(size.width, scale);
+        }
+        added
+    }
+
+    /// A root's `Wrap` measured under tight `c`: every child committed loose
+    /// up to the inner padded bounds.
+    fn wrap(&self, key: Key, c: Constraints, m: &mut impl Measurer) -> Size {
+        let scale = self.screen.scale();
+        let node = self.node(key);
+        let wrap = rules::wrap(node.spec.kind.get());
+        let pad_x = pixels(wrap.padding.left, scale) + pixels(wrap.padding.right, scale);
+        let pad_y = pixels(wrap.padding.top, scale) + pixels(wrap.padding.bottom, scale);
+        let inner_w = pixels(c.max.width, scale).saturating_sub(pad_x) as f32 / scale;
+        let inner_h = pixels(c.max.height, scale).saturating_sub(pad_y) as f32 / scale;
+        let child_c = Constraints::loose(Size::new(inner_w, inner_h)).snap(scale);
+        for &child in &node.children {
+            m.commit(self, Id::Node(child), child_c);
+        }
+        c.max
+    }
+
+    /// A root's `Stack` measured under tight `c`: flow children committed first,
+    /// then `POSITIONED` children committed under their opposite-inset constraints.
+    fn stack_box(&self, key: Key, c: Constraints, m: &mut impl Measurer) -> Size {
+        let scale = self.screen.scale();
+        let node = self.node(key);
+        let stack = rules::stack_box(node.spec.kind.get());
+        let pad_x = pixels(stack.padding.left, scale) + pixels(stack.padding.right, scale);
+        let pad_y = pixels(stack.padding.top, scale) + pixels(stack.padding.bottom, scale);
+        let px_width = pixels(c.max.width, scale).saturating_sub(pad_x);
+        let px_height = pixels(c.max.height, scale).saturating_sub(pad_y);
+        let inner_w = px_width as f32 / scale;
+        let inner_h = px_height as f32 / scale;
+        let mut has_positioned = false;
+        for &child in &node.children {
+            let d = rules::DATA[usize::from(self.node(child).data)];
+            if d.is_positioned() {
+                has_positioned = true;
+                continue;
+            }
+            let sx = stack_stretches(stack.fit, d.align.x());
+            let sy = stack_stretches(stack.fit, d.align.y());
+            let child_c = Constraints {
+                min: Size::new(
+                    if sx { inner_w } else { 0.0 },
+                    if sy { inner_h } else { 0.0 },
+                ),
+                max: Size::new(inner_w, inner_h),
+            }
+            .snap(scale);
+            m.commit(self, Id::Node(child), child_c);
+        }
+        if has_positioned {
+            for &child in &node.children {
+                let d = rules::DATA[usize::from(self.node(child).data)];
+                if !d.is_positioned() {
+                    continue;
+                }
+                let bp = rules::BOXES[usize::from(self.node(child).boxp)];
+                let (min_w, max_w) = if bp.has_left() && bp.has_right() {
+                    let span = (px_width as i64)
+                        .saturating_sub(signed_pixels(bp.inset[0], scale))
+                        .saturating_sub(signed_pixels(bp.inset[2], scale))
+                        .max(0) as f32
+                        / scale;
+                    (span, span)
+                } else {
+                    (0.0, f32::INFINITY)
+                };
+                let (min_h, max_h) = if bp.has_top() && bp.has_bottom() {
+                    let span = (px_height as i64)
+                        .saturating_sub(signed_pixels(bp.inset[1], scale))
+                        .saturating_sub(signed_pixels(bp.inset[3], scale))
+                        .max(0) as f32
+                        / scale;
+                    (span, span)
+                } else {
+                    (0.0, f32::INFINITY)
+                };
+                let child_c = Constraints {
+                    min: Size::new(min_w, min_h),
+                    max: Size::new(max_w, max_h),
+                }
+                .snap(scale);
+                m.commit(self, Id::Node(child), child_c);
+            }
         }
         c.max
     }
@@ -2992,7 +3320,11 @@ impl Reference {
         let kind = node.spec.kind.get();
         let sum = sum(&node.reads[PLACE as usize], &self.values, node.props);
         if node.parent.is_none() {
-            self.place_row(key, sum, layout);
+            match rules::root_kind(kind) {
+                rules::RootKind::Flex => self.place_row(key, sum, layout),
+                rules::RootKind::Wrap => self.place_wrap(key, sum, layout),
+                rules::RootKind::Stack => self.place_stack_box(key, sum, layout),
+            }
         } else {
             let width = layout[&key].rect[2];
             let mut y = rules::top(sum);
@@ -3042,19 +3374,7 @@ impl Reference {
         let inner_w = pixels(rect[2], scale).saturating_sub(left + right);
         let free = inner_w.saturating_sub(used + gap * (count as u64 - 1));
         // The space before each child: the lead, then the shares between.
-        let mut before = vec![0; count];
-        match rules::main(sum) {
-            Main::Start => {}
-            Main::End => before[0] = free,
-            Main::Center => before[0] = free - free / 2,
-            Main::SpaceBetween => before[1..].copy_from_slice(&split(free, &vec![1; count - 1])),
-            Main::SpaceAround => {
-                let mut weights = vec![2; count + 1];
-                (weights[0], weights[count]) = (1, 1);
-                before.copy_from_slice(&split(free, &weights)[..count]);
-            }
-            Main::SpaceEvenly => before.copy_from_slice(&split(free, &vec![1; count + 1])[..count]),
-        }
+        let before = main_before(rules::main(sum), free, count);
         let thickness = pixels(rect[3], scale).saturating_sub(top + bottom);
         let mut at = left;
         for (&child, lead) in node.children.iter().zip(before) {
@@ -3072,6 +3392,137 @@ impl Reference {
             laid.rect[0] = snap(at as f32 / scale, scale);
             laid.rect[1] = snap(across as f32 / scale, scale);
             at += pixels(laid.rect[2], scale) + gap;
+        }
+    }
+
+    /// A root's `Wrap` placed from scratch using greedy line breaks, `main`,
+    /// `align_content`, `gap`, `line_gap`, `padding`, and `BREAK`.
+    fn place_wrap(&self, key: Key, sum: u64, layout: &mut BTreeMap<Key, Laid>) {
+        let scale = self.screen.scale();
+        let node = self.node(key);
+        if node.children.is_empty() {
+            return;
+        }
+        let wrap = rules::wrap(node.spec.kind.get());
+        let rect = layout[&key].rect;
+        let left = pixels(wrap.padding.left, scale);
+        let right = pixels(wrap.padding.right, scale);
+        let top = pixels(wrap.padding.top, scale);
+        let bottom = pixels(wrap.padding.bottom, scale);
+        let inner_w = pixels(rect[2], scale).saturating_sub(left + right);
+        let inner_h = pixels(rect[3], scale).saturating_sub(top + bottom);
+        let gap = pixels(wrap.gap, scale);
+        let line_gap = pixels(wrap.line_gap, scale);
+
+        let mut lines: Vec<(Vec<Key>, u64, u64)> = Vec::new();
+        let mut cur_kids: Vec<Key> = Vec::new();
+        let (mut cur_line_w, mut cur_used_w, mut cur_h) = (0_u64, 0_u64, 0_u64);
+        for &child in &node.children {
+            let d = rules::DATA[usize::from(self.node(child).data)];
+            let cw = pixels(layout[&child].rect[2], scale);
+            let ch = pixels(layout[&child].rect[3], scale);
+            let breaks = !cur_kids.is_empty()
+                && (d.is_break() || cur_line_w.saturating_add(gap).saturating_add(cw) > inner_w);
+            if breaks {
+                lines.push((std::mem::take(&mut cur_kids), cur_used_w, cur_h));
+                (cur_line_w, cur_used_w, cur_h) = (0, 0, 0);
+            }
+            if !cur_kids.is_empty() {
+                cur_line_w = cur_line_w.saturating_add(gap);
+            }
+            cur_line_w = cur_line_w.saturating_add(cw);
+            cur_used_w = cur_used_w.saturating_add(cw);
+            cur_h = cur_h.max(ch);
+            cur_kids.push(child);
+        }
+        if !cur_kids.is_empty() {
+            lines.push((cur_kids, cur_used_w, cur_h));
+        }
+
+        let total_cross: u64 = lines.iter().map(|l| l.2).sum::<u64>()
+            + line_gap * (lines.len() as u64).saturating_sub(1);
+        let free_cross = inner_h.saturating_sub(total_cross);
+        let line_before = main_before(rules::main(sum / 6), free_cross, lines.len());
+
+        let mut at_y = top;
+        for ((kids, used_w, thickness), lead_y) in lines.into_iter().zip(line_before) {
+            at_y += lead_y;
+            let free_main =
+                inner_w.saturating_sub(used_w + gap * (kids.len() as u64).saturating_sub(1));
+            let child_before = main_before(rules::main(sum), free_main, kids.len());
+            let mut at_x = left;
+            for (child, lead_x) in kids.into_iter().zip(child_before) {
+                at_x += lead_x;
+                let data = rules::DATA[usize::from(self.node(child).data)];
+                let laid = layout.get_mut(&child).expect("a wrap measures every child");
+                let room = thickness.saturating_sub(pixels(laid.rect[3], scale));
+                let across = at_y
+                    + match rules::child_cross(wrap.cross, data) {
+                        Cross::Start | Cross::Stretch | Cross::Baseline => 0,
+                        Cross::End => room,
+                        Cross::Center => room - room / 2,
+                    };
+                laid.rect[0] = snap(at_x as f32 / scale, scale);
+                laid.rect[1] = snap(across as f32 / scale, scale);
+                at_x += pixels(laid.rect[2], scale) + gap;
+            }
+            at_y += thickness + line_gap;
+        }
+    }
+
+    /// A root's `Stack` placed from scratch with alignment, `SelfAlign`,
+    /// `padding`, and `POSITIONED` children using signed device-pixel insets.
+    fn place_stack_box(&self, key: Key, sum: u64, layout: &mut BTreeMap<Key, Laid>) {
+        let scale = self.screen.scale();
+        let node = self.node(key);
+        let stack = rules::stack_box(node.spec.kind.get()).align(rules::stack_align(sum));
+        let rect = layout[&key].rect;
+        let left = pixels(stack.padding.left, scale);
+        let right = pixels(stack.padding.right, scale);
+        let top = pixels(stack.padding.top, scale);
+        let bottom = pixels(stack.padding.bottom, scale);
+        let width = pixels(rect[2], scale).saturating_sub(left + right);
+        let height = pixels(rect[3], scale).saturating_sub(top + bottom);
+        for &child in &node.children {
+            let data = rules::DATA[usize::from(self.node(child).data)];
+            let bp = rules::BOXES[usize::from(self.node(child).boxp)];
+            let laid = layout
+                .get_mut(&child)
+                .expect("a stack measures every child");
+            let cw = pixels(laid.rect[2], scale);
+            let ch = pixels(laid.rect[3], scale);
+            let ax = stack_resolve_align(stack.align.horizontal, data.align.x());
+            let ay = stack_resolve_align(stack.align.vertical, data.align.y());
+            let (x, y) = if !data.is_positioned() {
+                (
+                    (left + stack_lead(ax, width.saturating_sub(cw))) as i64,
+                    (top + stack_lead(ay, height.saturating_sub(ch))) as i64,
+                )
+            } else {
+                let x = if bp.has_left() {
+                    (left as i64).saturating_add(signed_pixels(bp.inset[0], scale))
+                } else if bp.has_right() {
+                    (left as i64)
+                        .saturating_add(width as i64)
+                        .saturating_sub(signed_pixels(bp.inset[2], scale))
+                        .saturating_sub(cw as i64)
+                } else {
+                    (left + stack_lead(ax, width.saturating_sub(cw))) as i64
+                };
+                let y = if bp.has_top() {
+                    (top as i64).saturating_add(signed_pixels(bp.inset[1], scale))
+                } else if bp.has_bottom() {
+                    (top as i64)
+                        .saturating_add(height as i64)
+                        .saturating_sub(signed_pixels(bp.inset[3], scale))
+                        .saturating_sub(ch as i64)
+                } else {
+                    (top + stack_lead(ay, height.saturating_sub(ch))) as i64
+                };
+                (x, y)
+            };
+            laid.rect[0] = snap(x as f32 / scale, scale);
+            laid.rect[1] = snap(y as f32 / scale, scale);
         }
     }
 
@@ -3106,7 +3557,11 @@ impl Reference {
                 let node = self.node(key);
                 node.reads_sidebar()
                     && rules::DATA[usize::from(node.data)].flex == 0
-                    && node.parent.is_some_and(|p| self.node(p).parent.is_none())
+                    && node.parent.is_some_and(|p| {
+                        let parent = self.node(p);
+                        parent.parent.is_none()
+                            && rules::root_kind(parent.spec.kind.get()) == rules::RootKind::Flex
+                    })
             })
             .filter_map(|&key| self.node(key).parent)
             .collect();
@@ -3653,16 +4108,29 @@ impl Verbs for Reference {
         }
     }
 
-    /// As `BuildCx::set_box_props`: a changed box marks the node's own Measure,
-    /// and adding or removing a box sets `rebox` for its next commit run.
+    /// As `BuildCx::set_box_props`: bounds changes mark `key`'s Measure,
+    /// inset changes mark its parent's Measure and Place, and adding or
+    /// removing bounds sets `rebox` for its next commit run.
     fn box_props(&mut self, key: Key, boxp: u8) {
         let old = std::mem::replace(&mut self.node_mut(key).boxp, boxp);
         if old == boxp {
             return;
         }
-        self.due.insert((key, MEASURE));
-        if (old == 0) != (boxp == 0) {
-            let entry = self.runner.entry(Id::Node(key));
+        let old_p = rules::BOXES[usize::from(old)];
+        let new_p = rules::BOXES[usize::from(boxp)];
+        let bounds_changed =
+            old_p.min != new_p.min || old_p.max != new_p.max || old_p.aspect != new_p.aspect;
+        let inset_changed = old_p.set != new_p.set || old_p.inset != new_p.inset;
+        if bounds_changed {
+            self.due.insert((key, MEASURE));
+        }
+        if inset_changed {
+            self.mark_parent(self.node(key).parent);
+        }
+        let entry = self.runner.entry(Id::Node(key));
+        if (old == 0 && new_p.has_bounds())
+            || (boxp == 0 && old_p.has_bounds() && entry.committed.is_some())
+        {
             entry.inner = entry.committed;
             entry.rebox = true;
         }
@@ -4062,7 +4530,11 @@ impl Body for Leaf {
             cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
         }
         if self.root {
-            return Body::measure(&rules::row(self.kind), rd, cx);
+            return match rules::root_kind(self.kind) {
+                rules::RootKind::Flex => Body::measure(&rules::row(self.kind), rd, cx),
+                rules::RootKind::Wrap => Body::measure(&rules::wrap(self.kind), rd, cx),
+                rules::RootKind::Stack => Body::measure(&rules::stack_box(self.kind), rd, cx),
+            };
         }
         let c = cx.constraints();
         let room = rules::room(c, self.items.len() as u8);
@@ -4111,8 +4583,22 @@ impl Body for Leaf {
             cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
         }
         if self.root {
-            let mut row = rules::row(self.kind).main(rules::main(sum));
-            row.place(rd, cx);
+            match rules::root_kind(self.kind) {
+                rules::RootKind::Flex => {
+                    let mut row = rules::row(self.kind).main(rules::main(sum));
+                    row.place(rd, cx);
+                }
+                rules::RootKind::Wrap => {
+                    let mut wrap = rules::wrap(self.kind)
+                        .main(rules::main(sum))
+                        .align_content(rules::main(sum / 6));
+                    wrap.place(rd, cx);
+                }
+                rules::RootKind::Stack => {
+                    let mut stack = rules::stack_box(self.kind).align(rules::stack_align(sum));
+                    stack.place(rd, cx);
+                }
+            }
             return;
         }
         let width = cx.size().width;
@@ -5355,6 +5841,12 @@ pub struct Summary {
     pub segment_writes: u64,
     /// Segments removed.
     pub segment_removals: u64,
+    /// Steps ending with a live `Wrap` root that had children (`F-430`).
+    pub wrap_steps: u64,
+    /// Steps ending with a live `Flex` root that had a `shrink > 0` child (`F-430`).
+    pub shrink_steps: u64,
+    /// Steps ending with a live `Stack` root that had a `POSITIONED` child (`F-430`).
+    pub positioned_steps: u64,
 }
 
 impl Summary {
@@ -5566,6 +6058,31 @@ fn count_step(reference: &Reference, summary: &mut Summary) {
     summary.wrapped_beside[1] +=
         u64::from(wrapped && reference.values.sidebar == 189 && reference.screen.halves == 3);
     summary.cut_seen += u64::from(reference.cuts_in_view());
+    let (mut has_wrap, mut has_shrink, mut has_pos) = (false, false, false);
+    for &root in &reference.roots {
+        let node = reference.node(root);
+        if node.children.is_empty() {
+            continue;
+        }
+        match rules::root_kind(node.spec.kind.get()) {
+            rules::RootKind::Wrap => has_wrap = true,
+            rules::RootKind::Flex => {
+                has_shrink |= node
+                    .children
+                    .iter()
+                    .any(|&c| rules::DATA[usize::from(reference.node(c).data)].shrink > 0);
+            }
+            rules::RootKind::Stack => {
+                has_pos |= node
+                    .children
+                    .iter()
+                    .any(|&c| rules::DATA[usize::from(reference.node(c).data)].is_positioned());
+            }
+        }
+    }
+    summary.wrap_steps += u64::from(has_wrap);
+    summary.shrink_steps += u64::from(has_shrink);
+    summary.positioned_steps += u64::from(has_pos);
 }
 
 /// Run `run`, with `plant` applied to the live side before the first op.
@@ -6978,7 +7495,7 @@ fn draw_data(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
         return None;
     }
     let key = any_live(rng, reference);
-    let data = rng.below(rules::DATA.len()) as u8;
+    let data = rng.below(10) as u8;
     let mut side = Rng(rng.0 ^ 0x424f_5850_524f_5053);
     Some(if side.chance(50) {
         let boxp = if side.chance(30) {
@@ -6988,6 +7505,11 @@ fn draw_data(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
         };
         Op::Box { key, boxp }
     } else {
+        let data = if side.chance(40) {
+            10 + side.below(rules::DATA.len() - 10) as u8
+        } else {
+            data
+        };
         Op::Data { key, data }
     })
 }
