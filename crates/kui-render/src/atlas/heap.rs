@@ -334,7 +334,8 @@ impl HeapAlloc {
 
     /// Whether a block of `bytes` could fit in the heap when it is empty.
     pub(crate) const fn could_hold(&self, bytes: u32) -> bool {
-        match Self::block_bytes(bytes) {
+        let min_bytes = if bytes == 0 { 1 } else { bytes };
+        match Self::block_bytes(min_bytes) {
             Some(block) => block <= self.capacity,
             None => false,
         }
@@ -764,6 +765,8 @@ mod tests {
         heap.check_invariants();
         let mut empty = HeapAlloc::new(15);
         assert_eq!(empty.capacity(), 0);
+        assert!(!empty.could_hold(0));
+        assert_eq!(empty.alloc(0), None);
         assert_eq!(empty.alloc(1), None);
         empty.check_invariants();
     }
