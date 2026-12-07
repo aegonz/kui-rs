@@ -3003,6 +3003,205 @@ impl CaretLoad {
     }
 }
 
+/// Hidden one-shot nodes under the hidden pane in [`HiddenOneshotLoad`].
+pub const HIDDEN_ONESHOTS: usize = 64;
+
+/// [`HiddenOneshotLoad`]'s pane gate: measures and places its children while
+/// `show` is `true`, and skips measuring them once `show` turns `false`
+/// (F-622/F-627).
+struct HiddenGate {
+    show: bool,
+}
+
+impl Body for HiddenGate {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.show {
+            let mut cur = cx.first_child();
+            while let Some(child) = cur {
+                let _ = cx.measure(child, Constraints::loose(Size::new(80.0, 16.0)));
+                cur = cx.next_sibling(child);
+            }
+        }
+        Size::new(80.0, 16.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if self.show {
+            let mut cur = cx.first_child();
+            while let Some(child) = cur {
+                cx.place(child, 0.0, 0.0);
+                cur = cx.next_sibling(child);
+            }
+        }
+    }
+}
+
+/// One node under [`HiddenGate`] whose `Props` reads its one-shot and writes
+/// its opacity row (mirroring a hidden fill-flash or fade control).
+struct HiddenShot;
+
+impl Body for HiddenShot {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(80.0, 16.0)
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        if let Some(op) = cx.anim_value(0)
+            && let Some(row0) = cx.row(0)
+        {
+            let mut row = RowLocal::new(None, RowKind::Affine);
+            row.opacity = op;
+            cx.delta().write_row(row0, row);
+        }
+    }
+}
+
+/// The visible sibling node driving frames in [`HiddenOneshotLoad`]: writes
+/// its own opacity row each frame so the frame runs for another reason while
+/// the hidden pane's one-shots remain live.
+struct HiddenTicker {
+    opacity: f32,
+}
+
+impl Body for HiddenTicker {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(80.0, 16.0)
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        if let Some(row0) = cx.row(0) {
+            let mut row = RowLocal::new(None, RowKind::Affine);
+            row.opacity = self.opacity;
+            cx.delta().write_row(row0, row);
+        }
+    }
+}
+
+/// `core/oneshot_hidden_64`'s window and frame (F-627).
+///
+/// [`HIDDEN_ONESHOTS`] nodes with one-hour in-flight one-shot animations live
+/// under a pane hidden by its `Measure`, beside one visible sibling node whose
+/// `Props` runs every frame. Each frame samples a refresh later and reports
+/// how many prop rows were written.
+pub struct HiddenOneshotLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    start: Instant,
+    ticker: NodeId,
+}
+
+impl HiddenOneshotLoad {
+    /// Mount the pane and ticker, start all [`HIDDEN_ONESHOTS`] one-shots while
+    /// visible, then hide the pane so every one-shot is live and hidden.
+    ///
+    /// # Panics
+    ///
+    /// Never: the nodes fit the default window.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(3024, 1964, 2.0);
+        let (gate, ticker) = {
+            let mut lease = phases.lease();
+            let root = lease.root();
+            let gate = lease
+                .mount(
+                    Some(root),
+                    At::End,
+                    MountSpec::new(NodeKind::new(1)),
+                    HiddenGate { show: true },
+                )
+                .expect("the gate fits the window");
+            let shot_spec = MountSpec {
+                rows: 1,
+                ..MountSpec::new(NodeKind::new(2))
+            };
+            for _ in 0..HIDDEN_ONESHOTS {
+                let shot = lease
+                    .mount(Some(gate), At::End, shot_spec, HiddenShot)
+                    .expect("the shots fit the window");
+                assert!(lease.retarget_track(
+                    shot,
+                    0,
+                    Activity::Decorative,
+                    0.0,
+                    1.0,
+                    std::time::Duration::from_hours(1),
+                    Curve::Linear,
+                ));
+            }
+            let ticker_spec = MountSpec {
+                rows: 1,
+                ..MountSpec::new(NodeKind::new(3))
+            };
+            let ticker = lease
+                .mount(
+                    Some(root),
+                    At::End,
+                    ticker_spec,
+                    HiddenTicker { opacity: 1.0 },
+                )
+                .expect("the ticker fits the window");
+            (gate, ticker)
+        };
+        let start = Instant::now();
+        let mut delta = FrameDelta::new();
+        phases.frame_sampled(true, start, &mut delta);
+        delta.reset();
+        {
+            let mut lease = phases.lease();
+            lease.body_mut::<HiddenGate>(gate).expect("the gate").show = false;
+            lease.dirty(gate, LaneBits::from_bits(1 << MEASURE));
+        }
+        let hide_at = start + std::time::Duration::from_nanos(WAKE_PERIOD_NS);
+        phases.frame_sampled(false, hide_at, &mut delta);
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            start: hide_at,
+            ticker,
+        }
+    }
+
+    /// Frame `k`: dirties the visible ticker's `Props` and runs a sampled frame
+    /// while all [`HIDDEN_ONESHOTS`] one-shots stay hidden; returns the prop
+    /// rows written plus one when the frame showed.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        {
+            let mut lease = self.phases.lease();
+            if let Some(body) = lease.body_mut::<HiddenTicker>(self.ticker) {
+                body.opacity = if k.is_multiple_of(2) { 0.5 } else { 1.0 };
+            }
+            lease.dirty(self.ticker, LaneBits::from_bits(1 << PROPS));
+        }
+        let at = self.start + std::time::Duration::from_nanos((k + 1) * WAKE_PERIOD_NS);
+        let frame = self.phases.frame_sampled(false, at, &mut self.delta);
+        let written = self.delta.rows().len() as u64 + u64::from(frame.shown);
+        self.delta.reset();
+        written
+    }
+
+    /// The window's phases.
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
+    }
+
+    /// The window's lane visits so far.
+    #[must_use]
+    pub const fn visits(&self) -> Visits {
+        self.phases.visits()
+    }
+}
+
+impl Default for HiddenOneshotLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, OnceLock};
@@ -3011,11 +3210,11 @@ mod tests {
 
     use super::{
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
-        EQUAL, FocusLoad, FocusTabsLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad, LABELS,
-        LayoutLoad, LayoutStep, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES,
-        PaintKind, PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP,
-        ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS,
-        WAKE_SCROLLED, grid_lines, resize_width, strip_quads,
+        EQUAL, FocusLoad, FocusTabsLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS,
+        HiddenOneshotLoad, HitLoad, LABELS, LayoutLoad, LayoutStep, NOTE_EVERY,
+        PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad,
+        PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad,
+        TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED, grid_lines, resize_width, strip_quads,
     };
     use crate::node::NodeId;
     use crate::phase::{MEASURE, PAINT, PLACE, PROPS};
@@ -3725,5 +3924,22 @@ mod tests {
         let step = load.frame();
         assert_eq!((step.total(), step.compares()), (1, 0));
         assert_eq!(load.seen(0), Some(40));
+    }
+
+    /// `core/oneshot_hidden_64` keeps 64 live hidden one-shots while a visible
+    /// sibling ticker drives frames, with zero idle demand once the ticker is
+    /// quiet.
+    #[test]
+    fn hidden_oneshot_load_keeps_64_hidden_shots_and_drives_ticker() {
+        let mut load = HiddenOneshotLoad::new();
+        assert_eq!(load.phases().active_animations(), HIDDEN_ONESHOTS);
+        let next = load.start + std::time::Duration::from_millis(16);
+        assert!(
+            !load.phases().wants_frame_at(next),
+            "hidden one-shots ask for no frame"
+        );
+        let written = load.frame(0);
+        assert!(written >= 2, "ticker row written and frame shown");
+        assert_eq!(load.phases().active_animations(), HIDDEN_ONESHOTS);
     }
 }

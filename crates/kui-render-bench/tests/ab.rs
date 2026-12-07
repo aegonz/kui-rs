@@ -142,7 +142,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/paint_wake_scroll_outside\n\
          core/paint_wake_resize_pending\ncore/paint_wake_move_all\n\
          core/chain_tick_pct10\ncore/chain_tick_pct100\ncore/chain_tick_sub\n\
-         core/num_format\ncore/palette_equal\ncore/caret_stops\n\
+         core/num_format\ncore/palette_equal\ncore/caret_stops\ncore/oneshot_hidden_64\n\
          widgets/feel_switch_1k\nwidgets/feel_override_1k\nwidgets/scheme_switch_1k\n\
          widgets/reconcile_10k_equal\nwidgets/release_ease_1k\n\
          widgets/scheme_fade_start_1k\nwidgets/scheme_fade_frame_1k\n\
@@ -256,6 +256,8 @@ fn the_formatter_palette_caret_and_chain_workloads_allocate_nothing_once_warm() 
             "core/palette_equal",
             "--workload",
             "core/caret_stops",
+            "--workload",
+            "core/oneshot_hidden_64",
         ])
         .output()
         .unwrap();
@@ -274,7 +276,8 @@ fn the_formatter_palette_caret_and_chain_workloads_allocate_nothing_once_warm() 
             "core/chain_tick_sub",
             "core/num_format",
             "core/palette_equal",
-            "core/caret_stops"
+            "core/caret_stops",
+            "core/oneshot_hidden_64"
         ]
     );
     for run in &runs {

@@ -115,6 +115,8 @@
 //! - `core/caret_stops`: 100 one-line ASCII labels shaped once; per frame
 //!   each label's caret stops read from its shape, as a field does on an
 //!   edit (the paragraph-separator guard and its per-grapheme byte map).
+//! - `core/oneshot_hidden_64`: 64 live one-shots under a hidden pane beside
+//!   one visible sibling whose `Props` runs every frame (F-627).
 //!
 //! The frames themselves are `kui_core::ab`'s: base's copy of this file is
 //! built against head's `kui-core`, so it names none of the cells' API, and
@@ -130,8 +132,9 @@ use std::sync::Arc;
 
 use kui_core::ab::{
     CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, FocusLoad, FocusTabsLoad,
-    GridLoad, HitLoad, LayoutLoad, LayoutStep, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind,
-    PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
+    GridLoad, HiddenOneshotLoad, HitLoad, LayoutLoad, LayoutStep, NumFormatLoad, PaintKind,
+    PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad,
+    TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -240,11 +243,12 @@ const CHAINS: &[(&str, ChainTickArm)] = &[
     ("core/chain_tick_sub", ChainTickArm::SubPrecision),
 ];
 
-/// The formatter's, the equal palette write's and the caret stops'
-/// workloads.
+/// The formatter's, the equal palette write's, the caret stops' and the
+/// hidden one-shots' workloads.
 const NUM_FORMAT: &str = "core/num_format";
 const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
+const ONESHOT_HIDDEN: &str = "core/oneshot_hidden_64";
 
 /// The workloads, in report order.
 ///
@@ -296,6 +300,7 @@ pub const NAMES: &[&str] = &[
     NUM_FORMAT,
     PALETTE_EQUAL,
     CARET_STOPS,
+    ONESHOT_HIDDEN,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -390,6 +395,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == CARET_STOPS {
         let mut load = CaretLoad::new(&kui_text::testing::plex_sans());
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == ONESHOT_HIDDEN {
+        let mut load = HiddenOneshotLoad::new();
         return measure(name, advisory, |k| {
             black_box(load.frame(k));
         });
