@@ -117,6 +117,12 @@
 //!   edit (the paragraph-separator guard and its per-grapheme byte map).
 //! - `core/oneshot_hidden_64`: 64 live one-shots under a hidden pane beside
 //!   one visible sibling whose `Props` runs every frame (F-627).
+//! - `core/loop_scroll_outside`, `core/loop_move_outside`: 128 looping
+//!   animations in view, each waiting for its next step, beside a port
+//!   scrolled a point a frame over 64 plain tiles, or a group of 64 plain
+//!   tiles its parent moves a point a frame: each frame owes the loops'
+//!   visibility sync. `core/loop_toggle`: the last of 128 loops cancelled
+//!   and registered again by turns (F-631).
 //!
 //! The frames themselves are `kui_core::ab`'s: base's copy of this file is
 //! built against head's `kui-core`, so it names none of the cells' API, and
@@ -132,9 +138,9 @@ use std::sync::Arc;
 
 use kui_core::ab::{
     CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, FocusLoad, FocusTabsLoad,
-    GridLoad, HiddenOneshotLoad, HitLoad, LayoutLoad, LayoutStep, NumFormatLoad, PaintKind,
-    PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad,
-    TextStep,
+    GridLoad, HiddenOneshotLoad, HitLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
+    NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad,
+    RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -250,6 +256,13 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 const ONESHOT_HIDDEN: &str = "core/oneshot_hidden_64";
 
+/// The loops' workloads (F-631).
+const LOOPS: &[(&str, LoopOutsideKind)] = &[
+    ("core/loop_scroll_outside", LoopOutsideKind::Scroll),
+    ("core/loop_move_outside", LoopOutsideKind::Move),
+    ("core/loop_toggle", LoopOutsideKind::Toggle),
+];
+
 /// The workloads, in report order.
 ///
 /// Every workload table in `ab` is a slice, not a counted array: two
@@ -301,6 +314,9 @@ pub const NAMES: &[&str] = &[
     PALETTE_EQUAL,
     CARET_STOPS,
     ONESHOT_HIDDEN,
+    LOOPS[0].0,
+    LOOPS[1].0,
+    LOOPS[2].0,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -401,6 +417,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == ONESHOT_HIDDEN {
         let mut load = HiddenOneshotLoad::new();
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if let Some(&(_, kind)) = LOOPS.iter().find(|workload| workload.0 == name) {
+        let mut load = LoopOutsideLoad::new(kind);
         return measure(name, advisory, |k| {
             black_box(load.frame(k));
         });
