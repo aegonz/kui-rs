@@ -91,9 +91,11 @@
 //! }
 //! # #[derive(PartialEq)] struct Bar;
 //! # impl Component for Bar {
-//! #     fn view(&self, _: &kui::body::Rd<'_, kui::body::lane::Build>, _: &mut Ui<'_>) {}
+//! #     fn view_ui(&self, ui: &mut Ui<'_>) {
+//! #         let _ = ui.build().column().show(|ui| { ui.add(Divider::horizontal().flex(1)); });
+//! #     }
 //! # }
-//! fn _traits<W: Words>() {}
+//! fn _traits<W: Words, N: IntoNode, L: Lay>() {}
 //! ```
 //!
 //! What a window is opened with and the theme's other nouns stay out of
@@ -324,9 +326,9 @@ pub mod prelude {
     };
     // Geometry and colour (kui-types), the window's size among them.
     pub use kui_types::{Color, Point, Size};
-    // A view: a component, the builder it names its nodes with, and a
-    // root that shows one (kui-widgets).
-    pub use kui_widgets::{Component, Root, Ui};
+    // A view: a component, the builder it names its nodes with, leaf/parent
+    // hints, and a root that shows one (kui-widgets).
+    pub use kui_widgets::{Component, Hinted, IntoNode, Lay, Node, Root, Ui};
     // The theme a window opens on, its colour roles, and the M1 widgets
     // (kui-widgets). The theme's other nouns are `kui::theme`'s; `State`
     // stays in `kui::body` alone so the two globs never clash.

@@ -81,9 +81,44 @@ pub trait Widget: PartialEq + Send + 'static {
 /// }
 /// ```
 pub trait Component: PartialEq + Send + 'static {
-    /// Name the view's nodes with `ui`, reading what it shows through
-    /// `rd`: a read re-runs this view when it changes.
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>);
+    /// Legacy two-argument view: name the view's nodes with `ui`, reading what
+    /// it shows through `rd` or `ui`.
+    ///
+    /// During the MT-9..MT-11 transition, new components implement
+    /// [`Self::view_ui`] (taking `&mut Ui<'_>` alone); this method's default
+    /// delegates directly to it. In MT-11, once every crate has migrated, the
+    /// `rd` parameter is removed and `view_ui` becomes `view`.
+    #[inline]
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        self.view_ui(ui);
+    }
+
+    /// ADR-056 one-argument view: name nodes and read tracked cells through
+    /// `ui` ([`Ui::read`], [`Ui::state`], [`Ui::field`], [`Ui::latest`],
+    /// [`Ui::shared`], [`Ui::memo`]).
+    ///
+    /// MT-9/MT-10 transition seam: becomes [`Self::view`] in MT-11.
+    ///
+    /// ```
+    /// use kui_widgets::{Component, Divider, Ui};
+    ///
+    /// #[derive(PartialEq)]
+    /// struct Panel;
+    ///
+    /// impl Component for Panel {
+    ///     fn view_ui(&self, ui: &mut Ui<'_>) {
+    ///         ui.build().column().gap(8.0).stretch().show(|ui| {
+    ///             ui.add(Divider::horizontal());
+    ///         });
+    ///     }
+    /// }
+    /// ```
+    fn view_ui(&self, _ui: &mut Ui<'_>) {
+        panic!(
+            "{}: implement either `Component::view_ui` (ADR-056) or `Component::view` (legacy)",
+            std::any::type_name::<Self>()
+        );
+    }
 }
 
 impl<C: Component> Widget for C {
@@ -110,7 +145,7 @@ impl<C: Component> Body for View<C> {
         let component = rd.widget::<C>();
         component
             .widget
-            .view(rd, &mut Ui::new(cx.kids(), component.look));
+            .view(rd, &mut Ui::with_reader(cx.kids(), rd, component.look));
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -211,7 +246,8 @@ impl<C: Component> Root<C> {
 
 impl<C: Component> Body for Root<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        self.component.view(rd, &mut Ui::new(cx.kids(), self.look));
+        self.component
+            .view(rd, &mut Ui::with_reader(cx.kids(), rd, self.look));
     }
 }
 
@@ -266,7 +302,7 @@ impl<C: Component> AppRoot<C> {
 
 impl<C: Component> Body for AppRoot<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let mut ui = Ui::new(cx.kids(), self.look);
+        let mut ui = Ui::with_reader(cx.kids(), rd, self.look);
         ui.surface(Surface::deck(), |_| {});
         self.component.view(rd, &mut ui);
     }
