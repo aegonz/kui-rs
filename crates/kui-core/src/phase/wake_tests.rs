@@ -2226,3 +2226,612 @@ fn wake_table_shapes_scan_only_due_blocks() {
         );
     }
 }
+
+/// Flexible container for F-636's differential test: acts as a clipping
+/// scroll port (`clips = true`), a hiding gate (`show = false` unmeasures
+/// its children), and a resizable mover (`w`, `h`, `child_x`, `child_y`).
+struct RandBox {
+    w: f32,
+    h: f32,
+    child_x: f32,
+    child_y: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    scroll_twice: bool,
+    show: bool,
+    clips: bool,
+}
+
+impl RandBox {
+    const fn new(clips: bool, w: f32, h: f32) -> Self {
+        Self {
+            w,
+            h,
+            child_x: 0.0,
+            child_y: 0.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            scroll_twice: false,
+            show: true,
+            clips,
+        }
+    }
+}
+
+impl Body for RandBox {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.show {
+            let mut child = cx.first_child();
+            while let Some(at) = child {
+                let _ = cx.measure(at, cx.constraints());
+                child = cx.next_sibling(at);
+            }
+        }
+        Size::new(self.w, self.h)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        let mut y = self.child_y;
+        while let Some(at) = child {
+            cx.place(at, self.child_x, y);
+            y += 18.0;
+            child = cx.next_sibling(at);
+        }
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        if !self.clips {
+            return;
+        }
+        if self.scroll_twice {
+            cx.set_child_offset(self.scroll_x, -self.scroll_y - 1.0);
+        }
+        cx.set_child_offset(self.scroll_x, -self.scroll_y);
+        if let Some(row0) = cx.row(0) {
+            let mut row = RowLocal::new(None, RowKind::Scroll)
+                .with_translation(self.scroll_x, -self.scroll_y);
+            row.params = [0.0, 0.0, self.w, self.h];
+            cx.delta().write_row(row0, row);
+        }
+    }
+}
+
+/// SplitMix64 PRNG for F-636's seeded differential test.
+struct DiffRng(u64);
+
+impl DiffRng {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    const fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        (self.next_u64() % upper as u64) as usize
+    }
+
+    fn ask(&mut self, now: Duration) -> Ask {
+        match self.range(10) {
+            0..=1 => Ask::Nothing,
+            2 => Ask::NextFrame,
+            3..=4 => Ask::At(now + Duration::from_millis(5 + self.range(80) as u64)),
+            5..=6 => Ask::At(now + Duration::from_millis(200 + self.range(800) as u64)),
+            7 => Ask::At(now + secs(10 + self.range(50) as u64)),
+            8 => {
+                let a = now + Duration::from_millis(10 + self.range(300) as u64);
+                let b = now + Duration::from_millis(10 + self.range(300) as u64);
+                Ask::Two(a, b)
+            }
+            _ => Ask::At(now.saturating_sub(Duration::from_millis(5))),
+        }
+    }
+}
+
+struct DiffContainer {
+    scoped: NodeId,
+    oracle: NodeId,
+    parent: Option<usize>,
+    clips: bool,
+    alive: bool,
+}
+
+struct DiffWaker {
+    scoped: NodeId,
+    oracle: NodeId,
+    container: usize,
+    alive: bool,
+}
+
+struct DiffPair {
+    scoped: W,
+    oracle: W,
+    containers: Vec<DiffContainer>,
+    wakers: Vec<DiffWaker>,
+}
+
+impl DiffPair {
+    fn new() -> Self {
+        let cap = DeltaCapacity {
+            arena_bytes: 256 << 10,
+            segments: 512,
+            runs: 1024,
+            edits: 2048,
+            ids: 2048,
+        };
+        let make = || {
+            let mut phases = Phases::new(Config::default(), || {}, ());
+            phases.set_viewport(320, 240, 1.0);
+            W {
+                phases,
+                delta: FrameDelta::with_capacity(cap),
+                start: Instant::now(),
+            }
+        };
+        let scoped = make();
+        let mut oracle = make();
+        // Sync both clocks' base and start so nanosecond timestamps match bit-for-bit.
+        oracle.start = scoped.start;
+        oracle.phases.tree.paint.scratch.time = scoped.phases.tree.paint.scratch.time;
+        oracle.phases.tree.wakes.force_whole_recull = true;
+        oracle.phases.tree.wakes.force_plain_fire = true;
+        Self {
+            scoped,
+            oracle,
+            containers: Vec::new(),
+            wakers: Vec::new(),
+        }
+    }
+
+    fn mount_container(&mut self, parent: Option<usize>, clips: bool, w: f32, h: f32) -> usize {
+        let spec = if clips {
+            MountSpec {
+                rows: 1,
+                ..MountSpec::new(NodeKind::new(6))
+                    .segment(SegmentSpec {
+                        overlay: false,
+                        root: true,
+                    })
+                    .child_row(0)
+            }
+        } else {
+            MountSpec::new(NodeKind::new(7))
+        };
+        let mount_one = |win: &mut W, p: Option<NodeId>| {
+            let mut lease = win.phases.lease();
+            let parent = p.unwrap_or_else(|| lease.root());
+            lease
+                .mount(Some(parent), At::End, spec, RandBox::new(clips, w, h))
+                .expect("container mounts")
+        };
+        let p_scoped = parent.map(|idx| self.containers[idx].scoped);
+        let p_oracle = parent.map(|idx| self.containers[idx].oracle);
+        let scoped = mount_one(&mut self.scoped, p_scoped);
+        let oracle = mount_one(&mut self.oracle, p_oracle);
+        let idx = self.containers.len();
+        self.containers.push(DiffContainer {
+            scoped,
+            oracle,
+            parent,
+            clips,
+            alive: true,
+        });
+        idx
+    }
+
+    fn mount_waker(&mut self, container: usize, root_seg: bool, ask: Ask) -> usize {
+        let spec = waking_as(root_seg);
+        let p_scoped = self.containers[container].scoped;
+        let p_oracle = self.containers[container].oracle;
+        let scoped = self.scoped.mount_spec(Some(p_scoped), spec, ask);
+        let oracle = self.oracle.mount_spec(Some(p_oracle), spec, ask);
+        let idx = self.wakers.len();
+        self.wakers.push(DiffWaker {
+            scoped,
+            oracle,
+            container,
+            alive: true,
+        });
+        idx
+    }
+
+    fn unmount_waker(&mut self, idx: usize) {
+        let w = &mut self.wakers[idx];
+        assert!(w.alive);
+        w.alive = false;
+        self.scoped
+            .phases
+            .lease()
+            .unmount(w.scoped)
+            .expect("unmount");
+        self.oracle
+            .phases
+            .lease()
+            .unmount(w.oracle)
+            .expect("unmount");
+    }
+
+    fn unmount_container(&mut self, idx: usize) {
+        assert!(self.containers[idx].alive);
+        let mut dead = vec![false; self.containers.len()];
+        dead[idx] = true;
+        loop {
+            let mut changed = false;
+            for c in 0..self.containers.len() {
+                if !dead[c]
+                    && self.containers[c].alive
+                    && let Some(p) = self.containers[c].parent
+                    && dead[p]
+                {
+                    dead[c] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (c, &is_dead) in dead.iter().enumerate() {
+            if is_dead {
+                self.containers[c].alive = false;
+            }
+        }
+        for w in &mut self.wakers {
+            if w.alive && dead[w.container] {
+                w.alive = false;
+            }
+        }
+        let sc = self.containers[idx].scoped;
+        let or = self.containers[idx].oracle;
+        self.scoped.phases.lease().unmount(sc).expect("unmount");
+        self.oracle.phases.lease().unmount(or).expect("unmount");
+    }
+
+    fn edit_box(&mut self, idx: usize, lane: u8, mut f: impl FnMut(&mut RandBox)) {
+        let sc = self.containers[idx].scoped;
+        let or = self.containers[idx].oracle;
+        for (win, id) in [(&mut self.scoped, sc), (&mut self.oracle, or)] {
+            let mut lease = win.phases.lease();
+            f(lease.body_mut::<RandBox>(id).expect("RandBox"));
+            lease.dirty(id, LaneBits::from_bits(1 << lane));
+        }
+    }
+
+    fn set_ask(&mut self, idx: usize, ask: Ask, repaint: bool) {
+        let sc = self.wakers[idx].scoped;
+        let or = self.wakers[idx].oracle;
+        self.scoped.set_ask(sc, ask, repaint);
+        self.oracle.set_ask(or, ask, repaint);
+    }
+
+    fn set_viewport(&mut self, w: u32, h: u32) {
+        self.scoped.phases.set_viewport(w, h, 1.0);
+        self.oracle.phases.set_viewport(w, h, 1.0);
+    }
+
+    fn step_frame(&mut self, sampled: bool, full: bool, now: Duration) {
+        self.scoped.delta.reset();
+        self.oracle.delta.reset();
+        if sampled {
+            let t = self.scoped.start + now;
+            self.scoped
+                .phases
+                .frame_sampled(full, t, &mut self.scoped.delta);
+            self.oracle
+                .phases
+                .frame_sampled(full, t, &mut self.oracle.delta);
+        } else {
+            self.scoped.phases.frame(full, &mut self.scoped.delta);
+            self.oracle.phases.frame(full, &mut self.oracle.delta);
+        }
+    }
+}
+
+/// F-636: seeded random differential test comparing scoped culling (F-621
+/// layout moves/resizes/hides + F-630 scroll ports) and block-skip fire scan
+/// (F-633) against whole-pass culling and plain linear scan across random
+/// trees, nested ports, scrolls, moves, resizes, hides/shows, mounts and
+/// unmounts. Asserts identical due sets, parked/culled sets, earliest wake
+/// and every-frame wakers on every frame; prints the seed on failure.
+#[test]
+fn scoped_culling_and_block_skip_match_whole_pass_on_random_trees() {
+    const SEEDS: [u64; 6] = [
+        0x6360_0001,
+        0x6360_0002,
+        0x6360_0003,
+        0x6360_0004,
+        0x6360_0005,
+        0x6360_0006,
+    ];
+    let mut total_scoped_climbs = 0u64;
+    let mut total_oracle_climbs = 0u64;
+    let mut total_blocks_scanned = 0u64;
+    let mut total_blocks_possible = 0u64;
+    let mut total_fired = 0u64;
+    let mut total_cull_flips = 0u64;
+    let mut total_mounts = 0u64;
+    let mut total_unmounts = 0u64;
+
+    for seed in SEEDS {
+        let mut rng = DiffRng::new(seed);
+        let mut pair = DiffPair::new();
+        let mut now = Duration::ZERO;
+
+        // Build a diverse tree: 4 top-level ports, 2 nested ports, 2 gates, 2 movers.
+        let p0 = pair.mount_container(None, true, 220.0, 120.0);
+        let p1 = pair.mount_container(None, true, 220.0, 120.0);
+        let p2 = pair.mount_container(None, true, 220.0, 120.0);
+        let p3 = pair.mount_container(None, true, 220.0, 120.0);
+        let nested0 = pair.mount_container(Some(p0), true, 180.0, 80.0);
+        let nested1 = pair.mount_container(Some(p1), true, 180.0, 80.0);
+        let gate0 = pair.mount_container(None, false, 200.0, 120.0);
+        let gate1 = pair.mount_container(Some(p2), false, 180.0, 100.0);
+        let mover0 = pair.mount_container(None, false, 200.0, 120.0);
+        let mover1 = pair.mount_container(Some(gate0), false, 180.0, 100.0);
+        let initial_containers = [
+            p0, p1, p2, p3, nested0, nested1, gate0, gate1, mover0, mover1,
+        ];
+
+        // Mount 140 initial wakers across 3 blocks of 64 so both scoped re-cull
+        // and block-skip fire scan trigger heavily.
+        for i in 0..140usize {
+            let c = initial_containers[i % initial_containers.len()];
+            let ask = if i == 0 {
+                Ask::NextFrame
+            } else if i % 9 == 0 {
+                Ask::At(Duration::from_millis(20 + (i as u64) * 3))
+            } else {
+                Ask::At(secs(30 + (i as u64)))
+            };
+            pair.mount_waker(c, i % 4 != 0, ask);
+        }
+        pair.step_frame(true, false, now);
+
+        let mut prev_culled: Vec<bool> = pair
+            .wakers
+            .iter()
+            .map(|w| {
+                let slot = pair.scoped.phases.tree.wakes.slot(w.scoped) as usize;
+                pair.scoped.phases.tree.wakes.is_culled(slot)
+            })
+            .collect();
+
+        for frame in 1..=120usize {
+            let ops = 1 + rng.range(3);
+            for _ in 0..ops {
+                let live_ports: Vec<usize> = (0..pair.containers.len())
+                    .filter(|&c| pair.containers[c].alive && pair.containers[c].clips)
+                    .collect();
+                let live_containers: Vec<usize> = (0..pair.containers.len())
+                    .filter(|&c| pair.containers[c].alive)
+                    .collect();
+                let live_wakers: Vec<usize> = (0..pair.wakers.len())
+                    .filter(|&w| pair.wakers[w].alive)
+                    .collect();
+                match rng.range(12) {
+                    // Single scroll (F-630 scoped path, occasionally twice on same port).
+                    0..=2 if !live_ports.is_empty() => {
+                        let c = live_ports[rng.range(live_ports.len())];
+                        let y = (rng.range(16) as f32) * 30.0;
+                        let twice = rng.range(4) == 0;
+                        pair.edit_box(c, PROPS, |b| {
+                            b.scroll_y = y;
+                            b.scroll_twice = twice;
+                        });
+                    }
+                    // Two or three scrolls in one frame (F-630 2-port scoped / 3-port fallback).
+                    3 if live_ports.len() >= 2 => {
+                        let count = if rng.range(3) == 0 && live_ports.len() >= 3 {
+                            3
+                        } else {
+                            2
+                        };
+                        for _ in 0..count {
+                            let c = live_ports[rng.range(live_ports.len())];
+                            let y = (rng.range(16) as f32) * 30.0;
+                            pair.edit_box(c, PROPS, |b| {
+                                b.scroll_y = y;
+                                b.scroll_twice = false;
+                            });
+                        }
+                    }
+                    // Move a container's children (F-621 scoped layout re-cull).
+                    4..=5 if !live_containers.is_empty() => {
+                        let c = live_containers[rng.range(live_containers.len())];
+                        let dy = (rng.range(14) as f32 - 3.0) * 30.0;
+                        let dx = (rng.range(6) as f32) * 20.0;
+                        pair.edit_box(c, PLACE, |b| {
+                            b.child_x = dx;
+                            b.child_y = dy;
+                        });
+                    }
+                    // Resize a container (clip resize or non-clip resize).
+                    6 if !live_containers.is_empty() => {
+                        let c = live_containers[rng.range(live_containers.len())];
+                        let w = 40.0 + (rng.range(8) as f32) * 35.0;
+                        let h = 20.0 + (rng.range(8) as f32) * 30.0;
+                        pair.edit_box(c, MEASURE, |b| {
+                            b.w = w;
+                            b.h = h;
+                        });
+                    }
+                    // Hide or show a container (unmeasure / re-measure subtree).
+                    7 if !live_containers.is_empty() => {
+                        let c = live_containers[rng.range(live_containers.len())];
+                        pair.edit_box(c, MEASURE, |b| {
+                            b.show = !b.show;
+                        });
+                    }
+                    // Update 1..=4 wakers' asks, optionally repainting immediately.
+                    8 if !live_wakers.is_empty() => {
+                        let count = 1 + rng.range(4);
+                        for _ in 0..count {
+                            let w = live_wakers[rng.range(live_wakers.len())];
+                            let ask = rng.ask(now);
+                            let repaint = rng.range(2) == 0;
+                            pair.set_ask(w, ask, repaint);
+                        }
+                    }
+                    // Mount 1..=5 new wakers (and occasionally a new container).
+                    9 if live_wakers.len() < 190 && !live_containers.is_empty() => {
+                        let parent = live_containers[rng.range(live_containers.len())];
+                        let target = if rng.range(4) == 0 && live_containers.len() < 24 {
+                            let clips = rng.range(2) == 0;
+                            pair.mount_container(Some(parent), clips, 180.0, 100.0)
+                        } else {
+                            parent
+                        };
+                        let count = 1 + rng.range(5);
+                        for _ in 0..count {
+                            let ask = rng.ask(now);
+                            let root_seg = rng.range(3) != 0;
+                            pair.mount_waker(target, root_seg, ask);
+                            prev_culled.push(false);
+                            total_mounts += 1;
+                        }
+                    }
+                    // Unmount 1..=3 wakers or a non-essential subtree (crosses 64/128 boundaries).
+                    10 if live_wakers.len() > 70 => {
+                        if rng.range(4) == 0 && live_containers.len() > 6 {
+                            let c = live_containers[2 + rng.range(live_containers.len() - 2)];
+                            if pair.containers[c].alive {
+                                pair.unmount_container(c);
+                                total_unmounts += 1;
+                            }
+                        } else {
+                            let w = live_wakers[rng.range(live_wakers.len())];
+                            if pair.wakers[w].alive {
+                                pair.unmount_waker(w);
+                                total_unmounts += 1;
+                            }
+                        }
+                    }
+                    // Viewport resize (5% or fallback when another arm skipped).
+                    _ => {
+                        if rng.range(4) == 0 {
+                            let vw = 160 + (rng.range(5) as u32) * 80;
+                            let vh = 120 + (rng.range(5) as u32) * 60;
+                            pair.set_viewport(vw, vh);
+                        }
+                    }
+                }
+            }
+
+            // Advance fake time: small step, medium step, or jump to next wake.
+            let step = match rng.range(6) {
+                0..=2 => 8 * MS,
+                3 => Duration::from_millis(50 + rng.range(250) as u64),
+                4 => {
+                    if let Some(next) = pair.scoped.next()
+                        && next > now
+                        && next - now < secs(120)
+                    {
+                        next - now
+                    } else {
+                        16 * MS
+                    }
+                }
+                _ => MS,
+            };
+            now += step;
+
+            let sampled = rng.range(8) != 0;
+            let full = rng.range(16) == 0;
+            let before_scans = pair.scoped.phases.tree.wakes.stats.scans;
+            let before_blocks = pair.scoped.phases.wake_blocks_scanned();
+            let before_fired = pair.scoped.phases.wake_stats().fired;
+            let whole_blocks = (pair.scoped.phases.tree.wakes.live.len() / 64) as u64;
+
+            pair.step_frame(sampled, full, now);
+
+            let scans_delta = pair.scoped.phases.tree.wakes.stats.scans - before_scans;
+            if scans_delta > 0 && sampled {
+                // `scans` counts fires + resettles; bound possible fire blocks conservatively
+                // when fire actually ran (blocks_scanned <= whole_blocks per fire).
+                total_blocks_possible += whole_blocks;
+                total_blocks_scanned += pair.scoped.phases.wake_blocks_scanned() - before_blocks;
+            }
+            total_fired += pair.scoped.phases.wake_stats().fired - before_fired;
+
+            // 1. Exact block invariant on scoped.
+            pair.scoped.phases.tree.wakes.debug_assert_blocks();
+
+            // 2. Identical next wake and fired count.
+            assert_eq!(
+                pair.scoped.next(),
+                pair.oracle.next(),
+                "seed={seed:#x} frame={frame} sampled={sampled} now={now:?}: next_paint_wake mismatch"
+            );
+            assert_eq!(
+                pair.scoped.phases.wake_stats().fired,
+                pair.oracle.phases.wake_stats().fired,
+                "seed={seed:#x} frame={frame} sampled={sampled}: fired count mismatch"
+            );
+
+            // 3. Identical due/painted set and identical parked/culled set for every live waker.
+            for (h, w) in pair.wakers.iter().enumerate() {
+                if !w.alive {
+                    continue;
+                }
+                assert_eq!(
+                    pair.scoped.paints(w.scoped),
+                    pair.oracle.paints(w.oracle),
+                    "seed={seed:#x} frame={frame} waker={h}: paints (due set) mismatch"
+                );
+                let s_wakes = &pair.scoped.phases.tree.wakes;
+                let o_wakes = &pair.oracle.phases.tree.wakes;
+                let s_slot = s_wakes.slot(w.scoped) as usize;
+                let o_slot = o_wakes.slot(w.oracle) as usize;
+                let s_culled = s_wakes.is_culled(s_slot);
+                let o_culled = o_wakes.is_culled(o_slot);
+                assert_eq!(
+                    s_culled, o_culled,
+                    "seed={seed:#x} frame={frame} waker={h}: parked/culled mismatch"
+                );
+                assert_eq!(
+                    s_wakes.at[s_slot], o_wakes.at[o_slot],
+                    "seed={seed:#x} frame={frame} waker={h}: stored wake mismatch"
+                );
+                assert_eq!(
+                    s_wakes.live[s_slot], o_wakes.live[o_slot],
+                    "seed={seed:#x} frame={frame} waker={h}: live wake mismatch"
+                );
+                if s_culled != prev_culled[h] {
+                    prev_culled[h] = s_culled;
+                    total_cull_flips += 1;
+                }
+            }
+
+            // 4. Identical every_frame_wakers set & order.
+            assert_eq!(
+                pair.scoped.phases.every_frame_wakers(8 * MS),
+                pair.oracle.phases.every_frame_wakers(8 * MS),
+                "seed={seed:#x} frame={frame}: every_frame_wakers mismatch"
+            );
+        }
+
+        total_scoped_climbs += pair.scoped.climbs();
+        total_oracle_climbs += pair.oracle.climbs();
+    }
+
+    // Positive controls: scoped culling spared climbs, block-skip spared scans,
+    // and wakes actually fired, flipped culling, mounted and unmounted.
+    assert!(
+        total_scoped_climbs < total_oracle_climbs,
+        "scoped culling must spare view tests: scoped={total_scoped_climbs} oracle={total_oracle_climbs}"
+    );
+    assert!(
+        total_blocks_scanned < total_blocks_possible,
+        "block skip must spare scans: scanned={total_blocks_scanned} possible={total_blocks_possible}"
+    );
+    assert!(total_fired > 100, "wakes fired: {total_fired}");
+    assert!(total_cull_flips > 50, "cull flips: {total_cull_flips}");
+    assert!(total_mounts > 20, "mounts: {total_mounts}");
+    assert!(total_unmounts > 10, "unmounts: {total_unmounts}");
+}
