@@ -1765,14 +1765,15 @@ impl PaintCx<'_> {
 
     /// Fill `rect` (x0, y0, x1, y1 in the node's local points) with
     /// `paint`, its edges snapped to device pixels.
-    // Always inline: the hottest verb. With `Scratch::push` inlined into
+    // Always inline: the hottest verb. With `Scratch::slot` inlined into
     // it, a plain hint left it out of line, a call per rect (+17
     // instructions).
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn fill_rect(&mut self, rect: [f32; 4], paint: Paint) {
-        let quad = QuadRec::new(self.at(rect), paint, self.row).with_common_flags(flags::SNAP);
-        self.scratch.push(&quad);
+        let (rect, row) = (self.at(rect), self.row);
+        let quad = self.scratch.slot();
+        *quad = QuadRec::new(rect, paint, row).with_common_flags(flags::SNAP);
     }
 
     /// Fill `rect` with `paint`, its corners rounded by `radii`, in points
@@ -2012,7 +2013,7 @@ impl PaintCx<'_> {
     #[inline]
     pub fn draw_line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, paint: Paint) {
         let line = self.line(a, b, width, paint).with_common_flags(flags::SNAP);
-        self.scratch.push(&line);
+        *self.scratch.slot() = line;
     }
 
     /// Draw a line from `a` to `b` (local points) one device pixel wide at
@@ -2027,7 +2028,7 @@ impl PaintCx<'_> {
         let line = self
             .line(a, b, 1.0, paint)
             .with_common_flags(flags::SNAP | flags::PIXEL_FIXED);
-        self.scratch.push(&line);
+        *self.scratch.slot() = line;
     }
 
     fn line(&self, a: [f32; 2], b: [f32; 2], width: f32, paint: Paint) -> LineRec {

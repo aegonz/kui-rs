@@ -325,31 +325,16 @@ impl ShadowShape {
 impl QuadRec {
     /// A filled rect with square corners and no border, drawn with `row`.
     pub const fn new(rect: [f32; 4], fill: Paint, row: RowIndex) -> Self {
-        // A copy of an all-zero record with the four fields that vary set
-        // after: the same bytes as a field-by-field literal, but the pinned
-        // toolchain's LLVM then stores the zero words through the zero
-        // register. From the literal it pairs the zero `u32`s (`radii`, and
-        // `border` with `border_bits`) into two vector stores of one zero
-        // register, which it makes again after each call: one instruction
-        // more on every quad `PaintCx::fill_rect` records (core/paint_equal,
-        // +1.07 %). Nothing in the language holds this; the core/paint_equal
-        // timing row notices if a compiler change undoes it.
-        const BLANK: QuadRec = QuadRec {
-            rect: [0.0; 4],
+        Self {
+            rect,
             radii: [0, 0],
-            fill: Paint32::palette(0, 0),
+            fill: fill.word(),
             border: Paint32::palette(0, 0),
             border_bits: 0,
             aux: 0,
-            row: 0,
-            flags: 0,
-        };
-        let mut quad = BLANK;
-        quad.rect = rect;
-        quad.fill = fill.word();
-        quad.row = row.get();
-        quad.flags = fill.apply_flag(0, 0);
-        quad
+            row: row.get(),
+            flags: fill.apply_flag(0, 0),
+        }
     }
 
     /// A filled `kui_types::Rect`.
