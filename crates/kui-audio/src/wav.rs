@@ -122,8 +122,10 @@ pub fn decode_wav(bytes: &[u8]) -> Result<DecodedWav, LoadError> {
             _ => {}
         }
 
-        // RIFF chunks are word-aligned (padded by 1 byte when size is odd).
-        let padded_end = if (chunk_size & 1) != 0 {
+        // RIFF chunks are word-aligned (padded by 1 byte when size is odd),
+        // though some encoders omit the trailing pad byte on the final chunk
+        // when it ends at exact RIFF EOF (e.g. odd-frame mono PCM24).
+        let padded_end = if (chunk_size & 1) != 0 && payload_end < riff_end {
             payload_end
                 .checked_add(1)
                 .ok_or(LoadError::InvalidWav("chunk pad overflow"))?

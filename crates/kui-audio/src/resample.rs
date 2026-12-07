@@ -10,10 +10,15 @@
 use core::f64::consts::PI;
 
 use crate::bank::{LoadError, MAX_CLIP_DURATION_SECS, PcmClip};
+use crate::wav::MAX_SAMPLE_RATE;
 
 /// Half-width of the prototype sinc filter in zero-crossings (`2 * HALF_ZERO_CROSSINGS`
 /// taps when upsampling, scaled inversely by cutoff when downsampling).
 const HALF_ZERO_CROSSINGS: usize = 32;
+
+/// Upper bound on filter half-support in source samples so extreme
+/// downsampling ratios stay bounded in CPU time and memory.
+const MAX_HALF_SUPPORT: usize = 4_096;
 
 /// Kaiser shape parameter (~110 dB stopband attenuation).
 const KAISER_BETA: f64 = 11.2;
@@ -25,19 +30,27 @@ const CUTOFF_FRACTION: f64 = 0.94;
 /// Maximum exact polyphase phase count before switching to direct evaluation.
 const MAX_POLYPHASE_PHASES: usize = 512;
 
+/// Maximum total `f64` entries in a polyphase coefficient table (`512 KiB`).
+const MAX_POLYPHASE_ENTRIES: u64 = 65_536;
+
 /// Resamples a [`PcmClip`] from `src_rate` to `dst_rate`.
 ///
-/// When `src_rate == dst_rate`, returns a direct clone with zero filter loss.
-/// Enforces [`MAX_CLIP_DURATION_SECS`] on the resampled frame count.
+/// When `src_rate == dst_rate`, returns a direct clone with zero filter loss
+/// after enforcing sample-rate bounds and [`MAX_CLIP_DURATION_SECS`].
 pub fn resample_clip(clip: &PcmClip, src_rate: u32, dst_rate: u32) -> Result<PcmClip, LoadError> {
     if src_rate == 0 || dst_rate == 0 {
         return Err(LoadError::UnsupportedFormat("sample rate must be non-zero"));
     }
-    if src_rate == dst_rate {
-        return Ok(clip.clone());
+    if src_rate > MAX_SAMPLE_RATE || dst_rate > MAX_SAMPLE_RATE {
+        return Err(LoadError::UnsupportedFormat(
+            "sample rate exceeds 384 kHz maximum",
+        ));
     }
 
     let out_len = resampled_frame_count(clip.len(), src_rate, dst_rate)?;
+    if src_rate == dst_rate {
+        return Ok(clip.clone());
+    }
     let (src_l, src_r) = clip.channels();
 
     if clip.is_mono() {
@@ -57,6 +70,14 @@ pub(crate) fn resampled_frame_count(
     src_rate: u32,
     dst_rate: u32,
 ) -> Result<usize, LoadError> {
+    if src_rate == 0 || dst_rate == 0 {
+        return Err(LoadError::UnsupportedFormat("sample rate must be non-zero"));
+    }
+    if src_rate > MAX_SAMPLE_RATE || dst_rate > MAX_SAMPLE_RATE {
+        return Err(LoadError::UnsupportedFormat(
+            "sample rate exceeds 384 kHz maximum",
+        ));
+    }
     if src_len == 0 {
         return Err(LoadError::EmptyClip);
     }
@@ -76,7 +97,7 @@ pub(crate) fn resampled_frame_count(
 /// Resamples one mono channel from `src_rate` to `dst_rate` into `out_len`
 /// samples using a Kaiser-windowed sinc filter in `f64` precision.
 pub fn resample_channel(src: &[f32], out_len: usize, src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if src.is_empty() || out_len == 0 {
+    if src.is_empty() || out_len == 0 || src_rate == 0 || dst_rate == 0 {
         return Vec::new();
     }
     if src_rate == dst_rate && src.len() == out_len {
@@ -90,12 +111,20 @@ pub fn resample_channel(src: &[f32], out_len: usize, src_rate: u32, dst_rate: u3
     let ratio = f64::from(dst_rate) / f64::from(src_rate);
     let cutoff = CUTOFF_FRACTION * ratio.min(1.0);
     // Scale support radius inversely with cutoff when downsampling so the
-    // filter always spans `HALF_ZERO_CROSSINGS` zero-crossings of `sinc(cutoff * x)`.
-    let half_support = ((HALF_ZERO_CROSSINGS as f64) / cutoff).ceil() as usize;
+    // filter spans `HALF_ZERO_CROSSINGS` zero-crossings of `sinc(cutoff * x)`,
+    // capped at `MAX_HALF_SUPPORT` so extreme ratios remain memory- and CPU-bounded.
+    let raw_half = ((HALF_ZERO_CROSSINGS as f64) / cutoff).ceil();
+    let half_support = if raw_half.is_finite() && raw_half >= 1.0 {
+        (raw_half as usize).clamp(HALF_ZERO_CROSSINGS, MAX_HALF_SUPPORT)
+    } else {
+        MAX_HALF_SUPPORT
+    };
     let taps_per_phase = half_support * 2;
     let inv_i0_beta = 1.0 / bessel_i0(KAISER_BETA);
 
-    if (step_den as usize) <= MAX_POLYPHASE_PHASES {
+    if step_den <= MAX_POLYPHASE_PHASES as u64
+        && step_den.saturating_mul(taps_per_phase as u64) <= MAX_POLYPHASE_ENTRIES
+    {
         resample_polyphase(
             src,
             out_len,

@@ -46,8 +46,14 @@ impl Default for FakeOutputConfig {
 const GATE_STOPPING: u32 = 1 << 31;
 /// Bit 30: `Audio` is dropping / disposed (permanently blocks new callbacks).
 const GATE_DISPOSED: u32 = 1 << 30;
-/// Low 30 bits: number of in-flight `drive_callback_into` calls.
-const GATE_ACTIVE_MASK: u32 = !(GATE_STOPPING | GATE_DISPOSED);
+/// Bit 29: Output unit is stopped (blocks callbacks until `start()` /
+/// `manual_start()` runs, matching real AUHAL where no render callback fires
+/// while the unit is stopped).
+const GATE_STOPPED: u32 = 1 << 29;
+/// Mask of any gate bit that blocks a new callback from entering.
+const GATE_BLOCKED: u32 = GATE_STOPPING | GATE_DISPOSED | GATE_STOPPED;
+/// Low 29 bits: number of in-flight `drive_callback_into` calls.
+const GATE_ACTIVE_MASK: u32 = !GATE_BLOCKED;
 
 struct FakeShared {
     started: AtomicBool,
@@ -74,7 +80,7 @@ impl FakeShared {
         Self {
             started: AtomicBool::new(false),
             disposed: AtomicBool::new(false),
-            callback_gate: AtomicU32::new(0),
+            callback_gate: AtomicU32::new(GATE_STOPPED),
             sample_rate: AtomicU32::new(fake_cfg.sample_rate.max(1)),
             out_latency_ns: AtomicU64::new(fake_cfg.out_latency_ns),
             buffer_frames: AtomicU32::new(config.frames.max(1)),
@@ -82,13 +88,21 @@ impl FakeShared {
         }
     }
 
-    /// Enters an IO callback without allocating; returns `None` while stopped
-    /// for a barrier or once permanently disposed.
+    /// Marks the fake unit running and opens the callback gate (preserving
+    /// `GATE_DISPOSED` / `GATE_STOPPING` if set).
+    fn mark_started(&self) {
+        self.started.store(true, Ordering::Release);
+        self.callback_gate
+            .fetch_and(!GATE_STOPPED, Ordering::AcqRel);
+    }
+
+    /// Enters an IO callback without allocating; returns `None` while stopped,
+    /// during a stop barrier, or once permanently disposed.
     #[inline]
     fn try_enter_callback(&self) -> Option<CallbackGuard<'_>> {
         let mut cur = self.callback_gate.load(Ordering::Acquire);
         loop {
-            if (cur & (GATE_STOPPING | GATE_DISPOSED)) != 0 {
+            if (cur & GATE_BLOCKED) != 0 {
                 return None;
             }
             match self.callback_gate.compare_exchange_weak(
@@ -103,14 +117,15 @@ impl FakeShared {
         }
     }
 
-    /// Mirrors `AudioOutputUnitStop`'s barrier: prevents new callbacks from
-    /// entering and waits for any in-flight callback to finish before the
-    /// control/drop thread touches `Ring::pop`.
+    /// Mirrors `AudioOutputUnitStop`'s barrier: closes the callback gate
+    /// (`GATE_STOPPED`), prevents new callbacks from entering, and waits for
+    /// any in-flight callback to finish before the control/drop thread touches
+    /// `Ring::pop` or reclaims stopped-mode bank tables.
     fn stop_barrier(&self, permanent: bool) {
         let flag = if permanent {
-            GATE_DISPOSED
+            GATE_DISPOSED | GATE_STOPPED
         } else {
-            GATE_STOPPING
+            GATE_STOPPING | GATE_STOPPED
         };
         self.callback_gate.fetch_or(flag, Ordering::AcqRel);
         while (self.callback_gate.load(Ordering::Acquire) & GATE_ACTIVE_MASK) != 0 {
@@ -118,6 +133,7 @@ impl FakeShared {
             std::thread::yield_now();
         }
         if !permanent {
+            // Keep `GATE_STOPPED` set until the next `start()` / `manual_start()`.
             self.callback_gate
                 .fetch_and(!GATE_STOPPING, Ordering::Release);
         }
@@ -139,7 +155,7 @@ impl AudioBackend for FakeBackend {
         if let Some(hook) = &self.on_start {
             hook();
         }
-        self.fake.started.store(true, Ordering::Release);
+        self.fake.mark_started();
         Ok(())
     }
 
@@ -430,11 +446,14 @@ impl FakeOutput {
         let mut started = self.is_started();
         let fake = &self.fake;
         let banks = &self.shared.banks;
+        banks.mark_unit_starting();
         let step = self.shared.protocol.control_start(&mut started, || {
-            banks.mark_unit_starting();
-            fake.started.store(true, Ordering::Release);
+            fake.mark_started();
             Ok(())
         });
+        if step != ControlStep::Ok && !started {
+            banks.mark_unit_stopped();
+        }
         step == ControlStep::Ok
     }
 

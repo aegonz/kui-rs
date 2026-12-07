@@ -3,6 +3,7 @@
 //! (MT-D5 §2.9, §5 AU-1b tests 1, 3 and 4).
 
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
@@ -243,6 +244,30 @@ fn wav_pcm16_pcm24_f32_and_extensible_mono_stereo_decode_exact() {
             "pcm24 mismatch for raw={raw}: got={got}"
         );
     }
+
+    // Odd-sized final PCM24 mono `data` chunk (3 frames = 9 bytes) with NO
+    // trailing RIFF pad byte at exact EOF (produced by some encoders).
+    let pcm24_odd: [i32; 3] = [-8_388_608, 0, 4_194_304];
+    let odd_data = encode_pcm24(&pcm24_odd);
+    assert_eq!(odd_data.len(), 9);
+    let mut odd_wav = Vec::new();
+    odd_wav.extend_from_slice(b"RIFF");
+    let riff_size = (4 + (8 + 16) + (8 + odd_data.len())) as u32;
+    odd_wav.extend_from_slice(&riff_size.to_le_bytes());
+    odd_wav.extend_from_slice(b"WAVE");
+    odd_wav.extend_from_slice(b"fmt ");
+    odd_wav.extend_from_slice(&16_u32.to_le_bytes());
+    odd_wav.extend_from_slice(&1_u16.to_le_bytes());
+    odd_wav.extend_from_slice(&1_u16.to_le_bytes());
+    odd_wav.extend_from_slice(&48_000_u32.to_le_bytes());
+    odd_wav.extend_from_slice(&(48_000_u32 * 3).to_le_bytes());
+    odd_wav.extend_from_slice(&3_u16.to_le_bytes());
+    odd_wav.extend_from_slice(&24_u16.to_le_bytes());
+    odd_wav.extend_from_slice(b"data");
+    odd_wav.extend_from_slice(&(odd_data.len() as u32).to_le_bytes());
+    odd_wav.extend_from_slice(&odd_data);
+    let dec = decode_wav(&odd_wav).expect("odd-sized final pcm24 chunk at EOF");
+    assert_eq!(dec.clip.channels().0, &[-1.0, 0.0, 0.5]);
 
     // PCM24 stereo
     let pcm24_st: [i32; 4] = [-8_388_608, 4_194_304, -2_097_152, 8_388_607];
@@ -775,4 +800,359 @@ fn rate_change_worker_resamples_concurrently_and_preserves_live_loop_and_queued_
         0,
         "old 44.1k table must be reclaimed once AudioCore rebinds voices to 48k"
     );
+}
+
+#[test]
+fn resample_edge_cases_zero_rate_extreme_ratio_and_same_rate_duration_cap() {
+    // Zero src_rate or dst_rate must never divide-by-zero panic.
+    assert!(resample_channel(&[0.5; 16], 16, 0, 48_000).is_empty());
+    assert!(resample_channel(&[0.5; 16], 16, 48_000, 0).is_empty());
+
+    // Extreme downsampling ratio (384_000 -> 511 Hz) must fall back to direct
+    // evaluation with bounded filter support rather than allocating a huge
+    // polyphase table (209+ MiB).
+    let extreme = resample_channel(&[0.5; 128], 8, 384_000, 511);
+    assert_eq!(extreme.len(), 8);
+    assert!(extreme.iter().all(|s| s.is_finite()));
+
+    // Same-rate `resample_clip` must still enforce `MAX_CLIP_DURATION_SECS`
+    // and reject sample rates above `MAX_SAMPLE_RATE` (384 kHz).
+    let too_long =
+        PcmClip::mono(vec![0.1; (48_000 * MAX_CLIP_DURATION_SECS as usize) + 1]).expect("clip");
+    assert!(matches!(
+        resample_clip(&too_long, 48_000, 48_000),
+        Err(LoadError::ClipTooLong { .. })
+    ));
+
+    let small = PcmClip::mono(vec![0.1; 16]).expect("small clip");
+    assert!(matches!(
+        resample_clip(&small, 400_000, 48_000),
+        Err(LoadError::UnsupportedFormat(_))
+    ));
+    assert!(matches!(
+        resample_clip(&small, 48_000, 400_000),
+        Err(LoadError::UnsupportedFormat(_))
+    ));
+}
+
+#[test]
+fn failed_rate_change_resample_settles_without_respawning_and_recovers_after_unload() {
+    static BIG_BANK: SoundBank = SoundBank {
+        name: "big-48k-bank",
+        clips: &[
+            Clip {
+                name: "c0",
+                wav: &[],
+            },
+            Clip {
+                name: "c1",
+                wav: &[],
+            },
+            Clip {
+                name: "c2",
+                wav: &[],
+            },
+        ],
+    };
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_hook = Arc::clone(&spawns);
+    let (audio, fake) = FakeOutput::open(
+        AudioConfig::default(),
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            on_resample: Some(Arc::new(move |_rate| {
+                spawns_hook.fetch_add(1, Ordering::AcqRel);
+            })),
+            ..Default::default()
+        },
+    )
+    .expect("open");
+
+    // 3 stereo clips × 450_000 frames @ 48 kHz = 10.8 MiB (< 16 MiB cap).
+    // Upsampling to 96 kHz doubles this to 21.6 MiB (> 16 MiB) -> BankTooLarge!
+    let make_big_clip = || PcmClip::stereo(vec![0.1; 450_000], vec![0.1; 450_000]).expect("clip");
+    audio
+        .load_pcm(
+            &BIG_BANK,
+            vec![make_big_clip(), make_big_clip(), make_big_clip()],
+        )
+        .expect("10.8 MiB bank loads cleanly at 48 kHz");
+
+    fake.request_rate_change(96_000);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while spawns.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(spawns.load(Ordering::Acquire), 1);
+
+    // Wait well past any spin-loop window: the failed resample MUST settle
+    // cleanly without respawning a second worker thread.
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        spawns.load(Ordering::Acquire),
+        1,
+        "failed rate-change resample must settle instead of spin-respawning"
+    );
+    assert_eq!(fake.current_sample_rate(), 48_000);
+
+    // Unloading the oversized bank changes `source_version`, allowing control
+    // to re-arm and complete the pending 96 kHz swap cleanly.
+    audio.unload(&BIG_BANK);
+    assert!(
+        fake.wait_until_sample_rate(96_000, Duration::from_secs(2)),
+        "rate swap must recover once oversized bank is unloaded"
+    );
+    assert_eq!(spawns.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn stale_rate_resample_does_not_interrupt_live_output() {
+    static STALE_A: SoundBank = SoundBank {
+        name: "stale-a",
+        clips: &[Clip {
+            name: "a",
+            wav: &[],
+        }],
+    };
+    static STALE_B: SoundBank = SoundBank {
+        name: "stale-b",
+        clips: &[Clip {
+            name: "b",
+            wav: &[],
+        }],
+    };
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let e_hook = Arc::clone(&entered);
+    let r_hook = Arc::clone(&release);
+    let c_hook = Arc::clone(&calls);
+
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 64,
+            idle_tail: Duration::from_secs(5),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            on_resample: Some(Arc::new(move |_| {
+                if c_hook.fetch_add(1, Ordering::AcqRel) == 0 {
+                    e_hook.wait();
+                    r_hook.wait();
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .expect("open");
+
+    audio
+        .load_pcm(&STALE_A, vec![PcmClip::mono(vec![0.5; 256]).expect("a")])
+        .expect("load a");
+    audio.hold_warm(true);
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    let stops_before = audio.stats().stops;
+
+    fake.request_rate_change(96_000);
+    entered.wait();
+
+    // Mutate `source_version` while worker #1 is blocked in flight.
+    audio
+        .load_pcm(&STALE_B, vec![PcmClip::mono(vec![0.25; 256]).expect("b")])
+        .expect("load b");
+    release.wait();
+
+    assert!(
+        fake.wait_until_sample_rate(96_000, Duration::from_secs(2)),
+        "rate swap must complete with fresh source snapshot"
+    );
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert_eq!(
+        calls.load(Ordering::Acquire),
+        2,
+        "stale snapshot must trigger one clean re-resample"
+    );
+    assert_eq!(
+        audio.stats().stops - stops_before,
+        1,
+        "stale first resample must not stop/restart live output before committing the valid swap"
+    );
+
+    // Both banks are playable at 96 kHz.
+    let tx = audio.tx();
+    assert_eq!(tx.play(Sound::new(&STALE_B, 0)), Sent::Queued);
+    let (l, _, res) = fake.drive_callback(10_000_000, 10_000_000, true);
+    assert_eq!(res.drained, 1);
+    assert!(l[32] > 0.15);
+}
+
+#[test]
+fn load_pcm_concurrent_with_rate_swap_and_stopped_callback_gate() {
+    static RACE_BANK: SoundBank = SoundBank {
+        name: "load-pcm-race-bank",
+        clips: &[Clip {
+            name: "tone",
+            wav: &[],
+        }],
+    };
+    static OTHER_BANK: SoundBank = SoundBank {
+        name: "load-pcm-other-bank",
+        clips: &[Clip {
+            name: "other",
+            wav: &[],
+        }],
+    };
+
+    // 1. Stopped `FakeOutput::drive_callback_into` must stay gated off while
+    // stopped (never entering `AudioCore::render` during stopped reclamation).
+    let (manual_audio, mut manual_fake) =
+        FakeOutput::open_manual(AudioConfig::default(), FakeOutputConfig::default())
+            .expect("manual open");
+    manual_audio
+        .load_pcm(&RACE_BANK, vec![PcmClip::mono(vec![0.5; 64]).expect("c")])
+        .expect("load");
+    let _ = manual_audio.tx().play(Sound::new(&RACE_BANK, 0));
+    let mut l = vec![1.0_f32; 64];
+    let mut r = vec![1.0_f32; 64];
+    let res = manual_fake.drive_callback_into(1_000_000, 1_000_000, true, &mut l, &mut r);
+    assert!(res.is_silence);
+    assert_eq!(res.drained, 0);
+    assert!(l.iter().all(|&s| s == 0.0));
+    assert!(r.iter().all(|&s| s == 0.0));
+    drop(manual_audio);
+
+    // 2. Hammer `load_pcm` + `unload` while background IO drives callbacks and
+    // triggers alternating 48 <-> 96 kHz rate swaps.
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 64,
+            idle_tail: Duration::from_secs(5),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+
+    audio
+        .load_pcm(
+            &OTHER_BANK,
+            vec![PcmClip::mono(vec![0.25; 512]).expect("other")],
+        )
+        .expect("load other");
+    audio.hold_warm(true);
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_io = Arc::clone(&done);
+    let io_thread = std::thread::spawn(move || {
+        let mut left = vec![0.0_f32; 64];
+        let mut right = vec![0.0_f32; 64];
+        let mut ts = 1_000_000_u64;
+        let mut step = 0_u32;
+        while !done_io.load(Ordering::Acquire) {
+            if step.is_multiple_of(20) {
+                let target = if (step / 20).is_multiple_of(2) {
+                    96_000
+                } else {
+                    48_000
+                };
+                fake.request_rate_change(target);
+            }
+            let _ = fake.drive_callback_into(ts, ts, true, &mut left, &mut right);
+            ts += 1_333_333;
+            step = step.wrapping_add(1);
+            std::thread::yield_now();
+        }
+        fake
+    });
+
+    for _ in 0..30 {
+        let clip = PcmClip::mono(vec![0.5; 256]).expect("clip");
+        audio.load_pcm(&RACE_BANK, vec![clip]).expect("load_pcm");
+        let _ = audio.tx().play(Sound::new(&RACE_BANK, 0));
+        audio.unload(&RACE_BANK);
+    }
+
+    done.store(true, Ordering::Release);
+    let fake = io_thread.join().expect("io join");
+    fake.request_rate_change(96_000);
+    assert!(fake.wait_until_sample_rate(96_000, Duration::from_secs(2)));
+    drop(audio);
+    assert!(fake.is_disposed());
+}
+
+#[test]
+fn concurrent_drive_callback_load_unload_across_starts_and_rate_swaps_never_races() {
+    static STRESS_BANK: SoundBank = SoundBank {
+        name: "stress-bank",
+        clips: &[Clip {
+            name: "click",
+            wav: &[],
+        }],
+    };
+
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 64,
+            idle_tail: Duration::from_millis(5),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+
+    let tx = audio.tx();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_io = Arc::clone(&stop_flag);
+    let io_handle = std::thread::spawn(move || {
+        let mut left = vec![0.0_f32; 64];
+        let mut right = vec![0.0_f32; 64];
+        let mut ts = 10_000_000_u64;
+        let mut step = 0_u32;
+        while !stop_io.load(Ordering::Acquire) {
+            if step.is_multiple_of(32) {
+                let target = if (step / 32).is_multiple_of(2) {
+                    96_000
+                } else {
+                    48_000
+                };
+                fake.request_rate_change(target);
+            }
+            let _ = fake.drive_callback_into(ts, ts, true, &mut left, &mut right);
+            ts += 1_000_000;
+            step = step.wrapping_add(1);
+        }
+        fake
+    });
+
+    // Rapidly hammer load/unload/play/hold_warm while IO thread hammers
+    // `drive_callback_into` + rate changes across stopped/starting/running.
+    for iter in 0..40_u32 {
+        audio
+            .load_pcm(
+                &STRESS_BANK,
+                vec![PcmClip::mono(vec![0.25; 128]).expect("stress clip")],
+            )
+            .expect("load");
+        let _ = tx.play(Sound::new(&STRESS_BANK, 0));
+        if iter.is_multiple_of(5) {
+            audio.hold_warm(iter.is_multiple_of(10));
+        }
+        audio.unload(&STRESS_BANK);
+        std::thread::yield_now();
+    }
+
+    stop_flag.store(true, Ordering::Release);
+    let fake = io_handle.join().expect("io join");
+    drop(audio);
+    assert!(fake.is_disposed());
 }
