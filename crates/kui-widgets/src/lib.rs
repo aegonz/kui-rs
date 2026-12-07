@@ -113,6 +113,7 @@ pub mod metrics;
 #[doc(hidden)]
 pub mod probe;
 mod scroll;
+mod segmented;
 mod spacer;
 mod surface;
 mod text;
@@ -139,6 +140,10 @@ pub(crate) mod kinds {
     pub(crate) const SCROLL_BAR: NodeKind = NodeKind::new(9);
     pub(crate) const CLIP: NodeKind = NodeKind::new(10);
     pub(crate) const SURFACE_CLIPPED: NodeKind = NodeKind::new(11);
+    pub(crate) const SEGMENTED: NodeKind = NodeKind::new(12);
+    pub(crate) const SEGMENTED_FOCUS: NodeKind = NodeKind::new(13);
+    pub(crate) const SEGMENTED_ITEM: NodeKind = NodeKind::new(14);
+    pub(crate) const HINT: NodeKind = NodeKind::new(15);
 }
 
 /// Finite positive length, or `0.0`.
@@ -178,6 +183,11 @@ pub use look::{LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInp
 pub use scroll::{
     Scroll, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody, ScrollPortBody, ScrollState,
     chassis_inset,
+};
+pub use segmented::{
+    BoolSource, CUSTOM_INDEX, CopyCell, CountSource, CustomSeg, GroupSegmentBody, Hint, HintBody,
+    HintList, IndexSource, MAX_SEGMENTS, MaskSource, OnSelect, Seg, Segmented, SegmentedBody,
+    SegmentedState, SegmentedStore, Variant,
 };
 pub use spacer::{Spacer, SpacerBody};
 pub use surface::{
