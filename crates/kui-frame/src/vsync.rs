@@ -153,12 +153,16 @@ pub const fn sanitize_period(period: Duration) -> Duration {
 /// thread (`link_thread::LinkThread`) polls it at
 /// [`VsyncSource::next_deadline`]. A late poll delivers one tick, for the
 /// latest grid point at or before `now`; the points it missed are skipped,
-/// never queued. `start` anchors the grid on `Instant::now()`; the crate doc
-/// lists every clock read in this crate.
+/// never queued. The first `start` anchors the grid on `Instant::now()`; a
+/// restart resumes the same lattice, at its first point after the clock
+/// (F-659), so a stopped and restarted grid ticks on the grid it ticked on
+/// before. The crate doc lists every clock read in this crate.
 pub struct DeadlineGrid {
     period: Duration,
     sink: Arc<dyn LinkSink>,
     next: Option<Instant>,
+    /// A point of the lattice the grid ticked on, kept across a stop.
+    lattice: Option<Instant>,
 }
 
 impl DeadlineGrid {
@@ -169,7 +173,23 @@ impl DeadlineGrid {
             period: sanitize_period(period),
             sink,
             next: None,
+            lattice: None,
         }
+    }
+
+    /// The deadline a start at `now` arms: the first point of the kept
+    /// lattice after `now` (one remainder), or a period after `now` on a
+    /// grid that never ran.
+    fn first_after(&self, now: Instant) -> Instant {
+        let Some(point) = self.lattice else {
+            return now + self.period;
+        };
+        let Some(behind) = now.checked_duration_since(point) else {
+            return point;
+        };
+        let period = self.period.as_nanos();
+        let ahead = period - behind.as_nanos() % period;
+        now + Duration::from_nanos(u64::try_from(ahead).unwrap_or(u64::MAX))
     }
 
     /// Change the period (sanitized). The pending deadline keeps its place;
@@ -187,12 +207,14 @@ impl DeadlineGrid {
 impl VsyncSource for DeadlineGrid {
     fn start(&mut self) {
         if self.next.is_none() {
-            self.next = Some(Instant::now() + self.period);
+            self.next = Some(self.first_after(Instant::now()));
         }
     }
 
     fn stop(&mut self) {
-        self.next = None;
+        if let Some(next) = self.next.take() {
+            self.lattice = Some(next);
+        }
     }
 
     fn is_running(&self) -> bool {
@@ -423,6 +445,54 @@ mod tests {
         assert_eq!(tick.period, Duration::from_millis(5));
         assert_eq!(tick.target, first + Duration::from_millis(5));
         assert_eq!(grid.next_deadline(), Some(first + Duration::from_millis(5)));
+    }
+
+    /// F-659: a restarted grid resumes its lattice at the first point after
+    /// the clock, never re-phased by the restart: at once (its next point
+    /// still ahead), and after a long park (the point a remainder past the
+    /// clock, `first_after`), at the period in force. A grid that never ran
+    /// starts a period after the clock.
+    #[test]
+    fn a_restarted_grid_resumes_its_lattice() {
+        let recorder = Arc::new(Recorder::default());
+        let period = Duration::from_millis(4);
+        let mut grid = DeadlineGrid::new(period, recorder.clone());
+        let now = Instant::now();
+        assert_eq!(grid.first_after(now), now + period, "never ran");
+        grid.start();
+        let first = grid.next_deadline().expect("running");
+        grid.poll(first);
+        grid.stop();
+        grid.start();
+        assert_eq!(grid.next_deadline(), Some(first + period), "at once");
+        grid.stop();
+        let lattice = |at: Instant| (at - first).as_nanos() % period.as_nanos();
+        for park in [
+            Duration::from_secs(3),
+            Duration::from_secs(3) + Duration::from_micros(1_700),
+            Duration::from_mins(10) + Duration::from_nanos(1),
+        ] {
+            let now = first + park;
+            let next = grid.first_after(now);
+            assert!(
+                next > now && next - now <= period,
+                "{park:?}: within a period"
+            );
+            assert_eq!(lattice(next), 0, "{park:?}: on the lattice");
+        }
+        let on = first + period * 750;
+        assert_eq!(
+            grid.first_after(on),
+            on + period,
+            "on a point: the next one"
+        );
+        grid.set_period(Duration::from_millis(5));
+        let next = grid.first_after(first + Duration::from_secs(1));
+        assert_eq!(
+            (next - (first + period)).as_nanos() % 5_000_000,
+            0,
+            "the new period from the kept point"
+        );
     }
 }
 
