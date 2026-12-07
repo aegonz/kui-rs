@@ -1686,42 +1686,75 @@ impl Tree {
     }
 
     /// Debug builds: verify `LoopIndex` subtree and own counts match the exact
-    /// set of live ambient and overlay-band loops (F-631).
+    /// set of live ambient and overlay-band loops with zero heap allocation
+    /// (F-631). Proved by structural induction: every live loop's owner has
+    /// exact `own_*`, every mounted node satisfies `below(id) == own_total(id)
+    /// + sum(below(child))`, and every unmounted slot holds 0.
     #[cfg(debug_assertions)]
     fn debug_assert_loop_counts(&self) {
         let len = self.entries.len().max(self.anim.loops.debug_below_len());
-        let mut expected_below = vec![0u32; len];
-        let mut expected_anim = vec![0u32; len];
-        let mut expected_band = vec![0u32; len];
         self.anim.table.for_each_ambient_node(|node| {
-            expected_anim[node.index() as usize] += 1;
-            for id in self.table.ancestors(node) {
-                expected_below[id.index() as usize] += 1;
-            }
+            debug_assert!(
+                self.table.contains(node),
+                "ambient loop on unmounted {node:?}"
+            );
+            debug_assert!(
+                self.anim.loops.own_anim_at(node.index()) > 0,
+                "LoopIndex::own_anim missing live ambient loop on {node:?}"
+            );
         });
         self.anim.band.for_each_ambient_owner(|node| {
-            expected_band[node.index() as usize] += 1;
-            for id in self.table.ancestors(node) {
-                expected_below[id.index() as usize] += 1;
-            }
+            debug_assert!(self.table.contains(node), "band loop on unmounted {node:?}");
+            debug_assert!(
+                self.anim.loops.own_band_at(node.index()) > 0,
+                "LoopIndex::own_band missing live band loop on {node:?}"
+            );
         });
         for idx in 0..len {
             let idx_u32 = idx as u32;
-            debug_assert_eq!(
-                self.anim.loops.below_at(idx_u32),
-                expected_below[idx],
-                "LoopIndex::below drifted at slot {idx}"
-            );
-            debug_assert_eq!(
-                self.anim.loops.own_anim_at(idx_u32),
-                expected_anim[idx],
-                "LoopIndex::own_anim drifted at slot {idx}"
-            );
-            debug_assert_eq!(
-                self.anim.loops.own_band_at(idx_u32),
-                expected_band[idx],
-                "LoopIndex::own_band drifted at slot {idx}"
-            );
+            let own_anim = self.anim.loops.own_anim_at(idx_u32);
+            if own_anim > 0 {
+                let mut exact = 0u32;
+                self.anim.table.for_each_ambient_node(|node| {
+                    if node.index() == idx_u32 {
+                        exact += 1;
+                    }
+                });
+                debug_assert_eq!(own_anim, exact, "LoopIndex::own_anim drifted at slot {idx}");
+            }
+            let own_band = self.anim.loops.own_band_at(idx_u32);
+            if own_band > 0 {
+                let mut exact = 0u32;
+                self.anim.band.for_each_ambient_owner(|node| {
+                    if node.index() == idx_u32 {
+                        exact += 1;
+                    }
+                });
+                debug_assert_eq!(own_band, exact, "LoopIndex::own_band drifted at slot {idx}");
+            }
+            if let Some(id) = self.table.id_at(idx_u32) {
+                let mut expected_below = own_anim + own_band;
+                if let Some(children) = self.table.children(id) {
+                    for child in children.iter() {
+                        expected_below += self.anim.loops.below(child);
+                    }
+                }
+                debug_assert_eq!(
+                    self.anim.loops.below_at(idx_u32),
+                    expected_below,
+                    "LoopIndex::below drifted at {id:?} (slot {idx})"
+                );
+            } else {
+                debug_assert_eq!(
+                    self.anim.loops.below_at(idx_u32),
+                    0,
+                    "unmounted slot {idx} kept non-zero LoopIndex::below"
+                );
+                debug_assert!(
+                    !self.anim.loops.owns_any_at(idx_u32),
+                    "unmounted slot {idx} kept non-zero LoopIndex::own"
+                );
+            }
         }
     }
 
@@ -5040,6 +5073,7 @@ impl Phases {
                 .table
                 .seed_ambient_user_input(self.input.last_user_activity);
             self.tree.anim.table.mark_vis_dirty();
+            self.tree.sync_anim_flags();
             if publish_band_after {
                 self.sync_loop_visibility();
             }
