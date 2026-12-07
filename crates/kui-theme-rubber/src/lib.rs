@@ -10,7 +10,7 @@
 
 use kui_widgets::feel::{
     CornerRadii, Corners, Curve, EdgeInsets, FINISHES, Fill, GradientAngle, Layer, Layout, MOTIONS,
-    Press, Recipe, STATES, ScrollMetrics, Shade, Size, StateLook, Sweep, Transition,
+    Press, Recipe, ScrollMetrics, Shade, Size, StateLook, Sweep, Transition,
 };
 use kui_widgets::theme::{ACCENT_TOKENS, CHROME_TOKENS, Srgb};
 use kui_widgets::{Feel, Palette, Scheme, Theme, Token};
@@ -680,8 +680,35 @@ static RUBBER_FLOAT: Recipe = Recipe::uniform(
 );
 
 // ---------------------------------------------------------------------------
-// MT-11b-1 minimal placeholder recipes for the 19 added parts (MT-D6 §2, §6).
-// Full plain recipes land in MT-11b-2 and Soft Rubber values in MT-11c.
+// Soft Rubber × Smoked recipes for the 19 MT-11b parts (MT-11c, RD:1012).
+//
+// Source of values: design prototype `design-prototype.html`
+// (sha256 `f765fbe4735e00882c305cf4d208fbd9e19b06601d56b34515205285d246bd45`,
+// 2026-11-23 01:29 EST) as translated in
+// `docs/v2/plan/designs/2026-11-23-soft-rubber-translation.md` (§2–§5) and
+// constrained by `MT-D6` (§2, §4–§6, §8, Q1–Q5) and `MT-D3` (§3.11).
+//
+// Zero new tokens are added (MT-D6 Q3), every new recipe keeps instant motion
+// (`[Transition::INSTANT; MOTIONS]`) and `EffectSet::NONE` until S-anim
+// (MT-D6 §11 test 9). Recorded deviations for the owner's look (RA4):
+// - `MicroKey` hover keeps micro-scale shadows `(3, 4, σ4)` / `(-2, -2, σ2.5)`
+//   rather than the CSS's doubled key-size hover shadows (soft-rubber §2 :60),
+//   and uses the recessed interlock when disabled (soft-rubber §3 :114).
+// - `GroupSegment` / `StripSegment` neutral hover uses `RaiseHoverHi -> Clear`
+//   instead of an unlisted 68% alpha-mix token (MT-D6 Q3).
+// - `HalfRow` hover uses `RaiseHoverHi -> RowHover` instead of an unlisted
+//   42% mix token (MT-D6 Q3).
+// - `Hint` disabled uses the recessed interlock tokens rather than 48% opacity
+//   (MT-D6 Q3, RD:588).
+// - `RowMark` Neutral tint uses `Token::Hairline` instead of an unlisted 26%
+//   `Muted` token (MT-D6 §8, Q3); `Primary` is `Accent` (pivot, Q4) and
+//   `Warning` is `Warning` (stale), sharing `MARK_LAYOUT`'s 2 pt width.
+// - `Readout` toned top edge uses `PositiveInk`/`NegativeInk` directly rather
+//   than an unlisted 70% alpha token (MT-D6 §8, Q3).
+// - `StripKey` hover/pressed/disabled, `Chip`/`Led` five-finish rows,
+//   `Warning` segment/pad columns, and `ExecPad`/`Readout` `Refused` (2 pt
+//   flush `Danger` ring clearing MT-D6 §11 test 4b) fill the §8 addendum items
+//   on existing tokens.
 // ---------------------------------------------------------------------------
 
 static MARK_LAYOUT: Layout = Layout {
@@ -696,6 +723,33 @@ static COMPACT_LAYOUT: Layout = Layout {
         left: 8.0,
     },
     min: Size::new(24.0, 24.0),
+};
+static STRIP_SEG_LAYOUT: Layout = Layout {
+    insets: EdgeInsets {
+        top: 4.0,
+        right: 9.0,
+        bottom: 4.0,
+        left: 9.0,
+    },
+    min: Size::new(58.0, 26.0),
+};
+static STRIP_KEY_LAYOUT: Layout = Layout {
+    insets: EdgeInsets {
+        top: 0.0,
+        right: 12.0,
+        bottom: 0.0,
+        left: 12.0,
+    },
+    min: Size::new(24.0, 26.0),
+};
+static HINT_LAYOUT: Layout = Layout {
+    insets: EdgeInsets {
+        top: 2.0,
+        right: 4.0,
+        bottom: 2.0,
+        left: 4.0,
+    },
+    min: Size::new(16.0, 15.0),
 };
 static LED_LAYOUT: Layout = Layout {
     insets: EdgeInsets::ZERO,
@@ -722,79 +776,228 @@ const fn plain_part(
     )
 }
 
-const fn seg_part(radius: f32, ink: Token, layers: &'static [Layer]) -> Recipe {
-    Recipe {
-        radius: Corners::all(radius),
-        border_w: 0.0,
-        seam_w: 1.0,
-        states: [StateLook {
-            border: Token::Clear,
-            ink,
-            layers,
-        }; STATES],
-        layout: &COMPACT_LAYOUT,
-        press: Press::NONE,
-        motion: [Transition::INSTANT; MOTIONS],
-    }
+#[derive(Clone, Copy)]
+struct SmokedPalette {
+    hi: Token,
+    lo: Token,
+    hov_hi: Token,
+    hov_lo: Token,
+    prs_hi: Token,
+    prs_lo: Token,
+    sheen: Token,
+    ink: Token,
+    ink_hover: Token,
+    ink_selected: Token,
 }
 
-const PAD_REFUSED: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::PressHi)),
-    Layer::Seam {
-        token: Token::KeySeam,
-    },
-    Layer::Ring {
-        grow: 0.0,
-        width: 2.0,
-        token: Token::Danger,
-    },
+const PAD_PAL_NEUTRAL: SmokedPalette = SmokedPalette {
+    hi: Token::KeyFaceHi,
+    lo: Token::KeyFaceLo,
+    hov_hi: Token::RaiseHoverHi,
+    hov_lo: Token::RaiseLo,
+    prs_hi: Token::PressHi,
+    prs_lo: Token::PressLo,
+    sheen: Token::KeyLift,
+    ink: Token::TextStrong,
+    ink_hover: Token::TextStrong,
+    ink_selected: Token::Accent,
+};
+const SMOKED_POS: SmokedPalette = SmokedPalette {
+    hi: Token::PositiveHi,
+    lo: Token::PositiveLo,
+    hov_hi: Token::PositiveHoverHi,
+    hov_lo: Token::PositiveHoverLo,
+    prs_hi: Token::PositivePressHi,
+    prs_lo: Token::PositivePressLo,
+    sheen: Token::PositiveSheen,
+    ink: Token::PositiveInk,
+    ink_hover: Token::PositiveInkHover,
+    ink_selected: Token::PositiveInkHover,
+};
+const SMOKED_NEG: SmokedPalette = SmokedPalette {
+    hi: Token::NegativeHi,
+    lo: Token::NegativeLo,
+    hov_hi: Token::NegativeHoverHi,
+    hov_lo: Token::NegativeHoverLo,
+    prs_hi: Token::NegativePressHi,
+    prs_lo: Token::NegativePressLo,
+    sheen: Token::NegativeSheen,
+    ink: Token::NegativeInk,
+    ink_hover: Token::NegativeInkHover,
+    ink_selected: Token::NegativeInkHover,
+};
+const SMOKED_WARN: SmokedPalette = SmokedPalette {
+    hi: Token::WarningHi,
+    lo: Token::WarningLo,
+    hov_hi: Token::WarningHoverHi,
+    hov_lo: Token::WarningHoverLo,
+    prs_hi: Token::WarningPressHi,
+    prs_lo: Token::WarningPressLo,
+    sheen: Token::WarningSheen,
+    ink: Token::WarningInk,
+    ink_hover: Token::WarningInkHover,
+    ink_selected: Token::WarningInkHover,
+};
+
+// Table parts (MT-D3 §3.11; prototype :1968, :1991-2037, :2171-2185)
+
+const ROW_WELL_LAYERS: &[Layer] = &[
+    Layer::Face(Fill::Gradient {
+        angle: GradientAngle::deg(160.0),
+        from: Token::PressHi,
+        to: Token::PressLo,
+    }),
+    Layer::Inner(Shade::new(2.0, 2.0, 2.5, Token::ShadowInsetDark)),
+    Layer::Inner(Shade::new(-1.0, -1.0, 1.5, Token::KeyLift)),
 ];
 
-const fn pad_part(ink: Token, layers: &'static [Layer]) -> Recipe {
-    let normal = StateLook {
-        border: Token::Clear,
-        ink,
-        layers,
-    };
-    let refused = StateLook {
-        border: Token::Clear,
-        ink: Token::Danger,
-        layers: PAD_REFUSED,
-    };
-    Recipe {
-        radius: Corners::all(13.0),
-        border_w: 0.0,
-        seam_w: 1.0,
-        states: [normal, normal, normal, normal, normal, normal, refused],
-        layout: &KEY_LAYOUT,
-        press: Press::NONE,
-        motion: [Transition::INSTANT; MOTIONS],
-    }
-}
+const ROW_IDLE: StateLook = StateLook {
+    border: Token::Clear,
+    ink: Token::Text,
+    layers: &[Layer::Face(Fill::Flat(Token::RowBg))],
+};
+const ROW_DIM: StateLook = StateLook {
+    border: Token::Clear,
+    ink: Token::MutedDim,
+    layers: &[Layer::Face(Fill::Flat(Token::RowBg))],
+};
 
-const fn readout_part(idle: &'static [Layer], refused: &'static [Layer]) -> Recipe {
-    let normal = StateLook {
-        border: Token::PressRim,
-        ink: Token::Text,
-        layers: idle,
-    };
-    let ref_look = StateLook {
-        border: Token::Danger,
-        ink: Token::Danger,
-        layers: refused,
-    };
-    Recipe {
-        radius: Corners::all(10.0),
-        border_w: 1.0,
-        seam_w: 0.0,
-        states: [normal, normal, normal, normal, normal, normal, ref_look],
-        layout: &BAY_LAYOUT,
-        press: Press::NONE,
-        motion: [Transition::INSTANT; MOTIONS],
-    }
-}
+/// Generic table row well (`Part::Row`, prototype `:2171-2185`, soft-rubber §5):
+/// radius 8, hover `RowHover`, pressed/selected 160° sunken well.
+static RUBBER_ROW: Recipe = Recipe {
+    radius: Corners::all(8.0),
+    border_w: 0.0,
+    seam_w: 0.0,
+    states: [
+        ROW_IDLE,
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[Layer::Face(Fill::Flat(Token::RowHover))],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: ROW_WELL_LAYERS,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::Accent,
+            layers: ROW_WELL_LAYERS,
+        },
+        ROW_DIM,
+        ROW_DIM,
+        ROW_DIM,
+    ],
+    layout: &Layout::NONE,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
 
-static RUBBER_ROW: Recipe = Recipe::flat(&[Layer::Face(Fill::Flat(Token::RowHover))], Token::Text);
+/// Option-chain half-row channel (`Part::HalfRow`, prototype `:1997-2021`,
+/// soft-rubber §5): radius 6; hover gradient with top `KeyLift` / bottom
+/// `Hairline` lines; pressed sunken `(0, 2, σ3)` + bottom `KeyLift`; selected
+/// sunken channel ending in `AccentPressLo` with side `(2, 0, σ2.5)` and 3 pt
+/// `Accent` inner index edge.
+static RUBBER_HALF_ROW: Recipe = Recipe {
+    radius: Corners::all(6.0),
+    border_w: 0.0,
+    seam_w: 0.0,
+    states: [
+        ROW_IDLE,
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(180.0),
+                    from: Token::RaiseHoverHi,
+                    to: Token::RowHover,
+                }),
+                Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::KeyLift)),
+                Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::Hairline)),
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(180.0),
+                    from: Token::PressHi,
+                    to: Token::PressLo,
+                }),
+                Layer::Inner(Shade::new(0.0, 2.0, 3.0, Token::ShadowInsetDark)),
+                Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::KeyLift)),
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(180.0),
+                    from: Token::PressHi,
+                    to: Token::AccentPressLo,
+                }),
+                Layer::Inner(Shade::new(0.0, 2.0, 3.0, Token::ShadowInsetDark)),
+                Layer::Inner(Shade::new(2.0, 0.0, 2.5, Token::ShadowInsetDark)),
+                Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::KeyLift)),
+                Layer::Inner(Shade::new(-3.0, 0.0, 0.0, Token::Accent)),
+            ],
+        },
+        ROW_DIM,
+        ROW_DIM,
+        ROW_DIM,
+    ],
+    layout: &Layout::NONE,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+const STRIKE_IDLE: StateLook = StateLook {
+    border: Token::Clear,
+    ink: Token::TextStrong,
+    layers: &[Layer::Face(Fill::Flat(Token::RowAlt))],
+};
+
+/// Selected chain-rung strike cell (`Part::StrikeCell`, prototype `:2032-2037`,
+/// soft-rubber §5): sunken 180° `PressHi -> PressLo` with `(0, 2, σ3)` inset
+/// and bottom `KeyLift` line, Persimmon `Accent` numeral.
+static RUBBER_STRIKE_CELL: Recipe = Recipe {
+    radius: Corners::ZERO,
+    border_w: 0.0,
+    seam_w: 0.0,
+    states: [
+        STRIKE_IDLE,
+        STRIKE_IDLE,
+        STRIKE_IDLE,
+        StateLook {
+            border: Token::Clear,
+            ink: Token::Accent,
+            layers: &[
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(180.0),
+                    from: Token::PressHi,
+                    to: Token::PressLo,
+                }),
+                Layer::Inner(Shade::new(0.0, 2.0, 3.0, Token::ShadowInsetDark)),
+                Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::KeyLift)),
+            ],
+        },
+        STRIKE_IDLE,
+        STRIKE_IDLE,
+        STRIKE_IDLE,
+    ],
+    layout: &Layout::NONE,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+/// Table row marks (`Part::RowMark`, MT-D6 §6, §8, Q3, Q4): Neutral = tint
+/// mark (`Hairline` deviation for 26% `Muted`), Primary = pivot edge
+/// (`Accent`), Warning = stale edge (`Warning`), sharing `MARK_LAYOUT`'s 2 pt
+/// width.
 static RUBBER_MARK_TINT: Recipe = plain_part(
     0.0,
     0.0,
@@ -807,151 +1010,780 @@ static RUBBER_MARK_PIVOT: Recipe = plain_part(
     0.0,
     0.0,
     Token::Clear,
-    Token::Text,
-    &[Layer::Face(Fill::Flat(Token::Seam))],
+    Token::Accent,
+    &[Layer::Face(Fill::Flat(Token::Accent))],
     &MARK_LAYOUT,
 );
 static RUBBER_MARK_STALE: Recipe = plain_part(
     0.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Warning,
     &[Layer::Face(Fill::Flat(Token::Warning))],
     &MARK_LAYOUT,
 );
-static RUBBER_TABLE_HEAD: Recipe =
-    Recipe::flat(&[Layer::Face(Fill::Flat(Token::HeadShadow))], Token::Text);
-// Standalone MicroKey scales like RUBBER_KEY (MT-D6 §2, §11 test 9b).
+
+/// Scrolled sticky table-header drop shadow (`Part::TableHead`, prototype
+/// `:1968`, soft-rubber §5): `(0, 8, σ7, spread -6, HeadShadow)`.
+static RUBBER_TABLE_HEAD: Recipe = Recipe::flat(
+    &[Layer::Outer(
+        Shade::new(0.0, 8.0, 7.0, Token::HeadShadow).spread(-6.0),
+    )],
+    Token::Text,
+);
+
+/// Micro button (`Part::MicroKey`, prototype `:1314-1355`, soft-rubber §2 :60):
+/// radius 8, micro shadows `(3, 4, σ4)` / `(-2, -2, σ2.5)` / `(1, 1, σ1)` kept
+/// on hover (recorded deviation), key-depth pressed/selected with `scale 0.982`
+/// applied immediately on `row(0)` (instant motion until S-anim), and recessed
+/// interlock when disabled.
 static RUBBER_MICRO_KEY: Recipe = Recipe {
+    radius: Corners::all(8.0),
+    border_w: 1.0,
+    seam_w: 0.0,
+    states: [
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Outer(Shade::new(3.0, 4.0, 4.0, Token::ShadowDrop)),
+                Layer::Outer(Shade::new(-2.0, -2.0, 2.5, Token::KeyLift)),
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(145.0),
+                    from: Token::KeyFaceHi,
+                    to: Token::KeyFaceLo,
+                }),
+                Layer::Inner(Shade::new(1.0, 1.0, 1.0, Token::KeyLift)),
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Outer(Shade::new(3.0, 4.0, 4.0, Token::ShadowDrop)),
+                Layer::Outer(Shade::new(-2.0, -2.0, 2.5, Token::KeyLift)),
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(145.0),
+                    from: Token::RaiseHoverHi,
+                    to: Token::RaiseLo,
+                }),
+                Layer::Inner(Shade::new(1.0, 1.0, 1.0, Token::KeyLift)),
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: KEY_PRESSED,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::Accent,
+            layers: KEY_PRESSED,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
+        },
+    ],
+    layout: &COMPACT_LAYOUT,
     press: Press {
         scale: 0.982,
         dy: 0.0,
     },
-    ..plain_part(
-        8.0,
-        0.0,
-        Token::Clear,
-        Token::TextStrong,
-        &[Layer::Face(Fill::Flat(Token::KeyFaceHi))],
-        &COMPACT_LAYOUT,
-    )
+    motion: [Transition::INSTANT; MOTIONS],
 };
-static RUBBER_STRIP_KEY: Recipe = plain_part(
-    11.0,
-    0.0,
-    Token::Clear,
-    Token::TextStrong,
-    &[Layer::Face(Fill::Flat(Token::KeyFaceHi))],
-    &COMPACT_LAYOUT,
-);
-static RUBBER_CUSHION: Recipe = plain_part(
+
+// Cushion shells (in-row group, standalone group, expiry strip, exec bay)
+
+/// In-row segmented group cushion (`Part::SegmentGroupInRow`, prototype `:1874`,
+/// soft-rubber §2 :67, MT-D6 §5/§8): keeps standalone group radius 13 with
+/// compact in-row shadows `(2, 3, σ3)` / `(-1.5, -1.5, σ2)` / `(±1, ±1, σ1)`.
+static RUBBER_SEG_GROUP_IN_ROW: Recipe = plain_part(
     13.0,
-    0.0,
+    1.0,
     Token::Clear,
     Token::Text,
-    &[Layer::Face(Fill::Flat(Token::Bay))],
+    &[
+        Layer::Outer(Shade::new(2.0, 3.0, 3.0, Token::ShadowDrop)),
+        Layer::Outer(Shade::new(-1.5, -1.5, 2.0, Token::KeyLift)),
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(145.0),
+            from: Token::KeyFaceHi,
+            to: Token::KeyFaceLo,
+        }),
+        Layer::Inner(Shade::new(1.0, 1.0, 1.0, Token::KeyLift)),
+        Layer::Inner(Shade::new(-1.0, -1.0, 1.0, Token::KeyShadeGroup)),
+    ],
     &Layout::NONE,
 );
+
+/// Standalone segmented group cushion (`Part::SegmentGroup`, prototype
+/// `:1366-1370`, soft-rubber §2 :65): radius 13, drop `(3.5, 4.5, σ5)`, lift
+/// `(-2.5, -2.5, σ3.5)`, mirrored inners `(±1.5, ±1.5, σ1.5)`.
+static RUBBER_SEG_GROUP: Recipe = plain_part(
+    13.0,
+    1.0,
+    Token::Clear,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(3.5, 4.5, 5.0, Token::ShadowDrop)),
+        Layer::Outer(Shade::new(-2.5, -2.5, 3.5, Token::KeyLift)),
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(145.0),
+            from: Token::KeyFaceHi,
+            to: Token::KeyFaceLo,
+        }),
+        Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::KeyLift)),
+        Layer::Inner(Shade::new(-1.5, -1.5, 1.5, Token::KeyShadeGroup)),
+    ],
+    &Layout::NONE,
+);
+
+/// Expiry strip cushion (`Part::Strip`, prototype `:1929-1933`, soft-rubber
+/// §2 :66): radius 11, drop `(3, 4, σ4.5)`, lift `(-2, -2, σ3)`, mirrored
+/// inners `(±1.5, ±1.5, σ1.5)` with `KeyShadeStrip`.
+static RUBBER_STRIP: Recipe = plain_part(
+    11.0,
+    1.0,
+    Token::Clear,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(3.0, 4.0, 4.5, Token::ShadowDrop)),
+        Layer::Outer(Shade::new(-2.0, -2.0, 3.0, Token::KeyLift)),
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(145.0),
+            from: Token::KeyFaceHi,
+            to: Token::KeyFaceLo,
+        }),
+        Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::KeyLift)),
+        Layer::Inner(Shade::new(-1.5, -1.5, 1.5, Token::KeyShadeStrip)),
+    ],
+    &Layout::NONE,
+);
+
+const STRIP_KEY_PRESSED: &[Layer] = &[
+    Layer::Face(Fill::Gradient {
+        angle: GradientAngle::deg(145.0),
+        from: Token::PressHi,
+        to: Token::PressLo,
+    }),
+    Layer::Inner(Shade::new(3.0, 4.0, 4.5, Token::ShadowInsetDark)),
+    Layer::Inner(Shade::new(-2.0, -2.0, 2.5, Token::ShadowInsetLight)),
+];
+
+/// Expiry strip page key (`Part::StripKey`, prototype `:1954-1963`,
+/// soft-rubber §2 :66, MT-D6 §8, Q1): `Strip` cushion without under-shade at
+/// idle (radius 11), `Press::NONE` (0 Props on press/release per Test 9b),
+/// outside `FocusRing`.
+static RUBBER_STRIP_KEY: Recipe = Recipe {
+    radius: Corners::all(11.0),
+    border_w: 0.0,
+    seam_w: 0.0,
+    states: [
+        StateLook {
+            border: Token::Clear,
+            ink: Token::Text,
+            layers: &[
+                Layer::Outer(Shade::new(3.0, 4.0, 4.5, Token::ShadowDrop)),
+                Layer::Outer(Shade::new(-2.0, -2.0, 3.0, Token::KeyLift)),
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(145.0),
+                    from: Token::KeyFaceHi,
+                    to: Token::KeyFaceLo,
+                }),
+                Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::KeyLift)),
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Outer(Shade::new(3.0, 4.0, 4.5, Token::ShadowDrop)),
+                Layer::Outer(Shade::new(-2.0, -2.0, 3.0, Token::KeyLift)),
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(145.0),
+                    from: Token::RaiseHoverHi,
+                    to: Token::RaiseLo,
+                }),
+                Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::KeyLift)),
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: STRIP_KEY_PRESSED,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::Accent,
+            layers: STRIP_KEY_PRESSED,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
+        },
+    ],
+    layout: &STRIP_KEY_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+/// Execution bay cushion (`Part::ExecBay`, prototype `:1523-1528`, soft-rubber
+/// §2 :68): radius 14, drop `(5, 6, σ7)`, lift `(-3.5, -3.5, σ4.5)`, inner
+/// `(1.5, 1.5, σ1.5, KeyLift)`.
+static RUBBER_EXEC_BAY: Recipe = plain_part(
+    14.0,
+    1.0,
+    Token::Clear,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(5.0, 6.0, 7.0, Token::ShadowDrop)),
+        Layer::Outer(Shade::new(-3.5, -3.5, 4.5, Token::KeyLift)),
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(145.0),
+            from: Token::KeyFaceHi,
+            to: Token::KeyFaceLo,
+        }),
+        Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::KeyLift)),
+    ],
+    &Layout::NONE,
+);
+
+/// Flush inside focus ring for segments and exec pads (`Part::SegmentRing`,
+/// prototype `:1862-1864`, soft-rubber §3 :115): `grow: 0.0`, 2 pt `Accent`,
+/// instant motion.
 static RUBBER_SEGMENT_RING: Recipe = Recipe::ring(&[Layer::Ring {
     grow: 0.0,
     width: 2.0,
     token: Token::Accent,
 }]);
-static RUBBER_HINT: Recipe = plain_part(
-    6.0,
-    1.0,
-    Token::RaiseRim,
-    Token::Muted,
-    &[Layer::Face(Fill::Flat(Token::KeyFaceLo))],
-    &COMPACT_LAYOUT,
+
+const HINT_IDLE: StateLook = StateLook {
+    border: Token::PressRim,
+    ink: Token::Muted,
+    layers: &[
+        Layer::Outer(Shade::new(0.0, 1.0, 0.0, Token::ShadowLift)),
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(160.0),
+            from: Token::PressHi,
+            to: Token::PressLo,
+        }),
+        Layer::Inner(Shade::new(1.5, 2.0, 2.0, Token::ShadowInsetDark)),
+    ],
+};
+const HINT_DISABLED: StateLook = StateLook {
+    border: Token::Clear,
+    ink: Token::MutedDim,
+    layers: INTERLOCK,
+};
+
+/// Recessed hint keycap socket (`Part::Hint`, prototype `:1262-1267`,
+/// soft-rubber §2 :90, MT-D6 Q3): radius 4, 160° `PressHi -> PressLo`, 1 pt
+/// `PressRim` border, inner `(1.5, 2, σ2, ShadowInsetDark)` and 1 pt bottom
+/// `ShadowLift`; disabled uses the recessed interlock (no opacity fade).
+static RUBBER_HINT: Recipe = Recipe {
+    radius: Corners::all(4.0),
+    border_w: 1.0,
+    seam_w: 0.0,
+    states: [
+        HINT_IDLE,
+        HINT_IDLE,
+        HINT_IDLE,
+        HINT_IDLE,
+        HINT_DISABLED,
+        HINT_DISABLED,
+        HINT_DISABLED,
+    ],
+    layout: &HINT_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+// Positioned segments and execution pads (`seam_w: 1.0`, `KeySeam`)
+
+const SEG_INTERLOCK: &[Layer] = &[
+    Layer::Face(Fill::Gradient {
+        angle: GradientAngle::deg(155.0),
+        from: Token::PressHi,
+        to: Token::PressLo,
+    }),
+    Layer::Inner(Shade::new(2.5, 3.5, 3.5, Token::ShadowInsetDark)),
+    Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::ShadowInsetLight)),
+    Layer::Seam {
+        token: Token::KeySeam,
+    },
+];
+
+const SEG_DISABLED: StateLook = StateLook {
+    border: Token::Clear,
+    ink: Token::MutedDim,
+    layers: SEG_INTERLOCK,
+};
+
+const GROUP_SEG_NEUTRAL_PRESSED: &[Layer] = &[
+    Layer::Face(Fill::Gradient {
+        angle: GradientAngle::deg(145.0),
+        from: Token::PressHi,
+        to: Token::PressLo,
+    }),
+    Layer::Inner(Shade::new(4.5, 5.5, 5.5, Token::ShadowInsetDark)),
+    Layer::Inner(Shade::new(-3.0, -3.0, 3.5, Token::ShadowInsetLight)),
+    Layer::Seam {
+        token: Token::KeySeam,
+    },
+];
+
+/// Neutral group segment (`Part::GroupSegment`, prototype `:1372-1418`,
+/// soft-rubber §2 :71-73): radius 12, transparent idle face with 1 pt left
+/// `KeyLiftSeam` catch-line and right `KeySeam`, hover gradient, and
+/// `(4.5, 5.5, σ5.5)` / `(-3, -3, σ3.5)` pressed/selected inners.
+static RUBBER_GROUP_SEG: Recipe = Recipe {
+    radius: Corners::all(12.0),
+    border_w: 0.0,
+    seam_w: 1.0,
+    states: [
+        StateLook {
+            border: Token::Clear,
+            ink: Token::Text,
+            layers: &[
+                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::KeyLiftSeam)),
+                Layer::Seam {
+                    token: Token::KeySeam,
+                },
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(145.0),
+                    from: Token::RaiseHoverHi,
+                    to: Token::Clear,
+                }),
+                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::KeyLiftSeam)),
+                Layer::Seam {
+                    token: Token::KeySeam,
+                },
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: GROUP_SEG_NEUTRAL_PRESSED,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::Accent,
+            layers: GROUP_SEG_NEUTRAL_PRESSED,
+        },
+        SEG_DISABLED,
+        SEG_DISABLED,
+        SEG_DISABLED,
+    ],
+    layout: &COMPACT_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+struct SmokedSegLayers {
+    idle: [Layer; 3],
+    hover: [Layer; 3],
+    pressed: [Layer; 4],
+}
+
+const fn smoked_seg_layers(p: SmokedPalette, dark_in: Shade, light_in: Shade) -> SmokedSegLayers {
+    SmokedSegLayers {
+        idle: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(145.0),
+                from: p.hi,
+                to: p.lo,
+            }),
+            Layer::Inner(Shade::new(1.5, 1.5, 1.5, p.sheen)),
+            Layer::Seam {
+                token: Token::KeySeam,
+            },
+        ],
+        hover: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(145.0),
+                from: p.hov_hi,
+                to: p.hov_lo,
+            }),
+            Layer::Inner(Shade::new(1.5, 1.5, 1.5, p.sheen)),
+            Layer::Seam {
+                token: Token::KeySeam,
+            },
+        ],
+        pressed: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(145.0),
+                from: p.prs_hi,
+                to: p.prs_lo,
+            }),
+            Layer::Inner(dark_in),
+            Layer::Inner(light_in),
+            Layer::Seam {
+                token: Token::KeySeam,
+            },
+        ],
+    }
+}
+
+const fn smoked_seg_recipe(
+    radius: f32,
+    p: SmokedPalette,
+    layers: &'static SmokedSegLayers,
+    layout: &'static Layout,
+) -> Recipe {
+    Recipe {
+        radius: Corners::all(radius),
+        border_w: 0.0,
+        seam_w: 1.0,
+        states: [
+            StateLook {
+                border: Token::Clear,
+                ink: p.ink,
+                layers: &layers.idle,
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: p.ink_hover,
+                layers: &layers.hover,
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: p.ink,
+                layers: &layers.pressed,
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: p.ink_selected,
+                layers: &layers.pressed,
+            },
+            SEG_DISABLED,
+            SEG_DISABLED,
+            SEG_DISABLED,
+        ],
+        layout,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    }
+}
+
+static GROUP_SEG_POS_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    SMOKED_POS,
+    Shade::new(4.5, 5.5, 5.5, Token::ShadowInsetDark),
+    Shade::new(-2.5, -2.5, 3.0, Token::PositiveSheen),
+);
+static GROUP_SEG_NEG_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    SMOKED_NEG,
+    Shade::new(4.5, 5.5, 5.5, Token::ShadowInsetDark),
+    Shade::new(-2.5, -2.5, 3.0, Token::NegativeSheen),
+);
+static GROUP_SEG_WARN_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    SMOKED_WARN,
+    Shade::new(4.5, 5.5, 5.5, Token::ShadowInsetDark),
+    Shade::new(-2.5, -2.5, 3.0, Token::WarningSheen),
 );
 
-const SEG_N: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::KeyFaceHi)),
-    Layer::Seam {
-        token: Token::KeySeam,
-    },
-];
-const SEG_P: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::PositiveHi)),
-    Layer::Seam {
-        token: Token::KeySeam,
-    },
-];
-const SEG_X: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::NegativeHi)),
-    Layer::Seam {
-        token: Token::KeySeam,
-    },
-];
-const SEG_W: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::WarningHi)),
+/// Smoked `GroupSegment` finishes (`Positive`, `Negative`, `Warning`;
+/// prototype `:1450-1466`, `:1506-1520`, soft-rubber §2 :76): inner sheen
+/// `(1.5, 1.5, σ1.5)` replaces `KeyLiftSeam`, keeping `KeySeam` on trailing
+/// edges.
+static RUBBER_GROUP_SEG_POS: Recipe =
+    smoked_seg_recipe(12.0, SMOKED_POS, &GROUP_SEG_POS_LAYERS, &COMPACT_LAYOUT);
+static RUBBER_GROUP_SEG_NEG: Recipe =
+    smoked_seg_recipe(12.0, SMOKED_NEG, &GROUP_SEG_NEG_LAYERS, &COMPACT_LAYOUT);
+static RUBBER_GROUP_SEG_WARN: Recipe =
+    smoked_seg_recipe(12.0, SMOKED_WARN, &GROUP_SEG_WARN_LAYERS, &COMPACT_LAYOUT);
+
+const STRIP_SEG_NEUTRAL_PRESSED: &[Layer] = &[
+    Layer::Face(Fill::Gradient {
+        angle: GradientAngle::deg(145.0),
+        from: Token::PressHi,
+        to: Token::PressLo,
+    }),
+    Layer::Inner(Shade::new(3.0, 4.0, 4.5, Token::ShadowInsetDark)),
+    Layer::Inner(Shade::new(-2.0, -2.0, 2.5, Token::ShadowInsetLight)),
     Layer::Seam {
         token: Token::KeySeam,
     },
 ];
 
-static RUBBER_GROUP_SEG: Recipe = seg_part(12.0, Token::TextStrong, SEG_N);
-static RUBBER_GROUP_SEG_POS: Recipe = seg_part(12.0, Token::PositiveInk, SEG_P);
-static RUBBER_GROUP_SEG_NEG: Recipe = seg_part(12.0, Token::NegativeInk, SEG_X);
-static RUBBER_GROUP_SEG_WARN: Recipe = seg_part(12.0, Token::WarningInk, SEG_W);
+/// Neutral expiry strip segment (`Part::StripSegment`, prototype `:1934-1952`,
+/// soft-rubber §2 :75): radius 11, `KeyLiftStrip` catch-line, and
+/// `(3, 4, σ4.5)` / `(-2, -2, σ2.5)` pressed/selected inners.
+static RUBBER_STRIP_SEG: Recipe = Recipe {
+    radius: Corners::all(11.0),
+    border_w: 0.0,
+    seam_w: 1.0,
+    states: [
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::KeyLiftStrip)),
+                Layer::Seam {
+                    token: Token::KeySeam,
+                },
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Face(Fill::Gradient {
+                    angle: GradientAngle::deg(145.0),
+                    from: Token::RaiseHoverHi,
+                    to: Token::Clear,
+                }),
+                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::KeyLiftStrip)),
+                Layer::Seam {
+                    token: Token::KeySeam,
+                },
+            ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::TextStrong,
+            layers: STRIP_SEG_NEUTRAL_PRESSED,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::Accent,
+            layers: STRIP_SEG_NEUTRAL_PRESSED,
+        },
+        SEG_DISABLED,
+        SEG_DISABLED,
+        SEG_DISABLED,
+    ],
+    layout: &STRIP_SEG_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
 
-static RUBBER_STRIP_SEG: Recipe = seg_part(11.0, Token::TextStrong, SEG_N);
-static RUBBER_STRIP_SEG_POS: Recipe = seg_part(11.0, Token::PositiveInk, SEG_P);
-static RUBBER_STRIP_SEG_NEG: Recipe = seg_part(11.0, Token::NegativeInk, SEG_X);
-static RUBBER_STRIP_SEG_WARN: Recipe = seg_part(11.0, Token::WarningInk, SEG_W);
+static STRIP_SEG_POS_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    SMOKED_POS,
+    Shade::new(3.0, 4.0, 4.5, Token::ShadowInsetDark),
+    Shade::new(-2.0, -2.0, 2.5, Token::PositiveSheen),
+);
+static STRIP_SEG_NEG_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    SMOKED_NEG,
+    Shade::new(3.0, 4.0, 4.5, Token::ShadowInsetDark),
+    Shade::new(-2.0, -2.0, 2.5, Token::NegativeSheen),
+);
+static STRIP_SEG_WARN_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    SMOKED_WARN,
+    Shade::new(3.0, 4.0, 4.5, Token::ShadowInsetDark),
+    Shade::new(-2.0, -2.0, 2.5, Token::WarningSheen),
+);
 
-static RUBBER_EXEC_PAD: Recipe = pad_part(Token::TextStrong, SEG_N);
-static RUBBER_EXEC_PAD_POS: Recipe = pad_part(Token::PositiveInk, SEG_P);
-static RUBBER_EXEC_PAD_NEG: Recipe = pad_part(Token::NegativeInk, SEG_X);
-static RUBBER_EXEC_PAD_WARN: Recipe = pad_part(Token::WarningInk, SEG_W);
+static RUBBER_STRIP_SEG_POS: Recipe =
+    smoked_seg_recipe(11.0, SMOKED_POS, &STRIP_SEG_POS_LAYERS, &STRIP_SEG_LAYOUT);
+static RUBBER_STRIP_SEG_NEG: Recipe =
+    smoked_seg_recipe(11.0, SMOKED_NEG, &STRIP_SEG_NEG_LAYERS, &STRIP_SEG_LAYOUT);
+static RUBBER_STRIP_SEG_WARN: Recipe =
+    smoked_seg_recipe(11.0, SMOKED_WARN, &STRIP_SEG_WARN_LAYERS, &STRIP_SEG_LAYOUT);
+
+const PAD_REFUSED: &[Layer] = &[
+    Layer::Face(Fill::Gradient {
+        angle: GradientAngle::deg(155.0),
+        from: Token::PressHi,
+        to: Token::PressLo,
+    }),
+    Layer::Inner(Shade::new(2.5, 3.5, 3.5, Token::ShadowInsetDark)),
+    Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::ShadowInsetLight)),
+    Layer::Seam {
+        token: Token::KeySeam,
+    },
+    Layer::Ring {
+        grow: 0.0,
+        width: 2.0,
+        token: Token::Danger,
+    },
+];
+
+const fn pad_recipe(p: SmokedPalette, layers: &'static SmokedSegLayers) -> Recipe {
+    let refused = StateLook {
+        border: Token::Clear,
+        ink: Token::Danger,
+        layers: PAD_REFUSED,
+    };
+    Recipe {
+        radius: Corners::all(13.0),
+        border_w: 0.0,
+        seam_w: 1.0,
+        states: [
+            StateLook {
+                border: Token::Clear,
+                ink: p.ink,
+                layers: &layers.idle,
+            },
+            // Soft Rubber exec-pad hover changes face only: no ink change, no glow (soft-rubber §2 :78).
+            StateLook {
+                border: Token::Clear,
+                ink: p.ink,
+                layers: &layers.hover,
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: p.ink,
+                layers: &layers.pressed,
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: p.ink_selected,
+                layers: &layers.pressed,
+            },
+            SEG_DISABLED,
+            SEG_DISABLED,
+            refused,
+        ],
+        layout: &KEY_LAYOUT,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    }
+}
+
+static PAD_NEUTRAL_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    PAD_PAL_NEUTRAL,
+    Shade::new(5.0, 6.0, 6.5, Token::ShadowInsetDark),
+    Shade::new(-3.0, -3.0, 4.0, Token::ShadowInsetLight),
+);
+static PAD_POS_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    SMOKED_POS,
+    Shade::new(5.0, 6.0, 6.5, Token::ShadowInsetDark),
+    Shade::new(-3.0, -3.0, 4.0, Token::PositiveSheen),
+);
+static PAD_NEG_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    SMOKED_NEG,
+    Shade::new(5.0, 6.0, 6.5, Token::ShadowInsetDark),
+    Shade::new(-3.0, -3.0, 4.0, Token::NegativeSheen),
+);
+static PAD_WARN_LAYERS: SmokedSegLayers = smoked_seg_layers(
+    SMOKED_WARN,
+    Shade::new(5.0, 6.0, 6.5, Token::ShadowInsetDark),
+    Shade::new(-3.0, -3.0, 4.0, Token::WarningSheen),
+);
+
+/// Execution pads (`Part::ExecPad`, prototype `:1529-1552`, `:2150-2161`,
+/// soft-rubber §2 :77-80, MT-D6 §4, §8): radius 13, `seam_w: 1.0`, face-only
+/// hover, key-depth pressed/staged `(5, 6, σ6.5)` + `(-3, -3, σ4)`, solid
+/// recessed interlock when blocked, and interlock + 2 pt flush `Danger` ring
+/// when refused.
+static RUBBER_EXEC_PAD: Recipe = pad_recipe(PAD_PAL_NEUTRAL, &PAD_NEUTRAL_LAYERS);
+static RUBBER_EXEC_PAD_POS: Recipe = pad_recipe(SMOKED_POS, &PAD_POS_LAYERS);
+static RUBBER_EXEC_PAD_NEG: Recipe = pad_recipe(SMOKED_NEG, &PAD_NEG_LAYERS);
+static RUBBER_EXEC_PAD_WARN: Recipe = pad_recipe(SMOKED_WARN, &PAD_WARN_LAYERS);
+
+// Status chips & LEDs (all five finishes toned; §8 addendum on existing tokens)
+
+const fn chip_layers(angle: f32, from: Token, to: Token, inner: Token) -> [Layer; 4] {
+    [
+        Layer::Outer(Shade::new(3.0, 4.0, 4.0, Token::ShadowDrop)),
+        Layer::Outer(Shade::new(-2.0, -2.0, 2.5, Token::KeyLift)),
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(angle),
+            from,
+            to,
+        }),
+        Layer::Inner(Shade::new(1.0, 1.0, 1.0, inner)),
+    ]
+}
+
+static CHIP_LAYERS_NEUTRAL: [Layer; 4] =
+    chip_layers(145.0, Token::KeyFaceHi, Token::KeyFaceLo, Token::KeyLift);
+static CHIP_LAYERS_PRIMARY: [Layer; 4] =
+    chip_layers(160.0, Token::AccentHi, Token::AccentLo, Token::PrimaryLight);
+static CHIP_LAYERS_POS: [Layer; 4] = chip_layers(
+    145.0,
+    Token::PositiveHi,
+    Token::PositiveLo,
+    Token::PositiveSheen,
+);
+static CHIP_LAYERS_NEG: [Layer; 4] = chip_layers(
+    145.0,
+    Token::NegativeHi,
+    Token::NegativeLo,
+    Token::NegativeSheen,
+);
+static CHIP_LAYERS_WARN: [Layer; 4] = chip_layers(
+    145.0,
+    Token::WarningHi,
+    Token::WarningLo,
+    Token::WarningSheen,
+);
 
 static RUBBER_CHIP: Recipe = plain_part(
-    9.0,
-    1.0,
-    Token::Hairline,
+    8.0,
+    0.0,
+    Token::Clear,
     Token::Text,
-    &[Layer::Face(Fill::Flat(Token::RaiseHi))],
-    &COMPACT_LAYOUT,
+    &CHIP_LAYERS_NEUTRAL,
+    &HINT_LAYOUT,
 );
 static RUBBER_CHIP_PRIMARY: Recipe = plain_part(
-    9.0,
-    1.0,
-    Token::AccentRing,
-    Token::Accent,
-    &[Layer::Face(Fill::Flat(Token::AccentSoft))],
-    &COMPACT_LAYOUT,
+    8.0,
+    0.0,
+    Token::Clear,
+    Token::AccentInk,
+    &CHIP_LAYERS_PRIMARY,
+    &HINT_LAYOUT,
 );
 static RUBBER_CHIP_POS: Recipe = plain_part(
-    9.0,
-    1.0,
-    Token::PositiveSheen,
+    8.0,
+    0.0,
+    Token::Clear,
     Token::PositiveInk,
-    &[Layer::Face(Fill::Flat(Token::PositiveHi))],
-    &COMPACT_LAYOUT,
+    &CHIP_LAYERS_POS,
+    &HINT_LAYOUT,
 );
 static RUBBER_CHIP_NEG: Recipe = plain_part(
-    9.0,
-    1.0,
-    Token::NegativeSheen,
+    8.0,
+    0.0,
+    Token::Clear,
     Token::NegativeInk,
-    &[Layer::Face(Fill::Flat(Token::NegativeHi))],
-    &COMPACT_LAYOUT,
+    &CHIP_LAYERS_NEG,
+    &HINT_LAYOUT,
 );
 static RUBBER_CHIP_WARN: Recipe = plain_part(
-    9.0,
-    1.0,
-    Token::WarningSheen,
+    8.0,
+    0.0,
+    Token::Clear,
     Token::WarningInk,
-    &[Layer::Face(Fill::Flat(Token::WarningHi))],
-    &COMPACT_LAYOUT,
+    &CHIP_LAYERS_WARN,
+    &HINT_LAYOUT,
 );
 
 static RUBBER_LED: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Muted,
     &[
         Layer::Outer(Shade::new(0.0, 0.0, 3.0, Token::ShadowLift)),
         Layer::Face(Fill::Flat(Token::Muted)),
@@ -962,7 +1794,7 @@ static RUBBER_LED_PRIMARY: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Accent,
     &[
         Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::AccentGlow)),
         Layer::Face(Fill::Flat(Token::Accent)),
@@ -973,7 +1805,7 @@ static RUBBER_LED_POS: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Success,
     &[
         Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::SuccessGlow)),
         Layer::Face(Fill::Flat(Token::Success)),
@@ -984,7 +1816,7 @@ static RUBBER_LED_NEG: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Danger,
     &[
         Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::DangerGlow)),
         Layer::Face(Fill::Flat(Token::Danger)),
@@ -995,7 +1827,7 @@ static RUBBER_LED_WARN: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Warning,
     &[
         Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::WarningGlow)),
         Layer::Face(Fill::Flat(Token::Warning)),
@@ -1003,14 +1835,42 @@ static RUBBER_LED_WARN: Recipe = plain_part(
     &LED_LAYOUT,
 );
 
-static RUBBER_READOUT: Recipe = readout_part(
+// Outcome / risk readout wells (prototype `:2092-2097`, `:2164-2167`,
+// soft-rubber §2 :100, MT-D6 §4, §8, Q3)
+
+const fn readout_recipe(ink: Token, idle: &'static [Layer], refused: &'static [Layer]) -> Recipe {
+    let normal = StateLook {
+        border: Token::Clear,
+        ink,
+        layers: idle,
+    };
+    let ref_look = StateLook {
+        border: Token::Clear,
+        ink: Token::Danger,
+        layers: refused,
+    };
+    Recipe {
+        radius: Corners::all(10.0),
+        border_w: 0.0,
+        seam_w: 0.0,
+        states: [normal, normal, normal, normal, normal, normal, ref_look],
+        layout: &BAY_LAYOUT,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    }
+}
+
+static RUBBER_READOUT: Recipe = readout_recipe(
+    Token::Text,
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::Hairline)),
+        Layer::Inner(Shade::new(2.5, 3.5, 4.0, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::KeyLift)),
     ],
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::Hairline)),
+        Layer::Inner(Shade::new(2.5, 3.5, 4.0, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::KeyLift)),
         Layer::Ring {
             grow: 0.0,
             width: 2.0,
@@ -1018,14 +1878,19 @@ static RUBBER_READOUT: Recipe = readout_part(
         },
     ],
 );
-static RUBBER_READOUT_POS: Recipe = readout_part(
+static RUBBER_READOUT_POS: Recipe = readout_recipe(
+    Token::PositiveInk,
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::PositiveInk)),
+        Layer::Inner(Shade::new(2.5, 3.5, 4.0, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::KeyLift)),
+        Layer::Inner(Shade::new(0.0, 2.0, 0.0, Token::PositiveInk)),
     ],
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::PositiveInk)),
+        Layer::Inner(Shade::new(2.5, 3.5, 4.0, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::KeyLift)),
+        Layer::Inner(Shade::new(0.0, 2.0, 0.0, Token::PositiveInk)),
         Layer::Ring {
             grow: 0.0,
             width: 2.0,
@@ -1033,14 +1898,19 @@ static RUBBER_READOUT_POS: Recipe = readout_part(
         },
     ],
 );
-static RUBBER_READOUT_NEG: Recipe = readout_part(
+static RUBBER_READOUT_NEG: Recipe = readout_recipe(
+    Token::NegativeInk,
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::NegativeInk)),
+        Layer::Inner(Shade::new(2.5, 3.5, 4.0, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::KeyLift)),
+        Layer::Inner(Shade::new(0.0, 2.0, 0.0, Token::NegativeInk)),
     ],
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::NegativeInk)),
+        Layer::Inner(Shade::new(2.5, 3.5, 4.0, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::KeyLift)),
+        Layer::Inner(Shade::new(0.0, 2.0, 0.0, Token::NegativeInk)),
         Layer::Ring {
             grow: 0.0,
             width: 2.0,
@@ -1058,7 +1928,8 @@ pub const RUBBER_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
 };
 
 /// Soft Rubber, the tactile material feel, including pillowed borderless
-/// Positive (Smoked Emerald) and Negative (Smoked Crimson) finishes.
+/// Positive (Smoked Emerald), Negative (Smoked Crimson), and Warning (Smoked
+/// Amber) finishes.
 pub static RUBBER: Feel = Feel::new(
     "Soft Rubber",
     [
@@ -1076,8 +1947,8 @@ pub static RUBBER: Feel = Feel::new(
         [&RUBBER_RAISED; FINISHES],
         [&RUBBER_FLOAT; FINISHES],
         [&RUBBER_ROW; FINISHES],
-        [&RUBBER_ROW; FINISHES],
-        [&RUBBER_ROW; FINISHES],
+        [&RUBBER_HALF_ROW; FINISHES],
+        [&RUBBER_STRIKE_CELL; FINISHES],
         [
             &RUBBER_MARK_TINT,
             &RUBBER_MARK_PIVOT,
@@ -1087,8 +1958,8 @@ pub static RUBBER: Feel = Feel::new(
         ],
         [&RUBBER_TABLE_HEAD; FINISHES],
         [&RUBBER_MICRO_KEY; FINISHES],
-        [&RUBBER_CUSHION; FINISHES],
-        [&RUBBER_CUSHION; FINISHES],
+        [&RUBBER_SEG_GROUP_IN_ROW; FINISHES],
+        [&RUBBER_SEG_GROUP; FINISHES],
         [
             &RUBBER_GROUP_SEG,
             &RUBBER_GROUP_SEG,
@@ -1098,7 +1969,7 @@ pub static RUBBER: Feel = Feel::new(
         ],
         [&RUBBER_SEGMENT_RING; FINISHES],
         [&RUBBER_HINT; FINISHES],
-        [&RUBBER_CUSHION; FINISHES],
+        [&RUBBER_STRIP; FINISHES],
         [
             &RUBBER_STRIP_SEG,
             &RUBBER_STRIP_SEG,
@@ -1107,7 +1978,7 @@ pub static RUBBER: Feel = Feel::new(
             &RUBBER_STRIP_SEG_WARN,
         ],
         [&RUBBER_STRIP_KEY; FINISHES],
-        [&RUBBER_CUSHION; FINISHES],
+        [&RUBBER_EXEC_BAY; FINISHES],
         [
             &RUBBER_EXEC_PAD,
             &RUBBER_EXEC_PAD,
