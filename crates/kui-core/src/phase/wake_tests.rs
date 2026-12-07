@@ -2380,7 +2380,7 @@ impl DiffPair {
         oracle.start = scoped.start;
         oracle.phases.tree.paint.scratch.time = scoped.phases.tree.paint.scratch.time;
         oracle.phases.tree.wakes.force_whole_recull = true;
-        oracle.phases.tree.wakes.force_plain_fire = true;
+        oracle.phases.tree.wakes.force_plain_scan = true;
         Self {
             scoped,
             oracle,
@@ -2779,7 +2779,18 @@ impl DiffRun {
     fn assert_oracle_equal(&mut self, frame: usize, sampled: bool, totals: &mut DiffTotals) {
         let seed = self.seed;
         let now = self.now;
-        self.pair.scoped.phases.tree.wakes.debug_assert_blocks();
+        self.pair.scoped.phases.tree.wakes.assert_blocks();
+        // Each window's earliest is its live wakes' minimum at the frame's
+        // end, read with no block earliest: the oracle's settles never read
+        // one (`force_plain_scan`), and `min()` reads neither (F-651).
+        for (window, w) in [("scoped", &self.pair.scoped), ("oracle", &self.pair.oracle)] {
+            let wakes = &w.phases.tree.wakes;
+            assert_eq!(
+                wakes.earliest(),
+                wakes.min(),
+                "seed={seed:#x} frame={frame} sampled={sampled}: {window} earliest is not its live minimum"
+            );
+        }
 
         assert_eq!(
             self.pair.scoped.next(),

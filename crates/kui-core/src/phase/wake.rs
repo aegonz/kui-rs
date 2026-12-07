@@ -170,10 +170,12 @@ pub(crate) struct Wakes {
     /// layout or scroll walks.
     #[cfg(test)]
     pub(crate) force_whole_recull: bool,
-    /// Test hook (F-636): force the plain linear fire scan instead of the
-    /// block-skip scan.
+    /// Test hook (F-636, F-651): force the plain linear scans, the fire's
+    /// instead of the block-skip scan and the settle's (`min()`) instead of
+    /// the fold over the block earliests, so an oracle window reads no
+    /// block earliest.
     #[cfg(test)]
-    pub(crate) force_plain_fire: bool,
+    pub(crate) force_plain_scan: bool,
     /// Wall-time anchor, source, and mounted `WALL` readers (MT-7b). Kept at
     /// the tail of boxed `Wakes` so wake fields stay packed together and
     /// `size_of::<Phases>()` is unchanged.
@@ -210,7 +212,7 @@ impl Wakes {
             #[cfg(test)]
             force_whole_recull: false,
             #[cfg(test)]
-            force_plain_fire: false,
+            force_plain_scan: false,
             wall: Wall::new(),
         }
     }
@@ -312,11 +314,13 @@ impl Wakes {
         );
     }
 
-    /// Debug builds: every non-stale whole block's earliest equals the
-    /// minimum of its 64 live wakes (F-633).
-    #[cfg(debug_assertions)]
-    pub(crate) fn debug_assert_blocks(&self) {
-        debug_assert_eq!(
+    /// There is one earliest per whole block, and every non-stale one
+    /// equals the minimum of its block's 64 live wakes (F-633). Panics
+    /// otherwise, in any build: tests call it, a release test build
+    /// included (F-651).
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn assert_blocks(&self) {
+        assert_eq!(
             self.block_earliest.len(),
             self.live.len() / 64,
             "block_earliest length differs from whole block count"
@@ -327,11 +331,18 @@ impl Wakes {
                 continue;
             }
             let exact = live.iter().fold(NONE, |min, &x| min.min(x));
-            debug_assert_eq!(
+            assert_eq!(
                 earliest, exact,
                 "block {block}'s earliest {earliest} differs from its live min {exact}"
             );
         }
+    }
+
+    /// Debug builds: [`Self::assert_blocks`], at the frame's checks.
+    #[cfg(debug_assertions)]
+    #[inline]
+    pub(crate) fn debug_assert_blocks(&self) {
+        self.assert_blocks();
     }
 
     /// Lower `index`'s whole block's earliest to `live` when earlier (F-633).
@@ -383,10 +394,24 @@ impl Wakes {
         }
     }
 
+    /// The earliest from the block earliests: a stale block is scanned and
+    /// its earliest healed, a whole block that is not stale folds in as it
+    /// stands, the tail entry by entry. Between a mark and its Paint's
+    /// store, a marked entry may sit below its block's earliest
+    /// ([`Self::take_back`], [`Self::recull`]'s due mark), and then this
+    /// leaves it out; the store puts it back (the frame's order: Props'
+    /// take-back, this settle, the post-Props Paint's store; F-651).
     #[cold]
     #[inline(never)]
     fn resettle(&mut self) {
         debug_assert_eq!(self.block_earliest.len(), self.live.len() / 64);
+        #[cfg(test)]
+        if self.force_plain_scan {
+            self.earliest = self.min();
+            self.stale = false;
+            self.stats.scans += 1;
+            return;
+        }
         let mut min = NONE;
         let whole = self.live.len() & !63;
         if whole != 0 {
@@ -631,7 +656,7 @@ impl Wakes {
         debug_assert_eq!(self.live.len(), self.nodes.len());
         debug_assert_eq!(self.block_earliest.len(), self.live.len() / 64);
         #[cfg(test)]
-        if self.force_plain_fire {
+        if self.force_plain_scan {
             let mut rest = NONE;
             for (&live, &node) in self.live.iter().zip(&self.nodes) {
                 if live <= sample {
@@ -732,6 +757,9 @@ impl Wakes {
                     *block = BLOCK_STALE;
                 }
             } else if due && at <= sample {
+                // Marked, not lowered, as `take_back` does: neither earliest
+                // drops to `at`, and the marked Paint's store restates the
+                // entry before the frame's last settle (F-651).
                 visit(node, true);
                 stats.fired += 1;
                 marked = true;
@@ -804,7 +832,11 @@ impl Wakes {
 
     /// Take `slot`, back in view and due ([`Self::retest_owing`]), live
     /// again: its caller marks its Paint, which stores its next wake, so
-    /// the earliest is left as [`Self::recull`] leaves it (F-630).
+    /// the earliest is left as [`Self::recull`] leaves it (F-630). Marked,
+    /// not lowered: neither the earliest nor the block's earliest drops to
+    /// the entry's wake, so until its Paint's store the entry may sit below
+    /// its block's earliest, and a settle in between leaves it out
+    /// ([`Self::resettle`]); the store puts it back (F-651).
     #[inline]
     pub(crate) fn take_back(&mut self, slot: u32) {
         let index = slot as usize;
@@ -1170,7 +1202,7 @@ mod tests {
             };
             put(&mut wakes, slot, at, in_view);
         }
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
         assert_eq!(wakes.block_earliest, [500, 10, 300, NONE]);
         let mut marked = Vec::new();
         wakes.fire(10, |node| marked.push(node));
@@ -1187,7 +1219,7 @@ mod tests {
         // Simulate Paint restating the fired entries.
         assert_eq!(wakes.store(70, 10), 0);
         assert_eq!(wakes.store(258, 8), 0);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
         assert_eq!(wakes.block_earliest[1], 10);
         assert_eq!(wakes.earliest, 8);
     }
@@ -1224,7 +1256,7 @@ mod tests {
 
         // Restate slot 0: next fire skips healed block 1.
         assert_eq!(wakes.store(0, 10), 0);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
         marked.clear();
         wakes.fire(10, |n| marked.push(n));
         assert_eq!(marked, [node(1)]);
@@ -1250,7 +1282,7 @@ mod tests {
         assert_eq!(wakes.store(0, 10), 0);
         wakes.retest(66, true);
         assert_eq!(wakes.block_earliest[1], 900);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
         wakes.fire(10, |_| {});
         assert_eq!(wakes.blocks_scanned, 8, "only block 0 scanned");
         assert_eq!(wakes.earliest, 900);
@@ -1264,7 +1296,7 @@ mod tests {
         assert_eq!(wakes.store(0, 10), 0);
         wakes.recull(2, false, 10, |_, _| true);
         assert_eq!(wakes.block_earliest[1], 900);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
     }
 
     /// F-633: crossing the 64-entry boundary in `add` captures existing wakes
@@ -1278,7 +1310,7 @@ mod tests {
 
         wakes.add(node(64));
         assert_eq!(wakes.block_earliest, [20]);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
 
         // Add a 65th node in the tail due at 5: firing at 5 skips block 0.
         wakes.add(node(65));
@@ -1293,12 +1325,12 @@ mod tests {
         // Removing the tail node keeps block 0.
         wakes.remove(node(65));
         assert_eq!(wakes.block_earliest, [20]);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
 
         // Removing a node drops length 64 -> 63: block 0 is popped.
         wakes.remove(node(64));
         assert!(wakes.block_earliest.is_empty());
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
     }
 
     /// F-633: `remove` swapping a tail entry into a whole block lowers that
@@ -1318,7 +1350,7 @@ mod tests {
         // Case 1: removing slot 5 (live=105) swaps in slot 129 (live=15) -> lowers block 0 to 15.
         wakes.remove(node(6));
         assert_eq!(wakes.block_earliest[0], 15);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
 
         // Case 2: removing the node now at slot 5 (node 130, live=15, block 0's min)
         // swaps in slot 128 (live=250 > 15) -> marks block 0 stale, healed on settle/fire.
@@ -1327,7 +1359,7 @@ mod tests {
         wakes.settle();
         assert_eq!(wakes.block_earliest[0], 100);
         assert_eq!(wakes.earliest, 100);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
 
         // Case 3: removed slot has NONE (culled/empty), moved tail entry is earlier than block min.
         wakes.add(node(131));
@@ -1335,7 +1367,7 @@ mod tests {
         assert_eq!(wakes.store(10, NONE), -1);
         wakes.remove(node(11));
         assert_eq!(wakes.block_earliest[0], 12);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
     }
 
     /// F-633: `resettle` scans only stale blocks and folds exact ones directly.
@@ -1364,7 +1396,7 @@ mod tests {
         );
         assert_eq!(wakes.block_earliest, [100, 150, 200]);
         assert_eq!(wakes.earliest, 100);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
     }
 
     /// F-633: a fired wake restated with the same timestamp (`old == ask`)
@@ -1383,7 +1415,7 @@ mod tests {
         // Restate identical value: `old == ask`.
         assert_eq!(wakes.store(0, 10), 0);
         assert_eq!(wakes.block_earliest[0], 10);
-        wakes.debug_assert_blocks();
+        wakes.assert_blocks();
 
         marked.clear();
         wakes.fire(10, |n| marked.push(n));
@@ -1454,9 +1486,22 @@ mod tests {
         blocks_scanned: u64,
         fires: u64,
         marked: u64,
-        crossed_64: bool,
-        crossed_128: bool,
+        /// Times the table grew across 64, 128 and 192 entries (a block
+        /// earliest pushed) and shrank back across them (one popped).
+        grew_across: [u32; 3],
+        shrank_across: [u32; 3],
+        /// Take-backs in the frame's order: take back, settle, store
+        /// (`Phases::wakes_after_props`, then the post-Props Paint).
+        product_order: u32,
+        /// Of those, the settles that recomputed the earliest and left the
+        /// marked entry out (it sat below its block's earliest; F-651).
+        marked_left_out: u32,
     }
+
+    /// The block boundaries the random table test crosses.
+    const BOUNDARIES: [usize; 3] = [64, 128, 192];
+    /// The random table test's largest table: adds stop here.
+    const MAX_ENTRIES: usize = 216;
 
     struct RandomWakeSim {
         seed: u64,
@@ -1468,7 +1513,8 @@ mod tests {
     }
 
     impl RandomWakeSim {
-        fn new(seed: u64) -> Self {
+        /// A table of `start` entries (`start / 64` whole blocks and a tail).
+        fn new(seed: u64, start: usize) -> Self {
             let mut sim = Self {
                 seed,
                 rng: Rng::new(seed),
@@ -1476,8 +1522,7 @@ mod tests {
                 model: Vec::new(),
                 next_id: 1,
             };
-            // Start with ~140 entries across 2 whole blocks + tail.
-            sim.add_entries(140);
+            sim.add_entries(start);
             sim
         }
 
@@ -1596,8 +1641,8 @@ mod tests {
 
         fn step_op(&mut self, step: usize, totals: &mut RandomWakeTotals) {
             match self.rng.range(10) {
-                0 if self.model.len() < 210 => {
-                    let count = 1 + self.rng.range(8);
+                0 if self.model.len() < MAX_ENTRIES => {
+                    let count = (1 + self.rng.range(8)).min(MAX_ENTRIES - self.model.len());
                     self.add_entries(count);
                 }
                 1 if !self.model.is_empty() => {
@@ -1657,12 +1702,72 @@ mod tests {
                         self.wakes.settle();
                     }
                 }
+                7 => self.step_take_back_in_frame_order(step, totals),
                 _ => self.step_fire(step, totals),
             }
         }
 
+        /// A scroll take-back in the frame's order (F-651): Props' re-cull
+        /// takes a culled entry back owed, `Phases::wakes_after_props`
+        /// settles, then the post-Props Paint stores its next wake. The
+        /// other take-backs (`step_op`'s 6) store before they settle. A
+        /// culled entry whose wake is below its block's earliest is picked
+        /// when there is one: that settle leaves the marked entry out.
+        fn step_take_back_in_frame_order(&mut self, step: usize, totals: &mut RandomWakeTotals) {
+            let whole = self.model.len() & !63;
+            let mut culled = Vec::new();
+            let mut below = Vec::new();
+            for (index, &(_, at, in_view)) in self.model.iter().enumerate() {
+                if at == NONE || in_view {
+                    continue;
+                }
+                culled.push(index);
+                if index < whole {
+                    let block = self.wakes.block_earliest[index >> 6];
+                    if block != BLOCK_STALE && at < block {
+                        below.push(index);
+                    }
+                }
+            }
+            let pool = if below.is_empty() { culled } else { below };
+            if pool.is_empty() {
+                return;
+            }
+            let idx = pool[self.rng.range(pool.len())];
+            let at = self.model[idx].1;
+            // A sample its wake is due at.
+            let sample = at.max(0) + (self.rng.range(10) as i64) * 100;
+            assert!(
+                self.wakes.retest_owing(idx as u32, true, Some(sample)),
+                "seed={:#x} step={step}: a culled due entry back in view is owed",
+                self.seed
+            );
+            self.model[idx].2 = true;
+            self.wakes.take_back(idx as u32);
+            // The settle is owed half the time (a cull in the same frame
+            // may have staled the earliest).
+            if self.rng.range(2) == 0 {
+                self.wakes.stale = true;
+            }
+            let scans = self.wakes.stats.scans;
+            self.wakes.settle();
+            totals.product_order += 1;
+            if self.wakes.stats.scans > scans && self.wakes.earliest > at {
+                totals.marked_left_out += 1;
+            }
+            let next_ask = if self.rng.range(3) == 0 {
+                at // restate
+            } else {
+                self.rng.wake_time()
+            };
+            let turn = self.wakes.store(idx as u32, next_ask);
+            assert!(turn <= 0);
+            self.model[idx].1 = next_ask;
+            self.wakes.settle();
+        }
+
         fn check_invariants(&mut self, step: usize) {
-            self.wakes.debug_assert_blocks();
+            self.wakes.assert_blocks();
             let ref_pending = self.model.iter().filter(|e| e.1 != NONE).count() as u32;
             assert_eq!(
                 self.wakes.pending, ref_pending,
@@ -1711,32 +1816,40 @@ mod tests {
     /// F-636: seeded random differential test comparing `Wakes` (block-skip
     /// fire scan and block-accelerated resettle) against a brute-force linear
     /// reference across random adds, removes, stores, restates, retests,
-    /// whole reculls, scroll take-backs and fires spanning 0..220 entries.
+    /// whole reculls, scroll take-backs (restated before a settle, or in the
+    /// frame's order with a settle between) and fires spanning 0..=216
+    /// entries (`MAX_ENTRIES`), half the seeds starting at 60 entries and
+    /// two at 190, so each of 64, 128 and 192 is crossed both ways (F-651).
     #[test]
     fn block_skip_matches_plain_scan_on_random_operations() {
-        const SEEDS: [u64; 8] = [
-            0x6330_0001,
-            0x6330_0002,
-            0x6330_0003,
-            0x6330_0004,
-            0x6330_0005,
-            0x6330_0006,
-            0x6330_0007,
-            0x6330_0008,
+        const SEEDS: [(u64, usize); 8] = [
+            (0x6330_0001, 140),
+            (0x6330_0002, 60),
+            (0x6330_0003, 190),
+            (0x6330_0004, 60),
+            (0x6330_0005, 140),
+            (0x6330_0006, 60),
+            (0x6330_0007, 190),
+            (0x6330_0008, 60),
         ];
         let mut totals = RandomWakeTotals::default();
 
-        for seed in SEEDS {
-            let mut sim = RandomWakeSim::new(seed);
+        for (seed, start) in SEEDS {
+            let mut sim = RandomWakeSim::new(seed, start);
             let mut prev_len = sim.model.len();
             for step in 0..500usize {
                 sim.step_op(step, &mut totals);
                 let len = sim.model.len();
-                if (prev_len < 64 && len >= 64) || (prev_len >= 64 && len < 64) {
-                    totals.crossed_64 = true;
-                }
-                if (prev_len < 128 && len >= 128) || (prev_len >= 128 && len < 128) {
-                    totals.crossed_128 = true;
+                assert!(
+                    len <= MAX_ENTRIES,
+                    "seed={seed:#x} step={step}: {len} entries"
+                );
+                for (at, &boundary) in BOUNDARIES.iter().enumerate() {
+                    if prev_len < boundary && len >= boundary {
+                        totals.grew_across[at] += 1;
+                    } else if prev_len >= boundary && len < boundary {
+                        totals.shrank_across[at] += 1;
+                    }
                 }
                 prev_len = len;
                 sim.check_invariants(step);
@@ -1752,9 +1865,26 @@ mod tests {
             totals.blocks_scanned,
             totals.blocks_possible
         );
+        // Each boundary is crossed both ways: a block earliest is pushed
+        // and popped at each (F-651).
+        for (at, boundary) in BOUNDARIES.into_iter().enumerate() {
+            assert!(
+                totals.grew_across[at] > 0 && totals.shrank_across[at] > 0,
+                "table crossed {boundary} entries: grew {} shrank {}",
+                totals.grew_across[at],
+                totals.shrank_across[at]
+            );
+        }
+        // The frame's order ran, and its settle left a marked entry out.
         assert!(
-            totals.crossed_64 || totals.crossed_128,
-            "table crossed block boundaries"
+            totals.product_order > 100,
+            "take-backs in the frame's order: {}",
+            totals.product_order
+        );
+        assert!(
+            totals.marked_left_out > 5,
+            "settles that left a marked entry out: {}",
+            totals.marked_left_out
         );
     }
 }

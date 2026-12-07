@@ -2041,7 +2041,7 @@ pub enum PaintWakeKind {
     Many,
     /// `core/paint_wake_sparse`: 128 `WAKES` nodes, one asking for the
     /// next frame and the rest pending an hour out: each frame's fire
-    /// scans every entry for the one due.
+    /// scans the due wake's block and skips the other (F-633).
     Sparse,
     /// `core/paint_wake_scroll`: a port scrolled a point a frame over 64
     /// `WAKES` children, none with a wake pending.

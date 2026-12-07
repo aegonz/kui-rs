@@ -88,8 +88,8 @@
 //!   its Paint runs (the cutoff writes nothing) and stores the next: what
 //!   a Paint wake costs a frame, per node.
 //! - `core/paint_wake_sparse`: 128 such nodes, one asking for the next
-//!   frame and the rest pending an hour out: each frame's fire scans
-//!   every entry for the one due.
+//!   frame and the rest pending an hour out: each frame's fire scans the
+//!   due wake's block and skips the other (F-633).
 //! - `core/paint_wake_scroll{,_pending,_outside}` and `core/paint_scroll`: a port
 //!   scrolled a point a frame over 64 tiles that declare Paint wakes with
 //!   none pending, with every one pending an hour out (each scroll tests
