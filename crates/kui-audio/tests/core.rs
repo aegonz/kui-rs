@@ -144,6 +144,26 @@ fn default_stub_open_answers_no_output_and_validates_pcm_clips() {
         LoadError::ChannelLengthMismatch { left: 2, right: 1 }
     );
     assert_eq!(
+        PcmClip::mono(vec![0.0, f32::NAN]).unwrap_err(),
+        LoadError::NonFiniteSample
+    );
+    assert_eq!(
+        PcmClip::mono(vec![f32::INFINITY]).unwrap_err(),
+        LoadError::NonFiniteSample
+    );
+    assert_eq!(
+        PcmClip::mono(vec![f32::NEG_INFINITY]).unwrap_err(),
+        LoadError::NonFiniteSample
+    );
+    assert_eq!(
+        PcmClip::stereo(vec![0.0, 0.5], vec![0.0, f32::NAN]).unwrap_err(),
+        LoadError::NonFiniteSample
+    );
+    assert_eq!(
+        PcmClip::stereo(vec![f32::NEG_INFINITY], vec![0.0]).unwrap_err(),
+        LoadError::NonFiniteSample
+    );
+    assert_eq!(
         audio.load_pcm(&UNLOADED_BANK, vec![]).unwrap_err(),
         LoadError::ClipCountMismatch {
             expected: 1,
@@ -764,6 +784,38 @@ fn mixer_neon_equals_scalar_to_the_bit_over_10000_random_cases() {
                 );
             }
         }
+
+        // Explicit edge-case clamp bit-exactness including `±Inf`, `±0.0`,
+        // subnormals, and extreme finite magnitudes across SIMD + scalar tails.
+        let clamp_edges: [f32; 12] = [
+            f32::NEG_INFINITY,
+            f32::MIN,
+            -2.0,
+            -1.0,
+            -1.0e-30,
+            -0.0,
+            0.0,
+            1.0e-30,
+            1.0,
+            2.0,
+            f32::MAX,
+            f32::INFINITY,
+        ];
+        for len in 1..=clamp_edges.len() {
+            let mut s = clamp_edges[..len].to_vec();
+            let mut n = s.clone();
+            clamp_scalar(&mut s);
+            clamp_neon(&mut n);
+            for i in 0..len {
+                assert_eq!(
+                    n[i].to_bits(),
+                    s[i].to_bits(),
+                    "edge clamp mismatch len={len} i={i}: neon={} scalar={}",
+                    n[i],
+                    s[i]
+                );
+            }
+        }
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -1219,4 +1271,137 @@ fn four_concurrent_producers_never_lose_commands() {
         ts += 3_000_000;
     }
     assert_eq!(total_drained, 200);
+}
+
+#[test]
+fn concurrent_drive_callback_and_audio_drop_never_races() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Exercise both live control-thread drop (`FakeOutput::open`) and direct
+    // manual-mode drop (`FakeOutput::open_manual`) against concurrent
+    // `drive_callback_into` and producer pushes.
+    for manual in [false, true] {
+        for _ in 0..20 {
+            let cfg = AudioConfig {
+                ring: 64,
+                frames: 128,
+                idle_tail: Duration::from_secs(5),
+                ..Default::default()
+            };
+            let (audio, mut fake) = if manual {
+                FakeOutput::open_manual(cfg, FakeOutputConfig::default()).expect("manual")
+            } else {
+                FakeOutput::open(cfg, FakeOutputConfig::default()).expect("live")
+            };
+            load_standard_bank(&audio);
+            let tx = audio.tx();
+            if manual {
+                assert!(fake.manual_start());
+            } else {
+                assert_eq!(tx.play(ALERT_0), Sent::Queued);
+                assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+            }
+
+            let done = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::new(Barrier::new(3));
+
+            let d_io = Arc::clone(&done);
+            let b_io = Arc::clone(&barrier);
+            let io_thread = thread::spawn(move || {
+                let mut left = [0.0_f32; 128];
+                let mut right = [0.0_f32; 128];
+                let mut ts = 1_000_000_u64;
+                b_io.wait();
+                while !d_io.load(Ordering::Acquire) {
+                    let _ = fake.drive_callback_into(ts, ts, true, &mut left, &mut right);
+                    ts += 2_666_667;
+                }
+                // After `Audio` has dropped, callbacks must return silence with
+                // zero drains and never touch `Ring::pop`.
+                let after = fake.drive_callback_into(ts, ts, true, &mut left, &mut right);
+                assert!(after.is_silence);
+                assert_eq!(after.drained, 0);
+                assert!(fake.is_disposed());
+            });
+
+            let d_prod = Arc::clone(&done);
+            let b_prod = Arc::clone(&barrier);
+            let prod_tx = tx.clone();
+            let prod_thread = thread::spawn(move || {
+                b_prod.wait();
+                while !d_prod.load(Ordering::Acquire) {
+                    let r = prod_tx.play(ALERT_1);
+                    assert!(matches!(r, Sent::Queued | Sent::Full | Sent::NoOutput));
+                }
+            });
+
+            barrier.wait();
+            thread::sleep(Duration::from_micros(200));
+            drop(audio);
+            assert_eq!(tx.play(ALERT_0), Sent::NoOutput);
+            done.store(true, Ordering::Release);
+
+            io_thread.join().expect("io thread");
+            prod_thread.join().expect("prod thread");
+        }
+    }
+}
+
+#[test]
+fn idle_stop_fires_at_one_idle_tail_not_two() {
+    let idle_tail = Duration::from_millis(80);
+    let cfg = AudioConfig {
+        ring: 64,
+        frames: 128,
+        idle_tail,
+        ..Default::default()
+    };
+    let (audio, mut fake) = FakeOutput::open(cfg, FakeOutputConfig::default()).expect("open");
+    load_standard_bank(&audio);
+    let tx = audio.tx();
+
+    // `ALERT_0` is 512 frames (4 callbacks at 128 frames), so callbacks 1..=3
+    // leave `io_active == true` and cause the control thread to park for
+    // `idle_tail`.
+    assert_eq!(tx.play(ALERT_0), Sent::Queued);
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    for _ in 0..3 {
+        let t_ns = stamp_ns(Instant::now());
+        let (_, _, r) = fake.drive_callback(t_ns, t_ns, true);
+        assert_eq!(r.active_voices, 1);
+    }
+
+    // Let the control thread observe `io_active == true` and enter its
+    // `park_timeout(idle_tail)` sleep, then finish the voice on callback 4.
+    thread::sleep(Duration::from_millis(12));
+    let done_instant = Instant::now();
+    let t_done_ns = stamp_ns(done_instant);
+    let (_, _, r_done) = fake.drive_callback(t_done_ns, t_done_ns, true);
+    assert_eq!(r_done.active_voices, 0, "ALERT_0 must finish on callback 4");
+
+    // Drive silent callbacks using real `stamp_ns` until `RunState::Stopped`.
+    let deadline = done_instant + Duration::from_millis(300);
+    let mut stopped_at = None;
+    while Instant::now() < deadline {
+        if fake.run_state() == RunState::Stopped {
+            stopped_at = Some(Instant::now());
+            break;
+        }
+        let now_ns = stamp_ns(Instant::now());
+        let _ = fake.drive_callback(now_ns, now_ns, true);
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let elapsed = stopped_at
+        .expect("output must stop after idle_tail")
+        .saturating_duration_since(done_instant);
+    assert!(
+        elapsed >= Duration::from_millis(60),
+        "stopped too early ({elapsed:?} < 60ms for idle_tail={idle_tail:?})"
+    );
+    assert!(
+        elapsed < Duration::from_millis(135),
+        "idle stop stretched near 2x idle_tail ({elapsed:?} >= 135ms for idle_tail={idle_tail:?})"
+    );
 }

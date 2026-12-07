@@ -218,9 +218,20 @@ impl Ring {
         slot.seq.load(Ordering::Acquire) == pos.wrapping_add(1)
     }
 
-    /// Enqueues `cmd` without blocking. Returns `Err(())` if the ring is full.
+    /// Whether another producer has already claimed a slot beyond `pos`.
+    ///
+    /// Used by hidden `start_loop` to relay a control wake whenever a later
+    /// producer (such as an alert) claimed a slot behind `pos` and could have
+    /// woken control while `slot[pos]` was still unpublished.
     #[inline]
-    pub(crate) fn push(&self, cmd: Command) -> Result<(), ()> {
+    pub(crate) fn has_tail_beyond(&self, pos: u64) -> bool {
+        self.tail.0.load(Ordering::Acquire) != pos.wrapping_add(1)
+    }
+
+    /// Enqueues `cmd` without blocking, returning the claimed sequence position
+    /// on success or `Err(())` if the ring is full.
+    #[inline]
+    pub(crate) fn push(&self, cmd: Command) -> Result<u64, ()> {
         let mut pos = self.tail.0.load(Ordering::Relaxed);
         loop {
             let Some(slot) = self.slot(pos) else {
@@ -257,7 +268,7 @@ impl Ring {
                                 });
                                 slot.seq.store(pos.wrapping_add(1), Ordering::Release);
                             }
-                            return Ok(());
+                            return Ok(pos);
                         }
                         Err(actual) => pos = actual,
                     }
@@ -272,7 +283,7 @@ impl Ring {
     /// thread on the drop path after the output unit has stopped).
     #[inline]
     pub(crate) fn pop(&self) -> Option<Command> {
-        let pos = self.head.0.load(Ordering::Relaxed);
+        let pos = self.head.0.load(Ordering::Acquire);
         let slot = self.slot(pos)?;
         let seq = slot.seq.load(Ordering::Acquire);
         let diff = seq.wrapping_sub(pos.wrapping_add(1)) as i64;

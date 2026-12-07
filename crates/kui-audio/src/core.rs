@@ -267,6 +267,7 @@ impl AudioCore {
         let active_now = active_voices > 0;
         proto.io_active.0.store(active_now, Ordering::Release);
         if drained > 0 || active_now || mixed {
+            proto.last_active_ns.store(entry_ns, Ordering::Relaxed);
             proto.io_activity_seq.fetch_add(1, Ordering::Relaxed);
         }
 

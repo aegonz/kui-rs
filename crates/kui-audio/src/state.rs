@@ -323,6 +323,7 @@ pub(crate) struct Protocol {
     pub(crate) io_active: CachePadded<AtomicBool>,
     pub(crate) io_activity_seq: AtomicU64,
     pub(crate) last_entry_ns: AtomicU64,
+    pub(crate) last_active_ns: AtomicU64,
     pub(crate) start_epoch: AtomicU64,
     pub(crate) control_thread: OnceLock<Thread>,
     pub(crate) gain_bits: [AtomicU32; 2],
@@ -348,6 +349,7 @@ impl Protocol {
             io_active: CachePadded::new(AtomicBool::new(false)),
             io_activity_seq: AtomicU64::new(0),
             last_entry_ns: AtomicU64::new(0),
+            last_active_ns: AtomicU64::new(0),
             start_epoch: AtomicU64::new(0),
             control_thread: OnceLock::new(),
             gain_bits: [AtomicU32::new(one_bits), AtomicU32::new(one_bits)],
@@ -541,11 +543,11 @@ impl Protocol {
             return Err(Sent::Busy);
         };
         let cmd = Command::start_loop(bank_addr, clip_slot, bank_index, id.to_raw());
-        if self.ring.push(cmd).is_err() {
+        let Ok(pos) = self.ring.push(cmd) else {
             self.release_app_loop_slot(id);
             self.stats.full.fetch_add(1, Ordering::Relaxed);
             return Err(Sent::Full);
-        }
+        };
         if !cfg!(all(loom, loom_mutant = "audio_producer_no_fence")) {
             fence(Ordering::SeqCst);
         }
@@ -554,7 +556,14 @@ impl Protocol {
             self.release_app_loop_slot(id);
             return Err(Sent::NoOutput);
         }
-        if self.visible_mask.0.load(Ordering::Acquire) != 0 && post != RunState::Running {
+        let tail_beyond = if cfg!(all(loom, loom_mutant = "audio_loop_no_tail_beyond")) {
+            false
+        } else {
+            self.ring.has_tail_beyond(pos)
+        };
+        if (self.visible_mask.0.load(Ordering::Acquire) != 0 || tail_beyond)
+            && post != RunState::Running
+        {
             self.unpark_control();
         }
         self.stats.queued.fetch_add(1, Ordering::Relaxed);

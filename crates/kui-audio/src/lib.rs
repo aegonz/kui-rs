@@ -33,7 +33,7 @@ pub use kui_types::sound::{Clip, Sound, SoundBank, Source};
 use crate::bank::BankStore;
 use crate::ring::Command;
 use crate::state::{ControlStep, DeviceReturnOutcome, Protocol, StopOutcome};
-use crate::sync::Ordering;
+use crate::sync::{Ordering, fence};
 use crate::trace::TraceRing;
 
 pub use crate::bank::{LoadError, PcmClip};
@@ -170,6 +170,7 @@ impl Shared {
 pub struct Audio {
     pub(crate) shared: Arc<Shared>,
     control: Option<JoinHandle<()>>,
+    manual_dispose: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl fmt::Debug for Audio {
@@ -218,12 +219,14 @@ impl Audio {
         Ok(Self {
             shared,
             control: Some(handle),
+            manual_dispose: None,
         })
     }
 
     pub(crate) fn open_manual(
         config: AudioConfig,
         initial_state: RunState,
+        on_drop: Box<dyn FnOnce() + Send>,
     ) -> Result<Self, AudioError> {
         validate_config(config)?;
         let _ = timing_epoch();
@@ -231,6 +234,7 @@ impl Audio {
         Ok(Self {
             shared,
             control: None,
+            manual_dispose: Some(on_drop),
         })
     }
 
@@ -294,9 +298,15 @@ impl Drop for Audio {
         if let Some(handle) = self.control.take() {
             let _ = handle.join();
         } else {
-            // Manual test mode has no control thread: drain leftover ring items.
+            // Manual test mode has no control thread: wait on the callback
+            // barrier before draining leftover ring items.
             let mut started = false;
-            self.shared.protocol.control_drop_path(&mut started, |_| {});
+            let dispose = self.manual_dispose.take();
+            self.shared.protocol.control_drop_path(&mut started, |_| {
+                if let Some(dispose) = dispose {
+                    dispose();
+                }
+            });
         }
     }
 }
@@ -456,19 +466,55 @@ fn validate_config(config: AudioConfig) -> Result<(), AudioError> {
     Ok(())
 }
 
+struct IdleTracker {
+    started_at_ns: u64,
+    min_idle_start_ns: u64,
+    idle_since: Option<Instant>,
+    last_activity_seq: u64,
+}
+
+impl IdleTracker {
+    fn new(initial_seq: u64) -> Self {
+        Self {
+            started_at_ns: 0,
+            min_idle_start_ns: 0,
+            idle_since: None,
+            last_activity_seq: initial_seq,
+        }
+    }
+
+    fn on_started(&mut self, proto: &Protocol) {
+        let now = Instant::now();
+        let now_ns = stamp_ns(now);
+        self.started_at_ns = now_ns;
+        self.min_idle_start_ns = now_ns;
+        self.idle_since = Some(now);
+        self.last_activity_seq = proto.io_activity_seq.load(Ordering::Relaxed);
+    }
+
+    fn on_stop_aborted(&mut self, proto: &Protocol) {
+        let now = Instant::now();
+        self.min_idle_start_ns = stamp_ns(now);
+        self.idle_since = Some(now);
+        self.last_activity_seq = proto.io_activity_seq.load(Ordering::Relaxed);
+    }
+
+    fn on_stopped(&mut self) {
+        self.idle_since = None;
+    }
+}
+
 fn try_start_unit(
     proto: &Protocol,
     backend: &mut dyn AudioBackend,
     started: &mut bool,
-    idle_since: &mut Option<Instant>,
-    last_activity_seq: &mut u64,
+    idle: &mut IdleTracker,
 ) -> ControlStep {
     let t0 = Instant::now();
     let step = proto.control_start(started, || backend.start());
     if step == ControlStep::Ok {
         proto.stats.record_start_ns(t0.elapsed().as_nanos() as u64);
-        *idle_since = Some(Instant::now());
-        *last_activity_seq = proto.io_activity_seq.load(Ordering::Relaxed);
+        idle.on_started(proto);
     }
     step
 }
@@ -477,8 +523,7 @@ fn run_stop_handshake(
     proto: &Protocol,
     backend: &mut dyn AudioBackend,
     started: &mut bool,
-    idle_since: &mut Option<Instant>,
-    last_activity_seq: &mut u64,
+    idle: &mut IdleTracker,
 ) -> bool {
     let stop_timeout = backend
         .buffer_period()
@@ -497,18 +542,16 @@ fn run_stop_handshake(
                 thread::park_timeout(rem.min(poll_slice));
             }
             StopOutcome::Aborted => {
-                *idle_since = Some(Instant::now());
-                *last_activity_seq = proto.io_activity_seq.load(Ordering::Relaxed);
+                idle.on_stop_aborted(proto);
                 return false;
             }
             StopOutcome::Stopped => {
-                *idle_since = None;
+                idle.on_stopped();
                 return false;
             }
             StopOutcome::RestartWanted => {
-                *idle_since = None;
-                return try_start_unit(proto, backend, started, idle_since, last_activity_seq)
-                    == ControlStep::Drop;
+                idle.on_stopped();
+                return try_start_unit(proto, backend, started, idle) == ControlStep::Drop;
             }
             StopOutcome::Drop => return true,
         }
@@ -523,8 +566,7 @@ fn run_control_thread(
     let _ = set_current_thread_user_interactive();
     let proto = &shared.protocol;
     let mut started = false;
-    let mut idle_since: Option<Instant> = None;
-    let mut last_activity_seq = proto.io_activity_seq.load(Ordering::Relaxed);
+    let mut idle = IdleTracker::new(proto.io_activity_seq.load(Ordering::Relaxed));
 
     loop {
         if let Some(event) = backend.take_device_event() {
@@ -535,18 +577,13 @@ fn run_control_thread(
                     {
                         break;
                     }
-                    idle_since = None;
+                    idle.on_stopped();
                 }
                 DeviceEvent::Returned => match proto.control_device_returned() {
                     DeviceReturnOutcome::Drop => break,
                     DeviceReturnOutcome::StartWanted => {
-                        if try_start_unit(
-                            proto,
-                            &mut *backend,
-                            &mut started,
-                            &mut idle_since,
-                            &mut last_activity_seq,
-                        ) == ControlStep::Drop
+                        if try_start_unit(proto, &mut *backend, &mut started, &mut idle)
+                            == ControlStep::Drop
                         {
                             break;
                         }
@@ -561,60 +598,60 @@ fn run_control_thread(
             RunState::NoOutput => thread::park(),
             RunState::Stopped => {
                 if proto.wanted() {
-                    if try_start_unit(
-                        proto,
-                        &mut *backend,
-                        &mut started,
-                        &mut idle_since,
-                        &mut last_activity_seq,
-                    ) == ControlStep::Drop
+                    if try_start_unit(proto, &mut *backend, &mut started, &mut idle)
+                        == ControlStep::Drop
                     {
                         break;
                     }
                 } else {
                     thread::park();
+                    fence(Ordering::SeqCst);
                 }
             }
             RunState::Starting => thread::yield_now(),
             RunState::Running => {
                 let now = Instant::now();
+                let now_ns = stamp_ns(now);
                 let seq = proto.io_activity_seq.load(Ordering::Relaxed);
-                if seq != last_activity_seq {
-                    last_activity_seq = seq;
-                    idle_since = None;
+                if seq != idle.last_activity_seq {
+                    idle.last_activity_seq = seq;
+                    idle.idle_since = None;
                 }
                 if proto.is_idle_for_stop() {
-                    let since = *idle_since.get_or_insert(now);
-                    let elapsed = now.saturating_duration_since(since);
+                    let last_io = proto.last_active_ns.load(Ordering::Relaxed);
+                    let elapsed = if last_io >= idle.started_at_ns && last_io <= now_ns {
+                        let anchor = last_io.max(idle.min_idle_start_ns);
+                        Duration::from_nanos(now_ns.saturating_sub(anchor))
+                    } else {
+                        let since = *idle.idle_since.get_or_insert(now);
+                        now.saturating_duration_since(since)
+                    };
                     if elapsed >= idle_tail {
                         match proto.control_begin_stop() {
                             ControlStep::Drop => break,
                             ControlStep::Retry => continue,
                             ControlStep::Ok => {}
                         }
-                        if run_stop_handshake(
-                            proto,
-                            &mut *backend,
-                            &mut started,
-                            &mut idle_since,
-                            &mut last_activity_seq,
-                        ) {
+                        if run_stop_handshake(proto, &mut *backend, &mut started, &mut idle) {
                             break;
                         }
                     } else {
                         thread::park_timeout(idle_tail.saturating_sub(elapsed));
                     }
                 } else {
-                    idle_since = None;
+                    idle.idle_since = None;
+                    if proto.hold_warm.0.load(Ordering::Acquire) || proto.loops_wanted() {
+                        idle.min_idle_start_ns = now_ns;
+                    }
                     thread::park_timeout(idle_tail.max(Duration::from_millis(1)));
                 }
             }
             RunState::Stopping | RunState::Quiesced => {
                 match proto.control_poll_stopping(true, &mut started, || backend.stop()) {
                     StopOutcome::Drop => break,
-                    StopOutcome::Aborted => idle_since = Some(Instant::now()),
+                    StopOutcome::Aborted => idle.on_stop_aborted(proto),
                     StopOutcome::Stopped | StopOutcome::RestartWanted | StopOutcome::WaitMore => {
-                        idle_since = None;
+                        idle.on_stopped();
                     }
                 }
             }
