@@ -36,6 +36,63 @@ impl FrameInstant {
     }
 }
 
+/// A paired reading of the frame clock and UTC wall time, in nanoseconds
+/// since the Unix epoch (signed; negative before 1970-01-01).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WallAnchor {
+    /// The frame-clock instant paired with [`Self::utc_ns`].
+    pub at: FrameInstant,
+    /// UTC wall time at [`Self::at`], in signed nanoseconds since the Unix epoch.
+    pub utc_ns: i64,
+}
+
+impl WallAnchor {
+    /// UTC nanoseconds at `sample` under this anchor (MT-D4 A5):
+    /// `self.utc_ns + (sample - self.at)`, signed, clamped to `i64`.
+    #[must_use]
+    pub(crate) fn wall_ns_at(self, sample: FrameInstant) -> i64 {
+        let delta_ns: i128 = if sample >= self.at {
+            i128::try_from((sample - self.at).as_nanos()).unwrap_or(i128::MAX)
+        } else {
+            -i128::try_from((self.at - sample).as_nanos()).unwrap_or(i128::MAX)
+        };
+        let sum = i128::from(self.utc_ns).saturating_add(delta_ns);
+        i64::try_from(sum.clamp(i128::from(i64::MIN), i128::from(i64::MAX))).unwrap_or(i64::MAX)
+    }
+
+    /// Whether the mapping moved past MT-D4 A4's rate-aware bar relative to
+    /// `old`: `|(new.utc_ns - old.utc_ns) - (new.at - old.at)| > WALL_JUMP + (new.at - old.at) / 2000`
+    /// (500 ppm of the anchor's age).
+    #[must_use]
+    pub(crate) fn moved_from(self, old: Self) -> bool {
+        let dt_ns: i128 = if self.at >= old.at {
+            i128::try_from((self.at - old.at).as_nanos()).unwrap_or(i128::MAX)
+        } else {
+            -i128::try_from((old.at - self.at).as_nanos()).unwrap_or(i128::MAX)
+        };
+        let wall_diff_ns = i128::from(self.utc_ns) - i128::from(old.utc_ns);
+        let drift_ns = (wall_diff_ns - dt_ns).unsigned_abs();
+        let age_ns = dt_ns.max(0).unsigned_abs();
+        let bar_ns = WALL_JUMP.as_nanos().saturating_add(age_ns / 2_000);
+        drift_ns > bar_ns
+    }
+}
+
+/// Source of [`WallAnchor`] readings injected by the host or test harness.
+/// `kui-core` never reads the system wall clock itself.
+pub trait WallSource: Send {
+    /// Take one paired reading of the frame clock and UTC wall time.
+    fn pair(&mut self) -> WallAnchor;
+}
+
+/// Cadence at which a window with mounted [`crate::node::NodeFlags::WALL`]
+/// readers refreshes its wall anchor on the frame path (MT-D4 A2).
+pub const WALL_REANCHOR: Duration = Duration::from_secs(1);
+
+/// Fixed floor of the wall-jump threshold (MT-D4 A4); A4 adds 500 ppm of the
+/// anchor's age (`(new.at - old.at) / 2000`).
+pub const WALL_JUMP: Duration = Duration::from_millis(1);
+
 /// No Paint wake: the largest time.
 pub(crate) const NO_WAKE: i64 = i64::MAX;
 
@@ -59,6 +116,12 @@ pub(crate) struct PaintTime {
     pub(crate) sample: Instant,
     /// The last sample made into nanoseconds, and its nanoseconds.
     made: (Instant, i64),
+    /// UTC nanoseconds at this sampled frame's sample, derived from the
+    /// window's wall anchor at the Place→Paint boundary (A5); `None` when
+    /// unsampled, with no anchor, or with no mounted `WALL` readers (A1, Am-1).
+    pub(crate) wall_ns: Option<i64>,
+    /// Bumped by each zone-changed fact ([`crate::phase::Phases::zone_changed`]).
+    pub(crate) zone_epoch: u32,
 }
 
 impl PaintTime {
@@ -68,7 +131,23 @@ impl PaintTime {
             base,
             sample: base,
             made: (base, 0),
+            wall_ns: None,
+            zone_epoch: 0,
         }
+    }
+
+    /// Map `utc_ns` to its [`FrameInstant`] under this frame's wall mapping;
+    /// `Some` whenever [`Self::wall_ns`] is, saturating past targets to the
+    /// frame's sample (MT-D4 §2.1).
+    pub(crate) fn at_wall(&self, utc_ns: i64) -> Option<FrameInstant> {
+        let wall_ns = self.wall_ns?;
+        let sample = FrameInstant::from_input(self.sample);
+        if utc_ns <= wall_ns {
+            return Some(sample);
+        }
+        let ahead = i128::from(utc_ns) - i128::from(wall_ns);
+        let dur = Duration::from_nanos(u64::try_from(ahead).unwrap_or(u64::MAX));
+        Some(sample + dur)
     }
 
     /// The sample in nanoseconds from the base, made once per sample (a
@@ -180,5 +259,95 @@ mod tests {
         assert_eq!((time.sample, time.sample_ns()), (base, 0));
         time.sample = before;
         assert_eq!(time.sample_ns(), -3_000_000, "made again for a new sample");
+    }
+
+    #[test]
+    fn wall_anchor_maps_signed_and_checks_rate_aware_jump_bar() {
+        let base = Instant::now() + Duration::from_secs(10);
+        let t0 = FrameInstant::from_input(base);
+        let a0 = WallAnchor {
+            at: t0,
+            utc_ns: 1_700_000_000_000_000_000,
+        };
+        // A5: signed mapping before, at, and after anchor.at.
+        assert_eq!(a0.wall_ns_at(t0), a0.utc_ns);
+        assert_eq!(
+            a0.wall_ns_at(t0 + Duration::from_millis(25)),
+            a0.utc_ns + 25_000_000
+        );
+        assert_eq!(
+            a0.wall_ns_at(FrameInstant::from_input(base - Duration::from_millis(5))),
+            a0.utc_ns - 5_000_000
+        );
+        // Pre-1970 negative UTC timestamp.
+        let pre = WallAnchor {
+            at: t0,
+            utc_ns: -500_000_000,
+        };
+        assert_eq!(
+            pre.wall_ns_at(t0 + Duration::from_millis(200)),
+            -300_000_000
+        );
+
+        // A4: at age 0, bar is WALL_JUMP (1 ms) exact (strict >).
+        let at_bar = WallAnchor {
+            at: t0,
+            utc_ns: a0.utc_ns + 1_000_000,
+        };
+        let over_bar = WallAnchor {
+            at: t0,
+            utc_ns: a0.utc_ns + 1_000_001,
+        };
+        let neg_over = WallAnchor {
+            at: t0,
+            utc_ns: a0.utc_ns - 1_000_001,
+        };
+        assert!(!at_bar.moved_from(a0), "at bar is not a jump");
+        assert!(over_bar.moved_from(a0), "1 ns past bar is a jump");
+        assert!(neg_over.moved_from(a0), "negative 1 ns past bar is a jump");
+
+        // A4: at age 60 s, bar is 1 ms + 60 s / 2000 = 31 ms (500 ppm).
+        // 400 ppm slew (24 ms) is under the bar; 600 ppm (36 ms) is over.
+        let t60 = t0 + Duration::from_mins(1);
+        let slew_400 = WallAnchor {
+            at: t60,
+            utc_ns: a0.utc_ns + 60_024_000_000,
+        };
+        let at_60_bar = WallAnchor {
+            at: t60,
+            utc_ns: a0.utc_ns + 60_031_000_000,
+        };
+        let over_60_bar = WallAnchor {
+            at: t60,
+            utc_ns: a0.utc_ns + 60_031_000_001,
+        };
+        assert!(!slew_400.moved_from(a0), "400 ppm over 60 s under bar");
+        assert!(!at_60_bar.moved_from(a0), "exact 31 ms bar not a jump");
+        assert!(over_60_bar.moved_from(a0), "1 ns past 31 ms bar is a jump");
+    }
+
+    #[test]
+    fn paint_time_at_wall_maps_future_and_saturates_past() {
+        let base = Instant::now();
+        let mut time = PaintTime::new(base);
+        assert_eq!(time.at_wall(1_000), None, "None without wall_ns");
+
+        time.sample = base + Duration::from_millis(50);
+        time.wall_ns = Some(10_000_000_000);
+        let sample = FrameInstant::from_input(time.sample);
+        assert_eq!(time.at_wall(10_000_000_000), Some(sample));
+        assert_eq!(
+            time.at_wall(9_000_000_000),
+            Some(sample),
+            "past saturates to sample"
+        );
+        assert_eq!(
+            time.at_wall(10_250_000_000),
+            Some(sample + Duration::from_millis(250))
+        );
+        assert!(
+            time.at_wall(i64::MAX).is_some(),
+            "far target saturates without panic"
+        );
     }
 }

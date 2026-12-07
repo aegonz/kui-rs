@@ -2879,3 +2879,338 @@ fn scoped_culling_and_block_skip_match_whole_pass_on_random_trees() {
     assert!(totals.mounts > 20, "mounts: {}", totals.mounts);
     assert!(totals.unmounts > 10, "unmounts: {}", totals.unmounts);
 }
+
+// --- MT-7b: wall time core tests (MT-D4 §2.1, §2.3, §5.2 test 15) ---
+
+struct ScriptedWallState {
+    next: WallAnchor,
+    reads: u64,
+}
+
+struct ScriptedWall(std::sync::Arc<std::sync::Mutex<ScriptedWallState>>);
+
+impl ScriptedWall {
+    fn new(
+        at: FrameInstant,
+        utc_ns: i64,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<ScriptedWallState>>) {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(ScriptedWallState {
+            next: WallAnchor { at, utc_ns },
+            reads: 0,
+        }));
+        (Self(std::sync::Arc::clone(&state)), state)
+    }
+}
+
+impl crate::time::WallSource for ScriptedWall {
+    fn pair(&mut self) -> WallAnchor {
+        let mut s = self.0.lock().expect("lock");
+        s.reads += 1;
+        s.next
+    }
+}
+
+struct WallProbe {
+    seen_wall: Vec<Option<i64>>,
+    seen_at_past: Vec<Option<FrameInstant>>,
+    seen_at_future: Vec<Option<FrameInstant>>,
+    seen_epochs: Vec<u32>,
+    draw_seconds: bool,
+    ask_next_second: bool,
+}
+
+impl WallProbe {
+    const fn new(draw_seconds: bool, ask_next_second: bool) -> Self {
+        Self {
+            seen_wall: Vec::new(),
+            seen_at_past: Vec::new(),
+            seen_at_future: Vec::new(),
+            seen_epochs: Vec::new(),
+            draw_seconds,
+            ask_next_second,
+        }
+    }
+}
+
+impl Body for WallProbe {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let wall = cx.wall_ns();
+        let epoch = cx.zone_epoch();
+        if !cx.is_recheck() {
+            self.seen_wall.push(wall);
+            self.seen_at_past
+                .push(cx.at_wall(wall.unwrap_or(0) - 5_000));
+            self.seen_at_future
+                .push(cx.at_wall(wall.unwrap_or(0) + 1_000_000));
+            self.seen_epochs.push(epoch);
+        }
+        let width = if let Some(w) = wall {
+            if self.draw_seconds {
+                let sec = w.div_euclid(1_000_000_000);
+                if self.ask_next_second
+                    && let Some(next) = cx.at_wall((sec + 1) * 1_000_000_000)
+                {
+                    cx.repaint_at(next);
+                }
+                1.0 + (sec.rem_euclid(1000) as f32) + (epoch as f32) * 0.01
+            } else {
+                1.0 + (w.rem_euclid(1000) as f32)
+            }
+        } else {
+            0.5
+        };
+        cx.fill_rect([0.0, 0.0, width, 4.0], kui_records::Paint::slot(1));
+    }
+}
+
+fn wall_spec() -> MountSpec {
+    MountSpec {
+        flags: NodeFlags::WALL,
+        ..MountSpec::new(NodeKind::new(7)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        })
+    }
+}
+
+/// MT-D4 test 15 + A1/A2/A5 + Am-1: `wall_ns` equals `anchor.utc_ns + (sample - anchor.at)`,
+/// is `None` with no `WALL` reader, with no source, or on an unsampled frame (even after a
+/// sampled frame); `at_wall` is `Some` whenever `wall_ns` is and saturates past targets to
+/// `sample_time()`; `recheck_paint_at` uses the held anchor; unmounting the last `WALL` reader
+/// drops the anchor.
+#[test]
+fn wall_ns_follows_anchor_and_is_none_when_unsampled_or_sourceless() {
+    let mut w = W::new();
+    let t0 = FrameInstant::from_input(w.start);
+    assert_eq!(w.phases.wall_readers(), 0);
+    assert_eq!(w.phases.wall_anchor(), None);
+
+    // Mount a WALL node with NO WallSource installed yet: wall_ns and at_wall are None.
+    let node = {
+        let mut lease = w.phases.lease();
+        let root = lease.root();
+        lease
+            .mount(Some(root), At::End, wall_spec(), WallProbe::new(true, true))
+            .expect("mounts")
+    };
+    assert_eq!(w.phases.wall_readers(), 1);
+    w.frame(Duration::ZERO);
+    assert_eq!(w.phases.wall_anchor(), None);
+    {
+        let probe = w.phases.body::<WallProbe>(node).unwrap();
+        assert_eq!(probe.seen_wall, [None]);
+        assert_eq!(probe.seen_at_past, [None]);
+        assert_eq!(probe.seen_at_future, [None]);
+    }
+
+    // Install a WallSource with a pre-1970 negative UTC timestamp and paint on a sampled frame.
+    let (src, state) = ScriptedWall::new(t0, -500_000_000);
+    w.phases.set_wall_source(Box::new(src));
+    w.phases
+        .lease()
+        .dirty(node, LaneBits::from_bits(1 << PAINT));
+    let sample1 = Duration::from_millis(120);
+    w.frame(sample1);
+    assert_eq!(state.lock().unwrap().reads, 1);
+    let anchor = w.phases.wall_anchor().expect("anchor read at boundary");
+    assert_eq!(
+        anchor,
+        WallAnchor {
+            at: t0,
+            utc_ns: -500_000_000
+        }
+    );
+    {
+        let probe = w.phases.body::<WallProbe>(node).unwrap();
+        assert_eq!(probe.seen_wall.last(), Some(&Some(-380_000_000)));
+        assert_eq!(
+            probe.seen_at_past.last(),
+            Some(&Some(t0 + sample1)),
+            "past target saturates to sample_time()"
+        );
+        assert_eq!(
+            probe.seen_at_future.last(),
+            Some(&Some(t0 + sample1 + Duration::from_millis(1)))
+        );
+    }
+
+    // recheck_paint matches the sampled frame; recheck_paint_at before next second (0) matches,
+    // and at next second (500 ms -> utc 0) reports the wall node.
+    assert!(w.phases.recheck_paint().is_empty());
+    assert!(
+        w.phases
+            .recheck_paint_at(t0 + Duration::from_millis(499))
+            .is_empty()
+    );
+    assert_eq!(
+        w.phases.recheck_paint_at(t0 + Duration::from_millis(500)),
+        [node]
+    );
+    assert!(
+        w.phases.recheck_paint().is_empty(),
+        "recheck restores sample & wall"
+    );
+
+    // Am-1: an unsampled frame sees wall_ns == None and at_wall == None even after a sampled frame.
+    w.phases
+        .lease()
+        .dirty(node, LaneBits::from_bits(1 << PAINT));
+    w.delta.reset();
+    w.phases.frame(false, &mut w.delta);
+    {
+        let probe = w.phases.body::<WallProbe>(node).unwrap();
+        assert_eq!(probe.seen_wall.last(), Some(&None));
+        assert_eq!(probe.seen_at_past.last(), Some(&None));
+        assert_eq!(probe.seen_at_future.last(), Some(&None));
+    }
+    assert!(
+        w.phases.recheck_paint().is_empty(),
+        "recheck after unsampled frame agrees"
+    );
+
+    // A1: unmounting the last WALL reader drops the anchor.
+    w.phases.lease().unmount(node).expect("unmounts");
+    assert_eq!(w.phases.wall_readers(), 0);
+    assert_eq!(w.phases.wall_anchor(), None);
+}
+
+/// MT-D4 A2 (Fable m7): a WALL reader mounted during a frame's Build gets an
+/// anchor before its very first Paint in that same frame.
+#[test]
+fn wall_node_mounted_in_build_gets_anchor_before_first_paint() {
+    struct Spawner(Option<NodeId>);
+    impl Body for Spawner {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if self.0.is_none() {
+                let me = cx.node();
+                let child = cx
+                    .mount(Some(me), At::End, wall_spec(), WallProbe::new(false, false))
+                    .expect("mounts in build");
+                self.0 = Some(child);
+            }
+        }
+    }
+    let mut phases = Phases::new(Config::default(), || {}, Spawner(None));
+    phases.set_viewport(320, 240, 1.0);
+    let start = Instant::now();
+    let t0 = FrameInstant::from_input(start);
+    let (src, state) = ScriptedWall::new(t0, 1_700_000_000_000_000_000);
+    phases.set_wall_source(Box::new(src));
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    phases.frame_sampled(true, start + 10 * MS, &mut delta);
+    assert_eq!(phases.wall_readers(), 1);
+    assert_eq!(state.lock().unwrap().reads, 1);
+    let root = phases.root();
+    let child = phases.body::<Spawner>(root).unwrap().0.expect("spawned");
+    let probe = phases.body::<WallProbe>(child).unwrap();
+    assert_eq!(
+        probe.seen_wall,
+        [Some(1_700_000_000_010_000_000)],
+        "first Paint already has wall_ns"
+    );
+}
+
+/// MT-D4 A3/A4 and zone_changed at the Phases level.
+#[test]
+fn reanchor_wall_replaces_anchor_marks_only_on_jump_and_zone_changed_bumps_epoch() {
+    let mut w = W::new();
+    let t0 = FrameInstant::from_input(w.start);
+    let (src, state) = ScriptedWall::new(t0, 10_000_000_000);
+    w.phases.set_wall_source(Box::new(src));
+
+    // With 0 WALL readers, reanchor_wall reads nothing and wants no frame.
+    w.frame(Duration::ZERO);
+    w.phases.reanchor_wall();
+    assert_eq!(state.lock().unwrap().reads, 0);
+    assert!(!w.phases.wants_frame());
+
+    // Mount a WALL node and settle on frame 1.
+    let node = {
+        let mut lease = w.phases.lease();
+        let root = lease.root();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                wall_spec(),
+                WallProbe::new(true, false),
+            )
+            .expect("mounts")
+    };
+    w.frame(Duration::ZERO);
+    assert_eq!(state.lock().unwrap().reads, 1);
+    assert!(!w.phases.wants_frame());
+
+    // Sub-bar step (-400 us): replaces anchor, marks nothing.
+    state.lock().unwrap().next = WallAnchor {
+        at: t0 + 100 * MS,
+        utc_ns: 10_100_000_000 - 400_000,
+    };
+    w.phases.reanchor_wall();
+    assert_eq!(state.lock().unwrap().reads, 2);
+    assert_eq!(
+        w.phases.wall_anchor(),
+        Some(WallAnchor {
+            at: t0 + 100 * MS,
+            utc_ns: 10_099_600_000,
+        }),
+        "A3 replaces anchor even on sub-bar step"
+    );
+    assert!(!w.phases.wants_frame(), "sub-bar step marks nothing");
+
+    // Over-bar step (+2 ms at 0 age): replaces anchor and marks WALL node.
+    state.lock().unwrap().next = WallAnchor {
+        at: t0 + 100 * MS,
+        utc_ns: 10_101_600_000,
+    };
+    w.phases.reanchor_wall();
+    assert_eq!(state.lock().unwrap().reads, 3);
+    assert!(w.phases.wants_frame(), "jump marks WALL node");
+    w.frame(200 * MS);
+    assert!(!w.phases.wants_frame());
+
+    // zone_changed bumps zone_epoch and marks WALL node.
+    w.phases.zone_changed();
+    assert!(w.phases.wants_frame());
+    w.frame(216 * MS);
+    let probe = w.phases.body::<WallProbe>(node).unwrap();
+    assert_eq!(probe.seen_epochs.last(), Some(&1));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "mounted without NodeFlags::WALL")]
+fn wall_ns_from_node_without_wall_flag_stops_a_debug_build() {
+    struct BadWallReader;
+    impl Body for BadWallReader {
+        fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            let _ = cx.wall_ns();
+        }
+    }
+    let mut w = W::new();
+    let mut lease = w.phases.lease();
+    let root = lease.root();
+    lease
+        .mount(Some(root), At::End, waking(), BadWallReader)
+        .expect("mounts");
+    w.frame(Duration::ZERO);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "mounted without NodeFlags::WALL")]
+fn at_wall_from_node_without_wall_flag_stops_a_debug_build() {
+    struct BadAtWallReader;
+    impl Body for BadAtWallReader {
+        fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            let _ = cx.at_wall(0);
+        }
+    }
+    let mut w = W::new();
+    let mut lease = w.phases.lease();
+    let root = lease.root();
+    lease
+        .mount(Some(root), At::End, waking(), BadAtWallReader)
+        .expect("mounts");
+    w.frame(Duration::ZERO);
+}

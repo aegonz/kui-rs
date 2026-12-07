@@ -1667,6 +1667,54 @@ impl PaintCx<'_> {
         self.scratch.dropped_asks += 1;
     }
 
+    /// UTC nanoseconds at this frame's sample, derived from the window's wall
+    /// anchor (MT-D4 A5). `None` without [`NodeFlags::WALL`] (a debug build
+    /// stops), with no anchor, or on an unsampled frame (Am-1).
+    #[must_use]
+    pub fn wall_ns(&self) -> Option<i64> {
+        let wall = self
+            .table
+            .node(self.node)
+            .is_some_and(|node| node.flags().contains(NodeFlags::WALL));
+        if !wall {
+            self.bad_wall_read();
+            return None;
+        }
+        self.scratch.time.wall_ns
+    }
+
+    /// The [`FrameInstant`] the window's anchor maps `utc_ns` to; `Some`
+    /// whenever [`Self::wall_ns`] is. A past target saturates to
+    /// [`Self::sample_time`]. Stops a debug build without [`NodeFlags::WALL`].
+    #[must_use]
+    pub fn at_wall(&self, utc_ns: i64) -> Option<FrameInstant> {
+        let wall = self
+            .table
+            .node(self.node)
+            .is_some_and(|node| node.flags().contains(NodeFlags::WALL));
+        if !wall {
+            self.bad_wall_read();
+            return None;
+        }
+        self.scratch.time.at_wall(utc_ns)
+    }
+
+    /// Bumped by each zone-changed fact ([`super::Phases::zone_changed`]).
+    #[must_use]
+    pub const fn zone_epoch(&self) -> u32 {
+        self.scratch.time.zone_epoch
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_wall_read(&self) {
+        debug_assert!(
+            false,
+            "{:?} read wall time but was mounted without NodeFlags::WALL",
+            self.node
+        );
+    }
+
     /// The node's committed size, in points: its local box is from the
     /// origin to this size.
     #[must_use]

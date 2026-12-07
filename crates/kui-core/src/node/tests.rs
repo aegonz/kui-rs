@@ -315,7 +315,10 @@ fn keys_bubble_along_the_ancestors_to_key_handlers() {
 fn fixed_flags_come_from_the_mount_and_set_flags_keeps_them() {
     let mut t = NodeTable::new();
     let fixed = NodeFlags::OVERLAY | NodeFlags::ORIGIN | NodeFlags::PAINTS;
-    assert_eq!(fixed | NodeFlags::WAKES, NodeFlags::AT_MOUNT);
+    assert_eq!(
+        fixed | NodeFlags::WAKES | NodeFlags::WALL,
+        NodeFlags::AT_MOUNT
+    );
     let flags = |t: &NodeTable, id| t.node(id).unwrap().flags();
     let segment = |overlay, root| spec().segment(SegmentSpec { overlay, root });
     let root = t.mount(None, At::End, spec()).unwrap();
@@ -378,8 +381,27 @@ fn fixed_flags_come_from_the_mount_and_set_flags_keeps_them() {
         NodeFlags::WAKES | NodeFlags::PAINTS | NodeFlags::KEYS,
         "kept: its wake entry is reserved at mount"
     );
+    let wall_spec = MountSpec {
+        flags: NodeFlags::WALL,
+        ..segment(false, false)
+    };
+    let wall = t.mount(Some(root), At::End, wall_spec).unwrap();
+    assert_eq!(
+        flags(&t, wall),
+        NodeFlags::WALL | NodeFlags::WAKES | NodeFlags::PAINTS,
+        "WALL implies WAKES at mount"
+    );
+    assert_eq!(
+        t.set_flags(wall, NodeFlags::KEYS),
+        Ok(NodeFlags::WALL | NodeFlags::WAKES | NodeFlags::PAINTS)
+    );
+    assert_eq!(
+        flags(&t, wall),
+        NodeFlags::WALL | NodeFlags::WAKES | NodeFlags::PAINTS | NodeFlags::KEYS,
+        "set_flags keeps WALL and WAKES"
+    );
     for id in [
-        root, plain, asked, leaf, scroll, overlay, inside, deeper, by_flag, below, waker,
+        root, plain, asked, leaf, scroll, overlay, inside, deeper, by_flag, below, waker, wall,
     ] {
         let node = t.node(id).unwrap();
         assert_eq!(
