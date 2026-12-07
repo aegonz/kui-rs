@@ -37,6 +37,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod records_tests;
 pub(crate) mod slots;
 mod store;
 #[cfg(test)]
@@ -279,9 +281,23 @@ impl Dir {
 /// `[kind, count, 0, 0]` and then its records. A run of a kind whose
 /// extent paint gives has the header `[kind, count, pad bits, 0]` and
 /// then a block of its bounds' bits before its records.
+///
+/// The records are `blocks[..len]`. `blocks` is kept filled to its
+/// capacity (its `Vec` length is its capacity), so a record can be written
+/// where it goes, behind one length check ([`Scratch::slot`]), with no
+/// copy of it made on the stack first: `fill_rect` and the line verbs do.
+/// A verb that builds its quad first copies it in through
+/// [`Scratch::push`], out of line, which keeps the verb small enough for a
+/// body's paint to inline it. The open run's header leaves its count
+/// out until the run closes ([`close`]): its records are the blocks
+/// from its first record to `len`.
 #[derive(Debug)]
 pub(crate) struct Scratch {
     blocks: Vec<Block>,
+    /// The blocks recorded: `blocks[..len]`. A `u32`, as a chunk's length
+    /// is, so `len` plus a record's blocks never wraps and the compiler
+    /// drops the slot's second length check.
+    len: u32,
     /// The open run: the last record's.
     open: Option<Open>,
     /// Whether the current recording pushed at least one glyph record.
@@ -314,10 +330,34 @@ pub(crate) struct Scratch {
 /// control's resize or a look swap it caught ([`Scratch::props_asks`]).
 const PROPS_ASKS: usize = 16;
 
+/// A record kind the scratch writes in place ([`Scratch::slot`]): its
+/// blocks, cast to it.
+pub(crate) trait InPlace: Footprint {
+    /// The record `blocks` hold, which are exactly its blocks.
+    fn cast(blocks: &mut [Block]) -> &mut Self;
+}
+
+impl InPlace for QuadRec {
+    #[inline]
+    fn cast(blocks: &mut [Block]) -> &mut Self {
+        let blocks: &mut [Block; 3] = blocks.try_into().expect("a quad's three blocks");
+        bytemuck::cast_mut(blocks)
+    }
+}
+
+impl InPlace for LineRec {
+    #[inline]
+    fn cast(blocks: &mut [Block]) -> &mut Self {
+        let blocks: &mut [Block; 2] = blocks.try_into().expect("a line's two blocks");
+        bytemuck::cast_mut(blocks)
+    }
+}
+
 impl Scratch {
     fn new() -> Self {
         Self {
             blocks: Vec::new(),
+            len: 0,
             open: None,
             has_glyphs: false,
             grows: 0,
@@ -333,45 +373,80 @@ impl Scratch {
     }
 
     fn clear(&mut self) {
-        self.blocks.clear();
+        self.len = 0;
         self.open = None;
         self.has_glyphs = false;
     }
 
+    /// Room for `len` blocks: grown, and counted, when it holds fewer. It
+    /// grows as a `Vec` does, and is filled to its new capacity.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, len: usize) {
+        assert!(
+            u32::try_from(len).is_ok(),
+            "a Paint recorded {len} blocks, past what a chunk holds"
+        );
+        self.grows += 1;
+        self.blocks.reserve(len - self.blocks.len());
+        self.blocks.resize(self.blocks.capacity(), Block::default());
+    }
+
     /// Room for `blocks` blocks, counted when that grows it.
     fn reserve(&mut self, blocks: usize) {
-        if blocks > self.blocks.capacity() {
-            self.grows += 1;
-            self.blocks.reserve(blocks - self.blocks.len());
+        if blocks > self.blocks.len() {
+            self.grow(blocks);
         }
     }
 
-    /// Append `record`, opening a run when its kind is not the open one's.
-    /// Only kinds that carry their extent: a glyph or a series draw goes
-    /// through [`Self::push_given`].
-    pub(crate) fn push<R: Footprint>(&mut self, record: &R) {
+    /// The records, their open run closed.
+    fn records(&mut self) -> &[Block] {
+        let blocks = &mut self.blocks[..self.len as usize];
+        close(blocks, self.open);
+        blocks
+    }
+
+    /// The place of one more `R` record, at the end of the open run when
+    /// it is of `R`'s kind and in a new run otherwise. Only kinds that
+    /// carry their extent: a glyph or a series draw goes through
+    /// [`Self::push_given`]. The caller writes the whole record there.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn slot<R: InPlace>(&mut self) -> &mut R {
         const { assert!(R::SIZE % 16 == 0 && align_of::<R>() == 16) };
-        let records: &[Block] = bytemuck::cast_slice(std::slice::from_ref(record));
-        let header = match self.open {
-            Some(Open { at, kind, .. }) if kind == R::KIND => Some(at),
-            _ => None,
-        };
-        let need = records.len() + usize::from(header.is_none());
-        if self.blocks.len() + need > self.blocks.capacity() {
-            self.grows += 1;
+        let at = self.len as usize;
+        let end = at + R::SIZE / 16;
+        let room = self.blocks.len();
+        if matches!(self.open, Some(Open { kind, .. }) if kind == R::KIND) {
+            if end <= room {
+                self.len = end as u32;
+                return R::cast(&mut self.blocks[at..end]);
+            }
+        } else if end < room {
+            let blocks = self.blocks.as_mut_slice();
+            close(&mut blocks[..at], self.open);
+            blocks[at] = Block([R::KIND as u32, 0, 0, 0]);
+            self.open = Some(Open::new(at, R::KIND, 0));
+            self.len = end as u32 + 1;
+            return R::cast(&mut blocks[at + 1..=end]);
         }
-        let at = header.unwrap_or_else(|| {
-            let at = self.blocks.len();
-            self.blocks.push(Block([R::KIND as u32, 0, 0, 0]));
-            self.open = Some(Open {
-                at,
-                kind: R::KIND,
-                row: 0,
-            });
-            at
-        });
-        self.blocks[at].0[1] += 1;
-        self.blocks.extend_from_slice(records);
+        self.grow_slot()
+    }
+
+    /// Append `record`: [`Self::slot`] behind a call, so a verb that builds
+    /// its record before it pushes it stays small enough for a body's paint
+    /// to inline it.
+    #[inline(never)]
+    pub(crate) fn push<R: InPlace>(&mut self, record: &R) {
+        *self.slot() = *record;
+    }
+
+    /// [`Self::slot`] past the room: the scratch grown, then the slot.
+    #[cold]
+    #[inline(never)]
+    fn grow_slot<R: InPlace>(&mut self) -> &mut R {
+        self.grow(self.len as usize + 1 + R::SIZE / 16);
+        self.slot()
     }
 
     /// Append `record`, a kind whose extent paint gives, drawing within
@@ -382,39 +457,11 @@ impl Scratch {
     /// so a pad below the fringe (or NaN) changes nothing the cutoff sees.
     pub(crate) fn push_given<R: GivenBounds>(&mut self, record: &R, bounds: [f32; 4], pad: f32) {
         const { assert!(R::SIZE % 16 == 0 && align_of::<R>() == 16) };
-        let pad = pad.max(AA_PAD_PX);
         let records: &[Block] = bytemuck::cast_slice(std::slice::from_ref(record));
-        let row = record.row();
-        let open = match self.open {
-            Some(Open {
-                at,
-                kind,
-                row: open,
-            }) if kind == R::KIND && open == row => Some(at),
-            _ => None,
-        };
-        let need = records.len() + if open.is_none() { 2 } else { 0 };
-        if self.blocks.len() + need > self.blocks.capacity() {
-            self.grows += 1;
-        }
-        if let Some(at) = open {
-            let header = &mut self.blocks[at].0;
-            header[1] += 1;
-            header[2] = f32::from_bits(header[2]).max(pad).to_bits();
-            let held = &mut self.blocks[at + 1].0;
-            *held = union(held.map(f32::from_bits), bounds).map(f32::to_bits);
-        } else {
-            let at = self.blocks.len();
-            self.blocks
-                .push(Block([R::KIND as u32, 1, pad.to_bits(), 0]));
-            self.blocks.push(Block(bounds.map(f32::to_bits)));
-            self.open = Some(Open {
-                at,
-                kind: R::KIND,
-                row,
-            });
-        }
-        self.blocks.extend_from_slice(records);
+        let at = self.open_given(R::KIND, record.row(), bounds, pad, records.len());
+        let end = at + records.len();
+        self.blocks[at..end].copy_from_slice(records);
+        self.len = end as u32;
         if R::KIND == KindId::Glyph {
             self.has_glyphs = true;
         }
@@ -435,74 +482,111 @@ impl Scratch {
         if count == 0 {
             return;
         }
-        let pad = pad.max(AA_PAD_PX);
-        let row = row.get();
-        let open = match self.open {
-            Some(Open {
-                at,
-                kind: KindId::Glyph,
-                row: open,
-            }) if open == row => Some(at),
-            _ => None,
-        };
-        let need = count * (GlyphRec::SIZE / 16) + if open.is_none() { 2 } else { 0 };
-        if self.blocks.len() + need > self.blocks.capacity() {
-            self.grows += 1;
-            self.blocks.reserve(need);
-        }
-        if let Some(at) = open {
-            let header = &mut self.blocks[at].0;
-            header[1] += count as u32;
-            header[2] = f32::from_bits(header[2]).max(pad).to_bits();
-            let held = &mut self.blocks[at + 1].0;
-            *held = union(held.map(f32::from_bits), bounds).map(f32::to_bits);
-        } else {
-            let at = self.blocks.len();
-            self.blocks.push(Block([
-                KindId::Glyph as u32,
-                count as u32,
-                pad.to_bits(),
-                0,
-            ]));
-            self.blocks.push(Block(bounds.map(f32::to_bits)));
-            self.open = Some(Open {
-                at,
-                kind: KindId::Glyph,
-                row,
-            });
-        }
-        let before = self.blocks.len();
-        for glyph in glyphs {
-            let blocks: &[Block] = bytemuck::cast_slice(std::slice::from_ref(&glyph));
-            self.blocks.extend_from_slice(blocks);
+        let per = GlyphRec::SIZE / 16;
+        let at = self.open_given(KindId::Glyph, row.get(), bounds, pad, count * per);
+        let mut written = 0;
+        for (place, glyph) in self.blocks[at..at + count * per]
+            .chunks_exact_mut(per)
+            .zip(glyphs)
+        {
+            place.copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(&glyph)));
+            written += 1;
         }
         debug_assert_eq!(
-            self.blocks.len() - before,
-            count * (GlyphRec::SIZE / 16),
+            written, count,
             "push_glyph_run iterator length must match count"
         );
+        self.len = (at + written * per) as u32;
         self.has_glyphs = true;
     }
 
+    /// Room for `blocks` more blocks of `kind`, whose extent paint gives,
+    /// in `row`, drawing within `bounds` grown by `pad` (floored at
+    /// [`AA_PAD_PX`], as the delta floors it, so a pad below the fringe or
+    /// NaN changes nothing the cutoff sees): the open run when it has the
+    /// kind and the row, its bounds and pad joined, else a new run. Returns
+    /// where the records go; `len` is left for the caller.
+    fn open_given(
+        &mut self,
+        kind: KindId,
+        row: u32,
+        bounds: [f32; 4],
+        pad: f32,
+        blocks: usize,
+    ) -> usize {
+        let pad = pad.max(AA_PAD_PX);
+        let joins = matches!(
+            self.open,
+            Some(Open { kind: open, row: open_row, .. }) if open == kind && open_row == row
+        );
+        let at = self.len as usize;
+        let end = at + blocks + if joins { 0 } else { 2 };
+        if end > self.blocks.len() {
+            self.grow(end);
+        }
+        if let (true, Some(Open { at: open, .. })) = (joins, self.open) {
+            let [header, held, ..] = &mut self.blocks[open as usize..] else {
+                unreachable!("a given run holds its header and bounds blocks")
+            };
+            header.0[2] = f32::from_bits(header.0[2]).max(pad).to_bits();
+            held.0 = union(held.0.map(f32::from_bits), bounds).map(f32::to_bits);
+            return at;
+        }
+        close(&mut self.blocks[..at], self.open);
+        self.blocks[at] = Block([kind as u32, 0, pad.to_bits(), 0]);
+        self.blocks[at + 1] = Block(bounds.map(f32::to_bits));
+        self.open = Some(Open::new(at, kind, row));
+        at + 2
+    }
+
     /// Whether nothing is recorded.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
-/// The scratch's open run: its header's index, its kind, and for a kind
-/// whose extent paint gives, its row.
+/// Write `open`'s count into its header in `blocks`, which end where the
+/// run does: the blocks from its first record on, over a record's blocks.
+#[inline]
+fn close(blocks: &mut [Block], open: Option<Open>) {
+    if let Some(Open { at, first, per, .. }) = open {
+        let count = (blocks.len() as u32 - first) / u32::from(per);
+        blocks[at as usize].0[1] = count;
+    }
+}
+
+/// The scratch's open run: its header's index, its first record's (past
+/// the header, and the bounds block of a kind whose extent paint gives),
+/// for a kind whose extent paint gives its row, its kind, and its kind's
+/// blocks a record ([`close`] takes its count from those).
 ///
 /// The row is a bare `u32`, 0 for a kind that carries its extent: no kind
 /// is pushed both ways, so the kind tells which runs have a row. An
 /// `Option` there would take over `Option<Open>`'s niche from the kind,
-/// and every [`Scratch::push`] would test it before the kind (3
+/// and every [`Scratch::slot`] would test it before the kind (3
 /// instructions a record).
 #[derive(Debug, Clone, Copy)]
 struct Open {
-    at: usize,
-    kind: KindId,
+    at: u32,
+    first: u32,
     row: u32,
+    kind: KindId,
+    per: u8,
+}
+
+impl Open {
+    /// The run whose header is at `at`.
+    #[inline]
+    fn new(at: usize, kind: KindId, row: u32) -> Self {
+        let given = matches!(kind, KindId::Glyph | KindId::SeriesDraw);
+        Self {
+            at: at as u32,
+            first: (at + 1 + usize::from(given)) as u32,
+            row,
+            kind,
+            per: blocks_of(kind) as u8,
+        }
+    }
 }
 
 /// The smallest box holding `a` and `b`.
@@ -1061,7 +1145,7 @@ impl Painter {
         {
             self.stats.paints += 1;
         }
-        let len = self.scratch.blocks.len() as u32;
+        let len = self.scratch.len;
         if len == 0 && stored_len == 0 && !planted!(self, CutoffNeverFires) {
             #[cfg(test)]
             {
@@ -1073,12 +1157,10 @@ impl Painter {
         if len > reserve {
             self.stats.over_reserve += 1;
         }
+        let records = self.scratch.records();
         if !planted!(self, CutoffNeverFires)
             && stored_len == len
-            && blocks_equal(
-                self.store.get(stored, stored_len),
-                self.scratch.blocks.as_slice(),
-            )
+            && blocks_equal(self.store.get(stored, stored_len), records)
         {
             #[cfg(test)]
             {
@@ -1108,7 +1190,8 @@ impl Painter {
             chunk = self.alloc(len);
         }
         let has_glyphs = self.scratch.has_glyphs;
-        self.store.get_mut(chunk)[..len as usize].copy_from_slice(&self.scratch.blocks);
+        self.store.get_mut(chunk)[..len as usize]
+            .copy_from_slice(&self.scratch.blocks[..len as usize]);
         self.scratch.clear();
         let dir = &mut self.dir[index];
         dir.chunk = chunk;
@@ -1552,10 +1635,10 @@ impl Painter {
     /// node with no segment, which the recheck skips); the scratch is
     /// cleared.
     pub(crate) fn recheck(&mut self, id: NodeId) -> bool {
-        let equal = match self.entry(id) {
+        let equal = match entry_in(&self.dir, id) {
             Some(dir) if dir.paints != Paints::No => {
                 let stored = self.store.get(dir.chunk, dir.len);
-                let scratch = self.scratch.blocks.as_slice();
+                let scratch = self.scratch.records();
                 stored.len() == scratch.len() && blocks_equal(stored, scratch)
             }
             _ => self.scratch.is_empty(),
