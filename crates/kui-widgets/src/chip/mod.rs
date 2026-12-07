@@ -271,7 +271,8 @@ impl<Src: ChipSource> Widget for Chip<Src> {
     fn make() -> ChipBody<Src> {
         ChipBody {
             marker: PhantomData,
-            full_width: Cell::new(0.0),
+            full_width_px: Cell::new(0),
+            last_scale: Cell::new(1.0),
         }
     }
 }
@@ -280,10 +281,13 @@ impl<Src: ChipSource> Widget for Chip<Src> {
 /// active word and tone in Paint with `0` Build/Measure/Place per change.
 pub struct ChipBody<Src = ChipValue> {
     marker: PhantomData<fn() -> Src>,
-    /// Natural full-slot width (widest word + chrome + insets) computed in
-    /// `Measure` when wide, used to detect automatic narrow-tier collapse when
-    /// `.led(true)` is placed in a parent narrower than the full slot.
-    full_width: Cell<f32>,
+    /// Natural full-slot width in whole device pixels (widest word + chrome +
+    /// insets) computed in `Measure`, paired with `last_scale` so automatic
+    /// narrow-tier collapse uses the exact same `device_px` check in Measure
+    /// and Paint.
+    full_width_px: Cell<u64>,
+    /// Device scale factor observed during the last `Measure`.
+    last_scale: Cell<f32>,
 }
 
 impl<Src: ChipSource> ChipBody<Src> {
@@ -312,6 +316,7 @@ impl<Src: ChipSource> ChipBody<Src> {
             Size::ZERO
         };
         let scale = cx.scale();
+        self.last_scale.set(scale);
         let insets = chip_layout.insets;
         let led_extra_w = if chip.led {
             led_min.width + LED_GAP
@@ -323,7 +328,8 @@ impl<Src: ChipSource> ChipBody<Src> {
         // Ultra-narrow automatic collapse when `.led(true)` leaves no room for
         // text at all: skip word shaping to avoid spurious text overflow.
         if chip.led && max_w.is_finite() && max_w <= chrome_w {
-            self.full_width.set(chrome_w + 1.0);
+            self.full_width_px
+                .set(device_px(chrome_w, scale).saturating_add(1));
             return cx.constraints().constrain(led_min);
         }
 
@@ -352,11 +358,12 @@ impl<Src: ChipSource> ChipBody<Src> {
         let raw_w = (content_w_px as f32 / scale).max(chip_layout.min.width);
         let content_h = max_text_h.max(led_min.height);
         let raw_h = (content_h + insets.top + insets.bottom).max(chip_layout.min.height);
-        self.full_width.set(raw_w);
+        let full_w_px = device_px(raw_w, scale);
+        self.full_width_px.set(full_w_px);
 
         // Automatic narrow-tier collapse when `.led(true)` is constrained
         // narrower than the full word slot: show only the LED pip.
-        if chip.led && max_w.is_finite() && device_px(max_w, scale) < device_px(raw_w, scale) {
+        if chip.led && max_w.is_finite() && device_px(max_w, scale) < full_w_px {
             return cx.constraints().constrain(led_min);
         }
 
@@ -383,10 +390,14 @@ impl<Src: ChipSource> ChipBody<Src> {
         let finish = val.tone.finish();
         let max_w = cx.committed_max_width();
 
-        let full_w = self.full_width.get();
+        let scale = self.last_scale.get();
+        let full_w_px = self.full_width_px.get();
         let led_only = chip.narrow
             || (chip.narrow_below > 0.0 && max_w.is_finite() && max_w < chip.narrow_below)
-            || (chip.led && full_w > 0.0 && size.width + 0.5 < full_w);
+            || (chip.led
+                && full_w_px > 0
+                && max_w.is_finite()
+                && device_px(max_w, scale) < full_w_px);
 
         if led_only {
             let led_recipe = look.recipe(rd, Part::Led, finish);
@@ -397,7 +408,7 @@ impl<Src: ChipSource> ChipBody<Src> {
             let _ = paint_part(
                 cx,
                 look,
-                PartDraw::new(led_recipe, State::Idle, [lx, ly, led_w, led_h]),
+                PartDraw::new(led_recipe, State::Idle, [lx, ly, lx + led_w, ly + led_h]),
             );
             return;
         }
@@ -425,7 +436,7 @@ impl<Src: ChipSource> ChipBody<Src> {
             let _ = paint_part(
                 cx,
                 look,
-                PartDraw::new(led_recipe, State::Idle, [lx, ly, led_w, led_h]),
+                PartDraw::new(led_recipe, State::Idle, [lx, ly, lx + led_w, ly + led_h]),
             );
             led_recipe.layout.min.width + LED_GAP
         } else {

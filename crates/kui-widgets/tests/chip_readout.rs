@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
-use kui_core::layout::{EdgeInsets, Flex, Size};
+use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
 use kui_core::node::{NodeId, NodeKind};
 use kui_core::phase::{
     BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
@@ -21,7 +21,9 @@ use kui_core::visits::Visits;
 use kui_records::{
     DeltaCapacity, FrameDelta, GlyphKeyBits, GlyphRec, Paint32, QuadRec, Record, SlotRef,
 };
-use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextShaping, TextStyle};
+use kui_text::{
+    DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextOverflow, TextShaping, TextStyle,
+};
 use kui_widgets::chip::{Chip, ChipValue, Led, chip_word_ink};
 use kui_widgets::exec::refuse;
 use kui_widgets::feel::{
@@ -807,6 +809,39 @@ fn assert_distinct_toned_quads(
     }
 }
 
+fn assert_inline_led_rect(
+    name: &str,
+    tone: Tone,
+    chip_sz: [f32; 4],
+    chip_recipe: &Recipe,
+    led_recipe: &Recipe,
+    c_quads: &[QuadRec],
+) {
+    let insets = chip_recipe.layout.insets;
+    let led_min = led_recipe.layout.min;
+    let inner_h = (chip_sz[3] - insets.top - insets.bottom).max(0.0);
+    let led_left = insets.left;
+    let led_top = insets.top + 0.5 * (inner_h - led_min.height).max(0.0);
+    let led_face = c_quads.last().expect("inline LED face quad");
+    assert!(
+        led_face.rect[0] < led_face.rect[2] && led_face.rect[1] < led_face.rect[3],
+        "{name}/{tone:?}: inline LED rect {:?} must not be inverted",
+        led_face.rect
+    );
+    assert!(
+        (led_face.rect[0] - led_left).abs() < 1e-3
+            && (led_face.rect[1] - led_top).abs() < 1e-3
+            && ((led_face.rect[2] - led_face.rect[0]) - led_min.width).abs() < 1e-3
+            && ((led_face.rect[3] - led_face.rect[1]) - led_min.height).abs() < 1e-3,
+        "{name}/{tone:?}: inline LED rect {:?} must equal [{}, {}, {}, {}]",
+        led_face.rect,
+        led_left,
+        led_top,
+        led_left + led_min.width,
+        led_top + led_min.height
+    );
+}
+
 fn check_tone_mapping_under(name: &str, theme: &Theme, feel: &'static Feel) {
     let (styles, _, _, chip_style) = make_styles();
     let mut unrooted = make_unrooted(320, 120, styles);
@@ -864,6 +899,15 @@ fn check_tone_mapping_under(name: &str, theme: &Theme, feel: &'static Feel) {
             l_quads.len(),
             led_recipe.look(State::Idle).layers.len(),
             "{name}/{tone:?}: standalone led quad count must match {finish:?} recipe"
+        );
+
+        assert_inline_led_rect(
+            name,
+            tone,
+            node_box(&phases, chip_node),
+            chip_recipe,
+            led_recipe,
+            &c_quads,
         );
 
         // Word ink rule (MT-D6 §7, RD:666): toned face uses recipe's ink;
@@ -1611,5 +1655,129 @@ fn chip_led_and_readout_incremental_equals_fresh_across_feel_and_state_changes()
     assert_eq!(
         inc_snap, fresh_snap,
         "incremental feel/narrow/blocker/refusal scene must match fresh build bit-for-bit"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Narrow-tier LED centered inside a larger box + HiDPI 2x collapse lockstep
+// ---------------------------------------------------------------------------
+
+#[derive(PartialEq)]
+struct SizedNarrowChipView {
+    style: StyleId,
+    box_w: f32,
+    box_h: f32,
+    narrow: bool,
+}
+
+impl Component for SizedNarrowChipView {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.sized(SizedBox::fixed(Size::new(self.box_w, self.box_h)), |ui| {
+            ui.add(
+                Chip::of(ChipValue::new(2, Tone::Positive), LINK_WORDS, self.style)
+                    .led(true)
+                    .narrow(self.narrow),
+            );
+        });
+    }
+}
+
+#[test]
+fn chip_narrow_led_centered_in_larger_box_and_hidpi_collapse_lockstep() {
+    // 1. Narrow-tier chip centered inside a larger tight box (24x20 > 8x8 Led min):
+    //    LED face quad must sit at exact `[8.0, 6.0, 16.0, 14.0]`, never inverted!
+    let (styles, _, _, chip_style) = make_styles();
+    let mut unrooted = make_unrooted(100, 100, styles);
+    let themes = THEME_A.install(&mut unrooted.lease());
+    let mut phases = unrooted.root(themes.root(SizedNarrowChipView {
+        style: chip_style,
+        box_w: 24.0,
+        box_h: 20.0,
+        narrow: true,
+    }));
+    let t0 = Instant::now();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let _ = step_frame(&mut phases, true, t0, &mut delta);
+    let chip = find_nodes(&phases, KIND_CHIP)[0];
+    assert_eq!(node_box(&phases, chip), [0.0, 0.0, 24.0, 20.0]);
+    assert_eq!(glyphs_for(&delta, chip).len(), 0);
+    let quads = quads_for(&delta, chip);
+    assert_eq!(quads.len(), 2, "narrow LED emits outer glow + face pip");
+    let face = quads[1].rect;
+    assert!(face[0] < face[2] && face[1] < face[3]);
+    assert!(
+        (face[0] - 8.0).abs() < 1e-3
+            && (face[1] - 6.0).abs() < 1e-3
+            && (face[2] - 16.0).abs() < 1e-3
+            && (face[3] - 14.0).abs() < 1e-3,
+        "narrow LED centered in 24x20 must have rect [8, 6, 16, 14], got {face:?}"
+    );
+
+    // 2. HiDPI 2.0x Measure/Paint lockstep: measure wide natural width `raw_w`
+    //    at scale 2.0 for a single-line non-wrapping chip style, then place
+    //    inside a tight box `raw_w - 0.5` (1 device px narrower at 2.0x, which
+    //    previously split Measure vs Paint's 0.5 pt check).
+    let make_single_line_styles = || {
+        let mut s = DeclaredStyles::new();
+        let cs = s.declare(
+            &TextStyle::default()
+                .font_size(11.0)
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
+        );
+        (s, cs)
+    };
+    let (s_wide, cs_wide) = make_single_line_styles();
+    let cfg_w = Config {
+        text: Some(TextConfig::new(library(), s_wide)),
+        ..Config::default()
+    };
+    let mut u_w = Phases::unrooted(cfg_w, || {}, |_| {});
+    u_w.set_viewport(400, 100, 2.0);
+    let t_w = THEME_A.install(&mut u_w.lease());
+    let st_w = u_w.lease().insert_state(|cx| TwoChips {
+        a: cx.local(ChipValue::new(0, Tone::Positive)),
+        b: cx.local(ChipValue::new(0, Tone::Plain)),
+    });
+    let mut p_w = u_w.root(t_w.root(TwoChipsView {
+        st: st_w,
+        style: cs_wide,
+    }));
+    let _ = step_frame(&mut p_w, true, t0, &mut delta);
+    let wide_w = node_box(&p_w, find_nodes(&p_w, KIND_CHIP)[0])[2];
+
+    let tight_w = wide_w - 0.5;
+    let (s_hi, cs_hi) = make_single_line_styles();
+    let cfg_h = Config {
+        text: Some(TextConfig::new(library(), s_hi)),
+        ..Config::default()
+    };
+    let mut u_h = Phases::unrooted(cfg_h, || {}, |_| {});
+    u_h.set_viewport(400, 100, 2.0);
+    let t_h = THEME_A.install(&mut u_h.lease());
+    let mut p_h = u_h.root(t_h.root(SizedNarrowChipView {
+        style: cs_hi,
+        box_w: tight_w,
+        box_h: 24.0,
+        narrow: false,
+    }));
+    let _ = step_frame(&mut p_h, true, t0, &mut delta);
+    let hi_chip = find_nodes(&p_h, KIND_CHIP)[0];
+    assert_eq!(
+        glyphs_for(&delta, hi_chip).len(),
+        0,
+        "at 2.0x HiDPI, tight box 1 device px narrower than full slot must collapse in BOTH Measure and Paint"
+    );
+    let hi_quads = quads_for(&delta, hi_chip);
+    assert_eq!(hi_quads.len(), 2, "collapsed HiDPI chip draws LED only");
+    let hi_face = hi_quads[1].rect;
+    let hi_left = 0.5 * (tight_w - 8.0);
+    let hi_top = 0.5 * (24.0 - 8.0);
+    assert!(
+        (hi_face[0] - hi_left).abs() < 1e-3
+            && (hi_face[1] - hi_top).abs() < 1e-3
+            && ((hi_face[2] - hi_face[0]) - 8.0).abs() < 1e-3
+            && ((hi_face[3] - hi_face[1]) - 8.0).abs() < 1e-3,
+        "HiDPI collapsed LED rect {hi_face:?} must be centered 8x8"
     );
 }

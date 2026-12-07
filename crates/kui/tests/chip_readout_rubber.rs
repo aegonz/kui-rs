@@ -218,6 +218,24 @@ fn rubber_chip_and_led_all_tones_and_steady_idle() {
             6,
             "RUBBER Chip (4) + Led (2) = 6 quads for {tone:?}"
         );
+        // Verify inline RUBBER LED pip quad (`c_quads[5]`) has valid `[x0, y0, x1, y1]`
+        // dimensions: `HINT_LAYOUT.insets.left = 4.0`, `LED_LAYOUT.min = 8x8`.
+        let chip_rect = phases.rect(chip).expect("laid out");
+        let chip_h = chip_rect[3];
+        let expected_ly = 2.0 + 0.5 * (chip_h - 4.0 - 8.0).max(0.0);
+        let led_pip = c_quads[5].rect;
+        assert!(
+            led_pip[0] < led_pip[2] && led_pip[1] < led_pip[3],
+            "RUBBER inline LED rect {led_pip:?} must not be inverted for {tone:?}"
+        );
+        assert!(
+            (led_pip[0] - 4.0).abs() < 1e-3
+                && (led_pip[1] - expected_ly).abs() < 1e-3
+                && ((led_pip[2] - led_pip[0]) - 8.0).abs() < 1e-3
+                && ((led_pip[3] - led_pip[1]) - 8.0).abs() < 1e-3,
+            "RUBBER inline LED rect {led_pip:?} must equal [4.0, {expected_ly}, 12.0, {}]",
+            expected_ly + 8.0
+        );
         assert_eq!(l_quads.len(), 2, "RUBBER Led = 2 quads for {tone:?}");
         assert!(!c_glyphs.is_empty());
 
