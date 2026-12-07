@@ -3169,21 +3169,15 @@ impl AnimTable {
         }
 
         // `stamp_staged` left no staged one-shot. Hidden one-shots skip `Props`
-        // work until shown (F-627); keep the zero-hidden hot loop free of
-        // per-entry hidden checks.
+        // work until shown (F-627); when some are hidden, walk out of line so
+        // the zero-hidden hot loop stays bit-identical and keeps `mark_props`
+        // at one call site.
         if self.has_shown_oneshots() && self.stamped_oneshot_due(sample_time) {
-            if self.hidden_oneshot_count == 0 {
-                for entry in &self.entries {
-                    if let AnimKind::OneShot { value } = &entry.kind
-                        && sample_time.is_none_or(|t| value.start() <= t)
-                    {
-                        mark_props(entry.node);
-                    }
-                }
+            if self.hidden_oneshot_count > 0 {
+                self.mark_shown_oneshots(sample_time, &mut mark_props);
             } else {
                 for entry in &self.entries {
-                    if !entry.hidden
-                        && let AnimKind::OneShot { value } = &entry.kind
+                    if let AnimKind::OneShot { value } = &entry.kind
                         && sample_time.is_none_or(|t| value.start() <= t)
                     {
                         mark_props(entry.node);
@@ -3268,6 +3262,25 @@ impl AnimTable {
         }
     }
 
+    /// Cold path of [`Self::prepare_props`] when both hidden and shown
+    /// one-shots exist (F-627): marks only non-hidden due one-shots.
+    #[cold]
+    #[inline(never)]
+    fn mark_shown_oneshots(
+        &self,
+        sample_time: Option<Instant>,
+        mark_props: &mut impl FnMut(NodeId),
+    ) {
+        for entry in &self.entries {
+            if !entry.hidden
+                && let AnimKind::OneShot { value } = &entry.kind
+                && sample_time.is_none_or(|t| value.start() <= t)
+            {
+                mark_props(entry.node);
+            }
+        }
+    }
+
     /// The due-loop walk of [`Self::prepare_props`] (review S2): mark and
     /// re-solve the visible loops that are due at `now`, keep the due time of
     /// the rest, and store the earliest as the next loop wake.
@@ -3333,24 +3346,74 @@ impl AnimTable {
         if !self.has_shown_oneshots() && !hiding_ambient {
             return;
         }
+        if self.hidden_oneshot_count > 0 {
+            self.finish_props_with_hidden(sample_time, scale, hiding_ambient);
+            return;
+        }
+        let mut mutated = false;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let remove = match &mut self.entries[i].kind {
+                AnimKind::OneShot { value } => match sample_time {
+                    Some(t) => value.is_settled(t, scale),
+                    // Unsampled `Phases::frame()` samples one-shots at their exact end
+                    // values, so retire them in the same pass instead of wedging `wants_frame()`.
+                    None => true,
+                },
+                // `prepare_props` stamped every staged one-shot.
+                AnimKind::Pending { .. } => {
+                    debug_assert!(false, "a staged one-shot outlived prepare_props");
+                    false
+                }
+                AnimKind::Ambient {
+                    paused_rest_written,
+                    culled,
+                    ..
+                } => {
+                    if hiding_ambient && !*culled && !*paused_rest_written {
+                        *paused_rest_written = true;
+                        mutated = true;
+                    }
+                    false
+                }
+            };
+            if remove {
+                let _ = self.remove_at(i);
+                mutated = true;
+            } else {
+                i += 1;
+            }
+        }
+        if mutated {
+            self.recompute_caches();
+            self.debug_assert_invariants();
+        }
+    }
+
+    /// Cold path of [`Self::finish_props`] when at least one hidden one-shot
+    /// exists (F-627): keeps hidden one-shots unretired until their node is
+    /// shown so the show frame delivers their final value (and any post-Props
+    /// resting `request_paint`) once before retiring them.
+    #[cold]
+    #[inline(never)]
+    fn finish_props_with_hidden(
+        &mut self,
+        sample_time: Option<Instant>,
+        scale: f32,
+        hiding_ambient: bool,
+    ) {
         let mut mutated = false;
         let mut i = 0;
         while i < self.entries.len() {
             let entry = &mut self.entries[i];
             let remove = match &mut entry.kind {
                 AnimKind::OneShot { value } => {
-                    // F-627: a hidden one-shot skipped `Props` on this frame,
-                    // so keep it until shown to deliver its end value (and any
-                    // post-Props resting `request_paint`) once on show.
                     !entry.hidden
                         && match sample_time {
                             Some(t) => value.is_settled(t, scale),
-                            // Unsampled `Phases::frame()` samples shown one-shots at their exact end
-                            // values, so retire them in the same pass instead of wedging `wants_frame()`.
                             None => true,
                         }
                 }
-                // `prepare_props` stamped every staged one-shot.
                 AnimKind::Pending { .. } => {
                     debug_assert!(false, "a staged one-shot outlived prepare_props");
                     false
@@ -3382,6 +3445,7 @@ impl AnimTable {
 
     /// Sample `(value, velocity)` for `(node, channel)` at the current frame's
     /// planned `sample_time` and `scale`.
+    #[inline]
     #[must_use]
     pub(crate) fn sample(&self, node: NodeId, channel: u16, scale: f32) -> Option<(f32, f32)> {
         let idx = self.find(node, channel)?;
@@ -3390,9 +3454,18 @@ impl AnimTable {
                 Some(t) => Some(value.sample(t, scale)),
                 None => Some((value.target(), 0.0)),
             },
-            // F-627: when every one-shot is hidden, `lanes_with_anim` does not
-            // run, so a hidden snapped staged shot can still be `Pending` if a
-            // FULL frame or cell write runs `Props` on that node while hidden.
+            AnimKind::Pending { .. } => Self::sample_pending(&self.entries[idx].kind),
+            AnimKind::Ambient { .. } => None,
+        }
+    }
+
+    /// Cold path of [`Self::sample`] for a hidden snapped `Pending` entry when
+    /// `lanes_with_anim` was skipped (F-627) and `Props` ran for another reason
+    /// (e.g. a FULL frame or cell write).
+    #[cold]
+    #[inline(never)]
+    fn sample_pending(kind: &AnimKind) -> Option<(f32, f32)> {
+        match *kind {
             AnimKind::Pending {
                 shot, snap: true, ..
             } => Some((shot.target(), 0.0)),
@@ -3400,12 +3473,13 @@ impl AnimTable {
                 debug_assert!(false, "an unsnapped staged one-shot outlived prepare_props");
                 None
             }
-            AnimKind::Ambient { .. } => None,
+            _ => None,
         }
     }
 
     /// Whether the one-shot animation on `(node, channel)` is settled (or
     /// absent) at the current frame's planned `sample_time`.
+    #[inline]
     #[must_use]
     pub(crate) fn is_settled(&self, node: NodeId, channel: u16, scale: f32) -> bool {
         let Some(idx) = self.find(node, channel) else {
@@ -3415,10 +3489,9 @@ impl AnimTable {
             AnimKind::OneShot { value } => self
                 .current_sample_time
                 .is_none_or(|t| value.is_settled(t, scale)),
-            AnimKind::Pending { snap: true, .. } => true,
-            AnimKind::Pending { snap: false, .. } => {
-                debug_assert!(false, "an unsnapped staged one-shot outlived prepare_props");
-                false
+            AnimKind::Pending { snap, .. } => {
+                debug_assert!(*snap, "an unsnapped staged one-shot outlived prepare_props");
+                *snap
             }
             AnimKind::Ambient { .. } => false,
         }
