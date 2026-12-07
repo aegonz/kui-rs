@@ -1,0 +1,2073 @@
+//! Integration tests for `kui-table` MT-14 (MT-D3 §6 MT-14 tests 1–9, 12,
+//! plus `set_pivot` incremental marks and folded MT-13 `ScrollPort::place`
+//! `sync_at_start` fix).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kui_core::cells::Local;
+use kui_core::input::{
+    Button as PointerButton, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point,
+    Stamp, Text,
+};
+use kui_core::layout::{Align, Size};
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::numeric::{Fixed, Num};
+use kui_core::phase::{
+    Action, ActionCx, BUILD, Body, BuildCx, Config, EventCx, MEASURE, MeasureCx, PAINT, PLACE,
+    PROPS, PaintCx, Phases, PlaceCx, Rd, StateId, TextConfig, lane,
+};
+use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
+use kui_table::{
+    By, Cell, Col, Cursor, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked, Pivot, RowHit, RowInk,
+    RowKey, SelectionBody, Shown, Slot, SlotRowBody, Source, Table, TableAction, TableBody,
+    TableState, Tone,
+};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
+use kui_widgets::feel::{
+    Corners, Fill, Finish, Layer, Layout, MOTIONS, Part, PartDraw, Press, Recipe,
+    State as WidgetState, StateLook, Transition, paint_part,
+};
+use kui_widgets::theme::{ALL as ALL_TOKENS, CHROME_TOKENS, Srgb};
+use kui_widgets::{
+    Component, Feel, Scheme, ScrollAxes, ScrollState, Theme, Token, Ui, Widget, WidgetInput,
+    WidgetProps,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Product {
+    low: i64,
+    high: i64,
+    amount: i64,
+}
+
+impl Product {
+    const fn new(low: i64) -> Self {
+        Self {
+            low,
+            high: low + 10,
+            amount: 100,
+        }
+    }
+}
+
+kui_core::state! {
+    struct Shelf {
+        table: TableState,
+        rows: Box<[Local<Product>]>,
+        picks: Local<Vec<Picked>>,
+        hits: Local<Vec<RowHit>>,
+        ancestor_keys: Local<Vec<(Key, Modifiers, bool)>>,
+    }
+}
+
+#[inline(never)]
+fn shelf_row(state: &Shelf, key: RowKey) -> &Local<Product> {
+    let idx = (key as usize).min(state.rows.len() - 1);
+    &state.rows[idx]
+}
+
+#[inline(never)]
+fn shelf_cell(row: &Product, col: u8) -> Cell {
+    match col {
+        0 => Cell::Num(Num::scaled(Fixed::new(row.low, 2)), Tone::Plain),
+        1 => Cell::Num(Num::scaled(Fixed::new(row.high, 2)), Tone::Plain),
+        2 => Cell::Num(Num::int(row.amount), Tone::Muted),
+        _ => Cell::Empty,
+    }
+}
+
+#[inline(never)]
+fn shelf_ink(_rd: &Rd<'_, lane::Paint>, _state: &Shelf, _row: &Product) -> RowInk {
+    RowInk {
+        level: Level::Live,
+        alert_until: None,
+    }
+}
+
+fn on_pick(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), picked: Picked) {
+    cx.update(st, |s, marks| {
+        s.picks.edit(marks, |v| v.push(picked));
+    });
+}
+
+fn on_activate(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), hit: RowHit) {
+    cx.update(st, |s, marks| {
+        s.hits.edit(marks, |v| v.push(hit));
+    });
+}
+
+static COLS: [Col; 3] = [
+    Col {
+        id: 0,
+        title: "LOW",
+        chars: 8,
+        align: Align::Max,
+        priority: 0,
+    },
+    Col {
+        id: 1,
+        title: "TOP",
+        chars: 8,
+        align: Align::Max,
+        priority: 0,
+    },
+    Col {
+        id: 2,
+        title: "AMT",
+        chars: 6,
+        align: Align::Max,
+        priority: 1,
+    },
+];
+
+struct Styles {
+    fonts: Arc<FontLibrary>,
+    declared: DeclaredStyles,
+    figures: StyleId,
+    text: StyleId,
+}
+
+fn make_styles() -> Styles {
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let base = TextStyle::default().font_size(12.0).line_height(1.25);
+    let mut declared = DeclaredStyles::new();
+    let figures = declared.declare(&base.numeric().single_line());
+    let text = declared.declare(&base.single_line().overflow(TextOverflow::Ellipsis));
+    Styles {
+        fonts,
+        declared,
+        figures,
+        text,
+    }
+}
+
+fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let landed = {
+            let engine = phases.text_mut().expect("text engine");
+            engine.drain_numeric();
+            engine.numeric(figures).is_some()
+        };
+        if landed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "NumericFace table did not land");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn nodes_of<B: Body>(phases: &Phases) -> Vec<NodeId> {
+    let nodes = phases.nodes();
+    let mut found = Vec::new();
+    let mut stack = vec![phases.root()];
+    while let Some(node) = stack.pop() {
+        if phases.body::<B>(node).is_some() {
+            found.push(node);
+        }
+        if let Some(children) = nodes.children(node) {
+            let kids: Vec<NodeId> = children.iter().collect();
+            stack.extend(kids.into_iter().rev());
+        }
+    }
+    found
+}
+
+fn segment_quads(delta: &FrameDelta, node: NodeId) -> Vec<QuadRec> {
+    let Some(write) = delta
+        .segments()
+        .iter()
+        .find(|w| w.id.index() == node.index())
+    else {
+        return Vec::new();
+    };
+    delta
+        .runs_of(write)
+        .iter()
+        .filter_map(|run| delta.run_records::<QuadRec>(run))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// Ancestor `KEYS` catcher wrapping a `Table` so declined keys can be asserted.
+#[derive(Clone, Copy, PartialEq)]
+struct KeyCatcher<P, A> {
+    shelf: StateId<Shelf>,
+    source: Source<Shelf, Product>,
+    figures: StyleId,
+    text: StyleId,
+    keys: NavKeys,
+    enter: bool,
+    on_pick: P,
+    on_activate: A,
+}
+
+impl<P, A> Widget for KeyCatcher<P, A>
+where
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+{
+    type Body = KeyCatcherBody<P, A>;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::KEYS,
+            ..MountSpec::new(NodeKind::new(200))
+        }
+    }
+
+    fn make() -> Self::Body {
+        KeyCatcherBody(std::marker::PhantomData)
+    }
+}
+
+struct KeyCatcherBody<P, A>(std::marker::PhantomData<fn(P, A)>);
+
+impl<P, A> Body for KeyCatcherBody<P, A>
+where
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+{
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let props = rd.widget::<KeyCatcher<P, A>>();
+        let mut ui = Ui::new(cx.kids(), rd, props.look);
+        ui.add(
+            Table::new(&COLS, props.source, shelf_cell, shelf_ink)
+                .styles(props.figures, props.text)
+                .keys(props.keys)
+                .enter(props.enter)
+                .on_pick(props.on_pick)
+                .on_activate(props.on_activate),
+        );
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        if let Some(child) = cx.first_child() {
+            cx.measure(child, c)
+        } else {
+            c.min
+        }
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, 0.0, 0.0);
+        }
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Some(props) = cx.widget::<KeyCatcher<P, A>>() else {
+            return Handled::No;
+        };
+        if let Event::Key {
+            key,
+            pressed,
+            modifiers,
+            ..
+        } = *event
+        {
+            if pressed {
+                let shelf = props.shelf;
+                cx.update(shelf, |s, marks| {
+                    s.ancestor_keys
+                        .edit(marks, |v| v.push((key, modifiers, true)));
+                });
+            }
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+}
+
+#[derive(PartialEq)]
+struct KeyedScreen {
+    shelf: StateId<Shelf>,
+    source: Source<Shelf, Product>,
+    figures: StyleId,
+    text: StyleId,
+    keys: NavKeys,
+    enter: bool,
+    on_pick: Action<Shelf, (), Picked>,
+    on_activate: Action<Shelf, (), RowHit>,
+}
+
+impl Component for KeyedScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.add(KeyCatcher {
+            shelf: self.shelf,
+            source: self.source,
+            figures: self.figures,
+            text: self.text,
+            keys: self.keys,
+            enter: self.enter,
+            on_pick: self.on_pick,
+            on_activate: self.on_activate,
+        });
+    }
+}
+
+fn mount_keyed(
+    total_keys: usize,
+    slots: u16,
+    initial: impl IntoIterator<Item = Slot>,
+    viewport: (u32, u32),
+    keys: NavKeys,
+    enter: bool,
+    theme: &Theme,
+) -> (Phases, StateId<Shelf>, Source<Shelf, Product>, FrameDelta) {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 128,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(viewport.0, viewport.1, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = theme.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, slots, 20.0),
+            rows: (0..total_keys as i64)
+                .map(|i| cx.local(Product::new(1_000 + i * 5)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            ancestor_keys: cx.local(Vec::new()),
+        });
+        lease.update(st, |s, marks| {
+            let init: Vec<Slot> = initial.into_iter().collect();
+            let total = u32::try_from(init.len()).unwrap_or(u32::MAX);
+            s.table.set_rows(marks, init, total);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(KeyedScreen {
+        shelf: st,
+        source,
+        figures: styles.figures,
+        text: styles.text,
+        keys,
+        enter,
+        on_pick: Action::new(st, (), on_pick),
+        on_activate: Action::new(st, (), on_activate),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    (phases, st, source, delta)
+}
+
+fn send_key(
+    phases: &mut Phases,
+    key: Key,
+    pressed: bool,
+    repeat: bool,
+    modifiers: Modifiers,
+    at: Instant,
+) {
+    let mut pending = Pending::new();
+    pending.push(Input::Key {
+        key,
+        scancode: None,
+        pressed,
+        repeat,
+        modifiers,
+        text: Text::EMPTY,
+        command: None,
+        stamp: Stamp::at(at),
+    });
+    phases.dispatch(&mut pending, at);
+}
+
+fn click_point(phases: &mut Phases, pt: Point, at: Instant) {
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at: pt,
+        stamp: Stamp::at(at),
+    });
+    pending.push(Input::Down {
+        button: PointerButton::Primary,
+        at: pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(at),
+    });
+    phases.dispatch(&mut pending, at);
+    pending.push(Input::Up {
+        button: PointerButton::Primary,
+        at: pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(at + Duration::from_millis(5)),
+    });
+    phases.dispatch(&mut pending, at + Duration::from_millis(5));
+}
+
+/// MT-14 test 1: a focused arrow runs 0 B/M/P, 2 slot Paints plus the
+/// selection node's Paint, plus 2 Props (port + scrollbar) only when it scrolls.
+#[test]
+fn focused_arrow_repaints_two_slots_and_selection_node_with_zero_bmp() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        64,
+        48,
+        (0..48_u32).map(Slot::row),
+        (400, 220), // head 20 + scroll viewport 200 (10 visible rows)
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let table_node = nodes_of::<
+        TableBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases)[0];
+    let sel_node = nodes_of::<SelectionBody<Shelf>>(&phases)[0];
+    let slot_nodes = nodes_of::<
+        SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases);
+    assert_eq!(slot_nodes.len(), 48);
+
+    // Focus table and select slot 2 (key 2) so moving Down -> slot 3 stays in view (0 Props).
+    phases.lease().focus(Some(table_node));
+    phases.lease().update(st, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(2), 0), Shown::Yes(2));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let t0 = Instant::now();
+    let before = phases.visits();
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowDown),
+        true,
+        false,
+        Modifiers::NONE,
+        t0,
+    );
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowDown),
+        false,
+        false,
+        Modifiers::NONE,
+        t0 + Duration::from_millis(5),
+    );
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(
+        (
+            v.lane(BUILD),
+            v.lane(MEASURE),
+            v.lane(PLACE),
+            v.lane(PROPS),
+            v.lane(PAINT)
+        ),
+        (0, 0, 0, 0, 3),
+        "in-view focused arrow must run 0 B/M/P/Props and strictly 3 Paints (2 slots + Selection)"
+    );
+    let painted: Vec<u32> = delta.segments().iter().map(|w| w.id.index()).collect();
+    assert_eq!(
+        painted,
+        vec![sel_node.index()],
+        "Selection must emit its moved rect segment; unchanged SlotRow records are hash-deduplicated after running their 2 slot Paints"
+    );
+
+    // Jump to slot 10 (already scrolled past 0 so Head does not paint on crossing 0).
+    phases.lease().update(st, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(10), 0), Shown::Yes(10));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    // Move Down from slot 10 -> 11: triggers margin-2 reveal scroll!
+    let before = phases.visits();
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowDown),
+        true,
+        false,
+        Modifiers::NONE,
+        t0 + Duration::from_millis(20),
+    );
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowDown),
+        false,
+        false,
+        Modifiers::NONE,
+        t0 + Duration::from_millis(25),
+    );
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(
+        (
+            v.lane(BUILD),
+            v.lane(MEASURE),
+            v.lane(PLACE),
+            v.lane(PROPS),
+            v.lane(PAINT)
+        ),
+        (0, 0, 0, 2, 3),
+        "scrolling focused arrow must run 0 B/M/P, 2 Props (port+bar), and strictly 3 Paints"
+    );
+}
+
+fn top_visible_slot(phases: &mut Phases, slot_nodes: &[NodeId], head_h: f32) -> usize {
+    let hit = phases
+        .hit(Point::new(50.0, head_h + 10.0))
+        .expect("top of viewport must hit a SlotRow");
+    slot_nodes
+        .iter()
+        .position(|&n| n == hit)
+        .expect("top hit must be a mounted SlotRow")
+}
+
+/// MT-14 test 2: walking `Down` through 64 rows keeps the selected slot 2 rows
+/// inside the viewport except at the ends; data ticks never move the offset.
+#[test]
+fn walk_down_64_rows_keeps_margin_two_and_ticks_never_scroll() {
+    let (mut phases, st, source, mut delta) = mount_keyed(
+        64,
+        64,
+        (0..64_u32).map(Slot::row),
+        (400, 220), // head 20 + scroll viewport 200 (10 visible rows, margin = 2 rows)
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let slot_nodes = nodes_of::<
+        SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases);
+    let vp_rows = 10_usize;
+
+    // First Down with no selection picks slot 0 (first visible).
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Down),
+        NavOutcome::Moved(Cursor {
+            key: Some(0),
+            band: 0
+        })
+    );
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 0);
+
+    for expected_slot in 1..64_usize {
+        let out = source.nav(&mut phases.lease(), Nav::Down);
+        assert_eq!(
+            out,
+            NavOutcome::Moved(Cursor {
+                key: Some(u32::try_from(expected_slot).unwrap()),
+                band: 0,
+            })
+        );
+        delta.reset();
+        phases.frame(false, &mut delta);
+
+        let top = top_visible_slot(&mut phases, &slot_nodes, 20.0);
+        let bottom_last = top + vp_rows - 1;
+        assert!(
+            (top..=bottom_last).contains(&expected_slot),
+            "slot {expected_slot} must be visible inside [{top}..={bottom_last}]"
+        );
+        // Away from bottom end (slots <= 61), 2-row bottom margin holds!
+        if expected_slot <= 61 {
+            assert!(
+                expected_slot + 2 <= bottom_last,
+                "slot {expected_slot} violated 2-row bottom margin (top={top}, bottom_last={bottom_last})"
+            );
+        }
+        // Once scrolled past 0, 2-row top margin holds!
+        if top > 0 && expected_slot >= 2 {
+            assert!(
+                expected_slot >= top + 2,
+                "slot {expected_slot} violated 2-row top margin (top={top})"
+            );
+        }
+    }
+    // At bottom end: top visible slot is 64 - 10 = 54, and Down returns Edge.
+    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 54);
+    assert_eq!(source.nav(&mut phases.lease(), Nav::Down), NavOutcome::Edge);
+
+    // Data ticks across all 64 rows must NEVER change the scroll offset!
+    phases.lease().update(st, |s, marks| {
+        for cell in &mut s.rows {
+            cell.edit(marks, |r| r.low += 5);
+        }
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        54,
+        "data ticks must never scroll"
+    );
+
+    // Walking back Up keeps 2-row top margin until reaching slots 0..=1.
+    for expected_slot in (0..63_usize).rev() {
+        assert_eq!(
+            source.nav(&mut phases.lease(), Nav::Up),
+            NavOutcome::Moved(Cursor {
+                key: Some(u32::try_from(expected_slot).unwrap()),
+                band: 0,
+            })
+        );
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let top = top_visible_slot(&mut phases, &slot_nodes, 20.0);
+        if expected_slot >= 2 {
+            assert!(
+                expected_slot >= top + 2,
+                "walking Up to slot {expected_slot} violated 2-row top margin (top={top})"
+            );
+        }
+    }
+    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 0);
+    assert_eq!(source.nav(&mut phases.lease(), Nav::Up), NavOutcome::Edge);
+}
+
+/// MT-14 test 3: an inbox/state apply moves the selection (highlight + reveal
+/// in that frame); a `select` before the first frame reveals on the first
+/// frame; the insert anchor works with a stored offset past the maximum (and
+/// when scrolled into a `"+N more"` footer).
+#[test]
+fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
+    // (a) Pre-mount `select` before the first frame reveals slot 40 on frame 1!
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 128,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 220, 1.0); // head 20 + scroll 200 (10 rows)
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 64, 20.0),
+            rows: (0..80_i64)
+                .map(|i| cx.local(Product::new(1_000 + i)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            ancestor_keys: cx.local(Vec::new()),
+        });
+        // Apply before first frame: install 64 rows and select key 40!
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, (0..64_u32).map(Slot::row), 70);
+            assert_eq!(s.table.select(marks, Some(40), 0), Shown::Yes(40));
+        });
+        (themes, st)
+    };
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(KeyedScreen {
+        shelf: st,
+        source,
+        figures: styles.figures,
+        text: styles.text,
+        keys: NavKeys::ARROWS,
+        enter: false,
+        on_pick: Action::new(st, (), on_pick),
+        on_activate: Action::new(st, (), on_activate),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let slot_nodes = nodes_of::<
+        SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases);
+    let sel_node = nodes_of::<SelectionBody<Shelf>>(&phases)[0];
+    // Slot 40 revealed with margin 2 on first frame: top = 40 + 1 + 2 - 10 = 33!
+    assert_eq!(
+        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        33,
+        "pre-mount select(40) must reveal slot 40 with 2-row margin on the first frame"
+    );
+    delta.reset();
+    phases.replay(&mut delta);
+    assert!(
+        !segment_quads(&delta, sel_node).is_empty(),
+        "Selection must highlight slot 40 on first frame"
+    );
+
+    // (b) Inbox-style apply selects key 5 in one update: highlight + reveal in that single frame!
+    phases.lease().update(st, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(5), 0), Shown::Yes(5));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        3,
+        "apply select(5) must reveal slot 5 with 2-row top margin (top=3) in that frame"
+    );
+    assert!(
+        delta
+            .segments()
+            .iter()
+            .any(|w| w.id.index() == sel_node.index()),
+        "Selection must paint in the apply's frame"
+    );
+
+    // (c) Stored offset past maximum: select slot 63 (offset = 1080+), then
+    // shrink to 20 rows (max = 200 < stored 1080, clamped on glass to top = 10),
+    // then insert 3 new rows above (70, 71, 72) — anchor must clamp stored_y
+    // to 200 and shift by +3*20 = 260, keeping old slot 10 (key 10) at top!
+    phases.lease().update(st, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(63), 0), Shown::Yes(63));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, (0..20_u32).map(Slot::row), 20);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    // Clamped on glass to top visible slot = 20 - 10 = 10 (key 10).
+    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 10);
+    // Insert 3 rows above (70, 71, 72): key 10 moves from slot 10 to slot 13!
+    phases.lease().update(st, |s, marks| {
+        let mut next: Vec<Slot> = vec![Slot::row(70), Slot::row(71), Slot::row(72)];
+        next.extend((0..20_u32).map(Slot::row));
+        s.table.set_rows(marks, next, 23);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        13,
+        "anchor must work with stored offset past max, pinning key 10 at slot 13"
+    );
+}
+
+/// MT-14 test 4: property test over random sequences of `set_rows` (insert
+/// above, remove above, reorder, resize, two-band rungs), `select`, `nav`,
+/// and `set_pivot` against a from-scratch oracle. Also verifies `set_rows`
+/// never changes `cursor`, and that NO slot cell is written outside `set_rows`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
+    const CAP: u16 = 16;
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        64,
+        CAP,
+        (0..8_u32).map(Slot::row),
+        (400, 120), // head 20 + viewport 100 (5 rows)
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let slot_nodes = nodes_of::<
+        SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases);
+
+    #[derive(Clone)]
+    struct Oracle {
+        slots: Vec<Slot>, // len == count <= CAP
+        cursor: Cursor,
+        pivot: Pivot,
+    }
+
+    impl Oracle {
+        fn find_in_band(&self, key: Option<RowKey>, band: u8) -> Option<u16> {
+            let k = key.filter(|&k| k != NO_KEY)?;
+            let b = usize::from(band);
+            if b >= 2 {
+                return None;
+            }
+            self.slots
+                .iter()
+                .position(|s| s.keys[b] == k)
+                .map(|i| u16::try_from(i).unwrap())
+        }
+
+        fn find_any(&self, key: RowKey) -> Option<u16> {
+            if key == NO_KEY {
+                return None;
+            }
+            self.slots
+                .iter()
+                .position(|s| s.keys[0] == key || s.keys[1] == key)
+                .map(|i| u16::try_from(i).unwrap())
+        }
+
+        fn expected_pivot_at(&self) -> u16 {
+            let count = u16::try_from(self.slots.len()).unwrap();
+            match self.pivot {
+                Pivot::None => u16::MAX,
+                Pivot::Above(k) => self.find_any(k).unwrap_or(u16::MAX),
+                Pivot::End => {
+                    if count > 0 {
+                        count
+                    } else {
+                        u16::MAX
+                    }
+                }
+            }
+        }
+
+        fn expected_look(&self, idx: u16) -> (Option<u8>, u8, bool, bool) {
+            let count = u16::try_from(self.slots.len()).unwrap();
+            let sel = if self.find_in_band(self.cursor.key, self.cursor.band) == Some(idx) {
+                Some(self.cursor.band)
+            } else {
+                None
+            };
+            let p = self.expected_pivot_at();
+            let (side, above, below) = if idx >= count || p == u16::MAX {
+                (0, false, false)
+            } else if p == count {
+                (1, false, idx + 1 == count)
+            } else if idx < p {
+                (1, false, false)
+            } else {
+                (2, idx == p, false)
+            };
+            (sel, side, above, below)
+        }
+
+        fn verify(&self, phases: &mut Phases, st: StateId<Shelf>, step: usize) {
+            let lease = phases.lease();
+            let t = &lease.state(st).expect("shelf").table;
+            assert_eq!(
+                t.cursor(&lease),
+                self.cursor,
+                "step {step}: cursor mismatch"
+            );
+            assert_eq!(
+                usize::from(t.count(&lease)),
+                self.slots.len(),
+                "step {step}: count mismatch"
+            );
+            assert_eq!(
+                t.pivot_at(&lease),
+                self.expected_pivot_at(),
+                "step {step}: pivot_at mismatch"
+            );
+            for slot in 0..CAP {
+                let look = t.look_of(&lease, slot).expect("look");
+                let actual = (
+                    look.selected_band(),
+                    look.pivot_side(),
+                    look.pivot_above(),
+                    look.pivot_below(),
+                );
+                let expected = self.expected_look(slot);
+                assert_eq!(
+                    actual, expected,
+                    "step {step}, slot {slot}: SlotLook mismatch (actual={actual:?}, expected={expected:?})"
+                );
+            }
+            for (i, s) in self.slots.iter().enumerate() {
+                for k in s.keys {
+                    if k != NO_KEY {
+                        assert_eq!(
+                            t.slot_of(&lease, k),
+                            Some(u16::try_from(i).unwrap()),
+                            "step {step}: slot_of({k}) mismatch"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut oracle = Oracle {
+        slots: (0..8_u32).map(Slot::row).collect(),
+        cursor: Cursor::default(),
+        pivot: Pivot::None,
+    };
+    oracle.verify(&mut phases, st, 0);
+
+    // Deterministic xorshift64 PRNG.
+    let mut seed = 0x5EED_CAFE_1414_0001_u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let verbs = [
+        Nav::Up,
+        Nav::Down,
+        Nav::By(3),
+        Nav::By(-2),
+        Nav::PageUp,
+        Nav::PageDown,
+        Nav::Home,
+        Nav::End,
+        Nav::Left,
+        Nav::Right,
+    ];
+
+    for step in 1..=320_usize {
+        let op = next_u64() % 10;
+        match op {
+            0..=3 => {
+                // `set_rows`: insert above, remove above, reorder, or rebuild with two-band rungs.
+                let sub = next_u64() % 4;
+                let mut rows = oracle.slots.clone();
+                match sub {
+                    0 => {
+                        // Insert 1..=3 fresh keys above.
+                        let ins = (next_u64() % 3 + 1) as usize;
+                        let mut used = [false; 64];
+                        for s in &rows {
+                            for k in s.keys {
+                                if k < 64 {
+                                    used[k as usize] = true;
+                                }
+                            }
+                        }
+                        let mut fresh = Vec::new();
+                        for (k, &u) in used.iter().enumerate() {
+                            if !u && fresh.len() < ins {
+                                fresh.push(Slot::row(u32::try_from(k).unwrap()));
+                            }
+                        }
+                        fresh.extend(rows);
+                        fresh.truncate(usize::from(CAP));
+                        rows = fresh;
+                    }
+                    1 => {
+                        // Remove 1..=3 rows from top.
+                        let rem = ((next_u64() % 3) as usize + 1).min(rows.len());
+                        rows.drain(..rem);
+                    }
+                    2 => {
+                        // Reorder existing rows via Fisher-Yates shuffle.
+                        for i in (1..rows.len()).rev() {
+                            let j = (next_u64() as usize) % (i + 1);
+                            rows.swap(i, j);
+                        }
+                    }
+                    _ => {
+                        // Fresh two-band rungs with sparse missing keys (keys 0..32 left, 32..64 right).
+                        let len = (next_u64() % u64::from(CAP + 1)) as usize;
+                        let mut next = Vec::with_capacity(len);
+                        for i in 0..len {
+                            let l = if (next_u64() % 4) == 0 {
+                                NO_KEY
+                            } else {
+                                u32::try_from(i).unwrap()
+                            };
+                            let r = if (next_u64() % 3) == 0 {
+                                NO_KEY
+                            } else {
+                                u32::try_from(32 + i).unwrap()
+                            };
+                            next.push(Slot::rung(l, r, Cell::Empty));
+                        }
+                        rows = next;
+                    }
+                }
+                let prev_cursor = oracle.cursor;
+                let total = u32::try_from(rows.len()).unwrap() + (next_u64() % 5) as u32;
+                phases.lease().update(st, |s, marks| {
+                    s.table.set_rows(marks, rows.iter().copied(), total);
+                });
+                delta.reset();
+                phases.frame(false, &mut delta);
+
+                oracle.slots = rows;
+                // `set_rows` NEVER modifies cursor!
+                assert_eq!(oracle.cursor, prev_cursor);
+                // If pivot key left the rows, pivot clears to None.
+                if let Pivot::Above(pk) = oracle.pivot
+                    && oracle.find_any(pk).is_none()
+                {
+                    oracle.pivot = Pivot::None;
+                }
+            }
+            4..=5 => {
+                // `select`: either same cursor (must paint 0 SlotRows — catches any slot write!),
+                // an existing key, an absent key, or None.
+                let (key, band) = match next_u64() % 4 {
+                    0 => (oracle.cursor.key, oracle.cursor.band),
+                    1 => {
+                        if oracle.slots.is_empty() {
+                            (None, 0)
+                        } else {
+                            let idx = (next_u64() as usize) % oracle.slots.len();
+                            let b = (next_u64() % 2) as u8;
+                            let k = oracle.slots[idx].keys[usize::from(b)];
+                            (if k == NO_KEY { None } else { Some(k) }, b)
+                        }
+                    }
+                    2 => (Some(55 + (next_u64() % 8) as u32), (next_u64() % 2) as u8),
+                    _ => (None, 0),
+                };
+                let same_selection = Cursor {
+                    key: key.filter(|&k| k != NO_KEY),
+                    band,
+                } == oracle.cursor;
+                let prev_slot = oracle.find_in_band(oracle.cursor.key, oracle.cursor.band);
+                let before = phases.visits();
+                let mut shown = Shown::No;
+                phases.lease().update(st, |s, marks| {
+                    shown = s.table.select(marks, key, band);
+                });
+                delta.reset();
+                phases.frame(false, &mut delta);
+                let v = phases.visits().since(before);
+
+                oracle.cursor = Cursor {
+                    key: key.filter(|&k| k != NO_KEY),
+                    band,
+                };
+                let next_slot = oracle.find_in_band(oracle.cursor.key, oracle.cursor.band);
+                assert_eq!(
+                    shown,
+                    next_slot.map_or(Shown::No, Shown::Yes),
+                    "step {step}: select Shown mismatch"
+                );
+                if same_selection && v.lane(PROPS) == 0 {
+                    assert_eq!(
+                        v.lane(PAINT),
+                        0,
+                        "step {step}: re-selecting same in-view cursor must run 0 Paints (slot cell written outside set_rows?)"
+                    );
+                } else {
+                    let expected_slot_paints = match (prev_slot, next_slot) {
+                        (None, None) => 0_u64,
+                        (Some(a), Some(b)) if a == b => 1,
+                        (Some(_), Some(_)) => 2,
+                        (Some(_), None) | (None, Some(_)) => 1,
+                    };
+                    let sel_paint = u64::from(prev_slot != next_slot || prev_slot.is_some());
+                    assert!(
+                        v.lane(PAINT) <= expected_slot_paints + sel_paint + 1,
+                        "step {step}: select ran too many Paints ({} > {})",
+                        v.lane(PAINT),
+                        expected_slot_paints + sel_paint + 1
+                    );
+                }
+            }
+            6..=7 => {
+                // `nav` with a random verb.
+                let verb = verbs[(next_u64() as usize) % verbs.len()];
+                let prev_slot = oracle.find_in_band(oracle.cursor.key, oracle.cursor.band);
+                let mut out = NavOutcome::Empty;
+                phases.lease().update(st, |s, marks| {
+                    out = s.table.nav(marks, verb);
+                });
+                delta.reset();
+                phases.frame(false, &mut delta);
+
+                match out {
+                    NavOutcome::Moved(c) => {
+                        oracle.cursor = c;
+                    }
+                    NavOutcome::Edge | NavOutcome::Lost | NavOutcome::Empty => {
+                        // Cursor must not change on Edge/Lost/Empty.
+                        let painted_slots: Vec<usize> = delta
+                            .segments()
+                            .iter()
+                            .filter_map(|w| {
+                                slot_nodes.iter().position(|n| n.index() == w.id.index())
+                            })
+                            .collect();
+                        assert!(
+                            painted_slots.is_empty(),
+                            "step {step}: non-moving nav {out:?} must paint 0 SlotRows: {painted_slots:?}"
+                        );
+                    }
+                }
+                let next_slot = oracle.find_in_band(oracle.cursor.key, oracle.cursor.band);
+                let painted_slots: Vec<usize> = delta
+                    .segments()
+                    .iter()
+                    .filter_map(|w| slot_nodes.iter().position(|n| n.index() == w.id.index()))
+                    .collect();
+                for &ps in &painted_slots {
+                    let ps_u16 = u16::try_from(ps).unwrap();
+                    assert!(
+                        Some(ps_u16) == prev_slot || Some(ps_u16) == next_slot,
+                        "step {step}: nav painted unrelated slot {ps}"
+                    );
+                }
+            }
+            _ => {
+                // `set_pivot`: None, End, Above(shown key), or Above(unshown key).
+                let pivot = match next_u64() % 4 {
+                    0 => Pivot::None,
+                    1 => Pivot::End,
+                    2 => {
+                        let any_key = oracle
+                            .slots
+                            .iter()
+                            .flat_map(|s| s.keys)
+                            .find(|&k| k != NO_KEY);
+                        any_key.map_or(Pivot::None, Pivot::Above)
+                    }
+                    _ => Pivot::Above(60),
+                };
+                let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
+                phases.lease().update(st, |s, marks| {
+                    s.table.set_pivot(marks, pivot);
+                });
+                delta.reset();
+                phases.frame(false, &mut delta);
+
+                oracle.pivot = match pivot {
+                    Pivot::Above(k) if oracle.find_any(k).is_none() => Pivot::None,
+                    other => other,
+                };
+                let painted_slots: Vec<usize> = delta
+                    .segments()
+                    .iter()
+                    .filter_map(|w| slot_nodes.iter().position(|n| n.index() == w.id.index()))
+                    .collect();
+                for &ps in &painted_slots {
+                    let i = u16::try_from(ps).unwrap();
+                    assert_ne!(
+                        old_looks[ps],
+                        oracle.expected_look(i),
+                        "step {step}: set_pivot painted unchanged slot {ps}"
+                    );
+                }
+            }
+        }
+        oracle.verify(&mut phases, st, step);
+    }
+}
+
+/// MT-14 test 5: navigation verbs — `Edge` at both ends, `Lost` with cursor
+/// unchanged, no selection selects first fully visible row, missing band keys
+/// are skipped, `Left`/`Right` flip band or return `Edge`, `Empty` at 0 rows.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn nav_verbs_edge_lost_first_visible_and_skip_missing_band_keys() {
+    // Two-band rungs with sparse missing keys:
+    // slot 0: (10, NO_KEY)
+    // slot 1: (NO_KEY, 21)
+    // slot 2: (12, 22)
+    // slot 3: (NO_KEY, NO_KEY)
+    // slot 4: (14, 24)
+    // slot 5: (15, NO_KEY)
+    let rungs = [
+        Slot::rung(10, NO_KEY, Cell::Empty),
+        Slot::rung(NO_KEY, 21, Cell::Empty),
+        Slot::rung(12, 22, Cell::Empty),
+        Slot::rung(NO_KEY, NO_KEY, Cell::Empty),
+        Slot::rung(14, 24, Cell::Empty),
+        Slot::rung(15, NO_KEY, Cell::Empty),
+    ];
+    let (mut phases, st, source, mut delta) = mount_keyed(
+        32,
+        8,
+        rungs,
+        (400, 100), // head 20 + scroll viewport 80 (4 rows -> PageStep = max(1, 4 - 1) = 3)
+        NavKeys::ARROWS | NavKeys::PAGE | NavKeys::HOME_END | NavKeys::SIDE,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+
+    // No selection yet: any verb picks first visible slot with a key (slot 0, key 10, band 0).
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Down),
+        NavOutcome::Moved(Cursor {
+            key: Some(10),
+            band: 0
+        })
+    );
+    // Up at top edge -> Edge.
+    assert_eq!(source.nav(&mut phases.lease(), Nav::Up), NavOutcome::Edge);
+    assert_eq!(source.nav(&mut phases.lease(), Nav::Home), NavOutcome::Edge);
+    // Right on slot 0 where band 1 is NO_KEY -> Edge!
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Right),
+        NavOutcome::Edge
+    );
+    assert_eq!(source.nav(&mut phases.lease(), Nav::Left), NavOutcome::Edge);
+
+    // Down skips slot 1 (band 0 == NO_KEY) and lands on slot 2 (key 12)!
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Down),
+        NavOutcome::Moved(Cursor {
+            key: Some(12),
+            band: 0
+        })
+    );
+    // Down skips slot 3 (NO_KEY) and lands on slot 4 (key 14)!
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Down),
+        NavOutcome::Moved(Cursor {
+            key: Some(14),
+            band: 0
+        })
+    );
+    // Right on slot 4 flips to band 1 (key 24) on the same slot!
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Right),
+        NavOutcome::Moved(Cursor {
+            key: Some(24),
+            band: 1
+        })
+    );
+    // Down in band 1: slot 5 has NO_KEY in band 1 -> Edge!
+    assert_eq!(source.nav(&mut phases.lease(), Nav::Down), NavOutcome::Edge);
+    // Up in band 1 skips slot 3 -> lands on slot 2 (key 22), then slot 1 (key 21)!
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Up),
+        NavOutcome::Moved(Cursor {
+            key: Some(22),
+            band: 1
+        })
+    );
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Home),
+        NavOutcome::Moved(Cursor {
+            key: Some(21),
+            band: 1
+        })
+    );
+    assert_eq!(source.nav(&mut phases.lease(), Nav::Up), NavOutcome::Edge);
+    // End in band 1 jumps to slot 4 (key 24)!
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::End),
+        NavOutcome::Moved(Cursor {
+            key: Some(24),
+            band: 1
+        })
+    );
+    // Left flips back to band 0 (key 14).
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Left),
+        NavOutcome::Moved(Cursor {
+            key: Some(14),
+            band: 0
+        })
+    );
+    // PageUp from slot 4 in band 0 moves up to slot 0 (stops at end).
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::PageUp),
+        NavOutcome::Moved(Cursor {
+            key: Some(10),
+            band: 0
+        })
+    );
+    // By(2) from slot 0 in band 0 skips missing slot 1 & 3: 10 -> 12 -> 14!
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::By(2)),
+        NavOutcome::Moved(Cursor {
+            key: Some(14),
+            band: 0
+        })
+    );
+
+    // Lost: select unshown key 99 -> `nav` returns `Lost` and leaves cursor unchanged!
+    assert_eq!(source.select(&mut phases.lease(), Some(99), 0), Shown::No);
+    assert_eq!(source.nav(&mut phases.lease(), Nav::Down), NavOutcome::Lost);
+    {
+        let lease = phases.lease();
+        assert_eq!(
+            lease.state(st).expect("shelf").table.cursor(&lease),
+            Cursor {
+                key: Some(99),
+                band: 0
+            },
+            "Lost must leave cursor unchanged"
+        );
+    }
+
+    // Scroll down with no selection: nav picks first FULLY visible slot!
+    assert_eq!(
+        source.select(&mut phases.lease(), Some(15), 0),
+        Shown::Yes(5)
+    );
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(source.select(&mut phases.lease(), None, 0), Shown::No);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    // Scrolled to bottom of 6 rows in 4-row viewport -> slots 2..=5 visible; first visible in band 0 is slot 2 (key 12)!
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Up),
+        NavOutcome::Moved(Cursor {
+            key: Some(12),
+            band: 0
+        })
+    );
+
+    // Empty table: nav returns Empty!
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, std::iter::empty(), 0);
+    });
+    assert_eq!(
+        source.nav(&mut phases.lease(), Nav::Down),
+        NavOutcome::Empty
+    );
+}
+
+/// MT-14 test 6: with `NavKeys::ARROWS` only, focused table takes unmodified
+/// Up/Down (with repeats) while Home, End, Page, Side, letters, Space,
+/// modified arrows, and Enter bubble to ancestor `KEYS` node; `.enter(true)`
+/// opts Enter in; `NavKeys::NONE` is not focusable.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn nav_keys_filtering_enter_opt_in_and_none_not_focusable() {
+    // (a) NavKeys::ARROWS, enter = false.
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        16,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let table_node = nodes_of::<
+        TableBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases)[0];
+    let t0 = Instant::now();
+    // Clicking a row focuses the table (since keys != NONE).
+    click_point(&mut phases, Point::new(50.0, 30.0), t0);
+    assert_eq!(phases.focused(), Some(table_node));
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    // Unmodified ArrowDown + repeat are consumed by the table (never reach ancestor).
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowDown),
+        true,
+        false,
+        Modifiers::NONE,
+        t0 + Duration::from_millis(20),
+    );
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowDown),
+        true,
+        true,
+        Modifiers::NONE,
+        t0 + Duration::from_millis(40),
+    );
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowDown),
+        false,
+        false,
+        Modifiers::NONE,
+        t0 + Duration::from_millis(50),
+    );
+    {
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert_eq!(shelf.table.cursor(&lease).key, Some(2));
+        assert!(shelf.ancestor_keys.get(&lease).is_empty());
+    }
+
+    // Declined keys MUST reach ancestor `KEYS` node!
+    let declined = [
+        (Key::Named(NamedKey::Home), Modifiers::NONE),
+        (Key::Named(NamedKey::End), Modifiers::NONE),
+        (Key::Named(NamedKey::PageUp), Modifiers::NONE),
+        (Key::Named(NamedKey::PageDown), Modifiers::NONE),
+        (Key::Named(NamedKey::ArrowLeft), Modifiers::NONE),
+        (Key::Named(NamedKey::ArrowRight), Modifiers::NONE),
+        (Key::Character('b'), Modifiers::NONE),
+        (Key::Named(NamedKey::Space), Modifiers::NONE),
+        (Key::Named(NamedKey::ArrowDown), Modifiers::SHIFT),
+        (Key::Named(NamedKey::ArrowUp), Modifiers::CONTROL),
+        (Key::Named(NamedKey::ArrowDown), Modifiers::ALT),
+        (Key::Named(NamedKey::ArrowDown), Modifiers::SUPER),
+        (Key::Named(NamedKey::Enter), Modifiers::NONE),
+    ];
+    for (i, &(k, mods)) in declined.iter().enumerate() {
+        let ts = t0 + Duration::from_millis(100 + u64::try_from(i).unwrap() * 10);
+        send_key(&mut phases, k, true, false, mods, ts);
+        send_key(
+            &mut phases,
+            k,
+            false,
+            false,
+            mods,
+            ts + Duration::from_millis(4),
+        );
+    }
+    {
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        let got: Vec<(Key, Modifiers)> = shelf
+            .ancestor_keys
+            .get(&lease)
+            .iter()
+            .map(|&(k, m, _)| (k, m))
+            .collect();
+        assert_eq!(
+            got, declined,
+            "every declined key must reach ancestor KEYS node"
+        );
+        assert_eq!(
+            shelf.table.cursor(&lease).key,
+            Some(2),
+            "declined keys must not move table selection"
+        );
+        assert!(
+            shelf.hits.get(&lease).is_empty(),
+            "Enter with enter(false) must not activate"
+        );
+    }
+
+    // (b) With `.enter(true)`, unmodified Enter activates (`RowHit`) and does NOT bubble,
+    // while modified Enter still bubbles!
+    let (mut phases_e, st_e, _, _) = mount_keyed(
+        16,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        true,
+        &kui_widgets::probe::THEME,
+    );
+    let table_e = nodes_of::<
+        TableBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases_e)[0];
+    click_point(&mut phases_e, Point::new(50.0, 50.0), t0); // selects slot 1 (key 1) & focuses
+    assert_eq!(phases_e.focused(), Some(table_e));
+    let enter_t = t0 + Duration::from_millis(50);
+    send_key(
+        &mut phases_e,
+        Key::Named(NamedKey::Enter),
+        true,
+        false,
+        Modifiers::NONE,
+        enter_t,
+    );
+    send_key(
+        &mut phases_e,
+        Key::Named(NamedKey::Enter),
+        true,
+        true,
+        Modifiers::NONE,
+        enter_t + Duration::from_millis(10),
+    );
+    send_key(
+        &mut phases_e,
+        Key::Named(NamedKey::Enter),
+        false,
+        false,
+        Modifiers::NONE,
+        enter_t + Duration::from_millis(20),
+    );
+    send_key(
+        &mut phases_e,
+        Key::Named(NamedKey::Enter),
+        true,
+        false,
+        Modifiers::SHIFT,
+        enter_t + Duration::from_millis(30),
+    );
+    {
+        let lease = phases_e.lease();
+        let shelf = lease.state(st_e).expect("shelf");
+        let hits = shelf.hits.get(&lease);
+        assert_eq!(
+            hits.len(),
+            1,
+            "unmodified Enter activates once (repeat ignored)"
+        );
+        assert_eq!(hits[0].key, 1);
+        assert_eq!(hits[0].stamp, Stamp::at(enter_t));
+        assert_eq!(
+            shelf.ancestor_keys.get(&lease).as_slice(),
+            &[(Key::Named(NamedKey::Enter), Modifiers::SHIFT, true)],
+            "only modified Enter may bubble when enter(true)"
+        );
+    }
+
+    // (c) With `NavKeys::NONE`, table is NOT focusable: click selects row but never moves focus!
+    let (mut phases_n, st_n, _, _) = mount_keyed(
+        16,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::NONE,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let table_n = nodes_of::<
+        TableBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases_n)[0];
+    assert!(
+        !phases_n
+            .nodes()
+            .node(table_n)
+            .expect("table")
+            .flags()
+            .contains(NodeFlags::FOCUSABLE),
+        "NavKeys::NONE must not set NodeFlags::FOCUSABLE"
+    );
+    click_point(&mut phases_n, Point::new(50.0, 50.0), t0);
+    assert_eq!(
+        phases_n.focused(),
+        None,
+        "clicking NavKeys::NONE table must not focus it"
+    );
+    assert_eq!(
+        {
+            let lease = phases_n.lease();
+            lease.state(st_n).expect("shelf").table.cursor(&lease).key
+        },
+        Some(1)
+    );
+}
+
+/// MT-14 test 7: `on_pick` fires once per table-made change (pointer or
+/// focused key) and never for writer calls (`TableState` or `Source`).
+#[test]
+fn on_pick_fires_once_per_table_change_and_never_for_writer() {
+    let (mut phases, st, source, _) = mount_keyed(
+        16,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let t0 = Instant::now();
+
+    // Pointer click on slot 1 -> fires once with By::Pointer.
+    click_point(&mut phases, Point::new(50.0, 50.0), t0);
+    // Second click on same slot 1 -> no change, 0 new fires.
+    click_point(
+        &mut phases,
+        Point::new(50.0, 50.0),
+        t0 + Duration::from_millis(500),
+    );
+    // Focused ArrowDown -> moves 1 -> 2, fires once with By::Key.
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowDown),
+        true,
+        false,
+        Modifiers::NONE,
+        t0 + Duration::from_millis(600),
+    );
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowDown),
+        false,
+        false,
+        Modifiers::NONE,
+        t0 + Duration::from_millis(610),
+    );
+    // Writers (`TableState::{select, nav}` and `Source::{select, nav}`) fire `on_pick` ZERO times!
+    phases.lease().update(st, |s, marks| {
+        let _ = s.table.select(marks, Some(5), 0);
+        let _ = s.table.nav(marks, Nav::Down);
+    });
+    let _ = source.select(&mut phases.lease(), Some(0), 0);
+    let _ = source.nav(&mut phases.lease(), Nav::Down);
+    // Focused ArrowUp at top edge (after moving to 0): Edge fires 0 picks!
+    let _ = source.select(&mut phases.lease(), Some(0), 0);
+    send_key(
+        &mut phases,
+        Key::Named(NamedKey::ArrowUp),
+        true,
+        false,
+        Modifiers::NONE,
+        t0 + Duration::from_millis(650),
+    );
+
+    let lease = phases.lease();
+    let picks = lease.state(st).expect("shelf").picks.get(&lease);
+    assert_eq!(
+        picks.as_slice(),
+        &[
+            Picked {
+                cursor: Cursor {
+                    key: Some(1),
+                    band: 0
+                },
+                by: By::Pointer,
+            },
+            Picked {
+                cursor: Cursor {
+                    key: Some(2),
+                    band: 0
+                },
+                by: By::Key,
+            },
+        ]
+    );
+}
+
+/// MT-14 test 9: `Source` lease sugar produces the exact same marks, outcomes,
+/// cursor, looks, and scroll state as `TableState` writers.
+#[test]
+fn lease_forms_produce_identical_marks_and_results_as_writers() {
+    let (mut phases_a, st_a, _, mut delta_a) = mount_keyed(
+        32,
+        20,
+        (0..20_u32).map(Slot::row),
+        (400, 140),
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let (mut phases_b, st_b, source_b, mut delta_b) = mount_keyed(
+        32,
+        20,
+        (0..20_u32).map(Slot::row),
+        (400, 140),
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+
+    let va0 = phases_a.visits();
+    let vb0 = phases_b.visits();
+    let mut sa = Shown::No;
+    phases_a.lease().update(st_a, |s, marks| {
+        sa = s.table.select(marks, Some(12), 0);
+    });
+    let sb = source_b.select(&mut phases_b.lease(), Some(12), 0);
+    assert_eq!(sa, sb);
+    delta_a.reset();
+    delta_b.reset();
+    phases_a.frame(false, &mut delta_a);
+    phases_b.frame(false, &mut delta_b);
+    let va = phases_a.visits().since(va0);
+    let vb = phases_b.visits().since(vb0);
+    assert_eq!(
+        (
+            va.lane(BUILD),
+            va.lane(MEASURE),
+            va.lane(PLACE),
+            va.lane(PROPS),
+            va.lane(PAINT)
+        ),
+        (
+            vb.lane(BUILD),
+            vb.lane(MEASURE),
+            vb.lane(PLACE),
+            vb.lane(PROPS),
+            vb.lane(PAINT)
+        )
+    );
+
+    let va1 = phases_a.visits();
+    let vb1 = phases_b.visits();
+    let mut oa = NavOutcome::Empty;
+    phases_a.lease().update(st_a, |s, marks| {
+        oa = s.table.nav(marks, Nav::Down);
+        s.table.set_pivot(marks, Pivot::Above(10));
+    });
+    let ob = source_b.nav(&mut phases_b.lease(), Nav::Down);
+    source_b.set_pivot(&mut phases_b.lease(), Pivot::Above(10));
+    assert_eq!(oa, ob);
+    delta_a.reset();
+    delta_b.reset();
+    phases_a.frame(false, &mut delta_a);
+    phases_b.frame(false, &mut delta_b);
+    let va = phases_a.visits().since(va1);
+    let vb = phases_b.visits().since(vb1);
+    assert_eq!(
+        (
+            va.lane(BUILD),
+            va.lane(MEASURE),
+            va.lane(PLACE),
+            va.lane(PROPS),
+            va.lane(PAINT)
+        ),
+        (
+            vb.lane(BUILD),
+            vb.lane(MEASURE),
+            vb.lane(PLACE),
+            vb.lane(PROPS),
+            vb.lane(PAINT)
+        )
+    );
+    let la = phases_a.lease();
+    let lb = phases_b.lease();
+    let ta = &la.state(st_a).expect("a").table;
+    let tb = &lb.state(st_b).expect("b").table;
+    assert_eq!(ta.cursor(&la), tb.cursor(&lb));
+    assert_eq!(ta.pivot_at(&la), tb.pivot_at(&lb));
+    for slot in 0..20_u16 {
+        assert_eq!(ta.look_of(&la, slot), tb.look_of(&lb, slot));
+    }
+}
+
+/// MT-14 tests 8 & 12: `SelectionBody` draws `Part::Row(WidgetState::Selected)`
+/// byte-exact under two distinct probe feels (strict `[x0, y0, x1, y1]` rect),
+/// and the selection highlight persists unchanged when the table is blurred.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn selected_look_matches_both_probe_feels_byte_exact_and_persists_on_blur() {
+    static ROW_A: Recipe = Recipe {
+        radius: Corners::all(2.0),
+        border_w: 1.0,
+        seam_w: 0.0,
+        states: [
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowBg))],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowHover))],
+            },
+            StateLook {
+                border: Token::Accent,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::PressHi))],
+            },
+            StateLook {
+                border: Token::AccentRing,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::AccentSoft))],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Muted,
+                layers: &[],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[],
+            },
+        ],
+        layout: &Layout::NONE,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    };
+    static ROW_B: Recipe = Recipe {
+        radius: Corners::all(5.0),
+        border_w: 2.0,
+        seam_w: 0.0,
+        states: [
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowAlt))],
+            },
+            StateLook {
+                border: Token::Warning,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::WarningSoft))],
+            },
+            StateLook {
+                border: Token::Danger,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::DangerSoft))],
+            },
+            StateLook {
+                border: Token::Success,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::SuccessSoft))],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Muted,
+                layers: &[],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[],
+            },
+        ],
+        layout: &Layout::NONE,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    };
+    static FEEL_A: Feel = kui_widgets::probe::FEEL
+        .derive("mt14-sel-a")
+        .part(Part::Row, &ROW_A);
+    static FEEL_B: Feel = kui_widgets::probe::FEEL
+        .derive("mt14-sel-b")
+        .part(Part::Row, &ROW_B);
+
+    const SCHEME_A: Scheme = kui_widgets::probe::SCHEME;
+    const SCHEME_B: Scheme = {
+        let mut chrome = [Srgb::hex(0x20_24_2c); CHROME_TOKENS];
+        let mut i = 0;
+        while i < CHROME_TOKENS {
+            chrome[i] = if ALL_TOKENS[i].is_opaque() {
+                Srgb::hex(0x16_1a_22)
+            } else {
+                Srgb::rgba(90, 170, 220, 0.25)
+            };
+            i += 1;
+        }
+        Scheme::new("mt14-sel-b", true, chrome)
+            .with(Token::Success, Srgb::hex(0x22_cc_77))
+            .with(Token::SuccessSoft, Srgb::rgba(34, 204, 119, 0.22))
+    };
+
+    let quad_fields = |q: &QuadRec| {
+        (
+            q.rect.map(f32::to_bits),
+            q.radii,
+            q.fill(),
+            q.border(),
+            q.border_bits,
+            q.aux,
+            q.flags(),
+        )
+    };
+
+    let expected_swatch = |theme: Theme, rect: [f32; 4]| -> Vec<QuadRec> {
+        #[derive(Clone, Copy, PartialEq)]
+        struct Swatch([f32; 4]);
+        struct SwatchBody;
+        impl Body for SwatchBody {
+            fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+                cx.constraints().max
+            }
+            fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+                let s = rd.widget::<Swatch>();
+                let recipe = s.look.recipe(rd, Part::Row, Finish::Neutral);
+                let _ = paint_part(
+                    cx,
+                    s.look,
+                    PartDraw::new(recipe, WidgetState::Selected, s.0),
+                );
+            }
+        }
+        impl Widget for Swatch {
+            type Body = SwatchBody;
+            fn spec(&self) -> MountSpec {
+                MountSpec::new(NodeKind::new(201)).segment(SegmentSpec {
+                    overlay: false,
+                    root: false,
+                })
+            }
+            fn make() -> SwatchBody {
+                SwatchBody
+            }
+        }
+        #[derive(PartialEq)]
+        struct Wrap([f32; 4]);
+        impl Component for Wrap {
+            fn view(&self, ui: &mut Ui<'_>) {
+                ui.add(Swatch(self.0));
+            }
+        }
+        let mut u = Phases::unrooted(Config::default(), || {}, |_| {});
+        u.set_viewport(400, 200, 1.0);
+        let themes = theme.install(&mut u.lease());
+        let mut p = u.root(themes.root(Wrap(rect)));
+        let mut d = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+        p.frame(true, &mut d);
+        let sw = nodes_of::<SwatchBody>(&p)[0];
+        segment_quads(&d, sw)
+    };
+
+    let check_theme = |theme: Theme| -> Vec<QuadRec> {
+        let (mut phases, _st, source, mut delta) = mount_keyed(
+            8,
+            6,
+            (0..6_u32).map(Slot::row),
+            (400, 200),
+            NavKeys::ARROWS,
+            false,
+            &theme,
+        );
+        let table_node = nodes_of::<
+            TableBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+        >(&phases)[0];
+        let sel_node = nodes_of::<SelectionBody<Shelf>>(&phases)[0];
+        // Focus table, select slot 2 (y = [40, 60] — y0 > 0 so y1=60 != row_h=20!).
+        phases.lease().focus(Some(table_node));
+        assert_eq!(
+            source.select(&mut phases.lease(), Some(2), 0),
+            Shown::Yes(2)
+        );
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let focused_quads = segment_quads(&delta, sel_node);
+        let want = expected_swatch(theme, [0.0, 40.0, 400.0, 60.0]);
+        assert!(!focused_quads.is_empty());
+        for q in &focused_quads {
+            assert!(q.rect[0] < q.rect[2] && q.rect[1] < q.rect[3]);
+        }
+        assert_eq!(
+            focused_quads.iter().map(quad_fields).collect::<Vec<_>>(),
+            want.iter().map(quad_fields).collect::<Vec<_>>(),
+            "SelectionBody quads must match Part::Row(Selected) byte-exact"
+        );
+
+        // MT-14 test 8: blur table -> selection highlight stays byte-identical!
+        phases.lease().focus(None);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        assert_eq!(phases.focused(), None);
+        delta.reset();
+        phases.replay(&mut delta);
+        let blurred_quads = segment_quads(&delta, sel_node);
+        assert_eq!(
+            blurred_quads.iter().map(quad_fields).collect::<Vec<_>>(),
+            focused_quads.iter().map(quad_fields).collect::<Vec<_>>(),
+            "blurred table must keep showing the exact selection highlight"
+        );
+        focused_quads
+    };
+
+    let qa = check_theme(Theme::new(SCHEME_A, kui_widgets::probe::PALETTE, &FEEL_A));
+    let qb = check_theme(Theme::new(SCHEME_B, kui_widgets::probe::PALETTE, &FEEL_B));
+    assert_ne!(
+        qa.iter().map(quad_fields).collect::<Vec<_>>(),
+        qb.iter().map(quad_fields).collect::<Vec<_>>(),
+        "two distinct probe feels must emit distinct Selected quads (no hardcoded literals)"
+    );
+}
+
+/// Incremental pivot test: `set_pivot` repaints strictly `|b - a| + 1` slots
+/// on a jump and sets `pivot_below` on the last live slot for `Pivot::End`.
+#[test]
+fn set_pivot_marks_strictly_changed_slots() {
+    let (mut phases, st, source, mut delta) = mount_keyed(
+        16,
+        12,
+        (0..12_u32).map(Slot::row),
+        (400, 300),
+        NavKeys::NONE,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let slot_nodes = nodes_of::<
+        SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases);
+
+    source.set_pivot(&mut phases.lease(), Pivot::Above(3));
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    // Jump 3 -> 4 (|4 - 3| + 1 = 2 slots: 3 and 4).
+    let before = phases.visits();
+    source.set_pivot(&mut phases.lease(), Pivot::Above(4));
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(
+        (
+            v.lane(BUILD),
+            v.lane(MEASURE),
+            v.lane(PLACE),
+            v.lane(PROPS),
+            v.lane(PAINT)
+        ),
+        (0, 0, 0, 0, 2)
+    );
+    {
+        let lease = phases.lease();
+        let t = &lease.state(st).expect("shelf").table;
+        assert_eq!(t.look_of(&lease, 3).unwrap().pivot_side(), 1);
+        assert!(!t.look_of(&lease, 3).unwrap().pivot_above());
+        assert_eq!(t.look_of(&lease, 4).unwrap().pivot_side(), 2);
+        assert!(t.look_of(&lease, 4).unwrap().pivot_above());
+    }
+    let _ = slot_nodes;
+
+    // Jump 4 -> 7 (|7 - 4| + 1 = 4 slots: 4, 5, 6, 7).
+    let before = phases.visits();
+    source.set_pivot(&mut phases.lease(), Pivot::Above(7));
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(phases.visits().since(before).lane(PAINT), 4);
+
+    // Pivot::End sets edge_below on slot 11 and pivot_at == 12.
+    source.set_pivot(&mut phases.lease(), Pivot::End);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let lease = phases.lease();
+    let t = &lease.state(st).expect("shelf").table;
+    assert_eq!(t.pivot_at(&lease), 12);
+    assert!(t.look_of(&lease, 11).unwrap().pivot_below());
+    assert!(!t.look_of(&lease, 10).unwrap().pivot_below());
+}
+
+/// Folded MT-13 audit polish: `ScrollPort::place` calls `sync_at_start`
+/// unconditionally after applying `pending_reveal`, so a pre-mount non-zero
+/// offset (`ScrollState::at(0.0, 100.0)`) paired with a pre-mount `reveal_y`
+/// whose span is already visible (`next_y == cur_y`) still flips `at_start[1]`
+/// to `false` on the first frame.
+#[test]
+fn scroll_port_sync_at_start_after_noop_pre_mount_reveal() {
+    #[derive(Clone, Copy, PartialEq)]
+    struct TallBox(f32);
+    struct TallBoxBody;
+    impl Body for TallBoxBody {
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let h = rd.widget::<TallBox>().0;
+            cx.constraints().constrain(Size::new(200.0, h))
+        }
+    }
+    impl Widget for TallBox {
+        type Body = TallBoxBody;
+        fn spec(&self) -> MountSpec {
+            MountSpec::new(NodeKind::new(202))
+        }
+        fn make() -> TallBoxBody {
+            TallBoxBody
+        }
+    }
+    #[derive(PartialEq)]
+    struct ScrollOnly(StateId<ScrollState>);
+    impl Component for ScrollOnly {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.scroll(self.0).vertical().show(|ui| {
+                ui.add(TallBox(600.0));
+            });
+        }
+    }
+
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(200, 200, 1.0);
+    let (themes, scroll_id) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        // Non-zero pre-mount offset (y = 100.0) + pre-mount reveal of span [140, 160]
+        // (already comfortably visible inside [100, 300] with margin 20 -> next_y == cur_y!).
+        let st = lease.insert_state(|cx| ScrollState::at(cx, 0.0, 100.0));
+        lease.update(st, |s, marks| {
+            s.reveal_y(marks, [140.0, 160.0], 20.0);
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(ScrollOnly(scroll_id)));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    let lease = phases.lease();
+    let s = lease.state(scroll_id).expect("scroll");
+    assert!(
+        !*s.at_start()[1].get(&lease),
+        "at_start[1] must be false when pre-mount offset=100 had a no-op pending reveal_y"
+    );
+    assert_eq!(
+        ScrollState::shown_offset(&lease, scroll_id, ScrollAxes::Vertical)[1],
+        100.0
+    );
+}

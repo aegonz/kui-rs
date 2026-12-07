@@ -1,6 +1,7 @@
 //! Table state, data contract types, and writers.
 
 use std::fmt;
+use std::ops::{BitOr, BitOrAssign};
 
 use kui_core::cells::Local;
 use kui_core::input::Stamp;
@@ -10,7 +11,7 @@ use kui_core::phase::{
     Action, Lease, Lens, LensAt, Marks, Rd, State, StateCx, StateId, Untracked, lane,
 };
 use kui_core::time::FrameInstant;
-use kui_widgets::{Finish, InlineText, ScrollAt, ScrollState, Tone};
+use kui_widgets::{Finish, InlineText, ScrollAt, ScrollAxes, ScrollState, Tone};
 
 /// The app's id for a row: a record, a list entry, an inventory item.
 ///
@@ -125,13 +126,10 @@ impl SlotLook {
     pub const NONE: Self = Self(0);
 
     const SEL_MASK: u8 = 0b0000_0011;
-    #[allow(
-        dead_code,
-        reason = "pivot side bits reserved for ladder tinting (MT-17)"
-    )]
     const SIDE_MASK: u8 = 0b0000_1100;
     const EDGE_ABOVE: u8 = 0b0001_0000;
     const EDGE_BELOW: u8 = 0b0010_0000;
+    const PIVOT_MASK: u8 = Self::SIDE_MASK | Self::EDGE_ABOVE | Self::EDGE_BELOW;
 
     /// The selected band on this slot, if any (`Some(0)` or `Some(1)`).
     #[must_use]
@@ -154,6 +152,20 @@ impl SlotLook {
         Self((self.0 & !Self::SEL_MASK) | bits)
     }
 
+    /// Copy of `self` with its pivot side (`0` none, `1` above, `2` below) and
+    /// pivot edge bits updated, leaving the selected band untouched.
+    #[must_use]
+    pub(crate) const fn with_pivot(self, side: u8, edge_above: bool, edge_below: bool) -> Self {
+        let mut bits = (side & 0b11) << 2;
+        if edge_above {
+            bits |= Self::EDGE_ABOVE;
+        }
+        if edge_below {
+            bits |= Self::EDGE_BELOW;
+        }
+        Self((self.0 & !Self::PIVOT_MASK) | bits)
+    }
+
     /// Whether the pivot edge sits above this slot.
     #[must_use]
     pub const fn pivot_above(self) -> bool {
@@ -166,10 +178,9 @@ impl SlotLook {
         (self.0 & Self::EDGE_BELOW) != 0
     }
 
-    /// Raw side bits (`0` none, `1` above pivot, `2` below pivot).
-    #[allow(dead_code, reason = "used by ladder tinting (MT-17)")]
+    /// Pivot side bits (`0` none, `1` above pivot, `2` below pivot).
     #[must_use]
-    pub(crate) const fn pivot_side(self) -> u8 {
+    pub const fn pivot_side(self) -> u8 {
         (self.0 & Self::SIDE_MASK) >> 2
     }
 }
@@ -353,6 +364,105 @@ pub enum Pivot {
     End,
 }
 
+/// Cursor navigation verbs evaluated over the mounted slots and [`Cursor`]
+///.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nav {
+    /// Previous live slot in the cursor's band.
+    Up,
+    /// Next live slot in the cursor's band.
+    Down,
+    /// Move by `delta` live slots in the cursor's band (negative up, positive down).
+    By(i16),
+    /// Move up by `max(1, viewport_rows - 1)` live slots in the cursor's band.
+    PageUp,
+    /// Move down by `max(1, viewport_rows - 1)` live slots in the cursor's band.
+    PageDown,
+    /// First live slot with a key in the cursor's band.
+    Home,
+    /// Last live slot with a key in the cursor's band.
+    End,
+    /// Switch to the left band (`0`) on the same slot.
+    Left,
+    /// Switch to the right band (`1`) on the same slot.
+    Right,
+}
+
+/// Outcome of [`TableState::nav`] / [`Source::nav`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavOutcome {
+    /// Selection moved to the returned cursor (and was revealed).
+    Moved(Cursor),
+    /// Already at the edge in that direction (or no key on the opposite band).
+    Edge,
+    /// Cursor names a key not shown in any live slot; cursor left unchanged.
+    Lost,
+    /// No live slots carry a selectable key.
+    Empty,
+}
+
+/// Bitset of keyboard navigation keys a focused [`crate::Table`] consumes
+///.
+///
+/// Defaults to [`Self::NONE`]: the table is not focusable and clicks never
+/// move focus. When non-empty, the table takes only the keys enabled here,
+/// unmodified, repeats included; everything else returns `Handled::No`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct NavKeys(u8);
+
+impl NavKeys {
+    /// No keys: the table is not focusable.
+    pub const NONE: Self = Self(0);
+    /// `ArrowUp` and `ArrowDown`.
+    pub const ARROWS: Self = Self(1 << 0);
+    /// `PageUp` and `PageDown`.
+    pub const PAGE: Self = Self(1 << 1);
+    /// `Home` and `End`.
+    pub const HOME_END: Self = Self(1 << 2);
+    /// `ArrowLeft` and `ArrowRight` (band switch on a two-band ladder).
+    pub const SIDE: Self = Self(1 << 3);
+
+    /// Whether no navigation keys are enabled.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every bit in `other` is set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Union of two key sets (`const`-usable alternative to `|`).
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Raw bitmask representation.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+impl BitOr for NavKeys {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for NavKeys {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// Fixed column descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Col {
@@ -406,10 +516,8 @@ pub type InkFn<S, R> = fn(&Rd<'_, lane::Paint>, &S, &R) -> RowInk;
 pub(crate) struct Book {
     pub(crate) row_h: f32,
     pub(crate) selected_slot: Option<u16>,
-    #[allow(dead_code, reason = "used by set_pivot/ladder in MT-17")]
     pub(crate) pivot: Pivot,
-    #[allow(dead_code, reason = "used by set_pivot/ladder in MT-17")]
-    pub(crate) pivot_slot: Option<u16>,
+    pub(crate) pivot_at: u16,
     pub(crate) pointer_slot: Option<u16>,
 }
 
@@ -427,7 +535,7 @@ kui_core::state! {
         scroll: ScrollState,
         sel_rect: Local<SlotRect>,
         hover_rect: Local<SlotRect>,
-        pivot_at: Local<u16>,
+        pivot_at_cell: Local<u16>,
         row_h_cell: Local<f32>,
         book: Untracked<Book>,
     }
@@ -471,13 +579,13 @@ impl TableState {
             scroll: ScrollState::new(cx),
             sel_rect: cx.local(SlotRect::NONE),
             hover_rect: cx.local(SlotRect::NONE),
-            pivot_at: cx.local(u16::MAX),
+            pivot_at_cell: cx.local(u16::MAX),
             row_h_cell: cx.local(row_h),
             book: Untracked::new(Book {
                 row_h,
                 selected_slot: None,
                 pivot: Pivot::None,
-                pivot_slot: None,
+                pivot_at: u16::MAX,
                 pointer_slot: None,
             }),
         }
@@ -637,10 +745,27 @@ impl TableState {
         let cur = *self.cursor_cell.current();
         let new_slot = self.find_key_in_band(count, cur.key, cur.band);
         self.update_selected_slot(marks, new_slot, cur.band);
+
+        // Re-track the pivot key across `set_rows`: if the pivot key left the
+        // live slots, clear the pivot until the app sets one (MT-D3 §3.7, §5).
+        let cur_pivot = self.book.get_mut().pivot;
+        let next_pivot = match cur_pivot {
+            Pivot::None => Pivot::None,
+            Pivot::Above(key) => {
+                if self.find_key_any_band(count, key).is_some() {
+                    Pivot::Above(key)
+                } else {
+                    Pivot::None
+                }
+            }
+            Pivot::End => Pivot::End,
+        };
+        self.apply_pivot(marks, old_count, count, next_pivot);
     }
 
     /// Select `(key, band)`, marking only the old and new selected slots'
-    /// looks, `cursor`, and `sel_rect`.
+    /// looks, `cursor`, `band` (when changed), and `sel_rect`, then revealing
+    /// the newly selected slot with a 2-row margin.
     ///
     /// Returns [`Shown::Yes`] with the slot index if a live slot displays
     /// `key` in `band`, or [`Shown::No`] otherwise (the cursor is still
@@ -654,13 +779,110 @@ impl TableState {
                 band,
             },
         );
+        self.band.set(marks, band);
         let count = *self.count_cell.current();
         let new_slot = self.find_key_in_band(count, normalized, band);
         self.update_selected_slot(marks, new_slot, band);
         match new_slot {
-            Some(slot) => Shown::Yes(slot),
+            Some(slot) => {
+                self.reveal_slot(marks, slot);
+                Shown::Yes(slot)
+            }
             None => Shown::No,
         }
+    }
+
+    /// Scroll the live slot currently displaying `key` (in either band) into
+    /// view with a 2-row margin without changing the selection.
+    pub fn reveal(&mut self, marks: &mut Marks, key: RowKey) -> Shown {
+        let count = *self.count_cell.current();
+        match self.find_key_any_band(count, key) {
+            Some(slot) => {
+                self.reveal_slot(marks, slot);
+                Shown::Yes(slot)
+            }
+            None => Shown::No,
+        }
+    }
+
+    /// Place or clear the ladder's pivot line, updating `pivot_at` and only
+    /// the slots whose pivot side or edge bits changed.
+    pub fn set_pivot(&mut self, marks: &mut Marks, pivot: Pivot) {
+        let count = *self.count_cell.current();
+        self.apply_pivot(marks, count, count, pivot);
+    }
+
+    /// Evaluate navigation verb `verb` over the mounted slots and current
+    /// [`Cursor`], calling [`Self::select`] on movement.
+    pub fn nav(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
+        let count = *self.count_cell.current();
+        if count == 0 {
+            return NavOutcome::Empty;
+        }
+        let cur = *self.cursor_cell.current();
+        let Some(cur_key) = cur.key else {
+            return self.nav_select_first_visible(marks, count, cur.band);
+        };
+        let Some(cur_slot) = self.find_key_in_band(count, Some(cur_key), cur.band) else {
+            return NavOutcome::Lost;
+        };
+        let band = cur.band;
+        let band_idx = usize::from(band);
+        let n = usize::from(count);
+        let cur_idx = usize::from(cur_slot);
+
+        let target: Option<(RowKey, u8)> = match verb {
+            Nav::Left => {
+                if band == 1 {
+                    let key = self.slots[cur_idx].current().keys[0];
+                    (key != NO_KEY).then_some((key, 0))
+                } else {
+                    None
+                }
+            }
+            Nav::Right => {
+                if band == 0 {
+                    let key = self.slots[cur_idx].current().keys[1];
+                    (key != NO_KEY).then_some((key, 1))
+                } else {
+                    None
+                }
+            }
+            Nav::Home => (0..n)
+                .find_map(|i| {
+                    let k = self.slots[i].current().keys[band_idx];
+                    (k != NO_KEY).then_some((i, k))
+                })
+                .and_then(|(i, k)| (i != cur_idx).then_some((k, band))),
+            Nav::End => (0..n)
+                .rev()
+                .find_map(|i| {
+                    let k = self.slots[i].current().keys[band_idx];
+                    (k != NO_KEY).then_some((i, k))
+                })
+                .and_then(|(i, k)| (i != cur_idx).then_some((k, band))),
+            Nav::Up | Nav::Down | Nav::By(_) | Nav::PageUp | Nav::PageDown => {
+                let step = match verb {
+                    Nav::Up => -1_i32,
+                    Nav::Down => 1_i32,
+                    Nav::By(delta) => i32::from(delta),
+                    Nav::PageUp => -self.page_step(),
+                    Nav::PageDown => self.page_step(),
+                    _ => unreachable!(),
+                };
+                self.step_in_band(n, cur_idx, band_idx, step)
+                    .map(|k| (k, band))
+            }
+        };
+
+        let Some((next_key, next_band)) = target else {
+            return NavOutcome::Edge;
+        };
+        let _ = self.select(marks, Some(next_key), next_band);
+        NavOutcome::Moved(Cursor {
+            key: Some(next_key),
+            band: next_band,
+        })
     }
 
     /// Read the current [`Cursor`] outside the phases.
@@ -699,6 +921,13 @@ impl TableState {
         *self.count_cell.get(lease)
     }
 
+    /// Read the current pivot slot index (`0..count` for `Above`, `count` for
+    /// `End`, or `u16::MAX` when no pivot is active) outside the phases.
+    #[must_use]
+    pub fn pivot_at(&self, lease: &Lease<'_>) -> u16 {
+        *self.pivot_at_cell.get(lease)
+    }
+
     /// Read the overflow row count (`total - count`) outside the phases.
     #[must_use]
     pub fn more(&self, lease: &Lease<'_>) -> u32 {
@@ -734,6 +963,10 @@ impl TableState {
 
     pub(crate) const fn has_more_local(&self) -> &Local<bool> {
         &self.has_more_cell
+    }
+
+    pub(crate) const fn sel_rect_local(&self) -> &Local<SlotRect> {
+        &self.sel_rect
     }
 
     pub(crate) const fn hover_rect_local(&self) -> &Local<SlotRect> {
@@ -813,6 +1046,16 @@ impl TableState {
 
     pub(crate) fn cursor_current(&mut self) -> Cursor {
         *self.cursor_cell.current()
+    }
+
+    /// If the current cursor names a key currently displayed in a live slot,
+    /// return `Some((key, band))`.
+    pub(crate) fn shown_cursor(&mut self) -> Option<(RowKey, u8)> {
+        let cur = *self.cursor_cell.current();
+        let count = *self.count_cell.current();
+        let key = cur.key?;
+        self.find_key_in_band(count, Some(key), cur.band)
+            .map(|_| (key, cur.band))
     }
 
     pub(crate) const fn scroll_ref(&self) -> &ScrollState {
@@ -896,6 +1139,214 @@ impl TableState {
             }
         }
         None
+    }
+
+    fn find_key_any_band(&mut self, count: u16, key: RowKey) -> Option<u16> {
+        if key == NO_KEY {
+            return None;
+        }
+        let n = usize::from(count);
+        for idx in 0..n {
+            let s = *self.slots[idx].current();
+            if s.keys[0] == key || s.keys[1] == key {
+                #[expect(clippy::cast_possible_truncation, reason = "idx < MAX_SLOTS")]
+                return Some(idx as u16);
+            }
+        }
+        None
+    }
+
+    fn viewport_rows(&mut self) -> u32 {
+        let row_h = self.book.get_mut().row_h;
+        let vp_h = self.scroll.viewport_h();
+        if !vp_h.is_finite() || vp_h <= 0.0 {
+            return 0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "vp_h > 0 and row_h > 0"
+        )]
+        {
+            (vp_h / row_h).floor().max(0.0) as u32
+        }
+    }
+
+    fn page_step(&mut self) -> i32 {
+        let rows = self.viewport_rows().saturating_sub(1).max(1);
+        i32::try_from(rows).unwrap_or(i32::MAX)
+    }
+
+    fn reveal_slot(&mut self, marks: &mut Marks, slot: u16) {
+        let row_h = self.book.get_mut().row_h;
+        let vp_h = self.scroll.viewport_h();
+        let margin = if vp_h.is_finite() && vp_h > 0.0 {
+            let vp_rows = self.viewport_rows();
+            let margin_rows = (vp_rows.saturating_sub(1) / 2).min(2);
+            #[expect(clippy::cast_precision_loss, reason = "margin_rows is 0..=2")]
+            {
+                (margin_rows as f32) * row_h
+            }
+        } else {
+            // Before the first `ScrollPort::place`, store the 2-row request;
+            // `ScrollState::reveal_y` clamps margin once viewport height lands.
+            2.0 * row_h
+        };
+        let top = row_y(slot, row_h);
+        self.scroll.reveal_y(marks, [top, top + row_h], margin);
+    }
+
+    fn nav_select_first_visible(
+        &mut self,
+        marks: &mut Marks,
+        count: u16,
+        preferred_band: u8,
+    ) -> NavOutcome {
+        let row_h = self.book.get_mut().row_h;
+        let more = *self.more_cell.current();
+        let vp_h = self.scroll.viewport_h();
+        let content_h = f32::from(count.saturating_add(u16::from(more > 0))) * row_h;
+        let max_y = if vp_h > 0.0 {
+            (content_h - vp_h).max(0.0)
+        } else {
+            content_h
+        };
+        let shown_y = self.scroll.shown_y(ScrollAxes::Vertical).clamp(0.0, max_y);
+        let n = usize::from(count);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "shown_y >= 0 and clamped to n - 1 <= MAX_SLOTS"
+        )]
+        let first_vis =
+            (((shown_y / row_h) - 1e-4).ceil().max(0.0) as usize).min(n.saturating_sub(1));
+        let pref = usize::from(preferred_band.min(1));
+        let alt = 1 - pref;
+
+        let pick_from = |this: &mut Self, start: usize, end: usize| -> Option<(RowKey, u8)> {
+            for i in start..end {
+                let keys = this.slots[i].current().keys;
+                if keys[pref] != NO_KEY {
+                    #[expect(clippy::cast_possible_truncation, reason = "pref is 0 or 1")]
+                    return Some((keys[pref], pref as u8));
+                }
+                if keys[alt] != NO_KEY {
+                    #[expect(clippy::cast_possible_truncation, reason = "alt is 0 or 1")]
+                    return Some((keys[alt], alt as u8));
+                }
+            }
+            None
+        };
+
+        let found = pick_from(self, first_vis, n).or_else(|| pick_from(self, 0, first_vis));
+        let Some((key, band)) = found else {
+            return NavOutcome::Empty;
+        };
+        let _ = self.select(marks, Some(key), band);
+        NavOutcome::Moved(Cursor {
+            key: Some(key),
+            band,
+        })
+    }
+
+    fn step_in_band(
+        &mut self,
+        count: usize,
+        cur_idx: usize,
+        band_idx: usize,
+        step: i32,
+    ) -> Option<RowKey> {
+        if step == 0 || band_idx >= 2 {
+            return None;
+        }
+        let mut remaining = step.unsigned_abs();
+        let mut last_valid: Option<RowKey> = None;
+        if step > 0 {
+            for i in (cur_idx + 1)..count {
+                let k = self.slots[i].current().keys[band_idx];
+                if k != NO_KEY {
+                    last_valid = Some(k);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for i in (0..cur_idx).rev() {
+                let k = self.slots[i].current().keys[band_idx];
+                if k != NO_KEY {
+                    last_valid = Some(k);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        last_valid
+    }
+
+    fn apply_pivot(&mut self, marks: &mut Marks, old_count: u16, count: u16, pivot: Pivot) {
+        let old_pivot_at = self.book.get_mut().pivot_at;
+        let new_pivot_at = match pivot {
+            Pivot::None => u16::MAX,
+            Pivot::Above(key) => self.find_key_any_band(count, key).unwrap_or(u16::MAX),
+            Pivot::End => {
+                if count > 0 {
+                    count
+                } else {
+                    u16::MAX
+                }
+            }
+        };
+        let stored_pivot = match pivot {
+            Pivot::Above(_) if new_pivot_at == u16::MAX => Pivot::None,
+            other => other,
+        };
+        self.book.get_mut().pivot = stored_pivot;
+        self.book.get_mut().pivot_at = new_pivot_at;
+        self.pivot_at_cell.set(marks, new_pivot_at);
+
+        let max_touch = usize::from(old_count.max(count));
+        if max_touch == 0 {
+            return;
+        }
+
+        // Determine the minimal index span whose pivot look bits can differ:
+        // when both old and new pivots are active at the same count, only
+        // slots between old_pivot_at and new_pivot_at (inclusive of edge_below)
+        // can change (MT-D3 §3.3, §3.5: |b - a| + 1 slots on a pivot jump).
+        let (lo, hi) = if old_count == count && old_pivot_at != u16::MAX && new_pivot_at != u16::MAX
+        {
+            let a = usize::from(old_pivot_at);
+            let b = usize::from(new_pivot_at);
+            let start = a.min(b).saturating_sub(1);
+            let end = a.max(b).min(max_touch - 1);
+            (start, end)
+        } else {
+            (0, max_touch - 1)
+        };
+
+        let n = usize::from(count);
+        for i in lo..=hi {
+            let (side, edge_above, edge_below) = if i >= n || new_pivot_at == u16::MAX {
+                (0_u8, false, false)
+            } else {
+                let p = usize::from(new_pivot_at);
+                if p == n {
+                    (1_u8, false, i + 1 == n)
+                } else if i < p {
+                    (1_u8, false, false)
+                } else {
+                    (2_u8, i == p, false)
+                }
+            };
+            let next_look = self.looks[i]
+                .current()
+                .with_pivot(side, edge_above, edge_below);
+            self.looks[i].set(marks, next_look);
+        }
     }
 
     fn find_key_in_band(&mut self, count: u16, key: Option<RowKey>, band: u8) -> Option<u16> {
@@ -1006,6 +1457,34 @@ impl<S: State, R> Source<S, R> {
             shown = table.get_mut(s).select(marks, key, band);
         });
         shown
+    }
+
+    /// Sugar for `lease.update(state, |s, marks| table.get_mut(s).nav(marks, verb))`.
+    pub fn nav(self, lease: &mut Lease<'_>, verb: Nav) -> NavOutcome {
+        let mut outcome = NavOutcome::Empty;
+        let table = self.table;
+        lease.update(table.state(), |s, marks| {
+            outcome = table.get_mut(s).nav(marks, verb);
+        });
+        outcome
+    }
+
+    /// Sugar for `lease.update(state, |s, marks| table.get_mut(s).reveal(marks, key))`.
+    pub fn reveal(self, lease: &mut Lease<'_>, key: RowKey) -> Shown {
+        let mut shown = Shown::No;
+        let table = self.table;
+        lease.update(table.state(), |s, marks| {
+            shown = table.get_mut(s).reveal(marks, key);
+        });
+        shown
+    }
+
+    /// Sugar for `lease.update(state, |s, marks| table.get_mut(s).set_pivot(marks, pivot))`.
+    pub fn set_pivot(self, lease: &mut Lease<'_>, pivot: Pivot) {
+        let table = self.table;
+        lease.update(table.state(), |s, marks| {
+            table.get_mut(s).set_pivot(marks, pivot);
+        });
     }
 }
 

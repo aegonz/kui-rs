@@ -1,11 +1,11 @@
-//! [`Table`] and its five-node painted tree: `Table` -> `Head` + `Scroll` ->
-//! `Rows` -> `Hover` + `SlotRow × n`.
+//! [`Table`] and its six-node painted tree: `Table` -> `Head` + `Scroll` ->
+//! `Rows` -> `Selection` + `Hover` + `SlotRow × n`.
 
 use std::cell::Cell as StdCell;
 use std::fmt;
 use std::marker::PhantomData;
 
-use kui_core::input::{Button as PointerButton, Event, Handled, Stamp};
+use kui_core::input::{Button as PointerButton, Event, Handled, Key, Modifiers, NamedKey, Stamp};
 use kui_core::layout::{Align, Align2, Axis, Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, BuildCx, EventCx, MeasureCx, PaintCx, PlaceCx, Rd, State, lane};
@@ -19,8 +19,8 @@ use kui_widgets::{
 
 use crate::kinds;
 use crate::state::{
-    By, Cell, CellFn, Col, Cursor, InkFn, Level, NO_KEY, Picked, RowAct, RowAction, RowHit,
-    SlotRect, Source, TableAction, TableScroll, TableState, row_y, slot_span,
+    By, Cell, CellFn, Col, Cursor, InkFn, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked, RowAct,
+    RowAction, RowHit, SlotRect, Source, TableAction, TableScroll, TableState, row_y, slot_span,
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
@@ -45,6 +45,8 @@ pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = ()> {
     text: StyleId,
     scrollbar: bool,
     alerts: bool,
+    keys: NavKeys,
+    enter: bool,
     head_height: Option<f32>,
     on_pick: OnPick,
     on_activate: OnAct,
@@ -72,6 +74,8 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for Table<S, R, 
             && self.text == other.text
             && self.scrollbar == other.scrollbar
             && self.alerts == other.alerts
+            && self.keys == other.keys
+            && self.enter == other.enter
             && self.head_height.map(f32::to_bits) == other.head_height.map(f32::to_bits)
             && self.on_pick == other.on_pick
             && self.on_activate == other.on_activate
@@ -91,6 +95,8 @@ impl<S, R, P, A, RA> fmt::Debug for Table<S, R, P, A, RA> {
             .field("text", &self.text)
             .field("scrollbar", &self.scrollbar)
             .field("alerts", &self.alerts)
+            .field("keys", &self.keys)
+            .field("enter", &self.enter)
             .field("head_height", &self.head_height)
             .finish_non_exhaustive()
     }
@@ -139,6 +145,8 @@ impl<S, R> Table<S, R> {
             text: StyleId::at(0),
             scrollbar: true,
             alerts: false,
+            keys: NavKeys::NONE,
+            enter: false,
             head_height: None,
             on_pick: (),
             on_activate: (),
@@ -220,6 +228,22 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
         self
     }
 
+    /// Navigation keys consumed while this table holds keyboard focus
+    /// (default [`NavKeys::NONE`]: not focusable, clicks never move focus).
+    #[must_use]
+    pub const fn keys(mut self, keys: NavKeys) -> Self {
+        self.keys = keys;
+        self
+    }
+
+    /// Whether `Enter` activates the selected row while this table holds
+    /// keyboard focus (default `false`, so `Enter` bubbles to confirm/hotkeys).
+    #[must_use]
+    pub const fn enter(mut self, enabled: bool) -> Self {
+        self.enter = enabled;
+        self
+    }
+
     /// Override the sticky header's logical height (defaults to `row_h`).
     #[must_use]
     pub const fn head_height(mut self, height: f32) -> Self {
@@ -245,6 +269,8 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
             text: self.text,
             scrollbar: self.scrollbar,
             alerts: self.alerts,
+            keys: self.keys,
+            enter: self.enter,
             head_height: self.head_height,
             on_pick,
             on_activate: self.on_activate,
@@ -272,6 +298,8 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
             text: self.text,
             scrollbar: self.scrollbar,
             alerts: self.alerts,
+            keys: self.keys,
+            enter: self.enter,
             head_height: self.head_height,
             on_pick: self.on_pick,
             on_activate,
@@ -295,6 +323,8 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
             text: self.text,
             scrollbar: self.scrollbar,
             alerts: self.alerts,
+            keys: self.keys,
+            enter: self.enter,
             head_height: self.head_height,
             on_pick: self.on_pick,
             on_activate: self.on_activate,
@@ -322,8 +352,12 @@ where
     type Body = TableBody<S, R, P, A, RA>;
 
     fn spec(&self) -> MountSpec {
+        let mut flags = NodeFlags::POINTER | NodeFlags::SCROLLS_Y;
+        if !self.keys.is_empty() {
+            flags |= NodeFlags::FOCUSABLE | NodeFlags::KEYS;
+        }
         MountSpec {
-            flags: NodeFlags::POINTER | NodeFlags::SCROLLS_Y,
+            flags,
             ..MountSpec::new(kinds::TABLE)
         }
     }
@@ -333,8 +367,65 @@ where
             built_mask: StdCell::new(0),
             desired_mask: StdCell::new(0),
             cols_len: StdCell::new(usize::MAX),
+            held_keys: 0,
             _marker: PhantomData,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TableKeyAction {
+    Nav(Nav),
+    Enter,
+}
+
+#[inline]
+const fn table_key_bit(key: Key) -> Option<u16> {
+    match key {
+        Key::Named(NamedKey::ArrowUp) => Some(1 << 0),
+        Key::Named(NamedKey::ArrowDown) => Some(1 << 1),
+        Key::Named(NamedKey::PageUp) => Some(1 << 2),
+        Key::Named(NamedKey::PageDown) => Some(1 << 3),
+        Key::Named(NamedKey::Home) => Some(1 << 4),
+        Key::Named(NamedKey::End) => Some(1 << 5),
+        Key::Named(NamedKey::ArrowLeft) => Some(1 << 6),
+        Key::Named(NamedKey::ArrowRight) => Some(1 << 7),
+        Key::Named(NamedKey::Enter) => Some(1 << 8),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn match_table_key(keys: NavKeys, enter: bool, key: Key) -> Option<(u16, TableKeyAction)> {
+    match key {
+        Key::Named(NamedKey::ArrowUp) if keys.contains(NavKeys::ARROWS) => {
+            Some((1 << 0, TableKeyAction::Nav(Nav::Up)))
+        }
+        Key::Named(NamedKey::ArrowDown) if keys.contains(NavKeys::ARROWS) => {
+            Some((1 << 1, TableKeyAction::Nav(Nav::Down)))
+        }
+        Key::Named(NamedKey::PageUp) if keys.contains(NavKeys::PAGE) => {
+            Some((1 << 2, TableKeyAction::Nav(Nav::PageUp)))
+        }
+        Key::Named(NamedKey::PageDown) if keys.contains(NavKeys::PAGE) => {
+            Some((1 << 3, TableKeyAction::Nav(Nav::PageDown)))
+        }
+        Key::Named(NamedKey::Home) if keys.contains(NavKeys::HOME_END) => {
+            Some((1 << 4, TableKeyAction::Nav(Nav::Home)))
+        }
+        Key::Named(NamedKey::End) if keys.contains(NavKeys::HOME_END) => {
+            Some((1 << 5, TableKeyAction::Nav(Nav::End)))
+        }
+        Key::Named(NamedKey::ArrowLeft) if keys.contains(NavKeys::SIDE) => {
+            Some((1 << 6, TableKeyAction::Nav(Nav::Left)))
+        }
+        Key::Named(NamedKey::ArrowRight) if keys.contains(NavKeys::SIDE) => {
+            Some((1 << 7, TableKeyAction::Nav(Nav::Right)))
+        }
+        Key::Named(NamedKey::Enter) if enter && !keys.is_empty() => {
+            Some((1 << 8, TableKeyAction::Enter))
+        }
+        _ => None,
     }
 }
 
@@ -349,6 +440,7 @@ pub struct TableBody<S, R, P = (), A = (), RA = ()> {
     built_mask: StdCell<u32>,
     desired_mask: StdCell<u32>,
     cols_len: StdCell<usize>,
+    held_keys: u16,
     _marker: TableMarker<S, R, P, A, RA>,
 }
 
@@ -360,6 +452,81 @@ impl<S, R, P, A, RA> TableBody<S, R, P, A, RA> {
     #[must_use]
     pub fn active_cols_mask(&self) -> u32 {
         self.built_mask.get()
+    }
+}
+
+impl<S, R, P, A, RA> TableBody<S, R, P, A, RA>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
+    fn handle_key(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        table: Table<S, R, P, A, RA>,
+        key: Key,
+        pressed: bool,
+        repeat: bool,
+        modifiers: Modifiers,
+    ) -> Handled {
+        if !pressed {
+            if let Some(bit) = table_key_bit(key)
+                && (self.held_keys & bit) != 0
+            {
+                self.held_keys &= !bit;
+                return Handled::Yes;
+            }
+            return Handled::No;
+        }
+        if !modifiers.is_empty() {
+            return Handled::No;
+        }
+        let Some((bit, action)) = match_table_key(table.keys, table.enter, key) else {
+            return Handled::No;
+        };
+        self.held_keys |= bit;
+        let lens = table.source.table;
+        match action {
+            TableKeyAction::Nav(verb) => {
+                let mut outcome = NavOutcome::Empty;
+                cx.update(lens.state(), |s, marks| {
+                    outcome = lens.get_mut(s).nav(marks, verb);
+                });
+                if let NavOutcome::Moved(cursor) = outcome {
+                    table.on_pick.fire(
+                        cx.lease(),
+                        Picked {
+                            cursor,
+                            by: By::Key,
+                        },
+                    );
+                }
+            }
+            TableKeyAction::Enter => {
+                if !repeat {
+                    let mut hit: Option<(u32, u8)> = None;
+                    cx.update(lens.state(), |s, _| {
+                        hit = lens.get_mut(s).shown_cursor();
+                    });
+                    if let Some((k, band)) = hit {
+                        let stamp = cx.stamp();
+                        table.on_activate.fire(
+                            cx.lease(),
+                            RowHit {
+                                key: k,
+                                band,
+                                col: 0,
+                                stamp,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Handled::Yes
     }
 }
 
@@ -508,6 +675,7 @@ where
         let Some(table) = cx.widget::<Table<S, R, P, A, RA>>() else {
             return Handled::No;
         };
+        let table = *table;
         match *event {
             Event::Wheel { delta, .. } => {
                 if !delta.y.is_finite() || delta.y == 0.0 {
@@ -532,6 +700,17 @@ where
                 } else {
                     Handled::Yes
                 }
+            }
+            Event::Key {
+                key,
+                pressed,
+                repeat,
+                modifiers,
+                ..
+            } => self.handle_key(cx, *table, key, pressed, repeat, modifiers),
+            Event::Cancel | Event::FocusLost => {
+                self.held_keys = 0;
+                Handled::No
             }
             _ => Handled::No,
         }
@@ -854,8 +1033,15 @@ where
         let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
         let mut ui = Ui::new(cx.kids(), rd, rows.look);
 
-        // Table-owned Hover node mounts FIRST so it paints above Rows' flat
-        // fills and strictly beneath all SlotRows (MT-D3 §3.3).
+        // Table-owned Selection and Hover nodes mount FIRST so they paint above
+        // Rows' flat fills and strictly beneath all SlotRows (MT-D3 §3.3).
+        ui.add(
+            SelectionNode {
+                table: rows.source.table,
+                row_h: rows.row_h,
+            }
+            .key(u64::MAX - 2),
+        );
         ui.add(
             HoverNode {
                 cols: rows.cols,
@@ -937,9 +1123,14 @@ where
         // count changes with every new total, and Measure reads only
         // whether the footer shows.
 
-        // First child is HoverNode, measured to every slot's box whatever
-        // the count, so a count change measures, places and paints it not.
-        let Some(hover) = cx.first_child() else {
+        // First two children are SelectionNode and HoverNode; the hover is
+        // measured to every slot's box whatever the count, so a count change
+        // measures, places and paints it not.
+        let Some(selection) = cx.first_child() else {
+            return size;
+        };
+        let _ = cx.measure(selection, Constraints::tight(size));
+        let Some(hover) = cx.next_sibling(selection) else {
             return size;
         };
         let slots_h = f32::from(rows.slots) * rows.row_h;
@@ -980,7 +1171,11 @@ where
         }
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.count_local());
-        let Some(hover) = cx.first_child() else {
+        let Some(selection) = cx.first_child() else {
+            return;
+        };
+        cx.place(selection, 0.0, 0.0);
+        let Some(hover) = cx.next_sibling(selection) else {
             return;
         };
         cx.place(hover, 0.0, 0.0);
@@ -1042,6 +1237,88 @@ where
                 muted,
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table-owned selection node (`Selection`)
+// ---------------------------------------------------------------------------
+
+struct SelectionNode<S> {
+    table: kui_core::phase::Lens<S, TableState>,
+    row_h: f32,
+}
+
+impl<S> Clone for SelectionNode<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for SelectionNode<S> {}
+
+impl<S> PartialEq for SelectionNode<S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.table == other.table && self.row_h.to_bits() == other.row_h.to_bits()
+    }
+}
+
+impl<S: State> Widget for SelectionNode<S> {
+    type Body = SelectionBody<S>;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::NONE,
+            reserve: RecordReserve::NONE.records(KindId::Quad, Part::Row.cap()),
+            ..MountSpec::new(kinds::SELECTION).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> SelectionBody<S> {
+        SelectionBody(PhantomData)
+    }
+}
+
+/// Table-owned selection node body.
+///
+/// Draws `Part::Row` (`WidgetState::Selected`) over `TableState.sel_rect`
+/// independent of keyboard focus, with zero chassis rows and one reserve per
+/// table. Reads only `sel_rect` in `Paint` so moving selection repaints this
+/// node plus the old and new `SlotRow`s alone.
+pub struct SelectionBody<S>(PhantomData<fn(&S)>);
+
+impl<S: State> Body for SelectionBody<S> {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        c.constrain(c.max)
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let size = cx.size();
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        let props = rd.widget::<SelectionNode<S>>();
+        let table = rd.field(props.table);
+        let sel = *rd.local(table.sel_rect_local());
+        if sel.slot == u16::MAX {
+            return;
+        }
+        let y0 = row_y(sel.slot, props.row_h);
+        let y1 = y0 + props.row_h;
+        if y0 >= size.height || y1 <= 0.0 {
+            return;
+        }
+        let look = props.look;
+        let recipe = look.recipe(rd, Part::Row, Finish::Neutral);
+        let _ = paint_part(
+            cx,
+            look,
+            PartDraw::new(recipe, WidgetState::Selected, [0.0, y0, size.width, y1]),
+        );
     }
 }
 

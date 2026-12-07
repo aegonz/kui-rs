@@ -869,3 +869,83 @@ fn hover_and_wheel_over_rows_allocate_zero_with_positive_control() {
         "hover moves and wheel ticks over rows must allocate 0: {counts:?}"
     );
 }
+
+#[test]
+fn arrow_1000_allocates_zero_with_positive_control() {
+    // 64 rows in a 10-row viewport (head 20 + scroll 200) so walking arrows
+    // exercises both in-view selection moves and margin-2 reveal scrolling.
+    let (mut phases, state, mut delta) =
+        setup_with(64, 64, (0..64_u32).map(Slot::row), (960, 220), &[]);
+
+    // Warm up selection + reveal across the full range so scratch buffers hold capacity.
+    {
+        let mut lease = phases.lease();
+        lease.update(state, |s, marks| {
+            let _ = s.table.select(marks, Some(20), 0);
+        });
+    }
+    delta.reset();
+    phases.frame(false, &mut delta);
+    for step in 0..40_u32 {
+        let key = 20 + (step % 15);
+        {
+            let mut lease = phases.lease();
+            lease.update(state, |s, marks| {
+                let _ = s.table.select(marks, Some(key), 0);
+            });
+        }
+        delta.reset();
+        phases.frame(false, &mut delta);
+    }
+
+    // Positive control: the counting allocator observes a planted allocation.
+    let ctrl_start = Snapshot::now();
+    let planted = black_box(Box::new(14_u64));
+    let ctrl = Snapshot::now().since(ctrl_start).region(0);
+    drop(planted);
+    assert_eq!(ctrl.allocs, 1, "positive control must count 1 allocation");
+
+    // 1,000 select + reveal moves staying away from offset 0 (rows 12..=38) so
+    // Head stays still: strictly 0 B/M/P, 3 Paints (2 slots + Selection), 0 allocs.
+    let mut cur = 20_u32;
+    let mut dir = 1_i32;
+    {
+        let mut lease = phases.lease();
+        lease.update(state, |s, marks| {
+            let _ = s.table.select(marks, Some(cur), 0);
+        });
+    }
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let start = Snapshot::now();
+    for _ in 0..1_000_u32 {
+        if cur >= 38 {
+            dir = -1;
+        } else if cur <= 12 {
+            dir = 1;
+        }
+        cur = cur.saturating_add_signed(dir);
+        let before = phases.visits();
+        {
+            let mut lease = phases.lease();
+            lease.update(state, |s, marks| {
+                let _ = s.table.select(marks, Some(cur), 0);
+            });
+        }
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+        assert_eq!(
+            (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)),
+            (0, 0, 0, 3),
+            "arrow move must run 0 B/M/P and strictly 3 Paints (2 slots + Selection)"
+        );
+    }
+    let counts = Snapshot::now().since(start).region(0);
+    assert_eq!(
+        (counts.allocs, counts.alloc_bytes),
+        (0, 0),
+        "1,000 select + reveal arrow moves must allocate 0: {counts:?}"
+    );
+}
