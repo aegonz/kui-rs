@@ -654,6 +654,8 @@ where
                 chars: seg.chars,
                 index: idx,
                 slot: idx,
+                preset_cap,
+                has_custom: Cust::PRESENT,
                 momentary: seg.momentary,
                 group_enabled: seg.enabled,
             });
@@ -676,6 +678,8 @@ where
                 chars: seg.chars,
                 index: CUSTOM_INDEX,
                 slot,
+                preset_cap,
+                has_custom: Cust::PRESENT,
                 momentary: seg.momentary,
                 group_enabled: seg.enabled,
             })
@@ -888,6 +892,22 @@ where
                 };
                 st.slots[CUSTOM_SLOT].set(marks, layout);
             }
+            st.focus.edit_if(marks, |f| {
+                let visible = (f.slot < preset_count_u8) || (show_custom && f.slot == CUSTOM_INDEX);
+                if visible {
+                    return ((), false);
+                }
+                let next_slot = if preset_count_u8 > 0 {
+                    preset_count_u8 - 1
+                } else if show_custom {
+                    CUSTOM_INDEX
+                } else {
+                    return ((), false);
+                };
+                let changed = f.slot != next_slot;
+                f.slot = next_slot;
+                ((), changed)
+            });
         });
     }
 
@@ -1158,7 +1178,7 @@ where
     type Body = FocusAnchorBody<St, Sel, Cnt, Blk, Dis, Act>;
 
     fn spec(&self) -> MountSpec {
-        let flags = if self.enabled && self.preset_cap > 0 {
+        let flags = if self.enabled && (self.preset_cap > 0 || self.has_custom) {
             NodeFlags::FOCUSABLE
         } else {
             NodeFlags::NONE
@@ -1336,15 +1356,32 @@ where
 
     fn activate_focused(cx: &mut EventCx<'_>, a: FocusAnchor<St, Sel, Cnt, Blk, Dis, Act>) {
         let lease = cx.lease();
-        let dis_mask = a.disabled.peek_mask(lease);
-        let slot = if a.momentary {
-            a.store.peek_focus(lease).slot
+        let preset_count = a
+            .count
+            .peek_count(lease)
+            .unwrap_or(a.preset_cap)
+            .min(a.preset_cap);
+        let sel = if a.momentary {
+            None
         } else {
-            a.selection
-                .peek_index(lease)
-                .unwrap_or_else(|| a.store.peek_focus(lease).slot)
+            a.selection.peek_index(lease)
         };
-        if !mask_bit(dis_mask, slot) {
+        let show_custom = a.has_custom && !a.momentary && sel == Some(CUSTOM_INDEX);
+        let (indices, len) = visible_indices(preset_count, show_custom);
+        if len == 0 {
+            return;
+        }
+        let dis_mask = a.disabled.peek_mask(lease);
+        let cur_focus = a.store.peek_focus(lease);
+        let slot = if a.momentary {
+            Some(cur_focus.slot).filter(|s| indices[..len].contains(s))
+        } else {
+            sel.filter(|s| indices[..len].contains(s))
+                .or_else(|| Some(cur_focus.slot).filter(|s| indices[..len].contains(s)))
+        };
+        if let Some(slot) = slot
+            && !mask_bit(dis_mask, slot)
+        {
             a.on_change.select(cx.lease(), slot);
         }
     }
@@ -1368,6 +1405,17 @@ where
             return Handled::No;
         };
         let a = themed.widget;
+        if matches!(*event, Event::FocusLost | Event::Cancel) {
+            self.space_down = false;
+            a.store.write_in_event(cx, |st, marks| {
+                st.focus.edit_if(marks, |f| {
+                    let changed = f.visible;
+                    f.visible = false;
+                    ((), changed)
+                });
+            });
+            return Handled::No;
+        }
         if !a.enabled {
             self.space_down = false;
             return Handled::No;
@@ -1376,17 +1424,6 @@ where
         match *event {
             Event::FocusGained { visible, .. } => {
                 Self::handle_focus_gained(cx, a, visible);
-                Handled::No
-            }
-            Event::FocusLost | Event::Cancel => {
-                self.space_down = false;
-                a.store.write_in_event(cx, |st, marks| {
-                    st.focus.edit_if(marks, |f| {
-                        let changed = f.visible;
-                        f.visible = false;
-                        ((), changed)
-                    });
-                });
                 Handled::No
             }
             Event::Key {
@@ -1452,6 +1489,8 @@ struct GroupSegment<St, Sel, Blk, Dis, Act, L> {
     chars: u8,
     index: u8,
     slot: u8,
+    preset_cap: u8,
+    has_custom: bool,
     momentary: bool,
     group_enabled: bool,
 }
@@ -1650,19 +1689,24 @@ where
         }
 
         let state = segment_state(self.interaction, disabled, blocked, selected);
-        let ring_target = if seg.momentary {
-            focus.slot == seg.index
-        } else if let Some(s) = sel
-            && !mask_bit(disabled_mask, s)
-        {
-            s == seg.index
-        } else {
-            focus.slot == seg.index
-        };
-        let ring = if focus.visible && !disabled && ring_target {
-            Part::GroupSegment
-                .ring()
-                .map(|r| look.recipe(rd, r, seg.finish))
+        let ring = if focus.visible && !disabled {
+            let ring_target = if seg.momentary {
+                focus.slot == seg.index
+            } else if let Some(s) = sel
+                && ((s == CUSTOM_INDEX && seg.has_custom) || s < seg.preset_cap)
+                && !mask_bit(disabled_mask, s)
+            {
+                s == seg.index
+            } else {
+                focus.slot == seg.index
+            };
+            if ring_target {
+                Part::GroupSegment
+                    .ring()
+                    .map(|r| look.recipe(rd, r, seg.finish))
+            } else {
+                None
+            }
         } else {
             None
         };
