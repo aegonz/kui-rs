@@ -131,7 +131,13 @@ impl<A: ScrollAt> Body for ScrollPortBody<A> {
         cx.update(state.state(), move |root, marks| {
             let st = state.get_mut(root);
             st.placed.set(marks, next);
-            st.sync_at_start(marks);
+            if next.extent.viewport.height > 0.0
+                && let Some((span, margin)) = st.pending_reveal.get_mut().take()
+            {
+                st.reveal_y(marks, span, margin);
+            } else {
+                st.sync_at_start(marks);
+            }
         });
     }
 
