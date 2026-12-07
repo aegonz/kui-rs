@@ -84,18 +84,6 @@ const TICK_JITTER_TOLERANCE_NS: u64 = 250_000;
 /// after its extrapolated V(k).
 const TICK_JITTER_TOLERANCE: Duration = Duration::from_nanos(TICK_JITTER_TOLERANCE_NS);
 
-/// Whether the slots' period moves from `held` to `period`: by more than
-/// `held`/[`NATIVE_PERIOD_PRECISION_DIVISOR`], the hold the native period
-/// keeps, so readings of one display mode (which differ at the ppm level)
-/// and a link's measured tick spacing do not move it (F-650).
-#[inline]
-fn period_moved(held: Duration, period: Duration) -> bool {
-    period != held && {
-        let held = held.as_nanos();
-        period.as_nanos().abs_diff(held) > held / NATIVE_PERIOD_PRECISION_DIVISOR
-    }
-}
-
 /// Pointer receipts in one slot from which the pointer counts as faster than
 /// the refresh rate, so the next slot's frame late-latches at L(k). Reports
 /// that share the newest receipt (a pan's start and first update) count once.
@@ -536,10 +524,12 @@ pub struct FrameScheduler {
     /// while the link ran. A tick taken while it is stopped then moves the
     /// phase only.
     reading_since_tick: bool,
-    /// The slot grid moved since [`Self::take_grid_moved`] last read it: a
-    /// tick anchored the slots off the grid the old anchor extrapolated, or
-    /// a reading changed the slots' period (F-650).
-    grid_moved: bool,
+    /// A period reading or a display change came since the link last
+    /// ticked while it ran: the slots extrapolate a grid the display may
+    /// have left (another phase, or a display that reports no period), so
+    /// the next timed registration's frame restarts the link
+    /// ([`Self::display_changed`]).
+    unconfirmed: bool,
     idle_slots: u32,
     produced_since_tick: bool,
     produced: Option<ProducedSlot>,
@@ -578,7 +568,7 @@ impl FrameScheduler {
             link_active: true,
             ticking: false,
             reading_since_tick: false,
-            grid_moved: false,
+            unconfirmed: false,
             idle_slots: 0,
             produced_since_tick: false,
             produced: None,
@@ -664,6 +654,15 @@ impl FrameScheduler {
         if !free || due > now {
             return Decision::WaitUntil(due);
         }
+        // A timed registration's frame (a start or present deadline, all
+        // that is pending) leaves a stopped link stopped, unless the slots
+        // are unconfirmed: then it restarts it, so its ticks anchor the
+        // slots on the display's grid before the next deadline is solved on
+        // them (F-446, F-650). The frame keeps no slot busy, so the link
+        // stops after its idle slots.
+        if self.unconfirmed && !self.needs_link() {
+            self.activate_link();
+        }
         // Inside the tick grace window (or within the jitter tolerance of an
         // extrapolated boundary) the physical slot is already the next one:
         // label the frame by the vsync it can actually make.
@@ -739,57 +738,6 @@ impl FrameScheduler {
         self.config
     }
 
-    /// The lead for a timed wake after the refresh grid is dropped on the
-    /// scheduler's slots path (a switch from the pacer to a display that
-    /// reports no refresh period, an unpaced period change, or the slots
-    /// moving under an unpaced window; F-635, F-650).
-    ///
-    /// [`Self::step`] labels a frame produced at `now` into
-    /// `slot_at(now + TICK_JITTER_TOLERANCE)`. A timer armed
-    /// `TICK_JITTER_TOLERANCE + 1 ns` before a wake `at` that fires `δ`
-    /// late puts `now + TICK_JITTER_TOLERANCE = at - 1 ns + δ`, so on a free
-    /// slot:
-    /// - the frame's target is never before `at`, for any `δ ≥ 0` (no
-    ///   clean build);
-    /// - it is under `T + δ` after `at`. Only a timer with no lateness
-    ///   (`δ = 0`, the exact clock the tests step) lands strictly under `T`
-    ///   late, and exactly on `at` when `at` is a slot boundary; a real
-    ///   timer's `δ ≥ 1 ns` on such an `at` lands a whole `T` late.
-    ///
-    /// The frame starts `first_lead` before `at`, so it has
-    /// `P - at + first_lead` to make its refresh `P`; one that needs more
-    /// presents a refresh later (sampled for `P`). Only the scheduler's own
-    /// slot grid can start it at `L(k)` instead (F-446).
-    pub const fn first_lead() -> Duration {
-        Duration::from_nanos(TICK_JITTER_TOLERANCE_NS + 1)
-    }
-
-    /// Whether the slot grid moved since the last call, and clear it: a
-    /// tick anchored the slots more than T/1024 off the old period or more
-    /// than the jitter tolerance off the old grid's nearest boundary, or a
-    /// period reading moved the period by more than T/1024 (F-650). A host
-    /// that holds a copy of the grid (a core that rounds a timed wake to
-    /// the last frame's refresh grid) drops it then. Reads and clears one
-    /// flag: no clock read.
-    ///
-    /// Each tick or reading is compared with the anchor before it, not with
-    /// the copy a host holds, and within both tolerances the anchor follows
-    /// it unflagged. So a same-rate grid within the jitter tolerance of the
-    /// old one, or a period within T/1024 of it, is not a move: a copy then
-    /// trails or leads the slots by up to the tolerance, plus the period
-    /// difference times the periods a parked wake extrapolates it, and steps
-    /// under both tolerances add up. The tolerances are the labelling
-    /// tolerance and the native period's hold; tighter ones would flag a
-    /// link's own jitter and a display clock's ppm drift.
-    #[inline]
-    pub const fn take_grid_moved(&mut self) -> bool {
-        let moved = self.grid_moved;
-        if moved {
-            self.grid_moved = false;
-        }
-        moved
-    }
-
     /// The stage budgets for the native period and the configured m.
     pub const fn budgets(&self) -> StageBudgets {
         self.budgets
@@ -814,6 +762,15 @@ impl FrameScheduler {
         if flow == ControlFlow::Continue {
             self.activate_link();
         }
+    }
+
+    /// The window moved to another display or mode (one that reports no
+    /// period too): until the link ticks again the slots extrapolate the
+    /// old grid, so the next timed registration's frame restarts the link,
+    /// whose ticks anchor them on the new one (F-446, F-650). A period
+    /// reading does the same on its own.
+    pub const fn display_changed(&mut self) {
+        self.unconfirmed = true;
     }
 
     fn activate_link(&mut self) {
@@ -1286,18 +1243,15 @@ impl FrameScheduler {
     /// stale monitor) would flip both between ticks (DLH-c). On a link that
     /// has not ticked since it started, or that is stopped (idle or
     /// occluded), it is the only source, so it moves the slot grid (after
-    /// rebasing on the last produced slot) and the native period, and a
-    /// period more than T/1024 off the slots' marks the grid moved.
+    /// rebasing on the last produced slot) and the native period.
     fn on_period(&mut self, period: Duration) {
         if self.ticking {
             return;
         }
         self.reading_since_tick = true;
+        self.unconfirmed = true;
         let period = sanitize_period(period);
-        if let Some(anchor) = self.anchor
-            && anchor.0.period != period
-        {
-            self.grid_moved |= period_moved(anchor.0.period, period);
+        if self.anchor.is_some_and(|anchor| anchor.0.period != period) {
             self.rebase_anchor_on_produced();
         }
         self.set_anchor_period(period);
@@ -1336,14 +1290,11 @@ impl FrameScheduler {
         self.costs.reset(self.budgets.serial());
     }
 
-    /// The tick's slot index, and how far it lies from the nearest
-    /// boundary of the grid the anchor extrapolates, in nanoseconds (zero
-    /// with no anchor).
-    fn tick_index(&self, tick: &LinkTick) -> Option<(u64, u64)> {
+    fn tick_index(&self, tick: &LinkTick) -> Option<u64> {
         let Some(anchor) = self.anchor else {
-            return Some((0, 0));
+            return Some(0);
         };
-        let (mut index, off_grid) = anchor.index_of_tick(tick.timestamp)?;
+        let mut index = anchor.index_of_tick(tick.timestamp)?;
         if let Some(p) = self.produced
             && p.at + anchor.0.period / 2 < tick.timestamp
         {
@@ -1352,11 +1303,11 @@ impl FrameScheduler {
             // earlier one, whatever the rounding said.
             index = index.max(p.index + 1);
         }
-        Some((index, off_grid))
+        Some(index)
     }
 
     fn on_tick(&mut self, tick: LinkTick) {
-        let Some((index, off_grid)) = self.tick_index(&tick) else {
+        let Some(index) = self.tick_index(&tick) else {
             return;
         };
         if self.last_tick.is_some_and(|last| index <= last) {
@@ -1382,6 +1333,7 @@ impl FrameScheduler {
         self.ticking = running;
         if running {
             self.reading_since_tick = false;
+            self.unconfirmed = false;
         }
         let advanced = self.last_tick.map_or(1, |last| index - last);
         self.last_tick = Some(index);
@@ -1390,14 +1342,6 @@ impl FrameScheduler {
         } else {
             self.slot_period()
         };
-        // A tick on the grid the old anchor extrapolates (within the jitter
-        // tolerance, at a period within T/1024) leaves it where it was;
-        // `LinkTick::period` is the measured spacing, so an exact compare
-        // would mark every tick (F-650).
-        if let Some(old) = self.anchor {
-            self.grid_moved |=
-                off_grid > TICK_JITTER_TOLERANCE_NS || period_moved(old.0.period, period);
-        }
         self.anchor = Some(Anchor(Slot {
             index,
             begin: tick.timestamp,
@@ -1429,7 +1373,7 @@ mod tests {
 
     use super::{
         COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, PacedDue, PointerCadence,
-        SchedulerConfig, SchedulerEvent, TICK_JITTER_TOLERANCE, WaitCause,
+        SchedulerConfig, SchedulerEvent, TICK_GRACE_DIVISOR, TICK_JITTER_TOLERANCE, WaitCause,
     };
     use crate::activity::ActivityState;
     use crate::demand::{ControlFlow, FrameDemand, Lane};
@@ -2714,93 +2658,9 @@ mod tests {
         assert!(!s.has_pending());
     }
 
-    /// F-635, F-650: waking `FrameScheduler::first_lead()` before a target
-    /// `at` and firing `δ` late puts `now + TICK_JITTER_TOLERANCE =
-    /// at - 1 ns + δ`, so every phase across a slot (an exact slot boundary
-    /// and inside the jitter band included) produces a frame whose target is
-    /// never before `at` and under `T + δ` after it. With no lateness (the
-    /// exact clock these steps run on, not a real timer) it lands in
-    /// `[at, at + T)`, and on `at` itself when `at` is a slot boundary; any
-    /// lateness there lands it a whole `T` late.
-    #[test]
-    fn first_lead_lands_every_phase_in_the_first_slot_at_or_after_at() {
-        let lead = FrameScheduler::first_lead();
-        let offsets = [
-            Duration::ZERO,
-            Duration::from_nanos(1),
-            Duration::from_micros(100),
-            TICK_JITTER_TOLERANCE - Duration::from_nanos(1),
-            TICK_JITTER_TOLERANCE,
-            TICK_JITTER_TOLERANCE + Duration::from_nanos(1),
-            T / 2,
-            T - TICK_JITTER_TOLERANCE - Duration::from_nanos(1),
-            T - TICK_JITTER_TOLERANCE,
-            T - Duration::from_micros(100),
-            T - Duration::from_nanos(1),
-        ];
-        let latenesses = [
-            Duration::ZERO,
-            Duration::from_nanos(1),
-            Duration::from_micros(50),
-            Duration::from_millis(1),
-        ];
-        for offset in offsets {
-            for late in latenesses {
-                let mut s = scheduler();
-                let v0 = Instant::now();
-                let Decision::Produce(_) = s.step(v0) else {
-                    panic!("initial frame");
-                };
-                s.observe(SchedulerEvent::Completed { published: Some(1) });
-                // Anchor on a tick, then stop the link via idle ticks.
-                for k in 1..=3_u32 {
-                    s.observe(tick(v0 + T * k));
-                }
-                assert!(!s.wants_link(), "link stopped");
-
-                let at = v0 + T * 20 + offset;
-                let wake = at - lead;
-                s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(wake)));
-                assert_eq!(s.step(v0 + T * 4), Decision::WaitUntil(wake));
-
-                // The timer fires `late` after the deadline: `next_wake` turns
-                // `Continue` (or `WaitUntil(wake)` is due), and `step`
-                // produces on `slot_at(wake + late + jitter)`.
-                let Decision::Produce(produce) = s.step(wake + late) else {
-                    panic!("offset {offset:?}, late {late:?}: expected Produce at wake");
-                };
-                let target = produce.info.target;
-                assert!(
-                    target >= at,
-                    "offset {offset:?}, late {late:?}: target {target:?} before wake {at:?} \
-                     (clean build)"
-                );
-                assert!(
-                    target - at < T + late,
-                    "offset {offset:?}, late {late:?}: late by {:?}, not under T + late",
-                    target - at
-                );
-                // The exact clock's property, not a real timer's.
-                if late.is_zero() && offset.is_zero() {
-                    assert_eq!(
-                        target, at,
-                        "an exact slot boundary lands with zero lateness"
-                    );
-                }
-                if !late.is_zero() && offset.is_zero() {
-                    assert_eq!(
-                        target,
-                        at + T,
-                        "any lateness on a boundary lands a slot late"
-                    );
-                }
-            }
-        }
-    }
-
     /// F-650: a scheduler whose initial frame went out on a tick at `v`
     /// and whose link then stopped after its idle slots (ticks at `v + T`
-    /// to `v + 3T`), with the grid flag read.
+    /// to `v + 3T`).
     fn stopped(v: Instant) -> FrameScheduler {
         let mut s = scheduler();
         s.observe(tick(v));
@@ -2810,91 +2670,162 @@ mod tests {
             s.observe(tick(v + T * k));
         }
         assert!(!s.wants_link(), "link stopped");
-        s.take_grid_moved();
         s
     }
 
-    /// F-650: a tick on the grid the old anchor extrapolates leaves it,
-    /// also with jitter within the tolerance and a measured spacing within
-    /// T/1024; one off it by more than the tolerance, or at a period more
-    /// than T/1024 off, moves it, once until read. The first anchor moves
-    /// nothing.
+    /// Where a scheduler parked on a present deadline `present` waits at
+    /// `now` (on a copy), checked to be the start of the first slot whose
+    /// target is at or after `present`, `delay` past a boundary of the grid
+    /// from `origin` at `period`.
+    fn parked_start(
+        s: &FrameScheduler,
+        now: Instant,
+        present: Instant,
+        (origin, period, delay): (Instant, Duration, Duration),
+    ) -> Instant {
+        let Decision::WaitUntil(due) = s.clone().step(now) else {
+            panic!("parked");
+        };
+        let begin = due - delay;
+        let off = (begin - origin).as_nanos() % period.as_nanos();
+        assert_eq!(off, 0, "on the grid from {origin:?} at {period:?}");
+        assert!(begin + period >= present, "its target is at or after it");
+        assert!(begin < present, "the first such slot");
+        due
+    }
+
+    /// F-446, replacing F-650's grid flag (the core held a copy of the slots
+    /// and dropped it when they moved): a present deadline's start is solved
+    /// on the slots the newest tick or reading anchors, so a parked wake
+    /// follows every move at once. On a stopped link: a tick on the grid,
+    /// with jitter, at another phase and at another rate each put it on
+    /// that tick's grid; a stale or duplicate tick moves nothing; a period
+    /// reading moves it onto the new period. While the link ticks a reading
+    /// moves nothing, and the next tick, carrying the new period, does.
     #[test]
-    fn a_tick_moves_the_grid_only_off_the_old_one() {
-        let mut s = scheduler();
+    fn a_present_deadlines_start_follows_the_slots_the_ticks_anchor() {
         let v = Instant::now();
         let us = Duration::from_micros;
-        s.observe(tick(v));
-        assert!(!s.take_grid_moved(), "the first anchor");
-        s.observe(tick(v + T));
-        assert!(!s.take_grid_moved(), "on the grid");
-        s.observe(tick(v + T * 2 + us(200)));
-        assert!(!s.take_grid_moved(), "jitter within the tolerance");
-        s.observe(tick_at(v + T * 3 + us(200), T + T / 2048));
-        assert!(!s.take_grid_moved(), "a spacing within T/1024");
-        s.observe(tick(v + T * 4 + us(500)));
-        assert!(
-            s.take_grid_moved(),
-            "a phase off by more than the tolerance"
-        );
-        assert!(!s.take_grid_moved(), "read once");
-        s.observe(tick_at(v + T * 5 + us(500), T + T / 512));
-        assert!(s.take_grid_moved(), "a period off by more than T/1024");
-        // Stale and duplicate ticks are ignored, and move nothing.
-        s.observe(tick(v + T));
-        s.observe(tick(v + T * 5 + us(500)));
-        assert!(!s.take_grid_moved(), "stale and duplicate ticks");
-    }
-
-    /// F-650: a stopped link restarted on another display that
-    /// reports no period: its first tick, many slots out, at the old rate
-    /// but another phase moves the grid; at the old phase it does not; at
-    /// another rate it does.
-    #[test]
-    fn a_restarted_links_tick_off_the_extrapolated_grid_moves_it() {
-        let v = Instant::now();
+        let stopped_delay = TICK_JITTER_TOLERANCE;
         let mut s = stopped(v);
-        s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
-        assert!(s.wants_link(), "restarted");
-        s.observe(tick(v + T * 600));
-        assert!(!s.take_grid_moved(), "the old phase, 600 slots out");
-
-        let mut s = stopped(v);
-        s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
-        s.observe(tick(v + T * 600 + Duration::from_millis(3)));
-        assert!(s.take_grid_moved(), "another phase");
-
-        let mut s = stopped(v);
-        s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+        let present = v + T * 600 + T * 3 / 10;
+        s.observe(SchedulerEvent::Registrations(ControlFlow::PresentAt(
+            present,
+        )));
+        let mut now = v + T * 3;
+        let first = parked_start(&s, now, present, (v, T, stopped_delay));
+        assert_eq!(first, v + T * 600 + stopped_delay, "the old grid");
+        let mut last = first;
         let seventy_five = Duration::from_nanos(13_333_333);
-        s.observe(tick_at(v + T * 600, seventy_five));
-        assert!(s.take_grid_moved(), "another rate");
-    }
+        for (name, at, period, moved) in [
+            ("on the grid", v + T * 4, T, false),
+            ("jitter", v + T * 5 + us(200), T, true),
+            ("another phase", v + T * 6 + us(3_200), T, true),
+            ("another rate", v + T * 7 + us(3_200), seventy_five, true),
+        ] {
+            s.observe(tick_at(at, period));
+            now = at;
+            let due = parked_start(&s, now, present, (at, period, stopped_delay));
+            assert_eq!(due != last, moved, "{name}");
+            last = due;
+        }
+        s.observe(tick(v + T * 5));
+        s.observe(tick_at(v + T * 7 + us(3_200), seventy_five));
+        assert_eq!(
+            s.clone().step(now),
+            Decision::WaitUntil(last),
+            "stale, duplicate"
+        );
+        let sixty = Duration::from_nanos(16_666_667);
+        s.observe(SchedulerEvent::Period(sixty));
+        let Decision::WaitUntil(due) = s.clone().step(now) else {
+            panic!("parked");
+        };
+        assert_ne!(due, last, "a reading on a stopped link");
+        let begin = due - stopped_delay;
+        assert!(
+            begin < present && begin + sixty >= present,
+            "on the 60 Hz slots"
+        );
 
-    /// F-650: a host's reading moves the grid of a stopped link when
-    /// it moves the period by more than T/1024. While the link ticks it is
-    /// ignored and moves nothing, and the next tick, carrying the new
-    /// period, moves the grid.
-    #[test]
-    fn a_period_reading_moves_the_grid_beyond_t_over_1024() {
-        let v = Instant::now();
-        let mut s = stopped(v);
-        s.observe(SchedulerEvent::Period(T + T / 2048));
-        assert!(!s.take_grid_moved(), "within T/1024");
-        s.observe(SchedulerEvent::Period(T * 2));
-        assert!(s.take_grid_moved(), "another period");
-
+        // While the link ticks (its idle slots after a frame), a reading
+        // waits for the tick that carries it.
         let mut s = scheduler();
         s.observe(tick(v));
         produce(s.step(v));
         s.observe(SchedulerEvent::Completed { published: Some(1) });
         s.observe(tick(v + T));
         assert!(s.wants_link(), "the link still ticks its idle slots");
-        s.take_grid_moved();
+        let present = v + T * 40 + T * 3 / 10;
+        s.observe(SchedulerEvent::Registrations(ControlFlow::PresentAt(
+            present,
+        )));
+        let ticking = (v, T, T / TICK_GRACE_DIVISOR);
+        let before = parked_start(&s, v + T, present, ticking);
         s.observe(SchedulerEvent::Period(T * 2));
-        assert!(!s.take_grid_moved(), "ignored while the link ticks");
+        assert_eq!(
+            parked_start(&s, v + T, present, ticking),
+            before,
+            "ignored while the link ticks"
+        );
         s.observe(tick_at(v + T * 2, T * 2));
-        assert!(s.take_grid_moved(), "the next tick carries it");
+        let carried = (v + T * 2, T * 2, T * 2 / TICK_GRACE_DIVISOR);
+        let after = parked_start(&s, v + T * 2, present, carried);
+        assert_ne!(after, before, "the next tick carries it");
+    }
+
+    /// F-446 with F-650: after a display change or a period reading on a
+    /// stopped link, a timed registration's frame on the slots restarts the
+    /// link, so its ticks anchor the slots on the display's grid before the
+    /// next deadline is solved on them; the link then stops after its idle
+    /// slots, and the next timed frame, the grid confirmed by a running
+    /// tick, leaves it stopped. Without a change none restarts it
+    /// (`parked_deadline_frames_do_not_extend_the_links_idle_lifetime`).
+    #[test]
+    fn a_timed_frame_after_a_display_change_restarts_the_link_once() {
+        let v = Instant::now();
+        for (name, flow) in [
+            ("start", ControlFlow::WaitUntil(v + T * 20)),
+            ("present", ControlFlow::PresentAt(v + T * 20)),
+        ] {
+            for change in ["display", "reading", "none"] {
+                let mut s = stopped(v);
+                match change {
+                    "display" => s.display_changed(),
+                    "reading" => s.observe(SchedulerEvent::Period(T * 2)),
+                    _ => {}
+                }
+                s.observe(SchedulerEvent::Registrations(flow));
+                let Decision::WaitUntil(due) = s.step(v + T * 3) else {
+                    panic!("{name}, {change}: parked");
+                };
+                assert!(!s.wants_link(), "{name}, {change}: stopped while parked");
+                produce(s.step(due));
+                assert_eq!(
+                    s.wants_link(),
+                    change != "none",
+                    "{name}, {change}: the fire restarts it after a change"
+                );
+                s.observe(SchedulerEvent::Completed { published: Some(1) });
+                if change == "none" {
+                    continue;
+                }
+                let period = s.slot_period();
+                let mut at = due;
+                for _ in 0..3 {
+                    at += period;
+                    s.observe(tick_at(at, period));
+                }
+                assert!(
+                    !s.wants_link(),
+                    "{name}, {change}: stopped after its idle slots"
+                );
+                let next = at + period * 10;
+                s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(next)));
+                produce(s.step(next));
+                assert!(!s.wants_link(), "{name}, {change}: confirmed, left stopped");
+            }
+        }
     }
 
     /// A pacer's plan for a frame started at `now`: two refreshes on, called

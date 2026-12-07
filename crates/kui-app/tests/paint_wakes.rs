@@ -444,15 +444,16 @@ fn rate_change(
 /// from 120 to 165 Hz, the window moving from the panel to the DELL (165
 /// Hz, fixed: `DisplayChanged`, as the runner reports a move), and a fixed
 /// display (depth 1) rising from 75 to 165 Hz. The window loop's `follow`
-/// clears the pacer's grid at the change and tells the core the lead of
-/// the pacer's first frame there ([`UiCore::grid_reset`]).
+/// clears the pacer's grid at the change, and the loop solves the parked
+/// present deadline again on the pacer's first plan there (F-446; F-629
+/// told the core that plan's lead instead).
 ///
-/// The change's own iteration re-arms the deadline once, at the wake less
-/// that lead, rounded to no grid (none is known on the new display until
-/// a frame there). The pacer, its grid cleared, plans that frame at its
-/// start plus the same lead, so the wake fires in one build, in the frame
-/// sampling the wake itself: 0 ns late at every phase, on a drop and on
-/// a rise, with no clean build first. That frame anchors the pacer's grid
+/// The change's own iteration re-arms the deadline once, at that plan's
+/// start, with no grid (none is known on the new display until a frame
+/// there). The pacer, its grid cleared, plans that frame to sample the
+/// wake, so it fires in one build, in the frame sampling the wake itself:
+/// 0 ns late at every phase, on a drop and on a rise, with no clean build
+/// first. That frame anchors the pacer's grid
 /// at its target, off the display's vsyncs (the fire samples anywhere in
 /// the new period); once a reading teaches the pacer the display's grid,
 /// an every-frame waker samples on it.
@@ -548,15 +549,26 @@ fn a_paced_wake_across_a_refresh_change_fires_once_at_or_after_it() {
     }
 }
 
-/// F-629: a change landing with the wake already inside the new lead (the
-/// old deadline still ahead, `ahead` before the wake) builds the wake's
-/// frame in the change's own wake, aimed a new lead out: at or after the
-/// wake, in one build, under a new period late. Before F-629 the window
-/// stayed parked to its old deadline and fired a new lead past it.
+/// F-629, on the glass clock (F-449) and the present deadline (F-446): a
+/// change landing `ahead` before the start the window parked on (the frame
+/// that shows the wake starts its glass offset and its lead before it) is
+/// solved again at once: the change's own wake builds the wake's frame
+/// where the new display's first plan starts it by then, else re-arms ahead
+/// of now. Either way one build, at or after the wake, under a new period
+/// late; where the new lead reaches the wake, its frame samples the wake
+/// itself (glass error 0), at some `ahead` on each rate (on the rise at
+/// every one). Before F-629 the window stayed parked to its old deadline
+/// and fired a new lead past it; before F-446 r2 a wake the new lead could
+/// not reach waited a whole new period, for the lattice through its own
+/// glass (its frame landed a period late).
 #[test]
-fn a_paced_wake_inside_the_new_lead_fires_in_the_changes_own_wake() {
+fn a_paced_wake_inside_the_new_lead_is_solved_again_at_the_change() {
     let env = Env::PANEL.paced(RefreshKind::Adaptive, GPU, 2);
-    for (name, to) in [("120 -> 75 Hz", HZ_75), ("120 -> 165 Hz", HZ_165)] {
+    for (name, to, all_exact) in [
+        ("120 -> 75 Hz", HZ_75, false),
+        ("120 -> 165 Hz", HZ_165, true),
+    ] {
+        let mut exact = 0;
         for ahead in [MS, 3 * MS, 5 * MS] {
             let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
             let node = nodes[0];
@@ -569,12 +581,11 @@ fn a_paced_wake_inside_the_new_lead_fires_in_the_changes_own_wake() {
                 panic!("{name}: the waker asked");
             };
             harness.steps(12);
-            let now = harness.now();
-            let until = now + (at - FrameInstant::from_input(now)) - ahead;
+            let start = harness.armed().expect("parked on its wake");
             assert_eq!(
-                harness.wake_once(until),
+                harness.wake_once(start - ahead),
                 None,
-                "{name}, {ahead:?}: parked to {ahead:?} before the wake"
+                "{name}, {ahead:?}: parked to {ahead:?} before its start"
             );
             let (paints_before, builds) = (paints(&harness, node), harness.core().builds());
             harness.change_period(to);
@@ -582,11 +593,12 @@ fn a_paced_wake_inside_the_new_lead_fires_in_the_changes_own_wake() {
                 harness.wake_once(harness.now()).is_some(),
                 "{name}: the change"
             );
-            assert_eq!(
-                paints(&harness, node),
-                paints_before + 1,
-                "{name}, {ahead:?}: fired in the change's own wake"
-            );
+            if paints(&harness, node) == paints_before {
+                assert!(
+                    harness.armed().is_some_and(|armed| armed > harness.now()),
+                    "{name}, {ahead:?}: re-armed ahead of now"
+                );
+            }
             harness.steps(60);
             assert_eq!(paints(&harness, node), paints_before + 1, "{name}: once");
             assert_eq!(harness.core().builds(), builds + 1, "{name}: one build");
@@ -596,6 +608,11 @@ fn a_paced_wake_inside_the_new_lead_fires_in_the_changes_own_wake() {
                 fired - at < to,
                 "{name}, {ahead:?}: under a new period late"
             );
+            exact += usize::from(fired == at);
+        }
+        assert!(exact > 0, "{name}: no frame sampled its wake itself");
+        if all_exact {
+            assert_eq!(exact, 3, "{name}: every frame samples its wake");
         }
     }
 }
@@ -603,8 +620,8 @@ fn a_paced_wake_inside_the_new_lead_fires_in_the_changes_own_wake() {
 /// F-629: a rate change while the window is parked on nothing (no wake,
 /// no animation: its link stopped, no deadline armed) arms nothing and
 /// builds nothing, on a drop and on a rise; a duplicate of the change (the
-/// same rate again) neither. The core is told the new lead all the same,
-/// for a wake a later frame may ask.
+/// same rate again) neither. A wake a later frame asks is solved on the
+/// new rate then (F-446: the core keeps no copy of it).
 #[test]
 fn a_paced_rate_change_with_nothing_parked_arms_and_builds_nothing() {
     for (name, to) in [("120 -> 75 Hz", HZ_75), ("120 -> 165 Hz", HZ_165)] {
@@ -818,7 +835,7 @@ fn a_paced_wake_switching_to_a_periodless_display_fires_once_under_one_slot() {
     }
 
     // Exact slot boundary and inside the 250 us jitter band: even when `at`
-    // lands right on a slot boundary or 100 us before it, `first_lead()`
+    // lands right on a slot boundary or 100 us before it, the slots' solve
     // keeps lateness strictly under one slot with zero clean builds.
     let env = Env::PANEL.with_period(HZ_120).paced(adaptive, GPU, 2);
     for (label, by) in [
@@ -905,23 +922,20 @@ fn a_periodless_wake_switching_to_a_paced_display_fires_once_at_zero_lateness() 
     }
 }
 
-/// F-635: switching to a period-less display when the parked wake is already
-/// close — inside `FrameScheduler::first_lead()` (100 us) fires in the
-/// change's own wake with one build and zero clean builds; just outside it
-/// (1, 3, 5 ms) re-arms to `at - first_lead()` and still fires once with
-/// zero clean builds and under one slot late.
+/// F-635, on the glass clock (F-449) and the present deadline (F-446):
+/// switching to a period-less display `ahead` before the start the window
+/// parked on (on the panel, two refreshes and its lead before the wake)
+/// solves the wake again on the scheduler's slots: their frame for it, the
+/// first slot whose target is at or after the wake, starts later than the
+/// paced one, so the loop re-arms ahead of now and fires there once, with
+/// one build and no clean build, under one slot late.
 #[test]
 fn a_paced_wake_near_switch_to_periodless_fires_once_without_clean_build() {
     let env = Env::PANEL
         .with_period(HZ_120)
         .paced(RefreshKind::Adaptive, GPU, 2);
     let max = env.max_drawable_px;
-    for (ahead, immediate) in [
-        (Duration::from_micros(100), true),
-        (MS, false),
-        (3 * MS, false),
-        (5 * MS, false),
-    ] {
+    for ahead in [Duration::from_micros(100), MS, 3 * MS, 5 * MS] {
         let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
         let node = nodes[0];
         set_ask(&mut harness, node, Ask::After(S), true);
@@ -933,12 +947,11 @@ fn a_paced_wake_near_switch_to_periodless_fires_once_without_clean_build() {
             panic!("{ahead:?}: the waker asked");
         };
         harness.steps(12);
-        let now = harness.now();
-        let until = now + (at - FrameInstant::from_input(now)) - ahead;
+        let start = harness.armed().expect("parked on its wake");
         assert_eq!(
-            harness.wake_once(until),
+            harness.wake_once(start - ahead),
             None,
-            "{ahead:?}: parked to {ahead:?} before the wake"
+            "{ahead:?}: parked to {ahead:?} before its start"
         );
         let (paints_before, builds, clean) = (
             paints(&harness, node),
@@ -950,19 +963,15 @@ fn a_paced_wake_near_switch_to_periodless_fires_once_without_clean_build() {
             harness.wake_once(harness.now()).is_some(),
             "{ahead:?}: the switch"
         );
-        if immediate {
-            assert_eq!(
-                paints(&harness, node),
-                paints_before + 1,
-                "{ahead:?}: inside first_lead, fired in the switch's own wake"
-            );
-        } else {
-            assert_eq!(
-                paints(&harness, node),
-                paints_before,
-                "{ahead:?}: outside first_lead, waited for the re-armed deadline"
-            );
-        }
+        assert_eq!(
+            paints(&harness, node),
+            paints_before,
+            "{ahead:?}: waited for the re-armed deadline"
+        );
+        assert!(
+            harness.armed().is_some_and(|armed| armed > harness.now()),
+            "{ahead:?}: re-armed ahead of now"
+        );
         harness.steps(60);
         assert_eq!(paints(&harness, node), paints_before + 1, "{ahead:?}: once");
         assert_eq!(
@@ -975,13 +984,11 @@ fn a_paced_wake_near_switch_to_periodless_fires_once_without_clean_build() {
         );
         let fired = *samples(&harness, node).last().expect("a Paint");
         assert!(fired >= at, "{ahead:?}: at or after its wake");
-        if !immediate {
-            assert!(
-                fired - at < HZ_120,
-                "{ahead:?}: {:?} late, not under {HZ_120:?}",
-                fired - at
-            );
-        }
+        assert!(
+            fired - at < HZ_120,
+            "{ahead:?}: {:?} late, not under {HZ_120:?}",
+            fired - at
+        );
     }
 }
 
@@ -1027,8 +1034,9 @@ fn a_periodless_switch_with_nothing_parked_arms_and_builds_nothing() {
 /// F-650: an unpaced window (the scheduler's slots) parked on a wake about
 /// a second out sees its display's rate change one refresh after its last
 /// frame, while its link still runs its idle slots. The scheduler ignores
-/// the reading then (DLH-c) and takes the new grid from the next tick,
-/// which tells the core ([`UiCore::grid_reset`]). Dropping to 75 Hz and
+/// the reading then (DLH-c) and takes the new grid from the next tick, on
+/// which the loop solves the parked present deadline again (F-446; F-650
+/// told the core to drop its copy of the grid). Dropping to 75 Hz and
 /// rising to 165 Hz, at wake phases 1 ms apart over 67 ms (the 66.67 ms in
 /// which the 120 Hz and the 75 Hz grids repeat together), the wake fires
 /// once, in one build, with no clean build, under one new refresh late.
@@ -1258,80 +1266,61 @@ fn a_periodless_display_hiding_a_new_grid_fires_the_next_wake_on_it() {
     );
 }
 
-/// F-650: each build takes 2 ms before its present call (u + r). A
-/// paced window parked on a wake about a second out moves to a display
-/// that reports no period (the same physical grid; its drawables reach the
-/// glass at the first vsync after their present call), and the waker asks
-/// again a second after each fire. The first fire starts
-/// [`kui_frame::FrameScheduler::first_lead`] before its wake, so where its
-/// refresh comes under 1.75 ms after the wake it reaches the glass a
-/// refresh late (sampled for its refresh: F-446 moves that start onto the
-/// slots' L(k)). Its build then stores the slot's planned lead, so the
-/// second fire starts at L(k) and makes its refresh: at 14 first-wake
-/// phases 1 ms apart, every second fire's glass reading is under one
-/// refresh after its wake, in one build with no clean build. Each second
-/// wake lies a second after a fire's sample, so 40 ns past a vsync: one
-/// phase, which is enough, since the second fire starts its slot's lead
-/// before the refresh at or after its wake wherever the wake lies, and the
-/// 14 first fires store 14 leads.
+/// F-650, with the present deadline (F-446): each build takes 2 ms before
+/// its present call (u + r). A paced window parked on a wake about a second
+/// out moves to a display that reports no period (the same physical grid;
+/// its drawables reach the glass at the first vsync after their present
+/// call), and the waker asks again a second after each fire. The slots
+/// solve each wake to the start of the first slot whose target is at or
+/// after it, so every fire, the first after the switch too, starts its
+/// slot's lead before its refresh and makes it: at 14 first-wake phases
+/// 1 ms apart, each fire's glass reading is under one refresh after its
+/// wake, in one build with no clean build.
 ///
-/// Before F-650 (ada06de7d) the first fire's lead, its target less its
-/// start, stuck for later timed wakes, so the second fire started as late
-/// and missed its refresh at the same phases (its glass two refreshes
-/// after its wake, less 40 ns).
+/// Before F-446 the first fire after the switch started only
+/// `FrameScheduler::first_lead` (250 us) before its wake, so where its
+/// refresh came under 1.75 ms after the wake it reached the glass a refresh
+/// late; F-650 then kept the slot's planned lead for the second. Before
+/// F-650 (ada06de7d) the first fire's lead stuck for later timed wakes too.
+/// The positive control: a build of over a refresh misses at every fire.
 #[test]
-fn a_slots_wake_after_a_grid_reset_makes_its_refresh_from_the_second_fire() {
-    let cost = 2 * MS;
+fn a_slots_wake_after_a_switch_makes_its_refresh_from_the_first_fire() {
     let env = Env::PANEL
         .with_period(HZ_120)
         .paced(RefreshKind::Adaptive, GPU, 2);
-    let mut first_missed = 0;
-    for k in 0..14_u32 {
-        let label = format!("+{k} ms");
-        let wake = S + k * MS;
-        let (mut harness, node, at) = parked_twice(&label, env, Ask::AfterThenEvery(wake, S), wake);
-        let max = harness.env().max_drawable_px;
-        harness.change_display(PERIODLESS, max);
-        harness.set_glass_depth(0);
-        harness.charge_builds(cost);
-        let first = fire(&label, &mut harness, node, at, 2 * S, true);
-        assert_eq!(
-            (first.builds, first.clean),
-            (1, 0),
-            "{label}: the first fire, one build, zero clean: {first:?}"
-        );
-        let glass = FrameInstant::from_input(harness.last_glass().expect("presented"));
-        let first_glass = glass - at;
-        assert!(
-            first_glass < 2 * HZ_120,
-            "{label}: the first fire's glass under two refreshes late: {first_glass:?}"
-        );
-        if first_glass >= HZ_120 {
-            first_missed += 1;
+    for (cost, phases, makes) in [(2 * MS, 14_u32, true), (HZ_120 + MS, 2, false)] {
+        for k in 0..phases {
+            let label = format!("{cost:?}, +{k} ms");
+            let wake = S + k * MS;
+            let (mut harness, node, at) =
+                parked_twice(&label, env, Ask::AfterThenEvery(wake, S), wake);
+            let max = harness.env().max_drawable_px;
+            harness.change_display(PERIODLESS, max);
+            harness.set_glass_depth(0);
+            harness.charge_builds(cost);
+            let mut next = at;
+            for fire_no in ["first", "second"] {
+                let fired = fire(&label, &mut harness, node, next, 2 * S, true);
+                assert_eq!(
+                    (fired.builds, fired.clean),
+                    (1, 0),
+                    "{label}: the {fire_no} fire, one build, zero clean: {fired:?}"
+                );
+                let glass = FrameInstant::from_input(harness.last_glass().expect("presented"));
+                assert!(
+                    glass >= next,
+                    "{label}: the {fire_no} fire on the glass after its wake"
+                );
+                assert_eq!(
+                    glass - next < HZ_120,
+                    makes,
+                    "{label}: the {fire_no} fire's glass {:?} after its wake",
+                    glass - next
+                );
+                next = fired.sampled + S;
+            }
         }
-        let next = first.sampled + S;
-        let second = fire(&label, &mut harness, node, next, 2 * S, true);
-        assert_eq!(
-            (second.builds, second.clean),
-            (1, 0),
-            "{label}: the second fire, one build, zero clean: {second:?}"
-        );
-        let glass = FrameInstant::from_input(harness.last_glass().expect("presented"));
-        println!(
-            "{label}: the first fire's glass {first_glass:?} after its wake, the second's {:?}",
-            glass - next
-        );
-        assert!(
-            glass >= next && glass - next < HZ_120,
-            "{label}: the second fire reaches the glass under one refresh late: {:?}",
-            glass - next
-        );
     }
-    // The positive control: the knob makes the first fire miss somewhere.
-    assert!(
-        first_missed > 0,
-        "the build cost made no first fire miss its refresh"
-    );
 }
 
 /// Refreshes a paced window takes to settle: its pacer skips a refresh

@@ -1412,34 +1412,6 @@ impl Pacer {
         display.drawables()
     }
 
-    /// The lead of the first frame planned since [`Self::follow`] reset the
-    /// grid, from its start to its target: a frame deciding at `t` with
-    /// `work_ns` of work aims at `t + work_ns + m` exactly, since the grid
-    /// has no anchor yet (that plan anchors it at its own target) and m is
-    /// the call lead its plan takes (rule 5), here with no G-time
-    /// predicted. Returns `work_ns + m`, at least 0.
-    ///
-    /// `None` with no display or no period, and once a frame was planned
-    /// since the follow, or a G-time predicted: the next plan then rounds
-    /// on a grid or plans from the prediction, and this is not its lead.
-    /// The host gives it to its core when it follows a new display, rate or
-    /// kind, so a wake parked on the old grid is aimed at the first frame
-    /// on the new one (F-629). Moves nothing: with no G-time predicted the
-    /// reserve's schedule writes nothing.
-    pub fn first_lead_ns(&mut self, work_ns: u64) -> Option<u64> {
-        let fresh = self.plan.is_none()
-            && self.last_target_ns.is_none()
-            && self.gpu_predicted.is_none()
-            && self.display.is_some_and(|display| display.period_ns > 0);
-        if !fresh {
-            return None;
-        }
-        // `plan_at`'s first plan: with no previous target it is not after
-        // idle, so the lead is planned warm.
-        let (m, _) = self.lead(false);
-        Some(add_signed(work_ns, m))
-    }
-
     /// What to do at `now_ns`, for a frame whose work from its start to
     /// its present call takes `work_ns` (the host's estimate).
     pub fn decide(&mut self, now_ns: u64, work_ns: u64) -> PaceDecision {
@@ -1913,7 +1885,9 @@ impl Pacer {
     /// frame), `first_ns` is the clock's own time and moves with it: the
     /// targets are then those a period apart through the deadline's own
     /// (the deadline less the offset wanted), which stay put as a wait
-    /// passes, so the target a wait parks on is the one it wakes to.
+    /// passes, so the target a wait parks on is the one it wakes to. A
+    /// deadline whose own target is behind `first_ns` takes `first_ns`
+    /// itself: nothing is left to wait for.
     fn present_target(&self, first_ns: u64, present_ns: u64) -> u64 {
         let floor = self.window.floor();
         let period = self.grid.period_ns().max(1);
@@ -1940,7 +1914,11 @@ impl Pacer {
             let lowest = own - (own - low) / period * period;
             if reaches(lowest) { lowest } else { own }
         } else {
-            own.saturating_add((low - own).div_ceil(period).saturating_mul(period))
+            // The deadline's own target is behind the first the work can
+            // make: that first one, as plain demand starts it, with no wait
+            // for the deadline's lattice (F-629: a change that lands inside
+            // the new lead builds in its own wake).
+            low
         };
         while target_ns >= low.saturating_add(period) && reaches(target_ns - period) {
             target_ns -= period;
@@ -5363,34 +5341,53 @@ mod tests {
         }
     }
 
-    /// F-629: after a follow, [`Pacer::first_lead_ns`] is the first plan's
-    /// own lead: a frame deciding at once aims exactly that far ahead, the
-    /// work plus the new key's ceiling (the follow restarts its learning),
-    /// or plus a fixed-lead arm's m, on every plan. A pacer with a history
-    /// (a last target, unread frames, G-times predicted) gives it as a
-    /// fresh one does. Once a frame is planned it is `None`, until the next
-    /// follow; with no display it is `None`.
+    /// F-446, replacing F-629's first lead (the core's copy of it): after a
+    /// follow, a present deadline parked across it is solved on the pacer's
+    /// first plan there. Its start, decided for the deadline, starts the
+    /// frame that samples the deadline itself (no grid is known yet, so the
+    /// plan aims at its own glass), from a pacer with a history (a last
+    /// target, unread frames, G-times predicted) as from a fresh one, on
+    /// each of the three plans and with a fixed-lead arm. A deadline the
+    /// work cannot reach from now starts what plain demand starts: the first
+    /// plan, at once or at its start.
     #[test]
-    fn the_first_lead_after_a_follow_is_the_first_plans_own() {
-        let first = |pacer: &mut Pacer, display: PaceDisplay, now: u64| {
+    fn a_present_deadline_after_a_follow_starts_the_frame_that_samples_it() {
+        let check = |pacer: &mut Pacer, display: PaceDisplay, now: u64, name: &str| {
             pacer.follow(display);
-            // A copy that is never asked: the ask moves nothing.
-            let mut unasked = pacer.clone();
-            let lead = pacer.first_lead_ns(WORK).expect("fresh after a follow");
-            let PaceDecision::Start(start) = pacer.decide(now, WORK) else {
-                panic!("{display:?}: the first frame starts at once")
+            let deadline = now + 400 * MS + 1_234;
+            let start = pacer
+                .present_start(now, WORK, deadline)
+                .expect("a display with a period");
+            assert!(start > now, "{name} on {display:?}: parked");
+            let PaceDecision::Start(frame) = pacer.decide_for(start, WORK, Some(deadline)) else {
+                panic!("{name} on {display:?}: the frame starts at its start")
             };
-            assert_eq!(start.target_ns - now, lead, "{display:?}: its own lead");
             assert_eq!(
-                unasked.decide(now, WORK),
-                PaceDecision::Start(start),
-                "{display:?}: the same plan as a pacer never asked"
+                frame.glass_ns, deadline,
+                "{name} on {display:?}: samples it"
             );
-            assert_eq!(pacer.first_lead_ns(WORK), None, "a frame was planned");
-            lead
+            let mut late = pacer.clone();
+            late.follow(PaceDisplay { id: 99, ..display });
+            let under = late
+                .present_start(now, WORK, now + 1)
+                .expect("a display with a period");
+            match late.clone().decide_for(now, WORK, None) {
+                PaceDecision::WaitUntil(first) => assert_eq!(
+                    under, first,
+                    "{name} on {display:?}: a deadline under the work waits for the first plan"
+                ),
+                PaceDecision::Start(_) => assert!(
+                    under <= now,
+                    "{name} on {display:?}: a deadline under the work starts at once"
+                ),
+                other => panic!("{name} on {display:?}: {other:?}"),
+            }
         };
-        let ceiling = |display: PaceDisplay| WORK + display.period_ns * 3 / 4;
-        assert_eq!(Pacer::new().first_lead_ns(WORK), None, "no display");
+        assert_eq!(
+            Pacer::new().present_start(BASE, WORK, BASE + MS),
+            None,
+            "no display"
+        );
         for (name, plan) in [
             ("call", PacePlan::Call),
             ("gpu end", PacePlan::GpuEnd),
@@ -5399,22 +5396,16 @@ mod tests {
             let mut sim = Sim::gpu_end(DELL, 1, 250 * US as i64, 0, 2 * MS);
             sim.pacer.set_plan(plan);
             sim.run(200);
-            assert_eq!(sim.pacer.first_lead_ns(WORK), None, "{name}: mid-run");
             assert!(sim.pacer.gpu_prediction().is_some(), "{name}: predicted");
             let now = sim.now + 100 * MS;
             let mut pacer = sim.pacer;
             for (k, display) in [LG, PANEL, DELL].into_iter().enumerate() {
-                let at = now + k as u64 * 100 * MS;
-                assert_eq!(
-                    first(&mut pacer, display, at),
-                    ceiling(display),
-                    "{name}: on {display:?}, the work and the key's ceiling"
-                );
+                check(&mut pacer, display, now + k as u64 * 500 * MS, name);
             }
         }
         let mut armed = call_pacer();
         armed.set_fixed_lead(Some(2 * MS as i64));
-        assert_eq!(first(&mut armed, PANEL, BASE), WORK + 2 * MS, "the arm's m");
+        check(&mut armed, PANEL, BASE, "the arm");
     }
 
     /// The panel's path as 2026-11-20's frames read it (F-155): two
@@ -6678,13 +6669,15 @@ mod tests {
     /// The first target from `first` on whose glass reaches `at`, by a
     /// linear scan: [`Pacer::present_target`]'s reference. Before the
     /// grid has a phase, the targets are those a period apart through
-    /// the deadline's own (`at` less the offset wanted).
+    /// the deadline's own (`at` less the offset wanted), when that is at or
+    /// after `first`; else they start at `first`.
     fn scanned(pacer: &Pacer, first: u64, at: u64) -> u64 {
         let floor = pacer.window.floor();
         let t = pacer.grid.period_ns();
         let mut target = first;
-        if !pacer.grid.anchored() {
-            let phase = at.saturating_sub(pacer.glass.wanted(floor, t)) % t;
+        let own = at.saturating_sub(pacer.glass.wanted(floor, t));
+        if !pacer.grid.anchored() && own >= first {
+            let phase = own % t;
             target = phase + first.saturating_sub(phase).div_ceil(t) * t;
         }
         while pacer.glass_on(target, floor) < at {
