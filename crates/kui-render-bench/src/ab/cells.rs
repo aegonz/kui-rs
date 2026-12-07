@@ -16,11 +16,13 @@
 //!   its row from a first read before the frames. Per frame, none, 1 % or
 //!   all of the cells are stored, the drain (`Rows::take`) captures them,
 //!   and each changed cell's readers read it twice from its row.
-//! - `core/layout_leaf_1k` and `core/layout_resize_1k`: a window of 1,026
-//!   nodes, a `Flex` column of 32 `Flex` rows of a flex leaf and 30 bars.
-//!   Per frame, one bar's width changes (the bar, its row and the row's
-//!   flex leaf run Measure), or the viewport widens by a device pixel
-//!   (every row and flex leaf run, W5's step); then Build to Props.
+//! - `core/layout_leaf_1k`, `core/layout_resize_1k`, and
+//!   `core/layout_resize_100k`: a `Flex` column of 32 (or 3,125 for 100k,
+//!   100,002 nodes / 4.8 MB `Entry` column past L2 cache) `Flex` rows of a
+//!   flex leaf and 30 bars. Per frame, one bar's width changes (the bar, its
+//!   row and the row's flex leaf run Measure), or the viewport widens by a
+//!   device pixel (every row and flex leaf run, W5's step); then Build to
+//!   Props. `layout_resize_100k` measures 60 frames after 20.
 //! - `core/layout_grid_auto_1k`: a window of 1,026 nodes, a `Grid` of 8
 //!   auto columns of 128 bars. Per frame, one bar's width changes its
 //!   column's: the grid asks each bar its width in dry mode (1,024 dry
@@ -169,6 +171,7 @@ const ROWS: &[(&str, usize, usize)] = &[
 const LAYOUT: &[(&str, LayoutStep)] = &[
     ("core/layout_leaf_1k", LayoutStep::Leaf),
     ("core/layout_resize_1k", LayoutStep::Resize),
+    ("core/layout_resize_100k", LayoutStep::Resize100k),
 ];
 
 /// The auto-sized grid's workload.
@@ -282,6 +285,7 @@ pub const NAMES: &[&str] = &[
     ROWS[5].0,
     LAYOUT[0].0,
     LAYOUT[1].0,
+    LAYOUT[2].0,
     GRID,
     TEXT[0].0,
     TEXT[1].0,
@@ -461,10 +465,15 @@ fn rows(name: &str, advisory: bool, cells: usize, stored: usize) -> WorkloadRun 
     })
 }
 
-/// A `core/layout_*` workload: `step` each frame.
+/// A `core/layout_*` workload: `step` each frame. `Resize100k` sweeps 100,002
+/// nodes (4.8 MB `Entry` column) per frame so it runs 60 frames after 20.
 fn layout(name: &str, advisory: bool, step: LayoutStep) -> WorkloadRun {
     let mut load = LayoutLoad::new(step);
-    measure(name, advisory, |k| {
+    let (warmup, frames) = match step {
+        LayoutStep::Resize100k => (20, 60),
+        LayoutStep::Leaf | LayoutStep::Resize => (WARMUP, FRAMES),
+    };
+    measure_for(name, advisory, warmup, frames, |k| {
         black_box(load.frame(k));
     })
 }

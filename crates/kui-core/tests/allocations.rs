@@ -15,7 +15,10 @@ use kui_core::ab::{
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Never, Tail, TryPushError};
 use kui_core::latest_map::LatestMap;
-use kui_core::layout::{Constraints, Size};
+use kui_core::layout::{
+    Align2, AlignSelf, Constraints, Cross, EdgeInsets, Flex, ParentData, SelfAlign, Size, Stack,
+    StackFit,
+};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use kui_core::phase::{
     BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, Phases, Rd, TextConfig, lane,
@@ -844,4 +847,125 @@ fn asking_measures_allocate_nothing() {
         [2_000, 1_000],
         "two grants and a refusal a frame"
     );
+}
+
+/// `Flex` (with `SelfAlign`, CSS line stretch, and `padding`) and `Stack`
+/// (with `SelfAlign` and `padding`) allocate nothing on steady layout re-runs
+/// across viewport resizes.
+#[test]
+fn self_align_css_stretch_and_padding_relayout_allocate_nothing() {
+    struct Leaf(f32, f32);
+    impl Body for Leaf {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(self.0, self.1))
+        }
+    }
+
+    let mut phases = Phases::new(
+        Config::default(),
+        || {},
+        Flex::column().padding(EdgeInsets::all(8.0)),
+    );
+    phases.set_viewport(600, 400, 1.0);
+    let spec = MountSpec::new(NodeKind::new(1));
+    {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let row = lease
+            .mount(
+                Some(root),
+                At::End,
+                spec,
+                Flex::row()
+                    .cross(Cross::Start)
+                    .gap(6.0)
+                    .padding(EdgeInsets::symmetric(12.0, 4.0)),
+            )
+            .expect("row");
+        let sep = lease
+            .mount(Some(row), At::End, spec, Leaf(2.0, 4.0))
+            .expect("sep");
+        lease
+            .set_parent_data(sep, ParentData::align_self(AlignSelf::Stretch))
+            .expect("data");
+        let title = lease
+            .mount(Some(row), At::End, spec, Leaf(40.0, 28.0))
+            .expect("title");
+        lease
+            .set_parent_data(
+                title,
+                ParentData::flex(1).with_align_self(AlignSelf::Center),
+            )
+            .expect("data");
+        let panel = lease
+            .mount(Some(row), At::End, spec, Leaf(40.0, 10.0))
+            .expect("panel");
+        lease
+            .set_parent_data(
+                panel,
+                ParentData::flex(1).with_align_self(AlignSelf::Stretch),
+            )
+            .expect("data");
+
+        let stack = lease
+            .mount(
+                Some(root),
+                At::End,
+                spec,
+                Stack::new()
+                    .align(Align2::CENTER_CENTER)
+                    .fit(StackFit::Loose)
+                    .padding(EdgeInsets::all(6.0)),
+            )
+            .expect("stack");
+        let base = lease
+            .mount(Some(stack), At::End, spec, Leaf(120.0, 50.0))
+            .expect("base");
+        lease.set_parent_data(base, ParentData::NONE).expect("data");
+        let bg = lease
+            .mount(Some(stack), At::End, spec, Leaf(4.0, 4.0))
+            .expect("bg");
+        lease
+            .set_parent_data(bg, ParentData::align_self(AlignSelf::Stretch))
+            .expect("data");
+        let badge = lease
+            .mount(Some(stack), At::End, spec, Leaf(18.0, 12.0))
+            .expect("badge");
+        lease
+            .set_parent_data(
+                badge,
+                ParentData::align(SelfAlign::new(AlignSelf::End, AlignSelf::Start)),
+            )
+            .expect("data");
+    }
+    let mut delta = FrameDelta::new();
+    for k in 0..8 {
+        phases.set_viewport(600 + k, 400 + k, 1.0);
+        phases.frame(false, &mut delta);
+        delta.reset();
+    }
+    let measured = allocations(|| {
+        for k in 8..508 {
+            phases.set_viewport(600 + (k % 128), 400 + (k % 64), 1.0);
+            phases.frame(false, &mut delta);
+            delta.reset();
+        }
+    });
+    assert_eq!(measured, 0);
+}
+
+/// `core/layout_resize_100k` (100,002 nodes, 4.8 MB `Entry` column) allocates
+/// nothing per frame once warm.
+#[test]
+fn layout_resize_100k_allocates_nothing() {
+    let mut load = LayoutLoad::new(LayoutStep::Resize100k);
+    for k in 1..4 {
+        std::hint::black_box(load.frame(k));
+    }
+    let measured = allocations(|| {
+        for k in 4..16 {
+            std::hint::black_box(load.frame(k));
+        }
+    });
+    assert_eq!(measured, 0);
 }

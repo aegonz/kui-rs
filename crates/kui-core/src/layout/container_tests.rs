@@ -148,6 +148,14 @@ impl Lay {
         self.phases.rect(node).expect("a mounted node")
     }
 
+    fn measures(&self, node: NodeId) -> u32 {
+        self.phases
+            .body::<Leaf>(node)
+            .expect("a leaf")
+            .measures
+            .get()
+    }
+
     /// The `x` (or `y`, `down`) offsets of `nodes`.
     fn offsets(&self, nodes: &[NodeId], down: bool) -> Vec<f32> {
         let at = usize::from(down);
@@ -495,6 +503,7 @@ fn a_stack_aligns_its_children_in_the_largest() {
         Stack {
             align: Align2::CENTER_CENTER,
             fit: StackFit::Loose,
+            padding: EdgeInsets::ZERO,
         },
     );
     let small = lay.leaf(stack, 0);
@@ -511,6 +520,7 @@ fn a_stack_aligns_its_children_in_the_largest() {
         Stack {
             align: Align2::RIGHT_BOTTOM,
             fit: StackFit::Expand,
+            padding: EdgeInsets::ZERO,
         },
     );
     let child = lay.leaf(stack, 0);
@@ -1028,4 +1038,471 @@ fn a_baseline_row_asked_dry_answers_its_dry_line() {
         6,
         "the row and its children under 20 and under 28, the repeat from the spare: {visits:?}"
     );
+}
+
+/// A leaf that declares an optional baseline (controlled by `base_on` local)
+/// and measures to `sizes[k]`. Used to test the `f32::NAN` baseline sentinel
+/// cutoff and `-0.0` normalization.
+struct ToggleBaseline {
+    st: StateId<Wants>,
+    k: usize,
+    /// `sizes[base].0` is the baseline when `sizes[base].1 > 0.0`, else none.
+    base: usize,
+}
+
+impl Body for ToggleBaseline {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let wants = rd.state(self.st);
+        let (w, h) = *rd.local(&wants.sizes[self.k]);
+        let (b, on) = *rd.local(&wants.sizes[self.base]);
+        if on > 0.0 {
+            cx.set_baseline(b);
+        }
+        cx.constraints().constrain(Size::new(w, h))
+    }
+}
+
+/// With `Entry::baseline` packed as `f32` using `f32::NAN` for "none", the
+/// measure cutoff and resized-baseline check must compare by bits (`to_bits`),
+/// never naive `!=` (where `NaN != NaN` would climb forever), and normalize
+/// `-0.0` to `+0.0`.
+#[test]
+fn baseline_nan_sentinel_cutoff_stops_climb_and_normalizes_neg_zero() {
+    let mut lay = Lay::new(200, 100, 1.0);
+    let st = lay.st;
+    let align = lay.mount(None, AlignBox::default());
+    let row = lay.mount(Some(align), Flex::row().cross(Cross::Baseline));
+    let leaf = lay.mount(Some(row), ToggleBaseline { st, k: 0, base: 1 });
+    lay.want(0, 40.0, 20.0);
+    lay.want(1, 0.0, 0.0); // no baseline (NO_BASELINE = NaN)
+    lay.frame();
+
+    // Dirty the no-baseline leaf's Measure while returning the exact same size
+    // and still no baseline: the cutoff must stop at `leaf` (1 Measure, 0 Place).
+    lay.phases
+        .lease()
+        .dirty(leaf, crate::node::LaneBits::from_bits(1 << MEASURE));
+    let step = lay.frame();
+    assert_eq!(
+        (step.lane(MEASURE), step.lane(PLACE)),
+        (1, 0),
+        "no-baseline unchanged leaf must stop at the cutoff: {step:?}"
+    );
+
+    // None -> Some(-0.0) is a real baseline change (climbs to row & marks Place).
+    lay.want(1, -0.0, 1.0);
+    let step = lay.frame();
+    assert!(step.lane(MEASURE) >= 2 && step.lane(PLACE) >= 1, "{step:?}");
+
+    // Some(-0.0) -> Some(+0.0) is the same zero baseline: must NOT climb or re-place!
+    lay.want(1, 0.0, 1.0);
+    lay.phases
+        .lease()
+        .dirty(leaf, crate::node::LaneBits::from_bits(1 << MEASURE));
+    let step = lay.frame();
+    assert_eq!(
+        (step.lane(MEASURE), step.lane(PLACE)),
+        (1, 0),
+        "-0.0 and +0.0 baselines must compare equal: {step:?}"
+    );
+
+    // Some(0.0) -> Some(12.0) -> None each trigger parent Place cleanly.
+    lay.want(1, 12.0, 1.0);
+    let step = lay.frame();
+    assert!(step.lane(PLACE) >= 1, "{step:?}");
+    assert_eq!(lay.rect(row)[3], 20.0);
+
+    lay.want(1, 0.0, 0.0);
+    let step = lay.frame();
+    assert!(step.lane(PLACE) >= 1, "{step:?}");
+}
+
+/// `SelfAlign` in `Flex`: per-child `Start`, `Center`, `End`, `Stretch` and
+/// `Baseline` overrides in both rows and columns, including overriding a
+/// stretching container and staying off the baseline line in a baseline row.
+#[test]
+fn flex_self_align_overrides_cross_and_baseline_stays_in_baseline_row() {
+    // 1. Under tight Cross::Stretch row (height 50), children with Start/Center/End
+    //    commit loose across and place by their own SelfAlign; Auto stretches to 50.
+    let mut lay = Lay::new(200, 50, 1.0);
+    let row = lay.mount(None, Flex::row().cross(Cross::Stretch));
+    let a = lay.flexed(row, 0, ParentData::align_self(AlignSelf::Start));
+    let b = lay.flexed(row, 1, ParentData::align_self(AlignSelf::Center));
+    let c = lay.flexed(row, 2, ParentData::align_self(AlignSelf::End));
+    let d = lay.flexed(row, 3, ParentData::NONE);
+    lay.want(0, 20.0, 10.0);
+    lay.want(1, 20.0, 11.0); // odd free space 39 -> odd px before -> y = 20
+    lay.want(2, 20.0, 14.0);
+    lay.want(3, 20.0, 10.0);
+    lay.frame();
+    assert_eq!(lay.rect(a), [0.0, 0.0, 20.0, 10.0]);
+    assert_eq!(lay.rect(b), [20.0, 20.0, 20.0, 11.0]);
+    assert_eq!(lay.rect(c), [40.0, 36.0, 20.0, 14.0]);
+    assert_eq!(lay.rect(d), [60.0, 0.0, 20.0, 50.0]);
+
+    // 2. Column (cross = x) with Cross::Start: SelfAlign overrides x, Baseline acts as Start.
+    let mut lay = Lay::new(100, 100, 1.0);
+    let col = lay.mount(None, Flex::column().cross(Cross::Start));
+    let c0 = lay.flexed(col, 0, ParentData::align_self(AlignSelf::Center));
+    let c1 = lay.flexed(col, 1, ParentData::align_self(AlignSelf::End));
+    let c2 = lay.flexed(col, 2, ParentData::align_self(AlignSelf::Stretch));
+    let c3 = lay.flexed(col, 3, ParentData::align_self(AlignSelf::Baseline));
+    lay.want(0, 21.0, 10.0); // odd room 79 -> x = 40
+    lay.want(1, 30.0, 10.0);
+    lay.want(2, 10.0, 10.0);
+    lay.want(3, 15.0, 10.0);
+    lay.frame();
+    assert_eq!(lay.rect(c0), [40.0, 0.0, 21.0, 10.0]);
+    assert_eq!(lay.rect(c1), [70.0, 10.0, 30.0, 10.0]);
+    assert_eq!(lay.rect(c2), [0.0, 20.0, 100.0, 10.0]);
+    assert_eq!(lay.rect(c3), [0.0, 30.0, 15.0, 10.0]);
+
+    // 3. Cross::Baseline row: baseline children form a 30pt line (above 18 + below 12);
+    //    a SelfAlign::Stretch child stretches to 30pt, and SelfAlign::Center centres in 30pt.
+    let mut lay = Lay::new(200, 100, 1.0);
+    let st = lay.st;
+    let align = lay.mount(None, AlignBox::default());
+    let row = lay.mount(Some(align), Flex::row().cross(Cross::Baseline));
+    let b0 = lay.mount(Some(row), Based { st, k: 0, base: 4 });
+    let b1 = lay.mount(Some(row), Based { st, k: 1, base: 5 });
+    let stretched = lay.flexed(row, 2, ParentData::align_self(AlignSelf::Stretch));
+    let centered = lay.flexed(row, 3, ParentData::align_self(AlignSelf::Center));
+    lay.want(0, 20.0, 24.0);
+    lay.want(4, 18.0, 0.0); // above 18, below 6
+    lay.want(1, 20.0, 20.0);
+    lay.want(5, 8.0, 0.0); // above 8, below 12 -> baseline line = 18 + 12 = 30
+    lay.want(2, 4.0, 2.0);
+    lay.want(3, 10.0, 10.0);
+    lay.frame();
+    assert_eq!(lay.rect(row)[3], 30.0);
+    assert_eq!(lay.rect(b0), [0.0, 0.0, 20.0, 24.0]);
+    assert_eq!(lay.rect(b1), [20.0, 10.0, 20.0, 20.0]);
+    assert_eq!(lay.rect(stretched), [40.0, 0.0, 4.0, 30.0]);
+    assert_eq!(lay.rect(centered), [44.0, 10.0, 10.0, 10.0]);
+}
+
+/// CSS line stretch (ADR-056 S8): under loose cross constraints, stretched
+/// children commit LAST and tight to the thickest non-stretch child (NOT the
+/// container's cross max!), still committing once per child. When every child
+/// stretches under a finite cross max, they take the cross max.
+#[test]
+fn flex_css_line_stretch_commits_once_to_thickest_non_stretch_child() {
+    // 1. Toolbar row under loose cross max (200): Start button (30pt) + Stretch separator (2pt)
+    //    -> separator stretches to 30pt (the line), NOT 200pt!
+    let mut lay = Lay::new(300, 200, 1.0);
+    let align = lay.mount(None, AlignBox::default());
+    let row = lay.mount(Some(align), Flex::row().cross(Cross::Start));
+    let btn = lay.leaf(row, 0);
+    let sep = lay.flexed(row, 1, ParentData::align_self(AlignSelf::Stretch));
+    lay.want(0, 60.0, 30.0);
+    lay.want(1, 2.0, 4.0);
+    lay.frame();
+    assert_eq!(lay.rect(row), [0.0, 0.0, 300.0, 30.0]);
+    assert_eq!(lay.rect(btn), [0.0, 0.0, 60.0, 30.0]);
+    assert_eq!(lay.rect(sep), [60.0, 0.0, 2.0, 30.0]);
+    assert_eq!(lay.measures(btn), 1);
+    assert_eq!(lay.measures(sep), 1);
+
+    // 2. Cross::Stretch container under loose cross max (200) with mixed children:
+    //    one Start child (28pt) + one Auto (stretching) child -> line is 28pt, NOT 200pt!
+    let mut lay = Lay::new(300, 200, 1.0);
+    let align = lay.mount(None, AlignBox::default());
+    let row = lay.mount(Some(align), Flex::row().cross(Cross::Stretch));
+    let fixed = lay.flexed(row, 0, ParentData::align_self(AlignSelf::Start));
+    let stretched = lay.leaf(row, 1);
+    lay.want(0, 50.0, 28.0);
+    lay.want(1, 10.0, 5.0);
+    lay.frame();
+    assert_eq!(lay.rect(row), [0.0, 0.0, 300.0, 28.0]);
+    assert_eq!(lay.rect(fixed), [0.0, 0.0, 50.0, 28.0]);
+    assert_eq!(lay.rect(stretched), [50.0, 0.0, 10.0, 28.0]);
+    assert_eq!(lay.measures(fixed), 1);
+    assert_eq!(lay.measures(stretched), 1);
+
+    // 3. Row inside a Column (unbounded cross height = INFINITY!): separator with
+    //    align_self(Stretch) STILL stretches to the tallest sibling in the row!
+    let mut lay = Lay::new(300, 200, 1.0);
+    let col = lay.mount(None, Flex::column().cross(Cross::Stretch));
+    let row = lay.mount(Some(col), Flex::row().cross(Cross::Start));
+    let label = lay.leaf(row, 0);
+    let sep = lay.flexed(row, 1, ParentData::align_self(AlignSelf::Stretch));
+    lay.want(0, 80.0, 26.0);
+    lay.want(1, 1.0, 1.0);
+    lay.frame();
+    assert_eq!(lay.rect(row), [0.0, 0.0, 300.0, 26.0]);
+    assert_eq!(lay.rect(sep), [80.0, 0.0, 1.0, 26.0]);
+    assert_eq!(lay.measures(label), 1);
+    assert_eq!(lay.measures(sep), 1);
+
+    // 4. Mixed rigid-stretch + flex-non-stretch + flex-stretch under loose cross:
+    //    rigid-stretch width (10) is reserved before splitting 300 across the two flex=1
+    //    children ((300 - 10) / 2 = 145 each), and BOTH stretch children take the
+    //    flex-non-stretch child's height (34pt), NOT 200pt!
+    let mut lay = Lay::new(300, 200, 1.0);
+    let align = lay.mount(None, AlignBox::default());
+    let row = lay.mount(Some(align), Flex::row().cross(Cross::Start));
+    let rigid_sep = lay.flexed(row, 0, ParentData::align_self(AlignSelf::Stretch));
+    let flex_title = lay.flexed(row, 1, ParentData::flex(1));
+    let flex_panel = lay.flexed(
+        row,
+        2,
+        ParentData::flex(1).with_align_self(AlignSelf::Stretch),
+    );
+    lay.want(0, 10.0, 4.0);
+    lay.want(1, 20.0, 34.0);
+    lay.want(2, 20.0, 8.0);
+    lay.frame();
+    assert_eq!(lay.rect(row), [0.0, 0.0, 300.0, 34.0]);
+    assert_eq!(lay.rect(rigid_sep), [0.0, 0.0, 10.0, 34.0]);
+    assert_eq!(lay.rect(flex_title), [10.0, 0.0, 145.0, 34.0]);
+    assert_eq!(lay.rect(flex_panel), [155.0, 0.0, 145.0, 34.0]);
+
+    // 5. All-stretch under finite loose cross max (200): stretches to 200 (unchanged).
+    let mut lay = Lay::new(300, 200, 1.0);
+    let align = lay.mount(None, AlignBox::default());
+    let row = lay.mount(Some(align), Flex::row().cross(Cross::Stretch));
+    let s0 = lay.leaf(row, 0);
+    let s1 = lay.flexed(row, 1, ParentData::flex(1));
+    lay.want(0, 40.0, 12.0);
+    lay.want(1, 20.0, 18.0);
+    lay.frame();
+    assert_eq!(lay.rect(row), [0.0, 0.0, 300.0, 200.0]);
+    assert_eq!(lay.rect(s0), [0.0, 0.0, 40.0, 200.0]);
+    assert_eq!(lay.rect(s1), [40.0, 0.0, 260.0, 200.0]);
+}
+
+/// `Stack` honours per-child `SelfAlign` on both axes (`Start`, `Center`,
+/// `End`, `Stretch`), including CSS-style stretch to the largest non-stretch
+/// sibling under loose constraints and overriding `StackFit::Expand`.
+#[test]
+fn stack_self_align_and_css_stretch_on_both_axes() {
+    // 1. Loose Stack under loose constraints (300x200):
+    //    content child (120x60) sizes the stack;
+    //    (Stretch, Stretch) bg fills 120x60 (NOT 300x200);
+    //    (End, Center) badge sits at x = 120-20 = 100, y = (60-11) -> odd px before = 25;
+    //    (Stretch, End) footer bar fills width 120, keeps height 12 at y = 48.
+    let mut lay = Lay::new(300, 200, 1.0);
+    let align = lay.mount(None, AlignBox::default());
+    let stack = lay.mount(Some(align), Stack::new());
+    let content = lay.leaf(stack, 0);
+    let bg = lay.flexed(stack, 1, ParentData::align_self(AlignSelf::Stretch));
+    let badge = lay.flexed(
+        stack,
+        2,
+        ParentData::align(SelfAlign::new(AlignSelf::End, AlignSelf::Center)),
+    );
+    let footer = lay.flexed(
+        stack,
+        3,
+        ParentData::align(SelfAlign::new(AlignSelf::Stretch, AlignSelf::End)),
+    );
+    lay.want(0, 120.0, 60.0);
+    lay.want(1, 5.0, 5.0);
+    lay.want(2, 20.0, 11.0);
+    lay.want(3, 10.0, 12.0);
+    lay.frame();
+    assert_eq!(lay.rect(stack), [0.0, 0.0, 120.0, 60.0]);
+    assert_eq!(lay.rect(content), [0.0, 0.0, 120.0, 60.0]);
+    assert_eq!(lay.rect(bg), [0.0, 0.0, 120.0, 60.0]);
+    assert_eq!(lay.rect(badge), [100.0, 25.0, 20.0, 11.0]);
+    assert_eq!(lay.rect(footer), [0.0, 48.0, 120.0, 12.0]);
+
+    // 2. StackFit::Expand under tight 200x100: Auto child fills 200x100,
+    //    while (Center, End) child measures loose and anchors bottom-center!
+    let mut lay = Lay::new(200, 100, 1.0);
+    let stack = lay.mount(None, Stack::new().fit(StackFit::Expand));
+    let full = lay.leaf(stack, 0);
+    let floating = lay.flexed(
+        stack,
+        1,
+        ParentData::align(SelfAlign::new(AlignSelf::Center, AlignSelf::End)),
+    );
+    lay.want(0, 10.0, 10.0);
+    lay.want(1, 40.0, 20.0);
+    lay.frame();
+    assert_eq!(lay.rect(full), [0.0, 0.0, 200.0, 100.0]);
+    assert_eq!(lay.rect(floating), [80.0, 80.0, 40.0, 20.0]);
+}
+
+/// `Flex::padding` matches a separate `Padding` wrapper pixel-for-pixel at
+/// scales 1, 1.5 and 2 (including off-grid insets, alignment, baseline shift,
+/// and clamping when tighter than the padding).
+#[test]
+fn flex_padding_matches_padding_wrapper_at_three_scales() {
+    let insets = EdgeInsets {
+        left: 5.3,
+        top: 3.1,
+        right: 7.7,
+        bottom: 4.9,
+    };
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let px_rect = |r: Option<[f32; 4]>| r.map(|a| a.map(|v| (v * scale).round() as i64));
+        let w = (220.0 * scale).round() as u32;
+        let h = (120.0 * scale).round() as u32;
+
+        // Flex::row with padding vs Padding(Flex::row) under tight viewport.
+        for (main, cross) in [
+            (Main::Start, Cross::Start),
+            (Main::End, Cross::End),
+            (Main::Center, Cross::Center),
+            (Main::SpaceBetween, Cross::Stretch),
+        ] {
+            let mut direct = Lay::new(w, h, scale);
+            let f_dir = direct.mount(
+                None,
+                Flex::row().main(main).cross(cross).gap(3.3).padding(insets),
+            );
+            let da = direct.leaf(f_dir, 0);
+            let db = direct.flexed(f_dir, 1, ParentData::flex(1));
+            direct.want(0, 30.2, 18.4);
+            direct.want(1, 20.0, 12.1);
+            direct.frame();
+
+            let mut wrapped = Lay::new(w, h, scale);
+            let pad = wrapped.mount(None, Padding { insets });
+            let f_wrap = wrapped.mount(Some(pad), Flex::row().main(main).cross(cross).gap(3.3));
+            let wa = wrapped.leaf(f_wrap, 0);
+            let wb = wrapped.flexed(f_wrap, 1, ParentData::flex(1));
+            wrapped.want(0, 30.2, 18.4);
+            wrapped.want(1, 20.0, 12.1);
+            wrapped.frame();
+
+            assert_eq!(
+                px_rect(direct.phases.abs_rect(da)),
+                px_rect(wrapped.phases.abs_rect(wa)),
+                "flex child a at scale={scale} main={main:?} cross={cross:?}"
+            );
+            assert_eq!(
+                px_rect(direct.phases.abs_rect(db)),
+                px_rect(wrapped.phases.abs_rect(wb)),
+                "flex child b at scale={scale} main={main:?} cross={cross:?}"
+            );
+        }
+
+        // Loose MainSize::Min Flex::row with padding matches Padding(Flex::row) size & baseline.
+        let mut direct = Lay::new(w, h, scale);
+        let d_st = direct.st;
+        let d_align = direct.mount(None, AlignBox::default());
+        let d_row = direct.mount(
+            Some(d_align),
+            Flex::row()
+                .main_size(MainSize::Min)
+                .cross(Cross::Baseline)
+                .padding(insets),
+        );
+        let d_b = direct.mount(
+            Some(d_row),
+            Based {
+                st: d_st,
+                k: 0,
+                base: 1,
+            },
+        );
+        direct.want(0, 40.0, 24.0);
+        direct.want(1, 16.0, 0.0);
+        direct.frame();
+
+        let mut wrapped = Lay::new(w, h, scale);
+        let w_st = wrapped.st;
+        let w_align = wrapped.mount(None, AlignBox::default());
+        let w_pad = wrapped.mount(Some(w_align), Padding { insets });
+        let w_row = wrapped.mount(
+            Some(w_pad),
+            Flex::row().main_size(MainSize::Min).cross(Cross::Baseline),
+        );
+        let w_b = wrapped.mount(
+            Some(w_row),
+            Based {
+                st: w_st,
+                k: 0,
+                base: 1,
+            },
+        );
+        wrapped.want(0, 40.0, 24.0);
+        wrapped.want(1, 16.0, 0.0);
+        wrapped.frame();
+
+        assert_eq!(
+            px_rect(Some(direct.rect(d_row))),
+            px_rect(Some(wrapped.rect(w_pad))),
+            "scale={scale}"
+        );
+        assert_eq!(
+            px_rect(direct.phases.abs_rect(d_b)),
+            px_rect(wrapped.phases.abs_rect(w_b)),
+            "scale={scale}"
+        );
+    }
+
+    // Tight box smaller than padding clamps cleanly to 0 inner area without underflow.
+    let mut tight = Lay::new(8, 6, 1.0);
+    let row = tight.mount(None, Flex::row().padding(EdgeInsets::all(10.0)));
+    let kid = tight.flexed(row, 0, ParentData::flex(1));
+    tight.want(0, 20.0, 20.0);
+    tight.frame();
+    assert_eq!(tight.rect(row), [0.0, 0.0, 8.0, 6.0]);
+    assert_eq!(tight.rect(kid), [10.0, 10.0, 0.0, 0.0]);
+}
+
+/// `Stack::padding` matches a separate `Padding` wrapper pixel-for-pixel at
+/// scales 1, 1.5 and 2 and clamps cleanly when tighter than its padding.
+#[test]
+fn stack_padding_matches_padding_wrapper_at_three_scales() {
+    let insets = EdgeInsets {
+        left: 5.3,
+        top: 3.1,
+        right: 7.7,
+        bottom: 4.9,
+    };
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let px_rect = |r: Option<[f32; 4]>| r.map(|a| a.map(|v| (v * scale).round() as i64));
+        let w = (220.0 * scale).round() as u32;
+        let h = (120.0 * scale).round() as u32;
+
+        let mut s_dir = Lay::new(w, h, scale);
+        let dir_align = s_dir.mount(None, AlignBox::default());
+        let dir_stack = s_dir.mount(
+            Some(dir_align),
+            Stack::new().align(Align2::RIGHT_BOTTOM).padding(insets),
+        );
+        let dir0 = s_dir.leaf(dir_stack, 0);
+        let dir1 = s_dir.leaf(dir_stack, 1);
+        s_dir.want(0, 60.5, 40.2);
+        s_dir.want(1, 20.1, 15.3);
+        s_dir.frame();
+
+        let mut s_wrap = Lay::new(w, h, scale);
+        let wrap_align = s_wrap.mount(None, AlignBox::default());
+        let wrap_pad = s_wrap.mount(Some(wrap_align), Padding { insets });
+        let wrap_stack = s_wrap.mount(Some(wrap_pad), Stack::new().align(Align2::RIGHT_BOTTOM));
+        let wrap0 = s_wrap.leaf(wrap_stack, 0);
+        let wrap1 = s_wrap.leaf(wrap_stack, 1);
+        s_wrap.want(0, 60.5, 40.2);
+        s_wrap.want(1, 20.1, 15.3);
+        s_wrap.frame();
+
+        assert_eq!(
+            px_rect(Some(s_dir.rect(dir_stack))),
+            px_rect(Some(s_wrap.rect(wrap_pad))),
+            "scale={scale}"
+        );
+        assert_eq!(
+            px_rect(s_dir.phases.abs_rect(dir0)),
+            px_rect(s_wrap.phases.abs_rect(wrap0)),
+            "scale={scale}"
+        );
+        assert_eq!(
+            px_rect(s_dir.phases.abs_rect(dir1)),
+            px_rect(s_wrap.phases.abs_rect(wrap1)),
+            "scale={scale}"
+        );
+    }
+
+    let mut tight_stack = Lay::new(8, 6, 1.0);
+    let stack = tight_stack.mount(None, Stack::new().padding(EdgeInsets::all(10.0)));
+    let skid = tight_stack.leaf(stack, 0);
+    tight_stack.want(0, 20.0, 20.0);
+    tight_stack.frame();
+    assert_eq!(tight_stack.rect(stack), [0.0, 0.0, 8.0, 6.0]);
+    assert_eq!(tight_stack.rect(skid), [10.0, 10.0, 0.0, 0.0]);
 }

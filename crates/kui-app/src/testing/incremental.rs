@@ -587,7 +587,9 @@ impl fmt::Debug for ModelText {
 /// the model from scratch. A root lays out as a flex row; any other leaf
 /// stacks its measured children in a column.
 mod rules {
-    use kui_core::layout::{Constraints, Cross, Flex, Main, ParentData, Size};
+    use kui_core::layout::{
+        AlignSelf, Constraints, Cross, EdgeInsets, Flex, Main, ParentData, Size,
+    };
 
     /// Whether a column never measures a child of `kind` (a row measures
     /// every child).
@@ -658,13 +660,21 @@ mod rules {
     }
 
     /// The parent data [`super::Op::Data`] sets, by index. Distinct, so a
-    /// new index is new data.
-    pub(super) const DATA: [ParentData; 5] = [
+    /// new index is new data. Indices `0..5` preserve `kind % 5` flex classes
+    /// for wrapping/cut text kinds (`1`, `3`, `10`, `11`); `5..10` exercise
+    /// per-child `SelfAlign` overrides (`Start`, `Center`, `End`, `Stretch`,
+    /// and a flexing child overriding a stretching row).
+    pub(super) const DATA: [ParentData; 10] = [
         ParentData::NONE,
         ParentData::flex(1),
         ParentData::flex(2),
         ParentData::loose(1),
         ParentData::loose(3),
+        ParentData::align_self(AlignSelf::Start),
+        ParentData::align_self(AlignSelf::Center),
+        ParentData::align_self(AlignSelf::End),
+        ParentData::align_self(AlignSelf::Stretch),
+        ParentData::flex(1).with_align_self(AlignSelf::Center),
     ];
 
     /// A node's parent data at mount, as an index into [`DATA`]: none for
@@ -678,12 +688,36 @@ mod rules {
     }
 
     /// A root of `kind`'s row: its cross alignment by `kind % 4`, its gap
-    /// by `kind % 3` (off the grid at 1.5 and 2 on purpose).
+    /// by `kind % 3`, and its padding by `(kind / 4) % 3` (off the grid at
+    /// 1.5 and 2 on purpose).
     pub(super) fn row(kind: u16) -> Flex {
         let cross = [Cross::Start, Cross::End, Cross::Center, Cross::Stretch];
+        let pads = [
+            EdgeInsets::ZERO,
+            EdgeInsets::symmetric(3.5, 2.0),
+            EdgeInsets {
+                left: 4.0,
+                top: 1.5,
+                right: 2.5,
+                bottom: 3.0,
+            },
+        ];
         Flex::row()
             .cross(cross[usize::from(kind % 4)])
             .gap([0.0, 1.3, 4.0][usize::from(kind % 3)])
+            .padding(pads[usize::from((kind / 4) % 3)])
+    }
+
+    /// Resolve a row child's effective cross alignment from `ParentData::align`.
+    pub(super) const fn child_cross(container: Cross, data: ParentData) -> Cross {
+        match data.align.y() {
+            AlignSelf::Auto => container,
+            AlignSelf::Start => Cross::Start,
+            AlignSelf::Center => Cross::Center,
+            AlignSelf::End => Cross::End,
+            AlignSelf::Stretch => Cross::Stretch,
+            AlignSelf::Baseline => Cross::Baseline,
+        }
     }
 
     /// A row's main alignment, by its Place reads' `sum`.
@@ -2818,23 +2852,23 @@ impl Reference {
     }
 
     /// A root's row measured under `c` (tight: the viewport), Flutter's
-    /// way, written out apart from `kui_core::layout::Flex`: the children
-    /// without a flex factor under an unbounded width and the cross
-    /// constraints, then the width they and the gaps leave split among
-    /// the flex children by weight, each committed tight to its share or
-    /// up to it. The row is its constraints' size.
+    /// way with per-child `SelfAlign`, CSS line stretch, and `Flex::padding`,
+    /// written out apart from `kui_core::layout::Flex`.
     fn row(&self, key: Key, c: Constraints, m: &mut impl Measurer) -> Size {
         let scale = self.screen.scale();
         let node = self.node(key);
         let flex = rules::row(node.spec.kind.get());
-        let height = c.max.height;
-        let cross = if flex.cross == Cross::Stretch {
-            (height, height)
-        } else {
-            (0.0, height)
-        };
+        let pad_x = pixels(flex.padding.left, scale) + pixels(flex.padding.right, scale);
+        let pad_y = pixels(flex.padding.top, scale) + pixels(flex.padding.bottom, scale);
+        let inner_w = pixels(c.max.width, scale).saturating_sub(pad_x);
+        let inner_h = pixels(c.max.height, scale).saturating_sub(pad_y) as f32 / scale;
         let data = |child: Key| rules::DATA[usize::from(self.node(child).data)];
-        let under = |min: f32, max: f32| {
+        let under = |min: f32, max: f32, stretch: bool| {
+            let cross = if stretch {
+                (inner_h, inner_h)
+            } else {
+                (0.0, inner_h)
+            };
             Constraints {
                 min: Size::new(min, cross.0),
                 max: Size::new(max, cross.1),
@@ -2843,13 +2877,15 @@ impl Reference {
         };
         let mut used = 0;
         for &child in &node.children {
-            if data(child).flex == 0 {
-                let size = m.commit(self, Id::Node(child), under(0.0, f32::INFINITY));
+            let d = data(child);
+            if d.flex == 0 {
+                let stretch = rules::child_cross(flex.cross, d) == Cross::Stretch;
+                let size = m.commit(self, Id::Node(child), under(0.0, f32::INFINITY, stretch));
                 used += pixels(size.width, scale);
             }
         }
         let gaps = pixels(flex.gap, scale) * (node.children.len() as u64).saturating_sub(1);
-        let free = pixels(c.max.width, scale).saturating_sub(used + gaps);
+        let free = inner_w.saturating_sub(used + gaps);
         let weights: Vec<u64> = node
             .children
             .iter()
@@ -2857,13 +2893,14 @@ impl Reference {
             .collect();
         let shares = split(free, &weights);
         for (&child, share) in node.children.iter().zip(shares) {
-            let data = data(child);
-            if data.flex == 0 {
+            let d = data(child);
+            if d.flex == 0 {
                 continue;
             }
+            let stretch = rules::child_cross(flex.cross, d) == Cross::Stretch;
             let extent = share as f32 / scale;
-            let min = if data.fit == Fit::Tight { extent } else { 0.0 };
-            m.commit(self, Id::Node(child), under(min, extent));
+            let min = if d.fit == Fit::Tight { extent } else { 0.0 };
+            m.commit(self, Id::Node(child), under(min, extent, stretch));
         }
         c.max
     }
@@ -2920,9 +2957,9 @@ impl Reference {
     }
 
     /// A root's row placed, its main alignment by its Place reads' `sum`:
-    /// the free width (none when the children overflow) before, between
-    /// and after the children by the alignment, in whole device pixels,
-    /// and each child across by the row's cross alignment.
+    /// inside `flex.padding`, the free width (none when the children overflow)
+    /// before, between and after the children by the alignment, in whole device
+    /// pixels, and each child across by its effective `SelfAlign` or `flex.cross`.
     fn place_row(&self, key: Key, sum: u64, layout: &mut BTreeMap<Key, Laid>) {
         let scale = self.screen.scale();
         let node = self.node(key);
@@ -2932,10 +2969,15 @@ impl Reference {
         if count == 0 {
             return;
         }
+        let left = pixels(flex.padding.left, scale);
+        let right = pixels(flex.padding.right, scale);
+        let top = pixels(flex.padding.top, scale);
+        let bottom = pixels(flex.padding.bottom, scale);
         let gap = pixels(flex.gap, scale);
         let width = |child: &Key| pixels(layout[child].rect[2], scale);
         let used: u64 = node.children.iter().map(width).sum();
-        let free = pixels(rect[2], scale).saturating_sub(used + gap * (count as u64 - 1));
+        let inner_w = pixels(rect[2], scale).saturating_sub(left + right);
+        let free = inner_w.saturating_sub(used + gap * (count as u64 - 1));
         // The space before each child: the lead, then the shares between.
         let mut before = vec![0; count];
         match rules::main(sum) {
@@ -2950,18 +2992,20 @@ impl Reference {
             }
             Main::SpaceEvenly => before.copy_from_slice(&split(free, &vec![1; count + 1])[..count]),
         }
-        let thickness = pixels(rect[3], scale);
-        let mut at = 0;
+        let thickness = pixels(rect[3], scale).saturating_sub(top + bottom);
+        let mut at = left;
         for (&child, lead) in node.children.iter().zip(before) {
             at += lead;
+            let data = rules::DATA[usize::from(self.node(child).data)];
             let laid = layout.get_mut(&child).expect("a row measures every child");
             let room = thickness.saturating_sub(pixels(laid.rect[3], scale));
-            let across = match flex.cross {
-                Cross::Start | Cross::Stretch => 0,
-                Cross::End => room,
-                Cross::Center => room - room / 2,
-                Cross::Baseline => unreachable!("the oracle's rows align no baselines"),
-            };
+            let across = top
+                + match rules::child_cross(flex.cross, data) {
+                    Cross::Start | Cross::Stretch => 0,
+                    Cross::End => room,
+                    Cross::Center => room - room / 2,
+                    Cross::Baseline => unreachable!("the oracle's rows align no baselines"),
+                };
             laid.rect[0] = snap(at as f32 / scale, scale);
             laid.rect[1] = snap(across as f32 / scale, scale);
             at += pixels(laid.rect[2], scale) + gap;

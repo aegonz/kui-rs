@@ -1,8 +1,11 @@
 //! [`Flex`]: children in a row or a column, with Flutter's one-commit
 //! semantics.
 
+use kui_types::EdgeInsets;
+
+use super::boxes::{inset_pixels, shrink_constraints};
 use super::split::{Shares, device_px};
-use super::{Constraints, Fit, Size};
+use super::{AlignSelf, Constraints, Fit, SelfAlign, Size};
 use crate::node::NodeId;
 use crate::phase::{Body, MeasureCx, PlaceCx, Rd, lane};
 
@@ -82,8 +85,11 @@ pub enum Cross {
     End,
     /// In the middle (the odd pixel before).
     Center,
-    /// Across the whole of it: each child is committed tight to the cross
-    /// constraints' max (loose when that is unbounded).
+    /// Across the line (CSS line stretch): stretch children commit last,
+    /// tight to the thickest non-stretch child (within the cross max), or
+    /// to the cross max when the cross constraint is tight or every child
+    /// stretches under a finite cross max (loose when unbounded and every
+    /// child stretches).
     Stretch,
     /// A row's children with their baselines on one line (a child that
     /// declares none has its bottom there): the row is as thick as the
@@ -103,29 +109,27 @@ pub enum MainSize {
     Min,
 }
 
-/// Children in a row or a column (Flutter's `Flex`, one commit a child).
+/// Children in a row or a column (Flutter's `Flex`, one commit a child,
+/// with per-child [`SelfAlign`], CSS line stretch, and [`EdgeInsets`]
+/// padding).
 ///
-/// **Measure.** The children without a flex factor ([`super::ParentData`])
-/// are committed first, under unbounded main constraints and loose cross
-/// ones (tight to the cross max under [`Cross::Stretch`]). The main space
-/// they and the gaps leave is split among the flex children by weight, in
-/// whole device pixels, largest remainder first, and each is
-/// committed once under main constraints tight to its share ([`Fit::Tight`])
-/// or up to it ([`Fit::Loose`]). Under unbounded main constraints there is
-/// no space to split, so a flex child is committed as one without. The
-/// flex is [`MainSize`] long and as thick as its thickest child (the cross
-/// max under a bounded stretch; the most above and below the line for a
-/// baseline row), within its constraints.
+/// **Measure.** Incoming constraints are shrunk by `padding` (rounded to
+/// whole device pixels). Children without a flex factor
+/// ([`super::ParentData`]) that do not need deferred stretching commit
+/// first under unbounded main constraints and loose cross ones (tight to
+/// the cross max when cross constraints are tight and the child stretches).
+/// Main space remaining after non-flex children and gaps is split among
+/// flex children by weight, in whole device pixels, largest remainder
+/// first, each committed under tight ([`Fit::Tight`]) or loose
+/// ([`Fit::Loose`]) share constraints. Under loose cross constraints,
+/// stretched children (via [`Cross::Stretch`] or [`AlignSelf::Stretch`])
+/// commit last, tight to the thickest non-stretch child (or to the finite
+/// cross max when every child stretches).
 ///
 /// **Place.** From its size and the children's committed sizes alone: the
-/// free space along the main axis (none when the children overflow) is
-/// split by [`Main`] in whole device pixels, and each child is put across
-/// by [`Cross`]. A gap is rounded to whole device pixels.
-///
-/// Cost: a run commits each child once and walks the children twice.
-/// When the flex factors differ and a pixel is left over, it walks them
-/// `ceil(log2(W)) + 1` more times to split the space (`W` the factors'
-/// sum); equal factors need no more. A place walks the children twice.
+/// inner area less `padding` splits free main space by [`Main`] in whole
+/// device pixels, and each child sits across by its effective [`SelfAlign`]
+/// (or the container's [`Cross`]). A gap is rounded to whole device pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Flex {
     /// The main axis.
@@ -138,10 +142,12 @@ pub struct Flex {
     pub main_size: MainSize,
     /// The space between two children, in logical units (not negative).
     pub gap: f32,
+    /// The space inside each edge, in logical units (not negative).
+    pub padding: EdgeInsets,
 }
 
 impl Flex {
-    /// A row: children at the start and the top, no gap.
+    /// A row: children at the start and the top, no gap, no padding.
     #[must_use]
     pub const fn row() -> Self {
         Self {
@@ -150,10 +156,11 @@ impl Flex {
             cross: Cross::Start,
             main_size: MainSize::Max,
             gap: 0.0,
+            padding: EdgeInsets::ZERO,
         }
     }
 
-    /// A column: children at the top and the left, no gap.
+    /// A column: children at the top and the left, no gap, no padding.
     #[must_use]
     pub const fn column() -> Self {
         Self {
@@ -185,12 +192,103 @@ impl Flex {
     pub const fn gap(self, gap: f32) -> Self {
         Self { gap, ..self }
     }
+
+    /// With `padding` inside each edge.
+    #[must_use]
+    pub const fn padding(self, padding: EdgeInsets) -> Self {
+        Self { padding, ..self }
+    }
+}
+
+/// Resolve a child's cross alignment against the container's [`Cross`].
+#[inline]
+const fn child_cross(container: Cross, align: SelfAlign, axis: Axis) -> Cross {
+    if align.is_auto() {
+        return container;
+    }
+    child_cross_override(container, align, axis)
+}
+
+/// Slow path of [`child_cross`] when `align` has a non-`Auto` override on at
+/// least one axis.
+#[cold]
+#[inline]
+const fn child_cross_override(container: Cross, align: SelfAlign, axis: Axis) -> Cross {
+    let raw = match axis {
+        Axis::Row => align.y(),
+        Axis::Column => align.x(),
+    };
+    match raw {
+        AlignSelf::Auto => container,
+        AlignSelf::Start => Cross::Start,
+        AlignSelf::Center => Cross::Center,
+        AlignSelf::End => Cross::End,
+        AlignSelf::Stretch => Cross::Stretch,
+        AlignSelf::Baseline => Cross::Baseline,
+    }
 }
 
 /// The children's flex factors, in order (0 for a child without one).
 fn weights<'c>(cx: &'c MeasureCx<'_>) -> impl Iterator<Item = u64> + 'c {
     std::iter::successors(cx.first_child(), |&at| cx.next_sibling(at))
         .map(|at| u64::from(cx.parent_data(at).flex))
+}
+
+/// Build the pixel share splitter for the flex children.
+fn flex_shares(cx: &MeasureCx<'_>, free: u64, flexes: u64, weight: u64, equal: bool) -> Shares {
+    if equal {
+        Shares::equal(free, flexes)
+    } else {
+        Shares::new(free, weight, || weights(cx))
+    }
+}
+
+/// Running totals across a `Flex` measure pass.
+struct Tally {
+    used: u64,
+    thickest: f32,
+    above: u64,
+    below: u64,
+}
+
+impl Tally {
+    const ZERO: Self = Self {
+        used: 0,
+        thickest: 0.0,
+        above: 0,
+        below: 0,
+    };
+
+    #[inline]
+    fn record<const LINE: bool>(
+        &mut self,
+        cx: &MeasureCx<'_>,
+        axis: Axis,
+        scale: f32,
+        child: NodeId,
+        size: Size,
+        cross: Cross,
+    ) {
+        if LINE && cross == Cross::Baseline {
+            let height = device_px(size.height, scale);
+            let up = cx
+                .baseline(child)
+                .map_or(height, |y| device_px(y, scale).min(height));
+            self.above = self.above.max(up);
+            self.below = self.below.max(height - up);
+        }
+        self.used += device_px(axis.main(size), scale);
+        self.thickest = self.thickest.max(axis.cross(size));
+    }
+
+    #[inline]
+    fn line_thickness<const LINE: bool>(&self, scale: f32) -> f32 {
+        if LINE {
+            self.thickest.max((self.above + self.below) as f32 / scale)
+        } else {
+            self.thickest
+        }
+    }
 }
 
 /// The children, in order.
@@ -216,6 +314,27 @@ impl Body for Flex {
     }
 }
 
+/// Bitflags recorded in pass 1 of [`Flex::measure_as`].
+const SEEN_NON_STRETCH: u8 = 1 << 0;
+const SEEN_NON_STRETCH_FLEX: u8 = 1 << 1;
+const SEEN_RIGID_STRETCH: u8 = 1 << 2;
+const SEEN_STRETCH_FLEX: u8 = 1 << 3;
+
+/// Summary of the flex and deferred-stretch children found in pass 1.
+struct Pass1 {
+    flexes: u64,
+    weight: u64,
+    equal: bool,
+    seen: u8,
+}
+
+impl Pass1 {
+    #[inline]
+    const fn has(&self, flag: u8) -> bool {
+        (self.seen & flag) != 0
+    }
+}
+
 impl Flex {
     /// Whether it lines its children's baselines up: a baseline row.
     fn baselines(&self) -> bool {
@@ -226,64 +345,291 @@ impl Flex {
     /// (`LINE`), so another flex pays nothing for it.
     fn measure_as<const LINE: bool>(&self, cx: &mut MeasureCx<'_>) -> Size {
         let (c, scale, axis) = (cx.constraints(), cx.scale(), self.axis);
-        let main_max = axis.main(c.max);
-        let cross_max = axis.cross(c.max);
-        let bounded = main_max.is_finite();
-        let stretch = self.cross == Cross::Stretch && cross_max.is_finite();
-        let cross = if stretch {
-            (cross_max, cross_max)
+        let (inner, pad_main, pad_cross, pad_top) = if self.padding.is_zero() {
+            (c, 0, 0, 0)
         } else {
-            (0.0, cross_max)
+            let [left, top, right, bottom] = inset_pixels(self.padding, scale);
+            let (pad_x, pad_y) = (left + right, top + bottom);
+            let inner = shrink_constraints(c, pad_x, pad_y, scale);
+            let (pad_main, pad_cross) = match axis {
+                Axis::Row => (pad_x, pad_y),
+                Axis::Column => (pad_y, pad_x),
+            };
+            (inner, pad_main, pad_cross, top)
         };
+        let main_max = axis.main(inner.max);
+        let cross_min = axis.cross(inner.min);
+        let cross_max = axis.cross(inner.max);
+        let bounded = main_max.is_finite();
+        let cross_tight = cross_min == cross_max;
+        let default_stretch = self.cross == Cross::Stretch;
         let gap = device_px(self.gap, scale);
-        // The most a child has above its baseline and below it (pixels).
-        let (mut above, mut below) = (0_u64, 0_u64);
-        let mut line = |cx: &MeasureCx<'_>, child: NodeId, size: Size| {
-            if LINE {
-                let height = device_px(size.height, scale);
-                let up = cx
-                    .baseline(child)
-                    .map_or(height, |y| device_px(y, scale).min(height));
-                above = above.max(up);
-                below = below.max(height - up);
-            }
-        };
-        // Pixels the committed children take, and the thickest; the flex
-        // children, their factors' sum, and the factor they all have (0
-        // when they differ).
-        let (mut count, mut used, mut thickest) = (0_u64, 0_u64, 0.0_f32);
-        let (mut flexes, mut weight, mut uniform) = (0_u64, 0_u64, None);
+
+        let mut tally = Tally::ZERO;
+        let (mut count, mut flexes, mut weight, mut seen) = (0_u64, 0_u64, 0_u64, 0_u8);
+        let mut uniform: Option<u16> = None;
+
         let mut next = cx.first_child();
         while let Some(child) = next {
             next = cx.next_sibling(child);
             count += 1;
-            let flex = cx.parent_data(child).flex;
-            if bounded && flex > 0 {
+            let data = cx.parent_data(child);
+            let effective = if data.align.is_auto() {
+                self.cross
+            } else {
+                child_cross_override(self.cross, data.align, axis)
+            };
+            if bounded && data.flex > 0 {
                 flexes += 1;
-                weight += u64::from(flex);
+                weight += u64::from(data.flex);
                 uniform = match uniform {
-                    None => Some(flex),
-                    Some(factor) if factor == flex => uniform,
+                    None => Some(data.flex),
+                    Some(factor) if factor == data.flex => uniform,
                     Some(_) => Some(0),
+                };
+                seen |= if effective == Cross::Stretch {
+                    SEEN_STRETCH_FLEX
+                } else {
+                    SEEN_NON_STRETCH_FLEX
                 };
                 continue;
             }
-            let size = cx.measure(child, axis.constraints((0.0, f32::INFINITY), cross));
-            line(cx, child, size);
-            used += device_px(axis.main(size), scale);
-            thickest = thickest.max(axis.cross(size));
-        }
-        let gaps = gap * count.saturating_sub(1);
-        if weight > 0 {
-            let free = device_px(main_max, scale).saturating_sub(used + gaps);
-            // Equal factors split equally, a slot a child.
-            let equal = uniform != Some(0);
-            let mut shares = if equal {
-                Shares::equal(free, flexes)
+            let cross = if effective == Cross::Stretch {
+                if !cross_tight {
+                    seen |= SEEN_RIGID_STRETCH;
+                    continue;
+                }
+                (cross_max, cross_max)
             } else {
-                let view: &MeasureCx<'_> = cx;
-                Shares::new(free, weight, || weights(view))
+                seen |= SEEN_NON_STRETCH;
+                (0.0, cross_max)
             };
+            let size = cx.measure(child, axis.constraints((0.0, f32::INFINITY), cross));
+            tally.record::<LINE>(cx, axis, scale, child, size, effective);
+        }
+        let p1 = Pass1 {
+            flexes,
+            weight,
+            equal: uniform != Some(0),
+            seen,
+        };
+        let gaps = gap * count.saturating_sub(1);
+        let has_deferred = !cross_tight && p1.has(SEEN_RIGID_STRETCH | SEEN_STRETCH_FLEX);
+
+        if !has_deferred {
+            if p1.weight > 0 {
+                self.commit_flex_direct::<LINE>(
+                    cx,
+                    &p1,
+                    &mut tally,
+                    main_max,
+                    cross_max,
+                    cross_tight,
+                    gaps,
+                    scale,
+                );
+            }
+        } else {
+            self.commit_deferred_stretch::<LINE>(
+                cx,
+                &p1,
+                &mut tally,
+                main_max,
+                (cross_min, cross_max),
+                gaps,
+                scale,
+            );
+        }
+
+        let length = match self.main_size {
+            MainSize::Max if bounded => main_max,
+            _ => (tally.used + gaps) as f32 / scale,
+        };
+        let all_stretch = !p1.has(SEEN_NON_STRETCH | SEEN_NON_STRETCH_FLEX)
+            && (p1.has(SEEN_RIGID_STRETCH | SEEN_STRETCH_FLEX) || default_stretch);
+        let thickness = if all_stretch && cross_max.is_finite() {
+            cross_max
+        } else if LINE {
+            cx.set_baseline((pad_top + tally.above) as f32 / scale);
+            tally.line_thickness::<true>(scale)
+        } else {
+            tally.thickest
+        };
+        if pad_main == 0 && pad_cross == 0 {
+            c.constrain(axis.size(length, thickness))
+        } else {
+            let outer_main = (device_px(length, scale) + pad_main) as f32 / scale;
+            let outer_cross = (device_px(thickness, scale) + pad_cross) as f32 / scale;
+            c.constrain(axis.size(outer_main, outer_cross))
+        }
+    }
+
+    /// Fast-path pass 2: commit all flex children when no child needs
+    /// deferred CSS line stretching (tight cross, or no stretched children).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn commit_flex_direct<const LINE: bool>(
+        &self,
+        cx: &mut MeasureCx<'_>,
+        p1: &Pass1,
+        tally: &mut Tally,
+        main_max: f32,
+        cross_max: f32,
+        cross_tight: bool,
+        gaps: u64,
+        scale: f32,
+    ) {
+        let axis = self.axis;
+        let free = device_px(main_max, scale).saturating_sub(tally.used + gaps);
+        let mut shares = flex_shares(cx, free, p1.flexes, p1.weight, p1.equal);
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let data = cx.parent_data(child);
+            if data.flex == 0 {
+                continue;
+            }
+            let effective = child_cross(self.cross, data.align, axis);
+            let cross = if cross_tight && effective == Cross::Stretch {
+                (cross_max, cross_max)
+            } else {
+                (0.0, cross_max)
+            };
+            let slot = if p1.equal { 1 } else { u64::from(data.flex) };
+            let extent = shares.next(slot) as f32 / scale;
+            let main = match data.fit {
+                Fit::Tight => (extent, extent),
+                Fit::Loose => (0.0, extent),
+            };
+            let size = cx.measure(child, axis.constraints(main, cross));
+            tally.record::<LINE>(cx, axis, scale, child, size, effective);
+        }
+    }
+
+    /// CSS line-stretch pass under loose cross constraints: commit non-stretch
+    /// flex children first (reserving rigid-stretch main widths if both
+    /// coexist), then commit all stretched children tight to the line.
+    /// Kept out of line so the common non-deferred measure loop stays compact
+    /// and inlines `MeasureCx::measure`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn commit_deferred_stretch<const LINE: bool>(
+        &self,
+        cx: &mut MeasureCx<'_>,
+        p1: &Pass1,
+        tally: &mut Tally,
+        main_max: f32,
+        (cross_min, cross_max): (f32, f32),
+        gaps: u64,
+        scale: f32,
+    ) {
+        let axis = self.axis;
+        let bounded = main_max.is_finite();
+        let any_non_stretch = p1.has(SEEN_NON_STRETCH | SEEN_NON_STRETCH_FLEX);
+
+        if !p1.has(SEEN_NON_STRETCH_FLEX) {
+            // Every non-stretch child is already committed, so the line cross
+            // size is known now: commit rigid stretch children first so their
+            // exact committed main width feeds `free` for flex stretch children.
+            let stretch_cross = if any_non_stretch {
+                let line = tally
+                    .line_thickness::<LINE>(scale)
+                    .max(cross_min)
+                    .min(cross_max);
+                (line, line)
+            } else if cross_max.is_finite() {
+                (cross_max, cross_max)
+            } else {
+                (0.0, f32::INFINITY)
+            };
+            if p1.has(SEEN_RIGID_STRETCH) {
+                let mut next = cx.first_child();
+                while let Some(child) = next {
+                    next = cx.next_sibling(child);
+                    let data = cx.parent_data(child);
+                    if bounded && data.flex > 0 {
+                        continue;
+                    }
+                    let effective = child_cross(self.cross, data.align, axis);
+                    if effective != Cross::Stretch {
+                        continue;
+                    }
+                    let size =
+                        cx.measure(child, axis.constraints((0.0, f32::INFINITY), stretch_cross));
+                    tally.record::<LINE>(cx, axis, scale, child, size, effective);
+                }
+            }
+            if p1.weight > 0 {
+                let free = device_px(main_max, scale).saturating_sub(tally.used + gaps);
+                let mut shares = flex_shares(cx, free, p1.flexes, p1.weight, p1.equal);
+                let mut next = cx.first_child();
+                while let Some(child) = next {
+                    next = cx.next_sibling(child);
+                    let data = cx.parent_data(child);
+                    if data.flex == 0 {
+                        continue;
+                    }
+                    let slot = if p1.equal { 1 } else { u64::from(data.flex) };
+                    let extent = shares.next(slot) as f32 / scale;
+                    let main = match data.fit {
+                        Fit::Tight => (extent, extent),
+                        Fit::Loose => (0.0, extent),
+                    };
+                    let size = cx.measure(child, axis.constraints(main, stretch_cross));
+                    tally.record::<LINE>(cx, axis, scale, child, size, Cross::Stretch);
+                }
+            }
+            return;
+        }
+
+        self.commit_mixed_stretch::<LINE>(
+            cx,
+            p1,
+            tally,
+            main_max,
+            (cross_min, cross_max),
+            gaps,
+            scale,
+        );
+    }
+
+    /// Mixed non-stretch flex children + deferred stretch children under loose
+    /// cross constraints: reserve rigid-stretch main widths, commit
+    /// non-stretch flex children to finalize the line, then commit all stretch
+    /// children tight to it.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn commit_mixed_stretch<const LINE: bool>(
+        &self,
+        cx: &mut MeasureCx<'_>,
+        p1: &Pass1,
+        tally: &mut Tally,
+        main_max: f32,
+        (cross_min, cross_max): (f32, f32),
+        gaps: u64,
+        scale: f32,
+    ) {
+        let axis = self.axis;
+        let mut reserved_main = 0_u64;
+        if p1.has(SEEN_RIGID_STRETCH) {
+            let mut next = cx.first_child();
+            while let Some(child) = next {
+                next = cx.next_sibling(child);
+                let data = cx.parent_data(child);
+                if data.flex == 0 && child_cross(self.cross, data.align, axis) == Cross::Stretch {
+                    let dry = cx.size_of(
+                        child,
+                        axis.constraints((0.0, f32::INFINITY), (0.0, cross_max)),
+                    );
+                    reserved_main += device_px(axis.main(dry), scale);
+                }
+            }
+        }
+        let free = device_px(main_max, scale).saturating_sub(tally.used + reserved_main + gaps);
+        {
+            let mut shares = flex_shares(cx, free, p1.flexes, p1.weight, p1.equal);
             let mut next = cx.first_child();
             while let Some(child) = next {
                 next = cx.next_sibling(child);
@@ -291,38 +637,81 @@ impl Flex {
                 if data.flex == 0 {
                     continue;
                 }
-                let slot = if equal { 1 } else { u64::from(data.flex) };
+                let slot = if p1.equal { 1 } else { u64::from(data.flex) };
                 let extent = shares.next(slot) as f32 / scale;
+                let effective = child_cross(self.cross, data.align, axis);
+                if effective == Cross::Stretch {
+                    continue;
+                }
                 let main = match data.fit {
                     Fit::Tight => (extent, extent),
                     Fit::Loose => (0.0, extent),
                 };
-                let size = cx.measure(child, axis.constraints(main, cross));
-                line(cx, child, size);
-                used += device_px(axis.main(size), scale);
-                thickest = thickest.max(axis.cross(size));
+                let size = cx.measure(child, axis.constraints(main, (0.0, cross_max)));
+                tally.record::<LINE>(cx, axis, scale, child, size, effective);
             }
         }
-        let length = match self.main_size {
-            MainSize::Max if bounded => main_max,
-            _ => (used + gaps) as f32 / scale,
-        };
-        let thickness = if stretch {
-            cross_max
-        } else if LINE {
-            cx.set_baseline(above as f32 / scale);
-            (above + below) as f32 / scale
+        let line = tally
+            .line_thickness::<LINE>(scale)
+            .max(cross_min)
+            .min(cross_max);
+        let stretch_cross = (line, line);
+        let mut shares = if p1.has(SEEN_STRETCH_FLEX) {
+            Some(flex_shares(cx, free, p1.flexes, p1.weight, p1.equal))
         } else {
-            thickest
+            None
         };
-        c.constrain(axis.size(length, thickness))
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let data = cx.parent_data(child);
+            let effective = child_cross(self.cross, data.align, axis);
+            if data.flex > 0 {
+                let Some(shares) = shares.as_mut() else {
+                    continue;
+                };
+                let slot = if p1.equal { 1 } else { u64::from(data.flex) };
+                let extent = shares.next(slot) as f32 / scale;
+                if effective != Cross::Stretch {
+                    continue;
+                }
+                let main = match data.fit {
+                    Fit::Tight => (extent, extent),
+                    Fit::Loose => (0.0, extent),
+                };
+                let size = cx.measure(child, axis.constraints(main, stretch_cross));
+                tally.record::<LINE>(cx, axis, scale, child, size, effective);
+            } else if effective == Cross::Stretch {
+                let size = cx.measure(child, axis.constraints((0.0, f32::INFINITY), stretch_cross));
+                tally.record::<LINE>(cx, axis, scale, child, size, effective);
+            }
+        }
     }
 
     /// Place, as [`Self::measure_as`].
     fn place_as<const LINE: bool>(&self, cx: &mut PlaceCx<'_>) {
         let (scale, axis) = (cx.scale(), self.axis);
         let size = cx.size();
-        let thickness = device_px(axis.cross(size), scale);
+        let (lead_main, lead_cross, inner_main, thickness) = if self.padding.is_zero() {
+            (
+                0_u64,
+                0_u64,
+                device_px(axis.main(size), scale),
+                device_px(axis.cross(size), scale),
+            )
+        } else {
+            let [left, top, right, bottom] = inset_pixels(self.padding, scale);
+            let (lm, tm, lc, tc) = match axis {
+                Axis::Row => (left, right, top, bottom),
+                Axis::Column => (top, bottom, left, right),
+            };
+            (
+                lm,
+                lc,
+                device_px(axis.main(size), scale).saturating_sub(lm + tm),
+                device_px(axis.cross(size), scale).saturating_sub(lc + tc),
+            )
+        };
         let gap = device_px(self.gap, scale);
         // A child's pixels above its baseline (its height without one).
         let up = |cx: &PlaceCx<'_>, child: NodeId| {
@@ -334,14 +723,15 @@ impl Flex {
         for child in children(cx) {
             count += 1;
             used += device_px(axis.main(cx.child_size(child)), scale);
-            if LINE {
+            if LINE && child_cross(self.cross, cx.parent_data(child).align, axis) == Cross::Baseline
+            {
                 line = line.max(up(cx, child));
             }
         }
         if count == 0 {
             return;
         }
-        let free = device_px(axis.main(size), scale).saturating_sub(used + gap * (count - 1));
+        let free = inner_main.saturating_sub(used + gap * (count - 1));
         // The space before the first child, and the shares between two
         // (each of `weight`).
         let (lead, mut between, weight) = match self.main {
@@ -360,18 +750,30 @@ impl Flex {
                 (shares.next(1), shares, 2)
             }
         };
-        let mut at = lead;
+        let mut at = lead_main + lead;
         let mut next = cx.first_child();
         while let Some(child) = next {
             next = cx.next_sibling(child);
             let child_size = cx.child_size(child);
-            let room = thickness.saturating_sub(device_px(axis.cross(child_size), scale));
-            let across = match self.cross {
-                Cross::Baseline if LINE => line - up(cx, child),
-                Cross::Start | Cross::Stretch | Cross::Baseline => 0,
-                Cross::End => room,
-                Cross::Center => room - room / 2,
+            let align = cx.parent_data(child).align;
+            let effective = if align.is_auto() {
+                self.cross
+            } else {
+                child_cross_override(self.cross, align, axis)
             };
+            let across = lead_cross
+                + match effective {
+                    Cross::Baseline if LINE => line.saturating_sub(up(cx, child)),
+                    Cross::Start | Cross::Stretch | Cross::Baseline => 0,
+                    Cross::End => {
+                        thickness.saturating_sub(device_px(axis.cross(child_size), scale))
+                    }
+                    Cross::Center => {
+                        let room =
+                            thickness.saturating_sub(device_px(axis.cross(child_size), scale));
+                        room - room / 2
+                    }
+                };
             let offset = axis.size(at as f32 / scale, across as f32 / scale);
             cx.place(child, offset.width, offset.height);
             at += device_px(axis.main(child_size), scale) + gap;

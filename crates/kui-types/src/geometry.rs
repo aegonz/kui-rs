@@ -565,6 +565,10 @@ impl Align {
     pub const TOP: Self = Self::Min;
     /// Bottom alignment (alias for Max).
     pub const BOTTOM: Self = Self::Max;
+    /// Logical start alignment (alias for Min; resolves against direction once RTL lands).
+    pub const START: Self = Self::Min;
+    /// Logical end alignment (alias for Max; resolves against direction once RTL lands).
+    pub const END: Self = Self::Max;
 
     /// Convert to a factor: 0.0 for Min, 0.5 for Center, 1.0 for Max.
     #[inline]
@@ -780,6 +784,21 @@ impl EdgeInsets {
             right: 0.0,
             bottom: value,
             left: 0.0,
+        }
+    }
+
+    /// Logical insets (`start`, `top`, `end`, `bottom`).
+    ///
+    /// Maps `start` to `left` and `end` to `right` until RTL direction
+    /// support lands; reserving the name keeps call sites source-compatible.
+    #[inline]
+    #[must_use]
+    pub const fn logical(start: f32, top: f32, end: f32, bottom: f32) -> Self {
+        Self {
+            top,
+            right: end,
+            bottom,
+            left: start,
         }
     }
 

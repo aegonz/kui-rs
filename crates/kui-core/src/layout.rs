@@ -60,38 +60,181 @@ pub use split::device_px;
 pub use kui_types::{Align, Align2, EdgeInsets};
 
 /// How a flex child takes its share of the free space.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Fit {
     /// All of it: the child is committed under tight main constraints
     /// (Flutter's `Expanded`).
     #[default]
-    Tight,
+    Tight = 0,
     /// Up to it: the child may be smaller (Flutter's `Flexible`).
-    Loose,
+    Loose = 1,
 }
 
-/// What a child tells the container it is placed in (Flutter's parent
-/// data): its flex factor and fit.
+/// One-axis self-alignment for a child inside a [`Flex`], [`Stack`], or grid.
 ///
-/// A container that does not flex reads none of it. Set by
+/// Two values pack into one byte of [`SelfAlign`] (`x` in the low 4 bits,
+/// `y` in the high 4 bits).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AlignSelf {
+    /// Inherit the container's alignment (`Cross` on [`Flex`], `align`/`fit` on [`Stack`]).
+    #[default]
+    Auto = 0,
+    /// Pack to the start edge (left or top in LTR).
+    Start = 1,
+    /// Centre on the axis (the odd pixel before).
+    Center = 2,
+    /// Pack to the end edge (right or bottom in LTR).
+    End = 3,
+    /// Stretch to the line's cross size (CSS line stretch in [`Flex`];
+    /// container extent in [`Stack`]).
+    Stretch = 4,
+    /// Align on the row's shared baseline (honoured only in a
+    /// [`Cross::Baseline`] row; treated as [`Self::Start`] elsewhere).
+    Baseline = 5,
+}
+
+impl AlignSelf {
+    #[inline]
+    const fn from_nibble(bits: u8) -> Self {
+        match bits & 0x0F {
+            1 => Self::Start,
+            2 => Self::Center,
+            3 => Self::End,
+            4 => Self::Stretch,
+            5 => Self::Baseline,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Per-child self-alignment on both axes (`x` and `y`, 4 bits each): 1 byte
+/// inside [`ParentData`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SelfAlign(u8);
+
+const _: () = assert!(size_of::<SelfAlign>() == 1);
+
+impl SelfAlign {
+    /// Inherit the container's alignment on both axes.
+    pub const AUTO: Self = Self(0);
+
+    /// Whether both axes inherit the container's alignment (`x == Auto && y == Auto`).
+    #[inline]
+    #[must_use]
+    pub const fn is_auto(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Pack `x` (horizontal) and `y` (vertical) alignments into one byte.
+    #[inline]
+    #[must_use]
+    pub const fn new(x: AlignSelf, y: AlignSelf) -> Self {
+        Self((x as u8) | ((y as u8) << 4))
+    }
+
+    /// The same alignment on both axes (used by single-axis `.align_self(..)`
+    /// calls so a child does not need to know its parent's orientation).
+    #[inline]
+    #[must_use]
+    pub const fn both(align: AlignSelf) -> Self {
+        Self::new(align, align)
+    }
+
+    /// Horizontal (`x`) alignment.
+    #[inline]
+    #[must_use]
+    pub const fn x(self) -> AlignSelf {
+        AlignSelf::from_nibble(self.0)
+    }
+
+    /// Vertical (`y`) alignment.
+    #[inline]
+    #[must_use]
+    pub const fn y(self) -> AlignSelf {
+        AlignSelf::from_nibble(self.0 >> 4)
+    }
+
+    /// Replace the horizontal alignment, keeping `y`.
+    #[inline]
+    #[must_use]
+    pub const fn with_x(self, x: AlignSelf) -> Self {
+        Self((self.0 & 0xF0) | (x as u8))
+    }
+
+    /// Replace the vertical alignment, keeping `x`.
+    #[inline]
+    #[must_use]
+    pub const fn with_y(self, y: AlignSelf) -> Self {
+        Self((self.0 & 0x0F) | ((y as u8) << 4))
+    }
+}
+
+impl From<AlignSelf> for SelfAlign {
+    #[inline]
+    fn from(align: AlignSelf) -> Self {
+        Self::both(align)
+    }
+}
+
+impl std::fmt::Debug for SelfAlign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelfAlign")
+            .field("x", &self.x())
+            .field("y", &self.y())
+            .finish()
+    }
+}
+
+/// What a child tells the container it is placed in (Flutter's parent data):
+/// 8 bytes, compared as one word.
+///
+/// A container reads only the fields it uses (`Flex` reads `flex`, `fit`, and
+/// `align`; `Stack` reads `align`). Reserved fields (`shrink`, `col_span`,
+/// `row_span`, `flags`) are parked for `F-430`. Set by
 /// `BuildCx::set_parent_data`, `Kids::set_parent_data`,
 /// `Lease::set_parent_data` or a reconcile's naming call
 /// (`Kids::child_named`, the builder's); a change runs the parent's Measure
 /// and Place. A new node has [`ParentData::NONE`].
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ParentData {
     /// The child's weight in its flex parent's free space; 0 for a child
     /// sized by itself.
     pub flex: u16,
-    /// How it takes its share.
+    /// How a flex child takes its share.
     pub fit: Fit,
+    /// Per-child self-alignment on both axes (`x` and `y`, 4 bits each).
+    pub align: SelfAlign,
+    /// Reserved for `F-430` flex shrink factor (`0`: rigid).
+    pub shrink: u8,
+    /// Reserved for `F-430` grid column span (`0` and `1`: one column).
+    pub col_span: u8,
+    /// Reserved for `F-430` grid row span (`0` and `1`: one row).
+    pub row_span: u8,
+    /// Reserved for `F-430` layout flags ([`Self::POSITIONED`], [`Self::BREAK`]).
+    pub flags: u8,
 }
 
+const _: () = assert!(size_of::<ParentData>() == 8);
+
 impl ParentData {
-    /// No flex: the child is sized by itself.
+    /// Reserved flag for an out-of-flow positioned child in `Stack` (`F-430`).
+    pub const POSITIONED: u8 = 1 << 0;
+    /// Reserved flag to start a new row or wrap line (`F-430`).
+    pub const BREAK: u8 = 1 << 1;
+
+    /// No flex and container-default alignment: the child is sized by itself.
     pub const NONE: Self = Self {
         flex: 0,
         fit: Fit::Tight,
+        align: SelfAlign::AUTO,
+        shrink: 0,
+        col_span: 0,
+        row_span: 0,
+        flags: 0,
     };
 
     /// A share of `weight`, taken whole ([`Fit::Tight`]).
@@ -100,6 +243,7 @@ impl ParentData {
         Self {
             flex: weight,
             fit: Fit::Tight,
+            ..Self::NONE
         }
     }
 
@@ -109,7 +253,55 @@ impl ParentData {
         Self {
             flex: weight,
             fit: Fit::Loose,
+            ..Self::NONE
         }
+    }
+
+    /// Self-alignment `align` on both axes, with no flex factor.
+    #[must_use]
+    pub const fn align(align: SelfAlign) -> Self {
+        Self {
+            align,
+            ..Self::NONE
+        }
+    }
+
+    /// One-axis self-alignment `align` applied on both axes, with no flex factor.
+    #[must_use]
+    pub const fn align_self(align: AlignSelf) -> Self {
+        Self::align(SelfAlign::both(align))
+    }
+
+    /// Set a tight flex factor `weight`, keeping all other fields.
+    #[must_use]
+    pub const fn with_flex(self, weight: u16) -> Self {
+        Self {
+            flex: weight,
+            fit: Fit::Tight,
+            ..self
+        }
+    }
+
+    /// Set a loose flex factor `weight`, keeping all other fields.
+    #[must_use]
+    pub const fn with_loose(self, weight: u16) -> Self {
+        Self {
+            flex: weight,
+            fit: Fit::Loose,
+            ..self
+        }
+    }
+
+    /// Set per-child two-axis self-alignment, keeping all other fields.
+    #[must_use]
+    pub const fn with_align(self, align: SelfAlign) -> Self {
+        Self { align, ..self }
+    }
+
+    /// Set per-child single-axis self-alignment on both axes, keeping all other fields.
+    #[must_use]
+    pub const fn with_align_self(self, align: AlignSelf) -> Self {
+        self.with_align(SelfAlign::both(align))
     }
 }
 
@@ -389,5 +581,54 @@ mod tests {
         );
         // kui-core's own `is_finite` was a `const fn`; kui-types' is too.
         assert!(const { Size::new(1.0, 2.0).is_finite() } && !size.is_finite());
+        // Reserved logical names for PR 20 RTL support (ADR-056 §6.4 / PR 8).
+        assert_eq!(Align::START, Align::Min);
+        assert_eq!(Align::END, Align::Max);
+        assert_eq!(
+            EdgeInsets::logical(4.0, 8.0, 12.0, 16.0),
+            EdgeInsets {
+                left: 4.0,
+                top: 8.0,
+                right: 12.0,
+                bottom: 16.0,
+            }
+        );
+    }
+
+    #[test]
+    fn parent_data_is_8_bytes_and_self_align_packs_all_pairs() {
+        assert_eq!(size_of::<ParentData>(), 8);
+        assert_eq!(size_of::<SelfAlign>(), 1);
+        const ALL: [AlignSelf; 6] = [
+            AlignSelf::Auto,
+            AlignSelf::Start,
+            AlignSelf::Center,
+            AlignSelf::End,
+            AlignSelf::Stretch,
+            AlignSelf::Baseline,
+        ];
+        for x in ALL {
+            assert_eq!(SelfAlign::from(x), SelfAlign::both(x));
+            assert_eq!((SelfAlign::both(x).x(), SelfAlign::both(x).y()), (x, x));
+            for y in ALL {
+                let packed = SelfAlign::new(x, y);
+                assert_eq!((packed.x(), packed.y()), (x, y));
+                assert_eq!(SelfAlign::AUTO.with_x(x).with_y(y), packed);
+                assert_eq!(SelfAlign::AUTO.with_y(y).with_x(x), packed);
+            }
+        }
+        let d = ParentData::flex(3).with_align(SelfAlign::new(AlignSelf::Center, AlignSelf::End));
+        assert_eq!(d.flex, 3);
+        assert_eq!(d.fit, Fit::Tight);
+        assert_eq!(d.align.x(), AlignSelf::Center);
+        assert_eq!(d.align.y(), AlignSelf::End);
+        assert_eq!(d.with_loose(2).fit, Fit::Loose);
+        assert_eq!(d.with_loose(2).flex, 2);
+        assert_eq!(d.with_loose(2).align, d.align);
+        assert_eq!(
+            ParentData::NONE.with_align_self(AlignSelf::Stretch),
+            ParentData::align_self(AlignSelf::Stretch)
+        );
+        assert_ne!(ParentData::POSITIONED, ParentData::BREAK);
     }
 }

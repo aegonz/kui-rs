@@ -1228,13 +1228,7 @@ impl<'u, 'k> ParentBuilder<'u, 'k> {
     /// A [`Stack`], configured fluently then mounted with [`Node::show`].
     #[inline(always)]
     pub const fn stack(self) -> Node<'u, 'k, Stack> {
-        Node::new(
-            self.ui,
-            Stack {
-                align: Align2::LEFT_TOP,
-                fit: StackFit::Loose,
-            },
-        )
+        Node::new(self.ui, Stack::new())
     }
 
     /// A [`GridLayout`] over `columns`, configured fluently then mounted with
