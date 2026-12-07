@@ -51,7 +51,14 @@ pub enum Scope {
     /// Parked while no window is visible; resumes in phase when exposed.
     App,
     /// Never parked: plays while every window is hidden, until the app stops
-    /// it. At most one live at a time (MT-D5 §2.8, D12).
+    /// it with `stop_loop` or `stop_loops(Scope::Always)`. At most one is live
+    /// at a time, in a slot and a voice of its own (MT-D5 §2.8, D12).
+    ///
+    /// While one is live the output keeps running and the process holds off
+    /// idle sleep (`kAudioHardwarePropertySleepingIsAllowed` is 0). Dropping
+    /// its `LoopId` does not stop it: an app that opens `Audio` itself calls
+    /// `stop_loops(Scope::Always)` right after its run loop returns, before it
+    /// saves.
     Always,
 }
 
@@ -183,8 +190,11 @@ pub struct AudioStats {
     pub last_start_ns: u64,
     /// `Scope::Always` starts refused with `Sent::Busy` because one is live.
     pub always_refused: u64,
-    /// `Scope::Always` starts dropped at the IO thread due to bank mismatch
-    /// (freeing the slot so the output can idle and a retry answers `Ok`).
+    /// `Scope::Always` loops dropped at the IO thread because their bank is
+    /// gone: a start whose bank was unloaded before the drain (also counted in
+    /// `unknown_at_io`), or a playing loop whose bank is missing from the
+    /// tables built for a new sample rate (also counted in `hard_cuts`). Each
+    /// frees the slot, so the output can idle and a retry answers `Ok`.
     pub always_dropped: u64,
 }
 
@@ -598,7 +608,7 @@ impl Protocol {
     /// Claims the `Scope::Always` slot and executes the `SeqCst` fence required
     /// before bank scan and ring push so any control start check whose fence
     /// follows the claim sees `always_live == true` even while the push is
-    /// unpublished (MT-D5 §2.4, §5 AU-3 test 7).
+    /// unpublished (MT-D5 §2.4, §2.8).
     pub(crate) fn claim_and_fence_always_loop(&self) -> Result<LoopId, Sent> {
         let Some(id) = self.claim_always_loop_slot() else {
             self.stats.always_refused.fetch_add(1, Ordering::Relaxed);
@@ -667,12 +677,6 @@ impl Protocol {
         let _ = res;
     }
 
-    /// Releases a claimed app loop slot (alias kept for existing tests/loom).
-    #[inline]
-    pub(crate) fn release_app_loop_slot(&self, id: LoopId) {
-        self.release_loop_slot(id);
-    }
-
     /// Producer path for `start_loop(..., Scope::App)` once the initial state
     /// and bank index have been checked.
     pub(crate) fn start_app_loop_with_state(
@@ -691,7 +695,7 @@ impl Protocol {
         };
         let cmd = Command::start_loop(bank_addr, clip_slot, bank_index, id.to_raw());
         let Ok(pos) = self.ring.push(cmd) else {
-            self.release_app_loop_slot(id);
+            self.release_loop_slot(id);
             self.stats.full.fetch_add(1, Ordering::Relaxed);
             return Err(Sent::Full);
         };
@@ -700,7 +704,7 @@ impl Protocol {
         }
         let post = self.load_state();
         if post == RunState::Closed {
-            self.release_app_loop_slot(id);
+            self.release_loop_slot(id);
             return Err(Sent::NoOutput);
         }
         let tail_beyond = if cfg!(all(loom, loom_mutant = "audio_loop_no_tail_beyond")) {

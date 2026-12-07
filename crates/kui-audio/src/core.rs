@@ -283,7 +283,7 @@ impl AudioCore {
         // inside this buffer.
         self.prepare_buffer_voices(shared, buf_hw_ns, valid, audible_ns, frames, visible_now);
 
-        let mixed = self.mix_all(out_l, out_r, frames, feel_gain, app_gain);
+        let mixed = self.mix_all(shared, out_l, out_r, frames, feel_gain, app_gain);
         if mixed {
             clamp(out_l);
             clamp(out_r);
@@ -402,9 +402,34 @@ impl AudioCore {
         }
     }
 
+    /// Frees the voices of stopped loops and parks app loops while no window is
+    /// visible.
+    ///
+    /// A stopped loop that was audible in the previous callback fades over 64
+    /// samples. On the first callback after the unit starts nothing was
+    /// audible before it, so a loop stopped while the unit was not running
+    /// (`NoOutput`, a stall, a stopped unit) is dropped without a tail: its
+    /// fade would replay a sound the app ended earlier.
     fn sync_loops(&mut self, shared: &Shared, visible_now: bool, app_gain: f32) {
         let mut to_tail = [None; MAX_APP_LOOP_VOICES + 1];
         let mut tail_count = 0usize;
+        let audible_before = !self.first_after_start;
+
+        // The reserved `Scope::Always` voice is queued first, so it gets a
+        // tail before the app loops when the four tails run short. It never
+        // parks on `!visible_now`; it only leaves its slot when its generation
+        // is no longer live, which frees `always_voice` before this callback
+        // drains (a restart drained now finds the reserved voice free).
+        if let Some(voice) = self.always_voice
+            && let VoiceKind::AlwaysLoop { id } = voice.kind
+            && !shared.protocol.is_loop_live(id)
+        {
+            self.always_voice = None;
+            if audible_before && let Some(dst) = to_tail.get_mut(tail_count) {
+                *dst = Some(voice);
+                tail_count += 1;
+            }
+        }
 
         for slot in &mut self.voices {
             let Some(voice) = slot.as_mut() else {
@@ -414,7 +439,7 @@ impl AudioCore {
                 continue;
             };
             if !shared.protocol.is_loop_live(*id) {
-                let was_playing = !*parked;
+                let was_playing = !*parked && audible_before;
                 let v = *voice;
                 *slot = None;
                 if was_playing && let Some(dst) = to_tail.get_mut(tail_count) {
@@ -423,20 +448,6 @@ impl AudioCore {
                 }
             } else if !visible_now {
                 *parked = true;
-            }
-        }
-
-        // The reserved `Scope::Always` voice never parks on `!visible_now`; it
-        // only moves to a 64-sample fade tail when its slot generation is no
-        // longer live (freeing `always_voice` before this callback drains).
-        if let Some(voice) = self.always_voice
-            && let VoiceKind::AlwaysLoop { id } = voice.kind
-            && !shared.protocol.is_loop_live(id)
-        {
-            self.always_voice = None;
-            if let Some(dst) = to_tail.get_mut(tail_count) {
-                *dst = Some(voice);
-                tail_count += 1;
             }
         }
 
@@ -623,52 +634,47 @@ impl AudioCore {
         let birth = self.next_birth;
         self.next_birth = self.next_birth.wrapping_add(1);
 
-        if loop_id.is_always() {
+        // An `Always` loop takes its reserved voice (a stop and a restart
+        // drained in this callback fade the old one); an app loop takes one of
+        // the shared voices under the app-loop cap.
+        let (kind, dst) = if loop_id.is_always() {
             if let Some(prev) = self.always_voice.take() {
                 self.start_fade_tail(shared, prev, app_gain);
             }
-            self.always_voice = Some(Voice {
-                table_ptr: io_table_ptr,
-                table_gen: io_table_gen,
-                bank_addr: cmd.bank_addr,
-                bank_index: cmd.bank_index,
-                clip_slot: cmd.slot,
-                source: Source::App,
-                birth,
-                kind: VoiceKind::AlwaysLoop { id: loop_id },
-                state: VoiceState::Playing {
-                    pos: 0,
-                    fade_in_rem: 0,
-                    start_offset: 0,
-                },
-            });
+            (
+                VoiceKind::AlwaysLoop { id: loop_id },
+                &mut self.always_voice,
+            )
         } else {
-            let Some(slot_idx) = self.alloc_loop_slot() else {
+            let Some(dst) = self
+                .alloc_loop_slot()
+                .and_then(|slot_idx| self.voices.get_mut(slot_idx))
+            else {
                 stats.refused_voice.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            if let Some(dst) = self.voices.get_mut(slot_idx) {
-                *dst = Some(Voice {
-                    table_ptr: io_table_ptr,
-                    table_gen: io_table_gen,
-                    bank_addr: cmd.bank_addr,
-                    bank_index: cmd.bank_index,
-                    clip_slot: cmd.slot,
-                    source: Source::App,
-                    birth,
-                    kind: VoiceKind::AppLoop {
-                        id: loop_id,
-                        origin_ns: audible_ns,
-                        parked: !visible_now,
-                    },
-                    state: VoiceState::Playing {
-                        pos: 0,
-                        fade_in_rem: 0,
-                        start_offset: 0,
-                    },
-                });
-            }
-        }
+            let kind = VoiceKind::AppLoop {
+                id: loop_id,
+                origin_ns: audible_ns,
+                parked: !visible_now,
+            };
+            (kind, dst)
+        };
+        *dst = Some(Voice {
+            table_ptr: io_table_ptr,
+            table_gen: io_table_gen,
+            bank_addr: cmd.bank_addr,
+            bank_index: cmd.bank_index,
+            clip_slot: cmd.slot,
+            source: Source::App,
+            birth,
+            kind,
+            state: VoiceState::Playing {
+                pos: 0,
+                fade_in_rem: 0,
+                start_offset: 0,
+            },
+        });
         shared.trace.record(
             bank_ref,
             cmd.slot,
@@ -1012,19 +1018,21 @@ impl AudioCore {
 
     fn mix_all(
         &mut self,
+        shared: &Shared,
         out_l: &mut [f32],
         out_r: &mut [f32],
         frames: usize,
         feel_gain: f32,
         app_gain: f32,
     ) -> bool {
-        let mixed_voices = self.mix_voices(out_l, out_r, frames, feel_gain, app_gain);
+        let mixed_voices = self.mix_voices(shared, out_l, out_r, frames, feel_gain, app_gain);
         let mixed_tails = self.mix_tails(out_l, out_r, frames);
         mixed_voices || mixed_tails
     }
 
     fn mix_voices(
         &mut self,
+        shared: &Shared,
         out_l: &mut [f32],
         out_r: &mut [f32],
         frames: usize,
@@ -1058,13 +1066,13 @@ impl AudioCore {
                 voice.bank_addr,
                 voice.clip_slot,
             ) else {
-                *slot = None;
+                drop_unreadable_voice(shared, slot);
                 continue;
             };
             let (src_l, src_r) = clip.channels();
             let clip_len = src_l.len();
             if clip_len == 0 {
-                *slot = None;
+                drop_unreadable_voice(shared, slot);
                 continue;
             }
 
@@ -1223,6 +1231,27 @@ fn effective_gain(proto: &crate::state::Protocol, source: Source) -> f32 {
         .gain_bits
         .get(idx)
         .map_or(1.0, |g| f32::from_bits(g.load(Ordering::Relaxed)))
+}
+
+/// Drops a voice whose clip can no longer be read. The reserved voice's table
+/// is pinned and empty clips are refused at load, so an `Always` loop never
+/// reaches this today; if one ever does, its slot is freed and counted as at a
+/// bank mismatch, so the output can still idle and a retry answers `Ok`
+/// (MT-D5 §2.8).
+#[inline]
+fn drop_unreadable_voice(shared: &Shared, slot: &mut Option<Voice>) {
+    if let Some(Voice {
+        kind: VoiceKind::AlwaysLoop { id },
+        ..
+    }) = slot.take()
+    {
+        shared.protocol.release_loop_slot(id);
+        shared
+            .protocol
+            .stats
+            .always_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[inline]

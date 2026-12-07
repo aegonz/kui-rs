@@ -9,8 +9,8 @@
 //!   command ring.
 //! - `Audio::open` selects macOS AUHAL (`DefaultOutput`) on macOS and the
 //!   `NoOutput` stub elsewhere (or under `--features force-stub`).
-//! - Includes `Scope::Always` (never-parked 5th loop slot, reserved voice,
-//!   `always_live`, and `SleepingIsAllowed(0)`); frame-clock staging lands in AU-2.
+//! - `Scope::Always` keeps one loop playing while every window is hidden, in a
+//!   fifth loop slot with a voice of its own, until the app stops it.
 
 #![deny(unsafe_code)]
 
@@ -473,10 +473,13 @@ impl SoundTx {
     /// - `Scope::App`: fails with `Err(Sent::Busy)` when four app loops are
     ///   live, or `Err(Sent::NoOutput)` in `NoOutput`/`Closed`.
     /// - `Scope::Always`: fails with `Err(Sent::Busy)` (counted
-    ///   `always_refused`) while one is live; allowed during `NoOutput` (claims
-    ///   and pushes without waking so it sounds once a device returns) and
-    ///   refused with `Err(Sent::NoOutput)` only when `Closed`.
-    /// - `Err(Sent::Full)` means only that the ring was full (nothing claimed).
+    ///   `always_refused`) while one is live, before the bank is looked up;
+    ///   allowed during `NoOutput` (it claims and pushes without waking, so it
+    ///   sounds once a device returns) and refused with `Err(Sent::NoOutput)`
+    ///   only when `Closed`.
+    /// - Either scope: `Err(Sent::Unknown)` for an unloaded bank, and
+    ///   `Err(Sent::Full)` when the ring was full. Neither leaves a slot
+    ///   claimed.
     pub fn start_loop(&self, sound: Sound, scope: Scope) -> Result<LoopId, Sent> {
         let proto = &self.shared.protocol;
         let st = proto.load_state();

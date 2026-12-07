@@ -1,6 +1,6 @@
 //! Loom models of `kui-audio`'s lock-free ring, seven-value run-state machine,
-//! IO stop handshake, drop races and app-loop slot atomics (MT-D5 §5 AU-1a
-//! tests 1, 2 and 8).
+//! IO stop handshake, drop races, app-loop slot atomics and the `Scope::Always`
+//! slot (MT-D5 §5 AU-1a tests 1, 2 and 8; AU-3 tests 4 and 7).
 //!
 //! Includes `src/sync.rs`, `src/ring.rs` and `src/state.rs` by path so loom
 //! explores the exact shipped source under `cfg(all(test, loom))`.
@@ -596,7 +596,7 @@ fn loom_stop_loops_races_start_loop_and_stop_loop() {
 
         let p2 = Arc::clone(&proto);
         let t_stop_one = thread::spawn(move || {
-            p2.release_app_loop_slot(pre_id);
+            p2.release_loop_slot(pre_id);
         });
 
         let p3 = Arc::clone(&proto);
@@ -1052,6 +1052,54 @@ fn loom_always_two_producers_racing_starts_exactly_one_ok() {
 }
 
 // ---------------------------------------------------------------------------
+// AU-3 Test 4a with a third thread calling `stop_loops(Scope::Always)`: two
+// `Ok`s are possible only around the stop, never with one id, and at most one
+// claim is live at the end
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_always_two_starts_racing_stop_loops_never_double_claim() {
+    let saw_two_ok = StdArc::new(StdAtomicUsize::new(0));
+    let m_two_ok = StdArc::clone(&saw_two_ok);
+
+    loom::model(move || {
+        let proto = Arc::new(Protocol::new(4, RunState::Running));
+
+        let p1 = Arc::clone(&proto);
+        let t1 = thread::spawn(move || p1.claim_and_fence_always_loop());
+        let p2 = Arc::clone(&proto);
+        let t2 = thread::spawn(move || p2.claim_and_fence_always_loop());
+        let p3 = Arc::clone(&proto);
+        let t3 = thread::spawn(move || p3.stop_all_always_loops());
+
+        let r1 = t1.join().expect("p1");
+        let r2 = t2.join().expect("p2");
+        t3.join().expect("stopper");
+
+        let oks: Vec<_> = [r1, r2].into_iter().filter_map(Result::ok).collect();
+        let busy = usize::from(r1 == Err(Sent::Busy)) + usize::from(r2 == Err(Sent::Busy));
+        assert_eq!(oks.len() + busy, 2, "r1={r1:?}, r2={r2:?}");
+        assert_eq!(
+            proto.stats.always_refused.load(Ordering::Relaxed),
+            busy as u64
+        );
+        assert!(!oks.is_empty(), "the first claim always succeeds");
+        if let [a, b] = oks.as_slice() {
+            m_two_ok.fetch_add(1, StdOrdering::Relaxed);
+            assert_ne!(a, b, "two Ok starts must hold different generations");
+        }
+        let live = oks.iter().filter(|id| proto.is_loop_live(**id)).count();
+        assert!(live <= 1, "at most one Always claim is live");
+        assert_eq!(proto.is_always_live(), live == 1);
+    });
+
+    assert!(
+        saw_two_ok.load(StdOrdering::Relaxed) > 0,
+        "control: a stop between the two claims (two Ok) must be explored"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // AU-3 Test 4b (loom): producer whose push answers `Full` releases its claim
 // via CAS while racing `stop_loops(Scope::Always)` and a second producer's
 // `start_loop(Scope::Always)` — stale `Full` release must never wipe a newer
@@ -1134,31 +1182,28 @@ fn loom_always_three_thread_stop_never_stops_after_claim() {
     loom::model(move || {
         // Mask is empty (`visible_mask == 0`) throughout!
         let proto = Arc::new(Protocol::new(4, RunState::Running));
+        // The producer's wake goes to a thread that only parks: an unpark of a
+        // thread blocked in `join` is not a park wake under loom.
+        let waker = thread::spawn(thread::park);
+        proto.register_control_thread(waker.thread().clone());
         let unit_on = Arc::new(AtomicBool::new(true));
         let claim_fenced = Arc::new(AtomicBool::new(false));
-        let producer_woke = Arc::new(AtomicBool::new(false));
         let placed_id = Arc::new(loom::sync::atomic::AtomicU32::new(0));
 
         // Thread 1: split `Always` producer:
         // (1) claim + SeqCst fence -> (2) yield (bank scan / unpublished window)
-        // -> (3) ring push + SeqCst fence + post-load wake check.
+        // -> (3) the shipped push: ring push, SeqCst fence, post-load wake check.
         let p_proto = Arc::clone(&proto);
         let p_fenced = Arc::clone(&claim_fenced);
-        let p_woke = Arc::clone(&producer_woke);
         let producer = thread::spawn(move || {
             let id = p_proto.claim_and_fence_always_loop().expect("claim Always");
             p_fenced.store(true, Ordering::Relaxed);
-            // Explicitly expose the window where slot 4 is claimed+fenced while
-            // the command is NOT yet published in the ring!
+            // Expose the window where slot 4 is claimed and fenced while the
+            // command is not yet published in the ring.
             thread::yield_now();
-            let cmd = Command::start_loop(0x2000, 0, 0, id.to_raw());
-            assert!(p_proto.ring.push(cmd).is_ok());
-            loom::sync::atomic::fence(Ordering::SeqCst);
-            let post = p_proto.load_state();
-            if !matches!(post, RunState::Running | RunState::NoOutput) {
-                p_woke.store(true, Ordering::Release);
-            }
-            id
+            p_proto
+                .push_always_loop_claimed(id, 0x2000, 0, 0)
+                .expect("push Always")
         });
 
         // Thread 2: IO callback runs once while unit is on.
@@ -1176,15 +1221,17 @@ fn loom_always_three_thread_stop_never_stops_after_claim() {
         let mut started = true;
         assert_eq!(proto.control_begin_stop(), ControlStep::Ok);
 
-        let mut claim_was_fenced_before_poll = false;
         let stop_fn = || {
             unit_on.store(false, Ordering::Release);
         };
+        // Sample before each poll whether the producer's claim and fence are
+        // done: a poll that finds `Quiesced` runs `fence(SeqCst)` then
+        // `wanted()`, and must not stop the unit after a fenced claim. The
+        // first poll can already find `Quiesced` and stop.
+        let mut claim_was_fenced_before_poll = claim_fenced.load(Ordering::Relaxed);
         let mut outcome = proto.control_poll_stopping(false, &mut started, stop_fn);
         if outcome == StopOutcome::WaitMore {
             thread::yield_now();
-            // Observe if producer already completed its claim+fence before our
-            // final poll (which runs `fence(SeqCst)` then `wanted()` on `Quiesced`).
             claim_was_fenced_before_poll = claim_fenced.load(Ordering::Relaxed);
             outcome = proto.control_poll_stopping(true, &mut started, stop_fn);
         }
@@ -1209,10 +1256,13 @@ fn loom_always_three_thread_stop_never_stops_after_claim() {
         let id = producer.join().expect("producer");
         io.join().expect("io");
 
-        if outcome == StopOutcome::Stopped
-            && producer_woke.load(Ordering::Acquire)
-            && proto.wanted()
-        {
+        if outcome == StopOutcome::Stopped {
+            // The unit stopped before the claim was visible, so the producer's
+            // post-push check read a stopping or stopped unit and unparked the
+            // control thread. A lost wake leaves the waker parked for ever,
+            // which loom reports as a deadlock at this join.
+            waker.join().expect("waker");
+            assert!(proto.wanted());
             assert_eq!(
                 proto.control_start(&mut started, || {
                     unit_on.store(true, Ordering::Release);
@@ -1220,6 +1270,10 @@ fn loom_always_three_thread_stop_never_stops_after_claim() {
                 }),
                 ControlStep::Ok
             );
+        } else {
+            // No wake is owed: release the waker here.
+            waker.thread().unpark();
+            waker.join().expect("waker");
         }
 
         // Invariant: state ends Running, unit is on, and if IO didn't already

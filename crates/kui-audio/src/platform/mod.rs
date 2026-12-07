@@ -359,7 +359,7 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     fn start(&mut self) -> Result<(), ()> {
         // MT-D5 §2.10: `kAudioHardwarePropertySleepingIsAllowed` is 0 while
         // `always_live` (holds off idle sleep for an audible hidden alarm) and
-        // 1 otherwise.
+        // 1 otherwise; `stop` writes 1 again once the IO has stopped.
         let sleeping_allowed = !self.shared.protocol.is_always_live();
         self.hal.set_sleeping_is_allowed(sleeping_allowed);
         let client_rate = self.client_format_rate();
@@ -393,6 +393,10 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     fn stop(&mut self) {
         self.hal.stop_unit();
         self.hal.sync_overloads();
+        // The property is process-wide: once this unit's IO has stopped (idle,
+        // a lost device, a restart or the drop), hand back 1 so other audio in
+        // the process is not held awake. The next start writes it again.
+        self.hal.set_sleeping_is_allowed(true);
     }
 
     fn dispose(&mut self) {

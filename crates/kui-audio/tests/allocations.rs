@@ -2,7 +2,8 @@
 //! tests 3 and 4):
 //! - 0 allocations in `SoundTx::play` (and `play_at`, `cue_at_ns`, `warm`,
 //!   `start_loop`/`stop_loop`, `WindowSlot::visible`/`hidden`, `hold_warm`).
-//! - 0 allocations across 10,000 callbacks with 32 active voices.
+//! - 0 allocations across 10,000 callbacks with 32 active voices and a
+//!   `Scope::Always` loop that is stopped, restarted and stopped inside them.
 //! - Positive control: a planted allocation inside the callback reads 1.
 //! - Unloading a bank while stopped returns live allocations to baseline.
 //! - Rate-change resample worker leaves IO callbacks at 0 allocations.
@@ -114,10 +115,18 @@ fn zero_allocations_in_play_and_10000_callbacks_with_positive_control() {
 
     // 2. Zero allocations across 10,000 callbacks with 32 voices active
     //    (re-triggering voices continuously so stealing, fade tails, tracing
-    //    and mixing all execute inside the measured window).
+    //    and mixing all execute inside the measured window). A `Scope::Always`
+    //    loop mixes in its reserved voice for most of the window: it is stopped
+    //    and restarted inside it (its fade tail and a fresh placement), then
+    //    stopped by scope.
     for _ in 0..MAX_VOICES {
         assert_eq!(tx.play(ALERT), Sent::Queued);
     }
+    let mut always_live = Some(
+        tx.start_loop(LOOP_SND, Scope::Always)
+            .expect("always loop in the window"),
+    );
+    let mut max_active_with_always = 0_u32;
     let before_cb = Snapshot::now();
     for i in 0..10_000_u64 {
         if i % 8 == 0 {
@@ -126,11 +135,28 @@ fn zero_allocations_in_play_and_10000_callbacks_with_positive_control() {
             }
             let _ = tx.cue_at_ns(FEEL, ts, Source::Feel);
         }
+        match i {
+            4_000 => tx.stop_loop(always_live.take().expect("live Always loop")),
+            5_000 => {
+                tx.start_loop(LOOP_SND, Scope::Always)
+                    .expect("Always restart in the window");
+            }
+            9_000 => tx.stop_loops(Scope::Always),
+            _ => {}
+        }
         let res = fake.drive_callback_into(ts, ts, true, &mut left, &mut right);
+        if (1..4_000).contains(&i) {
+            max_active_with_always = max_active_with_always.max(res.active_voices);
+        }
         std::hint::black_box(res);
         ts += 2_666_667;
     }
     let cb_delta = Snapshot::now().since(before_cb);
+    assert!(
+        max_active_with_always > MAX_VOICES as u32,
+        "the Always voice must mix beside the 32 shared voices in the window \
+         (max active {max_active_with_always})"
+    );
     assert_eq!(
         cb_delta.allocs(),
         0,
