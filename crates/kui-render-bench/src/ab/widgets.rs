@@ -138,3 +138,18 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         black_box(load.frame());
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{NAMES, THEMES};
+
+    /// Every theme row is listed in [`NAMES`] exactly once, as `cells`'
+    /// tables are.
+    #[test]
+    fn every_theme_row_is_listed_once() {
+        for &(name, _) in THEMES {
+            let listed = NAMES.iter().filter(|&&listed| listed == name).count();
+            assert_eq!(listed, 1, "{name} is listed {listed} times in NAMES");
+        }
+    }
+}
