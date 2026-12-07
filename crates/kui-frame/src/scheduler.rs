@@ -75,11 +75,14 @@ use crate::vsync::{LinkTick, sanitize_period};
 /// tick therefore drives production, and the timer only backs it up.
 const TICK_GRACE_DIVISOR: u32 = 4;
 
+/// Tolerance for link timestamp jitter in nanoseconds (`TICK_JITTER_TOLERANCE`).
+const TICK_JITTER_TOLERANCE_NS: u64 = 250_000;
+
 /// Tolerance for link timestamp jitter, far below any stage budget. A
 /// frame produced no earlier than this before a tick's timestamp belongs to
 /// that tick's slot, and without ticks an extrapolated slot starts this long
 /// after its extrapolated V(k).
-const TICK_JITTER_TOLERANCE: Duration = Duration::from_micros(250);
+const TICK_JITTER_TOLERANCE: Duration = Duration::from_nanos(TICK_JITTER_TOLERANCE_NS);
 
 /// Pointer receipts in one slot from which the pointer counts as faster than
 /// the refresh rate, so the next slot's frame late-latches at L(k). Reports
@@ -704,6 +707,21 @@ impl FrameScheduler {
     /// on the link's cadence (`FrameInfo::period`).
     pub const fn config(&self) -> SchedulerConfig {
         self.config
+    }
+
+    /// The lead for a timed wake after the refresh grid is dropped on the
+    /// scheduler's slots path (a switch to a display that reports no refresh
+    /// period, or an unpaced period change; F-635).
+    ///
+    /// [`Self::step`] labels a frame produced at `now` into
+    /// `slot_at(now + TICK_JITTER_TOLERANCE)`. Waking
+    /// `TICK_JITTER_TOLERANCE + 1 ns` before a wake `at` puts
+    /// `now + TICK_JITTER_TOLERANCE = at - 1 ns`, whose slot target lies in
+    /// `[at, at + T)`: never before `at` (no clean build) and strictly under
+    /// one slot `T` after `at`, even when `at` lands on an exact slot
+    /// boundary.
+    pub const fn first_lead() -> Duration {
+        Duration::from_nanos(TICK_JITTER_TOLERANCE_NS + 1)
     }
 
     /// The stage budgets for the native period and the configured m.
@@ -2422,6 +2440,65 @@ mod tests {
             "the frame took the input and the paint"
         );
         assert!(!s.has_pending());
+    }
+
+    /// F-635: waking `FrameScheduler::first_lead()` before a target `at` puts
+    /// `now + TICK_JITTER_TOLERANCE = at - 1 ns`, so every phase across a
+    /// slot — including an exact slot boundary and inside the jitter band —
+    /// produces a frame whose target lands in `[at, at + T)`.
+    #[test]
+    fn first_lead_lands_every_phase_in_the_first_slot_at_or_after_at() {
+        let lead = FrameScheduler::first_lead();
+        let offsets = [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_micros(100),
+            TICK_JITTER_TOLERANCE - Duration::from_nanos(1),
+            TICK_JITTER_TOLERANCE,
+            TICK_JITTER_TOLERANCE + Duration::from_nanos(1),
+            T / 2,
+            T - TICK_JITTER_TOLERANCE - Duration::from_nanos(1),
+            T - TICK_JITTER_TOLERANCE,
+            T - Duration::from_micros(100),
+            T - Duration::from_nanos(1),
+        ];
+        for offset in offsets {
+            let mut s = scheduler();
+            let v0 = Instant::now();
+            let Decision::Produce(_) = s.step(v0) else {
+                panic!("initial frame");
+            };
+            s.observe(SchedulerEvent::Completed { published: Some(1) });
+            // Anchor on a tick, then stop the link via idle ticks.
+            for k in 1..=3_u32 {
+                s.observe(tick(v0 + T * k));
+            }
+            assert!(!s.wants_link(), "link stopped");
+
+            let at = v0 + T * 20 + offset;
+            let wake = at - lead;
+            s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(wake)));
+            assert_eq!(s.step(v0 + T * 4), Decision::WaitUntil(wake));
+
+            // At the deadline: `next_wake` turns `Continue` (or `WaitUntil(wake)`
+            // is due now), and `step` produces on `slot_at(wake + jitter)`.
+            let Decision::Produce(produce) = s.step(wake) else {
+                panic!("offset {offset:?}: expected Produce at wake");
+            };
+            let target = produce.info.target;
+            assert!(
+                target >= at,
+                "offset {offset:?}: target {target:?} before wake {at:?} (clean build)"
+            );
+            assert!(
+                target - at < T,
+                "offset {offset:?}: late by {:?}, not under T ({T:?})",
+                target - at
+            );
+            if offset.is_zero() {
+                assert_eq!(target, at, "exact slot boundary lands with zero lateness");
+            }
+        }
     }
 
     /// A pacer's plan for a frame started at `now`: two refreshes on, called
