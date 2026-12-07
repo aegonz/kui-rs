@@ -12,11 +12,9 @@ use kui_core::cells::{ByPtr, Local};
 use kui_core::input::{
     Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText,
 };
-use kui_core::layout::Flex;
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, TextConfig,
-    lane,
+    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, Phases, StateId, TextConfig,
 };
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -94,14 +92,14 @@ struct Screen {
 }
 
 impl Component for Screen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        let m = rd.state(st);
-        let checked = *rd.local(&m.checked);
-        let finish = *rd.local(&m.finish);
-        let enabled = *rd.local(&m.enabled);
-        let lbl = rd.local(&m.shared_label).share();
-        ui.column(Flex::column().gap(10.0), |ui| {
+        let m = ui.state(st);
+        let checked = *ui.read(&m.checked);
+        let finish = *ui.read(&m.finish);
+        let enabled = *ui.read(&m.enabled);
+        let lbl = ui.read(&m.shared_label).share();
+        ui.build().column().gap(10.0).show(|ui| {
             ui.add(
                 Button::labeled(
                     Text::from(lbl.share()),

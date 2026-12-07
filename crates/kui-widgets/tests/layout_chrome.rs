@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use kui_core::cells::{ByPtr, Local};
 use kui_core::layout::{
-    Axis, Cross, EdgeInsets, Flex, Grid, MainSize, ParentData, Size, SizedBox, Track,
+    Axis, Cross, EdgeInsets, Grid, MainSize, ParentData, Size, SizedBox, Track,
 };
 use kui_core::node::{NodeFlags, NodeId, RecordReserve, ReserveTotals};
 use kui_core::phase::{BUILD, Body, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, lane};
@@ -29,9 +29,9 @@ use kui_types::Color;
 use kui_widgets::feel::{Layout, Recipe};
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, Component, Divider, DividerBody, Elevation, Feel, FeelId, Finish, GridLayout, Look,
-    Palette, PaletteId, Part, Root, Scheme, SchemeId, Spacer, SpacerBody, Surface, SurfaceBody,
-    Theme, Themes, Token, Tracks, Ui,
+    Button, Component, Divider, DividerBody, Elevation, Feel, FeelId, Finish, Lay, Look, Palette,
+    PaletteId, Part, Root, Scheme, SchemeId, Spacer, SpacerBody, SurfaceBody, Theme, Themes, Token,
+    Tracks, Ui,
 };
 
 const THEME: Theme = kui_widgets::probe::THEME;
@@ -262,14 +262,14 @@ fn spacer_flex_and_fixed_layout_without_segments_or_paint() {
     struct Screen(Option<StateId<Model>>);
 
     impl Component for Screen {
-        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            let gap = *rd.local(&rd.state(self.0.expect("st")).gap);
-            ui.column(Flex::column(), |ui| {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            let gap = *ui.read(&ui.state(self.0.expect("st")).gap);
+            ui.build().column().show(|ui| {
                 // Row 200 wide: fixed 30, flex(1) spacer, fixed 50 -> spacer gets 120.
-                ui.sized(SizedBox::width(200.0), |ui| {
-                    ui.row(Flex::row().main_size(MainSize::Max), |ui| {
+                ui.build().sized(SizedBox::width(200.0)).show(|ui| {
+                    ui.build().row().main_size(MainSize::Max).show(|ui| {
                         ui.add(Spacer::width(30.0));
-                        ui.flex(1).add(Spacer::new());
+                        ui.add(Spacer::new().flex(1));
                         ui.add(Spacer::fixed(Size::new(50.0, 12.0)));
                     });
                 });
@@ -341,7 +341,7 @@ fn divider_with_no_theme_says_how_to_install_one() {
     #[derive(PartialEq)]
     struct Bare;
     impl Component for Bare {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             ui.add(Divider::horizontal());
         }
     }
@@ -355,35 +355,37 @@ fn divider_with_no_theme_says_how_to_install_one() {
 struct DividerBoard;
 
 impl Component for DividerBoard {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.padding(EdgeInsets::all(10.0), |ui| {
-            ui.column(Flex::column().gap(10.0), |ui| {
-                ui.sized(SizedBox::width(100.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().padding(EdgeInsets::all(10.0)).show(|ui| {
+            ui.build().column().gap(10.0).show(|ui| {
+                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().token(Token::Accent));
                 });
-                ui.sized(SizedBox::width(100.0), |ui| {
+                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(
                         Divider::horizontal()
                             .token(Token::Accent)
                             .insets(10.0, 20.0),
                     );
                 });
-                ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)), |ui| {
-                    ui.row(Flex::row().cross(Cross::Stretch), |ui| {
-                        ui.add(Spacer::width(20.0));
-                        ui.add(Divider::vertical().token(Token::Accent));
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+                    .show(|ui| {
+                        ui.build().row().cross(Cross::Stretch).show(|ui| {
+                            ui.add(Spacer::width(20.0));
+                            ui.add(Divider::vertical().token(Token::Accent));
+                        });
                     });
-                });
-                ui.sized(SizedBox::width(100.0), |ui| {
+                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().thickness(0.0));
                 });
-                ui.sized(SizedBox::width(100.0), |ui| {
+                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().thickness(-2.0));
                 });
-                ui.sized(SizedBox::width(100.0), |ui| {
+                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().token(Token::Clear));
                 });
-                ui.sized(SizedBox::width(100.0), |ui| {
+                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().inset(60.0));
                 });
             });
@@ -535,8 +537,8 @@ fn surface_with_no_theme_says_how_to_install_one() {
     #[derive(PartialEq)]
     struct Bare;
     impl Component for Bare {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.surface(Surface::raised(), |_| {});
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            ui.build().surface(Elevation::Raised).show(|_| {});
         }
     }
     let mut phases = Phases::new(Config::default(), || {}, Root::new(Bare));
@@ -556,24 +558,26 @@ kui_core::state! {
 struct SurfaceBoard(Option<StateId<SurfaceModel>>);
 
 impl Component for SurfaceBoard {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let model = rd.state(self.0.expect("st"));
-        let dynamic = *rd.local(&model.dynamic);
-        let custom_pad = *rd.local(&model.custom_pad);
-        ui.padding(EdgeInsets::all(40.0), |ui| {
-            ui.column(Flex::column().gap(40.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let model = ui.state(self.0.expect("st"));
+        let dynamic = *ui.read(&model.dynamic);
+        let custom_pad = *ui.read(&model.custom_pad);
+        ui.build().padding(EdgeInsets::all(40.0)).show(|ui| {
+            ui.build().column().gap(40.0).show(|ui| {
                 for (i, elev) in Elevation::ALL.into_iter().enumerate() {
-                    ui.key(i as u64).surface(Surface::new(elev), |ui| {
-                        ui.sized(SizedBox::fixed(Size::new(60.0, 24.0)), |ui| {
-                            ui.add(Divider::horizontal().token(Token::Accent).thickness(12.0));
-                        });
+                    ui.build().surface(elev).key(i as u64).show(|ui| {
+                        ui.build()
+                            .sized(SizedBox::fixed(Size::new(60.0, 24.0)))
+                            .show(|ui| {
+                                ui.add(Divider::horizontal().token(Token::Accent).thickness(12.0));
+                            });
                     });
                 }
-                let mut surf = Surface::new(dynamic);
+                let mut surf = ui.build().surface(dynamic);
                 if let Some(pad) = custom_pad {
                     surf = surf.padding(pad);
                 }
-                ui.surface(surf, |ui| {
+                surf.show(|ui| {
                     ui.add(Spacer::fixed(Size::new(40.0, 20.0)));
                 });
             });
@@ -785,25 +789,25 @@ kui_core::state! {
 struct MixedBoard(Option<StateId<MixedModel>>);
 
 impl Component for MixedBoard {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let scoped = *rd.local(&rd.state(self.0.expect("st")).scoped);
-        ui.column(Flex::column().gap(8.0), |ui| {
-            ui.surface(Surface::deck(), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let scoped = *ui.read(&ui.state(self.0.expect("st")).scoped);
+        ui.build().column().gap(8.0).show(|ui| {
+            ui.build().surface(Elevation::Deck).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
-            ui.surface(Surface::bay(), |ui| {
+            ui.build().surface(Elevation::Bay).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
-            ui.surface(Surface::raised(), |ui| {
+            ui.build().surface(Elevation::Raised).show(|ui| {
                 ui.add(Divider::horizontal());
                 ui.add(Button::new(()));
             });
-            ui.surface(Surface::float(), |ui| {
+            ui.build().surface(Elevation::Float).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
             if let Some(look) = scoped {
                 ui.look(look, |ui| {
-                    ui.surface(Surface::raised(), |ui| {
+                    ui.build().surface(Elevation::Raised).show(|ui| {
                         ui.add(Spacer::square(10.0));
                     });
                 });
@@ -938,23 +942,23 @@ kui_core::state! {
 struct GridScreen(Option<StateId<GridModel>>);
 
 impl Component for GridScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let model = rd.state(self.0.expect("st"));
-        let _ = *rd.local(&model.tick);
-        let gap = *rd.local(&model.gap);
-        let empty = *rd.local(&model.empty);
-        let grid = if empty {
-            GridLayout::new(&[]).gap(gap)
-        } else if let Some(shared) = rd.local(&model.shared) {
-            GridLayout::new(shared.share()).gap(gap)
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let model = ui.state(self.0.expect("st"));
+        let _ = *ui.read(&model.tick);
+        let gap = *ui.read(&model.gap);
+        let empty = *ui.read(&model.empty);
+        let tracks = if empty {
+            Tracks::Static(&[])
+        } else if let Some(shared) = ui.read(&model.shared) {
+            Tracks::Shared(shared.share())
         } else {
-            GridLayout::new(GRID_TEST_COLS).gap(gap)
+            Tracks::Static(GRID_TEST_COLS)
         };
-        ui.sized(SizedBox::width(300.0), |ui| {
-            ui.grid(grid, |ui| {
+        ui.build().sized(SizedBox::width(300.0)).show(|ui| {
+            ui.build().grid(tracks).gap(gap).show(|ui| {
                 if !empty {
                     for (i, (w, h)) in GRID_CELL_SIZES.into_iter().enumerate() {
-                        ui.key(i as u64).add(Spacer::fixed(Size::new(w, h)));
+                        ui.add(Spacer::fixed(Size::new(w, h)).key(i as u64));
                     }
                 }
             });
@@ -1116,15 +1120,17 @@ fn grid_gap_change_in_fixed_box_runs_exactly_one_measure_and_one_place() {
     #[derive(PartialEq)]
     struct FixedGrid(Option<StateId<GapOnly>>);
     impl Component for FixedGrid {
-        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            let gap = *rd.local(&rd.state(self.0.expect("st")).gap);
-            ui.sized(SizedBox::fixed(Size::new(300.0, 120.0)), |ui| {
-                ui.grid(GridLayout::new(FIXED_COLS).gap(gap), |ui| {
-                    for (i, (w, h)) in GRID_CELL_SIZES.into_iter().enumerate() {
-                        ui.key(i as u64).add(Spacer::fixed(Size::new(w, h)));
-                    }
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            let gap = *ui.read(&ui.state(self.0.expect("st")).gap);
+            ui.build()
+                .sized(SizedBox::fixed(Size::new(300.0, 120.0)))
+                .show(|ui| {
+                    ui.build().grid(FIXED_COLS).gap(gap).show(|ui| {
+                        for (i, (w, h)) in GRID_CELL_SIZES.into_iter().enumerate() {
+                            ui.add(Spacer::fixed(Size::new(w, h)).key(i as u64));
+                        }
+                    });
                 });
-            });
         }
     }
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
@@ -1155,8 +1161,8 @@ fn grid_empty_columns_with_children_trips_debug_assert() {
     #[derive(PartialEq)]
     struct BadGrid;
     impl Component for BadGrid {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.grid(GridLayout::new(&[]), |ui| {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            ui.build().grid(&[][..]).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
         }
@@ -1172,8 +1178,8 @@ fn thin_divider_snaps_measured_thickness_to_drawn_pixel_floor() {
     #[derive(PartialEq)]
     struct ThinDiv;
     impl Component for ThinDiv {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.column(Flex::column(), |ui| {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            ui.build().column().show(|ui| {
                 ui.add(Divider::horizontal().thickness(0.25));
                 ui.add(Spacer::height(10.0));
             });
@@ -1209,17 +1215,17 @@ fn vertical_divider_in_unbounded_cross_axis_collapses_vs_bounded_control() {
     #[derive(PartialEq)]
     struct VertDivs;
     impl Component for VertDivs {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.column(Flex::column(), |ui| {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            ui.build().column().show(|ui| {
                 // Unbounded cross height inside column: vertical divider measures 0 tall & draws 0 lines.
-                ui.row(Flex::row(), |ui| {
+                ui.build().row().show(|ui| {
                     ui.add(Spacer::square(20.0));
                     ui.add(Divider::vertical());
                     ui.add(Spacer::square(20.0));
                 });
                 // Bounded control: row inside fixed height 40pt -> divider measures 40pt & draws 1 line.
-                ui.sized(SizedBox::height(40.0), |ui| {
-                    ui.row(Flex::row(), |ui| {
+                ui.build().sized(SizedBox::height(40.0)).show(|ui| {
+                    ui.build().row().show(|ui| {
                         ui.add(Spacer::square(20.0));
                         ui.add(Divider::vertical());
                         ui.add(Spacer::square(20.0));
@@ -1265,34 +1271,32 @@ fn no_literal_colors_in_any_w1a_2a_record_with_controls() {
     }
 
     impl Component for EveryWidget {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.grid(
-                GridLayout::new(&[Track::Fixed(140.0), Track::Fraction(1)]).gap(8.0),
-                |ui| {
-                    for (i, elev) in Elevation::ALL.into_iter().enumerate() {
-                        ui.key(i as u64).surface(Surface::new(elev), |ui| {
-                            ui.column(Flex::column().gap(4.0), |ui| {
-                                ui.add(Button::new(()));
-                                ui.add(Divider::horizontal());
-                                ui.add(Spacer::height(4.0));
-                                ui.add(Button::new(()).primary());
-                            });
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            static COLS: &[Track] = &[Track::Fixed(140.0), Track::Fraction(1)];
+            ui.build().grid(COLS).gap(8.0).show(|ui| {
+                for (i, elev) in Elevation::ALL.into_iter().enumerate() {
+                    ui.build().surface(elev).key(i as u64).show(|ui| {
+                        ui.build().column().gap(4.0).show(|ui| {
+                            ui.add(Button::new(()));
+                            ui.add(Divider::horizontal());
+                            ui.add(Spacer::height(4.0));
+                            ui.add(Button::new(()).primary());
                         });
-                    }
-                    ui.row(Flex::row().cross(Cross::Stretch), |ui| {
-                        ui.add(Divider::vertical().token(Token::Seam));
-                        ui.flex(1).add(Spacer::new());
-                        ui.add(Divider::vertical().token(Token::Accent));
                     });
-                    if let Some(look) = self.fixed_look {
-                        ui.look(look, |ui| {
-                            ui.surface(Surface::raised(), |ui| {
-                                ui.add(Divider::horizontal().token(Token::Hairline));
-                            });
+                }
+                ui.build().row().cross(Cross::Stretch).show(|ui| {
+                    ui.add(Divider::vertical().token(Token::Seam));
+                    ui.add(Spacer::new().flex(1));
+                    ui.add(Divider::vertical().token(Token::Accent));
+                });
+                if let Some(look) = self.fixed_look {
+                    ui.look(look, |ui| {
+                        ui.build().surface(Elevation::Raised).show(|ui| {
+                            ui.add(Divider::horizontal().token(Token::Hairline));
                         });
-                    }
-                },
-            );
+                    });
+                }
+            });
         }
     }
 
@@ -1413,16 +1417,12 @@ kui_core::state! {
 struct OracleScreen(Option<StateId<OracleModel>>);
 
 impl Component for OracleScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let model = rd.state(self.0.expect("st"));
-        let spec = rd.local(&model.spec);
-        let shared = rd.local(&model.shared_tracks);
-        let scoped = *rd.local(&model.scoped_look);
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let model = ui.state(self.0.expect("st"));
+        let spec = ui.read(&model.spec);
+        let shared = ui.read(&model.shared_tracks);
+        let scoped = *ui.read(&model.scoped_look);
 
-        let mut outer = Surface::new(spec.outer_elev);
-        if let Some(pad) = spec.outer_pad {
-            outer = outer.padding(pad);
-        }
         let tracks = if spec.use_shared_tracks {
             Tracks::Shared(shared.share())
         } else {
@@ -1434,25 +1434,27 @@ impl Component for OracleScreen {
                 Tracks::Static(TWO)
             }
         };
-        ui.padding(EdgeInsets::all(24.0), |ui| {
-            ui.surface(outer, |ui| {
-                ui.column(Flex::column().gap(8.0), |ui| {
-                    ui.grid(GridLayout::new(tracks).gap(spec.grid_gap), |ui| {
+        ui.build().padding(EdgeInsets::all(24.0)).show(|ui| {
+            let mut outer = ui.build().surface(spec.outer_elev);
+            if let Some(pad) = spec.outer_pad {
+                outer = outer.padding(pad);
+            }
+            outer.show(|ui| {
+                ui.build().column().gap(8.0).show(|ui| {
+                    ui.build().grid(tracks).gap(spec.grid_gap).show(|ui| {
                         for &id in &spec.order {
-                            ui.key(id).surface(
-                                Surface::new(if id % 2 == 0 {
-                                    Elevation::Bay
+                            let elev = if id % 2 == 0 {
+                                Elevation::Bay
+                            } else {
+                                Elevation::Raised
+                            };
+                            ui.build().surface(elev).key(id).show(|ui| {
+                                ui.add(Button::new(()).finish(if id % 2 == 0 {
+                                    Finish::Neutral
                                 } else {
-                                    Elevation::Raised
-                                }),
-                                |ui| {
-                                    ui.add(Button::new(()).finish(if id % 2 == 0 {
-                                        Finish::Neutral
-                                    } else {
-                                        Finish::Primary
-                                    }));
-                                },
-                            );
+                                    Finish::Primary
+                                }));
+                            });
                         }
                     });
                     let div = match spec.div_axis {
@@ -1461,23 +1463,24 @@ impl Component for OracleScreen {
                     }
                     .token(spec.div_token)
                     .inset(spec.div_inset);
-                    ui.sized(SizedBox::fixed(Size::new(200.0, 12.0)), |ui| {
-                        ui.add(div);
-                    });
-                    ui.sized(SizedBox::width(200.0), |ui| {
-                        ui.row(Flex::row().main_size(MainSize::Max), |ui| {
+                    ui.build()
+                        .sized(SizedBox::fixed(Size::new(200.0, 12.0)))
+                        .show(|ui| {
+                            ui.add(div);
+                        });
+                    ui.build().sized(SizedBox::width(200.0)).show(|ui| {
+                        ui.build().row().main_size(MainSize::Max).show(|ui| {
                             ui.add(Spacer::fixed(Size::new(20.0, spec.spacer_h)));
-                            ui.data(if spec.spacer_flex > 0 {
+                            ui.add(Spacer::new().data(if spec.spacer_flex > 0 {
                                 ParentData::flex(spec.spacer_flex)
                             } else {
                                 ParentData::NONE
-                            })
-                            .add(Spacer::new());
+                            }));
                             ui.add(Button::new(()));
                         });
                     });
                     ui.look(scoped, |ui| {
-                        ui.surface(Surface::float(), |ui| {
+                        ui.build().surface(Elevation::Float).show(|ui| {
                             ui.add(Divider::horizontal().token(Token::Accent));
                         });
                     });

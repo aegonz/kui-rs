@@ -12,7 +12,7 @@ use kui_core::cells::Local;
 use kui_core::input::{
     Button as Pointer, CursorIcon, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text,
 };
-use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{EdgeInsets, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::Lease;
 use kui_core::phase::{Action, ActionCx, Body, Config, PaintCx, Phases, Rd, StateId, lane};
@@ -22,8 +22,8 @@ use kui_records::{
     DashEntry, DeltaCapacity, FrameDelta, KindId, PaletteEntry, QuadRec, RowLocal, RowResolved,
 };
 use kui_widgets::{
-    Button, ButtonBody, Component, Finish, Interaction, Look, Part, PartDraw, Root, State, Theme,
-    Themes, Ui, Widget, WidgetProps, paint_part,
+    Button, ButtonBody, Component, Finish, Interaction, Lay, Look, Part, PartDraw, Root, State,
+    Theme, Themes, Ui, Widget, WidgetProps, paint_part,
 };
 
 /// The keys' action: a click appends the key's id.
@@ -140,16 +140,16 @@ fn clicked(cx: &mut ActionCx<'_>, st: StateId<Model>, id: u32, (): ()) {
 pub struct Screen(pub Option<StateId<Model>>);
 
 impl Component for Screen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.0.expect("attached");
-        let model = rd.state(st);
-        let keys = rd.local(&model.keys);
-        let swatches = rd.local(&model.swatches);
+        let model = ui.state(st);
+        let keys = ui.read(&model.keys);
+        let swatches = ui.read(&model.swatches);
         let fixed = SizedBox::fixed(Size::new(W, H));
-        ui.padding(EdgeInsets::all(PAD), |ui| {
-            ui.column(Flex::column().gap(PAD), |ui| {
+        ui.build().padding(EdgeInsets::all(PAD)).show(|ui| {
+            ui.build().column().gap(PAD).show(|ui| {
                 for key in keys {
-                    ui.key(u64::from(key.id)).sized(fixed, |ui| {
+                    ui.build().sized(fixed).key(u64::from(key.id)).show(|ui| {
                         let button = Button::new(Action::new(st, key.id, clicked))
                             .finish(key.finish)
                             .enabled(key.enabled);
@@ -157,14 +157,14 @@ impl Component for Screen {
                     });
                 }
                 for (i, &swatch) in swatches.iter().enumerate() {
-                    ui.key(i as u64).sized(fixed, |ui| {
+                    ui.build().sized(fixed).key(i as u64).show(|ui| {
                         ui.add(swatch);
                     });
                 }
-                if let (Some(look), keys) = rd.local(&model.scoped) {
+                if let (Some(look), keys) = ui.read(&model.scoped) {
                     ui.look(*look, |ui| {
                         for key in keys {
-                            ui.key(u64::from(key.id)).sized(fixed, |ui| {
+                            ui.build().sized(fixed).key(u64::from(key.id)).show(|ui| {
                                 let button = Button::new(Action::new(st, key.id, clicked))
                                     .finish(key.finish)
                                     .enabled(key.enabled);
@@ -173,11 +173,11 @@ impl Component for Screen {
                         }
                     });
                 }
-                for key in rd.local(&model.free) {
+                for key in ui.read(&model.free) {
                     let button = Button::new(Action::new(st, key.id, clicked))
                         .finish(key.finish)
                         .enabled(key.enabled);
-                    ui.key(u64::from(key.id)).add(button);
+                    ui.add(button.key(u64::from(key.id)));
                 }
             });
         });

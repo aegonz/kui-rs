@@ -26,7 +26,7 @@ use kui_core::layout::{EdgeInsets, Flex, Padding, ParentData, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, ReserveTotals};
 use kui_core::phase::{Body, Config, MeasureCx, Phases, Rd, StateId, lane};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::{Component, Container, Next, Root, Ui, Widget, WidgetProps};
+use kui_widgets::{Component, Container, Lay, Root, Ui, Widget, WidgetProps};
 
 /// splitmix64: the run's draws.
 struct Rng(u64);
@@ -138,13 +138,16 @@ struct Card {
 }
 
 impl Component for Card {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.row(Flex::row().gap(1.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().row().gap(1.0).show(|ui| {
             for i in 0..self.leaves {
-                ui.key(u64::from(i)).add(Leaf {
-                    width: self.n,
-                    pointer: false,
-                });
+                ui.add(
+                    Leaf {
+                        width: self.n,
+                        pointer: false,
+                    }
+                    .key(u64::from(i)),
+                );
             }
         });
     }
@@ -158,14 +161,18 @@ kui_core::state! {
 
 /// Name `widget`: one call site for every widget type, so a child whose
 /// type changes keeps its key and the reconcile replaces its node.
-fn add<W: Widget>(next: Next<'_, '_>, widget: W) {
-    next.add(widget);
+fn add<W: Widget>(ui: &mut Ui<'_>, id: u64, data: ParentData, widget: W) {
+    ui.add(widget.key(id).data(data));
 }
 
 /// Name `container` over `kids`: one call site for every container type,
 /// as [`add`].
-fn contain<C: Container>(next: Next<'_, '_>, container: C, kids: &[Child]) {
-    next.container(container, |ui| name_kids(ui, kids));
+fn contain<C: Container>(ui: &mut Ui<'_>, id: u64, data: ParentData, container: C, kids: &[Child]) {
+    ui.build()
+        .container(container)
+        .key(id)
+        .data(data)
+        .show(|ui| name_kids(ui, kids));
 }
 
 /// Name `kids` under the builder's current parent.
@@ -179,17 +186,24 @@ fn name_kids(ui: &mut Ui<'_>, kids: &[Child]) {
             0 => ParentData::NONE,
             flex => ParentData::flex(u16::from(flex)),
         };
-        let next = ui.key(child.id).data(data);
         match &child.spec {
-            &Spec::Leaf { width, pointer } => add(next, Leaf { width, pointer }),
-            &Spec::Card { n, leaves } => add(next, Card { n, leaves }),
+            &Spec::Leaf { width, pointer } => add(ui, child.id, data, Leaf { width, pointer }),
+            &Spec::Card { n, leaves } => add(ui, child.id, data, Card { n, leaves }),
             Spec::Column { gap, kids } => {
-                contain(next, Flex::column().gap(f32::from(*gap)), kids);
+                contain(
+                    ui,
+                    child.id,
+                    data,
+                    Flex::column().gap(f32::from(*gap)),
+                    kids,
+                );
             }
-            Spec::Row { gap, kids } => contain(next, Flex::row().gap(f32::from(*gap)), kids),
+            Spec::Row { gap, kids } => {
+                contain(ui, child.id, data, Flex::row().gap(f32::from(*gap)), kids);
+            }
             Spec::Padding { inset, kids } => {
                 let insets = EdgeInsets::all(f32::from(*inset));
-                contain(next, Padding { insets }, kids);
+                contain(ui, child.id, data, Padding { insets }, kids);
             }
             Spec::Group { .. } => unreachable!("named above"),
         }
@@ -201,8 +215,8 @@ fn name_kids(ui: &mut Ui<'_>, kids: &[Child]) {
 struct Screen(Option<StateId<Model>>);
 
 impl Component for Screen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let spec = rd.local(&rd.state(self.0.expect("attached")).spec);
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let spec = ui.read(&ui.state(self.0.expect("attached")).spec);
         name_kids(
             ui,
             &[Child {

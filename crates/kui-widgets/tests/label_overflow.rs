@@ -9,9 +9,9 @@ use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 use kui_core::cells::Local;
-use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox, snap};
+use kui_core::layout::{EdgeInsets, Size, SizedBox, snap};
 use kui_core::node::NodeId;
-use kui_core::phase::{Config, Phases, Rd, StateId, TextConfig, lane};
+use kui_core::phase::{Config, Phases, StateId, TextConfig};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, SlotRef};
 use kui_text::{DeclaredStyles, FontLibrary, NumericStatus, StyleId, TextOverflow, TextStyle};
@@ -73,9 +73,9 @@ thread_local! {
 }
 
 impl Component for Screen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let width = *rd.local(&rd.state(self.st).width);
-        let held = ui.sized(SizedBox::width(width), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let width = *ui.read(&ui.state(self.st).width);
+        let held = ui.build().sized(SizedBox::width(width)).show(|ui| {
             ui.add(Label::of(Model::shown(self.st), self.style));
         });
         BOX.set(held);
@@ -520,15 +520,17 @@ impl Controls {
 }
 
 impl Component for Controls {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let width = *rd.local(&rd.state(self.st).width);
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let width = *ui.read(&ui.state(self.st).width);
         let mut nodes = [None; 4];
-        ui.column(Flex::column(), |ui| {
-            ui.row(Flex::row(), |ui| nodes[0] = self.add(ui));
-            ui.sized(SizedBox::width(width), |ui| nodes[1] = self.add(ui));
+        ui.build().column().show(|ui| {
+            ui.build().row().show(|ui| nodes[0] = self.add(ui));
+            ui.build()
+                .sized(SizedBox::width(width))
+                .show(|ui| nodes[1] = self.add(ui));
             nodes[2] = ui.add(Label::text(ORDER, self.style));
-            ui.row(Flex::row(), |ui| {
-                nodes[3] = ui.padding(self.insets(), |ui| {
+            ui.build().row().show(|ui| {
+                nodes[3] = ui.build().padding(self.insets()).show(|ui| {
                     ui.add(Label::text(ORDER, self.style));
                 });
             });

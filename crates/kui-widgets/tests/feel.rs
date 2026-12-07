@@ -29,8 +29,7 @@ use kui_widgets::feel::{
 };
 use kui_widgets::theme::ALL;
 use kui_widgets::{
-    Component, Elevation, Feel, Finish, Look, Part, Recipe, Root, State, Surface, Theme, Token,
-    Tone, Ui,
+    Component, Elevation, Feel, Finish, Look, Part, Recipe, Root, State, Theme, Token, Tone, Ui,
 };
 
 /// A probe's shadow: every field moved by `s` (quarter points, so f16
@@ -1056,8 +1055,8 @@ fn a_feel_over_a_cap_split_in_layout_or_with_a_face_for_a_ring_is_refused() {
 /// literal radius, shadow, border, inset or minimum size shows here.
 #[test]
 fn every_surface_record_and_layout_is_the_probes() {
-    use kui_core::layout::{Flex, SizedBox};
-    use kui_core::phase::{Config, Phases, Rd, lane};
+    use kui_core::layout::SizedBox;
+    use kui_core::phase::{Config, Phases};
     use kui_records::FrameDelta;
     use kui_widgets::{Spacer, SurfaceBody};
 
@@ -1065,19 +1064,18 @@ fn every_surface_record_and_layout_is_the_probes() {
     struct Surfaces;
 
     impl Component for Surfaces {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(W, H));
-            ui.column(Flex::column().gap(40.0), |ui| {
-                for (i, elevation) in Elevation::ALL.into_iter().enumerate() {
-                    ui.key(i as u64).sized(fixed, |ui| {
-                        ui.surface(Surface::new(elevation), |_| {});
+            ui.build().column().gap(40.0).show(|ui| {
+                for (i, elev) in Elevation::ALL.into_iter().enumerate() {
+                    ui.build().sized(fixed).key(i as u64).show(|ui| {
+                        ui.build().surface(elev).show(|_| {});
                     });
                 }
-                for (i, elevation) in Elevation::ALL.into_iter().enumerate() {
-                    ui.key(100 + i as u64)
-                        .surface(Surface::new(elevation), |ui| {
-                            ui.add(Spacer::new());
-                        });
+                for (i, elev) in Elevation::ALL.into_iter().enumerate() {
+                    ui.build().surface(elev).key(100 + i as u64).show(|ui| {
+                        ui.add(Spacer::new());
+                    });
                 }
             });
         }
@@ -1265,8 +1263,8 @@ struct ReserveScreen {
 }
 
 impl Component for ReserveScreen {
-    fn view(&self, _rd: &kui_core::phase::Rd<'_, kui_core::phase::lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(kui_core::layout::Flex::column().gap(8.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(8.0).show(|ui| {
             ui.add(kui_widgets::Button::new(()));
             ui.add(kui_widgets::Toggle::new(true, ()));
             ui.add(kui_widgets::TextField::new(self.field_state, self.style).width(160.0));
@@ -1456,7 +1454,7 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
     #[derive(PartialEq)]
     struct ProbeScreen;
     impl Component for ProbeScreen {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             ui.add(LookProbeWidget);
         }
     }
@@ -1789,7 +1787,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
 #[allow(clippy::too_many_lines)]
 #[test]
 fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
-    use kui_core::layout::{Flex, SizedBox};
+    use kui_core::layout::SizedBox;
     use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
     use kui_core::phase::{Body, Config, PaintCx, Phases, Rd, lane};
     use kui_records::{FrameDelta, KindId};
@@ -1840,11 +1838,11 @@ fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
     #[derive(PartialEq)]
     struct Batch(Vec<FullSwatch>);
     impl Component for Batch {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(W, H));
-            ui.column(Flex::column().gap(4.0), |ui| {
+            ui.build().column().gap(4.0).show(|ui| {
                 for (i, &s) in self.0.iter().enumerate() {
-                    ui.key(i as u64).sized(fixed, |ui| {
+                    ui.build().sized(fixed).key(i as u64).show(|ui| {
                         ui.add(s);
                     });
                 }
@@ -2078,7 +2076,7 @@ fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
 #[test]
 fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
     use kui_core::cells::Local;
-    use kui_core::layout::{Flex, SizedBox};
+    use kui_core::layout::SizedBox;
     use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
     use kui_core::phase::{
         BUILD, Body, Config, MEASURE, PAINT, PLACE, PaintCx, Phases, Rd, StateId, lane,
@@ -2135,19 +2133,19 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
     #[derive(PartialEq)]
     struct AllPartsScreen(StateId<PosModel>);
     impl Component for AllPartsScreen {
-        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(60.0, 24.0));
-            let scoped = *rd.local(&rd.state(self.0).scoped);
-            ui.column(Flex::column().gap(2.0), |ui| {
+            let scoped = *ui.read(&ui.state(self.0).scoped);
+            ui.build().column().gap(2.0).show(|ui| {
                 for (i, part) in Part::ALL.into_iter().enumerate() {
                     let pos_state = part.positioned().then_some(self.0);
-                    ui.key(i as u64).sized(fixed, |ui| {
+                    ui.build().sized(fixed).key(i as u64).show(|ui| {
                         ui.add(PartTile { part, pos_state });
                     });
                 }
                 if let Some(look) = scoped {
                     ui.look(look, |ui| {
-                        ui.key(999).sized(fixed, |ui| {
+                        ui.build().sized(fixed).key(999).show(|ui| {
                             ui.add(PartTile {
                                 part: Part::ExecPad,
                                 pos_state: Some(self.0),
@@ -2325,7 +2323,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
 #[allow(clippy::too_many_lines)]
 #[test]
 fn tone_drives_chip_and_cell_inks() {
-    use kui_core::layout::{Flex, SizedBox};
+    use kui_core::layout::SizedBox;
     use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
     use kui_core::phase::{Body, Config, PaintCx, Phases, Rd, lane};
     use kui_records::{FrameDelta, KindId};
@@ -2397,14 +2395,14 @@ fn tone_drives_chip_and_cell_inks() {
     #[derive(PartialEq)]
     struct ToneScreen;
     impl Component for ToneScreen {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(40.0, 20.0));
-            ui.column(Flex::column().gap(2.0), |ui| {
+            ui.build().column().gap(2.0).show(|ui| {
                 for (i, tone) in Tone::ALL.into_iter().enumerate() {
-                    ui.key(i as u64).sized(fixed, |ui| {
+                    ui.build().sized(fixed).key(i as u64).show(|ui| {
                         ui.add(ChipSwatch(tone));
                     });
-                    ui.key(100 + i as u64).sized(fixed, |ui| {
+                    ui.build().sized(fixed).key(100 + i as u64).show(|ui| {
                         ui.add(CellSwatch(tone));
                     });
                 }

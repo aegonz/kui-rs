@@ -12,7 +12,7 @@ use kui_core::input::{
     Button as Pointer, CursorIcon, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
     Text as InputText,
 };
-use kui_core::layout::{Cross, EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{Cross, EdgeInsets, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, Config, Lease, MEASURE, PAINT, PLACE, PaintCx, Phases, Rd,
@@ -31,7 +31,7 @@ use kui_types::Color;
 use kui_widgets::feel::{Layout, Recipe};
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, ButtonBody, Component, Feel, FeelId, Finish, Label, LabelBody, Palette, PaletteId,
+    Button, ButtonBody, Component, Feel, FeelId, Finish, Label, LabelBody, Lay, Palette, PaletteId,
     Part, Root, Scheme, SchemeId, State, Text, Theme, Themes, Toggle, ToggleBody, Token, Ui,
     Widget, WidgetProps,
 };
@@ -417,19 +417,23 @@ struct LabeledButtonScreen {
 }
 
 impl Component for LabeledButtonScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        let m = rd.state(st);
-        let text = rd.local(&m.text).share();
-        let enabled = *rd.local(&m.enabled);
+        let m = ui.state(st);
+        let text = ui.read(&m.text).share();
+        let enabled = *ui.read(&m.enabled);
         let act = Action::new(st, (), bump_button);
-        ui.column(Flex::column().gap(16.0), |ui| {
-            ui.row(Flex::row().cross(Cross::Baseline).gap(12.0), |ui| {
-                ui.add(Button::new(act));
-                ui.add(Button::labeled(text, self.style, act).enabled(enabled));
-                ui.add(Label::text("OK", self.style));
-                ui.add(kui_widgets::Spacer::fixed(Size::new(10.0, 20.0)));
-            });
+        ui.build().column().gap(16.0).show(|ui| {
+            ui.build()
+                .row()
+                .cross(Cross::Baseline)
+                .gap(12.0)
+                .show(|ui| {
+                    ui.add(Button::new(act));
+                    ui.add(Button::labeled(text, self.style, act).enabled(enabled));
+                    ui.add(Label::text("OK", self.style));
+                    ui.add(kui_widgets::Spacer::fixed(Size::new(10.0, 20.0)));
+                });
             ui.add(Button::labeled("Submit", self.style, act).primary());
         });
     }
@@ -593,27 +597,31 @@ struct ToggleScreen {
 }
 
 impl Component for ToggleScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        let m = rd.state(st);
-        let checked_a = *rd.local(&m.checked_a);
-        let checked_b = *rd.local(&m.checked_b);
-        let enabled_a = *rd.local(&m.enabled_a);
-        let label_a = rd.local(&m.label_a).share();
-        ui.column(Flex::column().gap(12.0), |ui| {
-            ui.row(Flex::row().cross(Cross::Baseline).gap(10.0), |ui| {
-                ui.add(
-                    Toggle::labeled(
-                        checked_a,
-                        label_a,
-                        self.style,
-                        Action::new(st, (), toggle_flip_a),
-                    )
-                    .enabled(enabled_a),
-                );
-                ui.add(Label::text("Auto", self.style));
-                ui.add(kui_widgets::Spacer::fixed(Size::new(10.0, 20.0)));
-            });
+        let m = ui.state(st);
+        let checked_a = *ui.read(&m.checked_a);
+        let checked_b = *ui.read(&m.checked_b);
+        let enabled_a = *ui.read(&m.enabled_a);
+        let label_a = ui.read(&m.label_a).share();
+        ui.build().column().gap(12.0).show(|ui| {
+            ui.build()
+                .row()
+                .cross(Cross::Baseline)
+                .gap(10.0)
+                .show(|ui| {
+                    ui.add(
+                        Toggle::labeled(
+                            checked_a,
+                            label_a,
+                            self.style,
+                            Action::new(st, (), toggle_flip_a),
+                        )
+                        .enabled(enabled_a),
+                    );
+                    ui.add(Label::text("Auto", self.style));
+                    ui.add(kui_widgets::Spacer::fixed(Size::new(10.0, 20.0)));
+                });
             ui.add(Toggle::new(checked_b, Action::new(st, (), toggle_flip_b)).primary());
             ui.add(Toggle::labeled(true, "Prim", self.style, ()).primary());
         });
@@ -913,13 +921,13 @@ struct BatchGuardScreen {
 }
 
 impl Component for BatchGuardScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        let m = rd.state(st);
-        let one_shot_enabled = *rd.local(&m.one_shot_enabled);
-        let flip_checked = *rd.local(&m.toggle_flip_state);
-        let latch_checked = *rd.local(&m.toggle_latch_checked);
-        ui.column(Flex::column().gap(10.0), |ui| {
+        let m = ui.state(st);
+        let one_shot_enabled = *ui.read(&m.one_shot_enabled);
+        let flip_checked = *ui.read(&m.toggle_flip_state);
+        let latch_checked = *ui.read(&m.toggle_latch_checked);
+        ui.build().column().gap(10.0).show(|ui| {
             ui.add(
                 Button::labeled("OneShot", self.style, Action::new(st, (), one_shot_click))
                     .enabled(one_shot_enabled),
@@ -1054,25 +1062,32 @@ fn two_clicks_in_one_batch_guard_against_stale_props() {
 struct AllControlsScreen(StyleId);
 
 impl Component for AllControlsScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(4.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(4.0).show(|ui| {
             for (i, &finish) in Finish::ALL.iter().enumerate() {
                 let base = (i as u64) * 10;
-                ui.key(base)
-                    .add(Button::labeled("Btn", self.0, ()).finish(finish));
-                ui.key(base + 1).add(
+                ui.add(Button::labeled("Btn", self.0, ()).finish(finish).key(base));
+                ui.add(
                     Button::labeled("Dis", self.0, ())
                         .finish(finish)
-                        .enabled(false),
+                        .enabled(false)
+                        .key(base + 1),
                 );
-                ui.key(base + 2)
-                    .add(Toggle::labeled(false, "Off", self.0, ()).finish(finish));
-                ui.key(base + 3)
-                    .add(Toggle::labeled(true, "On", self.0, ()).finish(finish));
-                ui.key(base + 4).add(
+                ui.add(
+                    Toggle::labeled(false, "Off", self.0, ())
+                        .finish(finish)
+                        .key(base + 2),
+                );
+                ui.add(
+                    Toggle::labeled(true, "On", self.0, ())
+                        .finish(finish)
+                        .key(base + 3),
+                );
+                ui.add(
                     Toggle::labeled(true, "Off", self.0, ())
                         .finish(finish)
-                        .enabled(false),
+                        .enabled(false)
+                        .key(base + 4),
                 );
             }
         });
@@ -1122,7 +1137,7 @@ impl Widget for PlantedLiteralControl {
 struct PlantedScreen(StyleId);
 
 impl Component for PlantedScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         ui.add(PlantedLiteralControl(self.0));
     }
 }
@@ -1163,21 +1178,29 @@ fn labeled_controls_have_zero_literal_colours_plus_planted_control() {
 struct PixelScreen(StyleId);
 
 impl Component for PixelScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.padding(EdgeInsets::all(24.0), |ui| {
-            ui.column(Flex::column().gap(24.0), |ui| {
-                ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)), |ui| {
-                    ui.add(Button::labeled("Key", self.0, ()));
-                });
-                ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)), |ui| {
-                    ui.add(Button::labeled("Submit", self.0, ()).primary());
-                });
-                ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)), |ui| {
-                    ui.add(Toggle::labeled(false, "Off", self.0, ()));
-                });
-                ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)), |ui| {
-                    ui.add(Toggle::labeled(true, "On", self.0, ()));
-                });
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().padding(EdgeInsets::all(24.0)).show(|ui| {
+            ui.build().column().gap(24.0).show(|ui| {
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+                    .show(|ui| {
+                        ui.add(Button::labeled("Key", self.0, ()));
+                    });
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+                    .show(|ui| {
+                        ui.add(Button::labeled("Submit", self.0, ()).primary());
+                    });
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+                    .show(|ui| {
+                        ui.add(Toggle::labeled(false, "Off", self.0, ()));
+                    });
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+                    .show(|ui| {
+                        ui.add(Toggle::labeled(true, "On", self.0, ()));
+                    });
             });
         });
     }
@@ -1338,8 +1361,8 @@ fn f398_scale_invariance_two_to_one_to_two_on_labeled_button_and_toggle() {
 struct SwitchScreen(StyleId);
 
 impl Component for SwitchScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(8.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(8.0).show(|ui| {
             ui.add(Label::text("Static", self.0));
             ui.add(Button::labeled("Trade", self.0, ()));
             ui.add(Toggle::labeled(true, "Armed", self.0, ()));
@@ -1412,21 +1435,21 @@ struct OracleScreen {
 }
 
 impl Component for OracleScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        let m = rd.state(st);
-        let btn_finish = *rd.local(&m.btn_finish);
-        let btn_enabled = *rd.local(&m.btn_enabled);
-        let tog_checked = *rd.local(&m.tog_checked);
-        let tog_finish = *rd.local(&m.tog_finish);
-        let tog_enabled = *rd.local(&m.tog_enabled);
-        let btn = match rd.local(&m.btn_label) {
+        let m = ui.state(st);
+        let btn_finish = *ui.read(&m.btn_finish);
+        let btn_enabled = *ui.read(&m.btn_enabled);
+        let tog_checked = *ui.read(&m.tog_checked);
+        let tog_finish = *ui.read(&m.tog_finish);
+        let tog_enabled = *ui.read(&m.tog_enabled);
+        let btn = match ui.read(&m.btn_label) {
             Some(t) => Button::labeled(t.share(), self.style, ())
                 .finish(btn_finish)
                 .enabled(btn_enabled),
             None => Button::new(()).finish(btn_finish).enabled(btn_enabled),
         };
-        let tog = match rd.local(&m.tog_label) {
+        let tog = match ui.read(&m.tog_label) {
             Some(t) => Toggle::labeled(tog_checked, t.share(), self.style, ())
                 .finish(tog_finish)
                 .enabled(tog_enabled),
@@ -1434,7 +1457,7 @@ impl Component for OracleScreen {
                 .finish(tog_finish)
                 .enabled(tog_enabled),
         };
-        ui.column(Flex::column().gap(8.0), |ui| {
+        ui.build().column().gap(8.0).show(|ui| {
             ui.add(btn);
             ui.add(tog);
         });
@@ -1726,18 +1749,18 @@ fn assert_narrow_controls_at_scale(scale: f32) {
     struct NarrowControlsScreen(StyleId);
 
     impl Component for NarrowControlsScreen {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.column(Flex::column().gap(8.0), |ui| {
-                ui.sized(SizedBox::width(NARROW_W), |ui| {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            ui.build().column().gap(8.0).show(|ui| {
+                ui.build().sized(SizedBox::width(NARROW_W)).show(|ui| {
                     ui.add(Button::labeled(LONG, self.0, ()));
                 });
-                ui.sized(SizedBox::width(WIDE_W), |ui| {
+                ui.build().sized(SizedBox::width(WIDE_W)).show(|ui| {
                     ui.add(Button::labeled(LONG, self.0, ()));
                 });
-                ui.sized(SizedBox::width(NARROW_W), |ui| {
+                ui.build().sized(SizedBox::width(NARROW_W)).show(|ui| {
                     ui.add(Toggle::labeled(true, LONG, self.0, ()));
                 });
-                ui.sized(SizedBox::width(WIDE_W), |ui| {
+                ui.build().sized(SizedBox::width(WIDE_W)).show(|ui| {
                     ui.add(Toggle::labeled(true, LONG, self.0, ()));
                 });
             });

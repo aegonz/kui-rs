@@ -454,9 +454,9 @@ struct SealAllocScreen {
 }
 
 impl Component for SealAllocScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let mute = *rd.local(&rd.state(self.st).mute);
-        ui.column(Flex::column().gap(4.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let mute = *ui.read(&ui.state(self.st).mute);
+        ui.build().column().gap(4.0).show(|ui| {
             // Ambient button (responds to window feel switches).
             ui.add(Button::new(()));
             // Per-instance pinned recipe button (0 visits on feel switches).
@@ -600,12 +600,12 @@ static ALLOC_MOTION_FEEL: Feel = kui_widgets::probe::FEEL
 struct ThousandMotionBoard;
 
 impl Component for ThousandMotionBoard {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(2.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(2.0).show(|ui| {
             for row in 0..25 {
-                ui.key(row).row(Flex::row().gap(2.0), |ui| {
+                ui.build().row().gap(2.0).key(row).show(|ui| {
                     for col in 0..40 {
-                        ui.key(row * 40 + col).add(Button::new(()));
+                        ui.add(Button::new(()).key(row * 40 + col));
                     }
                 });
             }

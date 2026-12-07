@@ -11,7 +11,7 @@ use kui_core::cells::Local;
 use kui_core::input::{
     Button as Pointer, CursorIcon, Input, Modifiers, Pending, Point, Stamp, WheelPhase,
 };
-use kui_core::layout::{Constraints, EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{Constraints, EdgeInsets, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, BuildCx, Config, Frame, MEASURE, MeasureCx, PAINT, PLACE, PROPS,
@@ -29,7 +29,7 @@ use kui_widgets::feel::{Recipe, ScrollMetrics};
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
     Button, ButtonBody, Component, Elevation, Feel, FeelId, Finish, Label, Palette, PaletteId,
-    Part, Scheme, SchemeId, Scroll, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody,
+    Part, Scheme, SchemeId, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody,
     ScrollPortBody, ScrollState, Theme, Themes, Toggle, ToggleBody, Token, Ui, Widget,
 };
 
@@ -294,62 +294,76 @@ struct HitListScreen {
 }
 
 impl Component for HitListScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let scroll_st = self.scroll;
         let click_st = self.clicks;
-        ui.padding(
-            EdgeInsets {
+        ui.build()
+            .padding(EdgeInsets {
                 top: VP_ORIGIN[1],
                 left: VP_ORIGIN[0],
                 right: 0.0,
                 bottom: 0.0,
-            },
-            |ui| {
-                ui.sized(SizedBox::fixed(Size::new(VP_SIZE[0], VP_SIZE[1])), |ui| {
-                    ui.scroll(Scroll::new(scroll_st).chassis(Elevation::Bay), |ui| {
-                        ui.column(Flex::column(), |ui| {
-                            for row in 0..HIT_ROWS {
-                                ui.keyed(u64::from(row), |ui| {
-                                    ui.sized(SizedBox::fixed(Size::new(VP_SIZE[0], ROW_H)), |ui| {
-                                        ui.row(Flex::row().gap(8.0), |ui| {
-                                            ui.sized(
-                                                SizedBox::fixed(Size::new(120.0, ROW_H)),
-                                                |ui| {
-                                                    ui.add(
-                                                        Button::labeled(
-                                                            "Act",
-                                                            self.style,
-                                                            Action::new(
-                                                                click_st,
-                                                                row,
-                                                                on_row_click,
-                                                            ),
-                                                        )
-                                                        // Row 11 disabled for cursor rehover check.
-                                                        .enabled(row != 11),
-                                                    );
-                                                },
-                                            );
-                                            ui.sized(
-                                                SizedBox::fixed(Size::new(120.0, ROW_H)),
-                                                |ui| {
-                                                    ui.add(Toggle::labeled(
-                                                        false,
-                                                        "Pin",
-                                                        self.style,
-                                                        Action::new(click_st, row, on_row_toggle),
-                                                    ));
-                                                },
-                                            );
+            })
+            .show(|ui| {
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(VP_SIZE[0], VP_SIZE[1])))
+                    .show(|ui| {
+                        ui.build()
+                            .scroll(scroll_st)
+                            .chassis(Elevation::Bay)
+                            .show(|ui| {
+                                ui.build().column().show(|ui| {
+                                    for row in 0..HIT_ROWS {
+                                        ui.keyed(u64::from(row), |ui| {
+                                            ui.build()
+                                                .sized(SizedBox::fixed(Size::new(
+                                                    VP_SIZE[0], ROW_H,
+                                                )))
+                                                .show(|ui| {
+                                                    ui.build().row().gap(8.0).show(|ui| {
+                                                        ui.build()
+                                                            .sized(SizedBox::fixed(Size::new(
+                                                                120.0, ROW_H,
+                                                            )))
+                                                            .show(|ui| {
+                                                                ui.add(
+                                                                    Button::labeled(
+                                                                        "Act",
+                                                                        self.style,
+                                                                        Action::new(
+                                                                            click_st,
+                                                                            row,
+                                                                            on_row_click,
+                                                                        ),
+                                                                    )
+                                                                    // Row 11 disabled for cursor rehover check.
+                                                                    .enabled(row != 11),
+                                                                );
+                                                            });
+                                                        ui.build()
+                                                            .sized(SizedBox::fixed(Size::new(
+                                                                120.0, ROW_H,
+                                                            )))
+                                                            .show(|ui| {
+                                                                ui.add(Toggle::labeled(
+                                                                    false,
+                                                                    "Pin",
+                                                                    self.style,
+                                                                    Action::new(
+                                                                        click_st,
+                                                                        row,
+                                                                        on_row_toggle,
+                                                                    ),
+                                                                ));
+                                                            });
+                                                    });
+                                                });
                                         });
-                                    });
+                                    }
                                 });
-                            }
-                        });
+                            });
                     });
-                });
-            },
-        );
+            });
     }
 }
 
@@ -545,27 +559,33 @@ struct NestedScrollScreen {
 }
 
 impl Component for NestedScrollScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let outer = self.outer;
         let inner_v = self.inner_v;
         let inner_h = self.inner_h;
-        ui.sized(SizedBox::fixed(Size::new(300.0, 200.0)), |ui| {
-            ui.scroll(Scroll::new(outer).vertical(), |ui| {
-                ui.column(Flex::column().gap(10.0), |ui| {
-                    ui.sized(SizedBox::fixed(Size::new(260.0, 100.0)), |ui| {
-                        ui.scroll(Scroll::new(inner_v).vertical(), |ui| {
-                            ui.add(kui_widgets::Spacer::fixed(Size::new(260.0, 220.0)));
-                        });
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(300.0, 200.0)))
+            .show(|ui| {
+                ui.build().scroll(outer).vertical().show(|ui| {
+                    ui.build().column().gap(10.0).show(|ui| {
+                        ui.build()
+                            .sized(SizedBox::fixed(Size::new(260.0, 100.0)))
+                            .show(|ui| {
+                                ui.build().scroll(inner_v).vertical().show(|ui| {
+                                    ui.add(kui_widgets::Spacer::fixed(Size::new(260.0, 220.0)));
+                                });
+                            });
+                        ui.build()
+                            .sized(SizedBox::fixed(Size::new(260.0, 80.0)))
+                            .show(|ui| {
+                                ui.build().scroll(inner_h).horizontal().show(|ui| {
+                                    ui.add(kui_widgets::Spacer::fixed(Size::new(600.0, 80.0)));
+                                });
+                            });
+                        ui.add(kui_widgets::Spacer::fixed(Size::new(260.0, 400.0)));
                     });
-                    ui.sized(SizedBox::fixed(Size::new(260.0, 80.0)), |ui| {
-                        ui.scroll(Scroll::new(inner_h).horizontal(), |ui| {
-                            ui.add(kui_widgets::Spacer::fixed(Size::new(600.0, 80.0)));
-                        });
-                    });
-                    ui.add(kui_widgets::Spacer::fixed(Size::new(260.0, 400.0)));
                 });
             });
-        });
     }
 }
 
@@ -709,26 +729,35 @@ struct ChromeScrollScreen {
 }
 
 impl Component for ChromeScrollScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let states = self.states;
-        ui.column(Flex::column().gap(6.0), |ui| {
+        ui.build().column().gap(6.0).show(|ui| {
             for (i, &elev) in Elevation::ALL.iter().enumerate() {
                 ui.keyed(i as u64, |ui| {
-                    ui.sized(SizedBox::fixed(Size::new(160.0, 80.0)), |ui| {
-                        ui.scroll(
-                            Scroll::new(states[i]).both().chassis(elev).scrollbar(true),
-                            |ui| {
-                                ui.add(kui_widgets::Spacer::fixed(Size::new(320.0, 240.0)));
-                            },
-                        );
-                    });
+                    ui.build()
+                        .sized(SizedBox::fixed(Size::new(160.0, 80.0)))
+                        .show(|ui| {
+                            ui.build()
+                                .scroll(states[i])
+                                .both()
+                                .chassis(elev)
+                                .scrollbar(true)
+                                .show(|ui| {
+                                    ui.add(kui_widgets::Spacer::fixed(Size::new(320.0, 240.0)));
+                                });
+                        });
                 });
             }
-            ui.sized(SizedBox::fixed(Size::new(160.0, 60.0)), |ui| {
-                ui.scroll(Scroll::new(states[4]).chassis(Elevation::Bay), |ui| {
-                    ui.add(Label::text("Themed", self.style));
+            ui.build()
+                .sized(SizedBox::fixed(Size::new(160.0, 60.0)))
+                .show(|ui| {
+                    ui.build()
+                        .scroll(states[4])
+                        .chassis(Elevation::Bay)
+                        .show(|ui| {
+                            ui.add(Label::text("Themed", self.style));
+                        });
                 });
-            });
         });
     }
 }
@@ -767,7 +796,7 @@ impl Widget for PlantedLiteralScroll {
 #[derive(PartialEq)]
 struct PlantedScrollScreen;
 impl Component for PlantedScrollScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         ui.add(PlantedLiteralScroll);
     }
 }
@@ -840,22 +869,29 @@ struct ScaleScrollScreen {
 }
 
 impl Component for ScaleScrollScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll;
         let resize = self.resize;
-        let m = rd.state(resize);
-        let vp_h = *rd.local(&m.viewport_h);
-        let content_h = *rd.local(&m.content_h);
-        ui.sized(SizedBox::fixed(Size::new(220.0, vp_h)), |ui| {
-            ui.scroll(Scroll::new(scroll).chassis(Elevation::Bay), |ui| {
-                ui.sized(SizedBox::fixed(Size::new(220.0, content_h)), |ui| {
-                    ui.column(Flex::column().gap(4.0), |ui| {
-                        ui.add(Label::text("Alpha", self.style));
-                        ui.add(Button::labeled("Go", self.style, ()));
+        let m = ui.state(resize);
+        let vp_h = *ui.read(&m.viewport_h);
+        let content_h = *ui.read(&m.content_h);
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(220.0, vp_h)))
+            .show(|ui| {
+                ui.build()
+                    .scroll(scroll)
+                    .chassis(Elevation::Bay)
+                    .show(|ui| {
+                        ui.build()
+                            .sized(SizedBox::fixed(Size::new(220.0, content_h)))
+                            .show(|ui| {
+                                ui.build().column().gap(4.0).show(|ui| {
+                                    ui.add(Label::text("Alpha", self.style));
+                                    ui.add(Button::labeled("Go", self.style, ()));
+                                });
+                            });
                     });
-                });
             });
-        });
     }
 }
 
@@ -1133,36 +1169,40 @@ struct OracleScrollScreen {
 }
 
 impl Component for OracleScrollScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll;
-        let m = rd.state(self.model);
-        let chassis = *rd.local(&m.chassis);
-        let scrollbar = *rd.local(&m.scrollbar);
-        let vp_h = *rd.local(&m.vp_h);
-        let content_h = *rd.local(&m.content_h);
-        let show_tall = *rd.local(&m.show_tall);
-        let mut sc = Scroll::new(scroll).scrollbar(scrollbar);
-        if let Some(elev) = chassis {
-            sc = sc.chassis(elev);
-        }
-        ui.sized(SizedBox::fixed(Size::new(220.0, vp_h)), |ui| {
-            ui.scroll(sc, |ui| {
-                ui.keyed(0, |ui| {
-                    ui.sized(SizedBox::fixed(Size::new(220.0, content_h)), |ui| {
-                        ui.column(Flex::column().gap(6.0), |ui| {
-                            ui.add(Label::text("Row A", self.style));
-                            ui.add(Button::labeled("Run", self.style, ()));
-                            ui.add(Toggle::labeled(true, "Lock", self.style, ()));
-                        });
-                    });
-                });
-                if show_tall {
-                    ui.keyed(1, |ui| {
-                        ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, 1_200.0)));
-                    });
+        let m = ui.state(self.model);
+        let chassis = *ui.read(&m.chassis);
+        let scrollbar = *ui.read(&m.scrollbar);
+        let vp_h = *ui.read(&m.vp_h);
+        let content_h = *ui.read(&m.content_h);
+        let show_tall = *ui.read(&m.show_tall);
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(220.0, vp_h)))
+            .show(|ui| {
+                let mut sc = ui.build().scroll(scroll).scrollbar(scrollbar);
+                if let Some(elev) = chassis {
+                    sc = sc.chassis(elev);
                 }
+                sc.show(|ui| {
+                    ui.keyed(0, |ui| {
+                        ui.build()
+                            .sized(SizedBox::fixed(Size::new(220.0, content_h)))
+                            .show(|ui| {
+                                ui.build().column().gap(6.0).show(|ui| {
+                                    ui.add(Label::text("Row A", self.style));
+                                    ui.add(Button::labeled("Run", self.style, ()));
+                                    ui.add(Toggle::labeled(true, "Lock", self.style, ()));
+                                });
+                            });
+                    });
+                    if show_tall {
+                        ui.keyed(1, |ui| {
+                            ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, 1_200.0)));
+                        });
+                    }
+                });
             });
-        });
     }
 }
 
@@ -1546,21 +1586,25 @@ struct ZeroVpScreen {
 }
 
 impl Component for ZeroVpScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll;
-        let m = rd.state(self.model);
-        let w = *rd.local(&m.vp_w);
-        let h = *rd.local(&m.vp_h);
-        ui.sized(SizedBox::fixed(Size::new(w, h)), |ui| {
-            ui.scroll(Scroll::new(scroll), |ui| {
-                ui.sized(SizedBox::fixed(Size::new(220.0, 400.0)), |ui| {
-                    ui.column(Flex::column().gap(4.0), |ui| {
-                        ui.add(Label::text("Hidden when collapsed", self.style));
-                        ui.add(Button::labeled("Press", self.style, ()).primary());
-                    });
+        let m = ui.state(self.model);
+        let w = *ui.read(&m.vp_w);
+        let h = *ui.read(&m.vp_h);
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(w, h)))
+            .show(|ui| {
+                ui.build().scroll(scroll).show(|ui| {
+                    ui.build()
+                        .sized(SizedBox::fixed(Size::new(220.0, 400.0)))
+                        .show(|ui| {
+                            ui.build().column().gap(4.0).show(|ui| {
+                                ui.add(Label::text("Hidden when collapsed", self.style));
+                                ui.add(Button::labeled("Press", self.style, ()).primary());
+                            });
+                        });
                 });
             });
-        });
     }
 }
 
@@ -1659,27 +1703,29 @@ struct TwoChildScrollScreen {
 }
 
 impl Component for TwoChildScrollScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll;
-        let m = rd.state(self.model);
-        let show_tall = *rd.local(&m.show_tall);
-        let show_short = *rd.local(&m.show_short);
-        let tall_h = *rd.local(&m.tall_h);
-        let short_h = *rd.local(&m.short_h);
-        ui.sized(SizedBox::fixed(Size::new(220.0, 140.0)), |ui| {
-            ui.scroll(Scroll::new(scroll), |ui| {
-                if show_tall {
-                    ui.keyed(0, |ui| {
-                        ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, tall_h)));
-                    });
-                }
-                if show_short {
-                    ui.keyed(1, |ui| {
-                        ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, short_h)));
-                    });
-                }
+        let m = ui.state(self.model);
+        let show_tall = *ui.read(&m.show_tall);
+        let show_short = *ui.read(&m.show_short);
+        let tall_h = *ui.read(&m.tall_h);
+        let short_h = *ui.read(&m.short_h);
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(220.0, 140.0)))
+            .show(|ui| {
+                ui.build().scroll(scroll).show(|ui| {
+                    if show_tall {
+                        ui.keyed(0, |ui| {
+                            ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, tall_h)));
+                        });
+                    }
+                    if show_short {
+                        ui.keyed(1, |ui| {
+                            ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, short_h)));
+                        });
+                    }
+                });
             });
-        });
     }
 }
 
@@ -2116,23 +2162,24 @@ struct BarContentScreen {
 }
 
 impl Component for BarContentScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll;
-        let m = rd.state(self.model);
-        let content_h = *rd.local(&m.content_h);
-        let scrollbar = *rd.local(&m.scrollbar);
+        let m = ui.state(self.model);
+        let content_h = *ui.read(&m.content_h);
+        let scrollbar = *ui.read(&m.scrollbar);
         // Outer 228x148 with Bay chassis (4 pt R7 inset) gives an inner port
         // of exactly 220x140 (track_len = 136 pt under &kui_widgets::probe::FEEL).
-        ui.sized(SizedBox::fixed(Size::new(228.0, 148.0)), |ui| {
-            ui.scroll(
-                Scroll::new(scroll)
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(228.0, 148.0)))
+            .show(|ui| {
+                ui.build()
+                    .scroll(scroll)
                     .chassis(Elevation::Bay)
-                    .scrollbar(scrollbar),
-                |ui| {
-                    ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, content_h)));
-                },
-            );
-        });
+                    .scrollbar(scrollbar)
+                    .show(|ui| {
+                        ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, content_h)));
+                    });
+            });
     }
 }
 
@@ -2275,26 +2322,30 @@ struct StripHitScreen {
 }
 
 impl Component for StripHitScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll;
         let clicks = self.clicks;
-        ui.sized(SizedBox::fixed(Size::new(220.0, 140.0)), |ui| {
-            ui.scroll(Scroll::new(scroll).scrollbar(true), |ui| {
-                ui.column(Flex::column(), |ui| {
-                    for row in 0..12_u32 {
-                        ui.keyed(u64::from(row), |ui| {
-                            ui.sized(SizedBox::fixed(Size::new(220.0, 35.0)), |ui| {
-                                ui.add(Button::labeled(
-                                    "Wide",
-                                    self.style,
-                                    Action::new(clicks, row, on_row_click),
-                                ));
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(220.0, 140.0)))
+            .show(|ui| {
+                ui.build().scroll(scroll).scrollbar(true).show(|ui| {
+                    ui.build().column().show(|ui| {
+                        for row in 0..12_u32 {
+                            ui.keyed(u64::from(row), |ui| {
+                                ui.build()
+                                    .sized(SizedBox::fixed(Size::new(220.0, 35.0)))
+                                    .show(|ui| {
+                                        ui.add(Button::labeled(
+                                            "Wide",
+                                            self.style,
+                                            Action::new(clicks, row, on_row_click),
+                                        ));
+                                    });
                             });
-                        });
-                    }
+                        }
+                    });
                 });
             });
-        });
     }
 }
 
@@ -2645,12 +2696,18 @@ struct BothBarScreen {
 }
 
 impl Component for BothBarScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.sized(SizedBox::fixed(Size::new(200.0, 200.0)), |ui| {
-            ui.scroll(Scroll::new(self.scroll).both().scrollbar(true), |ui| {
-                ui.add(kui_widgets::Spacer::fixed(Size::new(600.0, 600.0)));
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(200.0, 200.0)))
+            .show(|ui| {
+                ui.build()
+                    .scroll(self.scroll)
+                    .both()
+                    .scrollbar(true)
+                    .show(|ui| {
+                        ui.add(kui_widgets::Spacer::fixed(Size::new(600.0, 600.0)));
+                    });
             });
-        });
     }
 }
 

@@ -11,11 +11,11 @@ use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp, WheelPhase};
-use kui_core::layout::{Flex, Size, SizedBox};
+use kui_core::layout::{Size, SizedBox};
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId,
-    TextConfig, lane,
+    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId,
+    TextConfig,
 };
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -24,8 +24,8 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Button, Component, Elevation, Feel, FeelId, Finish, Label, Palette, PaletteId, Part, Scheme,
-    SchemeId, Scroll, ScrollBarBody, ScrollPortBody, ScrollState, Theme, Themes, Toggle, Token, Ui,
+    Button, Component, Elevation, Feel, FeelId, Finish, Label, Lay, Palette, PaletteId, Part,
+    Scheme, SchemeId, ScrollBarBody, ScrollPortBody, ScrollState, Theme, Themes, Toggle, Token, Ui,
 };
 
 #[global_allocator]
@@ -94,44 +94,45 @@ struct ThousandRowScreen {
 }
 
 impl Component for ThousandRowScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll;
         let app = self.app;
-        let app_ref = rd.state(app);
-        let checked = *rd.local(&app_ref.checked);
-        let viewport_h = *rd.local(&app_ref.viewport_h);
-        ui.sized(SizedBox::fixed(Size::new(280.0, viewport_h)), |ui| {
-            ui.scroll(
-                Scroll::new(scroll)
+        let app_ref = ui.state(app);
+        let checked = *ui.read(&app_ref.checked);
+        let viewport_h = *ui.read(&app_ref.viewport_h);
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(280.0, viewport_h)))
+            .show(|ui| {
+                ui.build()
+                    .scroll(scroll)
                     .chassis(Elevation::Bay)
-                    .scrollbar(self.scrollbar),
-                |ui| {
-                    ui.column(Flex::column(), |ui| {
-                        ui.row(Flex::row().gap(8.0), |ui| {
-                            ui.add(Button::labeled(
-                                "Submit",
-                                self.style,
-                                Action::new(app, (), on_btn),
-                            ));
-                            ui.add(Toggle::labeled(
-                                checked,
-                                "Armed",
-                                self.style,
-                                Action::new(app, (), on_tog),
-                            ));
+                    .scrollbar(self.scrollbar)
+                    .show(|ui| {
+                        ui.build().column().show(|ui| {
+                            ui.build().row().gap(8.0).show(|ui| {
+                                ui.add(Button::labeled(
+                                    "Submit",
+                                    self.style,
+                                    Action::new(app, (), on_btn),
+                                ));
+                                ui.add(Toggle::labeled(
+                                    checked,
+                                    "Armed",
+                                    self.style,
+                                    Action::new(app, (), on_tog),
+                                ));
+                            });
+                            for idx in 0..LABELS {
+                                let text = if idx % 2 == 0 {
+                                    "Even scroll row"
+                                } else {
+                                    "Odd scroll row"
+                                };
+                                ui.add(Label::text(text, self.style).key(idx as u64));
+                            }
                         });
-                        for idx in 0..LABELS {
-                            let text = if idx % 2 == 0 {
-                                "Even scroll row"
-                            } else {
-                                "Odd scroll row"
-                            };
-                            ui.key(idx as u64).add(Label::text(text, self.style));
-                        }
                     });
-                },
-            );
-        });
+            });
     }
 }
 
