@@ -615,6 +615,400 @@ fn a_paced_rate_change_with_nothing_parked_arms_and_builds_nothing() {
     }
 }
 
+/// A display that reports no refresh period (`period_ns == 0`), moving the
+/// window loop onto the scheduler's slots path (F-635).
+const PERIODLESS: PaceDisplay = PaceDisplay {
+    id: 3,
+    period_ns: 0,
+    kind: RefreshKind::Fixed,
+};
+
+/// F-635: drive a parked wake across a display/rate switch onto the
+/// scheduler's slots path (or back to a paced display), measuring re-arms,
+/// builds, clean builds and lateness. When `settle_first` is `true`, an
+/// every-frame waker first settles the pacer (learning e.g. depth-2's ~20 ms
+/// lead) before parking the timed wake. When `with_ticks` is `false`, the
+/// fire is driven purely by armed deadlines on extrapolated slots (no link
+/// ticks after the switch).
+#[allow(clippy::too_many_arguments)]
+fn slots_switch(
+    name: &str,
+    env: Env,
+    by: Duration,
+    change: DisplayChange,
+    settle_first: bool,
+    with_ticks: bool,
+) -> RateChange {
+    let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+    let node = nodes[0];
+    if settle_first {
+        set_ask(&mut harness, node, Ask::NextFrame, true);
+        harness.steps(PACER_SETTLES);
+    }
+    set_ask(&mut harness, node, Ask::After(by), true);
+    harness.step();
+    let Some(&Waker {
+        ask: Ask::Once(at), ..
+    }) = harness.body::<Waker>(node)
+    else {
+        panic!("{name}: the waker asked");
+    };
+    harness.steps(12);
+    assert!(
+        !harness.link_running() && harness.armed().is_some(),
+        "{name}: parked on its wake"
+    );
+    let grid = FrameInstant::from_input(change.apply(&mut harness));
+    let slot_period = harness.period();
+    let before = paints(&harness, node);
+    let (builds, clean) = (harness.core().builds(), harness.core().clean());
+    let far = harness.now() + 2 * S;
+    let arms = harness.arms();
+    assert!(
+        harness.wake_once(far).is_some(),
+        "{name}: the change wakes it"
+    );
+    let rearms = harness.arms() - arms;
+    if with_ticks {
+        // Drive refreshes past the wake (1.5 s out): any ticks the restarted
+        // link wants re-anchor the scheduler, then the armed deadline fires.
+        let refreshes =
+            u32::try_from((3 * S / 2).as_nanos() / slot_period.as_nanos()).expect("a count");
+        harness.steps(refreshes);
+    } else {
+        // Pure deadline wakes (no ticks): proves extrapolated slots stay exact.
+        while paints(&harness, node) == before {
+            assert!(
+                harness.wake_once(far).is_some(),
+                "{name}: woken by its deadline"
+            );
+        }
+        // Drain the firing frame's presented-reading timer (if any); no
+        // second build may run and the loop must park with nothing armed.
+        harness.run_until(far);
+        assert_eq!(
+            harness.armed(),
+            None,
+            "{name}: nothing armed after the fire"
+        );
+    }
+    assert_eq!(paints(&harness, node), before + 1, "{name}: fired once");
+    let fired = *samples(&harness, node).last().expect("a Paint");
+    assert!(fired >= at, "{name}: at or after its wake");
+    let phase = Duration::from_nanos(
+        u64::try_from((fired - grid).as_nanos() % slot_period.as_nanos()).expect("under a period"),
+    );
+    RateChange {
+        rearms,
+        builds: harness.core().builds() - builds,
+        clean: harness.core().clean() - clean,
+        late: fired - at,
+        phase,
+    }
+}
+
+/// F-635: extending F-629's 14-wake-time sweep to switches onto the
+/// scheduler's slots path — paced (120 Hz adaptive depth-2, both fresh and
+/// settled at depth 2, plus 75 Hz fixed depth-1) switching to a display with
+/// no refresh period via `DisplayChanged` or `FrameIntervalChanged(0)` —
+/// both with link ticks and on pure extrapolated deadlines, plus unpaced
+/// `FrameIntervalChanged` (75 -> 165 Hz rise and 120 -> 75 Hz drop). Every
+/// phase re-arms once, fires in one build with zero clean builds, and lands
+/// strictly under one slot late.
+#[test]
+fn a_paced_wake_switching_to_a_periodless_display_fires_once_under_one_slot() {
+    let adaptive = RefreshKind::Adaptive;
+    let fixed = RefreshKind::Fixed;
+    for (name, env, change, settle_first, with_ticks) in [
+        (
+            "120 Hz settled depth-2 -> period-less (DisplayChanged, ticks)",
+            Env::PANEL.with_period(HZ_120).paced(adaptive, GPU, 2),
+            DisplayChange::Display(PERIODLESS),
+            true,
+            true,
+        ),
+        (
+            "120 Hz paced -> period-less (DisplayChanged, ticks)",
+            Env::PANEL.with_period(HZ_120).paced(adaptive, GPU, 2),
+            DisplayChange::Display(PERIODLESS),
+            false,
+            true,
+        ),
+        (
+            "120 Hz settled depth-2 -> period-less (DisplayChanged, no ticks)",
+            Env::PANEL.with_period(HZ_120).paced(adaptive, GPU, 2),
+            DisplayChange::Display(PERIODLESS),
+            true,
+            false,
+        ),
+        (
+            "120 Hz settled depth-2 -> period-less (FrameIntervalChanged(0))",
+            Env::PANEL.with_period(HZ_120).paced(adaptive, GPU, 2),
+            DisplayChange::Rate(Duration::ZERO),
+            true,
+            true,
+        ),
+        (
+            "165 Hz fixed depth-1 -> period-less (DisplayChanged)",
+            Env::PANEL.with_period(HZ_165).paced(fixed, GPU, 1),
+            DisplayChange::Display(PERIODLESS),
+            true,
+            true,
+        ),
+        (
+            "75 Hz fixed depth-1 -> period-less (DisplayChanged)",
+            Env::PANEL.with_period(HZ_75).paced(fixed, GPU, 1),
+            DisplayChange::Display(PERIODLESS),
+            true,
+            true,
+        ),
+        (
+            "75 -> 165 Hz unpaced (FrameIntervalChanged)",
+            Env::PANEL.with_period(HZ_75),
+            DisplayChange::Rate(HZ_165),
+            false,
+            true,
+        ),
+        (
+            "120 -> 75 Hz unpaced (FrameIntervalChanged)",
+            Env::PANEL.with_period(HZ_120),
+            DisplayChange::Rate(HZ_75),
+            false,
+            true,
+        ),
+    ] {
+        let expected_slot = if change.period().is_zero() {
+            env.period
+        } else {
+            change.period()
+        };
+        let mut max_late = Duration::ZERO;
+        for k in 0..14_u32 {
+            let run = slots_switch(name, env, S + k * MS, change, settle_first, with_ticks);
+            println!("{name}, wake +{k} ms: {run:?}");
+            assert_eq!(
+                (run.builds, run.clean),
+                (1, 0),
+                "{name}, +{k} ms: one build, zero clean: {run:?}"
+            );
+            assert!(
+                run.late < expected_slot,
+                "{name}, +{k} ms: {:?} late, not under slot {expected_slot:?}",
+                run.late
+            );
+            assert_eq!(run.rearms, 1, "{name}, +{k} ms: one re-arm: {run:?}");
+            max_late = max_late.max(run.late);
+        }
+        println!("{name}: max late {max_late:?} (< {expected_slot:?})");
+    }
+
+    // Exact slot boundary and inside the 250 us jitter band: even when `at`
+    // lands right on a slot boundary or 100 us before it, `first_lead()`
+    // keeps lateness strictly under one slot with zero clean builds.
+    let env = Env::PANEL.with_period(HZ_120).paced(adaptive, GPU, 2);
+    for (label, by) in [
+        ("exact 120 slots", HZ_120 * 120),
+        (
+            "100 us before slot boundary",
+            HZ_120 * 120 - Duration::from_micros(100),
+        ),
+    ] {
+        let run = slots_switch(
+            label,
+            env,
+            by,
+            DisplayChange::Display(PERIODLESS),
+            true,
+            false,
+        );
+        assert_eq!(run.rearms, 1, "{label}: one re-arm: {run:?}");
+        assert_eq!((run.builds, run.clean), (1, 0), "{label}: {run:?}");
+        assert!(
+            run.late < HZ_120,
+            "{label}: {:?} late, not under {HZ_120:?}",
+            run.late
+        );
+    }
+}
+
+/// F-635 control: switching from a period-less display (slots path) back to a
+/// paced display (`DELL`, 165 Hz fixed) across 14 wake times re-arms once,
+/// fires in one build with zero clean builds, and samples `at` with 0 ns late.
+#[test]
+fn a_periodless_wake_switching_to_a_paced_display_fires_once_at_zero_lateness() {
+    let env = Env::PANEL
+        .with_period(HZ_120)
+        .paced(RefreshKind::Adaptive, GPU, 2);
+    let max = env.max_drawable_px;
+    for k in 0..14_u32 {
+        let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+        let node = nodes[0];
+        // Move onto the period-less display and run a frame there so the core
+        // holds the slots-path grid and lead before parking on the timed wake.
+        harness.change_display(PERIODLESS, max);
+        harness.step();
+        set_ask(&mut harness, node, Ask::After(S + k * MS), true);
+        harness.step();
+        let Some(&Waker {
+            ask: Ask::Once(at), ..
+        }) = harness.body::<Waker>(node)
+        else {
+            panic!("+{k} ms: the waker asked");
+        };
+        harness.steps(12);
+        assert!(
+            !harness.link_running() && harness.armed().is_some(),
+            "+{k} ms: parked on slots wake"
+        );
+        harness.change_display(DELL, max);
+        assert_eq!(harness.period(), HZ_165);
+        let before = paints(&harness, node);
+        let (builds, clean) = (harness.core().builds(), harness.core().clean());
+        let far = harness.now() + 2 * S;
+        let arms = harness.arms();
+        assert!(harness.wake_once(far).is_some(), "+{k} ms: the switch");
+        assert_eq!(harness.arms() - arms, 1, "+{k} ms: one re-arm");
+        while paints(&harness, node) == before && !harness.link_running() {
+            assert!(
+                harness.wake_once(far).is_some(),
+                "+{k} ms: woken by its deadline"
+            );
+        }
+        let refreshes = u32::try_from((3 * S / 2).as_nanos() / HZ_165.as_nanos()).expect("a count");
+        harness.steps(refreshes);
+        assert_eq!(paints(&harness, node), before + 1, "+{k} ms: fired once");
+        assert_eq!(
+            (
+                harness.core().builds() - builds,
+                harness.core().clean() - clean
+            ),
+            (1, 0),
+            "+{k} ms: one build, zero clean"
+        );
+        let fired = *samples(&harness, node).last().expect("a Paint");
+        assert_eq!(fired, at, "+{k} ms: 0 ns late on paced return");
+    }
+}
+
+/// F-635: switching to a period-less display when the parked wake is already
+/// close — inside `FrameScheduler::first_lead()` (100 us) fires in the
+/// change's own wake with one build and zero clean builds; just outside it
+/// (1, 3, 5 ms) re-arms to `at - first_lead()` and still fires once with
+/// zero clean builds and under one slot late.
+#[test]
+fn a_paced_wake_near_switch_to_periodless_fires_once_without_clean_build() {
+    let env = Env::PANEL
+        .with_period(HZ_120)
+        .paced(RefreshKind::Adaptive, GPU, 2);
+    let max = env.max_drawable_px;
+    for (ahead, immediate) in [
+        (Duration::from_micros(100), true),
+        (MS, false),
+        (3 * MS, false),
+        (5 * MS, false),
+    ] {
+        let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+        let node = nodes[0];
+        set_ask(&mut harness, node, Ask::After(S), true);
+        harness.step();
+        let Some(&Waker {
+            ask: Ask::Once(at), ..
+        }) = harness.body::<Waker>(node)
+        else {
+            panic!("{ahead:?}: the waker asked");
+        };
+        harness.steps(12);
+        let now = harness.now();
+        let until = now + (at - FrameInstant::from_input(now)) - ahead;
+        assert_eq!(
+            harness.wake_once(until),
+            None,
+            "{ahead:?}: parked to {ahead:?} before the wake"
+        );
+        let (paints_before, builds, clean) = (
+            paints(&harness, node),
+            harness.core().builds(),
+            harness.core().clean(),
+        );
+        harness.change_display(PERIODLESS, max);
+        assert!(
+            harness.wake_once(harness.now()).is_some(),
+            "{ahead:?}: the switch"
+        );
+        if immediate {
+            assert_eq!(
+                paints(&harness, node),
+                paints_before + 1,
+                "{ahead:?}: inside first_lead, fired in the switch's own wake"
+            );
+        } else {
+            assert_eq!(
+                paints(&harness, node),
+                paints_before,
+                "{ahead:?}: outside first_lead, waited for the re-armed deadline"
+            );
+        }
+        harness.steps(60);
+        assert_eq!(paints(&harness, node), paints_before + 1, "{ahead:?}: once");
+        assert_eq!(
+            (
+                harness.core().builds() - builds,
+                harness.core().clean() - clean
+            ),
+            (1, 0),
+            "{ahead:?}: one build, zero clean"
+        );
+        let fired = *samples(&harness, node).last().expect("a Paint");
+        assert!(fired >= at, "{ahead:?}: at or after its wake");
+        if !immediate {
+            assert!(
+                fired - at < HZ_120,
+                "{ahead:?}: {:?} late, not under {HZ_120:?}",
+                fired - at
+            );
+        }
+    }
+}
+
+/// F-635: switching to a period-less display while idle (no wake, no
+/// animation) arms nothing and builds nothing, via either `DisplayChanged`
+/// or `FrameIntervalChanged(0)`, and a duplicate switch does nothing either.
+#[test]
+fn a_periodless_switch_with_nothing_parked_arms_and_builds_nothing() {
+    let env = Env::PANEL
+        .with_period(HZ_120)
+        .paced(RefreshKind::Adaptive, GPU, 2);
+    for (name, change) in [
+        (
+            "DisplayChanged(period_ns=0)",
+            DisplayChange::Display(PERIODLESS),
+        ),
+        (
+            "FrameIntervalChanged(0)",
+            DisplayChange::Rate(Duration::ZERO),
+        ),
+    ] {
+        let (mut harness, _) = wakers(env, &[Ask::Nothing]);
+        harness.steps(12);
+        assert!(
+            !harness.link_running() && harness.armed().is_none(),
+            "{name}: idle"
+        );
+        let (arms, builds) = (harness.arms(), harness.core().builds());
+        change.apply(&mut harness);
+        assert!(
+            harness.wake_once(harness.now()).is_some(),
+            "{name}: the switch"
+        );
+        change.apply(&mut harness);
+        let far = harness.now() + 2 * S;
+        assert_eq!(harness.run_until(far), 1, "{name}: the duplicate alone");
+        assert_eq!(harness.arms(), arms, "{name}: no deadline armed");
+        assert_eq!(harness.armed(), None, "{name}: none armed");
+        assert_eq!(harness.core().builds(), builds, "{name}: no build");
+    }
+}
+
 /// Refreshes a paced window takes to settle: its pacer skips a refresh
 /// or two as it learns the display, for any every-frame source (an ease's
 /// too: `a_paced_window_settles_alike_for_a_wake_and_an_ease`).

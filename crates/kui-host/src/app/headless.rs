@@ -422,10 +422,12 @@ where
 
     /// The display's refresh period changes to `period` (the window moved
     /// to another display, or this one changed mode): the window gets
-    /// [`WindowEvent::FrameIntervalChanged`], and from the last vsync the
-    /// clock moved to, the ticks, the vsyncs and the surface's readings are
-    /// a `period` apart. Returns that vsync, the new grid's origin. Out of
-    /// the refresh path: a run with no change pays nothing for it.
+    /// [`WindowEvent::FrameIntervalChanged`], and when `period` is nonzero
+    /// the ticks, the vsyncs and the surface's readings are a `period` apart
+    /// from the last vsync the clock moved to (a zero period reports no
+    /// refresh period to the loop while keeping the headless link's physical
+    /// vsync grid). Returns that vsync, the grid's origin. Out of the
+    /// refresh path: a run with no change pays nothing for it.
     ///
     /// Under a glass depth, a drawable still in flight keeps its reading on
     /// the old grid, and the next one lands on the first new-grid vsync
@@ -440,16 +442,22 @@ where
     ///
     /// As [`Self::send`].
     pub fn change_period(&mut self, period: Duration) -> Instant {
-        let origin = self.move_grid(period);
+        let origin = if period.is_zero() {
+            self.vsync
+        } else {
+            self.move_grid(period)
+        };
         self.send(WindowEvent::FrameIntervalChanged { interval: period });
         origin
     }
 
     /// The window moved to `display` (`max_drawable_px` its maximum
     /// drawable size), as the main thread reports a move between screens:
-    /// the window gets [`WindowEvent::DisplayChanged`], and the ticks, the
-    /// vsyncs and the readings move to `display`'s period from the last
-    /// vsync, as in [`Self::change_period`]. Returns that vsync.
+    /// the window gets [`WindowEvent::DisplayChanged`], and when `display`
+    /// reports a nonzero period the ticks, the vsyncs and the readings move
+    /// to `display`'s period from the last vsync, as in
+    /// [`Self::change_period`] (a zero period keeps the physical vsync
+    /// grid). Returns that vsync.
     ///
     /// # Panics
     ///
@@ -459,7 +467,12 @@ where
         display: PaceDisplay,
         max_drawable_px: Option<(u32, u32)>,
     ) -> Instant {
-        let origin = self.move_grid(Duration::from_nanos(display.period_ns));
+        let period = Duration::from_nanos(display.period_ns);
+        let origin = if period.is_zero() {
+            self.vsync
+        } else {
+            self.move_grid(period)
+        };
         self.send(WindowEvent::DisplayChanged {
             display,
             max_drawable_px,

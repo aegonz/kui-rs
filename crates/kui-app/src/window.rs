@@ -1889,13 +1889,15 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         false
     }
 
-    /// The pacer left its grid (a new display, rate or kind): until the
-    /// next build no grid is known, and a timed wake is aimed at its own
-    /// time less the pacer's first lead there, so a wake parked across the
-    /// change fires in the first frame there, sampling it, in one build;
-    /// the old grid and lead would wake it up to a refresh late, or early
-    /// into a clean build on a rate rise (F-629, MT-D4 §4). The deadline is
-    /// re-armed by the wake check that follows; with no wake, none is.
+    /// The loop left its refresh grid (a new display, rate or kind under the
+    /// pacer, a switch to a display with no refresh period, or an unpaced
+    /// rate change): until the next build no grid is known, and a timed wake
+    /// is aimed at its own time less `lead` (the pacer's first lead on a
+    /// paced display, F-629; [`kui_frame::FrameScheduler::first_lead`] on
+    /// the scheduler's slots, F-635), so a wake parked across the change
+    /// fires in one build without an early clean build or more than a slot
+    /// of lateness (MT-D4 §4). The deadline is re-armed by the wake check
+    /// that follows; with no wake, none is.
     fn grid_reset(&mut self, lead: Duration) {
         self.lead = lead;
         self.period = Duration::ZERO;
