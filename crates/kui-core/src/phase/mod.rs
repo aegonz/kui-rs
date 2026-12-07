@@ -1200,6 +1200,9 @@ impl Tree {
             self.entries.resize(index + 1, Entry::NONE);
             self.dry.resize(index + 1, Dry::default());
             self.work.dry_used.resize(index + 1, false);
+            // Grown here, so a loop registered in a frame's Props never
+            // grows them (F-631).
+            self.anim.loops.grow_to(index + 1);
         }
         self.bodies[index] = Some(body);
         self.rects[index] = [0.0; 4];
@@ -1420,7 +1423,9 @@ impl Tree {
         }
         let had_wall = self.has_wall_readers();
         // Its subtree's ambient and band loops leave its ancestors' counts
-        // (F-631).
+        // (F-631). The flag is current here: it goes stale only inside
+        // Props (`PropsCx::play_band` until `finish_props_band`), where
+        // nothing unmounts.
         let loop_below = if self.has_ambient() {
             let n = self.anim.loops.below(node);
             if n > 0
@@ -3102,10 +3107,13 @@ impl Phases {
     /// # Unsampled animation contract
     ///
     /// Calling `frame` directly (rather than [`Self::frame_sampled`]) supplies
-    /// no animation sample time: every live one-shot animation is sampled at
-    /// its exact target end value and retired in this same pass, and every
-    /// finite overlay-band one-shot is retired when `delta.target.host_ns == 0`,
-    /// so [`Self::wants_frame`] never wedges. No Paint wake fires, and
+    /// no animation sample time: every live one-shot animation on a shown
+    /// node is sampled at its exact target end value and retired in this
+    /// same pass, and every finite overlay-band one-shot is retired when
+    /// `delta.target.host_ns == 0`, so [`Self::wants_frame`] never wedges.
+    /// A one-shot on a node hidden by an ancestor's Measure is neither
+    /// sampled nor retired until the node is shown (F-627); it asks for no
+    /// frame, so it cannot wedge either. No Paint wake fires, and
     /// Paint's sample time is the last sampled frame's (the window's base
     /// before any).
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
@@ -3841,9 +3849,7 @@ impl Phases {
     ) -> (bool, bool) {
         let mut changed = (false, false);
         if reach != 0 {
-            let mut dirty_copy = [0u32; 2];
-            let dirty_len = self.tree.anim.loops.dirty_nodes().len();
-            dirty_copy[..dirty_len].copy_from_slice(self.tree.anim.loops.dirty_nodes());
+            let (dirty_copy, dirty_len) = self.tree.anim.loops.dirty_log();
             let frame = self.layout.frame;
             let Tree {
                 table,
@@ -4176,9 +4182,7 @@ impl Phases {
     ) -> (bool, bool) {
         let mut changed = (false, false);
         if reach != 0 {
-            let mut dirty_copy = [0u32; 2];
-            let dirty_len = self.tree.anim.loops.dirty_nodes().len();
-            dirty_copy[..dirty_len].copy_from_slice(self.tree.anim.loops.dirty_nodes());
+            let (dirty_copy, dirty_len) = self.tree.anim.loops.dirty_log();
             let Tree {
                 table,
                 entries,
