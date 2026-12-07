@@ -591,6 +591,7 @@ struct FakeHalState {
     sleeping_writes: usize,
     last_sleeping_allowed: Option<bool>,
     applied_rates: Vec<u32>,
+    on_resample: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
 
 struct FakeHalShared {
@@ -604,8 +605,17 @@ struct FakeHal {
 }
 
 impl HalClient for FakeHal {
-    fn signals(&self) -> &ListenerSignals {
-        &self.shared.signals
+    fn take_listener_flags(&mut self) -> u32 {
+        self.shared.signals.take_flags()
+    }
+
+    fn on_resample_hook(&self) -> Option<Arc<dyn Fn(u32) + Send + Sync>> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_resample
+            .clone()
     }
 
     fn default_output_device(&self) -> Option<u32> {
@@ -790,6 +800,7 @@ impl FakePropertySource {
                     sleeping_writes: 0,
                     last_sleeping_allowed: None,
                     applied_rates: Vec::new(),
+                    on_resample: None,
                 }),
                 signals: ListenerSignals::new(Arc::clone(&shared)),
                 gate: FakeShared::new(config, &fake_cfg),
@@ -834,17 +845,21 @@ impl FakePropertySource {
 
     /// Updates a device's alive flag and notifies the `DeviceIsAlive` listener.
     pub fn set_device_alive(&self, device_id: u32, alive: bool) {
-        {
-            let mut st = self
-                .hal_shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(dev) = st.devices.get_mut(&device_id) {
-                dev.alive = alive;
-            }
-        }
+        self.set_device_alive_silent(device_id, alive);
         self.hal_shared.signals.on_property_flag(FLAG_DEVICE_ALIVE);
+    }
+
+    /// Updates a device's alive flag without emitting `FLAG_DEVICE_ALIVE`
+    /// (for testing recovery delivered exclusively via `ServiceRestarted`).
+    pub fn set_device_alive_silent(&self, device_id: u32, alive: bool) {
+        let mut st = self
+            .hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(dev) = st.devices.get_mut(&device_id) {
+            dev.alive = alive;
+        }
     }
 
     /// Updates a device's nominal sample rate and notifies the rate listener.
@@ -970,6 +985,23 @@ impl FakePropertySource {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sleeping_writes
+    }
+
+    pub fn applied_rates(&self) -> Vec<u32> {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .applied_rates
+            .clone()
+    }
+
+    pub fn set_on_resample_hook(&self, hook: Option<Arc<dyn Fn(u32) + Send + Sync>>) {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_resample = hook;
     }
 
     pub fn last_sleeping_allowed(&self) -> Option<bool> {

@@ -360,6 +360,195 @@ fn stall_restart_triggers_at_500ms_and_not_at_400ms_or_300ms_after_device_event(
     );
 }
 
+/// Council regression (AU-1c #2, #4, #7): returning from `NoOutput` to a device
+/// with a different nominal sample rate while `wanted` must configure AUHAL at
+/// the active bank/client rate (`48 kHz`) until bank resampling commits
+/// (`96 kHz`), `FLAG_DEVICE_ALIVE` return must refresh buffer/latency, and
+/// `ServiceRestarted` from `NoOutput` must not double-restart.
+#[test]
+fn no_output_return_at_new_rate_starts_at_old_bank_rate_until_resample_commits() {
+    use std::sync::Barrier;
+
+    let dev10 = FakeDeviceSpec {
+        id: 10,
+        alive: true,
+        sample_rate: 48_000,
+        buffer_frames: 128,
+        latency: OutputLatency {
+            device_ns: 1_000_000,
+            stream_ns: 500_000,
+            unit_ns: 0,
+            safety_offset_ns: 250_000,
+            out_latency_ns: 1_500_000,
+            buffer_frames: 128,
+            sample_rate: 48_000,
+        },
+    };
+    let (audio, src) = FakePropertySource::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_secs(5),
+            ..Default::default()
+        },
+        Some(dev10),
+        None,
+    )
+    .expect("open FakePropertySource");
+    load_plat_bank(&audio);
+    audio.hold_warm(true);
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert_eq!(src.applied_rates(), vec![48_000]);
+
+    // Device dies -> NoOutput while `hold_warm(true)` stays wanted.
+    src.set_device_alive(10, false);
+    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+
+    // Pause the 96 kHz resample worker on a barrier so we can observe the exact
+    // client stream format applied when leaving `NoOutput`.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let hook_entered = Arc::clone(&entered);
+    let hook_release = Arc::clone(&release);
+    src.set_on_resample_hook(Some(Arc::new(move |_rate| {
+        hook_entered.wait();
+        hook_release.wait();
+    })));
+
+    let dev20 = FakeDeviceSpec {
+        id: 20,
+        alive: true,
+        sample_rate: 96_000,
+        buffer_frames: 256,
+        latency: OutputLatency {
+            device_ns: 2_000_000,
+            stream_ns: 500_000,
+            unit_ns: 0,
+            safety_offset_ns: 300_000,
+            out_latency_ns: 2_500_000,
+            buffer_frames: 256,
+            sample_rate: 96_000,
+        },
+    };
+    src.switch_default_device(Some(dev20));
+
+    // Wait for resample worker to enter barrier and control to start the unit.
+    entered.wait();
+    let became_running = src.wait_until_state(RunState::Running, Duration::from_secs(1));
+    let rates_before_commit = src.applied_rates();
+    // Always release the resample worker BEFORE asserting so a failure unwinds
+    // without deadlocking `Audio::drop` on the background worker join.
+    release.wait();
+
+    assert!(became_running);
+    // While resampling to 96 kHz is in flight, AUHAL MUST have been configured
+    // at the old bank rate (48 kHz), NEVER at the not-yet-resampled 96 kHz!
+    assert_eq!(
+        rates_before_commit,
+        vec![48_000, 48_000],
+        "NoOutput -> Returned at a new device rate must configure client format at old bank rate first"
+    );
+
+    // Resampler now commits 96 kHz banks and switches AUHAL format to 96 kHz.
+    assert!(src.wait_until_sample_rate(96_000, Duration::from_secs(2)));
+    assert_eq!(src.applied_rates(), vec![48_000, 48_000, 96_000]);
+
+    // `FLAG_DEVICE_ALIVE` false -> true refreshes buffer size and latency.
+    src.set_on_resample_hook(None);
+    let buf_reqs_before = src.buffer_size_requests(20);
+    let lat_reads_before = src.latency_reads(20);
+    src.set_device_alive(20, false);
+    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    src.set_device_alive(20, true);
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(
+        src.buffer_size_requests(20) > buf_reqs_before,
+        "FLAG_DEVICE_ALIVE return must re-request buffer frames"
+    );
+    assert!(
+        src.latency_reads(20) > lat_reads_before,
+        "FLAG_DEVICE_ALIVE return must re-read latency"
+    );
+
+    // `ServiceRestarted` while recovering from `NoOutput` starts once, not twice.
+    let dev30_dead = FakeDeviceSpec {
+        id: 30,
+        alive: false,
+        ..dev20
+    };
+    src.switch_default_device(Some(dev30_dead));
+    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    let starts_before_sr = audio.stats().starts;
+    src.set_device_alive_silent(30, true);
+    src.fire_service_restarted();
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        audio.stats().starts,
+        starts_before_sr + 1,
+        "ServiceRestarted recovering from NoOutput must not double-restart"
+    );
+}
+
+/// Council regression (AU-1c #3, #6): with a long `idle_tail` (30 s), a stalled
+/// `Running` output still wakes and restarts within the ~500 ms stall budget
+/// (not 30 s!), and `run_unit_restart` bumps `start_epoch` so queued feel cues
+/// deduplicate newest-per-sound on the first callback after restart.
+#[test]
+fn stall_restart_under_long_idle_tail_wakes_within_stall_budget() {
+    use kui_frame::timings::stamp_ns;
+
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_secs(30),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            out_latency_ns: 0,
+            scripted_clock: None,
+            ..Default::default()
+        },
+    )
+    .expect("open FakeOutput");
+    load_plat_bank(&audio);
+    audio.hold_warm(true);
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    // Drive one real-time callback, then withhold callbacks WITHOUT waking
+    // control manually — the park timeout itself must clamp to `STALL_THRESHOLD_NS`.
+    let now_ns = stamp_ns(Instant::now());
+    let _ = fake.drive_callback(now_ns, now_ns, true);
+
+    // Queue three identical feel cues while callbacks are stalled.
+    let tx = audio.tx();
+    for _ in 0..3 {
+        assert_eq!(tx.cue_at_ns(PLAT_FEEL, 0, Source::Feel), Sent::Queued);
+    }
+
+    let wait_start = Instant::now();
+    let deadline = wait_start + Duration::from_millis(1_500);
+    while audio.stats().stall_restarts == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        audio.stats().stall_restarts >= 1,
+        "stalled Running output with 30 s idle_tail must restart within 1.5 s (elapsed {:?})",
+        wait_start.elapsed()
+    );
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    // First callback after stall restart sees the bumped `start_epoch` and
+    // deduplicates the 3 queued feel cues to 1 live voice.
+    let resume_ns = stamp_ns(Instant::now());
+    let (_, _, res) = fake.drive_callback(resume_ns, resume_ns, true);
+    assert_eq!(res.drained, 3);
+    assert_eq!(
+        res.active_voices, 1,
+        "stall restart must bump start_epoch so queued feel cues deduplicate to 1 voice"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Real-device macOS AUHAL proofs (`#[ignore]`, gain 0.0, zero windows)
 // MT-D5 §5 AU-1c tests 1, 2, 3, 4, 9 and 10

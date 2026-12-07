@@ -138,6 +138,7 @@ pub(crate) trait AudioBackend: Send {
     fn stop(&mut self);
     fn dispose(&mut self);
     fn set_format_rate(&mut self, _sample_rate: u32) {}
+    fn on_control_thread_start(&mut self, _thread: thread::Thread) {}
     fn on_running_wake(&mut self, _proto: &Protocol) {}
     fn now_ns(&self) -> u64 {
         stamp_ns(Instant::now())
@@ -737,6 +738,7 @@ fn run_unit_restart(
         backend.set_format_rate(rate);
     }
     banks.mark_unit_starting();
+    proto.start_epoch.fetch_add(1, Ordering::Release);
     if backend.start().is_ok() {
         *started = true;
         proto.stats.starts.fetch_add(1, Ordering::Relaxed);
@@ -1090,9 +1092,12 @@ fn handle_running_state(
     // force a restart through `Starting`.
     let last_entry = proto.last_entry_ns.load(Ordering::Relaxed);
     let stall_anchor = last_entry.max(last_device_event_ns).max(idle.started_at_ns);
-    if now_ns.saturating_sub(stall_anchor) >= STALL_THRESHOLD_NS {
+    let since_anchor_ns = now_ns.saturating_sub(stall_anchor);
+    if since_anchor_ns >= STALL_THRESHOLD_NS {
         return run_unit_restart(shared, backend, started, idle, true, None);
     }
+    let stall_rem = Duration::from_nanos(STALL_THRESHOLD_NS.saturating_sub(since_anchor_ns))
+        .max(Duration::from_millis(1));
 
     let seq = proto.io_activity_seq.load(Ordering::Relaxed);
     if seq != idle.last_activity_seq {
@@ -1116,13 +1121,19 @@ fn handle_running_state(
             }
             return run_stop_handshake(shared, backend, started, idle);
         }
-        park_control(proto, Some(idle_tail.saturating_sub(elapsed)));
+        park_control(
+            proto,
+            Some(idle_tail.saturating_sub(elapsed).min(stall_rem)),
+        );
     } else {
         idle.idle_since = None;
         if proto.hold_warm.0.load(Ordering::Acquire) || proto.loops_wanted() {
             idle.min_idle_start_ns = now_ns;
         }
-        park_control(proto, Some(idle_tail.max(Duration::from_millis(1))));
+        park_control(
+            proto,
+            Some(idle_tail.max(Duration::from_millis(1)).min(stall_rem)),
+        );
     }
     false
 }
@@ -1133,6 +1144,7 @@ fn run_control_thread(
     idle_tail: Duration,
 ) {
     let _ = set_current_thread_user_interactive();
+    backend.on_control_thread_start(thread::current());
     let proto = &shared.protocol;
     let banks = &shared.banks;
     let mut started = false;

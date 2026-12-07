@@ -12,8 +12,10 @@
 
 use core::ffi::c_void;
 use core::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::Thread;
 
 use kui_frame::timings::timing_epoch;
 use kui_frame::vsync::macos::host_time::{HostClock, mach_timebase};
@@ -22,7 +24,7 @@ use crate::Shared;
 use crate::core::AudioCore;
 use crate::platform::{
     FLAG_DEFAULT_DEVICE, FLAG_DEVICE_ALIVE, FLAG_RATE_CHANGED, FLAG_SERVICE_RESTARTED, HalClient,
-    ListenerSignals, UiSoundPref, interpret_ui_sound_pref,
+    UiSoundPref, interpret_ui_sound_pref,
 };
 use crate::state::{OutputLatency, RunState};
 use crate::wav::MAX_SAMPLE_RATE;
@@ -447,6 +449,7 @@ mod io_cb {
         pub(super) epoch_host_ns: Arc<AtomicU64>,
         pub(super) out_latency_ns: Arc<AtomicU64>,
         pub(super) diag: Arc<MacosDiag>,
+        pub(super) listener_slot: &'static super::StaticListenerSlot,
     }
 
     #[inline]
@@ -581,9 +584,9 @@ mod io_cb {
             return 0;
         };
         let Some(second_buf) = rest.first_mut() else {
-            if !first_buf.m_data.is_null() {
+            if !first_buf.m_data.is_null() && first_buf.m_data.cast::<f32>().is_aligned() {
                 let n = (first_buf.m_data_byte_size as usize) / core::mem::size_of::<f32>();
-                // SAFETY: CoreAudio provides a valid f32 buffer of `m_data_byte_size` bytes.
+                // SAFETY: CoreAudio provides a non-null, f32-aligned buffer of `m_data_byte_size` bytes.
                 let slice_l =
                     unsafe { slice::from_raw_parts_mut(first_buf.m_data.cast::<f32>(), n) };
                 slice_l.fill(0.0);
@@ -597,7 +600,12 @@ mod io_cb {
             return 0;
         };
 
-        if first_buf.m_data.is_null() || second_buf.m_data.is_null() {
+        if first_buf.m_data.is_null()
+            || second_buf.m_data.is_null()
+            || first_buf.m_data == second_buf.m_data
+            || !first_buf.m_data.cast::<f32>().is_aligned()
+            || !second_buf.m_data.cast::<f32>().is_aligned()
+        {
             if !io_action_flags.is_null() {
                 unsafe {
                     *io_action_flags |= K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE;
@@ -611,8 +619,9 @@ mod io_cb {
         let cap_r = (second_buf.m_data_byte_size as usize) / core::mem::size_of::<f32>();
         let safe_frames = frames.min(cap_l).min(cap_r);
 
-        // SAFETY: Both non-interleaved channel buffers are distinct, aligned
-        // f32 buffers provided by AUHAL with at least `safe_frames` elements.
+        // SAFETY: Both non-interleaved channel buffers are non-null, distinct,
+        // and f32-aligned buffers provided by AUHAL with at least `safe_frames`
+        // elements.
         let left =
             unsafe { slice::from_raw_parts_mut(first_buf.m_data.cast::<f32>(), safe_frames) };
         let right =
@@ -630,6 +639,15 @@ mod io_cb {
             right,
         );
 
+        let ov = ctx.listener_slot.overloads.swap(0, Ordering::Relaxed);
+        if ov > 0 {
+            ctx.shared
+                .protocol
+                .stats
+                .overloads
+                .fetch_add(ov, Ordering::Relaxed);
+        }
+
         if record_timing
             && res.drained > 0
             && ctx
@@ -643,9 +661,15 @@ mod io_cb {
             ctx.diag.first_drain_lead_ns.store(lead, Ordering::Release);
         }
 
-        if res.is_silence && !io_action_flags.is_null() {
-            unsafe {
-                *io_action_flags |= K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE;
+        if !io_action_flags.is_null() {
+            if res.is_silence {
+                unsafe {
+                    *io_action_flags |= K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE;
+                }
+            } else {
+                unsafe {
+                    *io_action_flags &= !K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE;
+                }
             }
         }
 
@@ -656,12 +680,70 @@ mod io_cb {
 }
 
 // ---------------------------------------------------------------------------
-// CoreAudio HAL property listener callbacks (lock-free, zero alloc)
+// Never-freed `'static` listener-slot pool & CoreAudio HAL property callbacks
 // ---------------------------------------------------------------------------
 
+/// Lightweight, never-freed listener context passed as `in_client_data` to
+/// `AudioObjectAddPropertyListener`.
+///
+/// CoreAudio's `AudioObjectRemovePropertyListener` stops *future* deliveries
+/// but does not synchronously drain already-queued HAL notification callbacks;
+/// backing `in_client_data` with a `'static` reusable slot guarantees zero
+/// use-after-free while holding zero `Arc<Shared>` references so `Shared` and
+/// decoded banks drop cleanly on `Audio::drop`.
+struct StaticListenerSlot {
+    active: AtomicBool,
+    flags: AtomicU32,
+    overloads: AtomicU64,
+    control_thread: Mutex<Option<Thread>>,
+}
+
+static LISTENER_SLOT_POOL: Mutex<VecDeque<&'static StaticListenerSlot>> =
+    Mutex::new(VecDeque::new());
+
+fn acquire_listener_slot() -> &'static StaticListenerSlot {
+    let slot = LISTENER_SLOT_POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop_front()
+        .unwrap_or_else(|| {
+            Box::leak(Box::new(StaticListenerSlot {
+                active: AtomicBool::new(false),
+                flags: AtomicU32::new(0),
+                overloads: AtomicU64::new(0),
+                control_thread: Mutex::new(None),
+            }))
+        });
+    slot.flags.store(0, Ordering::Release);
+    slot.overloads.store(0, Ordering::Release);
+    *slot
+        .control_thread
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    slot.active.store(true, Ordering::Release);
+    slot
+}
+
+fn release_listener_slot(slot: &'static StaticListenerSlot) {
+    slot.active.store(false, Ordering::Release);
+    {
+        let mut guard = slot
+            .control_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+    slot.flags.store(0, Ordering::Release);
+    slot.overloads.store(0, Ordering::Release);
+    LISTENER_SLOT_POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push_back(slot);
+}
+
 /// `kAudioDeviceProcessorOverload` listener: usually invoked on CoreAudio's IO
-/// thread — ONLY increments `stats.overloads` and NEVER wakes the control
-/// thread (MT-D5 §2.9, §5 AU-1c test 5).
+/// thread — ONLY increments the slot's atomic overload counter and NEVER takes
+/// a lock, allocates, or wakes the control thread (MT-D5 §2.9, §5 AU-1c test 5).
 unsafe extern "C" fn overload_listener(
     _in_object_id: AudioObjectID,
     _in_number_addresses: u32,
@@ -669,10 +751,12 @@ unsafe extern "C" fn overload_listener(
     in_client_data: *mut c_void,
 ) -> OSStatus {
     if !in_client_data.is_null() {
-        // SAFETY: `in_client_data` points to `ListenerSignals` kept alive until
-        // after `AudioObjectRemovePropertyListener` returns in `dispose_unit`.
-        let signals = unsafe { &*in_client_data.cast::<ListenerSignals>() };
-        signals.on_overload();
+        // SAFETY: `in_client_data` always points to a never-freed `'static`
+        // `StaticListenerSlot`, so late/in-flight callbacks can never UAF.
+        let slot = unsafe { &*in_client_data.cast::<StaticListenerSlot>() };
+        if slot.active.load(Ordering::Acquire) {
+            slot.overloads.fetch_add(1, Ordering::Relaxed);
+        }
     }
     0
 }
@@ -688,8 +772,12 @@ unsafe extern "C" fn hardware_listener(
         return 0;
     }
     // SAFETY: CoreAudio guarantees `in_addresses` has `in_number_addresses`
-    // elements and `in_client_data` stays valid until removed.
-    let signals = unsafe { &*in_client_data.cast::<ListenerSignals>() };
+    // elements, and `in_client_data` always points to a never-freed `'static`
+    // `StaticListenerSlot`.
+    let slot = unsafe { &*in_client_data.cast::<StaticListenerSlot>() };
+    if !slot.active.load(Ordering::Acquire) {
+        return 0;
+    }
     let addrs = unsafe { core::slice::from_raw_parts(in_addresses, in_number_addresses as usize) };
     let mut mask = 0_u32;
     for addr in addrs {
@@ -701,8 +789,17 @@ unsafe extern "C" fn hardware_listener(
             _ => {}
         }
     }
-    if mask != 0 {
-        signals.on_property_flag(mask);
+    if mask != 0 && slot.active.load(Ordering::Acquire) {
+        slot.flags.fetch_or(mask, Ordering::AcqRel);
+        let guard = slot
+            .control_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.active.load(Ordering::Acquire)
+            && let Some(thread) = guard.as_ref()
+        {
+            thread.unpark();
+        }
     }
     0
 }
@@ -808,7 +905,8 @@ struct MacosHal {
     unit: AudioUnit,
     unit_initialized: bool,
     render_ctx: *mut io_cb::RenderCtx,
-    listener_ctx: *mut ListenerSignals,
+    listener_slot: Option<&'static StaticListenerSlot>,
+    shared: Arc<Shared>,
     epoch_host_ns: Arc<AtomicU64>,
     out_latency_ns: Arc<AtomicU64>,
     diag: Arc<MacosDiag>,
@@ -818,7 +916,7 @@ struct MacosHal {
 
 // SAFETY: `MacosHal` is constructed on `Audio::open` and moved once to the
 // single control thread, which exclusively mutates `unit`, listeners, and
-// frees `render_ctx`/`listener_ctx` only after AUHAL disposal.
+// frees `render_ctx` only after AUHAL disposal (`listener_slot` is `'static`).
 unsafe impl Send for MacosHal {}
 
 impl MacosHal {
@@ -849,6 +947,16 @@ impl MacosHal {
             ),
         )
         .filter(|&id| id != K_AUDIO_OBJECT_UNKNOWN)
+        .filter(|&dev| {
+            get_prop_u32(
+                dev,
+                prop_addr(
+                    K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE,
+                    K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                ),
+            )
+            .is_some_and(|v| v != 0)
+        })
         .and_then(|dev| {
             get_prop_f64(
                 dev,
@@ -865,6 +973,7 @@ impl MacosHal {
         ));
         let out_latency_ns = Arc::new(AtomicU64::new(0));
         let diag = Arc::clone(&shared.macos_diag);
+        let listener_slot = acquire_listener_slot();
 
         let render_ctx = Box::into_raw(Box::new(io_cb::RenderCtx {
             shared: Arc::clone(&shared),
@@ -874,8 +983,8 @@ impl MacosHal {
             epoch_host_ns: Arc::clone(&epoch_host_ns),
             out_latency_ns: Arc::clone(&out_latency_ns),
             diag: Arc::clone(&diag),
+            listener_slot,
         }));
-        let listener_ctx = Box::into_raw(Box::new(ListenerSignals::new(shared)));
 
         let cb_struct = AURenderCallbackStruct {
             input_proc: Some(io_cb::render_callback),
@@ -895,8 +1004,8 @@ impl MacosHal {
             unsafe {
                 let _ = AudioComponentInstanceDispose(unit);
                 drop(Box::from_raw(render_ctx));
-                drop(Box::from_raw(listener_ctx));
             }
+            release_listener_slot(listener_slot);
             return None;
         }
 
@@ -904,7 +1013,8 @@ impl MacosHal {
             unit,
             unit_initialized: false,
             render_ctx,
-            listener_ctx,
+            listener_slot: Some(listener_slot),
+            shared,
             epoch_host_ns,
             out_latency_ns,
             diag,
@@ -913,8 +1023,16 @@ impl MacosHal {
         })
     }
 
+    #[inline]
+    fn listener_client_data(&self) -> *mut c_void {
+        self.listener_slot.map_or(ptr::null_mut(), |slot| {
+            core::ptr::from_ref(slot).cast_mut().cast()
+        })
+    }
+
     fn unregister_system_listeners(&mut self) {
-        if !self.system_listeners_registered || self.listener_ctx.is_null() {
+        let client_data = self.listener_client_data();
+        if !self.system_listeners_registered || client_data.is_null() {
             return;
         }
         let addrs = [
@@ -933,7 +1051,7 @@ impl MacosHal {
                     K_AUDIO_OBJECT_SYSTEM_OBJECT,
                     addr,
                     hardware_listener,
-                    self.listener_ctx.cast(),
+                    client_data,
                 );
             }
         }
@@ -989,10 +1107,48 @@ impl MacosHal {
 }
 
 impl HalClient for MacosHal {
-    fn signals(&self) -> &ListenerSignals {
-        // SAFETY: `listener_ctx` stays valid until `dispose_unit` (after all
-        // control-loop calls end).
-        unsafe { &*self.listener_ctx }
+    fn take_listener_flags(&mut self) -> u32 {
+        self.sync_overloads();
+        self.listener_slot
+            .map_or(0, |slot| slot.flags.swap(0, Ordering::AcqRel))
+    }
+
+    fn sync_overloads(&mut self) {
+        if let Some(slot) = self.listener_slot {
+            let ov = slot.overloads.swap(0, Ordering::Relaxed);
+            if ov > 0 {
+                self.shared
+                    .protocol
+                    .stats
+                    .overloads
+                    .fetch_add(ov, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn set_control_thread(&mut self, thread: Thread) {
+        if let Some(slot) = self.listener_slot {
+            {
+                let mut guard = slot
+                    .control_thread
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(thread.clone());
+            }
+            if slot.flags.load(Ordering::Acquire) != 0 {
+                thread.unpark();
+            }
+        }
+    }
+
+    fn set_initial_core_rate(&mut self, sample_rate: u32) {
+        // SAFETY: Called exclusively during `HalBackend::new` before AUHAL has
+        // ever been started, so no IO callback accesses `render_ctx`.
+        if !self.render_ctx.is_null() {
+            unsafe {
+                (*self.render_ctx).core.set_sample_rate(sample_rate);
+            }
+        }
     }
 
     fn default_output_device(&self) -> Option<u32> {
@@ -1120,7 +1276,8 @@ impl HalClient for MacosHal {
     }
 
     fn register_system_listeners(&mut self) {
-        if self.listener_ctx.is_null() {
+        let client_data = self.listener_client_data();
+        if client_data.is_null() {
             return;
         }
         // Remove first so re-registration after `ServiceRestarted` never
@@ -1142,7 +1299,7 @@ impl HalClient for MacosHal {
                     K_AUDIO_OBJECT_SYSTEM_OBJECT,
                     addr,
                     hardware_listener,
-                    self.listener_ctx.cast(),
+                    client_data,
                 );
             }
         }
@@ -1150,7 +1307,8 @@ impl HalClient for MacosHal {
     }
 
     fn attach_device_listeners(&mut self, device: u32) {
-        if self.listener_ctx.is_null() || device == K_AUDIO_OBJECT_UNKNOWN {
+        let client_data = self.listener_client_data();
+        if client_data.is_null() || device == K_AUDIO_OBJECT_UNKNOWN {
             return;
         }
         if let Some(prev) = self.attached_device {
@@ -1173,26 +1331,27 @@ impl HalClient for MacosHal {
                 device,
                 &raw const rate_addr,
                 hardware_listener,
-                self.listener_ctx.cast(),
+                client_data,
             );
             let _ = AudioObjectAddPropertyListener(
                 device,
                 &raw const alive_addr,
                 hardware_listener,
-                self.listener_ctx.cast(),
+                client_data,
             );
             let _ = AudioObjectAddPropertyListener(
                 device,
                 &raw const overload_addr,
                 overload_listener,
-                self.listener_ctx.cast(),
+                client_data,
             );
         }
         self.attached_device = Some(device);
     }
 
     fn detach_device_listeners(&mut self, device: u32) {
-        if self.listener_ctx.is_null() || device == K_AUDIO_OBJECT_UNKNOWN {
+        let client_data = self.listener_client_data();
+        if client_data.is_null() || device == K_AUDIO_OBJECT_UNKNOWN {
             return;
         }
         let rate_addr = prop_addr(
@@ -1212,19 +1371,19 @@ impl HalClient for MacosHal {
                 device,
                 &raw const rate_addr,
                 hardware_listener,
-                self.listener_ctx.cast(),
+                client_data,
             );
             let _ = AudioObjectRemovePropertyListener(
                 device,
                 &raw const alive_addr,
                 hardware_listener,
-                self.listener_ctx.cast(),
+                client_data,
             );
             let _ = AudioObjectRemovePropertyListener(
                 device,
                 &raw const overload_addr,
                 overload_listener,
-                self.listener_ctx.cast(),
+                client_data,
             );
         }
         if self.attached_device == Some(device) {
@@ -1322,9 +1481,9 @@ impl HalClient for MacosHal {
     }
 
     fn dispose_unit(&mut self) {
-        // Stop and dispose AUHAL first so no render callback or IO-thread
-        // overload listener is actively firing when we detach listeners and
-        // reclaim `render_ctx` / `listener_ctx`.
+        // Stop, uninitialize, and dispose AUHAL FIRST so no render callback or
+        // IO-thread overload listener is actively firing when we detach
+        // listeners and reclaim `render_ctx`.
         if !self.unit.is_null() {
             unsafe {
                 let _ = AudioOutputUnitStop(self.unit);
@@ -1340,6 +1499,13 @@ impl HalClient for MacosHal {
             self.detach_device_listeners(dev);
         }
         self.unregister_system_listeners();
+        self.sync_overloads();
+        if let Some(slot) = self.listener_slot.take() {
+            // Deactivate, detach the control thread handle, and recycle the
+            // never-freed `'static` slot so any already-queued CoreAudio HAL
+            // notification callback can never use-after-free.
+            release_listener_slot(slot);
+        }
         if !self.render_ctx.is_null() {
             // SAFETY: AUHAL unit is stopped, uninitialized, and disposed; no
             // further render callbacks can execute.
@@ -1347,13 +1513,6 @@ impl HalClient for MacosHal {
                 drop(Box::from_raw(self.render_ctx));
             }
             self.render_ctx = ptr::null_mut();
-        }
-        if !self.listener_ctx.is_null() {
-            // SAFETY: All property listeners were removed before freeing.
-            unsafe {
-                drop(Box::from_raw(self.listener_ctx));
-            }
-            self.listener_ctx = ptr::null_mut();
         }
     }
 }
