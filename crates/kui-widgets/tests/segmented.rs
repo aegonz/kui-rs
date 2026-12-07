@@ -1540,3 +1540,417 @@ fn latest_and_shared_mirror_cells_drive_segmented_with_zero_build() {
 
     let _ = SegmentedBody::<StateId<SegmentedState>, (), Text, (), (), (), (), (), ()>::paint;
 }
+
+// ---------------------------------------------------------------------------
+// Test 11: Enter/Space never activates hidden/out-of-range segments & ring
+// clamps on shrink / out-of-range selection
+// ---------------------------------------------------------------------------
+
+fn has_segment_ring(replay: &FrameDelta, node: NodeId) -> bool {
+    quads_for_node(replay, node)
+        .iter()
+        .any(|q| q.variant() == Some(QuadVariant::Rect) && q.fill_paint() == Some(Paint::CLEAR))
+}
+
+kui_core::state! {
+    struct ShrinkModel {
+        seg_state: SegmentedState,
+        count: Local<u8>,
+        sel: Local<u8>,
+        log: Local<Vec<u8>>,
+    }
+}
+
+fn on_shrink_log(cx: &mut ActionCx<'_>, st: StateId<ShrinkModel>, (): (), index: u8) {
+    cx.update(st, |m, marks| m.log.edit(marks, |v| v.push(index)));
+}
+
+#[derive(PartialEq)]
+struct ShrinkScreen {
+    st: StateId<ShrinkModel>,
+    style: StyleId,
+    momentary: bool,
+}
+
+impl Component for ShrinkScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        if self.momentary {
+            ui.add(
+                Segmented::momentary_of(
+                    ShrinkModel::seg_state(self.st),
+                    &[Seg::new("A"), Seg::new("B"), Seg::new("C"), Seg::new("D")],
+                    self.style,
+                )
+                .count_of(ShrinkModel::count(self.st))
+                .on_change(Action::new(self.st, (), on_shrink_log)),
+            );
+        } else {
+            ui.add(
+                Segmented::of(
+                    ShrinkModel::seg_state(self.st),
+                    ShrinkModel::sel(self.st),
+                    &[Seg::new("A"), Seg::new("B"), Seg::new("C")],
+                    self.style,
+                )
+                .count_of(ShrinkModel::count(self.st))
+                .on_change(Action::new(self.st, (), on_shrink_log)),
+            );
+        }
+    }
+}
+
+fn read_shrink_log(phases: &mut Phases, st: StateId<ShrinkModel>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = phases.lease().update(st, |m, _marks| {
+        out = m.log.current().clone();
+    });
+    out
+}
+
+#[test]
+fn enter_and_space_never_activate_hidden_segment_and_ring_clamps_on_shrink() {
+    // Momentary control whose count shrinks 4 -> 2 -> 0 while focused on slot 3.
+    let (cfg, style, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(420, 120, 1.0);
+    let st = unrooted.lease().insert_state(|cx| ShrinkModel {
+        seg_state: SegmentedState::new(cx),
+        count: cx.local(4),
+        sel: cx.local(0),
+        log: cx.local(Vec::new()),
+    });
+    let mut phases = unrooted.root(Root::new(ShrinkScreen {
+        st,
+        style,
+        momentary: true,
+    }));
+    let _themes = install_theme::<ShrinkScreen>(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let _ = step_frame(&mut phases, &mut delta, true);
+    let mut pending = Pending::new();
+
+    let seg_kids = children_of(&phases, children_of(&phases, phases.root())[0]);
+    let (focus_anchor, seg1, seg3) = (seg_kids[0], seg_kids[2], seg_kids[4]);
+
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab),
+    );
+    assert_eq!(phases.focused(), Some(focus_anchor));
+    for _ in 0..3 {
+        let _ = send(
+            &mut phases,
+            &mut pending,
+            &mut delta,
+            &key_tap(NamedKey::ArrowRight),
+        );
+    }
+    let mut replay = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut replay);
+    assert!(has_segment_ring(&replay, seg3), "ring must start on seg3");
+
+    // Shrink count 4 -> 2 BEFORE running Place: Enter & Space MUST NOT fire hidden slot 3!
+    let _ = phases.lease().update(st, |m, marks| {
+        m.count.set(marks, 2);
+    });
+    for &inp in &key_tap(NamedKey::Enter) {
+        pending.push(inp);
+    }
+    for &inp in &key_tap(NamedKey::Space) {
+        pending.push(inp);
+    }
+    phases.dispatch(&mut pending, Instant::now());
+    assert_eq!(
+        read_shrink_log(&mut phases, st),
+        Vec::<u8>::new(),
+        "Enter/Space must never fire hidden slot 3 after count shrinks"
+    );
+
+    // Now run frame: Place clamps focus.slot 3 -> 1 so ring moves to seg1 (no vanished ring).
+    let (_, deferred) = step_frame(&mut phases, &mut delta, false);
+    assert_eq!(deferred, 0);
+    let mut replay_clamped = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut replay_clamped);
+    assert!(
+        has_segment_ring(&replay_clamped, seg1),
+        "ring must clamp to last visible seg1 when count shrinks below focus.slot"
+    );
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Enter),
+    );
+    assert_eq!(
+        read_shrink_log(&mut phases, st),
+        vec![1],
+        "Enter after clamp activates visible slot 1"
+    );
+
+    // Shrink count 2 -> 0: Enter & Space must fire nothing.
+    let _ = phases.lease().update(st, |m, marks| {
+        m.count.set(marks, 0);
+    });
+    let _ = step_frame(&mut phases, &mut delta, false);
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Enter),
+    );
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Space),
+    );
+    assert_eq!(
+        read_shrink_log(&mut phases, st),
+        vec![1],
+        "Enter/Space must fire nothing when count == 0"
+    );
+}
+
+#[test]
+fn out_of_range_selection_falls_back_ring_and_enter_to_visible_segment() {
+    // Choice control with out-of-range selection (CUSTOM_INDEX with no .custom, and 9 >= 3).
+    let (cfg, style, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(420, 120, 1.0);
+    let st = unrooted.lease().insert_state(|cx| ShrinkModel {
+        seg_state: SegmentedState::new(cx),
+        count: cx.local(3),
+        sel: cx.local(CUSTOM_INDEX),
+        log: cx.local(Vec::new()),
+    });
+    let mut phases = unrooted.root(Root::new(ShrinkScreen {
+        st,
+        style,
+        momentary: false,
+    }));
+    let _themes = install_theme::<ShrinkScreen>(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let _ = step_frame(&mut phases, &mut delta, true);
+    let mut pending = Pending::new();
+
+    let seg_kids = children_of(&phases, children_of(&phases, phases.root())[0]);
+    let seg0 = seg_kids[1];
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab),
+    );
+    let mut replay = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut replay);
+    assert!(
+        has_segment_ring(&replay, seg0),
+        "out-of-range CUSTOM_INDEX without .custom must fall back ring to seg0"
+    );
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Enter),
+    );
+    assert_eq!(
+        read_shrink_log(&mut phases, st),
+        vec![0],
+        "Enter with out-of-range CUSTOM_INDEX must activate visible fallback 0, never CUSTOM_INDEX"
+    );
+
+    // Set selection = 9 (>= preset_cap 3): ring stays on seg0 and Space fires 0.
+    let _ = phases.lease().update(st, |m, marks| {
+        m.sel.set(marks, 9);
+    });
+    let _ = step_frame(&mut phases, &mut delta, false);
+    let mut replay2 = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut replay2);
+    assert!(
+        has_segment_ring(&replay2, seg0),
+        "out-of-range selection >= preset_cap must fall back ring to seg0"
+    );
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Space),
+    );
+    assert_eq!(read_shrink_log(&mut phases, st), vec![0, 0]);
+}
+
+// ---------------------------------------------------------------------------
+// Test 12: Disable while focused -> lose focus -> re-enable leaves 0 ghost ring
+// ---------------------------------------------------------------------------
+
+kui_core::state! {
+    struct ToggleEnabledModel {
+        seg_state: SegmentedState,
+        sel: Local<u8>,
+        enabled: Local<bool>,
+    }
+}
+
+#[derive(PartialEq)]
+struct ToggleEnabledScreen {
+    st: StateId<ToggleEnabledModel>,
+    style: StyleId,
+}
+
+impl Component for ToggleEnabledScreen {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let enabled = *rd.local(&rd.state(self.st).enabled);
+        ui.column(Flex::column().gap(8.0), |ui| {
+            ui.add(Button::labeled("OTHER", self.style, ()));
+            ui.add(
+                Segmented::of(
+                    ToggleEnabledModel::seg_state(self.st),
+                    ToggleEnabledModel::sel(self.st),
+                    &[Seg::new("BID"), Seg::new("ASK")],
+                    self.style,
+                )
+                .enabled(enabled),
+            );
+        });
+    }
+}
+
+#[test]
+fn disable_while_focused_clears_focus_ring_on_blur_with_no_ghost() {
+    let (cfg, style, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 140, 1.0);
+    let st = unrooted.lease().insert_state(|cx| ToggleEnabledModel {
+        seg_state: SegmentedState::new(cx),
+        sel: cx.local(0),
+        enabled: cx.local(true),
+    });
+    let mut phases = unrooted.root(Root::new(ToggleEnabledScreen { st, style }));
+    let _themes = install_theme::<ToggleEnabledScreen>(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let _ = step_frame(&mut phases, &mut delta, true);
+    let mut pending = Pending::new();
+
+    let col = children_of(&phases, phases.root())[0];
+    let seg_kids = children_of(&phases, children_of(&phases, col)[1]);
+    let (focus_anchor, seg0, seg1) = (seg_kids[0], seg_kids[1], seg_kids[2]);
+
+    // Tab onto button, then onto Segmented.
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab),
+    );
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab),
+    );
+    assert_eq!(phases.focused(), Some(focus_anchor));
+
+    // Positive control: seg0 shows focus ring while focused and enabled.
+    let mut replay_on = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut replay_on);
+    assert!(
+        has_segment_ring(&replay_on, seg0),
+        "positive control: seg0 must draw focus ring while focused"
+    );
+
+    // Disable Segmented while focused, then clear focus (FocusLost delivered while !enabled).
+    let _ = phases.lease().update(st, |m, marks| {
+        m.enabled.set(marks, false);
+    });
+    let _ = step_frame(&mut phases, &mut delta, false);
+    phases.lease().focus(None);
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab),
+    );
+    assert_ne!(phases.focused(), Some(focus_anchor));
+
+    // Re-enable Segmented WITHOUT focusing it: must draw 0 ghost SegmentRing!
+    let _ = phases.lease().update(st, |m, marks| {
+        m.enabled.set(marks, true);
+    });
+    let _ = step_frame(&mut phases, &mut delta, false);
+    assert_ne!(phases.focused(), Some(focus_anchor));
+    let mut replay_after = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut replay_after);
+    assert!(
+        !has_segment_ring(&replay_after, seg0) && !has_segment_ring(&replay_after, seg1),
+        "re-enabling after blur-while-disabled must leave 0 ghost SegmentRing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 13: Custom-only Segmented remains focusable when custom is shown
+// ---------------------------------------------------------------------------
+
+#[derive(PartialEq)]
+struct CustomOnlyScreen {
+    st: StateId<ShrinkModel>,
+    style: StyleId,
+}
+
+impl Component for CustomOnlyScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.add(
+            Segmented::of(
+                ShrinkModel::seg_state(self.st),
+                ShrinkModel::sel(self.st),
+                &[] as &[Seg],
+                self.style,
+            )
+            .custom(Seg::new("TYPED"))
+            .on_change(Action::new(self.st, (), on_shrink_log)),
+        );
+    }
+}
+
+#[test]
+fn custom_only_segmented_is_focusable_and_activates_custom() {
+    let (cfg, style, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 120, 1.0);
+    let st = unrooted.lease().insert_state(|cx| ShrinkModel {
+        seg_state: SegmentedState::new(cx),
+        count: cx.local(0),
+        sel: cx.local(CUSTOM_INDEX),
+        log: cx.local(Vec::new()),
+    });
+    let mut phases = unrooted.root(Root::new(CustomOnlyScreen { st, style }));
+    let _themes = install_theme::<CustomOnlyScreen>(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let _ = step_frame(&mut phases, &mut delta, true);
+    let mut pending = Pending::new();
+
+    let seg_kids = children_of(&phases, children_of(&phases, phases.root())[0]);
+    let (focus_anchor, custom_node) = (seg_kids[0], seg_kids[1]);
+
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab),
+    );
+    assert_eq!(phases.focused(), Some(focus_anchor));
+    let mut replay = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut replay);
+    assert!(
+        has_segment_ring(&replay, custom_node),
+        "custom-only segmented must draw flush SegmentRing on custom segment"
+    );
+    let _ = send(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Enter),
+    );
+    assert_eq!(read_shrink_log(&mut phases, st), vec![CUSTOM_INDEX]);
+}
