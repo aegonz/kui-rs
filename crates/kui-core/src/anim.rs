@@ -1283,8 +1283,10 @@ struct AnimEntry {
     prev_for_node: u32,
     next_for_node: u32,
     /// A one-shot whose node is hidden by an ancestor's Measure (F-622):
-    /// it asks for no frame, and a staged one snaps. Always `false` for a
-    /// loop, which culls itself through [`AnimKind::Ambient`]'s `culled`.
+    /// it asks for no frame, and a staged one snaps. It is not sampled,
+    /// written or retired until the node is shown, even once it has ended
+    /// (F-627). Always `false` for a loop, which culls itself through
+    /// [`AnimKind::Ambient`]'s `culled`.
     hidden: bool,
     kind: AnimKind,
 }
@@ -2916,6 +2918,11 @@ impl AnimTable {
         if nidx >= self.node_heads.len() || self.node_heads[nidx] == NONE_LINK {
             return (0, 0);
         }
+        // A stale id whose slot a live node took again owns none of that
+        // node's entries (F-642).
+        if self.entries[self.node_heads[nidx] as usize].node != node {
+            return (0, 0);
+        }
         let mut removed = 0;
         let mut removed_ambient = 0;
         while self.node_heads[nidx] != NONE_LINK {
@@ -3642,7 +3649,8 @@ impl AnimTable {
 }
 
 /// Newly registered loop nodes tracked individually before falling back to a
-/// full visibility sync (F-631): matches `wake::SCROLL_LOG`.
+/// full visibility sync (F-631): a third distinct node in one frame
+/// overflows the log, and the next sync tests every loop.
 const DIRTY_LOOP_LOG: usize = 2;
 
 /// Bits `0..17` of [`LoopIndex::own`] hold a node's own `AnimTable` ambient
@@ -3659,11 +3667,12 @@ const OWN_BAND_SHIFT: u32 = 17;
 /// `Phases::sync_loop_visibility_after_props` skip subtrees holding no loops.
 #[derive(Debug)]
 pub(crate) struct LoopIndex {
-    /// Total ambient + band loops in each node's subtree, its own included
-    /// (0 past the end). Reserved for `Config::nodes`, grown only past it.
+    /// Total ambient + band loops in each node's subtree, its own included.
+    /// Reserved for `Config::nodes` and grown with the node slots at mount
+    /// ([`Self::grow_to`]), so a registration never grows it.
     below: Vec<u32>,
-    /// Own loop counts per node, packed as `(own_band << 17) | own_anim`
-    /// (0 past the end). Reserved as `below` is.
+    /// Own loop counts per node, packed as `(own_band << 17) | own_anim`.
+    /// Reserved and grown as `below` is.
     own: Vec<u32>,
     /// Logical viewport every loop's visibility was last tested at.
     tested_viewport: Size,
@@ -3762,6 +3771,25 @@ impl LoopIndex {
         &self.dirty_nodes[..self.dirty_len as usize]
     }
 
+    /// The newly registered loop nodes by value, and how many of the
+    /// entries are live: a copy a scoped walk keeps while it borrows the
+    /// tree mutably.
+    #[inline]
+    pub(crate) const fn dirty_log(&self) -> ([u32; DIRTY_LOOP_LOG], usize) {
+        (self.dirty_nodes, self.dirty_len as usize)
+    }
+
+    /// Hold a count for every node slot below `slots`: called where
+    /// `Tree::mount` grows its own per-node vectors, so a registration
+    /// (one in a frame's Props included, `PropsCx::play_band`) only writes
+    /// counts and never grows them.
+    pub(crate) fn grow_to(&mut self, slots: usize) {
+        if self.below.len() < slots {
+            self.below.resize(slots, 0);
+            self.own.resize(slots, 0);
+        }
+    }
+
     #[inline]
     pub(crate) const fn clear_dirty(&mut self) {
         self.dirty_len = 0;
@@ -3787,10 +3815,13 @@ impl LoopIndex {
 
     pub(crate) fn add_below(&mut self, node: NodeId, by: i64) {
         let idx = node.index() as usize;
-        if self.below.len() <= idx {
-            self.below.resize(idx + 1, 0);
-        }
-        let below = &mut self.below[idx];
+        debug_assert!(
+            idx < self.below.len(),
+            "{node:?} was mounted past the counts"
+        );
+        let Some(below) = self.below.get_mut(idx) else {
+            return;
+        };
         let next = i64::from(*below) + by;
         debug_assert!(next >= 0, "{node:?} holds fewer loops than it loses");
         *below = u32::try_from(next).unwrap_or(0);
@@ -3798,10 +3829,10 @@ impl LoopIndex {
 
     fn add_own_anim(&mut self, node: NodeId, by: i64) {
         let idx = node.index() as usize;
-        if self.own.len() <= idx {
-            self.own.resize(idx + 1, 0);
-        }
-        let packed = self.own[idx];
+        debug_assert!(idx < self.own.len(), "{node:?} was mounted past the counts");
+        let Some(&packed) = self.own.get(idx) else {
+            return;
+        };
         let next = i64::from(packed & OWN_ANIM_MASK) + by;
         debug_assert!(
             (0..=i64::from(OWN_ANIM_MASK)).contains(&next),
@@ -3813,10 +3844,10 @@ impl LoopIndex {
 
     fn add_own_band(&mut self, node: NodeId, by: i64) {
         let idx = node.index() as usize;
-        if self.own.len() <= idx {
-            self.own.resize(idx + 1, 0);
-        }
-        let packed = self.own[idx];
+        debug_assert!(idx < self.own.len(), "{node:?} was mounted past the counts");
+        let Some(&packed) = self.own.get(idx) else {
+            return;
+        };
         let next = i64::from(packed >> OWN_BAND_SHIFT) + by;
         debug_assert!(
             (0..=i64::from(u32::MAX >> OWN_BAND_SHIFT)).contains(&next),

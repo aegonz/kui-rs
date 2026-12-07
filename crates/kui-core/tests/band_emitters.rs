@@ -1851,3 +1851,43 @@ fn a_zero_life_without_the_loop_bit_is_refused_as_expired() {
     assert!(phases.lease().band().play(owner, 0, expired.looping()));
     assert_eq!(phases.band_stats().live_emitters, 1);
 }
+
+/// A band loop on a node mounted past `Config::nodes` writes loop counts
+/// its mount already sized (F-631), so the play allocates nothing: a
+/// `PropsCx::play_band` inside a frame takes the same count path.
+#[test]
+fn a_band_loop_past_the_node_reserve_allocates_nothing() {
+    let config = Config {
+        nodes: 4,
+        ..Config::default()
+    };
+    let mut phases = Phases::new(config, || {}, ());
+    phases.set_viewport(640, 480, 2.0);
+    let owners: Vec<NodeId> = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        (0..12)
+            .map(|_| {
+                lease
+                    .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), ())
+                    .unwrap()
+            })
+            .collect()
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    // The band's segment and entries, warmed through the first owner.
+    assert!(phases.lease().band().play(owners[0], 0, ring_rec(0, 5)));
+    step_frame(
+        &mut phases,
+        false,
+        Instant::now(),
+        1_000_000_000,
+        &mut delta,
+    );
+    let last = owners[owners.len() - 1];
+    assert!(last.index() >= 4, "{last:?} is past the reserve");
+    let (allocs, played) = allocations(|| phases.lease().band().play(last, 0, ring_rec(0, 5)));
+    assert!(played);
+    assert_eq!(allocs, 0, "the play grew no count");
+}

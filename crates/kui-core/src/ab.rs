@@ -4263,10 +4263,15 @@ mod tests {
         assert_eq!(load.phases().active_animations(), LOOP_NODES);
         load.frame(0);
         let before = load.visits();
+        let stats_before = load.phases().loop_vis_stats();
         for k in 1..=frames {
             load.frame(k);
         }
         let visits = load.visits().since(before);
+        // Every move reaches every loop, so each frame falls back to the
+        // whole sync (F-631): the case the scoping cannot shorten.
+        let stats_after = load.phases().loop_vis_stats();
+        assert_eq!(stats_after.2 - stats_before.2, frames, "whole syncs");
         assert_eq!(
             (
                 visits.lane(MEASURE),

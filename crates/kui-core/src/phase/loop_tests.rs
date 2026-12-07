@@ -249,7 +249,7 @@ fn mount_loop_scene(phases: &mut Phases, t0: Instant) -> LoopScene {
             FlexBox::new(100.0, 60.0, false),
         )
         .unwrap();
-    // No NodeFlags::PAINTS: must still be caught via layout.moved!
+    // No NodeFlags::PAINTS: its move is listed in layout.moved, not paint_moved.
     let moved_leaf = lease
         .mount(Some(mover), At::End, leaf_spec(false), LoopLeaf::new())
         .unwrap();
@@ -335,7 +335,7 @@ fn scoped_loop_visibility_handles_scroll_move_clip_resize_and_registration() {
         "band culling removed band segment in same frame"
     );
 
-    // 3. Move non-PAINTS leaf out of viewport via mover -> caught via layout.moved!
+    // 3. Move the non-PAINTS leaf out of the viewport via mover: layout.moved lists it.
     let before = phases.loop_vis_stats();
     {
         let mut lease = phases.lease();
@@ -420,7 +420,11 @@ fn scoped_loop_visibility_handles_scroll_move_clip_resize_and_registration() {
     }
     t += FRAME_DT;
     let _ = step_frame(&mut phases, t, false);
-    // All debug_assert_loop_counts + debug_assert_loop_vis_fresh passed!
+    // The 32 group loops and the reused slot's loop are left (the frame's
+    // debug checks also compared every count, and every loop's culling,
+    // against a whole pass).
+    let root = phases.lease().root();
+    assert_eq!(phases.tree.anim.loops.below(root), 33);
 }
 
 /// A scoped walk that flips both an `AnimTable` loop and a `BandTable` loop
@@ -502,8 +506,8 @@ fn scoped_loop_walk_budget_exhaustion_preserves_prior_flips() {
     assert!(phases.wants_frame_at(t + FRAME_DT));
 
     // Move both `box_a` and `box_b` past viewport width (x = 500): `box_a`
-    // flips `leaf_a` out of view, then `box_b` exhausts budget and falls back
-    // to `sync_loops_whole`!
+    // flips `leaf_a` out of view, then `box_b` exhausts the budget and the
+    // sync falls back to `sync_loops_whole`.
     let whole_before = phases.loop_vis_stats().2;
     {
         let mut lease = phases.lease();
@@ -939,6 +943,9 @@ fn cancel_node_animations_ignores_a_stale_id_on_a_reused_slot() {
     assert_eq!(counts(&phases), (1, 1, 1, 1, 1));
 
     assert_eq!(phases.lease().cancel_node_animations(stale), 0);
+    // The table's own unmount, below the lease's guard, also leaves the
+    // live node's entries alone.
+    assert_eq!(phases.tree.anim.table.unmount_tracked(stale), (0, 0));
     assert_eq!(
         counts(&phases),
         (1, 1, 1, 1, 1),
@@ -952,4 +959,87 @@ fn cancel_node_animations_ignores_a_stale_id_on_a_reused_slot() {
         (0, 0, 0, 0, 0),
         "the live id cancels its loop"
     );
+}
+
+/// Unmounting a container whose descendants still hold table and band
+/// loops drops them from every ancestor's count and clears each slot it
+/// frees, so the nodes mounted into those slots start at zero (F-631).
+#[test]
+fn unmounting_a_subtree_with_loops_clears_every_slot_it_frees() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(400, 300, 1.0);
+    let t0 = Instant::now();
+    let (root, outer, inner, freed) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let outer = lease
+            .mount(
+                Some(root),
+                At::End,
+                plain_spec(),
+                FlexBox::new(200.0, 200.0, false),
+            )
+            .unwrap();
+        let inner = lease
+            .mount(
+                Some(outer),
+                At::End,
+                plain_spec(),
+                FlexBox::new(200.0, 200.0, false),
+            )
+            .unwrap();
+        let leaves: Vec<NodeId> = (0..3)
+            .map(|_| {
+                lease
+                    .mount(Some(inner), At::End, leaf_spec(false), LoopLeaf::new())
+                    .unwrap()
+            })
+            .collect();
+        assert!(lease.register_loop(leaves[0], 0, t0, test_loop_spec()));
+        assert!(lease.register_ambient(leaves[0], 1, t0));
+        assert!(lease.band().play(leaves[1], 0, band_emitter(true, 1, 4.0)));
+        assert!(lease.register_loop(leaves[2], 0, t0, test_loop_spec()));
+        assert!(lease.band().play(leaves[2], 1, band_emitter(true, 2, 8.0)));
+        let sibling = lease
+            .mount(Some(root), At::End, leaf_spec(false), LoopLeaf::new())
+            .unwrap();
+        assert!(lease.register_loop(sibling, 0, t0, test_loop_spec()));
+        let mut freed = vec![inner.index()];
+        freed.extend(leaves.iter().map(|leaf| leaf.index()));
+        (root, outer, inner, freed)
+    };
+    let _ = step_frame(&mut phases, t0, true);
+    let below = |phases: &Phases, node: NodeId| phases.tree.anim.loops.below(node);
+    assert_eq!(
+        (
+            below(&phases, root),
+            below(&phases, outer),
+            below(&phases, inner)
+        ),
+        (6, 5, 5)
+    );
+
+    assert!(phases.lease().unmount(inner).is_ok());
+    assert_eq!((below(&phases, root), below(&phases, outer)), (1, 0));
+    for &slot in &freed {
+        assert_eq!(phases.tree.anim.loops.below_at(slot), 0, "slot {slot}");
+        assert!(!phases.tree.anim.loops.owns_any_at(slot), "slot {slot}");
+    }
+
+    let mut lease = phases.lease();
+    let mut taken: Vec<u32> = (0..freed.len())
+        .map(|_| {
+            lease
+                .mount(Some(outer), At::End, leaf_spec(false), LoopLeaf::new())
+                .unwrap()
+                .index()
+        })
+        .collect();
+    drop(lease);
+    taken.sort_unstable();
+    let mut freed = freed;
+    freed.sort_unstable();
+    assert_eq!(taken, freed, "the new leaves take the freed slots");
+    let _ = step_frame(&mut phases, t0 + FRAME_DT, false);
+    assert_eq!((below(&phases, root), below(&phases, outer)), (1, 0));
 }

@@ -244,7 +244,7 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
 /// option chain's workloads, measured through the binary as the gate does:
 /// every frame measured, none allocating once warm.
 #[test]
-fn the_formatter_palette_caret_and_chain_workloads_allocate_nothing_once_warm() {
+fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_warm() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");
     let output = Command::new(exe)
         .args([
