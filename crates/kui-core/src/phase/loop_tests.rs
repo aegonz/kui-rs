@@ -201,79 +201,104 @@ fn step_frame(phases: &mut Phases, at: Instant, full: bool) -> FrameDelta {
     delta
 }
 
+struct LoopScene {
+    port_a: NodeId,
+    port_b: NodeId,
+    loop_in_a: NodeId,
+    band_in_a: NodeId,
+    mover: NodeId,
+    moved_leaf: NodeId,
+    extra_leaf: NodeId,
+}
+
+fn mount_loop_scene(phases: &mut Phases, t0: Instant) -> LoopScene {
+    let mut lease = phases.lease();
+    let root = lease.root();
+    let port_a = lease
+        .mount(
+            Some(root),
+            At::End,
+            clip_spec(),
+            FlexBox::new(100.0, 60.0, true),
+        )
+        .unwrap();
+    let loop_in_a = lease
+        .mount(Some(port_a), At::End, leaf_spec(false), LoopLeaf::new())
+        .unwrap();
+    let band_in_a = lease
+        .mount(Some(port_a), At::End, leaf_spec(false), LoopLeaf::new())
+        .unwrap();
+    let port_b = lease
+        .mount(
+            Some(root),
+            At::End,
+            clip_spec(),
+            FlexBox::new(100.0, 60.0, true),
+        )
+        .unwrap();
+    for _ in 0..8 {
+        lease
+            .mount(Some(port_b), At::End, leaf_spec(false), LoopLeaf::new())
+            .unwrap();
+    }
+    let mover = lease
+        .mount(
+            Some(root),
+            At::End,
+            plain_spec(),
+            FlexBox::new(100.0, 60.0, false),
+        )
+        .unwrap();
+    // No NodeFlags::PAINTS: must still be caught via layout.moved!
+    let moved_leaf = lease
+        .mount(Some(mover), At::End, leaf_spec(false), LoopLeaf::new())
+        .unwrap();
+    let group = lease
+        .mount(
+            Some(root),
+            At::End,
+            plain_spec(),
+            FlexBox::new(200.0, 200.0, false),
+        )
+        .unwrap();
+    let mut extra_leaf = root;
+    for i in 0..32u32 {
+        let leaf = lease
+            .mount(Some(group), At::End, leaf_spec(false), LoopLeaf::new())
+            .unwrap();
+        assert!(lease.register_loop(leaf, 0, t0, test_loop_spec()));
+        if i == 0 {
+            extra_leaf = leaf;
+        }
+    }
+    assert!(lease.register_loop(loop_in_a, 0, t0, test_loop_spec()));
+    assert!(lease.band().play(band_in_a, 0, band_emitter(true, 1, 10.0)));
+    assert!(lease.register_loop(moved_leaf, 0, t0, test_loop_spec()));
+    LoopScene {
+        port_a,
+        port_b,
+        loop_in_a,
+        band_in_a,
+        mover,
+        moved_leaf,
+        extra_leaf,
+    }
+}
+
 #[test]
 fn scoped_loop_visibility_handles_scroll_move_clip_resize_and_registration() {
     let mut phases = Phases::new(Config::default(), || {}, ());
     phases.set_viewport(400, 300, 1.0);
     let t0 = Instant::now();
-
-    let (port_a, port_b, loop_in_a, band_in_a, mover, moved_leaf, extra_leaves) = {
-        let mut lease = phases.lease();
-        let root = lease.root();
-        let port_a = lease
-            .mount(
-                Some(root),
-                At::End,
-                clip_spec(),
-                FlexBox::new(100.0, 60.0, true),
-            )
-            .unwrap();
-        let loop_in_a = lease
-            .mount(Some(port_a), At::End, leaf_spec(false), LoopLeaf::new())
-            .unwrap();
-        let band_in_a = lease
-            .mount(Some(port_a), At::End, leaf_spec(false), LoopLeaf::new())
-            .unwrap();
-        let port_b = lease
-            .mount(
-                Some(root),
-                At::End,
-                clip_spec(),
-                FlexBox::new(100.0, 60.0, true),
-            )
-            .unwrap();
-        for _ in 0..8 {
-            lease
-                .mount(Some(port_b), At::End, leaf_spec(false), LoopLeaf::new())
-                .unwrap();
-        }
-        let mover = lease
-            .mount(
-                Some(root),
-                At::End,
-                plain_spec(),
-                FlexBox::new(100.0, 60.0, false),
-            )
-            .unwrap();
-        // No NodeFlags::PAINTS: must still be caught via layout.moved!
-        let moved_leaf = lease
-            .mount(Some(mover), At::End, leaf_spec(false), LoopLeaf::new())
-            .unwrap();
-        let group = lease
-            .mount(
-                Some(root),
-                At::End,
-                plain_spec(),
-                FlexBox::new(200.0, 200.0, false),
-            )
-            .unwrap();
-        let mut extra = Vec::new();
-        for i in 0..32u32 {
-            let leaf = lease
-                .mount(Some(group), At::End, leaf_spec(false), LoopLeaf::new())
-                .unwrap();
-            assert!(lease.register_loop(leaf, 0, t0, test_loop_spec()));
-            if i < 4 {
-                extra.push(leaf);
-            }
-        }
-        assert!(lease.register_loop(loop_in_a, 0, t0, test_loop_spec()));
-        assert!(lease.band().play(band_in_a, 0, band_emitter(true, 1, 10.0)));
-        assert!(lease.register_loop(moved_leaf, 0, t0, test_loop_spec()));
-        (
-            port_a, port_b, loop_in_a, band_in_a, mover, moved_leaf, extra,
-        )
-    };
+    let LoopScene {
+        port_a,
+        port_b,
+        loop_in_a,
+        band_in_a,
+        mover,
+        moved_leaf,
+        extra_leaf,
+    } = mount_loop_scene(&mut phases, t0);
 
     let mut t = t0;
     let _ = step_frame(&mut phases, t, true);
@@ -353,7 +378,7 @@ fn scoped_loop_visibility_handles_scroll_move_clip_resize_and_registration() {
     let before = phases.loop_vis_stats();
     {
         let mut lease = phases.lease();
-        assert!(lease.register_ambient(extra_leaves[0], 1, t));
+        assert!(lease.register_ambient(extra_leaf, 1, t));
     }
     t += FRAME_DT;
     let _ = step_frame(&mut phases, t, false);
@@ -369,7 +394,7 @@ fn scoped_loop_visibility_handles_scroll_move_clip_resize_and_registration() {
     {
         let mut lease = phases.lease();
         assert!(lease.retarget_track(
-            extra_leaves[0],
+            extra_leaf,
             1,
             Activity::Decorative,
             0.0,

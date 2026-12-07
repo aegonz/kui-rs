@@ -3841,64 +3841,25 @@ impl Phases {
                 }
             }
             if within_budget {
-                for &node in &self.layout.resized {
-                    if anim.loops.below(node) == 0 {
-                        continue;
-                    }
-                    let entry = &entries[node.index() as usize];
-                    if Self::walks_clip(table, entry, frame, node) {
-                        if !retest_loops_below(
-                            geometry,
-                            anim,
-                            viewport,
-                            frame,
-                            node,
-                            &mut budget,
-                            &mut changed,
-                        ) {
-                            within_budget = false;
-                            break;
-                        }
-                    } else if entry.moved != frame && anim.loops.owns_any(node) {
-                        #[cfg(test)]
-                        {
-                            anim.loops.vis_climbs += 1;
-                        }
-                        let in_view = Self::node_in_view(
-                            table,
-                            entries,
-                            rects,
-                            child_offsets,
-                            viewport,
-                            node,
-                        );
-                        let (a, b) = anim.retest_loop_node(node, in_view);
-                        changed.0 |= a;
-                        changed.1 |= b;
-                    }
-                }
+                within_budget = Self::retest_resized_loops(
+                    geometry,
+                    anim,
+                    &self.layout.resized,
+                    viewport,
+                    frame,
+                    &mut budget,
+                    &mut changed,
+                );
             }
             if within_budget {
-                for (k, &port) in ports.iter().enumerate() {
-                    if ports[..k].contains(&port) || anim.loops.below_at(port) == 0 {
-                        continue;
-                    }
-                    let Some(port_id) = table.id_at(port) else {
-                        continue;
-                    };
-                    if !retest_loops_scrolled(
-                        geometry,
-                        anim,
-                        viewport,
-                        port_id,
-                        &ports,
-                        &mut budget,
-                        &mut changed,
-                    ) {
-                        within_budget = false;
-                        break;
-                    }
-                }
+                within_budget = Self::retest_scrolled_ports(
+                    geometry,
+                    anim,
+                    viewport,
+                    &ports,
+                    &mut budget,
+                    &mut changed,
+                );
             }
             #[cfg(test)]
             {
@@ -3907,33 +3868,104 @@ impl Phases {
             if !within_budget {
                 return self.sync_loops_whole(viewport, epoch, changed);
             }
-            for &idx in &dirty_copy[..dirty_len] {
-                if anim.loops.owns_any_at(idx)
-                    && let Some(node) = table.id_at(idx)
-                {
-                    #[cfg(test)]
-                    {
-                        anim.loops.vis_climbs += 1;
-                    }
-                    let in_view =
-                        Self::node_in_view(table, entries, rects, child_offsets, viewport, node);
-                    let (a, b) = anim.retest_loop_node(node, in_view);
-                    changed.0 |= a;
-                    changed.1 |= b;
-                }
-            }
-            if changed.0 {
-                anim.table.finish_visibility_sync();
-            }
-            if changed.1 {
-                anim.band.finish_visibility_sync();
-            }
+            Self::retest_dirty_loops_and_finish(
+                geometry,
+                anim,
+                viewport,
+                &dirty_copy[..dirty_len],
+                &mut changed,
+            );
         }
         self.tree.anim.loops.clear_dirty();
         self.tree.anim.table.mark_vis_synced(epoch);
         #[cfg(debug_assertions)]
         self.tree.debug_assert_loop_vis_fresh(viewport);
         changed
+    }
+
+    fn retest_resized_loops(
+        geometry @ (table, entries, rects, child_offsets): Geometry<'_>,
+        anim: &mut crate::anim::AnimState,
+        resized: &[NodeId],
+        viewport: Size,
+        frame: u32,
+        budget: &mut usize,
+        changed: &mut (bool, bool),
+    ) -> bool {
+        for &node in resized {
+            if anim.loops.below(node) == 0 {
+                continue;
+            }
+            let entry = &entries[node.index() as usize];
+            if Self::walks_clip(table, entry, frame, node) {
+                if !retest_loops_below(geometry, anim, viewport, frame, node, budget, changed) {
+                    return false;
+                }
+            } else if entry.moved != frame && anim.loops.owns_any(node) {
+                #[cfg(test)]
+                {
+                    anim.loops.vis_climbs += 1;
+                }
+                let in_view =
+                    Self::node_in_view(table, entries, rects, child_offsets, viewport, node);
+                let (a, b) = anim.retest_loop_node(node, in_view);
+                changed.0 |= a;
+                changed.1 |= b;
+            }
+        }
+        true
+    }
+
+    fn retest_scrolled_ports(
+        geometry @ (table, _, _, _): Geometry<'_>,
+        anim: &mut crate::anim::AnimState,
+        viewport: Size,
+        ports: &[u32; wake::SCROLL_LOG],
+        budget: &mut usize,
+        changed: &mut (bool, bool),
+    ) -> bool {
+        for (k, &port) in ports.iter().enumerate() {
+            if ports[..k].contains(&port) || anim.loops.below_at(port) == 0 {
+                continue;
+            }
+            let Some(port_id) = table.id_at(port) else {
+                continue;
+            };
+            if !retest_loops_scrolled(geometry, anim, viewport, port_id, ports, budget, changed) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn retest_dirty_loops_and_finish(
+        (table, entries, rects, child_offsets): Geometry<'_>,
+        anim: &mut crate::anim::AnimState,
+        viewport: Size,
+        dirty: &[u32],
+        changed: &mut (bool, bool),
+    ) {
+        for &idx in dirty {
+            if anim.loops.owns_any_at(idx)
+                && let Some(node) = table.id_at(idx)
+            {
+                #[cfg(test)]
+                {
+                    anim.loops.vis_climbs += 1;
+                }
+                let in_view =
+                    Self::node_in_view(table, entries, rects, child_offsets, viewport, node);
+                let (a, b) = anim.retest_loop_node(node, in_view);
+                changed.0 |= a;
+                changed.1 |= b;
+            }
+        }
+        if changed.0 {
+            anim.table.finish_visibility_sync();
+        }
+        if changed.1 {
+            anim.band.finish_visibility_sync();
+        }
     }
 
     /// Whether the one-shots' hidden check is owed (F-621): a one-shot's
@@ -4124,27 +4156,14 @@ impl Phases {
             } = &mut self.tree;
             let geometry = (&*table, &**entries, &**rects, &**child_offsets);
             let mut budget = start_budget;
-            let mut within_budget = true;
-            for (k, &port) in ports.iter().enumerate() {
-                if ports[..k].contains(&port) || anim.loops.below_at(port) == 0 {
-                    continue;
-                }
-                let Some(port_id) = table.id_at(port) else {
-                    continue;
-                };
-                if !retest_loops_scrolled(
-                    geometry,
-                    anim,
-                    viewport,
-                    port_id,
-                    &ports,
-                    &mut budget,
-                    &mut changed,
-                ) {
-                    within_budget = false;
-                    break;
-                }
-            }
+            let within_budget = Self::retest_scrolled_ports(
+                geometry,
+                anim,
+                viewport,
+                &ports,
+                &mut budget,
+                &mut changed,
+            );
             #[cfg(test)]
             {
                 anim.loops.vis_walked += (start_budget - budget) as u64;
@@ -4152,27 +4171,13 @@ impl Phases {
             if !within_budget {
                 return self.sync_loops_whole(viewport, epoch, changed);
             }
-            for &idx in &dirty_copy[..dirty_len] {
-                if anim.loops.owns_any_at(idx)
-                    && let Some(node) = table.id_at(idx)
-                {
-                    #[cfg(test)]
-                    {
-                        anim.loops.vis_climbs += 1;
-                    }
-                    let in_view =
-                        Self::node_in_view(table, entries, rects, child_offsets, viewport, node);
-                    let (a, b) = anim.retest_loop_node(node, in_view);
-                    changed.0 |= a;
-                    changed.1 |= b;
-                }
-            }
-            if changed.0 {
-                anim.table.finish_visibility_sync();
-            }
-            if changed.1 {
-                anim.band.finish_visibility_sync();
-            }
+            Self::retest_dirty_loops_and_finish(
+                geometry,
+                anim,
+                viewport,
+                &dirty_copy[..dirty_len],
+                &mut changed,
+            );
         }
         self.tree.anim.loops.clear_dirty();
         self.tree.anim.table.mark_vis_synced(epoch);
