@@ -33,7 +33,7 @@ mod port;
 
 use kui_core::cells::Local;
 use kui_core::layout::Size;
-use kui_core::phase::{Lease, Lens, Marks, State, StateCx, StateId};
+use kui_core::phase::{Lease, Lens, Marks, State, StateCx, StateId, Untracked};
 
 use crate::feel::{Recipe, ScrollMetrics};
 use crate::non_negative;
@@ -162,6 +162,10 @@ kui_core::state! {
         // is `0.0`. Written with `Local::edit_if` only when the clamped offset
         // crosses `0.0`, by the offset writers and `ScrollPort`'s `Place`.
         pub(crate) start_flags: [Local<bool>; 2],
+        // Pending `[top, bottom]` vertical reveal span plus margin recorded
+        // before the first `ScrollPort::place` (when viewport height is 0),
+        // applied once inside that `Place`'s queued update closure (MT-D3 §3.6).
+        pub(crate) pending_reveal: Untracked<Option<([f32; 2], f32)>>,
     }
 }
 
@@ -179,6 +183,7 @@ impl ScrollState {
             stored_offset: cx.local([sanitize_offset(x), sanitize_offset(y)]),
             placed: cx.local(Placed::default()),
             start_flags: [cx.local(true), cx.local(true)],
+            pending_reveal: Untracked::new(None),
         }
     }
 
@@ -218,6 +223,72 @@ impl ScrollState {
                 }
             });
         }
+    }
+
+    /// Write a precise logical `[x, y]` scroll offset (clamped to `>= 0.0`)
+    /// directly inside a `Lease::update` / writer closure, marking `Props` only
+    /// when the offset changes and [`Self::at_start`] only when a clamped axis
+    /// crosses `0.0`.
+    pub fn set_offset_in(&mut self, marks: &mut Marks, x: f32, y: f32) {
+        let next = [sanitize_offset(x), sanitize_offset(y)];
+        *self.pending_reveal.get_mut() = None;
+        self.stored_offset.set(marks, next);
+        self.sync_at_start(marks);
+    }
+
+    /// Scroll vertically so `span = [top, bottom]` sits at least `margin`
+    /// logical points inside the viewport, storing the new offset unclamped
+    /// (`ScrollPort::props` clamps it on glass).
+    ///
+    /// Before the first `ScrollPort::place` (viewport height `<= 0.0`), records
+    /// `(span, margin)` as a pending reveal that `ScrollPort::place` applies
+    /// once in its existing update closure on the first frame (MT-D3 §3.6).
+    pub fn reveal_y(&mut self, marks: &mut Marks, span: [f32; 2], margin: f32) {
+        let top = sanitize_offset(span[0]);
+        let bottom = sanitize_offset(span[1]).max(top);
+        let margin = sanitize_offset(margin);
+        let placed = *self.placed.current();
+        let vp_h = placed.extent.viewport.height;
+        if !vp_h.is_finite() || vp_h <= 0.0 {
+            *self.pending_reveal.get_mut() = Some(([top, bottom], margin));
+            return;
+        }
+        *self.pending_reveal.get_mut() = None;
+        let raw = *self.stored_offset.current();
+        let cur_y = clamp_offset(raw, max_offset(placed.extent, placed.axes), placed.axes)[1];
+        let span_h = bottom - top;
+        let eff_margin = margin.min(((vp_h - span_h) * 0.5).max(0.0));
+        let next_y = if top < cur_y + eff_margin {
+            (top - eff_margin).max(0.0)
+        } else if bottom > cur_y + vp_h - eff_margin {
+            (bottom + eff_margin - vp_h).max(0.0)
+        } else {
+            cur_y
+        };
+        if next_y != cur_y {
+            self.set_offset_in(marks, raw[0], next_y);
+        }
+    }
+
+    /// Read the clamped vertical scroll offset currently drawn for `axes`.
+    ///
+    /// Takes `&mut self` intentionally so `Build` and `Measure` cannot read
+    /// `placed` (written in `Place`).
+    #[must_use]
+    pub fn shown_y(&mut self, axes: ScrollAxes) -> f32 {
+        let placed = *self.placed.current();
+        let raw = *self.stored_offset.current();
+        clamp_offset(raw, max_offset(placed.extent, axes), axes)[1]
+    }
+
+    /// Read the last placed viewport height in logical points (`0.0` before the
+    /// first `ScrollPort::place`).
+    ///
+    /// Takes `&mut self` intentionally so `Build` and `Measure` cannot read
+    /// `placed`.
+    #[must_use]
+    pub fn viewport_h(&mut self) -> f32 {
+        self.placed.current().extent.viewport.height
     }
 
     /// Read the stored (unclamped) `[x, y]` logical scroll offset through
@@ -261,9 +332,7 @@ impl ScrollState {
         let cur = Self::get_offset(lease, state);
         if next != cur {
             lease.update(state.state(), |root, marks| {
-                let st = state.get_mut(root);
-                st.stored_offset.set(marks, next);
-                st.sync_at_start(marks);
+                state.get_mut(root).set_offset_in(marks, next[0], next[1]);
             });
         }
     }

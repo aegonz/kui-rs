@@ -186,9 +186,7 @@ impl<A: ScrollAt> Body for ScrollFrameBody<A> {
                 let next = clamp_offset([clamped[0] - dx, clamped[1] - dy], max, axes);
                 if next != cur {
                     cx.lease().update(state.state(), |root, marks| {
-                        let st = state.get_mut(root);
-                        st.stored_offset.set(marks, next);
-                        st.sync_at_start(marks);
+                        state.get_mut(root).set_offset_in(marks, next[0], next[1]);
                     });
                 }
                 if next == clamped {
