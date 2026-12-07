@@ -148,6 +148,10 @@ pub(crate) struct BoxStore {
     pub(crate) slots: Vec<BoxSlot>,
     /// Recycled 1-based slot indices.
     pub(crate) free: Vec<u32>,
+    /// Count of mounted nodes whose `index[i] != 0` (either carrying a box or
+    /// carrying `BOX_REBOX`). When `0`, Measure skips every box check in one
+    /// branch (`Nest::boxes == None`).
+    pub(crate) active_or_rebox: u32,
     /// [`LayoutMutant::BoxNoMark`] is planted.
     #[cfg(feature = "mutants")]
     pub(crate) no_box_mark: bool,
@@ -159,9 +163,16 @@ impl BoxStore {
             index: Vec::with_capacity(nodes),
             slots: Vec::new(),
             free: Vec::new(),
+            active_or_rebox: 0,
             #[cfg(feature = "mutants")]
             no_box_mark: false,
         }
+    }
+
+    /// True when no node carries a box or a pending `BOX_REBOX` bit.
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.active_or_rebox == 0
     }
 
     /// Ensure `index` covers `idx` and reset it to `0` at mount.
@@ -171,9 +182,8 @@ impl BoxStore {
             self.index.resize(idx + 1, 0);
         }
         debug_assert_eq!(
-            self.index[idx] & BOX_SLOT_MASK,
-            0,
-            "unmounted node slot {idx} still held a live box slab entry"
+            self.index[idx], 0,
+            "unmounted node slot {idx} still held a live box or rebox entry"
         );
         self.index[idx] = 0;
     }
@@ -182,10 +192,15 @@ impl BoxStore {
     #[inline]
     pub(crate) fn release(&mut self, idx: usize) {
         if let Some(entry) = self.index.get_mut(idx) {
-            let slot = *entry & BOX_SLOT_MASK;
-            *entry = 0;
-            if slot != 0 {
-                self.free.push(slot);
+            let old = *entry;
+            if old != 0 {
+                *entry = 0;
+                debug_assert!(self.active_or_rebox > 0);
+                self.active_or_rebox -= 1;
+                let slot = old & BOX_SLOT_MASK;
+                if slot != 0 {
+                    self.free.push(slot);
+                }
             }
         }
     }
@@ -283,6 +298,10 @@ fn commit_box_inner(
     let reboxed = (raw_box & BOX_REBOX) != 0;
     boxes.index[i] = slot;
     if slot == 0 {
+        if raw_box != 0 {
+            debug_assert!(boxes.active_or_rebox > 0);
+            boxes.active_or_rebox -= 1;
+        }
         (None, reboxed)
     } else {
         let prev = boxes.slots[(slot - 1) as usize].inner.replace(inner);
@@ -296,7 +315,12 @@ fn commit_box_inner(
 fn unmeasure_box(boxes: &mut BoxStore, i: usize, raw_box: u32) {
     let slot = raw_box & BOX_SLOT_MASK;
     boxes.index[i] = slot;
-    if slot != 0 {
+    if slot == 0 {
+        if raw_box != 0 {
+            debug_assert!(boxes.active_or_rebox > 0);
+            boxes.active_or_rebox -= 1;
+        }
+    } else {
         boxes.slots[(slot - 1) as usize].inner = None;
     }
 }
@@ -648,7 +672,7 @@ pub(crate) struct Nest<'a> {
     pub(crate) entries: &'a mut [Entry],
     pub(crate) dry: &'a mut [Dry],
     pub(crate) dry_used: &'a mut [bool],
-    pub(crate) boxes: &'a mut BoxStore,
+    pub(crate) boxes: Option<&'a mut BoxStore>,
     pub(crate) layout: &'a mut Layout,
     pub(crate) visits: &'a mut Visits,
     /// The window's text engine and per-node handle cache, for the text verbs
@@ -673,7 +697,7 @@ impl Nest<'_> {
             entries: self.entries,
             dry: self.dry,
             dry_used: self.dry_used,
-            boxes: self.boxes,
+            boxes: self.boxes.as_deref_mut(),
             layout: self.layout,
             visits: self.visits,
             text: self.text.as_deref_mut(),
@@ -729,11 +753,14 @@ impl Nest<'_> {
     #[cfg(feature = "mutants")]
     fn mutant_box_on_hit(&self, i: usize, committed: Constraints) -> Size {
         let size = rect_size(&self.rects[i]);
-        let slot = self.boxes.index[i] & BOX_SLOT_MASK;
+        let Some(boxes) = self.boxes.as_deref() else {
+            return size;
+        };
+        let slot = boxes.index[i] & BOX_SLOT_MASK;
         if slot == 0 {
             return size;
         }
-        let slot_ref = self.boxes.slots[(slot - 1) as usize];
+        let slot_ref = boxes.slots[(slot - 1) as usize];
         let p = slot_ref.props;
         let raw_clamped = snap_size(
             Size::new(
@@ -952,6 +979,52 @@ fn dry_run(
     );
     debug_assert!(charge.level < level, "a charge is an enclosing run");
     let i = node.index() as usize;
+    if let Some(boxes) = nest.boxes.as_deref()
+        && (boxes.index[i] & BOX_SLOT_MASK) != 0
+    {
+        return dry_run_boxed(nest, queue, charge, node, c);
+    }
+    nest.visits.dry_run();
+    nest.dry_used[i] = true;
+    let (rows, states, memos, edges, levels, bodies) = (
+        nest.rows,
+        nest.states,
+        nest.memos,
+        nest.edges,
+        nest.levels,
+        nest.bodies,
+    );
+    let (log, prev) = if planted!(nest.layout, DryReadNotCharged) {
+        levels[level].reset();
+        (&levels[level], edges.fwd(node, MEASURE))
+    } else {
+        (&levels[charge.level], edges.fwd(charge.node, MEASURE))
+    };
+    let body = bodies[i].as_deref().expect("a mounted node has its body");
+    let mut cx = MeasureCx::new(node, c, queue, nest.deeper(), Some(charge));
+    let raw = body.measure(&Rd::new(rows, states, memos, prev, log, node), &mut cx);
+    let baseline = cx.declared();
+    debug_assert!(
+        !raw.width.is_nan() && !raw.height.is_nan() && c.constrain(raw).is_finite(),
+        "{node:?} measured {raw:?} under {c:?}: a size must be finite"
+    );
+    let scale = nest.layout.scale;
+    (fit(raw, c, scale), on_grid(baseline, scale))
+}
+
+/// Out-of-line [`dry_run`] for a node carrying [`BoxProps`], keeping the common
+/// unboxed path free of `inner` spills and extra branches.
+#[cold]
+#[inline(never)]
+fn dry_run_boxed(
+    nest: &mut Nest<'_>,
+    queue: &mut Queue,
+    charge: Charge,
+    node: NodeId,
+    c: Constraints,
+) -> (Size, Option<f32>) {
+    let level = nest.level;
+    let i = node.index() as usize;
     nest.visits.dry_run();
     nest.dry_used[i] = true;
     let (rows, states, memos, edges, levels, bodies) = (
@@ -970,11 +1043,12 @@ fn dry_run(
     };
     let body = bodies[i].as_deref().expect("a mounted node has its body");
     let scale = nest.layout.scale;
-    let raw_box = nest.boxes.index[i];
-    let inner = if (raw_box & BOX_SLOT_MASK) == 0 || planted!(nest.layout, BoxIgnored) {
+    let boxes = nest.boxes.as_deref().expect("boxed node has store");
+    let raw_box = boxes.index[i];
+    let inner = if planted!(nest.layout, BoxIgnored) {
         c
     } else {
-        boxed_inner(nest.boxes, raw_box, c, scale, None)
+        boxed_inner(boxes, raw_box, c, scale, None)
     };
     let mut cx = MeasureCx::new(node, inner, queue, nest.deeper(), Some(charge));
     let raw = body.measure(&Rd::new(rows, states, memos, prev, log, node), &mut cx);
@@ -1013,13 +1087,89 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
          tree this deep cannot lay out"
     );
     let i = node.index() as usize;
+    if let Some(boxes) = nest.boxes.as_deref()
+        && boxes.index[i] != 0
+    {
+        return run_boxed(nest, queue, node, c);
+    }
+    nest.layout.touch(nest.entries, nest.rects, node);
+    let (rows, states, memos, edges, levels, bodies) = (
+        nest.rows,
+        nest.states,
+        nest.memos,
+        nest.edges,
+        nest.levels,
+        nest.bodies,
+    );
+    let log = &levels[level];
+    log.reset();
+    let prev = edges.fwd(node, MEASURE);
+    let body = bodies[i].as_deref().expect("a mounted node has its body");
+    nest.visits.node(MEASURE);
+    let (raw, baseline, shaped) = {
+        let mut cx = MeasureCx::new(node, c, queue, nest.deeper(), None);
+        let raw = body.measure(&Rd::new(rows, states, memos, prev, log, node), &mut cx);
+        (raw, cx.declared(), cx.shaped())
+    };
+    unmeasure_unvisited(nest, queue, node);
+    debug_assert!(
+        !raw.width.is_nan() && !raw.height.is_nan() && c.constrain(raw).is_finite(),
+        "{node:?} measured {raw:?} under {c:?}: a size must be finite (a release build takes \
+         the constraints' min)"
+    );
+    let scale = nest.layout.scale;
+    let size = fit(raw, c, scale);
+    nest.keep_previous(i);
+    let entry = &mut nest.entries[i];
+    if entry.reads_constraints
+        && entry.committed != Some(c)
+        && !planted!(nest.layout, NoSecondRound)
+    {
+        entry.reads_constraints = false;
+        nest.layout.requests.push(node);
+    }
+    // Text shaped at another width can break its lines otherwise at the
+    // same size: its Paint runs. With no commit before (a first commit, or
+    // one unmeasured earlier this frame) it is flagged too: a true first
+    // commit is resized anyway. Committed widths are on the grid, so they
+    // differ exactly when their pixels do (a scale change repaints
+    // everything).
+    if shaped
+        && entry
+            .committed
+            .is_none_or(|before| before.max.width != c.max.width)
+        && !planted!(nest.layout, NoTextRepaint)
+    {
+        entry.repaint = true;
+    }
+    entry.committed = Some(c);
+    entry.baseline = encode_baseline(on_grid(baseline, scale));
+    entry.run = nest.layout.run;
+    nest.rects[i][2] = size.width;
+    nest.rects[i][3] = size.height;
+    let keep = log.cursor.get();
+    if log.diverged.get() || keep as usize != prev.len() {
+        nest.layout.defer(node, keep, &log.tail.borrow());
+    }
+    size
+}
+
+/// Out-of-line [`run`] for a node carrying [`BoxProps`] or a pending
+/// [`BOX_REBOX`] bit, keeping the common unboxed path free of `inner`/`rebox`
+/// register spills and extra branches.
+#[cold]
+#[inline(never)]
+fn run_boxed(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Constraints) -> Size {
+    let level = nest.level;
+    let i = node.index() as usize;
     nest.layout.touch(nest.entries, nest.rects, node);
     let scale = nest.layout.scale;
-    let raw_box = nest.boxes.index[i];
-    let inner = if raw_box == 0 || planted!(nest.layout, BoxIgnored) {
+    let raw_box = nest.boxes.as_deref().expect("boxed node has store").index[i];
+    let inner = if planted!(nest.layout, BoxIgnored) {
         c
     } else {
-        boxed_inner(nest.boxes, raw_box, c, scale, Some(nest.visits))
+        let boxes = nest.boxes.as_deref().expect("boxed node has store");
+        boxed_inner(boxes, raw_box, c, scale, Some(nest.visits))
     };
     let (rows, states, memos, edges, levels, bodies) = (
         nest.rows,
@@ -1048,15 +1198,12 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     let size = fit(raw, inner, scale);
     nest.keep_previous(i);
     let entry = &mut nest.entries[i];
+    let boxes = nest.boxes.as_deref_mut().expect("boxed node has store");
     let (cmp_prev, cmp_new, reboxed) = if planted!(nest.layout, BoxKeepsOuterCompare) {
-        if raw_box != 0 {
-            let _ = commit_box_inner(nest.boxes, i, raw_box, inner);
-        }
+        let _ = commit_box_inner(boxes, i, raw_box, inner);
         (entry.committed, c, false)
-    } else if raw_box == 0 {
-        (entry.committed, inner, false)
     } else {
-        let (prev_inner, reboxed) = commit_box_inner(nest.boxes, i, raw_box, inner);
+        let (prev_inner, reboxed) = commit_box_inner(boxes, i, raw_box, inner);
         (prev_inner, inner, reboxed)
     };
     if entry.reads_constraints
@@ -1066,12 +1213,6 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
         entry.reads_constraints = false;
         nest.layout.requests.push(node);
     }
-    // Text shaped at another width can break its lines otherwise at the
-    // same size: its Paint runs. With no commit before (a first commit, or
-    // one unmeasured earlier this frame) it is flagged too: a true first
-    // commit is resized anyway. Committed widths are on the grid, so they
-    // differ exactly when their pixels do (a scale change repaints
-    // everything).
     if shaped
         && (reboxed || cmp_prev.is_none_or(|before| before.max.width != cmp_new.max.width))
         && !planted!(nest.layout, NoTextRepaint)
@@ -1155,9 +1296,11 @@ fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {
             nest.layout.touch(nest.entries, nest.rects, node);
             nest.entries[i].committed = None;
             nest.entries[i].baseline = NO_BASELINE;
-            let raw_box = nest.boxes.index[i];
-            if raw_box != 0 {
-                unmeasure_box(nest.boxes, i, raw_box);
+            if let Some(boxes) = nest.boxes.as_deref_mut() {
+                let raw_box = boxes.index[i];
+                if raw_box != 0 {
+                    unmeasure_box(boxes, i, raw_box);
+                }
             }
             nest.rects[i][2] = 0.0;
             nest.rects[i][3] = 0.0;
