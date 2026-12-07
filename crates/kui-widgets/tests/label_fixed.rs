@@ -13,12 +13,12 @@ use std::sync::{Arc, Barrier, OnceLock};
 use kui_counters::alloc::{Counting, Snapshot};
 
 use kui_core::cells::Local;
-use kui_core::layout::{Align2, Cross, Flex};
+use kui_core::layout::{Align2, Cross};
 use kui_core::node::NodeId;
 use kui_core::numeric::{Fixed, Num, NumBuf};
 use kui_core::phase::{
     BUILD, Body, Config, Lens, LensAt, LensAtMut, MEASURE, Marks, MeasureCx, PAINT, PLACE, PaintCx,
-    Phases, Rd, StateId, TextConfig, TextSize, lane,
+    Phases, StateId, TextConfig, TextSize,
 };
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta, GlyphKeyBits, GlyphRec, Paint, Paint32, SlotRef};
@@ -27,8 +27,8 @@ use kui_text::{
     TextStyle,
 };
 use kui_widgets::{
-    Component, FieldSource, FieldState, Label, LabelBody, LabelSlot, LabelValue, Text, TextField,
-    Theme, Token, Ui,
+    Component, FieldSource, FieldState, Label, LabelBody, LabelSlot, LabelValue, Lay, Text,
+    TextField, Theme, Token, Ui,
 };
 
 #[global_allocator]
@@ -182,17 +182,21 @@ struct QuoteView {
 }
 
 impl Component for QuoteView {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.st;
-        let pick = *rd.local(&rd.state(st).pick);
-        let chars = *rd.local(&rd.state(st).slot);
-        let _ = rd.local(&rd.state(st).epoch);
-        ui.column(Flex::column().gap(4.0), |ui| {
+        let q = ui.state(st);
+        let pick = *ui.read(&q.pick);
+        let chars = *ui.read(&q.slot);
+        let _ = ui.read(&q.epoch);
+        ui.build().column().gap(4.0).show(|ui| {
             ui.add(Label::of(Quote::slotted(st), self.numeric).fixed_chars(chars));
             ui.add(Label::of(Quote::measured(st), self.numeric));
             for i in 0..3 {
-                ui.key(u64::from(i))
-                    .add(Label::of(Quote::rows_at(st, i), self.numeric).fixed_chars(chars));
+                ui.add(
+                    Label::of(Quote::rows_at(st, i), self.numeric)
+                        .fixed_chars(chars)
+                        .key(u64::from(i)),
+                );
             }
             ui.add(Label::of(Quote::rows_at(st, pick), self.numeric).fixed_chars(chars));
             // The mark as a plain label draws it: the reference.
@@ -494,9 +498,9 @@ struct MixedView {
 }
 
 impl Component for MixedView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let (st, n) = (self.st, self.numeric);
-        ui.column(Flex::column().gap(4.0), |ui| {
+        ui.build().column().gap(4.0).show(|ui| {
             ui.add(Label::of(Mixed::count(st), n).fixed_chars(4));
             ui.add(Label::of(Mixed::ratio(st), n).fixed_chars(6));
             ui.add(Label::of(Mixed::name(st), n).fixed_chars(3));
@@ -951,14 +955,14 @@ struct SlotsView {
 }
 
 impl Component for SlotsView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let (st, n) = (self.st, self.numeric);
         let cross = if self.stretch {
             Cross::Stretch
         } else {
             Cross::Start
         };
-        ui.column(Flex::column().gap(4.0).cross(cross), |ui| {
+        ui.build().column().gap(4.0).cross(cross).show(|ui| {
             for (key, spec) in (0..).zip(self.specs) {
                 let label = Label::of(Slots::text(st), n);
                 ui.keyed(key, |ui| {
@@ -1280,11 +1284,11 @@ struct FreshView {
 }
 
 impl Component for FreshView {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let (st, n) = (self.st, self.numeric);
-        let like = *rd.local(&rd.state(st).like);
+        let like = *ui.read(&ui.state(st).like);
         let label = Label::of(Fresh::text(st), n);
-        ui.column(Flex::column().gap(4.0), |ui| {
+        ui.build().column().gap(4.0).show(|ui| {
             ui.add(if like {
                 label.fixed_like("00.0%")
             } else {
@@ -1476,8 +1480,8 @@ struct FormView {
 }
 
 impl Component for FormView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(4.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(4.0).show(|ui| {
             ui.add(TextField::of(self.lens.with_at(0), self.line));
             ui.add(TextField::of(self.lens.with_at(1), self.line));
         });
@@ -1583,7 +1587,7 @@ struct LensView {
 
 #[cfg(debug_assertions)]
 impl Component for LensView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         ui.add(TextField::of(self.lens, self.line));
     }
 }

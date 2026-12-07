@@ -35,10 +35,10 @@ use kui_core::input::{
     Button as Pointer, Command, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
     Text as InputText,
 };
-use kui_core::layout::{EdgeInsets, Flex};
+use kui_core::layout::EdgeInsets;
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    BUILD, Body, Config, Lens, MEASURE, PAINT, PLACE, Phases, Rd, StateId, TextConfig, lane,
+    BUILD, Body, Config, Lens, MEASURE, PAINT, PLACE, Phases, StateId, TextConfig,
 };
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -107,10 +107,10 @@ struct AllocScreen {
 }
 
 impl Component for AllocScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        ui.padding(EdgeInsets::all(12.0), |ui| {
-            ui.column(Flex::column().gap(10.0), |ui| {
+        ui.build().padding(EdgeInsets::all(12.0)).show(|ui| {
+            ui.build().column().gap(10.0).show(|ui| {
                 // A takes any paste (the measurement's long rows); B keeps
                 // the default bound (the refused rows).
                 ui.add(

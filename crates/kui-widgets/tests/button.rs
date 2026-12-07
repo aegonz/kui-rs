@@ -18,7 +18,7 @@ use kui_core::input::{
 };
 use kui_core::layout::Size;
 use kui_core::node::{MountSpec, NodeFlags, NodeKind, RecordReserve};
-use kui_core::phase::{BUILD, MEASURE, PAINT, Rd, lane};
+use kui_core::phase::{BUILD, MEASURE, PAINT};
 use kui_core::slots::At;
 use kui_records::{KindId, Paint, QuadRec, QuadVariant, RowIndex, flags as rec};
 use kui_types::Color;
@@ -453,7 +453,7 @@ fn a_key_with_no_theme_says_how_to_install_one() {
 struct Elsewhere;
 
 impl Component for Elsewhere {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+    fn view_ui(&self, _ui: &mut Ui<'_>) {}
 }
 
 /// `Root::set_look` names the root's component: another type is refused.
@@ -550,7 +550,7 @@ fn an_overlay_root_takes_a_look() {
 struct Menu;
 
 impl Component for Menu {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         ui.add(Button::new(()));
     }
 }

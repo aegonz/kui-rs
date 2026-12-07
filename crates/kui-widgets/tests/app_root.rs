@@ -7,7 +7,7 @@
 use kui_core::cells::Local;
 use kui_core::layout::{Size, SizedBox};
 use kui_core::node::NodeId;
-use kui_core::phase::{BUILD, Config, Phases, Rd, StateId, lane};
+use kui_core::phase::{BUILD, Config, Phases, StateId};
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::{AppRoot, Component, SurfaceBody, Theme, Ui};
@@ -33,9 +33,11 @@ kui_core::state! {
 struct Square(StateId<Model>);
 
 impl Component for Square {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let side = *rd.local(&rd.state(self.0).side);
-        ui.sized(SizedBox::fixed(Size::new(side, side)), |_| {});
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let side = *ui.read(&ui.state(self.0).side);
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(side, side)))
+            .show(|_| {});
     }
 }
 
@@ -159,9 +161,13 @@ fn a_change_the_view_reads_costs_one_deck_compare_more_than_under_a_root() {
 struct Pair;
 
 impl Component for Pair {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.sized(SizedBox::fixed(Size::new(30.0, 60.0)), |_| {});
-        ui.sized(SizedBox::fixed(Size::new(90.0, 20.0)), |_| {});
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(30.0, 60.0)))
+            .show(|_| {});
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(90.0, 20.0)))
+            .show(|_| {});
     }
 }
 

@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{Button as PointerButton, Input, Modifiers, Pending, Stamp};
-use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{EdgeInsets, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::{
     BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
@@ -34,8 +34,8 @@ use kui_widgets::feel::{
 use kui_widgets::probe;
 use kui_widgets::theme::{CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
 use kui_widgets::{
-    Button, ButtonBody, Component, Divider, FeelId, FieldState, Label, Look, Mute, Root, SchemeId,
-    Scroll, ScrollBarBody, ScrollState, Surface, SurfaceBody, TextField, TextFieldBody, Themed, Ui,
+    Button, ButtonBody, Component, Divider, Elevation, FeelId, FieldState, Label, Look, Mute, Root,
+    SchemeId, ScrollBarBody, ScrollState, SurfaceBody, TextField, TextFieldBody, Themed, Ui,
     Widget,
 };
 
@@ -284,7 +284,7 @@ fn button_pinned_recipe_under_bare_look_panics() {
     struct BarePinned;
 
     impl Component for BarePinned {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()).recipe(&INST_KEY_A));
         }
     }
@@ -305,33 +305,47 @@ struct SealedAndLiveScreen {
 }
 
 impl Component for SealedAndLiveScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(8.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(8.0).show(|ui| {
             // Sealed subtree placed first so live layout growth below never
             // shifts its (x, y) coordinates. Exercises every themed widget family.
             ui.look(SEALED_CONST_LOOK, |ui| {
-                ui.surface(Surface::raised(), |ui| {
-                    ui.column(Flex::column().gap(4.0), |ui| {
+                ui.build().surface(Elevation::Raised).show(|ui| {
+                    ui.build().column().gap(4.0).show(|ui| {
                         ui.add(Button::new(()));
                         ui.add(Divider::horizontal());
                         ui.add(Label::text("Sealed", self.style));
                         ui.add(TextField::new(self.field_sealed, self.style).width(120.0));
                     });
                 });
-                ui.sized(SizedBox::fixed(Size::new(120.0, 60.0)), |ui| {
-                    ui.scroll(Scroll::new(self.scroll_sealed).scrollbar(true), |ui| {
-                        ui.sized(SizedBox::fixed(Size::new(100.0, 200.0)), |_| {});
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(120.0, 60.0)))
+                    .show(|ui| {
+                        ui.build()
+                            .scroll(self.scroll_sealed)
+                            .scrollbar(true)
+                            .show(|ui| {
+                                ui.build()
+                                    .sized(SizedBox::fixed(Size::new(100.0, 200.0)))
+                                    .show(|_| {});
+                            });
                     });
-                });
             });
             // Live window-scoped widgets (`scroll_live` above `surf_live` so
             // `surf_live`'s height growth does not shift `ScrollFrame`'s non-root origin).
-            ui.sized(SizedBox::fixed(Size::new(120.0, 60.0)), |ui| {
-                ui.scroll(Scroll::new(self.scroll_live).scrollbar(true), |ui| {
-                    ui.sized(SizedBox::fixed(Size::new(100.0, 200.0)), |_| {});
+            ui.build()
+                .sized(SizedBox::fixed(Size::new(120.0, 60.0)))
+                .show(|ui| {
+                    ui.build()
+                        .scroll(self.scroll_live)
+                        .scrollbar(true)
+                        .show(|ui| {
+                            ui.build()
+                                .sized(SizedBox::fixed(Size::new(100.0, 200.0)))
+                                .show(|_| {});
+                        });
                 });
-            });
-            ui.surface(Surface::raised(), |ui| {
+            ui.build().surface(Elevation::Raised).show(|ui| {
                 ui.add(Button::new(()));
             });
             // Separately scoped subtree.
@@ -523,9 +537,9 @@ fn sealed_subtree_receives_zero_visits_on_window_and_scope_feel_switches() {
     #[derive(PartialEq)]
     struct OnlySealed;
     impl Component for OnlySealed {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             ui.look(SEALED_CONST_LOOK, |ui| {
-                ui.surface(Surface::raised(), |ui| {
+                ui.build().surface(Elevation::Raised).show(|ui| {
                     ui.add(Button::new(()));
                 });
             });
@@ -546,14 +560,14 @@ struct PinScreen {
 }
 
 impl Component for PinScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let pin = *rd.local(&rd.state(self.st).pin);
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let pin = *ui.read(&ui.state(self.st).pin);
         let apply_pin = |btn: Button<()>| match pin {
             Some(0) => btn.recipe(&INST_KEY_A),
             Some(_) => btn.recipe(&INST_KEY_B),
             None => btn,
         };
-        ui.column(Flex::column().gap(6.0), |ui| {
+        ui.build().column().gap(6.0).show(|ui| {
             // 0: per-instance pinned button in ambient scope (instance > app)
             ui.add(apply_pin(Button::new(())));
             // 1: subtree-sealed button (subtree > app)
@@ -654,7 +668,7 @@ fn button_recipe_overrides_app_and_subtree_feel_with_zero_switch_visits() {
     #[derive(PartialEq)]
     struct OnlyPinned;
     impl Component for OnlyPinned {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()).recipe(&INST_KEY_A));
         }
     }
@@ -690,9 +704,9 @@ struct PairScreen {
 }
 
 impl Component for PairScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let base = ui.current_look();
-        ui.column(Flex::column().gap(4.0), |ui| {
+        ui.build().column().gap(4.0).show(|ui| {
             ui.add(Button::new(()));
             ui.look(base.with_chrome(self.pair_block), |ui| {
                 ui.add(Button::new(()));
@@ -1025,12 +1039,12 @@ state! {
 struct MuteScreen(StateId<MuteModel>);
 
 impl Component for MuteScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let m = rd.state(self.0);
-        let outer_mute = *rd.local(&m.outer_mute);
-        let seal_inner = *rd.local(&m.seal_inner);
-        let unmute_inner = *rd.local(&m.unmute_inner);
-        ui.column(Flex::column(), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let m = ui.state(self.0);
+        let outer_mute = *ui.read(&m.outer_mute);
+        let seal_inner = *ui.read(&m.seal_inner);
+        let unmute_inner = *ui.read(&m.unmute_inner);
+        ui.build().column().show(|ui| {
             // 0: outer unmuted
             ui.add(MuteProbe(0));
             // 1 & 2: cumulative mute via ui.look + ui.mute; ui.look preserves enclosing
@@ -1396,10 +1410,10 @@ fn mixed_sealed_pinned_and_live_sequence_matches_fresh_records() {
         sealed_look: Look,
     }
     impl Component for MixedScreen {
-        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            let muted = *rd.local(&rd.state(self.st).muted);
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            let muted = *ui.read(&ui.state(self.st).muted);
             ui.mute(muted, |ui| {
-                ui.column(Flex::column().gap(6.0), |ui| {
+                ui.build().column().gap(6.0).show(|ui| {
                     ui.add(Button::new(()));
                     ui.add(Button::new(()).recipe(&INST_KEY_A));
                     ui.look(self.sealed_look, |ui| {
@@ -1499,7 +1513,7 @@ fn root_with_look_and_set_look_strip_unmuted_flag() {
     #[derive(PartialEq)]
     struct Dummy;
     impl Component for Dummy {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+        fn view_ui(&self, _ui: &mut Ui<'_>) {}
     }
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});

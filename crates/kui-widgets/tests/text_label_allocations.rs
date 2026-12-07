@@ -8,7 +8,7 @@
 use std::sync::{Arc, OnceLock};
 
 use kui_core::cells::{ByPtr, Local};
-use kui_core::layout::{Align2, Flex, Size, SizedBox};
+use kui_core::layout::{Align2, Size, SizedBox};
 use kui_core::phase::{
     BUILD, Config, MEASURE, Memo, PAINT, PLACE, Phases, Rd, StateId, TextConfig, lane,
 };
@@ -88,19 +88,23 @@ struct Screen {
 }
 
 impl Component for Screen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        let m = rd.state(st);
-        let _ = *rd.local(&m.tick);
-        let shared = rd.local(&m.shared).share();
+        let m = ui.state(st);
+        let _ = *ui.read(&m.tick);
+        let shared = ui.read(&m.shared).share();
         let price_memo = m.price_memo;
-        ui.column(Flex::column().gap(4.0), |ui| {
+        ui.build().column().gap(4.0).show(|ui| {
             ui.add(Label::text("Static Label", self.single));
             ui.add(Label::text(shared, self.single).ink(Token::Accent));
             ui.add(Label::of(Model::single_text(st), self.single));
-            ui.sized(SizedBox::fixed(Size::new(140.0, 24.0)), |ui| {
-                ui.add(Label::of(Model::cell_text(st), self.numeric).align(Align2::RIGHT_CENTER));
-            });
+            ui.build()
+                .sized(SizedBox::fixed(Size::new(140.0, 24.0)))
+                .show(|ui| {
+                    ui.add(
+                        Label::of(Model::cell_text(st), self.numeric).align(Align2::RIGHT_CENTER),
+                    );
+                });
             ui.add(Label::of(Model::count(st), self.numeric));
             ui.add(Label::memo(price_memo, self.numeric));
         });

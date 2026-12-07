@@ -12,11 +12,11 @@ use kui_core::input::{
     Button as Pointer, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
     Text as InputText,
 };
-use kui_core::layout::{Flex, Size, SizedBox};
+use kui_core::layout::{Size, SizedBox};
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, DemandClass, MEASURE, PAINT, PLACE, PROPS, Phases, Rd,
-    StateId, TextConfig, lane,
+    Action, ActionCx, BUILD, Body, Config, DemandClass, MEASURE, PAINT, PLACE, PROPS, Phases,
+    StateId, TextConfig,
 };
 use kui_records::{
     DeltaCapacity, DeltaFlags, FrameDelta, GlyphRec, QuadRec, QuadVariant, Record, RowLocal,
@@ -29,8 +29,8 @@ use kui_widgets::feel::{
 use kui_widgets::probe;
 use kui_widgets::theme::{Srgb, Token};
 use kui_widgets::{
-    Button, ButtonBody, CUES, Component, Cue, Cues, Interaction, Look, MotionMode, Mute, Toggle,
-    ToggleBody, Ui, toggle_state,
+    Button, ButtonBody, CUES, Component, Cue, Cues, Interaction, Lay, Look, MotionMode, Mute,
+    Toggle, ToggleBody, Ui, toggle_state,
 };
 
 const DELTA: DeltaCapacity = DeltaCapacity {
@@ -774,10 +774,12 @@ fn sealed_feel_over_motion_ms_panics() {
 struct SingleButton;
 
 impl Component for SingleButton {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)), |ui| {
-            ui.add(Button::new(()));
-        });
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+            .show(|ui| {
+                ui.add(Button::new(()));
+            });
     }
 }
 
@@ -997,20 +999,24 @@ struct FadeScreen {
 }
 
 impl Component for FadeScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let checked = *rd.local(&rd.state(self.st).checked);
-        ui.column(Flex::column().gap(12.0), |ui| {
-            ui.sized(SizedBox::fixed(Size::new(100.0, 36.0)), |ui| {
-                ui.add(Button::labeled("Go", self.style, ()));
-            });
-            ui.sized(SizedBox::fixed(Size::new(100.0, 36.0)), |ui| {
-                ui.add(Toggle::labeled(
-                    checked,
-                    "Arm",
-                    self.style,
-                    Action::new(self.st, (), flip_toggle),
-                ));
-            });
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let checked = *ui.read(&ui.state(self.st).checked);
+        ui.build().column().gap(12.0).show(|ui| {
+            ui.build()
+                .sized(SizedBox::fixed(Size::new(100.0, 36.0)))
+                .show(|ui| {
+                    ui.add(Button::labeled("Go", self.style, ()));
+                });
+            ui.build()
+                .sized(SizedBox::fixed(Size::new(100.0, 36.0)))
+                .show(|ui| {
+                    ui.add(Toggle::labeled(
+                        checked,
+                        "Arm",
+                        self.style,
+                        Action::new(self.st, (), flip_toggle),
+                    ));
+                });
         });
     }
 }
@@ -1029,17 +1035,19 @@ struct InkScreen {
 }
 
 impl Component for InkScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let primary = *rd.local(&rd.state(self.st).checked);
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let primary = *ui.read(&ui.state(self.st).checked);
         let finish = if primary {
             Finish::Primary
         } else {
             Finish::Neutral
         };
-        ui.column(Flex::column().gap(12.0), |ui| {
-            ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)), |ui| {
-                ui.add(Button::labeled(self.label, self.style, ()).finish(finish));
-            });
+        ui.build().column().gap(12.0).show(|ui| {
+            ui.build()
+                .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+                .show(|ui| {
+                    ui.add(Button::labeled(self.label, self.style, ()).finish(finish));
+                });
         });
     }
 }
@@ -1362,22 +1370,22 @@ fn toggle_select_flips_ink_and_latched_hover_does_zero_work() {
 struct PolicyScreen;
 
 impl Component for PolicyScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let fixed = SizedBox::fixed(Size::new(100.0, 36.0));
-        ui.column(Flex::column().gap(8.0), |ui| {
+        ui.build().column().gap(8.0).show(|ui| {
             // 0: live ambient button
-            ui.sized(fixed, |ui| {
+            ui.build().sized(fixed).show(|ui| {
                 ui.add(Button::new(()));
             });
             // 1: sealed button (unmuted)
             ui.look(Look::sealed(&LINEAR_240_FEEL), |ui| {
-                ui.sized(fixed, |ui| {
+                ui.build().sized(fixed).show(|ui| {
                     ui.add(Button::new(()));
                 });
             });
             // 2: sealed button with Mute::MOTION
             ui.look(Look::sealed(&LINEAR_240_FEEL).mute(Mute::MOTION), |ui| {
-                ui.sized(fixed, |ui| {
+                ui.build().sized(fixed).show(|ui| {
                     ui.add(Button::new(()));
                 });
             });
@@ -1524,13 +1532,13 @@ fn mute_motion_and_motion_mode_off_override_live_and_sealed_subtrees() {
 struct ThousandBoard;
 
 impl Component for ThousandBoard {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(2.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(2.0).show(|ui| {
             for row in 0..25 {
-                ui.key(row).row(Flex::row().gap(2.0), |ui| {
+                ui.build().row().gap(2.0).key(row).show(|ui| {
                     for col in 0..40 {
                         let id = row * 40 + col;
-                        ui.key(id).add(Button::new(()));
+                        ui.add(Button::new(()).key(id));
                     }
                 });
             }
@@ -3086,11 +3094,13 @@ fn unmount_mid_transition_clears_animations_and_frame_demand() {
     struct DynamicScreen(StateId<ShowState>);
 
     impl Component for DynamicScreen {
-        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            if *rd.local(&rd.state(self.0).show) {
-                ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)), |ui| {
-                    ui.add(Button::new(()));
-                });
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            if *ui.read(&ui.state(self.0).show) {
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+                    .show(|ui| {
+                        ui.add(Button::new(()));
+                    });
             }
         }
     }
@@ -3166,16 +3176,16 @@ fn mid_transition_theme_switch_and_concurrent_controls_settle_cleanly() {
     struct ThreeButtons;
 
     impl Component for ThreeButtons {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(80.0, 36.0));
-            ui.row(Flex::row().gap(8.0), |ui| {
-                ui.key(0).sized(fixed, |ui| {
+            ui.build().row().gap(8.0).show(|ui| {
+                ui.build().sized(fixed).key(0).show(|ui| {
                     ui.add(Button::new(()));
                 });
-                ui.key(1).sized(fixed, |ui| {
+                ui.build().sized(fixed).key(1).show(|ui| {
                     ui.add(Button::new(()));
                 });
-                ui.key(2).sized(fixed, |ui| {
+                ui.build().sized(fixed).key(2).show(|ui| {
                     ui.add(Button::new(()));
                 });
             });
@@ -3282,11 +3292,13 @@ fn disable_and_reenable_mid_release_never_pops_stale_press_scale() {
     struct EnableScreen(StateId<EnableState>);
 
     impl Component for EnableScreen {
-        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            let enabled = *rd.local(&rd.state(self.0).enabled);
-            ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)), |ui| {
-                ui.add(Button::new(()).enabled(enabled));
-            });
+        fn view_ui(&self, ui: &mut Ui<'_>) {
+            let enabled = *ui.read(&ui.state(self.0).enabled);
+            ui.build()
+                .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+                .show(|ui| {
+                    ui.add(Button::new(()).enabled(enabled));
+                });
         }
     }
 

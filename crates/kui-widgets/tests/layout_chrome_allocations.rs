@@ -8,16 +8,16 @@
 use std::sync::Arc;
 
 use kui_core::cells::{ByPtr, Local};
-use kui_core::layout::{EdgeInsets, Flex, MainSize, Size, SizedBox, Track};
-use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, lane};
+use kui_core::layout::{EdgeInsets, MainSize, Size, SizedBox, Track};
+use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, Phases, StateId};
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::feel::{Layout, Recipe};
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Button, Component, Divider, Elevation, Feel, FeelId, Finish, GridLayout, Look, Palette,
-    PaletteId, Part, Scheme, SchemeId, Spacer, Surface, Theme, Themes, Token, Ui,
+    Button, Component, Divider, Elevation, Feel, FeelId, Finish, Lay, Look, Palette, PaletteId,
+    Part, Scheme, SchemeId, Spacer, Theme, Themes, Token, Ui,
 };
 
 #[global_allocator]
@@ -86,49 +86,49 @@ const COLS_COMPACT: &[Track] = &[Track::Fixed(120.0), Track::Fraction(1)];
 struct Screen(Option<StateId<Model>>);
 
 impl Component for Screen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let m = rd.state(self.0.expect("st"));
-        let _ = *rd.local(&m.tick);
-        let elev = *rd.local(&m.elev);
-        let spacer_w = *rd.local(&m.spacer_w);
-        let div_token = *rd.local(&m.div_token);
-        let grid_gap = *rd.local(&m.grid_gap);
-        let compact_cols = *rd.local(&m.compact_cols);
-        let shared = rd.local(&m.shared_tracks);
-        let scoped = *rd.local(&m.scoped);
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let m = ui.state(self.0.expect("st"));
+        let _ = *ui.read(&m.tick);
+        let elev = *ui.read(&m.elev);
+        let spacer_w = *ui.read(&m.spacer_w);
+        let div_token = *ui.read(&m.div_token);
+        let grid_gap = *ui.read(&m.grid_gap);
+        let compact_cols = *ui.read(&m.compact_cols);
+        let shared = ui.read(&m.shared_tracks);
+        let scoped = *ui.read(&m.scoped);
         let cols = if compact_cols {
             COLS_COMPACT
         } else {
             COLS_WIDE
         };
 
-        ui.surface(Surface::new(elev), |ui| {
-            ui.column(Flex::column().gap(8.0), |ui| {
-                ui.grid(GridLayout::new(cols).gap(grid_gap), |ui| {
-                    ui.surface(Surface::deck(), |ui| {
+        ui.build().surface(elev).show(|ui| {
+            ui.build().column().gap(8.0).show(|ui| {
+                ui.build().grid(cols).gap(grid_gap).show(|ui| {
+                    ui.build().surface(Elevation::Deck).show(|ui| {
                         ui.add(Spacer::width(spacer_w));
                     });
-                    ui.surface(Surface::bay(), |ui| {
+                    ui.build().surface(Elevation::Bay).show(|ui| {
                         ui.add(Button::new(()));
                     });
-                    ui.surface(Surface::raised(), |ui| {
+                    ui.build().surface(Elevation::Raised).show(|ui| {
                         ui.add(Button::new(()).primary());
                     });
                 });
                 ui.add(Divider::horizontal().token(div_token));
-                ui.sized(SizedBox::width(240.0), |ui| {
-                    ui.row(Flex::row().main_size(MainSize::Max), |ui| {
+                ui.build().sized(SizedBox::width(240.0)).show(|ui| {
+                    ui.build().row().main_size(MainSize::Max).show(|ui| {
                         ui.add(Spacer::width(spacer_w));
-                        ui.flex(1).add(Spacer::new());
+                        ui.add(Spacer::new().flex(1));
                         ui.add(Divider::vertical().token(div_token));
                     });
                 });
-                ui.grid(GridLayout::new(shared.share()).gap(4.0), |ui| {
+                ui.build().grid(shared.share()).gap(4.0).show(|ui| {
                     ui.add(Spacer::square(12.0));
                     ui.add(Spacer::square(16.0));
                 });
                 ui.look(scoped, |ui| {
-                    ui.surface(Surface::float(), |ui| {
+                    ui.build().surface(Elevation::Float).show(|ui| {
                         ui.add(Button::new(()));
                     });
                 });

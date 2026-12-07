@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use common::{Contents, DELTA, Model, Spec, Window};
 use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::NodeId;
-use kui_core::phase::{BUILD, Config, Lease, MEASURE, PAINT, Phases, Rd, StateId, lane};
+use kui_core::phase::{BUILD, Config, Lease, MEASURE, PAINT, Phases, StateId};
 use kui_core::visits::Visits;
 use kui_records::{FrameDelta, Paint, PaletteEntry, QuadRec};
 use kui_widgets::feel::Corners;
@@ -968,7 +968,7 @@ static UNWOUND: Mutex<Option<(Look, Look)>> = Mutex::new(None);
 struct Unwinds;
 
 impl Component for Unwinds {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let outer = ui.current_look();
         let unwound = catch_unwind(AssertUnwindSafe(|| {
             ui.look::<()>(Look::BARE, |_| panic!("inside a look"));

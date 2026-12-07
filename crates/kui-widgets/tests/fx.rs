@@ -12,9 +12,9 @@ use kui_core::input::{
     Button as PointerButton, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
     Text as InputText,
 };
-use kui_core::layout::{Flex, Size};
+use kui_core::layout::Size;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, lane,
+    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{
@@ -669,9 +669,9 @@ fn flip_checked(cx: &mut ActionCx<'_>, st: StateId<CounterState>, (): (), (): ()
 }
 
 impl Component for ControlsScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let checked = *rd.local(&rd.state(self.st).checked);
-        ui.column(Flex::column().gap(12.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let checked = *ui.read(&ui.state(self.st).checked);
+        ui.build().column().gap(12.0).show(|ui| {
             ui.add(Button::new(()));
             ui.add(Button::new(()).enabled(false));
             ui.add(Toggle::new(checked, self.toggle_action));
@@ -871,7 +871,7 @@ fn all_anchor_modes_and_keyboard_pointer_fallback() {
     #[derive(PartialEq)]
     struct SingleBtn;
     impl Component for SingleBtn {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()).fx(&KEY_FX_A));
         }
     }
@@ -919,7 +919,7 @@ fn auto_repeat_restarts_slot_in_place_without_stacking() {
     #[derive(PartialEq)]
     struct RepeatBtn;
     impl Component for RepeatBtn {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()).fx(&BUY_FX));
         }
     }
@@ -985,9 +985,9 @@ fn auto_repeat_restarts_slot_in_place_without_stacking() {
 struct MuteAndSealedScreen;
 
 impl Component for MuteAndSealedScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let base_look = ui.current_look();
-        ui.column(Flex::column().gap(8.0), |ui| {
+        ui.build().column().gap(8.0).show(|ui| {
             // 0: Mute::EFFECTS on normal themed button -> suppressed.
             ui.look(base_look.mute(Mute::EFFECTS), |ui| {
                 ui.add(Button::new(()).fx(&BUY_FX));
@@ -1063,8 +1063,8 @@ fn mute_effects_and_motion_mode_off_suppress_including_sealed() {
 struct PrecedenceScreen;
 
 impl Component for PrecedenceScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(8.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(8.0).show(|ui| {
             // 0: .fx(&EffectSet::NONE) -> silences theme PressIn and Activate.
             ui.add(Button::new(()).fx(&EffectSet::NONE));
             // 1: .fx(&OVERLAY_ACTIVATE_ONLY) -> replaces theme: Activate plays ALT_BURST, PressIn silent!
@@ -1170,8 +1170,8 @@ struct CueOnScreen {
 }
 
 impl Component for CueOnScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(8.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(8.0).show(|ui| {
             // 0: Pinned .fx(&BUY_FX) + cue_on(App0).
             ui.add(
                 Button::new(())
@@ -1285,7 +1285,7 @@ fn single_cue_on_button_visits_exact_0_0_0_0_1() {
     #[derive(PartialEq)]
     struct OneCueBtn(StateId<CounterState>);
     impl Component for OneCueBtn {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view_ui(&self, ui: &mut Ui<'_>) {
             ui.add(
                 Button::new(())
                     .fx(&BUY_FX)
@@ -1440,8 +1440,8 @@ fn zero_literal_colours_and_exact_palette_slot_resolution() {
 struct ThemeSwitchScreen;
 
 impl Component for ThemeSwitchScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(10.0), |ui| {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().column().gap(10.0).show(|ui| {
             // 0: Normal themed button.
             ui.add(Button::new(()));
             // 1: Sealed button (pinned to FEEL_SEALED_FX).

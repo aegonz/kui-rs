@@ -34,7 +34,7 @@ use kui_core::input::{
     Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText, TextCommand, TextEntry,
     TextInput, Utf16Range,
 };
-use kui_core::layout::{EdgeInsets, Flex, Size};
+use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::{NodeFlags, NodeId};
 use kui_core::phase::{
     Action, ActionCx, Body, Config, Lens, Phases, Rd, StateId, TextConfig, TextInputCx, lane,
@@ -135,14 +135,14 @@ struct LoginScreen {
 impl Component for LoginScreen {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        let m = rd.state(st);
-        let secure = *rd.local(&m.secure);
-        let enabled = *rd.local(&m.enabled);
+        let m = ui.state(st);
+        let secure = *ui.read(&m.secure);
+        let enabled = *ui.read(&m.enabled);
         // Build reads the password's value: Place's write of `secure` into
         // it must neither run Build again nor defer (`Rig::frame`).
         let _empty = m.password.read(rd).is_empty();
-        ui.padding(EdgeInsets::all(12.0), |ui| {
-            ui.column(Flex::column().gap(10.0), |ui| {
+        ui.build().padding(EdgeInsets::all(12.0)).show(|ui| {
+            ui.build().column().gap(10.0).show(|ui| {
                 ui.add(
                     TextField::of(Login::user(st), self.style)
                         .placeholder("User")

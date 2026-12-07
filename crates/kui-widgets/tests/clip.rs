@@ -11,16 +11,16 @@ use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 use kui_core::cells::Local;
-use kui_core::layout::{Flex, Size, SizedBox, snap_up};
+use kui_core::layout::{Size, SizedBox, snap_up};
 use kui_core::node::NodeId;
-use kui_core::phase::{Config, Marks, Phases, Rd, StateId, TextConfig, lane};
+use kui_core::phase::{Config, Marks, Phases, StateId, TextConfig};
 use kui_core::visits::OverflowSite;
 use kui_records::{DeltaCapacity, FrameDelta, PropId, QuadRec, RowIndex, RowKind, RowLocal};
 use kui_text::{DeclaredStyles, FontLibrary};
 use kui_widgets::feel::{Finish, Part, Recipe};
 use kui_widgets::{
-    ClipBody, ClippedSurfaceBody, Component, Elevation, Feel, FeelId, Scroll, ScrollState, Surface,
-    SurfaceBody, Theme, Themes, Ui, chassis_clip_box, chassis_inset,
+    ClipBody, ClippedSurfaceBody, Component, Elevation, Feel, FeelId, ScrollState, SurfaceBody,
+    Theme, Themes, Ui, chassis_clip_box, chassis_inset,
 };
 
 const THEME: Theme = kui_widgets::probe::THEME;
@@ -83,11 +83,15 @@ struct Screen {
 
 /// An inner clip holding, when `wide`, a row of two 80-point boxes.
 fn inner(ui: &mut Ui<'_>, wide: bool) {
-    let inner = ui.clip(|ui| {
+    let inner = ui.build().clip().show(|ui| {
         if wide {
-            let row = ui.row(Flex::row(), |ui| {
-                ui.sized(SizedBox::fixed(Size::new(80.0, 10.0)), |_| {});
-                ui.sized(SizedBox::fixed(Size::new(80.0, 10.0)), |_| {});
+            let row = ui.build().row().show(|ui| {
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(80.0, 10.0)))
+                    .show(|_| {});
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(80.0, 10.0)))
+                    .show(|_| {});
             });
             ROW.set(row);
         }
@@ -96,25 +100,36 @@ fn inner(ui: &mut Ui<'_>, wide: bool) {
 }
 
 impl Component for Screen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let model = rd.state(self.st);
-        let size = Size::new(*rd.local(&model.width), *rd.local(&model.height));
-        let mode = *rd.local(&model.mode);
-        let wide = *rd.local(&model.wide);
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let model = ui.state(self.st);
+        let size = Size::new(*ui.read(&model.width), *ui.read(&model.height));
+        let mode = *ui.read(&model.mode);
+        let wide = *ui.read(&model.wide);
         let scroll = self.scroll;
-        ui.sized(SizedBox::fixed(size), |ui| {
+        ui.build().sized(SizedBox::fixed(size)).show(|ui| {
             let held = match mode {
-                Mode::Clip => ui.clip(|ui| inner(ui, wide)),
-                Mode::Surface => ui.surface(Surface::raised(), |ui| inner(ui, wide)),
-                Mode::Clipped => ui.surface(Surface::raised().clipped(), |ui| inner(ui, wide)),
-                Mode::Scroll => ui.scroll(
-                    Scroll::new(scroll).vertical().chassis(Elevation::Bay),
-                    |ui| {
+                Mode::Clip => ui.build().clip().show(|ui| inner(ui, wide)),
+                Mode::Surface => ui
+                    .build()
+                    .surface(Elevation::Raised)
+                    .show(|ui| inner(ui, wide)),
+                Mode::Clipped => ui
+                    .build()
+                    .surface(Elevation::Raised)
+                    .clipped()
+                    .show(|ui| inner(ui, wide)),
+                Mode::Scroll => ui
+                    .build()
+                    .scroll(scroll)
+                    .vertical()
+                    .chassis(Elevation::Bay)
+                    .show(|ui| {
                         // Width so the content has area: a box with none is
                         // never counted.
-                        ui.sized(SizedBox::fixed(Size::new(40.0, 2_000.0)), |_| {});
-                    },
-                ),
+                        ui.build()
+                            .sized(SizedBox::fixed(Size::new(40.0, 2_000.0)))
+                            .show(|_| {});
+                    }),
             };
             HELD.set(held);
         });
