@@ -30,14 +30,17 @@ use super::hint::{Hint, zeros_num};
 use super::sources::{
     BoolSource, CountSource, CustomSeg, HintList, IndexSource, MaskSource, OnSelect, SegmentedStore,
 };
+use super::strip::{
+    StripDir, StripPageKey, ensure_pos_visible_in_event, resolve_strip_layout, resolve_strip_window,
+};
 use super::{
     CUSTOM_INDEX, CUSTOM_SLOT, FocusState, InlineList, MAX_SEGMENTS, SegmentedState, SlotLayout,
-    Variant,
+    StripWindow, Variant,
 };
 
 /// Horizontal gap in logical points between a segment's label and its inline
 /// keycap [`Hint`] when hints are visible.
-const HINT_GAP: f32 = 4.0;
+pub(crate) const HINT_GAP: f32 = 4.0;
 
 /// Key assigned to the sole Tab-stop [`FocusAnchor`] child inside
 /// [`SegmentedBody::build`].
@@ -51,6 +54,10 @@ const CUSTOM_KEY: u64 = 100;
 
 /// Base key for embedded [`Hint`] children (`HINT_KEY_BASE + i`).
 const HINT_KEY_BASE: u64 = 200;
+
+/// Keys for `Variant::Strip`'s `‹` / `›` [`Part::StripKey`] page keys.
+const PREV_KEY: u64 = 300;
+const NEXT_KEY: u64 = 301;
 
 /// One segment descriptor passed in a slice to [`Segmented::of`] (or to
 /// [`Segmented::custom`]).
@@ -248,12 +255,28 @@ type SegmentedWithHints<St, Sel, SegL, Cust, Cnt, Blk, Dis, HS, HD, Act> =
 impl<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>
     Segmented<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>
 {
-    /// Set the visual [`Variant`] (`Variant::Group` is implemented in `MT-19`;
-    /// `Variant::Strip` windowing lands in `MT-20`).
+    /// Set the visual [`Variant`] ([`Variant::Group`] cushion or
+    /// [`Variant::Strip`] windowed flat strip).
     #[must_use]
     pub const fn variant(mut self, variant: Variant) -> Self {
         self.variant = variant;
         self
+    }
+
+    #[inline]
+    const fn container_part(&self) -> Part {
+        match self.variant {
+            Variant::Group => Part::SegmentGroup,
+            Variant::Strip => Part::Strip,
+        }
+    }
+
+    #[inline]
+    const fn segment_part(&self) -> Part {
+        match self.variant {
+            Variant::Group => Part::GroupSegment,
+            Variant::Strip => Part::StripSegment,
+        }
     }
 
     /// Bind a per-segment blocked bitmask (`u32`, `Lens`, or `LensAt` over a
@@ -462,10 +485,11 @@ where
     type Body = SegmentedBody<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>;
 
     fn spec(&self) -> MountSpec {
-        let chassis = Part::SegmentGroup.chassis();
+        let chassis = self.container_part().chassis();
         MountSpec {
             // POINTER absorbs clicks on cushion insets without taking focus
-            // (no FOCUSABLE: the sole Tab stop is FocusAnchor).
+            // (no FOCUSABLE: the sole Tab stop is FocusAnchor; wheel returns
+            // Handled::No so parent scroll containers never lose wheel input).
             flags: NodeFlags::POINTER,
             reserve: chassis.reserve,
             rows: chassis.rows,
@@ -481,8 +505,14 @@ where
             custom_node: None,
             hint_nodes: [None; MAX_SEGMENTS],
             hint_len: 0,
+            prev_key: None,
+            next_key: None,
             no_hints_total_w: Cell::new(0.0),
             any_short: Cell::new(false),
+            strip_total: Cell::new(0),
+            last_win_start: Cell::new(0),
+            seen_anchor_rev: Cell::new(0),
+            pending_anchor_rev: Cell::new(0),
             marker: PhantomData,
         }
     }
@@ -505,12 +535,20 @@ pub struct SegmentedBody<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act> {
     custom_node: Option<NodeId>,
     hint_nodes: [Option<NodeId>; MAX_SEGMENTS],
     hint_len: usize,
+    prev_key: Option<NodeId>,
+    next_key: Option<NodeId>,
     /// Constraint-independent width required by full labels without hints,
     /// computed in `Measure` and read in `Place` to detect `Tier::Short`
     /// cleanly even after dry queries.
     no_hints_total_w: Cell<f32>,
     /// Whether any currently active segment provides a `.short(...)` fallback.
     any_short: Cell<bool>,
+    /// Constraint-independent total logical segment count (`preset_count +
+    /// show_custom`), set in `Measure` and read in `Place` for `StripWindow`.
+    strip_total: Cell<u8>,
+    last_win_start: Cell<u8>,
+    seen_anchor_rev: Cell<u32>,
+    pending_anchor_rev: Cell<u32>,
     #[expect(
         clippy::type_complexity,
         reason = "mirrors Segmented's zero-overhead monomorphized source parameters"
@@ -520,7 +558,7 @@ pub struct SegmentedBody<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act> {
 
 /// Ceil `v` up to a whole device pixel at `scale` (minimum `0.0`).
 #[inline]
-fn ceil_px(v: f32, scale: f32) -> f32 {
+pub(crate) fn ceil_px(v: f32, scale: f32) -> f32 {
     if !v.is_finite() || v <= 0.0 {
         return 0.0;
     }
@@ -532,7 +570,7 @@ fn ceil_px(v: f32, scale: f32) -> f32 {
 
 /// Floor `v` down to a whole device pixel at `scale` (minimum `0.0`).
 #[inline]
-fn floor_px(v: f32, scale: f32) -> f32 {
+pub(crate) fn floor_px(v: f32, scale: f32) -> f32 {
     if !v.is_finite() || v <= 0.0 {
         return 0.0;
     }
@@ -589,7 +627,7 @@ const fn segment_state(
 
 /// Narrow-tier presentation state selected by [`SegmentedBody::measure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tier {
+pub(crate) enum Tier {
     Full,
     NoHints,
     Short,
@@ -627,11 +665,13 @@ where
             disabled: seg.disabled,
             on_change: seg.on_change,
             preset_cap,
+            variant: seg.variant,
             has_custom: Cust::PRESENT,
             momentary: seg.momentary,
             enabled: seg.enabled,
         });
 
+        let seg_part = seg.segment_part();
         self.seg_nodes = [None; MAX_SEGMENTS];
         self.seg_len = seg.segments.len();
         for i in 0..self.seg_len {
@@ -649,6 +689,7 @@ where
                 label: item.label.clone(),
                 short: item.short.clone(),
                 style: seg.style,
+                part: seg_part,
                 finish: item.finish,
                 reserve_glyphs: item.reserve_glyphs,
                 chars: seg.chars,
@@ -673,6 +714,7 @@ where
                 label: item.label.clone(),
                 short: item.short.clone(),
                 style: seg.style,
+                part: seg_part,
                 finish: item.finish,
                 reserve_glyphs: item.reserve_glyphs,
                 chars: seg.chars,
@@ -693,13 +735,35 @@ where
             };
             self.hint_nodes[i] = ui.key(HINT_KEY_BASE + i as u64).add(hint.clone());
         }
+
+        if seg.variant == Variant::Strip {
+            self.prev_key = ui.key(PREV_KEY).add(StripPageKey {
+                store: seg.store,
+                selection: seg.selection,
+                style: seg.style,
+                dir: StripDir::Prev,
+                momentary: seg.momentary,
+                group_enabled: seg.enabled,
+            });
+            self.next_key = ui.key(NEXT_KEY).add(StripPageKey {
+                store: seg.store,
+                selection: seg.selection,
+                style: seg.style,
+                dir: StripDir::Next,
+                momentary: seg.momentary,
+                group_enabled: seg.enabled,
+            });
+        } else {
+            self.prev_key = None;
+            self.next_key = None;
+        }
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let themed = rd.widget::<Segmented<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>>();
         let seg = &themed.widget;
-        let group_layout = themed.look.layout(rd, Part::SegmentGroup);
-        let seg_layout = themed.look.layout(rd, Part::GroupSegment);
+        let container_layout = themed.look.layout(rd, seg.container_part());
+        let seg_layout = themed.look.layout(rd, seg.segment_part());
 
         let preset_count = seg
             .count
@@ -708,13 +772,19 @@ where
             .min(self.seg_len);
 
         // Read selection in Measure ONLY when a `.custom(...)` segment is
-        // attached so standard toggles never run Measure on a flip.
+        // attached (or inside `measure_strip` when `Variant::Strip` overflows)
+        // so standard toggles and fitting strips never run Measure on a flip.
         let show_custom = Cust::PRESENT
             && !seg.momentary
             && self.custom_node.is_some()
             && seg.selection.read_index(rd) == Some(CUSTOM_INDEX);
 
         let total_visible = preset_count + usize::from(show_custom);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "total_visible <= MAX_SEGMENTS + 1 (33)"
+        )]
+        self.strip_total.set(total_visible as u8);
         if total_visible == 0 {
             self.no_hints_total_w.set(0.0);
             self.any_short.set(false);
@@ -726,24 +796,41 @@ where
             measure_labels(rd, cx, seg, preset_count, show_custom);
 
         let hint_limit = preset_count.min(self.hint_len);
-        let (any_hint, max_hint_w, max_hint_h) =
-            self.dry_measure_hints(cx, hint_limit, Constraints::loose(cx.constraints().max));
+        let loose = Constraints::loose(cx.constraints().max);
+        let (any_hint, max_hint_w, max_hint_h) = self.dry_measure_hints(cx, hint_limit, loose);
+        let measure_in = GroupMeasureIn {
+            max_full_w,
+            max_short_w,
+            max_label_h,
+            max_hint_w,
+            max_hint_h,
+            any_hint,
+            any_short,
+        };
+
+        if seg.variant == Variant::Strip {
+            return self.measure_strip(
+                rd,
+                cx,
+                seg,
+                container_layout,
+                seg_layout,
+                preset_count,
+                show_custom,
+                hint_limit,
+                loose,
+                measure_in,
+                first_baseline,
+            );
+        }
 
         let (tier, total_size, seg_w, inner_h) = resolve_group_layout(
             cx.constraints(),
-            group_layout,
+            container_layout,
             seg_layout,
             total_visible,
             scale,
-            GroupMeasureIn {
-                max_full_w,
-                max_short_w,
-                max_label_h,
-                max_hint_w,
-                max_hint_h,
-                any_hint,
-                any_short,
-            },
+            measure_in,
             &self.no_hints_total_w,
             &self.any_short,
         );
@@ -751,34 +838,19 @@ where
         if show_hints {
             max_label_h = max_label_h.max(max_hint_h);
         }
-
-        let seg_constraints = Constraints::tight(Size::new(seg_w, inner_h));
-        if let Some(focus) = self.focus_node {
-            let _ = cx.measure(focus, Constraints::tight(total_size));
-        }
-        for i in 0..preset_count {
-            if let Some(node) = self.seg_nodes[i] {
-                let _ = cx.measure(node, seg_constraints);
-            }
-        }
-        if show_custom && let Some(custom_node) = self.custom_node {
-            let _ = cx.measure(custom_node, seg_constraints);
-        }
-        if show_hints {
-            let seg_insets = seg_layout.insets;
-            let hint_c = Constraints::loose(Size::new(
-                (seg_w - seg_insets.left - seg_insets.right).max(0.0),
-                (inner_h - seg_insets.top - seg_insets.bottom).max(0.0),
-            ));
-            for i in 0..hint_limit {
-                if let Some(hint_node) = self.hint_nodes[i] {
-                    let _ = cx.measure(hint_node, hint_c);
-                }
-            }
-        }
-
+        self.measure_all_visible(
+            cx,
+            seg_layout,
+            preset_count,
+            show_custom,
+            show_hints,
+            hint_limit,
+            total_size,
+            seg_w,
+            inner_h,
+        );
         if let Some(base) = first_baseline.take() {
-            let group_insets = group_layout.insets;
+            let group_insets = container_layout.insets;
             let seg_insets = seg_layout.insets;
             let center_y = group_insets.top
                 + seg_insets.top
@@ -792,122 +864,133 @@ where
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let themed = rd.widget::<Segmented<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>>();
         let seg = &themed.widget;
-        let group_layout = themed.look.layout(rd, Part::SegmentGroup);
-        let seg_layout = themed.look.layout(rd, Part::GroupSegment);
-        let group_insets = group_layout.insets;
-        let seg_insets = seg_layout.insets;
+        let container_layout = themed.look.layout(rd, seg.container_part());
+        let seg_layout = themed.look.layout(rd, seg.segment_part());
+        let is_strip = seg.variant == Variant::Strip;
+
+        // Subscribe Strip Place to dynamic preset count so an append/removal
+        // that keeps the same window slice still updates StripWindow.total
+        // (enabling/disabling ›).
+        let logical_presets = if is_strip {
+            seg.count
+                .read_count(rd)
+                .map_or(self.seg_len, usize::from)
+                .min(self.seg_len)
+        } else {
+            self.seg_len
+        };
 
         if let Some(focus) = self.focus_node {
             cx.place(focus, 0.0, 0.0);
         }
 
-        let mut active_presets = 0usize;
-        for i in 0..self.seg_len {
-            if let Some(node) = self.seg_nodes[i]
-                && cx.child_size(node).width > 0.0
-            {
-                active_presets = i + 1;
-            }
-        }
-        let show_custom = self
+        let prev_shown = self
+            .prev_key
+            .is_some_and(|node| cx.child_size(node).width > 0.0);
+        let next_shown = self
+            .next_key
+            .is_some_and(|node| cx.child_size(node).width > 0.0);
+        let overflow = prev_shown || next_shown;
+
+        let (first_preset, end_preset) = self.measured_preset_span(cx);
+        let custom_shown = self
             .custom_node
             .is_some_and(|node| cx.child_size(node).width > 0.0);
-        let total_visible = active_presets + usize::from(show_custom);
-        if total_visible == 0 {
+        let preset_run_start = first_preset.unwrap_or(0);
+        let preset_run_len = first_preset.map_or(0, |start| end_preset - start);
+        let run_len = preset_run_len + usize::from(custom_shown);
+        if run_len == 0 {
+            if is_strip {
+                self.last_win_start.set(0);
+                self.seen_anchor_rev.set(self.pending_anchor_rev.get());
+                seg.store.write_in_place(cx, move |st, marks| {
+                    st.strip_window.set(marks, StripWindow::default());
+                });
+            }
             return;
         }
 
-        let mut hints_shown = false;
-        let mut hint_widths = [0.0_f32; MAX_SEGMENTS];
-        let hint_limit = active_presets.min(self.hint_len);
-        for (width_slot, hint_node) in hint_widths
-            .iter_mut()
-            .zip(self.hint_nodes.iter())
-            .take(hint_limit)
-        {
-            if let Some(hint_node) = *hint_node {
-                let h_size = cx.child_size(hint_node);
-                if h_size.width > 0.0 && h_size.height > 0.0 {
-                    hints_shown = true;
-                    *width_slot = h_size.width;
-                }
-            }
-        }
-
+        let (hints_shown, hint_widths) = self.collect_hint_widths(cx, end_preset, overflow);
         let scale = cx.scale();
         let short = self.any_short.get()
             && !hints_shown
             && device_px(self.no_hints_total_w.get(), scale) > device_px(cx.size().width, scale);
 
-        let mut cursor_x = group_insets.left;
-        let top_y = group_insets.top;
-        for i in 0..active_presets {
-            let Some(node) = self.seg_nodes[i] else {
-                continue;
-            };
-            let s_size = cx.child_size(node);
-            cx.place(node, cursor_x, top_y);
-            if hints_shown
-                && i < self.hint_len
-                && let Some(hint_node) = self.hint_nodes[i]
-            {
-                let h_size = cx.child_size(hint_node);
-                if h_size.width > 0.0 && h_size.height > 0.0 {
-                    let hx =
-                        (cursor_x + s_size.width - seg_insets.right - h_size.width).max(cursor_x);
-                    let inner_h = (s_size.height - seg_insets.top - seg_insets.bottom).max(0.0);
-                    let hy = top_y + seg_insets.top + 0.5 * (inner_h - h_size.height).max(0.0);
-                    cx.place(hint_node, hx, hy);
-                }
-            }
-            cursor_x += s_size.width;
-        }
-        if show_custom && let Some(custom_node) = self.custom_node {
-            cx.place(custom_node, cursor_x, top_y);
-        }
+        self.place_run(
+            cx,
+            PlaceRun {
+                container_insets: container_layout.insets,
+                seg_insets: seg_layout.insets,
+                prev_shown,
+                next_shown,
+                preset_run_start,
+                end_preset,
+                custom_shown,
+                hints_shown,
+            },
+        );
 
+        let clamp_presets = if is_strip {
+            logical_presets
+        } else {
+            end_preset
+        };
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "active_presets <= MAX_SEGMENTS (32)"
+            reason = "preset counts and run lengths are <= MAX_SEGMENTS + 1 (33)"
         )]
-        let preset_count_u8 = active_presets as u8;
+        let (clamp_presets_u8, win_start_u8, run_len_u8) = (
+            clamp_presets as u8,
+            first_preset.unwrap_or(clamp_presets) as u8,
+            run_len as u8,
+        );
+        let strip_total_u8 = self.strip_total.get().max(run_len_u8);
+        let clamp_has_custom = if is_strip {
+            strip_total_u8 > clamp_presets_u8
+        } else {
+            custom_shown
+        };
+
+        if is_strip {
+            self.last_win_start.set(win_start_u8);
+            self.seen_anchor_rev.set(self.pending_anchor_rev.get());
+        }
         seg.store.write_in_place(cx, move |st, marks| {
-            let count = usize::from(preset_count_u8);
-            let total = count + usize::from(show_custom);
-            for (i, &hint_w) in hint_widths.iter().enumerate().take(count) {
+            for vis_ord in 0..preset_run_len {
+                let slot_idx = preset_run_start + vis_ord;
                 let layout = SlotLayout {
-                    position: run_position(i, total),
+                    position: run_position(vis_ord, run_len),
                     axis: Axis::Row,
                     short,
-                    hint_w,
+                    hint_w: hint_widths[slot_idx],
                 };
-                st.slots[i].set(marks, layout);
+                st.slots[slot_idx].set(marks, layout);
             }
-            if show_custom {
-                let layout = SlotLayout {
-                    position: run_position(count, total),
-                    axis: Axis::Row,
-                    short,
-                    hint_w: 0.0,
-                };
-                st.slots[CUSTOM_SLOT].set(marks, layout);
+            if custom_shown {
+                st.slots[CUSTOM_SLOT].set(
+                    marks,
+                    SlotLayout {
+                        position: run_position(run_len - 1, run_len),
+                        axis: Axis::Row,
+                        short,
+                        hint_w: 0.0,
+                    },
+                );
             }
             st.focus.edit_if(marks, |f| {
-                let visible = (f.slot < preset_count_u8) || (show_custom && f.slot == CUSTOM_INDEX);
-                if visible {
-                    return ((), false);
-                }
-                let next_slot = if preset_count_u8 > 0 {
-                    preset_count_u8 - 1
-                } else if show_custom {
-                    CUSTOM_INDEX
-                } else {
-                    return ((), false);
-                };
-                let changed = f.slot != next_slot;
-                f.slot = next_slot;
-                ((), changed)
+                ((), clamp_focus_slot(f, clamp_presets_u8, clamp_has_custom))
             });
+            if is_strip {
+                st.strip_window.set(
+                    marks,
+                    StripWindow {
+                        start: win_start_u8,
+                        len: run_len_u8,
+                        total: strip_total_u8,
+                        overflow,
+                    },
+                );
+            }
         });
     }
 
@@ -918,7 +1001,7 @@ where
         }
         let themed = rd.widget::<Segmented<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>>();
         let look = themed.look;
-        let recipe = look.recipe(rd, Part::SegmentGroup, Finish::Neutral);
+        let recipe = look.recipe(rd, themed.widget.container_part(), Finish::Neutral);
         let state = if themed.widget.enabled {
             State::Idle
         } else {
@@ -948,14 +1031,14 @@ where
     }
 }
 
-struct GroupMeasureIn {
-    max_full_w: f32,
-    max_short_w: f32,
-    max_label_h: f32,
-    max_hint_w: f32,
-    max_hint_h: f32,
-    any_hint: bool,
-    any_short: bool,
+pub(crate) struct GroupMeasureIn {
+    pub(crate) max_full_w: f32,
+    pub(crate) max_short_w: f32,
+    pub(crate) max_label_h: f32,
+    pub(crate) max_hint_w: f32,
+    pub(crate) max_hint_h: f32,
+    pub(crate) any_hint: bool,
+    pub(crate) any_short: bool,
 }
 
 #[expect(
@@ -1061,6 +1144,289 @@ impl<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>
         }
         (any_hint, max_hint_w, max_hint_h)
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared measure commit helper for non-overflowing runs"
+    )]
+    fn measure_all_visible(
+        &self,
+        cx: &mut MeasureCx<'_>,
+        seg_layout: &crate::feel::Layout,
+        preset_count: usize,
+        show_custom: bool,
+        show_hints: bool,
+        hint_limit: usize,
+        total_size: Size,
+        seg_w: f32,
+        inner_h: f32,
+    ) {
+        let seg_constraints = Constraints::tight(Size::new(seg_w, inner_h));
+        if let Some(focus) = self.focus_node {
+            let _ = cx.measure(focus, Constraints::tight(total_size));
+        }
+        for i in 0..preset_count {
+            if let Some(node) = self.seg_nodes[i] {
+                let _ = cx.measure(node, seg_constraints);
+            }
+        }
+        if show_custom && let Some(custom_node) = self.custom_node {
+            let _ = cx.measure(custom_node, seg_constraints);
+        }
+        if show_hints {
+            let seg_insets = seg_layout.insets;
+            let hint_c = Constraints::loose(Size::new(
+                (seg_w - seg_insets.left - seg_insets.right).max(0.0),
+                (inner_h - seg_insets.top - seg_insets.bottom).max(0.0),
+            ));
+            for i in 0..hint_limit {
+                if let Some(hint_node) = self.hint_nodes[i] {
+                    let _ = cx.measure(hint_node, hint_c);
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "strip measure path outlined from SegmentedBody::measure"
+    )]
+    fn measure_strip(
+        &self,
+        rd: &Rd<'_, lane::Measure>,
+        cx: &mut MeasureCx<'_>,
+        seg: &Segmented<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>,
+        container_layout: &crate::feel::Layout,
+        seg_layout: &crate::feel::Layout,
+        preset_count: usize,
+        show_custom: bool,
+        hint_limit: usize,
+        loose: Constraints,
+        measure_in: GroupMeasureIn,
+        mut first_baseline: Option<f32>,
+    ) -> Size
+    where
+        St: SegmentedStore,
+        Sel: IndexSource,
+    {
+        let total_visible = preset_count + usize::from(show_custom);
+        let prev_size = self
+            .prev_key
+            .map_or(Size::ZERO, |node| cx.size_of(node, loose));
+        let next_size = self
+            .next_key
+            .map_or(Size::ZERO, |node| cx.size_of(node, loose));
+        let mut max_label_h = measure_in.max_label_h;
+        let max_hint_h = measure_in.max_hint_h;
+        let strip = resolve_strip_layout(
+            cx.constraints(),
+            container_layout,
+            seg_layout,
+            total_visible,
+            cx.scale(),
+            measure_in,
+            prev_size,
+            next_size,
+            &self.no_hints_total_w,
+            &self.any_short,
+        );
+        let show_hints = strip.tier == Tier::Full && !strip.overflow;
+        if show_hints {
+            max_label_h = max_label_h.max(max_hint_h);
+        }
+        if strip.overflow {
+            if let Some(focus) = self.focus_node {
+                let _ = cx.measure(focus, Constraints::tight(strip.total_size));
+            }
+            let seg_constraints = Constraints::tight(Size::new(strip.seg_w, strip.inner_h));
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "preset_count <= MAX_SEGMENTS (32)"
+            )]
+            let (all, all_len) = visible_indices(preset_count as u8, show_custom);
+            let anchor = seg.store.read_strip_anchor(rd);
+            let base_start = if anchor.rev == self.seen_anchor_rev.get() {
+                self.last_win_start.get()
+            } else {
+                anchor.start
+            };
+            self.pending_anchor_rev.set(anchor.rev);
+            let sel = if seg.momentary {
+                None
+            } else {
+                seg.selection.read_index(rd)
+            };
+            let sel_pos = sel.and_then(|s| all[..all_len].iter().position(|&idx| idx == s));
+            let win_start =
+                resolve_strip_window(anchor, base_start, strip.win_len, all_len, sel, sel_pos);
+            let win_end = (win_start + strip.win_len).min(all_len);
+            if let Some(prev) = self.prev_key {
+                let _ = cx.measure(
+                    prev,
+                    Constraints::tight(Size::new(strip.prev_w, strip.inner_h)),
+                );
+            }
+            for &idx in &all[win_start..win_end] {
+                if idx == CUSTOM_INDEX {
+                    if let Some(custom_node) = self.custom_node {
+                        let _ = cx.measure(custom_node, seg_constraints);
+                    }
+                } else if let Some(node) = self.seg_nodes[usize::from(idx)] {
+                    let _ = cx.measure(node, seg_constraints);
+                }
+            }
+            if let Some(next) = self.next_key {
+                let _ = cx.measure(
+                    next,
+                    Constraints::tight(Size::new(strip.next_w, strip.inner_h)),
+                );
+            }
+        } else {
+            self.measure_all_visible(
+                cx,
+                seg_layout,
+                preset_count,
+                show_custom,
+                show_hints,
+                hint_limit,
+                strip.total_size,
+                strip.seg_w,
+                strip.inner_h,
+            );
+        }
+        if let Some(base) = first_baseline.take() {
+            let c_insets = container_layout.insets;
+            let s_insets = seg_layout.insets;
+            let center_y = c_insets.top
+                + s_insets.top
+                + 0.5 * (strip.inner_h - s_insets.top - s_insets.bottom).max(0.0);
+            cx.set_baseline((center_y - 0.5 * max_label_h + base).max(0.0));
+        }
+        strip.total_size
+    }
+
+    fn measured_preset_span(&self, cx: &PlaceCx<'_>) -> (Option<usize>, usize) {
+        let mut first: Option<usize> = None;
+        let mut end = 0usize;
+        for i in 0..self.seg_len {
+            if let Some(node) = self.seg_nodes[i]
+                && cx.child_size(node).width > 0.0
+            {
+                if first.is_none() {
+                    first = Some(i);
+                }
+                end = i + 1;
+            }
+        }
+        (first, end)
+    }
+
+    fn collect_hint_widths(
+        &self,
+        cx: &PlaceCx<'_>,
+        end_preset: usize,
+        overflow: bool,
+    ) -> (bool, [f32; MAX_SEGMENTS]) {
+        let mut shown = false;
+        let mut widths = [0.0_f32; MAX_SEGMENTS];
+        if overflow {
+            return (false, widths);
+        }
+        let hint_limit = end_preset.min(self.hint_len);
+        for (width_slot, hint_node) in widths
+            .iter_mut()
+            .zip(self.hint_nodes.iter())
+            .take(hint_limit)
+        {
+            if let Some(hint_node) = *hint_node {
+                let h_size = cx.child_size(hint_node);
+                if h_size.width > 0.0 && h_size.height > 0.0 {
+                    shown = true;
+                    *width_slot = h_size.width;
+                }
+            }
+        }
+        (shown, widths)
+    }
+
+    fn place_run(&self, cx: &mut PlaceCx<'_>, run: PlaceRun) {
+        let mut cursor_x = run.container_insets.left;
+        let top_y = run.container_insets.top;
+        if run.prev_shown
+            && let Some(prev) = self.prev_key
+        {
+            let p_size = cx.child_size(prev);
+            cx.place(prev, cursor_x, top_y);
+            cursor_x += p_size.width;
+        }
+        for i in run.preset_run_start..run.end_preset {
+            let Some(node) = self.seg_nodes[i] else {
+                continue;
+            };
+            let s_size = cx.child_size(node);
+            cx.place(node, cursor_x, top_y);
+            if run.hints_shown
+                && i < self.hint_len
+                && let Some(hint_node) = self.hint_nodes[i]
+            {
+                let h_size = cx.child_size(hint_node);
+                if h_size.width > 0.0 && h_size.height > 0.0 {
+                    let hx = (cursor_x + s_size.width - run.seg_insets.right - h_size.width)
+                        .max(cursor_x);
+                    let inner_h =
+                        (s_size.height - run.seg_insets.top - run.seg_insets.bottom).max(0.0);
+                    let hy = top_y + run.seg_insets.top + 0.5 * (inner_h - h_size.height).max(0.0);
+                    cx.place(hint_node, hx, hy);
+                }
+            }
+            cursor_x += s_size.width;
+        }
+        if run.custom_shown
+            && let Some(custom_node) = self.custom_node
+        {
+            let c_size = cx.child_size(custom_node);
+            cx.place(custom_node, cursor_x, top_y);
+            cursor_x += c_size.width;
+        }
+        if run.next_shown
+            && let Some(next) = self.next_key
+        {
+            cx.place(next, cursor_x, top_y);
+        }
+    }
+}
+
+#[inline]
+const fn clamp_focus_slot(f: &mut FocusState, presets: u8, has_custom: bool) -> bool {
+    let visible = (f.slot < presets) || (has_custom && f.slot == CUSTOM_INDEX);
+    if visible {
+        return false;
+    }
+    let next_slot = if presets > 0 {
+        presets - 1
+    } else if has_custom {
+        CUSTOM_INDEX
+    } else {
+        return false;
+    };
+    let changed = f.slot != next_slot;
+    f.slot = next_slot;
+    changed
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "internal placement parameter bundle"
+)]
+struct PlaceRun {
+    container_insets: crate::feel::EdgeInsets,
+    seg_insets: crate::feel::EdgeInsets,
+    prev_shown: bool,
+    next_shown: bool,
+    preset_run_start: usize,
+    end_preset: usize,
+    custom_shown: bool,
+    hints_shown: bool,
 }
 
 /// Measure full and short label widths for [`SegmentedBody::measure`].
@@ -1161,6 +1527,7 @@ struct FocusAnchor<St, Sel, Cnt, Blk, Dis, Act> {
     disabled: Dis,
     on_change: Act,
     preset_cap: u8,
+    variant: Variant,
     has_custom: bool,
     momentary: bool,
     enabled: bool,
@@ -1269,6 +1636,11 @@ where
         a.store.write_in_event(cx, |st, marks| {
             st.focus.set(marks, FocusState { visible, slot });
         });
+        if a.variant == Variant::Strip
+            && let Some(pos) = indices[..len].iter().position(|&idx| idx == slot)
+        {
+            ensure_pos_visible_in_event(cx, a.store, pos, sel);
+        }
     }
 
     fn handle_nav_key(
@@ -1336,6 +1708,11 @@ where
                     },
                 );
             });
+            if a.variant == Variant::Strip
+                && let Some(next_pos) = indices[..len].iter().position(|&idx| idx == next_idx)
+            {
+                ensure_pos_visible_in_event(cx, a.store, next_pos, None);
+            }
             return;
         }
         if next_idx != active || mask_bit(blk_mask, next_idx) {
@@ -1351,6 +1728,12 @@ where
                     },
                 );
             });
+            if a.variant == Variant::Strip
+                && let Some(next_pos) = indices[..len].iter().position(|&idx| idx == next_idx)
+            {
+                let cur_sel = a.selection.peek_index(cx.lease());
+                ensure_pos_visible_in_event(cx, a.store, next_pos, cur_sel);
+            }
         }
     }
 
@@ -1484,6 +1867,7 @@ struct GroupSegment<St, Sel, Blk, Dis, Act, L> {
     label: L,
     short: Option<Text>,
     style: StyleId,
+    part: Part,
     finish: Finish,
     reserve_glyphs: u32,
     chars: u8,
@@ -1507,7 +1891,7 @@ where
     type Body = GroupSegmentBody<St, Sel, Blk, Dis, Act, L>;
 
     fn spec(&self) -> MountSpec {
-        let chassis = Part::GroupSegment.chassis();
+        let chassis = self.part.chassis();
         let short_len = self
             .short
             .as_ref()
@@ -1660,12 +2044,15 @@ where
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let size = cx.size();
         if size.width <= 0.0 || size.height <= 0.0 {
+            if !cx.is_recheck() {
+                self.interaction.release();
+            }
             return;
         }
         let themed = rd.widget::<GroupSegment<St, Sel, Blk, Dis, Act, L>>();
         let seg = &themed.widget;
         let look = themed.look;
-        let recipe = look.recipe(rd, Part::GroupSegment, seg.finish);
+        let recipe = look.recipe(rd, seg.part, seg.finish);
         let slot = seg.store.read_slot(rd, usize::from(seg.slot));
         let focus = seg.store.read_focus(rd);
         let sel = if seg.momentary {
@@ -1701,9 +2088,7 @@ where
                 focus.slot == seg.index
             };
             if ring_target {
-                Part::GroupSegment
-                    .ring()
-                    .map(|r| look.recipe(rd, r, seg.finish))
+                seg.part.ring().map(|r| look.recipe(rd, r, seg.finish))
             } else {
                 None
             }
@@ -1733,13 +2118,26 @@ where
         let Some(themed) = cx.widget::<GroupSegment<St, Sel, Blk, Dis, Act, L>>() else {
             return Handled::No;
         };
-        let (look, store, selection, blk, dis, on_change, finish, index, momentary, group_enabled) = (
+        let (
+            look,
+            store,
+            selection,
+            blk,
+            dis,
+            on_change,
+            part,
+            finish,
+            index,
+            momentary,
+            group_enabled,
+        ) = (
             themed.look,
             themed.widget.store,
             themed.widget.selection,
             themed.widget.blocked,
             themed.widget.disabled,
             themed.widget.on_change,
+            themed.widget.part,
             themed.widget.finish,
             themed.widget.index,
             themed.widget.momentary,
@@ -1775,7 +2173,7 @@ where
             &mut self.motion,
             event,
             chassis::ReactSpec {
-                target: chassis::ControlTarget::new(look, Part::GroupSegment, finish, !disabled),
+                target: chassis::ControlTarget::new(look, part, finish, !disabled),
                 pinned: None,
                 checked: (!momentary).then_some(selected),
                 fx: FxOverride::Theme,

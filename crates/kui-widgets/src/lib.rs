@@ -145,7 +145,8 @@ pub(crate) mod kinds {
     pub(crate) const SEGMENTED_FOCUS: NodeKind = NodeKind::new(13);
     pub(crate) const SEGMENTED_ITEM: NodeKind = NodeKind::new(14);
     pub(crate) const HINT: NodeKind = NodeKind::new(15);
-    // Kinds 16..=26 are reserved for MT-20..MT-23 controls.
+    pub(crate) const STRIP_KEY: NodeKind = NodeKind::new(16);
+    // Kinds 17..=26 are reserved for MT-21..MT-23 controls.
     pub(crate) const KEYMAP: NodeKind = NodeKind::new(27);
     pub(crate) const KEYMAP_ROW: NodeKind = NodeKind::new(28);
     pub(crate) const LEGEND: NodeKind = NodeKind::new(29);
@@ -198,7 +199,7 @@ pub use scroll::{
 pub use segmented::{
     BoolSource, CUSTOM_INDEX, CopyCell, CountSource, CustomSeg, GroupSegmentBody, Hint, HintBody,
     HintList, IndexSource, MAX_SEGMENTS, MaskSource, OnSelect, Seg, Segmented, SegmentedBody,
-    SegmentedState, SegmentedStore, Variant,
+    SegmentedState, SegmentedStore, StripPageKeyBody, Variant,
 };
 pub use spacer::{Spacer, SpacerBody};
 pub use surface::{
