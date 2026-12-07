@@ -3,11 +3,14 @@
 use std::fmt;
 
 use kui_core::cells::Local;
+use kui_core::input::Stamp;
 use kui_core::layout::Align;
 use kui_core::numeric::Num;
-use kui_core::phase::{Lease, Lens, LensAt, Marks, Rd, State, StateCx, StateId, Untracked, lane};
+use kui_core::phase::{
+    Action, Lease, Lens, LensAt, Marks, Rd, State, StateCx, StateId, Untracked, lane,
+};
 use kui_core::time::FrameInstant;
-use kui_widgets::{InlineText, ScrollAt, ScrollState, Tone};
+use kui_widgets::{Finish, InlineText, ScrollAt, ScrollAxes, ScrollState, Tone};
 
 /// The app's id for a row: a record, a list entry, an inventory item.
 ///
@@ -172,12 +175,17 @@ impl SlotLook {
 }
 
 /// What the table-owned hover or selection node draws over: a mounted slot
-/// index and band (never pixel coordinates). Crate-private.
+/// index, band, pressed bit, hovered/pressed action id, and blank-row flag
+/// (never pixel coordinates). Crate-private.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SlotRect {
     pub(crate) slot: u16,
     pub(crate) band: u8,
     pub(crate) pressed: bool,
+    /// Active row-action id (`u8::MAX` when pointer is over the row body).
+    pub(crate) action: u8,
+    /// True when the hovered slot's last Paint was [`Level::Blank`].
+    pub(crate) blank: bool,
 }
 
 impl SlotRect {
@@ -185,7 +193,143 @@ impl SlotRect {
         slot: u16::MAX,
         band: 0,
         pressed: false,
+        action: u8::MAX,
+        blank: false,
     };
+}
+
+/// Argument delivered to [`crate::Table::on_activate`] on a same-key double
+/// click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowHit {
+    /// Key of the activated row.
+    pub key: RowKey,
+    /// Band (`0` for a single-band table; `0` or `1` for a ladder).
+    pub band: u8,
+    /// Column id under the pointer at the press down.
+    pub col: u8,
+    /// Input stamp of the activating press's pointer-down event so an app can
+    /// enforce its own settle window.
+    pub stamp: Stamp,
+}
+
+/// Argument delivered to [`crate::Table::on_action`] when a row action micro
+/// key is clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowAct {
+    /// Key of the row whose action fired.
+    pub key: RowKey,
+    /// Action id (`RowAction::id`) of the clicked key.
+    pub action: u8,
+    /// Input stamp of the press's pointer-down event.
+    pub stamp: Stamp,
+}
+
+/// What initiated a table-made selection change reported by [`Picked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// Selection changed by pointer down on a row.
+    Pointer,
+    /// Selection changed by keyboard navigation on a focused table.
+    Key,
+}
+
+/// Argument delivered to [`crate::Table::on_pick`] after a selection the table
+/// itself made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Picked {
+    /// The newly selected cursor.
+    pub cursor: Cursor,
+    /// Whether the selection came from pointer or keyboard input.
+    pub by: By,
+}
+
+/// Descriptor for one trailing in-row action key mounted via
+/// [`crate::Table::row_actions`].
+///
+/// Standalone actions (`group: None`) draw [`kui_widgets::Part::MicroKey`] on
+/// the hovered row; contiguous actions sharing `group: Some(g)` draw inside a
+/// [`kui_widgets::Part::SegmentGroupInRow`] cushion with positioned
+/// [`kui_widgets::Part::GroupSegment`] keys. Non-hovered rows draw only the
+/// static label ink (zero shadows/recipes on ticks).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowAction {
+    /// Action id reported in [`RowAct::action`].
+    pub id: u8,
+    /// Short static label drawn inside the key (pre-shaped at mount).
+    pub label: &'static str,
+    /// Fixed key width in logical points (`0.0` sizes from label + padding).
+    pub width: f32,
+    /// Part finish column for the key's recipe.
+    pub finish: Finish,
+    /// Optional contiguous group id for [`kui_widgets::Part::SegmentGroupInRow`].
+    pub group: Option<u8>,
+}
+
+impl RowAction {
+    /// Standalone neutral micro key with auto width from `label`.
+    #[must_use]
+    pub const fn new(id: u8, label: &'static str) -> Self {
+        Self {
+            id,
+            label,
+            width: 0.0,
+            finish: Finish::Neutral,
+            group: None,
+        }
+    }
+
+    /// Fixed logical width in points (`0.0` restores label-sized auto width).
+    #[must_use]
+    pub const fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Recipe finish column (`Neutral`, `Primary`, `Positive`, `Negative`, `Warning`).
+    #[must_use]
+    pub const fn finish(mut self, finish: Finish) -> Self {
+        self.finish = finish;
+        self
+    }
+
+    /// Group this action with contiguous actions sharing the same `group` id
+    /// inside a [`kui_widgets::Part::SegmentGroupInRow`] cushion.
+    #[must_use]
+    pub const fn group(mut self, group: u8) -> Self {
+        self.group = Some(group);
+        self
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed action slot carried by [`crate::Table`]: either `()` (no callback) or
+/// a [`kui_core::phase::Action`] taking `Arg`.
+pub trait TableAction<Arg>: sealed::Sealed + Copy + PartialEq + Send + 'static {
+    /// Fire this action through `lease` with `arg` (no-op for `()`).
+    fn fire(self, lease: &mut Lease<'_>, arg: Arg);
+}
+
+impl sealed::Sealed for () {}
+impl<Arg> TableAction<Arg> for () {
+    #[inline]
+    fn fire(self, _lease: &mut Lease<'_>, _arg: Arg) {}
+}
+
+impl<S: State, M: Copy + PartialEq + Send + 'static, Arg: 'static> sealed::Sealed
+    for Action<S, M, Arg>
+{
+}
+impl<S: State, M: Copy + PartialEq + Send + 'static, Arg: 'static> TableAction<Arg>
+    for Action<S, M, Arg>
+{
+    #[inline]
+    fn fire(self, lease: &mut Lease<'_>, arg: Arg) {
+        lease.fire(&self, arg);
+    }
 }
 
 /// Whether a [`TableState::select`] or reveal found a mounted slot for its key.
@@ -258,15 +402,13 @@ pub type InkFn<S, R> = fn(&Rd<'_, lane::Paint>, &S, &R) -> RowInk;
 /// Untracked bookkeeping inside [`TableState`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Book {
-    #[allow(dead_code, reason = "used by reveal/nav/anchor writers (MT-13/MT-14)")]
     pub(crate) row_h: f32,
     pub(crate) selected_slot: Option<u16>,
     #[allow(dead_code, reason = "used by set_pivot/ladder in MT-17")]
     pub(crate) pivot: Pivot,
     #[allow(dead_code, reason = "used by set_pivot/ladder in MT-17")]
     pub(crate) pivot_slot: Option<u16>,
-    #[allow(dead_code, reason = "used by pointer-stable insert anchor in MT-13")]
-    pub(crate) pointer_over_rows: bool,
+    pub(crate) pointer_slot: Option<u16>,
 }
 
 kui_core::state! {
@@ -332,7 +474,7 @@ impl TableState {
                 selected_slot: None,
                 pivot: Pivot::None,
                 pivot_slot: None,
-                pointer_over_rows: false,
+                pointer_slot: None,
             }),
         }
     }
@@ -355,6 +497,41 @@ impl TableState {
         rows: impl IntoIterator<Item = Slot>,
         total: u32,
     ) {
+        // Capture pointer-stable insert anchor before mutating slots (MT-D3 §3.5):
+        // engage when the clamped shown offset is > 0 or the pointer is over a row.
+        let old_count = *self.count_cell.current();
+        let row_h = self.book.get_mut().row_h;
+        let pointer_over = self.book.get_mut().pointer_slot.is_some();
+        let vp_h = self.scroll.viewport_h();
+        let old_content_h = f32::from(old_count) * row_h;
+        let shown_y = {
+            let sy = self.scroll.shown_y(ScrollAxes::Vertical);
+            if vp_h > 0.0 {
+                sy.clamp(0.0, (old_content_h - vp_h).max(0.0))
+            } else {
+                sy.clamp(0.0, old_content_h)
+            }
+        };
+        let anchor = if old_count > 0 && (shown_y > 0.0 || pointer_over) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "shown_y >= 0 and clamped to old_count - 1 <= MAX_SLOTS"
+            )]
+            let first_vis = ((shown_y / row_h).floor().max(0.0) as usize)
+                .min(usize::from(old_count).saturating_sub(1));
+            let s = *self.slots[first_vis].current();
+            if s.keys[0] != NO_KEY {
+                Some((first_vis, s.keys[0], 0_u8))
+            } else if s.keys[1] != NO_KEY {
+                Some((first_vis, s.keys[1], 1_u8))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let cap = self.slots.len();
         let mut written: usize = 0;
 
@@ -400,6 +577,30 @@ impl TableState {
         self.count_cell.set(marks, count);
         self.more_cell
             .set(marks, total.saturating_sub(u32::from(count)));
+
+        // Drop stale hover if the hovered slot is no longer live.
+        if self.hover_rect.current().slot != u16::MAX && self.hover_rect.current().slot >= count {
+            self.set_hover(marks, SlotRect::NONE);
+        }
+        if self.book.get_mut().pointer_slot.is_some_and(|s| s >= count) {
+            self.book.get_mut().pointer_slot = None;
+        }
+
+        // Apply pointer-stable insert anchor: keep the anchor key at its
+        // screen y by shifting scroll offset by whole rows.
+        if let Some((old_slot, anchor_key, band)) = anchor
+            && let Some(new_slot) = self.find_key_in_band(count, Some(anchor_key), band)
+        {
+            let delta_slots = i32::from(new_slot) - i32::try_from(old_slot).unwrap_or(0);
+            if delta_slots != 0 {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "delta_slots is within -1024..=1024, exact in f32"
+                )]
+                let next_y = (shown_y + (delta_slots as f32) * row_h).max(0.0);
+                self.scroll.set_offset_in(marks, 0.0, next_y);
+            }
+        }
 
         // Re-track the cursor key's slot without changing `cursor`.
         let cur = *self.cursor_cell.current();
@@ -496,6 +697,72 @@ impl TableState {
         &self.count_cell
     }
 
+    pub(crate) const fn more_local(&self) -> &Local<u32> {
+        &self.more_cell
+    }
+
+    pub(crate) const fn hover_rect_local(&self) -> &Local<SlotRect> {
+        &self.hover_rect
+    }
+
+    pub(crate) fn set_hover(&mut self, marks: &mut Marks, next: SlotRect) {
+        self.hover_rect.edit_if(marks, |cur| {
+            if *cur == next {
+                ((), false)
+            } else {
+                *cur = next;
+                ((), true)
+            }
+        });
+    }
+
+    pub(crate) fn clear_hover_if_slot(&mut self, marks: &mut Marks, slot: u16) {
+        self.hover_rect.edit_if(marks, |cur| {
+            if cur.slot == slot {
+                *cur = SlotRect::NONE;
+                ((), true)
+            } else {
+                ((), false)
+            }
+        });
+    }
+
+    pub(crate) fn clear_hover_pressed_if_slot(&mut self, marks: &mut Marks, slot: u16) {
+        self.hover_rect.edit_if(marks, |cur| {
+            if cur.slot == slot && cur.pressed {
+                cur.pressed = false;
+                ((), true)
+            } else {
+                ((), false)
+            }
+        });
+    }
+
+    pub(crate) fn set_pointer_slot(&mut self, slot: u16) {
+        self.book.get_mut().pointer_slot = Some(slot);
+    }
+
+    pub(crate) fn clear_pointer_slot(&mut self, slot: u16) {
+        let book = self.book.get_mut();
+        if book.pointer_slot == Some(slot) {
+            book.pointer_slot = None;
+        }
+    }
+
+    pub(crate) fn slot_key_current(&mut self, slot: u16, band: u8) -> RowKey {
+        let idx = usize::from(slot);
+        let b = usize::from(band);
+        if idx < self.slots.len() && b < 2 {
+            self.slots[idx].current().keys[b]
+        } else {
+            NO_KEY
+        }
+    }
+
+    pub(crate) fn cursor_current(&mut self) -> Cursor {
+        *self.cursor_cell.current()
+    }
+
     pub(crate) const fn scroll_ref(&self) -> &ScrollState {
         &self.scroll
     }
@@ -539,6 +806,8 @@ impl TableState {
                     slot,
                     band,
                     pressed: false,
+                    action: u8::MAX,
+                    blank: false,
                 },
             );
         } else {

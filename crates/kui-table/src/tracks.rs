@@ -1,12 +1,13 @@
-//! Fixed-column track measurement, inline track cache, and numeric overflow
-//! helpers.
+//! Fixed-column track measurement, column priority tier selection, inline
+//! action-rail geometry, and numeric overflow helpers.
 
 use kui_core::layout::Align;
 use kui_core::numeric::{MAX_NUM_BYTES, Num, NumBuf};
 use kui_core::phase::MeasureCx;
 use kui_text::{StyleId, TextDecoration, TextShaping};
+use kui_widgets::Finish;
 
-use crate::state::Col;
+use crate::state::{Col, RowAction};
 
 /// Maximum columns supported inline with zero heap allocation per row.
 pub(crate) const MAX_COLS: usize = 32;
@@ -19,8 +20,17 @@ pub(crate) const MAX_COLS: usize = 32;
 )]
 pub(crate) const MAX_CHARS: u8 = MAX_NUM_BYTES as u8;
 
+/// Maximum in-row action keys supported inline with zero heap allocation per row.
+pub(crate) const MAX_ACTIONS: usize = 8;
+
 /// Horizontal padding on each side of a column cell, in logical points.
 pub(crate) const CELL_PAD_X: f32 = 6.0;
+
+/// Horizontal padding on each side of an auto-sized action key label.
+const ACT_PAD_X: f32 = 6.0;
+
+/// Horizontal gap between standalone action keys (grouped keys sit flush).
+const ACT_GAP: f32 = 4.0;
 
 /// Full overflow mark string (`####`), cut to narrower column tracks.
 const MARK: &str = "####";
@@ -28,12 +38,31 @@ const MARK: &str = "####";
 /// Em-dash drawn for [`crate::Cell::Dash`] and [`crate::Level::Blank`].
 pub(crate) const DASH: &str = "—";
 
-/// Precomputed layout track for one column, cached inside `Measure` so `Paint`
-/// does zero column math and zero heap allocations on ticks.
+/// Bitmask covering all `len` columns (`0..len`).
+#[inline]
+#[must_use]
+pub(crate) const fn all_cols_mask(len: usize) -> u32 {
+    if len == 0 {
+        0
+    } else if len >= MAX_COLS {
+        u32::MAX
+    } else {
+        (1_u32 << len) - 1
+    }
+}
+
+/// Precomputed layout track for one visible column, cached inside `Measure` so
+/// `Paint` and hit-testing do zero column math and zero heap allocations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ColTrack {
-    /// Column id passed to [`crate::CellFn`].
+    /// Column id passed to [`crate::CellFn`] and reported in [`crate::RowHit::col`].
     pub(crate) id: u8,
+    /// Index into the table's `&'static [Col]` slice (for header titles).
+    pub(crate) col_idx: u8,
+    /// Left edge of the column box in row-local points.
+    pub(crate) x0: f32,
+    /// Right edge of the column box in row-local points.
+    pub(crate) x1: f32,
     /// Horizontal anchor point inside the row (`x0 + pad + align * inner_w`).
     pub(crate) anchor_x: f32,
     /// Inner content room in logical points (`chars` zeros or overflow mark).
@@ -47,6 +76,9 @@ pub(crate) struct ColTrack {
 impl ColTrack {
     const EMPTY: Self = Self {
         id: 0,
+        col_idx: 0,
+        x0: 0.0,
+        x1: 0.0,
         anchor_x: 0.0,
         inner_w: 0.0,
         chars: 0,
@@ -54,11 +86,55 @@ impl ColTrack {
     };
 }
 
+/// Precomputed layout slot for one trailing in-row action key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ActionTrack {
+    /// Action id reported in [`crate::RowAct::action`].
+    pub(crate) id: u8,
+    /// Left edge of the action key in row-local points.
+    pub(crate) x0: f32,
+    /// Right edge of the action key in row-local points.
+    pub(crate) x1: f32,
+    /// Static label text drawn centered inside `[x0, x1]`.
+    pub(crate) label: &'static str,
+    /// Recipe finish column for `Part::MicroKey` / `Part::GroupSegment`.
+    pub(crate) finish: Finish,
+    /// Optional contiguous group id (`Part::SegmentGroupInRow`).
+    pub(crate) group: Option<u8>,
+}
+
+impl ActionTrack {
+    const EMPTY: Self = Self {
+        id: 0,
+        x0: 0.0,
+        x1: 0.0,
+        label: "",
+        finish: Finish::Neutral,
+        group: None,
+    };
+
+    /// Horizontal center of `[x0, x1]`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn center_x(&self) -> f32 {
+        0.5 * (self.x0 + self.x1)
+    }
+
+    /// Width of `[x0, x1]`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn width(&self) -> f32 {
+        (self.x1 - self.x0).max(0.0)
+    }
+}
+
 /// Inline fixed-capacity track table (zero `Vec`s, zero heap allocations).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct TrackCache {
     tracks: [ColTrack; MAX_COLS],
     len: u8,
+    actions: [ActionTrack; MAX_ACTIONS],
+    actions_len: u8,
     pub(crate) total_width: f32,
 }
 
@@ -66,12 +142,49 @@ impl TrackCache {
     pub(crate) const EMPTY: Self = Self {
         tracks: [ColTrack::EMPTY; MAX_COLS],
         len: 0,
+        actions: [ActionTrack::EMPTY; MAX_ACTIONS],
+        actions_len: 0,
         total_width: 0.0,
     };
 
     #[inline]
     pub(crate) fn as_slice(&self) -> &[ColTrack] {
         &self.tracks[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub(crate) fn actions_slice(&self) -> &[ActionTrack] {
+        &self.actions[..usize::from(self.actions_len)]
+    }
+
+    /// Return the action id whose `[x0, x1)` range contains `x`, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn action_at(&self, x: f32) -> Option<u8> {
+        for act in self.actions_slice() {
+            if x >= act.x0 && x <= act.x1 {
+                return Some(act.id);
+            }
+        }
+        None
+    }
+
+    /// Return the column id containing `x` (or the nearest visible column id,
+    /// `0` when no columns exist).
+    #[inline]
+    #[must_use]
+    pub(crate) fn col_at(&self, x: f32) -> u8 {
+        let slice = self.as_slice();
+        for track in slice {
+            if x >= track.x0 && x < track.x1 {
+                return track.id;
+            }
+        }
+        if x < 0.0 {
+            slice.first().map_or(0, |t| t.id)
+        } else {
+            slice.last().map_or(0, |t| t.id)
+        }
     }
 }
 
@@ -179,22 +292,144 @@ fn check_line_fit(cx: &mut MeasureCx<'_>, figures: StyleId, text: StyleId, fit: 
     }
 }
 
-/// Compute fixed column tracks in `Measure` and pre-shape each track's overflow
-/// mark.
+
+fn measure_action_widths(
+    cx: &mut MeasureCx<'_>,
+    actions: &[RowAction],
+    text: StyleId,
+) -> ([f32; MAX_ACTIONS], f32) {
+    assert!(
+        actions.len() <= MAX_ACTIONS,
+        "kui-table supports at most {MAX_ACTIONS} row actions, got {}",
+        actions.len()
+    );
+    let mut widths = [0.0_f32; MAX_ACTIONS];
+    if actions.is_empty() {
+        return (widths, 0.0);
+    }
+    let mut rail = CELL_PAD_X;
+    for (idx, act) in actions.iter().enumerate() {
+        let w = if act.width.is_finite() && act.width > 0.0 {
+            if !act.label.is_empty() {
+                let _ = cx.text_within(act.label, text, act.width);
+            }
+            act.width
+        } else {
+            let label_w = if act.label.is_empty() {
+                0.0
+            } else {
+                cx.text_within(act.label, text, f32::INFINITY).size.width
+            };
+            (label_w + 2.0 * ACT_PAD_X).max(16.0)
+        };
+        widths[idx] = w;
+        if idx > 0 {
+            let same_group = act.group.is_some() && act.group == actions[idx - 1].group;
+            if !same_group {
+                rail += ACT_GAP;
+            }
+        }
+        rail += w;
+    }
+    rail += CELL_PAD_X;
+    (widths, rail)
+}
+
+/// Select the bitmask of columns from `cols` that fit inside `max_width`
+/// alongside `actions`, dropping the lowest retention priority (highest
+/// `Col::priority`, rightmost on ties) first.
+///
+/// Always retains at least one column when `cols` is non-empty.
+pub(crate) fn select_col_mask(
+    cx: &mut MeasureCx<'_>,
+    cols: &[Col],
+    actions: &[RowAction],
+    figures: StyleId,
+    text: StyleId,
+    max_width: f32,
+) -> u32 {
+    assert!(
+        cols.len() <= MAX_COLS,
+        "kui-table supports at most {MAX_COLS} columns, got {}",
+        cols.len()
+    );
+    let full = all_cols_mask(cols.len());
+    if cols.len() <= 1 || !max_width.is_finite() {
+        return full;
+    }
+
+    let (_, rail_w) = measure_action_widths(cx, actions, text);
+    let mut col_w = [0.0_f32; MAX_COLS];
+    let mut total = rail_w;
+    for (idx, col) in cols.iter().enumerate() {
+        let inner = if col.chars == 0 {
+            0.0
+        } else {
+            let tpl = cx.numeric(slot_zeros(col.chars), figures).size.width;
+            let mark = cx.numeric(mark_num(col.chars), figures).size.width;
+            tpl.max(mark)
+        };
+        let outer = inner + 2.0 * CELL_PAD_X;
+        col_w[idx] = outer;
+        total += outer;
+    }
+
+    let mut mask = full;
+    let mut visible = cols.len();
+    while total > max_width && visible > 1 {
+        // Pick the visible column with the highest `priority` (lowest retention),
+        // breaking ties rightmost-first so trailing columns drop cleanly.
+        let mut drop_idx: Option<usize> = None;
+        for (idx, col) in cols.iter().enumerate() {
+            if (mask & (1_u32 << idx)) == 0 {
+                continue;
+            }
+            let better = match drop_idx {
+                None => true,
+                Some(best) => col.priority >= cols[best].priority,
+            };
+            if better {
+                drop_idx = Some(idx);
+            }
+        }
+        let Some(idx) = drop_idx else {
+            break;
+        };
+        mask &= !(1_u32 << idx);
+        total -= col_w[idx];
+        visible -= 1;
+    }
+    mask
+}
+
+/// Compute fixed column tracks for active columns in `col_mask` and trailing
+/// `actions` in `Measure`, pre-shaping each track's overflow mark.
+///
+/// When `row_width` is finite and wider than the natural content width, the
+/// trailing action rail aligns flush to the row's right edge (`row_width -
+/// CELL_PAD_X`).
 ///
 /// `fit` names the height each style is drawn in, for the debug check: see
 /// [`LineFit`].
 ///
 /// # Panics
 ///
-/// Panics if `cols.len() > MAX_COLS`, or in debug builds if a style's line
-/// height exceeds its non-zero height in `fit`.
-pub(crate) fn compute_tracks(
+/// Panics if `cols.len() > MAX_COLS`, `actions.len() > MAX_ACTIONS`, or in
+/// debug builds if a style's line height exceeds its non-zero height in
+/// `fit`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "measure helper computing inline columns + action tracks in one pass"
+)]
+pub(crate) fn compute_tracks_masked(
     cx: &mut MeasureCx<'_>,
     cols: &[Col],
+    col_mask: u32,
+    actions: &[RowAction],
     figures: StyleId,
     text: StyleId,
     fit: LineFit,
+    row_width: f32,
 ) -> TrackCache {
     assert!(
         cols.len() <= MAX_COLS,
@@ -205,38 +440,83 @@ pub(crate) fn compute_tracks(
 
     let mut cache = TrackCache::EMPTY;
     let mut x = 0.0_f32;
+    let mut out_len = 0_usize;
     for (idx, col) in cols.iter().enumerate() {
-        let template_w = if col.chars == 0 {
+        if (col_mask & (1_u32 << idx)) == 0 {
+            continue;
+        }
+        let inner_w = if col.chars == 0 {
             0.0
         } else {
             let tpl = cx.numeric(slot_zeros(col.chars), figures).size.width;
             let mark = cx.numeric(mark_num(col.chars), figures).size.width;
             tpl.max(mark)
         };
-        let inner_w = template_w;
-        let anchor_x = x + CELL_PAD_X + col.align.to_factor() * inner_w;
-        cache.tracks[idx] = ColTrack {
+        let x0 = x;
+        let x1 = x + inner_w + 2.0 * CELL_PAD_X;
+        let anchor_x = x0 + CELL_PAD_X + col.align.to_factor() * inner_w;
+        #[expect(clippy::cast_possible_truncation, reason = "idx < MAX_COLS (32)")]
+        let col_idx = idx as u8;
+        cache.tracks[out_len] = ColTrack {
             id: col.id,
+            col_idx,
+            x0,
+            x1,
             anchor_x,
             inner_w,
             chars: col.chars,
             align: col.align,
         };
-        x += inner_w + 2.0 * CELL_PAD_X;
+        out_len += 1;
+        x = x1;
     }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "cols.len() <= MAX_COLS (32)"
-    )]
+    #[expect(clippy::cast_possible_truncation, reason = "out_len <= MAX_COLS (32)")]
     {
-        cache.len = cols.len() as u8;
+        cache.len = out_len as u8;
     }
-    cache.total_width = x;
+
+    let (act_widths, rail_w) = measure_action_widths(cx, actions, text);
+    let natural_total = x + rail_w;
+    if !actions.is_empty() {
+        let target_w = if row_width.is_finite() {
+            row_width.max(natural_total)
+        } else {
+            natural_total
+        };
+        let mut ax = target_w - rail_w + CELL_PAD_X;
+        for (idx, act) in actions.iter().enumerate() {
+            if idx > 0 {
+                let same_group = act.group.is_some() && act.group == actions[idx - 1].group;
+                if !same_group {
+                    ax += ACT_GAP;
+                }
+            }
+            let w = act_widths[idx];
+            cache.actions[idx] = ActionTrack {
+                id: act.id,
+                x0: ax,
+                x1: ax + w,
+                label: act.label,
+                finish: act.finish,
+                group: act.group,
+            };
+            ax += w;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "actions.len() <= MAX_ACTIONS (8)"
+        )]
+        {
+            cache.actions_len = actions.len() as u8;
+        }
+    }
+    cache.total_width = natural_total;
     cache
 }
 
 /// Pre-shape [`DASH`] and every static word in `words` at each distinct column
-/// width so steady ticks hit the window's shape cache with zero allocations.
+/// width, plus static action labels, so steady ticks hit the window's shape
+/// cache with zero allocations.
 pub(crate) fn preshape_words(
     cx: &mut MeasureCx<'_>,
     tracks: &TrackCache,
@@ -259,6 +539,11 @@ pub(crate) fn preshape_words(
                     let _ = cx.text_within(word, text, w);
                 }
             }
+        }
+    }
+    for act in tracks.actions_slice() {
+        if !act.label.is_empty() {
+            let _ = cx.text_within(act.label, text, act.width());
         }
     }
 }

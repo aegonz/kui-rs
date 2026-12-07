@@ -1,0 +1,1969 @@
+//! Integration tests for `kui-table` MT-13 (MT-D3 §6 MT-13 tests 1–7, 9–10,
+//! plus `ScrollState` reads/writers and zero-area paint guards).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kui_app::Viewport;
+use kui_app::testing::{Env, Harness};
+use kui_core::cells::Local;
+use kui_core::input::{
+    Button as PointerButton, Input, Modifiers, Pending, Point, Stamp, WheelPhase,
+};
+use kui_core::layout::{Align, Axis, Size, SizedBox};
+use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::numeric::{Fixed, Num};
+use kui_core::phase::{
+    Action, ActionCx, BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PROPS, PaintCx,
+    Phases, Rd, StateId, TextConfig, lane,
+};
+use kui_core::time::FrameInstant;
+use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, QuadRec};
+use kui_table::{
+    By, Cell, Col, Cursor, HoverBody, Level, Picked, RowAct, RowAction, RowHit, RowInk, RowKey,
+    RowsBody, Slot, SlotRowBody, Source, Table, TableAction, TableBody, TableHeadBody, TableState,
+    Tone,
+};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
+use kui_widgets::feel::{
+    CornerRadii, Corners, Fill, Finish, Layer, Layout, MOTIONS, Part, PartDraw, Position, Press,
+    Recipe, State as WidgetState, StateLook, Transition, paint_part,
+};
+use kui_widgets::theme::{ALL as ALL_TOKENS, CHROME_TOKENS, Srgb};
+use kui_widgets::{
+    Component, Feel, InlineText, Label, LabelBody, Scheme, ScrollAxes, ScrollState, Spacer, Theme,
+    Token, Ui, Widget, WidgetProps,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Product {
+    low: i64,
+    high: i64,
+    amount: i64,
+    level: Level,
+    alert_until: Option<FrameInstant>,
+    dash_only: bool,
+}
+
+impl Product {
+    const fn new(low: i64) -> Self {
+        Self {
+            low,
+            high: low + 10,
+            amount: 100,
+            level: Level::Live,
+            alert_until: None,
+            dash_only: false,
+        }
+    }
+}
+
+kui_core::state! {
+    struct Shelf {
+        table: TableState,
+        rows: Box<[Local<Product>]>,
+        picks: Local<Vec<Picked>>,
+        hits: Local<Vec<RowHit>>,
+        acts: Local<Vec<RowAct>>,
+    }
+}
+
+#[inline(never)]
+fn shelf_row(s: &Shelf, key: RowKey) -> &Local<Product> {
+    s.rows
+        .get(key as usize)
+        .unwrap_or_else(|| &s.rows[s.rows.len() - 1])
+}
+
+#[inline(never)]
+fn shelf_cell(row: &Product, col: u8) -> Cell {
+    if row.dash_only {
+        return Cell::Dash;
+    }
+    match col {
+        0 => Cell::Num(Num::scaled(Fixed::new(row.low, 2)), Tone::Plain),
+        1 => Cell::Num(Num::scaled(Fixed::new(row.high, 2)), Tone::Positive),
+        2 => Cell::Num(Num::int(row.amount), Tone::Muted),
+        3 => Cell::Text(InlineText::from_str_truncating("WAIT"), Tone::Warning),
+        4 => Cell::Num(Num::int(row.low % 100), Tone::Accent),
+        _ => Cell::Empty,
+    }
+}
+
+#[inline(never)]
+fn shelf_ink(_rd: &Rd<'_, lane::Paint>, _s: &Shelf, row: &Product) -> RowInk {
+    RowInk {
+        level: row.level,
+        alert_until: row.alert_until,
+    }
+}
+
+fn on_pick(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), picked: Picked) {
+    cx.update(st, |s, marks| {
+        s.picks.edit(marks, |v| v.push(picked));
+    });
+}
+
+fn on_activate(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), hit: RowHit) {
+    cx.update(st, |s, marks| {
+        s.hits.edit(marks, |v| v.push(hit));
+    });
+}
+
+fn on_action(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), act: RowAct) {
+    cx.update(st, |s, marks| {
+        s.acts.edit(marks, |v| v.push(act));
+    });
+}
+
+static BASE_COLS: [Col; 3] = [
+    Col {
+        id: 0,
+        title: "LOW",
+        chars: 6,
+        align: Align::Max,
+        priority: 0,
+    },
+    Col {
+        id: 1,
+        title: "TOP",
+        chars: 6,
+        align: Align::Max,
+        priority: 1,
+    },
+    Col {
+        id: 2,
+        title: "AMT",
+        chars: 5,
+        align: Align::Max,
+        priority: 2,
+    },
+];
+
+static TIER_COLS: [Col; 5] = [
+    Col {
+        id: 0,
+        title: "TAG",
+        chars: 6,
+        align: Align::Min,
+        priority: 0,
+    },
+    Col {
+        id: 1,
+        title: "P3",
+        chars: 6,
+        align: Align::Max,
+        priority: 3,
+    },
+    Col {
+        id: 2,
+        title: "P1",
+        chars: 6,
+        align: Align::Max,
+        priority: 1,
+    },
+    Col {
+        id: 3,
+        title: "P4",
+        chars: 6,
+        align: Align::Max,
+        priority: 4,
+    },
+    Col {
+        id: 4,
+        title: "P2",
+        chars: 6,
+        align: Align::Max,
+        priority: 2,
+    },
+];
+
+static ACTIONS: [RowAction; 3] = [
+    RowAction::new(10, "DEL")
+        .width(36.0)
+        .finish(Finish::Negative),
+    RowAction::new(20, "A")
+        .width(24.0)
+        .finish(Finish::Positive)
+        .group(1),
+    RowAction::new(21, "D")
+        .width(24.0)
+        .finish(Finish::Warning)
+        .group(1),
+];
+
+struct Styles {
+    fonts: Arc<FontLibrary>,
+    declared: DeclaredStyles,
+    figures: StyleId,
+    text: StyleId,
+}
+
+fn make_styles() -> Styles {
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let base = TextStyle::default().font_size(12.0).line_height(1.25);
+    let mut declared = DeclaredStyles::new();
+    let figures = declared.declare(&base.numeric().single_line());
+    let text = declared.declare(&base.single_line().overflow(TextOverflow::Ellipsis));
+    Styles {
+        fonts,
+        declared,
+        figures,
+        text,
+    }
+}
+
+fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let landed = {
+            let engine = phases.text_mut().expect("text engine");
+            engine.drain_numeric();
+            engine.numeric(figures).is_some()
+        };
+        if landed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "NumericFace table did not land");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn nodes_of<B: Body>(phases: &Phases) -> Vec<NodeId> {
+    let nodes = phases.nodes();
+    let mut found = Vec::new();
+    let mut stack = vec![phases.root()];
+    while let Some(node) = stack.pop() {
+        if phases.body::<B>(node).is_some() {
+            found.push(node);
+        }
+        if let Some(children) = nodes.children(node) {
+            let kids: Vec<NodeId> = children.iter().collect();
+            stack.extend(kids.into_iter().rev());
+        }
+    }
+    found
+}
+
+fn segment_quads(delta: &FrameDelta, node: NodeId) -> Vec<QuadRec> {
+    let Some(write) = delta
+        .segments()
+        .iter()
+        .find(|w| w.id.index() == node.index())
+    else {
+        return Vec::new();
+    };
+    delta
+        .runs_of(write)
+        .iter()
+        .filter_map(|run| delta.run_records::<QuadRec>(run))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+fn segment_glyphs(delta: &FrameDelta, node: NodeId) -> Vec<GlyphRec> {
+    let Some(write) = delta
+        .segments()
+        .iter()
+        .find(|w| w.id.index() == node.index())
+    else {
+        return Vec::new();
+    };
+    delta
+        .runs_of(write)
+        .iter()
+        .filter_map(|run| delta.run_records::<GlyphRec>(run))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+#[derive(PartialEq)]
+struct InteractiveScreen<P, A, RA> {
+    source: Source<Shelf, Product>,
+    cols: &'static [Col],
+    actions: &'static [RowAction],
+    empty: &'static str,
+    figures: StyleId,
+    text: StyleId,
+    alerts: bool,
+    head_height: Option<f32>,
+    on_pick: P,
+    on_activate: A,
+    on_action: RA,
+}
+
+impl<P, A, RA> Component for InteractiveScreen<P, A, RA>
+where
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
+    fn view(&self, ui: &mut Ui<'_>) {
+        let mut t = Table::new(self.cols, self.source, shelf_cell, shelf_ink)
+            .row_actions(self.actions)
+            .empty(self.empty)
+            .styles(self.figures, self.text)
+            .alerts(self.alerts)
+            .on_pick(self.on_pick)
+            .on_activate(self.on_activate)
+            .on_action(self.on_action);
+        if let Some(h) = self.head_height {
+            t = t.head_height(h);
+        }
+        ui.add(t);
+    }
+}
+
+fn mount_interactive(
+    total_keys: usize,
+    slots: u16,
+    initial: impl IntoIterator<Item = Slot>,
+    viewport: (u32, u32),
+    theme: &Theme,
+    actions: &'static [RowAction],
+) -> (Phases, StateId<Shelf>, StyleId, StyleId, FrameDelta) {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 2_500,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(viewport.0, viewport.1, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = theme.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, slots, 20.0),
+            rows: (0..total_keys as i64)
+                .map(|i| cx.local(Product::new(1_000 + i * 5)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            acts: cx.local(Vec::new()),
+        });
+        let init: Vec<Slot> = initial.into_iter().collect();
+        let total = init.len().max(total_keys) as u32;
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, init, total);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(InteractiveScreen {
+        source,
+        cols: &BASE_COLS,
+        actions,
+        empty: "",
+        figures: styles.figures,
+        text: styles.text,
+        alerts: false,
+        head_height: None,
+        on_pick: Action::new(st, (), on_pick),
+        on_activate: Action::new(st, (), on_activate),
+        on_action: Action::new(st, (), on_action),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    (phases, st, styles.figures, styles.text, delta)
+}
+
+fn send_click(phases: &mut Phases, at: Point, down_at: Instant, up_at: Instant) {
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at,
+        stamp: Stamp::at(down_at),
+    });
+    pending.push(Input::Down {
+        button: PointerButton::Primary,
+        at,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(down_at),
+    });
+    phases.dispatch(&mut pending, down_at);
+    pending.push(Input::Up {
+        button: PointerButton::Primary,
+        at,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(up_at),
+    });
+    phases.dispatch(&mut pending, up_at);
+}
+
+/// MT-13 test 1: micro key hit by x-range fires `RowAct`, elsewhere double
+/// click fires `RowHit`, both carry the down's `Stamp`, and a `Blank` row
+/// still selects on down while firing neither `RowAct` nor `RowHit`.
+#[test]
+fn row_actions_and_row_hit_carry_down_stamp_and_blank_fires_neither() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        10,
+        6,
+        (0..6_u32).map(Slot::row),
+        (400, 200),
+        &kui_widgets::probe::THEME,
+        &ACTIONS,
+    );
+    // Mark key 3 as Level::Blank and repaint once so its on-glass level is Blank.
+    phases.lease().update(st, |s, marks| {
+        s.rows[3].edit(marks, |r| r.level = Level::Blank);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    // At width = 400: rail_w = 6 + 36 + 4 + 24 + 24 + 6 = 100.
+    // Action 10 ("DEL"): [306, 342], Action 20 ("A"): [346, 370], Action 21 ("D"): [370, 394].
+    let t0 = Instant::now();
+    let cxl_down = t0 + Duration::from_millis(10);
+    let cxl_up = t0 + Duration::from_millis(45);
+    // Row 1 sits at y = head 20 + 1*20 = 40..60 (center y = 50).
+    send_click(&mut phases, Point::new(324.0, 50.0), cxl_down, cxl_up);
+
+    let grp_down = t0 + Duration::from_millis(100);
+    let grp_up = t0 + Duration::from_millis(130);
+    send_click(&mut phases, Point::new(382.0, 50.0), grp_down, grp_up);
+
+    // Double click row 2 body (col 0 at x = 20, y = head 20 + 2*20 + 10 = 70).
+    let d1_down = t0 + Duration::from_millis(200);
+    let d1_up = t0 + Duration::from_millis(220);
+    let d2_down = t0 + Duration::from_millis(260);
+    let d2_up = t0 + Duration::from_millis(295);
+    send_click(&mut phases, Point::new(20.0, 70.0), d1_down, d1_up);
+    send_click(&mut phases, Point::new(20.0, 70.0), d2_down, d2_up);
+
+    // Blank row 3 (y = head 20 + 3*20 + 10 = 90): click micro key AND double-click body.
+    let b1 = t0 + Duration::from_millis(400);
+    send_click(
+        &mut phases,
+        Point::new(324.0, 90.0),
+        b1,
+        b1 + Duration::from_millis(15),
+    );
+    let b2 = t0 + Duration::from_millis(500);
+    send_click(
+        &mut phases,
+        Point::new(20.0, 90.0),
+        b2,
+        b2 + Duration::from_millis(10),
+    );
+    send_click(
+        &mut phases,
+        Point::new(20.0, 90.0),
+        b2 + Duration::from_millis(40),
+        b2 + Duration::from_millis(60),
+    );
+
+    let lease = phases.lease();
+    let shelf = lease.state(st).expect("shelf");
+    let acts = shelf.acts.get(&lease);
+    assert_eq!(
+        acts.as_slice(),
+        &[
+            RowAct {
+                key: 1,
+                action: 10,
+                stamp: Stamp::at(cxl_down),
+            },
+            RowAct {
+                key: 1,
+                action: 21,
+                stamp: Stamp::at(grp_down),
+            },
+        ],
+        "micro keys must fire RowAct with exact down stamp and Blank row must fire nothing"
+    );
+    let hits = shelf.hits.get(&lease);
+    assert_eq!(
+        hits.as_slice(),
+        &[RowHit {
+            key: 2,
+            band: 0,
+            col: 0,
+            stamp: Stamp::at(d2_down),
+        }],
+        "double click on live row body must fire RowHit with down stamp and Blank row must fire nothing"
+    );
+    // Blank row down STILL selected key 3 and fired on_pick.
+    assert_eq!(
+        shelf.table.cursor(&lease),
+        Cursor {
+            key: Some(3),
+            band: 0
+        }
+    );
+    assert_eq!(
+        shelf.picks.get(&lease).last().copied(),
+        Some(Picked {
+            cursor: Cursor {
+                key: Some(3),
+                band: 0
+            },
+            by: By::Pointer,
+        })
+    );
+}
+
+/// MT-13 test 2: a press binds to its key across `set_rows` replacement,
+/// reorder between clicks, and insert above (for both row body and micro key).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn press_binds_to_key_across_set_rows_reorder_and_insert_above() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        20,
+        10,
+        (0..6_u32).map(Slot::row),
+        (400, 200),
+        &kui_widgets::probe::THEME,
+        &ACTIONS,
+    );
+    let t0 = Instant::now();
+
+    // (a) Press on key 0's micro key (slot 0, y = 30), then `set_rows` swaps key 5 into slot 0 before release.
+    let mut pending = Pending::new();
+    let act_pt = Point::new(324.0, 30.0);
+    pending.push(Input::Move {
+        at: act_pt,
+        stamp: Stamp::at(t0),
+    });
+    pending.push(Input::Down {
+        button: PointerButton::Primary,
+        at: act_pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(t0),
+    });
+    phases.dispatch(&mut pending, t0);
+    phases.lease().update(st, |s, marks| {
+        s.table
+            .set_rows(marks, [5, 1, 2, 3, 4, 0].map(Slot::row), 6);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    pending.push(Input::Up {
+        button: PointerButton::Primary,
+        at: act_pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(t0 + Duration::from_millis(20)),
+    });
+    phases.dispatch(&mut pending, t0 + Duration::from_millis(20));
+
+    {
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert!(
+            shelf.acts.get(&lease).is_empty(),
+            "micro key must not fire when set_rows replaced key in slot before release"
+        );
+        assert_eq!(
+            shelf.table.cursor(&lease).key,
+            Some(0),
+            "selection made at down (key 0) must remain selected"
+        );
+    }
+
+    // (b) Reorder between two clicks on slot 0 (first click key 5, then key 1 moves into slot 0, second click):
+    // must count as first click and activate NOTHING.
+    let body_pt = Point::new(20.0, 30.0);
+    let t1 = t0 + Duration::from_millis(100);
+    send_click(&mut phases, body_pt, t1, t1 + Duration::from_millis(10));
+    phases.lease().update(st, |s, marks| {
+        s.table
+            .set_rows(marks, [1, 5, 2, 3, 4, 0].map(Slot::row), 6);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    send_click(
+        &mut phases,
+        body_pt,
+        t1 + Duration::from_millis(40),
+        t1 + Duration::from_millis(60),
+    );
+    {
+        let lease = phases.lease();
+        assert!(
+            lease.state(st).expect("shelf").hits.get(&lease).is_empty(),
+            "reorder between two clicks must activate nothing"
+        );
+    }
+
+    // (c) Press on key 1 (micro key in slot 0), insert 3 rows above (10, 11, 12), release:
+    // nothing fires and key 1 stays selected.
+    let t2 = t0 + Duration::from_millis(800);
+    pending.push(Input::Move {
+        at: act_pt,
+        stamp: Stamp::at(t2),
+    });
+    pending.push(Input::Down {
+        button: PointerButton::Primary,
+        at: act_pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(t2),
+    });
+    phases.dispatch(&mut pending, t2);
+    phases.lease().update(st, |s, marks| {
+        s.table
+            .set_rows(marks, [10, 11, 12, 1, 5, 2, 3, 4, 0].map(Slot::row), 9);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    phases.rehover(t2 + Duration::from_millis(10));
+    pending.push(Input::Up {
+        button: PointerButton::Primary,
+        at: act_pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(t2 + Duration::from_millis(20)),
+    });
+    phases.dispatch(&mut pending, t2 + Duration::from_millis(20));
+
+    let lease = phases.lease();
+    let shelf = lease.state(st).expect("shelf");
+    assert!(
+        shelf.acts.get(&lease).is_empty(),
+        "insert above between down and up must fire no RowAct"
+    );
+    assert!(
+        shelf.hits.get(&lease).is_empty(),
+        "insert above between down and up must fire no RowHit"
+    );
+    assert_eq!(
+        shelf.table.cursor(&lease).key,
+        Some(1),
+        "key 1 selected at down must remain selected after insert above"
+    );
+}
+
+/// MT-13 test 3: pointer-stable insert anchor keeps the anchor row at its
+/// screen position when scrolled or when the pointer is over the rows, while
+/// letting a new top row appear at offset 0 when the pointer is elsewhere.
+#[test]
+fn pointer_stable_insert_anchor_scrolled_and_at_offset_zero() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        40,
+        30,
+        (10..30_u32).map(Slot::row),
+        (400, 120), // head 20 + scroll viewport 100 (5 visible rows)
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    let now = Instant::now();
+
+    // (a) At offset 0 with pointer over Head (NOT over rows): insert key 9 at slot 0.
+    // Offset must stay 0 and new top row (key 9) shows.
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at: Point::new(50.0, 10.0),
+        stamp: Stamp::at(now),
+    });
+    phases.dispatch(&mut pending, now);
+    let before = phases.visits();
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, (9..30_u32).map(Slot::row), 21);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(phases.visits().since(before).lane(BUILD), 0);
+    // Verify exact scroll offset through hit test on slot 0 (y = head 20 + 10 = 30).
+    let slots = nodes_of::<
+        SlotRowBody<
+            Shelf,
+            Product,
+            Action<Shelf, (), Picked>,
+            Action<Shelf, (), RowHit>,
+            Action<Shelf, (), RowAct>,
+        >,
+    >(&phases);
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[0]),
+        "at offset 0 with pointer over head, slot 0 (new key 9) must sit at top of viewport"
+    );
+
+    // (b) At offset 0 with pointer OVER rows (slot 1 at y = 50, showing key 10):
+    // insert 2 rows (7, 8) at slot 0 -> anchor holds! Offset grows by 2*20 = 40,
+    // so screen y = 30 now hits slot 2 (which STILL shows key 9) and y = 50 hits slot 3 (key 10)!
+    pending.push(Input::Move {
+        at: Point::new(50.0, 50.0),
+        stamp: Stamp::at(now + Duration::from_millis(10)),
+    });
+    phases.dispatch(&mut pending, now + Duration::from_millis(10));
+    let before = phases.visits();
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, (7..30_u32).map(Slot::row), 23);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(phases.visits().since(before).lane(BUILD), 0);
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[2]),
+        "with pointer over rows at offset 0, inserting 2 rows above must shift offset by 40 pt"
+    );
+    assert_eq!(
+        phases.hit(Point::new(50.0, 50.0)),
+        Some(slots[3]),
+        "row under pointer (key 10, now slot 3) must remain pinned under pointer"
+    );
+
+    // (c) Pointer moved back to Head, ALREADY scrolled at y = 40: insert 3 rows (4, 5, 6) above.
+    // Offset must grow by 3*20 = 60 (40 -> 100), so y = 30 now hits slot 5 (still key 9) with 0 Build!
+    pending.push(Input::Move {
+        at: Point::new(50.0, 10.0),
+        stamp: Stamp::at(now + Duration::from_millis(20)),
+    });
+    phases.dispatch(&mut pending, now + Duration::from_millis(20));
+    let before = phases.visits();
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, (4..30_u32).map(Slot::row), 26);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(phases.visits().since(before).lane(BUILD), 0);
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[5]),
+        "scrolled down, inserting 3 rows above must grow offset by 60 pt (slot 2 -> slot 5)"
+    );
+}
+
+/// MT-13 test 4: width sweep hides the lowest retention priorities first
+/// (priority 4, 3, 2, 1; priority 0 kept), a tier crossing runs 1 Build of
+/// `Table`, a resize inside a tier runs 0 Builds, and every child fits inside
+/// its parent with 0 overflows at every tier.
+#[test]
+fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(600, 200, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 6, 20.0),
+            rows: (0..6_i64)
+                .map(|i| cx.local(Product::new(1_000 + i)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            acts: cx.local(Vec::new()),
+        });
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 6);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(InteractiveScreen {
+        source,
+        cols: &TIER_COLS,
+        actions: &[],
+        empty: "",
+        figures: styles.figures,
+        text: styles.text,
+        alerts: false,
+        head_height: None,
+        on_pick: (),
+        on_activate: (),
+        on_action: (),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let table_node = nodes_of::<TableBody<Shelf, Product>>(&phases)[0];
+    let head_node = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
+
+    // Check child rects never overflow parent at any width.
+    let assert_no_overflow = |phases: &Phases, w: u32| {
+        let tr = phases.rect(table_node).expect("table rect");
+        let hr = phases.rect(head_node).expect("head rect");
+        assert!(
+            tr[2] <= w as f32 + 0.01 && hr[2] <= tr[2] + 0.01 && hr[0] >= 0.0 && hr[1] >= 0.0,
+            "overflow at width {w}: table={tr:?} head={hr:?}"
+        );
+    };
+
+    // Full width (600 pt): all 5 columns active (mask = 0b1_1111).
+    let mut prev_mask = phases
+        .body::<TableBody<Shelf, Product>>(table_node)
+        .expect("table")
+        .active_cols_mask();
+    assert_eq!(prev_mask, 0b1_1111, "all 5 columns must fit at 600 pt");
+    assert_no_overflow(&phases, 600);
+
+    // Resize inside the widest tier (600 -> 580): 0 Builds!
+    let before = phases.visits();
+    phases.set_viewport(580, 200, 1.0);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        phases.visits().since(before).lane(BUILD),
+        0,
+        "resize inside a tier must run 0 Builds"
+    );
+    assert_no_overflow(&phases, 580);
+
+    // Sweep width down from 560 to 60 in 10 pt steps and record every dropped bit.
+    let mut dropped_order: Vec<usize> = Vec::new();
+    for w in (60..=560_u32).rev().step_by(10) {
+        let before = phases.visits();
+        phases.set_viewport(w, 200, 1.0);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+        let mask = phases
+            .body::<TableBody<Shelf, Product>>(table_node)
+            .expect("table")
+            .active_cols_mask();
+        assert_no_overflow(&phases, w);
+        if mask == prev_mask {
+            assert_eq!(
+                v.lane(BUILD),
+                0,
+                "width {w} stayed in tier {mask:#b}: expected 0 Builds"
+            );
+        } else {
+            // Tier crossing: Table builds once (plus Rows rebuilds its children for the new col_mask).
+            assert!(
+                v.lane(BUILD) >= 1,
+                "tier crossing at width {w} ({prev_mask:#b} -> {mask:#b}) must rebuild"
+            );
+            let diff = prev_mask & !mask;
+            for bit in 0..5 {
+                if (diff & (1 << bit)) != 0 {
+                    dropped_order.push(bit);
+                }
+            }
+            prev_mask = mask;
+        }
+    }
+    // TIER_COLS priorities: idx 0 -> p0, idx 1 -> p3, idx 2 -> p1, idx 3 -> p4, idx 4 -> p2.
+    // Must drop idx 3 (p4), idx 1 (p3), idx 4 (p2), idx 2 (p1), retaining idx 0 (p0)!
+    assert_eq!(
+        dropped_order,
+        vec![3, 1, 4, 2],
+        "columns must drop strictly in descending priority order (p4, p3, p2, p1)"
+    );
+    assert_eq!(
+        prev_mask, 0b0_0001,
+        "highest-priority col 0 must stay visible"
+    );
+}
+
+/// MT-13 test 5: count 0 shows the empty line, loading rows show `Dash` in
+/// `MutedDim`, and `total = 1,100` over `1,024` slots paints `"+76 more"`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn empty_loading_and_row_cap_more_footer() {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 2_048,
+        rows: 64,
+        text: Some(TextConfig::new(
+            Arc::clone(&styles.fonts),
+            styles.declared.clone(),
+        )),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 200, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| {
+            let mut loading = Product::new(0);
+            loading.dash_only = true;
+            Shelf {
+                table: TableState::new(cx, 1_024, 20.0),
+                rows: Box::new([cx.local(loading), cx.local(Product::new(1_000))]),
+                picks: cx.local(Vec::new()),
+                hits: cx.local(Vec::new()),
+                acts: cx.local(Vec::new()),
+            }
+        });
+        (themes, st)
+    };
+    let look = themes.look();
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(InteractiveScreen {
+        source,
+        cols: &BASE_COLS,
+        actions: &[],
+        empty: "No items",
+        figures: styles.figures,
+        text: styles.text,
+        alerts: false,
+        head_height: None,
+        on_pick: (),
+        on_activate: (),
+        on_action: (),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.replay(&mut delta);
+
+    let rows_node = nodes_of::<RowsBody<Shelf, Product>>(&phases)[0];
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+    assert_eq!(slots.len(), 1_024);
+
+    // 1. Count == 0 shows "No items" in Muted ink.
+    let empty_glyphs = segment_glyphs(&delta, rows_node);
+    assert!(
+        !empty_glyphs.is_empty(),
+        "empty table must paint empty line"
+    );
+    assert!(
+        empty_glyphs
+            .iter()
+            .all(|g| g.color() == look.paint(Token::Muted).word()),
+        "empty line must paint in Token::Muted"
+    );
+
+    // 2. Loading row (Cell::Dash) paints "—" in MutedDim.
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, [Slot::row(0)], 1);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    phases.replay(&mut delta);
+    let dash_glyphs = segment_glyphs(&delta, slots[0]);
+    assert_eq!(
+        dash_glyphs.len(),
+        3,
+        "3 dash columns must emit 3 em-dash glyphs"
+    );
+    assert!(
+        dash_glyphs
+            .iter()
+            .all(|g| g.color() == look.paint(Token::MutedDim).word()),
+        "loading row dashes must paint in Token::MutedDim"
+    );
+
+    // 3. Total 1,100 over 1,024 slots -> more == 76, Rows paints "+76 more" byte-exact!
+    phases.lease().update(st, |s, marks| {
+        s.table
+            .set_rows(marks, (0..1_024_u32).map(Slot::row), 1_100);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    phases.replay(&mut delta);
+    {
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert_eq!(shelf.table.count(&lease), 1_024);
+        assert_eq!(shelf.table.more(&lease), 76);
+    }
+    let more_glyphs = segment_glyphs(&delta, rows_node);
+
+    // Reference "+76 more" label in Token::Muted.
+    let mut ref_u = Phases::unrooted(
+        Config {
+            nodes: 32,
+            rows: 16,
+            text: Some(TextConfig::new(styles.fonts, styles.declared)),
+            ..Config::default()
+        },
+        || {},
+        |_| {},
+    );
+    ref_u.set_viewport(400, 100, 1.0);
+    let ref_themes = kui_widgets::probe::THEME.install(&mut ref_u.lease());
+    #[derive(PartialEq)]
+    struct RefLabel(StyleId);
+    impl Component for RefLabel {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.add(Label::text("+76 more", self.0).ink(Token::Muted));
+        }
+    }
+    let mut ref_p = ref_u.root(ref_themes.root(RefLabel(styles.text)));
+    let mut ref_d = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    ref_p.frame(true, &mut ref_d);
+    let ref_lbl = nodes_of::<LabelBody>(&ref_p)[0];
+    let want_glyphs = segment_glyphs(&ref_d, ref_lbl);
+    assert_eq!(more_glyphs.len(), want_glyphs.len());
+    let keys_of = |d: &FrameDelta, gs: &[GlyphRec]| -> Vec<[u32; 4]> {
+        gs.iter()
+            .map(|g| {
+                d.slot_assignments()
+                    .iter()
+                    .find(|a| a.slot == g.slot)
+                    .expect("slot assignment")
+                    .key
+                    .words()
+            })
+            .collect()
+    };
+    assert_eq!(
+        keys_of(&delta, &more_glyphs),
+        keys_of(&ref_d, &want_glyphs),
+        "row cap footer must emit exact '+76 more' glyphs"
+    );
+}
+
+/// MT-13 tests 6 & 9:
+/// - (a) Pointer over Head: 0 Paint & 2 Props per steady wheel; 1 Head Paint per 0 crossing.
+/// - (b) Pointer over Rows: wheel + rehover across k rows paints Hover at most k times, 0 SlotRows, 0 B/M/P.
+/// - (c) Moving hover between slots/actions paints Hover once and 0 SlotRows.
+/// - (d) At either end of the table's scroll range, wheel bubbles to an outer Scroll page.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wheel_head_shadow_hover_isolation_and_outer_page_bubbling() {
+    kui_core::state! {
+        struct PageShelf {
+            page_scroll: ScrollState,
+            table: TableState,
+            rows: Box<[Local<Product>]>,
+        }
+    }
+
+    #[inline(never)]
+    fn page_row(s: &PageShelf, key: RowKey) -> &Local<Product> {
+        &s.rows[(key as usize).min(s.rows.len() - 1)]
+    }
+
+    #[inline(never)]
+    fn page_ink(_rd: &Rd<'_, lane::Paint>, _s: &PageShelf, r: &Product) -> RowInk {
+        RowInk {
+            level: r.level,
+            alert_until: None,
+        }
+    }
+
+    #[derive(PartialEq)]
+    struct PagedTableScreen {
+        page_scroll: kui_core::phase::Lens<PageShelf, ScrollState>,
+        source: Source<PageShelf, Product>,
+        figures: StyleId,
+        text: StyleId,
+    }
+
+    impl Component for PagedTableScreen {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.scroll(self.page_scroll).vertical().show(|ui| {
+                ui.column().show(|ui| {
+                    ui.sized(SizedBox::fixed(Size::new(400.0, 120.0)))
+                        .show(|ui| {
+                            ui.add(
+                                Table::new(&BASE_COLS, self.source, shelf_cell, page_ink)
+                                    .row_actions(&ACTIONS)
+                                    .styles(self.figures, self.text),
+                            );
+                        });
+                    // Extra content below the table so the outer page scrolls too.
+                    ui.add(Spacer::height(400.0));
+                });
+            });
+        }
+    }
+
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 200, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| PageShelf {
+            page_scroll: ScrollState::new(cx),
+            table: TableState::new(cx, 12, 20.0),
+            rows: (0..12_i64)
+                .map(|i| cx.local(Product::new(1_000 + i)))
+                .collect(),
+        });
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, (0..12_u32).map(Slot::row), 12);
+        });
+        (themes, st)
+    };
+    let page_lens = PageShelf::page_scroll(st);
+    let source = Source::new(PageShelf::table(st), page_row);
+    let mut phases = unrooted.root(themes.root(PagedTableScreen {
+        page_scroll: page_lens,
+        source,
+        figures: styles.figures,
+        text: styles.text,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let head = nodes_of::<TableHeadBody<PageShelf>>(&phases)[0];
+    let hover = nodes_of::<HoverBody<PageShelf>>(&phases)[0];
+    let slots = nodes_of::<SlotRowBody<PageShelf, Product>>(&phases);
+    let now = Instant::now();
+
+    // (a) Pointer over Head (y = 10):
+    // Table viewport = 100 (120 - head 20), content = 12 * 20 = 240, max_y = 140.
+    let wheel_at = |phases: &mut Phases, at: Point, dy: f32, delta: &mut FrameDelta| {
+        let before = phases.visits();
+        let mut pending = Pending::new();
+        pending.push(Input::Move {
+            at,
+            stamp: Stamp::at(now),
+        });
+        pending.push(Input::Wheel {
+            delta: Point::new(0.0, dy),
+            phase: WheelPhase::None,
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        delta.reset();
+        phases.frame(false, delta);
+        phases.rehover(now);
+        phases.visits().since(before)
+    };
+
+    // Leave 0 over Head: 1 Paint (Head), 2 Props (ScrollPort + ScrollBar), 0 B/M/P.
+    let v = wheel_at(&mut phases, Point::new(50.0, 10.0), -40.0, &mut delta);
+    assert_eq!(
+        (
+            v.lane(BUILD),
+            v.lane(MEASURE),
+            v.lane(PLACE),
+            v.lane(PAINT),
+            v.lane(PROPS)
+        ),
+        (0, 0, 0, 1, 2)
+    );
+    assert_eq!(delta.segments().len(), 1);
+    assert_eq!(delta.segments()[0].id.index(), head.index());
+
+    // Steady wheel over Head (40 -> 80 -> 120): 0 Paint, 2 Props each!
+    for _ in 0..2 {
+        let v = wheel_at(&mut phases, Point::new(50.0, 10.0), -40.0, &mut delta);
+        assert_eq!(
+            (
+                v.lane(BUILD),
+                v.lane(MEASURE),
+                v.lane(PLACE),
+                v.lane(PAINT),
+                v.lane(PROPS)
+            ),
+            (0, 0, 0, 0, 2)
+        );
+    }
+
+    // Reach bottom end (120 -> 140), then one more wheel down bubbles to outer page!
+    let _ = wheel_at(&mut phases, Point::new(50.0, 10.0), -40.0, &mut delta);
+    assert_eq!(ScrollState::get_offset(&phases.lease(), page_lens)[1], 0.0);
+    let _ = wheel_at(&mut phases, Point::new(50.0, 10.0), -30.0, &mut delta);
+    assert_eq!(
+        ScrollState::get_offset(&phases.lease(), page_lens)[1],
+        30.0,
+        "at bottom end of table, wheel must bubble to outer page"
+    );
+
+    // Scroll outer page back to 0 (pointer over Spacer below the table), then
+    // scroll table back to 0 over Head: Head paints ONCE!
+    let _ = wheel_at(&mut phases, Point::new(50.0, 160.0), 30.0, &mut delta);
+    assert_eq!(ScrollState::get_offset(&phases.lease(), page_lens)[1], 0.0);
+    let _ = wheel_at(&mut phases, Point::new(50.0, 10.0), 140.0, &mut delta);
+    assert_eq!(delta.segments().len(), 1);
+    assert_eq!(delta.segments()[0].id.index(), head.index());
+    // Scroll up at offset 0 bubbles to outer page (outer already 0 -> stays 0).
+    let _ = wheel_at(&mut phases, Point::new(50.0, 10.0), 30.0, &mut delta);
+
+    // (c) Hover move across slots and micro keys paints ONLY Hover (0 SlotRows, 0 B/M/P).
+    let mut pending = Pending::new();
+    for pt in [
+        Point::new(50.0, 30.0),  // enter slot 0 body
+        Point::new(324.0, 30.0), // move onto action 10 on slot 0
+        Point::new(358.0, 30.0), // move onto action 20 on slot 0
+        Point::new(50.0, 50.0),  // move onto slot 1 body
+    ] {
+        let before = phases.visits();
+        pending.push(Input::Move {
+            at: pt,
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+        assert_eq!(
+            (
+                v.lane(BUILD),
+                v.lane(MEASURE),
+                v.lane(PLACE),
+                v.lane(PAINT),
+                v.lane(PROPS)
+            ),
+            (0, 0, 0, 1, 0),
+            "hover transition to {pt:?} must paint Hover alone"
+        );
+        assert!(
+            delta
+                .segments()
+                .iter()
+                .all(|s| s.id.index() == hover.index()),
+            "hover transition to {pt:?} must never emit any non-Hover segment"
+        );
+        if pt.x < 100.0 {
+            assert_eq!(
+                delta.segments().len(),
+                1,
+                "moving hover to a new slot ({pt:?}) must emit Hover's updated segment"
+            );
+        }
+    }
+    // Same slot, same non-action area -> 0 Paint!
+    let before = phases.visits();
+    pending.push(Input::Move {
+        at: Point::new(80.0, 50.0),
+        stamp: Stamp::at(now),
+    });
+    phases.dispatch(&mut pending, now);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(phases.visits().since(before).total(), 0);
+
+    // (b) Pointer over Rows (y = 50), scroll down 3 rows (1 row per wheel):
+    // rehover updates Hover without painting ANY SlotRow and with 0 B/M/P!
+    let mut hover_paints = 0_u64;
+    for _ in 0..3 {
+        let before = phases.visits();
+        pending.push(Input::Wheel {
+            delta: Point::new(0.0, -20.0),
+            phase: WheelPhase::None,
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        phases.rehover(now);
+        // Flush the rehover's hover paint on the next frame (as MT-D3 §3.3 says: a frame later).
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+        assert_eq!((v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE)), (0, 0, 0));
+        for seg in delta.segments() {
+            assert!(
+                !slots.iter().any(|s| s.index() == seg.id.index()),
+                "wheel with pointer over rows must never repaint any SlotRow"
+            );
+            if seg.id.index() == hover.index() {
+                hover_paints += 1;
+            }
+        }
+    }
+    assert!(
+        (1..=3).contains(&hover_paints),
+        "scrolling 3 rows under pointer must paint Hover at most 3 times (got {hover_paints})"
+    );
+}
+
+/// MT-13 test 7: opt-in `.alerts(true)` paints translucent `Role::Alert`
+/// (`Token::WarningSoft`), wakes once at `alert_until` (also under Reduce
+/// Motion / `MotionMode::Off`), draws on a selected row, and culls off-view
+/// wakes.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn opt_in_alerts_wake_once_at_deadline_including_reduce_motion_and_selected() {
+    for reduce_motion in [false, true] {
+        let styles = make_styles();
+        let config = Config {
+            nodes: 256,
+            rows: 64,
+            text: Some(TextConfig::new(styles.fonts, styles.declared)),
+            ..Config::default()
+        };
+        let mut st_holder: Option<StateId<Shelf>> = None;
+        let env = Env::PANEL
+            .with_viewport(Viewport {
+                width: 400,
+                height: 120,
+                scale: 1.0,
+            })
+            .with_reduce_motion(reduce_motion);
+        let mut harness = Harness::with_root(env, config, |cx| {
+            let lease = cx.lease();
+            let themes = kui_widgets::probe::THEME.install(lease);
+            let st = lease.insert_state(|cx| Shelf {
+                table: TableState::new(cx, 12, 20.0),
+                rows: (0..20_i64)
+                    .map(|i| cx.local(Product::new(1_000 + i)))
+                    .collect(),
+                picks: cx.local(Vec::new()),
+                hits: cx.local(Vec::new()),
+                acts: cx.local(Vec::new()),
+            });
+            lease.update(st, |s, marks| {
+                s.table.set_rows(marks, (0..12_u32).map(Slot::row), 12);
+                let _ = s.table.select(marks, Some(1), 0);
+            });
+            st_holder = Some(st);
+            let source = Source::new(Shelf::table(st), shelf_row);
+            themes.root(InteractiveScreen {
+                source,
+                cols: &BASE_COLS,
+                actions: &[],
+                empty: "",
+                figures: styles.figures,
+                text: styles.text,
+                alerts: true,
+                head_height: None,
+                on_pick: (),
+                on_activate: (),
+                on_action: (),
+            })
+        });
+        let st = st_holder.expect("shelf");
+        let _ = harness.steps(8);
+
+        // Set alert_until = now + 300 ms on selected visible row 1.
+        let deadline = FrameInstant::from_input(harness.now() + Duration::from_millis(300));
+        harness.edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.rows[1].edit(marks, |r| r.alert_until = Some(deadline));
+            });
+        });
+        let on_step = harness.step();
+        assert_eq!(
+            on_step.frames, 1,
+            "alert on must produce 1 frame (rm={reduce_motion})"
+        );
+        assert_eq!(on_step.visits.lane(PAINT), 1, "only alerting slot paints");
+        let settle_on = harness.steps(6);
+        assert_eq!(
+            settle_on.frames, 0,
+            "no extra frames before alert deadline (rm={reduce_motion})"
+        );
+        assert!(
+            !harness.link_running() && harness.armed().is_some(),
+            "alerting slot must park on a single Paint wake (rm={reduce_motion})"
+        );
+
+        // Halfway (150 ms): 0 frames, 0 Paints.
+        harness.advance_clock(Duration::from_millis(150));
+        let mid_step = harness.step();
+        assert_eq!(mid_step.frames, 0, "before deadline must produce 0 frames");
+        assert_eq!(mid_step.visits.lane(PAINT), 0);
+
+        // Wake at the armed deadline: exact 1 Paint clearing the alert!
+        let far = harness.now() + Duration::from_secs(1);
+        let presents_before = harness.presents();
+        let visits_before = harness.core().visits();
+        assert!(
+            harness.wake_once(far).is_some(),
+            "alerting slot's armed deadline must fire"
+        );
+        let settle_off = harness.steps(6);
+        let wake_visits = harness.core().visits().since(visits_before);
+        assert_eq!(
+            harness.presents() - presents_before,
+            1,
+            "at alert deadline must produce exact 1 frame (rm={reduce_motion})"
+        );
+        assert_eq!(
+            settle_off.frames, 0,
+            "after deadline wake clears the alert, settling must produce 0 extra frames"
+        );
+        assert_eq!(
+            (
+                wake_visits.lane(BUILD),
+                wake_visits.lane(MEASURE),
+                wake_visits.lane(PLACE),
+                wake_visits.lane(PROPS),
+                wake_visits.lane(PAINT),
+            ),
+            (0, 0, 0, 0, 1),
+            "deadline wake must repaint only the alerting slot with 0 B/M/P/Props (rm={reduce_motion})"
+        );
+        assert!(
+            !harness.link_running() && harness.armed().is_none(),
+            "after deadline passes, no further wake may stay armed (rm={reduce_motion})"
+        );
+
+        // Unshown key edit with alerts(true) produces 0 frames.
+        harness.edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.rows[19].edit(marks, |r| r.low += 5);
+            });
+        });
+        let unshown = harness.step();
+        assert_eq!(unshown.frames, 0, "unshown key edit must produce 0 frames");
+
+        // Alerting slot scrolled out of view (slot 10 at y = 200..220 outside 100 pt viewport):
+        // mark repaints slot 10, but MT-D4 culls its off-view wake (armed == None)!
+        let far_deadline = FrameInstant::from_input(harness.now() + Duration::from_millis(300));
+        harness.edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.rows[10].edit(marks, |r| r.alert_until = Some(far_deadline));
+            });
+        });
+        let _ = harness.steps(6);
+        assert!(
+            !harness.link_running() && harness.armed().is_none(),
+            "off-view alerting slot's wake must be culled by kui-core (rm={reduce_motion})"
+        );
+    }
+}
+
+/// MT-13 test 7 (byte-exact alert quad + debug panic without `.alerts(true)`).
+#[test]
+fn alert_fill_emits_exact_warning_soft_quad_on_selected_row() {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 120, 1.0);
+    let now = Instant::now();
+    let deadline = FrameInstant::from_input(now + Duration::from_millis(300));
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| {
+            let mut r0 = Product::new(1_000);
+            r0.alert_until = Some(deadline);
+            Shelf {
+                table: TableState::new(cx, 4, 20.0),
+                rows: Box::new([cx.local(r0), cx.local(Product::new(1_100))]),
+                picks: cx.local(Vec::new()),
+                hits: cx.local(Vec::new()),
+                acts: cx.local(Vec::new()),
+            }
+        });
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, [Slot::row(0), Slot::row(1)], 2);
+            let _ = s.table.select(marks, Some(0), 0);
+        });
+        (themes, st)
+    };
+    let look = themes.look();
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(InteractiveScreen {
+        source,
+        cols: &BASE_COLS,
+        actions: &[],
+        empty: "",
+        figures: styles.figures,
+        text: styles.text,
+        alerts: true,
+        head_height: None,
+        on_pick: (),
+        on_activate: (),
+        on_action: (),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame_sampled(true, now, &mut delta);
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+    let quads = segment_quads(&delta, slots[0]);
+    assert_eq!(
+        quads.len(),
+        1,
+        "selected alerting slot must draw 1 alert fill quad"
+    );
+    assert_eq!(
+        quads[0].fill_paint(),
+        Some(look.paint(Token::WarningSoft)),
+        "alert fill must use Token::WarningSoft"
+    );
+    assert_eq!(quads[0].rect, [0.0, 0.0, 400.0, 20.0]);
+}
+
+#[test]
+#[should_panic(expected = "ink returned alert_until on a table built without .alerts(true)")]
+fn alert_until_without_alerts_flag_panics_in_debug() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        4,
+        4,
+        [Slot::row(0)],
+        (400, 120),
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    let deadline = FrameInstant::from_input(Instant::now() + Duration::from_millis(300));
+    phases.lease().update(st, |s, marks| {
+        s.rows[0].edit(marks, |r| r.alert_until = Some(deadline));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+}
+
+/// MT-13 test 10: `HoverBody` (`Part::Row` Hover/Pressed, `Part::MicroKey`,
+/// `Part::SegmentGroupInRow`, and positioned `Part::GroupSegment`) under two
+/// distinct probe feels draws byte-exact recipe records with non-inverted
+/// `[x0, y0, x1, y1]` rects.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn hover_pressed_and_row_actions_match_both_probe_feels_byte_exact() {
+    static ROW_HOV_A: Recipe = Recipe {
+        radius: Corners::ZERO,
+        border_w: 0.0,
+        seam_w: 0.0,
+        states: [
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowBg))],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowHover))],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::PressHi))],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::AccentSoft))],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowBg))],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowBg))],
+            },
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowBg))],
+            },
+        ],
+        layout: &Layout::NONE,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    };
+    static ROW_HOV_B: Recipe = Recipe {
+        radius: Corners::all(2.0),
+        border_w: 1.0,
+        seam_w: 0.0,
+        states: [
+            StateLook {
+                border: Token::Hairline,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowAlt))],
+            },
+            StateLook {
+                border: Token::AccentRing,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RaiseHoverHi))],
+            },
+            StateLook {
+                border: Token::Danger,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::PressLo))],
+            },
+            StateLook {
+                border: Token::AccentRing,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::AccentSoft))],
+            },
+            StateLook {
+                border: Token::Hairline,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowAlt))],
+            },
+            StateLook {
+                border: Token::Hairline,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowAlt))],
+            },
+            StateLook {
+                border: Token::Hairline,
+                ink: Token::Text,
+                layers: &[Layer::Face(Fill::Flat(Token::RowAlt))],
+            },
+        ],
+        layout: &Layout::NONE,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    };
+    static MICRO_A: Recipe = Recipe::uniform(
+        CornerRadii::all(4.0),
+        1.0,
+        StateLook {
+            border: Token::RaiseRim,
+            ink: Token::TextStrong,
+            layers: &[Layer::Face(Fill::Flat(Token::RaiseHi))],
+        },
+        &Layout::NONE,
+    );
+    static MICRO_B: Recipe = Recipe::uniform(
+        CornerRadii::all(6.0),
+        1.0,
+        StateLook {
+            border: Token::AccentRing,
+            ink: Token::TextStrong,
+            layers: &[Layer::Face(Fill::Flat(Token::KeyFaceLo))],
+        },
+        &Layout::NONE,
+    );
+    static CUSHION_A: Recipe = Recipe::flat(&[Layer::Face(Fill::Flat(Token::Bay))], Token::Text);
+    static CUSHION_B: Recipe =
+        Recipe::flat(&[Layer::Face(Fill::Flat(Token::PressHi))], Token::Text);
+
+    static FEEL_A: Feel = kui_widgets::probe::FEEL
+        .derive("mt13-probe-a")
+        .part(Part::Row, &ROW_HOV_A)
+        .part(Part::MicroKey, &MICRO_A)
+        .part(Part::SegmentGroupInRow, &CUSHION_A);
+    static FEEL_B: Feel = kui_widgets::probe::FEEL
+        .derive("mt13-probe-b")
+        .part(Part::Row, &ROW_HOV_B)
+        .part(Part::MicroKey, &MICRO_B)
+        .part(Part::SegmentGroupInRow, &CUSHION_B);
+
+    const SCHEME_A: Scheme = kui_widgets::probe::SCHEME;
+    const SCHEME_B: Scheme = {
+        let mut chrome = [Srgb::hex(0x20_24_2c); CHROME_TOKENS];
+        let mut i = 0;
+        while i < CHROME_TOKENS {
+            chrome[i] = if ALL_TOKENS[i].is_opaque() {
+                Srgb::hex(0x18_1c_24)
+            } else {
+                Srgb::rgba(180, 100, 60, 0.25)
+            };
+            i += 1;
+        }
+        Scheme::new("mt13-probe-b", true, chrome)
+    };
+
+    let quad_fields = |q: &QuadRec| {
+        (
+            q.rect.map(f32::to_bits),
+            q.radii,
+            q.fill(),
+            q.border(),
+            q.border_bits,
+            q.aux,
+            q.flags(),
+        )
+    };
+
+    let expected_hover =
+        |theme: Theme, state: WidgetState, act_state: WidgetState| -> Vec<QuadRec> {
+            #[derive(Clone, Copy, PartialEq)]
+            struct Swatch(WidgetState, WidgetState);
+            struct SwatchBody;
+            impl Body for SwatchBody {
+                fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+                    let s = rd.widget::<Swatch>();
+                    let look = s.look;
+                    let row_r = look.recipe(rd, Part::Row, Finish::Neutral);
+                    let _ = paint_part(
+                        cx,
+                        look,
+                        PartDraw::new(row_r, s.0, [0.0, 20.0, 400.0, 40.0]),
+                    );
+                    let key_r = look.recipe(rd, Part::MicroKey, Finish::Negative);
+                    let _ = paint_part(
+                        cx,
+                        look,
+                        PartDraw::new(key_r, s.1, [306.0, 21.0, 342.0, 39.0]),
+                    );
+                    let cush_r = look.recipe(rd, Part::SegmentGroupInRow, Finish::Neutral);
+                    let _ = paint_part(
+                        cx,
+                        look,
+                        PartDraw::new(cush_r, WidgetState::Idle, [346.0, 21.0, 394.0, 39.0]),
+                    );
+                    let seg0 = look.recipe(rd, Part::GroupSegment, Finish::Positive);
+                    let _ = paint_part(
+                        cx,
+                        look,
+                        PartDraw::new(seg0, WidgetState::Idle, [346.0, 21.0, 370.0, 39.0])
+                            .run(Position::First, Axis::Row),
+                    );
+                    let seg1 = look.recipe(rd, Part::GroupSegment, Finish::Warning);
+                    let _ = paint_part(
+                        cx,
+                        look,
+                        PartDraw::new(seg1, WidgetState::Idle, [370.0, 21.0, 394.0, 39.0])
+                            .run(Position::Last, Axis::Row),
+                    );
+                }
+            }
+            impl Widget for Swatch {
+                type Body = SwatchBody;
+                fn spec(&self) -> MountSpec {
+                    MountSpec {
+                        reserve: kui_core::node::RecordReserve::NONE
+                            .records(kui_records::KindId::Quad, 32),
+                        ..MountSpec::new(NodeKind::new(225)).segment(SegmentSpec {
+                            overlay: false,
+                            root: false,
+                        })
+                    }
+                }
+                fn make() -> SwatchBody {
+                    SwatchBody
+                }
+            }
+            #[derive(PartialEq)]
+            struct One(Swatch);
+            impl Component for One {
+                fn view(&self, ui: &mut Ui<'_>) {
+                    ui.add(self.0);
+                }
+            }
+            let mut u = Phases::unrooted(Config::default(), || {}, |_| {});
+            u.set_viewport(400, 200, 1.0);
+            let themes = theme.install(&mut u.lease());
+            let mut p = u.root(themes.root(One(Swatch(state, act_state))));
+            let mut d = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+            p.frame(true, &mut d);
+            let sw = nodes_of::<SwatchBody>(&p)[0];
+            segment_quads(&d, sw)
+        };
+
+    let run = |theme: Theme| -> (Vec<QuadRec>, Vec<QuadRec>) {
+        let (mut phases, _, _, _, mut delta) = mount_interactive(
+            6,
+            6,
+            (0..6_u32).map(Slot::row),
+            (400, 200),
+            &theme,
+            &ACTIONS,
+        );
+        let hover = nodes_of::<HoverBody<Shelf>>(&phases)[0];
+        let now = Instant::now();
+        let mut pending = Pending::new();
+        // Hover over slot 1's first micro key ("DEL" at x=324, y=head 20 + slot 1*20 + 10 = 50).
+        pending.push(Input::Move {
+            at: Point::new(324.0, 50.0),
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let hover_quads = segment_quads(&delta, hover);
+        for q in &hover_quads {
+            assert!(
+                q.rect[0] < q.rect[2] && q.rect[1] < q.rect[3],
+                "every hover/action quad must have non-inverted [x0,y0,x1,y1]: {:?}",
+                q.rect
+            );
+        }
+        let want_hover = expected_hover(theme, WidgetState::Hover, WidgetState::Hover);
+        assert_eq!(
+            hover_quads.iter().map(quad_fields).collect::<Vec<_>>(),
+            want_hover.iter().map(quad_fields).collect::<Vec<_>>(),
+            "hovered row + micro keys must match probe feel byte-exact"
+        );
+
+        // Press down on slot 1's first micro key: Row -> Pressed, MicroKey -> Pressed!
+        pending.push(Input::Down {
+            button: PointerButton::Primary,
+            at: Point::new(324.0, 50.0),
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let pressed_quads = segment_quads(&delta, hover);
+        let want_pressed = expected_hover(theme, WidgetState::Pressed, WidgetState::Pressed);
+        assert_eq!(
+            pressed_quads.iter().map(quad_fields).collect::<Vec<_>>(),
+            want_pressed.iter().map(quad_fields).collect::<Vec<_>>(),
+            "pressed row + micro key must match probe feel byte-exact"
+        );
+        (hover_quads, pressed_quads)
+    };
+
+    let (hov_a, prs_a) = run(Theme::new(SCHEME_A, kui_widgets::probe::PALETTE, &FEEL_A));
+    let (hov_b, prs_b) = run(Theme::new(SCHEME_B, kui_widgets::probe::PALETTE, &FEEL_B));
+
+    assert_ne!(
+        hov_a[0].fill(),
+        hov_b[0].fill(),
+        "probe_a vs probe_b Row Hover must differ"
+    );
+    assert_ne!(
+        prs_a[0].fill(),
+        prs_b[0].fill(),
+        "probe_a vs probe_b Row Pressed must differ"
+    );
+    assert_ne!(
+        hov_a[0].fill(),
+        prs_a[0].fill(),
+        "Hover vs Pressed must differ"
+    );
+    assert_ne!(
+        hov_a[1].fill(),
+        hov_b[1].fill(),
+        "probe_a vs probe_b MicroKey must differ"
+    );
+}
+
+/// `ScrollState::{set_offset_in, reveal_y, shown_y, viewport_h}` including
+/// startup pending reveal applied inside `ScrollPortBody::place` on frame 1.
+#[test]
+fn scroll_state_reads_writers_and_pending_startup_reveal() {
+    kui_core::state! {
+        struct ScrollApp {
+            scroll: ScrollState,
+        }
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    struct Box400;
+    struct Box400Body;
+    impl Body for Box400Body {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(200.0, 400.0))
+        }
+    }
+    impl Widget for Box400 {
+        type Body = Box400Body;
+        fn spec(&self) -> MountSpec {
+            MountSpec::new(NodeKind::new(226))
+        }
+        fn make() -> Box400Body {
+            Box400Body
+        }
+    }
+    #[derive(PartialEq)]
+    struct Screen(kui_core::phase::Lens<ScrollApp, ScrollState>);
+    impl Component for Screen {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.scroll(self.0).vertical().show(|ui| {
+                ui.add(Box400);
+            });
+        }
+    }
+
+    let mut u = Phases::unrooted(Config::default(), || {}, |_| {});
+    u.set_viewport(200, 100, 1.0);
+    let (themes, st) = {
+        let mut lease = u.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| ScrollApp {
+            scroll: ScrollState::new(cx),
+        });
+        // Call reveal_y BEFORE the first frame (viewport_h == 0 -> pending!).
+        lease.update(st, |s, marks| {
+            assert_eq!(s.scroll.viewport_h(), 0.0);
+            s.scroll.reveal_y(marks, [240.0, 260.0], 40.0);
+        });
+        (themes, st)
+    };
+    let lens = ScrollApp::scroll(st);
+    let mut phases = u.root(themes.root(Screen(lens)));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let frame = phases.frame(true, &mut delta);
+    assert_eq!(frame.deferred, 0);
+    // Span [240, 260] with margin 40 inside viewport 100 -> bottom + 40 - 100 = 200!
+    let mut vp_h = 0.0;
+    let mut sy = 0.0;
+    phases.lease().update(st, |s, _| {
+        vp_h = s.scroll.viewport_h();
+        sy = s.scroll.shown_y(ScrollAxes::Vertical);
+    });
+    assert_eq!(vp_h, 100.0);
+    assert_eq!(sy, 200.0, "startup pending reveal must land on frame 1");
+
+    // Reveal already-visible span [240, 260] marks nothing (0 Props).
+    let before = phases.visits();
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y(marks, [240.0, 260.0], 40.0);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(phases.visits().since(before).total(), 0);
+
+    // Reveal upward span [20, 40] with margin 40 -> (20 - 40).max(0) = 0!
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y(marks, [20.0, 40.0], 40.0);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    phases.lease().update(st, |s, _| {
+        sy = s.scroll.shown_y(ScrollAxes::Vertical);
+    });
+    assert_eq!(sy, 0.0);
+
+    // Direct `set_offset_in` updates shown_y and clamps cleanly.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.set_offset_in(marks, 0.0, 999.0);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    phases.lease().update(st, |s, _| {
+        sy = s.scroll.shown_y(ScrollAxes::Vertical);
+    });
+    assert_eq!(sy, 300.0, "shown_y must clamp stored 999.0 to max_y 300.0");
+}
+
+/// MT-12 audit minor polish: `.head_height(0.0)` emits 0 quads and 0 glyphs on
+/// `TableHeadBody` (never overlapping row 0 at `y = 0.0`).
+#[test]
+fn zero_height_head_draws_nothing() {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut u = Phases::unrooted(config, || {}, |_| {});
+    u.set_viewport(400, 120, 1.0);
+    let (themes, st) = {
+        let mut lease = u.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 4, 20.0),
+            rows: Box::new([cx.local(Product::new(1_000))]),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            acts: cx.local(Vec::new()),
+        });
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, [Slot::row(0)], 1);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = u.root(themes.root(InteractiveScreen {
+        source,
+        cols: &BASE_COLS,
+        actions: &[],
+        empty: "",
+        figures: styles.figures,
+        text: styles.text,
+        alerts: false,
+        head_height: Some(0.0),
+        on_pick: (),
+        on_activate: (),
+        on_action: (),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    let head = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
+    assert!(segment_quads(&delta, head).is_empty());
+    assert!(segment_glyphs(&delta, head).is_empty());
+}

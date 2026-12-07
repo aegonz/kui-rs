@@ -1,78 +1,98 @@
-//! [`Table`] and its four-node painted tree: `Table` -> `Head` + `Scroll` ->
-//! `Rows` -> `SlotRow × n`.
+//! [`Table`] and its five-node painted tree: `Table` -> `Head` + `Scroll` ->
+//! `Rows` -> `Hover` + `SlotRow × n`.
 
 use std::cell::Cell as StdCell;
 use std::fmt;
 use std::marker::PhantomData;
 
-use kui_core::layout::{Align, Align2, Constraints, Size};
+use kui_core::input::{Button as PointerButton, Event, Handled, Stamp};
+use kui_core::layout::{Align, Align2, Axis, Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
-use kui_core::phase::{Body, BuildCx, MeasureCx, PaintCx, PlaceCx, Rd, State, lane};
+use kui_core::phase::{Body, BuildCx, EventCx, MeasureCx, PaintCx, PlaceCx, Rd, State, lane};
 use kui_records::KindId;
 use kui_text::StyleId;
+use kui_widgets::feel::Position;
 use kui_widgets::{
-    Finish, Lay, Part, PartDraw, State as WidgetState, Ui, Widget, WidgetProps, paint_part,
+    Finish, Lay, Part, PartDraw, ScrollState, State as WidgetState, Ui, Widget, WidgetInput,
+    WidgetProps, paint_part,
 };
 
 use crate::kinds;
 use crate::state::{
-    Cell, CellFn, Col, InkFn, Level, NO_KEY, Source, TableScroll, TableState, slot_span,
+    By, Cell, CellFn, Col, Cursor, InkFn, Level, NO_KEY, Picked, RowAct, RowAction, RowHit,
+    SlotRect, Source, TableAction, TableScroll, TableState, row_y, slot_span,
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
-    DASH, LineFit, MAX_CHARS, MAX_COLS, TrackCache, compute_tracks, mark_text, preshape_words,
+    CELL_PAD_X, DASH, LineFit, MAX_CHARS, MAX_COLS, TrackCache, all_cols_mask,
+    compute_tracks_masked, mark_text, preshape_words, select_col_mask,
 };
 
-/// A reactive painted table with fixed columns, a sticky header, a nested
-/// scroll state, and pooled per-slot nodes.
-pub struct Table<S, R> {
+type TableMarker<S, R, P, A, RA> = PhantomData<fn(&S, &R, P, A, RA)>;
+
+/// A reactive painted table with fixed columns, priority tiers, a sticky
+/// header, a nested scroll state, a table-owned hover/action node, and pooled
+/// per-slot nodes.
+pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = ()> {
     cols: &'static [Col],
     source: Source<S, R>,
     cell: CellFn<R>,
     ink: InkFn<S, R>,
     words: &'static [&'static str],
+    actions: &'static [RowAction],
+    empty_text: &'static str,
     figures: StyleId,
     text: StyleId,
     scrollbar: bool,
     alerts: bool,
     head_height: Option<f32>,
+    on_pick: OnPick,
+    on_activate: OnAct,
+    on_action: OnRowAct,
 }
 
-impl<S, R> Clone for Table<S, R> {
+impl<S, R, P: Copy, A: Copy, RA: Copy> Clone for Table<S, R, P, A, RA> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S, R> Copy for Table<S, R> {}
+impl<S, R, P: Copy, A: Copy, RA: Copy> Copy for Table<S, R, P, A, RA> {}
 
-impl<S, R> PartialEq for Table<S, R> {
+impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for Table<S, R, P, A, RA> {
     fn eq(&self, other: &Self) -> bool {
         (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
             && self.source == other.source
             && std::ptr::fn_addr_eq(self.cell, other.cell)
             && std::ptr::fn_addr_eq(self.ink, other.ink)
             && (std::ptr::eq(self.words, other.words) || self.words == other.words)
+            && (std::ptr::eq(self.actions, other.actions) || self.actions == other.actions)
+            && self.empty_text == other.empty_text
             && self.figures == other.figures
             && self.text == other.text
             && self.scrollbar == other.scrollbar
             && self.alerts == other.alerts
             && self.head_height.map(f32::to_bits) == other.head_height.map(f32::to_bits)
+            && self.on_pick == other.on_pick
+            && self.on_activate == other.on_activate
+            && self.on_action == other.on_action
     }
 }
 
-impl<S, R> fmt::Debug for Table<S, R> {
+impl<S, R, P, A, RA> fmt::Debug for Table<S, R, P, A, RA> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Table")
             .field("cols", &self.cols.len())
             .field("source", &self.source)
             .field("words", &self.words.len())
+            .field("actions", &self.actions.len())
+            .field("empty_text", &self.empty_text)
             .field("figures", &self.figures)
             .field("text", &self.text)
             .field("scrollbar", &self.scrollbar)
             .field("alerts", &self.alerts)
             .field("head_height", &self.head_height)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -113,18 +133,39 @@ impl<S, R> Table<S, R> {
             cell,
             ink,
             words: &[],
+            actions: &[],
+            empty_text: "",
             figures: StyleId::at(0),
             text: StyleId::at(0),
             scrollbar: true,
             alerts: false,
             head_height: None,
+            on_pick: (),
+            on_activate: (),
+            on_action: (),
         }
     }
+}
 
+impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     /// Static word table indexed by [`Cell::Word`], pre-shaped at mount.
     #[must_use]
     pub const fn words(mut self, words: &'static [&'static str]) -> Self {
         self.words = words;
+        self
+    }
+
+    /// Trailing in-row action keys (`Part::MicroKey` / `Part::SegmentGroupInRow`).
+    #[must_use]
+    pub const fn row_actions(mut self, actions: &'static [RowAction]) -> Self {
+        self.actions = actions;
+        self
+    }
+
+    /// Empty-table line displayed when live row count is `0`.
+    #[must_use]
+    pub const fn empty(mut self, text: &'static str) -> Self {
+        self.empty_text = text;
         self
     }
 
@@ -168,8 +209,75 @@ impl<S, R> Table<S, R> {
         self
     }
 
+    /// Action fired when the table itself changes the selection (pointer or key).
     #[must_use]
-    const fn effective_head_h(self, row_h: f32) -> f32 {
+    pub fn on_pick<P2: TableAction<Picked>>(self, on_pick: P2) -> Table<S, R, P2, A, RA> {
+        Table {
+            cols: self.cols,
+            source: self.source,
+            cell: self.cell,
+            ink: self.ink,
+            words: self.words,
+            actions: self.actions,
+            empty_text: self.empty_text,
+            figures: self.figures,
+            text: self.text,
+            scrollbar: self.scrollbar,
+            alerts: self.alerts,
+            head_height: self.head_height,
+            on_pick,
+            on_activate: self.on_activate,
+            on_action: self.on_action,
+        }
+    }
+
+    /// Action fired on a same-key double click (`RowHit` carries the down's stamp).
+    #[must_use]
+    pub fn on_activate<A2: TableAction<RowHit>>(self, on_activate: A2) -> Table<S, R, P, A2, RA> {
+        Table {
+            cols: self.cols,
+            source: self.source,
+            cell: self.cell,
+            ink: self.ink,
+            words: self.words,
+            actions: self.actions,
+            empty_text: self.empty_text,
+            figures: self.figures,
+            text: self.text,
+            scrollbar: self.scrollbar,
+            alerts: self.alerts,
+            head_height: self.head_height,
+            on_pick: self.on_pick,
+            on_activate,
+            on_action: self.on_action,
+        }
+    }
+
+    /// Action fired when an in-row action key is clicked (`RowAct` carries the
+    /// down's stamp).
+    #[must_use]
+    pub fn on_action<RA2: TableAction<RowAct>>(self, on_action: RA2) -> Table<S, R, P, A, RA2> {
+        Table {
+            cols: self.cols,
+            source: self.source,
+            cell: self.cell,
+            ink: self.ink,
+            words: self.words,
+            actions: self.actions,
+            empty_text: self.empty_text,
+            figures: self.figures,
+            text: self.text,
+            scrollbar: self.scrollbar,
+            alerts: self.alerts,
+            head_height: self.head_height,
+            on_pick: self.on_pick,
+            on_activate: self.on_activate,
+            on_action,
+        }
+    }
+
+    #[must_use]
+    const fn effective_head_h(&self, row_h: f32) -> f32 {
         match self.head_height {
             Some(h) if h.is_finite() && h >= 0.0 => h,
             _ => row_h,
@@ -177,37 +285,85 @@ impl<S, R> Table<S, R> {
     }
 }
 
-impl<S: State, R: Send + 'static> Widget for Table<S, R> {
-    type Body = TableBody<S, R>;
+impl<S, R, P, A, RA> Widget for Table<S, R, P, A, RA>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
+    type Body = TableBody<S, R, P, A, RA>;
 
     fn spec(&self) -> MountSpec {
-        MountSpec::new(kinds::TABLE)
+        MountSpec {
+            flags: NodeFlags::POINTER | NodeFlags::SCROLLS_Y,
+            ..MountSpec::new(kinds::TABLE)
+        }
     }
 
-    fn make() -> TableBody<S, R> {
-        TableBody(PhantomData)
+    fn make() -> TableBody<S, R, P, A, RA> {
+        TableBody {
+            built_mask: StdCell::new(0),
+            desired_mask: StdCell::new(0),
+            cols_len: StdCell::new(usize::MAX),
+            _marker: PhantomData,
+        }
     }
 }
 
 /// Body of [`Table`]: mounts `Head` and `Scroll(TableState.scroll)` -> `Rows`.
 ///
 /// `Measure` never reads `TableState.count` or any row: under bounded
-/// constraints it fills the box, and under unbounded height it takes the
-/// constant `head_h + slots * row_h`, measuring its `Scroll` frame tight so
-/// count changes never climb to `Table` or `ScrollFrame`.
-pub struct TableBody<S, R>(PhantomData<fn(&S, &R)>);
+/// constraints it fills the box, under unbounded height it takes the constant
+/// `head_h + slots * row_h`, and when the available width crosses a column
+/// priority tier it calls [`MeasureCx::request_build`] once to update the
+/// active column bitmask without rebuilding on resizes inside the same tier.
+pub struct TableBody<S, R, P = (), A = (), RA = ()> {
+    built_mask: StdCell<u32>,
+    desired_mask: StdCell<u32>,
+    cols_len: StdCell<usize>,
+    _marker: TableMarker<S, R, P, A, RA>,
+}
 
-impl<S: State, R: Send + 'static> Body for TableBody<S, R> {
+impl<S, R, P, A, RA> TableBody<S, R, P, A, RA> {
+    /// Active column bitmask built for the table's current width tier.
+    #[must_use]
+    pub fn active_cols_mask(&self) -> u32 {
+        self.built_mask.get()
+    }
+}
+
+impl<S, R, P, A, RA> Body for TableBody<S, R, P, A, RA>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let table = rd.widget::<Table<S, R>>();
+        let table = rd.widget::<Table<S, R, P, A, RA>>();
         let st = rd.field(table.source.table);
         let slots = st.slots_len();
         let row_h = *rd.local(st.row_h_local());
         let head_h = table.effective_head_h(row_h);
 
+        let full = all_cols_mask(table.cols.len());
+        let col_mask = if self.cols_len.get() != table.cols.len() {
+            self.cols_len.set(table.cols.len());
+            self.desired_mask.set(full);
+            full
+        } else {
+            self.desired_mask.get() & full
+        };
+        self.built_mask.set(col_mask);
+
         let mut ui = Ui::new(cx.kids(), rd, table.look);
         ui.add(TableHeadNode {
             cols: table.cols,
+            col_mask,
+            actions: table.actions,
             table: table.source.table,
             figures: table.figures,
             text: table.text,
@@ -219,6 +375,9 @@ impl<S: State, R: Send + 'static> Body for TableBody<S, R> {
             .show(|ui| {
                 ui.add(RowsNode {
                     cols: table.cols,
+                    col_mask,
+                    actions: table.actions,
+                    empty_text: table.empty_text,
                     source: table.source,
                     cell: table.cell,
                     ink: table.ink,
@@ -228,17 +387,45 @@ impl<S: State, R: Send + 'static> Body for TableBody<S, R> {
                     slots,
                     row_h,
                     alerts: table.alerts,
+                    on_pick: table.on_pick,
+                    on_activate: table.on_activate,
+                    on_action: table.on_action,
                 });
             });
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let table = rd.widget::<Table<S, R>>();
+        let table = rd.widget::<Table<S, R, P, A, RA>>();
         let st = rd.field(table.source.table);
         let slots = st.slots_len();
         let row_h = *rd.local(st.row_h_local());
         let head_h = table.effective_head_h(row_h);
         let c = cx.constraints();
+
+        // Column priority tiers (MT-D3 §3.4): check whether the set of columns
+        // fitting `c.max.width` differs from what `Build` last named.
+        let desired = select_col_mask(
+            cx,
+            table.cols,
+            table.actions,
+            table.figures,
+            table.text,
+            c.max.width,
+        );
+        if desired != self.built_mask.get() && cx.request_build() {
+            self.desired_mask.set(desired);
+            let width = if c.max.width.is_finite() {
+                c.max.width
+            } else {
+                c.min.width
+            };
+            let height = if c.max.height.is_finite() {
+                c.max.height
+            } else {
+                (head_h + f32::from(slots) * row_h).max(c.min.height)
+            };
+            return c.constrain(Size::new(width, height));
+        }
 
         let Some(head) = cx.first_child() else {
             return c.min;
@@ -283,6 +470,39 @@ impl<S: State, R: Send + 'static> Body for TableBody<S, R> {
             }
         }
     }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Some(table) = cx.widget::<Table<S, R, P, A, RA>>() else {
+            return Handled::No;
+        };
+        match *event {
+            Event::Wheel { delta, .. } => {
+                if !delta.y.is_finite() || delta.y == 0.0 {
+                    return Handled::No;
+                }
+                let scroll_at = TableScroll(table.source.table);
+                let extent = ScrollState::extent(cx.lease(), scroll_at);
+                let max_y = (extent.content.height - extent.viewport.height).max(0.0);
+                let cur = ScrollState::get_offset(cx.lease(), scroll_at);
+                let clamped_y = cur[1].clamp(0.0, max_y);
+                let next_y = (clamped_y - delta.y).clamp(0.0, max_y);
+                if next_y != cur[1] {
+                    let lens = table.source.table;
+                    cx.update(lens.state(), |s, marks| {
+                        lens.get_mut(s)
+                            .scroll_mut()
+                            .set_offset_in(marks, cur[0], next_y);
+                    });
+                }
+                if next_y == clamped_y {
+                    Handled::No
+                } else {
+                    Handled::Yes
+                }
+            }
+            _ => Handled::No,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -291,6 +511,8 @@ impl<S: State, R: Send + 'static> Body for TableBody<S, R> {
 
 struct TableHeadNode<S> {
     cols: &'static [Col],
+    col_mask: u32,
+    actions: &'static [RowAction],
     table: kui_core::phase::Lens<S, TableState>,
     figures: StyleId,
     text: StyleId,
@@ -308,6 +530,8 @@ impl<S> Copy for TableHeadNode<S> {}
 impl<S> PartialEq for TableHeadNode<S> {
     fn eq(&self, other: &Self) -> bool {
         (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
+            && self.col_mask == other.col_mask
+            && (std::ptr::eq(self.actions, other.actions) || self.actions == other.actions)
             && self.table == other.table
             && self.figures == other.figures
             && self.text == other.text
@@ -362,10 +586,10 @@ impl<S: State> Widget for TableHeadNode<S> {
 /// Sticky table header body.
 ///
 /// Paints a flat header background fill (`Token::StickyBg` via the role map)
-/// and column titles, and draws [`Part::TableHead`]'s shadow recipe only while
-/// (`!ScrollState::at_start()[1]`). Never reads any row or `count`, so data
-/// ticks and reorders skip it completely. A hidden (zero-height) header
-/// draws nothing and reads no scroll state.
+/// and active column titles, and draws [`Part::TableHead`]'s shadow recipe only
+/// while vertically scrolled (`!ScrollState::at_start()[1]`). Never reads any
+/// row or `count`, so data ticks and reorders skip it completely. A hidden
+/// (zero-height) header draws nothing and reads no scroll state.
 pub struct TableHeadBody<S> {
     tracks: StdCell<TrackCache>,
     _marker: PhantomData<fn(&S)>,
@@ -374,25 +598,29 @@ pub struct TableHeadBody<S> {
 impl<S: State> Body for TableHeadBody<S> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let head = rd.widget::<TableHeadNode<S>>();
+        let c = cx.constraints();
         // The header draws its titles in its own height, not a row's (F-644).
-        let tracks = compute_tracks(
+        let tracks = compute_tracks_masked(
             cx,
             head.cols,
+            head.col_mask,
+            head.actions,
             head.figures,
             head.text,
             LineFit::head(head.head_h),
+            c.max.width,
         );
         // A hidden (zero-height) header paints nothing, so shapes no title.
         if head.head_h != 0.0 {
-            for (col, track) in head.cols.iter().zip(tracks.as_slice()) {
-                if !col.title.is_empty() {
-                    let _ = cx.text_within(col.title, head.text, track.inner_w);
+            for track in tracks.as_slice() {
+                let title = head.cols[usize::from(track.col_idx)].title;
+                if !title.is_empty() {
+                    let _ = cx.text_within(title, head.text, track.inner_w);
                 }
             }
         }
         self.tracks.set(tracks);
-        cx.constraints()
-            .constrain(Size::new(tracks.total_width, head.head_h))
+        c.constrain(Size::new(tracks.total_width, head.head_h))
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
@@ -428,11 +656,12 @@ impl<S: State> Body for TableHeadBody<S> {
         let ink = look.paint(role_token(Role::HeadInk));
         let anchor_y = 0.5 * size.height;
         let tracks = self.tracks.get_mut();
-        for (col, track) in head.cols.iter().zip(tracks.as_slice()) {
-            if !col.title.is_empty() {
+        for track in tracks.as_slice() {
+            let title = head.cols[usize::from(track.col_idx)].title;
+            if !title.is_empty() {
                 cx.text_str_within(
                     [track.anchor_x, anchor_y],
-                    col.title,
+                    title,
                     head.text,
                     track.inner_w,
                     Align2::new(track.align, Align::Center),
@@ -447,8 +676,11 @@ impl<S: State> Body for TableHeadBody<S> {
 // Rows container (`Rows`)
 // ---------------------------------------------------------------------------
 
-struct RowsNode<S, R> {
+struct RowsNode<S, R, P, A, RA> {
     cols: &'static [Col],
+    col_mask: u32,
+    actions: &'static [RowAction],
+    empty_text: &'static str,
     source: Source<S, R>,
     cell: CellFn<R>,
     ink: InkFn<S, R>,
@@ -458,19 +690,25 @@ struct RowsNode<S, R> {
     slots: u16,
     row_h: f32,
     alerts: bool,
+    on_pick: P,
+    on_activate: A,
+    on_action: RA,
 }
 
-impl<S, R> Clone for RowsNode<S, R> {
+impl<S, R, P: Copy, A: Copy, RA: Copy> Clone for RowsNode<S, R, P, A, RA> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S, R> Copy for RowsNode<S, R> {}
+impl<S, R, P: Copy, A: Copy, RA: Copy> Copy for RowsNode<S, R, P, A, RA> {}
 
-impl<S, R> PartialEq for RowsNode<S, R> {
+impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for RowsNode<S, R, P, A, RA> {
     fn eq(&self, other: &Self) -> bool {
         (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
+            && self.col_mask == other.col_mask
+            && (std::ptr::eq(self.actions, other.actions) || self.actions == other.actions)
+            && self.empty_text == other.empty_text
             && self.source == other.source
             && std::ptr::fn_addr_eq(self.cell, other.cell)
             && std::ptr::fn_addr_eq(self.ink, other.ink)
@@ -480,18 +718,33 @@ impl<S, R> PartialEq for RowsNode<S, R> {
             && self.slots == other.slots
             && self.row_h.to_bits() == other.row_h.to_bits()
             && self.alerts == other.alerts
+            && self.on_pick == other.on_pick
+            && self.on_activate == other.on_activate
+            && self.on_action == other.on_action
     }
 }
 
-impl<S: State, R: Send + 'static> Widget for RowsNode<S, R> {
-    type Body = RowsBody<S, R>;
+impl<S, R, P, A, RA> Widget for RowsNode<S, R, P, A, RA>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
+    type Body = RowsBody<S, R, P, A, RA>;
 
     fn spec(&self) -> MountSpec {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "empty_text is a short static prompt"
+        )]
+        let text_reserve = 64_u32.max(self.empty_text.len() as u32);
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: RecordReserve::NONE
                 .records(KindId::Quad, u32::from(self.slots))
-                .glyph_run(64),
+                .glyph_run(text_reserve),
             ..MountSpec::new(kinds::ROWS).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -499,28 +752,81 @@ impl<S: State, R: Send + 'static> Widget for RowsNode<S, R> {
         }
     }
 
-    fn make() -> RowsBody<S, R> {
+    fn make() -> RowsBody<S, R, P, A, RA> {
         RowsBody(PhantomData)
     }
 }
 
-/// Container holding the mounted [`SlotRowBody`] pool and painting flat row
-/// background fills beneath every slot.
-///
-/// Only `RowsBody` reads `TableState.count` in `Measure`, `Place`, and `Paint`.
-/// Slots past `count` are left unmeasured so they paint nothing and take no
-/// hits.
-pub struct RowsBody<S, R>(PhantomData<fn(&S, &R)>);
+/// Format `"+{more} more"` into a stack buffer with zero heap allocations.
+fn format_more(buf: &mut [u8; 32], more: u32) -> &str {
+    let mut len = 0;
+    buf[len] = b'+';
+    len += 1;
+    let mut digits = [0_u8; 10];
+    let mut d = 0;
+    let mut n = more;
+    loop {
+        digits[d] = b'0' + (n % 10) as u8;
+        d += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        buf[len] = digits[d];
+        len += 1;
+    }
+    let suffix = b" more";
+    buf[len..len + suffix.len()].copy_from_slice(suffix);
+    len += suffix.len();
+    std::str::from_utf8(&buf[..len]).expect("ASCII more string")
+}
 
-impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
+/// Container holding the table-owned [`HoverBody`] and mounted [`SlotRowBody`]
+/// pool, painting flat row background fills, the empty line, and the `"+N more"`
+/// footer beneath all slots.
+///
+/// Only `RowsBody` reads `TableState.count` and `TableState.more` in `Measure`,
+/// `Place`, and `Paint`. Slots past `count` are left unmeasured so they paint
+/// nothing and take no pointer hits.
+pub struct RowsBody<S, R, P = (), A = (), RA = ()>(TableMarker<S, R, P, A, RA>);
+
+impl<S, R, P, A, RA> Body for RowsBody<S, R, P, A, RA>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let rows = rd.widget::<RowsNode<S, R>>();
+        let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
         let mut ui = Ui::new(cx.kids(), rd, rows.look);
+
+        // Table-owned Hover node mounts FIRST so it paints above Rows' flat
+        // fills and strictly beneath all SlotRows (MT-D3 §3.3).
+        ui.add(
+            HoverNode {
+                cols: rows.cols,
+                col_mask: rows.col_mask,
+                actions: rows.actions,
+                table: rows.source.table,
+                figures: rows.figures,
+                text: rows.text,
+                row_h: rows.row_h,
+            }
+            .key(u64::MAX - 1),
+        );
+
         for slot in 0..rows.slots {
             ui.add(
                 SlotRow {
                     slot,
                     cols: rows.cols,
+                    col_mask: rows.col_mask,
+                    actions: rows.actions,
                     source: rows.source,
                     cell: rows.cell,
                     ink: rows.ink,
@@ -529,6 +835,9 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
                     text: rows.text,
                     row_h: rows.row_h,
                     alerts: rows.alerts,
+                    on_pick: rows.on_pick,
+                    on_activate: rows.on_activate,
+                    on_action: rows.on_action,
                 }
                 // The alerts flag decides the mount-fixed WAKES bit, so it
                 // is part of the key: flipping it remounts the slot.
@@ -538,32 +847,57 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let rows = rd.widget::<RowsNode<S, R>>();
+        let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.count_local());
-        let tracks = compute_tracks(
+        let more = *rd.local(st.more_local());
+        let c = cx.constraints();
+        let tracks = compute_tracks_masked(
             cx,
             rows.cols,
+            rows.col_mask,
+            rows.actions,
             rows.figures,
             rows.text,
             LineFit::row(rows.row_h),
+            c.max.width,
         );
         preshape_words(cx, &tracks, rows.words, rows.text);
 
-        let c = cx.constraints();
         let width = if c.max.width.is_finite() {
             c.max.width
         } else {
             tracks.total_width
         };
-        let height = f32::from(count) * rows.row_h;
+        let extra_row = u16::from(more > 0 || (count == 0 && !rows.empty_text.is_empty()));
+        let height = f32::from(count.saturating_add(extra_row)) * rows.row_h;
         let size = c.constrain(Size::new(width, height));
 
-        // Measure strictly live slots `0..count`; slots `>= count` stay
-        // unmeasured so they paint nothing and take zero pointer hits. Each
-        // slot takes its snapped span, so the boxes tile on the device grid.
+        if count == 0 && !rows.empty_text.is_empty() {
+            let _ = cx.text_within(
+                rows.empty_text,
+                rows.text,
+                (size.width - 2.0 * CELL_PAD_X).max(0.0),
+            );
+        }
+        if more > 0 {
+            let mut buf = [0_u8; 32];
+            let s = format_more(&mut buf, more);
+            let _ = cx.text_within(s, rows.text, (size.width - 2.0 * CELL_PAD_X).max(0.0));
+        }
+
+        // First child is HoverNode (measured to Rows' full box).
+        let Some(hover) = cx.first_child() else {
+            return size;
+        };
+        let _ = cx.measure(hover, Constraints::tight(size));
+
+        // Remaining children are SlotRow[0..slots]: measure strictly `0..count`
+        // so slots `>= count` stay unmeasured, paint nothing, and take 0 hits.
+        // Each slot takes its snapped span, so the boxes tile on the device
+        // grid.
         let scale = cx.scale();
-        let mut child = cx.first_child();
+        let mut child = cx.next_sibling(hover);
         let mut idx = 0_u16;
         while let Some(node) = child {
             if idx >= count {
@@ -578,11 +912,16 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
     }
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
-        let rows = rd.widget::<RowsNode<S, R>>();
+        let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.count_local());
+        let Some(hover) = cx.first_child() else {
+            return;
+        };
+        cx.place(hover, 0.0, 0.0);
+
         let scale = cx.scale();
-        let mut child = cx.first_child();
+        let mut child = cx.next_sibling(hover);
         let mut idx = 0_u16;
         while let Some(node) = child {
             if idx >= count {
@@ -595,11 +934,16 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let rows = rd.widget::<RowsNode<S, R>>();
+        let size = cx.size();
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
         let look = rows.look;
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.count_local());
-        let width = cx.size().width;
+        let more = *rd.local(st.more_local());
+        let width = size.width;
         let base_fill = look.paint(role_token(Role::RowBase));
         let alt_fill = look.paint(role_token(Role::RowAlt));
 
@@ -609,6 +953,261 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
             let fill = if idx % 2 == 0 { base_fill } else { alt_fill };
             cx.fill_rect([0.0, y0, width, y1], fill);
         }
+
+        let muted = look.paint(role_token(Role::MutedInk));
+        let max_w = (width - 2.0 * CELL_PAD_X).max(0.0);
+        if count == 0 && !rows.empty_text.is_empty() {
+            cx.text_str_within(
+                [CELL_PAD_X, 0.5 * rows.row_h],
+                rows.empty_text,
+                rows.text,
+                max_w,
+                Align2::new(Align::Min, Align::Center),
+                muted,
+            );
+        } else if more > 0 {
+            let mut buf = [0_u8; 32];
+            let s = format_more(&mut buf, more);
+            cx.text_str_within(
+                [CELL_PAD_X, row_y(count, rows.row_h) + 0.5 * rows.row_h],
+                s,
+                rows.text,
+                max_w,
+                Align2::new(Align::Min, Align::Center),
+                muted,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table-owned hover & row-action recipe node (`Hover`)
+// ---------------------------------------------------------------------------
+
+struct HoverNode<S> {
+    cols: &'static [Col],
+    col_mask: u32,
+    actions: &'static [RowAction],
+    table: kui_core::phase::Lens<S, TableState>,
+    figures: StyleId,
+    text: StyleId,
+    row_h: f32,
+}
+
+impl<S> Clone for HoverNode<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for HoverNode<S> {}
+
+impl<S> PartialEq for HoverNode<S> {
+    fn eq(&self, other: &Self) -> bool {
+        (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
+            && self.col_mask == other.col_mask
+            && (std::ptr::eq(self.actions, other.actions) || self.actions == other.actions)
+            && self.table == other.table
+            && self.figures == other.figures
+            && self.text == other.text
+            && self.row_h.to_bits() == other.row_h.to_bits()
+    }
+}
+
+const fn hover_action_quads(actions: &[RowAction]) -> u32 {
+    let mut quads = 0_u32;
+    let mut idx = 0;
+    while idx < actions.len() {
+        if let Some(g) = actions[idx].group {
+            quads += Part::SegmentGroupInRow.cap();
+            while idx < actions.len() {
+                let same = match actions[idx].group {
+                    Some(og) => og == g,
+                    None => false,
+                };
+                if !same {
+                    break;
+                }
+                quads += Part::GroupSegment.cap();
+                idx += 1;
+            }
+        } else {
+            quads += Part::MicroKey.cap();
+            idx += 1;
+        }
+    }
+    quads
+}
+
+impl<S: State> Widget for HoverNode<S> {
+    type Body = HoverBody<S>;
+
+    fn spec(&self) -> MountSpec {
+        let quads = Part::Row.cap() + hover_action_quads(self.actions);
+        MountSpec {
+            flags: NodeFlags::NONE,
+            reserve: RecordReserve::NONE.records(KindId::Quad, quads),
+            ..MountSpec::new(kinds::HOVER).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> HoverBody<S> {
+        HoverBody {
+            tracks: StdCell::new(TrackCache::EMPTY),
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// Table-owned hover node body.
+///
+/// Draws `Part::Row` (`Hover` / `Pressed`) over `TableState.hover_rect` plus
+/// `Part::MicroKey` and `Part::SegmentGroupInRow` / `Part::GroupSegment`
+/// recipes for the hovered row's actions, with zero chassis rows. Reads only
+/// `hover_rect` in `Paint` so moving the pointer across slots or action keys
+/// repaints this node alone and zero `SlotRow`s.
+pub struct HoverBody<S> {
+    tracks: StdCell<TrackCache>,
+    _marker: PhantomData<fn(&S)>,
+}
+
+impl<S: State> Body for HoverBody<S> {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let props = rd.widget::<HoverNode<S>>();
+        let c = cx.constraints();
+        let size = c.constrain(c.max);
+        let tracks = compute_tracks_masked(
+            cx,
+            props.cols,
+            props.col_mask,
+            props.actions,
+            props.figures,
+            props.text,
+            LineFit::row(props.row_h),
+            size.width,
+        );
+        self.tracks.set(tracks);
+        size
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let size = cx.size();
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        let props = rd.widget::<HoverNode<S>>();
+        let table = rd.field(props.table);
+        let hover = *rd.local(table.hover_rect_local());
+        if hover.slot == u16::MAX {
+            return;
+        }
+
+        let y0 = row_y(hover.slot, props.row_h);
+        let y1 = y0 + props.row_h;
+        if y0 >= size.height || y1 <= 0.0 {
+            return;
+        }
+
+        let look = props.look;
+        let row_state = if hover.pressed {
+            WidgetState::Pressed
+        } else {
+            WidgetState::Hover
+        };
+        let row_recipe = look.recipe(rd, Part::Row, Finish::Neutral);
+        let _ = paint_part(
+            cx,
+            look,
+            PartDraw::new(row_recipe, row_state, [0.0, y0, size.width, y1]),
+        );
+
+        // Draw row-action recipes ONLY on the hovered non-blank row (MT-D3 §3.11:
+        // zero per-cell shadows on non-hovered ticking slots).
+        if hover.blank {
+            return;
+        }
+        let actions = self.tracks.get_mut().actions_slice();
+        if actions.is_empty() {
+            return;
+        }
+        let pad_y = if props.row_h >= 6.0 { 1.0 } else { 0.0 };
+        let ay0 = y0 + pad_y;
+        let ay1 = y1 - pad_y;
+
+        let mut idx = 0;
+        while idx < actions.len() {
+            if let Some(group_id) = actions[idx].group {
+                let start = idx;
+                while idx < actions.len() && actions[idx].group == Some(group_id) {
+                    idx += 1;
+                }
+                let end = idx;
+                let gx0 = actions[start].x0;
+                let gx1 = actions[end - 1].x1;
+                if gx1 > gx0 {
+                    let cushion = look.recipe(rd, Part::SegmentGroupInRow, Finish::Neutral);
+                    let _ = paint_part(
+                        cx,
+                        look,
+                        PartDraw::new(cushion, WidgetState::Idle, [gx0, ay0, gx1, ay1]),
+                    );
+                }
+                let run_len = end - start;
+                for (offset, act) in actions[start..end].iter().enumerate() {
+                    if act.x1 <= act.x0 {
+                        continue;
+                    }
+                    let pos = if run_len == 1 {
+                        Position::Only
+                    } else if offset == 0 {
+                        Position::First
+                    } else if offset + 1 == run_len {
+                        Position::Last
+                    } else {
+                        Position::Middle
+                    };
+                    let state = if hover.action == act.id {
+                        if hover.pressed {
+                            WidgetState::Pressed
+                        } else {
+                            WidgetState::Hover
+                        }
+                    } else {
+                        WidgetState::Idle
+                    };
+                    let seg_recipe = look.recipe(rd, Part::GroupSegment, act.finish);
+                    let _ = paint_part(
+                        cx,
+                        look,
+                        PartDraw::new(seg_recipe, state, [act.x0, ay0, act.x1, ay1])
+                            .run(pos, Axis::Row),
+                    );
+                }
+            } else {
+                let act = &actions[idx];
+                if act.x1 > act.x0 {
+                    let state = if hover.action == act.id {
+                        if hover.pressed {
+                            WidgetState::Pressed
+                        } else {
+                            WidgetState::Hover
+                        }
+                    } else {
+                        WidgetState::Idle
+                    };
+                    let key_recipe = look.recipe(rd, Part::MicroKey, act.finish);
+                    let _ = paint_part(
+                        cx,
+                        look,
+                        PartDraw::new(key_recipe, state, [act.x0, ay0, act.x1, ay1]),
+                    );
+                }
+                idx += 1;
+            }
+        }
     }
 }
 
@@ -616,9 +1215,11 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
 // Per-slot row node (`SlotRow`)
 // ---------------------------------------------------------------------------
 
-struct SlotRow<S, R> {
+struct SlotRow<S, R, P, A, RA> {
     slot: u16,
     cols: &'static [Col],
+    col_mask: u32,
+    actions: &'static [RowAction],
     source: Source<S, R>,
     cell: CellFn<R>,
     ink: InkFn<S, R>,
@@ -627,20 +1228,25 @@ struct SlotRow<S, R> {
     text: StyleId,
     row_h: f32,
     alerts: bool,
+    on_pick: P,
+    on_activate: A,
+    on_action: RA,
 }
 
-impl<S, R> Clone for SlotRow<S, R> {
+impl<S, R, P: Copy, A: Copy, RA: Copy> Clone for SlotRow<S, R, P, A, RA> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S, R> Copy for SlotRow<S, R> {}
+impl<S, R, P: Copy, A: Copy, RA: Copy> Copy for SlotRow<S, R, P, A, RA> {}
 
-impl<S, R> PartialEq for SlotRow<S, R> {
+impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for SlotRow<S, R, P, A, RA> {
     fn eq(&self, other: &Self) -> bool {
         self.slot == other.slot
             && (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
+            && self.col_mask == other.col_mask
+            && (std::ptr::eq(self.actions, other.actions) || self.actions == other.actions)
             && self.source == other.source
             && std::ptr::fn_addr_eq(self.cell, other.cell)
             && std::ptr::fn_addr_eq(self.ink, other.ink)
@@ -649,16 +1255,26 @@ impl<S, R> PartialEq for SlotRow<S, R> {
             && self.text == other.text
             && self.row_h.to_bits() == other.row_h.to_bits()
             && self.alerts == other.alerts
+            && self.on_pick == other.on_pick
+            && self.on_activate == other.on_activate
+            && self.on_action == other.on_action
     }
 }
 
-impl<S: State, R: Send + 'static> Widget for SlotRow<S, R> {
-    type Body = SlotRowBody<S, R>;
+impl<S, R, P, A, RA> Widget for SlotRow<S, R, P, A, RA>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
+    type Body = SlotRowBody<S, R, P, A, RA>;
 
     fn spec(&self) -> MountSpec {
         // Reserve for 3 marks (tint, stale edge, pivot edge) plus optional
-        // alert fill and every column's figures/text, constant across states
-        // (MT-D3 §3.11).
+        // alert fill and every column's figures/text + action labels, constant
+        // across states (MT-D3 §3.11).
         let quads = 3 * Part::RowMark.cap() + u32::from(self.alerts);
         let max_word: u32 = self
             .words
@@ -674,10 +1290,23 @@ impl<S: State, R: Send + 'static> Widget for SlotRow<S, R> {
             })
             .max()
             .unwrap_or(0);
-        let glyphs: u32 = self
+        let col_glyphs: u32 = self
             .cols
             .iter()
             .map(|c| u32::from(c.chars).max(24).max(max_word))
+            .sum();
+        let action_glyphs: u32 = self
+            .actions
+            .iter()
+            .map(|a| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "static action labels are short strings"
+                )]
+                {
+                    a.label.len() as u32
+                }
+            })
             .sum();
         let mut flags = NodeFlags::POINTER;
         if self.alerts {
@@ -687,7 +1316,7 @@ impl<S: State, R: Send + 'static> Widget for SlotRow<S, R> {
             flags,
             reserve: RecordReserve::NONE
                 .records(KindId::Quad, quads)
-                .glyph_run(glyphs),
+                .glyph_run(col_glyphs + action_glyphs),
             ..MountSpec::new(kinds::SLOT_ROW).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -695,30 +1324,44 @@ impl<S: State, R: Send + 'static> Widget for SlotRow<S, R> {
         }
     }
 
-    fn make() -> SlotRowBody<S, R> {
+    fn make() -> SlotRowBody<S, R, P, A, RA> {
         SlotRowBody {
             tracks: StdCell::new(TrackCache::EMPTY),
             last_level: Level::Live,
+            pressed: None,
+            last_click: None,
             _marker: PhantomData,
         }
     }
 }
 
-/// Painted body of a single mounted table slot.
-///
-/// `Measure` computes fixed column tracks once per width/style without ever
-/// reading any row cell, `slots[i]`, or `count`. `Paint` reads `slots[i]`,
-/// `row(key)`, and `ink`, calling `cell` unless [`Level::Blank`], with zero
-/// heap allocations on ticks. It does not read the slot's
-/// [`crate::SlotLook`]: no look bit is drawn on a row yet, so a selection
-/// repaints no slot.
-pub struct SlotRowBody<S, R> {
-    tracks: StdCell<TrackCache>,
-    last_level: Level,
-    _marker: PhantomData<fn(&S, &R)>,
+#[derive(Clone, Copy, Debug)]
+struct PendingPress {
+    key: u32,
+    band: u8,
+    col: u8,
+    action: Option<u8>,
+    stamp: Stamp,
 }
 
-impl<S, R> SlotRowBody<S, R> {
+/// Painted body of a single mounted table slot.
+///
+/// `Measure` computes fixed column and action tracks once per width/tier/style
+/// without ever reading any row cell, `slots[i]`, or `count`. `Paint` reads
+/// `slots[i]`, `row(key)`, and `ink`, draws opt-in alert fills and stale marks,
+/// calls `cell` unless [`Level::Blank`], and draws flat ink-only action labels
+/// with zero heap allocations on ticks. It does not read the slot's
+/// [`crate::SlotLook`]: no look bit is drawn on a row yet, so a selection
+/// repaints no slot.
+pub struct SlotRowBody<S, R, P = (), A = (), RA = ()> {
+    tracks: StdCell<TrackCache>,
+    last_level: Level,
+    pressed: Option<PendingPress>,
+    last_click: Option<(u32, u8)>,
+    _marker: TableMarker<S, R, P, A, RA>,
+}
+
+impl<S, R, P, A, RA> SlotRowBody<S, R, P, A, RA> {
     /// The [`Level`] painted on this slot's most recent `Paint` (for tests).
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
@@ -728,30 +1371,212 @@ impl<S, R> SlotRowBody<S, R> {
     }
 }
 
-impl<S: State, R: Send + 'static> Body for SlotRowBody<S, R> {
+impl<S, R, P, A, RA> SlotRowBody<S, R, P, A, RA>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
+    fn set_slot_hover(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        table_lens: kui_core::phase::Lens<S, TableState>,
+        slot: u16,
+        pressed: bool,
+        action: u8,
+        update_pointer: bool,
+    ) {
+        let is_blank = self.last_level == Level::Blank;
+        cx.update(table_lens.state(), |s, marks| {
+            let st = table_lens.get_mut(s);
+            if update_pointer {
+                st.set_pointer_slot(slot);
+            }
+            let key = st.slot_key_current(slot, 0);
+            if key != NO_KEY {
+                st.set_hover(
+                    marks,
+                    SlotRect {
+                        slot,
+                        band: 0,
+                        pressed,
+                        action,
+                        blank: is_blank,
+                    },
+                );
+            } else {
+                st.clear_hover_if_slot(marks, slot);
+            }
+        });
+    }
+
+    fn handle_primary_down(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        table_lens: kui_core::phase::Lens<S, TableState>,
+        slot: u16,
+        at_x: f32,
+        on_pick: P,
+    ) -> Handled {
+        let is_blank = self.last_level == Level::Blank;
+        let tracks = self.tracks.get_mut();
+        let action = tracks.action_at(at_x);
+        let col = tracks.col_at(at_x);
+        let stamp = cx.stamp();
+        let mut picked: Option<Cursor> = None;
+        let mut hit_key = NO_KEY;
+        cx.update(table_lens.state(), |s, marks| {
+            let st = table_lens.get_mut(s);
+            st.set_pointer_slot(slot);
+            let key = st.slot_key_current(slot, 0);
+            if key == NO_KEY {
+                return;
+            }
+            hit_key = key;
+            let prev_cur = st.cursor_current();
+            let _ = st.select(marks, Some(key), 0);
+            let next_cur = st.cursor_current();
+            if next_cur != prev_cur {
+                picked = Some(next_cur);
+            }
+            st.set_hover(
+                marks,
+                SlotRect {
+                    slot,
+                    band: 0,
+                    pressed: true,
+                    action: action.unwrap_or(u8::MAX),
+                    blank: is_blank,
+                },
+            );
+        });
+        if hit_key == NO_KEY {
+            return Handled::No;
+        }
+        if is_blank {
+            // Blank rows select on down but never fire micro keys or activate.
+            self.pressed = None;
+        } else {
+            self.pressed = Some(PendingPress {
+                key: hit_key,
+                band: 0,
+                col,
+                action,
+                stamp,
+            });
+        }
+        if let Some(cursor) = picked {
+            on_pick.fire(
+                cx.lease(),
+                Picked {
+                    cursor,
+                    by: By::Pointer,
+                },
+            );
+        }
+        Handled::Yes
+    }
+
+    fn handle_primary_click(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        props: SlotRow<S, R, P, A, RA>,
+        at_x: f32,
+        count: u32,
+    ) -> Handled {
+        let Some(press) = self.pressed.take() else {
+            return Handled::No;
+        };
+        if self.last_level == Level::Blank {
+            self.last_click = None;
+            return Handled::No;
+        }
+        let table_lens = props.source.table;
+        let mut current_key = NO_KEY;
+        cx.update(table_lens.state(), |s, _| {
+            current_key = table_lens
+                .get_mut(s)
+                .slot_key_current(props.slot, press.band);
+        });
+        // Press binds to its key: if `set_rows` put another key here before
+        // release, fire nothing (MT-D3 §3.6).
+        if current_key == NO_KEY || current_key != press.key {
+            self.last_click = None;
+            return Handled::Yes;
+        }
+        if let Some(action_id) = press.action {
+            self.last_click = None;
+            if self.tracks.get_mut().action_at(at_x) == Some(action_id) {
+                props.on_action.fire(
+                    cx.lease(),
+                    RowAct {
+                        key: press.key,
+                        action: action_id,
+                        stamp: press.stamp,
+                    },
+                );
+            }
+            return Handled::Yes;
+        }
+        // Row body click: double click activates only when both downs bound
+        // the exact same `(key, band)` (MT-D3 §3.6).
+        if count >= 2 && self.last_click == Some((press.key, press.band)) {
+            self.last_click = None;
+            props.on_activate.fire(
+                cx.lease(),
+                RowHit {
+                    key: press.key,
+                    band: press.band,
+                    col: press.col,
+                    stamp: press.stamp,
+                },
+            );
+        } else {
+            self.last_click = Some((press.key, press.band));
+        }
+        Handled::Yes
+    }
+}
+
+impl<S, R, P, A, RA> Body for SlotRowBody<S, R, P, A, RA>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let props = rd.widget::<SlotRow<S, R>>();
-        let tracks = compute_tracks(
+        let props = rd.widget::<SlotRow<S, R, P, A, RA>>();
+        let c = cx.constraints();
+        let tracks = compute_tracks_masked(
             cx,
             props.cols,
+            props.col_mask,
+            props.actions,
             props.figures,
             props.text,
             LineFit::row(props.row_h),
+            c.max.width,
         );
         self.tracks.set(tracks);
-        cx.constraints()
-            .constrain(Size::new(tracks.total_width, props.row_h))
+        c.constrain(Size::new(tracks.total_width, props.row_h))
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let props = rd.widget::<SlotRow<S, R>>();
+        let size = cx.size();
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        let props = rd.widget::<SlotRow<S, R, P, A, RA>>();
         let look = props.look;
         let state = rd.state(props.source.table.state());
         let table = props.source.table.get(state);
         let slot_idx = usize::from(props.slot);
         let slot = *rd.local(&table.slots_slice()[slot_idx]);
 
-        let size = cx.size();
         let anchor_y = 0.5 * size.height;
         let tracks = self.tracks.get_mut();
         let stale_paint = look.paint(role_token(Role::StaleInk));
@@ -785,10 +1610,24 @@ impl<S: State, R: Send + 'static> Body for SlotRowBody<S, R> {
         let row = rd.local((props.source.row)(state, key));
         let row_ink = (props.ink)(rd, state, row);
         self.last_level = row_ink.level;
-        debug_assert!(
-            props.alerts || row_ink.alert_until.is_none(),
-            "ink returned alert_until on a table built without .alerts(true)"
-        );
+
+        // Opt-in row alert fill (MT-D3 §3.8): flat translucent Role::Alert
+        // fill painted above table-owned hover/selection nodes and beneath
+        // figures, with one wake at `deadline` (1 Paint on, 1 off, works under
+        // Reduce Motion).
+        if let Some(deadline) = row_ink.alert_until {
+            debug_assert!(
+                props.alerts,
+                "ink returned alert_until on a table built without .alerts(true)"
+            );
+            if props.alerts && cx.sample_time() < deadline {
+                cx.fill_rect(
+                    [0.0, 0.0, size.width, size.height],
+                    look.paint(role_token(Role::Alert)),
+                );
+                cx.repaint_at(deadline);
+            }
+        }
 
         // Stale row leading edge mark: read RowMark(Warning) only while Stale
         // so live/plain rows read zero recipes (MT-D3 §3.8, §3.11).
@@ -835,6 +1674,93 @@ impl<S: State, R: Send + 'static> Body for SlotRowBody<S, R> {
                 stale_paint,
                 overflow_paint,
             );
+        }
+
+        // Flat ink-only action labels on live non-blank rows (zero MicroKey
+        // recipes or shadows on non-hovered ticking slots; Hover draws the
+        // recipes beneath these labels on the hovered row).
+        if row_ink.level != Level::Blank && !tracks.actions_slice().is_empty() {
+            let act_ink = match row_ink.level {
+                Level::Live => look.paint(kui_widgets::Tone::Plain.ink()),
+                Level::Muted => muted_paint,
+                Level::Stale | Level::Blank => stale_paint,
+            };
+            let center = Align2::new(Align::Center, Align::Center);
+            for act in tracks.actions_slice() {
+                if !act.label.is_empty() {
+                    cx.text_str_within(
+                        [act.center_x(), anchor_y],
+                        act.label,
+                        props.text,
+                        act.width(),
+                        center,
+                        act_ink,
+                    );
+                }
+            }
+        }
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Some(props) = cx.widget::<SlotRow<S, R, P, A, RA>>() else {
+            return Handled::No;
+        };
+        let props = *props;
+        let slot = props.slot;
+        let table_lens = props.source.table;
+        let on_pick = props.on_pick;
+
+        match *event {
+            Event::Enter => {
+                let pressed = self.pressed.is_some();
+                self.set_slot_hover(cx, table_lens, slot, pressed, u8::MAX, true);
+                Handled::No
+            }
+            Event::Move { at } => {
+                let action = self.tracks.get_mut().action_at(at.x).unwrap_or(u8::MAX);
+                let pressed = self.pressed.is_some();
+                self.set_slot_hover(cx, table_lens, slot, pressed, action, true);
+                Handled::No
+            }
+            Event::Leave => {
+                self.pressed = None;
+                cx.update(table_lens.state(), |s, marks| {
+                    let st = table_lens.get_mut(s);
+                    st.clear_pointer_slot(slot);
+                    st.clear_hover_if_slot(marks, slot);
+                });
+                Handled::No
+            }
+            Event::Cancel | Event::DragStart { .. } => {
+                self.pressed = None;
+                cx.update(table_lens.state(), |s, marks| {
+                    table_lens
+                        .get_mut(s)
+                        .clear_hover_pressed_if_slot(marks, slot);
+                });
+                Handled::No
+            }
+            Event::Down {
+                button: PointerButton::Primary,
+                at,
+                ..
+            } => self.handle_primary_down(cx, table_lens, slot, at.x, on_pick),
+            Event::Up {
+                button: PointerButton::Primary,
+                at,
+                ..
+            } => {
+                let action = self.tracks.get_mut().action_at(at.x).unwrap_or(u8::MAX);
+                self.set_slot_hover(cx, table_lens, slot, false, action, false);
+                Handled::Yes
+            }
+            Event::Click {
+                button: PointerButton::Primary,
+                at,
+                count,
+                ..
+            } => self.handle_primary_click(cx, *props, at.x, count),
+            _ => Handled::No,
         }
     }
 }
