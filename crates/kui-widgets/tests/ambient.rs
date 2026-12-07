@@ -372,7 +372,7 @@ fn feel_idles_still_states_and_ambient_validation() {
     #[derive(PartialEq)]
     struct SingleBtn;
     impl Component for SingleBtn {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()));
         }
     }
@@ -410,7 +410,7 @@ fn ambient_pulse_is_gated_off_until_r5_and_retires_prior_drift() {
     #[derive(PartialEq)]
     struct SingleBtn;
     impl Component for SingleBtn {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()));
         }
     }
@@ -474,7 +474,7 @@ fn state_bound_drift_lifecycle_and_more_than_four_drifts_allowed() {
         act: Action<ToggleState, (), ()>,
     }
     impl Component for ToggleScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let checked = *ui.read(&ui.state(self.st).checked);
             ui.add(Toggle::new(checked, self.act));
         }
@@ -544,8 +544,8 @@ fn state_bound_drift_lifecycle_and_more_than_four_drifts_allowed() {
         extra_scope: Look,
     }
     impl Component for EightDrifts {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(4.0).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(4.0).show(|ui| {
                 for i in 0..4_u64 {
                     ui.add(Button::new(()).key(i));
                 }
@@ -723,7 +723,7 @@ fn occluded_stops_completely_resumes_frame_1_and_non_key_keeps_animating() {
     #[derive(PartialEq)]
     struct DriftBtn;
     impl Component for DriftBtn {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()));
         }
     }
@@ -809,9 +809,9 @@ fn scrolled_out_of_view_drift_requests_zero_frames_and_resumes_on_scroll_in() {
     #[derive(PartialEq)]
     struct ScrollDriftScreen(StateId<ScrollState>);
     impl Component for ScrollDriftScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().scroll(self.0).show(|ui| {
-                ui.build().column().gap(10.0).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.scroll(self.0).show(|ui| {
+                ui.column().gap(10.0).show(|ui| {
                     // Push the drifting button well below the 120 pt viewport (y > 400).
                     for i in 0..10_u64 {
                         ui.add(Button::new(()).fx(&EffectSet::NONE).key(i));
@@ -885,9 +885,9 @@ fn mute_effects_mute_ambient_motion_modes_and_os_cap_control_drifts() {
     #[derive(PartialEq)]
     struct PolicyScreen;
     impl Component for PolicyScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let base = ui.current_look();
-            ui.build().column().gap(6.0).show(|ui| {
+            ui.column().gap(6.0).show(|ui| {
                 // 0: Normal drifting button (also has Cue::Activate burst).
                 ui.add(Button::new(()));
                 // 1: Mute::AMBIENT -> drift suppressed, Activate cue burst STILL plays!
@@ -1018,7 +1018,7 @@ fn opt_in_ambient_idle_timeout_default_none_30s_pause_and_input_resume() {
     #[derive(PartialEq)]
     struct DriftBtn;
     impl Component for DriftBtn {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()));
         }
     }
@@ -1117,8 +1117,8 @@ fn an_ambient_feel_switch_runs_one_props_pass_and_a_cue_only_switch_none() {
     #[derive(PartialEq)]
     struct GenScreen;
     impl Component for GenScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(6.0).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(6.0).show(|ui| {
                 // 0: Theme-inherited Neutral button.
                 ui.add(Button::new(()));
                 // 1: Primary button (no ambient on Primary in these feels).
@@ -1201,7 +1201,7 @@ fn steady_ambient_drift_policy_flips_and_feel_swaps_allocate_zero_bytes() {
     #[derive(PartialEq)]
     struct DriftBtn;
     impl Component for DriftBtn {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()));
         }
     }
@@ -1324,7 +1324,7 @@ fn drift_records_under(feel: &'static Feel) -> Vec<EmitterRec> {
     #[derive(PartialEq)]
     struct OneButton;
     impl Component for OneButton {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()));
         }
     }
@@ -1378,8 +1378,8 @@ const _: () = assert!(FEEL_DRIFT_A_PRIMARY.fits() && !FEEL_DRIFT_A_PRIMARY.idles
 #[derive(PartialEq)]
 struct NeutralAndPrimary;
 impl Component for NeutralAndPrimary {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(6.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(6.0).show(|ui| {
             ui.add(Button::new(()));
             ui.add(Button::new(()).primary());
         });
@@ -1499,7 +1499,7 @@ struct Swapped {
     drifting: Look,
 }
 impl Component for Swapped {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let look = if *ui.read(&ui.state(self.which).drifting) {
             self.drifting
         } else {
@@ -1604,7 +1604,7 @@ impl Body for HideableBody {
         } else {
             me.idle
         };
-        Ui::with_reader(cx.kids(), rd, me.look).look(look, |ui| {
+        Ui::new(cx.kids(), rd, me.look).look(look, |ui| {
             ui.add(Button::new(()));
         });
     }
@@ -1633,7 +1633,7 @@ impl Body for HideableBody {
 #[derive(PartialEq)]
 struct HideableScreen(Hideable);
 impl Component for HideableScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let Hideable {
             shown,
             which,
@@ -1761,13 +1761,13 @@ struct Labelled {
     style: StyleId,
 }
 impl Component for Labelled {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let text = if *ui.read(&ui.state(self.wide).wide) {
             "A much longer label"
         } else {
             "Go"
         };
-        ui.build().column().show(|ui| {
+        ui.column().show(|ui| {
             ui.add(Button::new(()).label(text, self.style));
         });
     }
@@ -1826,18 +1826,16 @@ struct Boxed {
     wide: StateId<Wide>,
 }
 impl Component for Boxed {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let w = if *ui.read(&ui.state(self.wide).wide) {
             160.0
         } else {
             80.0
         };
-        ui.build().column().show(|ui| {
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(w, 32.0)))
-                .show(|ui| {
-                    ui.add(Button::new(()));
-                });
+        ui.column().show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(w, 32.0))).show(|ui| {
+                ui.add(Button::new(()));
+            });
         });
     }
 }
@@ -1932,10 +1930,10 @@ struct StillScreen {
     ticks: StateId<Ticks>,
 }
 impl Component for StillScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let base = ui.current_look();
         let button = || Button::new(()).cue_on(self.ticks, ticks, Cue::App0);
-        ui.build().column().gap(6.0).show(|ui| {
+        ui.column().gap(6.0).show(|ui| {
             ui.add(button());
             ui.look(base.mute(Mute::MOTION), |ui| {
                 ui.add(button());
@@ -2175,8 +2173,8 @@ fn a_disabled_drift_starts_on_a_disabled_control_only() {
     #[derive(PartialEq)]
     struct EnabledAndDisabled;
     impl Component for EnabledAndDisabled {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(6.0).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(6.0).show(|ui| {
                 ui.add(Button::new(()));
                 ui.add(Button::new(()).enabled(false));
             });

@@ -7,8 +7,8 @@
 
 use image::RgbaImage;
 use kui_app::testing::device;
-use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
-use kui_core::phase::{Config, Phases, Rd, lane};
+use kui_core::layout::{EdgeInsets, Size, SizedBox};
+use kui_core::phase::{Config, Phases};
 use kui_oracle::{Item, OracleTolerance, Scene};
 use kui_records::{
     DashEntry, DeltaCapacity, FrameDelta, PaletteEntry, QuadRec, QuadVariant, RowLocal,
@@ -16,37 +16,40 @@ use kui_records::{
 };
 use kui_render::{Outcome, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_theme_rubber::THEME;
-use kui_widgets::{Button, Component, Elevation, Finish, Surface, Ui};
+use kui_widgets::{Button, Component, Elevation, Finish, Ui};
 
 #[derive(PartialEq)]
 struct NeumorphicShowcase;
 
 impl Component for NeumorphicShowcase {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let key_box = SizedBox::fixed(Size::new(96.0, 34.0));
-        ui.surface(Surface::new(Elevation::Deck), |ui| {
-            ui.padding(EdgeInsets::all(16.0), |ui| {
-                ui.column(Flex::column().gap(14.0), |ui| {
-                    ui.row(Flex::row().gap(14.0), |ui| {
-                        ui.key(1).sized(key_box, |ui| {
+        ui.surface(Elevation::Deck).show(|ui| {
+            ui.padding(EdgeInsets::all(16.0)).show(|ui| {
+                ui.column().gap(14.0).show(|ui| {
+                    ui.row().gap(14.0).show(|ui| {
+                        ui.sized(key_box).key(1).show(|ui| {
                             ui.add(Button::new(()).finish(Finish::Neutral));
                         });
-                        ui.key(2).sized(key_box, |ui| {
+                        ui.sized(key_box).key(2).show(|ui| {
                             ui.add(Button::new(()).finish(Finish::Primary));
                         });
-                        ui.key(3).sized(key_box, |ui| {
+                        ui.sized(key_box).key(3).show(|ui| {
                             ui.add(Button::new(()).finish(Finish::Neutral).enabled(false));
                         });
                     });
-                    ui.surface(Surface::new(Elevation::Bay), |ui| {
-                        ui.sized(SizedBox::fixed(Size::new(280.0, 42.0)), |_| {});
+                    ui.surface(Elevation::Bay).show(|ui| {
+                        ui.sized(SizedBox::fixed(Size::new(280.0, 42.0)))
+                            .show(|_| {});
                     });
-                    ui.row(Flex::row().gap(16.0), |ui| {
-                        ui.surface(Surface::new(Elevation::Raised), |ui| {
-                            ui.sized(SizedBox::fixed(Size::new(124.0, 44.0)), |_| {});
+                    ui.row().gap(16.0).show(|ui| {
+                        ui.surface(Elevation::Raised).show(|ui| {
+                            ui.sized(SizedBox::fixed(Size::new(124.0, 44.0)))
+                                .show(|_| {});
                         });
-                        ui.surface(Surface::new(Elevation::Float), |ui| {
-                            ui.sized(SizedBox::fixed(Size::new(124.0, 44.0)), |_| {});
+                        ui.surface(Elevation::Float).show(|ui| {
+                            ui.sized(SizedBox::fixed(Size::new(124.0, 44.0)))
+                                .show(|_| {});
                         });
                     });
                 });

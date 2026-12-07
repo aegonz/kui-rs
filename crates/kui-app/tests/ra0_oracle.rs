@@ -24,9 +24,9 @@ use std::time::Instant;
 use common::OracleMirror;
 use image::RgbaImage;
 use kui_core::input::{Input, Modifiers, Pending, Stamp};
-use kui_core::layout::{Align2, Cross, EdgeInsets, Flex, MainSize, Size, SizedBox, Track};
+use kui_core::layout::{Align2, EdgeInsets, Size, SizedBox, Track};
 use kui_core::node::NodeFlags;
-use kui_core::phase::{Config, Phases, Rd, StateId, TextConfig, lane};
+use kui_core::phase::{Config, Phases, StateId, TextConfig};
 use kui_oracle::OracleTolerance;
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
@@ -35,8 +35,8 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_theme_rubber::{DARK_TITANIUM, THEME};
 use kui_types::Color;
 use kui_widgets::{
-    AppRoot, Button, Component, Divider, Elevation, FieldState, GridLayout, Label, Scroll,
-    ScrollState, Spacer, Surface, Text, TextField, Token, Ui,
+    AppRoot, Button, Component, Divider, Elevation, FieldState, Label, Lay, ScrollState, Spacer,
+    Text, TextField, Token, Ui,
 };
 
 const DECK: Color = DARK_TITANIUM.layer_background();
@@ -83,7 +83,7 @@ struct ListRow {
 }
 
 impl Component for ListRow {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(Label::text(row_label(self.index as usize), self.style));
     }
 }
@@ -102,28 +102,26 @@ struct SharpListScreen {
 }
 
 impl Component for SharpListScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.padding(EdgeInsets::all(24.0), |ui| {
-            ui.sized(SizedBox::fixed(Size::new(360.0, 260.0)), |ui| {
-                ui.scroll(Scroll::new(self.scroll), |ui| {
-                    ui.padding(EdgeInsets::symmetric(8.0, 6.0), |ui| {
-                        ui.column(
-                            Flex::column()
-                                .gap(4.0)
-                                .main_size(MainSize::Min)
-                                .cross(Cross::Stretch),
-                            |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.padding(EdgeInsets::all(24.0)).show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(360.0, 260.0)))
+                .show(|ui| {
+                    ui.scroll(self.scroll).show(|ui| {
+                        ui.padding(EdgeInsets::symmetric(8.0, 6.0)).show(|ui| {
+                            ui.column().gap(4.0).hug().stretch().show(|ui| {
                                 for i in 0..LIST_COUNT {
-                                    ui.key(u64::from(i)).add(ListRow {
-                                        index: i,
-                                        style: self.style,
-                                    });
+                                    ui.add(
+                                        ListRow {
+                                            index: i,
+                                            style: self.style,
+                                        }
+                                        .key(u64::from(i)),
+                                    );
                                 }
-                            },
-                        );
+                            });
+                        });
                     });
                 });
-            });
         });
     }
 }
@@ -143,43 +141,31 @@ struct FullRa0Scene {
 impl FullRa0Scene {
     fn view_left_column(&self, form: StateId<FormModel>, ui: &mut Ui<'_>) {
         const FORM_COLUMNS: [Track; 2] = [Track::Fixed(64.0), Track::Fraction(1)];
-        ui.sized(SizedBox::width(360.0), |ui| {
-            ui.column(Flex::column().gap(12.0).cross(Cross::Stretch), |ui| {
-                ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
-                    ui.column(
-                        Flex::column()
-                            .gap(10.0)
-                            .main_size(MainSize::Min)
-                            .cross(Cross::Stretch),
-                        |ui| {
+        ui.sized(SizedBox::width(360.0)).show(|ui| {
+            ui.column().gap(12.0).stretch().show(|ui| {
+                ui.surface(Elevation::Raised)
+                    .padding(EdgeInsets::all(14.0))
+                    .show(|ui| {
+                        ui.column().gap(10.0).hug().stretch().show(|ui| {
                             ui.add(Label::text("Counter", self.caption).ink(Token::Muted));
-                            ui.row(
-                                Flex::row()
-                                    .gap(12.0)
-                                    .main_size(MainSize::Min)
-                                    .cross(Cross::Center),
-                                |ui| {
-                                    ui.add(Button::labeled("Increment", self.body, ()));
-                                    ui.sized(SizedBox::fixed(Size::new(160.0, 26.0)), |ui| {
+                            ui.row().gap(12.0).hug().center().show(|ui| {
+                                ui.add(Button::labeled("Increment", self.body, ()));
+                                ui.sized(SizedBox::fixed(Size::new(160.0, 26.0)))
+                                    .show(|ui| {
                                         ui.add(
                                             Label::text("Count: 7", self.value)
                                                 .align(Align2::LEFT_CENTER),
                                         );
                                     });
-                                },
-                            );
-                        },
-                    );
-                });
-                ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
-                    ui.column(
-                        Flex::column()
-                            .gap(10.0)
-                            .main_size(MainSize::Min)
-                            .cross(Cross::Stretch),
-                        |ui| {
+                            });
+                        });
+                    });
+                ui.surface(Elevation::Raised)
+                    .padding(EdgeInsets::all(14.0))
+                    .show(|ui| {
+                        ui.column().gap(10.0).hug().stretch().show(|ui| {
                             ui.add(Label::text("Order Form", self.caption).ink(Token::Muted));
-                            ui.grid(GridLayout::new(&FORM_COLUMNS).gap(10.0), |ui| {
+                            ui.grid(&FORM_COLUMNS).gap(10.0).show(|ui| {
                                 ui.add(Label::text("Symbol", self.caption).ink(Token::Muted));
                                 ui.add(
                                     TextField::of(FormModel::symbol(form), self.field)
@@ -194,9 +180,9 @@ impl FullRa0Scene {
                                 );
                             });
                             ui.add(Spacer::height(2.0));
-                            ui.row(Flex::row().gap(12.0).cross(Cross::Center), |ui| {
+                            ui.row().gap(12.0).center().show(|ui| {
                                 ui.add(Button::labeled("Submit", self.body, ()).primary());
-                                ui.flex(1).sized(SizedBox::height(20.0), |ui| {
+                                ui.sized(SizedBox::height(20.0)).flex(1).show(|ui| {
                                     ui.add(
                                         Label::text("#1: NVDA / LMT", self.caption)
                                             .ink(Token::Muted)
@@ -204,57 +190,51 @@ impl FullRa0Scene {
                                     );
                                 });
                             });
-                        },
-                    );
-                });
+                        });
+                    });
             });
         });
     }
 }
 
 impl Component for FullRa0Scene {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let (form, scroll) = (self.form, self.scroll);
-        ui.padding(EdgeInsets::all(16.0), |ui| {
-            ui.column(Flex::column().gap(14.0).cross(Cross::Stretch), |ui| {
+        ui.padding(EdgeInsets::all(16.0)).show(|ui| {
+            ui.column().gap(14.0).stretch().show(|ui| {
                 ui.add(Label::text("KUI Reference - M1", self.heading));
                 ui.add(Divider::horizontal());
-                ui.flex(1)
-                    .row(Flex::row().gap(16.0).cross(Cross::Stretch), |ui| {
-                        self.view_left_column(form, ui);
-                        ui.flex(1).surface(
-                            Surface::raised().padding(EdgeInsets::all(14.0)),
-                            |ui| {
-                                ui.column(Flex::column().gap(10.0).cross(Cross::Stretch), |ui| {
-                                    ui.add(
-                                        Label::text("Labels (1,000)", self.caption)
-                                            .ink(Token::Muted),
-                                    );
-                                    ui.flex(1).scroll(
-                                        Scroll::new(scroll).chassis(Elevation::Bay),
-                                        |ui| {
-                                            ui.padding(EdgeInsets::symmetric(10.0, 8.0), |ui| {
-                                                ui.column(
-                                                    Flex::column()
-                                                        .gap(4.0)
-                                                        .main_size(MainSize::Min)
-                                                        .cross(Cross::Stretch),
-                                                    |ui| {
-                                                        for i in 0..LIST_COUNT {
-                                                            ui.key(u64::from(i)).add(ListRow {
-                                                                index: i,
-                                                                style: self.body,
-                                                            });
+                ui.row().flex(1).gap(16.0).stretch().show(|ui| {
+                    self.view_left_column(form, ui);
+                    ui.surface(Elevation::Raised)
+                        .flex(1)
+                        .padding(EdgeInsets::all(14.0))
+                        .show(|ui| {
+                            ui.column().gap(10.0).stretch().show(|ui| {
+                                ui.add(
+                                    Label::text("Labels (1,000)", self.caption).ink(Token::Muted),
+                                );
+                                ui.scroll(scroll)
+                                    .flex(1)
+                                    .chassis(Elevation::Bay)
+                                    .show(|ui| {
+                                        ui.padding(EdgeInsets::symmetric(10.0, 8.0)).show(|ui| {
+                                            ui.column().gap(4.0).hug().stretch().show(|ui| {
+                                                for i in 0..LIST_COUNT {
+                                                    ui.add(
+                                                        ListRow {
+                                                            index: i,
+                                                            style: self.body,
                                                         }
-                                                    },
-                                                );
+                                                        .key(u64::from(i)),
+                                                    );
+                                                }
                                             });
-                                        },
-                                    );
-                                });
-                            },
-                        );
-                    });
+                                        });
+                                    });
+                            });
+                        });
+                });
             });
         });
     }

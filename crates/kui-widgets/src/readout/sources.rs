@@ -16,7 +16,7 @@ use crate::feel::Finish;
 use crate::label::{DEFAULT_DYNAMIC_RESERVE, LabelSlot, LabelSource};
 use crate::text::{InlineText, Text};
 use crate::theme::Tone;
-use crate::ui::Ui;
+use crate::ui::{Lay, Ui};
 
 mod sealed {
     pub trait Sealed {}
@@ -560,8 +560,7 @@ impl<Src: LabelSource + Clone, T: ToneSource> ReadoutHeadSpec for HeadSpec<Src, 
     const HAS_HEAD: bool = true;
 
     fn build_head(&self, ui: &mut Ui<'_>) {
-        ui.key(0x52_44_48_44_u64)
-            .add(super::ReadoutHeadNode { head: self.clone() });
+        ui.add(super::ReadoutHeadNode { head: self.clone() }.key(0x52_44_48_44_u64));
     }
 }
 

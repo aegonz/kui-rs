@@ -1,7 +1,6 @@
 //! KUI's reference app (`RA0`, M1 "first app"): written purely on the public
-//! app authoring surface (`use kui::prelude::*;`, with `kui::body`'s `Rd` and
-//! `lane` for its views' signature), with `kui` as its sole KUI dependency
-//! (`crates/kui-core/tests/dependency_gate.rs`). Its whole bootstrap is
+//! app authoring surface (`use kui::prelude::*;`), with `kui` as its sole KUI
+//! dependency (`crates/kui-core/tests/dependency_gate.rs`). Its whole bootstrap is
 //! [`app`]: the window, its theme and its styles in one `kui::App`, which
 //! also gives the window its background, its clear colour and the deck under
 //! the view.
@@ -26,7 +25,6 @@ pub mod desk;
 
 use std::sync::{Arc, OnceLock};
 
-use kui::body::{Rd, lane};
 use kui::prelude::*;
 
 /// The window's theme: Dark Titanium chrome, Persimmon accent, Soft Rubber feel.
@@ -219,26 +217,25 @@ impl Reference {
 }
 
 impl Component for Reference {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let Self {
             app,
             scroll,
             styles,
         } = *self;
-        ui.padding(EdgeInsets::all(16.0), |ui| {
-            ui.column(Flex::column().gap(14.0).cross(Cross::Stretch), |ui| {
+        ui.padding(EdgeInsets::all(16.0)).show(|ui| {
+            ui.column().gap(14.0).stretch().show(|ui| {
                 ui.add(Label::text("KUI Reference - M1", styles.heading));
                 ui.add(Divider::horizontal());
-                ui.flex(1)
-                    .row(Flex::row().gap(16.0).cross(Cross::Stretch), |ui| {
-                        ui.sized(SizedBox::width(360.0), |ui| {
-                            ui.column(Flex::column().gap(12.0).cross(Cross::Stretch), |ui| {
-                                ui.add(CounterPanel { app, styles });
-                                ui.add(FormPanel { app, styles });
-                            });
+                ui.row().gap(16.0).stretch().flex(1).show(|ui| {
+                    ui.sized(SizedBox::width(360.0)).show(|ui| {
+                        ui.column().gap(12.0).stretch().show(|ui| {
+                            ui.add(CounterPanel { app, styles });
+                            ui.add(FormPanel { app, styles });
                         });
-                        ui.flex(1).add(ListPanel { scroll, styles });
                     });
+                    ui.add(ListPanel { scroll, styles }.flex(1));
+                });
             });
         });
     }
@@ -254,35 +251,26 @@ struct CounterPanel {
 }
 
 impl Component for CounterPanel {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let styles = self.styles;
         let inc = Action::on(self.app, increment);
-        ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
-            ui.column(
-                Flex::column()
-                    .gap(10.0)
-                    .main_size(MainSize::Min)
-                    .cross(Cross::Stretch),
-                |ui| {
+        ui.surface(Elevation::Raised)
+            .padding(EdgeInsets::all(14.0))
+            .show(|ui| {
+                ui.column().gap(10.0).hug().stretch().show(|ui| {
                     ui.add(Label::text("Counter", styles.caption).ink(Token::Muted));
-                    ui.row(
-                        Flex::row()
-                            .gap(12.0)
-                            .main_size(MainSize::Min)
-                            .cross(Cross::Center),
-                        |ui| {
-                            ui.add(Button::labeled("Increment", styles.body, inc));
-                            ui.sized(SizedBox::fixed(Size::new(160.0, 26.0)), |ui| {
+                    ui.row().gap(12.0).hug().center().show(|ui| {
+                        ui.add(Button::labeled("Increment", styles.body, inc));
+                        ui.sized(SizedBox::fixed(Size::new(160.0, 26.0)))
+                            .show(|ui| {
                                 ui.add(
                                     Label::of(AppState::count_text(self.app), styles.value)
                                         .align(Align2::LEFT_CENTER),
                                 );
                             });
-                        },
-                    );
-                },
-            );
-        });
+                    });
+                });
+            });
     }
 }
 
@@ -295,19 +283,16 @@ struct FormPanel {
 }
 
 impl Component for FormPanel {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         const FORM_COLUMNS: [Track; 2] = [Track::Fixed(64.0), Track::Fraction(1)];
         let styles = self.styles;
         let on_submit = Action::on(self.app, submit);
-        ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
-            ui.column(
-                Flex::column()
-                    .gap(10.0)
-                    .main_size(MainSize::Min)
-                    .cross(Cross::Stretch),
-                |ui| {
+        ui.surface(Elevation::Raised)
+            .padding(EdgeInsets::all(14.0))
+            .show(|ui| {
+                ui.column().gap(10.0).hug().stretch().show(|ui| {
                     ui.add(Label::text("Order Form", styles.caption).ink(Token::Muted));
-                    ui.grid(GridLayout::new(&FORM_COLUMNS).gap(10.0), |ui| {
+                    ui.grid(&FORM_COLUMNS[..]).gap(10.0).show(|ui| {
                         ui.add(Label::text("Symbol", styles.caption).ink(Token::Muted));
                         ui.add(
                             TextField::of(AppState::symbol(self.app), styles.field)
@@ -324,9 +309,9 @@ impl Component for FormPanel {
                         );
                     });
                     ui.add(Spacer::height(2.0));
-                    ui.row(Flex::row().gap(12.0).cross(Cross::Center), |ui| {
+                    ui.row().gap(12.0).center().show(|ui| {
                         ui.add(Button::labeled("Submit", styles.body, on_submit).primary());
-                        ui.flex(1).sized(SizedBox::height(20.0), |ui| {
+                        ui.sized(SizedBox::height(20.0)).flex(1).show(|ui| {
                             ui.add(
                                 Label::of(AppState::last_submitted(self.app), styles.caption)
                                     .ink(Token::Muted)
@@ -334,9 +319,8 @@ impl Component for FormPanel {
                             );
                         });
                     });
-                },
-            );
-        });
+                });
+            });
     }
 }
 
@@ -349,32 +333,33 @@ struct ListPanel {
 }
 
 impl Component for ListPanel {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let styles = self.styles;
-        ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
-            ui.column(Flex::column().gap(10.0).cross(Cross::Stretch), |ui| {
-                ui.add(Label::text("Labels (1,000)", styles.caption).ink(Token::Muted));
-                ui.flex(1)
-                    .scroll(Scroll::new(self.scroll).chassis(Elevation::Bay), |ui| {
-                        ui.padding(EdgeInsets::symmetric(10.0, 8.0), |ui| {
-                            ui.column(
-                                Flex::column()
-                                    .gap(4.0)
-                                    .main_size(MainSize::Min)
-                                    .cross(Cross::Stretch),
-                                |ui| {
+        ui.surface(Elevation::Raised)
+            .padding(EdgeInsets::all(14.0))
+            .show(|ui| {
+                ui.column().gap(10.0).stretch().show(|ui| {
+                    ui.add(Label::text("Labels (1,000)", styles.caption).ink(Token::Muted));
+                    ui.scroll(self.scroll)
+                        .chassis(Elevation::Bay)
+                        .flex(1)
+                        .show(|ui| {
+                            ui.padding(EdgeInsets::symmetric(10.0, 8.0)).show(|ui| {
+                                ui.column().gap(4.0).hug().stretch().show(|ui| {
                                     for i in 0..LIST_COUNT {
-                                        ui.key(u64::from(i)).add(ListRow {
-                                            index: i,
-                                            style: styles.body,
-                                        });
+                                        ui.add(
+                                            ListRow {
+                                                index: i,
+                                                style: styles.body,
+                                            }
+                                            .key(u64::from(i)),
+                                        );
                                     }
-                                },
-                            );
+                                });
+                            });
                         });
-                    });
+                });
             });
-        });
     }
 }
 
@@ -387,7 +372,7 @@ struct ListRow {
 }
 
 impl Component for ListRow {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(Label::text(row_label(self.index as usize), self.style));
     }
 }

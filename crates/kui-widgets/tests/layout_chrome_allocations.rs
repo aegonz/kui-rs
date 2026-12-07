@@ -86,7 +86,7 @@ const COLS_COMPACT: &[Track] = &[Track::Fixed(120.0), Track::Fraction(1)];
 struct Screen(Option<StateId<Model>>);
 
 impl Component for Screen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let m = ui.state(self.0.expect("st"));
         let _ = *ui.read(&m.tick);
         let elev = *ui.read(&m.elev);
@@ -102,33 +102,33 @@ impl Component for Screen {
             COLS_WIDE
         };
 
-        ui.build().surface(elev).show(|ui| {
-            ui.build().column().gap(8.0).show(|ui| {
-                ui.build().grid(cols).gap(grid_gap).show(|ui| {
-                    ui.build().surface(Elevation::Deck).show(|ui| {
+        ui.surface(elev).show(|ui| {
+            ui.column().gap(8.0).show(|ui| {
+                ui.grid(cols).gap(grid_gap).show(|ui| {
+                    ui.surface(Elevation::Deck).show(|ui| {
                         ui.add(Spacer::width(spacer_w));
                     });
-                    ui.build().surface(Elevation::Bay).show(|ui| {
+                    ui.surface(Elevation::Bay).show(|ui| {
                         ui.add(Button::new(()));
                     });
-                    ui.build().surface(Elevation::Raised).show(|ui| {
+                    ui.surface(Elevation::Raised).show(|ui| {
                         ui.add(Button::new(()).primary());
                     });
                 });
                 ui.add(Divider::horizontal().token(div_token));
-                ui.build().sized(SizedBox::width(240.0)).show(|ui| {
-                    ui.build().row().main_size(MainSize::Max).show(|ui| {
+                ui.sized(SizedBox::width(240.0)).show(|ui| {
+                    ui.row().main_size(MainSize::Max).show(|ui| {
                         ui.add(Spacer::width(spacer_w));
                         ui.add(Spacer::new().flex(1));
                         ui.add(Divider::vertical().token(div_token));
                     });
                 });
-                ui.build().grid(shared.share()).gap(4.0).show(|ui| {
+                ui.grid(shared.share()).gap(4.0).show(|ui| {
                     ui.add(Spacer::square(12.0));
                     ui.add(Spacer::square(16.0));
                 });
                 ui.look(scoped, |ui| {
-                    ui.build().surface(Elevation::Float).show(|ui| {
+                    ui.surface(Elevation::Float).show(|ui| {
                         ui.add(Button::new(()));
                     });
                 });

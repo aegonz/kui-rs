@@ -4,22 +4,22 @@ use std::panic::Location;
 
 use kui_core::cells::{Latest, Local, Shared, Words};
 use kui_core::layout::{
-    Align2, AlignBox, Axis, Cross, EdgeInsets, Flex, Main, MainSize, Padding, ParentData, SizedBox,
+    Align2, AlignBox, Cross, EdgeInsets, Flex, Main, MainSize, Padding, ParentData, SizedBox,
     Stack, StackFit,
 };
 use kui_core::node::{MountSpec, NodeError, NodeId};
 use kui_core::phase::{Body, Kids, Lens, LensAt, Memo, Named, Rd, State, StateId, lane};
 
-use crate::clip::{Clip, ClipBody};
-use crate::container::{Container, GridLayout, Laid, LaidGrid, Tracks};
+use crate::clip::Clip;
+use crate::container::{Container, GridLayout, Tracks};
+use crate::key;
 use crate::look::{Look, Mute, Themed};
 use crate::scroll::{
     Scroll, ScrollAxes, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollPort, ScrollPortBody,
     ScrollState,
 };
-use crate::surface::{ClippedSurface, Elevation, Surface, SurfaceProps};
+use crate::surface::{ClippedSurface, Elevation, Surface};
 use crate::widget::Widget;
-use crate::{key, kinds};
 
 /// The builder a view names its nodes with.
 ///
@@ -32,10 +32,11 @@ use crate::{key, kinds};
 /// into its scope's seed, so an `if` that adds a node moves no other node.
 /// A call site reached twice under one parent (a loop, a helper called
 /// twice, two calls in one macro invocation) needs its own key:
-/// [`Self::key`] for one node (a list item's id), [`Self::keyed`] for the
-/// nodes of a closure, or [`Self::scope`] for a helper's nodes, seeded by
-/// the scope's own call site. A debug build stops at a site reached twice;
-/// a release build matches such nodes by position.
+/// `.key(..)` on a leaf ([`Lay::key`]) or parent ([`Node::key`]) for one node
+/// (a list item's id), [`Self::keyed`] for the nodes of a closure, or
+/// [`Self::scope`] for a helper's nodes, seeded by the scope's own call site.
+/// A debug build stops at a site reached twice; a release build matches such
+/// nodes by position.
 ///
 /// A helper that names nodes takes `&mut Ui<'_>` and is called through
 /// [`Self::scope`] when it is called more than once under one parent. It
@@ -48,10 +49,10 @@ use crate::{key, kinds};
 /// from the look it was named under.
 pub struct Ui<'k> {
     kids: Kids<'k>,
-    /// The Build reader, when constructed through [`Self::with_reader`]
-    /// (every [`crate::Component`]'s view has one). `None` only on legacy
-    /// [`Self::new`] builders until MT-11 deletes that constructor.
-    rd: Option<&'k Rd<'k, lane::Build>>,
+    /// The Build reader carried by every `Ui`, enabling tracked cell reads
+    /// (`Ui::read`, `Ui::state`, `Ui::field`, etc.) without a separate `&Rd`
+    /// argument.
+    rd: &'k Rd<'k, lane::Build>,
     look: Look,
     seed: u64,
     /// The key last named and its call site, for the key-stability test
@@ -68,32 +69,20 @@ pub struct Ui<'k> {
               (key.rs); the node's binding stays out of line"
 )]
 impl<'k> Ui<'k> {
-    /// A builder over the reconcile `kids` that names its widgets with
-    /// `look`: a body's Build makes one over
-    /// [`kui_core::phase::BuildCx::kids`] to name its children as a view
-    /// ([`Look::BARE`] for a view with no themed widget). It ends when it
-    /// is dropped, unmounting the children it did not name.
-    ///
-    /// Prefer [`Self::with_reader`] when the view reads cells through `ui`
-    /// ([`Self::read`], [`Self::state`], etc.).
-    #[inline]
-    #[must_use]
-    pub fn new(kids: Kids<'k>, look: Look) -> Self {
-        Self::nested(kids, None, look)
-    }
-
     /// A builder over the reconcile `kids` carrying the Build reader `rd`
     /// for tracked cell reads ([`Self::read`], [`Self::latest`],
     /// [`Self::shared`], [`Self::memo`], [`Self::state`], [`Self::field`],
-    /// [`Self::field_at`]), naming its widgets with `look`.
+    /// [`Self::field_at`]), naming its widgets with `look` ([`Look::BARE`] for
+    /// a view with no themed widget). It ends when it is dropped, unmounting
+    /// the children it did not name.
     #[inline]
     #[must_use]
-    pub fn with_reader(kids: Kids<'k>, rd: &'k Rd<'k, lane::Build>, look: Look) -> Self {
-        Self::nested(kids, Some(rd), look)
+    pub fn new(kids: Kids<'k>, rd: &'k Rd<'k, lane::Build>, look: Look) -> Self {
+        Self::nested(kids, rd, look)
     }
 
     #[inline]
-    fn nested(kids: Kids<'k>, rd: Option<&'k Rd<'k, lane::Build>>, look: Look) -> Self {
+    fn nested(kids: Kids<'k>, rd: &'k Rd<'k, lane::Build>, look: Look) -> Self {
         Self {
             kids,
             rd,
@@ -105,13 +94,6 @@ impl<'k> Ui<'k> {
         }
     }
 
-    #[inline]
-    fn rd(&self) -> &'k Rd<'k, lane::Build> {
-        self.rd.expect(
-            "this Ui has no Build reader: construct it with `Ui::with_reader` to read cells",
-        )
-    }
-
     /// A tracked Build read of a [`Local`] cell: a change re-runs this view.
     ///
     /// The returned reference borrows `cell` for `'c`, not `&self`, so
@@ -119,7 +101,7 @@ impl<'k> Ui<'k> {
     #[inline]
     #[must_use]
     pub fn read<'c, T>(&self, cell: &'c Local<T>) -> &'c T {
-        self.rd().local(cell)
+        self.rd.local(cell)
     }
 
     /// A tracked Build read of a [`Latest`] cell as of this frame's drain: a
@@ -127,7 +109,7 @@ impl<'k> Ui<'k> {
     #[inline]
     #[must_use]
     pub fn latest<T: Words>(&self, cell: &Latest<T>) -> T {
-        self.rd().latest(cell)
+        self.rd.latest(cell)
     }
 
     /// A tracked Build read of a [`Shared`] cell's publication as of this
@@ -142,7 +124,7 @@ impl<'k> Ui<'k> {
     where
         'k: 'c,
     {
-        self.rd().shared(cell)
+        self.rd.shared(cell)
     }
 
     /// A tracked Build read of a [`Memo`]: validated on demand, re-running
@@ -154,7 +136,7 @@ impl<'k> Ui<'k> {
     #[inline]
     #[must_use]
     pub fn memo<T: 'static>(&self, memo: &Memo<T>) -> &'k T {
-        self.rd().memo(memo)
+        self.rd.memo(memo)
     }
 
     /// Read a [`State`] handle to reach its cells: records no edge of its
@@ -163,7 +145,7 @@ impl<'k> Ui<'k> {
     #[inline]
     #[must_use]
     pub fn state<S: State>(&self, id: StateId<S>) -> &'k S {
-        self.rd().state(id)
+        self.rd.state(id)
     }
 
     /// Read a [`Lens`]'s field of its state to reach its cells: records no
@@ -172,7 +154,7 @@ impl<'k> Ui<'k> {
     #[inline]
     #[must_use]
     pub fn field<S: State, T>(&self, lens: Lens<S, T>) -> &'k T {
-        self.rd().field(lens)
+        self.rd.field(lens)
     }
 
     /// Read a [`LensAt`]'s element of its state to reach its cells: records
@@ -181,19 +163,7 @@ impl<'k> Ui<'k> {
     #[inline]
     #[must_use]
     pub fn field_at<S: State, C>(&self, lens: LensAt<S, C>) -> &'k C {
-        self.rd().field_at(lens)
-    }
-
-    /// Start a fluent [`Node`] parent builder (`column`, `row`, `stack`,
-    /// `grid`, `surface`, `scroll`, `padding`, `sized`, `align`, `clip`,
-    /// `container`) while the legacy two-argument parent methods and [`Next`]
-    /// remain on [`Ui`].
-    ///
-    /// MT-9/MT-10 transition seam: in MT-11, once the legacy parent methods
-    /// are removed, these constructors move directly onto [`Ui`].
-    #[inline(always)]
-    pub const fn build(&mut self) -> ParentBuilder<'_, 'k> {
-        ParentBuilder { ui: self }
+        self.rd.field_at(lens)
     }
 
     /// Name a widget or a component (or a [`Hinted`] one carrying [`Lay`]
@@ -219,139 +189,80 @@ impl<'k> Ui<'k> {
         )
     }
 
-    /// Name a container (`container` its configuration) and, nested,
-    /// its children: `children` names them. `None` when the node table
-    /// refused the mount (a debug build stops there; a release build then
-    /// skips `children`).
+    /// A [`Flex`] column (`Axis::Column`), configured fluently then mounted
+    /// with [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn container<C: Container>(
-        &mut self,
-        container: C,
-        children: impl FnOnce(&mut Ui<'_>),
-    ) -> Option<NodeId> {
-        self.next().container(container, children)
+    pub const fn column(&mut self) -> Node<'_, 'k, Flex> {
+        Node::new(self, Flex::column())
     }
 
-    /// A [`Flex`] column of the children `children` names: `flex` with its
-    /// axis set to [`Axis::Column`].
+    /// A [`Flex`] row (`Axis::Row`), configured fluently then mounted with
+    /// [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn column(&mut self, flex: Flex, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.next().column(flex, children)
+    pub const fn row(&mut self) -> Node<'_, 'k, Flex> {
+        Node::new(self, Flex::row())
     }
 
-    /// A [`Flex`] row of the children `children` names: `flex` with its
-    /// axis set to [`Axis::Row`].
+    /// A [`Stack`], configured fluently then mounted with [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn row(&mut self, flex: Flex, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.next().row(flex, children)
+    pub const fn stack(&mut self) -> Node<'_, 'k, Stack> {
+        Node::new(self, Stack::new())
     }
 
-    /// A [`Stack`] of the children `children` names.
+    /// A [`GridLayout`] over `columns`, configured fluently then mounted with
+    /// [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn stack(&mut self, stack: Stack, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.next().stack(stack, children)
+    pub fn grid(&mut self, columns: impl Into<Tracks>) -> Node<'_, 'k, GridLayout> {
+        Node::new(self, GridLayout::new(columns))
     }
 
-    /// The children `children` names, inside `insets` ([`Padding`]).
+    /// A themed [`Surface`] panel at `elevation`, configured fluently (e.g.
+    /// `.padding(..)`, `.clipped()`) then mounted with [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn padding(
-        &mut self,
-        insets: EdgeInsets,
-        children: impl FnOnce(&mut Ui<'_>),
-    ) -> Option<NodeId> {
-        self.next().padding(insets, children)
+    pub const fn surface(&mut self, elevation: Elevation) -> Node<'_, 'k, Surface> {
+        Node::new(self, Surface::new(elevation))
     }
 
-    /// The children `children` names, within `sized`'s bounds.
+    /// A clipped [`Scroll`] viewport backed by `state`, configured fluently
+    /// (e.g. `.axes(..)`, `.chassis(..)`, `.scrollbar(..)`) then mounted with
+    /// [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn sized(&mut self, sized: SizedBox, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.next().sized(sized, children)
+    pub const fn scroll(&mut self, state: StateId<ScrollState>) -> Node<'_, 'k, Scroll> {
+        Node::new(self, Scroll::new(state))
     }
 
-    /// The children `children` names, placed by `align` in all the space
-    /// the node may take ([`AlignBox`]).
+    /// A [`Padding`] container with `insets`, mounted with [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn align(&mut self, align: Align2, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.next().align(align, children)
+    pub const fn padding(&mut self, insets: EdgeInsets) -> Node<'_, 'k, Padding> {
+        Node::new(self, Padding { insets })
     }
 
-    /// A [`kui_core::layout::Grid`] of the children `children` names,
-    /// configured by `grid` ([`GridLayout`]).
+    /// A [`SizedBox`] container with `sized`'s bounds, mounted with
+    /// [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn grid(&mut self, grid: GridLayout, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.next().grid(grid, children)
+    pub const fn sized(&mut self, sized: SizedBox) -> Node<'_, 'k, SizedBox> {
+        Node::new(self, sized)
     }
 
-    /// A themed [`Surface`](crate::Surface) panel (`Deck`, `Bay`, `Raised`
-    /// or `Float`) wrapping the children `children` names. Its chassis
-    /// paints behind its children from the active look's feel recipes, and
-    /// its children inherit the builder's look. A
-    /// [`crate::ClippedSurface`] ([`Surface::clipped`](crate::Surface::clipped))
-    /// also clips them inside its rim.
+    /// An [`AlignBox`] container placing children by `align`, mounted with
+    /// [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn surface<S: SurfaceProps>(
-        &mut self,
-        surface: S,
-        children: impl FnOnce(&mut Ui<'_>),
-    ) -> Option<NodeId> {
-        self.next().surface(surface, children)
+    pub const fn align(&mut self, align: Align2) -> Node<'_, 'k, AlignBox> {
+        Node::new(self, AlignBox { align })
     }
 
-    /// A [`Clip`] holding the children `children` names: laid out where it
-    /// sits, cut at its box by one `RowKind::Clip` row.
+    /// A [`Clip`] container cutting children at its box, mounted with
+    /// [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn clip(&mut self, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.next().clip(children)
+    pub const fn clip(&mut self) -> Node<'_, 'k, Clip> {
+        Node::new(self, Clip)
     }
 
-    /// A clipped [`Scroll`] viewport wrapping the children `children` names.
-    /// Mounts as a segment root with `rows: 1` and `child_row(0)`, so
-    /// descendants scroll via a single `RowKind::Scroll` write with zero
-    /// record uploads.
+    /// Any [`Container`] configuration `container`, mounted with
+    /// [`Node::show`].
     #[inline(always)]
-    #[track_caller]
-    pub fn scroll(&mut self, scroll: Scroll, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.next().scroll(scroll, children)
-    }
-
-    /// The next node with explicit key `key` (mixed with the call's site,
-    /// so two loops under one parent may use the same ids): for a list
-    /// item, keyed by its id so it keeps its node when the list reorders.
-    #[inline]
-    pub const fn key(&mut self, key: u64) -> Next<'_, 'k> {
-        Next {
-            ui: self,
-            key: Some(key),
-            data: ParentData::NONE,
-        }
-    }
-
-    /// The next node with flex factor `flex` in its [`Flex`] parent
-    /// ([`ParentData::flex`]). A node named without one has none: the
-    /// factor is the call's, not a setting that stays.
-    #[inline]
-    pub const fn flex(&mut self, flex: u16) -> Next<'_, 'k> {
-        self.data(ParentData::flex(flex))
-    }
-
-    /// The next node with parent data `data`.
-    #[inline]
-    pub const fn data(&mut self, data: ParentData) -> Next<'_, 'k> {
-        Next {
-            ui: self,
-            key: None,
-            data,
-        }
+    pub const fn container<C: Container>(&mut self, container: C) -> Node<'_, 'k, C> {
+        Node::new(self, container)
     }
 
     /// Run `scope` with a seed of its own, from this call's site: the
@@ -439,11 +350,6 @@ impl<'k> Ui<'k> {
         self.look(self.look.mute(mute), scope)
     }
 
-    #[inline]
-    const fn next(&mut self) -> Next<'_, 'k> {
-        self.data(ParentData::NONE)
-    }
-
     /// Run `scope` with this builder seeded `seed`, then give the outer
     /// seed back, on an unwind too.
     fn seeded<R>(&mut self, seed: u64, scope: impl FnOnce(&mut Self) -> R) -> R {
@@ -470,7 +376,7 @@ impl<'k> Ui<'k> {
             None => assert!(
                 first,
                 "the builder call at {at} was reached twice under one parent: give each call \
-                 its own key (`Ui::key`, `Ui::keyed`), or call the helper that names it through \
+                 its own key (`.key(..)`, `Ui::keyed`), or call the helper that names it through \
                  `Ui::scope`"
             ),
             Some(id) => assert!(
@@ -494,9 +400,9 @@ impl<'k> Ui<'k> {
         key
     }
 
-    /// Shared bind-and-nest body for parent nodes (`Node::show` and
-    /// `Next::nest`): binds the parent node out of line and runs `children`
-    /// in a nested [`Ui`] inheriting the active [`Look`] and Build reader.
+    /// Shared bind-and-nest body for parent nodes ([`Node::show`]): binds the
+    /// parent node out of line and runs `children` in a nested [`Ui`]
+    /// inheriting the active [`Look`] and Build reader.
     #[inline(always)]
     fn show_nested<P: PartialEq + Send + 'static, B: Body>(
         &mut self,
@@ -512,9 +418,9 @@ impl<'k> Ui<'k> {
         Some(node)
     }
 
-    /// Shared three-node mount for [`Scroll`] (`Node::show` and
-    /// `Next::scroll`): `ScrollFrame`, `ScrollPort` (fixed key `0`) with
-    /// `children`, and optional foreground `ScrollBar` (fixed key `1`).
+    /// Shared three-node mount for [`Scroll`] ([`Node::show`]): `ScrollFrame`,
+    /// `ScrollPort` (fixed key `0`) with `children`, and optional foreground
+    /// `ScrollBar` (fixed key `1`).
     #[inline(always)]
     fn show_scroll(
         &mut self,
@@ -659,216 +565,6 @@ fn fixed_kept<P>(
     );
 }
 
-/// The next node's key and parent data ([`Ui::key`], [`Ui::flex`]),
-/// then its call: [`Self::add`] or a container's, as [`Ui`] has them.
-#[must_use = "it names no node until a call names one"]
-pub struct Next<'u, 'k> {
-    ui: &'u mut Ui<'k>,
-    key: Option<u64>,
-    data: ParentData,
-}
-
-#[expect(
-    clippy::inline_always,
-    reason = "as `Ui`'s: the site's key folds in the view; the binding stays out of line"
-)]
-impl Next<'_, '_> {
-    /// With explicit key `key` ([`Ui::key`]).
-    #[inline]
-    pub const fn key(mut self, key: u64) -> Self {
-        self.key = Some(key);
-        self
-    }
-
-    /// With flex factor `flex` ([`Ui::flex`]): it replaces the whole
-    /// parent data, so `.data(ParentData::loose(2)).flex(1)` drops the
-    /// loose fit.
-    #[inline]
-    pub const fn flex(mut self, flex: u16) -> Self {
-        self.data = ParentData::flex(flex);
-        self
-    }
-
-    /// With parent data `data` ([`Ui::data`]).
-    #[inline]
-    pub const fn data(mut self, data: ParentData) -> Self {
-        self.data = data;
-        self
-    }
-
-    /// [`Ui::add`]: the widget is bound with the builder's look
-    /// ([`Themed`]).
-    #[inline(always)]
-    #[track_caller]
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "`ui.key(id).add(widget)` names a node; nothing here adds numbers"
-    )]
-    pub fn add<W: Widget>(self, widget: W) -> Option<NodeId> {
-        let at = Location::caller();
-        let key = self.key_at(at);
-        let spec = widget.spec();
-        let look = self.ui.look;
-        self.ui
-            .bind(key, at, spec, Themed { widget, look }, W::make, self.data)
-    }
-
-    /// [`Ui::container`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn container<C: Container>(
-        self,
-        container: C,
-        children: impl FnOnce(&mut Ui<'_>),
-    ) -> Option<NodeId> {
-        let at = Location::caller();
-        self.nest(
-            at,
-            MountSpec::new(kinds::CONTAINER),
-            container,
-            Laid::<C>::new,
-            children,
-        )
-    }
-
-    /// [`Ui::column`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn column(self, flex: Flex, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        let flex = Flex {
-            axis: Axis::Column,
-            ..flex
-        };
-        self.container(flex, children)
-    }
-
-    /// [`Ui::row`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn row(self, flex: Flex, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        let flex = Flex {
-            axis: Axis::Row,
-            ..flex
-        };
-        self.container(flex, children)
-    }
-
-    /// [`Ui::stack`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn stack(self, stack: Stack, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.container(stack, children)
-    }
-
-    /// [`Ui::padding`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn padding(self, insets: EdgeInsets, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.container(Padding { insets }, children)
-    }
-
-    /// [`Ui::sized`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn sized(self, sized: SizedBox, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.container(sized, children)
-    }
-
-    /// [`Ui::align`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn align(self, align: Align2, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        self.container(AlignBox { align }, children)
-    }
-
-    /// [`Ui::grid`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn grid(self, grid: GridLayout, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        let at = Location::caller();
-        self.nest(
-            at,
-            MountSpec::new(kinds::CONTAINER),
-            grid,
-            LaidGrid::new,
-            children,
-        )
-    }
-
-    /// [`Ui::surface`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn surface<S: SurfaceProps>(
-        self,
-        surface: S,
-        children: impl FnOnce(&mut Ui<'_>),
-    ) -> Option<NodeId> {
-        let at = Location::caller();
-        let spec = surface.spec();
-        let look = self.ui.look;
-        self.nest(
-            at,
-            spec,
-            Themed {
-                widget: surface,
-                look,
-            },
-            S::body,
-            children,
-        )
-    }
-
-    /// [`Ui::clip`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn clip(self, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        let at = Location::caller();
-        self.nest(at, Clip::spec(), Clip, ClipBody::new, children)
-    }
-
-    /// Shared bind-and-nest body for container wrappers (`container`, `grid`,
-    /// `surface`): computes the call-site key, binds the parent node, and runs
-    /// `children` in a nested [`Ui`] inheriting the active [`Look`].
-    #[inline(always)]
-    fn nest<P: PartialEq + Send + 'static, B: Body>(
-        self,
-        at: &'static Location<'static>,
-        spec: MountSpec,
-        props: P,
-        make: impl FnOnce() -> B,
-        children: impl FnOnce(&mut Ui<'_>),
-    ) -> Option<NodeId> {
-        let key = self.key_at(at);
-        let site = Site {
-            key,
-            at,
-            data: self.data,
-        };
-        self.ui.show_nested(site, spec, props, make, children)
-    }
-
-    /// [`Ui::scroll`].
-    #[inline(always)]
-    #[track_caller]
-    pub fn scroll(self, scroll: Scroll, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
-        let at = Location::caller();
-        let key = self.key_at(at);
-        let site = Site {
-            key,
-            at,
-            data: self.data,
-        };
-        self.ui.show_scroll(site, scroll, children)
-    }
-
-    /// The key of the call at `at`; a debug build stops when the builder
-    /// named it already.
-    #[inline(always)]
-    fn key_at(&self, at: &Location<'_>) -> u64 {
-        self.ui.key_at(at, self.key)
-    }
-}
-
 /// Internal call-site bundle passed into `Ui::show_nested` / `Ui::show_scroll`.
 #[derive(Clone, Copy)]
 struct Site {
@@ -879,9 +575,8 @@ struct Site {
 
 /// Layout hints attached to a leaf ([`Hinted`]) or parent ([`Node`]).
 ///
-/// In MT-9 (ADR-056 PR 4), hints carry only an explicit reconcile key and
-/// parent flex data (`ParentData`); box-sizing and alignment hints join in
-/// PR 8 and PR 9.
+/// Hints carry an explicit reconcile key and parent flex data (`ParentData`);
+/// box-sizing and alignment hints join in follow-up layout PRs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Hints {
     key: Option<u64>,
@@ -1196,98 +891,6 @@ mod sealed {
     }
 }
 
-/// Entry point for the fluent [`Node`] parent builders ([`Ui::build`]).
-///
-/// MT-9/MT-10 transition seam: keeps the new zero-argument/fluent parent
-/// builders beside the legacy two-argument [`Ui`] methods until MT-11 deletes
-/// [`Next`] and moves these constructors directly onto [`Ui`].
-#[must_use = "choose a parent builder (e.g. `.column()`, `.row()`, `.surface(..)`)"]
-pub struct ParentBuilder<'u, 'k> {
-    ui: &'u mut Ui<'k>,
-}
-
-#[expect(
-    clippy::inline_always,
-    reason = "zero-cost transition proxy into `Node`; disappears in MT-11"
-)]
-impl<'u, 'k> ParentBuilder<'u, 'k> {
-    /// A [`Flex`] column (`Axis::Column`), configured fluently then mounted
-    /// with [`Node::show`].
-    #[inline(always)]
-    pub const fn column(self) -> Node<'u, 'k, Flex> {
-        Node::new(self.ui, Flex::column())
-    }
-
-    /// A [`Flex`] row (`Axis::Row`), configured fluently then mounted with
-    /// [`Node::show`].
-    #[inline(always)]
-    pub const fn row(self) -> Node<'u, 'k, Flex> {
-        Node::new(self.ui, Flex::row())
-    }
-
-    /// A [`Stack`], configured fluently then mounted with [`Node::show`].
-    #[inline(always)]
-    pub const fn stack(self) -> Node<'u, 'k, Stack> {
-        Node::new(self.ui, Stack::new())
-    }
-
-    /// A [`GridLayout`] over `columns`, configured fluently then mounted with
-    /// [`Node::show`].
-    #[inline(always)]
-    pub fn grid(self, columns: impl Into<Tracks>) -> Node<'u, 'k, GridLayout> {
-        Node::new(self.ui, GridLayout::new(columns))
-    }
-
-    /// A themed [`Surface`] panel at `elevation`, configured fluently (e.g.
-    /// `.padding(..)`, `.clipped()`) then mounted with [`Node::show`].
-    #[inline(always)]
-    pub const fn surface(self, elevation: Elevation) -> Node<'u, 'k, Surface> {
-        Node::new(self.ui, Surface::new(elevation))
-    }
-
-    /// A clipped [`Scroll`] viewport backed by `state`, configured fluently
-    /// (e.g. `.axes(..)`, `.chassis(..)`, `.scrollbar(..)`) then mounted with
-    /// [`Node::show`].
-    #[inline(always)]
-    pub const fn scroll(self, state: StateId<ScrollState>) -> Node<'u, 'k, Scroll> {
-        Node::new(self.ui, Scroll::new(state))
-    }
-
-    /// A [`Padding`] container with `insets`, mounted with [`Node::show`].
-    #[inline(always)]
-    pub const fn padding(self, insets: EdgeInsets) -> Node<'u, 'k, Padding> {
-        Node::new(self.ui, Padding { insets })
-    }
-
-    /// A [`SizedBox`] container with `sized`'s bounds, mounted with
-    /// [`Node::show`].
-    #[inline(always)]
-    pub const fn sized(self, sized: SizedBox) -> Node<'u, 'k, SizedBox> {
-        Node::new(self.ui, sized)
-    }
-
-    /// An [`AlignBox`] container placing children by `align`, mounted with
-    /// [`Node::show`].
-    #[inline(always)]
-    pub const fn align(self, align: Align2) -> Node<'u, 'k, AlignBox> {
-        Node::new(self.ui, AlignBox { align })
-    }
-
-    /// A [`Clip`] container cutting children at its box, mounted with
-    /// [`Node::show`].
-    #[inline(always)]
-    pub const fn clip(self) -> Node<'u, 'k, Clip> {
-        Node::new(self.ui, Clip)
-    }
-
-    /// Any [`Container`] configuration `container`, mounted with
-    /// [`Node::show`].
-    #[inline(always)]
-    pub const fn container<C: Container>(self, container: C) -> Node<'u, 'k, C> {
-        Node::new(self.ui, container)
-    }
-}
-
 /// A parent node being configured: its own settings, layout hints
 /// ([`Self::key`], [`Self::flex`], [`Self::loose`], [`Self::data`]), and
 /// finally its children via [`Self::show`].
@@ -1300,7 +903,7 @@ impl<'u, 'k> ParentBuilder<'u, 'k> {
 /// use kui_widgets::Ui;
 ///
 /// fn forgotten(ui: &mut Ui<'_>) {
-///     ui.build().column().gap(8.0);
+///     ui.column().gap(8.0);
 /// }
 /// ```
 ///
@@ -1311,7 +914,7 @@ impl<'u, 'k> ParentBuilder<'u, 'k> {
 /// use kui_widgets::Ui;
 ///
 /// fn shown(ui: &mut Ui<'_>) {
-///     ui.build().column().gap(8.0).stretch().show(|_ui| {});
+///     ui.column().gap(8.0).stretch().show(|_ui| {});
 /// }
 /// ```
 #[must_use = "it names no node until `.show`"]

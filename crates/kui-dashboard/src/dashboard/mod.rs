@@ -55,9 +55,8 @@ impl<A: Tiles> Body for DashboardBody<A> {
             state: dashboard.state,
             tiles: dashboard.tiles,
         };
-        let mut ui = Ui::with_reader(cx.kids(), rd, dashboard.look);
-        ui.build()
-            .scroll(dashboard.page)
+        let mut ui = Ui::new(cx.kids(), rd, dashboard.look);
+        ui.scroll(dashboard.page)
             .vertical()
             .scrollbar(true)
             .show(|ui| {

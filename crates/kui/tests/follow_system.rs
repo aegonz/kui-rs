@@ -12,7 +12,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use kui::body::{Rd, lane};
 use kui::prelude::*;
 use kui::testing::{Env, Harness, shared_font_library};
 use kui::theme::{Scheme, SchemeId, Srgb, Themes};
@@ -26,7 +25,7 @@ const LIGHT: Scheme = kui::theme_rubber::DARK_TITANIUM
 struct Blank;
 
 impl Component for Blank {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+    fn view(&self, _ui: &mut Ui<'_>) {}
 }
 
 /// The default theme's window opening in the OS scheme `scheme`, following

@@ -1,6 +1,5 @@
 //! What the app supplies: its tiles ([`Tiles`]), and each kind's sizing.
 
-use kui_core::phase::{Rd, lane};
 use kui_widgets::{ScrollAxes, Ui};
 
 use crate::frame::Tiers;
@@ -222,16 +221,16 @@ pub trait Tiles: Copy + PartialEq + Send + 'static {
 
     /// Name tile `at`'s content, built at `at.tier` and laid out in its
     /// box as its kind's [`Overflow`] says. It runs as its own component:
-    /// what it reads through `rd` builds it again, and nothing else does
+    /// what it reads through `ui` builds it again, and nothing else does
     /// but a new tier.
-    fn view(&self, at: TileAt, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>);
+    fn view(&self, at: TileAt, ui: &mut Ui<'_>);
 
     /// Name tile `at`'s header, in the strip its kind's sizing gives
     /// ([`Sizing::with_header`]); by default nothing. Name one root: each
     /// is laid out in the whole strip, at its origin, so a second would
     /// sit on the first (put a row or a stack in it for more).
-    fn header(&self, at: TileAt, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let _ = (at, rd, ui);
+    fn header(&self, at: TileAt, ui: &mut Ui<'_>) {
+        let _ = (at, ui);
     }
 }
 

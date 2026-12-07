@@ -66,7 +66,7 @@ use crate::look::{Look, Mute, Themed, WidgetInput, WidgetProps};
 use crate::segmented::{BoolSource, HINT_GAP, Hint, InlineList, zeros_num};
 use crate::text::Text;
 use crate::theme::Token;
-use crate::ui::Ui;
+use crate::ui::{Lay, Ui};
 use crate::widget::Widget;
 
 pub use hold::{
@@ -991,11 +991,14 @@ where
         self.rest.reconcile_pads(ui, store, nodes);
         let idx = Rest::COUNT;
         if idx < MAX_EXEC_PADS {
-            nodes[idx] = ui.key(PAD_KEY_BASE + idx as u64).add(ExecPadNode {
-                store,
-                index: idx,
-                pad: self.tail.clone(),
-            });
+            nodes[idx] = ui.add(
+                ExecPadNode {
+                    store,
+                    index: idx,
+                    pad: self.tail.clone(),
+                }
+                .key(PAD_KEY_BASE + idx as u64),
+            );
         }
     }
 
@@ -1132,7 +1135,7 @@ impl<St, Pads> ExecBayBody<St, Pads> {
 impl<St: ExecBayStore, Pads: PadList> Body for ExecBayBody<St, Pads> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let bay = rd.widget::<ExecBay<St, Pads>>();
-        let mut ui = Ui::new(cx.kids(), bay.look);
+        let mut ui = Ui::new(cx.kids(), rd, bay.look);
         self.pad_nodes = [None; MAX_EXEC_PADS];
         self.pad_count = Pads::COUNT.min(MAX_EXEC_PADS);
         bay.pads
@@ -1684,7 +1687,7 @@ where
 {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let node = rd.widget::<ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
-        let mut ui = Ui::new(cx.kids(), node.look);
+        let mut ui = Ui::new(cx.kids(), rd, node.look);
         let staged = node.pad.staged;
         let staged_only = node.pad.hints.staged_only();
         let count = node.pad.hints.len().min(MAX_EXEC_PADS);
@@ -1692,11 +1695,14 @@ where
         self.hint_count = count;
         for i in 0..count {
             if let Some(hint) = node.pad.hints.get(i) {
-                self.hint_nodes[i] = ui.key(HINT_KEY_BASE + i as u64).add(PadHintNode {
-                    hint: hint.clone(),
-                    staged,
-                    staged_only,
-                });
+                self.hint_nodes[i] = ui.add(
+                    PadHintNode {
+                        hint: hint.clone(),
+                        staged,
+                        staged_only,
+                    }
+                    .key(HINT_KEY_BASE + i as u64),
+                );
             }
         }
     }

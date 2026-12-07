@@ -664,7 +664,7 @@ struct FormScreen {
 }
 
 impl Component for FormScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let m = ui.state(st);
         let enabled_a = *ui.read(&m.enabled_a);
@@ -673,10 +673,10 @@ impl Component for FormScreen {
         // Also read `primary.value` in Build to verify `Place`'s private
         // `placement` cell write never triggers `strict_phase_writes` when Build
         // depends on `value`!
-        let _has_text = !m.primary.read(rd).is_empty();
-        ui.build().padding(EdgeInsets::all(16.0)).show(|ui| {
-            ui.build().column().gap(12.0).show(|ui| {
-                ui.build().row().cross(Cross::Baseline).gap(8.0).show(|ui| {
+        let _has_text = !m.primary.read_ui(ui).is_empty();
+        ui.padding(EdgeInsets::all(16.0)).show(|ui| {
+            ui.column().gap(12.0).show(|ui| {
+                ui.row().cross(Cross::Baseline).gap(8.0).show(|ui| {
                     ui.add(Label::text("Symbol", self.style));
                     ui.add(
                         TextField::of(FormState::primary(st), self.style)
@@ -965,7 +965,7 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
         style: StyleId,
     }
     impl Component for BubbleScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let st = self.st.unwrap();
             ui.add(TextField::of(FormState::secondary(st), self.style));
         }
@@ -1632,7 +1632,7 @@ struct PlainScreen {
 }
 
 impl Component for PlainScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let field = TextField::new(self.st, self.style).width(180.0);
         ui.add(match self.max {
             Some(max) => field.max_bytes(max),
@@ -2097,11 +2097,10 @@ struct PixelFieldScreen {
 }
 
 impl Component for PixelFieldScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.unwrap();
-        ui.build().padding(EdgeInsets::all(24.0)).show(|ui| {
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(140.0, 34.0)))
+        ui.padding(EdgeInsets::all(24.0)).show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(140.0, 34.0)))
                 .show(|ui| {
                     ui.add(TextField::new(st, self.style).placeholder("Placeholder"));
                 });
@@ -2423,8 +2422,8 @@ struct ZeroLiteralFieldScreen {
 }
 
 impl Component for ZeroLiteralFieldScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(8.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(8.0).show(|ui| {
             ui.add(TextField::new(self.s_empty, self.style).placeholder("Hint"));
             ui.add(TextField::new(self.s_text, self.style));
             ui.add(TextField::new(self.s_dis, self.style).enabled(false));
@@ -2475,7 +2474,7 @@ impl Widget for PlantedLiteralField {
 struct PlantedScreen(StyleId);
 
 impl Component for PlantedScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(PlantedLiteralField(self.0));
     }
 }
@@ -2487,9 +2486,9 @@ fn zero_literal_colours_across_all_field_states_plus_planted_control() {
     #[derive(PartialEq)]
     struct Holder(Option<ZeroLiteralFieldScreen>);
     impl Component for Holder {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             if let Some(ref s) = self.0 {
-                s.view_ui(ui);
+                s.view(ui);
             }
         }
     }
@@ -2571,12 +2570,12 @@ kui_core::state! {
 }
 
 impl Component for IncScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.unwrap();
         let m = ui.state(st);
         let enabled = *ui.read(&m.enabled);
         let width = *ui.read(&m.width);
-        ui.build().padding(EdgeInsets::all(12.0)).show(|ui| {
+        ui.padding(EdgeInsets::all(12.0)).show(|ui| {
             ui.add(
                 TextField::of(IncState::field(st), self.style)
                     .placeholder("Hint")
@@ -3152,9 +3151,9 @@ fn planted_stale_body_field_control_fails_incremental_equals_fresh() {
     #[derive(PartialEq)]
     struct PlantedHost(Option<StateId<WidthState>>);
     impl Component for PlantedHost {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let w = *ui.read(&ui.state(self.0.unwrap()).w);
-            ui.build().sized(SizedBox::width(w)).show(|ui| {
+            ui.sized(SizedBox::width(w)).show(|ui| {
                 ui.add(PlantedWidget);
             });
         }
@@ -3226,18 +3225,16 @@ struct HeightFieldScreen {
 }
 
 impl Component for HeightFieldScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let m = ui.state(self.st);
         let h = *ui.read(&m.height);
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(140.0, h)))
-            .show(|ui| {
-                ui.add(
-                    TextField::of(HeightFieldState::field(self.st), self.style)
-                        .placeholder("Height test")
-                        .width(140.0),
-                );
-            });
+        ui.sized(SizedBox::fixed(Size::new(140.0, h))).show(|ui| {
+            ui.add(
+                TextField::of(HeightFieldState::field(self.st), self.style)
+                    .placeholder("Height test")
+                    .width(140.0),
+            );
+        });
     }
 }
 
@@ -3415,8 +3412,8 @@ fn double_mounted_field_state_panics_in_debug() {
         style: StyleId,
     }
     impl Component for DoubleStateScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(8.0).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(8.0).show(|ui| {
                 ui.add(TextField::new(self.st, self.style).width(140.0));
                 ui.add(TextField::new(self.st, self.style).width(220.0));
             });
@@ -3452,8 +3449,8 @@ fn double_mounted_field_lens_panics_in_debug() {
         style: StyleId,
     }
     impl Component for DoubleLensScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(8.0).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(8.0).show(|ui| {
                 ui.add(TextField::of(SharedForm::only(self.st), self.style));
                 ui.add(TextField::of(SharedForm::only(self.st), self.style));
             });
@@ -3499,9 +3496,9 @@ fn unmounted_field_state_remounts_cleanly_on_new_node_and_rebind_releases_old_st
         style: StyleId,
     }
     impl Component for SwapScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let mode = *ui.read(&ui.state(self.mode).mode);
-            ui.build().column().gap(8.0).show(|ui| match mode {
+            ui.column().gap(8.0).show(|ui| match mode {
                 Mode::SlotA => {
                     ui.add(TextField::new(self.field_a, self.style).width(140.0).key(1));
                 }
@@ -3622,9 +3619,9 @@ fn keyed_replace_of_field_in_one_frame_does_not_false_panic_and_place_records_ze
         style: StyleId,
     }
     impl Component for KeyedReplaceScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let epoch = *ui.read(&ui.state(self.form).generation);
-            ui.build().column().gap(8.0).show(|ui| {
+            ui.column().gap(8.0).show(|ui| {
                 // Changing key forces unmount of the old TextField and mount of
                 // a brand-new TextField against the same FieldState in one frame.
                 ui.add(
@@ -3716,8 +3713,8 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
         style: StyleId,
     }
     impl Component for TwoFieldsScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(12.0).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(12.0).show(|ui| {
                 ui.add(TextField::new(self.focused, self.style).width(180.0));
                 ui.add(TextField::new(self.unfocused, self.style).width(180.0));
             });

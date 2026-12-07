@@ -10,7 +10,6 @@
 //! shows on screen. `cargo run -p kui-reference --example dashboard`
 //! opens it.
 
-use kui::body::{Rd, lane};
 use kui::dashboard::{
     DashState, Dashboard, GridSpec, Overflow, Sizing, Tier, TierAxis, Tiers, TileAt, TileId,
     TileKind, Tiles,
@@ -111,76 +110,76 @@ impl Tiles for DeskTiles {
         }
     }
 
-    fn header(&self, at: TileAt, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn header(&self, at: TileAt, ui: &mut Ui<'_>) {
         let title = match at.kind {
             CHART => "Chart",
             QUOTE => "Quote",
             _ => "Log",
         };
-        ui.padding(EdgeInsets::symmetric(10.0, 6.0), |ui| {
+        ui.padding(EdgeInsets::symmetric(10.0, 6.0)).show(|ui| {
             ui.add(Label::text(title, self.styles.caption));
         });
     }
 
-    fn view(&self, at: TileAt, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, at: TileAt, ui: &mut Ui<'_>) {
         let styles = self.styles;
-        let column = Flex::column().gap(6.0).cross(Cross::Stretch);
-        ui.padding(EdgeInsets::all(10.0), |ui| match (at.kind, at.tier) {
-            (CHART, Tier(0)) => {
-                ui.column(column, |ui| {
-                    ui.add(Label::text("Compact chart (tier 0)", styles.value));
-                    ui.add(Label::text("Last 412.30", styles.body));
-                });
-            }
-            (CHART, _) => {
-                ui.row(Flex::row().gap(16.0), |ui| {
-                    ui.column(column, |ui| {
-                        ui.add(Label::text("Wide chart (tier 1)", styles.value));
+        ui.padding(EdgeInsets::all(10.0))
+            .show(|ui| match (at.kind, at.tier) {
+                (CHART, Tier(0)) => {
+                    ui.column().gap(6.0).stretch().show(|ui| {
+                        ui.add(Label::text("Compact chart (tier 0)", styles.value));
                         ui.add(Label::text("Last 412.30", styles.body));
                     });
-                    ui.column(column, |ui| {
-                        ui.add(Label::text("High 415.10", styles.body));
-                        ui.add(Label::text("Low 409.85", styles.body));
+                }
+                (CHART, _) => {
+                    ui.row().gap(16.0).show(|ui| {
+                        ui.column().gap(6.0).stretch().show(|ui| {
+                            ui.add(Label::text("Wide chart (tier 1)", styles.value));
+                            ui.add(Label::text("Last 412.30", styles.body));
+                        });
+                        ui.column().gap(6.0).stretch().show(|ui| {
+                            ui.add(Label::text("High 415.10", styles.body));
+                            ui.add(Label::text("Low 409.85", styles.body));
+                        });
                     });
-                });
-            }
-            (QUOTE, Tier(tier)) => {
-                ui.column(column, |ui| {
-                    ui.add(Label::text(
-                        ["Quote (tier 0)", "Quote (tier 1)", "Quote (tier 2)"]
-                            [usize::from(tier.min(2))],
-                        styles.value,
-                    ));
-                    ui.add(Label::text("Bid 412.28", styles.body));
-                    if tier >= 1 {
-                        ui.add(Label::text("Ask 412.32", styles.body));
-                    }
-                    if tier >= 2 {
-                        ui.add(Label::text("Spread 0.04", styles.body));
-                    }
-                });
-            }
-            (_, Tier(tier)) => {
-                let name = if tier == 0 {
-                    "Log (tier 0)"
-                } else {
-                    "Log (tier 1)"
-                };
-                ui.column(column, |ui| {
-                    ui.add(Label::text(name, styles.value));
-                    for (key, line) in (0..).zip(LINES) {
-                        if tier == 0 {
-                            ui.key(key).add(Label::text(line, styles.body));
-                        } else {
-                            ui.key(key).row(Flex::row().gap(12.0), |ui| {
-                                ui.add(Label::text(line, styles.body));
-                                ui.add(Label::text("ok", styles.caption));
-                            });
+                }
+                (QUOTE, Tier(tier)) => {
+                    ui.column().gap(6.0).stretch().show(|ui| {
+                        ui.add(Label::text(
+                            ["Quote (tier 0)", "Quote (tier 1)", "Quote (tier 2)"]
+                                [usize::from(tier.min(2))],
+                            styles.value,
+                        ));
+                        ui.add(Label::text("Bid 412.28", styles.body));
+                        if tier >= 1 {
+                            ui.add(Label::text("Ask 412.32", styles.body));
                         }
-                    }
-                });
-            }
-        });
+                        if tier >= 2 {
+                            ui.add(Label::text("Spread 0.04", styles.body));
+                        }
+                    });
+                }
+                (_, Tier(tier)) => {
+                    let name = if tier == 0 {
+                        "Log (tier 0)"
+                    } else {
+                        "Log (tier 1)"
+                    };
+                    ui.column().gap(6.0).stretch().show(|ui| {
+                        ui.add(Label::text(name, styles.value));
+                        for (key, line) in (0..).zip(LINES) {
+                            if tier == 0 {
+                                ui.add(Label::text(line, styles.body).key(key));
+                            } else {
+                                ui.row().gap(12.0).key(key).show(|ui| {
+                                    ui.add(Label::text(line, styles.body));
+                                    ui.add(Label::text("ok", styles.caption));
+                                });
+                            }
+                        }
+                    });
+                }
+            });
     }
 }
 
@@ -217,7 +216,7 @@ impl Desk {
 }
 
 impl Component for Desk {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(self.0);
     }
 }

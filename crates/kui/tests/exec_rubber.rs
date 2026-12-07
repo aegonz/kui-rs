@@ -21,9 +21,7 @@ use kui::core::input::{
     Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText,
 };
 use kui::core::node::{NodeId, NodeKind};
-use kui::core::phase::{
-    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, lane,
-};
+use kui::core::phase::{Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, Phases, StateId};
 use kui::core::time::FrameInstant;
 use kui::core::visits::Visits;
 use kui::records::{DeltaCapacity, FrameDelta, QuadRec};
@@ -80,7 +78,7 @@ struct RubberBay {
 }
 
 impl Component for RubberBay {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let buy_hold = kui::core::phase::LensAt::new(self.st, hold_at, 0);
         let buy = ExecPad::positive()
             .blocked(RubberTicket::buy_blocked(self.st))

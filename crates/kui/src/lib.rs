@@ -84,7 +84,7 @@
 //!     _: (Latest<u64>, LatestTx<u64>, Shared<u64>, SharedTx<u64>, ByPtr<std::sync::Arc<str>>),
 //!     _: (Memo<u32>, ActionCx<'_>, FontLibrary, FontLibraryBuilder, App, Setup<'_, '_>),
 //!     _: (StyleId, TextStyle, TextOverflow, FontWeight, SystemFonts, Paint, Color, Point, Size),
-//!     _: (RunError, Viewport, Track, Lens<Counter, Local<u32>>, Theme, Root<Bar>),
+//!     _: (RunError, Viewport, Track, Lens<Counter, Local<u32>>, LensAt<Counter, Local<u32>>, Theme, Root<Bar>),
 //!     _: (AppearanceCx<'_>, SystemAppearance, SystemColorScheme),
 //!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText, Finish),
 //!     _: (Keymap, KeymapRow, KeymapState, KeymapStatus, Legend, ModText, Tone),
@@ -95,8 +95,8 @@
 //! }
 //! # #[derive(PartialEq)] struct Bar;
 //! # impl Component for Bar {
-//! #     fn view_ui(&self, ui: &mut Ui<'_>) {
-//! #         let _ = ui.build().column().show(|ui| { ui.add(Divider::horizontal().flex(1)); });
+//! #     fn view(&self, ui: &mut Ui<'_>) {
+//! #         let _ = ui.column().show(|ui| { ui.add(Divider::horizontal().flex(1)); });
 //! #     }
 //! # }
 //! fn _traits<W: Words, N: IntoNode, L: Lay>() {}
@@ -135,12 +135,10 @@
 //! fn _no_core_window(_: &CoreWindow) {}
 //! ```
 //!
-//! A view, from the prelude and the reader a view takes (`kui::body`'s
-//! `Rd` and `lane`): a component names its nodes with the builder, and a
-//! window's root shows it.
+//! A view, from the prelude alone: a component names its nodes with the
+//! builder, and a window's root shows it.
 //!
 //! ```
-//! use kui::body::{Rd, lane};
 //! use kui::prelude::*;
 //!
 //! /// A title bar: its own component, so an equal one is skipped whole.
@@ -148,7 +146,7 @@
 //! struct Bar;
 //!
 //! impl Component for Bar {
-//!     fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+//!     fn view(&self, _ui: &mut Ui<'_>) {}
 //! }
 //!
 //! #[derive(PartialEq)]
@@ -157,22 +155,24 @@
 //! }
 //!
 //! impl Component for Screen {
-//!     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-//!         ui.padding(EdgeInsets::all(8.0), |ui| {
-//!             let column = Flex::column().main(Main::Center).cross(Cross::Stretch);
-//!             ui.column(column.main_size(MainSize::Max), |ui| {
-//!                 ui.add(Bar);
-//!                 let fit = Stack { fit: StackFit::Expand, ..Stack::default() };
-//!                 ui.flex(1).stack(fit, |ui| {
-//!                     for &id in &self.rows {
-//!                         ui.keyed(id, |ui| {
-//!                             ui.sized(SizedBox::height(20.0), |_| {});
-//!                         });
-//!                     }
+//!     fn view(&self, ui: &mut Ui<'_>) {
+//!         ui.padding(EdgeInsets::all(8.0)).show(|ui| {
+//!             ui.column()
+//!                 .main(Main::Center)
+//!                 .stretch()
+//!                 .main_size(MainSize::Max)
+//!                 .show(|ui| {
+//!                     ui.add(Bar);
+//!                     ui.stack().expand().flex(1).show(|ui| {
+//!                         for &id in &self.rows {
+//!                             ui.keyed(id, |ui| {
+//!                                 ui.sized(SizedBox::height(20.0)).show(|_| {});
+//!                             });
+//!                         }
+//!                     });
+//!                     let top = Align2::new(Align::Center, Align::Min);
+//!                     ui.align(top).data(ParentData::NONE).show(|_| {});
 //!                 });
-//!                 let top = Align2::new(Align::Center, Align::Min);
-//!                 ui.data(ParentData::NONE).align(top, |_| {});
-//!             });
 //!         });
 //!     }
 //! }
@@ -218,7 +218,7 @@
 //! struct Dots;
 //!
 //! impl Component for Dots {
-//!     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+//!     fn view(&self, ui: &mut Ui<'_>) {
 //!         ui.add(Dot(Point::new(1.0, 2.0)));
 //!     }
 //! }
@@ -319,7 +319,9 @@ pub mod prelude {
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
     // The window's state, its fields that are not cells, and its updates
     // (kui-core).
-    pub use kui_core::phase::{Action, ActionCx, Lease, Lens, Marks, Memo, StateId, Untracked};
+    pub use kui_core::phase::{
+        Action, ActionCx, Lease, Lens, LensAt, Marks, Memo, StateId, Untracked,
+    };
     // One request's state, which a view reads and a call drives, and why
     // one failed (kui-core; the calls are `kui::tokio`'s).
     pub use kui_core::remote::{Failure, Remote};

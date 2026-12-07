@@ -11,10 +11,9 @@ use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
-use kui_core::layout::Flex;
+
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig,
-    lane,
+    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig,
 };
 use kui_core::time::FrameInstant;
 use kui_core::visits::Visits;
@@ -96,7 +95,7 @@ struct AllocView {
 }
 
 impl Component for AllocView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let buy_hold = kui_core::phase::LensAt::new(self.st, hold_at, 0);
         let buy = ExecPad::positive()
             .line1("BUY", self.l1)
@@ -114,7 +113,7 @@ impl Component for AllocView {
             .blocked(AllocTicket::blocked(self.st))
             .refused(AllocTicket::refused(self.st), FLASH)
             .on_press(Action::new(self.st, (), on_fire));
-        ui.column(Flex::column().gap(8.0), |ui| {
+        ui.column().gap(8.0).show(|ui| {
             ui.add(
                 ExecBay::new(AllocTicket::bay(self.st))
                     .pad(buy)

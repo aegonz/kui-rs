@@ -35,7 +35,7 @@ use kui_app::{SetupCx, WindowOptions};
 use kui_core::anim::{Activity, Curve, MotionMode, SpringConfig};
 use kui_core::cells::Local;
 use kui_core::input::{Event, Handled};
-use kui_core::layout::{Cross, EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{EdgeInsets, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{
@@ -48,8 +48,8 @@ use kui_theme_rubber::{RUBBER, THEME};
 use kui_theme_trough::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, PLUM};
 use kui_widgets::{
     Ambient, AmbientKind, Anchor, Blend, Button, Click, Component, Cue, EffectRecipe, EffectSet,
-    Emitter, Feel, FeelId, Finish, Label, OnToggle, PaletteId, Root, SchemeId, Sprite, State,
-    States, Surface, Themes, Toggle, Token, Ui, Widget, WidgetProps,
+    Elevation, Emitter, Feel, FeelId, Finish, Label, Lay, OnToggle, PaletteId, Root, SchemeId,
+    Sprite, State, States, Themes, Toggle, Token, Ui, Widget, WidgetProps,
 };
 
 use crate::showcase::{CLEAR_SLOT, follow_system};
@@ -416,13 +416,12 @@ impl<const N: usize> Click for SendLanes<N> {
 /// A lane named `name`, keyed `key` among its siblings; its node.
 fn lane_row(ui: &mut Ui<'_>, key: u64, name: &'static str, lane: Lane) -> Option<NodeId> {
     let mut node = None;
-    ui.key(key)
-        .row(Flex::row().gap(8.0).cross(Cross::Center), |ui| {
-            ui.sized(SizedBox::width(NAME_W), |ui| {
-                ui.add(Label::text(name, CAPTION).ink(Token::Muted));
-            });
-            node = ui.flex(1).add(lane);
+    ui.row().key(key).gap(8.0).center().show(|ui| {
+        ui.sized(SizedBox::width(NAME_W)).show(|ui| {
+            ui.add(Label::text(name, CAPTION).ink(Token::Muted));
         });
+        node = ui.add(lane.flex(1));
+    });
     node
 }
 
@@ -781,22 +780,22 @@ fn panel(
     lines: &[&'static str],
     body: impl FnOnce(&mut Ui<'_>),
 ) {
-    ui.surface(Surface::raised().padding(EdgeInsets::all(8.0)), |ui| {
-        ui.column(Flex::column().gap(4.0).cross(Cross::Stretch), |ui| {
-            ui.add(Label::text(title, LABEL));
-            for (key, line) in (100_u64..).zip(lines) {
-                ui.key(key)
-                    .add(Label::text(*line, CAPTION).ink(Token::Muted));
-            }
-            ui.key(200)
-                .column(Flex::column().gap(4.0).cross(Cross::Stretch), body);
+    ui.surface(Elevation::Raised)
+        .padding(EdgeInsets::all(8.0))
+        .show(|ui| {
+            ui.column().gap(4.0).stretch().show(|ui| {
+                ui.add(Label::text(title, LABEL));
+                for (key, line) in (100_u64..).zip(lines) {
+                    ui.add(Label::text(*line, CAPTION).ink(Token::Muted).key(key));
+                }
+                ui.column().key(200).gap(4.0).stretch().show(body);
+            });
         });
-    });
 }
 
 /// A row of keys.
 fn keys(ui: &mut Ui<'_>, key: u64, body: impl FnOnce(&mut Ui<'_>)) {
-    ui.key(key).row(Flex::row().gap(6.0), body);
+    ui.row().key(key).gap(6.0).show(body);
 }
 
 /// The gallery's view: two columns of panels.
@@ -807,31 +806,33 @@ pub struct Gallery {
 }
 
 impl Component for Gallery {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let c = self.catalog;
-        let column = Flex::column().gap(8.0).cross(Cross::Stretch);
-        ui.padding(EdgeInsets::all(12.0), |ui| {
-            ui.column(Flex::column().gap(8.0), |ui| {
+        ui.padding(EdgeInsets::all(12.0)).show(|ui| {
+            ui.column().gap(8.0).show(|ui| {
                 ui.add(Label::text(
                     "kui motion gallery: one panel per kind of motion. The frame readout \
                      prints to stdout.",
                     LABEL,
                 ));
-                ui.row(Flex::row().gap(12.0), |ui| {
-                    ui.key(1).flex(1).column(column, |ui| {
-                        ui.key(1).add(CurvesPanel { state: c.state });
-                        ui.key(2).add(SpringsPanel { state: c.state });
-                        ui.key(3).add(FollowPanel);
-                        ui.key(4).add(ThemePanel { catalog: c });
+                ui.row().gap(12.0).show(|ui| {
+                    ui.column().key(1).flex(1).gap(8.0).stretch().show(|ui| {
+                        ui.add(CurvesPanel { state: c.state }.key(1));
+                        ui.add(SpringsPanel { state: c.state }.key(2));
+                        ui.add(FollowPanel.key(3));
+                        ui.add(ThemePanel { catalog: c }.key(4));
                     });
-                    ui.key(2).flex(1).column(column, |ui| {
-                        ui.key(5).add(ControlsPanel { state: c.state });
-                        ui.key(6).add(EffectsPanel { state: c.state });
-                        ui.key(7).add(AmbientsPanel { state: c.state });
-                        ui.key(8).add(MotionPanel {
-                            themes: c.themes,
-                            state: c.state,
-                        });
+                    ui.column().key(2).flex(1).gap(8.0).stretch().show(|ui| {
+                        ui.add(ControlsPanel { state: c.state }.key(5));
+                        ui.add(EffectsPanel { state: c.state }.key(6));
+                        ui.add(AmbientsPanel { state: c.state }.key(7));
+                        ui.add(
+                            MotionPanel {
+                                themes: c.themes,
+                                state: c.state,
+                            }
+                            .key(8),
+                        );
                     });
                 });
             });
@@ -870,7 +871,7 @@ struct CurvesPanel {
 }
 
 impl Component for CurvesPanel {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         panel(
             ui,
             "Curves (Track)",
@@ -912,7 +913,7 @@ struct SpringsPanel {
 }
 
 impl Component for SpringsPanel {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         panel(
             ui,
             "Springs",
@@ -950,7 +951,7 @@ impl Component for SpringsPanel {
 struct FollowPanel;
 
 impl Component for FollowPanel {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         panel(
             ui,
             "Follow",
@@ -980,8 +981,8 @@ struct ControlsPanel {
 }
 
 impl Component for ControlsPanel {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let toggled = *rd.local(&rd.state(self.state).toggled);
+    fn view(&self, ui: &mut Ui<'_>) {
+        let toggled = *ui.read(&ui.state(self.state).toggled);
         let state = self.state;
         panel(
             ui,
@@ -998,17 +999,17 @@ impl Component for ControlsPanel {
                     for (key, (finish, name)) in
                         (0_u64..).zip(Finish::ALL.into_iter().zip(FINISHES))
                     {
-                        ui.key(key)
-                            .add(Button::labeled(name, LABEL, ()).finish(finish));
+                        ui.add(Button::labeled(name, LABEL, ()).finish(finish).key(key));
                     }
-                    ui.key(10).add(Toggle::labeled(
-                        toggled,
-                        "Toggle",
-                        LABEL,
-                        Action::on(state, flip_toggled),
-                    ));
-                    ui.key(11)
-                        .add(Button::labeled("Disabled", LABEL, ()).enabled(false));
+                    ui.add(
+                        Toggle::labeled(toggled, "Toggle", LABEL, Action::on(state, flip_toggled))
+                            .key(10),
+                    );
+                    ui.add(
+                        Button::labeled("Disabled", LABEL, ())
+                            .enabled(false)
+                            .key(11),
+                    );
                 });
             },
         );
@@ -1022,7 +1023,7 @@ struct EffectsPanel {
 }
 
 impl Component for EffectsPanel {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let state = self.state;
         panel(
             ui,
@@ -1068,8 +1069,8 @@ struct AmbientsPanel {
 }
 
 impl Component for AmbientsPanel {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let on = *rd.local(&rd.state(self.state).ambients);
+    fn view(&self, ui: &mut Ui<'_>) {
+        let on = *ui.read(&ui.state(self.state).ambients);
         let state = self.state;
         panel(
             ui,
@@ -1090,9 +1091,9 @@ impl Component for AmbientsPanel {
                         Action::on(state, flip_ambients),
                     ));
                 });
-                ui.key(1).sized(SizedBox::height(KEY_ROW_H), |ui| {
+                ui.sized(SizedBox::height(KEY_ROW_H)).key(1).show(|ui| {
                     if on {
-                        ui.row(Flex::row().gap(6.0), |ui| {
+                        ui.row().gap(6.0).show(|ui| {
                             ui.add(Button::labeled("Drift", LABEL, ()).fx_also(&DRIFT_FX));
                             ui.add(Button::labeled("Pulse", LABEL, ()).fx_also(&PULSE_FX));
                         });
@@ -1113,10 +1114,10 @@ struct ThemePanel {
 }
 
 impl Component for ThemePanel {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let c = self.catalog;
         let t = c.themes;
-        let held = *rd.local(&rd.state(c.state).feel);
+        let held = *ui.read(&ui.state(c.state).feel);
         panel(
             ui,
             "Theme",
@@ -1133,24 +1134,26 @@ impl Component for ThemePanel {
                     for (key, (palette, name)) in
                         (0_u64..).zip(c.palettes.into_iter().zip(PALETTES))
                     {
-                        ui.key(key)
-                            .add(Button::labeled(name, LABEL, t.palette_action(palette)));
+                        ui.add(Button::labeled(name, LABEL, t.palette_action(palette)).key(key));
                     }
                 });
                 keys(ui, 1, |ui| {
                     for (key, (feel, name)) in
                         (0_u64..).zip([(c.still, "Still feel"), (c.rubber, "Rubber")])
                     {
-                        ui.key(key).add(Toggle::labeled(
-                            held == feel,
-                            name,
-                            LABEL,
-                            SetFeel {
-                                themes: t,
-                                state: c.state,
-                                feel,
-                            },
-                        ));
+                        ui.add(
+                            Toggle::labeled(
+                                held == feel,
+                                name,
+                                LABEL,
+                                SetFeel {
+                                    themes: t,
+                                    state: c.state,
+                                    feel,
+                                },
+                            )
+                            .key(key),
+                        );
                     }
                 });
             },
@@ -1173,8 +1176,8 @@ struct MotionPanel {
 }
 
 impl Component for MotionPanel {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let app = *rd.local(&rd.state(self.state).motion);
+    fn view(&self, ui: &mut Ui<'_>) {
+        let app = *ui.read(&ui.state(self.state).motion);
         let (themes, state) = (self.themes, self.state);
         panel(
             ui,
@@ -1191,16 +1194,19 @@ impl Component for MotionPanel {
             |ui| {
                 keys(ui, 0, |ui| {
                     for (key, (mode, name)) in (0_u64..).zip(MODES) {
-                        ui.key(key).add(Toggle::labeled(
-                            app == mode,
-                            name,
-                            LABEL,
-                            SetMotion {
-                                themes,
-                                state,
-                                mode,
-                            },
-                        ));
+                        ui.add(
+                            Toggle::labeled(
+                                app == mode,
+                                name,
+                                LABEL,
+                                SetMotion {
+                                    themes,
+                                    state,
+                                    mode,
+                                },
+                            )
+                            .key(key),
+                        );
                     }
                 });
             },

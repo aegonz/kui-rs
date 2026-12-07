@@ -325,12 +325,12 @@ struct PropScreen {
 }
 
 impl Component for PropScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let m = ui.state(self.st.expect("attached"));
         let text = ui.read(&m.text).share();
         let shared = ui.read(&m.shared).share();
         let ink = *ui.read(&m.ink);
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             ui.add(Label::text(text, self.style));
             ui.add(Label::text(shared, self.style).ink(ink));
             ui.add(Label::text("Ghost", self.style).ink(Token::Clear));
@@ -427,11 +427,11 @@ const ALL_ALIGNS: [Align2; 9] = [
 ];
 
 impl Component for AlignScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let fixed = SizedBox::fixed(Size::new(120.0, 48.0));
-        ui.build().column().show(|ui| {
+        ui.column().show(|ui| {
             for (i, &align) in ALL_ALIGNS.iter().enumerate() {
-                ui.build().sized(fixed).key(i as u64).show(|ui| {
+                ui.sized(fixed).key(i as u64).show(|ui| {
                     ui.add(Label::text("Bid", self.style).align(align));
                 });
             }
@@ -523,7 +523,7 @@ struct BaselineProbe {
 
 impl Body for BaselineProbe {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut kui_core::phase::BuildCx<'_>) {
-        let mut ui = Ui::with_reader(cx.kids(), rd, self.look);
+        let mut ui = Ui::new(cx.kids(), rd, self.look);
         ui.add(Label::text("Mid", self.style).align(Align2::LEFT_TOP));
         ui.add(Label::text("Mid", self.style).align(Align2::LEFT_CENTER));
         ui.add(Label::text("Mid", self.style).align(Align2::LEFT_BOTTOM));
@@ -576,8 +576,8 @@ fn assert_aligned_baselines() {
 }
 
 impl Component for BaselineScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().row().cross(Cross::Baseline).gap(8.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.row().cross(Cross::Baseline).gap(8.0).show(|ui| {
             ui.add(Label::text("Big", self.large));
             ui.add(Label::text("Small", self.body));
             ui.add(Label::text("", self.body));
@@ -664,7 +664,7 @@ fn label_declares_first_baseline_including_empty_string_in_flex_baseline_row() {
 struct BareScreen(StyleId);
 
 impl Component for BareScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(Label::text("Bare", self.0));
     }
 }
@@ -699,7 +699,7 @@ struct LeafScreen {
 }
 
 impl Component for LeafScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         self.builds.fetch_add(1, Ordering::Relaxed);
         let st = self.st.expect("attached");
         let use_alt = *ui.read(&ui.state(st).use_alt);
@@ -708,7 +708,7 @@ impl Component for LeafScreen {
         } else {
             LeafState::title(st)
         };
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             ui.add(Label::of(sel, self.styles.single));
             ui.add(Label::of(LeafState::inline_px(st), self.styles.numeric));
             ui.add(Label::of(LeafState::count(st), self.styles.numeric));
@@ -732,7 +732,7 @@ struct PropTickScreen {
 }
 
 impl Component for PropTickScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         self.builds.fetch_add(1, Ordering::Relaxed);
         let st = self.st.expect("attached");
         let txt = ui.read(&ui.state(st).text).share();
@@ -893,7 +893,7 @@ struct MemoPriceScreen {
 }
 
 impl Component for MemoPriceScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         self.builds.fetch_add(1, Ordering::Relaxed);
         // Copy the Memo handle via ui.state without reading its value in Build!
         let shown = ui.state(self.st.expect("attached")).shown;
@@ -973,13 +973,13 @@ struct NumericNarrowScreen {
 }
 
 impl Component for NumericNarrowScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             // Full-width control (loose width > figure width).
             ui.add(Label::of(NumericNarrowState::figure(st), self.numeric));
             // Narrow single-line numeric ellipsis label (w-design.md:116, Fable F7).
-            ui.build().sized(SizedBox::width(self.narrow_w)).show(|ui| {
+            ui.sized(SizedBox::width(self.narrow_w)).show(|ui| {
                 ui.add(Label::of(NumericNarrowState::figure(st), self.numeric));
             });
         });
@@ -1038,7 +1038,7 @@ fn assert_full_numeric_table_zero_shapes(numeric: StyleId) -> f32 {
         numeric: StyleId,
     }
     impl Component for FullOnlyNumeric {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let st = self.st.expect("attached");
             ui.add(Label::of(NumericNarrowState::figure(st), self.numeric));
         }
@@ -1225,19 +1225,18 @@ fn wrapping_body_label_grows_height_keeps_first_baseline_and_aligns() {
         text: &'static str,
     }
     impl Component for WrapScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(8.0).show(|ui| {
-                ui.build().sized(SizedBox::width(self.half_w)).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(8.0).show(|ui| {
+                ui.sized(SizedBox::width(self.half_w)).show(|ui| {
                     ui.add(Label::text(self.text, self.body));
                 });
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(
-                        self.half_w + 40.0,
-                        self.two_h + 20.0,
-                    )))
-                    .show(|ui| {
-                        ui.add(Label::text(self.text, self.body).align(Align2::RIGHT_BOTTOM));
-                    });
+                ui.sized(SizedBox::fixed(Size::new(
+                    self.half_w + 40.0,
+                    self.two_h + 20.0,
+                )))
+                .show(|ui| {
+                    ui.add(Label::text(self.text, self.body).align(Align2::RIGHT_BOTTOM));
+                });
             });
         }
     }
@@ -1287,7 +1286,7 @@ fn assert_wrapped_first_baseline(style: StyleId, text: &'static str, half_w: f32
     }
     impl Body for WrapBaselineProbe {
         fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut kui_core::phase::BuildCx<'_>) {
-            let mut ui = Ui::with_reader(cx.kids(), rd, self.look);
+            let mut ui = Ui::new(cx.kids(), rd, self.look);
             ui.add(Label::text(self.text, self.style));
         }
         fn measure(
@@ -1345,7 +1344,7 @@ fn shared_text_rebind_with_equal_bytes_reruns_lanes_with_zero_shapes_and_empty_d
         style: StyleId,
     }
     impl Component for SwapScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let sym = ui.read(&ui.state(self.st.expect("attached")).sym).share();
             ui.add(Label::text(sym, self.style));
         }
@@ -1418,19 +1417,18 @@ struct ScaleScreen {
 }
 
 impl Component for ScaleScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let memo_long = ui.state(st).memo_long;
-        ui.build().sized(SizedBox::width(150.0)).show(|ui| {
-            ui.build().column().gap(4.0).show(|ui| {
+        ui.sized(SizedBox::width(150.0)).show(|ui| {
+            ui.column().gap(4.0).show(|ui| {
                 ui.add(Label::text(
                     "Fills arrive in bursts at the open and the spread widens across levels",
                     self.styles.body,
                 ));
                 ui.add(Label::of(ScaleState::num(st), self.styles.numeric));
                 ui.add(Label::memo(memo_long, self.styles.single));
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(150.0, 28.0)))
+                ui.sized(SizedBox::fixed(Size::new(150.0, 28.0)))
                     .show(|ui| {
                         ui.add(
                             Label::text("Right", self.styles.single)
@@ -1588,12 +1586,12 @@ struct ThemeLabelScreen {
 }
 
 impl Component for ThemeLabelScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let state = ui.state(st);
         let scoped = *ui.read(&state.scoped);
         let memo = state.memo;
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             ui.add(Label::text("Ambient", self.style));
             ui.add(Label::of(ThemeLabelState::cell(st), self.style).ink(Token::Accent));
             ui.add(Label::memo(memo, self.style).ink(Token::Muted));
@@ -1608,7 +1606,7 @@ impl Component for ThemeLabelScreen {
 struct ButtonFeelControl;
 
 impl Component for ButtonFeelControl {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(Button::new(()));
     }
 }
@@ -1708,8 +1706,8 @@ const INK_TOKENS: [Token; 10] = [
 ];
 
 impl Component for AllTokensScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().show(|ui| {
             for (i, &tok) in INK_TOKENS.iter().enumerate() {
                 ui.add(Label::text("Token", self.0).ink(tok).key(i as u64));
             }
@@ -1759,7 +1757,7 @@ impl Widget for PlantedLiteralGlyph {
 struct PlantedScreen(StyleId);
 
 impl Component for PlantedScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(PlantedLiteralGlyph(self.0));
     }
 }
@@ -1819,7 +1817,7 @@ struct OracleScreen {
 }
 
 impl Component for OracleScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let m = ui.state(st);
         let prop_text = ui.read(&m.prop_text).share();
@@ -1828,9 +1826,8 @@ impl Component for OracleScreen {
         let clear_ink = *ui.read(&m.clear_ink);
         let align = *ui.read(&m.align);
         let price_memo = m.price_memo;
-        ui.build().column().gap(6.0).show(|ui| {
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(220.0, 36.0)))
+        ui.column().gap(6.0).show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(220.0, 36.0)))
                 .show(|ui| {
                     ui.add(
                         Label::text(prop_text, self.styles.body)
@@ -2093,7 +2090,7 @@ fn static_numeric_label_at_1x_matches_fresh_after_table_lands() {
     #[derive(PartialEq)]
     struct StaticNumericScreen(StyleId);
     impl Component for StaticNumericScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Label::text("1,234,567.89", self.0));
         }
     }
@@ -2182,8 +2179,8 @@ fn button_and_toggle_with_numeric_style_take_zero_shape_numeric_path() {
     #[derive(PartialEq)]
     struct NumericControlsScreen(StyleId);
     impl Component for NumericControlsScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(6.0).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(6.0).show(|ui| {
                 ui.add(Button::labeled("123,456.78", self.0, ()));
                 ui.add(Toggle::labeled(true, "987,654.32", self.0, ()));
             });
@@ -2228,13 +2225,13 @@ fn button_and_toggle_with_numeric_style_take_zero_shape_numeric_path() {
     #[derive(PartialEq)]
     struct NarrowNumericControlsScreen(StyleId);
     impl Component for NarrowNumericControlsScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let narrow = SizedBox::fixed(Size::new(56.0, 32.0));
-            ui.build().column().gap(6.0).show(|ui| {
-                ui.build().sized(narrow).show(|ui| {
+            ui.column().gap(6.0).show(|ui| {
+                ui.sized(narrow).show(|ui| {
                     ui.add(Button::labeled("123,456.78", self.0, ()));
                 });
-                ui.build().sized(narrow).show(|ui| {
+                ui.sized(narrow).show(|ui| {
                     ui.add(Toggle::labeled(true, "987,654.32", self.0, ()));
                 });
             });
@@ -2306,8 +2303,8 @@ fn button_and_toggle_numeric_at_1x_match_fresh_after_table_lands() {
     #[derive(PartialEq)]
     struct LandingControlsScreen(StyleId);
     impl Component for LandingControlsScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(6.0).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(6.0).show(|ui| {
                 ui.add(Button::labeled("1,234,567.89", self.0, ()));
                 ui.add(Toggle::labeled(true, "9,876,543.21", self.0, ()));
             });

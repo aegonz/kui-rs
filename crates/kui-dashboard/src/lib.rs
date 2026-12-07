@@ -19,7 +19,7 @@
 //!   property row, which the grid does not read.
 //!
 //! ```
-//! use kui_core::phase::{Config, Phases, lane, Rd};
+//! use kui_core::phase::{Config, Phases};
 //! use kui_dashboard::{DashState, Dashboard, GridSpec, Sizing, TileAt, TileId, TileKind, Tiles};
 //! use kui_widgets::{Component, Root, ScrollState, Ui};
 //!
@@ -32,14 +32,14 @@
 //!         (kind == TileKind(0)).then(|| Sizing::new(3, 2))
 //!     }
 //!
-//!     fn view(&self, _at: TileAt, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+//!     fn view(&self, _at: TileAt, _ui: &mut Ui<'_>) {}
 //! }
 //!
 //! #[derive(PartialEq)]
 //! struct Screen(Dashboard<Desk>);
 //!
 //! impl Component for Screen {
-//!     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+//!     fn view(&self, ui: &mut Ui<'_>) {
 //!         ui.add(self.0);
 //!     }
 //! }

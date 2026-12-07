@@ -15,11 +15,10 @@ use kui_core::cells::Local;
 use kui_core::input::{
     Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText,
 };
-use kui_core::layout::{Axis, Flex, Size, SizedBox};
+use kui_core::layout::{Axis, Size, SizedBox};
 use kui_core::node::{NodeId, NodeKind};
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig,
-    lane,
+    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig,
 };
 use kui_core::time::FrameInstant;
 use kui_core::visits::Visits;
@@ -622,8 +621,8 @@ struct ControlsScreen {
 }
 
 impl Component for ControlsScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(8.0), |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(8.0).show(|ui| {
             ui.add(
                 Button::labeled("SEND", self.style, Action::on(self.st, inc_btn))
                     .staged(ControlState::btn_staged(self.st))
@@ -848,8 +847,8 @@ struct TicketView {
 }
 
 impl Component for TicketView {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let buy_enabled = *rd.local(&rd.state(self.st).buy_enabled);
+    fn view(&self, ui: &mut Ui<'_>) {
+        let buy_enabled = *ui.read(&ui.state(self.st).buy_enabled);
         let hints = [
             Hint::of(Ticket::hint_send(self.st), self.hint_style).fixed_chars(6),
             Hint::of(Ticket::hint_cancel(self.st), self.hint_style).fixed_chars(6),
@@ -1318,7 +1317,7 @@ fn key_hold_progress_on_button_runs_under_reduce_motion_and_fires_once() {
         style: StyleId,
     }
     impl Component for HoldBtnView {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let slot = kui_core::phase::LensAtMut::new(self.st, hb_at, hb_at_mut, 0);
             ui.add(
                 Button::labeled("PANIC", self.style, Action::on(self.st, on_hold_btn))
@@ -1404,8 +1403,8 @@ fn disabling_button_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
         style: StyleId,
     }
     impl Component for DisBtnView {
-        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            let enabled = *rd.local(&rd.state(self.st).enabled);
+        fn view(&self, ui: &mut Ui<'_>) {
+            let enabled = *ui.read(&ui.state(self.st).enabled);
             let slot = kui_core::phase::LensAtMut::new(self.st, db_at, db_at_mut, 0);
             ui.add(
                 Button::labeled("FLATTEN", self.style, Action::on(self.st, on_dis_btn))

@@ -31,11 +31,11 @@ use kui_core::input::{
     Button as Pointer, CursorIcon, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
     Text as InputText,
 };
-use kui_core::layout::{Flex, Size, SizedBox};
+use kui_core::layout::{Size, SizedBox};
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId,
-    TextConfig, lane,
+    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId,
+    TextConfig,
 };
 use kui_core::visits::Visits;
 use kui_records::{
@@ -449,10 +449,10 @@ struct DeskScreen {
 }
 
 impl Component for DeskScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let segs_3 = [Seg::new("BID"), Seg::new("MID"), Seg::new("ASK")];
         let segs = &segs_3[..self.count];
-        ui.column(Flex::column().gap(12.0), |ui| {
+        ui.column().gap(12.0).show(|ui| {
             ui.add(Button::labeled(
                 "Before",
                 self.style,
@@ -831,7 +831,7 @@ struct MomentaryScreen {
 }
 
 impl Component for MomentaryScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(
             Segmented::momentary_of(
                 MomentaryModel::seg_state(self.st),
@@ -934,13 +934,13 @@ struct HintScreen {
 }
 
 impl Component for HintScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let h0 = Hint::of(HintModel::hint_at(self.st, 0), self.hint_style)
             .disabled(HintModel::hint0_disabled(self.st))
             .fixed_chars(1);
         let h1 = Hint::of(HintModel::hint_at(self.st, 1), self.hint_style)
             .disabled(HintModel::hint0_disabled(self.st));
-        ui.column(Flex::column().gap(8.0), |ui| {
+        ui.column().gap(8.0).show(|ui| {
             ui.add(
                 Hint::of(HintModel::standalone_label(self.st), self.hint_style)
                     .disabled(HintModel::standalone_disabled(self.st)),
@@ -1067,7 +1067,7 @@ struct PresetScreen {
 }
 
 impl Component for PresetScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let segs = [
             Seg::of(PresetModel::preset_at(self.st, 0)),
             Seg::of(PresetModel::preset_at(self.st, 1)),
@@ -1337,8 +1337,8 @@ struct NarrowScreen {
 }
 
 impl Component for NarrowScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let max_w = *rd.local(&rd.state(self.st).max_w);
+    fn view(&self, ui: &mut Ui<'_>) {
+        let max_w = *ui.read(&ui.state(self.st).max_w);
         let segs = [
             Seg::new("CALLS").short("C").finish(Finish::Positive),
             Seg::new("PUTS").short("P").finish(Finish::Negative),
@@ -1349,9 +1349,8 @@ impl Component for NarrowScreen {
             Hint::text("W", self.hint_style),
             Hint::text("E", self.hint_style),
         ];
-        ui.sized(
-            SizedBox::new(Size::ZERO, Size::new(max_w, f32::INFINITY)),
-            |ui| {
+        ui.sized(SizedBox::new(Size::ZERO, Size::new(max_w, f32::INFINITY)))
+            .show(|ui| {
                 ui.add(
                     Segmented::of(
                         NarrowModel::seg_state(self.st),
@@ -1361,8 +1360,7 @@ impl Component for NarrowScreen {
                     )
                     .hints(&hints),
                 );
-            },
-        );
+            });
     }
 }
 
@@ -1484,7 +1482,7 @@ struct MirrorScreen {
 }
 
 impl Component for MirrorScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(
             Segmented::of(
                 self.seg_st,
@@ -1573,7 +1571,7 @@ struct ShrinkScreen {
 }
 
 impl Component for ShrinkScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         if self.momentary {
             ui.add(
                 Segmented::momentary_of(
@@ -1800,9 +1798,9 @@ struct ToggleEnabledScreen {
 }
 
 impl Component for ToggleEnabledScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let enabled = *rd.local(&rd.state(self.st).enabled);
-        ui.column(Flex::column().gap(8.0), |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let enabled = *ui.read(&ui.state(self.st).enabled);
+        ui.column().gap(8.0).show(|ui| {
             ui.add(Button::labeled("OTHER", self.style, ()));
             ui.add(
                 Segmented::of(
@@ -1899,7 +1897,7 @@ struct CustomOnlyScreen {
 }
 
 impl Component for CustomOnlyScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(
             Segmented::of(
                 ShrinkModel::seg_state(self.st),

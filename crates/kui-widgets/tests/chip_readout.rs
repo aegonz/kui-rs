@@ -11,11 +11,9 @@ use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
-use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{EdgeInsets, Size, SizedBox};
 use kui_core::node::{NodeId, NodeKind};
-use kui_core::phase::{
-    BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
-};
+use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig};
 use kui_core::time::FrameInstant;
 use kui_core::visits::Visits;
 use kui_records::{
@@ -648,8 +646,8 @@ struct TwoChipsView {
 }
 
 impl Component for TwoChipsView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(6.0), |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(6.0).show(|ui| {
             ui.add(Chip::of(TwoChips::a(self.st), LINK_WORDS, self.style).led(true));
             ui.add(Chip::of(TwoChips::b(self.st), LINK_WORDS, self.style).led(true));
             ui.add(
@@ -768,8 +766,8 @@ struct ToneView {
 }
 
 impl Component for ToneView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.row(Flex::row().gap(8.0), |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.row().gap(8.0).show(|ui| {
             ui.add(Chip::of(ToneState::chip(self.st), LINK_WORDS, self.style).led(true));
             ui.add(Led::of(ToneState::led(self.st)));
         });
@@ -987,8 +985,8 @@ struct NarrowChipView {
 }
 
 impl Component for NarrowChipView {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let narrow = *rd.local(&rd.state(self.st).force_narrow);
+    fn view(&self, ui: &mut Ui<'_>) {
+        let narrow = *ui.read(&ui.state(self.st).force_narrow);
         ui.add(
             Chip::of(NarrowChipState::val(self.st), LINK_WORDS, self.style)
                 .led(true)
@@ -1123,7 +1121,7 @@ struct TicketReadoutView {
 }
 
 impl Component for TicketReadoutView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let base = Readout::new(self.fixed_rows, self.body_style)
             .head_of(TicketReadoutState::head(self.st), self.head_style)
             .finish_of(TicketReadoutState::finish(self.st))
@@ -1353,7 +1351,7 @@ struct ChipRowBlockerView {
 }
 
 impl Component for ChipRowBlockerView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(
             Readout::new(2, self.body_style)
                 .blocker_of(ChipRowBlockerState::blocker(self.st))
@@ -1551,10 +1549,10 @@ struct ParityView {
 }
 
 impl Component for ParityView {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let narrow = *rd.local(&rd.state(self.st).narrow);
-        ui.column(Flex::column().gap(8.0), |ui| {
-            ui.row(Flex::row().gap(6.0), |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let narrow = *ui.read(&ui.state(self.st).narrow);
+        ui.column().gap(8.0).show(|ui| {
+            ui.row().gap(6.0).show(|ui| {
                 ui.add(
                     Chip::of(ParityState::chip(self.st), LINK_WORDS, self.chip_style)
                         .led(true)
@@ -1671,14 +1669,15 @@ struct SizedNarrowChipView {
 }
 
 impl Component for SizedNarrowChipView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.sized(SizedBox::fixed(Size::new(self.box_w, self.box_h)), |ui| {
-            ui.add(
-                Chip::of(ChipValue::new(2, Tone::Positive), LINK_WORDS, self.style)
-                    .led(true)
-                    .narrow(self.narrow),
-            );
-        });
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.sized(SizedBox::fixed(Size::new(self.box_w, self.box_h)))
+            .show(|ui| {
+                ui.add(
+                    Chip::of(ChipValue::new(2, Tone::Positive), LINK_WORDS, self.style)
+                        .led(true)
+                        .narrow(self.narrow),
+                );
+            });
     }
 }
 

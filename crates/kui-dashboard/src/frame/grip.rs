@@ -42,7 +42,7 @@ impl<A: Tiles> Body for GripBody<A> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let grip = rd.widget::<Grip<A>>();
         grip.tiles
-            .header(grip.at, rd, &mut Ui::with_reader(cx.kids(), rd, grip.look));
+            .header(grip.at, &mut Ui::new(cx.kids(), rd, grip.look));
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {

@@ -6,12 +6,11 @@
 //! ten `Finish::Primary`, `Rubber` ↔ `SWITCH` with squarer corners in the same
 //! layout statics).
 
-use kui_core::layout::Flex;
-use kui_core::phase::{Config, Rd, lane};
+use kui_core::phase::Config;
 use kui_theme_rubber::RUBBER;
 use kui_widgets::feel::Corners;
 use kui_widgets::feel::Recipe;
-use kui_widgets::{Button, Component, Feel, Finish, Look, Part, Ui};
+use kui_widgets::{Button, Component, Feel, Finish, Lay, Look, Part, Ui};
 
 /// Keys on the board: 25 rows of 40.
 pub const KEYS: usize = 1_000;
@@ -48,22 +47,22 @@ pub static SWITCH: Feel = RUBBER
 pub struct Board;
 
 impl Component for Board {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         // Allows headless tests to settle an initial frame before `Root::set_look`
         // installs the theme; a no-op once the theme look is set before frame 1.
         if ui.current_look() == Look::BARE {
             return;
         }
-        ui.column(Flex::column().gap(4.0), |ui| {
+        ui.column().gap(4.0).show(|ui| {
             for row in 0..KEYS / ROW {
-                ui.key(row as u64).row(Flex::row().gap(4.0), |ui| {
+                ui.row().key(row as u64).gap(4.0).show(|ui| {
                     for i in row * ROW..(row + 1) * ROW {
                         let finish = if i % PRIMARY_EVERY == 0 {
                             Finish::Primary
                         } else {
                             Finish::Neutral
                         };
-                        ui.key(i as u64).add(Button::new(()).finish(finish));
+                        ui.add(Button::new(()).finish(finish).key(i as u64));
                     }
                 });
             }

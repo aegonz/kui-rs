@@ -1,7 +1,7 @@
-//! Integration tests for the MT-9 (ADR-056 PR 4, part 1) builder surface:
+//! Integration tests for the ADR-056 builder surface:
 //! `Node<'u, 'k, P>`, `Lay` / `Hinted<W>` / `IntoNode`, `Ui` read helpers
 //! (`read`, `latest`, `shared`, `memo`, `state`, `field`, `field_at`), and
-//! `Component::view_ui` coexistence with legacy `Component::view`.
+//! `Component::view(&self, ui)`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,62 +94,50 @@ struct AllParents {
 }
 
 impl Component for AllParents {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         const COLS: [Track; 2] = [Track::Fixed(30.0), Track::Fraction(1)];
         let st = ui.state(self.st);
         let _ = *ui.read(&st.tick);
         let show_bar = *ui.read(&st.scrollbar);
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             // 0: Flex row with gap, hug, center, main(End) inside 100w stretched column.
-            ui.build().sized(SizedBox::width(100.0)).show(|ui| {
-                ui.build().column().stretch().show(|ui| {
-                    ui.build()
-                        .row()
-                        .gap(6.0)
-                        .hug()
-                        .center()
-                        .main(Main::End)
-                        .show(|ui| {
-                            ui.add(BoxLeaf(1));
-                            ui.add(BoxLeaf(2));
-                        });
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.column().stretch().show(|ui| {
+                    ui.row().gap(6.0).hug().center().main(Main::End).show(|ui| {
+                        ui.add(BoxLeaf(1));
+                        ui.add(BoxLeaf(2));
+                    });
                 });
             });
             // 1: Stack with align(RIGHT_BOTTOM) and expand inside 50x30 box.
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(50.0, 30.0)))
-                .show(|ui| {
-                    ui.build().stack().align(Align2::RIGHT_BOTTOM).show(|ui| {
-                        ui.add(BoxLeaf(3));
-                    });
+            ui.sized(SizedBox::fixed(Size::new(50.0, 30.0))).show(|ui| {
+                ui.stack().align(Align2::RIGHT_BOTTOM).show(|ui| {
+                    ui.add(BoxLeaf(3));
                 });
+            });
             // 2: Stack with expand().
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(50.0, 30.0)))
-                .show(|ui| {
-                    ui.build().stack().expand().show(|ui| {
-                        ui.add(BoxLeaf(4));
-                    });
+            ui.sized(SizedBox::fixed(Size::new(50.0, 30.0))).show(|ui| {
+                ui.stack().expand().show(|ui| {
+                    ui.add(BoxLeaf(4));
                 });
+            });
             // 3: Grid with gap.
-            ui.build().sized(SizedBox::width(100.0)).show(|ui| {
-                ui.build().grid(&COLS).gap(10.0).show(|ui| {
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.grid(&COLS).gap(10.0).show(|ui| {
                     ui.add(BoxLeaf(5));
                     ui.add(BoxLeaf(6));
                 });
             });
             // 4: Surface with padding override.
-            ui.build()
-                .surface(Elevation::Raised)
+            ui.surface(Elevation::Raised)
                 .padding(EdgeInsets::all(5.0))
                 .show(|ui| {
                     ui.add(BoxLeaf(7));
                 });
             // 5: ClippedSurface via `.clipped()` preserving padding and prior `.flex(1)`.
-            ui.build().sized(SizedBox::width(100.0)).show(|ui| {
-                ui.build().row().show(|ui| {
-                    ui.build()
-                        .surface(Elevation::Bay)
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.row().show(|ui| {
+                    ui.surface(Elevation::Bay)
                         .padding(EdgeInsets::all(3.0))
                         .flex(1)
                         .clipped()
@@ -160,17 +148,15 @@ impl Component for AllParents {
                 });
             });
             // 6: Clip container.
-            ui.build().clip().show(|ui| {
+            ui.clip().show(|ui| {
                 ui.add(BoxLeaf(9));
             });
             // 7: AlignBox + Padding + generic Container.
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+            ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)))
                 .show(|ui| {
-                    ui.build().align(Align2::CENTER_CENTER).show(|ui| {
-                        ui.build().padding(EdgeInsets::all(4.0)).show(|ui| {
-                            ui.build()
-                                .container(Flex::row().main_size(MainSize::Min).cross(Cross::Start))
+                    ui.align(Align2::CENTER_CENTER).show(|ui| {
+                        ui.padding(EdgeInsets::all(4.0)).show(|ui| {
+                            ui.container(Flex::row().main_size(MainSize::Min).cross(Cross::Start))
                                 .show(|ui| {
                                     ui.add(BoxLeaf(10));
                                 });
@@ -178,21 +164,18 @@ impl Component for AllParents {
                     });
                 });
             // 8: Scroll with axes, chassis, and dynamic scrollbar toggle.
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(80.0, 40.0)))
-                .show(|ui| {
-                    ui.build()
-                        .scroll(self.scroll)
-                        .both()
-                        .horizontal()
-                        .vertical()
-                        .axes(ScrollAxes::Vertical)
-                        .chassis(Elevation::Bay)
-                        .scrollbar(show_bar)
-                        .show(|ui| {
-                            ui.add(BoxLeaf(11));
-                        });
-                });
+            ui.sized(SizedBox::fixed(Size::new(80.0, 40.0))).show(|ui| {
+                ui.scroll(self.scroll)
+                    .both()
+                    .horizontal()
+                    .vertical()
+                    .axes(ScrollAxes::Vertical)
+                    .chassis(Elevation::Bay)
+                    .scrollbar(show_bar)
+                    .show(|ui| {
+                        ui.add(BoxLeaf(11));
+                    });
+            });
         });
     }
 }
@@ -317,14 +300,14 @@ kui_core::state! {
 struct HintScreen(StateId<HintState>);
 
 impl Component for HintScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = ui.state(self.0);
         let weight = *ui.read(&st.flex_weight);
         let loose = *ui.read(&st.use_loose);
-        ui.build().column().show(|ui| {
+        ui.column().show(|ui| {
             // Row 0: single flex child in 100w + fixed 10w sibling -> always 90w for any tight weight > 0.
-            ui.build().sized(SizedBox::width(100.0)).show(|ui| {
-                ui.build().row().show(|ui| {
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.row().show(|ui| {
                     let pd = if loose {
                         ParentData::loose(weight)
                     } else {
@@ -335,21 +318,21 @@ impl Component for HintScreen {
                 });
             });
             // Row 1: chained key/flex in both orders + parent flex/loose/data.
-            ui.build().sized(SizedBox::width(100.0)).show(|ui| {
-                ui.build().row().show(|ui| {
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.row().show(|ui| {
                     ui.add(BoxLeaf(10).key(10).flex(1));
                     ui.add(BoxLeaf(11).flex(1).key(11));
-                    ui.build().column().key(12).flex(2).show(|ui| {
+                    ui.column().key(12).flex(2).show(|ui| {
                         ui.add(BoxLeaf(12));
                     });
                 });
             });
             // Row 2: `Lay::loose` and `Node::loose` + `Lay::data` / `Node::data`.
-            ui.build().sized(SizedBox::width(100.0)).show(|ui| {
-                ui.build().row().show(|ui| {
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.row().show(|ui| {
                     ui.add(BoxLeaf(20).data(ParentData::flex(1)));
                     ui.add(BoxLeaf(22).loose(1));
-                    ui.build().column().loose(1).show(|ui| {
+                    ui.column().loose(1).show(|ui| {
                         ui.add(BoxLeaf(21));
                     });
                 });
@@ -461,7 +444,7 @@ struct ReadScreen {
 }
 
 impl Component for ReadScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         self.builds.fetch_add(1, Ordering::Relaxed);
         // M4 lifetime proof: every returned reference borrows from the Build
         // reader / cell, NOT `&self`, so `ui.add` and nested `show` follow
@@ -475,7 +458,7 @@ impl Component for ReadScreen {
         let lens_items = ui.read(ui.field(ReadState::local_list(self.st)));
         let slot0 = *ui.read(ui.field_at(ReadState::slots_at(self.st, 0)));
 
-        ui.build().column().show(|ui| {
+        ui.column().show(|ui| {
             ui.add(BoxLeaf(latest_n + *derived + slot0));
             for &id in local_items {
                 ui.add(BoxLeaf(id).key(id));
@@ -486,13 +469,13 @@ impl Component for ReadScreen {
             for &id in own_shared {
                 ui.add(BoxLeaf(id).key(200 + id));
             }
-            // Nested inside both `Node::show(Scroll)` and legacy `ui.column`:
+            // Nested inside both `ui.scroll(..).show` and `ui.column().show`:
             // `rd` propagates so reads work everywhere.
-            ui.build().scroll(self.scroll).show(|ui| {
+            ui.scroll(self.scroll).show(|ui| {
                 let again = ui.read(ui.field(ReadState::local_list(self.st)));
                 ui.add(BoxLeaf(again.len() as u64));
             });
-            ui.column(Flex::column(), |ui| {
+            ui.column().show(|ui| {
                 let s0 = *ui.read(ui.field_at(ReadState::slots_at(self.st, 0)));
                 ui.add(BoxLeaf(s0 + lens_items.len() as u64));
             });
@@ -597,14 +580,14 @@ fn ui_read_helpers_return_reader_lifetime_and_track_edges() {
 }
 
 #[derive(PartialEq)]
-struct LegacyParent {
+struct AppRootParent {
     st: StateId<ParentsState>,
     child_builds: ByPtr<Arc<AtomicU64>>,
 }
 
-impl Component for LegacyParent {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let _ = *rd.local(&rd.state(self.st).tick);
+impl Component for AppRootParent {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let _ = *ui.read(&ui.state(self.st).tick);
         ui.add(NewChild {
             n: 1,
             builds: self.child_builds.share(),
@@ -619,14 +602,14 @@ struct NewChild {
 }
 
 impl Component for NewChild {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         self.builds.fetch_add(1, Ordering::Relaxed);
         ui.add(BoxLeaf(self.n));
     }
 }
 
 #[test]
-fn view_ui_coexists_with_legacy_view_and_works_in_app_root() {
+fn component_view_skips_equal_child_in_app_root() {
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(200, 100, 1.0);
     let (themes, st) = {
@@ -641,7 +624,7 @@ fn view_ui_coexists_with_legacy_view_and_works_in_app_root() {
     let child_builds = Arc::new(AtomicU64::new(0));
     let mut phases = unrooted.root(AppRoot::new(
         themes,
-        LegacyParent {
+        AppRootParent {
             st,
             child_builds: ByPtr::new(Arc::clone(&child_builds)),
         },
@@ -651,7 +634,7 @@ fn view_ui_coexists_with_legacy_view_and_works_in_app_root() {
     delta.reset();
     assert_eq!(child_builds.load(Ordering::Relaxed), 1);
 
-    // Parent rebuilds with equal `NewChild` props -> `NewChild::view_ui` skipped whole.
+    // Parent rebuilds with equal `NewChild` props -> `NewChild::view` skipped whole.
     phases
         .lease()
         .update(st, |s, marks| s.tick.edit(marks, |t| *t += 1));
@@ -659,40 +642,36 @@ fn view_ui_coexists_with_legacy_view_and_works_in_app_root() {
     assert_eq!(
         child_builds.load(Ordering::Relaxed),
         1,
-        "equal view_ui child skipped"
+        "equal child skipped"
     );
 }
 
 #[test]
-#[should_panic(expected = "implement either `Component::view_ui`")]
-fn empty_component_impl_panics_loudly() {
-    #[derive(PartialEq)]
-    struct Empty;
-    impl Component for Empty {}
-
-    let mut phases = Phases::new(Config::default(), || {}, Root::new(Empty));
-    let mut delta = FrameDelta::with_capacity(DELTA);
-    phases.frame(true, &mut delta);
-}
-
-#[test]
-#[should_panic(expected = "no Build reader")]
-fn ui_new_without_reader_panics_on_read() {
-    struct BareBody(StateId<ParentsState>);
-    impl Body for BareBody {
-        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-            let ui = Ui::new(cx.kids(), Look::BARE);
-            let _ = ui.state(self.0);
+fn ui_new_carries_build_reader_by_construction() {
+    struct ReaderBody {
+        st: StateId<ParentsState>,
+        seen: Arc<AtomicU64>,
+    }
+    impl Body for ReaderBody {
+        fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let ui = Ui::new(cx.kids(), rd, Look::BARE);
+            let tick = *ui.read(&ui.state(self.st).tick);
+            self.seen.store(tick, Ordering::Relaxed);
         }
     }
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     let st = unrooted.lease().insert_state(|cx| ParentsState {
-        tick: cx.local(0),
+        tick: cx.local(42),
         scrollbar: cx.local(false),
     });
-    let mut phases = unrooted.root(BareBody(st));
+    let seen = Arc::new(AtomicU64::new(0));
+    let mut phases = unrooted.root(ReaderBody {
+        st,
+        seen: Arc::clone(&seen),
+    });
     let mut delta = FrameDelta::with_capacity(DELTA);
     phases.frame(true, &mut delta);
+    assert_eq!(seen.load(Ordering::Relaxed), 42);
 }
 
 #[cfg(debug_assertions)]
@@ -700,14 +679,14 @@ fn ui_new_without_reader_panics_on_read() {
 #[should_panic(expected = "was reached twice under one parent")]
 fn node_show_duplicate_site_stops_debug_build() {
     fn one_col(ui: &mut Ui<'_>) {
-        ui.build().column().show(|ui| {
+        ui.column().show(|ui| {
             ui.add(BoxLeaf(1));
         });
     }
     #[derive(PartialEq)]
     struct Dup;
     impl Component for Dup {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             one_col(ui);
             one_col(ui);
         }
@@ -724,7 +703,7 @@ fn lay_duplicate_explicit_key_stops_debug_build() {
     #[derive(PartialEq)]
     struct DupKey;
     impl Component for DupKey {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             for id in [7_u64, 7] {
                 ui.add(BoxLeaf(id).key(id));
             }
@@ -733,4 +712,60 @@ fn lay_duplicate_explicit_key_stops_debug_build() {
     let mut phases = Phases::new(Config::default(), || {}, Root::new(DupKey));
     let mut delta = FrameDelta::with_capacity(DELTA);
     phases.frame(true, &mut delta);
+}
+
+#[test]
+fn field_state_read_ui_tracks_field_edits_in_build() {
+    kui_core::state! {
+        struct FieldReadState {
+            symbol: kui_widgets::FieldState,
+        }
+    }
+    #[derive(PartialEq)]
+    struct FieldReader {
+        st: StateId<FieldReadState>,
+        builds: ByPtr<Arc<AtomicU64>>,
+        last_len: ByPtr<Arc<AtomicU64>>,
+    }
+    impl Component for FieldReader {
+        fn view(&self, ui: &mut Ui<'_>) {
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            let value = ui.state(self.st).symbol.read_ui(ui);
+            self.last_len
+                .store(value.text().len() as u64, Ordering::Relaxed);
+            ui.add(BoxLeaf(value.text().len() as u64));
+        }
+    }
+
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let st = unrooted.lease().insert_state(|cx| FieldReadState {
+        symbol: kui_widgets::FieldState::new(cx),
+    });
+    let builds = Arc::new(AtomicU64::new(0));
+    let last_len = Arc::new(AtomicU64::new(u64::MAX));
+    let mut phases = unrooted.root(Root::new(FieldReader {
+        st,
+        builds: ByPtr::new(Arc::clone(&builds)),
+        last_len: ByPtr::new(Arc::clone(&last_len)),
+    }));
+    let mut delta = FrameDelta::with_capacity(DELTA);
+
+    phases.frame(true, &mut delta);
+    delta.reset();
+    assert_eq!(builds.load(Ordering::Relaxed), 1);
+    assert_eq!(last_len.load(Ordering::Relaxed), 0);
+
+    // Idle frame: no rebuild.
+    phases.frame(false, &mut delta);
+    delta.reset();
+    assert_eq!(builds.load(Ordering::Relaxed), 1);
+
+    // Editing `symbol` invalidates the tracked `read_ui` Build dependency.
+    phases.lease().update(st, |s, marks| {
+        let _ = s.symbol.set_text(marks, "NVDA");
+    });
+    phases.frame(false, &mut delta);
+    delta.reset();
+    assert_eq!(builds.load(Ordering::Relaxed), 2);
+    assert_eq!(last_len.load(Ordering::Relaxed), 4);
 }

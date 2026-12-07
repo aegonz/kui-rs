@@ -1,7 +1,7 @@
 //! End-to-end headless GPU proof for M1 `W2a` (`kui-widgets` `Scroll` + 1,000
 //! `Label`s + interactive `Button` & `Toggle`):
 //!
-//! 1. 1,000 `Label`s + `Button` + `Toggle` inside `ui.scroll(Scroll::new(st).chassis(Elevation::Bay), ...)`
+//! 1. 1,000 `Label`s + `Button` + `Toggle` inside `ui.scroll(st).chassis(Elevation::Bay).show(...)`
 //!    are cut pixel-exactly at the viewport's edges at `1x` and `2x`
 //!    (`OracleTolerance::EXACT`), while the `Elevation::Bay` chassis stays
 //!    unscrolled/unclipped on `origin_row`.
@@ -28,11 +28,10 @@ use kui_app::testing::device;
 use kui_app::{CoreWindow, Viewport};
 use kui_core::cells::Local;
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp, WheelPhase};
-use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{EdgeInsets, Size, SizedBox};
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig,
-    lane,
+    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_frame::{FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
@@ -61,8 +60,8 @@ use kui_text::{
 use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER, THEME};
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Button, Component, Elevation, Label, Scheme, Scroll, ScrollPortBody, ScrollState, Surface,
-    Theme, Toggle, Token, Ui,
+    Button, Component, Elevation, Label, Scheme, ScrollPortBody, ScrollState, Theme, Toggle, Token,
+    Ui,
 };
 
 #[global_allocator]
@@ -112,98 +111,91 @@ struct W2aScrollScreen {
 }
 
 impl Component for W2aScrollScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll.expect("scroll state");
         let screen = self.screen.expect("screen state");
-        let m = rd.state(screen);
-        if !*rd.local(&m.mounted) {
+        let m = ui.state(screen);
+        if !*ui.read(&m.mounted) {
             return;
         }
-        let checked = *rd.local(&m.checked);
-        let sc = if self.with_chrome {
-            Scroll::new(scroll).chassis(Elevation::Bay)
-        } else {
-            Scroll::new(scroll)
-        };
-        ui.padding(
-            EdgeInsets {
-                top: VIEWPORT_POS[1],
-                left: VIEWPORT_POS[0],
-                right: 0.0,
-                bottom: 0.0,
-            },
-            |ui| {
-                ui.sized(
-                    SizedBox::fixed(Size::new(VIEWPORT_SIZE[0], VIEWPORT_SIZE[1])),
-                    |ui| {
-                        ui.scroll(sc, |ui| {
-                            ui.column(Flex::column(), |ui| {
-                                for idx in 0..10 {
-                                    ui.keyed(idx as u64, |ui| {
-                                        ui.sized(
-                                            SizedBox::fixed(Size::new(240.0, ROW_HEIGHT)),
-                                            |ui| {
-                                                let txt = if idx % 2 == 0 {
-                                                    "Top even row: KUI W2a"
-                                                } else {
-                                                    "Top odd row: KUI W2a"
-                                                };
-                                                ui.add(Label::text(txt, self.style));
-                                            },
-                                        );
+        let checked = *ui.read(&m.checked);
+        ui.padding(EdgeInsets {
+            top: VIEWPORT_POS[1],
+            left: VIEWPORT_POS[0],
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(
+                VIEWPORT_SIZE[0],
+                VIEWPORT_SIZE[1],
+            )))
+            .show(|ui| {
+                let mut sc = ui.scroll(scroll);
+                if self.with_chrome {
+                    sc = sc.chassis(Elevation::Bay);
+                }
+                sc.show(|ui| {
+                    ui.column().show(|ui| {
+                        for idx in 0..10 {
+                            ui.keyed(idx as u64, |ui| {
+                                ui.sized(SizedBox::fixed(Size::new(240.0, ROW_HEIGHT)))
+                                    .show(|ui| {
+                                        let txt = if idx % 2 == 0 {
+                                            "Top even row: KUI W2a"
+                                        } else {
+                                            "Top odd row: KUI W2a"
+                                        };
+                                        ui.add(Label::text(txt, self.style));
                                     });
-                                }
-                                if self.with_chrome {
-                                    ui.sized(SizedBox::fixed(Size::new(240.0, 36.0)), |ui| {
-                                        ui.row(Flex::row().gap(8.0), |ui| {
-                                            ui.sized(
-                                                SizedBox::fixed(Size::new(96.0, 36.0)),
-                                                |ui| {
-                                                    ui.add(
-                                                        Button::labeled(
-                                                            "Trade",
-                                                            self.style,
-                                                            Action::new(screen, (), on_btn),
-                                                        )
-                                                        .primary(),
-                                                    );
-                                                },
-                                            );
-                                            ui.sized(
-                                                SizedBox::fixed(Size::new(96.0, 36.0)),
-                                                |ui| {
-                                                    ui.add(Toggle::labeled(
-                                                        checked,
-                                                        "Auto",
-                                                        self.style,
-                                                        Action::new(screen, (), on_tog),
-                                                    ));
-                                                },
-                                            );
-                                        });
-                                    });
-                                }
-                                for idx in 10..LABELS {
-                                    ui.keyed(idx as u64, |ui| {
-                                        ui.sized(
-                                            SizedBox::fixed(Size::new(240.0, ROW_HEIGHT)),
-                                            |ui| {
-                                                let txt = if idx % 2 == 0 {
-                                                    "Scroll even row: KUI W2a"
-                                                } else {
-                                                    "Scroll odd row: KUI W2a"
-                                                };
-                                                ui.add(Label::text(txt, self.style));
-                                            },
-                                        );
-                                    });
-                                }
                             });
-                        });
-                    },
-                );
-            },
-        );
+                        }
+                        if self.with_chrome {
+                            ui.sized(SizedBox::fixed(Size::new(240.0, 36.0)))
+                                .show(|ui| {
+                                    ui.row().gap(8.0).show(|ui| {
+                                        ui.sized(SizedBox::fixed(Size::new(96.0, 36.0))).show(
+                                            |ui| {
+                                                ui.add(
+                                                    Button::labeled(
+                                                        "Trade",
+                                                        self.style,
+                                                        Action::new(screen, (), on_btn),
+                                                    )
+                                                    .primary(),
+                                                );
+                                            },
+                                        );
+                                        ui.sized(SizedBox::fixed(Size::new(96.0, 36.0))).show(
+                                            |ui| {
+                                                ui.add(Toggle::labeled(
+                                                    checked,
+                                                    "Auto",
+                                                    self.style,
+                                                    Action::new(screen, (), on_tog),
+                                                ));
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+                        for idx in 10..LABELS {
+                            ui.keyed(idx as u64, |ui| {
+                                ui.sized(SizedBox::fixed(Size::new(240.0, ROW_HEIGHT)))
+                                    .show(|ui| {
+                                        let txt = if idx % 2 == 0 {
+                                            "Scroll even row: KUI W2a"
+                                        } else {
+                                            "Scroll odd row: KUI W2a"
+                                        };
+                                        ui.add(Label::text(txt, self.style));
+                                    });
+                            });
+                        }
+                    });
+                });
+            });
+        });
     }
 }
 
@@ -879,31 +871,30 @@ struct CollapseScrollScreen {
 }
 
 impl Component for CollapseScrollScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll.expect("scroll");
-        let c = rd.state(self.collapse.expect("collapse"));
-        let w = *rd.local(&c.width);
-        let h = *rd.local(&c.height);
-        ui.padding(
-            EdgeInsets {
-                top: 20.0,
-                left: 20.0,
-                right: 0.0,
-                bottom: 0.0,
-            },
-            |ui| {
-                ui.sized(SizedBox::fixed(Size::new(w, h)), |ui| {
-                    ui.scroll(Scroll::new(scroll), |ui| {
-                        ui.sized(SizedBox::fixed(Size::new(220.0, 280.0)), |ui| {
-                            ui.column(Flex::column().gap(8.0), |ui| {
+        let c = ui.state(self.collapse.expect("collapse"));
+        let w = *ui.read(&c.width);
+        let h = *ui.read(&c.height);
+        ui.padding(EdgeInsets {
+            top: 20.0,
+            left: 20.0,
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(w, h))).show(|ui| {
+                ui.scroll(scroll).show(|ui| {
+                    ui.sized(SizedBox::fixed(Size::new(220.0, 280.0)))
+                        .show(|ui| {
+                            ui.column().gap(8.0).show(|ui| {
                                 ui.add(Button::labeled("Bright CTA", self.style, ()).primary());
                                 ui.add(Label::text("Visible when expanded", self.style));
                             });
                         });
-                    });
                 });
-            },
-        );
+            });
+        });
     }
 }
 
@@ -1278,24 +1269,24 @@ struct OpaqueBarScreen {
 }
 
 impl Component for OpaqueBarScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.padding(
-            EdgeInsets {
-                top: 30.0,
-                left: 20.0,
-                right: 0.0,
-                bottom: 0.0,
-            },
-            |ui| {
-                ui.sized(SizedBox::fixed(Size::new(220.0, 140.0)), |ui| {
-                    ui.scroll(Scroll::new(self.scroll).scrollbar(self.scrollbar), |ui| {
-                        ui.sized(SizedBox::fixed(Size::new(220.0, 420.0)), |ui| {
-                            ui.surface(Surface::raised(), |_ui| {});
-                        });
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.padding(EdgeInsets {
+            top: 30.0,
+            left: 20.0,
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(220.0, 140.0)))
+                .show(|ui| {
+                    ui.scroll(self.scroll).scrollbar(self.scrollbar).show(|ui| {
+                        ui.sized(SizedBox::fixed(Size::new(220.0, 420.0)))
+                            .show(|ui| {
+                                ui.surface(Elevation::Raised).show(|_ui| {});
+                            });
                     });
                 });
-            },
-        );
+        });
     }
 }
 
@@ -1536,32 +1527,32 @@ struct R7BayScreen {
 }
 
 impl Component for R7BayScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.padding(
-            EdgeInsets {
-                top: 30.0,
-                left: 20.0,
-                right: 0.0,
-                bottom: 0.0,
-            },
-            |ui| {
-                ui.sized(SizedBox::fixed(Size::new(200.0, 140.0)), |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.padding(EdgeInsets {
+            top: 30.0,
+            left: 20.0,
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(200.0, 140.0)))
+                .show(|ui| {
                     if self.as_scroll {
                         let st = self.scroll.expect("scroll");
-                        ui.scroll(Scroll::new(st).chassis(Elevation::Bay), |ui| {
+                        ui.scroll(st).chassis(Elevation::Bay).show(|ui| {
                             // Full-viewport square Deck (CornerRadii::ZERO, bright green Token::Bg)
                             // that would immediately bleed over the Bay rim & 10 pt rounded corners
                             // if ScrollFrame did not inset ScrollPort by chassis_inset(Bay)!
-                            ui.sized(SizedBox::fixed(Size::new(200.0, 400.0)), |ui| {
-                                ui.surface(Surface::deck(), |_ui| {});
-                            });
+                            ui.sized(SizedBox::fixed(Size::new(200.0, 400.0)))
+                                .show(|ui| {
+                                    ui.surface(Elevation::Deck).show(|_ui| {});
+                                });
                         });
                     } else {
-                        ui.surface(Surface::bay(), |_ui| {});
+                        ui.surface(Elevation::Bay).show(|_ui| {});
                     }
                 });
-            },
-        );
+        });
     }
 }
 

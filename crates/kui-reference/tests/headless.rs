@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::{ScreenWidgets, collect_window_rects, locate_widgets, snapshot, spawn_app};
-use kui::body::{Rd, lane};
 use kui::core::node::NodeId;
 use kui::core::phase::{BUILD, MEASURE, PLACE};
 use kui::prelude::*;
@@ -69,7 +68,7 @@ const PIXELS_1X: Env = Env::PANEL
 struct Blank;
 
 impl Component for Blank {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+    fn view(&self, _ui: &mut Ui<'_>) {}
 }
 
 /// The window's pixels, one B, G, R, A array each.

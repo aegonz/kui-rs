@@ -34,9 +34,9 @@ use std::time::{Duration, Instant};
 
 use kui_core::anim::Curve;
 use kui_core::band::{MAX_WINDOW_EMITTERS, MAX_WINDOW_PARTICLES};
-use kui_core::layout::{Flex, Size, SizedBox};
+use kui_core::layout::{Size, SizedBox};
 use kui_core::node::NodeId;
-use kui_core::phase::{Config, Phases, Rd, lane};
+use kui_core::phase::{Config, Phases};
 use kui_records::{DeltaCapacity, FrameDelta, PresentTime, RowIndex};
 use kui_render::{
     DeviceOptions, DeviceShared, Outcome, RetainedTarget, WindowConfig, WindowRenderer,
@@ -513,12 +513,12 @@ struct Grid {
 }
 
 impl Component for Grid {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(24.0), |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(24.0).show(|ui| {
             for row in 0..self.keys.div_ceil(self.cols) {
-                ui.key(row as u64).row(Flex::row().gap(24.0), |ui| {
+                ui.row().key(row as u64).gap(24.0).show(|ui| {
                     for i in row * self.cols..((row + 1) * self.cols).min(self.keys) {
-                        ui.key(i as u64).sized(SizedBox::fixed(KEY), |ui| {
+                        ui.sized(SizedBox::fixed(KEY)).key(i as u64).show(|ui| {
                             ui.add(Button::new(()));
                         });
                     }

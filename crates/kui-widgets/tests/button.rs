@@ -453,7 +453,7 @@ fn a_key_with_no_theme_says_how_to_install_one() {
 struct Elsewhere;
 
 impl Component for Elsewhere {
-    fn view_ui(&self, _ui: &mut Ui<'_>) {}
+    fn view(&self, _ui: &mut Ui<'_>) {}
 }
 
 /// `Root::set_look` names the root's component: another type is refused.
@@ -550,7 +550,7 @@ fn an_overlay_root_takes_a_look() {
 struct Menu;
 
 impl Component for Menu {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(Button::new(()));
     }
 }

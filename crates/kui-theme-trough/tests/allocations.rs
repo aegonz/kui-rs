@@ -5,14 +5,14 @@
 
 use std::hint::black_box;
 
-use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
-use kui_core::phase::{BUILD, Config, PAINT, Phases, Rd, lane};
+use kui_core::layout::{EdgeInsets, Size, SizedBox};
+use kui_core::phase::{BUILD, Config, PAINT, Phases};
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_theme_rubber::{DARK_TITANIUM, RUBBER};
 use kui_theme_trough::{CLOUD, CYAN, GLACIER, MACHINED_DARK, PLUM, THEME_LIGHT};
-use kui_widgets::{Button, Component, FeelId, Finish, PaletteId, SchemeId, Surface, Ui};
+use kui_widgets::{Button, Component, Elevation, FeelId, Finish, PaletteId, SchemeId, Ui};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -27,20 +27,22 @@ fn allocations<R>(f: impl FnOnce() -> R) -> (u64, R) {
 struct SteadyScreen;
 
 impl Component for SteadyScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let fixed = SizedBox::fixed(Size::new(96.0, 36.0));
-        ui.padding(EdgeInsets::all(12.0), |ui| {
-            ui.column(Flex::column().gap(8.0), |ui| {
+        ui.padding(EdgeInsets::all(12.0)).show(|ui| {
+            ui.column().gap(8.0).show(|ui| {
                 for (i, finish) in Finish::ALL.into_iter().enumerate() {
-                    ui.key(i as u64).sized(fixed, |ui| {
+                    ui.sized(fixed).key(i as u64).show(|ui| {
                         ui.add(Button::new(()).finish(finish));
                     });
                 }
-                ui.surface(Surface::bay(), |ui| {
-                    ui.sized(SizedBox::fixed(Size::new(64.0, 24.0)), |_| {});
+                ui.surface(Elevation::Bay).show(|ui| {
+                    ui.sized(SizedBox::fixed(Size::new(64.0, 24.0)))
+                        .show(|_| {});
                 });
-                ui.surface(Surface::raised(), |ui| {
-                    ui.sized(SizedBox::fixed(Size::new(64.0, 24.0)), |_| {});
+                ui.surface(Elevation::Raised).show(|ui| {
+                    ui.sized(SizedBox::fixed(Size::new(64.0, 24.0)))
+                        .show(|_| {});
                 });
             });
         });

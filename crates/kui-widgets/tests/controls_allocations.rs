@@ -92,14 +92,14 @@ struct Screen {
 }
 
 impl Component for Screen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let m = ui.state(st);
         let checked = *ui.read(&m.checked);
         let finish = *ui.read(&m.finish);
         let enabled = *ui.read(&m.enabled);
         let lbl = ui.read(&m.shared_label).share();
-        ui.build().column().gap(10.0).show(|ui| {
+        ui.column().gap(10.0).show(|ui| {
             ui.add(
                 Button::labeled(
                     Text::from(lbl.share()),

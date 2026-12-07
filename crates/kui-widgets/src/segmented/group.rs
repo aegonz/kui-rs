@@ -23,7 +23,7 @@ use crate::label::{LabelCell, LabelLens, LabelSlot, LabelSource, LabelValue};
 use crate::look::{Look, Mute, WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
-use crate::ui::Ui;
+use crate::ui::{Lay, Ui};
 use crate::widget::Widget;
 
 use super::hint::{Hint, zeros_num};
@@ -649,7 +649,7 @@ where
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let themed = rd.widget::<Segmented<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>>();
         let seg = &themed.widget;
-        let mut ui = Ui::new(cx.kids(), themed.look);
+        let mut ui = Ui::new(cx.kids(), rd, themed.look);
 
         #[expect(
             clippy::cast_possible_truncation,
@@ -657,19 +657,22 @@ where
         )]
         let preset_cap = seg.segments.len() as u8;
 
-        self.focus_node = ui.key(FOCUS_KEY).add(FocusAnchor {
-            store: seg.store,
-            selection: seg.selection,
-            count: seg.count,
-            blocked: seg.blocked,
-            disabled: seg.disabled,
-            on_change: seg.on_change,
-            preset_cap,
-            variant: seg.variant,
-            has_custom: Cust::PRESENT,
-            momentary: seg.momentary,
-            enabled: seg.enabled,
-        });
+        self.focus_node = ui.add(
+            FocusAnchor {
+                store: seg.store,
+                selection: seg.selection,
+                count: seg.count,
+                blocked: seg.blocked,
+                disabled: seg.disabled,
+                on_change: seg.on_change,
+                preset_cap,
+                variant: seg.variant,
+                has_custom: Cust::PRESENT,
+                momentary: seg.momentary,
+                enabled: seg.enabled,
+            }
+            .key(FOCUS_KEY),
+        );
 
         let seg_part = seg.segment_part();
         self.seg_nodes = [None; MAX_SEGMENTS];
@@ -680,51 +683,57 @@ where
             };
             #[expect(clippy::cast_possible_truncation, reason = "i < MAX_SEGMENTS (32)")]
             let idx = i as u8;
-            self.seg_nodes[i] = ui.key(SEG_KEY_BASE + i as u64).add(GroupSegment {
-                store: seg.store,
-                selection: seg.selection,
-                blocked: seg.blocked,
-                disabled: seg.disabled,
-                on_change: seg.on_change,
-                label: item.label.clone(),
-                short: item.short.clone(),
-                style: seg.style,
-                part: seg_part,
-                finish: item.finish,
-                reserve_glyphs: item.reserve_glyphs,
-                chars: seg.chars,
-                index: idx,
-                slot: idx,
-                preset_cap,
-                has_custom: Cust::PRESENT,
-                momentary: seg.momentary,
-                group_enabled: seg.enabled,
-            });
+            self.seg_nodes[i] = ui.add(
+                GroupSegment {
+                    store: seg.store,
+                    selection: seg.selection,
+                    blocked: seg.blocked,
+                    disabled: seg.disabled,
+                    on_change: seg.on_change,
+                    label: item.label.clone(),
+                    short: item.short.clone(),
+                    style: seg.style,
+                    part: seg_part,
+                    finish: item.finish,
+                    reserve_glyphs: item.reserve_glyphs,
+                    chars: seg.chars,
+                    index: idx,
+                    slot: idx,
+                    preset_cap,
+                    has_custom: Cust::PRESENT,
+                    momentary: seg.momentary,
+                    group_enabled: seg.enabled,
+                }
+                .key(SEG_KEY_BASE + i as u64),
+            );
         }
 
         self.custom_node = seg.custom.as_seg().and_then(|item| {
             #[expect(clippy::cast_possible_truncation, reason = "CUSTOM_SLOT == 32")]
             let slot = CUSTOM_SLOT as u8;
-            ui.key(CUSTOM_KEY).add(GroupSegment {
-                store: seg.store,
-                selection: seg.selection,
-                blocked: seg.blocked,
-                disabled: seg.disabled,
-                on_change: seg.on_change,
-                label: item.label.clone(),
-                short: item.short.clone(),
-                style: seg.style,
-                part: seg_part,
-                finish: item.finish,
-                reserve_glyphs: item.reserve_glyphs,
-                chars: seg.chars,
-                index: CUSTOM_INDEX,
-                slot,
-                preset_cap,
-                has_custom: Cust::PRESENT,
-                momentary: seg.momentary,
-                group_enabled: seg.enabled,
-            })
+            ui.add(
+                GroupSegment {
+                    store: seg.store,
+                    selection: seg.selection,
+                    blocked: seg.blocked,
+                    disabled: seg.disabled,
+                    on_change: seg.on_change,
+                    label: item.label.clone(),
+                    short: item.short.clone(),
+                    style: seg.style,
+                    part: seg_part,
+                    finish: item.finish,
+                    reserve_glyphs: item.reserve_glyphs,
+                    chars: seg.chars,
+                    index: CUSTOM_INDEX,
+                    slot,
+                    preset_cap,
+                    has_custom: Cust::PRESENT,
+                    momentary: seg.momentary,
+                    group_enabled: seg.enabled,
+                }
+                .key(CUSTOM_KEY),
+            )
         });
 
         self.hint_nodes = [None; MAX_SEGMENTS];
@@ -733,26 +742,32 @@ where
             let Some(hint) = seg.hints.get(i) else {
                 continue;
             };
-            self.hint_nodes[i] = ui.key(HINT_KEY_BASE + i as u64).add(hint.clone());
+            self.hint_nodes[i] = ui.add(hint.clone().key(HINT_KEY_BASE + i as u64));
         }
 
         if seg.variant == Variant::Strip {
-            self.prev_key = ui.key(PREV_KEY).add(StripPageKey {
-                store: seg.store,
-                selection: seg.selection,
-                style: seg.style,
-                dir: StripDir::Prev,
-                momentary: seg.momentary,
-                group_enabled: seg.enabled,
-            });
-            self.next_key = ui.key(NEXT_KEY).add(StripPageKey {
-                store: seg.store,
-                selection: seg.selection,
-                style: seg.style,
-                dir: StripDir::Next,
-                momentary: seg.momentary,
-                group_enabled: seg.enabled,
-            });
+            self.prev_key = ui.add(
+                StripPageKey {
+                    store: seg.store,
+                    selection: seg.selection,
+                    style: seg.style,
+                    dir: StripDir::Prev,
+                    momentary: seg.momentary,
+                    group_enabled: seg.enabled,
+                }
+                .key(PREV_KEY),
+            );
+            self.next_key = ui.add(
+                StripPageKey {
+                    store: seg.store,
+                    selection: seg.selection,
+                    style: seg.style,
+                    dir: StripDir::Next,
+                    momentary: seg.momentary,
+                    group_enabled: seg.enabled,
+                }
+                .key(NEXT_KEY),
+            );
         } else {
             self.prev_key = None;
             self.next_key = None;

@@ -1824,7 +1824,7 @@ struct NoteView {
 }
 
 impl kui_widgets::Component for NoteView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut kui_widgets::Ui<'_>) {
+    fn view(&self, ui: &mut kui_widgets::Ui<'_>) {
         ui.add(kui_widgets::TextField::of(Note::text(self.st), self.style).width(180.0));
     }
 }

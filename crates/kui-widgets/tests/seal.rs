@@ -284,7 +284,7 @@ fn button_pinned_recipe_under_bare_look_panics() {
     struct BarePinned;
 
     impl Component for BarePinned {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()).recipe(&INST_KEY_A));
         }
     }
@@ -305,47 +305,37 @@ struct SealedAndLiveScreen {
 }
 
 impl Component for SealedAndLiveScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(8.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(8.0).show(|ui| {
             // Sealed subtree placed first so live layout growth below never
             // shifts its (x, y) coordinates. Exercises every themed widget family.
             ui.look(SEALED_CONST_LOOK, |ui| {
-                ui.build().surface(Elevation::Raised).show(|ui| {
-                    ui.build().column().gap(4.0).show(|ui| {
+                ui.surface(Elevation::Raised).show(|ui| {
+                    ui.column().gap(4.0).show(|ui| {
                         ui.add(Button::new(()));
                         ui.add(Divider::horizontal());
                         ui.add(Label::text("Sealed", self.style));
                         ui.add(TextField::new(self.field_sealed, self.style).width(120.0));
                     });
                 });
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(120.0, 60.0)))
+                ui.sized(SizedBox::fixed(Size::new(120.0, 60.0)))
                     .show(|ui| {
-                        ui.build()
-                            .scroll(self.scroll_sealed)
-                            .scrollbar(true)
-                            .show(|ui| {
-                                ui.build()
-                                    .sized(SizedBox::fixed(Size::new(100.0, 200.0)))
-                                    .show(|_| {});
-                            });
+                        ui.scroll(self.scroll_sealed).scrollbar(true).show(|ui| {
+                            ui.sized(SizedBox::fixed(Size::new(100.0, 200.0)))
+                                .show(|_| {});
+                        });
                     });
             });
             // Live window-scoped widgets (`scroll_live` above `surf_live` so
             // `surf_live`'s height growth does not shift `ScrollFrame`'s non-root origin).
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(120.0, 60.0)))
+            ui.sized(SizedBox::fixed(Size::new(120.0, 60.0)))
                 .show(|ui| {
-                    ui.build()
-                        .scroll(self.scroll_live)
-                        .scrollbar(true)
-                        .show(|ui| {
-                            ui.build()
-                                .sized(SizedBox::fixed(Size::new(100.0, 200.0)))
-                                .show(|_| {});
-                        });
+                    ui.scroll(self.scroll_live).scrollbar(true).show(|ui| {
+                        ui.sized(SizedBox::fixed(Size::new(100.0, 200.0)))
+                            .show(|_| {});
+                    });
                 });
-            ui.build().surface(Elevation::Raised).show(|ui| {
+            ui.surface(Elevation::Raised).show(|ui| {
                 ui.add(Button::new(()));
             });
             // Separately scoped subtree.
@@ -537,9 +527,9 @@ fn sealed_subtree_receives_zero_visits_on_window_and_scope_feel_switches() {
     #[derive(PartialEq)]
     struct OnlySealed;
     impl Component for OnlySealed {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.look(SEALED_CONST_LOOK, |ui| {
-                ui.build().surface(Elevation::Raised).show(|ui| {
+                ui.surface(Elevation::Raised).show(|ui| {
                     ui.add(Button::new(()));
                 });
             });
@@ -560,14 +550,14 @@ struct PinScreen {
 }
 
 impl Component for PinScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let pin = *ui.read(&ui.state(self.st).pin);
         let apply_pin = |btn: Button<()>| match pin {
             Some(0) => btn.recipe(&INST_KEY_A),
             Some(_) => btn.recipe(&INST_KEY_B),
             None => btn,
         };
-        ui.build().column().gap(6.0).show(|ui| {
+        ui.column().gap(6.0).show(|ui| {
             // 0: per-instance pinned button in ambient scope (instance > app)
             ui.add(apply_pin(Button::new(())));
             // 1: subtree-sealed button (subtree > app)
@@ -668,7 +658,7 @@ fn button_recipe_overrides_app_and_subtree_feel_with_zero_switch_visits() {
     #[derive(PartialEq)]
     struct OnlyPinned;
     impl Component for OnlyPinned {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()).recipe(&INST_KEY_A));
         }
     }
@@ -704,9 +694,9 @@ struct PairScreen {
 }
 
 impl Component for PairScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let base = ui.current_look();
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             ui.add(Button::new(()));
             ui.look(base.with_chrome(self.pair_block), |ui| {
                 ui.add(Button::new(()));
@@ -1039,12 +1029,12 @@ state! {
 struct MuteScreen(StateId<MuteModel>);
 
 impl Component for MuteScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let m = ui.state(self.0);
         let outer_mute = *ui.read(&m.outer_mute);
         let seal_inner = *ui.read(&m.seal_inner);
         let unmute_inner = *ui.read(&m.unmute_inner);
-        ui.build().column().show(|ui| {
+        ui.column().show(|ui| {
             // 0: outer unmuted
             ui.add(MuteProbe(0));
             // 1 & 2: cumulative mute via ui.look + ui.mute; ui.look preserves enclosing
@@ -1410,10 +1400,10 @@ fn mixed_sealed_pinned_and_live_sequence_matches_fresh_records() {
         sealed_look: Look,
     }
     impl Component for MixedScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let muted = *ui.read(&ui.state(self.st).muted);
             ui.mute(muted, |ui| {
-                ui.build().column().gap(6.0).show(|ui| {
+                ui.column().gap(6.0).show(|ui| {
                     ui.add(Button::new(()));
                     ui.add(Button::new(()).recipe(&INST_KEY_A));
                     ui.look(self.sealed_look, |ui| {
@@ -1513,7 +1503,7 @@ fn root_with_look_and_set_look_strip_unmuted_flag() {
     #[derive(PartialEq)]
     struct Dummy;
     impl Component for Dummy {
-        fn view_ui(&self, _ui: &mut Ui<'_>) {}
+        fn view(&self, _ui: &mut Ui<'_>) {}
     }
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});

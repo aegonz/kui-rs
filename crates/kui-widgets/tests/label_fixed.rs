@@ -182,13 +182,13 @@ struct QuoteView {
 }
 
 impl Component for QuoteView {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st;
         let q = ui.state(st);
         let pick = *ui.read(&q.pick);
         let chars = *ui.read(&q.slot);
         let _ = ui.read(&q.epoch);
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             ui.add(Label::of(Quote::slotted(st), self.numeric).fixed_chars(chars));
             ui.add(Label::of(Quote::measured(st), self.numeric));
             for i in 0..3 {
@@ -498,9 +498,9 @@ struct MixedView {
 }
 
 impl Component for MixedView {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let (st, n) = (self.st, self.numeric);
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             ui.add(Label::of(Mixed::count(st), n).fixed_chars(4));
             ui.add(Label::of(Mixed::ratio(st), n).fixed_chars(6));
             ui.add(Label::of(Mixed::name(st), n).fixed_chars(3));
@@ -955,14 +955,14 @@ struct SlotsView {
 }
 
 impl Component for SlotsView {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let (st, n) = (self.st, self.numeric);
         let cross = if self.stretch {
             Cross::Stretch
         } else {
             Cross::Start
         };
-        ui.build().column().gap(4.0).cross(cross).show(|ui| {
+        ui.column().gap(4.0).cross(cross).show(|ui| {
             for (key, spec) in (0..).zip(self.specs) {
                 let label = Label::of(Slots::text(st), n);
                 ui.keyed(key, |ui| {
@@ -1284,11 +1284,11 @@ struct FreshView {
 }
 
 impl Component for FreshView {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let (st, n) = (self.st, self.numeric);
         let like = *ui.read(&ui.state(st).like);
         let label = Label::of(Fresh::text(st), n);
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             ui.add(if like {
                 label.fixed_like("00.0%")
             } else {
@@ -1480,8 +1480,8 @@ struct FormView {
 }
 
 impl Component for FormView {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(4.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(4.0).show(|ui| {
             ui.add(TextField::of(self.lens.with_at(0), self.line));
             ui.add(TextField::of(self.lens.with_at(1), self.line));
         });
@@ -1587,7 +1587,7 @@ struct LensView {
 
 #[cfg(debug_assertions)]
 impl Component for LensView {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(TextField::of(self.lens, self.line));
     }
 }

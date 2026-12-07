@@ -35,14 +35,13 @@ pub const DEFAULT_CLEAR_SLOT: u16 = ChromeBlock::AMBIENT.base() + Token::Bg as u
 /// ([`DEFAULT_CLEAR_SLOT`], [`Self::clear_slot`]):
 ///
 /// ```no_run
-/// use kui::body::{Rd, lane};
 /// use kui::prelude::*;
 ///
 /// #[derive(PartialEq)]
 /// struct Hello;
 ///
 /// impl Component for Hello {
-///     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+///     fn view(&self, ui: &mut Ui<'_>) {
 ///         ui.add(Divider::horizontal());
 ///     }
 /// }

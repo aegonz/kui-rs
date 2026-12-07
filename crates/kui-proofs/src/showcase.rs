@@ -28,17 +28,17 @@ use std::time::Duration;
 
 use kui_app::{SetupCx, SystemColorScheme, WindowOptions};
 use kui_core::anim::Curve;
-use kui_core::layout::{EdgeInsets, Flex, SizedBox};
-use kui_core::phase::{Config, Lease, Rd, lane};
+use kui_core::layout::{EdgeInsets, SizedBox};
+use kui_core::phase::{Config, Lease};
 use kui_text::{FontLibrary, StyleId, TextStyle};
 use kui_theme_rubber::{RUBBER, THEME};
 use kui_theme_trough::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PLUM, TROUGH};
 use kui_types::Size;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Ambient, AmbientKind, Anchor, Blend, Button, ChromeBlock, Component, EffectSet, Emitter, Feel,
-    FeelId, Finish, Label, Look, PaletteId, Part, Root, Scheme, SchemeId, Sprite, States, Surface,
-    Themes, Token, Ui,
+    Ambient, AmbientKind, Anchor, Blend, Button, ChromeBlock, Component, EffectSet, Elevation,
+    Emitter, Feel, FeelId, Finish, Label, Lay, Look, PaletteId, Part, Root, Scheme, SchemeId,
+    Sprite, States, Themes, Token, Ui,
 };
 
 /// The palette slot the window's background follows: the ambient
@@ -239,11 +239,13 @@ const FINISHES: [&str; kui_widgets::feel::FINISHES] =
 /// A captioned row of keys on a raised surface, keyed `key` among its
 /// siblings.
 fn panel(ui: &mut Ui<'_>, key: u64, caption: &'static str, keys: impl FnOnce(&mut Ui<'_>)) {
-    ui.key(key)
-        .surface(Surface::raised().padding(EdgeInsets::all(10.0)), |ui| {
-            ui.column(Flex::column().gap(6.0), |ui| {
+    ui.surface(Elevation::Raised)
+        .key(key)
+        .padding(EdgeInsets::all(10.0))
+        .show(|ui| {
+            ui.column().gap(6.0).show(|ui| {
                 ui.add(Label::text(caption, CAPTION).ink(Token::Muted));
-                ui.row(Flex::row().gap(6.0), keys);
+                ui.row().gap(6.0).show(keys);
             });
         });
 }
@@ -251,17 +253,16 @@ fn panel(ui: &mut Ui<'_>, key: u64, caption: &'static str, keys: impl FnOnce(&mu
 /// The four finishes, labelled.
 fn finishes(ui: &mut Ui<'_>) {
     for (key, (finish, name)) in (0_u64..).zip(Finish::ALL.into_iter().zip(FINISHES)) {
-        ui.key(key)
-            .add(Button::labeled(name, LABEL, ()).finish(finish));
+        ui.add(Button::labeled(name, LABEL, ()).finish(finish).key(key));
     }
 }
 
 impl Component for Showcase {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let c = self.catalog;
         let t = c.themes;
-        ui.padding(EdgeInsets::all(16.0), |ui| {
-            ui.column(Flex::column().gap(10.0), |ui| {
+        ui.padding(EdgeInsets::all(16.0)).show(|ui| {
+            ui.column().gap(10.0).show(|ui| {
                 ui.add(Label::text(
                     "Hover a key: an ease. Click a scheme or a palette: a fade. \
                      Click Drift: an ambient drift.",
@@ -273,8 +274,7 @@ impl Component for Showcase {
                         (c.light, "Ceramic Field"),
                         (c.machined, "Machined Dark"),
                     ]) {
-                        ui.key(key)
-                            .add(Button::labeled(name, LABEL, t.scheme_action(scheme)));
+                        ui.add(Button::labeled(name, LABEL, t.scheme_action(scheme)).key(key));
                     }
                 });
                 panel(ui, 2, "Feel", |ui| {
@@ -283,29 +283,33 @@ impl Component for Showcase {
                         (c.trough, "Trough"),
                         (c.drift, "Drift"),
                     ]) {
-                        ui.key(key)
-                            .add(Button::labeled(name, LABEL, t.feel_action(feel)));
+                        ui.add(Button::labeled(name, LABEL, t.feel_action(feel)).key(key));
                     }
                 });
                 panel(ui, 3, "Palette", |ui| {
                     for (key, (palette, name)) in
                         (0_u64..).zip(c.palettes.into_iter().zip(PALETTES))
                     {
-                        ui.key(key)
-                            .add(Button::labeled(name, LABEL, t.palette_action(palette)));
+                        ui.add(Button::labeled(name, LABEL, t.palette_action(palette)).key(key));
                     }
                 });
                 panel(ui, 4, "Finishes under the window's feel", finishes);
                 ui.look(c.pair, |ui| {
-                    ui.key(6)
-                        .sized(SizedBox::fixed(Size::new(360.0, 70.0)), |ui| {
-                            ui.surface(Surface::bay().padding(EdgeInsets::all(10.0)), |ui| {
-                                ui.row(Flex::row().gap(6.0), |ui| {
-                                    ui.key(0).add(Button::labeled("Pair", LABEL, ()));
-                                    ui.key(1)
-                                        .add(Button::labeled("Pair Primary", LABEL, ()).primary());
+                    ui.sized(SizedBox::fixed(Size::new(360.0, 70.0)))
+                        .key(6)
+                        .show(|ui| {
+                            ui.surface(Elevation::Bay)
+                                .padding(EdgeInsets::all(10.0))
+                                .show(|ui| {
+                                    ui.row().gap(6.0).show(|ui| {
+                                        ui.add(Button::labeled("Pair", LABEL, ()).key(0));
+                                        ui.add(
+                                            Button::labeled("Pair Primary", LABEL, ())
+                                                .primary()
+                                                .key(1),
+                                        );
+                                    });
                                 });
-                            });
                         });
                 });
                 ui.look(c.sealed, |ui| {

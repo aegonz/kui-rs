@@ -968,7 +968,7 @@ static UNWOUND: Mutex<Option<(Look, Look)>> = Mutex::new(None);
 struct Unwinds;
 
 impl Component for Unwinds {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let outer = ui.current_look();
         let unwound = catch_unwind(AssertUnwindSafe(|| {
             ui.look::<()>(Look::BARE, |_| panic!("inside a look"));
