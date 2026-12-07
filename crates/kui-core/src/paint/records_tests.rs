@@ -4,11 +4,14 @@
 //! the replay and the stored segments. The pins were taken on the code
 //! before the paint path's speed-ups (the in-place quad, the FULL
 //! replay's kept footprints), so the speed-ups record exactly what it
-//! recorded. Each scene's FULL frames push kept footprints, and so do
-//! the desk's replays on a FULL frame (counted); a debug build checks each
-//! against its records. Last, each scene replays before and after a FULL
-//! that keeps the footprints of the chunks written since the last one:
-//! the two replays record alike. The desk records the same bytes with
+//! recorded. Each scene's FULL frames keep the footprints of the chunks
+//! they write (counted), and the desk's FULL frames and replays push the
+//! kept ones of the chunks not written since (counted); a debug build
+//! checks each against its records. Last, each scene replays before and
+//! after a FULL that keeps the footprints of the chunks written since the
+//! last one: the two replays record alike, the second with kept
+//! footprints (the verbs' node is written every tick, so only this replay
+//! pushes its kept ones). The desk records the same bytes with
 //! reserves and without (one pin): a reserve sizes a node's chunk, which
 //! no delta carries.
 //!
@@ -108,6 +111,8 @@ struct Outcome {
     runs: usize,
     /// Runs pushed with kept footprints.
     kept: u64,
+    /// Run footprints FULL frames kept.
+    kept_feet: u64,
 }
 
 impl Frames {
@@ -148,6 +153,7 @@ impl Frames {
             frames: self.frames,
             runs: self.runs,
             kept: self.phases.paint_stats().kept_pushes,
+            kept_feet: self.phases.paint_stats().kept_feet,
         };
         self.keeps_alike();
         outcome
@@ -378,10 +384,16 @@ fn verbs() -> Outcome {
 }
 
 #[track_caller]
-fn pinned(scene: &str, got: &Outcome, want: u64, frames: u32) {
+fn pinned(scene: &str, got: &Outcome, want: u64, frames: u32, pushes_kept: bool) {
     assert_eq!(got.frames, frames, "{scene}: the frames run");
     assert!(got.runs > 0, "{scene}: runs recorded");
-    assert!(got.kept > 0, "{scene}: runs pushed with kept footprints");
+    assert!(got.kept_feet > 0, "{scene}: footprints kept");
+    assert_eq!(
+        got.kept > 0,
+        pushes_kept,
+        "{scene}: runs pushed with kept footprints ({})",
+        got.kept
+    );
     assert_eq!(
         got.hash, want,
         "{scene} recorded other bytes than the pin (got {:#018x}, pinned {want:#018x})",
@@ -391,7 +403,13 @@ fn pinned(scene: &str, got: &Outcome, want: u64, frames: u32) {
 
 #[test]
 fn the_desk_records_its_pinned_bytes_with_reserves() {
-    pinned("desk, reserves", &desk(true), 0x312d_25e5_cf4d_3435, 161);
+    pinned(
+        "desk, reserves",
+        &desk(true),
+        0x312d_25e5_cf4d_3435,
+        161,
+        true,
+    );
 }
 
 #[test]
@@ -401,12 +419,13 @@ fn the_desk_records_its_pinned_bytes_without_reserves() {
         &desk(false),
         0x312d_25e5_cf4d_3435,
         161,
+        true,
     );
 }
 
 #[test]
 fn every_verb_records_its_pinned_bytes() {
-    pinned("verbs", &verbs(), 0x4230_bdfa_2d34_3ca8, 91);
+    pinned("verbs", &verbs(), 0x4230_bdfa_2d34_3ca8, 91, false);
 }
 
 /// The positive control: the pin sees a change of one bit in one record.
