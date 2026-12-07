@@ -1198,13 +1198,6 @@ impl PendingShot {
         }
     }
 
-    /// The end value it lands on when snapped.
-    const fn target(&self) -> f32 {
-        match *self {
-            Self::Track { to, .. } | Self::Spring { to, .. } => to,
-        }
-    }
-
     /// The motion started at `at`; `seed` (position, velocity) replaces the
     /// staged start when the shot retargets a live motion.
     const fn stamp(self, at: Instant, seed: Option<(f32, f32)>) -> AnimValue {
@@ -1916,13 +1909,16 @@ impl AnimTable {
     }
 
     /// Whether the animation table needs `lanes_with_anim` on the next frame
-    /// (false when empty or when only hidden one-shots or occluded / culled /
-    /// already-at-rest loops exist; F-627).
+    /// (false when empty or when only stamped hidden one-shots or occluded /
+    /// culled / already-at-rest loops exist; F-627).
     pub(crate) fn needs_frame_pass(&self) -> bool {
         // An active palette fade steps in `lanes_with_anim` (between `Props`
         // and `finish_props`): without the frame pass it would never reach its
         // end and `wants_frame` would stay true (WT2 port, review S4 item 1).
-        if self.has_shown_oneshots() || self.palette_active {
+        // A pending (unstamped) staged one-shot stamps once on the next frame
+        // that runs (clearing `pending_count` while skipping `Props` if hidden)
+        // so `Props` never sees an unstamped `Pending` entry.
+        if self.has_shown_oneshots() || self.pending_count > 0 || self.palette_active {
             return true;
         }
         if self.visible_ambient_count == 0 || self.occluded {
@@ -3445,7 +3441,6 @@ impl AnimTable {
 
     /// Sample `(value, velocity)` for `(node, channel)` at the current frame's
     /// planned `sample_time` and `scale`.
-    #[inline]
     #[must_use]
     pub(crate) fn sample(&self, node: NodeId, channel: u16, scale: f32) -> Option<(f32, f32)> {
         let idx = self.find(node, channel)?;
@@ -3454,23 +3449,14 @@ impl AnimTable {
                 Some(t) => Some(value.sample(t, scale)),
                 None => Some((value.target(), 0.0)),
             },
-            // F-627: when every one-shot is hidden, `lanes_with_anim` does not
-            // run, so a hidden snapped staged shot can still be `Pending` if a
-            // FULL frame or cell write runs `Props` on that node while hidden.
-            AnimKind::Pending {
-                shot, snap: true, ..
-            } => Some((shot.target(), 0.0)),
-            AnimKind::Pending { snap: false, .. } => {
-                debug_assert!(false, "an unsnapped staged one-shot outlived prepare_props");
-                None
-            }
-            AnimKind::Ambient { .. } => None,
+            // `prepare_props` stamps every staged one-shot before `Props`,
+            // the only reader (`PropsCx`).
+            AnimKind::Pending { .. } | AnimKind::Ambient { .. } => None,
         }
     }
 
     /// Whether the one-shot animation on `(node, channel)` is settled (or
     /// absent) at the current frame's planned `sample_time`.
-    #[inline]
     #[must_use]
     pub(crate) fn is_settled(&self, node: NodeId, channel: u16, scale: f32) -> bool {
         let Some(idx) = self.find(node, channel) else {
@@ -3480,11 +3466,8 @@ impl AnimTable {
             AnimKind::OneShot { value } => self
                 .current_sample_time
                 .is_none_or(|t| value.is_settled(t, scale)),
-            AnimKind::Pending { snap, .. } => {
-                debug_assert!(*snap, "an unsnapped staged one-shot outlived prepare_props");
-                *snap
-            }
-            AnimKind::Ambient { .. } => false,
+            // Never staged here: `prepare_props` stamped it before `Props`.
+            AnimKind::Pending { .. } | AnimKind::Ambient { .. } => false,
         }
     }
 
@@ -4217,11 +4200,27 @@ mod tests {
         assert!(!table.wants_frame(Some(t0 + Duration::from_millis(16))));
         assert_eq!(table.next_deadline(t0 + Duration::from_millis(16)), None);
 
-        // Stage a hidden snapped shot: even without `prepare_props`, `sample`
-        // and `is_settled` return its exact target (e.g. during a FULL frame).
+        // Stage a hidden snapped shot: `needs_frame_pass` stays true for the
+        // one stamp frame (stamping it with 0 `Props` marks while hidden), then
+        // drops back to false so subsequent frames skip `lanes_with_anim` and
+        // any FULL frame reads its exact target via the stamped `OneShot`.
         retarget(&mut table, staged_hid, 0.75);
         table.hide_new(staged_hid, 0);
-        assert!(!table.needs_frame_pass());
+        assert!(
+            table.needs_frame_pass(),
+            "one stamp pass owed for pending_count"
+        );
+        assert!(!table.wants_frame(Some(t0 + Duration::from_millis(16))));
+        let mut stamped_marks = Vec::new();
+        table.prepare_props(Some(t0 + Duration::from_millis(16)), 1.0, |id| {
+            stamped_marks.push(id)
+        });
+        assert!(stamped_marks.is_empty(), "hidden staged shot marks 0 Props");
+        table.finish_props(Some(t0 + Duration::from_millis(16)), 1.0);
+        assert!(
+            !table.needs_frame_pass(),
+            "stamped hidden: skip lanes_with_anim"
+        );
         assert_eq!(table.sample(staged_hid, 0, 1.0), Some((0.75, 0.0)));
         assert!(table.is_settled(staged_hid, 0, 1.0));
 
