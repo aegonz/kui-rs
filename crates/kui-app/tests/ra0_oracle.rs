@@ -555,7 +555,7 @@ fn verify_full_scene_at_scale(scale: f32) {
     for _ in 0..2 {
         pending.push(Input::Key {
             key: kui_core::input::Key::Named(kui_core::input::NamedKey::Tab),
-            scancode: None,
+            code: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,

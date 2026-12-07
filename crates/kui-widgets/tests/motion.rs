@@ -138,7 +138,7 @@ fn tab(t: Instant) -> [Input; 2] {
     [
         Input::Key {
             key: Key::Named(NamedKey::Tab),
-            scancode: None,
+            code: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -148,7 +148,7 @@ fn tab(t: Instant) -> [Input; 2] {
         },
         Input::Key {
             key: Key::Named(NamedKey::Tab),
-            scancode: None,
+            code: None,
             pressed: false,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -2443,7 +2443,7 @@ fn an_ink_change_to_or_from_clear_flips() {
 fn enter_down(t: Instant) -> Input {
     Input::Key {
         key: Key::Named(NamedKey::Enter),
-        scancode: None,
+        code: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::NONE,

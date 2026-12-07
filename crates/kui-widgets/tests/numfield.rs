@@ -172,7 +172,7 @@ fn dispatch(
 fn key_named(named: NamedKey, modifiers: Modifiers, repeat: bool) -> Input {
     Input::Key {
         key: Key::Named(named),
-        scancode: None,
+        code: None,
         pressed: true,
         repeat,
         modifiers,
@@ -186,7 +186,7 @@ fn key_char(pending: &mut Pending, ch: &str) -> Input {
     let c = ch.chars().next().expect("non-empty char");
     Input::Key {
         key: Key::Character(c),
-        scancode: None,
+        code: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::NONE,

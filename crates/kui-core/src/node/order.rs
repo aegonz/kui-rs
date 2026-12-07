@@ -113,7 +113,12 @@ impl NodeTable {
     /// What the table's labelling has done since it was made.
     #[must_use]
     pub const fn order_stats(&self) -> OrderStats {
-        self.order
+        OrderStats {
+            labelled: self.order_labelled,
+            relabelled: self.order_relabelled,
+            respreads: self.order_respreads,
+            largest_window: self.order_largest_window,
+        }
     }
 
     /// `id` was mounted or moved under `parent` (`NIL` for a root): list
@@ -267,11 +272,10 @@ impl NodeTable {
             }
             at = self.next_in_order(at);
         }
-        self.order.relabelled += moved;
-        self.order.respreads += 1;
-        self.order.largest_window = self
-            .order
-            .largest_window
+        self.order_relabelled += moved;
+        self.order_respreads += 1;
+        self.order_largest_window = self
+            .order_largest_window
             .max(u32::try_from(nodes).unwrap_or(u32::MAX));
     }
 
@@ -283,7 +287,7 @@ impl NodeTable {
         on_label: &mut impl FnMut(NodeId, u64, LabelChange),
     ) {
         self.label[index as usize] = label;
-        self.order.labelled += 1;
+        self.order_labelled += 1;
         let id = self
             .ids
             .live_at(index)

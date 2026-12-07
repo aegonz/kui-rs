@@ -161,7 +161,7 @@ fn now() -> Stamp {
 fn named(named: NamedKey, modifiers: Modifiers, pressed: bool) -> Input {
     Input::Key {
         key: Key::Named(named),
-        scancode: None,
+        code: None,
         pressed,
         repeat: false,
         modifiers,
@@ -321,7 +321,7 @@ impl Rig {
             let text = self.pending.text(ch.encode_utf8(&mut buf));
             self.pending.push(Input::Key {
                 key: Key::Character(ch),
-                scancode: None,
+                code: None,
                 pressed: true,
                 repeat: false,
                 modifiers: Modifiers::NONE,
@@ -331,7 +331,7 @@ impl Rig {
             });
             self.pending.push(Input::Key {
                 key: Key::Character(ch),
-                scancode: None,
+                code: None,
                 pressed: false,
                 repeat: false,
                 modifiers: Modifiers::NONE,
@@ -348,7 +348,7 @@ impl Rig {
     fn select_all(&mut self) {
         let key = Input::Key {
             key: Key::Character('a'),
-            scancode: None,
+            code: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::SUPER,

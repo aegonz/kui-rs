@@ -244,7 +244,7 @@ fn rubber_plus_pad_refused_and_hold_fill_fits_reserve_and_leaves_seam_visible() 
     let mut tab = Pending::new();
     tab.push(Input::Key {
         key: Key::Named(NamedKey::Tab),
-        scancode: None,
+        code: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::NONE,
@@ -254,7 +254,7 @@ fn rubber_plus_pad_refused_and_hold_fill_fits_reserve_and_leaves_seam_visible() 
     });
     tab.push(Input::Key {
         key: Key::Named(NamedKey::Tab),
-        scancode: None,
+        code: None,
         pressed: false,
         repeat: false,
         modifiers: Modifiers::NONE,

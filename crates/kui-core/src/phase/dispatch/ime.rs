@@ -335,7 +335,7 @@ impl Phases {
                 command: None,
             };
             self.input.key_modality = true;
-            let by = self.key_route(&press, stamp, now);
+            let by = self.key_route(&press, None, stamp, now);
             if let Some(holder) = by
                 && self.tree.table.contains(holder)
             {
@@ -347,7 +347,7 @@ impl Phases {
                     text: "",
                     command: None,
                 };
-                self.deliver_held(holder, &release, stamp, now);
+                self.deliver_held(holder, &release, None, stamp, now);
             }
             return;
         }

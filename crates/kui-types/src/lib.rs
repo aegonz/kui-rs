@@ -40,7 +40,7 @@ pub use geometry::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
 pub use ime::{
     ImeEdit, ImeMode, ImePrediction, ImeReplace, ImeSnapshot, ImeSnapshotLocal, TextEntry,
 };
-pub use key::NamedKey;
+pub use key::{KeyCode, NamedKey};
 pub use menu::{
     CheckedBar, Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, Modifiers,
     PASTE_CEILING, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar, check_bar,

@@ -146,7 +146,7 @@ fn up(at: Point) -> Input {
 fn key(named: NamedKey, pressed: bool) -> Input {
     Input::Key {
         key: Key::Named(named),
-        scancode: None,
+        code: None,
         pressed,
         repeat: false,
         modifiers: Modifiers::NONE,

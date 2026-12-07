@@ -2157,7 +2157,7 @@ fn a_handler_reads_its_props_untracked() {
     w.send(&press(150.0, 50.0));
     let key = Input::Key {
         key: Key::Named(NamedKey::Enter),
-        scancode: None,
+        code: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::NONE,

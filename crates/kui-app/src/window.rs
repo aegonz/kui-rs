@@ -602,7 +602,7 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
                 command,
             } => Input::Key {
                 key: key(which),
-                scancode: physical_key.scancode().map(input::ScanCode),
+                code: physical_key.key_code(),
                 pressed: true,
                 repeat: *repeat,
                 modifiers: modifiers(*held),
@@ -616,7 +616,7 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
                 modifiers: held,
             } => Input::Key {
                 key: key(which),
-                scancode: physical_key.scancode().map(input::ScanCode),
+                code: physical_key.key_code(),
                 pressed: false,
                 repeat: false,
                 modifiers: modifiers(*held),

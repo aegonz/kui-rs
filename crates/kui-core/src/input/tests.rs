@@ -108,7 +108,7 @@ fn a_drain_empties_the_queue_and_keeps_key_text() {
     let text = pending.text("é!");
     pending.push(Input::Key {
         key: Key::Character('é'),
-        scancode: None,
+        code: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::SHIFT,

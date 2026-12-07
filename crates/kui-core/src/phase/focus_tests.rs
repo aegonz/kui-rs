@@ -10,7 +10,7 @@ use kui_types::ImeMode;
 use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{
-    Button, EditDirection, EditUnit, Input, Key, Modifiers, NamedKey, Point, ScanCode, Text,
+    Button, EditDirection, EditUnit, Input, Key, KeyCode, Modifiers, NamedKey, Point, Text,
     TextCommand, TextEntry, TextInput, Utf16Range, WheelPhase,
 };
 
@@ -42,7 +42,7 @@ fn press(w: &mut Win, key: Key, modifiers: Modifiers) -> Vec<String> {
     };
     w.send(&[Input::Key {
         key,
-        scancode: None,
+        code: None,
         pressed: true,
         repeat: false,
         modifiers,
@@ -161,7 +161,7 @@ fn a_key_goes_to_the_focus_then_up_its_keys_ancestors() {
 fn key_at(key: Key, pressed: bool, repeat: bool) -> Input {
     Input::Key {
         key,
-        scancode: None,
+        code: None,
         pressed,
         repeat,
         modifiers: Modifiers::NONE,
@@ -248,8 +248,13 @@ fn a_repeat_moves_no_hold_and_an_unhandled_press_ends_one() {
     assert_eq!(w.phases.keys_held().0, 1, "other holds it");
     w.phases.lease().body_mut::<Pad>(other).unwrap().handles = false;
     w.send(&[key_at(space, true, false)]);
-    assert_eq!(w.phases.keys_held().0, 0, "a fresh press no node handled");
-    assert!(w.send(&[blur]).is_empty());
+    assert_eq!(
+        w.phases.keys_held().0,
+        1,
+        "a fresh press no node handled is kept as Nobody"
+    );
+    assert!(w.send(&[blur]).is_empty(), "Nobody gets no cancel on blur");
+    assert_eq!(w.phases.keys_held().0, 0, "blur drops Nobody");
 }
 
 /// A swallowed repeat is no keyboard use: after a click, a program's
@@ -336,11 +341,11 @@ fn the_keys_held_keep_to_their_list() {
     );
 }
 
-/// `key` at the keyboard's `scan` going down or up, with no text.
-fn key_on(key: Key, scan: u32, pressed: bool) -> Input {
+/// `key` at the keyboard's `code` going down or up, with no text.
+fn key_on(key: Key, code: u16, pressed: bool) -> Input {
     Input::Key {
         key,
-        scancode: Some(ScanCode(scan)),
+        code: Some(KeyCode(code)),
         pressed,
         repeat: false,
         modifiers: Modifiers::NONE,
@@ -353,7 +358,7 @@ fn key_on(key: Key, scan: u32, pressed: bool) -> Input {
 /// A key's press and release pair by its place on the keyboard: Shift+A
 /// goes down as 'A' and, with Shift let go first, comes up as 'a', which
 /// ends the hold, and after a blur that release is the one swallowed.
-/// Without a scancode they pair by the logical key, so they do not.
+/// Without a code they pair by the logical key, so they do not.
 #[test]
 fn a_key_let_go_under_another_name_ends_its_hold() {
     let mut w = Win::new();
@@ -386,7 +391,7 @@ fn a_key_let_go_under_another_name_ends_its_hold() {
     );
     w.send(&[key_on(lower, 0, false)]);
     w.send(&[key_at(upper, true, false), key_at(lower, false, false)]);
-    assert_eq!(w.phases.keys_held().0, 1, "no scancode: 'a' is not 'A'");
+    assert_eq!(w.phases.keys_held().0, 1, "no code: 'a' is not 'A'");
     assert_eq!(w.send(&[blur]), ["button cancel"]);
 }
 
@@ -1638,7 +1643,7 @@ fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
     assert_eq!(moved(&mut w), ["a gained Program hidden @0 0"], "a click");
     w.send(&[Input::Key {
         key: Key::Character('x'),
-        scancode: None,
+        code: None,
         pressed: false,
         repeat: false,
         modifiers: Modifiers::NONE,
@@ -1761,7 +1766,7 @@ fn a_key_carries_its_command() {
     };
     let log = w.send(&[Input::Key {
         key: Key::Named(NamedKey::ArrowLeft),
-        scancode: None,
+        code: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::ALT | Modifiers::SHIFT,
@@ -1850,7 +1855,7 @@ fn held_press_owns_repeats_and_release_across_focus_changes() {
         };
         Input::Key {
             key: key_a,
-            scancode: Some(ScanCode(4)),
+            code: Some(KeyCode::KEY_A),
             pressed,
             repeat,
             modifiers: Modifiers::NONE,

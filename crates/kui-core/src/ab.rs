@@ -24,7 +24,7 @@ use crate::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{
-    Button, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, ScanCode, Stamp, Text,
+    Button, Event, Handled, Input, Key, KeyCode, Modifiers, NamedKey, Pending, Point, Stamp, Text,
 };
 use crate::layout::{
     Align2, BoxProps, Constraints, Cross as LayoutCross, Flex, Grid, ParentData, Size, SizedBox,
@@ -2021,7 +2021,7 @@ impl FocusLoad {
             for pressed in [true, false] {
                 self.pending.push(Input::Key {
                     key: Key::Named(NamedKey::Tab),
-                    scancode: None,
+                    code: None,
                     pressed,
                     repeat: false,
                     modifiers: Modifiers::NONE,
@@ -2240,7 +2240,7 @@ impl FocusTabsLoad {
         for pressed in [true, false] {
             self.pending.push(Input::Key {
                 key: Key::Named(NamedKey::Tab),
-                scancode: None,
+                code: None,
                 pressed,
                 repeat: false,
                 modifiers,
@@ -2410,7 +2410,7 @@ impl KeyRouteLoad {
         for pressed in [true, false] {
             self.pending.push(Input::Key {
                 key: Key::Character('x'),
-                scancode: Some(ScanCode(7)),
+                code: Some(KeyCode::KEY_X),
                 pressed,
                 repeat: false,
                 modifiers: Modifiers::NONE,
