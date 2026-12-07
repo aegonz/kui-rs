@@ -3,7 +3,10 @@
 //! change closes one, the cutoff, the replay, a chunk move and a new
 //! reserve keep them, and a reserve counts their extra block. No public
 //! verb draws them yet, so a body pushes them through the crate's own
-//! [`PaintCx::push_given`].
+//! [`PaintCx::push_given`]. Last, the footprints a FULL publish keeps for
+//! quad runs: kept until a write, through a chunk move, grown with the
+//! runs, freed with the node and not handed to the next node at its
+//! index, and none for a run of two rows.
 
 use kui_records::{
     AA_PAD_PX, DeltaCapacity, FrameDelta, GlyphRec, KindId, Paint, RowIndex, Run, SNAP_PAD_PX,
@@ -45,6 +48,8 @@ enum Item {
     },
     /// A quad filling `rect`.
     Quad([f32; 4]),
+    /// A quad filling `rect`, drawn in a group with the node's first row.
+    QuadInGroup([f32; 4]),
     /// `item` drawn in a group with the node's first row.
     InGroup(Glyph),
 }
@@ -93,6 +98,10 @@ impl Body for Given {
                     cx.push_given(&draw, bounds, pad);
                 }
                 Item::Quad(rect) => cx.fill_rect(rect, Paint::slot(2)),
+                Item::QuadInGroup(rect) => {
+                    let row = cx.row(0).expect("the node owns a row");
+                    cx.group(row, |cx| cx.fill_rect(rect, Paint::slot(2)));
+                }
                 Item::InGroup(Glyph {
                     origin,
                     slot,
@@ -814,4 +823,155 @@ fn a_release_build_stores_a_nan_pad_as_the_fringe() {
     assert_eq!(w.phases.paint_stats().equal, equal + 1);
     let stored = w.phases.stored_segment(node).expect("stored");
     assert_eq!(stored.bounds, [(LEFT, AA_PAD_PX)]);
+}
+
+/// Two snapped quads whose union is `[x, 0, x + 10, 12]`.
+fn quads(x: f32) -> Vec<Item> {
+    vec![
+        Item::Quad([x, 0.0, x + 4.0, 12.0]),
+        Item::Quad([x + 6.0, 2.0, x + 10.0, 4.0]),
+    ]
+}
+
+/// [`quads`]'s one run.
+fn quads_run(x: f32) -> [(KindId, u32, [f32; 4], f32); 1] {
+    [(
+        KindId::Quad,
+        2,
+        [x, 0.0, x + 10.0, 12.0],
+        AA_PAD_PX + SNAP_PAD_PX,
+    )]
+}
+
+/// Runs replays and FULL frames pushed with kept footprints so far.
+fn kept_pushes(w: &Window) -> u64 {
+    w.phases.paint_stats().kept_pushes
+}
+
+#[test]
+fn a_full_publish_keeps_footprints_until_the_chunk_is_written() {
+    let mut w = Window::new();
+    let node = w.mount(RecordReserve::NONE.records(KindId::Quad, 2), quads(0.0));
+    let start = kept_pushes(&w);
+    assert_eq!(strip(&replayed(&mut w, node)), quads_run(0.0));
+    assert_eq!(kept_pushes(&w), start, "nothing is kept before a FULL");
+    w.frame(true);
+    assert_eq!(strip(&w.runs(node)), quads_run(0.0));
+    let full = kept_pushes(&w);
+    assert_eq!(full, start + 1, "the FULL frame pushed the kept run");
+    assert_eq!(strip(&replayed(&mut w, node)), quads_run(0.0));
+    assert_eq!(kept_pushes(&w), full + 1, "and so does a replay after it");
+    // A write forgets them: the replay works the new records out.
+    w.edit(node, quads(20.0));
+    w.frame(false);
+    assert_eq!(strip(&w.runs(node)), quads_run(20.0));
+    assert_eq!(strip(&replayed(&mut w, node)), quads_run(20.0));
+    assert_eq!(kept_pushes(&w), full + 1, "the written chunk keeps none");
+    w.frame(true);
+    assert_eq!(strip(&w.runs(node)), quads_run(20.0));
+    assert_eq!(kept_pushes(&w), full + 2, "until the next FULL");
+}
+
+#[test]
+fn a_chunk_moved_by_a_new_reserve_keeps_its_footprints() {
+    let mut w = Window::new();
+    let node = w.mount(RecordReserve::NONE.records(KindId::Quad, 2), quads(0.0));
+    w.frame(true);
+    let kept = kept_pushes(&w);
+    // Seven blocks to 193: another class, so the chunk moves.
+    w.set_reserve(node, RecordReserve::NONE.records(KindId::Quad, 64));
+    w.frame(false);
+    assert!(
+        Window::runs_in(&w.delta, node).is_none(),
+        "anchor: the move writes nothing"
+    );
+    assert_eq!(strip(&replayed(&mut w, node)), quads_run(0.0));
+    assert_eq!(kept_pushes(&w), kept + 1, "the moved records keep theirs");
+}
+
+#[test]
+fn kept_footprints_grow_with_the_runs_and_an_unmount_frees_them() {
+    let mut w = Window::new();
+    let chunks = |w: &Window| w.phases.paint_stats().chunks;
+    let empty = chunks(&w);
+    let node = w.mount(RecordReserve::NONE.records(KindId::Quad, 2), quads(0.0));
+    assert_eq!(chunks(&w), empty + 1, "anchor: its records' chunk");
+    w.frame(true);
+    assert_eq!(chunks(&w), empty + 2, "and its kept footprints' (4 blocks)");
+    // Three quad runs between glyph runs: 6 blocks of footprints.
+    let mut items = Vec::new();
+    for k in 0..3_u32 {
+        items.extend(quads(k as f32 * 20.0));
+        items.push(glyph(k as f32 * 20.0, k + 1, LEFT, 0.0));
+    }
+    w.edit(node, items);
+    w.frame(false);
+    let kept = kept_pushes(&w);
+    w.frame(true);
+    let quad_runs: Vec<_> = strip(&w.runs(node))
+        .into_iter()
+        .filter(|run| run.0 == KindId::Quad)
+        .collect();
+    assert_eq!(quad_runs, [0.0, 20.0, 40.0].map(|x| quads_run(x)[0]));
+    assert_eq!(kept_pushes(&w), kept + 3, "each quad run kept");
+    assert_eq!(
+        chunks(&w),
+        empty + 2,
+        "the footprints' chunk replaced, not added"
+    );
+    w.phases.lease().unmount(node).expect("an unmount");
+    w.frame(false);
+    assert_eq!(chunks(&w), empty, "both chunks freed");
+}
+
+#[test]
+fn a_reused_index_keeps_the_footprints_of_its_own_records() {
+    let mut w = Window::new();
+    let chunks = |w: &Window| w.phases.paint_stats().chunks;
+    let empty = chunks(&w);
+    let gone = w.mount(RecordReserve::NONE.records(KindId::Quad, 2), quads(0.0));
+    w.frame(true);
+    assert_eq!(chunks(&w), empty + 2, "anchor: records and footprints");
+    w.phases.lease().unmount(gone).expect("an unmount");
+    w.frame(false);
+    assert_eq!(chunks(&w), empty, "anchor: both freed");
+    // A node at the freed index, then one more: the FULL keeps each one's
+    // own footprints, in chunks of their own (the freed one taken again).
+    let node = w.mount(RecordReserve::NONE.records(KindId::Quad, 2), quads(30.0));
+    assert_eq!(node.index(), gone.index(), "anchor: the index is reused");
+    let other = w.mount(RecordReserve::NONE.records(KindId::Quad, 2), quads(60.0));
+    let kept = kept_pushes(&w);
+    w.frame(true);
+    assert_eq!(strip(&w.runs(node)), quads_run(30.0));
+    assert_eq!(strip(&w.runs(other)), quads_run(60.0));
+    assert_eq!(kept_pushes(&w), kept + 2, "each node's own run kept");
+    assert_eq!(strip(&replayed(&mut w, node)), quads_run(30.0));
+    assert_eq!(strip(&replayed(&mut w, other)), quads_run(60.0));
+    assert_eq!(chunks(&w), empty + 4);
+    for id in [node, other] {
+        w.phases.lease().unmount(id).expect("an unmount");
+    }
+    w.frame(false);
+    assert_eq!(chunks(&w), empty, "all four freed");
+}
+
+#[test]
+fn a_quad_run_of_two_rows_keeps_no_footprint() {
+    let mut w = Window::new();
+    let items = vec![
+        Item::Quad([0.0, 0.0, 4.0, 4.0]),
+        Item::QuadInGroup([10.0, 0.0, 14.0, 4.0]),
+    ];
+    let node = w.mount_rows(RecordReserve::NONE.records(KindId::Quad, 2), 1, items);
+    let start = kept_pushes(&w);
+    w.frame(true);
+    let runs = strip(&w.runs(node));
+    assert_eq!(runs.len(), 2, "anchor: pushed as a run a row: {runs:?}");
+    w.frame(true);
+    assert_eq!(
+        strip(&w.runs(node)),
+        runs,
+        "a FULL after it pushes the same"
+    );
+    assert_eq!(kept_pushes(&w), start, "with no kept footprint");
 }

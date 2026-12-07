@@ -1,11 +1,16 @@
-//! The recorded bytes, pinned (F-443): the paint benches' desk
+//! The recorded bytes, pinned: the paint benches' desk
 //! (`core/paint_*`, with reserves and without) and a scene of every
 //! verb, through tick, pulse and FULL frames, hashed delta by delta with
 //! the replay and the stored segments. The pins were taken on the code
-//! before F-443's speed-ups (the in-place quad, the FULL replay's kept
-//! footprints), so the speed-ups record exactly what it recorded. The
-//! replays right after a FULL push kept footprints; a debug build checks
-//! each against its records.
+//! before the paint path's speed-ups (the in-place quad, the FULL
+//! replay's kept footprints), so the speed-ups record exactly what it
+//! recorded. Each scene's FULL frames push kept footprints, and so do
+//! the desk's replays on a FULL frame (counted); a debug build checks each
+//! against its records. Last, each scene replays before and after a FULL
+//! that keeps the footprints of the chunks written since the last one:
+//! the two replays record alike. The desk records the same bytes with
+//! reserves and without (one pin): a reserve sizes a node's chunk, which
+//! no delta carries.
 //!
 //! A change that means to record other bytes takes new pins from the
 //! failure message, and says why in its commit.
@@ -92,6 +97,17 @@ struct Frames {
     delta: FrameDelta,
     hash: Hash,
     frames: u32,
+    /// Runs hashed, so a scene that records nothing is told apart.
+    runs: usize,
+}
+
+/// What a scene's frames gave.
+struct Outcome {
+    hash: u64,
+    frames: u32,
+    runs: usize,
+    /// Runs pushed with kept footprints.
+    kept: u64,
 }
 
 impl Frames {
@@ -101,6 +117,7 @@ impl Frames {
             delta: FrameDelta::new(),
             hash: Hash::new(),
             frames: 0,
+            runs: 0,
         }
     }
 
@@ -108,6 +125,7 @@ impl Frames {
         self.delta.reset();
         self.phases.frame(full, &mut self.delta);
         self.hash.delta(&self.delta);
+        self.runs += self.delta.runs().len();
         self.frames += 1;
     }
 
@@ -117,16 +135,53 @@ impl Frames {
         let mut replay = FrameDelta::new();
         self.phases.replay(&mut replay);
         self.hash.delta(&replay);
+        self.runs += replay.runs().len();
         for &node in nodes {
             self.hash.debug(&self.phases.stored_segment(node));
         }
+    }
+
+    /// The scene's outcome, then [`Self::keeps_alike`].
+    fn outcome(mut self) -> Outcome {
+        let outcome = Outcome {
+            hash: self.hash.0,
+            frames: self.frames,
+            runs: self.runs,
+            kept: self.phases.paint_stats().kept_pushes,
+        };
+        self.keeps_alike();
+        outcome
+    }
+
+    /// A replay, a FULL frame with nothing written (it keeps the
+    /// footprints of the chunks written since the last FULL), and a replay
+    /// again: the two replays record alike, and the second pushes more
+    /// runs with kept footprints.
+    fn keeps_alike(&mut self) {
+        let replay = |phases: &Phases| {
+            let mut delta = FrameDelta::new();
+            let before = phases.paint_stats().kept_pushes;
+            phases.replay(&mut delta);
+            let mut hash = Hash::new();
+            hash.delta(&delta);
+            (hash.0, phases.paint_stats().kept_pushes - before)
+        };
+        let (first, first_kept) = replay(&self.phases);
+        self.delta.reset();
+        self.phases.frame(true, &mut self.delta);
+        let (second, second_kept) = replay(&self.phases);
+        assert_eq!(first, second, "a kept footprint records alike");
+        assert!(
+            second_kept > first_kept,
+            "the second keeps more ({first_kept} then {second_kept})"
+        );
     }
 }
 
 /// The desk's frames: its FULL first frame, then 160 frames that tick
 /// (the live chunks re-record, the grid and the strip grow) and pulse (the
 /// cutoff), a FULL every 25th, the replay every 10th.
-fn desk(reserves: bool) -> (u64, u32) {
+fn desk(reserves: bool) -> Outcome {
     let mut phases = Phases::new(Config::default(), || {}, ());
     phases.set_viewport(3024, 1964, 2.0);
     let (tick, mut tick_tx) = Latest::new(phases.changes(), 0_u64);
@@ -149,7 +204,7 @@ fn desk(reserves: bool) -> (u64, u32) {
             run.replay(&nodes);
         }
     }
-    (run.hash.0, run.frames)
+    run.outcome()
 }
 
 /// A segment root drawing every verb, from its tick: what it draws, and
@@ -286,9 +341,9 @@ impl Body for Verbs {
     }
 }
 
-/// Every verb's frames: 90 ticks, a FULL every 20th, the replay every 7th,
-/// with a sibling that re-records rects every frame.
-fn verbs() -> (u64, u32) {
+/// Every verb's frames: 90 ticks, a FULL every 20th, the replay every
+/// 7th.
+fn verbs() -> Outcome {
     let mut phases = Phases::new(Config::default(), || {}, ());
     phases.set_viewport(800, 600, 2.0);
     let (tick, mut tick_tx): (Latest<u64>, LatestTx<u64>) = Latest::new(phases.changes(), 0_u64);
@@ -319,32 +374,39 @@ fn verbs() -> (u64, u32) {
             run.replay(&nodes);
         }
     }
-    (run.hash.0, run.frames)
+    run.outcome()
 }
 
 #[track_caller]
-fn pinned(scene: &str, got: (u64, u32), want: u64, frames: u32) {
-    assert_eq!(got.1, frames, "{scene}: the frames run");
+fn pinned(scene: &str, got: &Outcome, want: u64, frames: u32) {
+    assert_eq!(got.frames, frames, "{scene}: the frames run");
+    assert!(got.runs > 0, "{scene}: runs recorded");
+    assert!(got.kept > 0, "{scene}: runs pushed with kept footprints");
     assert_eq!(
-        got.0, want,
+        got.hash, want,
         "{scene} recorded other bytes than the pin (got {:#018x}, pinned {want:#018x})",
-        got.0
+        got.hash
     );
 }
 
 #[test]
 fn the_desk_records_its_pinned_bytes_with_reserves() {
-    pinned("desk, reserves", desk(true), 0x312d_25e5_cf4d_3435, 161);
+    pinned("desk, reserves", &desk(true), 0x312d_25e5_cf4d_3435, 161);
 }
 
 #[test]
 fn the_desk_records_its_pinned_bytes_without_reserves() {
-    pinned("desk, no reserves", desk(false), 0x312d_25e5_cf4d_3435, 161);
+    pinned(
+        "desk, no reserves",
+        &desk(false),
+        0x312d_25e5_cf4d_3435,
+        161,
+    );
 }
 
 #[test]
 fn every_verb_records_its_pinned_bytes() {
-    pinned("verbs", verbs(), 0x4230_bdfa_2d34_3ca8, 91);
+    pinned("verbs", &verbs(), 0x4230_bdfa_2d34_3ca8, 91);
 }
 
 /// The positive control: the pin sees a change of one bit in one record.

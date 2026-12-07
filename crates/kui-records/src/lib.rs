@@ -59,7 +59,7 @@ pub use emitter::{
     MIN_AMBIENT_PERIOD_MS, MIN_AMBIENT_PERIOD_S, RingSpec,
 };
 pub use fold::{FoldBudget, FoldReport};
-pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, SNAP_PAD_PX};
+pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, RunFootprint, SNAP_PAD_PX};
 pub use globals::FrameGlobals;
 pub use handles::{GLYPH_SLOTS, IndexTooLarge, PropId, RangeId, RowIndex, SegmentId, SlotRef};
 pub use line::{LineCap, LineRec};

@@ -50,7 +50,7 @@ use std::time::Instant;
 use kui_records::{
     AA_PAD_PX, DeltaFlags, Footprint, FrameDelta, GivenBounds, GlyphRec, KindId, Layer, LineRec,
     PaletteEntry, PaletteRangeError, PropId, QuadRec, Record, RowIndex, RowKind, RowLocal,
-    SegmentHeader, SegmentId, SegmentRecorder, SeriesDrawRec,
+    RunFootprint, SegmentHeader, SegmentId, SegmentRecorder, SeriesDrawRec,
 };
 
 use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve, Unmounted};
@@ -138,6 +138,15 @@ pub struct PaintStats {
     /// `paints` is.
     #[cfg(test)]
     pub kept: u64,
+    /// Runs a FULL replay pushed with their kept footprints
+    /// ([`Painter::keep_feet`]). Counted only in this crate's tests, as
+    /// `paints` is.
+    #[cfg(test)]
+    pub kept_pushes: u64,
+    /// Store chunks in use (records and kept footprints). Read only in
+    /// this crate's tests.
+    #[cfg(test)]
+    pub chunks: u32,
     /// Segment writes published.
     pub writes: u64,
     /// Segment removals published.
@@ -221,9 +230,8 @@ struct Dir {
     /// `base_scale`; a mount, a remount included, starts with none. A node
     /// keeps its parent for life, so nothing else changes it.
     base: [f32; 2],
-    /// Its chunk holds at least one glyph run: marked for Paint when the
-    /// window's glyph slot table resets so no segment keeps stale slots.
-    has_glyphs: bool,
+    /// What its chunk holds besides its records' bytes.
+    holds: Holds,
     /// The scale `base` was climbed at; 0, never a scale, when there is
     /// none.
     base_scale: f32,
@@ -253,6 +261,11 @@ enum KeyEdit {
     Placed,
 }
 
+// The loops that walk the directory every frame read 80-byte entries: a
+// field read only at a FULL publish or an unmount goes beside it
+// (`Painter::feet`).
+const _: () = assert!(size_of::<Dir>() == 80);
+
 impl Dir {
     const EMPTY: Self = Self {
         generation: 0,
@@ -272,9 +285,45 @@ impl Dir {
         key: 0,
         key_edit: KeyEdit::None,
         base: [0.0; 2],
-        has_glyphs: false,
+        holds: Holds::NOTHING,
         base_scale: 0.0,
     };
+}
+
+/// What a node's chunk holds besides its records' bytes, a bit each in one
+/// byte. A write of the chunk stores the whole byte ([`Holds::written`]):
+/// the store that notes its glyph runs also forgets its kept footprints,
+/// so keeping them costs a write no instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holds(u8);
+
+impl Holds {
+    /// No glyph run, and no kept footprints.
+    const NOTHING: Self = Self(0);
+    /// At least one glyph run: marked for Paint when the window's glyph
+    /// slot table resets so no segment keeps stale slots.
+    const GLYPHS: u8 = 1;
+    /// `Painter::feet` holds the footprints of its records (set at a FULL
+    /// publish, [`Painter::keep_feet`]).
+    const FEET: u8 = 2;
+
+    /// What a chunk just written holds: its glyph runs, and no kept
+    /// footprints.
+    const fn written(glyphs: bool) -> Self {
+        if glyphs {
+            Self(Self::GLYPHS)
+        } else {
+            Self::NOTHING
+        }
+    }
+
+    const fn glyphs(self) -> bool {
+        self.0 & Self::GLYPHS != 0
+    }
+
+    const fn feet(self) -> bool {
+        self.0 & Self::FEET != 0
+    }
 }
 
 /// The buffer one Paint call records into: kind runs, each a header block
@@ -550,8 +599,9 @@ impl Scratch {
 #[inline]
 fn close(blocks: &mut [Block], open: Option<Open>) {
     if let Some(Open { at, first, per, .. }) = open {
-        let count = (blocks.len() as u32 - first) / u32::from(per);
-        blocks[at as usize].0[1] = count;
+        let span = blocks.len() as u32 - first;
+        debug_assert_eq!(span % u32::from(per), 0, "a run ends where a record does");
+        blocks[at as usize].0[1] = span / u32::from(per);
     }
 }
 
@@ -652,7 +702,6 @@ struct StoredRun<'a> {
 }
 
 impl StoredRun<'_> {
-    /// Push the run into `recorder` as recorded.
     fn push_into(&self, recorder: &mut SegmentRecorder<'_>) {
         const ONE_ROW: &str = "a stored run of given bounds has one row";
         let blocks = self.blocks;
@@ -666,6 +715,17 @@ impl StoredRun<'_> {
                 .push_with_bounds::<SeriesDrawRec>(bytemuck::cast_slice(blocks), bounds, pad)
                 .expect(ONE_ROW),
             (kind, _) => unreachable!("paint records no {kind:?} run"),
+        }
+    }
+
+    /// Push the run, of a kind that carries its extent, into `recorder`
+    /// with its kept footprint `foot`.
+    fn push_kept(&self, recorder: &mut SegmentRecorder<'_>, foot: RunFootprint) {
+        let blocks = self.blocks;
+        match self.kind {
+            KindId::Quad => recorder.push_known::<QuadRec>(bytemuck::cast_slice(blocks), foot),
+            KindId::Line => recorder.push_known::<LineRec>(bytemuck::cast_slice(blocks), foot),
+            kind => unreachable!("a {kind:?} run has given bounds"),
         }
     }
 }
@@ -697,6 +757,43 @@ fn runs(mut blocks: &[Block]) -> impl Iterator<Item = StoredRun<'_>> {
             given,
             blocks: run,
         })
+    })
+}
+
+/// The blocks a chunk's kept footprints take: two for each run of a kind
+/// that carries its extent (quads, lines), none for a run whose bounds
+/// paint gave.
+fn feet_blocks(blocks: &[Block]) -> u32 {
+    2 * runs(blocks).filter(|run| run.given.is_none()).count() as u32
+}
+
+/// A run's footprint, as two blocks: its bounds, then its pad, its flags
+/// and 1. Zeros for a run of records of more than one row, which the
+/// recorder splits by row: such a run is pushed with its records'
+/// footprints, as it was recorded.
+fn foot_blocks(run: &StoredRun<'_>) -> [Block; 2] {
+    let foot = match run.kind {
+        KindId::Quad => RunFootprint::of::<QuadRec>(bytemuck::cast_slice(run.blocks)),
+        KindId::Line => RunFootprint::of::<LineRec>(bytemuck::cast_slice(run.blocks)),
+        kind => unreachable!("a {kind:?} run has given bounds"),
+    };
+    foot.map_or([Block::default(); 2], |foot| {
+        [
+            Block(foot.bounds.map(f32::to_bits)),
+            Block([foot.pad.to_bits(), u32::from(foot.flags), 1, 0]),
+        ]
+    })
+}
+
+/// The footprint [`foot_blocks`] kept, when it kept one.
+fn foot_of(foot: &[Block]) -> Option<RunFootprint> {
+    let [bounds, Block([pad, flags, kept, _])] = foot else {
+        unreachable!("a kept footprint is two blocks")
+    };
+    (*kept != 0).then(|| RunFootprint {
+        bounds: bounds.0.map(f32::from_bits),
+        pad: f32::from_bits(*pad),
+        flags: *flags as u8,
     })
 }
 
@@ -775,7 +872,19 @@ pub(crate) struct Painter {
     palette_dirty: Option<(u32, u32)>,
     /// The scale the table roots' origin rows were last queued for.
     scale: f32,
+    /// Each entry's kept run footprints, by its index in `dir`: a chunk of
+    /// two blocks for each run of a kind that carries its extent, in run
+    /// order, the footprints of its records while its `holds` says so
+    /// ([`Painter::keep_feet`]). Beside `dir`, not in it: only a FULL
+    /// publish, a replay and an unmount read it, and `Dir` stays 80 bytes
+    /// for the loops that walk it every frame. Grown by a FULL publish
+    /// only.
+    feet: Vec<Chunk>,
     stats: PaintStats,
+    /// Runs a replay pushed with their kept footprints. Counted only in
+    /// this crate's tests (an atomic, as the replay holds `&self`).
+    #[cfg(test)]
+    kept_pushes: std::sync::atomic::AtomicU64,
     #[cfg(feature = "mutants")]
     mutant: Option<PaintMutant>,
 }
@@ -795,7 +904,10 @@ impl Painter {
             palette: Vec::new(),
             palette_dirty: None,
             scale: 0.0,
+            feet: Vec::new(),
             stats: PaintStats::default(),
+            #[cfg(test)]
+            kept_pushes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "mutants")]
             mutant: None,
         }
@@ -812,6 +924,10 @@ impl Painter {
             scratch_grows: self.scratch.grows,
             bad_groups: self.scratch.bad_groups,
             pages: self.store.pages() as u64,
+            #[cfg(test)]
+            kept_pushes: self.kept_pushes.load(std::sync::atomic::Ordering::Relaxed),
+            #[cfg(test)]
+            chunks: self.store.live(),
             ..self.stats
         }
     }
@@ -901,6 +1017,9 @@ impl Painter {
             self.removed_rows.push(row);
         }
         self.store.free(chunk);
+        if let Some(feet) = self.feet.get_mut(gone.id.index() as usize) {
+            self.store.free(std::mem::replace(feet, Chunk::NONE));
+        }
         wakes
     }
 
@@ -1174,7 +1293,7 @@ impl Painter {
             let keep = planted!(self, EmptyKeepsSegment);
             let dir = &mut self.dir[index];
             dir.len = 0;
-            dir.has_glyphs = false;
+            dir.holds = Holds::NOTHING;
             dir.queued = false;
             if std::mem::take(&mut dir.published) && !keep {
                 self.removed.push(segment(id));
@@ -1196,7 +1315,7 @@ impl Painter {
         let dir = &mut self.dir[index];
         dir.chunk = chunk;
         dir.len = len;
-        dir.has_glyphs = has_glyphs;
+        dir.holds = Holds::written(has_glyphs);
         if !dir.queued {
             dir.queued = true;
             self.queue.push(id);
@@ -1320,7 +1439,7 @@ impl Painter {
     ) {
         for (index, dir) in self.dir.iter().enumerate() {
             if dir.generation != 0
-                && dir.has_glyphs
+                && dir.holds.glyphs()
                 && let Some(id) = table.id_at(index as u32)
                 && id.generation() == dir.generation
             {
@@ -1469,6 +1588,7 @@ impl Painter {
         if let Some(slots) = slots.as_deref_mut() {
             slots.clear_pending();
         }
+        self.keep_feet();
         self.replay(delta, table, rects, scale, slots.as_deref());
         for index in 0..self.dir.len() {
             if self.dir[index].generation == 0 {
@@ -1489,6 +1609,48 @@ impl Painter {
                 dir.origin_value = value;
                 self.stats.origin_writes += 1;
             }
+        }
+    }
+
+    /// Keep the run footprints of each recorded chunk whose footprints are
+    /// not kept, for this FULL replay and those after it: a kept run is
+    /// pushed with its footprint, with no work over each record
+    /// ([`SegmentRecorder::push_known`]). A chunk keeps them until it is
+    /// written ([`Painter::cut_off`], through [`Holds::written`]); a chunk
+    /// moved to another class ([`Painter::set_reserve`]) keeps the same
+    /// records, so its footprints stay kept. Only a FULL publish keeps
+    /// them, and a FULL replay with nothing written since pushes every
+    /// quad and line run with no work over its records.
+    ///
+    /// A FULL publish may allocate here: the side table grows to a
+    /// directory that grew (after mounts), and a chunk whose runs outgrew
+    /// its footprints' chunk takes a larger one, from a new store page
+    /// when its class has none free. A FULL with nothing written since the
+    /// last, and no mount, allocates nothing.
+    fn keep_feet(&mut self) {
+        if self.feet.len() < self.dir.len() {
+            self.feet.resize(self.dir.len(), Chunk::NONE);
+        }
+        for index in 0..self.dir.len() {
+            let dir = self.dir[index];
+            if dir.holds.feet() || dir.paints == Paints::No || dir.len == 0 {
+                continue;
+            }
+            let need = feet_blocks(self.store.get(dir.chunk, dir.len));
+            let mut feet = self.feet[index];
+            if need > feet.blocks() {
+                self.store.free(feet);
+                feet = self.alloc(need);
+            }
+            if need > 0 {
+                let (blocks, kept) = self.store.read_write(dir.chunk, dir.len, feet);
+                let footprinted = runs(blocks).filter(|run| run.given.is_none());
+                for (run, place) in footprinted.zip(kept.chunks_exact_mut(2)) {
+                    place.copy_from_slice(&foot_blocks(&run));
+                }
+            }
+            self.feet[index] = feet;
+            self.dir[index].holds.0 |= Holds::FEET;
         }
     }
 
@@ -1515,7 +1677,13 @@ impl Painter {
                 continue;
             };
             if dir.paints != Paints::No && dir.len > 0 {
-                self.write(delta, id, dir);
+                let feet = if dir.holds.feet() {
+                    let feet = self.feet[index];
+                    self.store.get(feet, feet.blocks())
+                } else {
+                    &[]
+                };
+                self.write_kept(delta, id, dir, feet);
             }
             if let Some((origin, row, _)) = self.origin_local(id, table, rects, scale) {
                 delta.write_row(origin, row);
@@ -1543,6 +1711,41 @@ impl Painter {
                 run.given = Some(([0.0; 4], pad));
             }
             run.push_into(&mut recorder);
+        }
+        recorder.finish();
+    }
+
+    /// [`Self::write`] for a FULL replay: each run whose footprint `feet`
+    /// keeps (none, for a chunk whose footprints are not kept) is pushed
+    /// with it. Apart from [`Self::write`], so a publish's write of a
+    /// chunk just written keeps the code it had.
+    fn write_kept(&self, delta: &mut FrameDelta, id: NodeId, dir: &Dir, feet: &[Block]) {
+        let drop_bounds = planted!(self, DropGivenBounds);
+        let mut recorder = delta.begin_segment(SegmentHeader {
+            id: segment(id),
+            layer: dir.layer,
+            root_row: dir.root_row,
+            order_key: dir.key,
+            clip_group: 0,
+        });
+        let mut feet = feet.chunks_exact(2);
+        for mut run in runs(self.store.get(dir.chunk, dir.len)) {
+            if drop_bounds && let Some((_, pad)) = run.given {
+                run.given = Some(([0.0; 4], pad));
+            }
+            let foot = match run.given {
+                None => feet.next().and_then(foot_of),
+                Some(_) => None,
+            };
+            match foot {
+                Some(foot) => {
+                    #[cfg(test)]
+                    self.kept_pushes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    run.push_kept(&mut recorder, foot);
+                }
+                None => run.push_into(&mut recorder),
+            }
         }
         recorder.finish();
     }

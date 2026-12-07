@@ -1765,9 +1765,10 @@ impl PaintCx<'_> {
 
     /// Fill `rect` (x0, y0, x1, y1 in the node's local points) with
     /// `paint`, its edges snapped to device pixels.
-    // Always inline: the hottest verb. With `Scratch::slot` inlined into
-    // it, a plain hint left it out of line, a call per rect (+17
-    // instructions).
+    // Always inline: the hottest verb. With the scratch's record write
+    // inlined into it, a plain hint left it out of line, a call per rect
+    // (+17 instructions, measured with the copy-in push `Scratch::slot`
+    // replaced).
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn fill_rect(&mut self, rect: [f32; 4], paint: Paint) {
