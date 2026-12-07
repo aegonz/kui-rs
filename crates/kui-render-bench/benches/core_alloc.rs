@@ -28,6 +28,9 @@
 //!   focusable fields between header and footer fields, Tabbing forward and
 //!   backward across hidden pages and switching the active page each 4-frame
 //!   cycle. Allocates nothing once warm.
+//! - `core/oneshot_hidden_64`, the timing check's row of the same name
+//!   (`kui_core::ab::HiddenOneshotLoad`, F-627): 64 live one-shots under a
+//!   hidden pane beside one visible sibling whose `Props` runs every frame.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
@@ -40,7 +43,9 @@ use std::time::Duration;
 
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
-use kui_core::ab::{FocusTabsLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad};
+use kui_core::ab::{
+    FocusTabsLoad, HiddenOneshotLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad,
+};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
 use kui_text::FontLibrary;
@@ -119,6 +124,7 @@ fn core_alloc(c: &mut Criterion) {
         TextLoad::resize_cut_jump,
     );
     focus_tabs_row(&mut group);
+    hidden_oneshot_row(&mut group);
     group.finish();
 }
 
@@ -197,6 +203,32 @@ fn wake_row(group: &mut BenchmarkGroup<'_, WallTime>, id: &str, kind: PaintWakeK
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line(&row, &totals)
+                );
+                empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
+            }
+        };
+        b.iter(|| {
+            *k += 1;
+            black_box(load.frame(*k))
+        });
+    });
+}
+
+/// The hidden one-shots row `core/oneshot_hidden_64` (F-627): its counts over
+/// [`SAMPLE_FRAMES`] frames after [`WAKE_WARMUP`], then one frame timed.
+fn hidden_oneshot_row(group: &mut BenchmarkGroup<'_, WallTime>) {
+    let mut hidden: Option<(HiddenOneshotLoad, u64)> = None;
+    group.bench_function("oneshot_hidden_64", move |b| {
+        let (load, k) = match &mut hidden {
+            Some(load) => load,
+            empty => {
+                let mut load = HiddenOneshotLoad::new();
+                let totals = sample(WAKE_WARMUP, |k| {
+                    black_box(load.frame(k));
+                });
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line("core/oneshot_hidden_64", &totals)
                 );
                 empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
             }

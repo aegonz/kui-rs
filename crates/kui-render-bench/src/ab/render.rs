@@ -607,6 +607,7 @@ mod tests {
                 "core/num_format",
                 "core/palette_equal",
                 "core/caret_stops",
+                "core/oneshot_hidden_64",
                 "widgets/feel_switch_1k",
                 "widgets/feel_override_1k",
                 "widgets/scheme_switch_1k",
