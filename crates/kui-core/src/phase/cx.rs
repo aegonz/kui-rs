@@ -2754,21 +2754,34 @@ impl PropsCx<'_> {
     /// ancestor's Measure is dropped before it is drawn (F-622).
     pub fn play_band(&mut self, slot: u8, rec: EmitterRec) -> bool {
         let node = self.node;
-        let (table, band) = (&mut *self.table, &mut self.anim.band);
-        if !table.contains(node) {
+        if !self.table.contains(node) {
             return false;
         }
-        match band.play(
-            node,
-            slot,
-            rec,
-            self.frame.motion_mode,
-            self.frame.occluded,
-            self.frame.scale,
-            || table.reserve_band_segment(),
-        ) {
-            BandPlay::Accepted { is_ambient } => {
-                band.note_props_touch(is_ambient);
+        let play = {
+            let (table, band) = (&mut *self.table, &mut self.anim.band);
+            band.play(
+                node,
+                slot,
+                rec,
+                self.frame.motion_mode,
+                self.frame.occluded,
+                self.frame.scale,
+                || table.reserve_band_segment(),
+            )
+        };
+        match play {
+            BandPlay::Accepted {
+                is_ambient,
+                ambient_delta,
+            } => {
+                if ambient_delta != 0 {
+                    self.anim
+                        .update_band_loop_counts(self.table, node, i64::from(ambient_delta));
+                }
+                if is_ambient {
+                    self.anim.note_loop_dirty(node);
+                }
+                self.anim.band.note_props_touch(is_ambient);
                 true
             }
             BandPlay::Refused => false,
@@ -2777,16 +2790,26 @@ impl PropsCx<'_> {
 
     /// Retire the overlay-band emitter on `(self.node(), slot)`.
     pub fn retire_band(&mut self, slot: u8) -> bool {
-        let removed = self.anim.band.retire(self.node, slot);
-        if removed {
-            self.anim.band.note_props_touch(false);
+        let Some(was_ambient) = self.anim.band.retire(self.node, slot) else {
+            return false;
+        };
+        if was_ambient {
+            self.anim.update_band_loop_counts(self.table, self.node, -1);
         }
-        removed
+        self.anim.band.note_props_touch(false);
+        true
     }
 
     /// Retire every overlay-band emitter owned by `self.node()`.
     pub fn retire_own_band(&mut self) -> usize {
-        let removed = self.anim.band.retire_owner(self.node);
+        let (removed, ambient) = self.anim.band.retire_owner(self.node);
+        if ambient > 0 {
+            self.anim.update_band_loop_counts(
+                self.table,
+                self.node,
+                -i64::try_from(ambient).unwrap_or(0),
+            );
+        }
         if removed > 0 {
             self.anim.band.note_props_touch(false);
         }

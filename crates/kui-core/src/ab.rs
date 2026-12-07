@@ -4226,11 +4226,17 @@ mod tests {
             assert_eq!(load.phases().active_animations(), LOOP_NODES, "{kind:?}");
             load.frame(0);
             let before = load.visits();
+            let stats_before = load.phases().loop_vis_stats();
             let mut written = 0;
             for k in 1..=frames {
                 written += load.frame(k);
             }
             let visits = load.visits().since(before);
+            let stats_after = load.phases().loop_vis_stats();
+            assert_eq!(
+                stats_after, stats_before,
+                "{kind:?}: warm frames outside loops must do 0 climbs/walks/whole syncs"
+            );
             assert_eq!(
                 (
                     visits.lane(MEASURE),
@@ -4275,8 +4281,8 @@ mod tests {
     }
 
     /// `core/loop_toggle`'s counts, warm: an even frame cancels the last
-    /// loop and runs nothing; an odd one registers it again, and its Props
-    /// runs once for the loop's first draw (F-631).
+    /// loop and runs nothing; an odd one registers it again, climbs only
+    /// that 1 node (0 walks, 0 whole syncs), and its Props runs once (F-631).
     #[test]
     fn loop_toggle_load_cancels_and_registers_by_turns() {
         let mut load = LoopOutsideLoad::new(LoopOutsideKind::Toggle);
@@ -4285,9 +4291,20 @@ mod tests {
         load.frame(1);
         for k in 2..=61 {
             let before = load.visits();
+            let stats_before = load.phases().loop_vis_stats();
             load.frame(k);
             let visits = load.visits().since(before);
+            let stats_after = load.phases().loop_vis_stats();
             let odd = u64::from(!k.is_multiple_of(2));
+            assert_eq!(
+                (
+                    stats_after.0 - stats_before.0,
+                    stats_after.1 - stats_before.1,
+                    stats_after.2 - stats_before.2,
+                ),
+                (odd, 0, 0),
+                "frame {k}: toggle must climb only the 1 re-registered loop"
+            );
             assert_eq!(
                 (
                     visits.lane(MEASURE),

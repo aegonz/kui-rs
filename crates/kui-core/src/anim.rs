@@ -36,7 +36,8 @@ use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 
 use crate::band::{BandPublish, BandTable};
-use crate::node::NodeId;
+use crate::layout::Size;
+use crate::node::{NodeId, NodeTable};
 use crate::paint::Painter;
 use crate::phase::DemandClass;
 use kui_records::PaletteEntry;
@@ -1759,12 +1760,22 @@ impl AnimTable {
         self.last_vis_offset_epoch = offset_epoch;
     }
 
+    #[inline]
+    pub(crate) const fn last_vis_offset_epoch(&self) -> u64 {
+        self.last_vis_offset_epoch
+    }
+
     pub(crate) const fn is_empty(&self) -> bool {
         self.entries.is_empty() && !self.palette_active
     }
 
     pub(crate) const fn has_ambient(&self) -> bool {
         self.ambient_count > 0
+    }
+
+    #[inline]
+    pub(crate) const fn ambient_count(&self) -> usize {
+        self.ambient_count
     }
 
     pub(crate) const fn has_oneshots(&self) -> bool {
@@ -2123,6 +2134,82 @@ impl AnimTable {
         changed
     }
 
+    /// Update out-of-view culling for looping entries owned by `node` alone,
+    /// walking only `node`'s intrusive channel chain (`O(channels of node)`,
+    /// F-631). Returns `true` if any entry's visibility changed; the caller
+    /// runs [`Self::finish_visibility_sync`] once after the pass.
+    pub(crate) fn retest_node(&mut self, node: NodeId, in_view: bool) -> bool {
+        let mut cur = self
+            .node_heads
+            .get(node.index() as usize)
+            .copied()
+            .unwrap_or(NONE_LINK);
+        let next_culled = !in_view;
+        let mut changed = false;
+        while cur != NONE_LINK {
+            let idx = cur as usize;
+            let entry = &mut self.entries[idx];
+            cur = entry.next_for_node;
+            if entry.node != node {
+                continue;
+            }
+            if let AnimKind::Ambient {
+                needs_initial,
+                next_due,
+                culled,
+                paused_rest_written,
+                ..
+            } = &mut entry.kind
+                && next_culled != *culled
+            {
+                *culled = next_culled;
+                if next_culled {
+                    *needs_initial = false;
+                    *next_due = None;
+                } else if !*paused_rest_written && self.effective_mode == MotionMode::Full {
+                    *needs_initial = true;
+                    *next_due = None;
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Recompute caches after a scoped visibility pass flipped at least one
+    /// looping entry (F-631).
+    pub(crate) fn finish_visibility_sync(&mut self) {
+        self.recompute_caches();
+        self.debug_assert_invariants();
+    }
+
+    /// Debug builds: every looping entry's `culled` matches `!is_visible(node)`
+    /// (F-631).
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_assert_visibility_fresh(&self, mut is_visible: impl FnMut(NodeId) -> bool) {
+        for entry in &self.entries {
+            if let AnimKind::Ambient { culled, .. } = entry.kind {
+                let in_view = is_visible(entry.node);
+                debug_assert_eq!(
+                    culled, !in_view,
+                    "ambient loop on {:?} ch {} has stale visibility after scoped sync",
+                    entry.node, entry.channel
+                );
+            }
+        }
+    }
+
+    /// Debug builds: invoke `f` once for each live looping entry's node
+    /// (F-631).
+    #[cfg(debug_assertions)]
+    pub(crate) fn for_each_ambient_node(&self, mut f: impl FnMut(NodeId)) {
+        for entry in &self.entries {
+            if matches!(entry.kind, AnimKind::Ambient { .. }) {
+                f(entry.node);
+            }
+        }
+    }
+
     pub(crate) fn set_ambient_idle_timeout(&mut self, timeout: Option<Duration>) {
         self.ambient_idle_timeout = timeout;
         if timeout.is_none()
@@ -2388,8 +2475,9 @@ impl AnimTable {
 
     /// Insert or replace `(node, channel)`. O(channels of `node`): the caches
     /// update in O(1); a replace that took the last holder of a `min` leaves
-    /// them stale for the next frame's one rebuild (review S1).
-    fn upsert(&mut self, node: NodeId, channel: u16, activity: Activity, kind: AnimKind) {
+    /// them stale for the next frame's one rebuild (review S1). Returns the
+    /// change in ambient loop count on `node` (`-1`, `0`, or `+1`; F-631).
+    fn upsert(&mut self, node: NodeId, channel: u16, activity: Activity, kind: AnimKind) -> i8 {
         let is_ambient = matches!(kind, AnimKind::Ambient { .. });
         if let Some(idx) = self.find(node, channel) {
             let old = self.entries[idx];
@@ -2415,7 +2503,7 @@ impl AnimTable {
                 self.drop_staged(slot);
             }
             self.debug_assert_invariants();
-            return;
+            return i8::from(is_ambient) - i8::from(was_ambient);
         }
 
         let nidx = node.index() as usize;
@@ -2443,6 +2531,7 @@ impl AnimTable {
         }
         self.cache_add(&kind, activity);
         self.debug_assert_invariants();
+        i8::from(is_ambient)
     }
 
     fn debug_assert_invariants(&self) {
@@ -2569,7 +2658,7 @@ impl AnimTable {
         channel: u16,
         activity: Activity,
         mut track: Track,
-    ) {
+    ) -> i8 {
         if self.effective_mode == MotionMode::Off {
             track.snap();
         }
@@ -2580,7 +2669,7 @@ impl AnimTable {
             AnimKind::OneShot {
                 value: AnimValue::Track(track),
             },
-        );
+        )
     }
 
     /// Stage a timed one-shot on `(node, channel)` toward `to` with no start
@@ -2602,7 +2691,7 @@ impl AnimTable {
         to: f32,
         duration: Duration,
         curve: Curve,
-    ) {
+    ) -> i8 {
         self.stage(
             node,
             channel,
@@ -2614,7 +2703,7 @@ impl AnimTable {
                 duration,
                 curve,
             },
-        );
+        )
     }
 
     /// Stage a [`Spring`] on `(node, channel)` toward `to` with no start time
@@ -2628,7 +2717,7 @@ impl AnimTable {
         fallback_pos: f32,
         to: f32,
         config: SpringConfig,
-    ) {
+    ) -> i8 {
         self.stage(
             node,
             channel,
@@ -2640,7 +2729,7 @@ impl AnimTable {
                 to,
                 config,
             },
-        );
+        )
     }
 
     /// The staging both forms share. A live stamped one-shot moves into the
@@ -2653,7 +2742,7 @@ impl AnimTable {
         activity: Activity,
         fallback: (f32, f32),
         make_shot: impl FnOnce((f32, f32)) -> PendingShot,
-    ) {
+    ) -> i8 {
         let snap = self.effective_mode == MotionMode::Off || self.occluded;
         if self.pending_count == 0 {
             // Every record left is an orphan (review F4).
@@ -2680,7 +2769,7 @@ impl AnimTable {
                 slot,
                 snap,
             },
-        );
+        )
     }
 
     fn push_staged(&mut self, node: NodeId, channel: u16, seed: Option<AnimValue>) -> u32 {
@@ -2750,7 +2839,7 @@ impl AnimTable {
         channel: u16,
         activity: Activity,
         mut spring: Spring,
-    ) {
+    ) -> i8 {
         if self.effective_mode == MotionMode::Off {
             spring.snap();
         }
@@ -2761,7 +2850,7 @@ impl AnimTable {
             AnimKind::OneShot {
                 value: AnimValue::Spring(spring),
             },
-        );
+        )
     }
 
     /// Register a looping [`Activity::Ambient`] animation on `(node, channel)`
@@ -2778,7 +2867,7 @@ impl AnimTable {
         phase_origin: Instant,
         spec: Option<LoopSpec>,
         last_user_activity: Option<Instant>,
-    ) {
+    ) -> i8 {
         if let Some(activity) = last_user_activity {
             self.last_user_input = Some(match self.last_user_input {
                 Some(prev) if prev > activity => prev,
@@ -2797,7 +2886,16 @@ impl AnimTable {
                 next_due: None,
                 culled: false,
             },
-        );
+        )
+    }
+
+    /// Cancel a single `(node, channel)` registration in O(channels of `node`),
+    /// returning `Some(was_ambient)` if one was removed (F-631).
+    pub(crate) fn cancel_tracked(&mut self, node: NodeId, channel: u16) -> Option<bool> {
+        let idx = self.find(node, channel)?;
+        let removed = self.remove_at(idx);
+        self.debug_assert_invariants();
+        Some(matches!(removed.kind, AnimKind::Ambient { .. }))
     }
 
     /// Cancel a single `(node, channel)` registration in O(channels of `node`)
@@ -2805,31 +2903,37 @@ impl AnimTable {
     ///
     /// Note: cancelling removes the registration without marking `Props`; the
     /// last written value stays on screen until the caller updates it.
+    #[cfg(test)]
     pub(crate) fn cancel(&mut self, node: NodeId, channel: u16) -> bool {
-        let Some(idx) = self.find(node, channel) else {
-            return false;
-        };
-        let _ = self.remove_at(idx);
-        self.debug_assert_invariants();
-        true
+        self.cancel_tracked(node, channel).is_some()
+    }
+
+    /// Drop every one-shot and looping registration owned by `node` in
+    /// O(channels of `node`), returning `(removed_total, removed_ambient)`
+    /// (F-631).
+    pub(crate) fn unmount_tracked(&mut self, node: NodeId) -> (usize, usize) {
+        let nidx = node.index() as usize;
+        if nidx >= self.node_heads.len() || self.node_heads[nidx] == NONE_LINK {
+            return (0, 0);
+        }
+        let mut removed = 0;
+        let mut removed_ambient = 0;
+        while self.node_heads[nidx] != NONE_LINK {
+            let head = self.node_heads[nidx] as usize;
+            debug_assert_eq!(self.entries[head].node, node);
+            let entry = self.remove_at(head);
+            removed_ambient += usize::from(matches!(entry.kind, AnimKind::Ambient { .. }));
+            removed += 1;
+        }
+        (removed, removed_ambient)
     }
 
     /// Drop every one-shot and looping registration owned by `node` in
     /// O(channels of `node`), one load when `node` has none (a `min` they
     /// held is rebuilt at the next frame: review S1).
+    #[cfg(test)]
     pub(crate) fn unmount(&mut self, node: NodeId) -> usize {
-        let nidx = node.index() as usize;
-        if nidx >= self.node_heads.len() || self.node_heads[nidx] == NONE_LINK {
-            return 0;
-        }
-        let mut removed = 0;
-        while self.node_heads[nidx] != NONE_LINK {
-            let head = self.node_heads[nidx] as usize;
-            debug_assert_eq!(self.entries[head].node, node);
-            let _ = self.remove_at(head);
-            removed += 1;
-        }
-        removed
+        self.unmount_tracked(node).0
     }
 
     /// Whether a one-shot is due at `at`: a staged one always (it starts at
@@ -3537,6 +3641,210 @@ impl AnimTable {
     }
 }
 
+/// Newly registered loop nodes tracked individually before falling back to a
+/// full visibility sync (F-631): matches `wake::SCROLL_LOG`.
+const DIRTY_LOOP_LOG: usize = 2;
+
+/// Bits `0..17` of [`LoopIndex::own`] hold a node's own `AnimTable` ambient
+/// loop count (`0..=65_536` covers every `u16` channel); bits `17..32` hold
+/// its own `BandTable` ambient loop count (`0..=256` covers every `u8` slot).
+const OWN_ANIM_MASK: u32 = (1 << 17) - 1;
+const OWN_BAND_SHIFT: u32 = 17;
+
+/// Per-node ambient and overlay-band loop counts (F-631), stored inside
+/// `Box<AnimState>` (zero inline bytes on `Tree`/`Phases`).
+///
+/// Exact on every registration, replacement, cancellation, retirement and
+/// unmount, so `Phases::sync_loop_visibility` and
+/// `Phases::sync_loop_visibility_after_props` skip subtrees holding no loops.
+#[derive(Debug)]
+pub(crate) struct LoopIndex {
+    /// Total ambient + band loops in each node's subtree, its own included
+    /// (0 past the end). Reserved for `Config::nodes`, grown only past it.
+    below: Vec<u32>,
+    /// Own loop counts per node, packed as `(own_band << 17) | own_anim`
+    /// (0 past the end). Reserved as `below` is.
+    own: Vec<u32>,
+    /// Logical viewport every loop's visibility was last tested at.
+    tested_viewport: Size,
+    /// Distinct nodes with newly registered loops awaiting a visibility test.
+    dirty_nodes: [u32; DIRTY_LOOP_LOG],
+    dirty_len: u8,
+    dirty_overflow: bool,
+    #[cfg(test)]
+    pub(crate) vis_climbs: u64,
+    #[cfg(test)]
+    pub(crate) vis_walked: u64,
+    #[cfg(test)]
+    pub(crate) vis_whole_syncs: u64,
+    #[cfg(test)]
+    pub(crate) force_whole_vis_sync: bool,
+}
+
+impl LoopIndex {
+    fn new(nodes: usize) -> Self {
+        Self {
+            below: Vec::with_capacity(nodes),
+            own: Vec::with_capacity(nodes),
+            tested_viewport: Size::new(0.0, 0.0),
+            dirty_nodes: [0; DIRTY_LOOP_LOG],
+            dirty_len: 0,
+            dirty_overflow: false,
+            #[cfg(test)]
+            vis_climbs: 0,
+            #[cfg(test)]
+            vis_walked: 0,
+            #[cfg(test)]
+            vis_whole_syncs: 0,
+            #[cfg(test)]
+            force_whole_vis_sync: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn below(&self, node: NodeId) -> u32 {
+        self.below_at(node.index())
+    }
+
+    #[inline]
+    pub(crate) fn below_at(&self, index: u32) -> u32 {
+        self.below.get(index as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn own_anim_at(&self, index: u32) -> u32 {
+        self.own.get(index as usize).copied().unwrap_or(0) & OWN_ANIM_MASK
+    }
+
+    #[inline]
+    pub(crate) fn own_band_at(&self, index: u32) -> u32 {
+        self.own.get(index as usize).copied().unwrap_or(0) >> OWN_BAND_SHIFT
+    }
+
+    #[inline]
+    pub(crate) fn own_total(&self, node: NodeId) -> u32 {
+        self.own_total_at(node.index())
+    }
+
+    #[inline]
+    pub(crate) fn own_total_at(&self, index: u32) -> u32 {
+        let packed = self.own.get(index as usize).copied().unwrap_or(0);
+        (packed & OWN_ANIM_MASK) + (packed >> OWN_BAND_SHIFT)
+    }
+
+    #[inline]
+    pub(crate) fn owns_any(&self, node: NodeId) -> bool {
+        self.owns_any_at(node.index())
+    }
+
+    #[inline]
+    pub(crate) fn owns_any_at(&self, index: u32) -> bool {
+        self.own.get(index as usize).copied().unwrap_or(0) != 0
+    }
+
+    #[inline]
+    pub(crate) fn view_stale(&self, viewport: Size) -> bool {
+        self.tested_viewport != viewport
+    }
+
+    #[inline]
+    pub(crate) const fn set_tested_viewport(&mut self, viewport: Size) {
+        self.tested_viewport = viewport;
+    }
+
+    #[inline]
+    pub(crate) const fn dirty_overflow(&self) -> bool {
+        self.dirty_overflow
+    }
+
+    #[inline]
+    pub(crate) fn dirty_nodes(&self) -> &[u32] {
+        &self.dirty_nodes[..self.dirty_len as usize]
+    }
+
+    #[inline]
+    pub(crate) const fn clear_dirty(&mut self) {
+        self.dirty_len = 0;
+        self.dirty_overflow = false;
+    }
+
+    pub(crate) fn note_dirty_node(&mut self, node: NodeId) {
+        if self.dirty_overflow {
+            return;
+        }
+        let idx = node.index();
+        let len = self.dirty_len as usize;
+        if self.dirty_nodes[..len].contains(&idx) {
+            return;
+        }
+        if len < DIRTY_LOOP_LOG {
+            self.dirty_nodes[len] = idx;
+            self.dirty_len += 1;
+        } else {
+            self.dirty_overflow = true;
+        }
+    }
+
+    pub(crate) fn add_below(&mut self, node: NodeId, by: i64) {
+        let idx = node.index() as usize;
+        if self.below.len() <= idx {
+            self.below.resize(idx + 1, 0);
+        }
+        let below = &mut self.below[idx];
+        let next = i64::from(*below) + by;
+        debug_assert!(next >= 0, "{node:?} holds fewer loops than it loses");
+        *below = u32::try_from(next).unwrap_or(0);
+    }
+
+    fn add_own_anim(&mut self, node: NodeId, by: i64) {
+        let idx = node.index() as usize;
+        if self.own.len() <= idx {
+            self.own.resize(idx + 1, 0);
+        }
+        let packed = self.own[idx];
+        let next = i64::from(packed & OWN_ANIM_MASK) + by;
+        debug_assert!(
+            (0..=i64::from(OWN_ANIM_MASK)).contains(&next),
+            "{node:?} own anim loop count out of range: {next}"
+        );
+        self.own[idx] =
+            (packed & !OWN_ANIM_MASK) | (u32::try_from(next).unwrap_or(0) & OWN_ANIM_MASK);
+    }
+
+    fn add_own_band(&mut self, node: NodeId, by: i64) {
+        let idx = node.index() as usize;
+        if self.own.len() <= idx {
+            self.own.resize(idx + 1, 0);
+        }
+        let packed = self.own[idx];
+        let next = i64::from(packed >> OWN_BAND_SHIFT) + by;
+        debug_assert!(
+            (0..=i64::from(u32::MAX >> OWN_BAND_SHIFT)).contains(&next),
+            "{node:?} own band loop count out of range: {next}"
+        );
+        self.own[idx] =
+            (packed & OWN_ANIM_MASK) | (u32::try_from(next).unwrap_or(0) << OWN_BAND_SHIFT);
+    }
+
+    /// Clear unmounted `node`'s own and subtree counts so a reused slot starts
+    /// at 0 (F-631).
+    #[inline]
+    pub(crate) fn forget_node(&mut self, node: NodeId) {
+        let idx = node.index() as usize;
+        if let Some(below) = self.below.get_mut(idx) {
+            *below = 0;
+        }
+        if let Some(own) = self.own.get_mut(idx) {
+            *own = 0;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_below_len(&self) -> usize {
+        self.below.len().max(self.own.len())
+    }
+}
+
 /// Combined cold per-window animation and overlay-band state owned inside
 /// `Tree::anim: Box<AnimState>` (adds zero inline bytes to `Tree`/`Phases`
 /// while permitting disjoint `&AnimTable` and `&mut BandTable` borrows during
@@ -3545,6 +3853,7 @@ impl AnimTable {
 pub(crate) struct AnimState {
     pub(crate) table: AnimTable,
     pub(crate) band: BandTable,
+    pub(crate) loops: LoopIndex,
 }
 
 impl AnimState {
@@ -3552,11 +3861,72 @@ impl AnimState {
         Self {
             table: AnimTable::new(nodes),
             band: BandTable::new(),
+            loops: LoopIndex::new(nodes),
         }
     }
 
     pub(crate) const fn has_ambient(&self) -> bool {
         self.table.has_ambient() || self.band.has_ambient()
+    }
+
+    #[inline]
+    pub(crate) const fn total_ambient_count(&self) -> usize {
+        self.table.ambient_count() + self.band.ambient_count()
+    }
+
+    /// Adjust `node` and its ancestors' loop counts after an `AnimTable`
+    /// ambient loop change of `delta` (`!= 0`; F-631). Out of line so one-shot
+    /// registration keeps its hot path untouched.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn update_anim_loop_counts(&mut self, table: &NodeTable, node: NodeId, delta: i64) {
+        self.loops.add_own_anim(node, delta);
+        for id in table.ancestors(node) {
+            self.loops.add_below(id, delta);
+        }
+        if !self.has_ambient() {
+            self.loops.clear_dirty();
+        }
+    }
+
+    /// Adjust `node` and its ancestors' loop counts after a `BandTable`
+    /// ambient loop change of `delta` (`!= 0`; F-631).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn update_band_loop_counts(&mut self, table: &NodeTable, node: NodeId, delta: i64) {
+        self.loops.add_own_band(node, delta);
+        for id in table.ancestors(node) {
+            self.loops.add_below(id, delta);
+        }
+        if !self.has_ambient() {
+            self.loops.clear_dirty();
+        }
+    }
+
+    /// Mark `node` as having a newly registered loop awaiting a visibility
+    /// test, without forcing a full scan of every other loop (F-631).
+    #[inline]
+    pub(crate) fn note_loop_dirty(&mut self, node: NodeId) {
+        self.loops.note_dirty_node(node);
+        self.table.mark_vis_dirty();
+    }
+
+    /// Re-test ambient and/or band loops owned by `node` against `in_view`,
+    /// returning `(anim_changed, band_changed)` (F-631).
+    #[inline]
+    pub(crate) fn retest_loop_node(&mut self, node: NodeId, in_view: bool) -> (bool, bool) {
+        let idx = node.index();
+        let a = if self.loops.own_anim_at(idx) > 0 {
+            self.table.retest_node(node, in_view)
+        } else {
+            false
+        };
+        let b = if self.loops.own_band_at(idx) > 0 {
+            self.band.retest_node(node, in_view)
+        } else {
+            false
+        };
+        (a, b)
     }
 
     pub(crate) fn needs_frame_pass(&self) -> bool {

@@ -491,20 +491,29 @@ impl Wakes {
         self.scrolled[(epoch % SCROLL_LOG as u64) as usize] = node.index();
     }
 
+    /// The nodes, by index, whose child offset changed across epochs
+    /// `(from, to]`: one per change, [`NO_PORT`] past them (F-630, F-631).
+    /// `None` when more changes occurred than the log keeps.
+    #[inline]
+    pub(crate) fn scrolled_between(&self, from: u64, to: u64) -> Option<[u32; SCROLL_LOG]> {
+        let count = to.wrapping_sub(from);
+        if count > SCROLL_LOG as u64 {
+            return None;
+        }
+        let mut ports = [NO_PORT; SCROLL_LOG];
+        for (k, port) in ports.iter_mut().take(count as usize).enumerate() {
+            *port = self.scrolled[(from.wrapping_add(1 + k as u64) % SCROLL_LOG as u64) as usize];
+        }
+        Some(ports)
+    }
+
     /// The nodes, by index, whose child offset changed since the pending
     /// entries' views were last tested, the scroll epoch being `epoch`
     /// now: one per change, [`NO_PORT`] past them (F-630). `None` when
     /// they are more than the log keeps.
     #[inline]
     pub(crate) fn scrolled_since(&self, epoch: u64) -> Option<[u32; SCROLL_LOG]> {
-        if epoch.wrapping_sub(self.seen_epoch) > SCROLL_LOG as u64 {
-            return None;
-        }
-        let mut ports = [NO_PORT; SCROLL_LOG];
-        for (port, change) in ports.iter_mut().zip(self.seen_epoch + 1..=epoch) {
-            *port = self.scrolled[(change % SCROLL_LOG as u64) as usize];
-        }
-        Some(ports)
+        self.scrolled_between(self.seen_epoch, epoch)
     }
 
     /// Unmounted `node`'s slot holds no entry below: a node mounted there

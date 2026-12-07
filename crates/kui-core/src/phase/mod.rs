@@ -947,6 +947,98 @@ fn retest_scrolled(
     true
 }
 
+/// Re-test the visibility of each ambient or overlay-band loop in `root`'s
+/// subtree (F-631). The walk steps over subtrees holding no loops
+/// ([`crate::anim::LoopIndex::below`]) and over moved descendants below `root`
+/// (whose own listing in `layout.moved` walks them). Returns `false` once it
+/// has visited `budget` nodes; caller falls back to a whole sync while keeping
+/// any `(anim_changed, band_changed)` already recorded.
+fn retest_loops_below(
+    (table, entries, rects, child_offsets): Geometry<'_>,
+    anim: &mut crate::anim::AnimState,
+    viewport: Size,
+    frame: u32,
+    root: NodeId,
+    budget: &mut usize,
+    changed: &mut (bool, bool),
+) -> bool {
+    if anim.loops.below(root) == 0 {
+        return true;
+    }
+    let Some(mut nodes) = table.preorder(root) else {
+        return true;
+    };
+    while let Some(id) = nodes.next() {
+        let Some(left) = budget.checked_sub(1) else {
+            return false;
+        };
+        *budget = left;
+        if anim.loops.below(id) == 0 || (id != root && entries[id.index() as usize].moved == frame)
+        {
+            nodes.skip_children();
+            continue;
+        }
+        if anim.loops.owns_any(id) {
+            #[cfg(test)]
+            {
+                anim.loops.vis_climbs += 1;
+            }
+            let in_view = Phases::node_in_view(table, entries, rects, child_offsets, viewport, id);
+            let (a, b) = anim.retest_loop_node(id, in_view);
+            changed.0 |= a;
+            changed.1 |= b;
+        }
+    }
+    true
+}
+
+/// Re-test the visibility of each ambient or overlay-band loop strictly below
+/// `port`, a node whose child offset changed (F-631, reusing F-630's scroll
+/// log). Skips `port` itself (its own view does not depend on its child
+/// offset), subtrees holding no loops, and children of another listed port
+/// (which that port's own walk tests). Returns `false` once `budget` nodes
+/// have been visited.
+fn retest_loops_scrolled(
+    (table, entries, rects, child_offsets): Geometry<'_>,
+    anim: &mut crate::anim::AnimState,
+    viewport: Size,
+    port: NodeId,
+    ports: &[u32; wake::SCROLL_LOG],
+    budget: &mut usize,
+    changed: &mut (bool, bool),
+) -> bool {
+    let Some(mut nodes) = table.preorder(port) else {
+        return true;
+    };
+    while let Some(id) = nodes.next() {
+        let Some(left) = budget.checked_sub(1) else {
+            return false;
+        };
+        *budget = left;
+        if anim.loops.below(id) == 0 {
+            nodes.skip_children();
+            continue;
+        }
+        if id == port {
+            continue;
+        }
+        if anim.loops.owns_any(id) {
+            #[cfg(test)]
+            {
+                anim.loops.vis_climbs += 1;
+            }
+            let in_view = Phases::node_in_view(table, entries, rects, child_offsets, viewport, id);
+            let (a, b) = anim.retest_loop_node(id, in_view);
+            changed.0 |= a;
+            changed.1 |= b;
+        }
+        if ports.contains(&id.index()) {
+            nodes.skip_children();
+        }
+    }
+    true
+}
+
 /// Whether a flags change from `old` to `new` changes what a hit test
 /// finds: `POINTER` takes hits, and the chain it finds asks its `CURSOR`
 /// nodes. (`OVERLAY`, which orders the roots, is fixed at mount.)
@@ -1114,6 +1206,15 @@ impl Tree {
         self.child_offsets[index] = [0.0; 2];
         // A new node in a reused slot has not built, nor been measured.
         self.entries[index] = Entry::NONE;
+        debug_assert_eq!(
+            self.anim.loops.below(node),
+            0,
+            "{node:?} mounted in a slot with stale loop_below"
+        );
+        debug_assert!(
+            !self.anim.loops.owns_any(node),
+            "{node:?} mounted in a slot with stale own loops"
+        );
         self.dry[index] = Dry::default();
         self.work.dry_used[index] = false;
         if self
@@ -1318,6 +1419,21 @@ impl Tree {
             }
         }
         let had_wall = self.has_wall_readers();
+        // Its subtree's ambient and band loops leave its ancestors' counts
+        // (F-631).
+        let loop_below = if self.has_ambient() {
+            let n = self.anim.loops.below(node);
+            if n > 0
+                && let Some(parent) = parent
+            {
+                for id in self.table.ancestors(parent) {
+                    self.anim.loops.add_below(id, -i64::from(n));
+                }
+            }
+            n
+        } else {
+            0
+        };
         let Self {
             table,
             paint,
@@ -1337,8 +1453,14 @@ impl Tree {
         }
         for &node in gone.iter() {
             edges.unmount(&self.table, node, visits);
-            // A node mounted in its slot holds no entry below (F-621).
+            // A node mounted in its slot holds no entry below (F-621, F-631).
             self.wakes.forget_below(node);
+            if loop_below > 0 {
+                self.anim.loops.forget_node(node);
+            } else {
+                debug_assert_eq!(self.anim.loops.below(node), 0);
+                debug_assert!(!self.anim.loops.owns_any(node));
+            }
             self.bodies[node.index() as usize] = None;
             self.child_offsets[node.index() as usize] = [0.0; 2];
             self.hits.gone(node);
@@ -1347,7 +1469,9 @@ impl Tree {
             text.on_unmount(gone);
         }
         if self.has_anim_or_band() {
-            self.unmount_anim(gone);
+            self.unmount_anim(gone, loop_below);
+        } else {
+            debug_assert_eq!(loop_below, 0, "unmounted loops without anim or band flags");
         }
         self.work.unmounted();
         self.restructures += 1;
@@ -1537,18 +1661,88 @@ impl Tree {
     /// `O(band)` pass over live emitters).
     #[cold]
     #[inline(never)]
-    fn unmount_anim(&mut self, gone: &[NodeId]) {
+    fn unmount_anim(&mut self, gone: &[NodeId], expected_loops: u32) {
+        let mut removed_loops = 0usize;
         if self.has_anim() {
             // A `min` the batch took is rebuilt once, at the next frame
             // (review S1).
             for &node in gone {
-                self.anim.table.unmount(node);
+                let (_, ambient) = self.anim.table.unmount_tracked(node);
+                removed_loops += ambient;
             }
         }
         if self.has_band() {
-            self.anim.band.retire_unmounted(&self.table);
+            let (_, ambient) = self.anim.band.retire_unmounted(&self.table);
+            removed_loops += ambient;
+        }
+        debug_assert_eq!(
+            removed_loops, expected_loops as usize,
+            "unmounted loop count drifted from LoopIndex::below"
+        );
+        if !self.anim.has_ambient() {
+            self.anim.loops.clear_dirty();
         }
         self.sync_anim_flags();
+    }
+
+    /// Debug builds: verify `LoopIndex` subtree and own counts match the exact
+    /// set of live ambient and overlay-band loops (F-631).
+    #[cfg(debug_assertions)]
+    fn debug_assert_loop_counts(&self) {
+        let len = self.entries.len().max(self.anim.loops.debug_below_len());
+        let mut expected_below = vec![0u32; len];
+        let mut expected_anim = vec![0u32; len];
+        let mut expected_band = vec![0u32; len];
+        self.anim.table.for_each_ambient_node(|node| {
+            expected_anim[node.index() as usize] += 1;
+            for id in self.table.ancestors(node) {
+                expected_below[id.index() as usize] += 1;
+            }
+        });
+        self.anim.band.for_each_ambient_owner(|node| {
+            expected_band[node.index() as usize] += 1;
+            for id in self.table.ancestors(node) {
+                expected_below[id.index() as usize] += 1;
+            }
+        });
+        for idx in 0..len {
+            let idx_u32 = idx as u32;
+            debug_assert_eq!(
+                self.anim.loops.below_at(idx_u32),
+                expected_below[idx],
+                "LoopIndex::below drifted at slot {idx}"
+            );
+            debug_assert_eq!(
+                self.anim.loops.own_anim_at(idx_u32),
+                expected_anim[idx],
+                "LoopIndex::own_anim drifted at slot {idx}"
+            );
+            debug_assert_eq!(
+                self.anim.loops.own_band_at(idx_u32),
+                expected_band[idx],
+                "LoopIndex::own_band drifted at slot {idx}"
+            );
+        }
+    }
+
+    /// Debug builds: after a scoped visibility sync, verify every ambient and
+    /// band loop matches a fresh `node_in_view` test and all counts are exact
+    /// (F-631).
+    #[cfg(debug_assertions)]
+    fn debug_assert_loop_vis_fresh(&self, viewport: Size) {
+        self.debug_assert_loop_counts();
+        let is_vis = |node: NodeId| {
+            Phases::node_in_view(
+                &self.table,
+                &self.entries,
+                &self.rects,
+                &self.child_offsets,
+                viewport,
+                node,
+            )
+        };
+        self.anim.table.debug_assert_visibility_fresh(is_vis);
+        self.anim.band.debug_assert_visibility_fresh(is_vis);
     }
 
     /// `node`'s body if it is a `B`, a reconcile's child's seen through.
@@ -2510,6 +2704,21 @@ impl Phases {
         self.tree.wakes.blocks_scanned
     }
 
+    /// Loop visibility sync counts `(climbs, walked, whole_syncs)` so far
+    /// (tests read them; F-631).
+    #[cfg(test)]
+    pub(crate) const fn loop_vis_stats(&self) -> (u64, u64, u64) {
+        let loops = &self.tree.anim.loops;
+        (loops.vis_climbs, loops.vis_walked, loops.vis_whole_syncs)
+    }
+
+    /// Test hook (F-631): force whole loop visibility syncs instead of scoped
+    /// layout/scroll/registration walks.
+    #[cfg(test)]
+    pub(crate) const fn set_force_whole_loop_vis(&mut self, force: bool) {
+        self.tree.anim.loops.force_whole_vis_sync = force;
+    }
+
     /// The Paint wake table's counts so far.
     #[must_use]
     pub fn wake_stats(&self) -> WakeStats {
@@ -2794,10 +3003,16 @@ impl Phases {
         match anim.band.play(owner, slot, rec, mode, occluded, scale, || {
             table.reserve_band_segment()
         }) {
-            BandPlay::Accepted { is_ambient } => {
+            BandPlay::Accepted {
+                is_ambient,
+                ambient_delta,
+            } => {
+                if ambient_delta != 0 {
+                    anim.update_band_loop_counts(table, owner, i64::from(ambient_delta));
+                }
                 if is_ambient {
                     anim.table.seed_ambient_user_input(last_activity);
-                    anim.table.mark_vis_dirty();
+                    anim.note_loop_dirty(owner);
                 }
                 if unlaid_oneshot {
                     anim.table.mark_hidden_dirty();
@@ -2810,15 +3025,23 @@ impl Phases {
     }
 
     pub(crate) fn band_retire(&mut self, owner: NodeId, slot: u8) -> bool {
-        let removed = self.tree.anim.band.retire(owner, slot);
-        if removed {
-            self.tree.sync_anim_flags();
+        let Some(was_ambient) = self.tree.anim.band.retire(owner, slot) else {
+            return false;
+        };
+        if was_ambient {
+            let Tree { table, anim, .. } = &mut self.tree;
+            anim.update_band_loop_counts(table, owner, -1);
         }
-        removed
+        self.tree.sync_anim_flags();
+        true
     }
 
     pub(crate) fn band_retire_owner(&mut self, owner: NodeId) -> usize {
-        let removed = self.tree.anim.band.retire_owner(owner);
+        let (removed, ambient) = self.tree.anim.band.retire_owner(owner);
+        if ambient > 0 {
+            let Tree { table, anim, .. } = &mut self.tree;
+            anim.update_band_loop_counts(table, owner, -i64::try_from(ambient).unwrap_or(0));
+        }
         if removed > 0 {
             self.tree.sync_anim_flags();
         }
@@ -3410,38 +3633,307 @@ impl Phases {
         true
     }
 
-    /// Cold slow path (`N6`): update out-of-view culling for looping animations
-    /// and overlay-band loops whenever layout, viewport, scroll offsets
-    /// (`offset_epoch`), or loop registrations change.
+    /// Cold slow path (`N6`, F-631): update out-of-view culling for looping
+    /// animations and overlay-band loops whenever layout, viewport, scroll
+    /// offsets (`offset_epoch`), or loop registrations change. Walks only the
+    /// subtrees under moved nodes, resized clipping containers, scrolled ports
+    /// (reusing F-630's scroll log), and newly registered loop nodes when they
+    /// hold fewer loops than the total, falling back to a whole sync on
+    /// viewport change, log overflow, long lists, or budget exhaustion.
     /// It also runs the one-shots' hidden check (F-622).
     #[cold]
     #[inline(never)]
     fn sync_loop_visibility(&mut self) {
         let viewport = self.layout.root.max;
         let owed = self.hidden_check_owed();
+        let epoch = self.tree.offset_epoch;
+        let last_epoch = self.tree.anim.table.last_vis_offset_epoch();
+        let total = self.tree.anim.total_ambient_count();
+        let (anim_changed, band_changed) = if total == 0 {
+            self.tree.anim.loops.clear_dirty();
+            self.tree.anim.table.mark_vis_synced(epoch);
+            (false, false)
+        } else {
+            let ports = if epoch == last_epoch {
+                Some([wake::NO_PORT; wake::SCROLL_LOG])
+            } else {
+                self.tree.wakes.scrolled_between(last_epoch, epoch)
+            };
+            let listed = self.layout.moved.len() + self.layout.resized.len();
+            let force_whole = {
+                #[cfg(test)]
+                {
+                    self.tree.anim.loops.force_whole_vis_sync
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
+            let whole = force_whole
+                || self.tree.anim.loops.view_stale(viewport)
+                || self.tree.anim.loops.dirty_overflow()
+                || ports.is_none()
+                || listed > RECULL_LIST_PER_WAKE.saturating_mul(total);
+            if whole {
+                self.sync_loops_whole(viewport, epoch, (false, false))
+            } else {
+                let ports = ports.expect("ports checked above");
+                let reach = self.loop_layout_reach(ports);
+                if reach >= total {
+                    self.sync_loops_whole(viewport, epoch, (false, false))
+                } else {
+                    let budget = (total - reach).saturating_mul(RECULL_WALK_PER_SPARED);
+                    self.sync_loops_layout_scoped(viewport, epoch, ports, reach, budget)
+                }
+            }
+        };
+        // One-shots' hidden state changes only on a hide or a show, which
+        // the layout flags, or at a registration on a node with no layout
+        // (F-621).
+        if owed {
+            let Tree { entries, anim, .. } = &mut self.tree;
+            let hidden = |node: NodeId| Self::unlaid(entries, node);
+            let _ = anim.table.update_hidden(hidden);
+            let _ = anim.band.update_hidden(hidden);
+        }
+        if anim_changed || band_changed || owed {
+            self.tree.sync_anim_flags();
+        } else {
+            #[cfg(debug_assertions)]
+            {
+                let before = self.tree.anim_state;
+                self.tree.sync_anim_flags();
+                debug_assert_eq!(
+                    self.tree.anim_state, before,
+                    "anim_state drifted when sync_loop_visibility changed nothing"
+                );
+            }
+        }
+    }
+
+    /// Upper bound on how many loops a scoped layout + scroll + dirty-node
+    /// visibility sync will test (F-631). Errs high (toward a whole sync).
+    fn loop_layout_reach(&self, ports: [u32; wake::SCROLL_LOG]) -> usize {
+        let Tree {
+            table,
+            entries,
+            anim,
+            ..
+        } = &self.tree;
+        let loops = &anim.loops;
+        let frame = self.layout.frame;
+        let mut reach = 0usize;
+        for &node in &self.layout.moved {
+            reach = reach.saturating_add(loops.below(node) as usize);
+        }
+        for &node in &self.layout.resized {
+            let below = loops.below(node);
+            if below == 0 {
+                continue;
+            }
+            let walks = Self::walks_clip(table, &entries[node.index() as usize], frame, node);
+            let own = loops.own_total(node) as usize;
+            reach = reach.saturating_add(if walks { below as usize } else { own });
+        }
+        for (k, &port) in ports.iter().enumerate() {
+            if !ports[..k].contains(&port) {
+                reach = reach.saturating_add(loops.below_at(port) as usize);
+            }
+        }
+        for &idx in loops.dirty_nodes() {
+            reach = reach.saturating_add(loops.own_total_at(idx) as usize);
+        }
+        reach
+    }
+
+    /// Whole-table loop visibility sync (F-631): runs `anim.update_visibility`,
+    /// preserving any `(anim_changed, band_changed)` already flipped by an
+    /// aborted scoped walk so caches and band dirtiness stay exact.
+    fn sync_loops_whole(
+        &mut self,
+        viewport: Size,
+        epoch: u64,
+        prev_changed: (bool, bool),
+    ) -> (bool, bool) {
         let Tree {
             table,
             entries,
             rects,
             child_offsets,
-            offset_epoch,
             anim,
             ..
         } = &mut self.tree;
-        let epoch = *offset_epoch;
-        let _ = anim.update_visibility(|node| {
+        #[cfg(test)]
+        {
+            anim.loops.vis_whole_syncs += 1;
+        }
+        #[cfg(test)]
+        let mut climbs = 0u64;
+        let (a, b) = anim.update_visibility(|node| {
+            #[cfg(test)]
+            {
+                climbs += 1;
+            }
             Self::node_in_view(table, entries, rects, child_offsets, viewport, node)
         });
-        // One-shots' hidden state changes only on a hide or a show, which
-        // the layout flags, or at a registration on a node with no layout
-        // (F-621).
-        if owed {
-            let hidden = |node: NodeId| Self::unlaid(entries, node);
-            let _ = anim.table.update_hidden(hidden);
-            let _ = anim.band.update_hidden(hidden);
+        #[cfg(test)]
+        {
+            anim.loops.vis_climbs += climbs;
         }
+        if prev_changed.0 && !a {
+            anim.table.finish_visibility_sync();
+        }
+        if prev_changed.1 && !b {
+            anim.band.finish_visibility_sync();
+        }
+        anim.loops.set_tested_viewport(viewport);
+        anim.loops.clear_dirty();
         anim.table.mark_vis_synced(epoch);
-        self.tree.sync_anim_flags();
+        #[cfg(debug_assertions)]
+        self.tree.debug_assert_loop_vis_fresh(viewport);
+        (prev_changed.0 | a, prev_changed.1 | b)
+    }
+
+    /// Scoped loop visibility sync over moved nodes, resized nodes, scrolled
+    /// ports, and newly registered loop nodes (F-631). Falls back to
+    /// [`Self::sync_loops_whole`] if the walk budget is exhausted.
+    fn sync_loops_layout_scoped(
+        &mut self,
+        viewport: Size,
+        epoch: u64,
+        ports: [u32; wake::SCROLL_LOG],
+        reach: usize,
+        start_budget: usize,
+    ) -> (bool, bool) {
+        let mut changed = (false, false);
+        if reach != 0 {
+            let mut dirty_copy = [0u32; 2];
+            let dirty_len = self.tree.anim.loops.dirty_nodes().len();
+            dirty_copy[..dirty_len].copy_from_slice(self.tree.anim.loops.dirty_nodes());
+            let frame = self.layout.frame;
+            let Tree {
+                table,
+                entries,
+                rects,
+                child_offsets,
+                anim,
+                ..
+            } = &mut self.tree;
+            let geometry = (&*table, &**entries, &**rects, &**child_offsets);
+            let mut budget = start_budget;
+            let mut within_budget = true;
+            for &node in &self.layout.moved {
+                if anim.loops.below(node) == 0 {
+                    continue;
+                }
+                if !retest_loops_below(
+                    geometry,
+                    anim,
+                    viewport,
+                    frame,
+                    node,
+                    &mut budget,
+                    &mut changed,
+                ) {
+                    within_budget = false;
+                    break;
+                }
+            }
+            if within_budget {
+                for &node in &self.layout.resized {
+                    if anim.loops.below(node) == 0 {
+                        continue;
+                    }
+                    let entry = &entries[node.index() as usize];
+                    if Self::walks_clip(table, entry, frame, node) {
+                        if !retest_loops_below(
+                            geometry,
+                            anim,
+                            viewport,
+                            frame,
+                            node,
+                            &mut budget,
+                            &mut changed,
+                        ) {
+                            within_budget = false;
+                            break;
+                        }
+                    } else if entry.moved != frame && anim.loops.owns_any(node) {
+                        #[cfg(test)]
+                        {
+                            anim.loops.vis_climbs += 1;
+                        }
+                        let in_view = Self::node_in_view(
+                            table,
+                            entries,
+                            rects,
+                            child_offsets,
+                            viewport,
+                            node,
+                        );
+                        let (a, b) = anim.retest_loop_node(node, in_view);
+                        changed.0 |= a;
+                        changed.1 |= b;
+                    }
+                }
+            }
+            if within_budget {
+                for (k, &port) in ports.iter().enumerate() {
+                    if ports[..k].contains(&port) || anim.loops.below_at(port) == 0 {
+                        continue;
+                    }
+                    let Some(port_id) = table.id_at(port) else {
+                        continue;
+                    };
+                    if !retest_loops_scrolled(
+                        geometry,
+                        anim,
+                        viewport,
+                        port_id,
+                        &ports,
+                        &mut budget,
+                        &mut changed,
+                    ) {
+                        within_budget = false;
+                        break;
+                    }
+                }
+            }
+            #[cfg(test)]
+            {
+                anim.loops.vis_walked += (start_budget - budget) as u64;
+            }
+            if !within_budget {
+                return self.sync_loops_whole(viewport, epoch, changed);
+            }
+            for &idx in &dirty_copy[..dirty_len] {
+                if anim.loops.owns_any_at(idx)
+                    && let Some(node) = table.id_at(idx)
+                {
+                    #[cfg(test)]
+                    {
+                        anim.loops.vis_climbs += 1;
+                    }
+                    let in_view =
+                        Self::node_in_view(table, entries, rects, child_offsets, viewport, node);
+                    let (a, b) = anim.retest_loop_node(node, in_view);
+                    changed.0 |= a;
+                    changed.1 |= b;
+                }
+            }
+            if changed.0 {
+                anim.table.finish_visibility_sync();
+            }
+            if changed.1 {
+                anim.band.finish_visibility_sync();
+            }
+        }
+        self.tree.anim.loops.clear_dirty();
+        self.tree.anim.table.mark_vis_synced(epoch);
+        #[cfg(debug_assertions)]
+        self.tree.debug_assert_loop_vis_fresh(viewport);
+        changed
     }
 
     /// Whether the one-shots' hidden check is owed (F-621): a one-shot's
@@ -3523,27 +4015,64 @@ impl Phases {
         self.tree.sync_anim_flags();
     }
 
-    /// Cold slow path (`N6`): after `Props` bumps `offset_epoch` (e.g. a
-    /// scroll), re-check loop visibility and publish any resulting band
-    /// visibility delta in the same frame.
+    /// Cold slow path (`N6`, F-631): after `Props` bumps `offset_epoch` (e.g.
+    /// a scroll) or plays a new looping band emitter, re-check only the loops
+    /// below the scrolled ports (reusing F-630's scroll log) and newly
+    /// registered loop nodes, publishing any resulting band visibility delta in
+    /// the same frame.
     #[cold]
     #[inline(never)]
     fn sync_loop_visibility_after_props(&mut self, delta: &mut FrameDelta) -> bool {
         let viewport = self.layout.root.max;
-        let Tree {
-            table,
-            entries,
-            rects,
-            child_offsets,
-            offset_epoch,
-            anim,
-            ..
-        } = &mut self.tree;
-        let epoch = *offset_epoch;
-        let (_, band_changed) = anim.update_visibility(|node| {
-            Self::node_in_view(table, entries, rects, child_offsets, viewport, node)
-        });
-        anim.table.mark_vis_synced(epoch);
+        let epoch = self.tree.offset_epoch;
+        let last_epoch = self.tree.anim.table.last_vis_offset_epoch();
+        let total = self.tree.anim.total_ambient_count();
+        let (anim_changed, band_changed) = if total == 0 {
+            self.tree.anim.loops.clear_dirty();
+            self.tree.anim.table.mark_vis_synced(epoch);
+            (false, false)
+        } else {
+            let ports = if epoch == last_epoch {
+                Some([wake::NO_PORT; wake::SCROLL_LOG])
+            } else {
+                self.tree.wakes.scrolled_between(last_epoch, epoch)
+            };
+            let force_whole = {
+                #[cfg(test)]
+                {
+                    self.tree.anim.loops.force_whole_vis_sync
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
+            let whole = force_whole
+                || self.tree.anim.loops.view_stale(viewport)
+                || self.tree.anim.loops.dirty_overflow()
+                || ports.is_none();
+            if whole {
+                self.sync_loops_whole(viewport, epoch, (false, false))
+            } else {
+                let ports = ports.expect("ports checked above");
+                let loops = &self.tree.anim.loops;
+                let mut reach = 0usize;
+                for (k, &port) in ports.iter().enumerate() {
+                    if !ports[..k].contains(&port) {
+                        reach = reach.saturating_add(loops.below_at(port) as usize);
+                    }
+                }
+                for &idx in loops.dirty_nodes() {
+                    reach = reach.saturating_add(loops.own_total_at(idx) as usize);
+                }
+                if reach >= total {
+                    self.sync_loops_whole(viewport, epoch, (false, false))
+                } else {
+                    let budget = (total - reach).saturating_mul(RECULL_WALK_PER_SPARED);
+                    self.sync_loops_props_scoped(viewport, epoch, ports, reach, budget)
+                }
+            }
+        };
         let wrote_band = if band_changed && self.tree.has_band() {
             let sample_time = if self.tree.is_sampled_frame() {
                 self.tree.anim.table.current_sample_time()
@@ -3554,8 +4083,102 @@ impl Phases {
         } else {
             false
         };
-        self.tree.sync_anim_flags();
+        if anim_changed || band_changed {
+            self.tree.sync_anim_flags();
+        } else {
+            #[cfg(debug_assertions)]
+            {
+                let before = self.tree.anim_state;
+                self.tree.sync_anim_flags();
+                debug_assert_eq!(
+                    self.tree.anim_state, before,
+                    "anim_state drifted when sync_loop_visibility_after_props changed nothing"
+                );
+            }
+        }
         wrote_band
+    }
+
+    /// Scoped post-Props loop visibility sync over scrolled ports and newly
+    /// registered loop nodes (F-631).
+    fn sync_loops_props_scoped(
+        &mut self,
+        viewport: Size,
+        epoch: u64,
+        ports: [u32; wake::SCROLL_LOG],
+        reach: usize,
+        start_budget: usize,
+    ) -> (bool, bool) {
+        let mut changed = (false, false);
+        if reach != 0 {
+            let mut dirty_copy = [0u32; 2];
+            let dirty_len = self.tree.anim.loops.dirty_nodes().len();
+            dirty_copy[..dirty_len].copy_from_slice(self.tree.anim.loops.dirty_nodes());
+            let Tree {
+                table,
+                entries,
+                rects,
+                child_offsets,
+                anim,
+                ..
+            } = &mut self.tree;
+            let geometry = (&*table, &**entries, &**rects, &**child_offsets);
+            let mut budget = start_budget;
+            let mut within_budget = true;
+            for (k, &port) in ports.iter().enumerate() {
+                if ports[..k].contains(&port) || anim.loops.below_at(port) == 0 {
+                    continue;
+                }
+                let Some(port_id) = table.id_at(port) else {
+                    continue;
+                };
+                if !retest_loops_scrolled(
+                    geometry,
+                    anim,
+                    viewport,
+                    port_id,
+                    &ports,
+                    &mut budget,
+                    &mut changed,
+                ) {
+                    within_budget = false;
+                    break;
+                }
+            }
+            #[cfg(test)]
+            {
+                anim.loops.vis_walked += (start_budget - budget) as u64;
+            }
+            if !within_budget {
+                return self.sync_loops_whole(viewport, epoch, changed);
+            }
+            for &idx in &dirty_copy[..dirty_len] {
+                if anim.loops.owns_any_at(idx)
+                    && let Some(node) = table.id_at(idx)
+                {
+                    #[cfg(test)]
+                    {
+                        anim.loops.vis_climbs += 1;
+                    }
+                    let in_view =
+                        Self::node_in_view(table, entries, rects, child_offsets, viewport, node);
+                    let (a, b) = anim.retest_loop_node(node, in_view);
+                    changed.0 |= a;
+                    changed.1 |= b;
+                }
+            }
+            if changed.0 {
+                anim.table.finish_visibility_sync();
+            }
+            if changed.1 {
+                anim.band.finish_visibility_sync();
+            }
+        }
+        self.tree.anim.loops.clear_dirty();
+        self.tree.anim.table.mark_vis_synced(epoch);
+        #[cfg(debug_assertions)]
+        self.tree.debug_assert_loop_vis_fresh(viewport);
+        changed
     }
 
     #[cold]
@@ -5264,11 +5887,16 @@ impl Lease<'_> {
         if !self.phases.tree.table.contains(node) {
             return false;
         }
-        self.phases
+        let delta = self
+            .phases
             .tree
             .anim
             .table
             .register_track(node, channel, activity, track);
+        if delta != 0 {
+            let Tree { table, anim, .. } = &mut self.phases.tree;
+            anim.update_anim_loop_counts(table, node, i64::from(delta));
+        }
         self.phases.hide_if_unlaid(node, channel);
         self.phases.tree.sync_anim_flags();
         true
@@ -5303,7 +5931,7 @@ impl Lease<'_> {
         if !self.phases.tree.table.contains(node) {
             return false;
         }
-        self.phases.tree.anim.table.stage_track(
+        let delta = self.phases.tree.anim.table.stage_track(
             node,
             channel,
             activity,
@@ -5312,6 +5940,10 @@ impl Lease<'_> {
             duration,
             curve,
         );
+        if delta != 0 {
+            let Tree { table, anim, .. } = &mut self.phases.tree;
+            anim.update_anim_loop_counts(table, node, i64::from(delta));
+        }
         self.phases.hide_if_unlaid(node, channel);
         self.phases.tree.sync_anim_flags();
         true
@@ -5338,11 +5970,16 @@ impl Lease<'_> {
         if !self.phases.tree.table.contains(node) {
             return false;
         }
-        self.phases
+        let delta = self
+            .phases
             .tree
             .anim
             .table
             .register_spring(node, channel, activity, spring);
+        if delta != 0 {
+            let Tree { table, anim, .. } = &mut self.phases.tree;
+            anim.update_anim_loop_counts(table, node, i64::from(delta));
+        }
         self.phases.hide_if_unlaid(node, channel);
         self.phases.tree.sync_anim_flags();
         true
@@ -5370,11 +6007,18 @@ impl Lease<'_> {
         if !self.phases.tree.table.contains(node) {
             return false;
         }
-        self.phases
-            .tree
-            .anim
-            .table
-            .stage_spring(node, channel, activity, fallback_pos, to, config);
+        let delta = self.phases.tree.anim.table.stage_spring(
+            node,
+            channel,
+            activity,
+            fallback_pos,
+            to,
+            config,
+        );
+        if delta != 0 {
+            let Tree { table, anim, .. } = &mut self.phases.tree;
+            anim.update_anim_loop_counts(table, node, i64::from(delta));
+        }
         self.phases.hide_if_unlaid(node, channel);
         self.phases.tree.sync_anim_flags();
         true
@@ -5387,13 +6031,14 @@ impl Lease<'_> {
             return false;
         }
         let last_activity = self.phases.input.last_user_activity;
-        self.phases.tree.anim.table.register_ambient(
-            node,
-            channel,
-            phase_origin,
-            None,
-            last_activity,
-        );
+        let Tree { table, anim, .. } = &mut self.phases.tree;
+        let delta = anim
+            .table
+            .register_ambient(node, channel, phase_origin, None, last_activity);
+        if delta != 0 {
+            anim.update_anim_loop_counts(table, node, i64::from(delta));
+        }
+        anim.note_loop_dirty(node);
         self.phases.tree.sync_anim_flags();
         true
     }
@@ -5418,29 +6063,38 @@ impl Lease<'_> {
             return false;
         }
         let last_activity = self.phases.input.last_user_activity;
-        self.phases.tree.anim.table.register_ambient(
-            node,
-            channel,
-            phase_origin,
-            Some(spec),
-            last_activity,
-        );
+        let Tree { table, anim, .. } = &mut self.phases.tree;
+        let delta =
+            anim.table
+                .register_ambient(node, channel, phase_origin, Some(spec), last_activity);
+        if delta != 0 {
+            anim.update_anim_loop_counts(table, node, i64::from(delta));
+        }
+        anim.note_loop_dirty(node);
         self.phases.tree.sync_anim_flags();
         true
     }
 
     /// Cancel a single animation registration on `(node, channel)`.
     pub fn cancel_animation(&mut self, node: NodeId, channel: u16) -> bool {
-        let removed = self.phases.tree.anim.table.cancel(node, channel);
-        if removed {
-            self.phases.tree.sync_anim_flags();
+        let Some(was_ambient) = self.phases.tree.anim.table.cancel_tracked(node, channel) else {
+            return false;
+        };
+        if was_ambient {
+            let Tree { table, anim, .. } = &mut self.phases.tree;
+            anim.update_anim_loop_counts(table, node, -1);
         }
-        removed
+        self.phases.tree.sync_anim_flags();
+        true
     }
 
     /// Cancel every animation registration owned by `node`.
     pub fn cancel_node_animations(&mut self, node: NodeId) -> usize {
-        let removed = self.phases.tree.anim.table.unmount(node);
+        let (removed, ambient) = self.phases.tree.anim.table.unmount_tracked(node);
+        if ambient > 0 {
+            let Tree { table, anim, .. } = &mut self.phases.tree;
+            anim.update_anim_loop_counts(table, node, -i64::try_from(ambient).unwrap_or(0));
+        }
         if removed > 0 {
             self.phases.tree.sync_anim_flags();
         }
@@ -5594,6 +6248,8 @@ mod hit_tests;
 mod ime_tests;
 #[cfg(all(test, not(loom)))]
 mod layout_tests;
+#[cfg(all(test, not(loom)))]
+mod loop_tests;
 #[cfg(all(test, not(loom)))]
 mod memo_tests;
 #[cfg(all(test, not(loom)))]
