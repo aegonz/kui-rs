@@ -1,0 +1,37 @@
+[package]
+name = "kui-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's platform-free audio cue core, lock-free command ring, state machine and 32-voice mixer"
+license.workspace = true
+repository.workspace = true
+keywords = ["audio", "mixer", "lock-free", "kui"]
+categories = ["gui", "multimedia::audio"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Direct normal dependencies stay strictly `kui-types` and `kui-frame`
+# (MT-D5 §2.1, §5 AU-1c test 7).
+[dependencies]
+kui-frame.workspace = true
+kui-types.workspace = true
+
+# Only non-loom builds pull allocation counters and Criterion benchmarks so
+# `--cfg loom` stays minimal and fast.
+[target.'cfg(not(loom))'.dev-dependencies]
+criterion.workspace = true
+kui-counters.workspace = true
+kui-perf-schema.workspace = true
+
+# Loom models (`tests/loom_audio.rs`), compiled only with `RUSTFLAGS="--cfg loom"`.
+[target.'cfg(loom)'.dev-dependencies]
+loom = { version = "=0.7.2", features = ["checkpoint"] }
+
+# Audio core perfcheck rows: `audio/send`, `audio/mix_32v_128f`,
+# `audio/callback_empty`, `audio/drain_64`, `audio/callback_allocs`.
+[[bench]]
+name = "audio"
+harness = false

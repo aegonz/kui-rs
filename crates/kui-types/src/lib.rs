@@ -23,6 +23,7 @@ mod geometry;
 mod ime;
 mod key;
 mod menu;
+pub mod sound;
 mod srgb8;
 mod subpixel;
 mod text_edit;
@@ -40,6 +41,7 @@ pub use menu::{
     CheckedBar, Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, Modifiers,
     PASTE_CEILING, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar, check_bar,
 };
+pub use sound::{Clip, Sound, SoundBank, Source};
 pub use srgb8::srgb8_to_linear;
 pub use subpixel::{SUBPIXEL_BINS, subpixel_split};
 pub use text_edit::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};
