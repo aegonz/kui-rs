@@ -143,6 +143,129 @@ pub(crate) fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(crate) use neon::Fold;
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+pub(crate) use scalar::Fold;
+
+/// A run's footprint while its records are folded in: the union of their
+/// local boxes ([`union`]) and the largest of their pads, joined in record
+/// order, each record's after the running one, as [`RunFootprint::of`]
+/// joins them. The recorder's pushes fold through it.
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+mod scalar {
+    use super::union;
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Fold {
+        bounds: [f32; 4],
+        pad: f32,
+    }
+
+    impl Fold {
+        /// The first record's local box and pad.
+        #[inline]
+        pub(crate) const fn new(bounds: [f32; 4], pad: f32) -> Self {
+            Self { bounds, pad }
+        }
+
+        /// Join the next record's.
+        #[inline]
+        pub(crate) fn add(&mut self, bounds: [f32; 4], pad: f32) {
+            self.bounds = union(self.bounds, bounds);
+            self.pad = self.pad.max(pad);
+        }
+
+        /// The union and the largest pad.
+        #[inline]
+        pub(crate) const fn finish(self) -> ([f32; 4], f32) {
+            (self.bounds, self.pad)
+        }
+    }
+}
+
+/// [`scalar::Fold`] in NEON lane pairs: x0 y0 joined by `fminnm`, x1 y1 by
+/// `fmaxnm`, and the pad by `fmaxnm`, the instructions LLVM lowers
+/// `f32::min` and `f32::max` to on aarch64. That lowering first quiets each
+/// operand the compiler cannot prove quiet (`fminnm v, v, v`), and a
+/// running union or pad carried round a loop is one, so each join paid two
+/// instructions more. Every operand here is quiet: a local box comes out
+/// of `fminnm`, `fmaxnm`, an add or a subtract, a pad out of constants or
+/// an add (every [`super::Footprint`] kind is this crate's), and on quiet
+/// operands the instructions give the bits that lowering gives: a NaN
+/// loses to a number, two NaNs give the running one, and -0 is below +0.
+/// The tests check the two folds alike bit for bit, and the recorder's
+/// push of every kind against [`super::RunFootprint::of`] with signaling NaNs in
+/// its records (`delta::tests`).
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon {
+    use core::arch::aarch64::{
+        float32x2_t, vdup_n_f32, vget_lane_f32, vmaxnm_f32, vminnm_f32, vset_lane_f32,
+    };
+
+    // SAFETY (every block below): the intrinsics need NEON, and this module
+    // is built only for targets that have it (`target_feature = "neon"`).
+    // None of them reads or writes memory.
+
+    #[inline]
+    fn pair(a: f32, b: f32) -> float32x2_t {
+        // SAFETY: as above.
+        unsafe { vset_lane_f32::<1>(b, vdup_n_f32(a)) }
+    }
+
+    #[inline]
+    fn both(a: f32) -> float32x2_t {
+        // SAFETY: as above.
+        unsafe { vdup_n_f32(a) }
+    }
+
+    #[inline]
+    fn lanes(v: float32x2_t) -> [f32; 2] {
+        // SAFETY: as above.
+        unsafe { [vget_lane_f32::<0>(v), vget_lane_f32::<1>(v)] }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Fold {
+        /// x0, y0.
+        low: float32x2_t,
+        /// x1, y1.
+        high: float32x2_t,
+        /// The pad, in both lanes.
+        pad: float32x2_t,
+    }
+
+    impl Fold {
+        /// The first record's local box and pad.
+        #[inline]
+        pub(crate) fn new([x0, y0, x1, y1]: [f32; 4], pad: f32) -> Self {
+            Self {
+                low: pair(x0, y0),
+                high: pair(x1, y1),
+                pad: both(pad),
+            }
+        }
+
+        /// Join the next record's.
+        #[inline]
+        pub(crate) fn add(&mut self, [x0, y0, x1, y1]: [f32; 4], pad: f32) {
+            // SAFETY: as above.
+            unsafe {
+                self.low = vminnm_f32(self.low, pair(x0, y0));
+                self.high = vmaxnm_f32(self.high, pair(x1, y1));
+                self.pad = vmaxnm_f32(self.pad, both(pad));
+            }
+        }
+
+        /// The union and the largest pad.
+        #[inline]
+        pub(crate) fn finish(self) -> ([f32; 4], f32) {
+            let ([x0, y0], [x1, y1]) = (lanes(self.low), lanes(self.high));
+            ([x0, y0, x1, y1], lanes(self.pad)[0])
+        }
+    }
+}
+
 fn pixel_fixed(flags_word: u32) -> bool {
     flags_word & flags::PIXEL_FIXED != 0
 }
@@ -631,5 +754,99 @@ mod tests {
         assert_eq!(spark.local_bounds(), [27.0, 27.0, 73.0, 73.0]);
         assert_eq!(disc.device_pad(), AA_PAD_PX);
         assert_eq!(spark.device_pad(), AA_PAD_PX + 0.5);
+    }
+
+    /// The quiet values a fold sees, by their bits: zeros of both signs,
+    /// numbers, infinities, the smallest subnormal, and NaNs of both signs
+    /// with distinct payloads (two NaNs give the running one, so the
+    /// payloads tell the operands apart).
+    const QUIET: [u32; 16] = [
+        0x0000_0000,
+        0x8000_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x3fc0_0000,
+        0x4050_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7f7f_ffff,
+        0xff7f_ffff,
+        0x0000_0001,
+        0x0080_0000,
+        0x7fc0_0000,
+        0xffc0_0000,
+        0x7fc0_0123,
+        0xffc0_0456,
+    ];
+
+    /// [`Fold`] (NEON lane pairs on aarch64) folds every three quiet values
+    /// in every lane, the pad's included, to the bits the scalar fold (the
+    /// one every other target builds) gives.
+    #[test]
+    fn the_fold_joins_as_the_scalar_fold_does() {
+        let value = |at: usize| f32::from_bits(QUIET[at]);
+        let mut folds = 0;
+        for a in 0..QUIET.len() {
+            for b in 0..QUIET.len() {
+                for c in 0..QUIET.len() {
+                    let records = [
+                        ([a, b, c, a].map(value), value(a)),
+                        ([b, c, a, b].map(value), value(b)),
+                        ([c, a, b, c].map(value), value(c)),
+                    ];
+                    let mut fold = Fold::new(records[0].0, records[0].1);
+                    let mut scalar = scalar::Fold::new(records[0].0, records[0].1);
+                    for (bounds, pad) in &records[1..] {
+                        fold.add(*bounds, *pad);
+                        scalar.add(*bounds, *pad);
+                    }
+                    let bits =
+                        |(bounds, pad): ([f32; 4], f32)| (bounds.map(f32::to_bits), pad.to_bits());
+                    assert_eq!(bits(fold.finish()), bits(scalar.finish()), "{records:?}");
+                    folds += 1;
+                }
+            }
+        }
+        assert_eq!(folds, 4096);
+    }
+
+    /// The positive control: the scalar fold tells apart two NaNs joined in
+    /// either order, a NaN against a number, and -0 against +0. Only on
+    /// aarch64, where `f32::min` and `f32::max` lower to `fminnm` and
+    /// `fmaxnm`: Rust leaves a tie of +0 and -0, and which of two NaNs
+    /// comes back, to the target.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn the_scalar_fold_sees_the_order_and_the_sign() {
+        let fold = |first: u32, then: u32| {
+            let mut fold = scalar::Fold::new([f32::from_bits(first); 4], 1.0);
+            fold.add([f32::from_bits(then); 4], 1.0);
+            fold.finish().0.map(f32::to_bits)
+        };
+        assert_ne!(
+            fold(0x7fc0_0123, 0xffc0_0456),
+            fold(0xffc0_0456, 0x7fc0_0123)
+        );
+        assert_eq!(fold(0x7fc0_0123, 0x3f80_0000), [0x3f80_0000; 4]);
+        assert_eq!(
+            fold(0x0000_0000, 0x8000_0000),
+            [0x8000_0000, 0x8000_0000, 0x0000_0000, 0x0000_0000]
+        );
+    }
+
+    /// The control for the recorder's sweep with signaling NaNs
+    /// (`delta::tests`): a signaling NaN that reached the NEON fold as it
+    /// came would give other bits than the scalar fold, which quiets it
+    /// first, so the sweep would see it.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn a_signaling_nan_folded_raw_is_told_apart() {
+        let signaling = f32::from_bits(std::hint::black_box(0x7fa0_0000));
+        let mut fold = Fold::new([1.5; 4], 1.0);
+        let mut scalar = scalar::Fold::new([1.5; 4], 1.0);
+        fold.add([signaling; 4], signaling);
+        scalar.add([signaling; 4], signaling);
+        let bits = |(bounds, pad): ([f32; 4], f32)| (bounds.map(f32::to_bits), pad.to_bits());
+        assert_ne!(bits(fold.finish()), bits(scalar.finish()));
     }
 }

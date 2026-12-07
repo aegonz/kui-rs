@@ -10,7 +10,7 @@
 
 use crate::arena::AlignedArena;
 use crate::color::PaletteEntry;
-use crate::footprint::{AA_PAD_PX, Footprint, GivenBounds, RunFootprint, union};
+use crate::footprint::{AA_PAD_PX, Fold, Footprint, GivenBounds, RunFootprint, union};
 use crate::handles::{GLYPH_SLOTS, PropId, RowIndex, SegmentId, SlotRef};
 use crate::record::{KindId, Record};
 use crate::row::RowLocal;
@@ -1295,17 +1295,17 @@ impl SegmentRecorder<'_> {
         let mut start = 0;
         while start < records.len() {
             let row = records[start].row();
-            let mut bounds = records[start].local_bounds();
-            let mut pad = records[start].device_pad();
-            let mut flags = records[start].run_flags(bounds);
+            let first = records[start].local_bounds();
+            let mut fold = Fold::new(first, records[start].device_pad());
+            let mut flags = records[start].run_flags(first);
             let mut end = start + 1;
             while end < records.len() && records[end].row() == row {
                 let local = records[end].local_bounds();
-                bounds = union(bounds, local);
-                pad = pad.max(records[end].device_pad());
+                fold.add(local, records[end].device_pad());
                 flags &= records[end].run_flags(local);
                 end += 1;
             }
+            let (bounds, pad) = fold.finish();
             self.add_run(Run {
                 bounds,
                 offset: offset + (start * R::SIZE) as u32,
@@ -2316,6 +2316,106 @@ mod tests {
         let (cases, planted_apart) = check(&lines, [lead(row), lead(other)]);
         assert_eq!(cases, 3 * (4 * lines.len() - 6));
         assert!(planted_apart > 0, "the planted footprint is told apart");
+    }
+
+    /// The recorder's push (the NEON fold on aarch64) gives the footprint
+    /// [`RunFootprint::of`] (the scalar fold) gives, bit for bit, for runs
+    /// of two and three records of every kind with a footprint, whose
+    /// records carry a signaling NaN, a quiet NaN or -0 in one geometry
+    /// word or in all of them, with no flag and with each flag bit. The
+    /// NEON fold takes its operands as they come, so this pins that every
+    /// local box and pad reaches it quiet; its control is
+    /// `footprint::tests::a_signaling_nan_folded_raw_is_told_apart`.
+    #[test]
+    fn a_push_folds_nans_as_the_scalar_footprint_does() {
+        use crate::{EffectRec, EmitterRec, ImageRec, SpriteRec};
+        const ODD: [u32; 6] = [
+            0x7fa0_0000,
+            0xffa0_0000,
+            0x7f80_0001,
+            0x7fc0_0000,
+            0xffc0_0123,
+            0x8000_0000,
+        ];
+        type Foot = ([u32; 4], u32, u8);
+        /// Every geometry word `fill`, or `odd` where `at` says; then the
+        /// row (1) and `flags`, a record's last two words.
+        fn make<R: Footprint>(fill: u32, odd: u32, at: impl Fn(usize) -> bool, flags: u32) -> R {
+            let mut record = R::zeroed();
+            let words: &mut [u32] = bytemuck::cast_slice_mut(bytemuck::bytes_of_mut(&mut record));
+            let geometry = words.len() - 2;
+            for (index, word) in words[..geometry].iter_mut().enumerate() {
+                *word = if at(index) { odd } else { fill };
+            }
+            words[geometry] = 1;
+            words[geometry + 1] = flags;
+            assert_eq!(record.row(), 1, "a record's row is its last word but one");
+            record
+        }
+        fn check<R: Footprint + std::fmt::Debug>(delta: &mut FrameDelta) -> usize {
+            let geometry = size_of::<R>() / 4 - 2;
+            let mut cases = 0;
+            for flags in std::iter::once(0).chain((0..32).map(|bit| 1 << bit)) {
+                for fill in [0x3fc0_0000, 0xc0a0_0000] {
+                    let plain: R = make(fill ^ 0x0010_0000, 0, |_| false, flags);
+                    for at in (0..geometry).map(Some).chain([None]) {
+                        for odd in ODD {
+                            let odd: R =
+                                make(fill, odd, |index| at.is_none_or(|at| at == index), flags);
+                            for records in [
+                                &[odd, plain][..],
+                                &[plain, odd],
+                                &[odd, odd, plain],
+                                &[plain, odd, odd],
+                                &[odd, plain, odd],
+                            ] {
+                                let want: Option<Foot> = RunFootprint::of(records).map(|foot| {
+                                    (
+                                        foot.bounds.map(f32::to_bits),
+                                        foot.pad.to_bits(),
+                                        foot.flags,
+                                    )
+                                });
+                                assert!(want.is_some(), "the records share a row");
+                                delta.reset();
+                                let mut segment = delta.begin_segment(header(1, 1, 0));
+                                segment.push(records);
+                                segment.finish();
+                                let got: Vec<Foot> = delta
+                                    .runs()
+                                    .iter()
+                                    .map(|run| {
+                                        (run.bounds.map(f32::to_bits), run.pad.to_bits(), run.flags)
+                                    })
+                                    .collect();
+                                assert_eq!(got, Vec::from_iter(want), "{records:?}");
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            cases
+        }
+        let mut delta = FrameDelta::new();
+        let cases = check::<QuadRec>(&mut delta)
+            + check::<LineRec>(&mut delta)
+            + check::<SpriteRec>(&mut delta)
+            + check::<ImageRec>(&mut delta)
+            + check::<EffectRec>(&mut delta)
+            + check::<EmitterRec>(&mut delta);
+        let words = [
+            QuadRec::SIZE,
+            LineRec::SIZE,
+            SpriteRec::SIZE,
+            ImageRec::SIZE,
+            EffectRec::SIZE,
+            EmitterRec::SIZE,
+        ]
+        .map(|size| size / 4 - 1)
+        .iter()
+        .sum::<usize>();
+        assert_eq!(cases, 33 * 2 * words * ODD.len() * 5);
     }
 
     #[test]
