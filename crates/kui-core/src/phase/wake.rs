@@ -351,7 +351,7 @@ impl Wakes {
         self.nodes.push(node);
         self.at.push(NONE);
         self.live.push(NONE);
-        if self.live.len() & 63 == 0 {
+        if self.live.len().is_multiple_of(64) {
             let block = &self.live[self.live.len() - 64..];
             let min = block.iter().fold(NONE, |min, &live| min.min(live));
             self.block_earliest.push(min);
@@ -1361,6 +1361,266 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RandomWakeTotals {
+        blocks_possible: u64,
+        blocks_scanned: u64,
+        fires: u64,
+        marked: u64,
+        crossed_64: bool,
+        crossed_128: bool,
+    }
+
+    struct RandomWakeSim {
+        seed: u64,
+        rng: Rng,
+        wakes: Wakes,
+        /// Reference table mirroring `(node, at, in_view)` in exact slot order.
+        model: Vec<(NodeId, i64, bool)>,
+        next_id: u32,
+    }
+
+    impl RandomWakeSim {
+        fn new(seed: u64) -> Self {
+            let mut sim = Self {
+                seed,
+                rng: Rng::new(seed),
+                wakes: Wakes::new(256),
+                model: Vec::new(),
+                next_id: 1,
+            };
+            // Start with ~140 entries across 2 whole blocks + tail.
+            sim.add_entries(140);
+            sim
+        }
+
+        fn add_entries(&mut self, count: usize) {
+            for _ in 0..count {
+                let id = node(self.next_id);
+                self.next_id += 1;
+                self.wakes.add(id);
+                let slot = self.model.len() as u32;
+                let ask = self.rng.wake_time();
+                let in_view = self.rng.range(4) != 0;
+                if ask != NONE {
+                    put(&mut self.wakes, slot, ask, in_view);
+                }
+                self.model.push((id, ask, in_view));
+            }
+        }
+
+        fn step_recull(&mut self, step: usize) {
+            let due = self.rng.range(2) == 0;
+            let sample = (self.rng.range(60) as i64) * 100;
+            let mut new_views = Vec::with_capacity(self.model.len());
+            for &(_, _, old_view) in &self.model {
+                let v = if self.rng.range(4) == 0 {
+                    !old_view
+                } else {
+                    old_view
+                };
+                new_views.push(v);
+            }
+            let mut marked = Vec::new();
+            self.wakes.recull(step as u64, due, sample, |n, mark| {
+                let slot = self.model.iter().position(|e| e.0 == n).expect("in model");
+                if mark {
+                    marked.push(slot);
+                    true
+                } else {
+                    new_views[slot]
+                }
+            });
+            let mut expected_marked = Vec::new();
+            for (i, entry) in self.model.iter_mut().enumerate() {
+                if entry.1 == NONE {
+                    continue;
+                }
+                let was_in = entry.2;
+                let now_in = new_views[i];
+                entry.2 = now_in;
+                if !was_in && now_in && due && entry.1 <= sample {
+                    expected_marked.push(i);
+                }
+            }
+            assert_eq!(
+                marked, expected_marked,
+                "seed={:#x} step={step}: recull marked mismatch",
+                self.seed
+            );
+            for slot in marked {
+                let next_ask = self.rng.wake_time();
+                let turn = self.wakes.store(slot as u32, next_ask);
+                assert!(turn <= 0);
+                self.model[slot].1 = next_ask;
+            }
+            self.wakes.settle();
+        }
+
+        fn step_fire(&mut self, step: usize, totals: &mut RandomWakeTotals) {
+            let sample = match self.rng.range(4) {
+                0 => (self.rng.range(5) as i64) * 10,
+                1 => (self.rng.range(40) as i64) * 10,
+                2 => 1_000 + (self.rng.range(30) as i64) * 100,
+                _ => 50_000,
+            };
+            let before_blocks = self.wakes.blocks_scanned;
+            let mut marked = Vec::new();
+            self.wakes.fire(sample, |n| marked.push(n));
+            totals.fires += 1;
+            totals.blocks_possible += (self.model.len() / 64) as u64;
+            totals.blocks_scanned += self.wakes.blocks_scanned - before_blocks;
+
+            let mut expected_marked = Vec::new();
+            let mut expected_rest = NONE;
+            for &(id, at, in_view) in &self.model {
+                let live = if at != NONE && in_view { at } else { NONE };
+                if live <= sample {
+                    expected_marked.push(id);
+                } else {
+                    expected_rest = expected_rest.min(live);
+                }
+            }
+            assert_eq!(
+                marked, expected_marked,
+                "seed={:#x} step={step} sample={sample}: fire order/set mismatch",
+                self.seed
+            );
+            assert_eq!(
+                self.wakes.earliest, expected_rest,
+                "seed={:#x} step={step} sample={sample}: post-fire rest mismatch",
+                self.seed
+            );
+            totals.marked += marked.len() as u64;
+
+            for id in marked {
+                let slot = self.wakes.slot(id) as usize;
+                let next_ask = if self.rng.range(3) == 0 {
+                    self.model[slot].1 // restate
+                } else {
+                    self.rng.wake_time()
+                };
+                let turn = self.wakes.store(slot as u32, next_ask);
+                assert!(turn <= 0);
+                self.model[slot].1 = next_ask;
+            }
+            self.wakes.settle();
+        }
+
+        fn step_op(&mut self, step: usize, totals: &mut RandomWakeTotals) {
+            match self.rng.range(10) {
+                0 if self.model.len() < 210 => {
+                    let count = 1 + self.rng.range(8);
+                    self.add_entries(count);
+                }
+                1 if !self.model.is_empty() => {
+                    let count = (1 + self.rng.range(8)).min(self.model.len());
+                    for _ in 0..count {
+                        let idx = self.rng.range(self.model.len());
+                        let (id, _, _) = self.model.swap_remove(idx);
+                        self.wakes.remove(id);
+                    }
+                }
+                2..=3 if !self.model.is_empty() => {
+                    let idx = self.rng.range(self.model.len());
+                    let old = self.model[idx].1;
+                    let ask = if self.rng.range(4) == 0 {
+                        old
+                    } else {
+                        self.rng.wake_time()
+                    };
+                    let in_view = self.rng.range(3) != 0;
+                    let turn = self.wakes.store(idx as u32, ask);
+                    if turn > 0 {
+                        self.wakes.cull_pending(idx as u32, in_view);
+                        self.model[idx].2 = in_view;
+                    }
+                    self.model[idx].1 = ask;
+                }
+                4 if !self.model.is_empty() => {
+                    let idx = self.rng.range(self.model.len());
+                    if self.model[idx].1 != NONE {
+                        let in_view = self.rng.range(2) == 0;
+                        self.wakes.retest(idx as u32, in_view);
+                        self.model[idx].2 = in_view;
+                    }
+                }
+                5 => self.step_recull(step),
+                6 if !self.model.is_empty() => {
+                    let idx = self.rng.range(self.model.len());
+                    if self.model[idx].1 != NONE {
+                        let in_view = self.rng.range(2) == 0;
+                        let sample = (self.rng.range(60) as i64) * 100;
+                        let owed = self.wakes.retest_owing(idx as u32, in_view, Some(sample));
+                        let expected_owed =
+                            !self.model[idx].2 && in_view && self.model[idx].1 <= sample;
+                        assert_eq!(
+                            owed, expected_owed,
+                            "seed={:#x} step={step}: retest_owing mismatch",
+                            self.seed
+                        );
+                        self.model[idx].2 = in_view;
+                        if owed {
+                            self.wakes.take_back(idx as u32);
+                            let next_ask = self.rng.wake_time();
+                            let turn = self.wakes.store(idx as u32, next_ask);
+                            assert!(turn <= 0);
+                            self.model[idx].1 = next_ask;
+                        }
+                        self.wakes.settle();
+                    }
+                }
+                _ => self.step_fire(step, totals),
+            }
+        }
+
+        fn check_invariants(&mut self, step: usize) {
+            self.wakes.debug_assert_blocks();
+            let ref_pending = self.model.iter().filter(|e| e.1 != NONE).count() as u32;
+            assert_eq!(
+                self.wakes.pending, ref_pending,
+                "seed={:#x} step={step}: pending mismatch",
+                self.seed
+            );
+            let ref_earliest = self
+                .model
+                .iter()
+                .map(|&(_, at, in_view)| if at != NONE && in_view { at } else { NONE })
+                .fold(NONE, i64::min);
+            assert_eq!(
+                self.wakes.earliest(),
+                ref_earliest,
+                "seed={:#x} step={step}: earliest() mismatch",
+                self.seed
+            );
+            if step.is_multiple_of(10) {
+                self.wakes.settle();
+                assert_eq!(
+                    self.wakes.earliest, ref_earliest,
+                    "seed={:#x} step={step}: settled earliest mismatch",
+                    self.seed
+                );
+                let probe = (self.rng.range(40) as i64) * 50;
+                let within = 1_000;
+                let by = probe.saturating_add(within);
+                let ref_due: Vec<NodeId> = self
+                    .model
+                    .iter()
+                    .filter_map(|&(id, at, in_view)| {
+                        let live = if at != NONE && in_view { at } else { NONE };
+                        (live != NONE && live <= by).then_some(id)
+                    })
+                    .collect();
+                assert_eq!(
+                    self.wakes.due_nodes(probe, within),
+                    ref_due,
+                    "seed={:#x} step={step}: due_nodes mismatch",
+                    self.seed
+                );
+            }
+        }
+    }
+
     /// F-636: seeded random differential test comparing `Wakes` (block-skip
     /// fire scan and block-accelerated resettle) against a brute-force linear
     /// reference across random adds, removes, stores, restates, retests,
@@ -1377,268 +1637,37 @@ mod tests {
             0x6330_0007,
             0x6330_0008,
         ];
-        let mut total_blocks_possible = 0u64;
-        let mut total_blocks_scanned = 0u64;
-        let mut total_fires = 0u64;
-        let mut total_marked = 0u64;
-        let mut crossed_64 = false;
-        let mut crossed_128 = false;
+        let mut totals = RandomWakeTotals::default();
 
         for seed in SEEDS {
-            let mut rng = Rng::new(seed);
-            let mut wakes = Wakes::new(256);
-            // Reference table mirroring `(node, at, in_view)` in exact slot order.
-            let mut model: Vec<(NodeId, i64, bool)> = Vec::new();
-            let mut next_id = 1u32;
-
-            // Start with ~140 entries across 2 whole blocks + tail.
-            for _ in 0..140 {
-                let id = node(next_id);
-                next_id += 1;
-                wakes.add(id);
-                let ask = rng.wake_time();
-                let in_view = rng.range(4) != 0;
-                let slot = (model.len()) as u32;
-                if ask != NONE {
-                    put(&mut wakes, slot, ask, in_view);
-                }
-                model.push((id, ask, in_view));
-            }
-            let mut prev_len = model.len();
-
+            let mut sim = RandomWakeSim::new(seed);
+            let mut prev_len = sim.model.len();
             for step in 0..500usize {
-                match rng.range(10) {
-                    // Add 1..=8 entries (crosses 64/128/192 boundaries).
-                    0 if model.len() < 210 => {
-                        let count = 1 + rng.range(8);
-                        for _ in 0..count {
-                            let id = node(next_id);
-                            next_id += 1;
-                            wakes.add(id);
-                            let slot = model.len() as u32;
-                            let ask = rng.wake_time();
-                            let in_view = rng.range(4) != 0;
-                            if ask != NONE {
-                                put(&mut wakes, slot, ask, in_view);
-                            }
-                            model.push((id, ask, in_view));
-                        }
-                    }
-                    // Remove 1..=8 entries (swap-remove across block boundaries).
-                    1 if !model.is_empty() => {
-                        let count = (1 + rng.range(8)).min(model.len());
-                        for _ in 0..count {
-                            let idx = rng.range(model.len());
-                            let (id, _, _) = model.swap_remove(idx);
-                            wakes.remove(id);
-                        }
-                    }
-                    // Store (new ask, raise, lower, restate, or clear).
-                    2..=3 if !model.is_empty() => {
-                        let idx = rng.range(model.len());
-                        let old = model[idx].1;
-                        let ask = if rng.range(4) == 0 {
-                            old
-                        } else {
-                            rng.wake_time()
-                        };
-                        let in_view = rng.range(3) != 0;
-                        let turn = wakes.store(idx as u32, ask);
-                        if turn > 0 {
-                            wakes.cull_pending(idx as u32, in_view);
-                            model[idx].2 = in_view;
-                        }
-                        model[idx].1 = ask;
-                    }
-                    // Retest a pending entry's visibility.
-                    4 if !model.is_empty() => {
-                        let idx = rng.range(model.len());
-                        if model[idx].1 != NONE {
-                            let in_view = rng.range(2) == 0;
-                            wakes.retest(idx as u32, in_view);
-                            model[idx].2 = in_view;
-                        }
-                    }
-                    // Whole recull (sampled or unsampled), storing any due-marked entries.
-                    5 => {
-                        let due = rng.range(2) == 0;
-                        let sample = (rng.range(60) as i64) * 100;
-                        let mut new_views = Vec::with_capacity(model.len());
-                        for &(_, _, old_view) in &model {
-                            let v = if rng.range(4) == 0 {
-                                !old_view
-                            } else {
-                                old_view
-                            };
-                            new_views.push(v);
-                        }
-                        let mut marked = Vec::new();
-                        wakes.recull(step as u64, due, sample, |n, mark| {
-                            let slot = model.iter().position(|e| e.0 == n).expect("in model");
-                            if mark {
-                                marked.push(slot);
-                                true
-                            } else {
-                                new_views[slot]
-                            }
-                        });
-                        let mut expected_marked = Vec::new();
-                        for (i, entry) in model.iter_mut().enumerate() {
-                            if entry.1 == NONE {
-                                continue;
-                            }
-                            let was_in = entry.2;
-                            let now_in = new_views[i];
-                            entry.2 = now_in;
-                            if !was_in && now_in && due && entry.1 <= sample {
-                                expected_marked.push(i);
-                            }
-                        }
-                        assert_eq!(
-                            marked, expected_marked,
-                            "seed={seed:#x} step={step}: recull marked mismatch"
-                        );
-                        // Simulate post-Props Paint storing each marked node's next wake.
-                        for slot in marked {
-                            let next_ask = rng.wake_time();
-                            let turn = wakes.store(slot as u32, next_ask);
-                            assert!(turn <= 0);
-                            model[slot].1 = next_ask;
-                        }
-                        wakes.settle();
-                    }
-                    // Scroll retest_owing + take_back for a pending entry.
-                    6 if !model.is_empty() => {
-                        let idx = rng.range(model.len());
-                        if model[idx].1 != NONE {
-                            let in_view = rng.range(2) == 0;
-                            let sample = (rng.range(60) as i64) * 100;
-                            let owed = wakes.retest_owing(idx as u32, in_view, Some(sample));
-                            let expected_owed = !model[idx].2 && in_view && model[idx].1 <= sample;
-                            assert_eq!(
-                                owed, expected_owed,
-                                "seed={seed:#x} step={step}: retest_owing mismatch"
-                            );
-                            model[idx].2 = in_view;
-                            if owed {
-                                wakes.take_back(idx as u32);
-                                // Simulate post-Props Paint storing next wake.
-                                let next_ask = rng.wake_time();
-                                let turn = wakes.store(idx as u32, next_ask);
-                                assert!(turn <= 0);
-                                model[idx].1 = next_ask;
-                            }
-                            wakes.settle();
-                        }
-                    }
-                    // Fire at a sample (then simulate Paint storing every fired node).
-                    _ => {
-                        let sample = match rng.range(4) {
-                            0 => (rng.range(5) as i64) * 10,
-                            1 => (rng.range(40) as i64) * 10,
-                            2 => 1_000 + (rng.range(30) as i64) * 100,
-                            _ => 50_000,
-                        };
-                        let before_blocks = wakes.blocks_scanned;
-                        let mut marked = Vec::new();
-                        wakes.fire(sample, |n| marked.push(n));
-                        total_fires += 1;
-                        total_blocks_possible += (model.len() / 64) as u64;
-                        total_blocks_scanned += wakes.blocks_scanned - before_blocks;
-
-                        let mut expected_marked = Vec::new();
-                        let mut expected_rest = NONE;
-                        for &(id, at, in_view) in &model {
-                            let live = if at != NONE && in_view { at } else { NONE };
-                            if live <= sample {
-                                expected_marked.push(id);
-                            } else {
-                                expected_rest = expected_rest.min(live);
-                            }
-                        }
-                        assert_eq!(
-                            marked, expected_marked,
-                            "seed={seed:#x} step={step} sample={sample}: fire order/set mismatch"
-                        );
-                        assert_eq!(
-                            wakes.earliest, expected_rest,
-                            "seed={seed:#x} step={step} sample={sample}: post-fire rest mismatch"
-                        );
-                        total_marked += marked.len() as u64;
-
-                        // Simulate Paint storing the next wake of each marked node.
-                        for id in marked {
-                            let slot = wakes.slot(id) as usize;
-                            let next_ask = if rng.range(3) == 0 {
-                                model[slot].1 // restate
-                            } else {
-                                rng.wake_time()
-                            };
-                            let turn = wakes.store(slot as u32, next_ask);
-                            assert!(turn <= 0);
-                            model[slot].1 = next_ask;
-                        }
-                        wakes.settle();
-                    }
+                sim.step_op(step, &mut totals);
+                let len = sim.model.len();
+                if (prev_len < 64 && len >= 64) || (prev_len >= 64 && len < 64) {
+                    totals.crossed_64 = true;
                 }
-
-                if (prev_len < 64 && model.len() >= 64) || (prev_len >= 64 && model.len() < 64) {
-                    crossed_64 = true;
+                if (prev_len < 128 && len >= 128) || (prev_len >= 128 && len < 128) {
+                    totals.crossed_128 = true;
                 }
-                if (prev_len < 128 && model.len() >= 128) || (prev_len >= 128 && model.len() < 128)
-                {
-                    crossed_128 = true;
-                }
-                prev_len = model.len();
-
-                // Verify every invariant against the brute-force model after every step.
-                wakes.debug_assert_blocks();
-                let ref_pending = model.iter().filter(|e| e.1 != NONE).count() as u32;
-                assert_eq!(
-                    wakes.pending, ref_pending,
-                    "seed={seed:#x} step={step}: pending mismatch"
-                );
-                let ref_earliest = model
-                    .iter()
-                    .map(|&(_, at, in_view)| if at != NONE && in_view { at } else { NONE })
-                    .fold(NONE, i64::min);
-                assert_eq!(
-                    wakes.earliest(),
-                    ref_earliest,
-                    "seed={seed:#x} step={step}: earliest() mismatch"
-                );
-                if step % 10 == 0 {
-                    wakes.settle();
-                    assert_eq!(
-                        wakes.earliest, ref_earliest,
-                        "seed={seed:#x} step={step}: settled earliest mismatch"
-                    );
-                    let probe = (rng.range(40) as i64) * 50;
-                    let within = 1_000;
-                    let by = probe.saturating_add(within);
-                    let ref_due: Vec<NodeId> = model
-                        .iter()
-                        .filter_map(|&(id, at, in_view)| {
-                            let live = if at != NONE && in_view { at } else { NONE };
-                            (live != NONE && live <= by).then_some(id)
-                        })
-                        .collect();
-                    assert_eq!(
-                        wakes.due_nodes(probe, within),
-                        ref_due,
-                        "seed={seed:#x} step={step}: due_nodes mismatch"
-                    );
-                }
+                prev_len = len;
+                sim.check_invariants(step);
             }
         }
 
         // Positive controls: block-skip actually skipped blocks and boundaries were crossed.
-        assert!(total_fires > 200, "fires ran: {total_fires}");
-        assert!(total_marked > 200, "wakes fired: {total_marked}");
+        assert!(totals.fires > 200, "fires ran: {}", totals.fires);
+        assert!(totals.marked > 200, "wakes fired: {}", totals.marked);
         assert!(
-            total_blocks_scanned < total_blocks_possible,
-            "block skip spared scans: scanned={total_blocks_scanned} possible={total_blocks_possible}"
+            totals.blocks_scanned < totals.blocks_possible,
+            "block skip spared scans: scanned={} possible={}",
+            totals.blocks_scanned,
+            totals.blocks_possible
         );
-        assert!(crossed_64 || crossed_128, "table crossed block boundaries");
+        assert!(
+            totals.crossed_64 || totals.crossed_128,
+            "table crossed block boundaries"
+        );
     }
 }
