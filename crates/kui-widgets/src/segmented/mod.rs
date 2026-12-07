@@ -43,6 +43,7 @@ use kui_core::phase::StateCx;
 use crate::feel::Position;
 
 pub use group::{GroupSegmentBody, Seg, Segmented, SegmentedBody};
+pub(crate) use hint::zeros_num;
 pub use hint::{Hint, HintBody};
 pub use sources::{
     BoolSource, CopyCell, CountSource, CustomSeg, HintList, IndexSource, MaskSource, OnSelect,

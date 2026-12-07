@@ -104,6 +104,7 @@ pub mod feel;
 mod field;
 pub mod fx;
 mod key;
+mod keymap;
 mod label;
 mod look;
 #[cfg(feature = "metrics")]
@@ -144,6 +145,11 @@ pub(crate) mod kinds {
     pub(crate) const SEGMENTED_FOCUS: NodeKind = NodeKind::new(13);
     pub(crate) const SEGMENTED_ITEM: NodeKind = NodeKind::new(14);
     pub(crate) const HINT: NodeKind = NodeKind::new(15);
+    // Kinds 16..=26 are reserved for MT-20..MT-23 controls.
+    pub(crate) const KEYMAP: NodeKind = NodeKind::new(27);
+    pub(crate) const KEYMAP_ROW: NodeKind = NodeKind::new(28);
+    pub(crate) const LEGEND: NodeKind = NodeKind::new(29);
+    pub(crate) const LEGEND_ITEM: NodeKind = NodeKind::new(30);
 }
 
 /// Finite positive length, or `0.0`.
@@ -175,6 +181,11 @@ pub use fx::{
 };
 #[doc(hidden)]
 pub use key::key_at;
+pub use keymap::{
+    IntoKeycap, KEYCAP_CAP, Keymap, KeymapBody, KeymapLabelCell, KeymapLabelSource,
+    KeymapLabelValue, KeymapRow, KeymapState, KeymapStateCell, KeymapStateSource, KeymapStatus,
+    Legend, LegendBody, MAX_KEYMAP_ROWS, ModText, ModifiersSource,
+};
 pub use kui_core::anim::MotionMode;
 pub use label::{DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelSlot, LabelValue};
 #[doc(hidden)]
