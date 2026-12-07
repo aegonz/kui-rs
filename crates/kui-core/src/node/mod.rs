@@ -242,13 +242,19 @@ impl NodeFlags {
     /// publish of the text client's snapshot, whose owner it changes
     /// ([`kui_types::ImeSnapshot::mode`]).
     pub const TEXT_INPUT: Self = Self(1 << 10);
+    /// The node accepts typed text entry (such as a text or numeric field
+    /// while enabled and editable). Dynamic (not in [`Self::AT_MOUNT`]):
+    /// widgets set it while editable and clear it when disabled so key
+    /// routers can tell whether the focused node types plain keys without
+    /// enabling the host's IME text system ([`Self::TEXT_INPUT`]).
+    pub const TEXT_ENTRY: Self = Self(1 << 11);
     /// The node may ask, from its Paint, to paint again at a later frame
     /// time ([`crate::phase::PaintCx::repaint_at`]): its wake entry is
     /// reserved at mount, so an ask never allocates. Fixed at mount. Paint
     /// runs only on a segment node, so it needs a segment
     /// ([`MountSpec::segment`]): a debug build stops without one, and an
     /// ask from a node mounted without it stops a debug build (a release
-    /// build drops and counts it). Bits 11 to 13 are reserved for the input
+    /// build drops and counts it). Bits 12 and 13 are reserved for the input
     /// flags.
     pub const WAKES: Self = Self(1 << 14);
     /// The node reads wall time from its Paint
