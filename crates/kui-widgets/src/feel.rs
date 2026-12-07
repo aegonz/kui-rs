@@ -969,6 +969,13 @@ impl Feel {
         true
     }
 
+    /// Every recipe row in `(Part, Finish)` table order.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn recipe_rows(&self) -> &[[&'static Recipe; FINISHES]; PARTS] {
+        &self.recipes
+    }
+
     /// Scrollbar geometry metrics for this feel.
     #[must_use]
     pub const fn scroll_metrics(&self) -> ScrollMetrics {
@@ -1373,10 +1380,68 @@ impl<'r> PartDraw<'r> {
 /// part is drawn after every layer, so the face does not hide it. Two inner
 /// shadows in a row of which the second [mirrors](Shade::mirrors) the first
 /// draw as one record (a mirrored pair).
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token {
-    let st = part.recipe.look(part.state);
-    let (mut under, over) = match part.ring {
+    if matches!(part.at, Position::Only) {
+        paint_part_only(cx, look, part.recipe, part.state, part.rect, part.ring)
+    } else {
+        paint_part_run(cx, look, part)
+    }
+}
+
+#[inline]
+fn paint_part_only(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    state: State,
+    rect: [f32; 4],
+    ring: Option<&Recipe>,
+) -> Token {
+    paint_part_core::<false>(
+        cx,
+        look,
+        recipe,
+        state,
+        rect,
+        ring,
+        &recipe.radius,
+        Position::Only,
+        Axis::Row,
+    )
+}
+
+#[inline]
+fn paint_part_run(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token {
+    paint_part_core::<true>(
+        cx,
+        look,
+        part.recipe,
+        part.state,
+        part.rect,
+        part.ring,
+        &part.radii,
+        part.at,
+        part.axis,
+    )
+}
+
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+fn paint_part_core<const POSITIONED: bool>(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    state: State,
+    rect: [f32; 4],
+    ring: Option<&Recipe>,
+    radii: &Corners,
+    at: Position,
+    axis: Axis,
+) -> Token {
+    let st = recipe.look(state);
+    let (mut under, over) = match ring {
         Some(ring) if outside(ring) => (Some(ring), None),
         ring => (None, ring),
     };
@@ -1388,18 +1453,20 @@ pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token
             && matches!(*layer, Layer::Face(_))
         {
             under = None;
-            paint_ring(cx, look, ring, part.rect, part.radii.radii());
+            paint_ring(cx, look, ring, rect, radii.radii());
         }
         if let Some((shade, mirror)) = mirrored_pair(layers, idx) {
-            inner_pair(cx, look, &part, st.border, shade, mirror);
+            inner_pair_at::<POSITIONED>(
+                cx, look, recipe, rect, radii, at, axis, st.border, shade, mirror,
+            );
             idx += 2;
             continue;
         }
-        paint_one_layer(cx, look, &part, st, layer);
+        paint_one_layer_at::<POSITIONED>(cx, look, recipe, rect, radii, at, axis, st, layer);
         idx += 1;
     }
     if let Some(ring) = under.or(over) {
-        paint_ring(cx, look, ring, part.rect, part.radii.radii());
+        paint_ring(cx, look, ring, rect, radii.radii());
     }
     st.ink
 }
@@ -1494,6 +1561,38 @@ fn paint_face(
     }
 }
 
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+fn paint_one_layer_at<const POSITIONED: bool>(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    rect: [f32; 4],
+    radii: &Corners,
+    at: Position,
+    axis: Axis,
+    st: &StateLook,
+    layer: &Layer,
+) {
+    match *layer {
+        Layer::Outer(shade) => cx.outer_shadow(rect, radii.packed(), shade.shadow(look)),
+        Layer::Face(fill) => {
+            paint_face(cx, look, recipe, st, rect, radii.packed(), fill);
+        }
+        Layer::Inner(shade) => {
+            inner_at::<POSITIONED>(cx, look, recipe, rect, radii, at, axis, st.border, shade);
+        }
+        Layer::Ring { grow, width, token } => {
+            ring_at(cx, look, rect, radii.radii(), grow, width, token);
+        }
+        Layer::Seam { token } => {
+            if POSITIONED {
+                seam_at(cx, look, recipe, rect, at, axis, token);
+            }
+        }
+    }
+}
+
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn paint_one_layer(
@@ -1503,58 +1602,92 @@ fn paint_one_layer(
     st: &StateLook,
     layer: &Layer,
 ) {
-    match *layer {
-        Layer::Outer(shade) => cx.outer_shadow(part.rect, part.radii.packed(), shade.shadow(look)),
-        Layer::Face(fill) => {
-            paint_face(
-                cx,
-                look,
-                part.recipe,
-                st,
-                part.rect,
-                part.radii.packed(),
-                fill,
-            );
-        }
-        Layer::Inner(shade) => inner(cx, look, part, st.border, shade),
-        Layer::Ring { grow, width, token } => {
-            ring_at(cx, look, part.rect, part.radii.radii(), grow, width, token);
-        }
-        Layer::Seam { token } => seam(cx, look, part, token),
-    }
+    paint_one_layer_at::<true>(
+        cx,
+        look,
+        part.recipe,
+        part.rect,
+        &part.radii,
+        part.at,
+        part.axis,
+        st,
+        layer,
+    );
 }
 
 /// Draw the trailing seam at `First` and `Middle` only: one snapped, square
 /// quad `seam_w` wide inside the trailing edge (right in a `Row`, bottom in a
 /// `Column`).
 #[inline]
-fn seam(cx: &mut PaintCx<'_>, look: Look, part: &PartDraw<'_>, token: Token) {
-    if !matches!(part.at, Position::First | Position::Middle) || part.recipe.seam_w <= 0.0 {
+fn seam_at(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    rect: [f32; 4],
+    at: Position,
+    axis: Axis,
+    token: Token,
+) {
+    if !matches!(at, Position::First | Position::Middle) || recipe.seam_w <= 0.0 {
         return;
     }
-    let [x0, y0, x1, y1] = part.rect;
-    let w = part.recipe.seam_w;
-    let rect = match part.axis {
+    let [x0, y0, x1, y1] = rect;
+    let w = recipe.seam_w;
+    let sr = match axis {
         Axis::Row => [(x1 - w).max(x0), y0, x1, y1],
         Axis::Column => [x0, (y1 - w).max(y0), x1, y1],
     };
-    if rect[0] < rect[2] && rect[1] < rect[3] {
-        cx.fill_rect(rect, look.paint(token));
+    if sr[0] < sr[2] && sr[1] < sr[3] {
+        cx.fill_rect(sr, look.paint(token));
     }
 }
 
 /// Draw an inner shadow clipped inside the face (shrunk on the trailing edge
-/// by `seam_w` at `First`/`Middle` and by `border_w` when bordered).
+/// by `seam_w` at `First`/`Middle` when `POSITIONED`, and by `border_w` when bordered).
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn inner(cx: &mut PaintCx<'_>, look: Look, part: &PartDraw<'_>, border: Token, shade: Shade) {
-    if let Some((rect, radii)) = inner_box(part, border) {
-        cx.inset_shadow(rect, radii, shade.shadow(look));
+fn inner_at<const POSITIONED: bool>(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    rect: [f32; 4],
+    radii: &Corners,
+    at: Position,
+    axis: Axis,
+    border: Token,
+    shade: Shade,
+) {
+    if let Some((box_rect, box_radii)) =
+        inner_box_at::<POSITIONED>(recipe, rect, radii, at, axis, border)
+    {
+        cx.inset_shadow(box_rect, box_radii, shade.shadow(look));
     }
 }
 
 /// Draw `shade` and its mirror in `mirror` (the inner shadow after it,
-/// which [mirrors](Shade::mirrors) it) as one record, where [`inner`]
+/// which [mirrors](Shade::mirrors) it) as one record, where [`inner_at`]
 /// would draw them as two.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn inner_pair_at<const POSITIONED: bool>(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    rect: [f32; 4],
+    radii: &Corners,
+    at: Position,
+    axis: Axis,
+    border: Token,
+    shade: Shade,
+    mirror: Token,
+) {
+    if let Some((box_rect, box_radii)) =
+        inner_box_at::<POSITIONED>(recipe, rect, radii, at, axis, border)
+    {
+        cx.inset_shadow_pair(box_rect, box_radii, shade.shadow(look), look.paint(mirror));
+    }
+}
+
 #[inline]
 fn inner_pair(
     cx: &mut PaintCx<'_>,
@@ -1564,43 +1697,58 @@ fn inner_pair(
     shade: Shade,
     mirror: Token,
 ) {
-    if let Some((rect, radii)) = inner_box(part, border) {
-        cx.inset_shadow_pair(rect, radii, shade.shadow(look), look.paint(mirror));
-    }
+    inner_pair_at::<true>(
+        cx,
+        look,
+        part.recipe,
+        part.rect,
+        &part.radii,
+        part.at,
+        part.axis,
+        border,
+        shade,
+        mirror,
+    );
 }
 
 /// The face's padding box an inner shadow is cast in, and its radii: shrunk
-/// on the trailing side by `seam_w` at `First`/`Middle`, and shrunk by the
-/// border when it draws one. Without a border the masked packed radii are
-/// reused directly with no repack.
+/// on the trailing side by `seam_w` at `First`/`Middle` when `POSITIONED`, and
+/// shrunk by the border when it draws one. Without a border the masked packed
+/// radii are reused directly with no repack.
 #[inline]
-fn inner_box(part: &PartDraw<'_>, border: Token) -> Option<([f32; 4], QuadRadii)> {
-    let [x0, y0, mut x1, mut y1] = part.rect;
-    let recipe = part.recipe;
-    if matches!(part.at, Position::First | Position::Middle) && recipe.seam_w > 0.0 {
-        match part.axis {
+fn inner_box_at<const POSITIONED: bool>(
+    recipe: &Recipe,
+    rect: [f32; 4],
+    radii: &Corners,
+    at: Position,
+    axis: Axis,
+    border: Token,
+) -> Option<([f32; 4], QuadRadii)> {
+    let [x0, y0, mut x1, mut y1] = rect;
+    if POSITIONED && matches!(at, Position::First | Position::Middle) && recipe.seam_w > 0.0 {
+        match axis {
             Axis::Row => x1 -= recipe.seam_w,
             Axis::Column => y1 -= recipe.seam_w,
         }
     }
     let bordered = border != Token::Clear && recipe.border_w > 0.0;
     if !bordered {
-        return (x0 < x1 && y0 < y1).then_some(([x0, y0, x1, y1], part.radii.packed()));
+        return (x0 < x1 && y0 < y1).then_some(([x0, y0, x1, y1], radii.packed()));
     }
     let inset = recipe.border_w;
-    let rect = [x0 + inset, y0 + inset, x1 - inset, y1 - inset];
-    if !(rect[0] < rect[2] && rect[1] < rect[3]) {
+    let box_rect = [x0 + inset, y0 + inset, x1 - inset, y1 - inset];
+    if !(box_rect[0] < box_rect[2] && box_rect[1] < box_rect[3]) {
         return None;
     }
-    let r = part.radii.radii();
+    let r = radii.radii();
     let shrink = |v: f32| if v > 0.0 { (v - inset).max(0.0) } else { 0.0 };
-    let radii = CornerRadii {
+    let box_radii = CornerRadii {
         top_left: shrink(r.top_left),
         top_right: shrink(r.top_right),
         bottom_right: shrink(r.bottom_right),
         bottom_left: shrink(r.bottom_left),
     };
-    Some((rect, QuadRadii::from_corners(radii)))
+    Some((box_rect, QuadRadii::from_corners(box_radii)))
 }
 
 /// The inner shadow at `idx` and the colour of the one after it, when that

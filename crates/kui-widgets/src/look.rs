@@ -23,7 +23,7 @@ use kui_records::Paint;
 use kui_text::{DeclaredStyles, FontLibrary, TextStyle};
 use kui_types::Color;
 
-use crate::feel::{FINISHES, Feel, Finish, Layout, PARTS, Part, Recipe, ScrollMetrics};
+use crate::feel::{FINISHES, Feel, Finish, Layout, Part, Recipe, ScrollMetrics};
 use crate::theme::{self, AccentBlock, ChromeBlock, Palette, Scheme, Token};
 use crate::themes::Themes;
 
@@ -178,17 +178,16 @@ impl Scope {
 
     /// A scope's cells holding `feel`'s recipes and layouts.
     pub(crate) fn new(cx: &mut StateCx<'_, Self>, feel: &'static Feel) -> Self {
+        let rows = feel.recipe_rows();
         Self {
-            paint: (0..PARTS * FINISHES)
-                .map(|i| {
-                    cx.local(RecipeRef(
-                        feel.recipe(Part::ALL[i / FINISHES], Finish::ALL[i % FINISHES]),
-                    ))
-                })
-                .collect(),
-            layouts: Part::ALL
+            paint: rows
                 .iter()
-                .map(|&part| cx.local(LayoutRef(feel.recipe(part, Finish::Neutral).layout)))
+                .flatten()
+                .map(|&recipe| cx.local(RecipeRef(recipe)))
+                .collect(),
+            layouts: rows
+                .iter()
+                .map(|row| cx.local(LayoutRef(row[0].layout)))
                 .collect(),
             scroll: cx.local(feel.scroll_metrics()),
             held_feel: Untracked::new(feel),
@@ -214,14 +213,31 @@ impl Scope {
         if std::ptr::eq(prev, feel) {
             return;
         }
-        for (i, cell) in self.paint.iter_mut().enumerate() {
-            let recipe = feel.recipe(Part::ALL[i / FINISHES], Finish::ALL[i % FINISHES]);
-            cell.set(marks, RecipeRef(recipe));
+        let prev_rows = prev.recipe_rows();
+        let next_rows = feel.recipe_rows();
+        for ((cells, prev_row), next_row) in self
+            .paint
+            .chunks_exact_mut(FINISHES)
+            .zip(prev_rows)
+            .zip(next_rows)
+        {
+            for ((cell, &old_r), &new_r) in cells.iter_mut().zip(prev_row).zip(next_row) {
+                if !std::ptr::eq(old_r, new_r) {
+                    cell.set(marks, RecipeRef(new_r));
+                }
+            }
         }
-        for (cell, &part) in self.layouts.iter_mut().zip(&Part::ALL) {
-            cell.set(marks, LayoutRef(feel.recipe(part, Finish::Neutral).layout));
+        for ((cell, prev_row), next_row) in self.layouts.iter_mut().zip(prev_rows).zip(next_rows) {
+            let old_l = prev_row[0].layout;
+            let new_l = next_row[0].layout;
+            if !std::ptr::eq(old_l, new_l) {
+                cell.set(marks, LayoutRef(new_l));
+            }
         }
-        self.scroll.set(marks, feel.scroll_metrics());
+        let next_scroll = feel.scroll_metrics();
+        if prev.scroll_metrics() != next_scroll {
+            self.scroll.set(marks, next_scroll);
+        }
         if !prev.same_ambient(feel) || prev.is_still() != feel.is_still() {
             marks.request_props_pass();
         }
