@@ -1,0 +1,643 @@
+//! Table state, data contract types, and writers (MT-D3 §3.2, §3.5).
+
+use std::fmt;
+
+use kui_core::cells::Local;
+use kui_core::layout::Align;
+use kui_core::numeric::Num;
+use kui_core::phase::{Lease, Lens, LensAt, Marks, Rd, State, StateCx, StateId, Untracked, lane};
+use kui_core::time::FrameInstant;
+use kui_widgets::{InlineText, ScrollAt, ScrollState, Tone};
+
+/// The app's id for a row: a contract, a position slot, an order row.
+///
+/// Shares the `u32` domain of [`LensAt`] so [`Source::at`] names any single row
+/// directly for `Label::of` or other cell readers.
+pub type RowKey = u32;
+
+/// Sentinel indicating no row: an unused slot or the missing side of a rung.
+pub const NO_KEY: RowKey = u32::MAX;
+
+/// Maximum mounted slot count accepted by [`TableState::new`] (MT-D3 §3.3).
+pub const MAX_SLOTS: u16 = 1_024;
+
+/// What one table cell displays: `Copy` and stack-resident so ticks allocate
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Cell {
+    /// Formatted numeric figure (zero-shape, zero-allocation numeric path).
+    Num(Num, Tone),
+    /// Index into the table's static word table, pre-shaped at mount.
+    Word(u8, Tone),
+    /// Event-rate inline text (ellipsizes at the column track's edge).
+    Text(InlineText<24>, Tone),
+    /// Missing value (`"—"` in muted-dim stale ink).
+    Dash,
+    /// Blank cell (draws nothing).
+    Empty,
+}
+
+/// What one mounted slot shows: up to two row keys (one per band) plus an
+/// optional head cell that comes from structure rather than a row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slot {
+    /// Row keys for band 0 and band 1 (`NO_KEY` when absent).
+    pub keys: [RowKey; 2],
+    /// Structural head cell (leading column or ladder centre); kept even when
+    /// the row's ink level is [`Level::Blank`].
+    pub head: Cell,
+}
+
+impl Slot {
+    /// An empty slot with no row keys and no head cell.
+    pub const EMPTY: Self = Self {
+        keys: [NO_KEY, NO_KEY],
+        head: Cell::Empty,
+    };
+
+    /// A single-band row slot displaying `key` with no structural head cell.
+    #[must_use]
+    pub const fn row(key: RowKey) -> Self {
+        Self {
+            keys: [key, NO_KEY],
+            head: Cell::Empty,
+        }
+    }
+
+    /// A single-band row slot displaying `key` with a structural `head` cell
+    /// in column 0.
+    #[must_use]
+    pub const fn row_with_head(key: RowKey, head: Cell) -> Self {
+        Self {
+            keys: [key, NO_KEY],
+            head,
+        }
+    }
+
+    /// A two-band rung slot displaying `left` and `right` around `head`.
+    #[must_use]
+    pub const fn rung(left: RowKey, right: RowKey, head: Cell) -> Self {
+        Self {
+            keys: [left, right],
+            head,
+        }
+    }
+}
+
+/// The selection: a row by key and its band, never a slot index.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Cursor {
+    /// Selected row key, or `None` when nothing is selected.
+    pub key: Option<RowKey>,
+    /// Selected band (`0` for a single-band table; `0` or `1` for a ladder).
+    pub band: u8,
+}
+
+/// One slot's table-owned looks (1 byte), maintained by [`TableState`] writers:
+/// selected band, side of the pivot, and pivot edges above/below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Look(u8);
+
+const _: () = assert!(size_of::<Look>() == 1);
+
+impl Look {
+    /// No selection, no pivot side, no pivot edge.
+    pub const NONE: Self = Self(0);
+
+    const SEL_MASK: u8 = 0b0000_0011;
+    #[allow(
+        dead_code,
+        reason = "pivot side bits reserved for ladder tinting (MT-17)"
+    )]
+    const SIDE_MASK: u8 = 0b0000_1100;
+    const EDGE_ABOVE: u8 = 0b0001_0000;
+    const EDGE_BELOW: u8 = 0b0010_0000;
+
+    /// The selected band on this slot, if any (`Some(0)` or `Some(1)`).
+    #[must_use]
+    pub const fn selected_band(self) -> Option<u8> {
+        match self.0 & Self::SEL_MASK {
+            1 => Some(0),
+            2 => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Copy of `self` with its selected band updated.
+    #[must_use]
+    pub(crate) const fn with_selected(self, band: Option<u8>) -> Self {
+        let bits = match band {
+            Some(0) => 1,
+            Some(1) => 2,
+            _ => 0,
+        };
+        Self((self.0 & !Self::SEL_MASK) | bits)
+    }
+
+    /// Whether the pivot edge sits above this slot.
+    #[must_use]
+    pub const fn pivot_above(self) -> bool {
+        (self.0 & Self::EDGE_ABOVE) != 0
+    }
+
+    /// Whether the pivot edge sits below this slot.
+    #[must_use]
+    pub const fn pivot_below(self) -> bool {
+        (self.0 & Self::EDGE_BELOW) != 0
+    }
+
+    /// Raw side bits (`0` none, `1` above pivot, `2` below pivot).
+    #[allow(dead_code, reason = "used by ladder tinting (MT-17)")]
+    #[must_use]
+    pub(crate) const fn pivot_side(self) -> u8 {
+        (self.0 & Self::SIDE_MASK) >> 2
+    }
+}
+
+/// What the table-owned hover or selection node draws over: a mounted slot
+/// index and band (never pixel coordinates). Crate-private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlotRect {
+    pub(crate) slot: u16,
+    pub(crate) band: u8,
+    pub(crate) pressed: bool,
+}
+
+impl SlotRect {
+    pub(crate) const NONE: Self = Self {
+        slot: u16::MAX,
+        band: 0,
+        pressed: false,
+    };
+}
+
+/// Whether a [`TableState::select`] or reveal found a mounted slot for its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// Mounted slot index displaying the key.
+    Yes(u16),
+    /// No mounted slot currently displays the key.
+    No,
+}
+
+/// Where the ladder's pivot line sits (MT-D3 §3.2, §3.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pivot {
+    /// No pivot line.
+    #[default]
+    None,
+    /// Above the slot showing this key.
+    Above(RowKey),
+    /// Below the last live slot.
+    End,
+}
+
+/// Fixed column descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Col {
+    /// App-defined column id passed to [`CellFn`].
+    pub id: u8,
+    /// Column header title.
+    pub title: &'static str,
+    /// Fixed width in tabular characters (figures wider than this draw `####`).
+    pub chars: u8,
+    /// Horizontal alignment within the column track.
+    pub align: Align,
+    /// Retention priority (`0` highest, higher numbers hidden first in narrow tiers).
+    pub priority: u8,
+}
+
+/// Event-rate visual state of a row returned by [`InkFn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RowInk {
+    /// Visual liveliness/generation level of the row.
+    pub level: Level,
+    /// Optional opt-in alert fill deadline (requires `.alerts(true)` on [`crate::Table`]).
+    pub alert_until: Option<FrameInstant>,
+}
+
+/// Visual level of a row (MT-D3 §3.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Level {
+    /// Normal live figures and words tinted by each cell's [`Tone`].
+    #[default]
+    Live,
+    /// Dimmed non-live tier (`Token::Muted`).
+    Muted,
+    /// Stale link (`Token::MutedDim` plus `Part::RowMark` in `Finish::Warning`).
+    Stale,
+    /// Row is not at the desk's generation: `"—"` in every row-sourced column
+    /// (head kept), and [`CellFn`] is never called.
+    Blank,
+}
+
+/// Pure cell formatter over a copied row value.
+pub type CellFn<R> = fn(&R, col: u8) -> Cell;
+
+/// Event-rate ink classifier reading only event-rate cells (link state,
+/// generations) through `rd`.
+pub type InkFn<S, R> = fn(&Rd<'_, lane::Paint>, &S, &R) -> RowInk;
+
+/// Untracked bookkeeping inside [`TableState`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Book {
+    #[allow(dead_code, reason = "used by reveal/nav/anchor writers (MT-13/MT-14)")]
+    pub(crate) row_h: f32,
+    pub(crate) selected_slot: Option<u16>,
+    #[allow(dead_code, reason = "used by set_pivot/ladder in MT-17")]
+    pub(crate) pivot: Pivot,
+    #[allow(dead_code, reason = "used by set_pivot/ladder in MT-17")]
+    pub(crate) pivot_slot: Option<u16>,
+    #[allow(dead_code, reason = "used by pointer-stable insert anchor in MT-13")]
+    pub(crate) pointer_over_rows: bool,
+}
+
+kui_core::state! {
+    /// A table's own cells, nested inside the state the app's ingest applies
+    /// own so applies, reducers, and handlers call the same writers.
+    pub struct TableState {
+        slots: Box<[Local<Slot>]>,
+        looks: Box<[Local<Look>]>,
+        count_cell: Local<u16>,
+        more_cell: Local<u32>,
+        cursor_cell: Local<Cursor>,
+        band: Local<u8>,
+        scroll: ScrollState,
+        sel_rect: Local<SlotRect>,
+        hover_rect: Local<SlotRect>,
+        pivot_at: Local<u16>,
+        row_h_cell: Local<f32>,
+        book: Untracked<Book>,
+    }
+}
+
+impl TableState {
+    /// Allocate state for up to `slots` mounted rows (at most [`MAX_SLOTS`],
+    /// `1,024`) of `row_h` logical points each.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slots > MAX_SLOTS` or `row_h` is not finite and strictly
+    /// positive.
+    #[must_use]
+    pub fn new<S: Send + 'static>(cx: &mut StateCx<'_, S>, slots: u16, row_h: f32) -> Self {
+        assert!(
+            slots <= MAX_SLOTS,
+            "TableState::new: slots ({slots}) exceeds MAX_SLOTS ({MAX_SLOTS})"
+        );
+        assert!(
+            row_h.is_finite() && row_h > 0.0,
+            "TableState::new: row_h ({row_h}) must be finite and > 0"
+        );
+        let n = usize::from(slots);
+        let slot_cells = (0..n).map(|_| cx.local(Slot::EMPTY)).collect();
+        let look_cells = (0..n).map(|_| cx.local(Look::NONE)).collect();
+        Self {
+            slots: slot_cells,
+            looks: look_cells,
+            count_cell: cx.local(0),
+            more_cell: cx.local(0),
+            cursor_cell: cx.local(Cursor::default()),
+            band: cx.local(0),
+            scroll: ScrollState::new(cx),
+            sel_rect: cx.local(SlotRect::NONE),
+            hover_rect: cx.local(SlotRect::NONE),
+            pivot_at: cx.local(u16::MAX),
+            row_h_cell: cx.local(row_h),
+            book: Untracked::new(Book {
+                row_h,
+                selected_slot: None,
+                pivot: Pivot::None,
+                pivot_slot: None,
+                pointer_over_rows: false,
+            }),
+        }
+    }
+
+    /// Replace the live slots from `rows` (up to the mounted slot capacity) and
+    /// record `total` rows available in the underlying model.
+    ///
+    /// Only slots whose [`Slot`] actually changed are marked. An append at the
+    /// end marks only the appended slot and `count`; a same-count reorder marks
+    /// only the changed slots and leaves `count` unmarked. The cursor's key is
+    /// never modified; its selected look moves to whichever slot now shows it.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, panics if the same non-[`NO_KEY`] row key appears twice
+    /// across the live slots.
+    pub fn set_rows(
+        &mut self,
+        marks: &mut Marks,
+        rows: impl IntoIterator<Item = Slot>,
+        total: u32,
+    ) {
+        let cap = self.slots.len();
+        let mut written: usize = 0;
+
+        #[cfg(debug_assertions)]
+        let mut seen_keys = [NO_KEY; (MAX_SLOTS as usize) * 2];
+        #[cfg(debug_assertions)]
+        let mut seen_len: usize = 0;
+
+        for slot in rows.into_iter().take(cap) {
+            #[cfg(debug_assertions)]
+            for key in slot.keys {
+                if key != NO_KEY {
+                    seen_keys[seen_len] = key;
+                    seen_len += 1;
+                }
+            }
+            self.slots[written].set(marks, slot);
+            written += 1;
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let slice = &mut seen_keys[..seen_len];
+            slice.sort_unstable();
+            for pair in slice.windows(2) {
+                assert_ne!(
+                    pair[0], pair[1],
+                    "TableState::set_rows: duplicate RowKey {} across live slots",
+                    pair[0]
+                );
+            }
+        }
+
+        for slot in &mut self.slots[written..] {
+            slot.set(marks, Slot::EMPTY);
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "written <= MAX_SLOTS (1024)"
+        )]
+        let count = written as u16;
+        self.count_cell.set(marks, count);
+        self.more_cell
+            .set(marks, total.saturating_sub(u32::from(count)));
+
+        // Re-track the cursor key's slot without changing `cursor`.
+        let cur = *self.cursor_cell.current();
+        let new_slot = self.find_key_in_band(count, cur.key, cur.band);
+        self.update_selected_slot(marks, new_slot, cur.band);
+    }
+
+    /// Select `(key, band)`, marking only the old and new selected slots'
+    /// looks, `cursor`, and `sel_rect`.
+    ///
+    /// Returns [`Shown::Yes`] with the slot index if a live slot displays
+    /// `key` in `band`, or [`Shown::No`] otherwise (the cursor is still
+    /// updated, and no slot is highlighted).
+    pub fn select(&mut self, marks: &mut Marks, key: Option<RowKey>, band: u8) -> Shown {
+        let normalized = key.filter(|&k| k != NO_KEY);
+        self.cursor_cell.set(
+            marks,
+            Cursor {
+                key: normalized,
+                band,
+            },
+        );
+        let count = *self.count_cell.current();
+        let new_slot = self.find_key_in_band(count, normalized, band);
+        self.update_selected_slot(marks, new_slot, band);
+        match new_slot {
+            Some(slot) => Shown::Yes(slot),
+            None => Shown::No,
+        }
+    }
+
+    /// Read the current [`Cursor`] outside the phases.
+    #[must_use]
+    pub fn cursor(&self, lease: &Lease<'_>) -> Cursor {
+        *self.cursor_cell.get(lease)
+    }
+
+    /// Return the mounted slot index currently showing `key` (in either band),
+    /// or `None` if `key` is [`NO_KEY`] or not among the live slots.
+    #[must_use]
+    pub fn slot_of(&self, lease: &Lease<'_>, key: RowKey) -> Option<u16> {
+        if key == NO_KEY {
+            return None;
+        }
+        let count = usize::from(*self.count_cell.get(lease));
+        for (idx, cell) in self.slots[..count].iter().enumerate() {
+            let slot = cell.get(lease);
+            if slot.keys[0] == key || slot.keys[1] == key {
+                #[expect(clippy::cast_possible_truncation, reason = "idx < MAX_SLOTS")]
+                return Some(idx as u16);
+            }
+        }
+        None
+    }
+
+    /// Read the selected look of `slot` outside the phases.
+    #[must_use]
+    pub fn look_of(&self, lease: &Lease<'_>, slot: u16) -> Option<Look> {
+        self.looks.get(usize::from(slot)).map(|c| *c.get(lease))
+    }
+
+    /// Read the live row count outside the phases.
+    #[must_use]
+    pub fn count(&self, lease: &Lease<'_>) -> u16 {
+        *self.count_cell.get(lease)
+    }
+
+    /// Read the overflow row count (`total - count`) outside the phases.
+    #[must_use]
+    pub fn more(&self, lease: &Lease<'_>) -> u32 {
+        *self.more_cell.get(lease)
+    }
+
+    /// Fixed mounted slot capacity chosen at [`TableState::new`].
+    #[must_use]
+    pub const fn slots_len(&self) -> u16 {
+        #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS (1024)")]
+        {
+            self.slots.len() as u16
+        }
+    }
+
+    /// Immutable row height cell (written once at [`TableState::new`]).
+    #[must_use]
+    pub(crate) const fn row_h_local(&self) -> &Local<f32> {
+        &self.row_h_cell
+    }
+
+    pub(crate) fn slots_slice(&self) -> &[Local<Slot>] {
+        &self.slots
+    }
+
+    pub(crate) fn looks_slice(&self) -> &[Local<Look>] {
+        &self.looks
+    }
+
+    pub(crate) const fn count_local(&self) -> &Local<u16> {
+        &self.count_cell
+    }
+
+    pub(crate) const fn scroll_ref(&self) -> &ScrollState {
+        &self.scroll
+    }
+
+    pub(crate) const fn scroll_mut(&mut self) -> &mut ScrollState {
+        &mut self.scroll
+    }
+
+    fn find_key_in_band(&mut self, count: u16, key: Option<RowKey>, band: u8) -> Option<u16> {
+        let target = key.filter(|&k| k != NO_KEY)?;
+        let band_idx = usize::from(band);
+        if band_idx >= 2 {
+            return None;
+        }
+        let n = usize::from(count);
+        for idx in 0..n {
+            if self.slots[idx].current().keys[band_idx] == target {
+                #[expect(clippy::cast_possible_truncation, reason = "idx < MAX_SLOTS")]
+                return Some(idx as u16);
+            }
+        }
+        None
+    }
+
+    fn update_selected_slot(&mut self, marks: &mut Marks, new_slot: Option<u16>, band: u8) {
+        let old_slot = self.book.get_mut().selected_slot;
+        if let Some(old) = old_slot
+            && old_slot != new_slot
+        {
+            let i = usize::from(old);
+            let next_look = self.looks[i].current().with_selected(None);
+            self.looks[i].set(marks, next_look);
+        }
+        if let Some(slot) = new_slot {
+            let i = usize::from(slot);
+            let next_look = self.looks[i].current().with_selected(Some(band));
+            self.looks[i].set(marks, next_look);
+            self.sel_rect.set(
+                marks,
+                SlotRect {
+                    slot,
+                    band,
+                    pressed: false,
+                },
+            );
+        } else {
+            self.sel_rect.set(marks, SlotRect::NONE);
+        }
+        self.book.get_mut().selected_slot = new_slot;
+    }
+}
+
+/// Where a table's [`TableState`] and rows live inside the app's window state
+/// `S`.
+///
+/// `Copy` and comparable by lens and `fn` address, so rebuilding a parent view
+/// with an equal `Source` skips the table whole.
+pub struct Source<S, R> {
+    /// Lens into the [`TableState`] field inside `S`.
+    pub table: Lens<S, TableState>,
+    /// Total getter from `(state, key)` to the row's `Local<R>` cell.
+    ///
+    /// Must be total: an unknown key returns the app's sentinel row rather
+    /// than panicking. Mark the item `#[inline(never)]` so two `Source`s in
+    /// different codegen units compare equal by address.
+    pub row: fn(&S, RowKey) -> &Local<R>,
+}
+
+impl<S, R> Clone for Source<S, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S, R> Copy for Source<S, R> {}
+
+impl<S, R> PartialEq for Source<S, R> {
+    fn eq(&self, other: &Self) -> bool {
+        self.table == other.table && std::ptr::fn_addr_eq(self.row, other.row)
+    }
+}
+
+impl<S, R> Eq for Source<S, R> {}
+
+impl<S, R> fmt::Debug for Source<S, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Source")
+            .field("table", &self.table)
+            .field("row", &(self.row as *const ()))
+            .finish()
+    }
+}
+
+impl<S: State, R> Source<S, R> {
+    /// Construct a [`Source`] from a [`TableState`] lens and total row getter.
+    #[must_use]
+    pub const fn new(table: Lens<S, TableState>, row: fn(&S, RowKey) -> &Local<R>) -> Self {
+        Self { table, row }
+    }
+
+    /// Address row `key` as a [`LensAt`] that any `of(..)` widget (such as
+    /// `Label::of`) takes directly.
+    #[must_use]
+    pub const fn at(self, key: RowKey) -> LensAt<S, Local<R>> {
+        LensAt::new(self.table.state(), self.row, key)
+    }
+
+    /// Sugar for `lease.update(state, |s, marks| table.get_mut(s).select(marks, key, band))`.
+    pub fn select(self, lease: &mut Lease<'_>, key: Option<RowKey>, band: u8) -> Shown {
+        let mut shown = Shown::No;
+        let table = self.table;
+        lease.update(table.state(), |s, marks| {
+            shown = table.get_mut(s).select(marks, key, band);
+        });
+        shown
+    }
+}
+
+/// Crate-private [`ScrollAt`] adapter projecting `TableState.scroll` through a
+/// `Lens<S, TableState>` (MT-D3 §3.6, decision 2).
+pub(crate) struct TableScroll<S>(pub(crate) Lens<S, TableState>);
+
+impl<S> Clone for TableScroll<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for TableScroll<S> {}
+
+impl<S> PartialEq for TableScroll<S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<S> Eq for TableScroll<S> {}
+
+impl<S: State> ScrollAt for TableScroll<S> {
+    type S = S;
+
+    #[inline]
+    fn state(self) -> StateId<Self::S> {
+        self.0.state()
+    }
+
+    #[inline]
+    fn get(self, state: &Self::S) -> &ScrollState {
+        self.0.get(state).scroll_ref()
+    }
+
+    #[inline]
+    fn get_mut(self, state: &mut Self::S) -> &mut ScrollState {
+        self.0.get_mut(state).scroll_mut()
+    }
+}
+
+/// Logical y offset of `slot` within `Rows`, shared by placement and reveal
+/// math (MT-D3 §3.6).
+#[inline]
+#[must_use]
+pub(crate) fn row_y(slot: u16, row_h: f32) -> f32 {
+    f32::from(slot) * row_h
+}

@@ -13,6 +13,8 @@
 //! `RowWrite`, so steady scroll frames run zero Paint and upload zero record
 //! bytes.
 
+use std::marker::PhantomData;
+
 use kui_core::layout::Size;
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::paint::CornerRadii;
@@ -23,7 +25,7 @@ use crate::kinds;
 use crate::look::WidgetProps;
 use crate::theme::Token;
 
-use super::{ScrollAxes, ScrollState, bars, clamp_offset, max_offset};
+use super::{ScrollAt, ScrollAxes, ScrollState, bars, clamp_offset, max_offset};
 
 /// Reserve 3 quad runs (up to 2 tracks on `origin_row`, 1 vertical thumb on
 /// `row(0)`, 1 horizontal thumb on `row(1)`) so toggling axes or overflow never
@@ -35,12 +37,12 @@ const BAR_RESERVE: RecordReserve = RecordReserve::NONE
 
 /// Props of the foreground [`ScrollBarBody`] node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScrollBar {
-    pub(crate) state: StateId<ScrollState>,
+pub(crate) struct ScrollBar<A: ScrollAt = StateId<ScrollState>> {
+    pub(crate) state: A,
     pub(crate) axes: ScrollAxes,
 }
 
-impl ScrollBar {
+impl<A: ScrollAt> ScrollBar<A> {
     pub(crate) const fn spec() -> MountSpec {
         MountSpec {
             // No POINTER flag until thumb dragging lands (W2b), so pointer hits
@@ -58,30 +60,33 @@ impl ScrollBar {
 }
 
 /// Foreground scrollbar body of [`super::Scroll`].
-pub struct ScrollBarBody {
+pub struct ScrollBarBody<A: ScrollAt = StateId<ScrollState>> {
     // Props-private cache of the last `RowLocal` written to `[row(0), row(1)]`
     // so a single-axis scroll under `ScrollAxes::Both` skips rewriting the
     // unchanged (or hidden) sibling thumb row on incremental frames.
     last_rows: [Option<RowLocal>; 2],
+    _addr: PhantomData<fn() -> A>,
 }
 
-impl ScrollBarBody {
+impl<A: ScrollAt> ScrollBarBody<A> {
     pub(crate) const fn new() -> Self {
         Self {
             last_rows: [None, None],
+            _addr: PhantomData,
         }
     }
 }
 
-impl Body for ScrollBarBody {
+impl<A: ScrollAt> Body for ScrollBarBody<A> {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         cx.constraints().min
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let bar = rd.widget::<ScrollBar>();
+        let bar = rd.widget::<ScrollBar<A>>();
         let look = bar.look;
-        let extent = rd.local(&rd.state(bar.state).placed).extent;
+        let st = bar.state.get(rd.state(bar.state.state()));
+        let extent = rd.local(&st.placed).extent;
         let metrics = look.scroll_metrics(rd);
 
         let [geom_y, geom_x] = bars(extent, bar.axes, metrics);
@@ -129,8 +134,8 @@ impl Body for ScrollBarBody {
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        let bar = rd.widget::<ScrollBar>();
-        let st = rd.state(bar.state);
+        let bar = rd.widget::<ScrollBar<A>>();
+        let st = bar.state.get(rd.state(bar.state.state()));
         let extent = rd.local(&st.placed).extent;
         let raw = *rd.local(&st.stored_offset);
         let metrics = bar.look.scroll_metrics(rd);

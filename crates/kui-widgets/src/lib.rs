@@ -264,8 +264,8 @@ pub use readout::{
     ReadoutRowBody, RowList, RowTextSpec,
 };
 pub use scroll::{
-    Scroll, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody, ScrollPortBody, ScrollState,
-    chassis_inset,
+    Scroll, ScrollAt, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody, ScrollPortBody,
+    ScrollState, chassis_inset,
 };
 pub use segmented::{
     BoolSource, CUSTOM_INDEX, CopyCell, CountSource, CustomSeg, GroupSegmentBody, Hint, HintBody,

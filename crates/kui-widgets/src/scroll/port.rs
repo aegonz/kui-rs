@@ -1,6 +1,8 @@
 //! [`ScrollPort`]: clipped scroll-row and `child_offset` viewport node of
 //! [`super::Scroll`].
 
+use std::marker::PhantomData;
+
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, MeasureCx, PlaceCx, PropsCx, Rd, StateId, lane};
@@ -8,16 +10,16 @@ use kui_records::{RowIndex, RowKind, RowLocal};
 
 use crate::kinds;
 
-use super::{Placed, ScrollAxes, ScrollExtent, ScrollState, clamp_offset, max_offset};
+use super::{Placed, ScrollAt, ScrollAxes, ScrollExtent, ScrollState, clamp_offset, max_offset};
 
 /// Props of the inner [`ScrollPortBody`] node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScrollPort {
-    pub(crate) state: StateId<ScrollState>,
+pub(crate) struct ScrollPort<A: ScrollAt = StateId<ScrollState>> {
+    pub(crate) state: A,
     pub(crate) axes: ScrollAxes,
 }
 
-impl ScrollPort {
+impl<A: ScrollAt> ScrollPort<A> {
     pub(crate) const fn spec() -> MountSpec {
         MountSpec {
             flags: NodeFlags::NONE,
@@ -38,11 +40,11 @@ impl ScrollPort {
 /// Owns the `RowKind::Scroll` child row, publishes [`ScrollExtent`] and the
 /// scale it was placed at in `Place`, and updates the scroll row plus
 /// [`PropsCx::set_child_offset`] in `Props`.
-pub struct ScrollPortBody(());
+pub struct ScrollPortBody<A: ScrollAt = StateId<ScrollState>>(PhantomData<fn() -> A>);
 
-impl ScrollPortBody {
+impl<A: ScrollAt> ScrollPortBody<A> {
     pub(crate) const fn new() -> Self {
-        Self(())
+        Self(PhantomData)
     }
 }
 
@@ -69,9 +71,9 @@ fn snap_scroll(v: f32, scale: f32) -> f32 {
     v
 }
 
-impl Body for ScrollPortBody {
+impl<A: ScrollAt> Body for ScrollPortBody<A> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let port = rd.props::<ScrollPort>();
+        let port = rd.props::<ScrollPort<A>>();
         let c = cx.constraints();
         let inner = Constraints {
             min: Size::ZERO,
@@ -102,7 +104,7 @@ impl Body for ScrollPortBody {
     }
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
-        let port = rd.props::<ScrollPort>();
+        let port = rd.props::<ScrollPort<A>>();
         // Content larger than the port is what it scrolls to, not an
         // overflow.
         cx.scrolls();
@@ -123,16 +125,20 @@ impl Body for ScrollPortBody {
                 viewport: cx.size(),
             },
             scale: cx.scale(),
+            axes: port.axes,
         };
-        cx.update(port.state, move |st, marks| {
+        let state = port.state;
+        cx.update(state.state(), move |root, marks| {
+            let st = state.get_mut(root);
             st.placed.set(marks, next);
+            st.sync_at_start(marks);
         });
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        let port = rd.props::<ScrollPort>();
-        let st = rd.state(port.state);
-        let Placed { extent, scale } = *rd.local(&st.placed);
+        let port = rd.props::<ScrollPort<A>>();
+        let st = port.state.get(rd.state(port.state.state()));
+        let Placed { extent, scale, .. } = *rd.local(&st.placed);
         let raw = *rd.local(&st.stored_offset);
         let max = max_offset(extent, port.axes);
         let [sx, sy] = clamp_offset(raw, max, port.axes);

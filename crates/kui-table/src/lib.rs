@@ -1,0 +1,37 @@
+//! Reactive painted table widget for KUI apps (MT-D3).
+//!
+//! - **App-owned rows:** each row `R` lives in its own `Local<R>` cell in the
+//!   window state that the app's ingest applies own; [`Table`] never writes a
+//!   row.
+//! - **Table-owned looks and scroll:** [`TableState`] sits inside that same
+//!   window state (slots, looks, cursor, and nested [`kui_widgets::ScrollState`]),
+//!   so ingest applies, reducers, and input handlers call the same writers.
+//! - **Fixed columns and pooled slots:** one [`SlotRowBody`] node per mounted
+//!   slot (`<= 1,024`). A live tick repaints strictly the changed visible slots
+//!   with zero Build, Measure, Place, Props, or heap allocations.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::must_use_candidate)]
+
+mod state;
+mod table;
+mod tokens;
+mod tracks;
+
+/// Node kinds reserved for `kui-table` (`48..=63`), alongside `kui-widgets`
+/// (`0..=31`) and `kui-dashboard` (`32..=47`).
+pub(crate) mod kinds {
+    use kui_core::node::NodeKind;
+
+    pub(crate) const TABLE: NodeKind = NodeKind::new(48);
+    pub(crate) const HEAD: NodeKind = NodeKind::new(49);
+    pub(crate) const ROWS: NodeKind = NodeKind::new(50);
+    pub(crate) const SLOT_ROW: NodeKind = NodeKind::new(51);
+}
+
+pub use kui_widgets::Tone;
+pub use state::{
+    Cell, CellFn, Col, Cursor, InkFn, Level, Look, MAX_SLOTS, NO_KEY, Pivot, RowInk, RowKey, Shown,
+    Slot, Source, TableState,
+};
+pub use table::{RowsBody, SlotRowBody, Table, TableBody, TableHeadBody};

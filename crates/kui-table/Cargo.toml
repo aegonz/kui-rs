@@ -1,0 +1,37 @@
+[package]
+name = "kui-table"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's reactive painted table widget: pooled slot nodes, fixed columns, sticky header, and zero-allocation live ticks"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "table", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Strictly core closure + kui-widgets (MT-D3 §3.1; never kui-actions or kui-time directly).
+[dependencies]
+kui-core.workspace = true
+kui-records.workspace = true
+kui-text.workspace = true
+kui-types.workspace = true
+kui-widgets.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+kui-app = { workspace = true, features = ["testing"] }
+kui-counters.workspace = true
+kui-perf-schema.workspace = true
+kui-text = { workspace = true, features = ["testing"] }
+kui-theme-rubber.workspace = true
+kui-theme-trough.workspace = true
+kui-widgets = { workspace = true, features = ["testing"] }
+
+# Table tick perfcheck row: `table/tick_256x50` (MT-D3 §3.10).
+[[bench]]
+name = "table"
+harness = false

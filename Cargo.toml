@@ -28,6 +28,7 @@ kui-oracle = { path = "crates/kui-oracle" }
 kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }
 kui-sync = { path = "crates/kui-sync" }
+kui-table = { path = "crates/kui-table" }
 kui-text = { path = "crates/kui-text" }
 kui-time = { path = "crates/kui-time" }
 kui-tokio = { path = "crates/kui-tokio" }
