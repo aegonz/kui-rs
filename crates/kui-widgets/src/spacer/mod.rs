@@ -7,7 +7,7 @@ use crate::look::WidgetProps;
 use crate::widget::Widget;
 
 /// A zero-segment layout gap: flexible when given a flex factor
-/// (`ui.flex(1).add(Spacer::new())`), or fixed to a preferred [`Size`].
+/// (`ui.add(Spacer::new().flex(1))`), or fixed to a preferred [`Size`].
 ///
 /// Mounted with no segment, no flags and no record reserve, so it never runs
 /// Paint, Props or input dispatch and allocates nothing. It reads no theme

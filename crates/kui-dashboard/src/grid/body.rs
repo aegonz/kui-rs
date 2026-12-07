@@ -55,7 +55,7 @@ impl<A: Tiles> Body for GridBody<A> {
         let members = rd.local(&rd.state(grid.state).members);
         self.order.clear();
         self.order.extend(members.iter().map(|member| member.slot));
-        let mut ui = Ui::with_reader(cx.kids(), rd, grid.look);
+        let mut ui = Ui::new(cx.kids(), rd, grid.look);
         for member in members {
             ui.add(
                 TileFrame {

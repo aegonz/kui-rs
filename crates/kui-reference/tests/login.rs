@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::collect_window_rects;
-use kui::body::{Rd, lane};
 use kui::core::input::Modifiers;
 use kui::core::node::NodeFlags;
 use kui::prelude::*;
@@ -104,13 +103,14 @@ struct LoginView {
 }
 
 impl Component for LoginView {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let refused = match *rd.local(&rd.state(self.st).refused) {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let login = ui.state(self.st);
+        let refused = match *ui.read(&login.refused) {
             Some(Refused::Closed) => Some("Sign-in is unavailable"),
             Some(_) => Some("Try again"),
             None => None,
         };
-        let shown = match (refused, rd.local(&rd.state(self.st).session)) {
+        let shown = match (refused, ui.read(&login.session)) {
             (Some(label), _) => label,
             (None, Remote::Idle) => "idle",
             (None, Remote::Pending { .. }) => "pending",
@@ -119,8 +119,8 @@ impl Component for LoginView {
         };
         SEEN.lock().expect("the log").push(shown);
         let sign_in = Action::on(self.st, sign_in);
-        ui.padding(EdgeInsets::all(16.0), |ui| {
-            ui.column(Flex::column().gap(12.0), |ui| {
+        ui.padding(EdgeInsets::all(16.0)).show(|ui| {
+            ui.column().gap(12.0).show(|ui| {
                 ui.add(
                     TextField::of(Login::password(self.st), AppStyles::IDS.field)
                         .placeholder("Password")

@@ -158,7 +158,7 @@ struct Card {
 }
 
 impl Component for Card {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         VIEWS.with_borrow_mut(|views| views.push(self.n));
         let _ = ui.read(&ui.state(self.st).inner);
         ui.add(Leaf::id(100));
@@ -219,7 +219,7 @@ fn one_leaf(ui: &mut Ui<'_>, id: u64) {
 
 /// Names a column of one leaf: a helper.
 fn one_column(ui: &mut Ui<'_>, id: u64) {
-    ui.build().column().show(|ui| {
+    ui.column().show(|ui| {
         ui.add(Leaf::id(id));
     });
 }
@@ -227,7 +227,7 @@ fn one_column(ui: &mut Ui<'_>, id: u64) {
 /// Names `container` over two leaves: one call site for every container
 /// type.
 fn framed<C: Container>(ui: &mut Ui<'_>, container: C) {
-    ui.build().container(container).show(|ui| {
+    ui.container(container).show(|ui| {
         ui.add(Leaf::id(1));
         ui.add(Leaf::id(2));
     });
@@ -248,7 +248,7 @@ fn two_leaves(ui: &mut Ui<'_>, id: u64) {
 /// The `Retyped` shape: with the banner, a padding and a card take the
 /// keys a row and a leaf had.
 fn retyped(ui: &mut Ui<'_>, st: StateId<Model>, banner: bool) {
-    ui.build().column().show(|ui| {
+    ui.column().show(|ui| {
         if banner {
             let insets = EdgeInsets::all(2.0);
             framed(ui, Padding { insets });
@@ -269,66 +269,61 @@ fn retyped(ui: &mut Ui<'_>, st: StateId<Model>, banner: bool) {
 /// The `Kinds` shape: each container call, chained keys and factors, and
 /// components under tight constraints.
 fn kinds(ui: &mut Ui<'_>, st: StateId<Model>) {
-    ui.build().column().show(|ui| {
+    ui.column().show(|ui| {
         // A row and a column, each laying out along its own axis.
-        ui.build().row().show(|ui| {
+        ui.row().show(|ui| {
             ui.add(Leaf::id(1));
             ui.add(Leaf::id(2));
         });
-        ui.build().column().show(|ui| {
+        ui.column().show(|ui| {
             ui.add(Leaf::id(3));
             ui.add(Leaf::id(4));
         });
         // A stack in a fixed box: its children at its bottom right.
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(40.0, 20.0)))
-            .show(|ui| {
-                ui.build().stack().align(Align2::RIGHT_BOTTOM).show(|ui| {
-                    ui.add(Leaf::id(5));
-                    ui.add(Leaf::id(6));
-                });
+        ui.sized(SizedBox::fixed(Size::new(40.0, 20.0))).show(|ui| {
+            ui.stack().align(Align2::RIGHT_BOTTOM).show(|ui| {
+                ui.add(Leaf::id(5));
+                ui.add(Leaf::id(6));
             });
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+        });
+        ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)))
             .show(|ui| {
-                ui.build().align(Align2::CENTER_CENTER).show(|ui| {
+                ui.align(Align2::CENTER_CENTER).show(|ui| {
                     ui.add(Leaf::id(7));
                 });
             });
         // Keys and factors chained in both orders, and a card with a flex
         // share.
-        ui.build().sized(SizedBox::width(100.0)).show(|ui| {
-            ui.build().row().main_size(MainSize::Max).show(|ui| {
+        ui.sized(SizedBox::width(100.0)).show(|ui| {
+            ui.row().main_size(MainSize::Max).show(|ui| {
                 ui.add(Leaf::id(8).key(8).flex(1));
                 ui.add(Leaf::id(9).flex(1).key(9));
                 ui.add((Card { st, n: 1 }).flex(2));
             });
         });
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(60.0, 30.0)))
-            .show(|ui| {
-                ui.add(Card { st, n: 2 });
-            });
-        ui.build().padding(EdgeInsets::all(5.0)).show(|ui| {
+        ui.sized(SizedBox::fixed(Size::new(60.0, 30.0))).show(|ui| {
+            ui.add(Card { st, n: 2 });
+        });
+        ui.padding(EdgeInsets::all(5.0)).show(|ui| {
             ui.add(Leaf::id(10));
         });
     });
 }
 
 impl Component for Screen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let model = ui.state(st);
         let _ = ui.read(&model.tick);
         match self.shape {
             Shape::List => {
                 let gap = *ui.read(&model.gap);
-                ui.build().column().gap(gap).show(|ui| {
+                ui.column().gap(gap).show(|ui| {
                     if *ui.read(&model.banner) {
                         ui.add(Leaf::id(0));
                     }
                     ui.add(Leaf::id(1));
-                    ui.build().column().show(|ui| {
+                    ui.column().show(|ui| {
                         for &id in ui.read(&model.ids) {
                             ui.add(Leaf::id(id).key(id));
                         }
@@ -337,8 +332,8 @@ impl Component for Screen {
                 });
             }
             Shape::Flexed => {
-                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
-                    ui.build().row().main_size(MainSize::Max).show(|ui| {
+                ui.sized(SizedBox::width(100.0)).show(|ui| {
+                    ui.row().main_size(MainSize::Max).show(|ui| {
                         let flex = *ui.read(&model.flex);
                         let leaf = *ui.read(&model.leaf);
                         let first =
@@ -352,7 +347,7 @@ impl Component for Screen {
                 ui.add(*ui.read(&model.leaf));
             }
             Shape::Mounted => {
-                ui.build().column().show(|ui| {
+                ui.column().show(|ui| {
                     if *ui.read(&model.banner) {
                         ui.add(*ui.read(&model.leaf));
                     }
@@ -360,7 +355,7 @@ impl Component for Screen {
                 });
             }
             Shape::Card => {
-                ui.build().column().show(|ui| {
+                ui.column().show(|ui| {
                     ui.add(Card {
                         st,
                         n: *ui.read(&model.card),
@@ -369,7 +364,7 @@ impl Component for Screen {
                 });
             }
             Shape::Scoped => {
-                ui.build().column().show(|ui| {
+                ui.column().show(|ui| {
                     if *ui.read(&model.banner) {
                         ui.scope(|ui| one_leaf(ui, 0));
                     }
@@ -379,14 +374,14 @@ impl Component for Screen {
                 });
             }
             Shape::Keyed => {
-                ui.build().column().show(|ui| {
+                ui.column().show(|ui| {
                     for &id in ui.read(&model.ids) {
                         ui.keyed(id, |ui| two_leaves(ui, id * 10));
                     }
                 });
             }
             Shape::TwoLoops => {
-                ui.build().column().show(|ui| {
+                ui.column().show(|ui| {
                     for &id in ui.read(&model.ids) {
                         ui.add(Leaf::id(id).key(id));
                     }
@@ -396,13 +391,13 @@ impl Component for Screen {
                 });
             }
             Shape::Twice => {
-                ui.build().column().show(|ui| {
+                ui.column().show(|ui| {
                     one_leaf(ui, 1);
                     one_leaf(ui, 2);
                 });
             }
             Shape::TwiceNested => {
-                ui.build().column().show(|ui| {
+                ui.column().show(|ui| {
                     one_column(ui, 1);
                     one_column(ui, 2);
                 });
@@ -421,7 +416,7 @@ impl Component for Screen {
                 ui.add(Leaf::id(1));
             }
             Shape::TwiceKeyed => {
-                ui.build().column().show(|ui| {
+                ui.column().show(|ui| {
                     for id in [7, 7] {
                         ui.add(Leaf::id(id).key(id));
                     }
@@ -1015,7 +1010,7 @@ fn themes_root_installs_theme_look_and_exposes_component() {
     struct Tag(u32);
 
     impl Component for Tag {
-        fn view_ui(&self, _ui: &mut Ui<'_>) {}
+        fn view(&self, _ui: &mut Ui<'_>) {}
     }
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});

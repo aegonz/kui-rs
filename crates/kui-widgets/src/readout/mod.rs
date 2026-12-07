@@ -40,7 +40,7 @@ use crate::non_negative;
 use crate::segmented::zeros_num;
 use crate::text::Text;
 use crate::theme::{Token, Tone};
-use crate::ui::Ui;
+use crate::ui::{Lay, Ui};
 use crate::widget::Widget;
 
 pub use sources::{
@@ -478,14 +478,16 @@ impl<
         blocker_tone: BlkT,
         blocker_reserve: u32,
     ) {
-        ui.key(0x5244_5257_0000_0000_u64 | (slot as u64))
-            .add(ReadoutRowNode {
+        ui.add(
+            ReadoutRowNode {
                 row: self.clone(),
                 default_style,
                 blocker,
                 blocker_tone,
                 blocker_reserve,
-            });
+            }
+            .key(0x5244_5257_0000_0000_u64 | (slot as u64)),
+        );
     }
 }
 
@@ -543,14 +545,16 @@ impl<Cap: RowTextSpec, CapT: ToneSource, Src: ChipSource> RowMount
         blocker_tone: BlkT,
         blocker_reserve: u32,
     ) {
-        ui.key(0x5244_4352_0000_0000_u64 | (slot as u64))
-            .add(ReadoutChipRowNode {
+        ui.add(
+            ReadoutChipRowNode {
                 row: self.clone(),
                 default_style,
                 blocker,
                 blocker_tone,
                 blocker_reserve,
-            });
+            }
+            .key(0x5244_4352_0000_0000_u64 | (slot as u64)),
+        );
     }
 }
 
@@ -983,7 +987,7 @@ impl<
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let readout = rd.widget::<Readout<Fin, Ref, Head, Blk, BlkT, Rows>>();
         let look = readout.look;
-        let mut ui = Ui::new(cx.kids(), look);
+        let mut ui = Ui::new(cx.kids(), rd, look);
         readout.head.build_head(&mut ui);
         if Rows::LEN > 0 {
             readout.rows.build_rows(
@@ -1489,14 +1493,17 @@ impl<Cap: RowTextSpec, CapT: ToneSource, Src: ChipSource, Blk: BlockerSource, Bl
 {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let node = rd.widget::<ReadoutChipRowNode<Cap, CapT, Src, Blk, BlkT>>();
-        let mut ui = Ui::new(cx.kids(), node.look);
+        let mut ui = Ui::new(cx.kids(), rd, node.look);
         if Blk::HAS_BLOCKER {
-            ui.key(0x52_44_47_43_u64).add(GatedChipNode {
-                chip: node.row.chip,
-                blocker: node.blocker.clone(),
-            });
+            ui.add(
+                GatedChipNode {
+                    chip: node.row.chip,
+                    blocker: node.blocker.clone(),
+                }
+                .key(0x52_44_47_43_u64),
+            );
         } else {
-            ui.key(0x52_44_43_48_u64).add(node.row.chip);
+            ui.add(node.row.chip.key(0x52_44_43_48_u64));
         }
     }
 

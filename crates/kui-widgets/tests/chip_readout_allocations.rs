@@ -11,11 +11,9 @@ use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
-use kui_core::layout::Flex;
+
 use kui_core::numeric::Fixed;
-use kui_core::phase::{
-    BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
-};
+use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig};
 use kui_core::time::FrameInstant;
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -91,9 +89,9 @@ struct AllocStatusView {
 }
 
 impl Component for AllocStatusView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(8.0), |ui| {
-            ui.row(Flex::row().gap(6.0), |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(8.0).show(|ui| {
+            ui.row().gap(6.0).show(|ui| {
                 ui.add(
                     Chip::of(AllocStatusDesk::link(self.st), LINK_WORDS, self.chip_style).led(true),
                 );

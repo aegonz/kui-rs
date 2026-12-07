@@ -304,10 +304,10 @@ fn check(step: ThemeStep, bg: &mut PaletteEntry, visits: Visits, delta: &FrameDe
 struct Board;
 
 impl Component for Board {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(4.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(4.0).show(|ui| {
             for row in 0..KEYS / ROW {
-                ui.build().row().gap(4.0).key(row as u64).show(|ui| {
+                ui.row().gap(4.0).key(row as u64).show(|ui| {
                     for i in row * ROW..(row + 1) * ROW {
                         let finish = if i % PRIMARY_EVERY == 0 {
                             Finish::Primary
@@ -401,7 +401,7 @@ impl Default for BuilderLoad {
 struct LeafList(StateId<Leaves>);
 
 impl Component for LeafList {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let _ = ui.read(&ui.state(self.0).tick);
         for key in 0..LEAVES as u64 {
             ui.add(Leaf(key).key(key));
@@ -591,13 +591,13 @@ struct Buttons {
 }
 
 impl Component for Buttons {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let tick = *ui.read(&ui.state(self.st).tick);
         let flip = self.step == RebindStep::OneChanged && tick % 2 == 1;
         let on_click = Action::on(self.st, click);
-        ui.build().column().gap(4.0).show(|ui| {
+        ui.column().gap(4.0).show(|ui| {
             for row in 0..KEYS / ROW {
-                ui.build().row().gap(4.0).key(row as u64).show(|ui| {
+                ui.row().gap(4.0).key(row as u64).show(|ui| {
                     for i in row * ROW..(row + 1) * ROW {
                         let finish = if i == 0 && flip {
                             Finish::Primary
@@ -1031,10 +1031,10 @@ const SWITCH_T0_NS: u64 = 1_000_000_000;
 struct SwitchBoard;
 
 impl Component for SwitchBoard {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(2.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(2.0).show(|ui| {
             for row in 0..SWITCH_KEYS / ROW {
-                ui.build().row().gap(2.0).key(row as u64).show(|ui| {
+                ui.row().gap(2.0).key(row as u64).show(|ui| {
                     for i in row * ROW..(row + 1) * ROW {
                         let finish = if i % SWITCH_PRIMARY_EVERY == 0 {
                             Finish::Primary
@@ -1089,18 +1089,17 @@ struct ScrollBoard {
 }
 
 impl Component for ScrollBoard {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let cols = if self.count <= 200 { 2 } else { 10 };
         let rows = self.count.div_ceil(cols);
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(self.width, self.height)))
+        ui.sized(SizedBox::fixed(Size::new(self.width, self.height)))
             .show(|ui| {
-                ui.build().scroll(self.scroll).show(|ui| {
-                    ui.build().column().gap(4.0).show(|ui| {
+                ui.scroll(self.scroll).show(|ui| {
+                    ui.column().gap(4.0).show(|ui| {
                         for row in 0..rows {
                             let start = row * cols;
                             let end = (start + cols).min(self.count);
-                            ui.build().row().gap(4.0).key(row as u64).show(|ui| {
+                            ui.row().gap(4.0).key(row as u64).show(|ui| {
                                 for i in start..end {
                                     let finish = if i % PRIMARY_EVERY == 0 {
                                         Finish::Primary
@@ -1540,13 +1539,13 @@ struct PartsBoard {
 }
 
 impl Component for PartsBoard {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let fixed = SizedBox::fixed(Size::new(48.0, 24.0));
-        ui.build().column().gap(2.0).show(|ui| {
+        ui.column().gap(2.0).show(|ui| {
             for (r, row) in self.tiles.chunks(16).enumerate() {
-                ui.build().row().gap(2.0).key(r as u64).show(|ui| {
+                ui.row().gap(2.0).key(r as u64).show(|ui| {
                     for (c, &tile) in row.iter().enumerate() {
-                        ui.build().sized(fixed).key(c as u64).show(|ui| {
+                        ui.sized(fixed).key(c as u64).show(|ui| {
                             ui.add(tile);
                         });
                     }

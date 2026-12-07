@@ -138,8 +138,8 @@ struct Card {
 }
 
 impl Component for Card {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().row().gap(1.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.row().gap(1.0).show(|ui| {
             for i in 0..self.leaves {
                 ui.add(
                     Leaf {
@@ -168,8 +168,7 @@ fn add<W: Widget>(ui: &mut Ui<'_>, id: u64, data: ParentData, widget: W) {
 /// Name `container` over `kids`: one call site for every container type,
 /// as [`add`].
 fn contain<C: Container>(ui: &mut Ui<'_>, id: u64, data: ParentData, container: C, kids: &[Child]) {
-    ui.build()
-        .container(container)
+    ui.container(container)
         .key(id)
         .data(data)
         .show(|ui| name_kids(ui, kids));
@@ -215,7 +214,7 @@ fn name_kids(ui: &mut Ui<'_>, kids: &[Child]) {
 struct Screen(Option<StateId<Model>>);
 
 impl Component for Screen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let spec = ui.read(&ui.state(self.0.expect("attached")).spec);
         name_kids(
             ui,

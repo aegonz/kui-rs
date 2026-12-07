@@ -262,12 +262,12 @@ fn spacer_flex_and_fixed_layout_without_segments_or_paint() {
     struct Screen(Option<StateId<Model>>);
 
     impl Component for Screen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let gap = *ui.read(&ui.state(self.0.expect("st")).gap);
-            ui.build().column().show(|ui| {
+            ui.column().show(|ui| {
                 // Row 200 wide: fixed 30, flex(1) spacer, fixed 50 -> spacer gets 120.
-                ui.build().sized(SizedBox::width(200.0)).show(|ui| {
-                    ui.build().row().main_size(MainSize::Max).show(|ui| {
+                ui.sized(SizedBox::width(200.0)).show(|ui| {
+                    ui.row().main_size(MainSize::Max).show(|ui| {
                         ui.add(Spacer::width(30.0));
                         ui.add(Spacer::new().flex(1));
                         ui.add(Spacer::fixed(Size::new(50.0, 12.0)));
@@ -341,7 +341,7 @@ fn divider_with_no_theme_says_how_to_install_one() {
     #[derive(PartialEq)]
     struct Bare;
     impl Component for Bare {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Divider::horizontal());
         }
     }
@@ -355,37 +355,36 @@ fn divider_with_no_theme_says_how_to_install_one() {
 struct DividerBoard;
 
 impl Component for DividerBoard {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().padding(EdgeInsets::all(10.0)).show(|ui| {
-            ui.build().column().gap(10.0).show(|ui| {
-                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.padding(EdgeInsets::all(10.0)).show(|ui| {
+            ui.column().gap(10.0).show(|ui| {
+                ui.sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().token(Token::Accent));
                 });
-                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
+                ui.sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(
                         Divider::horizontal()
                             .token(Token::Accent)
                             .insets(10.0, 20.0),
                     );
                 });
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+                ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)))
                     .show(|ui| {
-                        ui.build().row().cross(Cross::Stretch).show(|ui| {
+                        ui.row().cross(Cross::Stretch).show(|ui| {
                             ui.add(Spacer::width(20.0));
                             ui.add(Divider::vertical().token(Token::Accent));
                         });
                     });
-                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
+                ui.sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().thickness(0.0));
                 });
-                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
+                ui.sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().thickness(-2.0));
                 });
-                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
+                ui.sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().token(Token::Clear));
                 });
-                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
+                ui.sized(SizedBox::width(100.0)).show(|ui| {
                     ui.add(Divider::horizontal().inset(60.0));
                 });
             });
@@ -537,8 +536,8 @@ fn surface_with_no_theme_says_how_to_install_one() {
     #[derive(PartialEq)]
     struct Bare;
     impl Component for Bare {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().surface(Elevation::Raised).show(|_| {});
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.surface(Elevation::Raised).show(|_| {});
         }
     }
     let mut phases = Phases::new(Config::default(), || {}, Root::new(Bare));
@@ -558,22 +557,20 @@ kui_core::state! {
 struct SurfaceBoard(Option<StateId<SurfaceModel>>);
 
 impl Component for SurfaceBoard {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let model = ui.state(self.0.expect("st"));
         let dynamic = *ui.read(&model.dynamic);
         let custom_pad = *ui.read(&model.custom_pad);
-        ui.build().padding(EdgeInsets::all(40.0)).show(|ui| {
-            ui.build().column().gap(40.0).show(|ui| {
+        ui.padding(EdgeInsets::all(40.0)).show(|ui| {
+            ui.column().gap(40.0).show(|ui| {
                 for (i, elev) in Elevation::ALL.into_iter().enumerate() {
-                    ui.build().surface(elev).key(i as u64).show(|ui| {
-                        ui.build()
-                            .sized(SizedBox::fixed(Size::new(60.0, 24.0)))
-                            .show(|ui| {
-                                ui.add(Divider::horizontal().token(Token::Accent).thickness(12.0));
-                            });
+                    ui.surface(elev).key(i as u64).show(|ui| {
+                        ui.sized(SizedBox::fixed(Size::new(60.0, 24.0))).show(|ui| {
+                            ui.add(Divider::horizontal().token(Token::Accent).thickness(12.0));
+                        });
                     });
                 }
-                let mut surf = ui.build().surface(dynamic);
+                let mut surf = ui.surface(dynamic);
                 if let Some(pad) = custom_pad {
                     surf = surf.padding(pad);
                 }
@@ -789,25 +786,25 @@ kui_core::state! {
 struct MixedBoard(Option<StateId<MixedModel>>);
 
 impl Component for MixedBoard {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let scoped = *ui.read(&ui.state(self.0.expect("st")).scoped);
-        ui.build().column().gap(8.0).show(|ui| {
-            ui.build().surface(Elevation::Deck).show(|ui| {
+        ui.column().gap(8.0).show(|ui| {
+            ui.surface(Elevation::Deck).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
-            ui.build().surface(Elevation::Bay).show(|ui| {
+            ui.surface(Elevation::Bay).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
-            ui.build().surface(Elevation::Raised).show(|ui| {
+            ui.surface(Elevation::Raised).show(|ui| {
                 ui.add(Divider::horizontal());
                 ui.add(Button::new(()));
             });
-            ui.build().surface(Elevation::Float).show(|ui| {
+            ui.surface(Elevation::Float).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
             if let Some(look) = scoped {
                 ui.look(look, |ui| {
-                    ui.build().surface(Elevation::Raised).show(|ui| {
+                    ui.surface(Elevation::Raised).show(|ui| {
                         ui.add(Spacer::square(10.0));
                     });
                 });
@@ -942,7 +939,7 @@ kui_core::state! {
 struct GridScreen(Option<StateId<GridModel>>);
 
 impl Component for GridScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let model = ui.state(self.0.expect("st"));
         let _ = *ui.read(&model.tick);
         let gap = *ui.read(&model.gap);
@@ -954,8 +951,8 @@ impl Component for GridScreen {
         } else {
             Tracks::Static(GRID_TEST_COLS)
         };
-        ui.build().sized(SizedBox::width(300.0)).show(|ui| {
-            ui.build().grid(tracks).gap(gap).show(|ui| {
+        ui.sized(SizedBox::width(300.0)).show(|ui| {
+            ui.grid(tracks).gap(gap).show(|ui| {
                 if !empty {
                     for (i, (w, h)) in GRID_CELL_SIZES.into_iter().enumerate() {
                         ui.add(Spacer::fixed(Size::new(w, h)).key(i as u64));
@@ -1120,12 +1117,11 @@ fn grid_gap_change_in_fixed_box_runs_exactly_one_measure_and_one_place() {
     #[derive(PartialEq)]
     struct FixedGrid(Option<StateId<GapOnly>>);
     impl Component for FixedGrid {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let gap = *ui.read(&ui.state(self.0.expect("st")).gap);
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(300.0, 120.0)))
+            ui.sized(SizedBox::fixed(Size::new(300.0, 120.0)))
                 .show(|ui| {
-                    ui.build().grid(FIXED_COLS).gap(gap).show(|ui| {
+                    ui.grid(FIXED_COLS).gap(gap).show(|ui| {
                         for (i, (w, h)) in GRID_CELL_SIZES.into_iter().enumerate() {
                             ui.add(Spacer::fixed(Size::new(w, h)).key(i as u64));
                         }
@@ -1161,8 +1157,8 @@ fn grid_empty_columns_with_children_trips_debug_assert() {
     #[derive(PartialEq)]
     struct BadGrid;
     impl Component for BadGrid {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().grid(&[][..]).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.grid(&[][..]).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
         }
@@ -1178,8 +1174,8 @@ fn thin_divider_snaps_measured_thickness_to_drawn_pixel_floor() {
     #[derive(PartialEq)]
     struct ThinDiv;
     impl Component for ThinDiv {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().show(|ui| {
                 ui.add(Divider::horizontal().thickness(0.25));
                 ui.add(Spacer::height(10.0));
             });
@@ -1215,17 +1211,17 @@ fn vertical_divider_in_unbounded_cross_axis_collapses_vs_bounded_control() {
     #[derive(PartialEq)]
     struct VertDivs;
     impl Component for VertDivs {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().show(|ui| {
                 // Unbounded cross height inside column: vertical divider measures 0 tall & draws 0 lines.
-                ui.build().row().show(|ui| {
+                ui.row().show(|ui| {
                     ui.add(Spacer::square(20.0));
                     ui.add(Divider::vertical());
                     ui.add(Spacer::square(20.0));
                 });
                 // Bounded control: row inside fixed height 40pt -> divider measures 40pt & draws 1 line.
-                ui.build().sized(SizedBox::height(40.0)).show(|ui| {
-                    ui.build().row().show(|ui| {
+                ui.sized(SizedBox::height(40.0)).show(|ui| {
+                    ui.row().show(|ui| {
                         ui.add(Spacer::square(20.0));
                         ui.add(Divider::vertical());
                         ui.add(Spacer::square(20.0));
@@ -1271,12 +1267,12 @@ fn no_literal_colors_in_any_w1a_2a_record_with_controls() {
     }
 
     impl Component for EveryWidget {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             static COLS: &[Track] = &[Track::Fixed(140.0), Track::Fraction(1)];
-            ui.build().grid(COLS).gap(8.0).show(|ui| {
+            ui.grid(COLS).gap(8.0).show(|ui| {
                 for (i, elev) in Elevation::ALL.into_iter().enumerate() {
-                    ui.build().surface(elev).key(i as u64).show(|ui| {
-                        ui.build().column().gap(4.0).show(|ui| {
+                    ui.surface(elev).key(i as u64).show(|ui| {
+                        ui.column().gap(4.0).show(|ui| {
                             ui.add(Button::new(()));
                             ui.add(Divider::horizontal());
                             ui.add(Spacer::height(4.0));
@@ -1284,14 +1280,14 @@ fn no_literal_colors_in_any_w1a_2a_record_with_controls() {
                         });
                     });
                 }
-                ui.build().row().cross(Cross::Stretch).show(|ui| {
+                ui.row().cross(Cross::Stretch).show(|ui| {
                     ui.add(Divider::vertical().token(Token::Seam));
                     ui.add(Spacer::new().flex(1));
                     ui.add(Divider::vertical().token(Token::Accent));
                 });
                 if let Some(look) = self.fixed_look {
                     ui.look(look, |ui| {
-                        ui.build().surface(Elevation::Raised).show(|ui| {
+                        ui.surface(Elevation::Raised).show(|ui| {
                             ui.add(Divider::horizontal().token(Token::Hairline));
                         });
                     });
@@ -1417,7 +1413,7 @@ kui_core::state! {
 struct OracleScreen(Option<StateId<OracleModel>>);
 
 impl Component for OracleScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let model = ui.state(self.0.expect("st"));
         let spec = ui.read(&model.spec);
         let shared = ui.read(&model.shared_tracks);
@@ -1434,21 +1430,21 @@ impl Component for OracleScreen {
                 Tracks::Static(TWO)
             }
         };
-        ui.build().padding(EdgeInsets::all(24.0)).show(|ui| {
-            let mut outer = ui.build().surface(spec.outer_elev);
+        ui.padding(EdgeInsets::all(24.0)).show(|ui| {
+            let mut outer = ui.surface(spec.outer_elev);
             if let Some(pad) = spec.outer_pad {
                 outer = outer.padding(pad);
             }
             outer.show(|ui| {
-                ui.build().column().gap(8.0).show(|ui| {
-                    ui.build().grid(tracks).gap(spec.grid_gap).show(|ui| {
+                ui.column().gap(8.0).show(|ui| {
+                    ui.grid(tracks).gap(spec.grid_gap).show(|ui| {
                         for &id in &spec.order {
                             let elev = if id % 2 == 0 {
                                 Elevation::Bay
                             } else {
                                 Elevation::Raised
                             };
-                            ui.build().surface(elev).key(id).show(|ui| {
+                            ui.surface(elev).key(id).show(|ui| {
                                 ui.add(Button::new(()).finish(if id % 2 == 0 {
                                     Finish::Neutral
                                 } else {
@@ -1463,13 +1459,12 @@ impl Component for OracleScreen {
                     }
                     .token(spec.div_token)
                     .inset(spec.div_inset);
-                    ui.build()
-                        .sized(SizedBox::fixed(Size::new(200.0, 12.0)))
+                    ui.sized(SizedBox::fixed(Size::new(200.0, 12.0)))
                         .show(|ui| {
                             ui.add(div);
                         });
-                    ui.build().sized(SizedBox::width(200.0)).show(|ui| {
-                        ui.build().row().main_size(MainSize::Max).show(|ui| {
+                    ui.sized(SizedBox::width(200.0)).show(|ui| {
+                        ui.row().main_size(MainSize::Max).show(|ui| {
                             ui.add(Spacer::fixed(Size::new(20.0, spec.spacer_h)));
                             ui.add(Spacer::new().data(if spec.spacer_flex > 0 {
                                 ParentData::flex(spec.spacer_flex)
@@ -1480,7 +1475,7 @@ impl Component for OracleScreen {
                         });
                     });
                     ui.look(scoped, |ui| {
-                        ui.build().surface(Elevation::Float).show(|ui| {
+                        ui.surface(Elevation::Float).show(|ui| {
                             ui.add(Divider::horizontal().token(Token::Accent));
                         });
                     });

@@ -94,22 +94,20 @@ struct ThousandRowScreen {
 }
 
 impl Component for ThousandRowScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let scroll = self.scroll;
         let app = self.app;
         let app_ref = ui.state(app);
         let checked = *ui.read(&app_ref.checked);
         let viewport_h = *ui.read(&app_ref.viewport_h);
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(280.0, viewport_h)))
+        ui.sized(SizedBox::fixed(Size::new(280.0, viewport_h)))
             .show(|ui| {
-                ui.build()
-                    .scroll(scroll)
+                ui.scroll(scroll)
                     .chassis(Elevation::Bay)
                     .scrollbar(self.scrollbar)
                     .show(|ui| {
-                        ui.build().column().show(|ui| {
-                            ui.build().row().gap(8.0).show(|ui| {
+                        ui.column().show(|ui| {
+                            ui.row().gap(8.0).show(|ui| {
                                 ui.add(Button::labeled(
                                     "Submit",
                                     self.style,

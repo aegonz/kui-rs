@@ -16,11 +16,9 @@ use std::time::{Duration, Instant};
 
 use kui::core::anim::MotionMode;
 use kui::core::cells::Local;
-use kui::core::layout::Flex;
+
 use kui::core::node::{NodeId, NodeKind};
-use kui::core::phase::{
-    BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
-};
+use kui::core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig};
 use kui::core::time::FrameInstant;
 use kui::core::visits::Visits;
 use kui::records::{DeltaCapacity, FrameDelta, GlyphRec, QuadRec};
@@ -130,9 +128,9 @@ struct RubberStatusView {
 }
 
 impl Component for RubberStatusView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        ui.column(Flex::column().gap(8.0), |ui| {
-            ui.row(Flex::row().gap(6.0), |ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(8.0).show(|ui| {
+            ui.row().gap(6.0).show(|ui| {
                 ui.add(
                     Chip::of(RubberStatusState::chip(self.st), WORDS, self.chip_style).led(true),
                 );

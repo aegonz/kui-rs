@@ -7,9 +7,7 @@
 //! depth-first pass over Rust's own `if`, `match` and `for`.
 //!
 //! ```
-//! use kui_core::layout::Flex;
-//! use kui_core::phase::{lane, Rd};
-//! use kui_widgets::{Component, Ui};
+//! use kui_widgets::{Component, Lay, Ui};
 //!
 //! /// A list item: a component, so an equal one is skipped whole.
 //! #[derive(PartialEq)]
@@ -18,7 +16,7 @@
 //! }
 //!
 //! impl Component for Item {
-//!     fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+//!     fn view(&self, _ui: &mut Ui<'_>) {}
 //! }
 //!
 //! #[derive(PartialEq)]
@@ -28,16 +26,16 @@
 //! }
 //!
 //! impl Component for Screen {
-//!     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-//!         ui.column(Flex::column().gap(12.0), |ui| {
+//!     fn view(&self, ui: &mut Ui<'_>) {
+//!         ui.column().gap(12.0).show(|ui| {
 //!             // An `if` that adds a node moves no other node.
 //!             if self.banner {
 //!                 ui.add(Item { id: 0 });
 //!             }
-//!             ui.flex(1).column(Flex::column(), |ui| {
+//!             ui.column().flex(1).show(|ui| {
 //!                 for &id in &self.ids {
 //!                     // Keyed by id, an item keeps its node on a reorder.
-//!                     ui.key(id).add(Item { id });
+//!                     ui.add(Item { id }.key(id));
 //!                 }
 //!             });
 //!         });
@@ -66,7 +64,7 @@
 //! `kui-theme-rubber::THEME`) and gives its root the look:
 //!
 //! ```
-//! use kui_core::phase::{lane, Config, Phases, Rd};
+//! use kui_core::phase::{Config, Phases};
 //! # use kui_widgets::probe::THEME;
 //! use kui_widgets::{Button, Component, Ui};
 //!
@@ -74,7 +72,7 @@
 //! struct Form;
 //!
 //! impl Component for Form {
-//!     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+//!     fn view(&self, ui: &mut Ui<'_>) {
 //!         ui.add(Button::new(()).primary());
 //!     }
 //! }
@@ -239,5 +237,5 @@ pub use text::{InlineText, InlineTextFull, Text};
 pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token, Tone};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use toggle::{OnToggle, Toggle, ToggleBody, toggle_state};
-pub use ui::{Hinted, IntoNode, Lay, Next, Node, ParentBuilder, ParentNode, Ui};
+pub use ui::{Hinted, IntoNode, Lay, Node, ParentNode, Ui};
 pub use widget::{AppRoot, Component, Root, View, Widget};

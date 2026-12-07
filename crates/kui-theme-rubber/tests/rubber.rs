@@ -2,7 +2,7 @@
 //! rim-over-face alpha solving, color mixes, recipe caps, Positive/Negative
 //! finishes, dual dark/light Persimmon rows, and theme install.
 
-use kui_core::layout::{Axis, Flex, Size, SizedBox};
+use kui_core::layout::{Axis, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, Config, PAINT, PaintCx, Phases, Rd, lane};
 use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint, QuadRec, QuadVariant};
@@ -223,7 +223,7 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     struct Panel;
 
     impl Component for Panel {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()));
             ui.add(Button::new(()).primary());
             ui.add(Button::new(()).finish(Finish::Positive));
@@ -371,7 +371,7 @@ fn rubber_tactile_release_motion_eases_within_160ms_and_settles() {
     #[derive(PartialEq)]
     struct OneKey;
     impl Component for OneKey {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(Button::new(()));
         }
     }
@@ -783,13 +783,13 @@ impl Widget for RubberSwatch {
 struct RubberSwatchGrid(Vec<RubberSwatch>);
 
 impl Component for RubberSwatchGrid {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let fixed = SizedBox::fixed(Size::new(64.0, 32.0));
-        ui.column(Flex::column().gap(2.0), |ui| {
+        ui.column().gap(2.0).show(|ui| {
             for (r, row) in self.0.chunks(16).enumerate() {
-                ui.key(r as u64).row(Flex::row().gap(2.0), |ui| {
+                ui.row().gap(2.0).key(r as u64).show(|ui| {
                     for (c, &sw) in row.iter().enumerate() {
-                        ui.key(c as u64).sized(fixed, |ui| {
+                        ui.sized(fixed).key(c as u64).show(|ui| {
                             ui.add(sw);
                         });
                     }

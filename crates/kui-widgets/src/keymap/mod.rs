@@ -46,7 +46,7 @@ use crate::non_negative;
 use crate::segmented::zeros_num;
 use crate::text::{InlineText, Text};
 use crate::theme::{Token, Tone};
-use crate::ui::Ui;
+use crate::ui::{Lay, Ui};
 use crate::widget::Widget;
 
 pub use sources::{
@@ -605,22 +605,25 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let km = rd.widget::<Keymap<L, St, Mods>>();
         let look = km.look;
-        let mut ui = Ui::new(cx.kids(), look);
+        let mut ui = Ui::new(cx.kids(), rd, look);
         for i in 0..km.rows.len() {
             let Some(row) = km.rows.get(i) else {
                 continue;
             };
-            ui.key(ROW_KEY_BASE + i as u64).add(RowEntry {
-                kind: kinds::KEYMAP_ROW,
-                row: row.clone(),
-                key_style: km.key_style,
-                label_style: km.label_style,
-                modifiers: km.modifiers,
-                key_gap: km.key_gap,
-                key_chars: km.key_chars,
-                label_chars: km.label_chars,
-                key_min_width: km.key_min_width,
-            });
+            ui.add(
+                RowEntry {
+                    kind: kinds::KEYMAP_ROW,
+                    row: row.clone(),
+                    key_style: km.key_style,
+                    label_style: km.label_style,
+                    modifiers: km.modifiers,
+                    key_gap: km.key_gap,
+                    key_chars: km.key_chars,
+                    label_chars: km.label_chars,
+                    key_min_width: km.key_min_width,
+                }
+                .key(ROW_KEY_BASE + i as u64),
+            );
         }
     }
 
@@ -812,22 +815,25 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let leg = rd.widget::<Legend<L, St, Mods>>();
         let look = leg.look;
-        let mut ui = Ui::new(cx.kids(), look);
+        let mut ui = Ui::new(cx.kids(), rd, look);
         for i in 0..leg.rows.len() {
             let Some(row) = leg.rows.get(i) else {
                 continue;
             };
-            ui.key(ROW_KEY_BASE + i as u64).add(RowEntry {
-                kind: kinds::LEGEND_ITEM,
-                row: row.clone(),
-                key_style: leg.key_style,
-                label_style: leg.label_style,
-                modifiers: leg.modifiers,
-                key_gap: leg.key_gap,
-                key_chars: leg.key_chars,
-                label_chars: leg.label_chars,
-                key_min_width: 0.0,
-            });
+            ui.add(
+                RowEntry {
+                    kind: kinds::LEGEND_ITEM,
+                    row: row.clone(),
+                    key_style: leg.key_style,
+                    label_style: leg.label_style,
+                    modifiers: leg.modifiers,
+                    key_gap: leg.key_gap,
+                    key_chars: leg.key_chars,
+                    label_chars: leg.label_chars,
+                    key_min_width: 0.0,
+                }
+                .key(ROW_KEY_BASE + i as u64),
+            );
         }
     }
 

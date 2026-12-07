@@ -19,7 +19,7 @@
 //!   with exact `Paint` counts.
 
 use kui_core::cells::Local;
-use kui_core::layout::{Axis, EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{Axis, EdgeInsets, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::{BUILD, Body, Config, PAINT, PaintCx, Phases, Rd, StateId, lane};
 use kui_core::visits::Visits;
@@ -36,8 +36,8 @@ use kui_theme_trough::{
 use kui_widgets::feel::Press;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, Component, Elevation, Feel, FeelId, Finish, Look, Palette, PaletteId, Part, PartDraw,
-    Position, Scheme, SchemeId, State, Surface, Theme, Themes, Token, Ui, Widget, WidgetProps,
+    Button, Component, Elevation, Feel, FeelId, Finish, Lay, Look, Palette, PaletteId, Part,
+    PartDraw, Position, Scheme, SchemeId, State, Theme, Themes, Token, Ui, Widget, WidgetProps,
     paint_part, probe,
 };
 
@@ -413,12 +413,12 @@ struct SwatchGrid {
 }
 
 impl Component for SwatchGrid {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let fixed = SizedBox::fixed(Size::new(BOX_W, BOX_H));
-        ui.padding(EdgeInsets::all(PAD), |ui| {
-            ui.column(Flex::column().gap(PAD), |ui| {
+        ui.padding(EdgeInsets::all(PAD)).show(|ui| {
+            ui.column().gap(PAD).show(|ui| {
                 for (idx, &swatch) in self.swatches.iter().enumerate() {
-                    ui.key(idx as u64).sized(fixed, |ui| {
+                    ui.sized(fixed).key(idx as u64).show(|ui| {
                         ui.add(swatch);
                     });
                 }
@@ -597,10 +597,10 @@ fn trough_records_carry_zero_color_literals() {
     #[derive(PartialEq)]
     struct AllControls;
     impl Component for AllControls {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.column(Flex::column().gap(8.0), |ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(8.0).show(|ui| {
                 for (i, finish) in Finish::ALL.into_iter().enumerate() {
-                    ui.key(i as u64).add(Button::new(()).finish(finish));
+                    ui.add(Button::new(()).finish(finish).key(i as u64));
                 }
                 for (i, elev) in [
                     Elevation::Deck,
@@ -611,8 +611,9 @@ fn trough_records_carry_zero_color_literals() {
                 .into_iter()
                 .enumerate()
                 {
-                    ui.key(10 + i as u64).surface(Surface::new(elev), |ui| {
-                        ui.sized(SizedBox::fixed(Size::new(40.0, 20.0)), |_| {});
+                    ui.surface(elev).key(10 + i as u64).show(|ui| {
+                        ui.sized(SizedBox::fixed(Size::new(40.0, 20.0)))
+                            .show(|_| {});
                     });
                 }
             });
@@ -819,25 +820,27 @@ kui_core::state! {
 struct SwitchScreen(StateId<SwitchModel>);
 
 impl Component for SwitchScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let fixed = SizedBox::fixed(Size::new(BOX_W, BOX_H));
-        let scoped = *rd.local(&rd.state(self.0).scoped_look);
-        ui.padding(EdgeInsets::all(16.0), |ui| {
-            ui.column(Flex::column().gap(12.0), |ui| {
+        let scoped = *ui.read(&ui.state(self.0).scoped_look);
+        ui.padding(EdgeInsets::all(16.0)).show(|ui| {
+            ui.column().gap(12.0).show(|ui| {
                 for (i, finish) in Finish::ALL.into_iter().enumerate() {
-                    ui.key(i as u64).sized(fixed, |ui| {
+                    ui.sized(fixed).key(i as u64).show(|ui| {
                         ui.add(Button::new(()).finish(finish));
                     });
                 }
-                ui.surface(Surface::bay(), |ui| {
-                    ui.sized(SizedBox::fixed(Size::new(80.0, 24.0)), |_| {});
+                ui.surface(Elevation::Bay).show(|ui| {
+                    ui.sized(SizedBox::fixed(Size::new(80.0, 24.0)))
+                        .show(|_| {});
                 });
-                ui.surface(Surface::raised(), |ui| {
-                    ui.sized(SizedBox::fixed(Size::new(80.0, 24.0)), |_| {});
+                ui.surface(Elevation::Raised).show(|ui| {
+                    ui.sized(SizedBox::fixed(Size::new(80.0, 24.0)))
+                        .show(|_| {});
                 });
                 if let Some(look) = scoped {
                     ui.look(look, |ui| {
-                        ui.key(99).sized(fixed, |ui| {
+                        ui.sized(fixed).key(99).show(|ui| {
                             ui.add(Button::new(()).finish(Finish::Positive));
                         });
                     });
@@ -1361,14 +1364,14 @@ struct RunGrid {
 }
 
 impl Component for RunGrid {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let fixed = SizedBox::fixed(Size::new(self.cell_w, self.cell_h));
-        ui.padding(EdgeInsets::all(MATRIX_PAD), |ui| {
-            ui.column(Flex::column().gap(MATRIX_PAD), |ui| {
+        ui.padding(EdgeInsets::all(MATRIX_PAD)).show(|ui| {
+            ui.column().gap(MATRIX_PAD).show(|ui| {
                 for (r, row) in self.swatches.chunks(self.cols).enumerate() {
-                    ui.key(r as u64).row(Flex::row().gap(MATRIX_PAD), |ui| {
+                    ui.row().gap(MATRIX_PAD).key(r as u64).show(|ui| {
                         for (c, &sw) in row.iter().enumerate() {
-                            ui.key(c as u64).sized(fixed, |ui| {
+                            ui.sized(fixed).key(c as u64).show(|ui| {
                                 ui.add(sw);
                             });
                         }

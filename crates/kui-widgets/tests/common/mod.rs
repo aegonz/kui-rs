@@ -140,16 +140,16 @@ fn clicked(cx: &mut ActionCx<'_>, st: StateId<Model>, id: u32, (): ()) {
 pub struct Screen(pub Option<StateId<Model>>);
 
 impl Component for Screen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.0.expect("attached");
         let model = ui.state(st);
         let keys = ui.read(&model.keys);
         let swatches = ui.read(&model.swatches);
         let fixed = SizedBox::fixed(Size::new(W, H));
-        ui.build().padding(EdgeInsets::all(PAD)).show(|ui| {
-            ui.build().column().gap(PAD).show(|ui| {
+        ui.padding(EdgeInsets::all(PAD)).show(|ui| {
+            ui.column().gap(PAD).show(|ui| {
                 for key in keys {
-                    ui.build().sized(fixed).key(u64::from(key.id)).show(|ui| {
+                    ui.sized(fixed).key(u64::from(key.id)).show(|ui| {
                         let button = Button::new(Action::new(st, key.id, clicked))
                             .finish(key.finish)
                             .enabled(key.enabled);
@@ -157,14 +157,14 @@ impl Component for Screen {
                     });
                 }
                 for (i, &swatch) in swatches.iter().enumerate() {
-                    ui.build().sized(fixed).key(i as u64).show(|ui| {
+                    ui.sized(fixed).key(i as u64).show(|ui| {
                         ui.add(swatch);
                     });
                 }
                 if let (Some(look), keys) = ui.read(&model.scoped) {
                     ui.look(*look, |ui| {
                         for key in keys {
-                            ui.build().sized(fixed).key(u64::from(key.id)).show(|ui| {
+                            ui.sized(fixed).key(u64::from(key.id)).show(|ui| {
                                 let button = Button::new(Action::new(st, key.id, clicked))
                                     .finish(key.finish)
                                     .enabled(key.enabled);

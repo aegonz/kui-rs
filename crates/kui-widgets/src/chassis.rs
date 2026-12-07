@@ -1483,7 +1483,7 @@ mod tests {
     #[derive(PartialEq)]
     struct One(Part, Option<bool>);
     impl Component for One {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(PartControl {
                 part: self.0,
                 checked: self.1,

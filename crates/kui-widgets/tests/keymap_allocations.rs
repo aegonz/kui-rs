@@ -9,10 +9,8 @@ use std::time::Instant;
 
 use kui_core::cells::{ByPtr, Latest, LatestTx, Local};
 use kui_core::input::Modifiers;
-use kui_core::layout::Flex;
-use kui_core::phase::{
-    BUILD, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, TextConfig, lane,
-};
+
+use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, Phases, StateId, TextConfig};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
@@ -75,9 +73,9 @@ struct AllocScreen {
 }
 
 impl Component for AllocScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         // Read build_bump so a test can also verify 0-alloc warm Build on shared rows.
-        let _ = *rd.local(&rd.state(self.st).build_bump);
+        let _ = *ui.read(&ui.state(self.st).build_bump);
         let sheet_rows = [
             KeymapRow::of(
                 "B",
@@ -119,7 +117,7 @@ impl Component for AllocScreen {
                 AllocModel::leg_state_at(self.st, 2),
             ),
         ];
-        ui.column(Flex::column().gap(8.0), |ui| {
+        ui.column().gap(8.0).show(|ui| {
             ui.add(
                 Keymap::new(&sheet_rows, self.key_style, self.label_style)
                     .modifiers(AllocModel::mods(self.st))

@@ -35,9 +35,9 @@ use kui_records::{
 use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextStyle};
 use kui_widgets::feel::{Fill, Layer, Recipe, StateLook};
 use kui_widgets::{
-    Component, Feel, Finish, InlineText, KEYCAP_CAP, Keymap, KeymapBody, KeymapRow, KeymapState,
-    KeymapStatus, Legend, LegendBody, MAX_KEYMAP_ROWS, ModText, Part, Root, State, Surface, Text,
-    Theme, Themes, Token, Tone, Ui,
+    Component, Elevation, Feel, Finish, InlineText, KEYCAP_CAP, Keymap, KeymapBody, KeymapRow,
+    KeymapState, KeymapStatus, Legend, LegendBody, MAX_KEYMAP_ROWS, ModText, Part, Root, State,
+    Text, Theme, Themes, Token, Tone, Ui,
 };
 
 static TEST_HINT: Recipe = {
@@ -248,7 +248,7 @@ struct SheetScreen {
 }
 
 impl Component for SheetScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let keys = ["B", "S", "X", "F", "1", "?"];
         let rows: [KeymapRow<_, _>; 6] = std::array::from_fn(|i| {
             KeymapRow::of(
@@ -472,7 +472,7 @@ struct LegendScreen {
 }
 
 impl Component for LegendScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         // Items 0 and 1 react to Shift; items 2 and 3 are modifier-invariant.
         let items = [
             KeymapRow::of(
@@ -742,37 +742,38 @@ struct OverlayScreen {
 }
 
 impl Component for OverlayScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let open = *rd.local(&rd.state(self.st).open);
+    fn view(&self, ui: &mut Ui<'_>) {
+        let open = *ui.read(&ui.state(self.st).open);
         if open {
-            ui.sized(SizedBox::fixed(Size::new(320.0, 200.0)), |ui| {
-                ui.surface(Surface::raised().clipped(), |ui| {
-                    ui.clip(|ui| {
-                        let rows = [
-                            KeymapRow::of(
-                                "B",
-                                OverlayModel::label_memo_at(self.st, 0),
-                                OverlayModel::state_memo_at(self.st, 0),
-                            ),
-                            KeymapRow::of(
-                                "S",
-                                OverlayModel::label_memo_at(self.st, 1),
-                                OverlayModel::state_memo_at(self.st, 1),
-                            ),
-                            KeymapRow::of(
-                                "X",
-                                OverlayModel::label_memo_at(self.st, 2),
-                                OverlayModel::state_memo_at(self.st, 2),
-                            ),
-                        ];
-                        ui.add(
-                            Keymap::new(&rows, self.key_style, self.label_style)
-                                .modifiers(OverlayModel::mods(self.st))
-                                .label_chars(18),
-                        );
+            ui.sized(SizedBox::fixed(Size::new(320.0, 200.0)))
+                .show(|ui| {
+                    ui.surface(Elevation::Raised).clipped().show(|ui| {
+                        ui.clip().show(|ui| {
+                            let rows = [
+                                KeymapRow::of(
+                                    "B",
+                                    OverlayModel::label_memo_at(self.st, 0),
+                                    OverlayModel::state_memo_at(self.st, 0),
+                                ),
+                                KeymapRow::of(
+                                    "S",
+                                    OverlayModel::label_memo_at(self.st, 1),
+                                    OverlayModel::state_memo_at(self.st, 1),
+                                ),
+                                KeymapRow::of(
+                                    "X",
+                                    OverlayModel::label_memo_at(self.st, 2),
+                                    OverlayModel::state_memo_at(self.st, 2),
+                                ),
+                            ];
+                            ui.add(
+                                Keymap::new(&rows, self.key_style, self.label_style)
+                                    .modifiers(OverlayModel::mods(self.st))
+                                    .label_chars(18),
+                            );
+                        });
                     });
                 });
-            });
         }
     }
 }
@@ -945,7 +946,7 @@ struct MirrorScreen {
 }
 
 impl Component for MirrorScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let latest_rows = [KeymapRow::of(
             "Q",
             MirrorModel::latest_qty(self.st),
@@ -956,7 +957,7 @@ impl Component for MirrorScreen {
             MirrorModel::shared_label(self.st),
             MirrorModel::shared_state(self.st),
         )];
-        ui.column(kui_core::layout::Flex::column().gap(6.0), |ui| {
+        ui.column().gap(6.0).show(|ui| {
             ui.add(
                 Legend::new(&latest_rows, self.key_style, self.label_style)
                     .modifiers(MirrorModel::latest_mods(self.st))
@@ -1088,7 +1089,7 @@ struct EdgeScreen {
 }
 
 impl Component for EdgeScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         if self.empty {
             ui.add(
                 Keymap::<Text, KeymapState>::new(&[], self.key_style, self.label_style).gap(-5.0),

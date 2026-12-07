@@ -1964,7 +1964,7 @@ mod tests {
         #[derive(PartialEq)]
         struct One(Position, Axis, bool);
         impl Component for One {
-            fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            fn view(&self, ui: &mut Ui<'_>) {
                 ui.add(StyledSwatch(self.0, self.1, self.2));
             }
         }

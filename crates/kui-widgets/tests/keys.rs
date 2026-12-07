@@ -15,15 +15,15 @@
 //! one called out of line from two, two monomorphizations, a closure
 //! inlined into two parents' closures) and checks the two keys are equal
 //! and equal to [`kui_widgets::key_at`] of the site's text, explicit keys
-//! (`Ui::key`, `Ui::keyed`) included; and each window re-run keeps every
-//! node.
+//! (`Lay::key`, `Node::key`, `Ui::keyed`) included; and each window re-run
+//! keeps every node.
 
 use std::panic::Location;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use kui_core::cells::{ByPtr, Local};
-use kui_core::layout::{Flex, Size};
+use kui_core::layout::Size;
 use kui_core::node::{LaneBits, NodeId};
 use kui_core::phase::{
     BUILD, Body, BuildCx, Config, MeasureCx, Phases, Rd, StateId, TextConfig, lane,
@@ -100,7 +100,7 @@ fn generic<T>(ui: &mut Ui<'_>) -> Named {
 
 #[inline(never)]
 fn explicit(ui: &mut Ui<'_>) -> Named {
-    let node = ui.key(9).add(Leaf(9));
+    let node = ui.add(Leaf(9).key(9));
     named(ui, node, line!() - 1, Some(9))
 }
 
@@ -212,7 +212,7 @@ impl Probes {
 }
 
 impl Body for Probes {
-    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let Self {
             style,
             look,
@@ -225,39 +225,46 @@ impl Body for Probes {
         seen.clear();
         controls.clear();
         nodes.clear();
-        let mut ui = Ui::new(cx.kids(), *look);
-        let column = Flex::column();
+        let mut ui = Ui::new(cx.kids(), rd, *look);
         let mut node = |node: Option<NodeId>| nodes.push(node.expect("a mount"));
-        node(ui.key(0).column(column, |ui| seen.push(one::inlined(ui))));
-        node(ui.key(1).column(column, |ui| seen.push(two::inlined(ui))));
-        node(ui.key(2).column(column, |ui| seen.push(one::outlined(ui))));
-        node(ui.key(3).column(column, |ui| seen.push(two::outlined(ui))));
-        node(ui.key(4).column(column, |ui| seen.push(generic::<u8>(ui))));
-        node(ui.key(5).column(column, |ui| seen.push(generic::<u64>(ui))));
+        node(ui.column().key(0).show(|ui| seen.push(one::inlined(ui))));
+        node(ui.column().key(1).show(|ui| seen.push(two::inlined(ui))));
+        node(ui.column().key(2).show(|ui| seen.push(one::outlined(ui))));
+        node(ui.column().key(3).show(|ui| seen.push(two::outlined(ui))));
+        node(ui.column().key(4).show(|ui| seen.push(generic::<u8>(ui))));
+        node(ui.column().key(5).show(|ui| seen.push(generic::<u64>(ui))));
         let closure = |ui: &mut Ui<'_>| {
             let node = ui.add(Leaf(3));
             named(ui, node, line!() - 1, None)
         };
-        node(ui.key(6).column(column, |ui| seen.push(closure(ui))));
-        node(ui.key(7).column(column, |ui| seen.push(closure(ui))));
-        node(ui.column(column, |ui| {
+        node(ui.column().key(6).show(|ui| seen.push(closure(ui))));
+        node(ui.column().key(7).show(|ui| seen.push(closure(ui))));
+        node(ui.column().show(|ui| {
             *scoped = (ui.seed(), line!() + 1);
             seen.push(ui.scope(inlined));
             seen.push(ui.scope(inlined));
         }));
-        node(ui.key(8).column(column, |ui| seen.push(explicit(ui))));
-        node(ui.key(9).column(column, |ui| {
-            controls.extend(one::inlined_controls(ui, *style))
-        }));
-        node(ui.key(10).column(column, |ui| {
-            controls.extend(two::inlined_controls(ui, *style))
-        }));
-        node(ui.key(11).column(column, |ui| {
-            controls.extend(one::outlined_controls(ui, *style))
-        }));
-        node(ui.key(12).column(column, |ui| {
-            controls.extend(two::outlined_controls(ui, *style))
-        }));
+        node(ui.column().key(8).show(|ui| seen.push(explicit(ui))));
+        node(
+            ui.column()
+                .key(9)
+                .show(|ui| controls.extend(one::inlined_controls(ui, *style))),
+        );
+        node(
+            ui.column()
+                .key(10)
+                .show(|ui| controls.extend(two::inlined_controls(ui, *style))),
+        );
+        node(
+            ui.column()
+                .key(11)
+                .show(|ui| controls.extend(one::outlined_controls(ui, *style))),
+        );
+        node(
+            ui.column()
+                .key(12)
+                .show(|ui| controls.extend(two::outlined_controls(ui, *style))),
+        );
         let outer = ui.seed();
         let inner = ui.keyed(5, |ui| ui.seed());
         *keyed = (outer, inner, line!() - 1);
@@ -418,9 +425,9 @@ struct GenericChild<T: PartialEq + Send + 'static> {
 }
 
 impl<T: PartialEq + Send + 'static> Component for GenericChild<T> {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         self.builds.fetch_add(1, Ordering::Relaxed);
-        ui.column(Flex::column(), |ui| {
+        ui.column().show(|ui| {
             ui.add(Label::text("Inside", self.style));
             ui.add(Button::labeled("Go", self.style, ()));
             ui.add(Toggle::labeled(true, "On", self.style, ()));
@@ -437,15 +444,16 @@ struct NestOuter {
 }
 
 impl Component for NestOuter {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        let _ = *rd.local(&rd.state(st).outer_tick);
-        let order = rd.local(&rd.state(st).order);
+        let state = ui.state(st);
+        let _ = *ui.read(&state.outer_tick);
+        let order = ui.read(&state.order);
         let render_pair = |ui: &mut Ui<'_>| {
             ui.add(Button::labeled("Btn", self.style, ()));
             ui.add(Toggle::labeled(false, "Chk", self.style, ()));
         };
-        ui.column(Flex::column(), |ui| {
+        ui.column().show(|ui| {
             // Two monomorphizations of the same generic Component.
             ui.add(GenericChild {
                 tag: 1_u8,
@@ -588,7 +596,7 @@ fn nested_components_skip_on_equal_props_and_keyed_widgets_reorder_without_remou
 fn show_inlined(ui: &mut Ui<'_>) -> (Named, Named) {
     let mut inner = None;
     let show_line = line!() + 1;
-    let node = ui.build().column().gap(4.0).show(|ui| {
+    let node = ui.column().gap(4.0).show(|ui| {
         let leaf_line = line!() + 1;
         let leaf = ui.add(Leaf(1).flex(1));
         inner = Some(named(ui, leaf, leaf_line, None));
@@ -599,7 +607,7 @@ fn show_inlined(ui: &mut Ui<'_>) -> (Named, Named) {
 #[inline(never)]
 fn show_outlined(ui: &mut Ui<'_>) -> Named {
     let show_line = line!() + 1;
-    let node = ui.build().row().gap(2.0).center().show(|ui| {
+    let node = ui.row().gap(2.0).center().show(|ui| {
         ui.add(Leaf(2));
     });
     named(ui, node, show_line, None)
@@ -608,7 +616,7 @@ fn show_outlined(ui: &mut Ui<'_>) -> Named {
 #[inline(never)]
 fn show_generic<T>(ui: &mut Ui<'_>) -> Named {
     let show_line = line!() + 1;
-    let node = ui.build().column().show(|ui| {
+    let node = ui.column().show(|ui| {
         ui.add(Leaf(size_of::<T>() as u64));
     });
     named(ui, node, show_line, None)
@@ -618,7 +626,7 @@ fn show_generic<T>(ui: &mut Ui<'_>) -> Named {
 fn show_and_lay_explicit(ui: &mut Ui<'_>) -> (Named, Named) {
     let mut inner = None;
     let show_line = line!() + 1;
-    let node = ui.build().column().key(11).show(|ui| {
+    let node = ui.column().key(11).show(|ui| {
         let leaf_line = line!() + 1;
         let leaf = ui.add(Leaf(9).key(9).flex(1));
         inner = Some(named(ui, leaf, leaf_line, Some(9)));
@@ -665,9 +673,9 @@ impl Body for NewProbes {
         self.seen.clear();
         self.same_line.clear();
         self.nodes.clear();
-        let mut ui = Ui::with_reader(cx.kids(), rd, Look::BARE);
+        let mut ui = Ui::new(cx.kids(), rd, Look::BARE);
         let mut push_col = |k: u64, f: &mut dyn FnMut(&mut Ui<'_>)| {
-            let n = ui.build().column().key(k).show(f).expect("mount");
+            let n = ui.column().key(k).show(f).expect("mount");
             self.nodes.push(n);
         };
         push_col(0, &mut |ui| {
@@ -686,7 +694,7 @@ impl Body for NewProbes {
         push_col(5, &mut |ui| self.seen.push(show_generic::<u64>(ui)));
         let closure = |ui: &mut Ui<'_>| {
             let show_line = line!() + 1;
-            let node = ui.build().row().show(|ui| {
+            let node = ui.row().show(|ui| {
                 ui.add(Leaf(3).flex(1));
             });
             named(ui, node, show_line, None)
@@ -702,14 +710,14 @@ impl Body for NewProbes {
         #[rustfmt::skip]
         push_col(9, &mut |ui| {
             let line = line!() + 1;
-            let a = { let n = ui.build().row().show(|_| {}); named(ui, n, line, None) }; let b = { let n = ui.build().row().show(|_| {}); named(ui, n, line, None) };
+            let a = { let n = ui.row().show(|_| {}); named(ui, n, line, None) }; let b = { let n = ui.row().show(|_| {}); named(ui, n, line, None) };
             self.same_line.push(a);
             self.same_line.push(b);
         });
     }
 }
 
-/// MT-9 profile gate: `Node::show` and `Lay`/`Hinted` (`Ui::add`) keys equal
+/// Profile gate: `Node::show` and `Lay`/`Hinted` (`Ui::add`) keys equal
 /// `key_at` across inlining, monomorphization, closures, and explicit keys,
 /// two `.show` calls on one line differ by column, and a Build re-run keeps
 /// every node.
@@ -790,38 +798,38 @@ fn node_show_and_lay_keys_are_source_text_in_every_profile() {
 }
 
 #[derive(PartialEq)]
-struct ViewUiChild<T: PartialEq + Send + 'static> {
+struct KeyedChild<T: PartialEq + Send + 'static> {
     tag: T,
     builds: ByPtr<Arc<AtomicU64>>,
 }
 
-impl<T: PartialEq + Send + 'static> Component for ViewUiChild<T> {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+impl<T: PartialEq + Send + 'static> Component for KeyedChild<T> {
+    fn view(&self, ui: &mut Ui<'_>) {
         self.builds.fetch_add(1, Ordering::Relaxed);
-        ui.build().column().show(|ui| {
+        ui.column().show(|ui| {
             ui.add(Leaf(1));
         });
     }
 }
 
 #[derive(PartialEq)]
-struct ViewUiOuter {
+struct KeyedOuter {
     st: StateId<NestState>,
     u8_builds: ByPtr<Arc<AtomicU64>>,
     u64_builds: ByPtr<Arc<AtomicU64>>,
 }
 
-impl Component for ViewUiOuter {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+impl Component for KeyedOuter {
+    fn view(&self, ui: &mut Ui<'_>) {
         let state = ui.state(self.st);
         let _ = *ui.read(&state.outer_tick);
         let order = ui.read(&state.order);
-        ui.build().column().show(|ui| {
-            ui.add(ViewUiChild {
+        ui.column().show(|ui| {
+            ui.add(KeyedChild {
                 tag: 1_u8,
                 builds: self.u8_builds.share(),
             });
-            ui.add(ViewUiChild {
+            ui.add(KeyedChild {
                 tag: 1_u64,
                 builds: self.u64_builds.share(),
             });
@@ -833,7 +841,7 @@ impl Component for ViewUiOuter {
 }
 
 #[test]
-fn view_ui_components_skip_on_equal_props_and_lay_key_reorders_without_remounting() {
+fn components_skip_on_equal_props_and_lay_key_reorders_without_remounting() {
     let cfg = Config {
         nodes: 256,
         rows: 64,
@@ -847,7 +855,7 @@ fn view_ui_components_skip_on_equal_props_and_lay_key_reorders_without_remountin
         outer_tick: cx.local(0),
         order: cx.local(vec![10, 20, 30]),
     });
-    let mut phases = unrooted.root(kui_widgets::Root::new(ViewUiOuter {
+    let mut phases = unrooted.root(kui_widgets::Root::new(KeyedOuter {
         st,
         u8_builds: ByPtr::new(Arc::clone(&u8_builds)),
         u64_builds: ByPtr::new(Arc::clone(&u64_builds)),

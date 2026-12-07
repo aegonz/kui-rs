@@ -774,9 +774,8 @@ fn sealed_feel_over_motion_ms_panics() {
 struct SingleButton;
 
 impl Component for SingleButton {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)))
             .show(|ui| {
                 ui.add(Button::new(()));
             });
@@ -999,16 +998,14 @@ struct FadeScreen {
 }
 
 impl Component for FadeScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let checked = *ui.read(&ui.state(self.st).checked);
-        ui.build().column().gap(12.0).show(|ui| {
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(100.0, 36.0)))
+        ui.column().gap(12.0).show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(100.0, 36.0)))
                 .show(|ui| {
                     ui.add(Button::labeled("Go", self.style, ()));
                 });
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(100.0, 36.0)))
+            ui.sized(SizedBox::fixed(Size::new(100.0, 36.0)))
                 .show(|ui| {
                     ui.add(Toggle::labeled(
                         checked,
@@ -1035,16 +1032,15 @@ struct InkScreen {
 }
 
 impl Component for InkScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let primary = *ui.read(&ui.state(self.st).checked);
         let finish = if primary {
             Finish::Primary
         } else {
             Finish::Neutral
         };
-        ui.build().column().gap(12.0).show(|ui| {
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+        ui.column().gap(12.0).show(|ui| {
+            ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)))
                 .show(|ui| {
                     ui.add(Button::labeled(self.label, self.style, ()).finish(finish));
                 });
@@ -1370,22 +1366,22 @@ fn toggle_select_flips_ink_and_latched_hover_does_zero_work() {
 struct PolicyScreen;
 
 impl Component for PolicyScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let fixed = SizedBox::fixed(Size::new(100.0, 36.0));
-        ui.build().column().gap(8.0).show(|ui| {
+        ui.column().gap(8.0).show(|ui| {
             // 0: live ambient button
-            ui.build().sized(fixed).show(|ui| {
+            ui.sized(fixed).show(|ui| {
                 ui.add(Button::new(()));
             });
             // 1: sealed button (unmuted)
             ui.look(Look::sealed(&LINEAR_240_FEEL), |ui| {
-                ui.build().sized(fixed).show(|ui| {
+                ui.sized(fixed).show(|ui| {
                     ui.add(Button::new(()));
                 });
             });
             // 2: sealed button with Mute::MOTION
             ui.look(Look::sealed(&LINEAR_240_FEEL).mute(Mute::MOTION), |ui| {
-                ui.build().sized(fixed).show(|ui| {
+                ui.sized(fixed).show(|ui| {
                     ui.add(Button::new(()));
                 });
             });
@@ -1532,10 +1528,10 @@ fn mute_motion_and_motion_mode_off_override_live_and_sealed_subtrees() {
 struct ThousandBoard;
 
 impl Component for ThousandBoard {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(2.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(2.0).show(|ui| {
             for row in 0..25 {
-                ui.build().row().gap(2.0).key(row).show(|ui| {
+                ui.row().gap(2.0).key(row).show(|ui| {
                     for col in 0..40 {
                         let id = row * 40 + col;
                         ui.add(Button::new(()).key(id));
@@ -3094,10 +3090,9 @@ fn unmount_mid_transition_clears_animations_and_frame_demand() {
     struct DynamicScreen(StateId<ShowState>);
 
     impl Component for DynamicScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             if *ui.read(&ui.state(self.0).show) {
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+                ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)))
                     .show(|ui| {
                         ui.add(Button::new(()));
                     });
@@ -3176,16 +3171,16 @@ fn mid_transition_theme_switch_and_concurrent_controls_settle_cleanly() {
     struct ThreeButtons;
 
     impl Component for ThreeButtons {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(80.0, 36.0));
-            ui.build().row().gap(8.0).show(|ui| {
-                ui.build().sized(fixed).key(0).show(|ui| {
+            ui.row().gap(8.0).show(|ui| {
+                ui.sized(fixed).key(0).show(|ui| {
                     ui.add(Button::new(()));
                 });
-                ui.build().sized(fixed).key(1).show(|ui| {
+                ui.sized(fixed).key(1).show(|ui| {
                     ui.add(Button::new(()));
                 });
-                ui.build().sized(fixed).key(2).show(|ui| {
+                ui.sized(fixed).key(2).show(|ui| {
                     ui.add(Button::new(()));
                 });
             });
@@ -3292,10 +3287,9 @@ fn disable_and_reenable_mid_release_never_pops_stale_press_scale() {
     struct EnableScreen(StateId<EnableState>);
 
     impl Component for EnableScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let enabled = *ui.read(&ui.state(self.0).enabled);
-            ui.build()
-                .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+            ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)))
                 .show(|ui| {
                     ui.add(Button::new(()).enabled(enabled));
                 });

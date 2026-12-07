@@ -97,8 +97,8 @@ pub(crate) struct TileContent<A> {
 }
 
 impl<A: Tiles> Component for TileContent<A> {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        self.tiles.view(self.at, rd, ui);
+    fn view(&self, ui: &mut Ui<'_>) {
+        self.tiles.view(self.at, ui);
     }
 }
 

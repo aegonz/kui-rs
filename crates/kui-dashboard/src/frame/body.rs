@@ -93,7 +93,7 @@ impl<A: Tiles> Body for TileFrameBody<A> {
             self.built = Some(want);
         }
         let frame = rd.widget::<TileFrame<A>>();
-        let mut ui = Ui::with_reader(cx.kids(), rd, frame.look);
+        let mut ui = Ui::new(cx.kids(), rd, frame.look);
         self.named = Named::default();
         let (Some(tier), Some(sizing)) = (self.built, frame.tiles.sizing(frame.kind)) else {
             return;
@@ -119,8 +119,7 @@ impl<A: Tiles> Body for TileFrameBody<A> {
         };
         match (sizing.overflow(), frame.scroll) {
             (Overflow::Scroll(axes), Some(state)) => {
-                ui.build()
-                    .scroll(state)
+                ui.scroll(state)
                     .axes(axes)
                     .scrollbar(true)
                     .key(CONTENT_KEY)

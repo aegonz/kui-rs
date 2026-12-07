@@ -492,6 +492,12 @@ impl FieldState {
         rd.local(&self.value)
     }
 
+    /// Tracked Build read of the field's [`FieldValue`] through [`crate::Ui`].
+    #[must_use]
+    pub fn read_ui<'c>(&'c self, ui: &crate::Ui<'_>) -> &'c FieldValue {
+        ui.read(&self.value)
+    }
+
     /// Untracked read of the field's [`FieldValue`] outside the phases.
     #[must_use]
     pub const fn get<'a>(&'a self, lease: &Lease<'_>) -> &'a FieldValue {

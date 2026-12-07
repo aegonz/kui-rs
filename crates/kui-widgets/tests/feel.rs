@@ -1064,16 +1064,16 @@ fn every_surface_record_and_layout_is_the_probes() {
     struct Surfaces;
 
     impl Component for Surfaces {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(W, H));
-            ui.build().column().gap(40.0).show(|ui| {
+            ui.column().gap(40.0).show(|ui| {
                 for (i, elev) in Elevation::ALL.into_iter().enumerate() {
-                    ui.build().sized(fixed).key(i as u64).show(|ui| {
-                        ui.build().surface(elev).show(|_| {});
+                    ui.sized(fixed).key(i as u64).show(|ui| {
+                        ui.surface(elev).show(|_| {});
                     });
                 }
                 for (i, elev) in Elevation::ALL.into_iter().enumerate() {
-                    ui.build().surface(elev).key(100 + i as u64).show(|ui| {
+                    ui.surface(elev).key(100 + i as u64).show(|ui| {
                         ui.add(Spacer::new());
                     });
                 }
@@ -1263,8 +1263,8 @@ struct ReserveScreen {
 }
 
 impl Component for ReserveScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(8.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(8.0).show(|ui| {
             ui.add(kui_widgets::Button::new(()));
             ui.add(kui_widgets::Toggle::new(true, ()));
             ui.add(kui_widgets::TextField::new(self.field_state, self.style).width(160.0));
@@ -1454,7 +1454,7 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
     #[derive(PartialEq)]
     struct ProbeScreen;
     impl Component for ProbeScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             ui.add(LookProbeWidget);
         }
     }
@@ -1838,11 +1838,11 @@ fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
     #[derive(PartialEq)]
     struct Batch(Vec<FullSwatch>);
     impl Component for Batch {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(W, H));
-            ui.build().column().gap(4.0).show(|ui| {
+            ui.column().gap(4.0).show(|ui| {
                 for (i, &s) in self.0.iter().enumerate() {
-                    ui.build().sized(fixed).key(i as u64).show(|ui| {
+                    ui.sized(fixed).key(i as u64).show(|ui| {
                         ui.add(s);
                     });
                 }
@@ -2133,19 +2133,19 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
     #[derive(PartialEq)]
     struct AllPartsScreen(StateId<PosModel>);
     impl Component for AllPartsScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(60.0, 24.0));
             let scoped = *ui.read(&ui.state(self.0).scoped);
-            ui.build().column().gap(2.0).show(|ui| {
+            ui.column().gap(2.0).show(|ui| {
                 for (i, part) in Part::ALL.into_iter().enumerate() {
                     let pos_state = part.positioned().then_some(self.0);
-                    ui.build().sized(fixed).key(i as u64).show(|ui| {
+                    ui.sized(fixed).key(i as u64).show(|ui| {
                         ui.add(PartTile { part, pos_state });
                     });
                 }
                 if let Some(look) = scoped {
                     ui.look(look, |ui| {
-                        ui.build().sized(fixed).key(999).show(|ui| {
+                        ui.sized(fixed).key(999).show(|ui| {
                             ui.add(PartTile {
                                 part: Part::ExecPad,
                                 pos_state: Some(self.0),
@@ -2395,14 +2395,14 @@ fn tone_drives_chip_and_cell_inks() {
     #[derive(PartialEq)]
     struct ToneScreen;
     impl Component for ToneScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
+        fn view(&self, ui: &mut Ui<'_>) {
             let fixed = SizedBox::fixed(Size::new(40.0, 20.0));
-            ui.build().column().gap(2.0).show(|ui| {
+            ui.column().gap(2.0).show(|ui| {
                 for (i, tone) in Tone::ALL.into_iter().enumerate() {
-                    ui.build().sized(fixed).key(i as u64).show(|ui| {
+                    ui.sized(fixed).key(i as u64).show(|ui| {
                         ui.add(ChipSwatch(tone));
                     });
-                    ui.build().sized(fixed).key(100 + i as u64).show(|ui| {
+                    ui.sized(fixed).key(100 + i as u64).show(|ui| {
                         ui.add(CellSwatch(tone));
                     });
                 }

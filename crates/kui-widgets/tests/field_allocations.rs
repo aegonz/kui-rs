@@ -107,10 +107,10 @@ struct AllocScreen {
 }
 
 impl Component for AllocScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        ui.build().padding(EdgeInsets::all(12.0)).show(|ui| {
-            ui.build().column().gap(10.0).show(|ui| {
+        ui.padding(EdgeInsets::all(12.0)).show(|ui| {
+            ui.column().gap(10.0).show(|ui| {
                 // A takes any paste (the measurement's long rows); B keeps
                 // the default bound (the refused rows).
                 ui.add(

@@ -138,8 +138,8 @@ struct StripView {
 }
 
 impl Component for StripView {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(8.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(8.0).show(|ui| {
             ui.add(Button::new(()));
             ui.add(Button::new(()).primary());
             ui.look(self.fixed_look, |ui| {

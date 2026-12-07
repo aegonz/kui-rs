@@ -417,23 +417,19 @@ struct LabeledButtonScreen {
 }
 
 impl Component for LabeledButtonScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let m = ui.state(st);
         let text = ui.read(&m.text).share();
         let enabled = *ui.read(&m.enabled);
         let act = Action::new(st, (), bump_button);
-        ui.build().column().gap(16.0).show(|ui| {
-            ui.build()
-                .row()
-                .cross(Cross::Baseline)
-                .gap(12.0)
-                .show(|ui| {
-                    ui.add(Button::new(act));
-                    ui.add(Button::labeled(text, self.style, act).enabled(enabled));
-                    ui.add(Label::text("OK", self.style));
-                    ui.add(kui_widgets::Spacer::fixed(Size::new(10.0, 20.0)));
-                });
+        ui.column().gap(16.0).show(|ui| {
+            ui.row().cross(Cross::Baseline).gap(12.0).show(|ui| {
+                ui.add(Button::new(act));
+                ui.add(Button::labeled(text, self.style, act).enabled(enabled));
+                ui.add(Label::text("OK", self.style));
+                ui.add(kui_widgets::Spacer::fixed(Size::new(10.0, 20.0)));
+            });
             ui.add(Button::labeled("Submit", self.style, act).primary());
         });
     }
@@ -597,31 +593,27 @@ struct ToggleScreen {
 }
 
 impl Component for ToggleScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let m = ui.state(st);
         let checked_a = *ui.read(&m.checked_a);
         let checked_b = *ui.read(&m.checked_b);
         let enabled_a = *ui.read(&m.enabled_a);
         let label_a = ui.read(&m.label_a).share();
-        ui.build().column().gap(12.0).show(|ui| {
-            ui.build()
-                .row()
-                .cross(Cross::Baseline)
-                .gap(10.0)
-                .show(|ui| {
-                    ui.add(
-                        Toggle::labeled(
-                            checked_a,
-                            label_a,
-                            self.style,
-                            Action::new(st, (), toggle_flip_a),
-                        )
-                        .enabled(enabled_a),
-                    );
-                    ui.add(Label::text("Auto", self.style));
-                    ui.add(kui_widgets::Spacer::fixed(Size::new(10.0, 20.0)));
-                });
+        ui.column().gap(12.0).show(|ui| {
+            ui.row().cross(Cross::Baseline).gap(10.0).show(|ui| {
+                ui.add(
+                    Toggle::labeled(
+                        checked_a,
+                        label_a,
+                        self.style,
+                        Action::new(st, (), toggle_flip_a),
+                    )
+                    .enabled(enabled_a),
+                );
+                ui.add(Label::text("Auto", self.style));
+                ui.add(kui_widgets::Spacer::fixed(Size::new(10.0, 20.0)));
+            });
             ui.add(Toggle::new(checked_b, Action::new(st, (), toggle_flip_b)).primary());
             ui.add(Toggle::labeled(true, "Prim", self.style, ()).primary());
         });
@@ -921,13 +913,13 @@ struct BatchGuardScreen {
 }
 
 impl Component for BatchGuardScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let m = ui.state(st);
         let one_shot_enabled = *ui.read(&m.one_shot_enabled);
         let flip_checked = *ui.read(&m.toggle_flip_state);
         let latch_checked = *ui.read(&m.toggle_latch_checked);
-        ui.build().column().gap(10.0).show(|ui| {
+        ui.column().gap(10.0).show(|ui| {
             ui.add(
                 Button::labeled("OneShot", self.style, Action::new(st, (), one_shot_click))
                     .enabled(one_shot_enabled),
@@ -1062,8 +1054,8 @@ fn two_clicks_in_one_batch_guard_against_stale_props() {
 struct AllControlsScreen(StyleId);
 
 impl Component for AllControlsScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(4.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(4.0).show(|ui| {
             for (i, &finish) in Finish::ALL.iter().enumerate() {
                 let base = (i as u64) * 10;
                 ui.add(Button::labeled("Btn", self.0, ()).finish(finish).key(base));
@@ -1137,7 +1129,7 @@ impl Widget for PlantedLiteralControl {
 struct PlantedScreen(StyleId);
 
 impl Component for PlantedScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         ui.add(PlantedLiteralControl(self.0));
     }
 }
@@ -1178,26 +1170,22 @@ fn labeled_controls_have_zero_literal_colours_plus_planted_control() {
 struct PixelScreen(StyleId);
 
 impl Component for PixelScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().padding(EdgeInsets::all(24.0)).show(|ui| {
-            ui.build().column().gap(24.0).show(|ui| {
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.padding(EdgeInsets::all(24.0)).show(|ui| {
+            ui.column().gap(24.0).show(|ui| {
+                ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)))
                     .show(|ui| {
                         ui.add(Button::labeled("Key", self.0, ()));
                     });
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+                ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)))
                     .show(|ui| {
                         ui.add(Button::labeled("Submit", self.0, ()).primary());
                     });
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+                ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)))
                     .show(|ui| {
                         ui.add(Toggle::labeled(false, "Off", self.0, ()));
                     });
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(120.0, 36.0)))
+                ui.sized(SizedBox::fixed(Size::new(120.0, 36.0)))
                     .show(|ui| {
                         ui.add(Toggle::labeled(true, "On", self.0, ()));
                     });
@@ -1361,8 +1349,8 @@ fn f398_scale_invariance_two_to_one_to_two_on_labeled_button_and_toggle() {
 struct SwitchScreen(StyleId);
 
 impl Component for SwitchScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build().column().gap(8.0).show(|ui| {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().gap(8.0).show(|ui| {
             ui.add(Label::text("Static", self.0));
             ui.add(Button::labeled("Trade", self.0, ()));
             ui.add(Toggle::labeled(true, "Armed", self.0, ()));
@@ -1435,7 +1423,7 @@ struct OracleScreen {
 }
 
 impl Component for OracleScreen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let m = ui.state(st);
         let btn_finish = *ui.read(&m.btn_finish);
@@ -1457,7 +1445,7 @@ impl Component for OracleScreen {
                 .finish(tog_finish)
                 .enabled(tog_enabled),
         };
-        ui.build().column().gap(8.0).show(|ui| {
+        ui.column().gap(8.0).show(|ui| {
             ui.add(btn);
             ui.add(tog);
         });
@@ -1749,18 +1737,18 @@ fn assert_narrow_controls_at_scale(scale: f32) {
     struct NarrowControlsScreen(StyleId);
 
     impl Component for NarrowControlsScreen {
-        fn view_ui(&self, ui: &mut Ui<'_>) {
-            ui.build().column().gap(8.0).show(|ui| {
-                ui.build().sized(SizedBox::width(NARROW_W)).show(|ui| {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().gap(8.0).show(|ui| {
+                ui.sized(SizedBox::width(NARROW_W)).show(|ui| {
                     ui.add(Button::labeled(LONG, self.0, ()));
                 });
-                ui.build().sized(SizedBox::width(WIDE_W)).show(|ui| {
+                ui.sized(SizedBox::width(WIDE_W)).show(|ui| {
                     ui.add(Button::labeled(LONG, self.0, ()));
                 });
-                ui.build().sized(SizedBox::width(NARROW_W)).show(|ui| {
+                ui.sized(SizedBox::width(NARROW_W)).show(|ui| {
                     ui.add(Toggle::labeled(true, LONG, self.0, ()));
                 });
-                ui.build().sized(SizedBox::width(WIDE_W)).show(|ui| {
+                ui.sized(SizedBox::width(WIDE_W)).show(|ui| {
                     ui.add(Toggle::labeled(true, LONG, self.0, ()));
                 });
             });

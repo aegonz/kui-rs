@@ -12,7 +12,7 @@ use kui_core::input::{
 use kui_core::layout::{Size, SizedBox};
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, TextConfig, lane,
+    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, Phases, StateId, TextConfig,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
@@ -74,24 +74,25 @@ struct StripAllocScreen {
 }
 
 impl Component for StripAllocScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let segs: Vec<Seg> = TEN_EXPIRIES.iter().map(|&s| Seg::new(s)).collect();
-        ui.sized(
-            SizedBox::new(Size::ZERO, Size::new(self.max_w, f32::INFINITY)),
-            |ui| {
-                ui.add(
-                    Segmented::of(
-                        StripAllocModel::seg_state(self.st),
-                        StripAllocModel::sel(self.st),
-                        &segs,
-                        self.style,
-                    )
-                    .variant(Variant::Strip)
-                    .count_of(StripAllocModel::count(self.st))
-                    .on_change(Action::new(self.st, (), on_select)),
-                );
-            },
-        );
+        ui.sized(SizedBox::new(
+            Size::ZERO,
+            Size::new(self.max_w, f32::INFINITY),
+        ))
+        .show(|ui| {
+            ui.add(
+                Segmented::of(
+                    StripAllocModel::seg_state(self.st),
+                    StripAllocModel::sel(self.st),
+                    &segs,
+                    self.style,
+                )
+                .variant(Variant::Strip)
+                .count_of(StripAllocModel::count(self.st))
+                .on_change(Action::new(self.st, (), on_select)),
+            );
+        });
     }
 }
 

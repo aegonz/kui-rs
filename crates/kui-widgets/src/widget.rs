@@ -61,43 +61,27 @@ pub trait Widget: PartialEq + Send + 'static {
 /// first.
 ///
 /// ```
-/// # use kui_core::phase::{lane, Rd};
 /// # use kui_widgets::{Component, Ui};
 /// # #[derive(PartialEq)] struct Row;
-/// # impl Component for Row { fn view(&self, _: &Rd<'_, lane::Build>, _: &mut Ui<'_>) {} }
+/// # impl Component for Row { fn view(&self, _: &mut Ui<'_>) {} }
 /// fn view(ui: &mut Ui<'_>) {
 ///     ui.add(Row);
 /// }
 /// ```
 ///
 /// ```compile_fail,E0061
-/// # use kui_core::phase::{lane, Rd};
 /// # use kui_widgets::{Component, Ui};
 /// # #[derive(PartialEq)] struct Row;
-/// # impl Component for Row { fn view(&self, _: &Rd<'_, lane::Build>, _: &mut Ui<'_>) {} }
+/// # impl Component for Row { fn view(&self, _: &mut Ui<'_>) {} }
 /// fn view(ui: &mut Ui<'_>) {
 ///     // Children for a component: refused.
 ///     ui.add(Row, |ui: &mut Ui<'_>| {});
 /// }
 /// ```
 pub trait Component: PartialEq + Send + 'static {
-    /// Legacy two-argument view: name the view's nodes with `ui`, reading what
-    /// it shows through `rd` or `ui`.
-    ///
-    /// During the MT-9..MT-11 transition, new components implement
-    /// [`Self::view_ui`] (taking `&mut Ui<'_>` alone); this method's default
-    /// delegates directly to it. In MT-11, once every crate has migrated, the
-    /// `rd` parameter is removed and `view_ui` becomes `view`.
-    #[inline]
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        self.view_ui(ui);
-    }
-
-    /// ADR-056 one-argument view: name nodes and read tracked cells through
-    /// `ui` ([`Ui::read`], [`Ui::state`], [`Ui::field`], [`Ui::latest`],
-    /// [`Ui::shared`], [`Ui::memo`]).
-    ///
-    /// MT-9/MT-10 transition seam: becomes [`Self::view`] in MT-11.
+    /// Name the view's nodes and read tracked cells through `ui`
+    /// ([`Ui::read`], [`Ui::state`], [`Ui::field`], [`Ui::field_at`],
+    /// [`Ui::latest`], [`Ui::shared`], [`Ui::memo`]).
     ///
     /// ```
     /// use kui_widgets::{Component, Divider, Ui};
@@ -106,19 +90,14 @@ pub trait Component: PartialEq + Send + 'static {
     /// struct Panel;
     ///
     /// impl Component for Panel {
-    ///     fn view_ui(&self, ui: &mut Ui<'_>) {
-    ///         ui.build().column().gap(8.0).stretch().show(|ui| {
+    ///     fn view(&self, ui: &mut Ui<'_>) {
+    ///         ui.column().gap(8.0).stretch().show(|ui| {
     ///             ui.add(Divider::horizontal());
     ///         });
     ///     }
     /// }
     /// ```
-    fn view_ui(&self, _ui: &mut Ui<'_>) {
-        panic!(
-            "{}: implement either `Component::view_ui` (ADR-056) or `Component::view` (legacy)",
-            std::any::type_name::<Self>()
-        );
-    }
+    fn view(&self, ui: &mut Ui<'_>);
 }
 
 impl<C: Component> Widget for C {
@@ -145,7 +124,7 @@ impl<C: Component> Body for View<C> {
         let component = rd.widget::<C>();
         component
             .widget
-            .view(rd, &mut Ui::with_reader(cx.kids(), rd, component.look));
+            .view(&mut Ui::new(cx.kids(), rd, component.look));
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -175,13 +154,12 @@ impl<C: Component> Body for View<C> {
 /// The component field is private; read it through [`Self::component`]:
 ///
 /// ```compile_fail,E0616
-/// use kui_core::phase::{lane, Rd};
 /// use kui_widgets::{Component, Root, Ui};
 ///
 /// #[derive(PartialEq)]
 /// struct Screen(u32);
 /// impl Component for Screen {
-///     fn view(&self, _: &Rd<'_, lane::Build>, _: &mut Ui<'_>) {}
+///     fn view(&self, _: &mut Ui<'_>) {}
 /// }
 ///
 /// let mut root = Root::new(Screen(0));
@@ -246,8 +224,7 @@ impl<C: Component> Root<C> {
 
 impl<C: Component> Body for Root<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        self.component
-            .view(rd, &mut Ui::with_reader(cx.kids(), rd, self.look));
+        self.component.view(&mut Ui::new(cx.kids(), rd, self.look));
     }
 }
 
@@ -302,9 +279,9 @@ impl<C: Component> AppRoot<C> {
 
 impl<C: Component> Body for AppRoot<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let mut ui = Ui::with_reader(cx.kids(), rd, self.look);
-        ui.build().surface(Elevation::Deck).show(|_| {});
-        self.component.view(rd, &mut ui);
+        let mut ui = Ui::new(cx.kids(), rd, self.look);
+        ui.surface(Elevation::Deck).show(|_| {});
+        self.component.view(&mut ui);
     }
 
     /// The deck under the window's own constraints (tight to it), and every
@@ -338,7 +315,7 @@ mod tests {
     struct Blank;
 
     impl Component for Blank {
-        fn view_ui(&self, _ui: &mut Ui<'_>) {}
+        fn view(&self, _ui: &mut Ui<'_>) {}
     }
 
     /// `AppRoot` binds its look as `Root::with_look` does (F-407): the

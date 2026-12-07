@@ -33,10 +33,9 @@ kui_core::state! {
 struct Square(StateId<Model>);
 
 impl Component for Square {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let side = *ui.read(&ui.state(self.0).side);
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(side, side)))
+        ui.sized(SizedBox::fixed(Size::new(side, side)))
             .show(|_| {});
     }
 }
@@ -161,12 +160,10 @@ fn a_change_the_view_reads_costs_one_deck_compare_more_than_under_a_root() {
 struct Pair;
 
 impl Component for Pair {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(30.0, 60.0)))
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.sized(SizedBox::fixed(Size::new(30.0, 60.0)))
             .show(|_| {});
-        ui.build()
-            .sized(SizedBox::fixed(Size::new(90.0, 20.0)))
+        ui.sized(SizedBox::fixed(Size::new(90.0, 20.0)))
             .show(|_| {});
     }
 }

@@ -13,7 +13,7 @@ use kui_core::input::{
 };
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, TextConfig, lane,
+    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, Phases, StateId, TextConfig,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
@@ -79,7 +79,7 @@ struct AllocScreen {
 }
 
 impl Component for AllocScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let segs = [
             Seg::of(AllocModel::label_at(self.st, 0)),
             Seg::of(AllocModel::label_at(self.st, 1)),

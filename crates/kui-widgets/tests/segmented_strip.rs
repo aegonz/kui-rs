@@ -12,11 +12,10 @@ use kui_core::input::{
     Button as Pointer, CursorIcon, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
     Text as InputText, WheelPhase,
 };
-use kui_core::layout::{Flex, Size, SizedBox};
+use kui_core::layout::{Size, SizedBox};
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, TextConfig,
-    lane,
+    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, Phases, StateId, TextConfig,
 };
 use kui_core::visits::Visits;
 use kui_records::{
@@ -26,9 +25,8 @@ use kui_records::{
 use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextStyle};
 use kui_widgets::feel::{Fill, Layer, Recipe, StateLook};
 use kui_widgets::{
-    Button, ButtonBody, CUSTOM_INDEX, Component, Feel, Finish, Hint, Part, Root, Scroll,
-    ScrollState, Seg, Segmented, SegmentedState, StripPageKeyBody, Theme, Themes, Token, Ui,
-    Variant,
+    Button, ButtonBody, CUSTOM_INDEX, Component, Feel, Finish, Hint, Part, Root, ScrollState, Seg,
+    Segmented, SegmentedState, StripPageKeyBody, Theme, Themes, Token, Ui, Variant,
 };
 
 static STRIP_CONTAINER_RECIPE: Recipe = {
@@ -436,15 +434,15 @@ struct StripScreen {
 }
 
 impl Component for StripScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let max_w = *rd.local(&rd.state(self.st).max_w);
-        let start_idx = *rd.local(&rd.state(self.st).start_idx);
+    fn view(&self, ui: &mut Ui<'_>) {
+        let max_w = *ui.read(&ui.state(self.st).max_w);
+        let start_idx = *ui.read(&ui.state(self.st).start_idx);
         let end = (start_idx + self.total_slice).min(EXPIRIES.len());
         let segs: Vec<Seg> = EXPIRIES[start_idx..end]
             .iter()
             .map(|&s| Seg::new(s))
             .collect();
-        ui.column(Flex::column().gap(8.0), |ui| {
+        ui.column().gap(8.0).show(|ui| {
             if self.with_button {
                 ui.add(Button::labeled(
                     "Other",
@@ -452,9 +450,8 @@ impl Component for StripScreen {
                     Action::new(self.st, (), on_strip_btn),
                 ));
             }
-            ui.sized(
-                SizedBox::new(Size::ZERO, Size::new(max_w, f32::INFINITY)),
-                |ui| {
+            ui.sized(SizedBox::new(Size::ZERO, Size::new(max_w, f32::INFINITY)))
+                .show(|ui| {
                     if self.momentary {
                         ui.add(
                             Segmented::momentary_of(
@@ -504,8 +501,7 @@ impl Component for StripScreen {
                             )),
                         );
                     }
-                },
-            );
+                });
         });
     }
 }
@@ -842,36 +838,36 @@ struct ScrollStripScreen {
 }
 
 impl Component for ScrollStripScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let segs: Vec<Seg> = EXPIRIES.iter().map(|&s| Seg::new(s)).collect();
-        ui.sized(
-            SizedBox::new(Size::new(320.0, 160.0), Size::new(320.0, 160.0)),
-            |ui| {
-                ui.scroll(Scroll::new(self.scroll).vertical(), |ui| {
-                    ui.column(Flex::column().gap(12.0), |ui| {
-                        ui.sized(
-                            SizedBox::new(Size::ZERO, Size::new(300.0, f32::INFINITY)),
-                            |ui| {
-                                ui.add(
-                                    Segmented::of(
-                                        ScrollStripModel::seg_state(self.st),
-                                        ScrollStripModel::sel(self.st),
-                                        &segs,
-                                        self.style,
-                                    )
-                                    .variant(Variant::Strip),
-                                );
-                            },
-                        );
-                        // Tall filler below the strip so the outer Scroll has vertical scroll range.
-                        ui.sized(
-                            SizedBox::new(Size::new(300.0, 600.0), Size::new(300.0, 600.0)),
-                            |_| {},
-                        );
-                    });
+        ui.sized(SizedBox::new(
+            Size::new(320.0, 160.0),
+            Size::new(320.0, 160.0),
+        ))
+        .show(|ui| {
+            ui.scroll(self.scroll).vertical().show(|ui| {
+                ui.column().gap(12.0).show(|ui| {
+                    ui.sized(SizedBox::new(Size::ZERO, Size::new(300.0, f32::INFINITY)))
+                        .show(|ui| {
+                            ui.add(
+                                Segmented::of(
+                                    ScrollStripModel::seg_state(self.st),
+                                    ScrollStripModel::sel(self.st),
+                                    &segs,
+                                    self.style,
+                                )
+                                .variant(Variant::Strip),
+                            );
+                        });
+                    // Tall filler below the strip so the outer Scroll has vertical scroll range.
+                    ui.sized(SizedBox::new(
+                        Size::new(300.0, 600.0),
+                        Size::new(300.0, 600.0),
+                    ))
+                    .show(|_| {});
                 });
-            },
-        );
+            });
+        });
     }
 }
 
@@ -1074,8 +1070,8 @@ struct NarrowStripScreen {
 }
 
 impl Component for NarrowStripScreen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let max_w = *rd.local(&rd.state(self.st).max_w);
+    fn view(&self, ui: &mut Ui<'_>) {
+        let max_w = *ui.read(&ui.state(self.st).max_w);
         let segs = [
             Seg::new("JAN 17").short("J17").finish(Finish::Positive),
             Seg::new("JAN 24").short("J24").finish(Finish::Neutral),
@@ -1088,9 +1084,8 @@ impl Component for NarrowStripScreen {
             Hint::text("3", self.hint_style),
             Hint::text("4", self.hint_style),
         ];
-        ui.sized(
-            SizedBox::new(Size::ZERO, Size::new(max_w, f32::INFINITY)),
-            |ui| {
+        ui.sized(SizedBox::new(Size::ZERO, Size::new(max_w, f32::INFINITY)))
+            .show(|ui| {
                 ui.add(
                     Segmented::of(
                         NarrowStripModel::seg_state(self.st),
@@ -1101,8 +1096,7 @@ impl Component for NarrowStripScreen {
                     .variant(Variant::Strip)
                     .hints(&hints),
                 );
-            },
-        );
+            });
     }
 }
 

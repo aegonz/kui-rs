@@ -17,8 +17,8 @@ use std::sync::{Arc, OnceLock};
 
 use kui_core::cells::Local;
 use kui_core::input::Modifiers;
-use kui_core::layout::{Flex, Size, SizedBox};
-use kui_core::phase::{Config, Lease, Phases, Rd, StateId, TextConfig, lane};
+use kui_core::layout::{Size, SizedBox};
+use kui_core::phase::{Config, Lease, Phases, StateId, TextConfig};
 use kui_records::{
     DeltaCapacity, FrameDelta, GlyphKeyBits, GlyphRec, Paint, Paint32, QuadRec, Record, RowIndex,
     RowKind, SlotRef, flags,
@@ -27,8 +27,8 @@ use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextStyle};
 use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON as RUBBER_PERSIMMON, RUBBER};
 use kui_theme_trough::{CERAMIC_FIELD, MACHINED_DARK, PERSIMMON, TROUGH};
 use kui_widgets::{
-    Component, Feel, InlineText, Keymap, KeymapRow, KeymapState, Legend, ModText, Palette, Root,
-    Scheme, Surface, Theme, Tone, Ui,
+    Component, Elevation, Feel, InlineText, Keymap, KeymapRow, KeymapState, Legend, ModText,
+    Palette, Root, Scheme, Theme, Tone, Ui,
 };
 
 const CAP: DeltaCapacity = DeltaCapacity {
@@ -81,7 +81,7 @@ struct DeskScreen {
 }
 
 impl Component for DeskScreen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let sheet_rows = [
             KeymapRow::of(
                 "B",
@@ -124,20 +124,21 @@ impl Component for DeskScreen {
             ),
         ];
 
-        ui.column(Flex::column().gap(10.0), |ui| {
+        ui.column().gap(10.0).show(|ui| {
             // `?` Keymap overlay inside a clipped surface + Clip panel.
-            ui.sized(SizedBox::fixed(Size::new(300.0, 160.0)), |ui| {
-                ui.surface(Surface::raised().clipped(), |ui| {
-                    ui.clip(|ui| {
-                        ui.add(
-                            Keymap::new(&sheet_rows, self.key_style, self.label_style)
-                                .modifiers(DeskModel::mods(self.st))
-                                .key_chars(3)
-                                .label_chars(18),
-                        );
+            ui.sized(SizedBox::fixed(Size::new(300.0, 160.0)))
+                .show(|ui| {
+                    ui.surface(Elevation::Raised).clipped().show(|ui| {
+                        ui.clip().show(|ui| {
+                            ui.add(
+                                Keymap::new(&sheet_rows, self.key_style, self.label_style)
+                                    .modifiers(DeskModel::mods(self.st))
+                                    .key_chars(3)
+                                    .label_chars(18),
+                            );
+                        });
                     });
                 });
-            });
             // Inline legend strip (HT §2.3).
             ui.add(
                 Legend::new(&leg_items, self.key_style, self.label_style)

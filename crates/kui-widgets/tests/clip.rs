@@ -83,14 +83,12 @@ struct Screen {
 
 /// An inner clip holding, when `wide`, a row of two 80-point boxes.
 fn inner(ui: &mut Ui<'_>, wide: bool) {
-    let inner = ui.build().clip().show(|ui| {
+    let inner = ui.clip().show(|ui| {
         if wide {
-            let row = ui.build().row().show(|ui| {
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(80.0, 10.0)))
+            let row = ui.row().show(|ui| {
+                ui.sized(SizedBox::fixed(Size::new(80.0, 10.0)))
                     .show(|_| {});
-                ui.build()
-                    .sized(SizedBox::fixed(Size::new(80.0, 10.0)))
+                ui.sized(SizedBox::fixed(Size::new(80.0, 10.0)))
                     .show(|_| {});
             });
             ROW.set(row);
@@ -100,34 +98,28 @@ fn inner(ui: &mut Ui<'_>, wide: bool) {
 }
 
 impl Component for Screen {
-    fn view_ui(&self, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
         let model = ui.state(self.st);
         let size = Size::new(*ui.read(&model.width), *ui.read(&model.height));
         let mode = *ui.read(&model.mode);
         let wide = *ui.read(&model.wide);
         let scroll = self.scroll;
-        ui.build().sized(SizedBox::fixed(size)).show(|ui| {
+        ui.sized(SizedBox::fixed(size)).show(|ui| {
             let held = match mode {
-                Mode::Clip => ui.build().clip().show(|ui| inner(ui, wide)),
-                Mode::Surface => ui
-                    .build()
-                    .surface(Elevation::Raised)
-                    .show(|ui| inner(ui, wide)),
+                Mode::Clip => ui.clip().show(|ui| inner(ui, wide)),
+                Mode::Surface => ui.surface(Elevation::Raised).show(|ui| inner(ui, wide)),
                 Mode::Clipped => ui
-                    .build()
                     .surface(Elevation::Raised)
                     .clipped()
                     .show(|ui| inner(ui, wide)),
                 Mode::Scroll => ui
-                    .build()
                     .scroll(scroll)
                     .vertical()
                     .chassis(Elevation::Bay)
                     .show(|ui| {
                         // Width so the content has area: a box with none is
                         // never counted.
-                        ui.build()
-                            .sized(SizedBox::fixed(Size::new(40.0, 2_000.0)))
+                        ui.sized(SizedBox::fixed(Size::new(40.0, 2_000.0)))
                             .show(|_| {});
                     }),
             };
