@@ -1198,6 +1198,13 @@ impl PendingShot {
         }
     }
 
+    /// The end value it lands on when snapped.
+    const fn target(&self) -> f32 {
+        match *self {
+            Self::Track { to, .. } | Self::Spring { to, .. } => to,
+        }
+    }
+
     /// The motion started at `at`; `seed` (position, velocity) replaces the
     /// staged start when the shot retargets a live motion.
     const fn stamp(self, at: Instant, seed: Option<(f32, f32)>) -> AnimValue {
@@ -1771,6 +1778,12 @@ impl AnimTable {
         self.entries.len() > self.ambient_count
     }
 
+    /// Whether at least one one-shot is live on a non-hidden node (F-627).
+    #[inline]
+    pub(crate) const fn has_shown_oneshots(&self) -> bool {
+        self.entries.len() > self.ambient_count + self.hidden_oneshot_count
+    }
+
     #[inline]
     pub(crate) const fn has_palette_fades(&self) -> bool {
         self.palette_active
@@ -1903,13 +1916,13 @@ impl AnimTable {
     }
 
     /// Whether the animation table needs `lanes_with_anim` on the next frame
-    /// (false when empty or when only occluded / culled / already-at-rest loops
-    /// exist).
+    /// (false when empty or when only hidden one-shots or occluded / culled /
+    /// already-at-rest loops exist; F-627).
     pub(crate) fn needs_frame_pass(&self) -> bool {
         // An active palette fade steps in `lanes_with_anim` (between `Props`
         // and `finish_props`): without the frame pass it would never reach its
         // end and `wants_frame` would stay true (WT2 port, review S4 item 1).
-        if self.has_oneshots() || self.palette_active {
+        if self.has_shown_oneshots() || self.palette_active {
             return true;
         }
         if self.visible_ambient_count == 0 || self.occluded {
@@ -2712,12 +2725,14 @@ impl AnimTable {
             if slot as usize != i {
                 continue;
             }
-            let seed = match sample_time {
-                Some(_) => rec.seed.map(|seed| seed.sample(start, scale)),
-                None => None,
+            let should_snap =
+                snap || sample_time.is_none() || self.effective_mode == MotionMode::Off;
+            let seed = match (sample_time, should_snap) {
+                (Some(_), false) => rec.seed.map(|seed| seed.sample(start, scale)),
+                _ => None,
             };
             let mut value = shot.stamp(start, seed);
-            if snap || sample_time.is_none() || self.effective_mode == MotionMode::Off {
+            if should_snap {
                 value.snap();
             }
             self.entries[idx].kind = AnimKind::OneShot { value };
@@ -2825,16 +2840,19 @@ impl AnimTable {
     /// the next frame), a stamped one once its start has come. A hidden
     /// one is never due (F-622).
     fn has_due_oneshot(&self, at: Option<Instant>) -> bool {
+        if !self.has_shown_oneshots() {
+            return false;
+        }
         if self.hidden_oneshot_count > 0 {
             return self.shown_oneshot_due(at);
         }
-        self.has_oneshots() && (self.pending_count > 0 || self.stamped_oneshot_due(at))
+        self.pending_count > 0 || self.stamped_oneshot_due(at)
     }
 
-    /// [`Self::has_due_oneshot`] while some one-shot is hidden (F-622): the
-    /// caches count hidden ones too, so this walks the entries. A hidden
-    /// one-shot lingers only while no frame runs: any frame samples it, and
-    /// retires it once it ended.
+    /// [`Self::has_due_oneshot`] while both hidden and shown one-shots exist
+    /// (F-622, F-627): the caches count hidden ones too, so this walks the
+    /// entries. Hidden one-shots stay dormant with zero `Props` work until
+    /// their node is shown.
     #[cold]
     #[inline(never)]
     fn shown_oneshot_due(&self, at: Option<Instant>) -> bool {
@@ -2867,13 +2885,14 @@ impl AnimTable {
         dl
     }
 
-    /// Hide or show each one-shot by `is_hidden(node)` (F-622): a node a
+    /// Hide or show each one-shot by `is_hidden(node)` (F-622, F-627): a node a
     /// parent's Measure stopped measuring, so it is drawn nowhere. A hidden
-    /// one-shot asks for no frame; any frame that runs still samples it at
-    /// its time and retires it once it ended, and a staged one snaps to its
-    /// end value, as under a cover (review S3), so it never plays late. On
-    /// show it goes on at its time, never from its start. Returns whether
-    /// any one-shot changed.
+    /// one-shot asks for no frame and skips `Props` sampling and retirement
+    /// while hidden, and a staged one snaps to its end value, as under a cover
+    /// (review S3), so it never plays late. On show it samples once at that
+    /// frame's time (continuing mid-flight, never from its start, or landing
+    /// on its end value and retiring if it already ended or snapped). Returns
+    /// whether any one-shot changed.
     pub(crate) fn update_hidden(&mut self, mut is_hidden: impl FnMut(NodeId) -> bool) -> bool {
         self.hidden_dirty = false;
         #[cfg(test)]
@@ -3080,8 +3099,8 @@ impl AnimTable {
         if self.palette_active {
             return Some(now);
         }
-        let oneshot_dl = if !self.has_oneshots() || self.occluded {
-            // Review S3: a covered window has no one-shot deadline.
+        let oneshot_dl = if !self.has_shown_oneshots() || self.occluded {
+            // Review S3 / F-622: covered windows and all-hidden one-shots have no one-shot deadline.
             None
         } else if self.hidden_oneshot_count > 0 {
             self.shown_oneshot_deadline(now)
@@ -3149,13 +3168,26 @@ impl AnimTable {
             self.last_user_input = Some(t);
         }
 
-        // `stamp_staged` left no staged one-shot.
-        if self.has_oneshots() && self.stamped_oneshot_due(sample_time) {
-            for entry in &self.entries {
-                if let AnimKind::OneShot { value } = &entry.kind
-                    && sample_time.is_none_or(|t| value.start() <= t)
-                {
-                    mark_props(entry.node);
+        // `stamp_staged` left no staged one-shot. Hidden one-shots skip `Props`
+        // work until shown (F-627); keep the zero-hidden hot loop free of
+        // per-entry hidden checks.
+        if self.has_shown_oneshots() && self.stamped_oneshot_due(sample_time) {
+            if self.hidden_oneshot_count == 0 {
+                for entry in &self.entries {
+                    if let AnimKind::OneShot { value } = &entry.kind
+                        && sample_time.is_none_or(|t| value.start() <= t)
+                    {
+                        mark_props(entry.node);
+                    }
+                }
+            } else {
+                for entry in &self.entries {
+                    if !entry.hidden
+                        && let AnimKind::OneShot { value } = &entry.kind
+                        && sample_time.is_none_or(|t| value.start() <= t)
+                    {
+                        mark_props(entry.node);
+                    }
                 }
             }
         }
@@ -3298,19 +3330,26 @@ impl AnimTable {
         let hiding_ambient = self.unwritten_paused_rest_count > 0
             && !self.occluded
             && (sample_time.is_none() || self.is_ambient_paused(sample_time));
-        if !self.has_oneshots() && !hiding_ambient {
+        if !self.has_shown_oneshots() && !hiding_ambient {
             return;
         }
         let mut mutated = false;
         let mut i = 0;
         while i < self.entries.len() {
-            let remove = match &mut self.entries[i].kind {
-                AnimKind::OneShot { value } => match sample_time {
-                    Some(t) => value.is_settled(t, scale),
-                    // Unsampled `Phases::frame()` samples one-shots at their exact end
-                    // values, so retire them in the same pass instead of wedging `wants_frame()`.
-                    None => true,
-                },
+            let entry = &mut self.entries[i];
+            let remove = match &mut entry.kind {
+                AnimKind::OneShot { value } => {
+                    // F-627: a hidden one-shot skipped `Props` on this frame,
+                    // so keep it until shown to deliver its end value (and any
+                    // post-Props resting `request_paint`) once on show.
+                    !entry.hidden
+                        && match sample_time {
+                            Some(t) => value.is_settled(t, scale),
+                            // Unsampled `Phases::frame()` samples shown one-shots at their exact end
+                            // values, so retire them in the same pass instead of wedging `wants_frame()`.
+                            None => true,
+                        }
+                }
                 // `prepare_props` stamped every staged one-shot.
                 AnimKind::Pending { .. } => {
                     debug_assert!(false, "a staged one-shot outlived prepare_props");
@@ -3351,9 +3390,17 @@ impl AnimTable {
                 Some(t) => Some(value.sample(t, scale)),
                 None => Some((value.target(), 0.0)),
             },
-            // `prepare_props` stamps every staged one-shot before `Props`,
-            // the only reader (`PropsCx`).
-            AnimKind::Pending { .. } | AnimKind::Ambient { .. } => None,
+            // F-627: when every one-shot is hidden, `lanes_with_anim` does not
+            // run, so a hidden snapped staged shot can still be `Pending` if a
+            // FULL frame or cell write runs `Props` on that node while hidden.
+            AnimKind::Pending {
+                shot, snap: true, ..
+            } => Some((shot.target(), 0.0)),
+            AnimKind::Pending { snap: false, .. } => {
+                debug_assert!(false, "an unsnapped staged one-shot outlived prepare_props");
+                None
+            }
+            AnimKind::Ambient { .. } => None,
         }
     }
 
@@ -3368,8 +3415,12 @@ impl AnimTable {
             AnimKind::OneShot { value } => self
                 .current_sample_time
                 .is_none_or(|t| value.is_settled(t, scale)),
-            // Never staged here: `prepare_props` stamped it before `Props`.
-            AnimKind::Pending { .. } | AnimKind::Ambient { .. } => false,
+            AnimKind::Pending { snap: true, .. } => true,
+            AnimKind::Pending { snap: false, .. } => {
+                debug_assert!(false, "an unsnapped staged one-shot outlived prepare_props");
+                false
+            }
+            AnimKind::Ambient { .. } => false,
         }
     }
 
@@ -4067,5 +4118,98 @@ mod tests {
         assert_eq!(table.staged.len(), 1, "a's record is an orphan");
         retarget(&mut table, c, 1.0);
         assert_eq!(table.staged.len(), 1, "the orphan cleared");
+    }
+
+    /// F-627 unit invariants: all-hidden one-shots need no frame pass; mixed
+    /// hidden + shown marks and retires only the shown ones; hidden snapped
+    /// `Pending` reports its exact target to `sample`/`is_settled`; on show,
+    /// an ended or snapped hidden one-shot runs once and retires.
+    #[test]
+    fn hidden_oneshot_skips_frame_pass_prepare_and_finish_until_shown() {
+        let n = nodes(3);
+        let (hid, shown_node, staged_hid) = (n[0], n[1], n[2]);
+        let t0 = Instant::now();
+        let mut table = AnimTable::new(16);
+
+        // Register a live track + spring on `hid`, then hide `hid`.
+        table.register_track(
+            hid,
+            0,
+            Activity::Decorative,
+            Track::new(0.0, 1.0, t0, EASE, Curve::Linear),
+        );
+        table.register_spring(
+            hid,
+            1,
+            Activity::Essential,
+            Spring::new(0.0, 0.0, 50.0, t0, SpringConfig::SNAPPY),
+        );
+        assert!(table.update_hidden(|id| id == hid));
+        assert!(!table.has_shown_oneshots());
+        assert!(
+            !table.needs_frame_pass(),
+            "all hidden: skip lanes_with_anim"
+        );
+        assert!(!table.wants_frame(Some(t0 + Duration::from_millis(16))));
+        assert_eq!(table.next_deadline(t0 + Duration::from_millis(16)), None);
+
+        // Stage a hidden snapped shot: even without `prepare_props`, `sample`
+        // and `is_settled` return its exact target (e.g. during a FULL frame).
+        retarget(&mut table, staged_hid, 0.75);
+        table.hide_new(staged_hid, 0);
+        assert!(!table.needs_frame_pass());
+        assert_eq!(table.sample(staged_hid, 0, 1.0), Some((0.75, 0.0)));
+        assert!(table.is_settled(staged_hid, 0, 1.0));
+
+        // Add a shown one-shot: now `needs_frame_pass` is true, but `prepare_props`
+        // marks ONLY `shown_node` and `finish_props` retires ONLY `shown_node`
+        // even past `hid`'s end time (and even on an unsampled frame).
+        table.register_track(
+            shown_node,
+            0,
+            Activity::Decorative,
+            Track::new(0.0, 1.0, t0, Duration::from_millis(100), Curve::Linear),
+        );
+        assert!(table.has_shown_oneshots());
+        assert!(table.needs_frame_pass());
+        let past_all = t0 + Duration::from_secs(10);
+        let mut marked = Vec::new();
+        table.prepare_props(Some(past_all), 1.0, |id| marked.push(id));
+        assert_eq!(marked, vec![shown_node], "only the shown node runs Props");
+        table.finish_props(Some(past_all), 1.0);
+        assert_eq!(
+            table.len(),
+            3,
+            "hidden shots stay unretired until shown delivers their final value"
+        );
+        assert!(!table.needs_frame_pass(), "only hidden shots remain");
+
+        // Unsampled pass with a shown shot alongside hidden shots still spares
+        // the hidden ones.
+        table.register_track(
+            shown_node,
+            0,
+            Activity::Decorative,
+            Track::new(0.0, 1.0, t0, EASE, Curve::Linear),
+        );
+        marked.clear();
+        table.prepare_props(None, 1.0, |id| marked.push(id));
+        assert_eq!(marked, vec![shown_node]);
+        table.finish_props(None, 1.0);
+        assert_eq!(table.len(), 3, "hidden shots survive unsampled pass");
+
+        // Show all hidden nodes: `needs_frame_pass` flips back on, one pass
+        // marks all of them at their end values and retires them all.
+        assert!(table.update_hidden(|_| false));
+        assert!(table.needs_frame_pass());
+        marked.clear();
+        table.prepare_props(Some(past_all), 1.0, |id| marked.push(id));
+        assert_eq!(marked.len(), 3);
+        assert_eq!(table.sample(hid, 0, 1.0), Some((1.0, 0.0)));
+        assert_eq!(table.sample(hid, 1, 1.0), Some((50.0, 0.0)));
+        assert_eq!(table.sample(staged_hid, 0, 1.0), Some((0.75, 0.0)));
+        table.finish_props(Some(past_all), 1.0);
+        assert_eq!(table.len(), 0);
+        assert!(!table.needs_frame_pass());
     }
 }

@@ -2148,20 +2148,38 @@ fn oneshot_registration_on_an_unlaid_node_follows_the_frame_owed() {
     );
     assert!(phases.wants_frame_at(t2 + ms(16)), "it runs");
 
-    // Staged while shown, hidden before its frame: that frame snaps it.
+    // Staged while shown, hidden before its frame: 0 Props runs while hidden
+    // (F-627) and idle; shown again, it lands directly on its end value and
+    // retires (F-622, never a late play).
+    let runs_before = runs.load(Ordering::Relaxed);
     stage(&mut phases, child);
     show_gate(&mut phases, gate, false);
     let t3 = t2 + ms(16);
     delta.reset();
     phases.frame_sampled(false, t3, &mut delta);
+    assert_eq!(
+        runs.load(Ordering::Relaxed),
+        runs_before,
+        "hidden before its frame: 0 Props runs while hidden"
+    );
+    assert!(!phases.wants_frame_at(t3 + ms(16)), "hidden: idle");
+    assert_eq!(phases.next_anim_deadline(t3 + ms(16)), None);
+    show_gate(&mut phases, gate, true);
+    let t3_show = t3 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t3_show, &mut delta);
     assert!(
         (opacity_of(&mut phases, child) - 1.0).abs() < f32::EPSILON,
-        "hidden before its frame: its end value"
+        "shown after hide-snap: its end value, never a late play"
     );
-    assert_eq!(phases.active_animations(), 0, "snapped and retired");
+    assert_eq!(phases.active_animations(), 0, "snapped and retired on show");
+    show_gate(&mut phases, gate, false);
+    let t3_hide = t3_show + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t3_hide, &mut delta);
 
     // The four lease paths on the hidden leaf: none asks for a frame.
-    let t4 = t3 + ms(16);
+    let t4 = t3_hide + ms(16);
     {
         let mut lease = phases.lease();
         assert!(lease.register_track(
@@ -2195,9 +2213,11 @@ fn oneshot_registration_on_an_unlaid_node_follows_the_frame_owed() {
     assert_eq!(phases.pending_class_at(t4 + ms(16)), DemandClass::None);
 }
 
-/// F-622 (re-review finding 1): a shot staged on a hidden node while a frame
-/// is owed for another reason (the gate's Measure, still hiding it) waits
-/// for that frame's hidden check, which snaps it: one frame, then idle.
+/// F-622 (re-review finding 1) + F-627: a shot staged on a hidden node while a
+/// frame is owed for another reason (the gate's Measure, still hiding it) waits
+/// for that frame's hidden check, which marks it hidden and snapped with zero
+/// Props runs while hidden; the window then idles, and showing it later lands
+/// directly on its end value and retires.
 #[test]
 fn a_oneshot_staged_hidden_with_a_frame_owed_snaps_in_that_frame() {
     let ms = |n: u64| Duration::from_millis(n);
@@ -2212,6 +2232,7 @@ fn a_oneshot_staged_hidden_with_a_frame_owed_snaps_in_that_frame() {
     delta.reset();
     phases.frame_sampled(false, t0, &mut delta);
 
+    let runs_before = runs.load(Ordering::Relaxed);
     show_gate(&mut phases, gate, false);
     assert!(phases.lease().retarget_track(
         child,
@@ -2225,12 +2246,367 @@ fn a_oneshot_staged_hidden_with_a_frame_owed_snaps_in_that_frame() {
     let t1 = t0 + ms(16);
     delta.reset();
     phases.frame_sampled(false, t1, &mut delta);
+    assert_eq!(
+        runs.load(Ordering::Relaxed),
+        runs_before,
+        "still hidden after the owed frame: 0 Props runs while hidden"
+    );
+    assert!(!phases.wants_frame_at(t1 + ms(16)), "then idle");
+    assert_eq!(phases.next_anim_deadline(t1 + ms(16)), None);
+
+    show_gate(&mut phases, gate, true);
+    let t2 = t1 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t2, &mut delta);
+    assert_eq!(
+        runs.load(Ordering::Relaxed),
+        runs_before + 1,
+        "shown: one Props pass delivers its end value"
+    );
     assert!(
         (opacity_of(&mut phases, child) - 1.0).abs() < f32::EPSILON,
-        "still hidden after the owed frame: its end value"
+        "shown: its end value, not a late play"
     );
-    assert_eq!(phases.active_animations(), 0, "snapped and retired");
-    assert!(!phases.wants_frame_at(t1 + ms(16)), "then idle");
+    assert_eq!(phases.active_animations(), 0, "snapped and retired on show");
+    assert!(!phases.wants_frame_at(t2 + ms(16)), "still idle");
+}
+
+/// Body for F-627 settle-on-show tests: tracks `Props` visits, samples track
+/// channel 0 + spring channel 1, and triggers `request_paint()` once channel 0
+/// settles so the post-Props resting `Paint` pass is observable.
+struct SettlePaintBody {
+    props_runs: Arc<AtomicUsize>,
+    paints_after_settle: Arc<AtomicUsize>,
+    settled_seen: bool,
+    last_opacity: f32,
+    last_tx: f32,
+}
+
+impl Body for SettlePaintBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(80.0, 32.0)
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, _cx: &mut kui_core::phase::PaintCx<'_>) {
+        if self.settled_seen {
+            self.paints_after_settle.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        self.props_runs.fetch_add(1, Ordering::Relaxed);
+        if let Some(op) = cx.anim_value(0) {
+            self.last_opacity = op;
+            if cx.anim_settled(0) {
+                self.settled_seen = true;
+                cx.request_paint();
+            }
+        }
+        if let Some(tx) = cx.anim_value(1) {
+            self.last_tx = tx;
+        }
+    }
+}
+
+fn gated_settle_with_sibling(
+    phases: &mut Phases,
+    hidden_runs: &Arc<AtomicUsize>,
+    settled_paints: &Arc<AtomicUsize>,
+    sibling_runs: &Arc<AtomicUsize>,
+) -> (NodeId, NodeId, NodeId) {
+    let mut lease = phases.lease();
+    let root = lease.root();
+    let gate = lease
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(78)),
+            GateBody { show: true },
+        )
+        .unwrap();
+    let hidden = lease
+        .mount(
+            Some(gate),
+            At::End,
+            anim_spec(1),
+            SettlePaintBody {
+                props_runs: Arc::clone(hidden_runs),
+                paints_after_settle: Arc::clone(settled_paints),
+                settled_seen: false,
+                last_opacity: 0.0,
+                last_tx: 0.0,
+            },
+        )
+        .unwrap();
+    let sibling = lease
+        .mount(
+            Some(root),
+            At::End,
+            anim_spec(2),
+            FixedBoxBody {
+                inner: AnimRowBody::new(Arc::clone(sibling_runs)),
+                size: Size::new(80.0, 32.0),
+            },
+        )
+        .unwrap();
+    (gate, hidden, sibling)
+}
+
+/// F-627: hidden one-shots (`Track` and `Spring`) do zero `Props` work on
+/// frames driven by another visible node — both when all one-shots are hidden
+/// and when a visible sibling one-shot is running alongside them — and on show
+/// sample once at that frame's time (mid-flight resume or exact end-value
+/// settle + post-Props resting `request_paint` cleanup).
+#[test]
+fn hidden_oneshot_skips_props_while_other_frames_run_and_resumes_or_settles_on_show() {
+    let ms = |n: u64| Duration::from_millis(n);
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let hidden_runs = Arc::new(AtomicUsize::new(0));
+    let settled_paints = Arc::new(AtomicUsize::new(0));
+    let sibling_runs = Arc::new(AtomicUsize::new(0));
+    let (gate, hidden, sibling) =
+        gated_settle_with_sibling(&mut phases, &hidden_runs, &settled_paints, &sibling_runs);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let mut step = |phases: &mut Phases, at: Instant| {
+        delta.reset();
+        phases.frame_sampled(false, at, &mut delta);
+    };
+
+    let t0 = Instant::now();
+    {
+        let mut lease = phases.lease();
+        assert!(lease.retarget_track(
+            hidden,
+            0,
+            Activity::Decorative,
+            0.0,
+            1.0,
+            ms(400),
+            Curve::Linear,
+        ));
+        assert!(lease.retarget_spring(
+            hidden,
+            1,
+            Activity::Essential,
+            0.0,
+            80.0,
+            SpringConfig::SNAPPY,
+        ));
+    }
+    step(&mut phases, t0);
+    let t1 = t0 + ms(40);
+    step(&mut phases, t1);
+
+    // Hide `hidden` while both track and spring are mid-flight.
+    show_gate(&mut phases, gate, false);
+    let runs_at_hide = hidden_runs.load(Ordering::Relaxed);
+    let t_hide = t1 + ms(16);
+    step(&mut phases, t_hide);
+    assert_eq!(hidden_runs.load(Ordering::Relaxed), runs_at_hide);
+
+    // 1. All-hidden path: drive 5 frames via visible `sibling`'s Props with no
+    // visible one-shot active.
+    let mut t = t_hide;
+    for _ in 0..5 {
+        t += ms(16);
+        phases
+            .lease()
+            .dirty(sibling, LaneBits::from_bits(1 << PROPS));
+        step(&mut phases, t);
+    }
+    assert_eq!(
+        hidden_runs.load(Ordering::Relaxed),
+        runs_at_hide,
+        "all-hidden: 0 hidden Props runs across sibling-driven frames"
+    );
+
+    // 2. Mixed path: visible sibling one-shot drives `lanes_with_anim`; hidden
+    // node must STILL run 0 Props.
+    assert!(phases.lease().retarget_track(
+        sibling,
+        0,
+        Activity::Decorative,
+        0.0,
+        1.0,
+        ms(60),
+        Curve::Linear,
+    ));
+    let sib_before = sibling_runs.load(Ordering::Relaxed);
+    for _ in 0..6 {
+        t += ms(16);
+        step(&mut phases, t);
+    }
+    assert!(sibling_runs.load(Ordering::Relaxed) >= sib_before + 4);
+    assert_eq!(
+        hidden_runs.load(Ordering::Relaxed),
+        runs_at_hide,
+        "mixed hidden+shown: 0 hidden Props runs while lanes_with_anim ran"
+    );
+
+    // 3. Show mid-flight: samples once at `t_show`, never replayed from 0.
+    show_gate(&mut phases, gate, true);
+    let t_show = t0 + ms(240);
+    step(&mut phases, t_show);
+    assert_eq!(hidden_runs.load(Ordering::Relaxed), runs_at_hide + 1);
+    let mid_op = phases.body::<SettlePaintBody>(hidden).unwrap().last_opacity;
+    assert!((0.55..0.68).contains(&mid_op), "got {mid_op}");
+    assert!(phases.wants_frame_at(t_show + ms(16)));
+
+    // 4. Hide again and drive sibling frames past BOTH settle times.
+    show_gate(&mut phases, gate, false);
+    let runs_at_hide2 = hidden_runs.load(Ordering::Relaxed);
+    let t_hide2 = t_show + ms(16);
+    step(&mut phases, t_hide2);
+    assert!(phases.lease().retarget_track(
+        sibling,
+        0,
+        Activity::Decorative,
+        0.0,
+        1.0,
+        ms(50),
+        Curve::Linear,
+    ));
+    let mut t_past = t0 + ms(2_000);
+    for _ in 0..5 {
+        t_past += ms(16);
+        step(&mut phases, t_past);
+    }
+    assert_eq!(hidden_runs.load(Ordering::Relaxed), runs_at_hide2);
+    assert_eq!(
+        phases.active_animations(),
+        2,
+        "hidden shots not prematurely retired before show delivers end value"
+    );
+    assert_eq!(settled_paints.load(Ordering::Relaxed), 0);
+
+    // 5. Show past settle: 1 Props run delivers exact end values, triggers
+    // post-Props resting `request_paint`, and retires both shots.
+    show_gate(&mut phases, gate, true);
+    let t_final = t_past + ms(16);
+    step(&mut phases, t_final);
+    assert_eq!(hidden_runs.load(Ordering::Relaxed), runs_at_hide2 + 1);
+    let body = phases.body::<SettlePaintBody>(hidden).unwrap();
+    assert!((body.last_opacity - 1.0).abs() < f32::EPSILON);
+    assert!((body.last_tx - 80.0).abs() < f32::EPSILON);
+    assert_eq!(settled_paints.load(Ordering::Relaxed), 1);
+    assert_eq!(phases.active_animations(), 0, "retired on show");
+    assert!(!phases.wants_frame_at(t_final + ms(16)));
+}
+
+/// F-627 edge cases: FULL frame / cell-triggered `Props` on a hidden node with
+/// a snapped staged shot reads its exact target; `MotionMode::Off` while hidden
+/// snaps on show with 0 hidden Props; `cancel_animation` and `unmount` while
+/// hidden clean up cleanly; F-622's same-turn show + stage still plays.
+#[test]
+fn hidden_oneshot_full_frame_motion_off_cancel_unmount_and_entrance_rule() {
+    let ms = |n: u64| Duration::from_millis(n);
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (gate, child) = gated_leaf(&mut phases, &runs);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+
+    let t0 = Instant::now();
+    show_gate(&mut phases, gate, false);
+    delta.reset();
+    phases.frame_sampled(false, t0, &mut delta);
+
+    // 1. Staged while hidden, then a FULL frame runs while still hidden:
+    // `sample`/`is_settled` on the snapped `Pending` entry returns target 0.75.
+    assert!(phases.lease().retarget_track(
+        child,
+        0,
+        Activity::Decorative,
+        0.0,
+        0.75,
+        ms(400),
+        Curve::Linear,
+    ));
+    delta.reset();
+    phases.frame_sampled(true, t0 + ms(16), &mut delta);
+    assert!(
+        (opacity_of(&mut phases, child) - 0.75).abs() < f32::EPSILON,
+        "FULL frame on hidden snapped Pending reads exact target"
+    );
+    assert!(!phases.wants_frame_at(t0 + ms(32)));
+
+    // 2. Cancel while hidden drops the entry with 0 frames.
+    assert!(phases.lease().cancel_animation(child, 0));
+    assert_eq!(phases.active_animations(), 0);
+
+    // 3. MotionMode::Off toggled while an in-flight shot is hidden: 0 Props
+    // while hidden, snapped end value on show (even after returning to Full).
+    show_gate(&mut phases, gate, true);
+    let t1 = t0 + ms(48);
+    delta.reset();
+    phases.frame_sampled(false, t1, &mut delta);
+    assert!(phases.lease().retarget_track(
+        child,
+        0,
+        Activity::Decorative,
+        0.0,
+        0.4,
+        ms(400),
+        Curve::Linear,
+    ));
+    let t2 = t1 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t2, &mut delta);
+    show_gate(&mut phases, gate, false);
+    let runs_before_off = runs.load(Ordering::Relaxed);
+    let t3 = t2 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t3, &mut delta);
+    phases.set_motion_mode(MotionMode::Off);
+    phases.set_motion_mode(MotionMode::Full);
+    assert!(!phases.wants_frame_at(t3 + ms(16)));
+    assert_eq!(runs.load(Ordering::Relaxed), runs_before_off);
+    show_gate(&mut phases, gate, true);
+    let t4 = t3 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t4, &mut delta);
+    assert!(
+        (opacity_of(&mut phases, child) - 0.4).abs() < f32::EPSILON,
+        "snapped by MotionMode::Off while hidden -> lands on 0.4 on show"
+    );
+    assert_eq!(phases.active_animations(), 0);
+
+    // 4. Entrance one-shot (F-622 ruling): show + stage in one turn plays.
+    show_gate(&mut phases, gate, false);
+    let t5 = t4 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t5, &mut delta);
+    show_gate(&mut phases, gate, true);
+    assert!(phases.lease().retarget_track(
+        child,
+        0,
+        Activity::Decorative,
+        0.0,
+        1.0,
+        ms(400),
+        Curve::Linear,
+    ));
+    let t6 = t5 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t6, &mut delta);
+    let entrance = opacity_of(&mut phases, child);
+    assert!(
+        entrance > 0.0 && entrance < 0.1,
+        "same-turn show + stage plays from lead ({entrance})"
+    );
+    assert!(phases.wants_frame_at(t6 + ms(16)));
+
+    // 5. Hide and unmount while hidden: 0 leaked animations.
+    show_gate(&mut phases, gate, false);
+    let t7 = t6 + ms(16);
+    delta.reset();
+    phases.frame_sampled(false, t7, &mut delta);
+    assert_eq!(phases.active_animations(), 1);
+    phases.lease().unmount(gate).unwrap();
+    assert_eq!(phases.active_animations(), 0);
 }
 
 /// F-622 (review finding 6): a hidden Essential shot beside a shown delayed

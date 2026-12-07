@@ -5250,9 +5250,10 @@ impl Lease<'_> {
     /// an event belongs in [`Self::retarget_track`], which the core stamps at
     /// the frame (review N3).
     ///
-    /// On a node hidden by an ancestor's Measure it asks for no frame
-    /// (F-622): any frame that runs samples it at its time, and shown again it
-    /// goes on at its time, never from its start.
+    /// On a node hidden by an ancestor's Measure it asks for no frame and runs
+    /// no `Props` while hidden (F-622, F-627): shown again it samples once at
+    /// that frame's time (continuing mid-flight, never from its start, or
+    /// landing on its end value and retiring if it already ended).
     pub fn register_track(
         &mut self,
         node: NodeId,
@@ -5280,11 +5281,11 @@ impl Lease<'_> {
     /// the channel keeps C0 continuity (`from` is that motion sampled at the
     /// stamping time); otherwise it starts from `fallback_from`.
     ///
-    /// On a node hidden by an ancestor's Measure it asks for no frame
-    /// (F-622) and lands on its end value, never playing late, unless a
-    /// frame is already owed, for any reason: then the hidden check after
-    /// that frame's layout decides. To play it on show, show first, then
-    /// stage.
+    /// On a node hidden by an ancestor's Measure it asks for no frame and runs
+    /// no `Props` while hidden (F-622, F-627), landing on its end value when
+    /// shown, never playing late, unless a frame is already owed, for any
+    /// reason: then the hidden check after that frame's layout decides. To play
+    /// it on show, show first, then stage.
     #[expect(
         clippy::too_many_arguments,
         reason = "one call per retarget; a builder would cost the hot funnel a struct"
@@ -5323,9 +5324,10 @@ impl Lease<'_> {
     /// event belongs in [`Self::retarget_spring`], which the core stamps at
     /// the frame (review N3).
     ///
-    /// On a node hidden by an ancestor's Measure it asks for no frame
-    /// (F-622): any frame that runs samples it at its time, and shown again it
-    /// goes on at its time, never from its start.
+    /// On a node hidden by an ancestor's Measure it asks for no frame and runs
+    /// no `Props` while hidden (F-622, F-627): shown again it samples once at
+    /// that frame's time (continuing mid-flight, never from its start, or
+    /// landing on its end value and retiring if it already ended).
     pub fn register_spring(
         &mut self,
         node: NodeId,
@@ -5351,11 +5353,11 @@ impl Lease<'_> {
     /// position and velocity of a live one-shot at that time, or starting from
     /// `(fallback_pos, 0)` otherwise.
     ///
-    /// On a node hidden by an ancestor's Measure it asks for no frame
-    /// (F-622) and lands on its end value, never playing late, unless a
-    /// frame is already owed, for any reason: then the hidden check after
-    /// that frame's layout decides. To play it on show, show first, then
-    /// stage.
+    /// On a node hidden by an ancestor's Measure it asks for no frame and runs
+    /// no `Props` while hidden (F-622, F-627), landing on its end value when
+    /// shown, never playing late, unless a frame is already owed, for any
+    /// reason: then the hidden check after that frame's layout decides. To play
+    /// it on show, show first, then stage.
     pub fn retarget_spring(
         &mut self,
         node: NodeId,
