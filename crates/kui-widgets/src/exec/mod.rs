@@ -16,7 +16,8 @@
 //!   flush [`Part::SegmentRing`]) and responsive to pointer/accessible presses.
 //! - **Blocked presses reach handlers:** `.blocked(...)` draws
 //!   [`State::Blocked`] while keeping the pad enabled so presses still fire
-//!   `on_press` (and raise [`Cue::Blocked`](crate::Cue::Blocked)).
+//!   `on_press` (a click also raises [`Cue::Blocked`](crate::Cue::Blocked); a
+//!   completed hold raises no cue).
 //! - **Hold progress (not an animation):** drawn from `Hold { since, ms }` and
 //!   [`PaintCx::sample_time`] via [`PaintCx::repaint_next_frame`] strictly while
 //!   `sample_time < since + ms`, using the recipe's [`State::Pressed`] face and
@@ -611,7 +612,8 @@ where
     /// `bool` cell lens), read in `Paint` only (`0` Build/Measure/Place).
     ///
     /// Unlike [`Self::enabled`], a blocked pad still takes presses and fires
-    /// `on_press` (raising [`crate::Cue::Blocked`]).
+    /// `on_press`. A click raises [`crate::Cue::Blocked`]; a hold built with
+    /// [`Self::hold_ms`] raises no cue when it completes.
     #[must_use]
     pub fn blocked<B: BoolSource>(self, blocked: B) -> ExecPad<L2, Stg, B, Hld, Ref, Act, Hnt> {
         ExecPad {
@@ -666,6 +668,12 @@ where
     /// milliseconds before firing `on_press` once, using the shared
     /// [`HoldRecognizer`]. Blur cancels a live hold. Preserves any cell already
     /// bound via [`Self::hold`].
+    ///
+    /// The recognizer has no timer of its own: it fires on the first pointer
+    /// move, key repeat or kui-core long press (500 ms after the down) that
+    /// arrives at or after `since + ms`, or on a release inside the pad after
+    /// that time. A still pointer with `ms` other than 500 therefore fires at
+    /// 500 ms or on release, not when the fill completes.
     #[must_use]
     pub fn hold_ms(self, ms: u16) -> ExecPad<L2, Stg, Blk, HoldBind<Hld::Source>, Ref, Act, Hnt> {
         let source = self.hold.source();
@@ -1803,7 +1811,7 @@ where
         if !pad.enabled && !cx.is_recheck() {
             self.interaction.release();
             if let Some(rec) = Hld::recognizer_mut(&mut self.hold) {
-                let _ = rec.cancel();
+                rec.cancel_in_paint();
             }
         }
         if !cx.is_recheck() {
