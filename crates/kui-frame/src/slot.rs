@@ -185,8 +185,12 @@ mod tests {
         assert_eq!(off(v + T * 120), (1_120, 0));
         assert_eq!(off(v + T * 120 + us(300)), (1_120, 300_000));
         assert_eq!(off(v + T * 121 - us(300)), (1_121, 300_000));
-        // Under half a period before the anchor: its slot, that far off.
+        // Under half a period before the anchor: its slot, that far off;
+        // exactly half a period is the anchor's slot, a nanosecond more is
+        // stale.
         assert_eq!(off(v - us(40)), (1_000, 40_000));
+        assert_eq!(off(v - T / 2), (1_000, ns(T / 2)));
+        assert_eq!(a.index_of_tick(v - T / 2 - Duration::from_nanos(1)), None);
         // Half a period is the farthest a tick can lie.
         assert_eq!(off(v + T * 3 + T / 2), (1_003, ns(T / 2)));
         assert_eq!(off(v + T * 3 + T / 2 - us(1)), (1_003, ns(T / 2 - us(1))));
