@@ -41,13 +41,15 @@ pub(crate) mod kinds {
     pub(crate) const ROWS: NodeKind = NodeKind::new(50);
     pub(crate) const SLOT_ROW: NodeKind = NodeKind::new(51);
     pub(crate) const HOVER: NodeKind = NodeKind::new(52);
+    pub(crate) const SELECTION: NodeKind = NodeKind::new(53);
 }
 
 pub use kui_widgets::Tone;
 pub use state::{
-    By, Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Picked, Pivot, RowAct,
-    RowAction, RowHit, RowInk, RowKey, Shown, Slot, SlotLook, Source, TableAction, TableState,
+    By, Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Nav, NavKeys, NavOutcome,
+    Picked, Pivot, RowAct, RowAction, RowHit, RowInk, RowKey, Shown, Slot, SlotLook, Source,
+    TableAction, TableState,
 };
 #[cfg(any(test, feature = "testing"))]
-pub use table::HoverBody;
+pub use table::{HoverBody, SelectionBody};
 pub use table::{RowsBody, SlotRowBody, Table, TableBody, TableHeadBody};
