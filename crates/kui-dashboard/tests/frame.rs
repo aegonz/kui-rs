@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{CursorIcon, Input, Pending, Point, Stamp, WheelPhase};
-use kui_core::layout::{Constraints, Flex, Size, SizedBox, snap};
+use kui_core::layout::{Constraints, Size, SizedBox, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
     BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, PAINT, PROPS, Phases, Rd, StateId, lane,
@@ -144,8 +144,10 @@ impl Tiles for Bench {
     fn view(&self, at: TileAt, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         VIEWED.with(|log| log.borrow_mut().push(at));
         if at.kind == OVER {
-            ui.row(Flex::row(), |ui| {
-                ui.sized(SizedBox::fixed(Size::new(2_000.0, 10.0)), |_| {});
+            ui.build().row().show(|ui| {
+                ui.build()
+                    .sized(SizedBox::fixed(Size::new(2_000.0, 10.0)))
+                    .show(|_| {});
             });
             return;
         }
@@ -290,7 +292,7 @@ fn once_under(
 struct Screen(Dashboard<Bench>);
 
 impl Component for Screen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         ui.add(self.0);
     }
 }
@@ -725,7 +727,7 @@ impl Body for Switcher {
             kind: WIDE,
             tier: self.built.unwrap_or_default(),
         };
-        Ui::new(cx.kids(), self.look).add(Spy {
+        Ui::with_reader(cx.kids(), rd, self.look).add(Spy {
             at,
             role: Role::Content,
             tall: 0.0,
@@ -1222,8 +1224,8 @@ fn a_scale_alone_moves_a_pixel_tier() {
 struct Query(Dashboard<Bench>, Look);
 
 impl Body for Query {
-    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        Ui::new(cx.kids(), self.1).add(self.0);
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        Ui::with_reader(cx.kids(), rd, self.1).add(self.0);
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -1293,8 +1295,8 @@ thread_local! {
 struct Shifter(Dashboard<Bench>, Look);
 
 impl Body for Shifter {
-    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        Ui::new(cx.kids(), self.1).add(self.0);
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        Ui::with_reader(cx.kids(), rd, self.1).add(self.0);
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -1436,4 +1438,123 @@ fn a_warm_resize_of_64_frames_allocates_nothing() {
     }
     let tier = window.body(window.tile(64)).tier();
     assert_eq!(tier, Some(Tier(1)), "crossed down and back up");
+}
+
+kui_core::state! {
+    /// Tracked cells read by [`HeaderReadTiles`] through `ui.read` / `ui.state`.
+    struct HeaderModel {
+        rev: Local<u32>,
+        body_rev: Local<u32>,
+    }
+}
+
+thread_local! {
+    static HEADER_REVS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static BODY_REVS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeaderReadTiles {
+    model: StateId<HeaderModel>,
+}
+
+impl Tiles for HeaderReadTiles {
+    fn sizing(&self, kind: TileKind) -> Option<Sizing> {
+        (kind == HEADED).then(|| Sizing::new(3, 2).with_header(24.0))
+    }
+
+    fn header(&self, _at: TileAt, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let rev = *ui.read(&ui.state(self.model).rev);
+        HEADER_REVS.with(|log| log.borrow_mut().push(rev));
+    }
+
+    fn view(&self, _at: TileAt, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let rev = *ui.read(&ui.state(self.model).body_rev);
+        BODY_REVS.with(|log| log.borrow_mut().push(rev));
+    }
+}
+
+#[derive(PartialEq)]
+struct HeaderReadScreen(Dashboard<HeaderReadTiles>);
+
+impl Component for HeaderReadScreen {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.add(self.0);
+    }
+}
+
+/// Both `Tiles::header` (via `GripBody::build`) and `Tiles::view` (via
+/// `TileContent`) receive a `Ui` backed by the Build reader (`Ui::with_reader`),
+/// so reading tracked state through `ui.read` / `ui.state` works without
+/// panicking and re-runs only the node that read the changed cell.
+#[test]
+fn tiles_header_and_view_can_read_tracked_state_through_ui() {
+    HEADER_REVS.with(|log| log.borrow_mut().clear());
+    BODY_REVS.with(|log| log.borrow_mut().clear());
+    let config = Config {
+        nodes: 256,
+        rows: 128,
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(1_200, 800, 1.0);
+    let (themes, model, state, page, tiles) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let model = lease.insert_state(|cx| HeaderModel {
+            rev: cx.local(1),
+            body_rev: cx.local(10),
+        });
+        let tiles = HeaderReadTiles { model };
+        let state = DashState::new(&mut lease, GridSpec::DEFAULT);
+        DashState::add(&mut lease, state, &tiles, id(1), HEADED, None).expect("room");
+        let page = lease.insert_state(ScrollState::new);
+        (themes, model, state, page, tiles)
+    };
+    let mut phases = unrooted.root(themes.root(HeaderReadScreen(Dashboard { state, page, tiles })));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(false, &mut delta);
+    delta.reset();
+    assert_eq!(
+        HEADER_REVS.with(|log| log.borrow_mut().drain(..).collect::<Vec<_>>()),
+        [1]
+    );
+    assert_eq!(
+        BODY_REVS.with(|log| log.borrow_mut().drain(..).collect::<Vec<_>>()),
+        [10]
+    );
+
+    // Updating the header cell rebuilds the grip alone, not TileContent.
+    phases.lease().update(model, |m, marks| m.rev.set(marks, 2));
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let step = phases.visits().since(before);
+    assert_eq!(step.lane(BUILD), 1, "only GripBody rebuilt: {step:?}");
+    assert_eq!(
+        HEADER_REVS.with(|log| log.borrow_mut().drain(..).collect::<Vec<_>>()),
+        [2]
+    );
+    assert!(
+        BODY_REVS.with(|log| log.borrow().is_empty()),
+        "TileContent stayed clean"
+    );
+
+    // Updating the content cell rebuilds TileContent alone, not GripBody.
+    phases
+        .lease()
+        .update(model, |m, marks| m.body_rev.set(marks, 11));
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let step = phases.visits().since(before);
+    assert_eq!(step.lane(BUILD), 1, "only TileContent rebuilt: {step:?}");
+    assert!(
+        HEADER_REVS.with(|log| log.borrow().is_empty()),
+        "GripBody stayed clean"
+    );
+    assert_eq!(
+        BODY_REVS.with(|log| log.borrow_mut().drain(..).collect::<Vec<_>>()),
+        [11]
+    );
 }

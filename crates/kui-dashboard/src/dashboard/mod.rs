@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::MountSpec;
 use kui_core::phase::{Body, BuildCx, MeasureCx, Rd, StateId, lane};
-use kui_widgets::{Scroll, ScrollState, Ui, Widget, WidgetProps};
+use kui_widgets::{ScrollState, Ui, Widget, WidgetProps};
 
 use crate::grid::DashGrid;
 use crate::kinds;
@@ -55,13 +55,14 @@ impl<A: Tiles> Body for DashboardBody<A> {
             state: dashboard.state,
             tiles: dashboard.tiles,
         };
-        let mut ui = Ui::new(cx.kids(), dashboard.look);
-        ui.scroll(
-            Scroll::new(dashboard.page).vertical().scrollbar(true),
-            |ui| {
+        let mut ui = Ui::with_reader(cx.kids(), rd, dashboard.look);
+        ui.build()
+            .scroll(dashboard.page)
+            .vertical()
+            .scrollbar(true)
+            .show(|ui| {
                 ui.add(grid);
-            },
-        );
+            });
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {

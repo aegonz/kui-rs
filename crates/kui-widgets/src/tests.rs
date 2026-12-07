@@ -5,9 +5,7 @@
 use std::cell::{Cell, RefCell};
 
 use kui_core::cells::Local;
-use kui_core::layout::{
-    Align2, EdgeInsets, Flex, MainSize, Padding, ParentData, Size, SizedBox, Stack,
-};
+use kui_core::layout::{Align2, EdgeInsets, Flex, MainSize, Padding, ParentData, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::{
     BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PaintCx, Phases, Rd, StateId, lane,
@@ -15,7 +13,7 @@ use kui_core::phase::{
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta};
 
-use crate::{Component, Container, Root, Ui, Widget, WidgetProps};
+use crate::{Component, Container, Lay, Root, Ui, Widget, WidgetProps};
 
 kui_core::state! {
     /// What the test screens show.
@@ -160,9 +158,9 @@ struct Card {
 }
 
 impl Component for Card {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         VIEWS.with_borrow_mut(|views| views.push(self.n));
-        let _ = rd.local(&rd.state(self.st).inner);
+        let _ = ui.read(&ui.state(self.st).inner);
         ui.add(Leaf::id(100));
         ui.add(Leaf::id(101));
     }
@@ -221,7 +219,7 @@ fn one_leaf(ui: &mut Ui<'_>, id: u64) {
 
 /// Names a column of one leaf: a helper.
 fn one_column(ui: &mut Ui<'_>, id: u64) {
-    ui.column(Flex::column(), |ui| {
+    ui.build().column().show(|ui| {
         ui.add(Leaf::id(id));
     });
 }
@@ -229,7 +227,7 @@ fn one_column(ui: &mut Ui<'_>, id: u64) {
 /// Names `container` over two leaves: one call site for every container
 /// type.
 fn framed<C: Container>(ui: &mut Ui<'_>, container: C) {
-    ui.container(container, |ui| {
+    ui.build().container(container).show(|ui| {
         ui.add(Leaf::id(1));
         ui.add(Leaf::id(2));
     });
@@ -238,7 +236,7 @@ fn framed<C: Container>(ui: &mut Ui<'_>, container: C) {
 /// Names `widget` with parent data `data`: one call site for every widget
 /// type.
 fn one<W: Widget>(ui: &mut Ui<'_>, widget: W, data: ParentData) {
-    ui.data(data).add(widget);
+    ui.add(widget.data(data));
 }
 
 /// Names two leaves: a helper.
@@ -250,7 +248,7 @@ fn two_leaves(ui: &mut Ui<'_>, id: u64) {
 /// The `Retyped` shape: with the banner, a padding and a card take the
 /// keys a row and a leaf had.
 fn retyped(ui: &mut Ui<'_>, st: StateId<Model>, banner: bool) {
-    ui.column(Flex::column(), |ui| {
+    ui.build().column().show(|ui| {
         if banner {
             let insets = EdgeInsets::all(2.0);
             framed(ui, Padding { insets });
@@ -271,109 +269,108 @@ fn retyped(ui: &mut Ui<'_>, st: StateId<Model>, banner: bool) {
 /// The `Kinds` shape: each container call, chained keys and factors, and
 /// components under tight constraints.
 fn kinds(ui: &mut Ui<'_>, st: StateId<Model>) {
-    let max = Flex::row().main_size(MainSize::Max);
-    ui.column(Flex::column(), |ui| {
-        // A row asked for with a column's configuration, and a column with
-        // a row's.
-        ui.row(Flex::column(), |ui| {
+    ui.build().column().show(|ui| {
+        // A row and a column, each laying out along its own axis.
+        ui.build().row().show(|ui| {
             ui.add(Leaf::id(1));
             ui.add(Leaf::id(2));
         });
-        ui.column(Flex::row(), |ui| {
+        ui.build().column().show(|ui| {
             ui.add(Leaf::id(3));
             ui.add(Leaf::id(4));
         });
         // A stack in a fixed box: its children at its bottom right.
-        ui.sized(SizedBox::fixed(Size::new(40.0, 20.0)), |ui| {
-            let corner = Stack {
-                align: Align2::RIGHT_BOTTOM,
-                ..Stack::default()
-            };
-            ui.stack(corner, |ui| {
-                ui.add(Leaf::id(5));
-                ui.add(Leaf::id(6));
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(40.0, 20.0)))
+            .show(|ui| {
+                ui.build().stack().align(Align2::RIGHT_BOTTOM).show(|ui| {
+                    ui.add(Leaf::id(5));
+                    ui.add(Leaf::id(6));
+                });
             });
-        });
-        ui.sized(SizedBox::fixed(Size::new(100.0, 40.0)), |ui| {
-            ui.align(Align2::CENTER_CENTER, |ui| {
-                ui.add(Leaf::id(7));
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(100.0, 40.0)))
+            .show(|ui| {
+                ui.build().align(Align2::CENTER_CENTER).show(|ui| {
+                    ui.add(Leaf::id(7));
+                });
             });
-        });
         // Keys and factors chained in both orders, and a card with a flex
         // share.
-        ui.sized(SizedBox::width(100.0), |ui| {
-            ui.row(max, |ui| {
-                ui.key(8).flex(1).add(Leaf::id(8));
-                ui.flex(1).key(9).add(Leaf::id(9));
-                ui.flex(2).add(Card { st, n: 1 });
+        ui.build().sized(SizedBox::width(100.0)).show(|ui| {
+            ui.build().row().main_size(MainSize::Max).show(|ui| {
+                ui.add(Leaf::id(8).key(8).flex(1));
+                ui.add(Leaf::id(9).flex(1).key(9));
+                ui.add((Card { st, n: 1 }).flex(2));
             });
         });
-        ui.sized(SizedBox::fixed(Size::new(60.0, 30.0)), |ui| {
-            ui.add(Card { st, n: 2 });
-        });
-        ui.padding(EdgeInsets::all(5.0), |ui| {
+        ui.build()
+            .sized(SizedBox::fixed(Size::new(60.0, 30.0)))
+            .show(|ui| {
+                ui.add(Card { st, n: 2 });
+            });
+        ui.build().padding(EdgeInsets::all(5.0)).show(|ui| {
             ui.add(Leaf::id(10));
         });
     });
 }
 
 impl Component for Screen {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
-        let model = rd.state(st);
-        let _ = rd.local(&model.tick);
+        let model = ui.state(st);
+        let _ = ui.read(&model.tick);
         match self.shape {
             Shape::List => {
-                let gap = *rd.local(&model.gap);
-                ui.column(Flex::column().gap(gap), |ui| {
-                    if *rd.local(&model.banner) {
+                let gap = *ui.read(&model.gap);
+                ui.build().column().gap(gap).show(|ui| {
+                    if *ui.read(&model.banner) {
                         ui.add(Leaf::id(0));
                     }
                     ui.add(Leaf::id(1));
-                    ui.column(Flex::column(), |ui| {
-                        for &id in rd.local(&model.ids) {
-                            ui.key(id).add(Leaf::id(id));
+                    ui.build().column().show(|ui| {
+                        for &id in ui.read(&model.ids) {
+                            ui.add(Leaf::id(id).key(id));
                         }
                     });
                     ui.add(Leaf::id(2));
                 });
             }
             Shape::Flexed => {
-                let row = Flex::row().main_size(MainSize::Max);
-                ui.sized(kui_core::layout::SizedBox::width(100.0), |ui| {
-                    ui.row(row, |ui| {
-                        let flex = *rd.local(&model.flex);
-                        let first = ui
-                            .data(flex.map_or(ParentData::NONE, ParentData::flex))
-                            .add(*rd.local(&model.leaf));
+                ui.build().sized(SizedBox::width(100.0)).show(|ui| {
+                    ui.build().row().main_size(MainSize::Max).show(|ui| {
+                        let flex = *ui.read(&model.flex);
+                        let leaf = *ui.read(&model.leaf);
+                        let first =
+                            ui.add(leaf.data(flex.map_or(ParentData::NONE, ParentData::flex)));
                         FIRST.set(first);
                         ui.add(Leaf::id(2));
                     });
                 });
             }
             Shape::Leaf => {
-                ui.add(*rd.local(&model.leaf));
+                ui.add(*ui.read(&model.leaf));
             }
             Shape::Mounted => {
-                ui.column(Flex::column(), |ui| {
-                    if *rd.local(&model.banner) {
-                        ui.add(*rd.local(&model.leaf));
+                ui.build().column().show(|ui| {
+                    if *ui.read(&model.banner) {
+                        ui.add(*ui.read(&model.leaf));
                     }
                     ui.add(Leaf::id(2));
                 });
             }
             Shape::Card => {
-                ui.column(Flex::column(), |ui| {
+                ui.build().column().show(|ui| {
                     ui.add(Card {
                         st,
-                        n: *rd.local(&model.card),
+                        n: *ui.read(&model.card),
                     });
                     ui.add(Leaf::id(1));
                 });
             }
             Shape::Scoped => {
-                ui.column(Flex::column(), |ui| {
-                    if *rd.local(&model.banner) {
+                ui.build().column().show(|ui| {
+                    if *ui.read(&model.banner) {
                         ui.scope(|ui| one_leaf(ui, 0));
                     }
                     ui.scope(|ui| two_leaves(ui, 10));
@@ -382,35 +379,35 @@ impl Component for Screen {
                 });
             }
             Shape::Keyed => {
-                ui.column(Flex::column(), |ui| {
-                    for &id in rd.local(&model.ids) {
+                ui.build().column().show(|ui| {
+                    for &id in ui.read(&model.ids) {
                         ui.keyed(id, |ui| two_leaves(ui, id * 10));
                     }
                 });
             }
             Shape::TwoLoops => {
-                ui.column(Flex::column(), |ui| {
-                    for &id in rd.local(&model.ids) {
-                        ui.key(id).add(Leaf::id(id));
+                ui.build().column().show(|ui| {
+                    for &id in ui.read(&model.ids) {
+                        ui.add(Leaf::id(id).key(id));
                     }
-                    for &id in rd.local(&model.ids) {
-                        ui.key(id).add(Leaf::id(id + 1000));
+                    for &id in ui.read(&model.ids) {
+                        ui.add(Leaf::id(id + 1000).key(id));
                     }
                 });
             }
             Shape::Twice => {
-                ui.column(Flex::column(), |ui| {
+                ui.build().column().show(|ui| {
                     one_leaf(ui, 1);
                     one_leaf(ui, 2);
                 });
             }
             Shape::TwiceNested => {
-                ui.column(Flex::column(), |ui| {
+                ui.build().column().show(|ui| {
                     one_column(ui, 1);
                     one_column(ui, 2);
                 });
             }
-            Shape::Retyped => retyped(ui, st, *rd.local(&model.banner)),
+            Shape::Retyped => retyped(ui, st, *ui.read(&model.banner)),
             Shape::Kinds => kinds(ui, st),
             Shape::Unwound => {
                 // The scope's own seed is the outer one mixed with its
@@ -424,9 +421,9 @@ impl Component for Screen {
                 ui.add(Leaf::id(1));
             }
             Shape::TwiceKeyed => {
-                ui.column(Flex::column(), |ui| {
+                ui.build().column().show(|ui| {
                     for id in [7, 7] {
-                        ui.key(id).add(Leaf::id(id));
+                        ui.add(Leaf::id(id).key(id));
                     }
                 });
             }
@@ -1018,7 +1015,7 @@ fn themes_root_installs_theme_look_and_exposes_component() {
     struct Tag(u32);
 
     impl Component for Tag {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+        fn view_ui(&self, _ui: &mut Ui<'_>) {}
     }
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
