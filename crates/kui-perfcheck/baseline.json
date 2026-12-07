@@ -57,7 +57,7 @@
       }
     },
     "audio/bank_load": {
-      "wall_ns_median": 1569760,
+      "wall_ns_median": 1572487,
       "alloc": {
         "measured": {
           "iters": 16,
@@ -70,7 +70,7 @@
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "417b624774def6954a2e6aaa6587b29db689e47f",
+          "git_sha": "6cca9ceeaa6c9b8c0c975c87f85bde5a72e35e23",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -84,7 +84,7 @@
           "calibration_id": {
             "measured": "au1b-2026-12-06"
           },
-          "captured_at_unix_s": 1796612169,
+          "captured_at_unix_s": 1796613889,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
