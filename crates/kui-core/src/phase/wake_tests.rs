@@ -2717,6 +2717,24 @@ impl DiffRun {
     }
 
     fn step_and_assert(&mut self, frame: usize, totals: &mut DiffTotals) {
+        struct SeedGuard {
+            seed: u64,
+            frame: usize,
+        }
+        impl Drop for SeedGuard {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    eprintln!(
+                        "F-636 differential test panicked on seed={:#x} frame={}",
+                        self.seed, self.frame
+                    );
+                }
+            }
+        }
+        let _seed_guard = SeedGuard {
+            seed: self.seed,
+            frame,
+        };
         let ops = 1 + self.rng.range(3);
         for _ in 0..ops {
             self.apply_random_op(totals);
