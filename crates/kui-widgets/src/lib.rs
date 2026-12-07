@@ -96,6 +96,7 @@
 pub mod ab;
 mod button;
 pub mod chassis;
+pub mod chip;
 mod clip;
 mod container;
 mod control;
@@ -114,6 +115,7 @@ pub mod metrics;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod probe;
+pub mod readout;
 mod scroll;
 mod segmented;
 mod spacer;
@@ -150,7 +152,13 @@ pub(crate) mod kinds {
     pub(crate) const EXEC_BAY: NodeKind = NodeKind::new(17);
     pub(crate) const EXEC_PAD: NodeKind = NodeKind::new(18);
     pub(crate) const EXEC_PAD_HINT: NodeKind = NodeKind::new(19);
-    // Kinds 20..=26 are reserved for MT-22a..MT-23 controls.
+    pub(crate) const LED: NodeKind = NodeKind::new(20);
+    pub(crate) const CHIP: NodeKind = NodeKind::new(21);
+    pub(crate) const READOUT: NodeKind = NodeKind::new(22);
+    pub(crate) const READOUT_HEAD: NodeKind = NodeKind::new(23);
+    pub(crate) const READOUT_ROW: NodeKind = NodeKind::new(24);
+    pub(crate) const READOUT_CHIP_ROW: NodeKind = NodeKind::new(25);
+    // Kind 26 is reserved for MT-23's NumField.
     pub(crate) const KEYMAP: NodeKind = NodeKind::new(27);
     pub(crate) const KEYMAP_ROW: NodeKind = NodeKind::new(28);
     pub(crate) const LEGEND: NodeKind = NodeKind::new(29);
@@ -173,6 +181,10 @@ pub use button::{
     Button, ButtonBody, Click, CueTrigger, CueWatch, Interaction, Response, button_state,
 };
 pub use chassis::{CUES, Cue, Cues};
+pub use chip::{
+    Chip, ChipBody, ChipCell, ChipSource, ChipValue, Led, LedBody, ToneCell, ToneSource,
+    chip_word_ink,
+};
 pub use clip::{Clip, ClipBody};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
@@ -204,6 +216,11 @@ pub use label::{DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelSlot, LabelValue
 #[doc(hidden)]
 pub use label::{LabelCell, LabelLens, LabelSource};
 pub use look::{LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
+pub use readout::{
+    BlockerCell, BlockerSource, BlockerValue, FinishCell, FinishSource, MAX_READOUT_ROWS, Readout,
+    ReadoutBody, ReadoutChipRow, ReadoutChipRowBody, ReadoutHeadBody, ReadoutHeadSpec, ReadoutRow,
+    ReadoutRowBody, RowList, RowTextSpec,
+};
 pub use scroll::{
     Scroll, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody, ScrollPortBody, ScrollState,
     chassis_inset,
