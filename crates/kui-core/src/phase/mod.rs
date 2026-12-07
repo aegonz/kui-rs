@@ -1394,16 +1394,18 @@ impl Tree {
         if !has_box && old_slot == 0 {
             return BoxProps::NONE;
         }
-        self.give_box_slow(node, parent, i, old_slot, has_box, boxp)
+        self.give_box_slow(node, parent, i, raw, old_slot, has_box, boxp)
     }
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn give_box_slow(
         &mut self,
         node: NodeId,
         parent: Option<NodeId>,
         i: usize,
+        old_raw: u32,
         old_slot: u32,
         has_box: bool,
         boxp: BoxProps,
@@ -1432,6 +1434,9 @@ impl Tree {
                 // commit actually ran under, and set `BOX_REBOX`.
                 let slot = self.boxes.alloc(boxp, self.entries[i].committed);
                 self.boxes.index[i] = slot | measure::BOX_REBOX;
+                if old_raw == 0 {
+                    self.boxes.active_or_rebox += 1;
+                }
                 if !skip_mark {
                     dirty(&mut self.table, &mut self.work, node, MEASURE);
                     if boxp.set != 0
@@ -5515,7 +5520,7 @@ impl Phases {
             entries,
             dry,
             dry_used: &mut work.dry_used,
-            boxes,
+            boxes: (!boxes.is_empty()).then_some(&mut **boxes),
             layout,
             visits,
             text: text.as_deref_mut(),
