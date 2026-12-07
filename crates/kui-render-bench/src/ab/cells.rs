@@ -522,7 +522,29 @@ fn measure_for(
 mod tests {
     use std::sync::Arc;
 
-    use super::{NAMES, TEXT_CUT, TEXT_CUT_JUMP, TEXT_CUTS};
+    use super::{
+        CHAINS, HITS, LAYOUT, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_CUT, TEXT_CUT_JUMP,
+        TEXT_CUTS, WAKES,
+    };
+
+    /// Every row of every workload table is listed in [`NAMES`] exactly
+    /// once: an unlisted row builds but never runs, so it is never gated.
+    #[test]
+    fn every_table_row_is_listed_once() {
+        let rows = (ROWS.iter().map(|row| row.0))
+            .chain(LAYOUT.iter().map(|row| row.0))
+            .chain(TEXT.iter().map(|row| row.0))
+            .chain(TEXT_CUTS.iter().map(|row| row.0))
+            .chain(HITS.iter().copied())
+            .chain(RECONCILE.iter().copied())
+            .chain(PAINTS.iter().map(|row| row.0))
+            .chain(WAKES.iter().map(|row| row.0))
+            .chain(CHAINS.iter().map(|row| row.0));
+        for name in rows {
+            let listed = NAMES.iter().filter(|&&listed| listed == name).count();
+            assert_eq!(listed, 1, "{name} is listed {listed} times in NAMES");
+        }
+    }
 
     /// Each cut resize's name runs its own window: the cut row steps one
     /// device pixel a frame and the jump row 397, so their first frame
