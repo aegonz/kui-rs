@@ -1329,4 +1329,316 @@ mod tests {
         assert_eq!(wakes.earliest, i64::MIN);
         assert_eq!(wakes.block_earliest, [500, i64::MIN]);
     }
+
+    /// SplitMix64 PRNG for deterministic differential tests (F-636).
+    struct Rng(u64);
+
+    impl Rng {
+        const fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        const fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn range(&mut self, upper: usize) -> usize {
+            (self.next_u64() % upper as u64) as usize
+        }
+
+        fn wake_time(&mut self) -> i64 {
+            match self.range(12) {
+                0..=1 => NONE,
+                2 => i64::MIN,
+                3..=5 => (self.range(40) as i64) * 10,
+                6..=8 => 1_000 + (self.range(50) as i64) * 100,
+                _ => 100_000 + (self.range(20) as i64) * 1_000,
+            }
+        }
+    }
+
+    /// F-636: seeded random differential test comparing `Wakes` (block-skip
+    /// fire scan and block-accelerated resettle) against a brute-force linear
+    /// reference across random adds, removes, stores, restates, retests,
+    /// whole reculls, scroll take-backs and fires spanning 0..220 entries.
+    #[test]
+    fn block_skip_matches_plain_scan_on_random_operations() {
+        const SEEDS: [u64; 8] = [
+            0x6330_0001,
+            0x6330_0002,
+            0x6330_0003,
+            0x6330_0004,
+            0x6330_0005,
+            0x6330_0006,
+            0x6330_0007,
+            0x6330_0008,
+        ];
+        let mut total_blocks_possible = 0u64;
+        let mut total_blocks_scanned = 0u64;
+        let mut total_fires = 0u64;
+        let mut total_marked = 0u64;
+        let mut crossed_64 = false;
+        let mut crossed_128 = false;
+
+        for seed in SEEDS {
+            let mut rng = Rng::new(seed);
+            let mut wakes = Wakes::new(256);
+            // Reference table mirroring `(node, at, in_view)` in exact slot order.
+            let mut model: Vec<(NodeId, i64, bool)> = Vec::new();
+            let mut next_id = 1u32;
+
+            // Start with ~140 entries across 2 whole blocks + tail.
+            for _ in 0..140 {
+                let id = node(next_id);
+                next_id += 1;
+                wakes.add(id);
+                let ask = rng.wake_time();
+                let in_view = rng.range(4) != 0;
+                let slot = (model.len()) as u32;
+                if ask != NONE {
+                    put(&mut wakes, slot, ask, in_view);
+                }
+                model.push((id, ask, in_view));
+            }
+            let mut prev_len = model.len();
+
+            for step in 0..500usize {
+                match rng.range(10) {
+                    // Add 1..=8 entries (crosses 64/128/192 boundaries).
+                    0 if model.len() < 210 => {
+                        let count = 1 + rng.range(8);
+                        for _ in 0..count {
+                            let id = node(next_id);
+                            next_id += 1;
+                            wakes.add(id);
+                            let slot = model.len() as u32;
+                            let ask = rng.wake_time();
+                            let in_view = rng.range(4) != 0;
+                            if ask != NONE {
+                                put(&mut wakes, slot, ask, in_view);
+                            }
+                            model.push((id, ask, in_view));
+                        }
+                    }
+                    // Remove 1..=8 entries (swap-remove across block boundaries).
+                    1 if !model.is_empty() => {
+                        let count = (1 + rng.range(8)).min(model.len());
+                        for _ in 0..count {
+                            let idx = rng.range(model.len());
+                            let (id, _, _) = model.swap_remove(idx);
+                            wakes.remove(id);
+                        }
+                    }
+                    // Store (new ask, raise, lower, restate, or clear).
+                    2..=3 if !model.is_empty() => {
+                        let idx = rng.range(model.len());
+                        let old = model[idx].1;
+                        let ask = if rng.range(4) == 0 {
+                            old
+                        } else {
+                            rng.wake_time()
+                        };
+                        let in_view = rng.range(3) != 0;
+                        let turn = wakes.store(idx as u32, ask);
+                        if turn > 0 {
+                            wakes.cull_pending(idx as u32, in_view);
+                            model[idx].2 = in_view;
+                        }
+                        model[idx].1 = ask;
+                    }
+                    // Retest a pending entry's visibility.
+                    4 if !model.is_empty() => {
+                        let idx = rng.range(model.len());
+                        if model[idx].1 != NONE {
+                            let in_view = rng.range(2) == 0;
+                            wakes.retest(idx as u32, in_view);
+                            model[idx].2 = in_view;
+                        }
+                    }
+                    // Whole recull (sampled or unsampled), storing any due-marked entries.
+                    5 => {
+                        let due = rng.range(2) == 0;
+                        let sample = (rng.range(60) as i64) * 100;
+                        let mut new_views = Vec::with_capacity(model.len());
+                        for &(_, _, old_view) in &model {
+                            let v = if rng.range(4) == 0 {
+                                !old_view
+                            } else {
+                                old_view
+                            };
+                            new_views.push(v);
+                        }
+                        let mut marked = Vec::new();
+                        wakes.recull(step as u64, due, sample, |n, mark| {
+                            let slot = model.iter().position(|e| e.0 == n).expect("in model");
+                            if mark {
+                                marked.push(slot);
+                                true
+                            } else {
+                                new_views[slot]
+                            }
+                        });
+                        let mut expected_marked = Vec::new();
+                        for (i, entry) in model.iter_mut().enumerate() {
+                            if entry.1 == NONE {
+                                continue;
+                            }
+                            let was_in = entry.2;
+                            let now_in = new_views[i];
+                            entry.2 = now_in;
+                            if !was_in && now_in && due && entry.1 <= sample {
+                                expected_marked.push(i);
+                            }
+                        }
+                        assert_eq!(
+                            marked, expected_marked,
+                            "seed={seed:#x} step={step}: recull marked mismatch"
+                        );
+                        // Simulate post-Props Paint storing each marked node's next wake.
+                        for slot in marked {
+                            let next_ask = rng.wake_time();
+                            let turn = wakes.store(slot as u32, next_ask);
+                            assert!(turn <= 0);
+                            model[slot].1 = next_ask;
+                        }
+                        wakes.settle();
+                    }
+                    // Scroll retest_owing + take_back for a pending entry.
+                    6 if !model.is_empty() => {
+                        let idx = rng.range(model.len());
+                        if model[idx].1 != NONE {
+                            let in_view = rng.range(2) == 0;
+                            let sample = (rng.range(60) as i64) * 100;
+                            let owed = wakes.retest_owing(idx as u32, in_view, Some(sample));
+                            let expected_owed = !model[idx].2 && in_view && model[idx].1 <= sample;
+                            assert_eq!(
+                                owed, expected_owed,
+                                "seed={seed:#x} step={step}: retest_owing mismatch"
+                            );
+                            model[idx].2 = in_view;
+                            if owed {
+                                wakes.take_back(idx as u32);
+                                // Simulate post-Props Paint storing next wake.
+                                let next_ask = rng.wake_time();
+                                let turn = wakes.store(idx as u32, next_ask);
+                                assert!(turn <= 0);
+                                model[idx].1 = next_ask;
+                            }
+                            wakes.settle();
+                        }
+                    }
+                    // Fire at a sample (then simulate Paint storing every fired node).
+                    _ => {
+                        let sample = match rng.range(4) {
+                            0 => (rng.range(5) as i64) * 10,
+                            1 => (rng.range(40) as i64) * 10,
+                            2 => 1_000 + (rng.range(30) as i64) * 100,
+                            _ => 50_000,
+                        };
+                        let before_blocks = wakes.blocks_scanned;
+                        let mut marked = Vec::new();
+                        wakes.fire(sample, |n| marked.push(n));
+                        total_fires += 1;
+                        total_blocks_possible += (model.len() / 64) as u64;
+                        total_blocks_scanned += wakes.blocks_scanned - before_blocks;
+
+                        let mut expected_marked = Vec::new();
+                        let mut expected_rest = NONE;
+                        for &(id, at, in_view) in &model {
+                            let live = if at != NONE && in_view { at } else { NONE };
+                            if live <= sample {
+                                expected_marked.push(id);
+                            } else {
+                                expected_rest = expected_rest.min(live);
+                            }
+                        }
+                        assert_eq!(
+                            marked, expected_marked,
+                            "seed={seed:#x} step={step} sample={sample}: fire order/set mismatch"
+                        );
+                        assert_eq!(
+                            wakes.earliest, expected_rest,
+                            "seed={seed:#x} step={step} sample={sample}: post-fire rest mismatch"
+                        );
+                        total_marked += marked.len() as u64;
+
+                        // Simulate Paint storing the next wake of each marked node.
+                        for id in marked {
+                            let slot = wakes.slot(id) as usize;
+                            let next_ask = if rng.range(3) == 0 {
+                                model[slot].1 // restate
+                            } else {
+                                rng.wake_time()
+                            };
+                            let turn = wakes.store(slot as u32, next_ask);
+                            assert!(turn <= 0);
+                            model[slot].1 = next_ask;
+                        }
+                        wakes.settle();
+                    }
+                }
+
+                if (prev_len < 64 && model.len() >= 64) || (prev_len >= 64 && model.len() < 64) {
+                    crossed_64 = true;
+                }
+                if (prev_len < 128 && model.len() >= 128) || (prev_len >= 128 && model.len() < 128)
+                {
+                    crossed_128 = true;
+                }
+                prev_len = model.len();
+
+                // Verify every invariant against the brute-force model after every step.
+                wakes.debug_assert_blocks();
+                let ref_pending = model.iter().filter(|e| e.1 != NONE).count() as u32;
+                assert_eq!(
+                    wakes.pending, ref_pending,
+                    "seed={seed:#x} step={step}: pending mismatch"
+                );
+                let ref_earliest = model
+                    .iter()
+                    .map(|&(_, at, in_view)| if at != NONE && in_view { at } else { NONE })
+                    .fold(NONE, i64::min);
+                assert_eq!(
+                    wakes.earliest(),
+                    ref_earliest,
+                    "seed={seed:#x} step={step}: earliest() mismatch"
+                );
+                if step % 10 == 0 {
+                    wakes.settle();
+                    assert_eq!(
+                        wakes.earliest, ref_earliest,
+                        "seed={seed:#x} step={step}: settled earliest mismatch"
+                    );
+                    let probe = (rng.range(40) as i64) * 50;
+                    let within = 1_000;
+                    let by = probe.saturating_add(within);
+                    let ref_due: Vec<NodeId> = model
+                        .iter()
+                        .filter_map(|&(id, at, in_view)| {
+                            let live = if at != NONE && in_view { at } else { NONE };
+                            (live != NONE && live <= by).then_some(id)
+                        })
+                        .collect();
+                    assert_eq!(
+                        wakes.due_nodes(probe, within),
+                        ref_due,
+                        "seed={seed:#x} step={step}: due_nodes mismatch"
+                    );
+                }
+            }
+        }
+
+        // Positive controls: block-skip actually skipped blocks and boundaries were crossed.
+        assert!(total_fires > 200, "fires ran: {total_fires}");
+        assert!(total_marked > 200, "wakes fired: {total_marked}");
+        assert!(
+            total_blocks_scanned < total_blocks_possible,
+            "block skip spared scans: scanned={total_blocks_scanned} possible={total_blocks_possible}"
+        );
+        assert!(crossed_64 || crossed_128, "table crossed block boundaries");
+    }
 }
