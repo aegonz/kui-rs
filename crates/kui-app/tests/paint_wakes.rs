@@ -1234,7 +1234,9 @@ fn a_periodless_display_hiding_a_new_grid_fires_the_next_wake_on_it() {
                 ));
             }
             let second = fire(&label, &mut harness, node, next, 2 * S, true);
-            let on_grid = (second.sampled - grid).as_nanos() % to.as_nanos() == 0;
+            let on_grid = (second.sampled - grid)
+                .as_nanos()
+                .is_multiple_of(to.as_nanos());
             if (second.builds, second.clean) != (1, 0) || second.late >= to || !on_grid {
                 failures.push(format!(
                     "{label}: the second fire, not one build with zero clean under one new \
