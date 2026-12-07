@@ -93,7 +93,13 @@ impl ListenerSignals {
 /// state machine runs against both real macOS CoreAudio and AU-1c test 5's
 /// deterministic fake property source.
 pub(crate) trait HalClient: Send {
-    fn signals(&self) -> &ListenerSignals;
+    fn take_listener_flags(&mut self) -> u32;
+    fn sync_overloads(&mut self) {}
+    fn set_control_thread(&mut self, _thread: std::thread::Thread) {}
+    fn set_initial_core_rate(&mut self, _sample_rate: u32) {}
+    fn on_resample_hook(&self) -> Option<Arc<dyn Fn(u32) + Send + Sync>> {
+        None
+    }
     fn default_output_device(&self) -> Option<u32>;
     fn device_is_alive(&self, device: u32) -> bool;
     fn nominal_sample_rate(&self, device: u32) -> Option<u32>;
@@ -120,7 +126,11 @@ pub(crate) struct HalBackend<H: HalClient> {
     shared: Arc<Shared>,
     requested_frames: u32,
     current_device: Option<u32>,
-    current_rate: u32,
+    /// Observed hardware device nominal sample rate (used for rate-change
+    /// detection, latency conversion, and `buffer_period`). Client stream
+    /// format rate always tracks `shared.banks.active_sample_rate` until bank
+    /// resampling commits (MT-D5 §2.9).
+    device_rate: u32,
     current_buffer_frames: u32,
     format_applied: bool,
     device_lost: bool,
@@ -144,6 +154,7 @@ impl<H: HalClient> HalBackend<H> {
                 hal.attach_device_listeners(dev);
                 let buf_frames = hal.request_buffer_frames(dev, requested_frames).max(1);
                 let rate = hal.nominal_sample_rate(dev).unwrap_or(48_000).max(1);
+                hal.set_initial_core_rate(rate);
                 let format_ok = hal.apply_stream_format(rate).is_ok();
                 let latency = hal.read_latency(dev, rate, buf_frames);
                 shared.set_output_latency(latency);
@@ -153,6 +164,7 @@ impl<H: HalClient> HalBackend<H> {
                     (RunState::NoOutput, rate, buf_frames, false, true)
                 }
             } else {
+                hal.set_initial_core_rate(48_000);
                 let latency = OutputLatency {
                     buffer_frames: requested_frames,
                     sample_rate: 48_000,
@@ -175,7 +187,7 @@ impl<H: HalClient> HalBackend<H> {
                 shared,
                 requested_frames,
                 current_device,
-                current_rate: rate,
+                device_rate: rate,
                 current_buffer_frames: buf_frames,
                 format_applied,
                 device_lost,
@@ -184,7 +196,21 @@ impl<H: HalClient> HalBackend<H> {
         )
     }
 
-    fn rebind_device(&mut self, re_register_system: bool) {
+    #[inline]
+    fn client_format_rate(&self) -> u32 {
+        self.shared
+            .banks
+            .active_sample_rate
+            .load(Ordering::Acquire)
+            .max(1)
+    }
+
+    /// Re-evaluates the default output device, re-attaches listeners, requests
+    /// buffer size, reads latency, and emits device/rate transitions.
+    ///
+    /// Returns `true` if a `DeviceEvent::Lost` or `DeviceEvent::Returned` state
+    /// transition was emitted.
+    fn rebind_device(&mut self, re_register_system: bool) -> bool {
         if re_register_system {
             self.hal.register_system_listeners();
             self.format_applied = false;
@@ -200,6 +226,10 @@ impl<H: HalClient> HalBackend<H> {
             next_dev = None;
         }
 
+        let client_rate = self.client_format_rate();
+        let prev_device_rate = self.device_rate;
+        let mut state_transition = false;
+
         if let Some(dev) = next_dev {
             self.current_device = Some(dev);
             self.hal.attach_device_listeners(dev);
@@ -207,37 +237,36 @@ impl<H: HalClient> HalBackend<H> {
                 .hal
                 .request_buffer_frames(dev, self.requested_frames)
                 .max(1);
-            let next_rate = self
+            let next_device_rate = self
                 .hal
                 .nominal_sample_rate(dev)
-                .unwrap_or(self.current_rate)
+                .unwrap_or(self.device_rate)
                 .max(1);
+            self.device_rate = next_device_rate;
             let latency = self
                 .hal
-                .read_latency(dev, next_rate, self.current_buffer_frames);
+                .read_latency(dev, next_device_rate, self.current_buffer_frames);
             self.shared.set_output_latency(latency);
 
             if self.device_lost {
                 self.format_applied = false;
-                if next_rate == self.current_rate {
-                    if self.hal.apply_stream_format(next_rate).is_ok() {
-                        self.format_applied = true;
-                        self.device_lost = false;
-                        self.pending_events.push_back(DeviceEvent::Returned);
-                    } else {
-                        self.pending_events.push_back(DeviceEvent::DeviceActivity);
-                    }
-                } else {
+                // Always apply the active bank/client rate before leaving
+                // `NoOutput` so AUHAL converts in the gap while the resampler
+                // produces banks at `next_device_rate` (MT-D5 §2.9).
+                if self.hal.apply_stream_format(client_rate).is_ok() {
+                    self.format_applied = true;
                     self.device_lost = false;
                     self.pending_events.push_back(DeviceEvent::Returned);
+                    state_transition = true;
+                } else {
+                    self.pending_events.push_back(DeviceEvent::DeviceActivity);
                 }
             } else {
                 self.pending_events.push_back(DeviceEvent::DeviceActivity);
             }
-            if next_rate != self.current_rate {
-                self.current_rate = next_rate;
+            if next_device_rate != client_rate || next_device_rate != prev_device_rate {
                 self.pending_events
-                    .push_back(DeviceEvent::RateChanged(next_rate));
+                    .push_back(DeviceEvent::RateChanged(next_device_rate));
             }
         } else {
             self.current_device = None;
@@ -245,26 +274,31 @@ impl<H: HalClient> HalBackend<H> {
             if !self.device_lost {
                 self.device_lost = true;
                 self.pending_events.push_back(DeviceEvent::Lost);
+                state_transition = true;
             } else {
                 self.pending_events.push_back(DeviceEvent::DeviceActivity);
             }
         }
+        state_transition
     }
 
     fn drain_hardware_flags(&mut self) {
-        let flags = self.hal.signals().take_flags();
+        self.hal.sync_overloads();
+        let flags = self.hal.take_listener_flags();
         if flags == 0 {
             return;
         }
 
         if (flags & FLAG_SERVICE_RESTARTED) != 0 {
-            self.rebind_device(true);
-            self.pending_events.push_back(DeviceEvent::ServiceRestarted);
+            let state_transition = self.rebind_device(true);
+            if !state_transition {
+                self.pending_events.push_back(DeviceEvent::ServiceRestarted);
+            }
             return;
         }
 
         if (flags & FLAG_DEFAULT_DEVICE) != 0 {
-            self.rebind_device(false);
+            let _ = self.rebind_device(false);
         }
 
         if (flags & FLAG_DEVICE_ALIVE) != 0 {
@@ -272,13 +306,15 @@ impl<H: HalClient> HalBackend<H> {
                 .current_device
                 .is_some_and(|dev| self.hal.device_is_alive(dev));
             if !alive {
+                self.format_applied = false;
                 if !self.device_lost {
                     self.device_lost = true;
                     self.pending_events.push_back(DeviceEvent::Lost);
                 }
             } else if self.device_lost {
-                self.device_lost = false;
-                self.pending_events.push_back(DeviceEvent::Returned);
+                // Re-request buffer size, re-read rate & latency, apply client
+                // format, and emit `Returned` (+ `RateChanged` if needed).
+                let _ = self.rebind_device(false);
             } else {
                 self.pending_events.push_back(DeviceEvent::DeviceActivity);
             }
@@ -289,10 +325,12 @@ impl<H: HalClient> HalBackend<H> {
         {
             if let Some(rate) = self.hal.nominal_sample_rate(dev) {
                 let rate = rate.max(1);
+                let client_rate = self.client_format_rate();
+                let prev_device_rate = self.device_rate;
+                self.device_rate = rate;
                 let latency = self.hal.read_latency(dev, rate, self.current_buffer_frames);
                 self.shared.set_output_latency(latency);
-                if rate != self.current_rate {
-                    self.current_rate = rate;
+                if rate != client_rate || rate != prev_device_rate {
                     self.pending_events
                         .push_back(DeviceEvent::RateChanged(rate));
                 } else {
@@ -307,15 +345,24 @@ impl<H: HalClient> HalBackend<H> {
 
 impl<H: HalClient> AudioBackend for HalBackend<H> {
     fn initial_sample_rate(&self) -> u32 {
-        self.current_rate.max(1)
+        self.device_rate.max(1)
+    }
+
+    fn on_control_thread_start(&mut self, thread: std::thread::Thread) {
+        self.hal.set_control_thread(thread);
+    }
+
+    fn on_resample_hook(&self) -> Option<Arc<dyn Fn(u32) + Send + Sync>> {
+        self.hal.on_resample_hook()
     }
 
     fn start(&mut self) -> Result<(), ()> {
         // MT-D5 §2.10: write `kAudioHardwarePropertySleepingIsAllowed = 1` at
         // every start (AU-3 adds the `0` branch while `always_live`).
         self.hal.set_sleeping_is_allowed(true);
+        let client_rate = self.client_format_rate();
         if !self.format_applied {
-            if self.hal.apply_stream_format(self.current_rate).is_err() {
+            if self.hal.apply_stream_format(client_rate).is_err() {
                 self.device_lost = true;
                 return Err(());
             }
@@ -324,7 +371,7 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
         if let Some(dev) = self.current_device {
             let latency = self
                 .hal
-                .read_latency(dev, self.current_rate, self.current_buffer_frames);
+                .read_latency(dev, self.device_rate, self.current_buffer_frames);
             self.shared.set_output_latency(latency);
         }
         if self.hal.start_unit().is_err() {
@@ -343,21 +390,24 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
 
     fn stop(&mut self) {
         self.hal.stop_unit();
+        self.hal.sync_overloads();
     }
 
     fn dispose(&mut self) {
-        if let Some(dev) = self.current_device.take() {
-            self.hal.detach_device_listeners(dev);
-        }
+        // Let `dispose_unit` stop, uninitialize, and dispose AUHAL BEFORE
+        // detaching hardware listeners so no live render callback races
+        // teardown.
+        self.current_device = None;
         self.hal.dispose_unit();
     }
 
     fn set_format_rate(&mut self, sample_rate: u32) {
         let rate = sample_rate.max(1);
-        self.current_rate = rate;
         self.format_applied = self.hal.apply_stream_format(rate).is_ok();
         if let Some(dev) = self.current_device {
-            let latency = self.hal.read_latency(dev, rate, self.current_buffer_frames);
+            let latency = self
+                .hal
+                .read_latency(dev, self.device_rate, self.current_buffer_frames);
             self.shared.set_output_latency(latency);
         }
     }
@@ -365,6 +415,7 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     fn on_running_wake(&mut self, proto: &Protocol) {
         // MT-D5 §2.9–§2.10: refresh `SleepingIsAllowed` and the UI-sound
         // setting on each control wake while running.
+        self.hal.sync_overloads();
         self.hal.set_sleeping_is_allowed(true);
         let ui_on = self.hal.read_ui_sounds();
         proto.ui_sound_enabled.store(ui_on, Ordering::Relaxed);
@@ -375,7 +426,7 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     }
 
     fn buffer_period(&self) -> Duration {
-        let rate = u128::from(self.current_rate.max(1));
+        let rate = u128::from(self.device_rate.max(1));
         let frames = u128::from(self.current_buffer_frames.max(1));
         let ns = (frames * 1_000_000_000 / rate).max(1_000_000);
         Duration::from_nanos(ns as u64)
