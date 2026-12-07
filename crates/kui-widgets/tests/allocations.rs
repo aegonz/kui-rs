@@ -27,8 +27,8 @@ use kui_widgets::ab::{BuilderLoad, KEYS, RebindLoad, RebindStep, ThemeLoad, Them
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::{Scheme, Srgb};
 use kui_widgets::{
-    Button, Component, Feel, FeelId, Finish, Look, Mute, PaletteId, Part, Root, SchemeId, Themes,
-    Token, Ui, Widget,
+    Button, Component, Feel, FeelId, Finish, Lay, Look, Mute, PaletteId, Part, Root, SchemeId,
+    Themes, Token, Ui, Widget,
 };
 
 #[global_allocator]
@@ -175,6 +175,105 @@ fn a_warm_build_allocates_nothing() {
     assert_eq!(phases.index_builds(), builds + 1, "the reorder looked up");
     assert_eq!(visits.lane(BUILD), 1, "the screen's Build ran");
     assert!(visits.compares() >= 64, "the list compared: {visits:?}");
+}
+
+/// New MT-9 builder list row using `Component::view_ui` and `Node::show`.
+#[derive(PartialEq)]
+struct NewItem(u64);
+
+impl Component for NewItem {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        ui.build().row().gap(2.0).show(|ui| {
+            ui.add(Leaf(self.0));
+            ui.add(Leaf(self.0 + 1));
+        });
+    }
+}
+
+#[derive(PartialEq)]
+struct NewScreen(StateId<Model>);
+
+impl Component for NewScreen {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let model = ui.state(self.0);
+        let _ = ui.read(&model.tick);
+        let ids = ui.read(&model.ids);
+        ui.build().column().gap(4.0).show(|ui| {
+            ui.build().padding(EdgeInsets::all(8.0)).show(|ui| {
+                ui.build().row().show(|ui| {
+                    ui.add(Leaf(1));
+                    ui.add(Leaf(2).flex(1));
+                });
+            });
+            ui.build().column().flex(1).show(|ui| {
+                for &id in ids {
+                    ui.add(NewItem(id).key(id));
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn a_warm_new_builder_build_allocates_nothing() {
+    let config = Config {
+        nodes: 1024,
+        rows: 64,
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(800, 800, 2.0);
+    let st = unrooted.lease().insert_state(|cx| Model {
+        tick: cx.local(0),
+        ids: cx.local((0..64).map(|id| id * 10).collect()),
+    });
+    let mut phases = unrooted.root(Root::new(NewScreen(st)));
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    let mut frame = |phases: &mut Phases| -> (u64, Visits) {
+        let before = phases.visits();
+        let (allocs, _) = allocations(|| phases.frame(false, &mut delta));
+        delta.reset();
+        (allocs, phases.visits().since(before))
+    };
+    let (first, _) = frame(&mut phases);
+    assert!(first > 0, "control: first frame mounts everything");
+    let tick = |phases: &mut Phases| {
+        phases
+            .lease()
+            .update(st, |model, marks| model.tick.edit(marks, |t| *t += 1));
+    };
+    let rotate = |phases: &mut Phases| {
+        phases.lease().update(st, |model, marks| {
+            model.ids.edit(marks, |ids| ids.rotate_right(1))
+        });
+    };
+    rotate(&mut phases);
+    let builds = phases.index_builds();
+    let (cold, _) = frame(&mut phases);
+    assert_eq!(
+        phases.index_builds(),
+        builds + 1,
+        "cold reorder builds index"
+    );
+    assert!(cold > 0, "control: cold index allocates");
+    for _ in 0..4 {
+        tick(&mut phases);
+        frame(&mut phases);
+        rotate(&mut phases);
+        frame(&mut phases);
+    }
+    tick(&mut phases);
+    let (allocs, visits) = frame(&mut phases);
+    assert_eq!(allocs, 0, "warm equal re-run via Node::show + Lay");
+    assert_eq!(visits.lane(BUILD), 1, "screen Build ran");
+    assert!(visits.compares() >= 64, "list compared: {visits:?}");
+    rotate(&mut phases);
+    let builds = phases.index_builds();
+    let (allocs, visits) = frame(&mut phases);
+    assert_eq!(allocs, 0, "warm reorder via Lay::key");
+    assert_eq!(phases.index_builds(), builds + 1, "reorder used index");
+    assert_eq!(visits.lane(BUILD), 1, "screen Build ran");
+    assert!(visits.compares() >= 64, "list compared: {visits:?}");
 }
 
 /// Soft Rubber's neutral key with squarer corners.
