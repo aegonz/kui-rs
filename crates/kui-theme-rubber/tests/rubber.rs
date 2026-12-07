@@ -2,11 +2,18 @@
 //! rim-over-face alpha solving, color mixes, recipe caps, Positive/Negative
 //! finishes, dual dark/light Persimmon rows, and theme install.
 
-use kui_core::phase::{Config, PAINT, Phases, Rd, lane};
-use kui_records::{FrameDelta, KindId, Paint, QuadRec, QuadVariant};
+use kui_core::layout::{Axis, Flex, Size, SizedBox};
+use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::phase::{Body, Config, PAINT, PaintCx, Phases, Rd, lane};
+use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint, QuadRec, QuadVariant};
 use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER, RUBBER_SCROLL_METRICS, THEME};
+use kui_widgets::feel::{Fill, Layer, MOTIONS, Press, Shade, Transition};
+use kui_widgets::fx::EffectSet;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
-use kui_widgets::{Button, Component, Finish, Look, Part, State, Token, Ui};
+use kui_widgets::{
+    Button, Component, Finish, Look, Part, PartDraw, Position, State, Token, Ui, Widget,
+    WidgetProps, paint_part,
+};
 
 #[test]
 fn opaque_tokens_are_opaque_entries() {
@@ -418,4 +425,578 @@ fn rubber_tactile_release_motion_eases_within_160ms_and_settles() {
     delta.reset();
     assert_eq!(phases.active_animations(), 0);
     assert!(!phases.wants_frame());
+}
+
+/// MT-11c: verify all 19 new Soft Rubber × Smoked recipes match
+/// `docs/v2/plan/designs/2026-11-23-soft-rubber-translation.md` (§2–§5) and
+/// `design-prototype.html` (`f765fbe4735e0088…`), pass compile-time
+/// `RUBBER.fits()` and `RUBBER.idles()`, and emit zero literal colors across
+/// every part, finish, state, position, and axis.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() {
+    const _: () = {
+        assert!(RUBBER.fits());
+        assert!(RUBBER.idles());
+    };
+
+    // Cushion shells & keycaps (radii, borderless vs Hint border, shadow specs).
+    assert_eq!(
+        RUBBER
+            .recipe(Part::MicroKey, Finish::Neutral)
+            .radius
+            .radii()
+            .top_left,
+        8.0
+    );
+    let micro = RUBBER.recipe(Part::MicroKey, Finish::Neutral);
+    assert_eq!(micro.press.scale, 0.982);
+    assert_eq!(micro.look(State::Idle).layers.len(), 4);
+    assert_eq!(micro.look(State::Hover).layers.len(), 4);
+    // Recorded deviation (soft-rubber §2 :60): MicroKey hover keeps micro shadows `(3,4,σ4)` / `(-2,-2,σ2.5)`.
+    assert!(
+        micro
+            .look(State::Hover)
+            .layers
+            .contains(&Layer::Outer(Shade::new(3.0, 4.0, 4.0, Token::ShadowDrop)))
+    );
+    assert!(
+        micro
+            .look(State::Hover)
+            .layers
+            .contains(&Layer::Outer(Shade::new(-2.0, -2.0, 2.5, Token::KeyLift)))
+    );
+
+    let seg_grp = RUBBER.recipe(Part::SegmentGroup, Finish::Neutral);
+    assert_eq!(seg_grp.radius.radii().top_left, 13.0);
+    assert_eq!(seg_grp.look(State::Idle).layers.len(), 5);
+    assert!(
+        seg_grp
+            .look(State::Idle)
+            .layers
+            .contains(&Layer::Inner(Shade::new(
+                -1.5,
+                -1.5,
+                1.5,
+                Token::KeyShadeGroup
+            )))
+    );
+
+    let seg_grp_row = RUBBER.recipe(Part::SegmentGroupInRow, Finish::Neutral);
+    assert_eq!(
+        seg_grp_row.radius.radii().top_left,
+        13.0,
+        "MT-D6 §5/§8: in-row group keeps standalone group radius 13"
+    );
+    assert!(
+        seg_grp_row
+            .look(State::Idle)
+            .layers
+            .contains(&Layer::Outer(Shade::new(2.0, 3.0, 3.0, Token::ShadowDrop)))
+    );
+
+    let strip = RUBBER.recipe(Part::Strip, Finish::Neutral);
+    assert_eq!(strip.radius.radii().top_left, 11.0);
+    assert!(
+        strip
+            .look(State::Idle)
+            .layers
+            .contains(&Layer::Inner(Shade::new(
+                -1.5,
+                -1.5,
+                1.5,
+                Token::KeyShadeStrip
+            )))
+    );
+
+    let strip_key = RUBBER.recipe(Part::StripKey, Finish::Neutral);
+    assert_eq!(strip_key.radius.radii().top_left, 11.0);
+    assert_eq!(strip_key.press, Press::NONE);
+    assert_eq!(
+        strip_key.look(State::Idle).layers,
+        &strip.look(State::Idle).layers[..4],
+        "StripKey idle is Strip cushion without its under-shade"
+    );
+
+    let exec_bay = RUBBER.recipe(Part::ExecBay, Finish::Neutral);
+    assert_eq!(exec_bay.radius.radii().top_left, 14.0);
+    assert_eq!(exec_bay.look(State::Idle).layers.len(), 4);
+
+    // Positioned segments & exec pads.
+    let grp_n = RUBBER.recipe(Part::GroupSegment, Finish::Neutral);
+    assert_eq!((grp_n.radius.radii().top_left, grp_n.seam_w), (12.0, 1.0));
+    assert!(
+        grp_n
+            .look(State::Idle)
+            .layers
+            .contains(&Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::KeyLiftSeam)))
+    );
+    assert!(grp_n.look(State::Idle).layers.contains(&Layer::Seam {
+        token: Token::KeySeam
+    }));
+    for finish in [Finish::Positive, Finish::Negative, Finish::Warning] {
+        let smoked = RUBBER.recipe(Part::GroupSegment, finish);
+        assert!(
+            !smoked
+                .look(State::Idle)
+                .layers
+                .contains(&Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::KeyLiftSeam))),
+            "Smoked GroupSegment {finish:?} omits KeyLiftSeam catch-line"
+        );
+        assert!(smoked.look(State::Idle).layers.contains(&Layer::Seam {
+            token: Token::KeySeam
+        }));
+    }
+
+    let strip_n = RUBBER.recipe(Part::StripSegment, Finish::Neutral);
+    assert_eq!(
+        (strip_n.radius.radii().top_left, strip_n.seam_w),
+        (11.0, 1.0)
+    );
+    assert!(
+        strip_n
+            .look(State::Idle)
+            .layers
+            .contains(&Layer::Inner(Shade::new(
+                1.0,
+                0.0,
+                0.0,
+                Token::KeyLiftStrip
+            )))
+    );
+
+    // ExecPad: radius 13, face-only hover (no ink change, no glow), key-depth press.
+    for finish in [
+        Finish::Neutral,
+        Finish::Positive,
+        Finish::Negative,
+        Finish::Warning,
+    ] {
+        let pad = RUBBER.recipe(Part::ExecPad, finish);
+        assert_eq!((pad.radius.radii().top_left, pad.seam_w), (13.0, 1.0));
+        assert_eq!(
+            pad.look(State::Hover).ink,
+            pad.look(State::Idle).ink,
+            "ExecPad {finish:?} hover changes face only (no ink change)"
+        );
+        assert!(
+            !pad.look(State::Hover)
+                .layers
+                .iter()
+                .any(|l| matches!(l, Layer::Outer(_))),
+            "ExecPad {finish:?} hover carries no outer glow"
+        );
+        assert!(
+            pad.look(State::Pressed)
+                .layers
+                .contains(&Layer::Inner(Shade::new(
+                    5.0,
+                    6.0,
+                    6.5,
+                    Token::ShadowInsetDark
+                ))),
+            "ExecPad {finish:?} pressed uses key depth (5, 6, σ6.5)"
+        );
+        assert_eq!(pad.look(State::Blocked).ink, Token::MutedDim);
+        assert_eq!(pad.look(State::Refused).layers.len(), 5);
+    }
+
+    // Hint, Readout, Table parts.
+    let hint = RUBBER.recipe(Part::Hint, Finish::Neutral);
+    assert_eq!((hint.radius.radii().top_left, hint.border_w), (4.0, 1.0));
+    assert_eq!(hint.look(State::Idle).border, Token::PressRim);
+    assert_eq!(hint.look(State::Disabled).border, Token::Clear);
+    assert_eq!(hint.look(State::Disabled).ink, Token::MutedDim);
+
+    let readout = RUBBER.recipe(Part::Readout, Finish::Neutral);
+    assert_eq!(
+        (readout.radius.radii().top_left, readout.border_w),
+        (10.0, 0.0)
+    );
+    assert!(
+        readout
+            .look(State::Idle)
+            .layers
+            .contains(&Layer::Inner(Shade::new(
+                2.5,
+                3.5,
+                4.0,
+                Token::ShadowInsetDark
+            )))
+    );
+    assert!(
+        RUBBER
+            .recipe(Part::Readout, Finish::Positive)
+            .look(State::Idle)
+            .layers
+            .contains(&Layer::Inner(Shade::new(0.0, 2.0, 0.0, Token::PositiveInk)))
+    );
+    assert!(
+        RUBBER
+            .recipe(Part::Readout, Finish::Negative)
+            .look(State::Idle)
+            .layers
+            .contains(&Layer::Inner(Shade::new(0.0, 2.0, 0.0, Token::NegativeInk)))
+    );
+
+    let half_sel = RUBBER
+        .recipe(Part::HalfRow, Finish::Neutral)
+        .look(State::Selected);
+    assert_eq!(half_sel.layers.len(), 5);
+    assert!(half_sel.layers.contains(&Layer::Face(Fill::Gradient {
+        angle: kui_widgets::feel::GradientAngle::deg(180.0),
+        from: Token::PressHi,
+        to: Token::AccentPressLo,
+    })));
+    assert!(
+        half_sel
+            .layers
+            .contains(&Layer::Inner(Shade::new(-3.0, 0.0, 0.0, Token::Accent)))
+    );
+    assert_eq!(
+        RUBBER
+            .recipe(Part::StrikeCell, Finish::Neutral)
+            .look(State::Selected)
+            .layers
+            .len(),
+        3
+    );
+    assert_eq!(
+        RUBBER
+            .recipe(Part::TableHead, Finish::Neutral)
+            .look(State::Idle)
+            .layers,
+        &[Layer::Outer(
+            Shade::new(0.0, 8.0, 7.0, Token::HeadShadow).spread(-6.0)
+        )]
+    );
+
+    // Paint all 26 parts × 5 finishes × 7 states (plus positions on positioned parts)
+    // and verify zero literal colors anywhere in Soft Rubber's emitted records.
+    let mut items = Vec::new();
+    for part in Part::ALL {
+        for finish in Finish::ALL {
+            for state in State::ALL {
+                if part.positioned() {
+                    for position in [
+                        Position::Only,
+                        Position::First,
+                        Position::Middle,
+                        Position::Last,
+                    ] {
+                        for axis in [Axis::Row, Axis::Column] {
+                            items.push(RubberSwatch {
+                                part,
+                                finish,
+                                state,
+                                ring: state == State::Idle,
+                                position,
+                                axis,
+                            });
+                        }
+                    }
+                } else {
+                    items.push(RubberSwatch {
+                        part,
+                        finish,
+                        state,
+                        ring: part.ring().is_some() && state == State::Idle,
+                        position: Position::Only,
+                        axis: Axis::Row,
+                    });
+                }
+            }
+        }
+    }
+    let delta = paint_rubber_swatches(&items);
+    let mut quad_count = 0usize;
+    for seg in delta.segments() {
+        for run in delta.runs_of(seg) {
+            if let Some(qs) = delta.run_records::<QuadRec>(run) {
+                for q in qs {
+                    quad_count += 1;
+                    assert!(
+                        !matches!(q.fill_paint(), Some(Paint::Literal(_)))
+                            && !matches!(q.border_paint(), Some(Paint::Literal(_)))
+                            && (q.flags() & kui_records::flags::QUAD_AUX_LITERAL) == 0,
+                        "RUBBER emitted a literal color: {q:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        quad_count > 3_000,
+        "painted full Soft Rubber matrix ({quad_count} quads)"
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RubberSwatch {
+    part: Part,
+    finish: Finish,
+    state: State,
+    ring: bool,
+    position: Position,
+    axis: Axis,
+}
+
+struct RubberSwatchBody;
+
+impl Body for RubberSwatchBody {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let s = rd.widget::<RubberSwatch>();
+        let recipe = s.look.recipe(rd, s.part, s.finish);
+        let ring = if s.ring {
+            s.part.ring().map(|r| s.look.recipe(rd, r, s.finish))
+        } else {
+            None
+        };
+        let size = cx.size();
+        let draw = PartDraw::new(recipe, s.state, [0.0, 0.0, size.width, size.height])
+            .run(s.position, s.axis)
+            .ring(ring);
+        let _ = paint_part(cx, s.look, draw);
+    }
+}
+
+impl Widget for RubberSwatch {
+    type Body = RubberSwatchBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            reserve: RecordReserve::NONE
+                .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
+            ..MountSpec::new(NodeKind::new(247)).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> RubberSwatchBody {
+        RubberSwatchBody
+    }
+}
+
+#[derive(PartialEq)]
+struct RubberSwatchGrid(Vec<RubberSwatch>);
+
+impl Component for RubberSwatchGrid {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let fixed = SizedBox::fixed(Size::new(64.0, 32.0));
+        ui.column(Flex::column().gap(2.0), |ui| {
+            for (r, row) in self.0.chunks(16).enumerate() {
+                ui.key(r as u64).row(Flex::row().gap(2.0), |ui| {
+                    for (c, &sw) in row.iter().enumerate() {
+                        ui.key(c as u64).sized(fixed, |ui| {
+                            ui.add(sw);
+                        });
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn paint_rubber_swatches(swatches: &[RubberSwatch]) -> FrameDelta {
+    let rows = swatches.len().div_ceil(16);
+    let cap = (swatches.len() * 2 + rows * 2 + 64).max(1024);
+    let config = Config {
+        nodes: cap,
+        rows: cap,
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(1200, (rows as u32 * 36 + 64).max(128), 1.0);
+    let themes = THEME.install(&mut unrooted.lease());
+    let mut phases = unrooted.root(themes.root(RubberSwatchGrid(swatches.to_vec())));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 2 << 20,
+        segments: swatches.len() + 64,
+        runs: swatches.len() * 2 + 128,
+        edits: swatches.len() + 64,
+        ids: swatches.len() + 64,
+    });
+    phases.frame(true, &mut delta);
+    delta
+}
+
+/// MT-D6 §11 (MT-11c gate): `RUBBER`'s `Refused` drawn records differ from
+/// every other state in every finish of `ExecPad` (across `Only`/`First`/`Last`
+/// in `Row` and `Column`) and `Readout` (`Only`).
+#[test]
+fn rubber_refused_records_differ_from_every_other_state_when_drawn() {
+    let cases = [
+        (Part::ExecPad, Position::Only, Axis::Row),
+        (Part::ExecPad, Position::First, Axis::Row),
+        (Part::ExecPad, Position::Last, Axis::Row),
+        (Part::ExecPad, Position::First, Axis::Column),
+        (Part::ExecPad, Position::Last, Axis::Column),
+        (Part::Readout, Position::Only, Axis::Row),
+    ];
+    for (part, position, axis) in cases {
+        for finish in Finish::ALL {
+            let swatches: Vec<RubberSwatch> = State::ALL
+                .into_iter()
+                .map(|state| RubberSwatch {
+                    part,
+                    finish,
+                    state,
+                    ring: false,
+                    position,
+                    axis,
+                })
+                .collect();
+            let delta = paint_rubber_swatches(&swatches);
+            let mut segs: Vec<_> = delta.segments().iter().collect();
+            segs.sort_by_key(|s| s.order_key);
+            assert_eq!(segs.len(), State::ALL.len());
+            let by_state: Vec<Vec<QuadRec>> = segs
+                .into_iter()
+                .map(|s| {
+                    delta
+                        .runs_of(s)
+                        .iter()
+                        .filter_map(|r| delta.run_records::<QuadRec>(r))
+                        .flatten()
+                        .copied()
+                        .collect()
+                })
+                .collect();
+            let refused = &by_state[State::Refused as usize];
+            assert!(!refused.is_empty());
+            let normalize = |qs: &[QuadRec]| -> Vec<_> {
+                let base_x = qs.first().map_or(0.0, |q| q.rect[0]);
+                let base_y = qs.first().map_or(0.0, |q| q.rect[1]);
+                qs.iter()
+                    .map(|q| {
+                        (
+                            [
+                                q.rect[0] - base_x,
+                                q.rect[1] - base_y,
+                                q.rect[2] - base_x,
+                                q.rect[3] - base_y,
+                            ],
+                            q.radii,
+                            q.fill(),
+                            q.border(),
+                            q.border_bits,
+                            q.aux,
+                            q.flags(),
+                        )
+                    })
+                    .collect()
+            };
+            let ref_norm = normalize(refused);
+            for state in State::ALL {
+                if state == State::Refused {
+                    continue;
+                }
+                assert_ne!(
+                    ref_norm,
+                    normalize(&by_state[state as usize]),
+                    "RUBBER {part:?} {finish:?} {position:?}/{axis:?} Refused must differ from {state:?} when drawn"
+                );
+            }
+        }
+    }
+}
+
+/// MT-D6 §11 (MT-11c gate: test 9 & test 10): every new Soft Rubber recipe has
+/// instant motion and `EffectSet::NONE`, `MicroKey` scales on press (`0.982`)
+/// while `StripKey` and segments/pads use `Press::NONE`, non-toned finishes
+/// alias `Neutral` by pointer, toned finishes differ in `Idle`, `RowMark`
+/// distinguishes `Neutral`/`Primary`/`Warning`, and every toned `Chip` ink
+/// differs from `Neutral`'s.
+#[test]
+fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
+    for &part in &Part::ALL[7..] {
+        for finish in Finish::ALL {
+            let r = RUBBER.recipe(part, finish);
+            assert_eq!(
+                r.motion,
+                [Transition::INSTANT; MOTIONS],
+                "RUBBER {part:?} {finish:?} must keep instant motion until S-anim"
+            );
+            assert_eq!(
+                RUBBER.effect_set(part, finish),
+                &EffectSet::NONE,
+                "RUBBER {part:?} {finish:?} must keep EffectSet::NONE"
+            );
+            if part == Part::MicroKey {
+                assert_eq!(r.press.scale, 0.982);
+            } else {
+                assert_eq!(
+                    r.press,
+                    Press::NONE,
+                    "RUBBER {part:?} {finish:?} must have Press::NONE"
+                );
+            }
+        }
+    }
+
+    for part in Part::ALL {
+        let neutral = RUBBER.recipe(part, Finish::Neutral);
+        let neutral_idle = neutral.look(State::Idle);
+        for finish in Finish::ALL {
+            let r = RUBBER.recipe(part, finish);
+            if !part.toned(finish) {
+                assert!(
+                    std::ptr::eq(r, neutral),
+                    "RUBBER {part:?} {finish:?} is not toned and must alias Neutral"
+                );
+            } else {
+                let idle = r.look(State::Idle);
+                assert!(
+                    !std::ptr::eq(r, neutral)
+                        && (idle.layers != neutral_idle.layers
+                            || idle.border != neutral_idle.border
+                            || idle.ink != neutral_idle.ink),
+                    "RUBBER {part:?} {finish:?} is toned and must differ from Neutral in Idle"
+                );
+            }
+        }
+    }
+
+    let mark_n = RUBBER
+        .recipe(Part::RowMark, Finish::Neutral)
+        .look(State::Idle);
+    assert_ne!(
+        RUBBER
+            .recipe(Part::RowMark, Finish::Primary)
+            .look(State::Idle),
+        mark_n
+    );
+    assert_ne!(
+        RUBBER
+            .recipe(Part::RowMark, Finish::Warning)
+            .look(State::Idle),
+        mark_n
+    );
+    assert_ne!(
+        RUBBER
+            .recipe(Part::RowMark, Finish::Primary)
+            .look(State::Idle),
+        RUBBER
+            .recipe(Part::RowMark, Finish::Warning)
+            .look(State::Idle)
+    );
+
+    let chip_n_ink = RUBBER
+        .recipe(Part::Chip, Finish::Neutral)
+        .look(State::Idle)
+        .ink;
+    for finish in [
+        Finish::Primary,
+        Finish::Positive,
+        Finish::Negative,
+        Finish::Warning,
+    ] {
+        assert_ne!(
+            RUBBER.recipe(Part::Chip, finish).look(State::Idle).ink,
+            chip_n_ink,
+            "RUBBER Chip {finish:?} ink must differ from Neutral"
+        );
+    }
 }

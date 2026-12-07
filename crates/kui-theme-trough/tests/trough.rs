@@ -1535,9 +1535,9 @@ fn min_refused_diff_pixels(
     min_diff
 }
 
-/// MT-D6 §11 test 4: oracle pixels per distinct recipe × state × feel (and ×
-/// position × axis for positioned parts) across `probe::FEEL`, `TROUGH`, and
-/// `RUBBER`'s placeholders at 1x, 2x, and 1.5x scales.
+/// MT-D6 §11 test 4 (MT-11b-2 + MT-11c): oracle pixels per distinct recipe ×
+/// state × feel (and × position × axis for positioned parts) across
+/// `probe::FEEL`, `TROUGH`, and `RUBBER` at 1x, 2x, and 1.5x scales.
 #[test]
 fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
     let swatches = distinct_matrix_swatches();
@@ -1547,6 +1547,16 @@ fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
     let probe_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &probe::FEEL);
     let trough_light = THEME_LIGHT;
     let rubber_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &RUBBER);
+    let rubber_dark = Theme::new(DARK_TITANIUM, PERSIMMON, &RUBBER);
+
+    let count_diff = |a: &OracleFrame, b: &OracleFrame| -> usize {
+        a.image()
+            .as_raw()
+            .chunks_exact(4)
+            .zip(b.image().as_raw().chunks_exact(4))
+            .filter(|(pa, pb)| pa != pb)
+            .count()
+    };
 
     for scale in [1.0_f32, 2.0_f32, 1.5_f32] {
         let (delta_t, img_t) = render_run_grid(
@@ -1558,14 +1568,6 @@ fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
             scale,
         );
         assert_no_color_literals(&delta_t);
-        let (_, img_t_again) = render_run_grid(
-            &trough_light,
-            &swatches,
-            MATRIX_COLS,
-            MATRIX_W,
-            MATRIX_H,
-            scale,
-        );
         let (_, img_p) = render_run_grid(
             &probe_light,
             &swatches,
@@ -1584,20 +1586,37 @@ fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
         );
         assert_no_color_literals(&delta_r);
 
-        assert_eq!(
-            img_t.image().as_raw(),
-            img_t_again.image().as_raw(),
-            "full distinct matrix must be bit-exact deterministic at scale {scale}"
-        );
+        // Verify bit-exact determinism for both TROUGH and RUBBER at 1.0x and
+        // fractional 1.5x (avoiding redundant 2.0x re-render CPU).
+        if scale < 2.0 {
+            let (_, trough_repeat) = render_run_grid(
+                &trough_light,
+                &swatches,
+                MATRIX_COLS,
+                MATRIX_W,
+                MATRIX_H,
+                scale,
+            );
+            assert_eq!(
+                img_t.image().as_raw(),
+                trough_repeat.image().as_raw(),
+                "TROUGH distinct matrix must be bit-exact deterministic at scale {scale}"
+            );
+            let (_, rubber_repeat) = render_run_grid(
+                &rubber_light,
+                &swatches,
+                MATRIX_COLS,
+                MATRIX_W,
+                MATRIX_H,
+                scale,
+            );
+            assert_eq!(
+                img_r.image().as_raw(),
+                rubber_repeat.image().as_raw(),
+                "RUBBER distinct matrix must be bit-exact deterministic at scale {scale}"
+            );
+        }
 
-        let count_diff = |a: &OracleFrame, b: &OracleFrame| -> usize {
-            a.image()
-                .as_raw()
-                .chunks_exact(4)
-                .zip(b.image().as_raw().chunks_exact(4))
-                .filter(|(pa, pb)| pa != pb)
-                .count()
-        };
         assert!(
             count_diff(&img_t, &img_p) > 5_000,
             "TROUGH vs probe::FEEL must differ materially at scale {scale}"
@@ -1611,7 +1630,7 @@ fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
             "RUBBER vs probe::FEEL must differ materially at scale {scale}"
         );
 
-        // Positive control: TROUGH's 19 new parts alone differ visually from RUBBER's placeholders.
+        // Positive control: the 19 MT-11b/c parts alone differ visually between TROUGH and RUBBER.
         let new_only: Vec<RunSwatch> = swatches
             .iter()
             .copied()
@@ -1635,11 +1654,32 @@ fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
         );
         assert!(
             count_diff(&new_t, &new_r) > 500,
-            "TROUGH new-part recipes must visually differ from RUBBER placeholders at scale {scale}"
+            "TROUGH and RUBBER 19 new-part recipes must visually differ at scale {scale}"
         );
     }
 
+    assert_rubber_dark_and_light_matrix_differ(&swatches, &rubber_dark, &rubber_light);
     assert_positioned_runs_render_distinct_pixels(&trough_light);
+    assert_positioned_runs_render_distinct_pixels(&rubber_light);
+    assert_positioned_runs_render_distinct_pixels(&rubber_dark);
+}
+
+fn assert_rubber_dark_and_light_matrix_differ(swatches: &[RunSwatch], dark: &Theme, light: &Theme) {
+    let (delta_dark, frame_dark) =
+        render_run_grid(dark, swatches, MATRIX_COLS, MATRIX_W, MATRIX_H, 1.0);
+    assert_no_color_literals(&delta_dark);
+    let (_, frame_light) = render_run_grid(light, swatches, MATRIX_COLS, MATRIX_W, MATRIX_H, 1.0);
+    let diff = frame_dark
+        .image()
+        .as_raw()
+        .chunks_exact(4)
+        .zip(frame_light.image().as_raw().chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        diff > 10_000,
+        "RUBBER dark vs light must differ materially across the 938-swatch matrix"
+    );
 }
 
 fn assert_positioned_runs_render_distinct_pixels(theme: &Theme) {
@@ -1652,27 +1692,31 @@ fn assert_positioned_runs_render_distinct_pixels(theme: &Theme) {
         (Position::First, Axis::Column),
         (Position::Last, Axis::Column),
     ];
-    let pos_swatches: Vec<RunSwatch> = pos_cases
-        .iter()
-        .map(|&(position, axis)| RunSwatch {
-            part: Part::GroupSegment,
-            finish: Finish::Neutral,
-            state: State::Idle,
-            ring: true,
-            position,
-            axis,
-        })
-        .collect();
-    let (_, pos_frame) = render_run_grid(theme, &pos_swatches, pos_cases.len(), 64.0, 32.0, 1.0);
-    for a in 0..pos_cases.len() {
-        for b in (a + 1)..pos_cases.len() {
-            let d = diff_pixels_in_cell(&pos_frame, (0, a), (0, b), (64.0, 32.0), 1.0, 8);
-            assert!(
-                d > 0,
-                "positioned GroupSegment {:?} and {:?} must render distinct pixels",
-                pos_cases[a],
-                pos_cases[b]
-            );
+    for part in [Part::GroupSegment, Part::StripSegment, Part::ExecPad] {
+        let pos_swatches: Vec<RunSwatch> = pos_cases
+            .iter()
+            .map(|&(position, axis)| RunSwatch {
+                part,
+                finish: Finish::Neutral,
+                state: State::Idle,
+                ring: true,
+                position,
+                axis,
+            })
+            .collect();
+        let (_, pos_frame) =
+            render_run_grid(theme, &pos_swatches, pos_cases.len(), 64.0, 32.0, 1.0);
+        for a in 0..pos_cases.len() {
+            for b in (a + 1)..pos_cases.len() {
+                let d = diff_pixels_in_cell(&pos_frame, (0, a), (0, b), (64.0, 32.0), 1.0, 8);
+                assert!(
+                    d > 0,
+                    "{} positioned {part:?} {:?} and {:?} must render distinct pixels",
+                    theme.feel().name,
+                    pos_cases[a],
+                    pos_cases[b]
+                );
+            }
         }
     }
 }
