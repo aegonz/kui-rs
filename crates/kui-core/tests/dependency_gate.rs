@@ -116,6 +116,7 @@ const CORE_FORBIDDEN: &[&str] = &[
     "objc2-quartz-core",
     "objc2-metal",
     "kui-app",
+    "kui-audio",
     "kui",
     "kui-dashboard",
     "kui-proofs",
@@ -152,6 +153,7 @@ const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
 const HOST_FORBIDDEN: &[&str] = &[
     "kui-core",
     "kui-app",
+    "kui-audio",
     "kui",
     "kui-dashboard",
     "kui-proofs",
@@ -174,6 +176,7 @@ const NO_RUNTIME: &[&str] = &[
     "kui-core",
     "kui-host",
     "kui-app",
+    "kui-audio",
     "kui-widgets",
     "kui-dashboard",
     "kui-text",
@@ -221,10 +224,11 @@ const TOKIO_DIRECT: &[&str] = &[
 ];
 
 /// The facade's direct normal dependencies under all features (including the
-/// default-on `default-theme` and `clock` features and the optional
-/// `tokio`): exactly these, all KUI crates, since it only re-exports them.
+/// default-on `default-theme` and `clock` features and the optional `audio`
+/// and `tokio`): exactly these, all KUI crates, since it only re-exports them.
 const FACADE_DIRECT: &[&str] = &[
     "kui-app",
+    "kui-audio",
     "kui-core",
     "kui-dashboard",
     "kui-records",
@@ -843,18 +847,32 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     let with_default = tree_for(&[]);
     assert_eq!(
         with_default, default_listed,
-        "control: kui default features must include kui-theme-rubber, and no kui-tokio"
+        "control: kui default features must include kui-theme-rubber, and no kui-tokio or kui-audio"
     );
+    let mut default_plus_tokio = default_listed.clone();
+    default_plus_tokio.insert("kui-tokio".to_owned());
     let with_tokio = tree_for(&["--features", "tokio"]);
     assert_eq!(
-        with_tokio, listed,
+        with_tokio, default_plus_tokio,
         "kui --features tokio must add kui-tokio, and nothing else, to its default build"
     );
     let with_tonic = tree_for(&["--features", "tonic"]);
     assert_eq!(
-        with_tonic, listed,
+        with_tonic, default_plus_tokio,
         "kui --features tonic must add kui-tokio, and nothing else, to its default build: \
          the gRPC stack comes through kui-tokio's own `tonic`"
+    );
+    let mut default_plus_audio = default_listed.clone();
+    default_plus_audio.insert("kui-audio".to_owned());
+    let with_audio = tree_for(&["--features", "audio"]);
+    assert_eq!(
+        with_audio, default_plus_audio,
+        "kui --features audio must add kui-audio, and nothing else, to its default build"
+    );
+    let with_tokio_audio = tree_for(&["--features", "tokio,audio"]);
+    assert_eq!(
+        with_tokio_audio, listed,
+        "kui --features tokio,audio must equal the full FACADE_DIRECT set"
     );
     assert!(
         tree(true, &["--features", "tonic"]).contains("tonic")
@@ -874,6 +892,10 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
         !no_default.contains("kui-theme-rubber"),
         "kui --no-default-features must not reach kui-theme-rubber"
     );
+    assert!(
+        !no_default.contains("kui-audio"),
+        "kui --no-default-features must not reach kui-audio"
+    );
     let no_clock = tree(true, &["--no-default-features"]);
     assert!(
         no_clock.contains("kui-app") && no_clock.contains("winit"),
@@ -888,6 +910,60 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     assert!(
         tree(true, &[]).contains("jiff"),
         "control: kui's default build (with `clock`) reaches jiff"
+    );
+}
+
+/// `kui-audio` direct normal dependencies stay strictly `kui-types` and
+/// `kui-frame`, and neither `kui-core` nor `kui-tokio` may reach `kui-audio`
+/// (MT-D5 §2.1, §5 AU-1c test 7). Includes planted positive controls proving
+/// a `kui-audio` edge in `kui-core` or `kui-tokio` fails the gate.
+#[test]
+fn kui_audio_direct_deps_and_core_tokio_isolation() {
+    let graph = graph();
+    let expected = BTreeSet::from(["kui-frame".to_owned(), "kui-types".to_owned()]);
+    assert_eq!(
+        direct(graph, "kui-audio"),
+        expected,
+        "kui-audio's direct normal dependencies must stay strictly kui-types and kui-frame"
+    );
+
+    let core_reached = reached(graph, "kui-core");
+    assert!(
+        !core_reached.contains("kui-audio"),
+        "kui-core must not reach kui-audio: {core_reached:?}"
+    );
+    let tokio_reached = reached(graph, "kui-tokio");
+    assert!(
+        !tokio_reached.contains("kui-audio"),
+        "kui-tokio must not reach kui-audio: {tokio_reached:?}"
+    );
+
+    // Planted positive controls: adding an edge from `kui-core` or `kui-tokio`
+    // to `kui-audio` must be caught by the gate functions.
+    let planted_core = with_edge(graph, "kui-core", "kui-audio");
+    assert!(
+        core_offences(&planted_core).contains(&"kui-audio".to_owned()),
+        "control: planted kui-core -> kui-audio edge must fail core_offences"
+    );
+    assert!(
+        kui_outside(
+            &planted_core,
+            &reached(&planted_core, "kui-core"),
+            CORE_ALLOWED
+        )
+        .contains(&"kui-audio".to_owned()),
+        "control: planted kui-core -> kui-audio edge must fail CORE_ALLOWED"
+    );
+
+    let planted_tokio = with_edge(graph, "kui-tokio", "kui-audio");
+    assert!(
+        kui_outside(
+            &planted_tokio,
+            &reached(&planted_tokio, "kui-tokio"),
+            TOKIO_ALLOWED
+        )
+        .contains(&"kui-audio".to_owned()),
+        "control: planted kui-tokio -> kui-audio edge must fail TOKIO_ALLOWED"
     );
 }
 

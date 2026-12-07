@@ -130,7 +130,10 @@ fn config_validation_rejects_bad_ring_and_frames() {
 
 #[test]
 fn default_stub_open_answers_no_output_and_validates_pcm_clips() {
+    #[cfg(any(not(target_os = "macos"), feature = "force-stub"))]
     let audio = Audio::open(AudioConfig::default()).expect("stub open");
+    #[cfg(all(target_os = "macos", not(feature = "force-stub")))]
+    let audio = Audio::open_stub(AudioConfig::default()).expect("stub open");
     load_standard_bank(&audio);
     let tx = audio.tx();
     assert_eq!(tx.play(ALERT_0), Sent::NoOutput);

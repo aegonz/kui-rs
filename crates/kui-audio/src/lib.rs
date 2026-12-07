@@ -1,19 +1,22 @@
 //! Platform-free audio cue core, lock-free command ring, seven-value run-state
-//! machine, app-scoped loops and 32-voice scalar + NEON mixer (MT-D5 / ADR-059).
+//! machine, app-scoped loops, 32-voice scalar + NEON mixer, offline WAV/sinc
+//! banks and macOS CoreAudio AUHAL output (MT-D5 / ADR-059).
 //!
 //! - [`Audio`] owns the shared state and the parked control thread.
 //! - [`SoundTx`] is a cheap `Send + Sync + Clone` non-blocking handle for alerts
 //!   and frame-staged cues from any thread.
 //! - [`WindowSlot`] tracks a window's visibility bit without pushing onto the
 //!   command ring.
-//! - Platform backends (`platform::macos` AUHAL and `platform::stub`) land in
-//!   AU-1c; `Scope::Always` lands in AU-3.
+//! - `Audio::open` selects macOS AUHAL (`DefaultOutput`) on macOS and the
+//!   `NoOutput` stub elsewhere (or under `--features force-stub`).
+//! - `Scope::Always` lands in AU-3; frame-clock staging lands in AU-2.
 
 #![deny(unsafe_code)]
 
 mod bank;
 mod core;
 mod mixer;
+mod platform;
 mod resample;
 mod ring;
 mod state;
@@ -45,9 +48,13 @@ pub use crate::core::{
     RenderResult, STALE_FEEL_NS,
 };
 pub use crate::resample::{resample_channel, resample_clip};
-pub use crate::state::{AudioStats, LoopId, RunState, Scope, Sent};
+pub use crate::state::{AudioStats, LoopId, OutputLatency, RunState, Scope, Sent};
 pub use crate::trace::{TRACE_CAPACITY, VoiceTrace};
 pub use crate::wav::{DecodedWav, MAX_SAMPLE_RATE, decode_wav};
+
+/// Gap without an IO callback (or device/rate/alive event) while `Running`
+/// after which the control thread forces a stall restart (500 ms, MT-D5 §2.4).
+pub const STALL_THRESHOLD_NS: u64 = 500_000_000;
 
 /// Configuration for [`Audio::open`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +126,8 @@ pub(crate) enum DeviceEvent {
     Lost,
     Returned,
     RateChanged(u32),
+    DeviceActivity,
+    ServiceRestarted,
 }
 
 pub(crate) trait AudioBackend: Send {
@@ -129,32 +138,15 @@ pub(crate) trait AudioBackend: Send {
     fn stop(&mut self);
     fn dispose(&mut self);
     fn set_format_rate(&mut self, _sample_rate: u32) {}
+    fn on_running_wake(&mut self, _proto: &Protocol) {}
+    fn now_ns(&self) -> u64 {
+        stamp_ns(Instant::now())
+    }
     fn on_resample_hook(&self) -> Option<Arc<dyn Fn(u32) + Send + Sync>> {
         None
     }
     fn buffer_period(&self) -> Duration;
     fn take_device_event(&mut self) -> Option<DeviceEvent>;
-}
-
-/// Stub no-output backend used by `Audio::open` until AU-1c wires macOS AUHAL.
-struct StubBackend;
-
-impl AudioBackend for StubBackend {
-    fn start(&mut self) -> Result<(), ()> {
-        Err(())
-    }
-
-    fn stop(&mut self) {}
-
-    fn dispose(&mut self) {}
-
-    fn buffer_period(&self) -> Duration {
-        Duration::from_millis(3)
-    }
-
-    fn take_device_event(&mut self) -> Option<DeviceEvent> {
-        None
-    }
 }
 
 /// State shared across `Audio`, every `SoundTx`, every `WindowSlot` and the IO
@@ -163,15 +155,38 @@ pub(crate) struct Shared {
     pub(crate) protocol: Protocol,
     pub(crate) banks: BankStore,
     pub(crate) trace: TraceRing,
+    pub(crate) output_latency: Mutex<OutputLatency>,
+    #[cfg(target_os = "macos")]
+    pub(crate) macos_diag: Arc<platform::macos::MacosDiag>,
 }
 
 impl Shared {
-    fn new(ring_capacity: u32, initial_state: RunState, sample_rate: u32) -> Self {
+    pub(crate) fn new(ring_capacity: u32, initial_state: RunState, sample_rate: u32) -> Self {
         Self {
             protocol: Protocol::new(ring_capacity, initial_state),
             banks: BankStore::new(sample_rate),
             trace: TraceRing::new(),
+            output_latency: Mutex::new(OutputLatency {
+                sample_rate: sample_rate.max(1),
+                ..OutputLatency::default()
+            }),
+            #[cfg(target_os = "macos")]
+            macos_diag: Arc::new(platform::macos::MacosDiag::new()),
         }
+    }
+
+    pub(crate) fn set_output_latency(&self, latency: OutputLatency) {
+        *self
+            .output_latency
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = latency;
+    }
+
+    pub(crate) fn output_latency(&self) -> OutputLatency {
+        *self
+            .output_latency
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -196,27 +211,47 @@ impl fmt::Debug for Audio {
 
 impl Audio {
     /// Allocates the ring, tables and trace buffer, initializes the process
-    /// timing epoch, and spawns the parked control thread. Starts no output.
-    ///
-    /// In AU-1a (before AU-1c adds the macOS AUHAL backend), `Audio::open` uses
-    /// the platform-free stub backend (`NoOutput`). Use `testing::FakeOutput`
-    /// for deterministic headless playback.
+    /// timing epoch, opens the platform output backend (macOS AUHAL
+    /// `DefaultOutput` on macOS, or the `NoOutput` stub elsewhere / under
+    /// `force-stub`), and spawns the parked control thread. Starts no output.
     pub fn open(config: AudioConfig) -> Result<Self, AudioError> {
-        Self::open_with_backend(config, RunState::NoOutput, Box::new(StubBackend))
+        Self::open_with_factory(config, |shared| {
+            platform::open_default_backend(shared, config)
+        })
     }
 
-    pub(crate) fn open_with_backend(
+    /// Opens an [`Audio`] instance backed by the platform-free `NoOutput` stub
+    /// regardless of host OS (MT-D5 §2.15, §5 AU-1c test 8).
+    pub fn open_stub(config: AudioConfig) -> Result<Self, AudioError> {
+        Self::open_with_factory(config, |_| {
+            (RunState::NoOutput, Box::new(platform::stub::StubBackend))
+        })
+    }
+
+    pub(crate) fn open_with_factory<F>(
         config: AudioConfig,
-        initial_state: RunState,
-        backend: Box<dyn AudioBackend>,
-    ) -> Result<Self, AudioError> {
+        make_backend: F,
+    ) -> Result<Self, AudioError>
+    where
+        F: FnOnce(Arc<Shared>) -> (RunState, Box<dyn AudioBackend>),
+    {
         validate_config(config)?;
         // Ensure the process-wide timing epoch exists before the first output
         // start or `play_at` call (MT-D5 §4).
         let _ = timing_epoch();
 
-        let sample_rate = backend.initial_sample_rate().max(1);
-        let shared = Arc::new(Shared::new(config.ring, initial_state, sample_rate));
+        let shared = Arc::new(Shared::new(config.ring, RunState::NoOutput, 48_000));
+        let (initial_state, backend) = make_backend(Arc::clone(&shared));
+        shared
+            .protocol
+            .run_state
+            .0
+            .store(initial_state as u8, Ordering::Release);
+        shared
+            .banks
+            .active_sample_rate
+            .store(backend.initial_sample_rate().max(1), Ordering::Release);
+
         let ctrl_shared = Arc::clone(&shared);
         let idle_tail = config.idle_tail;
         let handle = thread::Builder::new()
@@ -235,6 +270,14 @@ impl Audio {
             control: Some(handle),
             manual_dispose: None,
         })
+    }
+
+    pub(crate) fn open_with_backend(
+        config: AudioConfig,
+        initial_state: RunState,
+        backend: Box<dyn AudioBackend>,
+    ) -> Result<Self, AudioError> {
+        Self::open_with_factory(config, move |_| (initial_state, backend))
     }
 
     pub(crate) fn open_manual(
@@ -308,6 +351,42 @@ impl Audio {
     /// Sets per-source mute flag.
     pub fn set_muted(&self, source: Source, muted: bool) {
         self.shared.protocol.muted[source as usize].store(muted, Ordering::Relaxed);
+    }
+
+    /// Sets whether OS UI-sound effects (`Source::Feel`) are enabled.
+    ///
+    /// Never silences [`Source::App`] alerts (MT-D5 §2.9, §5 AU-1c test 6).
+    /// On macOS, the control thread also refreshes this from
+    /// `com.apple.sound.uiaudio.enabled` at each start and running wake.
+    pub fn set_ui_sounds(&self, enabled: bool) {
+        self.shared
+            .protocol
+            .ui_sound_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether OS UI-sound effects (`Source::Feel`) are currently enabled.
+    pub fn ui_sounds_enabled(&self) -> bool {
+        self.shared
+            .protocol
+            .ui_sound_enabled
+            .load(Ordering::Relaxed)
+    }
+
+    /// Returns the cached output latency breakdown in nanoseconds (MT-D5 §2.5).
+    pub fn output_latency(&self) -> OutputLatency {
+        self.shared.output_latency()
+    }
+
+    /// Returns the current seven-value output [`RunState`].
+    pub fn run_state(&self) -> RunState {
+        self.shared.protocol.load_state()
+    }
+
+    /// Returns the relaxed count of control-thread wakes from park (for idle
+    /// and overload diagnostics, MT-D5 §5 AU-1c tests 4 and 5).
+    pub fn control_wakes(&self) -> u64 {
+        self.shared.protocol.control_wakes.load(Ordering::Relaxed)
     }
 
     /// Keeps the output running while idle; `true` on a stopped output starts
@@ -522,18 +601,17 @@ impl IdleTracker {
         }
     }
 
-    fn on_started(&mut self, proto: &Protocol) {
+    fn on_started(&mut self, proto: &Protocol, now_ns: u64) {
         let now = Instant::now();
-        let now_ns = stamp_ns(now);
         self.started_at_ns = now_ns;
         self.min_idle_start_ns = now_ns;
         self.idle_since = Some(now);
         self.last_activity_seq = proto.io_activity_seq.load(Ordering::Relaxed);
     }
 
-    fn on_stop_aborted(&mut self, proto: &Protocol) {
+    fn on_stop_aborted(&mut self, proto: &Protocol, now_ns: u64) {
         let now = Instant::now();
-        self.min_idle_start_ns = stamp_ns(now);
+        self.min_idle_start_ns = now_ns;
         self.idle_since = Some(now);
         self.last_activity_seq = proto.io_activity_seq.load(Ordering::Relaxed);
     }
@@ -623,11 +701,70 @@ fn try_start_unit(
     let step = proto.control_start(started, || backend.start());
     if step == ControlStep::Ok {
         proto.stats.record_start_ns(t0.elapsed().as_nanos() as u64);
-        idle.on_started(proto);
+        idle.on_started(proto, backend.now_ns());
     } else if !*started {
         banks.mark_unit_stopped();
     }
     step
+}
+
+/// Runs a forced restart (`Running -> Starting -> stop -> start -> Running`)
+/// keeping the command ring and all voices intact (MT-D5 §2.4, §2.9, §5 AU-1c
+/// test 11). Only increments `stats.stall_restarts` when `is_stall` is true.
+/// Returns `true` if `RunState::Closed` was observed.
+fn run_unit_restart(
+    shared: &Shared,
+    backend: &mut dyn AudioBackend,
+    started: &mut bool,
+    idle: &mut IdleTracker,
+    is_stall: bool,
+    reinit_rate: Option<u32>,
+) -> bool {
+    let proto = &shared.protocol;
+    let banks = &shared.banks;
+    match proto.control_begin_rate_swap() {
+        ControlStep::Drop => return true,
+        ControlStep::Retry => return false,
+        ControlStep::Ok => {}
+    }
+    if *started {
+        backend.stop();
+        *started = false;
+        banks.mark_unit_stopped();
+        proto.stats.stops.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(rate) = reinit_rate {
+        backend.set_format_rate(rate);
+    }
+    banks.mark_unit_starting();
+    if backend.start().is_ok() {
+        *started = true;
+        proto.stats.starts.fetch_add(1, Ordering::Relaxed);
+        if is_stall {
+            proto.stats.stall_restarts.fetch_add(1, Ordering::Relaxed);
+        }
+        match proto.control_finish_rate_swap() {
+            ControlStep::Drop => return true,
+            ControlStep::Ok | ControlStep::Retry => {}
+        }
+        idle.on_started(proto, backend.now_ns());
+    } else {
+        banks.mark_unit_stopped();
+        if proto.control_rate_swap_failed() == ControlStep::Drop {
+            return true;
+        }
+        idle.on_stopped();
+    }
+    false
+}
+
+#[inline]
+fn park_control(proto: &Protocol, timeout: Option<Duration>) {
+    match timeout {
+        Some(dur) => thread::park_timeout(dur),
+        None => thread::park(),
+    }
+    proto.control_wakes.fetch_add(1, Ordering::Relaxed);
 }
 
 fn run_stop_handshake(
@@ -658,7 +795,7 @@ fn run_stop_handshake(
                 thread::park_timeout(rem.min(poll_slice));
             }
             StopOutcome::Aborted => {
-                idle.on_stop_aborted(proto);
+                idle.on_stop_aborted(proto, backend.now_ns());
                 return false;
             }
             StopOutcome::Stopped => {
@@ -753,7 +890,7 @@ fn apply_prepared_rate_swap(
                     ControlStep::Drop => return ApplySwapOutcome::Drop,
                     ControlStep::Ok | ControlStep::Retry => {}
                 }
-                idle.on_started(proto);
+                idle.on_started(proto, backend.now_ns());
                 if committed {
                     ApplySwapOutcome::Committed
                 } else {
@@ -786,6 +923,7 @@ fn handle_device_events(
     started: &mut bool,
     idle: &mut IdleTracker,
     rate_state: &mut RateSwapState,
+    last_device_event_ns: &mut u64,
     deferred_events: &mut VecDeque<DeviceEvent>,
 ) -> bool {
     let proto = &shared.protocol;
@@ -794,6 +932,7 @@ fn handle_device_events(
         deferred_events.push_back(ev);
     }
     while let Some(event) = deferred_events.pop_front() {
+        *last_device_event_ns = backend.now_ns();
         match event {
             DeviceEvent::Lost => {
                 if proto.control_device_lost(started, || {
@@ -826,6 +965,21 @@ fn handle_device_events(
                     {
                         rate_state.prepared = None;
                     }
+                }
+            }
+            DeviceEvent::DeviceActivity => {}
+            DeviceEvent::ServiceRestarted => {
+                let rate = shared.banks.active_sample_rate.load(Ordering::Acquire);
+                match proto.load_state() {
+                    RunState::Running => {
+                        if run_unit_restart(shared, backend, started, idle, false, Some(rate)) {
+                            return true;
+                        }
+                    }
+                    RunState::Stopped => {
+                        backend.set_format_rate(rate);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -916,6 +1070,63 @@ fn drive_rate_resampler(
     false
 }
 
+/// Handles one control-thread iteration while `RunState::Running`, returning
+/// `true` if `RunState::Closed` was observed and the control loop must exit.
+fn handle_running_state(
+    shared: &Shared,
+    backend: &mut dyn AudioBackend,
+    started: &mut bool,
+    idle: &mut IdleTracker,
+    idle_tail: Duration,
+    last_device_event_ns: u64,
+) -> bool {
+    let proto = &shared.protocol;
+    backend.on_running_wake(proto);
+    let now = Instant::now();
+    let now_ns = backend.now_ns();
+
+    // MT-D5 §2.4: detect a stalled Running output (>= 500 ms since the later
+    // of `last_entry_ns`, last device/rate/alive event, and start time) and
+    // force a restart through `Starting`.
+    let last_entry = proto.last_entry_ns.load(Ordering::Relaxed);
+    let stall_anchor = last_entry.max(last_device_event_ns).max(idle.started_at_ns);
+    if now_ns.saturating_sub(stall_anchor) >= STALL_THRESHOLD_NS {
+        return run_unit_restart(shared, backend, started, idle, true, None);
+    }
+
+    let seq = proto.io_activity_seq.load(Ordering::Relaxed);
+    if seq != idle.last_activity_seq {
+        idle.last_activity_seq = seq;
+        idle.idle_since = None;
+    }
+    if proto.is_idle_for_stop() {
+        let last_io = proto.last_active_ns.load(Ordering::Relaxed);
+        let elapsed = if last_io >= idle.started_at_ns && last_io <= now_ns {
+            let anchor = last_io.max(idle.min_idle_start_ns);
+            Duration::from_nanos(now_ns.saturating_sub(anchor))
+        } else {
+            let since = *idle.idle_since.get_or_insert(now);
+            now.saturating_duration_since(since)
+        };
+        if elapsed >= idle_tail {
+            match proto.control_begin_stop() {
+                ControlStep::Drop => return true,
+                ControlStep::Retry => return false,
+                ControlStep::Ok => {}
+            }
+            return run_stop_handshake(shared, backend, started, idle);
+        }
+        park_control(proto, Some(idle_tail.saturating_sub(elapsed)));
+    } else {
+        idle.idle_since = None;
+        if proto.hold_warm.0.load(Ordering::Acquire) || proto.loops_wanted() {
+            idle.min_idle_start_ns = now_ns;
+        }
+        park_control(proto, Some(idle_tail.max(Duration::from_millis(1))));
+    }
+    false
+}
+
 fn run_control_thread(
     shared: Arc<Shared>,
     mut backend: Box<dyn AudioBackend>,
@@ -927,6 +1138,7 @@ fn run_control_thread(
     let mut started = false;
     let mut idle = IdleTracker::new(proto.io_activity_seq.load(Ordering::Relaxed));
     let mut rate_state = RateSwapState::default();
+    let mut last_device_event_ns = 0_u64;
     let mut deferred_events: VecDeque<DeviceEvent> = VecDeque::new();
 
     loop {
@@ -936,6 +1148,7 @@ fn run_control_thread(
             &mut started,
             &mut idle,
             &mut rate_state,
+            &mut last_device_event_ns,
             &mut deferred_events,
         ) {
             break;
@@ -963,7 +1176,7 @@ fn run_control_thread(
 
         match proto.load_state() {
             RunState::Closed => break,
-            RunState::NoOutput => thread::park(),
+            RunState::NoOutput => park_control(proto, None),
             RunState::Stopped => {
                 if proto.wanted() {
                     if try_start_unit(&shared, &mut *backend, &mut started, &mut idle)
@@ -972,46 +1185,21 @@ fn run_control_thread(
                         break;
                     }
                 } else {
-                    thread::park();
+                    park_control(proto, None);
                     fence(Ordering::SeqCst);
                 }
             }
             RunState::Starting => thread::yield_now(),
             RunState::Running => {
-                let now = Instant::now();
-                let now_ns = stamp_ns(now);
-                let seq = proto.io_activity_seq.load(Ordering::Relaxed);
-                if seq != idle.last_activity_seq {
-                    idle.last_activity_seq = seq;
-                    idle.idle_since = None;
-                }
-                if proto.is_idle_for_stop() {
-                    let last_io = proto.last_active_ns.load(Ordering::Relaxed);
-                    let elapsed = if last_io >= idle.started_at_ns && last_io <= now_ns {
-                        let anchor = last_io.max(idle.min_idle_start_ns);
-                        Duration::from_nanos(now_ns.saturating_sub(anchor))
-                    } else {
-                        let since = *idle.idle_since.get_or_insert(now);
-                        now.saturating_duration_since(since)
-                    };
-                    if elapsed >= idle_tail {
-                        match proto.control_begin_stop() {
-                            ControlStep::Drop => break,
-                            ControlStep::Retry => continue,
-                            ControlStep::Ok => {}
-                        }
-                        if run_stop_handshake(&shared, &mut *backend, &mut started, &mut idle) {
-                            break;
-                        }
-                    } else {
-                        thread::park_timeout(idle_tail.saturating_sub(elapsed));
-                    }
-                } else {
-                    idle.idle_since = None;
-                    if proto.hold_warm.0.load(Ordering::Acquire) || proto.loops_wanted() {
-                        idle.min_idle_start_ns = now_ns;
-                    }
-                    thread::park_timeout(idle_tail.max(Duration::from_millis(1)));
+                if handle_running_state(
+                    &shared,
+                    &mut *backend,
+                    &mut started,
+                    &mut idle,
+                    idle_tail,
+                    last_device_event_ns,
+                ) {
+                    break;
                 }
             }
             RunState::Stopping | RunState::Quiesced => {
@@ -1020,7 +1208,7 @@ fn run_control_thread(
                     banks.mark_unit_stopped();
                 }) {
                     StopOutcome::Drop => break,
-                    StopOutcome::Aborted => idle.on_stop_aborted(proto),
+                    StopOutcome::Aborted => idle.on_stop_aborted(proto, backend.now_ns()),
                     StopOutcome::Stopped | StopOutcome::RestartWanted | StopOutcome::WaitMore => {
                         idle.on_stopped();
                         banks.reclaim_retired(proto);

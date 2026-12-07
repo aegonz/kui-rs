@@ -13,6 +13,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Forces the platform-free stub backend even on macOS so stub behavior is
+# testable on macOS hosts (MT-D5 §5 AU-1c test 8).
+force-stub = []
+
 # Direct normal dependencies stay strictly `kui-types` and `kui-frame`
 # (MT-D5 §2.1, §5 AU-1c test 7).
 [dependencies]

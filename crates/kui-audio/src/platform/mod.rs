@@ -1,0 +1,406 @@
+//! Platform audio output backends and shared HAL listener router
+//! (MT-D5 §2.4, §2.5, §2.9, §2.10, §2.15).
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+pub(crate) mod stub;
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use crate::state::{OutputLatency, Protocol, RunState};
+use crate::{AudioBackend, AudioConfig, DeviceEvent, Shared};
+
+/// Hardware listener flag bits set lock-free by CoreAudio property listeners
+/// (or a fake property source) and drained exclusively on the control thread.
+pub(crate) const FLAG_DEFAULT_DEVICE: u32 = 1 << 0;
+pub(crate) const FLAG_RATE_CHANGED: u32 = 1 << 1;
+pub(crate) const FLAG_DEVICE_ALIVE: u32 = 1 << 2;
+pub(crate) const FLAG_SERVICE_RESTARTED: u32 = 1 << 3;
+
+/// Parsed raw value of the macOS `com.apple.sound.uiaudio.enabled` preference
+/// (MT-D5 §2.9, §5 AU-1c test 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiSoundPref {
+    /// CoreFoundation `CFBoolean` value.
+    Bool(bool),
+    /// CoreFoundation `CFNumber` integer value (`0` = off, non-zero = on).
+    Int(i64),
+    /// Any other CoreFoundation type (unreadable/unexpected).
+    Other,
+}
+
+/// Interprets a raw `com.apple.sound.uiaudio.enabled` preference value.
+///
+/// Absent (`None`) or unreadable/wrong-type values read as `true` (enabled),
+/// matching macOS where the key is absent on default installations
+/// (MT-D5 §2.9, §5 AU-1c test 6).
+#[inline]
+pub const fn interpret_ui_sound_pref(raw: Option<UiSoundPref>) -> bool {
+    match raw {
+        Some(UiSoundPref::Bool(b)) => b,
+        Some(UiSoundPref::Int(n)) => n != 0,
+        None | Some(UiSoundPref::Other) => true,
+    }
+}
+
+/// Lock-free signal block shared with hardware property listeners (and
+/// `FakePropertySource`).
+pub(crate) struct ListenerSignals {
+    flags: AtomicU32,
+    shared: Arc<Shared>,
+}
+
+impl ListenerSignals {
+    pub(crate) fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            flags: AtomicU32::new(0),
+            shared,
+        }
+    }
+
+    /// Delivered on the IO callback thread (`kAudioDeviceProcessorOverload`):
+    /// increments `stats.overloads` and NEVER wakes the control thread
+    /// (MT-D5 §2.9, §5 AU-1c test 5).
+    #[inline]
+    pub(crate) fn on_overload(&self) {
+        self.shared
+            .protocol
+            .stats
+            .overloads
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Delivered by control-plane listeners (default device, nominal rate,
+    /// device-is-alive, service restarted): sets atomic flag bit and unparks
+    /// the control thread.
+    #[inline]
+    pub(crate) fn on_property_flag(&self, bit: u32) {
+        self.flags.fetch_or(bit, Ordering::AcqRel);
+        self.shared.protocol.unpark_control();
+    }
+
+    #[inline]
+    pub(crate) fn take_flags(&self) -> u32 {
+        self.flags.swap(0, Ordering::AcqRel)
+    }
+}
+
+/// Abstraction over CoreAudio HAL / AUHAL operations so the exact same
+/// control-thread device, listener, latency, `SleepingIsAllowed`, and UI-sound
+/// state machine runs against both real macOS CoreAudio and AU-1c test 5's
+/// deterministic fake property source.
+pub(crate) trait HalClient: Send {
+    fn signals(&self) -> &ListenerSignals;
+    fn default_output_device(&self) -> Option<u32>;
+    fn device_is_alive(&self, device: u32) -> bool;
+    fn nominal_sample_rate(&self, device: u32) -> Option<u32>;
+    fn request_buffer_frames(&mut self, device: u32, wanted: u32) -> u32;
+    fn read_latency(&self, device: u32, sample_rate: u32, buffer_frames: u32) -> OutputLatency;
+    fn register_system_listeners(&mut self);
+    fn attach_device_listeners(&mut self, device: u32);
+    fn detach_device_listeners(&mut self, device: u32);
+    fn set_sleeping_is_allowed(&mut self, allowed: bool);
+    fn read_ui_sounds(&self) -> bool;
+    fn apply_stream_format(&mut self, sample_rate: u32) -> Result<(), ()>;
+    fn start_unit(&mut self) -> Result<(), ()>;
+    fn stop_unit(&mut self);
+    fn dispose_unit(&mut self);
+    fn now_ns(&self) -> u64 {
+        kui_frame::timings::stamp_ns(std::time::Instant::now())
+    }
+}
+
+/// Control-thread backend driving any [`HalClient`] (real macOS AUHAL or fake
+/// property source).
+pub(crate) struct HalBackend<H: HalClient> {
+    hal: H,
+    shared: Arc<Shared>,
+    requested_frames: u32,
+    current_device: Option<u32>,
+    current_rate: u32,
+    current_buffer_frames: u32,
+    format_applied: bool,
+    device_lost: bool,
+    pending_events: VecDeque<DeviceEvent>,
+}
+
+impl<H: HalClient> HalBackend<H> {
+    pub(crate) fn new(mut hal: H, shared: Arc<Shared>, requested_frames: u32) -> (RunState, Self) {
+        let requested_frames = requested_frames.max(1);
+        hal.register_system_listeners();
+
+        let mut current_device = hal.default_output_device();
+        if let Some(dev) = current_device
+            && !hal.device_is_alive(dev)
+        {
+            current_device = None;
+        }
+
+        let (initial_state, rate, buf_frames, format_applied, device_lost) =
+            if let Some(dev) = current_device {
+                hal.attach_device_listeners(dev);
+                let buf_frames = hal.request_buffer_frames(dev, requested_frames).max(1);
+                let rate = hal.nominal_sample_rate(dev).unwrap_or(48_000).max(1);
+                let format_ok = hal.apply_stream_format(rate).is_ok();
+                let latency = hal.read_latency(dev, rate, buf_frames);
+                shared.set_output_latency(latency);
+                if format_ok {
+                    (RunState::Stopped, rate, buf_frames, true, false)
+                } else {
+                    (RunState::NoOutput, rate, buf_frames, false, true)
+                }
+            } else {
+                let latency = OutputLatency {
+                    buffer_frames: requested_frames,
+                    sample_rate: 48_000,
+                    ..OutputLatency::default()
+                };
+                shared.set_output_latency(latency);
+                (RunState::NoOutput, 48_000, requested_frames, false, true)
+            };
+
+        let ui_sounds = hal.read_ui_sounds();
+        shared
+            .protocol
+            .ui_sound_enabled
+            .store(ui_sounds, Ordering::Relaxed);
+
+        (
+            initial_state,
+            Self {
+                hal,
+                shared,
+                requested_frames,
+                current_device,
+                current_rate: rate,
+                current_buffer_frames: buf_frames,
+                format_applied,
+                device_lost,
+                pending_events: VecDeque::new(),
+            },
+        )
+    }
+
+    fn rebind_device(&mut self, re_register_system: bool) {
+        if re_register_system {
+            self.hal.register_system_listeners();
+            self.format_applied = false;
+        }
+        if let Some(old_dev) = self.current_device.take() {
+            self.hal.detach_device_listeners(old_dev);
+        }
+
+        let mut next_dev = self.hal.default_output_device();
+        if let Some(dev) = next_dev
+            && !self.hal.device_is_alive(dev)
+        {
+            next_dev = None;
+        }
+
+        if let Some(dev) = next_dev {
+            self.current_device = Some(dev);
+            self.hal.attach_device_listeners(dev);
+            self.current_buffer_frames = self
+                .hal
+                .request_buffer_frames(dev, self.requested_frames)
+                .max(1);
+            let next_rate = self
+                .hal
+                .nominal_sample_rate(dev)
+                .unwrap_or(self.current_rate)
+                .max(1);
+            let latency = self
+                .hal
+                .read_latency(dev, next_rate, self.current_buffer_frames);
+            self.shared.set_output_latency(latency);
+
+            if self.device_lost {
+                self.format_applied = false;
+                if next_rate == self.current_rate {
+                    if self.hal.apply_stream_format(next_rate).is_ok() {
+                        self.format_applied = true;
+                        self.device_lost = false;
+                        self.pending_events.push_back(DeviceEvent::Returned);
+                    } else {
+                        self.pending_events.push_back(DeviceEvent::DeviceActivity);
+                    }
+                } else {
+                    self.device_lost = false;
+                    self.pending_events.push_back(DeviceEvent::Returned);
+                }
+            } else {
+                self.pending_events.push_back(DeviceEvent::DeviceActivity);
+            }
+            if next_rate != self.current_rate {
+                self.current_rate = next_rate;
+                self.pending_events
+                    .push_back(DeviceEvent::RateChanged(next_rate));
+            }
+        } else {
+            self.current_device = None;
+            self.format_applied = false;
+            if !self.device_lost {
+                self.device_lost = true;
+                self.pending_events.push_back(DeviceEvent::Lost);
+            } else {
+                self.pending_events.push_back(DeviceEvent::DeviceActivity);
+            }
+        }
+    }
+
+    fn drain_hardware_flags(&mut self) {
+        let flags = self.hal.signals().take_flags();
+        if flags == 0 {
+            return;
+        }
+
+        if (flags & FLAG_SERVICE_RESTARTED) != 0 {
+            self.rebind_device(true);
+            self.pending_events.push_back(DeviceEvent::ServiceRestarted);
+            return;
+        }
+
+        if (flags & FLAG_DEFAULT_DEVICE) != 0 {
+            self.rebind_device(false);
+        }
+
+        if (flags & FLAG_DEVICE_ALIVE) != 0 {
+            let alive = self
+                .current_device
+                .is_some_and(|dev| self.hal.device_is_alive(dev));
+            if !alive {
+                if !self.device_lost {
+                    self.device_lost = true;
+                    self.pending_events.push_back(DeviceEvent::Lost);
+                }
+            } else if self.device_lost {
+                self.device_lost = false;
+                self.pending_events.push_back(DeviceEvent::Returned);
+            } else {
+                self.pending_events.push_back(DeviceEvent::DeviceActivity);
+            }
+        }
+
+        if (flags & FLAG_RATE_CHANGED) != 0
+            && let Some(dev) = self.current_device
+        {
+            if let Some(rate) = self.hal.nominal_sample_rate(dev) {
+                let rate = rate.max(1);
+                let latency = self.hal.read_latency(dev, rate, self.current_buffer_frames);
+                self.shared.set_output_latency(latency);
+                if rate != self.current_rate {
+                    self.current_rate = rate;
+                    self.pending_events
+                        .push_back(DeviceEvent::RateChanged(rate));
+                } else {
+                    self.pending_events.push_back(DeviceEvent::DeviceActivity);
+                }
+            } else {
+                self.pending_events.push_back(DeviceEvent::DeviceActivity);
+            }
+        }
+    }
+}
+
+impl<H: HalClient> AudioBackend for HalBackend<H> {
+    fn initial_sample_rate(&self) -> u32 {
+        self.current_rate.max(1)
+    }
+
+    fn start(&mut self) -> Result<(), ()> {
+        // MT-D5 §2.10: write `kAudioHardwarePropertySleepingIsAllowed = 1` at
+        // every start (AU-3 adds the `0` branch while `always_live`).
+        self.hal.set_sleeping_is_allowed(true);
+        if !self.format_applied {
+            if self.hal.apply_stream_format(self.current_rate).is_err() {
+                self.device_lost = true;
+                return Err(());
+            }
+            self.format_applied = true;
+        }
+        if let Some(dev) = self.current_device {
+            let latency = self
+                .hal
+                .read_latency(dev, self.current_rate, self.current_buffer_frames);
+            self.shared.set_output_latency(latency);
+        }
+        if self.hal.start_unit().is_err() {
+            self.device_lost = true;
+            self.format_applied = false;
+            return Err(());
+        }
+        // MT-D5 §2.9: read UI-sound setting after `AudioOutputUnitStart` returns.
+        let ui_on = self.hal.read_ui_sounds();
+        self.shared
+            .protocol
+            .ui_sound_enabled
+            .store(ui_on, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.hal.stop_unit();
+    }
+
+    fn dispose(&mut self) {
+        if let Some(dev) = self.current_device.take() {
+            self.hal.detach_device_listeners(dev);
+        }
+        self.hal.dispose_unit();
+    }
+
+    fn set_format_rate(&mut self, sample_rate: u32) {
+        let rate = sample_rate.max(1);
+        self.current_rate = rate;
+        self.format_applied = self.hal.apply_stream_format(rate).is_ok();
+        if let Some(dev) = self.current_device {
+            let latency = self.hal.read_latency(dev, rate, self.current_buffer_frames);
+            self.shared.set_output_latency(latency);
+        }
+    }
+
+    fn on_running_wake(&mut self, proto: &Protocol) {
+        // MT-D5 §2.9–§2.10: refresh `SleepingIsAllowed` and the UI-sound
+        // setting on each control wake while running.
+        self.hal.set_sleeping_is_allowed(true);
+        let ui_on = self.hal.read_ui_sounds();
+        proto.ui_sound_enabled.store(ui_on, Ordering::Relaxed);
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.hal.now_ns()
+    }
+
+    fn buffer_period(&self) -> Duration {
+        let rate = u128::from(self.current_rate.max(1));
+        let frames = u128::from(self.current_buffer_frames.max(1));
+        let ns = (frames * 1_000_000_000 / rate).max(1_000_000);
+        Duration::from_nanos(ns as u64)
+    }
+
+    fn take_device_event(&mut self) -> Option<DeviceEvent> {
+        self.drain_hardware_flags();
+        self.pending_events.pop_front()
+    }
+}
+
+/// Opens the default platform audio backend for [`crate::Audio::open`].
+#[cfg(any(not(target_os = "macos"), feature = "force-stub"))]
+pub(crate) fn open_default_backend(
+    _shared: Arc<Shared>,
+    _config: AudioConfig,
+) -> (RunState, Box<dyn AudioBackend>) {
+    (RunState::NoOutput, Box::new(stub::StubBackend))
+}
+
+/// Opens the macOS AUHAL `DefaultOutput` backend for [`crate::Audio::open`].
+#[cfg(all(target_os = "macos", not(feature = "force-stub")))]
+pub(crate) fn open_default_backend(
+    shared: Arc<Shared>,
+    config: AudioConfig,
+) -> (RunState, Box<dyn AudioBackend>) {
+    macos::open_macos_backend(shared, config)
+}

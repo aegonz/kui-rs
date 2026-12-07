@@ -698,6 +698,7 @@ fn rate_change_worker_resamples_concurrently_and_preserves_live_loop_and_queued_
             b_enter.wait();
             b_release.wait();
         })),
+        scripted_clock: None,
     };
     let cfg = AudioConfig {
         ring: 64,
