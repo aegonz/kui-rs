@@ -601,6 +601,11 @@ pub struct Readout<Fin = Finish, Ref = (), Head = (), Blk = (), BlkT = Tone, Row
 
 impl Readout {
     /// A readout well reserving `rows` fixed rows at mount using `row_style`.
+    ///
+    /// Fills any finite parent width by default; inside an unconstrained
+    /// (`max.width == f32::INFINITY`) parent, call [`Self::width`] or use
+    /// fixed-slot / chip rows because `Readout` never reads live text cells
+    /// during `Measure`.
     #[must_use]
     pub const fn new(rows: u8, row_style: StyleId) -> Self {
         #[expect(clippy::cast_possible_truncation, reason = "MAX_READOUT_ROWS is 16")]
@@ -875,7 +880,8 @@ impl<Fin, Ref, Head, Blk, BlkT, Rows> Readout<Fin, Ref, Head, Blk, BlkT, Rows> {
     }
 
     /// Pin an explicit outer width in logical points (`0.0` fills finite
-    /// parent width).
+    /// parent width; set a positive width when placing a text-only readout
+    /// inside an unconstrained parent).
     #[must_use]
     pub const fn width(mut self, width: f32) -> Self {
         self.width = non_negative(width);
