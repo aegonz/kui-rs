@@ -1000,16 +1000,6 @@ fn tab_stop(tree: &Tree, node: NodeId) -> bool {
     tree.entries[index].committed.is_none() || has_area(&tree.rects[index])
 }
 
-/// [`tab_stop`] less the hidden nodes: the stops of Tab's second scan
-/// ([`Phases::tab_past_hidden`]).
-fn shown_tab_stop(tree: &Tree, node: NodeId) -> bool {
-    let index = node.index() as usize;
-    match tree.entries[index].committed {
-        Some(_) => has_area(&tree.rects[index]),
-        None => !hidden(tree, node),
-    }
-}
-
 /// Whether `node` is hidden: a frame passed it over (its parent's run did
 /// not measure it, or an ancestor's did not), so it draws nothing and
 /// takes no input (see the module doc). A node awaiting its first layout
@@ -1019,7 +1009,7 @@ fn shown_tab_stop(tree: &Tree, node: NodeId) -> bool {
 /// passed over without one (hidden): O(1) for a node that had a layout,
 /// O(the new nodes above it) for one that awaits its first. Out of line:
 /// Tab calls it for its pick when that has no layout (and its rare second
-/// scan for each node with none), and only a hide, a mount or a focus ask
+/// scan for an uncommitted focus), and only a hide, a mount or a focus ask
 /// reach it otherwise.
 #[cold]
 #[inline(never)]
@@ -2691,8 +2681,9 @@ impl Phases {
     }
 
     /// Tab's second scan, when the first picked a hidden node: the same
-    /// scan with [`shown_tab_stop`]'s stops. A copy of the first's loop, so
-    /// that loop stays as it was before hidden nodes were passed.
+    /// scan skipping every hidden subtree with
+    /// [`crate::slots::Preorder::skip_children`]. A copy of the first's loop,
+    /// so that loop stays as it was before hidden nodes were passed.
     #[cold]
     #[inline(never)]
     fn tab_past_hidden(&self, back: bool) -> Option<NodeId> {
@@ -2702,16 +2693,41 @@ impl Phases {
             Some(node) => table.ancestors(node).last(),
             None => Some(self.key_root().unwrap_or(self.root)),
         };
-        let order = scope.and_then(|root| table.preorder(root))?;
+        let mut order = scope.and_then(|root| table.preorder(root))?;
+        let focus_hidden = focus.is_some_and(|node| {
+            self.tree.entries[node.index() as usize].committed.is_none() && hidden(&self.tree, node)
+        });
         let (mut first, mut last, mut before, mut after) = (None, None, None, None);
         let mut past = false;
-        for node in order {
+        while let Some(node) = order.next() {
+            let index = node.index() as usize;
+            let committed = self.tree.entries[index].committed.is_some();
+            if !committed && self.tree.dry[index].built.since_mount() {
+                // Hiding clears every descendant's layout, so no node below a
+                // hidden one is a shown stop. If the current focus sits inside
+                // this hidden subtree (hidden before rehover, or focused on
+                // trust), advance `past` before stepping over the subtree.
+                if focus_hidden
+                    && !past
+                    && let Some(focused) = focus
+                    && table.ancestors(focused).any(|up| up == node)
+                {
+                    if back && before.is_some() {
+                        break;
+                    }
+                    past = true;
+                }
+                order.skip_children();
+                continue;
+            }
             if Some(node) == focus {
                 if back && before.is_some() {
                     break;
                 }
                 past = true;
-            } else if has(table, node, NodeFlags::FOCUSABLE) && shown_tab_stop(&self.tree, node) {
+            } else if has(table, node, NodeFlags::FOCUSABLE)
+                && (!committed || has_area(&self.tree.rects[index]))
+            {
                 first = first.or(Some(node));
                 last = Some(node);
                 if !past {
