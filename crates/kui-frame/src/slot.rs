@@ -87,15 +87,12 @@ impl Anchor {
 
     /// The index a tick at `timestamp` gets: the anchor's index plus the
     /// rounded number of periods since the anchor (so timestamp jitter
-    /// below T/2 cannot shift it). With it, how far the tick lies from that
-    /// boundary of the anchor's grid, the nearest one, in nanoseconds: zero
-    /// on the grid, at most half a period, from the remainder of the same
-    /// division (F-650). `None` for a stale tick, over half a period before
-    /// the anchor.
+    /// below T/2 cannot shift it). `None` for a stale tick, over half a
+    /// period before the anchor.
     ///
     /// In `u64` nanoseconds (584 years): the division is one instruction,
     /// where a 128-bit one is a library call, and it runs on every tick.
-    pub(crate) fn index_of_tick(self, timestamp: Instant) -> Option<(u64, u64)> {
+    pub(crate) fn index_of_tick(self, timestamp: Instant) -> Option<u64> {
         let Slot {
             index,
             begin,
@@ -106,12 +103,10 @@ impl Anchor {
         let Some(ahead) = timestamp.checked_duration_since(begin) else {
             // Under half a period before the anchor: the anchor's own slot.
             let back = nanos(begin.duration_since(timestamp));
-            return (back <= half).then_some((index, back));
+            return (back <= half).then_some(index);
         };
-        let span = nanos(ahead).saturating_add(half);
-        let n = span / period;
-        let off = (span - n * period).abs_diff(half);
-        Some((index.saturating_add(n), off))
+        let n = nanos(ahead).saturating_add(half) / period;
+        Some(index.saturating_add(n))
     }
 }
 
@@ -163,7 +158,7 @@ mod tests {
     fn tick_indices_round_away_jitter_and_count_skips() {
         let v = Instant::now();
         let a = anchor(v, 4);
-        let index = |at: Instant| a.index_of_tick(at).map(|(index, _)| index);
+        let index = |at: Instant| a.index_of_tick(at);
         assert_eq!(index(v + T - Duration::from_micros(50)), Some(5));
         assert_eq!(index(v + T + Duration::from_micros(50)), Some(5));
         assert_eq!(index(v + T * 3), Some(7));
@@ -171,33 +166,26 @@ mod tests {
         assert_eq!(index(v - T), None);
     }
 
-    /// F-650: with its index, a tick's distance to the nearest boundary of
-    /// the grid, on either side of a boundary, many periods out (a stopped
-    /// link's extrapolation) and just before the anchor.
+    /// F-650: a tick's index on either side of a boundary, many periods out
+    /// (a stopped link's extrapolation), and just before the anchor: under
+    /// half a period before it is the anchor's slot, exactly half a period
+    /// too, a nanosecond more is stale; half a period past a boundary rounds
+    /// up.
     #[test]
-    fn a_ticks_index_comes_with_its_distance_to_the_nearest_boundary() {
+    fn a_ticks_index_rounds_to_the_nearest_boundary() {
         let v = Instant::now() + T * 1_000;
         let a = anchor(v, 1_000);
         let us = |n: u64| Duration::from_micros(n);
-        let off = |at: Instant| a.index_of_tick(at).expect("not stale");
-        let ns = |d: Duration| u64::try_from(d.as_nanos()).expect("ns");
-        assert_eq!(off(v), (1_000, 0));
-        assert_eq!(off(v + T * 120), (1_120, 0));
-        assert_eq!(off(v + T * 120 + us(300)), (1_120, 300_000));
-        assert_eq!(off(v + T * 121 - us(300)), (1_121, 300_000));
-        // Under half a period before the anchor: its slot, that far off;
-        // exactly half a period is the anchor's slot, a nanosecond more is
-        // stale.
-        assert_eq!(off(v - us(40)), (1_000, 40_000));
-        assert_eq!(off(v - T / 2), (1_000, ns(T / 2)));
-        assert_eq!(a.index_of_tick(v - T / 2 - Duration::from_nanos(1)), None);
-        // Half a period is the farthest a tick can lie.
-        assert_eq!(off(v + T * 3 + T / 2), (1_003, ns(T / 2)));
-        assert_eq!(off(v + T * 3 + T / 2 - us(1)), (1_003, ns(T / 2 - us(1))));
-        assert_eq!(
-            off(v + T * 3 + T / 2 + us(1)),
-            (1_004, ns(T - T / 2 - us(1)))
-        );
-        assert_eq!(a.index_of_tick(v - T), None, "stale");
+        let index = |at: Instant| a.index_of_tick(at);
+        assert_eq!(index(v), Some(1_000));
+        assert_eq!(index(v + T * 120), Some(1_120));
+        assert_eq!(index(v + T * 120 + us(300)), Some(1_120));
+        assert_eq!(index(v + T * 121 - us(300)), Some(1_121));
+        assert_eq!(index(v - us(40)), Some(1_000));
+        assert_eq!(index(v - T / 2), Some(1_000));
+        assert_eq!(index(v - T / 2 - Duration::from_nanos(1)), None);
+        assert_eq!(index(v + T * 3 + T / 2 - us(1)), Some(1_003));
+        assert_eq!(index(v + T * 3 + T / 2 + us(1)), Some(1_004));
+        assert_eq!(index(v - T), None, "stale");
     }
 }
