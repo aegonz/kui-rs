@@ -84,10 +84,11 @@
 //! - `core/paint_wake_sparse`: 128 such nodes, one asking for the next
 //!   frame and the rest pending an hour out: each frame's fire scans
 //!   every entry for the one due.
-//! - `core/paint_wake_scroll{,_pending}` and `core/paint_scroll`: a port
+//! - `core/paint_wake_scroll{,_pending,_outside}` and `core/paint_scroll`: a port
 //!   scrolled a point a frame over 64 tiles that declare Paint wakes with
 //!   none pending, with every one pending an hour out (each scroll tests
-//!   their view), or that declare none (the control).
+//!   their view), with 128 more pending an hour out outside the port (F-630:
+//!   each scroll tests only the 64 below it), or that declare none (the control).
 //! - `core/paint_wake_resize_pending`: 128 such nodes pending an hour out,
 //!   64 nodes with a one-shot in flight, and a label in a fixed box that
 //!   resizes each frame: what a resize far from every wake costs.
@@ -204,7 +205,7 @@ const PAINTS: [(&str, PaintKind); 3] = [
 ];
 
 /// The Paint wake workloads: name and what the window holds.
-const WAKES: [(&str, PaintWakeKind); 8] = [
+const WAKES: [(&str, PaintWakeKind); 9] = [
     ("core/paint_wake_frame", PaintWakeKind::Frame),
     ("core/paint_wake_128", PaintWakeKind::Many),
     ("core/paint_wake_sparse", PaintWakeKind::Sparse),
@@ -214,6 +215,10 @@ const WAKES: [(&str, PaintWakeKind); 8] = [
         PaintWakeKind::ScrollPending,
     ),
     ("core/paint_scroll", PaintWakeKind::ScrollPlain),
+    (
+        "core/paint_wake_scroll_outside",
+        PaintWakeKind::ScrollOutside,
+    ),
     (
         "core/paint_wake_resize_pending",
         PaintWakeKind::ResizePending,
@@ -235,7 +240,7 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 42] = [
+pub const NAMES: [&str; 43] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -272,6 +277,7 @@ pub const NAMES: [&str; 42] = [
     WAKES[5].0,
     WAKES[6].0,
     WAKES[7].0,
+    WAKES[8].0,
     CHAINS[0].0,
     CHAINS[1].0,
     CHAINS[2].0,
