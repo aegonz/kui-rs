@@ -6127,8 +6127,14 @@ impl Lease<'_> {
         true
     }
 
-    /// Cancel every animation registration owned by `node`.
+    /// Cancel every animation registration owned by `node`. Does nothing
+    /// and returns 0 if `node` is not mounted: a stale id whose slot a live
+    /// node took again leaves that node's animations and the loop counts
+    /// alone (F-642).
     pub fn cancel_node_animations(&mut self, node: NodeId) -> usize {
+        if !self.phases.tree.table.contains(node) {
+            return 0;
+        }
         let (removed, ambient) = self.phases.tree.anim.table.unmount_tracked(node);
         if ambient > 0 {
             let Tree { table, anim, .. } = &mut self.phases.tree;
