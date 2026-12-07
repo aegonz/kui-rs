@@ -504,7 +504,8 @@ pub const fn button_state(
 /// Reactive looks ([`Self::staged`], [`Self::blocked`], [`Self::hold`]) are
 /// read in `Paint` only (`0` Build, `0` Measure, `0` Place on cell updates).
 /// Unlike [`Self::enabled`], a blocked button still takes presses and fires
-/// `on_click` (raising [`Cue::Blocked`]). Calling [`Self::keys`] with `false`
+/// `on_click` (a click raises [`Cue::Blocked`]; a completed hold raises no
+/// cue). Calling [`Self::keys`] with `false`
 /// gates keyboard activation (`Enter`/`Space`) only: the node remains focusable
 /// and pointer/accessible presses still work.
 ///
@@ -678,7 +679,8 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
     /// `bool` cell lens), read in Paint only (`0` Build/Measure/Place).
     ///
     /// Unlike [`Self::enabled`], a blocked button still takes presses and fires
-    /// `on_click` (raising [`Cue::Blocked`]).
+    /// `on_click`. A click raises [`Cue::Blocked`]; a hold built with
+    /// [`Self::hold_ms`] raises no cue when it completes.
     #[must_use]
     pub fn blocked<B: BoolSource>(self, blocked: B) -> Button<C, W, Stg, B, Hld> {
         Button {
@@ -722,6 +724,12 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
     /// milliseconds before firing `on_click` once, using the shared
     /// [`HoldRecognizer`]. Blur cancels a live hold. Preserves any cell already
     /// bound via [`Self::hold`].
+    ///
+    /// The recognizer has no timer of its own: it fires on the first pointer
+    /// move, key repeat or kui-core long press (500 ms after the down) that
+    /// arrives at or after `since + ms`, or on a release inside the button after
+    /// that time. A still pointer with `ms` other than 500 therefore fires at
+    /// 500 ms or on release, not when the fill completes.
     #[must_use]
     pub fn hold_ms(self, ms: u16) -> Button<C, W, Stg, Blk, HoldBind<Hld::Source>> {
         let source = self.hold.source();
@@ -1107,7 +1115,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
         if !button.enabled && !cx.is_recheck() {
             self.interaction.release();
             if let Some(rec) = Hld::recognizer_mut(&mut self.hold) {
-                let _ = rec.cancel();
+                rec.cancel_in_paint();
             }
         }
         let size = cx.size();

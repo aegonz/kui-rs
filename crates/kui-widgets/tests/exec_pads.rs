@@ -795,6 +795,7 @@ kui_core::state! {
         buy_staged_at: Local<Option<FrameInstant>>,
         buy_blocked: Local<bool>,
         sell_blocked: Local<bool>,
+        buy_enabled: Local<bool>,
         buy_refused: Local<Option<FrameInstant>>,
         sell_refused: Local<Option<FrameInstant>>,
         hint_send: Local<InlineText<12>>,
@@ -847,7 +848,8 @@ struct TicketView {
 }
 
 impl Component for TicketView {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let buy_enabled = *rd.local(&rd.state(self.st).buy_enabled);
         let hints = [
             Hint::of(Ticket::hint_send(self.st), self.hint_style).fixed_chars(6),
             Hint::of(Ticket::hint_cancel(self.st), self.hint_style).fixed_chars(6),
@@ -866,7 +868,7 @@ impl Component for TicketView {
             .on_press(Action::new(self.st, (), on_sell_press));
 
         if self.timed_stage {
-            let buy = ExecPad::positive()
+            let mut buy = ExecPad::positive()
                 .line1("BUY", self.l1)
                 .short("B")
                 .line2_of(Ticket::buy_price(self.st), self.l2)
@@ -878,6 +880,7 @@ impl Component for TicketView {
                 .hold_ms(self.buy_hold_ms)
                 .refused(Ticket::buy_refused(self.st), FLASH)
                 .on_press(Action::new(self.st, (), on_buy_press));
+            buy.enabled = buy_enabled;
             ui.add(
                 ExecBay::new(Ticket::bay(self.st))
                     .stack_below(self.stack_below)
@@ -885,7 +888,7 @@ impl Component for TicketView {
                     .pad(sell_pad),
             );
         } else {
-            let buy = ExecPad::positive()
+            let mut buy = ExecPad::positive()
                 .line1("BUY", self.l1)
                 .short("B")
                 .line2_of(Ticket::buy_price(self.st), self.l2)
@@ -897,6 +900,7 @@ impl Component for TicketView {
                 .hold_ms(self.buy_hold_ms)
                 .refused(Ticket::buy_refused(self.st), FLASH)
                 .on_press(Action::new(self.st, (), on_buy_press));
+            buy.enabled = buy_enabled;
             ui.add(
                 ExecBay::new(Ticket::bay(self.st))
                     .stack_below(self.stack_below)
@@ -935,6 +939,7 @@ fn setup_ticket(
         buy_staged_at: cx.local(None),
         buy_blocked: cx.local(false),
         sell_blocked: cx.local(false),
+        buy_enabled: cx.local(true),
         buy_refused: cx.local(None),
         sell_refused: cx.local(None),
         hint_send: cx.local(inline12("SEND")),
@@ -1373,6 +1378,134 @@ fn key_hold_progress_on_button_runs_under_reduce_motion_and_fires_once() {
     );
 }
 
+#[test]
+fn disabling_button_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
+    kui_core::state! {
+        struct DisBtnState {
+            holds: Holds,
+            enabled: Local<bool>,
+            fires: Local<u32>,
+        }
+    }
+    fn on_dis_btn(s: &mut DisBtnState, m: &mut kui_core::phase::Marks) {
+        s.fires.edit(m, |n| *n += 1);
+    }
+    #[inline(never)]
+    fn db_at(s: &DisBtnState, slot: u32) -> &Local<Hold> {
+        s.holds.at(slot)
+    }
+    #[inline(never)]
+    fn db_at_mut(s: &mut DisBtnState, slot: u32) -> &mut Local<Hold> {
+        s.holds.at_mut(slot)
+    }
+    #[derive(PartialEq)]
+    struct DisBtnView {
+        st: StateId<DisBtnState>,
+        style: StyleId,
+    }
+    impl Component for DisBtnView {
+        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let enabled = *rd.local(&rd.state(self.st).enabled);
+            let slot = kui_core::phase::LensAtMut::new(self.st, db_at, db_at_mut, 0);
+            ui.add(
+                Button::labeled("FLATTEN", self.style, Action::on(self.st, on_dis_btn))
+                    .hold(slot)
+                    .hold_ms(1000)
+                    .enabled(enabled),
+            );
+        }
+    }
+    let mut styles = DeclaredStyles::new();
+    let style = styles.declare(&TextStyle::default().font_size(13.0));
+    let config = Config {
+        text: Some(TextConfig::new(library(), styles)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(200, 80, 1.0);
+    let themes = THEME_A.install(&mut unrooted.lease());
+    let st = unrooted.lease().insert_state(|cx| DisBtnState {
+        holds: Holds::new(cx, 1),
+        enabled: cx.local(true),
+        fires: cx.local(0),
+    });
+    let mut phases = unrooted.root(themes.root(DisBtnView { st, style }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let _ = step_frame(&mut phases, true, t0, &mut delta);
+    let btn = find_nodes_by_kind(&phases, 1)[0];
+    let idle_count = segment_quads(&delta, btn).len();
+    let set_enabled = |phases: &mut Phases, on: bool| {
+        let _ = phases.lease().update(st, |s, m| s.enabled.set(m, on));
+    };
+    let hold_cell = |phases: &mut Phases| read_state(phases, st, |s, l| *s.holds.at(0).get(l));
+
+    set_enabled(&mut phases, false);
+    delta.reset();
+    let _ = step_frame(&mut phases, false, t0 + 10 * MS, &mut delta);
+    let disabled_count = segment_quads(&delta, btn).len();
+    assert!(disabled_count > 0, "the disabled button repainted");
+    set_enabled(&mut phases, true);
+    delta.reset();
+    let _ = step_frame(&mut phases, false, t0 + 20 * MS, &mut delta);
+
+    let pt = center_of(&phases, btn);
+    let press_at = t0 + 30 * MS;
+    let mut p = Pending::new();
+    p.push(Input::Move {
+        at: pt,
+        stamp: Stamp::at(press_at),
+    });
+    p.push(Input::Down {
+        button: Pointer::Primary,
+        at: pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(press_at),
+    });
+    phases.dispatch(&mut p, press_at);
+    assert!(
+        hold_cell(&mut phases).is_active(),
+        "the button wrote its hold"
+    );
+    delta.reset();
+    let _ = step_frame(&mut phases, false, press_at + 100 * MS, &mut delta);
+    assert_eq!(
+        segment_quads(&delta, btn).len(),
+        idle_count + 1,
+        "control: the live hold draws one fill quad"
+    );
+
+    set_enabled(&mut phases, false);
+    delta.reset();
+    let _ = step_frame(&mut phases, false, press_at + 200 * MS, &mut delta);
+    assert_eq!(
+        segment_quads(&delta, btn).len(),
+        disabled_count,
+        "a disabled button draws no hold fill"
+    );
+    assert_eq!(
+        phases.next_paint_wake(),
+        None,
+        "a dropped hold asks no wake"
+    );
+
+    let release_at = press_at + 1300 * MS;
+    let mut up = Pending::new();
+    up.push(Input::Up {
+        button: Pointer::Primary,
+        at: pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(release_at),
+    });
+    phases.dispatch(&mut up, release_at);
+    assert_eq!(
+        hold_cell(&mut phases),
+        Hold::IDLE,
+        "the stale hold cell is cleared"
+    );
+    assert_eq!(read_state(&mut phases, st, |s, l| *s.fires.get(l)), 0);
+}
+
 // ---------------------------------------------------------------------------
 // Test 6: Blur mid-hold cancels (pointer-hold, key-hold, and pure recognizer)
 // ---------------------------------------------------------------------------
@@ -1470,6 +1603,98 @@ fn blur_mid_hold_cancels_pointer_and_key_holds() {
 // Test 7: Hold fill keeps square trailing corners, leaves BUY seam visible,
 //         and hold on blocked & refused pads stays within reserve
 // ---------------------------------------------------------------------------
+
+#[test]
+fn disabling_pad_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
+    // A pad disabled while its own pointer hold is live: Paint cancels the
+    // recognizer but cannot write the bound cell, so the fill must not be drawn
+    // from the stale cell, and the next event the pad gets must clear the cell.
+    let (mut phases, st, _bay, buy, _sell) = setup_ticket(&THEME_A, 280, 100, false, 1000, 0.0);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let _ = step_frame(&mut phases, true, t0, &mut delta);
+    let idle_count = segment_quads(&delta, buy).len();
+    let set_enabled = |phases: &mut Phases, on: bool| {
+        let _ = phases.lease().update(st, |s, m| s.buy_enabled.set(m, on));
+    };
+    let buy_hold = |phases: &mut Phases| read_state(phases, st, |s, l| *s.holds.at(0).get(l));
+
+    set_enabled(&mut phases, false);
+    delta.reset();
+    let _ = step_frame(&mut phases, false, t0 + 10 * MS, &mut delta);
+    let disabled_count = segment_quads(&delta, buy).len();
+    assert!(disabled_count > 0, "the disabled pad repainted");
+    set_enabled(&mut phases, true);
+    delta.reset();
+    let _ = step_frame(&mut phases, false, t0 + 20 * MS, &mut delta);
+    assert_eq!(segment_quads(&delta, buy).len(), idle_count);
+
+    let pt = center_of(&phases, buy);
+    let press_at = t0 + 30 * MS;
+    let mut p = Pending::new();
+    p.push(Input::Move {
+        at: pt,
+        stamp: Stamp::at(press_at),
+    });
+    p.push(Input::Down {
+        button: Pointer::Primary,
+        at: pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(press_at),
+    });
+    phases.dispatch(&mut p, press_at);
+    assert!(buy_hold(&mut phases).is_active(), "the pad wrote its hold");
+
+    // Positive control: the live hold draws one fill quad.
+    delta.reset();
+    let _ = step_frame(&mut phases, false, press_at + 100 * MS, &mut delta);
+    assert_eq!(segment_quads(&delta, buy).len(), idle_count + 1);
+
+    // Disabled mid-hold: no fill, and no wake to grow one.
+    set_enabled(&mut phases, false);
+    delta.reset();
+    let _ = step_frame(&mut phases, false, press_at + 200 * MS, &mut delta);
+    assert_eq!(
+        segment_quads(&delta, buy).len(),
+        disabled_count,
+        "a disabled pad draws no hold fill"
+    );
+    assert_eq!(
+        phases.next_paint_wake(),
+        None,
+        "a dropped hold asks no wake"
+    );
+    delta.reset();
+    let _ = step_frame(&mut phases, false, press_at + 1200 * MS, &mut delta);
+    let late = segment_quads(&delta, buy).len();
+    assert!(
+        late == 0 || late == disabled_count,
+        "past the deadline the disabled pad still draws no fill ({late} quads)"
+    );
+
+    // The release reaches the pad (it holds the capture) and clears the cell.
+    let release_at = press_at + 1300 * MS;
+    let mut up = Pending::new();
+    up.push(Input::Up {
+        button: Pointer::Primary,
+        at: pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(release_at),
+    });
+    phases.dispatch(&mut up, release_at);
+    assert_eq!(
+        buy_hold(&mut phases),
+        Hold::IDLE,
+        "the stale hold cell is cleared"
+    );
+    assert_eq!(read_state(&mut phases, st, |s, l| *s.buy_fires.get(l)), 0);
+
+    // Re-enabled: the idle look, with no leftover fill.
+    set_enabled(&mut phases, true);
+    delta.reset();
+    let _ = step_frame(&mut phases, false, release_at + 100 * MS, &mut delta);
+    assert_eq!(segment_quads(&delta, buy).len(), idle_count);
+}
 
 #[test]
 fn hold_fill_keeps_square_trailing_corners_leaves_seam_visible_and_fits_reserve() {

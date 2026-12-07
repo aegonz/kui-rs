@@ -427,7 +427,7 @@ impl<Src: HoldSource> HoldSpec for HoldBind<Src> {
     #[inline]
     fn paint_hold(self, rd: &Rd<'_, lane::Paint>, body: &HoldRecognizer) -> Hold {
         let cell = self.source.read_hold(rd);
-        if cell.is_active() {
+        if cell.is_active() && !body.is_dropped(cell) {
             cell
         } else {
             body.active_hold()
@@ -502,6 +502,11 @@ pub struct HoldRecognizer {
     /// Set after [`HoldStep::Fired`] while the physical button/key is still
     /// held down so its repeats and eventual release are swallowed cleanly.
     awaiting_release: Option<HoldOrigin>,
+    /// The hold this recognizer had started (and written to the bound cell)
+    /// when Paint cancelled it because the control was disabled. Paint cannot
+    /// write cells, so the cell still holds it: Paint ignores it, and the next
+    /// event clears the cell (in `drive_hold_event`).
+    dropped: Option<Hold>,
 }
 
 impl HoldRecognizer {
@@ -512,6 +517,7 @@ impl HoldRecognizer {
             hold: Hold::IDLE,
             origin: None,
             awaiting_release: None,
+            dropped: None,
         }
     }
 
@@ -568,6 +574,21 @@ impl HoldRecognizer {
         } else {
             HoldStep::None
         }
+    }
+
+    /// Cancel from `Paint` (the control was disabled mid-hold). Like
+    /// [`Self::cancel`], but it remembers the live hold, because Paint cannot
+    /// clear the cell it was written to.
+    pub(crate) fn cancel_in_paint(&mut self) {
+        if self.is_active() {
+            self.dropped = Some(self.hold);
+        }
+        let _ = self.cancel();
+    }
+
+    /// Whether `cell` still holds the hold [`Self::cancel_in_paint`] dropped.
+    pub(crate) fn is_dropped(&self, cell: Hold) -> bool {
+        self.dropped == Some(cell)
     }
 
     /// Process one [`Event`] at frame instant `at` for a control of logical
@@ -970,13 +991,24 @@ pub(crate) fn drive_hold_event<Src: HoldSource>(
         _ => {}
     }
 
+    // A hold Paint dropped when the control was disabled: clear the cell it was
+    // written to, unless the app has written the cell since.
+    let mut cleared_dropped = false;
+    if let Some(dropped) = recognizer.dropped.take()
+        && source.peek_hold(cx.lease()) == dropped
+    {
+        source.write_hold(cx.lease(), Hold::IDLE);
+        cleared_dropped = true;
+    }
+
     let outcome = recognizer.on_event(event, size, enabled, keys, at, ms);
     if outcome.capture {
         cx.capture();
     }
 
-    let mut dirty_paint =
-        visual(*interaction) != before_vis || interaction.ring(enabled) != before_ring;
+    let mut dirty_paint = cleared_dropped
+        || visual(*interaction) != before_vis
+        || interaction.ring(enabled) != before_ring;
     let mut fired = false;
 
     match outcome.step {
