@@ -651,6 +651,7 @@ mod tests {
                 "core/hit_10k_move",
                 "core/focus_1k",
                 "core/focus_tabs_1k",
+                "core/key_route",
                 "core/reconcile_10k_equal",
                 "core/reconcile_10k_one",
                 "core/reconcile_10k_move",

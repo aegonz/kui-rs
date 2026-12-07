@@ -59,6 +59,10 @@
 //! - `core/layout_boxed_1k`, the timing check's row of the same name
 //!   (`kui_core::ab::BoxedLoad::new()`): 1,000 leaves given `BoxProps::width(120)`
 //!   whose height ticks per frame, allocating nothing once warm.
+//! - `core/key_route`, the timing check's key-route workload
+//!   (`kui_core::ab::KeyRouteLoad::new`, MT-D2 §6.1): a focused leaf nested
+//!   8 levels deep beneath alternating `KEYS` and plain ancestors dispatching
+//!   an unhandled key press and release per frame. Allocates nothing once warm.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
@@ -72,8 +76,8 @@ use std::time::Duration;
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use kui_core::ab::{
-    BoxedLoad, FocusTabsLoad, HiddenOneshotLoad, LayoutLoad, LayoutStep, LoopOutsideKind,
-    LoopOutsideLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad,
+    BoxedLoad, FocusTabsLoad, HiddenOneshotLoad, KeyRouteLoad, LayoutLoad, LayoutStep,
+    LoopOutsideKind, LoopOutsideLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
@@ -233,7 +237,34 @@ fn core_alloc(c: &mut Criterion) {
             black_box(load.frame(*k))
         });
     });
+    key_route_row(&mut group);
     group.finish();
+}
+
+/// The key-route row `core/key_route`: its counts over [`SAMPLE_FRAMES`]
+/// frames after [`WAKE_WARMUP`], then one frame timed.
+fn key_route_row(group: &mut BenchmarkGroup<'_, WallTime>) {
+    let mut route: Option<(KeyRouteLoad, u64)> = None;
+    group.bench_function("key_route", move |b| {
+        let (load, k) = match &mut route {
+            Some(load) => load,
+            empty => {
+                let mut load = KeyRouteLoad::new();
+                let totals = sample(WAKE_WARMUP, |k| {
+                    black_box(load.frame(k));
+                });
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line("core/key_route", &totals)
+                );
+                empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
+            }
+        };
+        b.iter(|| {
+            *k += 1;
+            black_box(load.frame(*k))
+        });
+    });
 }
 
 /// The hidden-page Tab row `core/focus_tabs_1k`: its counts over

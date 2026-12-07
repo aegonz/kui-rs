@@ -23,7 +23,9 @@ use kui_types::Color;
 use crate::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
-use crate::input::{Button, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text};
+use crate::input::{
+    Button, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, ScanCode, Stamp, Text,
+};
 use crate::layout::{
     Align2, BoxProps, Constraints, Cross as LayoutCross, Flex, Grid, ParentData, Size, SizedBox,
     Track,
@@ -34,8 +36,8 @@ use crate::node::{
 use crate::numeric::{Num, NumBuf};
 use crate::paint::{PaintStats, SlotStats};
 use crate::phase::{
-    Body, BuildCx, Config, Lease, MEASURE, Marks, MeasureCx, Memo, PLACE, PROPS, PaintCx, Phases,
-    PlaceCx, PropsCx, Rd, StateId, TextConfig, WakeStats, lane,
+    Body, BuildCx, Config, EventCx, Lease, MEASURE, Marks, MeasureCx, Memo, PLACE, PROPS, PaintCx,
+    Phases, PlaceCx, PropsCx, Rd, StateId, TextConfig, WakeStats, lane,
 };
 use crate::slots::At;
 use crate::visits::Visits;
@@ -2287,6 +2289,149 @@ impl FocusTabsLoad {
     }
 }
 
+/// One node in [`KeyRouteLoad`]'s depth-8 focus chain: counts delivered key
+/// events and passes them on (`Handled::No`).
+struct KeyRouteNode {
+    keys: u64,
+}
+
+impl Body for KeyRouteNode {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if let Some(child) = cx.first_child() {
+            cx.measure(child, cx.constraints());
+        }
+        Size::new(PITCH, PITCH)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, 0.0, 0.0);
+        }
+    }
+
+    fn event(&mut self, _cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if matches!(event, Event::Key { .. }) {
+            self.keys += 1;
+        }
+        Handled::No
+    }
+}
+
+/// `core/key_route`'s window and frame (MT-24a, MT-D2 §6.1).
+///
+/// A focused leaf nested 8 levels deep beneath alternating `KEYS` and plain
+/// ancestors with no `HOTKEYS` node mounted. Each frame dispatches an
+/// unhandled key press and release along the key route so key-route changes
+/// (in-place focus path walk, F-494 ownership, MT-24 preempt/last-stop) can
+/// be measured directly against their base with zero allocations.
+pub struct KeyRouteLoad {
+    phases: Phases,
+    pending: Pending,
+    root: NodeId,
+    /// The one clock sample every dispatch takes.
+    now: Instant,
+}
+
+impl KeyRouteLoad {
+    /// Ancestor wrappers between root and the focused leaf (depth 8 total).
+    const WRAPPERS: usize = 6;
+
+    /// `core/key_route`: the window, laid out once with the leaf focused.
+    ///
+    /// # Panics
+    ///
+    /// Never: the tree has 8 nodes and capacity for 64.
+    #[must_use]
+    pub fn new() -> Self {
+        let config = Config {
+            cells: 16,
+            nodes: 64,
+            rows: 16,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, KeyRouteNode { keys: 0 });
+        phases.set_viewport(64, 64, 1.0);
+        let root = phases.root();
+        phases
+            .lease()
+            .set_flags(root, NodeFlags::KEYS)
+            .expect("root takes KEYS");
+        let mut parent = root;
+        for depth in 0..Self::WRAPPERS {
+            let flags = if depth.is_multiple_of(2) {
+                NodeFlags::KEYS
+            } else {
+                NodeFlags::NONE
+            };
+            let spec = MountSpec {
+                flags,
+                ..MountSpec::new(NodeKind::new(1))
+            };
+            parent = phases
+                .lease()
+                .mount(Some(parent), At::End, spec, KeyRouteNode { keys: 0 })
+                .expect("wrapper mounts");
+        }
+        let leaf_spec = MountSpec {
+            flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+            ..MountSpec::new(NodeKind::new(2))
+        };
+        let leaf = phases
+            .lease()
+            .mount(Some(parent), At::End, leaf_spec, KeyRouteNode { keys: 0 })
+            .expect("leaf mounts");
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 4 << 10,
+            segments: 8,
+            runs: 8,
+            edits: 8,
+            ids: 8,
+        });
+        let now = Instant::now();
+        let _ = phases.frame(false, &mut delta);
+        delta.reset();
+        phases.rehover(now);
+        phases.lease().focus(Some(leaf));
+        let mut pending = Pending::new();
+        phases.dispatch(&mut pending, now);
+        Self {
+            phases,
+            pending,
+            root,
+            now,
+        }
+    }
+
+    /// Frame `k`: dispatch one unhandled key press and release along the
+    /// focus path; returns the root's cumulative key count.
+    #[inline]
+    pub fn frame(&mut self, _k: u64) -> u64 {
+        let stamp = Stamp::at(self.now);
+        for pressed in [true, false] {
+            self.pending.push(Input::Key {
+                key: Key::Character('x'),
+                scancode: Some(ScanCode(7)),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+                text: Text::EMPTY,
+                command: None,
+                stamp,
+            });
+        }
+        self.phases.dispatch(&mut self.pending, self.now);
+        self.phases
+            .body::<KeyRouteNode>(self.root)
+            .map_or(0, |node| node.keys)
+    }
+}
+
+impl Default for KeyRouteLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// `core/reconcile_*`'s window and frames, and the reconcile bars'
 /// (`tests/reconcile_bars.rs`).
 ///
@@ -4151,11 +4296,11 @@ mod tests {
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
         DecoratedFrame, DecoratedTextLoad, EQUAL, FocusLoad, FocusTabsLoad, FreshKind,
         FreshPaintLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS, HiddenOneshotLoad,
-        HitLoad, LABELS, LOOP_NODES, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
-        NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad,
-        PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad,
-        TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED, grid_lines,
-        resize_width, strip_quads,
+        HitLoad, KeyRouteLoad, LABELS, LOOP_NODES, LayoutLoad, LayoutStep, LoopOutsideKind,
+        LoopOutsideLoad, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind,
+        PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad,
+        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED,
+        grid_lines, resize_width, strip_quads,
     };
     use kui_records::KindId;
 
@@ -4984,6 +5129,17 @@ mod tests {
             assert_eq!(load.phases.focused(), None);
         }
         assert_eq!(load.active, 1);
+    }
+
+    /// `core/key_route` keeps focus on its depth-8 leaf and dispatches
+    /// unhandled key events all the way up its `KEYS` ancestors (MT-24a).
+    #[test]
+    fn the_key_route_load_dispatches_unhandled_keys_along_the_focus_path() {
+        let mut load = KeyRouteLoad::new();
+        assert!(load.phases.focused().is_some());
+        let first = load.frame(0);
+        assert_eq!(first, 2, "unhandled press and release both reach root");
+        assert_eq!(load.frame(1), 4);
     }
 
     /// An equal frame re-runs the root alone and compares every child,
