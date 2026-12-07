@@ -2000,6 +2000,98 @@ fn held_tab_repeats_cycle_only_when_unhandled() {
     );
 }
 
+/// Council regression (D19 / MT-D2 §3.1): when a node handles a `Tab` press
+/// and unmounts itself in the press handler (Case A), or unmounts mid-hold
+/// (Case B), repeats of that held `Tab` are swallowed and NEVER leak into
+/// `self.tab(...)` focus cycling; release clears the tombstone cleanly.
+#[test]
+fn handled_tab_whose_holder_unmounts_never_leaks_repeats_to_focus_cycle() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let f1 = w.add(
+        root,
+        "f1",
+        [0.0, 0.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, false),
+    );
+    let f2 = w.add(
+        root,
+        "f2",
+        [0.0, 30.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, false),
+    );
+    let popup_a = w.add(
+        root,
+        "popup_a",
+        [0.0, 60.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
+    );
+    let popup_b = w.add(
+        root,
+        "popup_b",
+        [0.0, 90.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
+    );
+    w.phases
+        .lease()
+        .body_mut::<Pad>(popup_a)
+        .unwrap()
+        .unmounts_on = ("key Named(Tab)", Some(popup_a));
+    w.frame();
+
+    // Case A: popup_a handles Tab press and unmounts itself inside the handler.
+    click(&mut w, 10.0, 70.0);
+    assert_eq!(w.phases.focused(), Some(popup_a));
+    assert_eq!(
+        w.send(&[key_at(TAB, true, false)]),
+        [r#"popup_a key Named(Tab) "" @0 60"#]
+    );
+    assert_eq!(w.phases.keys_held().0, 1, "tombstone kept until release");
+    assert!(
+        w.send(&[key_at(TAB, true, true)]).is_empty(),
+        "repeat #1 after self-unmount does not cycle focus"
+    );
+    assert_eq!(w.phases.focused(), None);
+    assert!(
+        w.send(&[key_at(TAB, true, true)]).is_empty(),
+        "repeat #2 after self-unmount does not cycle focus"
+    );
+    assert_eq!(w.phases.focused(), None);
+    assert!(w.send(&[key_at(TAB, false, false)]).is_empty());
+    assert_eq!(w.phases.keys_held().0, 0, "release clears Case A tombstone");
+
+    // Case B: popup_b handles Tab press, then unmounts mid-hold while Tab stays down.
+    click(&mut w, 10.0, 100.0);
+    assert_eq!(w.phases.focused(), Some(popup_b));
+    assert_eq!(
+        w.send(&[key_at(TAB, true, false)]),
+        [r#"popup_b key Named(Tab) "" @0 90"#]
+    );
+    w.phases.lease().unmount(popup_b).unwrap();
+    w.frame();
+    assert!(
+        w.send(&[key_at(TAB, true, true)]).is_empty(),
+        "repeat #1 after mid-hold unmount does not cycle focus"
+    );
+    assert_eq!(w.phases.focused(), None);
+    assert_eq!(w.phases.keys_held().0, 1, "tombstone kept after repeat #1");
+    assert!(
+        w.send(&[key_at(TAB, true, true)]).is_empty(),
+        "repeat #2 after mid-hold unmount does not cycle focus"
+    );
+    assert_eq!(w.phases.focused(), None);
+    assert!(w.send(&[key_at(TAB, false, false)]).is_empty());
+    assert_eq!(w.phases.keys_held().0, 0, "release clears Case B tombstone");
+
+    // Control: a fresh unhandled Tab afterwards still cycles focus f1 -> f2.
+    w.send(&[key_at(TAB, true, false)]);
+    assert_eq!(w.phases.focused(), Some(f1));
+    w.send(&[key_at(TAB, true, true)]);
+    assert_eq!(w.phases.focused(), Some(f2));
+    w.send(&[key_at(TAB, false, false)]);
+}
+
 /// MT-D2 §6.4a [C5, RC4]: with no focus, a `KEYS` root handles a Down press
 /// and receives its repeats and release; when a field in ANOTHER root takes
 /// focus mid-press, the old root gets the release only and the new field
