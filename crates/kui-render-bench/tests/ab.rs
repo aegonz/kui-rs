@@ -133,7 +133,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/layout_text_resize_cut_jump_1k (advisory: its ten ellipsis cuts a frame are most of \
          it, and allocate; perfcheck holds its allocations)\n\
          core/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\ncore/hit_10k_move\n\
-         core/focus_1k\n\
+         core/focus_1k\ncore/focus_tabs_1k\n\
          core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
          core/reconcile_10k_move_down\n\
          core/paint_tick\ncore/paint_equal\ncore/paint_full\n\
@@ -198,7 +198,7 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
             "--workload",
             "core/hit_",
             "--workload",
-            "core/focus_1k",
+            "core/focus_",
         ])
         .output()
         .unwrap();
@@ -216,7 +216,8 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
             "core/hit_100k",
             "core/hit_100k_append",
             "core/hit_10k_move",
-            "core/focus_1k"
+            "core/focus_1k",
+            "core/focus_tabs_1k"
         ]
     );
     for run in &runs {

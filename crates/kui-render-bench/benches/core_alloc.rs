@@ -23,6 +23,11 @@
 //!   and a port scrolled over 64 tiles that declare Paint wakes, none
 //!   pending. A wake's entry is reserved at mount, so each allocates
 //!   nothing.
+//! - `core/focus_tabs_1k`, the timing check's hidden-page Tab workload
+//!   (`kui_core::ab::FocusTabsLoad::focus_tabs_1k`): four tab pages of 250
+//!   focusable fields between header and footer fields, Tabbing forward and
+//!   backward across hidden pages and switching the active page each 4-frame
+//!   cycle. Allocates nothing once warm.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
@@ -35,7 +40,7 @@ use std::time::Duration;
 
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
-use kui_core::ab::{PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad};
+use kui_core::ab::{FocusTabsLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
 use kui_text::FontLibrary;
@@ -113,7 +118,34 @@ fn core_alloc(c: &mut Criterion) {
         "layout_text_resize_cut_jump_1k",
         TextLoad::resize_cut_jump,
     );
+    focus_tabs_row(&mut group);
     group.finish();
+}
+
+/// The hidden-page Tab row `core/focus_tabs_1k`: its counts over
+/// [`SAMPLE_FRAMES`] frames after [`WAKE_WARMUP`], then one frame timed.
+fn focus_tabs_row(group: &mut BenchmarkGroup<'_, WallTime>) {
+    let mut tabs: Option<(FocusTabsLoad, u64)> = None;
+    group.bench_function("focus_tabs_1k", move |b| {
+        let (load, k) = match &mut tabs {
+            Some(load) => load,
+            empty => {
+                let mut load = FocusTabsLoad::focus_tabs_1k();
+                let totals = sample(WAKE_WARMUP, |k| {
+                    black_box(load.frame(k));
+                });
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line("core/focus_tabs_1k", &totals)
+                );
+                empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
+            }
+        };
+        b.iter(|| {
+            *k += 1;
+            black_box(load.frame(*k))
+        });
+    });
 }
 
 /// The text window row `core/<id>`, `make`'s window: its counts over
