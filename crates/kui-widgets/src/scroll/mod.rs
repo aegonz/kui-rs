@@ -33,7 +33,7 @@ mod port;
 
 use kui_core::cells::Local;
 use kui_core::layout::Size;
-use kui_core::phase::{Lease, StateCx, StateId};
+use kui_core::phase::{Lease, Lens, Marks, State, StateCx, StateId};
 
 use crate::feel::{Recipe, ScrollMetrics};
 use crate::non_negative;
@@ -58,9 +58,69 @@ pub struct ScrollExtent {
     pub viewport: Size,
 }
 
+/// Address of a [`ScrollState`] inside a window state [`Self::S`]: either a
+/// standalone [`StateId<ScrollState>`] or a projection into a parent state
+/// (such as a table state's nested scroll).
+///
+/// Implementing `ScrollAt` lets a container embed [`ScrollState`] directly
+/// inside its own state struct so ingest applies, reducers, and handlers reach
+/// both the container's state and its scroll in one `Lease::update`.
+pub trait ScrollAt: Copy + PartialEq + Send + 'static {
+    /// The window state that owns the [`ScrollState`].
+    type S: State;
+
+    /// Handle of the owning window state.
+    fn state(self) -> StateId<Self::S>;
+
+    /// Borrow the [`ScrollState`] from `state`.
+    fn get(self, state: &Self::S) -> &ScrollState;
+
+    /// Mutably borrow the [`ScrollState`] from `state`.
+    fn get_mut(self, state: &mut Self::S) -> &mut ScrollState;
+}
+
+impl ScrollAt for StateId<ScrollState> {
+    type S = ScrollState;
+
+    #[inline]
+    fn state(self) -> StateId<Self::S> {
+        self
+    }
+
+    #[inline]
+    fn get(self, state: &Self::S) -> &ScrollState {
+        state
+    }
+
+    #[inline]
+    fn get_mut(self, state: &mut Self::S) -> &mut ScrollState {
+        state
+    }
+}
+
+impl<S: State> ScrollAt for Lens<S, ScrollState> {
+    type S = S;
+
+    #[inline]
+    fn state(self) -> StateId<Self::S> {
+        Lens::state(self)
+    }
+
+    #[inline]
+    fn get(self, state: &Self::S) -> &ScrollState {
+        Lens::get(self, state)
+    }
+
+    #[inline]
+    fn get_mut(self, state: &mut Self::S) -> &mut ScrollState {
+        Lens::get_mut(self, state)
+    }
+}
+
 /// What `ScrollPort`'s `Place` publishes into [`ScrollState`]: the
-/// [`ScrollExtent`], and the scale (device pixels per point) it was placed
-/// at, which `ScrollPort`'s `Props` snaps the scroll translation on.
+/// [`ScrollExtent`], the scale (device pixels per point) it was placed at
+/// (which `ScrollPort`'s `Props` snaps the scroll translation on), and the
+/// active [`ScrollAxes`] (for clamping [`ScrollState::at_start`]).
 ///
 /// The scale rides in the cell `Props` already reads, so it is a tracked
 /// input of the snap: a scale-only change (a window moved between a 2x and
@@ -71,10 +131,13 @@ pub struct ScrollExtent {
 pub(crate) struct Placed {
     pub(crate) extent: ScrollExtent,
     pub(crate) scale: f32,
+    pub(crate) axes: ScrollAxes,
 }
 
 kui_core::state! {
-    /// Window-scoped scroll state owned at setup (`Lease::insert_state`).
+    /// Window-scoped scroll state owned at setup (`Lease::insert_state`), or
+    /// nested inside another state struct through [`ScrollState::new`] and
+    /// addressed via [`ScrollAt`].
     ///
     /// One `ScrollState` belongs to one [`Scroll`] container: `ScrollPort`'s
     /// `Place` records that container's [`ScrollExtent`] into this state so
@@ -95,20 +158,27 @@ kui_core::state! {
         // private (no `&Local` accessor) so Build/Measure cannot read it and
         // trigger deferred phase-write violations.
         pub(crate) placed: Local<Placed>,
+        // Tracked `[x, y]` flags: `true` while the clamped offset on that axis
+        // is `0.0`. Written with `Local::edit_if` only when the clamped offset
+        // crosses `0.0`, by the offset writers and `ScrollPort`'s `Place`.
+        pub(crate) start_flags: [Local<bool>; 2],
     }
 }
 
 impl ScrollState {
-    /// Scroll state starting at `[0.0, 0.0]`.
-    pub fn new(cx: &mut StateCx<'_, Self>) -> Self {
+    /// Scroll state starting at `[0.0, 0.0]`. May be constructed top-level
+    /// (`Lease::insert_state(ScrollState::new)`) or nested inside a parent
+    /// state (`ScrollState::new(cx)`).
+    pub fn new<S: Send + 'static>(cx: &mut StateCx<'_, S>) -> Self {
         Self::at(cx, 0.0, 0.0)
     }
 
     /// Scroll state starting at `[x, y]` (clamped to finite non-negative points).
-    pub fn at(cx: &mut StateCx<'_, Self>, x: f32, y: f32) -> Self {
+    pub fn at<S: Send + 'static>(cx: &mut StateCx<'_, S>, x: f32, y: f32) -> Self {
         Self {
             stored_offset: cx.local([sanitize_offset(x), sanitize_offset(y)]),
             placed: cx.local(Placed::default()),
+            start_flags: [cx.local(true), cx.local(true)],
         }
     }
 
@@ -118,6 +188,38 @@ impl ScrollState {
         &self.stored_offset
     }
 
+    /// Tracked `[x, y]` cells: `true` while the clamped scroll offset on that
+    /// axis is `0.0`.
+    ///
+    /// Written with `Local::edit_if` only when the clamped offset crosses
+    /// `0.0`, by the offset writers and `ScrollPort`'s `Place`. Read in
+    /// `Paint` or `Props` only (never `Build` or `Measure`) so `Place` writes
+    /// never trigger deferred phase writes.
+    #[must_use]
+    pub const fn at_start(&self) -> &[Local<bool>; 2] {
+        &self.start_flags
+    }
+
+    /// Recompute `[x, y]` `at_start` flags against the current clamped offset,
+    /// marking each axis with `edit_if` only when it crosses `0.0`.
+    pub(crate) fn sync_at_start(&mut self, marks: &mut Marks) {
+        let placed = *self.placed.current();
+        let raw = *self.stored_offset.current();
+        let max = max_offset(placed.extent, placed.axes);
+        let clamped = clamp_offset(raw, max, placed.axes);
+        let want = [clamped[0] == 0.0, clamped[1] == 0.0];
+        for (axis, next) in want.into_iter().enumerate() {
+            self.start_flags[axis].edit_if(marks, |cur| {
+                if *cur == next {
+                    ((), false)
+                } else {
+                    *cur = next;
+                    ((), true)
+                }
+            });
+        }
+    }
+
     /// Read the stored (unclamped) `[x, y]` logical scroll offset through
     /// `lease`.
     ///
@@ -125,38 +227,43 @@ impl ScrollState {
     /// offset until the next wheel input or [`Self::set_offset`]. Use
     /// [`Self::shown_offset`] for the clamped offset currently drawn.
     #[must_use]
-    pub fn get_offset(lease: &Lease<'_>, state: StateId<Self>) -> [f32; 2] {
+    pub fn get_offset<A: ScrollAt>(lease: &Lease<'_>, state: A) -> [f32; 2] {
         lease
-            .state(state)
-            .map_or([0.0, 0.0], |st| *st.stored_offset.get(lease))
+            .state(state.state())
+            .map_or([0.0, 0.0], |root| *state.get(root).stored_offset.get(lease))
     }
 
     /// Read the last placed [`ScrollExtent`] (content and viewport sizes in
     /// logical points) through `lease`.
     #[must_use]
-    pub fn extent(lease: &Lease<'_>, state: StateId<Self>) -> ScrollExtent {
+    pub fn extent<A: ScrollAt>(lease: &Lease<'_>, state: A) -> ScrollExtent {
         lease
-            .state(state)
-            .map_or(ScrollExtent::default(), |st| st.placed.get(lease).extent)
+            .state(state.state())
+            .map_or(ScrollExtent::default(), |root| {
+                state.get(root).placed.get(lease).extent
+            })
     }
 
     /// Read the clamped `[x, y]` logical scroll offset currently drawn for
     /// `axes`, clamping [`Self::get_offset`] to [`Self::extent`].
     #[must_use]
-    pub fn shown_offset(lease: &Lease<'_>, state: StateId<Self>, axes: ScrollAxes) -> [f32; 2] {
+    pub fn shown_offset<A: ScrollAt>(lease: &Lease<'_>, state: A, axes: ScrollAxes) -> [f32; 2] {
         let raw = Self::get_offset(lease, state);
         let max = max_offset(Self::extent(lease, state), axes);
         clamp_offset(raw, max, axes)
     }
 
     /// Write a precise logical `[x, y]` scroll offset (clamped to `>= 0.0`),
-    /// marking `lane::Props` only when the offset actually changes.
-    pub fn set_offset(lease: &mut Lease<'_>, state: StateId<Self>, x: f32, y: f32) {
+    /// marking `lane::Props` only when the offset actually changes, and
+    /// updating [`Self::at_start`] only when a clamped axis crosses `0.0`.
+    pub fn set_offset<A: ScrollAt>(lease: &mut Lease<'_>, state: A, x: f32, y: f32) {
         let next = [sanitize_offset(x), sanitize_offset(y)];
         let cur = Self::get_offset(lease, state);
         if next != cur {
-            lease.update(state, |st, marks| {
+            lease.update(state.state(), |root, marks| {
+                let st = state.get_mut(root);
                 st.stored_offset.set(marks, next);
+                st.sync_at_start(marks);
             });
         }
     }
@@ -209,9 +316,9 @@ impl ScrollAxes {
 /// assert!(sc.scrollbar);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Scroll {
-    /// Window-scoped scroll state dedicated to this container.
-    pub state: StateId<ScrollState>,
+pub struct Scroll<A: ScrollAt = StateId<ScrollState>> {
+    /// Address of the [`ScrollState`] dedicated to this container.
+    pub state: A,
     /// Scrollable axes (defaults to [`ScrollAxes::Vertical`]).
     pub axes: ScrollAxes,
     /// Optional elevation chassis drawn behind scrolled content; when set, the
@@ -221,11 +328,11 @@ pub struct Scroll {
     pub scrollbar: bool,
 }
 
-impl Scroll {
+impl<A: ScrollAt> Scroll<A> {
     /// A vertical scroll container backed by `state`, with no chassis and no
     /// scrollbar.
     #[must_use]
-    pub const fn new(state: StateId<ScrollState>) -> Self {
+    pub const fn new(state: A) -> Self {
         Self {
             state,
             axes: ScrollAxes::Vertical,
@@ -274,7 +381,7 @@ impl Scroll {
         self
     }
 
-    pub(crate) const fn frame_props(&self) -> ScrollFrame {
+    pub(crate) const fn frame_props(&self) -> ScrollFrame<A> {
         ScrollFrame {
             state: self.state,
             axes: self.axes,
@@ -282,14 +389,14 @@ impl Scroll {
         }
     }
 
-    pub(crate) const fn port_props(&self) -> ScrollPort {
+    pub(crate) const fn port_props(&self) -> ScrollPort<A> {
         ScrollPort {
             state: self.state,
             axes: self.axes,
         }
     }
 
-    pub(crate) const fn bar_props(&self) -> ScrollBar {
+    pub(crate) const fn bar_props(&self) -> ScrollBar<A> {
         ScrollBar {
             state: self.state,
             axes: self.axes,

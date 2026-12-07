@@ -36,6 +36,9 @@
 //!   tonic's own types (an `Endpoint`, a `Codec`, a `Request`), so the app
 //!   names them from its own `tonic` dependency, at kui-tokio's version
 //!   (0.14).
+//! - With the `table` feature, `kui::table` (kui-table): reactive painted
+//!   tables with fixed columns, sticky headers, nested scroll state, and
+//!   zero-allocation ticks. Off by default.
 //! - With the `clock` feature (on by default), `kui::time` (kui-time): a
 //!   zone's UTC offset cached between its transitions and a time of day
 //!   written as ASCII into a fixed buffer, for a clock or a time column;
@@ -287,6 +290,8 @@ pub use kui_audio as audio;
 pub use kui_core as core;
 pub use kui_dashboard as dashboard;
 pub use kui_records as records;
+#[cfg(feature = "table")]
+pub use kui_table as table;
 pub use kui_text as text;
 #[cfg(feature = "default-theme")]
 pub use kui_theme_rubber as theme_rubber;

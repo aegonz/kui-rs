@@ -1,5 +1,7 @@
 //! [`ScrollFrame`]: outer chassis and wheel-handling node of [`super::Scroll`].
 
+use std::marker::PhantomData;
+
 use kui_core::input::{Event, Handled, Point};
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
@@ -11,7 +13,7 @@ use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::surface::Elevation;
 
-use super::{ScrollAxes, ScrollState, chassis_inset, clamp_offset, max_offset};
+use super::{ScrollAt, ScrollAxes, ScrollState, chassis_inset, clamp_offset, max_offset};
 
 /// Largest quad cap of any optional chassis [`Elevation`].
 const CHASSIS_MAX_CAP: u32 = {
@@ -36,13 +38,13 @@ const RESERVE: RecordReserve = RecordReserve::NONE.records(KindId::Quad, CHASSIS
 /// Omits `scrollbar` intentionally so toggling the foreground scrollbar mounts
 /// or unmounts the sibling `ScrollBar` without repainting the chassis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScrollFrame {
-    pub(crate) state: StateId<ScrollState>,
+pub(crate) struct ScrollFrame<A: ScrollAt = StateId<ScrollState>> {
+    pub(crate) state: A,
     pub(crate) axes: ScrollAxes,
     pub(crate) chassis: Option<Elevation>,
 }
 
-impl ScrollFrame {
+impl<A: ScrollAt> ScrollFrame<A> {
     pub(crate) fn spec(&self) -> MountSpec {
         let mut flags = NodeFlags::POINTER;
         if self.axes.scrolls_x() {
@@ -67,11 +69,11 @@ impl ScrollFrame {
 /// Paints the optional [`Elevation`] chassis, insets the inner
 /// [`super::ScrollPortBody`] and optional [`super::ScrollBarBody`] inside the
 /// chassis rim and corners, and handles wheel/trackpad scrolling.
-pub struct ScrollFrameBody(());
+pub struct ScrollFrameBody<A: ScrollAt = StateId<ScrollState>>(PhantomData<fn() -> A>);
 
-impl ScrollFrameBody {
+impl<A: ScrollAt> ScrollFrameBody<A> {
     pub(crate) const fn new() -> Self {
-        Self(())
+        Self(PhantomData)
     }
 }
 
@@ -99,17 +101,17 @@ fn deflate_constraints(c: Constraints, inset: f32) -> Constraints {
     }
 }
 
-fn frame_inset<L: lane::Lane>(rd: &Rd<'_, L>) -> f32 {
-    let frame = rd.widget::<ScrollFrame>();
+fn frame_inset<A: ScrollAt, L: lane::Lane>(rd: &Rd<'_, L>) -> f32 {
+    let frame = rd.widget::<ScrollFrame<A>>();
     frame.chassis.map_or(0.0, |elevation| {
         let recipe = frame.look.recipe(rd, elevation.part(), Finish::Neutral);
         chassis_inset(recipe)
     })
 }
 
-impl Body for ScrollFrameBody {
+impl<A: ScrollAt> Body for ScrollFrameBody<A> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let inset = frame_inset(rd);
+        let inset = frame_inset::<A, _>(rd);
         let c = cx.constraints();
         let inner_c = deflate_constraints(c, inset);
         let Some(port) = cx.first_child() else {
@@ -131,7 +133,7 @@ impl Body for ScrollFrameBody {
     }
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
-        let inset = frame_inset(rd);
+        let inset = frame_inset::<A, _>(rd);
         let size = cx.size();
         let dx = inset.min(0.5 * size.width);
         let dy = inset.min(0.5 * size.height);
@@ -144,7 +146,7 @@ impl Body for ScrollFrameBody {
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let frame = rd.widget::<ScrollFrame>();
+        let frame = rd.widget::<ScrollFrame<A>>();
         if let Some(elevation) = frame.chassis {
             let look = frame.look;
             let size = cx.size();
@@ -155,7 +157,7 @@ impl Body for ScrollFrameBody {
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(frame) = cx.widget::<ScrollFrame>() else {
+        let Some(frame) = cx.widget::<ScrollFrame<A>>() else {
             return Handled::No;
         };
         let (state, axes) = (frame.state, frame.axes);
@@ -183,8 +185,10 @@ impl Body for ScrollFrameBody {
                 let clamped = clamp_offset(cur, max, axes);
                 let next = clamp_offset([clamped[0] - dx, clamped[1] - dy], max, axes);
                 if next != cur {
-                    cx.lease().update(state, |st, marks| {
+                    cx.lease().update(state.state(), |root, marks| {
+                        let st = state.get_mut(root);
                         st.stored_offset.set(marks, next);
+                        st.sync_at_start(marks);
                     });
                 }
                 if next == clamped {

@@ -1,0 +1,1944 @@
+//! Integration tests for `kui-table` MT-12 (MT-D3 §6 tests 1-8, 10-11, 13).
+
+use std::cell::Cell as StdCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use kui_app::testing::{Env, Harness};
+use kui_core::cells::Local;
+use kui_core::input::{Input, Pending, Point, Stamp, WheelPhase};
+use kui_core::layout::{Align, Align2, Constraints, Size, SizedBox};
+use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::numeric::{Fixed, Num};
+use kui_core::phase::{
+    BUILD, Body, BuildCx, Config, MEASURE, Marks, MeasureCx, PAINT, PLACE, PROPS, PaintCx, Phases,
+    PlaceCx, Rd, StateId, TextConfig, lane,
+};
+use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, Paint, Paint32, QuadRec};
+use kui_table::{
+    Cell, Col, Cursor, Level, Look, MAX_SLOTS, NO_KEY, RowInk, RowKey, RowsBody, Shown, Slot,
+    SlotRowBody, Source, Table, TableBody, TableHeadBody, TableState, Tone,
+};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
+use kui_widgets::feel::{
+    CornerRadii, Fill, Finish, Layer, Layout, Part, PartDraw, Recipe, State as WidgetState,
+    StateLook, paint_part,
+};
+use kui_widgets::theme::{ALL as ALL_TOKENS, CHROME_TOKENS, Srgb};
+use kui_widgets::{
+    Component, Feel, InlineText, Label, LabelBody, LabelSlot, LabelValue, Scheme, ScrollAxes,
+    ScrollFrameBody, ScrollPortBody, ScrollState, Theme, Token, Ui, Widget, WidgetProps,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Quote {
+    bid: i64,
+    ask: i64,
+    last: i64,
+    word: u8,
+    text: InlineText<24>,
+    level: Level,
+}
+
+impl Quote {
+    fn new(bid: i64, text: &str) -> Self {
+        Self {
+            bid,
+            ask: bid + 10,
+            last: bid + 5,
+            word: 0,
+            text: InlineText::from_str_truncating(text),
+            level: Level::Live,
+        }
+    }
+}
+
+impl LabelValue for Quote {
+    fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> kui_core::phase::TextSize {
+        cx.numeric(Num::scaled(Fixed::new(self.bid, 2)), style)
+    }
+
+    fn paint_value(
+        &self,
+        cx: &mut PaintCx<'_>,
+        at: [f32; 2],
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+    ) {
+        cx.numeric(
+            at,
+            Num::scaled(Fixed::new(self.bid, 2)),
+            style,
+            align,
+            paint,
+        );
+    }
+
+    fn paint_in_slot(
+        &self,
+        cx: &mut PaintCx<'_>,
+        at: [f32; 2],
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+        slot: LabelSlot,
+    ) {
+        let buf = Num::scaled(Fixed::new(self.bid, 2)).format();
+        slot.paint_text(cx, at, buf.as_str(), style, align, paint);
+    }
+}
+
+kui_core::state! {
+    struct Desk {
+        table: TableState,
+        rows: Box<[Local<Quote>]>,
+        link_live: Local<bool>,
+        parent_bump: Local<u32>,
+    }
+}
+
+static WORDS: [&str; 3] = ["LIVE", "WORK", "FILL"];
+
+static COLS: [Col; 4] = [
+    Col {
+        id: 0,
+        title: "BID",
+        chars: 6,
+        align: Align::Max,
+        priority: 0,
+    },
+    Col {
+        id: 1,
+        title: "ASK",
+        chars: 6,
+        align: Align::Max,
+        priority: 0,
+    },
+    Col {
+        id: 2,
+        title: "STAT",
+        chars: 6,
+        align: Align::Min,
+        priority: 1,
+    },
+    Col {
+        id: 3,
+        title: "NOTE",
+        chars: 8,
+        align: Align::Min,
+        priority: 2,
+    },
+];
+
+#[inline(never)]
+fn desk_row(state: &Desk, key: RowKey) -> &Local<Quote> {
+    let idx = (key as usize).min(state.rows.len() - 1);
+    &state.rows[idx]
+}
+
+#[inline(never)]
+fn desk_cell(row: &Quote, col: u8) -> Cell {
+    match col {
+        0 => Cell::Num(Num::scaled(Fixed::new(row.bid, 2)), Tone::Plain),
+        1 => Cell::Num(Num::scaled(Fixed::new(row.ask, 2)), Tone::Positive),
+        2 => Cell::Word(row.word, Tone::Warning),
+        3 => Cell::Text(row.text, Tone::Muted),
+        _ => Cell::Empty,
+    }
+}
+
+#[inline(never)]
+fn desk_ink(rd: &Rd<'_, lane::Paint>, state: &Desk, row: &Quote) -> RowInk {
+    let live = *rd.local(&state.link_live);
+    let level = if !live { Level::Stale } else { row.level };
+    RowInk {
+        level,
+        alert_until: None,
+    }
+}
+
+struct Styles {
+    fonts: Arc<FontLibrary>,
+    declared: DeclaredStyles,
+    figures: StyleId,
+    text: StyleId,
+}
+
+fn make_styles() -> Styles {
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let base = TextStyle::default().font_size(12.0).line_height(1.25);
+    let mut declared = DeclaredStyles::new();
+    let figures = declared.declare(&base.numeric().single_line());
+    let text = declared.declare(&base.single_line().overflow(TextOverflow::Ellipsis));
+    Styles {
+        fonts,
+        declared,
+        figures,
+        text,
+    }
+}
+
+fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let landed = {
+            let engine = phases.text_mut().expect("text engine");
+            engine.drain_numeric();
+            engine.numeric(figures).is_some()
+        };
+        if landed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "NumericFace table did not land");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn nodes_of<B: Body>(phases: &Phases) -> Vec<NodeId> {
+    let nodes = phases.nodes();
+    let mut found = Vec::new();
+    let mut stack = vec![phases.root()];
+    while let Some(node) = stack.pop() {
+        if phases.body::<B>(node).is_some() {
+            found.push(node);
+        }
+        if let Some(children) = nodes.children(node) {
+            let kids: Vec<NodeId> = children.iter().collect();
+            stack.extend(kids.into_iter().rev());
+        }
+    }
+    found
+}
+
+fn segment_quads(delta: &FrameDelta, node: NodeId) -> Vec<QuadRec> {
+    let Some(write) = delta
+        .segments()
+        .iter()
+        .find(|w| w.id.index() == node.index())
+    else {
+        return Vec::new();
+    };
+    delta
+        .runs_of(write)
+        .iter()
+        .filter_map(|run| delta.run_records::<QuadRec>(run))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+fn segment_glyphs(delta: &FrameDelta, node: NodeId) -> Vec<GlyphRec> {
+    let Some(write) = delta
+        .segments()
+        .iter()
+        .find(|w| w.id.index() == node.index())
+    else {
+        return Vec::new();
+    };
+    delta
+        .runs_of(write)
+        .iter()
+        .filter_map(|run| delta.run_records::<GlyphRec>(run))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+#[derive(PartialEq)]
+struct TableScreen {
+    source: Source<Desk, Quote>,
+    figures: StyleId,
+    text: StyleId,
+    cols: &'static [Col],
+    scrollbar: bool,
+}
+
+impl Component for TableScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.add(
+            Table::new(self.cols, self.source, desk_cell, desk_ink)
+                .words(&WORDS)
+                .styles(self.figures, self.text)
+                .scrollbar(self.scrollbar),
+        );
+    }
+}
+
+fn mount_desk(
+    total_keys: usize,
+    slots: u16,
+    row_h: f32,
+    initial: impl IntoIterator<Item = Slot>,
+    viewport: (u32, u32),
+    theme: &Theme,
+) -> (Phases, StateId<Desk>, StyleId, StyleId, FrameDelta) {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 512,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(viewport.0, viewport.1, 1.0);
+    let (themes, state) = {
+        let mut lease = unrooted.lease();
+        let themes = theme.install(&mut lease);
+        let st = lease.insert_state(|cx| Desk {
+            table: TableState::new(cx, slots, row_h),
+            rows: (0..total_keys as i64)
+                .map(|i| cx.local(Quote::new(1000 + i * 5, "ORD")))
+                .collect(),
+            link_live: cx.local(true),
+            parent_bump: cx.local(0),
+        });
+        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+            s.table.set_rows(marks, initial, total_keys as u32);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Desk::table(state), desk_row);
+    let mut phases = unrooted.root(themes.root(TableScreen {
+        source,
+        figures: styles.figures,
+        text: styles.text,
+        cols: &COLS,
+        scrollbar: true,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    (phases, state, styles.figures, styles.text, delta)
+}
+
+/// MT-12 test 1: a tick with 256 dirty keys (20% shown = 50 slots) runs 0
+/// B/M/P/Props and repaints strictly the shown slots whose row changed.
+#[test]
+fn tick_256_dirty_keys_repaints_only_shown_slots_with_zero_bmp() {
+    let (mut phases, state, _, _, mut delta) = mount_desk(
+        256,
+        50,
+        20.0,
+        (0..50_u32).map(|i| Slot::row(i * 5)),
+        (600, 1_100),
+        &kui_widgets::probe::THEME,
+    );
+
+    let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
+    let rows = nodes_of::<RowsBody<Desk, Quote>>(&phases)[0];
+
+    // Full 256-key tick: 50 shown keys dirty, 206 unshown keys dirty.
+    let before = phases.visits();
+    phases.lease().update(state, |s, marks| {
+        for (k, cell) in s.rows.iter_mut().enumerate() {
+            cell.edit_if(marks, |r| {
+                r.bid += 1 + (k as i64 & 1);
+                ((), true)
+            });
+        }
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(
+        (
+            v.lane(BUILD),
+            v.lane(MEASURE),
+            v.lane(PLACE),
+            v.lane(PROPS),
+            v.lane(PAINT)
+        ),
+        (0, 0, 0, 0, 50)
+    );
+    assert_eq!(delta.segments().len(), 50);
+    assert!(
+        !delta
+            .segments()
+            .iter()
+            .any(|s| s.id.index() == head.index() || s.id.index() == rows.index()),
+        "neither Head nor Rows may paint on a data tick"
+    );
+
+    // Partial tick: 13 shown keys + 100 unshown keys dirty -> exact 13 slot Paints.
+    let before = phases.visits();
+    phases.lease().update(state, |s, marks| {
+        for i in 0..13_usize {
+            s.rows[i * 5].edit(marks, |r| r.ask += 1);
+        }
+        for k in 100..200_usize {
+            if k % 5 != 0 {
+                s.rows[k].edit(marks, |r| r.ask += 1);
+            }
+        }
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(
+        (
+            v.lane(BUILD),
+            v.lane(MEASURE),
+            v.lane(PLACE),
+            v.lane(PROPS),
+            v.lane(PAINT)
+        ),
+        (0, 0, 0, 0, 13)
+    );
+}
+
+/// MT-12 test 2: editing a key no slot shows visits nothing and produces 0
+/// frames; an equal write (`edit_if` false) visits nothing and produces 0
+/// frames.
+#[test]
+fn out_of_view_key_and_equal_write_visit_nothing_and_produce_zero_frames() {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut st_holder: Option<StateId<Desk>> = None;
+    let mut harness = Harness::with_root(Env::PANEL, config, |cx| {
+        let lease = cx.lease();
+        let themes = kui_widgets::probe::THEME.install(lease);
+        let st = lease.insert_state(|cx| Desk {
+            table: TableState::new(cx, 16, 20.0),
+            rows: (0..64_i64)
+                .map(|i| cx.local(Quote::new(1000 + i * 5, "SYM")))
+                .collect(),
+            link_live: cx.local(true),
+            parent_bump: cx.local(0),
+        });
+        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+            s.table.set_rows(marks, (0..10_u32).map(Slot::row), 64);
+        });
+        let source = Source::new(Desk::table(st), desk_row);
+        st_holder = Some(st);
+        themes.root(TableScreen {
+            source,
+            figures: styles.figures,
+            text: styles.text,
+            cols: &COLS,
+            scrollbar: true,
+        })
+    });
+    let st = st_holder.expect("desk state inserted");
+    // Settle initial mount + NumericFace worker.
+    let _ = harness.steps(8);
+
+    // 1. Out-of-view key edit: 0 frames, 0 visits.
+    harness.edit(|lease| {
+        lease.update(st, |s, marks| {
+            for k in 10..64_usize {
+                s.rows[k].edit(marks, |r| r.bid += 25);
+            }
+        });
+    });
+    let out_step = harness.step();
+    assert_eq!(out_step.frames, 0, "unshown key edit must produce 0 frames");
+    assert_eq!(
+        out_step.visits.total(),
+        0,
+        "unshown key edit must visit nothing"
+    );
+
+    // 2. Equal write (`edit_if` returning false) on a shown key: 0 frames, 0 visits.
+    harness.edit(|lease| {
+        lease.update(st, |s, marks| {
+            s.rows[3].edit_if(marks, |_r| ((), false));
+        });
+    });
+    let eq_step = harness.step();
+    assert_eq!(eq_step.frames, 0, "equal edit_if must produce 0 frames");
+    assert_eq!(
+        eq_step.visits.total(),
+        0,
+        "equal edit_if must visit nothing"
+    );
+
+    // 3. Positive control: real change on shown key 3 -> 1 frame, 1 Paint.
+    harness.edit(|lease| {
+        lease.update(st, |s, marks| {
+            s.rows[3].edit_if(marks, |r| {
+                r.bid += 5;
+                ((), true)
+            });
+        });
+    });
+    let ctrl_step = harness.step();
+    assert_eq!(
+        ctrl_step.frames, 1,
+        "positive control: shown edit produces 1 frame"
+    );
+    assert_eq!(ctrl_step.visits.lane(PAINT), 1);
+    assert_eq!(
+        (
+            ctrl_step.visits.lane(BUILD),
+            ctrl_step.visits.lane(MEASURE),
+            ctrl_step.visits.lane(PLACE),
+            ctrl_step.visits.lane(PROPS),
+        ),
+        (0, 0, 0, 0)
+    );
+}
+
+/// MT-12 test 3: under both loose (including unbounded height) and tight
+/// constraints, an append repaints 1 slot, updates `ScrollPort` extent via
+/// Place, and never measures `Table` or `ScrollFrame`; a same-count re-centre
+/// runs 0 Measure and repaints only the changed slots.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_recentre_measures_zero()
+ {
+    #[derive(Clone, Copy, PartialEq)]
+    struct ConstraintBox {
+        constraints: Constraints,
+        source: Source<Desk, Quote>,
+        figures: StyleId,
+        text: StyleId,
+    }
+    struct ConstraintBoxBody {
+        measures: StdCell<u32>,
+    }
+    impl Body for ConstraintBoxBody {
+        fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let p = rd.widget::<ConstraintBox>();
+            let mut ui = Ui::new(cx.kids(), rd, p.look);
+            ui.add(
+                Table::new(&COLS, p.source, desk_cell, desk_ink)
+                    .words(&WORDS)
+                    .styles(p.figures, p.text),
+            );
+        }
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            self.measures.set(self.measures.get() + 1);
+            let p = rd.widget::<ConstraintBox>();
+            let child = cx.first_child().expect("table child");
+            let child_size = cx.measure(child, p.constraints);
+            cx.constraints().constrain(child_size)
+        }
+        fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+            if let Some(child) = cx.first_child() {
+                cx.place(child, 0.0, 0.0);
+            }
+        }
+    }
+    impl Widget for ConstraintBox {
+        type Body = ConstraintBoxBody;
+        fn spec(&self) -> MountSpec {
+            MountSpec::new(NodeKind::new(220))
+        }
+        fn make() -> ConstraintBoxBody {
+            ConstraintBoxBody {
+                measures: StdCell::new(0),
+            }
+        }
+    }
+
+    #[derive(PartialEq)]
+    struct BoxScreen(ConstraintBox);
+    impl Component for BoxScreen {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.add(self.0);
+        }
+    }
+
+    let cases = [
+        (
+            "tight",
+            Constraints::tight(Size::new(500.0, 220.0)),
+            220.0_f32,
+        ),
+        (
+            "loose-bounded",
+            Constraints {
+                min: Size::ZERO,
+                max: Size::new(500.0, 220.0),
+            },
+            220.0_f32,
+        ),
+        (
+            "loose-unbounded-height",
+            Constraints {
+                min: Size::ZERO,
+                max: Size::new(500.0, f32::INFINITY),
+            },
+            // head_h (20) + slots (16) * row_h (20) = 340, constant regardless of count!
+            340.0_f32,
+        ),
+    ];
+
+    for (label, c, expected_table_h) in cases {
+        let styles = make_styles();
+        let config = Config {
+            nodes: 256,
+            rows: 64,
+            text: Some(TextConfig::new(styles.fonts, styles.declared)),
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(600, 600, 1.0);
+        let (themes, state) = {
+            let mut lease = unrooted.lease();
+            let themes = kui_widgets::probe::THEME.install(&mut lease);
+            let st = lease.insert_state(|cx| Desk {
+                table: TableState::new(cx, 16, 20.0),
+                rows: (0..32_i64)
+                    .map(|i| cx.local(Quote::new(1000 + i * 5, "ROW")))
+                    .collect(),
+                link_live: cx.local(true),
+                parent_bump: cx.local(0),
+            });
+            lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+                s.table.set_rows(marks, (0..6_u32).map(Slot::row), 32);
+            });
+            (themes, st)
+        };
+        let source = Source::new(Desk::table(state), desk_row);
+        let mut phases = unrooted.root(themes.root(BoxScreen(ConstraintBox {
+            constraints: c,
+            source,
+            figures: styles.figures,
+            text: styles.text,
+        })));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+        phases.frame(true, &mut delta);
+        wait_for_numeric(&mut phases, styles.figures);
+        delta.reset();
+        phases.frame(false, &mut delta);
+
+        let wrapper = nodes_of::<ConstraintBoxBody>(&phases)[0];
+        let table_node = nodes_of::<TableBody<Desk, Quote>>(&phases)[0];
+        let head_node = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
+        let rows_node = nodes_of::<RowsBody<Desk, Quote>>(&phases)[0];
+        let slot_nodes = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
+        assert_eq!(slot_nodes.len(), 16);
+
+        // Table size is constant (independent of count = 6).
+        let rect_before = phases.rect(table_node).expect("table rect");
+        assert_eq!(
+            rect_before[3], expected_table_h,
+            "{label}: table height must equal {expected_table_h}, got {}",
+            rect_before[3]
+        );
+        let wrapper_measures_before = phases
+            .body::<ConstraintBoxBody>(wrapper)
+            .expect("wrapper")
+            .measures
+            .get();
+
+        // Append one row (count 6 -> 7).
+        let before = phases.visits();
+        phases.lease().update(state, |s, marks| {
+            s.table.set_rows(marks, (0..7_u32).map(Slot::row), 32);
+        });
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+
+        assert_eq!(v.lane(BUILD), 0, "{label}: append runs 0 Build");
+        let rect_after = phases.rect(table_node).expect("table rect after");
+        assert_eq!(
+            rect_after, rect_before,
+            "{label}: Table size must never change on append"
+        );
+        let wrapper_measures_after = phases
+            .body::<ConstraintBoxBody>(wrapper)
+            .expect("wrapper")
+            .measures
+            .get();
+        assert_eq!(
+            wrapper_measures_after, wrapper_measures_before,
+            "{label}: append must never climb to Table's parent"
+        );
+
+        // Resized nodes: strictly Rows and newly activated SlotRow[6] (NEVER Table, Head, ScrollFrame, or ScrollPort!).
+        let resized = phases.resized();
+        assert!(resized.contains(&rows_node), "{label}: Rows must resize");
+        assert!(
+            resized.contains(&slot_nodes[6]),
+            "{label}: newly appended slot 6 must be measured"
+        );
+        assert!(
+            !resized.contains(&table_node) && !resized.contains(&head_node),
+            "{label}: Table and Head must never resize on append: {resized:?}"
+        );
+        // Only Rows + 1 slot (slot 6) paint (plus ScrollBar if overflow changed); Head paints 0.
+        let painted_slots: Vec<NodeId> = delta
+            .segments()
+            .iter()
+            .filter_map(|w| {
+                slot_nodes
+                    .iter()
+                    .copied()
+                    .find(|n| n.index() == w.id.index())
+            })
+            .collect();
+        assert_eq!(
+            painted_slots,
+            vec![slot_nodes[6]],
+            "{label}: append must repaint strictly 1 slot (slot 6)"
+        );
+        assert!(
+            !delta
+                .segments()
+                .iter()
+                .any(|w| w.id.index() == head_node.index()),
+            "{label}: Head must not paint on append"
+        );
+        // Rows' new height is 7 * 20 = 140.
+        assert_eq!(phases.rect(rows_node).expect("rows rect")[3], 140.0);
+
+        // Same-count re-centre (count stays 7; 3 slots change): 0 Measure, 0 Place, 3 slot Paints.
+        let before = phases.visits();
+        phases.lease().update(state, |s, marks| {
+            let mut next = [
+                Slot::row(0),
+                Slot::row(1),
+                Slot::row(2),
+                Slot::row(3),
+                Slot::row(4),
+                Slot::row(5),
+                Slot::row(6),
+            ];
+            next[1] = Slot::row(20);
+            next[3] = Slot::row(21);
+            next[5] = Slot::row(22);
+            s.table.set_rows(marks, next, 32);
+        });
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+        assert_eq!(
+            (
+                v.lane(BUILD),
+                v.lane(MEASURE),
+                v.lane(PLACE),
+                v.lane(PROPS),
+                v.lane(PAINT)
+            ),
+            (0, 0, 0, 0, 3),
+            "{label}: same-count re-centre of 3 slots must run 0 B/M/P/Props and 3 Paints"
+        );
+    }
+}
+
+/// MT-12 test 4: slots past `count` paint nothing and take no pointer hits.
+#[test]
+fn slots_past_count_paint_nothing_and_take_no_hits() {
+    let (mut phases, state, _, _, mut delta) = mount_desk(
+        32,
+        12,
+        20.0,
+        (0..4_u32).map(Slot::row),
+        (500, 400),
+        &kui_widgets::probe::THEME,
+    );
+    let slots = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
+    assert_eq!(slots.len(), 12);
+
+    // Replay: only live slots 0..4 have painted segments; 4..12 have none.
+    delta.reset();
+    phases.replay(&mut delta);
+    for (idx, &node) in slots.iter().enumerate() {
+        let glyphs = segment_glyphs(&delta, node);
+        if idx < 4 {
+            assert!(!glyphs.is_empty(), "live slot {idx} must paint glyphs");
+        } else {
+            assert!(glyphs.is_empty(), "inactive slot {idx} must paint nothing");
+            let r = phases.rect(node).unwrap_or([0.0; 4]);
+            assert_eq!(
+                (r[2], r[3]),
+                (0.0, 0.0),
+                "inactive slot {idx} must be unmeasured"
+            );
+        }
+    }
+
+    // Hit testing: row 2 (y = head 20 + 2.5 * 20 = 70) hits slot 2;
+    // y = head 20 + 5.5 * 20 = 130 (past count=4) hits NO SlotRow!
+    assert_eq!(
+        phases.hit(Point::new(40.0, 70.0)),
+        Some(slots[2]),
+        "positive control: live slot 2 takes hits"
+    );
+    let hit_past = phases.hit(Point::new(40.0, 130.0));
+    assert!(
+        !hit_past.is_some_and(|n| slots.contains(&n)),
+        "slot past count must take no hits, got {hit_past:?}"
+    );
+
+    // Shrink count 4 -> 2: slots 2 and 3 immediately stop painting and taking hits.
+    phases.lease().update(state, |s, marks| {
+        s.table.set_rows(marks, (0..2_u32).map(Slot::row), 32);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    phases.replay(&mut delta);
+    for (idx, &node) in slots.iter().enumerate().skip(2) {
+        assert!(
+            segment_glyphs(&delta, node).is_empty(),
+            "shrunk slot {idx} must paint nothing"
+        );
+    }
+    let hit_shrunk = phases.hit(Point::new(40.0, 70.0));
+    assert!(
+        !hit_shrunk.is_some_and(|n| slots.contains(&n)),
+        "shrunk slot 2 must take no hits, got {hit_shrunk:?}"
+    );
+}
+
+/// MT-12 test 5: a figure wider than its track draws the overflow mark (`####`
+/// in `Warning` ink), never `"…"` (byte-exact records); a `Cell::Text` wider
+/// than its track ellipsizes.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn figure_overflow_draws_mark_never_ellipsis_and_text_ellipsizes() {
+    static NARROW_COLS: [Col; 2] = [
+        Col {
+            id: 0,
+            title: "PX",
+            chars: 4,
+            align: Align::Max,
+            priority: 0,
+        },
+        Col {
+            id: 3,
+            title: "NOTE",
+            chars: 5,
+            align: Align::Min,
+            priority: 1,
+        },
+    ];
+
+    let styles = make_styles();
+    let config = Config {
+        nodes: 128,
+        rows: 32,
+        text: Some(TextConfig::new(
+            Arc::clone(&styles.fonts),
+            styles.declared.clone(),
+        )),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 200, 1.0);
+    let (themes, state) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Desk {
+            table: TableState::new(cx, 2, 20.0),
+            rows: Box::new([
+                // 123456.78 is 9 chars > 4 -> must draw "####" in Warning ink!
+                // Text "LONG_ORDER_DESCRIPTION" > 5 chars -> must ellipsize!
+                cx.local(Quote::new(12_345_678, "LONG_ORDER_DESCRIPTION")),
+                // Control row: 1.23 fits 4 chars; short text "OK" does not ellipsize.
+                cx.local(Quote::new(123, "OK")),
+            ]),
+            link_live: cx.local(true),
+            parent_bump: cx.local(0),
+        });
+        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+            s.table.set_rows(marks, [Slot::row(0), Slot::row(1)], 2);
+        });
+        (themes, st)
+    };
+    let look = themes.look();
+    let source = Source::new(Desk::table(state), desk_row);
+    let mut phases = unrooted.root(themes.root(TableScreen {
+        source,
+        figures: styles.figures,
+        text: styles.text,
+        cols: &NARROW_COLS,
+        scrollbar: false,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    phases.replay(&mut delta);
+
+    let slots = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
+    let overflow_glyphs = segment_glyphs(&delta, slots[0]);
+    let fitting_glyphs = segment_glyphs(&delta, slots[1]);
+
+    // Filter glyphs belonging to column 0 (Warning ink for overflow mark vs Text ink for 1.23).
+    let warn_paint = look.paint(Token::Warning).word();
+    let muted_paint = look.paint(Token::Muted).word();
+    let warn_glyphs: Vec<GlyphRec> = overflow_glyphs
+        .iter()
+        .copied()
+        .filter(|g| g.color() == warn_paint)
+        .collect();
+    assert_eq!(
+        warn_glyphs.len(),
+        4,
+        "overflowing 4-char numeric track must draw 4 '#' glyphs in Warning ink"
+    );
+
+    // Build expected byte-exact `####` glyph ids from a standalone Label with Warning ink.
+    let mut exp_unrooted = Phases::unrooted(
+        Config {
+            nodes: 32,
+            rows: 16,
+            text: Some(TextConfig::new(
+                Arc::clone(&styles.fonts),
+                styles.declared.clone(),
+            )),
+            ..Config::default()
+        },
+        || {},
+        |_| {},
+    );
+    exp_unrooted.set_viewport(400, 200, 1.0);
+    let exp_themes = kui_widgets::probe::THEME.install(&mut exp_unrooted.lease());
+    #[derive(PartialEq)]
+    struct MarkRef(StyleId, StyleId);
+    impl Component for MarkRef {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().show(|ui| {
+                ui.add(Label::text("####", self.0).ink(Token::Warning));
+                ui.add(Label::text("LONG_ORDER_DESCRIPTION", self.1).ink(Token::Muted));
+            });
+        }
+    }
+    let mut exp_phases = exp_unrooted.root(exp_themes.root(MarkRef(styles.figures, styles.text)));
+    let mut exp_delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    exp_phases.frame(true, &mut exp_delta);
+    let label_nodes = nodes_of::<LabelBody>(&exp_phases);
+    let expected_mark = segment_glyphs(&exp_delta, label_nodes[0]);
+    let expected_full_text = segment_glyphs(&exp_delta, label_nodes[1]);
+
+    // Exact glyph keys (resolved from per-window slot assignments), paint word,
+    // and relative positions of `####` match byte-for-byte.
+    let resolve = |d: &FrameDelta, gs: &[GlyphRec]| -> Vec<([u32; 4], Paint32, i32)> {
+        let x0 = gs[0].origin[0];
+        gs.iter()
+            .map(|g| {
+                let key = d
+                    .slot_assignments()
+                    .iter()
+                    .find(|a| a.slot == g.slot)
+                    .expect("glyph slot assignment present on replay")
+                    .key
+                    .words();
+                (key, g.color(), ((g.origin[0] - x0) * 16.0).round() as i32)
+            })
+            .collect()
+    };
+    assert_eq!(
+        resolve(&delta, &warn_glyphs),
+        resolve(&exp_delta, &expected_mark),
+        "overflowing figure must emit exact #### records, never ellipsis"
+    );
+    assert!(
+        fitting_glyphs.iter().all(|g| g.color() != warn_paint),
+        "positive control: fitting figure 1.23 emits no Warning overflow mark"
+    );
+
+    // Cell::Text in column 3 must ellipsize: fewer glyphs than full unbounded text.
+    let note_glyphs: Vec<GlyphRec> = overflow_glyphs
+        .iter()
+        .copied()
+        .filter(|g| g.color() == muted_paint)
+        .collect();
+    assert!(
+        !note_glyphs.is_empty() && note_glyphs.len() < expected_full_text.len(),
+        "long Cell::Text must ellipsize ({} glyphs vs {} full)",
+        note_glyphs.len(),
+        expected_full_text.len()
+    );
+}
+
+/// MT-12 test 6: the header never paints on ticks, and paints `TableHead`'s
+/// shadow strictly once per crossing of scroll offset 0.
+#[test]
+fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
+    let (mut phases, state, _, _, mut delta) = mount_desk(
+        64,
+        40,
+        20.0,
+        (0..40_u32).map(Slot::row),
+        (500, 200), // viewport 200: head 20 + scroll viewport 180 < content 800
+        &kui_widgets::probe::THEME,
+    );
+    let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
+
+    // At offset 0: Head draws only its flat HeadBg quad (1 quad, no TableHead shadow).
+    delta.reset();
+    phases.replay(&mut delta);
+    assert_eq!(segment_quads(&delta, head).len(), 1);
+
+    // Tick 10 rows: Head does not paint.
+    phases.lease().update(state, |s, marks| {
+        for i in 0..10_usize {
+            s.rows[i].edit(marks, |r| r.bid += 5);
+        }
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert!(
+        !delta
+            .segments()
+            .iter()
+            .any(|w| w.id.index() == head.index()),
+        "Head must not paint on a data tick"
+    );
+
+    let wheel = |phases: &mut Phases, dy: f32, delta: &mut FrameDelta| -> (u64, bool) {
+        let before = phases.visits();
+        let now = Instant::now();
+        let mut pending = Pending::new();
+        pending.push(Input::Move {
+            at: Point::new(100.0, 100.0),
+            stamp: Stamp::at(now),
+        });
+        pending.push(Input::Wheel {
+            delta: Point::new(0.0, dy),
+            phase: WheelPhase::None,
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        delta.reset();
+        phases.frame(false, delta);
+        let v = phases.visits().since(before);
+        let head_painted = delta
+            .segments()
+            .iter()
+            .any(|w| w.id.index() == head.index());
+        (v.lane(PAINT), head_painted)
+    };
+
+    // Scroll down leaving 0 (0 -> 40): Head paints ONCE to show TableHead shadow (2 quads).
+    let (paints, head_painted) = wheel(&mut phases, -40.0, &mut delta);
+    assert_eq!((paints, head_painted), (1, true));
+    delta.reset();
+    phases.replay(&mut delta);
+    assert_eq!(
+        segment_quads(&delta, head).len(),
+        2,
+        "scrolled Head must draw HeadBg + TableHead shadow"
+    );
+
+    // Scroll further down (40 -> 80 -> 120): 0 Paint on Head and 0 Paint overall!
+    for _ in 0..2 {
+        let (paints, head_painted) = wheel(&mut phases, -40.0, &mut delta);
+        assert_eq!((paints, head_painted), (0, false));
+    }
+
+    // Scroll back to 0 (120 -> 0): Head paints ONCE and drops TableHead shadow (1 quad).
+    let (paints, head_painted) = wheel(&mut phases, 200.0, &mut delta);
+    assert_eq!((paints, head_painted), (1, true));
+    delta.reset();
+    phases.replay(&mut delta);
+    assert_eq!(
+        segment_quads(&delta, head).len(),
+        1,
+        "at-start Head must drop TableHead shadow"
+    );
+}
+
+/// MT-12 test 6b: all states MT-12 draws (plain, alt, muted, stale, blank,
+/// head at-start & scrolled) under two distinct probe feels draw exact probe
+/// records, and `cell` is never called for `Level::Blank` while `slot.head` is
+/// kept.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn all_mt12_states_match_both_probe_feels_byte_exact() {
+    static MARK_LAYOUT_A: Layout = Layout {
+        insets: kui_core::layout::EdgeInsets::ZERO,
+        min: Size::new(3.0, 3.0),
+    };
+    static MARK_LAYOUT_B: Layout = Layout {
+        insets: kui_core::layout::EdgeInsets::ZERO,
+        min: Size::new(5.0, 5.0),
+    };
+    static MARK_WARN_A: Recipe = Recipe::uniform(
+        CornerRadii::ZERO,
+        0.0,
+        StateLook {
+            border: Token::Clear,
+            ink: Token::Text,
+            layers: &[Layer::Face(Fill::Flat(Token::Warning))],
+        },
+        &MARK_LAYOUT_A,
+    );
+    static MARK_WARN_B: Recipe = Recipe::uniform(
+        CornerRadii::ZERO,
+        1.0,
+        StateLook {
+            border: Token::Danger,
+            ink: Token::Text,
+            layers: &[Layer::Face(Fill::Flat(Token::Accent))],
+        },
+        &MARK_LAYOUT_B,
+    );
+    static HEAD_A: Recipe =
+        Recipe::flat(&[Layer::Face(Fill::Flat(Token::HeadShadow))], Token::Text);
+    static HEAD_B: Recipe = Recipe::flat(&[Layer::Face(Fill::Flat(Token::PinShadow))], Token::Text);
+
+    static FEEL_A: Feel = kui_widgets::probe::FEEL
+        .derive("table-probe-a")
+        .part(Part::RowMark, &MARK_WARN_A)
+        .part(Part::TableHead, &HEAD_A);
+    static FEEL_B: Feel = kui_widgets::probe::FEEL
+        .derive("table-probe-b")
+        .part(Part::RowMark, &MARK_WARN_B)
+        .part(Part::TableHead, &HEAD_B);
+
+    const SCHEME_A: Scheme = kui_widgets::probe::SCHEME;
+    const SCHEME_B: Scheme = {
+        let mut chrome = [Srgb::hex(0x20_24_2c); CHROME_TOKENS];
+        let mut i = 0;
+        while i < CHROME_TOKENS {
+            chrome[i] = if ALL_TOKENS[i].is_opaque() {
+                Srgb::hex(0x18_1c_24)
+            } else {
+                Srgb::rgba(200, 120, 80, 0.25)
+            };
+            i += 1;
+        }
+        Scheme::new("table-probe-b", true, chrome)
+            .with(Token::RowBg, Srgb::hex(0x11_22_33))
+            .with(Token::RowAlt, Srgb::hex(0x22_33_44))
+            .with(Token::StickyBg, Srgb::hex(0x33_44_55))
+            .with(Token::Text, Srgb::hex(0xee_ee_ee))
+            .with(Token::Muted, Srgb::hex(0xaa_bb_cc))
+            .with(Token::MutedDim, Srgb::hex(0x77_88_99))
+            .with(Token::Warning, Srgb::hex(0xff_aa_00))
+    };
+
+    static BLANK_CELL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline(never)]
+    fn counting_cell(row: &Quote, col: u8) -> Cell {
+        if row.level == Level::Blank {
+            BLANK_CELL_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        desk_cell(row, col)
+    }
+
+    #[derive(PartialEq)]
+    struct ProbeScreen {
+        source: Source<Desk, Quote>,
+        figures: StyleId,
+        text: StyleId,
+    }
+    impl Component for ProbeScreen {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.add(
+                Table::new(&COLS, self.source, counting_cell, desk_ink)
+                    .words(&WORDS)
+                    .styles(self.figures, self.text),
+            );
+        }
+    }
+
+    let quad_fields = |q: &QuadRec| {
+        (
+            q.rect.map(f32::to_bits),
+            q.radii,
+            q.fill(),
+            q.border(),
+            q.border_bits,
+            q.aux,
+            q.flags(),
+        )
+    };
+
+    let expected_recipe_quads =
+        |theme: Theme, part: Part, finish: Finish, rect: [f32; 4]| -> Vec<QuadRec> {
+            #[derive(Clone, Copy, PartialEq)]
+            struct Swatch(Part, Finish, [f32; 4]);
+            struct SwatchBody;
+            impl Body for SwatchBody {
+                fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+                    let s = rd.widget::<Swatch>();
+                    let recipe = s.look.recipe(rd, s.0, s.1);
+                    let _ = paint_part(cx, s.look, PartDraw::new(recipe, WidgetState::Idle, s.2));
+                }
+            }
+            impl Widget for Swatch {
+                type Body = SwatchBody;
+                fn spec(&self) -> MountSpec {
+                    MountSpec {
+                        reserve: kui_core::node::RecordReserve::NONE
+                            .records(kui_records::KindId::Quad, self.0.cap()),
+                        ..MountSpec::new(NodeKind::new(221)).segment(SegmentSpec {
+                            overlay: false,
+                            root: false,
+                        })
+                    }
+                }
+                fn make() -> SwatchBody {
+                    SwatchBody
+                }
+            }
+            #[derive(PartialEq)]
+            struct One(Swatch);
+            impl Component for One {
+                fn view(&self, ui: &mut Ui<'_>) {
+                    ui.add(self.0);
+                }
+            }
+            let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+            unrooted.set_viewport(600, 300, 1.0);
+            let themes = theme.install(&mut unrooted.lease());
+            let mut phases = unrooted.root(themes.root(One(Swatch(part, finish, rect))));
+            let mut delta = FrameDelta::new();
+            phases.frame(true, &mut delta);
+            let sw = nodes_of::<SwatchBody>(&phases)[0];
+            segment_quads(&delta, sw)
+        };
+
+    let run_probe = |theme: Theme| -> (Vec<QuadRec>, Vec<QuadRec>) {
+        BLANK_CELL_CALLS.store(0, Ordering::Relaxed);
+        let styles = make_styles();
+        let config = Config {
+            nodes: 256,
+            rows: 64,
+            text: Some(TextConfig::new(styles.fonts, styles.declared)),
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(500, 90, 1.0); // head 20 + vp 70 < 5 rows * 20 = 100 (scrollable!)
+        let (themes, state) = {
+            let mut lease = unrooted.lease();
+            let themes = theme.install(&mut lease);
+            let st = lease.insert_state(|cx| {
+                let mut r0 = Quote::new(1000, "PLAIN");
+                r0.level = Level::Live;
+                let mut r1 = Quote::new(1100, "ALT");
+                r1.level = Level::Live;
+                let mut r2 = Quote::new(1200, "MUTED");
+                r2.level = Level::Muted;
+                let mut r3 = Quote::new(1300, "STALE");
+                r3.level = Level::Stale;
+                let mut r4 = Quote::new(1400, "BLANK");
+                r4.level = Level::Blank;
+                Desk {
+                    table: TableState::new(cx, 5, 20.0),
+                    rows: Box::new([
+                        cx.local(r0),
+                        cx.local(r1),
+                        cx.local(r2),
+                        cx.local(r3),
+                        cx.local(r4),
+                    ]),
+                    link_live: cx.local(true),
+                    parent_bump: cx.local(0),
+                }
+            });
+            lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+                s.table.set_rows(
+                    marks,
+                    [
+                        Slot::row(0),
+                        Slot::row(1),
+                        Slot::row(2),
+                        Slot::row(3),
+                        // Blank row with structural head cell kept in column 0.
+                        Slot::row_with_head(4, Cell::Num(Num::uint(595), Tone::Accent)),
+                    ],
+                    5,
+                );
+            });
+            (themes, st)
+        };
+        let look = themes.look();
+        let source = Source::new(Desk::table(state), desk_row);
+        let mut phases = unrooted.root(themes.root(ProbeScreen {
+            source,
+            figures: styles.figures,
+            text: styles.text,
+        }));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+        phases.frame(true, &mut delta);
+        wait_for_numeric(&mut phases, styles.figures);
+        delta.reset();
+        phases.frame(false, &mut delta);
+
+        // Blank row must NEVER invoke `cell`.
+        assert_eq!(
+            BLANK_CELL_CALLS.load(Ordering::Relaxed),
+            0,
+            "Level::Blank must never call CellFn"
+        );
+
+        delta.reset();
+        phases.replay(&mut delta);
+        let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
+        let rows = nodes_of::<RowsBody<Desk, Quote>>(&phases)[0];
+        let slots = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
+
+        // Plain/alt flat row fills from Rows.
+        let rows_quads = segment_quads(&delta, rows);
+        assert_eq!(rows_quads.len(), 5);
+        assert_eq!(rows_quads[0].fill_paint(), Some(look.paint(Token::RowBg)));
+        assert_eq!(rows_quads[1].fill_paint(), Some(look.paint(Token::RowAlt)));
+        assert_eq!(rows_quads[2].fill_paint(), Some(look.paint(Token::RowBg)));
+
+        // Plain, alt, muted, stale, blank slot paints.
+        assert!(
+            segment_quads(&delta, slots[0]).is_empty(),
+            "plain draws 0 quads"
+        );
+        assert!(
+            segment_quads(&delta, slots[1]).is_empty(),
+            "alt draws 0 quads"
+        );
+        assert!(
+            segment_quads(&delta, slots[2]).is_empty(),
+            "muted draws 0 quads"
+        );
+        assert!(
+            segment_quads(&delta, slots[4]).is_empty(),
+            "blank draws 0 quads"
+        );
+
+        let muted_glyphs = segment_glyphs(&delta, slots[2]);
+        assert!(
+            !muted_glyphs.is_empty()
+                && muted_glyphs
+                    .iter()
+                    .all(|g| g.color() == look.paint(Token::Muted).word()),
+            "muted row glyphs must all use Token::Muted"
+        );
+        let stale_glyphs = segment_glyphs(&delta, slots[3]);
+        assert!(
+            !stale_glyphs.is_empty()
+                && stale_glyphs
+                    .iter()
+                    .all(|g| g.color() == look.paint(Token::MutedDim).word()),
+            "stale row glyphs must all use Token::MutedDim"
+        );
+        let blank_glyphs = segment_glyphs(&delta, slots[4]);
+        let has_accent_head = blank_glyphs
+            .iter()
+            .any(|g| g.color() == look.paint(Token::Accent).word());
+        let has_dim_dashes = blank_glyphs
+            .iter()
+            .filter(|g| g.color() == look.paint(Token::MutedDim).word())
+            .count()
+            >= 3;
+        assert!(
+            has_accent_head && has_dim_dashes,
+            "blank row must keep Accent head cell and draw MutedDim dashes for row columns"
+        );
+
+        // Stale row's RowMark(Finish::Warning) quad matches probe recipe byte-exact!
+        let stale_quads = segment_quads(&delta, slots[3]);
+        assert_eq!(stale_quads.len(), 1);
+        let stale_y = phases.rect(slots[3]).expect("slot 3 rect")[1];
+        let mark_w = theme
+            .feel()
+            .recipe(Part::RowMark, Finish::Warning)
+            .layout
+            .min
+            .width;
+        let want_stale = expected_recipe_quads(
+            theme,
+            Part::RowMark,
+            Finish::Warning,
+            [0.0, stale_y, mark_w, stale_y + 20.0],
+        );
+        assert_eq!(
+            stale_quads.iter().map(quad_fields).collect::<Vec<_>>(),
+            want_stale.iter().map(quad_fields).collect::<Vec<_>>(),
+            "stale RowMark must match probe recipe exact"
+        );
+
+        // Head at offset 0: flat StickyBg only.
+        let head_start_quads = segment_quads(&delta, head);
+        assert_eq!(head_start_quads.len(), 1);
+        assert_eq!(
+            head_start_quads[0].fill_paint(),
+            Some(look.paint(Token::StickyBg))
+        );
+
+        // Scroll down by 20 pt: Head draws flat StickyBg + TableHead recipe byte-exact!
+        let now = Instant::now();
+        let mut pending = Pending::new();
+        pending.push(Input::Move {
+            at: Point::new(100.0, 50.0),
+            stamp: Stamp::at(now),
+        });
+        pending.push(Input::Wheel {
+            delta: Point::new(0.0, -20.0),
+            phase: WheelPhase::None,
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        delta.reset();
+        phases.replay(&mut delta);
+        let head_scrolled_quads = segment_quads(&delta, head);
+        assert_eq!(head_scrolled_quads.len(), 2);
+        let want_head = expected_recipe_quads(
+            theme,
+            Part::TableHead,
+            Finish::Neutral,
+            [0.0, 0.0, 500.0, 20.0],
+        );
+        assert_eq!(
+            head_scrolled_quads[1..]
+                .iter()
+                .map(quad_fields)
+                .collect::<Vec<_>>(),
+            want_head.iter().map(quad_fields).collect::<Vec<_>>(),
+            "scrolled TableHead must match probe recipe exact"
+        );
+
+        (stale_quads, head_scrolled_quads)
+    };
+
+    let (stale_a, head_scrolled_a) =
+        run_probe(Theme::new(SCHEME_A, kui_widgets::probe::PALETTE, &FEEL_A));
+    let (stale_b, head_scrolled_b) =
+        run_probe(Theme::new(SCHEME_B, kui_widgets::probe::PALETTE, &FEEL_B));
+
+    // Positive control: probe_a and probe_b must genuinely differ in RowMark width/paint
+    // and in TableHead shadow paint (so any hardcoded literal fails).
+    assert_ne!(
+        stale_a[0].rect[2], stale_b[0].rect[2],
+        "probe_a vs probe_b RowMark width must differ"
+    );
+    assert_ne!(
+        stale_a[0].fill(),
+        stale_b[0].fill(),
+        "probe_a vs probe_b RowMark fill must differ"
+    );
+    assert_ne!(
+        head_scrolled_a[1].fill(),
+        head_scrolled_b[1].fill(),
+        "probe_a vs probe_b TableHead shadow fill must differ"
+    );
+}
+
+/// MT-12 test 7: a link-state flip repaints each live slot once (0 B/M/P/Props,
+/// 0 on Head, 0 on Rows, 0 on inactive slots).
+#[test]
+fn link_state_flip_repaints_each_live_slot_once() {
+    let (mut phases, state, _, _, mut delta) = mount_desk(
+        32,
+        16,
+        20.0,
+        (0..10_u32).map(Slot::row),
+        (500, 400),
+        &kui_widgets::probe::THEME,
+    );
+    let slots = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
+    let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
+    let rows = nodes_of::<RowsBody<Desk, Quote>>(&phases)[0];
+
+    let before = phases.visits();
+    phases.lease().update(state, |s, marks| {
+        s.link_live.set(marks, false);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(
+        (
+            v.lane(BUILD),
+            v.lane(MEASURE),
+            v.lane(PLACE),
+            v.lane(PROPS),
+            v.lane(PAINT)
+        ),
+        (0, 0, 0, 0, 10)
+    );
+    assert_eq!(delta.segments().len(), 10);
+    assert!(
+        !delta
+            .segments()
+            .iter()
+            .any(|w| w.id.index() == head.index() || w.id.index() == rows.index())
+    );
+    for (idx, &node) in slots.iter().enumerate() {
+        let level = phases
+            .body::<SlotRowBody<Desk, Quote>>(node)
+            .expect("slot body")
+            .last_level();
+        if idx < 10 {
+            assert_eq!(level, Level::Stale, "live slot {idx} must turn Stale");
+        } else {
+            assert_eq!(level, Level::Live, "inactive slot {idx} was never painted");
+        }
+    }
+}
+
+/// MT-12 test 8: selection lives in `TableState`, so writing to a row for the
+/// selected key preserves both cursor and slot look; reordering moves the look
+/// to the key's new slot.
+#[test]
+fn selection_survives_row_write_and_reorder() {
+    let (mut phases, state, _, _, mut delta) = mount_desk(
+        16,
+        8,
+        20.0,
+        (0..8_u32).map(Slot::row),
+        (500, 300),
+        &kui_widgets::probe::THEME,
+    );
+    let source = Source::new(Desk::table(state), desk_row);
+
+    // Select key 5 (currently at slot 5).
+    assert_eq!(
+        source.select(&mut phases.lease(), Some(5), 0),
+        Shown::Yes(5)
+    );
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    // Overwrite key 5's row completely.
+    phases.lease().update(state, |s, marks| {
+        s.rows[5].set(marks, Quote::new(9_999, "UPDATED"));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    {
+        let lease = phases.lease();
+        let st = &lease.state(state).expect("desk").table;
+        assert_eq!(
+            st.cursor(&lease),
+            Cursor {
+                key: Some(5),
+                band: 0
+            }
+        );
+        assert_eq!(st.slot_of(&lease, 5), Some(5));
+        assert_eq!(
+            st.look_of(&lease, 5).and_then(Look::selected_band),
+            Some(0),
+            "selection look must survive row write"
+        );
+    }
+
+    // Reorder: move key 5 from slot 5 to slot 1.
+    phases.lease().update(state, |s, marks| {
+        let mut order = [0_u32, 1, 2, 3, 4, 5, 6, 7];
+        order.swap(1, 5);
+        s.table
+            .set_rows(marks, order.into_iter().map(Slot::row), 16);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    {
+        let lease = phases.lease();
+        let st = &lease.state(state).expect("desk").table;
+        assert_eq!(
+            st.cursor(&lease),
+            Cursor {
+                key: Some(5),
+                band: 0
+            }
+        );
+        assert_eq!(st.slot_of(&lease, 5), Some(1));
+        assert_eq!(st.look_of(&lease, 5).and_then(Look::selected_band), None);
+        assert_eq!(st.look_of(&lease, 1).and_then(Look::selected_band), Some(0));
+    }
+}
+
+/// MT-12 test 10: `Source::at(k)` compares equal for equal `k` and differs for
+/// unequal `k`, and a `Label::of(source.at(k)).fixed_chars(8)` repaints only on
+/// `k`'s tick with 0 B/M/P.
+#[test]
+fn source_at_equality_and_fixed_chars_label_repaints_only_on_own_key() {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(600, 300, 1.0);
+    let (themes, state) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Desk {
+            table: TableState::new(cx, 6, 20.0),
+            rows: (0..10_i64)
+                .map(|i| cx.local(Quote::new(1000 + i * 5, "SYM")))
+                .collect(),
+            link_live: cx.local(true),
+            parent_bump: cx.local(0),
+        });
+        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 10);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Desk::table(state), desk_row);
+    assert_eq!(source.at(3), source.at(3));
+    assert_ne!(source.at(3), source.at(4));
+
+    #[derive(PartialEq)]
+    struct TicketBesideTable {
+        source: Source<Desk, Quote>,
+        figures: StyleId,
+        text: StyleId,
+    }
+    impl Component for TicketBesideTable {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.column().show(|ui| {
+                ui.add(Label::of(self.source.at(3), self.figures).fixed_chars(8));
+                ui.sized(SizedBox::fixed(Size::new(500.0, 200.0)))
+                    .show(|ui| {
+                        ui.add(
+                            Table::new(&COLS, self.source, desk_cell, desk_ink)
+                                .words(&WORDS)
+                                .styles(self.figures, self.text),
+                        );
+                    });
+            });
+        }
+    }
+
+    let mut phases = unrooted.root(themes.root(TicketBesideTable {
+        source,
+        figures: styles.figures,
+        text: styles.text,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let label = nodes_of::<LabelBody<kui_core::phase::LensAt<Desk, Local<Quote>>>>(&phases)[0];
+
+    // Tick key 4 (not key 3): table slot 4 paints, ticket label does NOT paint.
+    let before = phases.visits();
+    phases.lease().update(state, |s, marks| {
+        s.rows[4].edit(marks, |r| r.bid += 5);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(
+        (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)),
+        (0, 0, 0, 1)
+    );
+    assert!(
+        !delta
+            .segments()
+            .iter()
+            .any(|w| w.id.index() == label.index()),
+        "label over source.at(3) must not paint on key 4 tick"
+    );
+
+    // Tick key 3: both table slot 3 and fixed_chars label paint with 0 B/M/P!
+    let before = phases.visits();
+    phases.lease().update(state, |s, marks| {
+        s.rows[3].edit(marks, |r| r.bid += 5);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(
+        (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)),
+        (0, 0, 0, 2)
+    );
+    assert!(
+        delta
+            .segments()
+            .iter()
+            .any(|w| w.id.index() == label.index()),
+        "label over source.at(3) must paint on key 3 tick"
+    );
+}
+
+/// MT-12 test 11: rebuilding the parent with an equal `Source` skips `Table`
+/// whole and rebinds nothing.
+#[test]
+fn rebuilding_parent_with_equal_source_rebinds_nothing() {
+    #[derive(PartialEq)]
+    struct ParentWithTable {
+        state: StateId<Desk>,
+        figures: StyleId,
+        text: StyleId,
+    }
+    impl Component for ParentWithTable {
+        fn view(&self, ui: &mut Ui<'_>) {
+            let _bump = *ui.read(&ui.state(self.state).parent_bump);
+            let source = Source::new(Desk::table(self.state), desk_row);
+            ui.add(
+                Table::new(&COLS, source, desk_cell, desk_ink)
+                    .words(&WORDS)
+                    .styles(self.figures, self.text),
+            );
+        }
+    }
+
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(500, 300, 1.0);
+    let (themes, state) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Desk {
+            table: TableState::new(cx, 6, 20.0),
+            rows: (0..8_i64)
+                .map(|i| cx.local(Quote::new(1000 + i * 5, "SYM")))
+                .collect(),
+            link_live: cx.local(true),
+            parent_bump: cx.local(0),
+        });
+        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 8);
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(ParentWithTable {
+        state,
+        figures: styles.figures,
+        text: styles.text,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let before = phases.visits();
+    phases.lease().update(state, |s, marks| {
+        s.parent_bump.edit(marks, |n| *n += 1);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    // Only the parent component runs Build (1); Table compares equal and skips!
+    assert_eq!(v.lane(BUILD), 1, "only parent runs Build, never Table/Rows");
+    assert_eq!(
+        (v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT), v.lane(PROPS)),
+        (0, 0, 0, 0)
+    );
+    assert!(v.skips() >= 1, "equal Table props must be skipped");
+}
+
+/// MT-12 test 13: a nested `ScrollState` addressed through `ScrollAt` scrolls
+/// by wheel and flips `at_start` only when the clamped offset crosses 0.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn nested_scroll_state_scrolls_by_wheel_and_tracks_at_start() {
+    kui_core::state! {
+        struct NestedApp {
+            scroll: ScrollState,
+            content_h: Local<f32>,
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct TallContent(StateId<NestedApp>);
+    struct TallContentBody;
+    impl Body for TallContentBody {
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let p = rd.widget::<TallContent>();
+            let h = *rd.local(&rd.state(p.0).content_h);
+            cx.constraints().constrain(Size::new(200.0, h))
+        }
+    }
+    impl Widget for TallContent {
+        type Body = TallContentBody;
+        fn spec(&self) -> MountSpec {
+            MountSpec::new(NodeKind::new(222))
+        }
+        fn make() -> TallContentBody {
+            TallContentBody
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct StartWatcher(kui_core::phase::Lens<NestedApp, ScrollState>);
+    struct StartWatcherBody {
+        paints: u32,
+        last_at_start: bool,
+    }
+    impl Body for StartWatcherBody {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(200.0, 20.0))
+        }
+        fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+            let w = rd.widget::<StartWatcher>();
+            self.last_at_start = *rd.local(&rd.field(w.0).at_start()[1]);
+            self.paints += 1;
+        }
+    }
+    impl Widget for StartWatcher {
+        type Body = StartWatcherBody;
+        fn spec(&self) -> MountSpec {
+            MountSpec::new(NodeKind::new(223)).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+        fn make() -> StartWatcherBody {
+            StartWatcherBody {
+                paints: 0,
+                last_at_start: true,
+            }
+        }
+    }
+
+    #[derive(PartialEq)]
+    struct NestedScreen(StateId<NestedApp>);
+    impl Component for NestedScreen {
+        fn view(&self, ui: &mut Ui<'_>) {
+            let lens = NestedApp::scroll(self.0);
+            ui.column().show(|ui| {
+                ui.add(StartWatcher(lens));
+                ui.sized(SizedBox::fixed(Size::new(200.0, 100.0)))
+                    .show(|ui| {
+                        ui.scroll(lens).vertical().show(|ui| {
+                            ui.add(TallContent(self.0));
+                        });
+                    });
+            });
+        }
+    }
+
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(200, 120, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| NestedApp {
+            scroll: ScrollState::new(cx),
+            content_h: cx.local(400.0),
+        });
+        (themes, st)
+    };
+    let lens = NestedApp::scroll(st);
+    let mut phases = unrooted.root(themes.root(NestedScreen(st)));
+    let mut delta = FrameDelta::new();
+    phases.frame(true, &mut delta);
+
+    // Mount check: specialized ScrollFrameBody<Lens<..>> & ScrollPortBody<Lens<..>> mounted.
+    assert_eq!(
+        nodes_of::<ScrollFrameBody<kui_core::phase::Lens<NestedApp, ScrollState>>>(&phases).len(),
+        1
+    );
+    assert_eq!(
+        nodes_of::<ScrollPortBody<kui_core::phase::Lens<NestedApp, ScrollState>>>(&phases).len(),
+        1
+    );
+    let watcher = nodes_of::<StartWatcherBody>(&phases)[0];
+    assert_eq!(phases.body::<StartWatcherBody>(watcher).unwrap().paints, 1);
+    assert!(
+        phases
+            .body::<StartWatcherBody>(watcher)
+            .unwrap()
+            .last_at_start
+    );
+
+    let send_wheel = |phases: &mut Phases, dy: f32, delta: &mut FrameDelta| {
+        let now = Instant::now();
+        let mut pending = Pending::new();
+        pending.push(Input::Move {
+            at: Point::new(50.0, 60.0),
+            stamp: Stamp::at(now),
+        });
+        pending.push(Input::Wheel {
+            delta: Point::new(0.0, dy),
+            phase: WheelPhase::None,
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        delta.reset();
+        phases.frame(false, delta);
+    };
+
+    // Wheel down 0 -> 50: crosses 0 -> watcher paints once (`last_at_start == false`).
+    send_wheel(&mut phases, -50.0, &mut delta);
+    assert_eq!(ScrollState::get_offset(&phases.lease(), lens), [0.0, 50.0]);
+    assert_eq!(
+        ScrollState::shown_offset(&phases.lease(), lens, ScrollAxes::Vertical),
+        [0.0, 50.0]
+    );
+    assert_eq!(phases.body::<StartWatcherBody>(watcher).unwrap().paints, 2);
+    assert!(
+        !phases
+            .body::<StartWatcherBody>(watcher)
+            .unwrap()
+            .last_at_start
+    );
+
+    // Wheel down 50 -> 90: does NOT cross 0 -> watcher paints 0 times!
+    send_wheel(&mut phases, -40.0, &mut delta);
+    assert_eq!(ScrollState::get_offset(&phases.lease(), lens), [0.0, 90.0]);
+    assert_eq!(phases.body::<StartWatcherBody>(watcher).unwrap().paints, 2);
+
+    // Shrink content below viewport (400 -> 80) while stored_offset is 90:
+    // clamped offset becomes 0 -> Place updates at_start[1] back to true!
+    phases.lease().update(st, |s, marks| {
+        s.content_h.set(marks, 80.0);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        ScrollState::shown_offset(&phases.lease(), lens, ScrollAxes::Vertical),
+        [0.0, 0.0]
+    );
+    assert_eq!(phases.body::<StartWatcherBody>(watcher).unwrap().paints, 3);
+    assert!(
+        phases
+            .body::<StartWatcherBody>(watcher)
+            .unwrap()
+            .last_at_start
+    );
+}
+
+#[test]
+#[should_panic(expected = "exceeds MAX_SLOTS")]
+fn table_state_refuses_over_max_slots() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut lease = phases.lease();
+    let _ = lease.insert_state(|cx| TableState::new(cx, MAX_SLOTS + 1, 20.0));
+}
+
+#[test]
+#[should_panic(expected = "duplicate RowKey")]
+fn set_rows_stops_debug_build_on_duplicate_key() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut lease = phases.lease();
+    let st = lease.insert_state(|cx| TableState::new(cx, 4, 20.0));
+    lease.update(st, |s, marks| {
+        s.set_rows(marks, [Slot::row(7), Slot::row(7)], 2);
+    });
+}
+
+#[test]
+fn slot_of_ignores_no_key_and_tracks_live_slots() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut lease = phases.lease();
+    let st = lease.insert_state(|cx| TableState::new(cx, 4, 20.0));
+    lease.update(st, |s, marks| {
+        s.set_rows(marks, [Slot::row(10), Slot::rung(20, 30, Cell::Dash)], 10);
+    });
+    let table = lease.state(st).expect("table");
+    assert_eq!(table.count(&lease), 2);
+    assert_eq!(table.more(&lease), 8);
+    assert_eq!(table.slot_of(&lease, NO_KEY), None);
+    assert_eq!(table.slot_of(&lease, 10), Some(0));
+    assert_eq!(table.slot_of(&lease, 20), Some(1));
+    assert_eq!(table.slot_of(&lease, 30), Some(1));
+    assert_eq!(table.slot_of(&lease, 99), None);
+}

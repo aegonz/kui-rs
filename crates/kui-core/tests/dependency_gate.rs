@@ -149,6 +149,7 @@ const CORE_FORBIDDEN: &[&str] = &[
     "kui-dashboard",
     "kui-proofs",
     "kui-reference",
+    "kui-table",
     "kui-theme-rubber",
     "kui-theme-trough",
     "kui-tokio",
@@ -193,6 +194,7 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-dashboard",
     "kui-proofs",
     "kui-reference",
+    "kui-table",
     "kui-theme-rubber",
     "kui-theme-trough",
     "kui-tokio",
@@ -242,6 +244,7 @@ const NO_RUNTIME: &[&str] = &[
     "kui-audio",
     "kui-widgets",
     "kui-dashboard",
+    "kui-table",
     "kui-text",
     "kui-time",
     "kui-types",
@@ -262,6 +265,7 @@ const NO_FUTURES: &[&str] = &[
     "kui-core",
     "kui-widgets",
     "kui-dashboard",
+    "kui-table",
     "kui-text",
     "kui-time",
     "kui-types",
@@ -298,14 +302,16 @@ const TOKIO_DIRECT: &[&str] = &[
 ];
 
 /// The facade's direct normal dependencies under all features (including the
-/// default-on `default-theme` and `clock` features and the optional `audio`
-/// and `tokio`): exactly these, all KUI crates, since it only re-exports them.
+/// default-on `default-theme` and `clock` features and the optional `audio`,
+/// `table` and `tokio`): exactly these, all KUI crates, since it only
+/// re-exports them.
 const FACADE_DIRECT: &[&str] = &[
     "kui-app",
     "kui-audio",
     "kui-core",
     "kui-dashboard",
     "kui-records",
+    "kui-table",
     "kui-text",
     "kui-theme-rubber",
     "kui-time",
@@ -315,8 +321,9 @@ const FACADE_DIRECT: &[&str] = &[
 ];
 
 /// The facade's direct normal dependencies in its default build: every one
-/// of [`FACADE_DIRECT`] but `kui-tokio`, which only the `tokio` feature
-/// brings (k-design R8, ruling 5). `kui-time` is here while `clock` is on
+/// of [`FACADE_DIRECT`] but `kui-tokio`, `kui-audio` and `kui-table`, which
+/// only the `tokio`, `audio` and `table` features bring (k-design R8,
+/// ruling 5). `kui-time` is here while `clock` is on
 /// by default (MT-8).
 const FACADE_DIRECT_DEFAULT: &[&str] = &[
     "kui-app",
@@ -358,6 +365,18 @@ const WIDGETS_ALLOWED: &[&str] = &[
 /// widgets reach ([`kui_above_widgets`]): the widgets and the core's
 /// closure. It names no look, so no theme crate.
 const DASHBOARD_ALLOWED: &[&str] = &[
+    "kui-core",
+    "kui-records",
+    "kui-text",
+    "kui-types",
+    "kui-widgets",
+];
+
+/// The KUI crates `kui-table`'s closure may reach besides what the
+/// widgets reach ([`kui_above_widgets`]): the widgets and the core's
+/// closure (`kui-time` is reached only transitively through `kui-widgets`,
+/// never directly named by `kui-table`, MT-D3 §3.1).
+const TABLE_ALLOWED: &[&str] = &[
     "kui-core",
     "kui-records",
     "kui-text",
@@ -713,6 +732,41 @@ fn dashboard_offences(graph: &Graph) -> Vec<String> {
     found
 }
 
+/// What the table's line finds in `graph`: each GPU or window crate,
+/// each crate the core may not reach but the widgets and the table,
+/// each KUI crate outside [`TABLE_ALLOWED`] and the widgets' reach that
+/// `kui-table` reaches, a direct `kui-table -> kui-time` edge (MT-D3 §3.1),
+/// and the table itself if the widgets reach it.
+fn table_offences(graph: &Graph) -> Vec<String> {
+    let names = reached(graph, "kui-table");
+    let mut found: Vec<String> = names.iter().filter(|n| gpu_or_window(n)).cloned().collect();
+    found.extend(
+        (CORE_FORBIDDEN.iter().copied())
+            .filter(|&c| c != "kui-widgets" && c != "kui-table" && names.contains(c))
+            .map(str::to_owned),
+    );
+    found.extend(kui_above_widgets(graph, &names, TABLE_ALLOWED));
+    if direct(graph, "kui-table").contains("kui-time") {
+        found.push("kui-time (direct from kui-table)".to_owned());
+    }
+    if reached(graph, "kui-widgets").contains("kui-table") {
+        found.push("kui-table (from kui-widgets)".to_owned());
+    }
+    found
+}
+
+#[test]
+fn the_table_reaches_the_widgets_and_nothing_above_them() {
+    let graph = graph();
+    let names = reached(graph, "kui-table");
+    assert!(
+        names.contains("kui-widgets") && names.contains("kui-core"),
+        "control: {names:?}"
+    );
+    let found = table_offences(graph);
+    assert!(found.is_empty(), "kui-table reaches {found:?}");
+}
+
 #[test]
 fn the_core_reaches_no_window_gpu_or_host_crate() {
     let found = core_offences(graph());
@@ -833,6 +887,7 @@ fn a_planted_clock_edge_passes_the_widgets_line_and_fails_the_core_and_host() {
     );
     assert_eq!(widgets_offences(&widgets), Vec::<String>::new());
     assert_eq!(dashboard_offences(&widgets), Vec::<String>::new());
+    assert_eq!(table_offences(&widgets), Vec::<String>::new());
     for (theme, extra) in THEMES {
         assert_eq!(
             theme_offences(&widgets, theme, extra),
@@ -859,6 +914,11 @@ fn a_planted_clock_edge_passes_the_widgets_line_and_fails_the_core_and_host() {
         );
         let early = with_edge(&bare, "kui-dashboard", "kui-time");
         assert_eq!(dashboard_offences(&early), ["kui-time"]);
+        let early_table = with_edge(&bare, "kui-table", "kui-time");
+        assert_eq!(
+            table_offences(&early_table),
+            ["kui-time", "kui-time (direct from kui-table)"]
+        );
         for (theme, extra) in THEMES {
             let early = with_edge(&bare, theme, "kui-time");
             assert_eq!(
@@ -990,10 +1050,17 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
         with_audio, default_plus_audio,
         "kui --features audio must add kui-audio, and nothing else, to its default build"
     );
-    let with_tokio_audio = tree_for(&["--features", "tokio,audio"]);
+    let mut default_plus_table = default_listed.clone();
+    default_plus_table.insert("kui-table".to_owned());
+    let with_table = tree_for(&["--features", "table"]);
     assert_eq!(
-        with_tokio_audio, listed,
-        "kui --features tokio,audio must equal the full FACADE_DIRECT set"
+        with_table, default_plus_table,
+        "kui --features table must add kui-table, and nothing else, to its default build"
+    );
+    let with_all_optional = tree_for(&["--features", "tokio,audio,table"]);
+    assert_eq!(
+        with_all_optional, listed,
+        "kui --features tokio,audio,table must equal the full FACADE_DIRECT set"
     );
     assert!(
         tree(true, &["--features", "tonic"]).contains("tonic")

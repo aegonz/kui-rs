@@ -34,11 +34,10 @@ tokio = ["dep:kui-tokio"]
 # kui-tokio's version (0.14). The `?` keeps `tokio` the one switch that
 # enables kui-tokio: drop `"tokio"` here and the gate fails.
 tonic = ["tokio", "kui-tokio?/tonic"]
-# Reserved, empty until their crates land behind them (kui-core's
-# `tests/dependency_gate.rs` lists none yet): `table` (MT-12) and
-# `actions` (kui-actions, MT-27). Both off by default, as `tokio` is;
-# kui-reference turns them on.
-table = []
+# KUI's reactive painted table widget, as `kui::table` (kui-table, MT-12).
+# Off by default, as `tokio` is; `kui-reference` turns it on.
+table = ["dep:kui-table"]
+# Reserved, empty until `kui-actions` (MT-27) lands behind it.
 actions = []
 # KUI's audio cue engine, as `kui::audio` (kui-audio: lock-free ring, 32-voice
 # mixer, WAV/sinc bank loader and macOS AUHAL output). Off by default.
@@ -55,6 +54,7 @@ kui-audio = { workspace = true, optional = true }
 kui-core.workspace = true
 kui-dashboard.workspace = true
 kui-records.workspace = true
+kui-table = { workspace = true, optional = true }
 kui-text.workspace = true
 kui-theme-rubber = { workspace = true, optional = true }
 kui-time = { workspace = true, optional = true }

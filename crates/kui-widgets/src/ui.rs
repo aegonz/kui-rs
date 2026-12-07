@@ -15,8 +15,8 @@ use crate::container::{Container, GridLayout, Tracks};
 use crate::key;
 use crate::look::{Look, Mute, Themed};
 use crate::scroll::{
-    Scroll, ScrollAxes, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollPort, ScrollPortBody,
-    ScrollState,
+    Scroll, ScrollAt, ScrollAxes, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollPort,
+    ScrollPortBody,
 };
 use crate::surface::{ClippedSurface, Elevation, Surface};
 use crate::widget::Widget;
@@ -227,7 +227,7 @@ impl<'k> Ui<'k> {
     /// (e.g. `.axes(..)`, `.chassis(..)`, `.scrollbar(..)`) then mounted with
     /// [`Node::show`].
     #[inline(always)]
-    pub const fn scroll(&mut self, state: StateId<ScrollState>) -> Node<'_, 'k, Scroll> {
+    pub const fn scroll<A: ScrollAt>(&mut self, state: A) -> Node<'_, 'k, Scroll<A>> {
         Node::new(self, Scroll::new(state))
     }
 
@@ -422,10 +422,10 @@ impl<'k> Ui<'k> {
     /// `ScrollPort` (fixed key `0`) with `children`, and optional foreground
     /// `ScrollBar` (fixed key `1`).
     #[inline(always)]
-    fn show_scroll(
+    fn show_scroll<A: ScrollAt>(
         &mut self,
         site: Site,
-        scroll: Scroll,
+        scroll: Scroll<A>,
         children: impl FnOnce(&mut Ui<'_>),
     ) -> Option<NodeId> {
         const PORT_KEY: u64 = 0;
@@ -442,16 +442,16 @@ impl<'k> Ui<'k> {
                 widget: frame_props,
                 look,
             },
-            ScrollFrameBody::new,
+            ScrollFrameBody::<A>::new,
             site.data,
         )?;
         let mut frame_ui = Ui::nested(self.kids.nest(frame), rd, look);
         let port = frame_ui.bind(
             PORT_KEY,
             site.at,
-            ScrollPort::spec(),
+            ScrollPort::<A>::spec(),
             scroll.port_props(),
-            ScrollPortBody::new,
+            ScrollPortBody::<A>::new,
             ParentData::NONE,
         )?;
         {
@@ -462,12 +462,12 @@ impl<'k> Ui<'k> {
             let _ = frame_ui.bind(
                 BAR_KEY,
                 site.at,
-                ScrollBar::spec(),
+                ScrollBar::<A>::spec(),
                 Themed {
                     widget: scroll.bar_props(),
                     look,
                 },
-                ScrollBarBody::new,
+                ScrollBarBody::<A>::new,
                 ParentData::NONE,
             );
         }
@@ -735,7 +735,7 @@ impl<C: Container> ParentNode for C {}
 impl ParentNode for GridLayout {}
 impl ParentNode for Surface {}
 impl ParentNode for ClippedSurface {}
-impl ParentNode for Scroll {}
+impl<A: ScrollAt> ParentNode for Scroll<A> {}
 impl ParentNode for Clip {}
 
 #[expect(
@@ -754,7 +754,7 @@ mod sealed {
     use crate::container::{Container, GridLayout, Laid, LaidGrid};
     use crate::kinds;
     use crate::look::Themed;
-    use crate::scroll::Scroll;
+    use crate::scroll::{Scroll, ScrollAt};
     use crate::surface::{ClippedSurface, Surface, SurfaceProps};
     use crate::widget::Widget;
 
@@ -863,7 +863,7 @@ mod sealed {
         }
     }
 
-    impl ParentNode for Scroll {
+    impl<A: ScrollAt> ParentNode for Scroll<A> {
         #[inline(always)]
         fn show_at(
             self,
@@ -1102,7 +1102,7 @@ impl Node<'_, '_, ClippedSurface> {
     }
 }
 
-impl Node<'_, '_, Scroll> {
+impl<A: ScrollAt> Node<'_, '_, Scroll<A>> {
     /// Scroll along `axes`.
     #[inline]
     pub const fn axes(mut self, axes: ScrollAxes) -> Self {

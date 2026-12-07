@@ -1380,6 +1380,7 @@ dependencies = [
  "kui-core",
  "kui-dashboard",
  "kui-records",
+ "kui-table",
  "kui-text",
  "kui-theme-rubber",
  "kui-time",
@@ -1660,6 +1661,23 @@ dependencies = [
 [[package]]
 name = "kui-sync"
 version = "1.0.0-alpha.1"
+
+[[package]]
+name = "kui-table"
+version = "0.32.1"
+dependencies = [
+ "criterion",
+ "kui-app",
+ "kui-core",
+ "kui-counters",
+ "kui-perf-schema",
+ "kui-records",
+ "kui-text",
+ "kui-theme-rubber",
+ "kui-theme-trough",
+ "kui-types",
+ "kui-widgets",
+]
 
 [[package]]
 name = "kui-text"
