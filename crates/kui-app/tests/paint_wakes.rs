@@ -24,6 +24,7 @@ use kui_records::{RowKind, RowLocal};
 use kui_types::Size;
 
 const MS: Duration = Duration::from_millis(1);
+const US: Duration = Duration::from_micros(1);
 const S: Duration = Duration::from_secs(1);
 /// Each paced frame's GPU time.
 const GPU: Duration = Duration::from_millis(1);
@@ -1865,4 +1866,130 @@ fn the_idle_floor_names_every_frame_wakers() {
         .expect("a formatted message");
     assert!(message.contains(&format!("{node:?}")), "{message}");
     assert!(message.contains(&format!("{near:?}")), "{message}");
+}
+
+/// [`fire`] by wakes only, each `slack` after the deadline armed for it, as
+/// an OS timer fires late; stepped a refresh at a time while the link runs.
+fn fire_late(
+    name: &str,
+    harness: &mut Harness,
+    node: NodeId,
+    at: FrameInstant,
+    slack: Duration,
+) -> Fire {
+    let before = paints(harness, node);
+    let (builds, clean) = (harness.core().builds(), harness.core().clean());
+    let far = harness.now() + 2 * S;
+    while paints(harness, node) == before {
+        assert!(harness.now() < far, "{name}: fired within 2 s");
+        if harness.link_running() {
+            harness.step();
+            continue;
+        }
+        let armed = harness.armed().expect("woken by its deadline");
+        let late = armed + slack;
+        if late > harness.now() {
+            harness.advance_clock(late - harness.now());
+        }
+        assert!(
+            harness.wake_once(harness.now()).is_some(),
+            "{name}: woken by its deadline"
+        );
+    }
+    assert_eq!(paints(harness, node), before + 1, "{name}: fired once");
+    let sampled = *samples(harness, node).last().expect("a Paint");
+    assert!(sampled >= at, "{name}: at or after its wake");
+    Fire {
+        builds: harness.core().builds() - builds,
+        clean: harness.core().clean() - clean,
+        late: sampled - at,
+        sampled,
+    }
+}
+
+/// F-629's council (MT-D4 Am-5 as amended), on the present deadline
+/// (F-446): a 1 Hz clock (a wake a second after each Paint's sample) parked
+/// across the sweep's rate changes, at 14 phases 1 ms apart. Its first tick
+/// after the change samples the wake itself; its second, a second on, is
+/// solved on the grid the first tick's reading taught the pacer, so it
+/// fires in one build with no clean build, in the first frame whose glass
+/// on the new grid is at or after it: under one new refresh late, on the
+/// new display's vsyncs; the same when every timer fires 300 us late
+/// (under the start's tolerance: a late wake keeps its frame).
+///
+/// Before F-446 a second wake before the first on-grid frame woke at its
+/// old present less the lead and the pacer, with no plan in hand, replanned
+/// it from `now + work + m`: on F-650 (d6505e96f) every phase of the drop
+/// landed one or two refreshes late (15 to 27 ms;
+/// target/f446r2/clock-f650.out). F-446 r2 needed two fixes for it: the
+/// loop waits for the first reading on the new display's refreshes, not
+/// the old (a drop's reading came after the wait, and the second tick was
+/// solved on the first frame's off-grid anchor), and a wake whose start
+/// comes after its time stays a present deadline (as plain demand, a timer
+/// a little late lost the frame it woke for).
+#[test]
+fn a_one_hertz_clocks_second_tick_after_a_rate_change_lands_on_the_new_grid() {
+    let adaptive = RefreshKind::Adaptive;
+    for (name, from, change, kind, depth) in [
+        (
+            "120 -> 75 Hz",
+            HZ_120,
+            DisplayChange::Rate(HZ_75),
+            adaptive,
+            2,
+        ),
+        (
+            "120 -> 165 Hz",
+            HZ_120,
+            DisplayChange::Rate(HZ_165),
+            adaptive,
+            2,
+        ),
+        (
+            "panel -> DELL",
+            HZ_120,
+            DisplayChange::Display(DELL),
+            adaptive,
+            2,
+        ),
+        (
+            "75 -> 165 Hz fixed",
+            HZ_75,
+            DisplayChange::Rate(HZ_165),
+            RefreshKind::Fixed,
+            1,
+        ),
+    ] {
+        let env = Env::PANEL.with_period(from).paced(kind, GPU, depth);
+        let to = change.period();
+        let mut failures = Vec::new();
+        for (k, slack) in (0..14_u32).flat_map(|k| [(k, Duration::ZERO), (k, 300 * US)]) {
+            let label = format!("{name}, +{k} ms, timers {slack:?} late");
+            let by = S + k * MS;
+            let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+            let node = nodes[0];
+            set_ask(&mut harness, node, Ask::AfterThenEvery(by, S), true);
+            harness.step();
+            let at = *samples(&harness, node).last().expect("the asking Paint") + by;
+            harness.steps(12);
+            assert!(
+                !harness.link_running() && harness.armed().is_some(),
+                "{label}: parked on its first tick"
+            );
+            let grid = FrameInstant::from_input(change.apply(&mut harness));
+            let first = fire(&label, &mut harness, node, at, 2 * S, true);
+            assert_eq!(
+                first.late,
+                Duration::ZERO,
+                "{label}: the first tick samples its wake"
+            );
+            let second = fire_late(&label, &mut harness, node, first.sampled + S, slack);
+            let phase = (second.sampled - grid).as_nanos() % to.as_nanos();
+            println!("{label}: second tick {second:?}, {phase} ns past a new vsync");
+            if (second.builds, second.clean) != (1, 0) || second.late >= to || phase != 0 {
+                failures.push(format!("{label}: {second:?}, {phase} ns past a new vsync"));
+            }
+        }
+        assert!(failures.is_empty(), "{name}: {failures:#?}");
+    }
 }
