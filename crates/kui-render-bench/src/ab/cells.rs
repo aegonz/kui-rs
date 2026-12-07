@@ -122,7 +122,9 @@
 //!   scrolled a point a frame over 64 plain tiles, or a group of 64 plain
 //!   tiles its parent moves a point a frame: each frame owes the loops'
 //!   visibility sync. `core/loop_toggle`: the last of 128 loops cancelled
-//!   and registered again by turns (F-631).
+//!   and registered again by turns. `core/loop_move_all`: the 128 loops
+//!   under a group its parent moves a point a frame, each frame re-testing
+//!   every loop (F-631).
 //!
 //! The frames themselves are `kui_core::ab`'s: base's copy of this file is
 //! built against head's `kui-core`, so it names none of the cells' API, and
@@ -261,6 +263,7 @@ const LOOPS: &[(&str, LoopOutsideKind)] = &[
     ("core/loop_scroll_outside", LoopOutsideKind::Scroll),
     ("core/loop_move_outside", LoopOutsideKind::Move),
     ("core/loop_toggle", LoopOutsideKind::Toggle),
+    ("core/loop_move_all", LoopOutsideKind::MoveAll),
 ];
 
 /// The workloads, in report order.
@@ -317,6 +320,7 @@ pub const NAMES: &[&str] = &[
     LOOPS[0].0,
     LOOPS[1].0,
     LOOPS[2].0,
+    LOOPS[3].0,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).

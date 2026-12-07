@@ -611,6 +611,7 @@ mod tests {
                 "core/loop_scroll_outside",
                 "core/loop_move_outside",
                 "core/loop_toggle",
+                "core/loop_move_all",
                 "widgets/feel_switch_1k",
                 "widgets/feel_override_1k",
                 "widgets/scheme_switch_1k",

@@ -31,11 +31,11 @@
 //! - `core/oneshot_hidden_64`, the timing check's row of the same name
 //!   (`kui_core::ab::HiddenOneshotLoad`, F-627): 64 live one-shots under a
 //!   hidden pane beside one visible sibling whose `Props` runs every frame.
-//! - `core/loop_scroll_outside`, `core/loop_move_outside` and
-//!   `core/loop_toggle`, the timing check's rows of those names
-//!   (`kui_core::ab::LoopOutsideLoad`, F-631): 128 loops beside a scrolled
-//!   port or a moved group, or the last of them cancelled and registered
-//!   again by turns. A loop's count upkeep writes within the reserve, so
+//! - `core/loop_scroll_outside`, `core/loop_move_outside`,
+//!   `core/loop_toggle` and `core/loop_move_all`, the timing check's rows of
+//!   those names (`kui_core::ab::LoopOutsideLoad`, F-631): 128 loops beside
+//!   a scrolled port or a moved group, the last of them cancelled and
+//!   registered again by turns, or all of them under a moved group. A loop's count upkeep writes within the reserve, so
 //!   each allocates nothing.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
@@ -136,6 +136,7 @@ fn core_alloc(c: &mut Criterion) {
         ("loop_scroll_outside", LoopOutsideKind::Scroll),
         ("loop_move_outside", LoopOutsideKind::Move),
         ("loop_toggle", LoopOutsideKind::Toggle),
+        ("loop_move_all", LoopOutsideKind::MoveAll),
     ] {
         loop_row(&mut group, id, kind);
     }
