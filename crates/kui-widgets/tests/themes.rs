@@ -652,15 +652,17 @@ fn fixed_blocks_stop_below_the_apps_slots() {
         Some(AccentBlock::AMBIENT)
     );
     assert_eq!(themes.fixed_accent(&mut lease, Some(foreign), None), None);
+    let remaining = usize::from(APP_SLOTS) - end;
+    let fit_accents = remaining / ACCENT_TOKENS;
     let accents: Vec<_> = schemes
         .iter()
         .map(|&scheme| themes.fixed_accent(&mut lease, None, Some(scheme)))
         .collect();
     assert!(
-        accents[..3].iter().all(Option::is_some),
-        "three accent blocks fit after the chrome ones"
+        accents[..fit_accents].iter().all(Option::is_some),
+        "remaining {remaining} slots fit {fit_accents} accent blocks after 4 chrome blocks"
     );
-    assert_eq!(accents[3], None, "full");
+    assert_eq!(accents[fit_accents], None, "full");
     let mut other = Window::new(&THEME, &[], &[], 1.0);
     let themes = other.themes();
     let mut lease = other.phases.lease();

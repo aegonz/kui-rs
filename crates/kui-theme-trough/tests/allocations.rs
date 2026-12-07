@@ -135,7 +135,8 @@ fn warm_trough_frames_and_theme_switches_allocate_nothing() {
         delta.reset();
     }
 
-    // 4. Warm feel switches (TROUGH <-> RUBBER): 0 allocs, exact 6 Paint visits (0 Build).
+    // 4. Warm feel switches (TROUGH <-> RUBBER): 0 allocs, exact Paint visits (0 Build).
+    let expected_paints = u64::try_from(Finish::ALL.len() + 2).expect("small count");
     for feel in [rubber, FeelId::INSTALLED, rubber, FeelId::INSTALLED] {
         let before = phases.visits();
         let (allocs, frame) = allocations(|| {
@@ -146,7 +147,7 @@ fn warm_trough_frames_and_theme_switches_allocate_nothing() {
         assert!(frame.shown);
         let step = phases.visits().since(before);
         assert_eq!(step.lane(BUILD), 0);
-        assert_eq!(step.lane(PAINT), 6);
+        assert_eq!(step.lane(PAINT), expected_paints);
         delta.reset();
     }
 }
