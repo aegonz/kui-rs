@@ -29,7 +29,7 @@ use kui_records::{DeltaCapacity, FrameDelta, KindId, PaletteEntry, QuadRec};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::Corners;
 use kui_widgets::feel::{
-    Feel, Fill, Finish, Layer, Layout, Part, Recipe, ScrollMetrics, StateLook,
+    Feel, Fill, Finish, Layer, Layout, Part, Recipe, STATES, ScrollMetrics, StateLook,
 };
 use kui_widgets::probe;
 use kui_widgets::theme::{CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
@@ -103,23 +103,16 @@ static SEALED_BAY: Recipe = Recipe {
     layout: &SEALED_BAY_LAYOUT,
     ..*probe::FEEL.recipe(Part::Bay, Finish::Neutral)
 };
-static SEALED_FEEL: Feel = Feel::new(
-    "SealedKit",
-    [
-        [&SEALED_KEY; 4],
-        [probe::FEEL.recipe(Part::FocusRing, Finish::Neutral); 4],
-        [probe::FEEL.recipe(Part::FieldRing, Finish::Neutral); 4],
-        [probe::FEEL.recipe(Part::Deck, Finish::Neutral); 4],
-        [&SEALED_BAY; 4],
-        [&SEALED_RAISED; 4],
-        [probe::FEEL.recipe(Part::Float, Finish::Neutral); 4],
-    ],
-    ScrollMetrics {
+static SEALED_FEEL: Feel = probe::FEEL
+    .derive("SealedKit")
+    .part(Part::Key, &SEALED_KEY)
+    .part(Part::Bay, &SEALED_BAY)
+    .part(Part::Raised, &SEALED_RAISED)
+    .with_scroll_metrics(ScrollMetrics {
         thickness: 10.0,
         inset: 3.0,
         min_thumb: 28.0,
-    },
-);
+    });
 
 static ALT_KEY_LAYOUT: Layout = Layout {
     insets: EdgeInsets::symmetric(20.0, 10.0),
@@ -169,7 +162,7 @@ static OVER_KEY: Recipe = Recipe {
         border: Token::Clear,
         ink: Token::TextStrong,
         layers: &OVER_LAYERS,
-    }; 6],
+    }; STATES],
     ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 static OVER_FEEL: Feel = probe::FEEL

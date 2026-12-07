@@ -530,7 +530,7 @@ fn render_delta(
     )
 }
 
-fn render_swatches(theme: &Theme, swatches: &[Swatch], scale: f32) -> (FrameDelta, OracleFrame) {
+fn record_swatches(theme: &Theme, swatches: &[Swatch], scale: f32) -> FrameDelta {
     let logical_h = PAD + swatches.len() as f32 * (BOX_H + PAD);
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(
@@ -542,7 +542,12 @@ fn render_swatches(theme: &Theme, swatches: &[Swatch], scale: f32) -> (FrameDelt
     let mut phases = unrooted.root(themes.root(SwatchGrid {
         swatches: swatches.to_vec(),
     }));
-    let delta = replay_full(&mut phases);
+    replay_full(&mut phases)
+}
+
+fn render_swatches(theme: &Theme, swatches: &[Swatch], scale: f32) -> (FrameDelta, OracleFrame) {
+    let logical_h = PAD + swatches.len() as f32 * (BOX_H + PAD);
+    let delta = record_swatches(theme, swatches, scale);
     let frame = render_delta(&delta, &theme.scheme(), WIN_W, logical_h, scale);
     (delta, frame)
 }
@@ -582,10 +587,10 @@ fn trough_records_carry_zero_color_literals() {
             }
         }
     }
-    let (delta_light, _) = render_swatches(&THEME_LIGHT, &swatches, 1.0);
+    let delta_light = record_swatches(&THEME_LIGHT, &swatches, 1.0);
     assert_no_color_literals(&delta_light);
 
-    let (delta_dark, _) = render_swatches(&THEME_DARK, &swatches, 1.0);
+    let delta_dark = record_swatches(&THEME_DARK, &swatches, 1.0);
     assert_no_color_literals(&delta_dark);
 
     // Also render real Button (all 4 finishes) and Surface (all 4 elevations).
@@ -929,7 +934,8 @@ fn incremental_equals_fresh_across_feel_scheme_and_palette_switches() {
         "incremental != fresh after scheme switch to CERAMIC_FIELD",
     );
 
-    // 2. Feel switch: RUBBER -> TROUGH (exact 6 ambient nodes repaint; 0 Build).
+    // 2. Feel switch: RUBBER -> TROUGH (exact ambient nodes repaint; 0 Build).
+    let expected_paints = u64::try_from(Finish::ALL.len() + 2).expect("small count");
     let before = inc.visits();
     assert!(themes.set_feel(&mut inc.lease(), trough_id));
     step_delta.reset();
@@ -938,8 +944,8 @@ fn incremental_equals_fresh_across_feel_scheme_and_palette_switches() {
     assert_eq!(step.lane(BUILD), 0, "feel switch runs 0 Build");
     assert_eq!(
         step.lane(PAINT),
-        6,
-        "feel switch repaints 6 ambient readers"
+        expected_paints,
+        "feel switch repaints all ambient readers"
     );
     let (mut fresh, _, _) = build_switch_window(
         &Theme::new(CERAMIC_FIELD, PERSIMMON, &TROUGH),
@@ -987,7 +993,7 @@ fn incremental_equals_fresh_across_feel_scheme_and_palette_switches() {
     step_delta.reset();
     assert!(inc.frame(false, &mut step_delta).shown);
     let step = inc.visits().since(before);
-    assert_eq!((step.lane(BUILD), step.lane(PAINT)), (0, 6));
+    assert_eq!((step.lane(BUILD), step.lane(PAINT)), (0, expected_paints));
     assert_matches_fresh(
         &mut inc,
         &Theme::new(MACHINED_DARK, GLACIER, &RUBBER),
@@ -1118,4 +1124,171 @@ fn full_fidelity_gradients_bevel_catchlights_and_inset_cushions() {
         lum(bay_top) < lum(bay_mid),
         "Soft Rubber bay inset shadow must darken top rim ({bay_top:?}) vs interior ({bay_mid:?})"
     );
+}
+
+/// MT-D6 §11 test 8: `TROUGH`'s `Refused` drawn records differ from every
+/// other state's in every finish of `ExecPad` and `Readout`.
+#[test]
+fn trough_refused_records_differ_from_every_other_state() {
+    for part in [Part::ExecPad, Part::Readout] {
+        for finish in Finish::ALL {
+            let swatches: Vec<Swatch> = State::ALL
+                .into_iter()
+                .map(|state| Swatch {
+                    part,
+                    finish,
+                    state,
+                    ring: false,
+                })
+                .collect();
+            let delta = record_swatches(&THEME_LIGHT, &swatches, 1.0);
+            let mut segs: Vec<_> = delta.segments().iter().collect();
+            segs.sort_by_key(|s| s.order_key);
+            assert_eq!(segs.len(), State::ALL.len());
+            let by_state: Vec<Vec<QuadRec>> = segs
+                .into_iter()
+                .map(|s| {
+                    delta
+                        .runs_of(s)
+                        .iter()
+                        .filter_map(|r| delta.run_records::<QuadRec>(r))
+                        .flatten()
+                        .copied()
+                        .collect()
+                })
+                .collect();
+            let refused = &by_state[State::Refused as usize];
+            assert!(!refused.is_empty());
+            for state in State::ALL {
+                if state == State::Refused {
+                    continue;
+                }
+                let other = &by_state[state as usize];
+                // Compare geometry/paint/flags ignoring y-offset of swatch rows.
+                let normalize = |qs: &[QuadRec]| -> Vec<_> {
+                    let base_y = qs.first().map_or(0.0, |q| q.rect[1]);
+                    qs.iter()
+                        .map(|q| {
+                            (
+                                [q.rect[0], q.rect[1] - base_y, q.rect[2], q.rect[3] - base_y],
+                                q.radii,
+                                q.fill(),
+                                q.border(),
+                                q.border_bits,
+                                q.aux,
+                                q.flags(),
+                            )
+                        })
+                        .collect()
+                };
+                assert_ne!(
+                    normalize(refused),
+                    normalize(other),
+                    "TROUGH {part:?} {finish:?} Refused must differ from {state:?} when drawn"
+                );
+            }
+        }
+    }
+}
+
+/// MT-D6 §11 tests 9 (data) & 10 (aliases): under both `RUBBER` and `TROUGH`,
+/// every new recipe has instant motion and `EffectSet::NONE`, non-toned
+/// columns alias `Neutral` by pointer, toned columns differ from `Neutral`,
+/// `RowMark`'s `Primary`/`Warning` differ from `Neutral`, and toned `Chip`
+/// columns differ in ink from `Neutral`.
+#[test]
+fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
+    use kui_widgets::feel::{MOTIONS, Transition};
+    use kui_widgets::fx::EffectSet;
+
+    for feel in [&RUBBER, &TROUGH] {
+        // Test 9 (data): every new part (index >= 7) has instant motion and EffectSet::NONE.
+        for &part in &Part::ALL[7..] {
+            for finish in Finish::ALL {
+                let r = feel.recipe(part, finish);
+                assert_eq!(
+                    r.motion,
+                    [Transition::INSTANT; MOTIONS],
+                    "{} {part:?} {finish:?} must have instant motion until S-anim",
+                    feel.name
+                );
+                assert_eq!(
+                    feel.effect_set(part, finish),
+                    &EffectSet::NONE,
+                    "{} {part:?} {finish:?} must have EffectSet::NONE",
+                    feel.name
+                );
+            }
+        }
+        // MicroKey scales under RUBBER (0.982) and keeps scale 1.0 under TROUGH; StripKey is NONE.
+        let micro_scale = feel.recipe(Part::MicroKey, Finish::Neutral).press.scale;
+        if std::ptr::eq(feel, &raw const RUBBER) {
+            assert!(micro_scale < 1.0, "RUBBER MicroKey scales on press");
+        } else {
+            assert_eq!(micro_scale, 1.0, "TROUGH MicroKey has scale 1.0");
+        }
+        assert_eq!(
+            feel.recipe(Part::StripKey, Finish::Neutral).press,
+            Press::NONE,
+            "{} StripKey has Press::NONE",
+            feel.name
+        );
+
+        // Test 10 (aliases): non-toned columns are pointer-equal to Neutral;
+        // toned columns differ from Neutral in Idle layer or token.
+        for part in Part::ALL {
+            let neutral = feel.recipe(part, Finish::Neutral);
+            let neutral_idle = neutral.look(State::Idle);
+            for finish in Finish::ALL {
+                let r = feel.recipe(part, finish);
+                if !part.toned(finish) {
+                    assert!(
+                        std::ptr::eq(r, neutral),
+                        "{} {part:?} {finish:?} is not toned and must alias Neutral",
+                        feel.name
+                    );
+                } else {
+                    let idle = r.look(State::Idle);
+                    assert!(
+                        !std::ptr::eq(r, neutral)
+                            && (idle.layers != neutral_idle.layers
+                                || idle.border != neutral_idle.border
+                                || idle.ink != neutral_idle.ink),
+                        "{} {part:?} {finish:?} is toned and must differ from Neutral in Idle",
+                        feel.name
+                    );
+                }
+            }
+        }
+        let mark_n = feel
+            .recipe(Part::RowMark, Finish::Neutral)
+            .look(State::Idle);
+        assert_ne!(
+            feel.recipe(Part::RowMark, Finish::Primary)
+                .look(State::Idle),
+            mark_n
+        );
+        assert_ne!(
+            feel.recipe(Part::RowMark, Finish::Warning)
+                .look(State::Idle),
+            mark_n
+        );
+        let chip_n_ink = feel
+            .recipe(Part::Chip, Finish::Neutral)
+            .look(State::Idle)
+            .ink;
+        for finish in [
+            Finish::Primary,
+            Finish::Positive,
+            Finish::Negative,
+            Finish::Warning,
+        ] {
+            assert_ne!(
+                feel.recipe(Part::Chip, finish).look(State::Idle).ink,
+                chip_n_ink,
+                "{} Chip {finish:?} ink must differ from Neutral",
+                feel.name
+            );
+        }
+    }
 }

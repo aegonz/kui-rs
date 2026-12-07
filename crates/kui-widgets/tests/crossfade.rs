@@ -629,7 +629,7 @@ fn warm_many_block_scheme_and_palette_crossfade_allocates_nothing() {
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     let themes = Theme::new(dark_a, probe::PALETTE, &probe::FEEL).install(&mut unrooted.lease());
-    // S6: register 10 following fixed blocks (3 chrome pairs + 7 accent pairs/followers
+    // S6: register 10 following fixed blocks (2 chrome pairs + 8 accent pairs/followers
     // = 12 concurrent fading blocks > old 8-pair pool!) within APP_SLOTS (512).
     let (light_id, pal_b_id, pair_c, follow_a) = {
         let mut lease = unrooted.lease();
@@ -643,7 +643,9 @@ fn warm_many_block_scheme_and_palette_crossfade_allocates_nothing() {
             let lt = light_scheme("PairL", 0xE8_E8_F0 - k * 0x04_04_04, 0xE0_E0_E8);
             let d_id = themes.add_scheme(&mut lease, dk);
             let l_id = themes.add_scheme(&mut lease, lt);
-            let _ = themes.fixed_chrome_pair(&mut lease, d_id, l_id).unwrap();
+            if k == 0 {
+                let _ = themes.fixed_chrome_pair(&mut lease, d_id, l_id).unwrap();
+            }
             let _ = themes
                 .fixed_accent_pair(&mut lease, None, d_id, l_id)
                 .unwrap();
@@ -652,7 +654,7 @@ fn warm_many_block_scheme_and_palette_crossfade_allocates_nothing() {
                 .unwrap();
         }
         let fa = themes.fixed_accent(&mut lease, Some(pb), None).unwrap();
-        for k in 0..2_u32 {
+        for k in 0..3_u32 {
             let p = probe::PALETTE
                 .derive("Extra")
                 .with(Token::Accent, Srgb::hex(0x20_80_CC + k * 0x10_10_00));
