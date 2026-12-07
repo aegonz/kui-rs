@@ -2780,16 +2780,24 @@ impl DiffRun {
         let seed = self.seed;
         let now = self.now;
         self.pair.scoped.phases.tree.wakes.assert_blocks();
-        // Each window's earliest is its live wakes' minimum at the frame's
-        // end, read with no block earliest: the oracle's settles never read
-        // one (`force_plain_scan`), and `min()` reads neither (F-651).
+        // Each window's stored earliest is settled at the frame's end and
+        // equals its live wakes' minimum, read with no block earliest: the
+        // oracle's settles never read one (`force_plain_scan`), and `min()`
+        // reads neither (F-651). The field, not `earliest()`, which would
+        // return `min()` itself while stale.
         for (window, w) in [("scoped", &self.pair.scoped), ("oracle", &self.pair.oracle)] {
             let wakes = &w.phases.tree.wakes;
-            assert_eq!(
-                wakes.earliest(),
-                wakes.min(),
-                "seed={seed:#x} frame={frame} sampled={sampled}: {window} earliest is not its live minimum"
+            assert!(
+                !(w.phases.tree.wakes_pending() && wakes.stale),
+                "seed={seed:#x} frame={frame} sampled={sampled}: {window} earliest is owed at the frame's end"
             );
+            if !wakes.stale {
+                assert_eq!(
+                    wakes.earliest,
+                    wakes.min(),
+                    "seed={seed:#x} frame={frame} sampled={sampled}: {window} earliest is not its live minimum"
+                );
+            }
         }
 
         assert_eq!(
