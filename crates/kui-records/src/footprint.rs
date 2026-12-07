@@ -61,6 +61,68 @@ pub trait Footprint: Record {
     }
 }
 
+/// A run's footprint as [`crate::SegmentRecorder::push`] computes it for
+/// records of one row: the union of their local bounds, the largest device
+/// pad, and the [`Run`] flags all of them allow.
+///
+/// A caller that pushes the same records again (a FULL replay of stored
+/// records) keeps it and hands it to
+/// [`crate::SegmentRecorder::push_known`], which then does no work over
+/// each record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunFootprint {
+    /// The union of the records' [`Footprint::local_bounds`].
+    pub bounds: [f32; 4],
+    /// The largest of their [`Footprint::device_pad`].
+    pub pad: f32,
+    /// The [`Run`] flags every record allows.
+    pub flags: u8,
+}
+
+impl RunFootprint {
+    /// `records`' footprint as one run, the one
+    /// [`crate::SegmentRecorder::push`] gives them, when they all name one
+    /// row. None when they name more than one row, or there are none.
+    ///
+    /// ```
+    /// # use kui_records::*;
+    /// let row = RowIndex::new(2).unwrap();
+    /// let quad = |x0| QuadRec::new([x0, 0.0, 10.0, 10.0], Paint::slot(1), row);
+    /// let footprint = RunFootprint::of(&[quad(0.0), quad(-4.0)]).unwrap();
+    /// assert_eq!(footprint.bounds, [-4.0, 0.0, 10.0, 10.0]);
+    /// assert_eq!(footprint.pad, AA_PAD_PX);
+    /// let other = QuadRec::new([0.0; 4], Paint::slot(1), RowIndex::ZERO);
+    /// assert_eq!(RunFootprint::of(&[quad(0.0), other]), None);
+    /// ```
+    #[must_use]
+    pub fn of<R: Footprint>(records: &[R]) -> Option<Self> {
+        let (first, rest) = records.split_first()?;
+        let row = first.row();
+        let mut bounds = first.local_bounds();
+        let mut pad = first.device_pad();
+        let mut flags = first.run_flags(bounds);
+        for record in rest {
+            if record.row() != row {
+                return None;
+            }
+            let local = record.local_bounds();
+            bounds = union(bounds, local);
+            pad = pad.max(record.device_pad());
+            flags &= record.run_flags(local);
+        }
+        Some(Self { bounds, pad, flags })
+    }
+
+    /// Its bits, so NaN and -0 compare as they are stored.
+    pub(crate) fn bits(self) -> ([u32; 4], u32, u8) {
+        (
+            self.bounds.map(f32::to_bits),
+            self.pad.to_bits(),
+            self.flags,
+        )
+    }
+}
+
 /// The ordered box of a rect given as two corners.
 pub(crate) fn ordered([x0, y0, x1, y1]: [f32; 4]) -> [f32; 4] {
     [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]

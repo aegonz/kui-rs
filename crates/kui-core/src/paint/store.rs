@@ -177,6 +177,41 @@ impl Store {
         let at = chunk.at as usize;
         &mut self.pages[chunk.page as usize][at..at + chunk.blocks() as usize]
     }
+
+    /// `read`'s first `len` blocks, and `write`'s blocks, all of them: two
+    /// chunks, never the same one.
+    pub(crate) fn read_write(
+        &mut self,
+        read: Chunk,
+        len: u32,
+        write: Chunk,
+    ) -> (&[Block], &mut [Block]) {
+        assert!(
+            read.is_some() && write.is_some() && read != write,
+            "two chunks: {read:?}, {write:?}"
+        );
+        debug_assert!(len <= read.blocks(), "{len} blocks of {read:?}");
+        let (r, w) = (read.at as usize, write.at as usize);
+        let (len, size) = (len as usize, write.blocks() as usize);
+        if read.page == write.page {
+            // Chunks of one page never overlap: the later one starts past
+            // the end of the earlier.
+            let page = &mut self.pages[read.page as usize];
+            if r < w {
+                let (low, high) = page.split_at_mut(w);
+                (&low[r..r + len], &mut high[..size])
+            } else {
+                let (low, high) = page.split_at_mut(r);
+                (&high[..len], &mut low[w..w + size])
+            }
+        } else {
+            let [read_page, write_page] = self
+                .pages
+                .get_disjoint_mut([read.page as usize, write.page as usize])
+                .expect("two pages");
+            (&read_page[r..r + len], &mut write_page[w..w + size])
+        }
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +228,45 @@ mod tests {
         assert_eq!(class_for(9), 4);
         assert_eq!(class_for(4096), 12);
         assert_eq!(class_for(4097), 13);
+    }
+
+    /// `read_write` lends one chunk to read and another to write, in either
+    /// order on one page and across two pages.
+    #[test]
+    fn read_write_lends_two_chunks_of_one_page_or_of_two() {
+        let block = |v| Block([v, 0, 0, 0]);
+        let mut store = Store::new();
+        let (a, _) = store.alloc(4);
+        let (b, _) = store.alloc(4);
+        assert_eq!(a.page, b.page);
+        assert!(a.at < b.at);
+        store.get_mut(a)[0] = block(1);
+        store.get_mut(b)[0] = block(2);
+        // The earlier chunk read, the later written; then the other way.
+        let (read, write) = store.read_write(a, 1, b);
+        assert_eq!((read, write.len()), (&[block(1)][..], 4));
+        write[1] = block(3);
+        let (read, write) = store.read_write(b, 2, a);
+        assert_eq!((read, write.len()), (&[block(2), block(3)][..], 4));
+        write[1] = block(4);
+        assert_eq!(store.get(a, 2), [block(1), block(4)]);
+        // A chunk of a page of its own.
+        let (c, made) = store.alloc(PAGE_BLOCKS);
+        assert!(made && c.page != a.page);
+        store.get_mut(c)[0] = block(5);
+        let (read, write) = store.read_write(c, 1, a);
+        assert_eq!((read, write.len()), (&[block(5)][..], 4));
+        write[0] = block(6);
+        let (read, write) = store.read_write(a, 1, c);
+        assert_eq!((read, write.len()), (&[block(6)][..], PAGE_BLOCKS as usize));
+    }
+
+    #[test]
+    #[should_panic(expected = "two chunks")]
+    fn read_write_refuses_one_chunk_twice() {
+        let mut store = Store::new();
+        let (a, _) = store.alloc(4);
+        let _ = store.read_write(a, 1, a);
     }
 
     /// A freed chunk is the next one its class hands out; another class's
