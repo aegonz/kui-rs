@@ -894,7 +894,7 @@ fn all_anchor_modes_and_keyboard_pointer_fallback() {
         t1,
         &[Input::Key {
             key: Key::Named(NamedKey::Enter),
-            scancode: None,
+            code: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,

@@ -56,6 +56,10 @@ pub use kui_types::{Command, CommandId};
 /// key events and a menu's shortcuts name too.
 pub use kui_types::NamedKey;
 
+/// A physical key on the keyboard (USB HID usage, page `0x07`), used for
+/// press/release pairing and layout-independent hotkey bindings.
+pub use kui_types::KeyCode;
+
 pub use command::text_command;
 
 mod command;
@@ -207,16 +211,93 @@ pub enum Key {
     Unidentified,
 }
 
-/// A key's place on the keyboard, in the platform's own code.
+/// Which routing pass delivered an event to a node ([`crate::phase::EventCx::pass`]).
 ///
-/// On macOS it is the virtual key code. A key's press, repeats and release
-/// carry the same one whatever the layout or the modifiers held, while its
-/// logical [`Key`] can differ between them: Shift+A goes down as `'A'` and,
-/// with Shift let go first, comes up as `'a'`. The host may give two keys
-/// one code (kui-host on macOS gives the ISO section key the grave key's),
-/// and those two then pair as one key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ScanCode(pub u32);
+/// New passes may be added (for example, a z-first overlay pass), so matches
+/// outside this crate require a wildcard arm:
+///
+/// ```compile_fail,E0004
+/// use kui_core::input::Pass;
+///
+/// fn name(pass: Pass) -> &'static str {
+///     match pass {
+///         Pass::Route => "route",
+///         Pass::Preempt => "preempt",
+///         Pass::LastStop => "last",
+///         Pass::Direct => "direct",
+///     }
+/// }
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum Pass {
+    /// The normal key route: `KEYS` captor, focus, `KEYS` ancestors, or key root.
+    Route,
+    /// To the window's hotkey node (`NodeFlags::HOTKEYS`) before the route,
+    /// when `MountSpec::hotkeys_preempt` is true.
+    Preempt,
+    /// To the window's hotkey node after the route left the input unhandled.
+    LastStop,
+    /// Directly to a held key's recorded holder (repeats, release, eviction
+    /// cancel) or directly to the hotkey node (`Event::Modifiers`).
+    Direct,
+}
+
+/// Physical keys currently held down in the window ([`crate::phase::EventCx::keys_down`]).
+///
+/// Lists every active non-modifier press with a known [`KeyCode`] (both handled and
+/// unhandled), never modifiers and never blur-swallowed entries. Holds up to 8 keys
+/// inline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KeysDown {
+    codes: [KeyCode; 8],
+    len: u8,
+}
+
+impl Default for KeysDown {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl KeysDown {
+    /// Empty held-key set.
+    pub const EMPTY: Self = Self {
+        codes: [KeyCode(0); 8],
+        len: 0,
+    };
+
+    /// Append a held physical key code (bounded to 8 entries).
+    pub(crate) const fn push(&mut self, code: KeyCode) {
+        if (self.len as usize) < self.codes.len() {
+            self.codes[self.len as usize] = code;
+            self.len += 1;
+        }
+    }
+
+    /// Number of physical keys currently down.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Whether no physical keys are currently down.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether `code` is currently held down.
+    #[must_use]
+    pub fn contains(&self, code: KeyCode) -> bool {
+        self.codes[..usize::from(self.len)].contains(&code)
+    }
+
+    /// Iterate the physical keys currently held down, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = KeyCode> + '_ {
+        self.codes[..usize::from(self.len)].iter().copied()
+    }
+}
 
 /// A wheel's or trackpad scroll's phase. Discrete wheel clicks have none.
 ///
@@ -343,9 +424,10 @@ pub enum Input {
     Key {
         /// Which.
         key: Key,
-        /// Where it is on the keyboard, when the host knows: the core pairs
-        /// a key's press with its release by it, and by `key` without one.
-        scancode: Option<ScanCode>,
+        /// Where it is on the keyboard (USB HID usage, page `0x07`), when the
+        /// host knows: the core pairs a key's press with its release by it,
+        /// and by `key` without one.
+        code: Option<KeyCode>,
         /// Down, or up.
         pressed: bool,
         /// A repeat of a held key.
@@ -658,7 +740,7 @@ pub enum Event<'a> {
     ///   it: the up goes to that node.
     /// - A key's first down the node handled, when the window lost key focus:
     ///   the key's repeats and release are swallowed until it is pressed
-    ///   afresh (the same physical key, [`ScanCode`], when the host gives
+    ///   afresh (the same physical key, [`KeyCode`], when the host gives
     ///   one).
     ///
     /// A node holding both when the window loses key focus hears it once.
@@ -712,6 +794,13 @@ pub enum Event<'a> {
         /// None when it picked none. A text field prefers it, and falls
         /// back to [`text_command`]'s table when it is None.
         command: Option<TextCommand>,
+    },
+    /// The modifiers held changed ([`Input::Modifiers`]); delivered directly
+    /// to the window's [`crate::node::NodeFlags::HOTKEYS`] node with
+    /// [`Pass::Direct`].
+    Modifiers {
+        /// The modifiers held now.
+        modifiers: Modifiers,
     },
     /// The host's text system produced text or an editing command. It goes
     /// to the focused node only, and only when that node has
@@ -854,7 +943,9 @@ impl Event<'_> {
     /// ([`crate::phase::EventCx::focus`]).
     pub(crate) const fn cause(&self) -> FocusCause {
         match self {
-            Self::Key { .. } | Self::Text(_) | Self::Command { .. } => FocusCause::Keyboard,
+            Self::Key { .. } | Self::Modifiers { .. } | Self::Text(_) | Self::Command { .. } => {
+                FocusCause::Keyboard
+            }
             Self::Move { .. }
             | Self::Down { .. }
             | Self::Up { .. }

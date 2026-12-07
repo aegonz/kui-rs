@@ -689,7 +689,7 @@ pub fn key(key: NamedKey, pressed: bool, repeat: bool) -> Input {
 pub fn key_with(key: NamedKey, pressed: bool, repeat: bool, modifiers: Modifiers) -> Input {
     Input::Key {
         key: Key::Named(key),
-        scancode: None,
+        code: None,
         pressed,
         repeat,
         modifiers,

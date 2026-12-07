@@ -383,6 +383,39 @@ fn a_physical_keys_scancode_is_the_virtual_key_code() {
     assert_eq!(PhysicalKey::Unidentified.scancode(), None);
 }
 
+#[test]
+fn physical_key_maps_to_and_from_hid_key_code() {
+    use kui_types::KeyCode;
+    let pairs = [
+        (PhysicalKeyCode::KeyA, KeyCode::KEY_A),
+        (PhysicalKeyCode::KeyB, KeyCode::KEY_B),
+        (PhysicalKeyCode::Digit1, KeyCode::DIGIT_1),
+        (PhysicalKeyCode::Numpad1, KeyCode::NUMPAD_1),
+        (PhysicalKeyCode::NumpadEnter, KeyCode::NUMPAD_ENTER),
+        (PhysicalKeyCode::Enter, KeyCode::ENTER),
+        (PhysicalKeyCode::Escape, KeyCode::ESCAPE),
+        (PhysicalKeyCode::F13, KeyCode::F13),
+        (PhysicalKeyCode::F20, KeyCode::F20),
+        (PhysicalKeyCode::F24, KeyCode::F24),
+        (PhysicalKeyCode::ShiftLeft, KeyCode::SHIFT_LEFT),
+        (PhysicalKeyCode::SuperRight, KeyCode::SUPER_RIGHT),
+        (PhysicalKeyCode::Backquote, KeyCode::BACKQUOTE),
+        (PhysicalKeyCode::IntlBackslash, KeyCode::INTL_BACKSLASH),
+    ];
+    for (winit_code, hid) in pairs {
+        assert_eq!(PhysicalKey::Code(winit_code).key_code(), Some(hid));
+        assert_eq!(
+            PhysicalKey::from_key_code(hid),
+            PhysicalKey::Code(winit_code)
+        );
+    }
+    assert_eq!(PhysicalKey::Unidentified.key_code(), None);
+    assert_eq!(
+        PhysicalKey::from_key_code(KeyCode(0)),
+        PhysicalKey::Unidentified
+    );
+}
+
 // Tests for KeyboardEvent struct creation
 #[test]
 fn keyboard_event_pressed() {

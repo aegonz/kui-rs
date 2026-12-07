@@ -67,7 +67,7 @@
 //! node the pointer's cancel reached included), and the rest of that
 //! press, its repeats and its release, is swallowed until the key is
 //! pressed afresh. A key is known by its place on the keyboard
-//! ([`Input::Key`]'s `scancode`) when the host gives one, and by its
+//! ([`Input::Key`]'s `code`) when the host gives one, and by its
 //! logical key otherwise, so Shift+A coming up as 'a' still ends its press.
 //!
 //! **Focus.** A down focuses the deepest node carrying both
@@ -95,35 +95,50 @@
 //! flags for it, the focus's own and whether the last input that tells
 //! was a key press, set as each input is dispatched.
 //!
-//! **Keys** take the key route, as any event that goes their way will. A
-//! fresh press (and each modifier edge) goes first to the captor, when it
-//! has [`NodeFlags::KEYS`], so Esc mid-drag reaches the drag's captor
-//! wherever the focus is; a captor passes on what it does not handle (a
-//! body's default). Unless the captor handled it, it goes on to the
-//! focused node, then up its ancestors to each node with `KEYS`, until one
-//! handles it, passing the captor over: a node hears a key once. With no
-//! focus, it goes to the last root with `KEYS` (unless that is the
-//! captor), so a tooltip root does not silence the main root's keys and a
-//! modal root takes them by carrying it. Once a node handles a
-//! non-modifier press, that press's repeats and release go directly to
-//! that holder rather than back along the key route: its repeats only
-//! while a fresh press would still reach the holder (it is the focus, a
-//! `KEYS` ancestor on the focus path, the `KEYS` captor, or with no focus
-//! the key root), else dropped; its release always reaches the holder
-//! while mounted, even if focus moved or cleared or a `KEYS` overlay
-//! mounted mid-press. A press nobody handled, a release with no recorded
-//! press, and the rest of a press whose holder unmounted reach no node. A
-//! key's handler never takes the pointer, though the captor may give its
-//! own capture back with [`EventCx::release`]. An unhandled Tab, or
-//! Shift-Tab (including its repeats), moves the focus to the next, or
-//! previous, `FOCUSABLE` node in tree order within the focused node's
-//! root, passing a node laid out at zero size (only the node's own size
-//! counts, not its ancestors') and a hidden one (a node mounted since the
-//! last frame, not laid out yet, is a stop unless an ancestor is hidden),
-//! wrapping once (with no focus: the first, or last, in the last root with
-//! `KEYS`, or else in the window's first root). So a modal root keeps the
-//! focus that is in it. That is O(the root's nodes), on that key's frame
-//! only.
+//! **Keys** take the key route, as any event that goes their way will.
+//! When the window mounts a hotkey node ([`NodeFlags::HOTKEYS`]) with
+//! [`MountSpec::hotkeys_preempt`](crate::node::MountSpec::hotkeys_preempt),
+//! a fresh non-modifier press or command goes to it first with
+//! [`Pass::Preempt`], ahead of any captor, focus, or modal root. Unless
+//! handled there, it takes the key route ([`Pass::Route`]): first to the
+//! captor when it has [`NodeFlags::KEYS`], so Esc mid-drag reaches the
+//! drag's captor wherever the focus is; a captor passes on what it does
+//! not handle (a body's default). Unless the captor handled it, it goes
+//! on to the focused node, then up its ancestors to each node with
+//! `KEYS`, until one handles it, passing the captor over: a node hears a
+//! key once. With no focus, it goes to the last root with `KEYS` or
+//! [`NodeFlags::MODAL`] (unless that is the captor, and delivering only
+//! when that root carries `KEYS`), so a tooltip root does not silence
+//! the main root's keys and a modal root takes them by carrying it. If
+//! the route leaves a fresh press or command unhandled and a hotkey node
+//! is mounted, it gets a final pass with [`Pass::LastStop`] (also with
+//! no focus, and for a command before the beep). When a `MODAL` root
+//! mounts while focus lies below it, focus clears (`FocusCause::Program`)
+//! at the next input or [`Phases::rehover`], whichever comes first.
+//! Once a node handles a non-modifier press, that press's repeats and
+//! release go directly to that holder ([`Pass::Direct`]) rather than back
+//! along the key route: a route-node holder gets repeats only while a
+//! fresh press would still reach it (it is the focus, a `KEYS` ancestor
+//! on the focus path, the `KEYS` captor, or with no focus the `KEYS` key
+//! root), else dropped; its release always reaches the holder while
+//! mounted, even if focus moved or cleared or a `KEYS` or `MODAL` overlay
+//! mounted mid-press. The hotkey node always gets both repeats and
+//! release. A press nobody handled, a release with no recorded press, and
+//! the rest of a press whose holder unmounted reach no node (though every
+//! non-modifier release still updates [`EventCx::last_key_up`]). Modifier
+//! keys' own `Key` edges take the key route with no holder; modifier
+//! state changes ([`Input::Modifiers`]) reach the hotkey node as
+//! [`Event::Modifiers`] (`Pass::Direct`). A key's handler never takes the
+//! pointer, though the captor may give its own capture back with
+//! [`EventCx::release`]. An unhandled Tab, or Shift-Tab (including its
+//! repeats), moves the focus to the next, or previous, `FOCUSABLE` node
+//! in tree order within the focused node's root, passing a node laid out
+//! at zero size (only the node's own size counts, not its ancestors') and
+//! a hidden one (a node mounted since the last frame, not laid out yet,
+//! is a stop unless an ancestor is hidden), wrapping once (with no focus:
+//! the first, or last, in the last root with `KEYS` or `MODAL`, or else
+//! in the window's first root). So a modal root keeps the focus that is
+//! in it. That is O(the root's nodes), on that key's frame only.
 //!
 //! **Gestures.** They follow the first button of a press, on its target,
 //! by the OS's stamps, and bubble up the target's `POINTER` ancestors as
@@ -299,8 +314,8 @@ use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
-    Button, Command, CursorIcon, Event, FocusCause, Handled, Input, Key, Modifiers, NamedKey,
-    Pending, Point, ScanCode, Stamp, TextCommand, WheelPhase,
+    Button, Command, CursorIcon, Event, FocusCause, Handled, Input, Key, KeyCode, KeysDown,
+    Modifiers, NamedKey, Pass, Pending, Point, Stamp, TextCommand, WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -311,72 +326,256 @@ const DEPTH: usize = 64;
 /// Keys held at once: the list never grows past them ([`Phases::key_input`]).
 const KEYS_HELD: usize = 8;
 
-/// What pairs a key's press with its release: its place on the keyboard
+/// What pairs a key's press with its release: its physical key code
 /// when the host gave one, else its logical key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyId {
-    Scan(ScanCode),
+    Code(KeyCode),
     Logical(Key),
 }
 
 impl KeyId {
-    fn of(key: Key, scancode: Option<ScanCode>) -> Self {
-        scancode.map_or(Self::Logical(key), Self::Scan)
+    fn of(key: Key, code: Option<KeyCode>) -> Self {
+        code.map_or(Self::Logical(key), Self::Code)
     }
 }
 
-/// Each key whose press a node handled and whose release has not come,
-/// with that node; or with none, a key whose press was cancelled by a
-/// window blur or whose holder unmounted, whose repeats and release are
-/// swallowed until its release or a fresh press. One entry per key, the
-/// oldest first, at most [`KEYS_HELD`], inline.
+/// Who holds a key press currently tracked in [`HeldKeys`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    /// Handled by this node (repeats and release go directly to it while live).
+    Node(NodeId),
+    /// Unhandled press still physically held (appears in [`KeysDown`], dropped on blur).
+    Nobody,
+    /// Press cancelled by a window blur (swallows repeats and release; omitted from [`KeysDown`]).
+    Blurred,
+}
+
+/// The four tracked modifier flags in fixed slot order for [`HeldMods`].
+const MOD_BITS: [Modifiers; 4] = [
+    Modifiers::SHIFT,
+    Modifiers::CONTROL,
+    Modifiers::ALT,
+    Modifiers::SUPER,
+];
+
+/// Held modifier flags and when each became held (`Input::Modifiers`).
+#[derive(Debug, Clone, Copy)]
+struct HeldMods {
+    held: Modifiers,
+    down_at: [Option<Instant>; 4],
+}
+
+impl HeldMods {
+    const fn new() -> Self {
+        Self {
+            held: Modifiers::NONE,
+            down_at: [None; 4],
+        }
+    }
+
+    fn update(&mut self, modifiers: Modifiers, at: Instant) {
+        for (i, &bit) in MOD_BITS.iter().enumerate() {
+            if modifiers.contains(bit) {
+                if !self.held.contains(bit) {
+                    self.down_at[i] = Some(at);
+                }
+            } else {
+                self.down_at[i] = None;
+            }
+        }
+        self.held = modifiers;
+    }
+
+    const fn clear(&mut self) {
+        self.held = Modifiers::NONE;
+        self.down_at = [None; 4];
+    }
+
+    fn fresh(&self, cutoff: Option<Instant>) -> Modifiers {
+        let mut out = Modifiers::NONE;
+        for (i, &bit) in MOD_BITS.iter().enumerate() {
+            if self.held.contains(bit)
+                && self.down_at[i].is_some_and(|down| cutoff.is_none_or(|cut| down > cut))
+            {
+                out |= bit;
+            }
+        }
+        out
+    }
+}
+
+/// Every fresh non-modifier press whose release has not come (both handled
+/// and unhandled, plus blurred presses awaiting release), held modifier
+/// timestamps, `last_key_up`, fresh-modifier cutoff, and the modal opener
+/// saved for W4 focus restore. One entry per key, oldest first, at most
+/// [`KEYS_HELD`], boxed in [`InputState`].
 #[derive(Debug)]
 struct HeldKeys {
-    entries: [(KeyId, Option<NodeId>); KEYS_HELD],
+    entries: [(KeyId, Holder); KEYS_HELD],
     len: u8,
+    mods: HeldMods,
+    fresh: Modifiers,
+    last_key_up: Option<Instant>,
+    last_menu_or_cmd: Option<Instant>,
+    /// The focused node cleared by a `MODAL` mount, saved for W4 restore.
+    modal_opener: Option<NodeId>,
 }
 
 // Boxed in the input state, which keeps only the pointer: pinned, so the
 // box grows only on purpose. A debug build's node ids carry their space's
-// tag (`Handle` in handle.rs), 4 bytes more an entry.
-const HELD_KEYS_SIZE: usize = if cfg!(debug_assertions) { 164 } else { 132 };
+// tag (`Handle` in handle.rs), and `Option<Instant>` varies by OS (16 B
+// on macOS, 24 B on Linux).
+const HELD_KEYS_SIZE: usize = if cfg!(debug_assertions) {
+    216 + 6 * size_of::<Option<Instant>>()
+} else {
+    184 + 6 * size_of::<Option<Instant>>()
+};
 const _: () = assert!(size_of::<HeldKeys>() == HELD_KEYS_SIZE);
 
 impl HeldKeys {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            entries: [(KeyId::Logical(Key::Unidentified), None); KEYS_HELD],
+            entries: [(KeyId::Logical(Key::Unidentified), Holder::Nobody); KEYS_HELD],
             len: 0,
+            mods: HeldMods::new(),
+            fresh: Modifiers::NONE,
+            last_key_up: None,
+            last_menu_or_cmd: None,
+            modal_opener: None,
         }
     }
 
-    fn as_slice(&self) -> &[(KeyId, Option<NodeId>)] {
+    fn as_slice(&self) -> &[(KeyId, Holder)] {
         &self.entries[..usize::from(self.len)]
     }
 
-    fn as_mut_slice(&mut self) -> &mut [(KeyId, Option<NodeId>)] {
-        &mut self.entries[..usize::from(self.len)]
+    #[inline]
+    fn position(&self, id: KeyId) -> Option<usize> {
+        let len = usize::from(self.len);
+        let mut i = 0;
+        while i < len {
+            if self.entries[i].0 == id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 
-    fn position(&self, id: KeyId) -> Option<usize> {
-        self.as_slice().iter().position(|&(held, _)| held == id)
+    #[inline]
+    const fn is_full(&self) -> bool {
+        self.len as usize == KEYS_HELD
     }
 
     /// Remove the entry at `i`, keeping the others' order.
+    #[inline]
     fn remove(&mut self, i: usize) {
-        let len = usize::from(self.len);
-        debug_assert!(i < len, "removing entry {i} of {len}");
-        self.entries.copy_within(i + 1..len, i);
-        self.len -= 1;
+        let last = usize::from(self.len) - 1;
+        debug_assert!(i <= last, "removing entry {i} of {}", last + 1);
+        if i < last {
+            self.entries.copy_within(i + 1..=last, i);
+        }
+        self.len = last as u8;
     }
 
-    /// Add `entry` as the newest; when the list is full, the oldest goes.
-    fn push(&mut self, entry: (KeyId, Option<NodeId>)) {
-        if usize::from(self.len) == KEYS_HELD {
-            self.remove(0);
-        }
+    /// Evict one entry when full in priority order: oldest `Blurred`,
+    /// oldest `Nobody`, oldest non-hotkey `Node`, else oldest hotkey `Node`.
+    /// Returns the evicted `NodeId` when a `Node` entry was evicted so the
+    /// caller can send `Event::Cancel` immediately.
+    fn evict_one(&mut self, hotkey: Option<NodeId>) -> Option<NodeId> {
+        debug_assert!(self.is_full(), "evict_one called on non-full HeldKeys");
+        let slice = self.as_slice();
+        let idx = slice
+            .iter()
+            .position(|&(_, h)| matches!(h, Holder::Blurred))
+            .or_else(|| slice.iter().position(|&(_, h)| matches!(h, Holder::Nobody)))
+            .or_else(|| {
+                slice
+                    .iter()
+                    .position(|&(_, h)| matches!(h, Holder::Node(n) if Some(n) != hotkey))
+            })
+            .unwrap_or(0);
+        let evicted = match slice[idx].1 {
+            Holder::Node(n) => Some(n),
+            Holder::Nobody | Holder::Blurred => None,
+        };
+        self.remove(idx);
+        evicted
+    }
+
+    /// Push `entry` as the newest; caller ensures `!self.is_full()`.
+    fn push_unchecked(&mut self, entry: (KeyId, Holder)) {
+        debug_assert!(!self.is_full(), "push_unchecked called on full HeldKeys");
         self.entries[usize::from(self.len)] = entry;
         self.len += 1;
+    }
+
+    /// On window blur: drop `Nobody` entries and mark remaining `Node`
+    /// entries as `Blurred` so their repeats and release are swallowed.
+    fn blur_entries(&mut self) {
+        let mut write = 0;
+        let len = usize::from(self.len);
+        for read in 0..len {
+            let (id, holder) = self.entries[read];
+            if !matches!(holder, Holder::Nobody) {
+                self.entries[write] = (id, Holder::Blurred);
+                write += 1;
+            }
+        }
+        self.len = write as u8;
+    }
+
+    /// Physically held keys (`Node` and `Nobody` entries with a `KeyCode`).
+    fn keys_down(&self) -> KeysDown {
+        let mut out = KeysDown::default();
+        for &(id, holder) in self.as_slice() {
+            if !matches!(holder, Holder::Blurred)
+                && let KeyId::Code(code) = id
+            {
+                out.push(code);
+            }
+        }
+        out
+    }
+
+    fn cutoff(&self) -> Option<Instant> {
+        match (self.last_key_up, self.last_menu_or_cmd) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recompute_fresh(&mut self) {
+        self.fresh = self.mods.fresh(self.cutoff());
+    }
+
+    fn update_mods(&mut self, modifiers: Modifiers, at: Instant) {
+        self.mods.update(modifiers, at);
+        self.recompute_fresh();
+    }
+
+    const fn clear_mods(&mut self) {
+        self.mods.clear();
+        self.fresh = Modifiers::NONE;
+    }
+
+    #[inline]
+    fn note_key_up(&mut self, at: Instant) {
+        self.last_key_up = Some(at);
+        if !self.mods.held.is_empty() {
+            self.recompute_fresh();
+        }
+    }
+
+    #[inline]
+    fn note_menu_or_cmd(&mut self, at: Instant) {
+        self.last_menu_or_cmd = Some(self.last_menu_or_cmd.map_or(at, |prev| prev.max(at)));
+        if !self.mods.held.is_empty() {
+            self.recompute_fresh();
+        }
     }
 }
 
@@ -467,6 +666,14 @@ struct Hop {
     origin: Point,
 }
 
+/// Packed pass + optional physical key code for coordinate-free key/command
+/// deliveries, keeping [`Phases::deliver_key`] inside register arguments.
+#[derive(Debug, Clone, Copy)]
+struct KeyPass {
+    pass: Pass,
+    key_code: Option<KeyCode>,
+}
+
 /// A node on the scan's path, its origin in the window, the translated origin
 /// for its children (`origin + child_offset`), and where it stands in its
 /// children (the scan's or the index's cursor).
@@ -524,6 +731,7 @@ impl Asked {
 const INPUT_BEEP: u8 = 1 << 0;
 const INPUT_COPIED: u8 = 1 << 1;
 const INPUT_FOCUS_ORIGINS_STALE: u8 = 1 << 2;
+const INPUT_FOCUS_TAKES_TEXT: u8 = 1 << 3;
 
 /// The pointer's state between dispatches.
 #[derive(Debug)]
@@ -711,6 +919,10 @@ pub struct EventCx<'a> {
     /// A focus event's handler: [`Self::focus`] does nothing.
     moving_focus: bool,
     focus: bool,
+    /// Routing pass that delivered this event.
+    pass: Pass,
+    /// Physical key code for [`Event::Key`], when known.
+    key_code: Option<KeyCode>,
 }
 
 impl<'a> EventCx<'a> {
@@ -742,6 +954,55 @@ impl<'a> EventCx<'a> {
     #[must_use]
     pub const fn now(&self) -> Instant {
         self.now
+    }
+
+    /// Which routing pass delivered this event.
+    #[must_use]
+    pub const fn pass(&self) -> Pass {
+        self.pass
+    }
+
+    /// Whether at least one [`NodeFlags::MODAL`] root is currently mounted.
+    #[must_use]
+    pub const fn modal(&self) -> bool {
+        self.lease.phases.tree.table.has_modal()
+    }
+
+    /// The physical key code (USB HID page `0x07`) for an [`Event::Key`],
+    /// or `None` when unknown or for non-key events.
+    #[must_use]
+    pub const fn key_code(&self) -> Option<KeyCode> {
+        self.key_code
+    }
+
+    /// Whether the currently focused node types plain keys: it carries
+    /// [`NodeFlags::TEXT_ENTRY`] or [`NodeFlags::TEXT_INPUT`].
+    #[must_use]
+    pub const fn focus_takes_text(&self) -> bool {
+        self.lease.phases.input.flags & INPUT_FOCUS_TAKES_TEXT != 0
+    }
+
+    /// Physical non-modifier keys currently held down (both handled and
+    /// unhandled; excludes modifiers and keys cancelled by window blur).
+    #[must_use]
+    pub fn keys_down(&self) -> KeysDown {
+        self.lease.phases.input.keys.keys_down()
+    }
+
+    /// `Stamp::os` of the last non-modifier key release the window received
+    /// (matched or orphan; unaffected by modifier key-ups, commands, or
+    /// menu-taken chords).
+    #[must_use]
+    pub const fn last_key_up(&self) -> Option<Instant> {
+        self.lease.phases.input.keys.last_key_up
+    }
+
+    /// Held modifiers whose press timestamp is strictly after the latest of
+    /// [`Self::last_key_up`], the last [`Input::Command`], and the last
+    /// [`Input::MenuTook`].
+    #[must_use]
+    pub const fn fresh_modifiers(&self) -> Modifiers {
+        self.lease.phases.input.keys.fresh
     }
 
     /// The node's props: what its parent's reconcile bound it to
@@ -800,6 +1061,8 @@ impl<'a> EventCx<'a> {
             ask: self.ask,
             moving_focus: self.moving_focus,
             focus: self.focus,
+            pass: self.pass,
+            key_code: self.key_code,
         };
         let out = handler(&mut cx);
         // Every field named: one a handler can change comes back, and a
@@ -816,6 +1079,8 @@ impl<'a> EventCx<'a> {
             ask,
             moving_focus: _,
             focus,
+            pass: _,
+            key_code: _,
         } = cx;
         self.ask = ask;
         self.focus = focus;
@@ -1323,6 +1588,31 @@ impl Phases {
         self.input.focus
     }
 
+    /// The mounted [`NodeFlags::HOTKEYS`] node, if any.
+    #[must_use]
+    pub fn hotkey_node(&self) -> Option<NodeId> {
+        self.tree.table.hotkey_node()
+    }
+
+    /// Refused second [`NodeFlags::HOTKEYS`] mounts counted in release builds.
+    #[must_use]
+    pub const fn hotkeys_refused(&self) -> u32 {
+        self.tree.table.hotkeys_refused()
+    }
+
+    /// Whether at least one [`NodeFlags::MODAL`] root is currently mounted.
+    #[must_use]
+    pub const fn modal(&self) -> bool {
+        self.tree.table.has_modal()
+    }
+
+    /// The focused node that was cleared when a [`NodeFlags::MODAL`] root
+    /// mounted, kept for W4 focus restore.
+    #[must_use]
+    pub const fn modal_opener(&self) -> Option<NodeId> {
+        self.input.keys.modal_opener
+    }
+
     /// The target a hit at `at` finds now, on the last frame's layout (a
     /// hit test, counted; the hover chain is left as it is).
     pub fn hit(&mut self, at: Point) -> Option<NodeId> {
@@ -1489,7 +1779,8 @@ impl Phases {
             Input::Blur { .. } => self.blur_input(stamp, now),
             Input::Key { .. } => self.key_input(input, arena, stamp, now),
             Input::Text { input, entry, .. } => self.text_input(input, entry, arena, stamp, now),
-            Input::Modifiers { .. } | Input::MenuTook { .. } => {}
+            Input::Modifiers { modifiers, .. } => self.modifiers_input(modifiers, stamp, now),
+            Input::MenuTook { .. } => self.input.keys.note_menu_or_cmd(stamp.os),
             Input::Command {
                 command,
                 text,
@@ -1497,6 +1788,18 @@ impl Phases {
                 repeat,
                 ..
             } => self.command_input(command, text.of(arena), seen, repeat, stamp, now),
+        }
+    }
+
+    /// A modifier state change ([`Input::Modifiers`]): updates [`HeldMods`]
+    /// timestamps and delivers [`Event::Modifiers`] (`Pass::Direct`) to the
+    /// window's hotkey node `H`, if mounted.
+    #[inline(never)]
+    fn modifiers_input(&mut self, modifiers: Modifiers, stamp: Stamp, now: Instant) {
+        self.input.keys.update_mods(modifiers, stamp.os);
+        if let Some(h) = self.tree.table.hotkey_node() {
+            let event = Event::Modifiers { modifiers };
+            self.deliver_hotkey(h, &event, None, Pass::Direct, stamp, now);
         }
     }
 
@@ -1515,16 +1818,18 @@ impl Phases {
     }
 
     /// A key input ([`Input::Key`]): modifier edges take the key route
-    /// with no held entry; a fresh non-modifier press runs the key route
-    /// and records its holder; repeats go directly to that holder only
-    /// while a fresh press would still reach it (and unhandled Tab repeats
-    /// still move focus); releases go directly to the recorded holder
-    /// while mounted, and releases with no recorded press reach no node.
+    /// with no held entry; a fresh non-modifier press runs Preempt (when
+    /// `H` opts in) → Route → LastStop (when unhandled and `H` is mounted)
+    /// and records its holder (or `Nobody`); repeats go directly to that
+    /// holder (`H` always, route-node holders only while a fresh press
+    /// would still reach them; unhandled Tab repeats still move focus);
+    /// non-modifier releases always update `last_key_up` and go directly
+    /// to a live recorded holder.
     #[inline(never)]
     fn key_input(&mut self, input: &Input, arena: &str, stamp: Stamp, now: Instant) {
         let Input::Key {
             key,
-            scancode,
+            code,
             pressed,
             repeat,
             modifiers,
@@ -1535,6 +1840,33 @@ impl Phases {
         else {
             return;
         };
+        // Fast release path for non-modifier keys: update `last_key_up` and
+        // check `HeldKeys` before slicing `arena` or building `Event::Key`
+        // (unhandled/orphan/blurred releases deliver nothing).
+        if !pressed && !is_modifier(key) {
+            self.input.keys.note_key_up(stamp.os);
+            if self.input.keys.len != 0 {
+                let id = KeyId::of(key, code);
+                if let Some(i) = self.input.keys.position(id) {
+                    let holder = self.input.keys.entries[i].1;
+                    self.input.keys.remove(i);
+                    if let Holder::Node(node) = holder
+                        && self.tree.table.contains(node)
+                    {
+                        let event = Event::Key {
+                            key,
+                            pressed: false,
+                            repeat: false,
+                            modifiers,
+                            text: "",
+                            command,
+                        };
+                        self.deliver_held(node, &event, code, stamp, now);
+                    }
+                }
+            }
+            return;
+        }
         let text = text.of(arena);
         let event = Event::Key {
             key,
@@ -1545,61 +1877,96 @@ impl Phases {
             command,
         };
         // Modifier keys' own edges are not presses in F-494's sense: both
-        // down and up take the key route with no holder and never set key
-        // modality (MT-D2 §3.1 [C6]).
+        // down and up take the key route with no holder, never set key
+        // modality, and never update `last_key_up` (MT-D2 §3.1 [C6]).
         if is_modifier(key) {
-            self.key_route(&event, stamp, now);
+            self.key_route(&event, code, stamp, now);
             return;
         }
-        let id = KeyId::of(key, scancode);
-        if pressed {
-            let unhandled = if !repeat {
-                let keys = &mut self.input.keys;
-                if let Some(i) = keys.position(id) {
-                    keys.remove(i);
+        let id = KeyId::of(key, code);
+        let unhandled = if !repeat {
+            if self.input.keys.len != 0 {
+                if let Some(i) = self.input.keys.position(id) {
+                    self.input.keys.remove(i);
                 }
-                self.input.key_modality = true;
-                let by = self.key_route(&event, stamp, now);
-                if let Some(holder) = by {
-                    let live = self.tree.table.contains(holder).then_some(holder);
-                    self.input.keys.push((id, live));
+                if self.input.keys.is_full() {
+                    self.evict_held_key(stamp, now);
                 }
-                by.is_none()
-            } else if let Some(i) = self.input.keys.position(id) {
-                if let Some(holder) = self.input.keys.as_slice()[i].1 {
-                    if !self.tree.table.contains(holder) {
-                        self.input.keys.as_mut_slice()[i].1 = None;
-                    } else if self.holder_takes_repeat(holder) {
-                        self.input.key_modality = true;
-                        self.deliver_held(holder, &event, stamp, now);
-                    }
-                }
-                false
+            }
+            self.input.key_modality = true;
+            let by = if !self.tree.table.has_hotkeys() {
+                self.key_route(&event, code, stamp, now)
             } else {
-                true
+                self.route_with_hotkeys(&event, code, stamp, now)
             };
-            let back = modifiers == Modifiers::SHIFT;
-            if unhandled && key == Key::Named(NamedKey::Tab) && (back || modifiers.is_empty()) {
-                self.input.key_modality = true;
-                self.tab(back, stamp, now);
+            let holder = by.map_or(Holder::Nobody, Holder::Node);
+            self.input.keys.push_unchecked((id, holder));
+            by.is_none()
+        } else if let Some(i) = self.input.keys.position(id) {
+            match self.input.keys.entries[i].1 {
+                Holder::Node(holder) => {
+                    if self.tree.table.contains(holder)
+                        && (Some(holder) == self.tree.table.hotkey_node()
+                            || self.holder_takes_repeat(holder))
+                    {
+                        self.input.key_modality = true;
+                        self.deliver_held(holder, &event, code, stamp, now);
+                    }
+                    false
+                }
+                Holder::Nobody => true,
+                Holder::Blurred => false,
             }
-            return;
+        } else {
+            true
+        };
+        let back = modifiers == Modifiers::SHIFT;
+        if unhandled && key == Key::Named(NamedKey::Tab) && (back || modifiers.is_empty()) {
+            self.input.key_modality = true;
+            self.tab(back, stamp, now);
         }
-        if let Some(i) = self.input.keys.position(id) {
-            let by = self.input.keys.as_slice()[i].1;
-            self.input.keys.remove(i);
-            if let Some(holder) = by
-                && self.tree.table.contains(holder)
-            {
-                self.deliver_held(holder, &event, stamp, now);
-            }
+    }
+
+    /// Route a fresh non-modifier press when a `HOTKEYS` node `H` is mounted:
+    /// `Pass::Preempt` (when `hotkeys_preempt`) -> `key_route` -> `Pass::LastStop`.
+    #[inline(never)]
+    fn route_with_hotkeys(
+        &mut self,
+        event: &Event<'_>,
+        code: Option<KeyCode>,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Option<NodeId> {
+        if self.tree.table.hotkeys_preempt()
+            && let Some(h) = self.tree.table.hotkey_node()
+            && self.deliver_hotkey(h, event, code, Pass::Preempt, stamp, now) == Handled::Yes
+        {
+            return Some(h);
+        }
+        self.key_route(event, code, stamp, now).or_else(|| {
+            let h = self.tree.table.hotkey_node()?;
+            (self.deliver_hotkey(h, event, code, Pass::LastStop, stamp, now) == Handled::Yes)
+                .then_some(h)
+        })
+    }
+
+    /// Evict one held key when `HeldKeys` is full and send `Event::Cancel`
+    /// if a live `Node` holder was evicted (MT-D2 §3.2).
+    #[cold]
+    #[inline(never)]
+    fn evict_held_key(&mut self, stamp: Stamp, now: Instant) {
+        let hotkey = self.tree.table.hotkey_node();
+        if let Some(evicted) = self.input.keys.evict_one(hotkey)
+            && self.tree.table.contains(evicted)
+        {
+            self.deliver_cancel(evicted, stamp, now);
         }
     }
 
     /// Whether `holder` (a live route node holding a key's press) would
     /// still be reached by a fresh press: it is the `KEYS` captor, the
     /// focus, a `KEYS` ancestor on the focus path, or — with no focus —
-    /// the key root (MT-D2 §3.1 [C5, RC4]).
+    /// the key root carrying `KEYS` (MT-D2 §3.1 [C5, RC4]).
     fn holder_takes_repeat(&self, holder: NodeId) -> bool {
         if self.key_captor() == Some(holder) {
             return true;
@@ -1615,16 +1982,20 @@ impl Phases {
                             .skip(1)
                             .any(|hop| hop.node == holder))
             }
-            None => self.key_root() == Some(holder),
+            None => {
+                self.key_root() == Some(holder) && has(&self.tree.table, holder, NodeFlags::KEYS)
+            }
         }
     }
 
     /// Deliver a held key's repeat or release directly to its recorded
-    /// `holder`, honouring own-capture release if `holder` holds capture.
+    /// `holder` (`Pass::Direct`), honouring own-capture release if `holder`
+    /// holds capture.
     pub(super) fn deliver_held(
         &mut self,
         holder: NodeId,
         event: &Event<'_>,
+        code: Option<KeyCode>,
         stamp: Stamp,
         now: Instant,
     ) {
@@ -1632,10 +2003,59 @@ impl Phases {
             node: holder,
             origin: self.origin_of(holder),
         };
-        let (_, ask) = self.deliver(hop, event, stamp, now, false);
+        let kp = KeyPass {
+            pass: Pass::Direct,
+            key_code: code,
+        };
+        let (_, ask) = self.deliver_key(hop, event, stamp, now, kp);
         if ask == Ask::Release && self.input.captor == Some(holder) {
             self.end_capture(stamp, now);
         }
+    }
+
+    /// Deliver `event` to the window's hotkey node `hotkey` on `pass`.
+    fn deliver_hotkey(
+        &mut self,
+        hotkey: NodeId,
+        event: &Event<'_>,
+        code: Option<KeyCode>,
+        pass: Pass,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Handled {
+        let hop = Hop {
+            node: hotkey,
+            origin: self.origin_of(hotkey),
+        };
+        let (handled, _) = self.deliver_key(
+            hop,
+            event,
+            stamp,
+            now,
+            KeyPass {
+                pass,
+                key_code: code,
+            },
+        );
+        handled
+    }
+
+    /// Deliver `Event::Cancel` directly (`Pass::Direct`) to a key holder.
+    fn deliver_cancel(&mut self, node: NodeId, stamp: Stamp, now: Instant) {
+        let hop = Hop {
+            node,
+            origin: self.origin_of(node),
+        };
+        self.deliver_key(
+            hop,
+            &Event::Cancel,
+            stamp,
+            now,
+            KeyPass {
+                pass: Pass::Direct,
+                key_code: None,
+            },
+        );
     }
 
     /// A menu's command ([`Input::Command`]): along the key route, as a
@@ -1657,6 +2077,7 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) {
+        self.input.keys.note_menu_or_cmd(stamp.os);
         if command == Command::Paste {
             if seen != self.input.ime.clipboard_writes {
                 if let Some(kept) = self.input.ime.clipboard.clone() {
@@ -1682,13 +2103,12 @@ impl Phases {
         self.route_command(command, text, repeat, stamp, now);
     }
 
-    /// `command` along the key route, as a key goes. A focus that takes
-    /// text gets Select All as the text command, after a captor that is
-    /// not the focus, which hears it as the command first. One no node
-    /// handles owes the host a beep, unless it is a held chord's repeat. A
-    /// command leaves the key modality as it was, shortcut or click in the
-    /// menu; a focus its handler takes is the keyboard's
-    /// ([`Event::cause`]).
+    /// `command` along the key route: Preempt to `H` (when `hotkeys_preempt`),
+    /// then the route (Select All to a text owner, else `key_route`), then
+    /// LastStop to `H` before the beep. One no node handles owes the host a
+    /// beep, unless it is a held chord's repeat. A command leaves the key
+    /// modality as it was, shortcut or click in the menu; a focus its
+    /// handler takes is the keyboard's ([`Event::cause`]).
     fn route_command(
         &mut self,
         command: Command,
@@ -1702,9 +2122,21 @@ impl Phases {
             text,
             repeat,
         };
-        let by = match (command, self.text_owner()) {
-            (Command::SelectAll, Some(owner)) => self.select_all(owner, &event, stamp, now),
-            _ => self.key_route(&event, stamp, now),
+        let by = if self.tree.table.hotkeys_preempt()
+            && let Some(h) = self.tree.table.hotkey_node()
+            && self.deliver_hotkey(h, &event, None, Pass::Preempt, stamp, now) == Handled::Yes
+        {
+            Some(h)
+        } else {
+            let routed = match (command, self.text_owner()) {
+                (Command::SelectAll, Some(owner)) => self.select_all(owner, &event, stamp, now),
+                _ => self.key_route(&event, None, stamp, now),
+            };
+            routed.or_else(|| {
+                let h = self.tree.table.hotkey_node()?;
+                (self.deliver_hotkey(h, &event, None, Pass::LastStop, stamp, now) == Handled::Yes)
+                    .then_some(h)
+            })
         };
         if by.is_none() && !repeat {
             self.input.flags |= INPUT_BEEP;
@@ -1731,14 +2163,14 @@ impl Phases {
         // handler runs (it may unmount the focus; the route still walks
         // `focus_path` in place).
         self.ensure_focus_origins();
-        if self.captor_handles(captor, event, stamp, now) {
+        if self.captor_handles(captor, event, None, stamp, now) {
             return captor;
         }
         if self.text_owner() != Some(owner) {
-            return self.past_captor(captor, event, stamp, now);
+            return self.past_captor(captor, event, None, stamp, now);
         }
         self.owner_command(TextCommand::SelectAll, stamp, now)
-            .or_else(|| self.keys_along(1, captor, event, stamp, now))
+            .or_else(|| self.keys_along(1, captor, event, None, stamp, now))
     }
 
     /// A pointer event at `at`: to the captor, or else to the hit target
@@ -1926,30 +2358,28 @@ impl Phases {
         [to, long, drag]
     }
 
-    /// The window lost key focus: [`Event::Cancel`] to each node holding a
-    /// key's press, once, unless the pointer's cancel `reached` it; the
-    /// rest of each press is swallowed.
+    /// The window lost key focus: clears held modifier state, sends
+    /// [`Event::Cancel`] (`Pass::Direct`) to each live node holding a key's
+    /// press once (unless the pointer's cancel `reached` it), drops `Nobody`
+    /// entries, and marks remaining `Node` entries `Blurred` so their repeats
+    /// and release are swallowed.
     fn cancel_keys(&mut self, reached: [Option<NodeId>; 3], stamp: Stamp, now: Instant) {
+        self.input.keys.clear_mods();
         // Delivering a Cancel never touches the list (only `Phases::key_input`
         // does), so it is read afresh by index around each delivery.
         for i in 0..self.input.keys.as_slice().len() {
             let held = self.input.keys.as_slice();
             let by = held[i].1;
             let first = !held[..i].iter().any(|&(_, other)| other == by);
-            if let Some(node) = by
+            if let Holder::Node(node) = by
                 && first
-                && !reached.contains(&by)
+                && !reached.contains(&Some(node))
+                && self.tree.table.contains(node)
             {
-                let hop = Hop {
-                    node,
-                    origin: self.origin_of(node),
-                };
-                self.deliver(hop, &Event::Cancel, stamp, now, false);
+                self.deliver_cancel(node, stamp, now);
             }
         }
-        for (_, by) in self.input.keys.as_mut_slice() {
-            *by = None;
-        }
+        self.input.keys.blur_entries();
     }
 
     /// End the capture, if any, and re-test the hover chain.
@@ -1983,6 +2413,68 @@ impl Phases {
                 .map(|hop| hop.node)
                 .find(|&node| has(table, node, NodeFlags::FOCUSABLE));
             self.set_focus(to, FocusCause::Program, stamp, now);
+        }
+        if self.tree.table.input_sync_pending() {
+            self.sync_input_table_flags(stamp, now);
+        }
+    }
+
+    /// Sync pending table-side flags affecting dispatch: `MODAL` mount focus
+    /// clear and `TEXT_ENTRY`/`TEXT_INPUT` flag changes on the focused node.
+    #[cold]
+    #[inline(never)]
+    fn sync_input_table_flags(&mut self, stamp: Stamp, now: Instant) {
+        if self.tree.table.modal_clear_owed() {
+            self.check_modal_focus(stamp, now);
+        }
+        if self.tree.table.take_text_flags_changed() {
+            self.sync_focus_takes_text();
+        }
+    }
+
+    /// Refresh the cached `INPUT_FOCUS_TAKES_TEXT` flag from `self.input.focus`.
+    pub(super) fn sync_focus_takes_text(&mut self) {
+        let takes = self.input.focus.is_some_and(|focus| {
+            self.tree.table.node(focus).is_some_and(|node| {
+                node.flags()
+                    .intersects(NodeFlags::TEXT_ENTRY | NodeFlags::TEXT_INPUT)
+            })
+        });
+        if takes {
+            self.input.flags |= INPUT_FOCUS_TAKES_TEXT;
+        } else {
+            self.input.flags &= !INPUT_FOCUS_TAKES_TEXT;
+        }
+    }
+
+    /// A [`NodeFlags::MODAL`] root mounted since the last focus check: if
+    /// focus currently lies in a root below the topmost `MODAL` root, clear
+    /// it (`FocusCause::Program`) and remember the opener for W4 restore.
+    #[cold]
+    #[inline(never)]
+    fn check_modal_focus(&mut self, stamp: Stamp, now: Instant) {
+        self.tree.table.clear_modal_clear_owed();
+        let Some(focus) = self.input.focus else {
+            return;
+        };
+        let table = &self.tree.table;
+        let Some(focus_root) = table.ancestors(focus).last() else {
+            return;
+        };
+        let mut root = table.roots().last();
+        while let Some(node) = root {
+            if node == focus_root {
+                return;
+            }
+            let Some(entry) = table.node(node) else {
+                return;
+            };
+            if entry.flags().contains(NodeFlags::MODAL) {
+                self.input.keys.modal_opener = Some(focus);
+                self.set_focus(None, FocusCause::Program, stamp, now);
+                return;
+            }
+            root = entry.prev_sibling();
         }
     }
 
@@ -2505,6 +2997,7 @@ impl Phases {
             }
         }
         self.input.asked = asked;
+        self.sync_focus_takes_text();
         self.follow_owner();
     }
 
@@ -2625,6 +3118,7 @@ impl Phases {
     pub(super) fn key_route(
         &mut self,
         event: &Event<'_>,
+        code: Option<KeyCode>,
         stamp: Stamp,
         now: Instant,
     ) -> Option<NodeId> {
@@ -2633,10 +3127,10 @@ impl Phases {
         // scrolled anything since `set_focus` (before the captor's handler
         // runs, in case it unmounts the focus).
         self.ensure_focus_origins();
-        if self.captor_handles(captor, event, stamp, now) {
+        if self.captor_handles(captor, event, code, stamp, now) {
             return captor;
         }
-        self.past_captor(captor, event, stamp, now)
+        self.past_captor(captor, event, code, stamp, now)
     }
 
     /// The captor, when it takes keys.
@@ -2651,6 +3145,7 @@ impl Phases {
         &mut self,
         captor: Option<NodeId>,
         event: &Event<'_>,
+        code: Option<KeyCode>,
         stamp: Stamp,
         now: Instant,
     ) -> bool {
@@ -2659,7 +3154,11 @@ impl Phases {
                 node,
                 origin: self.origin_of(node),
             };
-            let (handled, ask) = self.deliver(hop, event, stamp, now, false);
+            let kp = KeyPass {
+                pass: Pass::Route,
+                key_code: code,
+            };
+            let (handled, ask) = self.deliver_key(hop, event, stamp, now, kp);
             if ask == Ask::Release && self.input.captor == Some(node) {
                 self.end_capture(stamp, now);
             }
@@ -2669,22 +3168,31 @@ impl Phases {
 
     /// The key route after the captor (`heard`, which passed `event` on):
     /// the focus path walked in place, or with no focus the last root with
-    /// `KEYS` unless that is the captor. Returns the node that handled it.
+    /// `KEYS` or `MODAL` (delivering only when it carries `KEYS`, and not
+    /// when it is the captor). Returns the node that handled it.
     fn past_captor(
         &mut self,
         heard: Option<NodeId>,
         event: &Event<'_>,
+        code: Option<KeyCode>,
         stamp: Stamp,
         now: Instant,
     ) -> Option<NodeId> {
         if self.input.focus.is_some() {
-            self.keys_along(0, heard, event, stamp, now)
-        } else if let Some(node) = self.key_root().filter(|&node| Some(node) != heard) {
+            self.keys_along(0, heard, event, code, stamp, now)
+        } else if let Some(node) = self
+            .key_root()
+            .filter(|&node| Some(node) != heard && has(&self.tree.table, node, NodeFlags::KEYS))
+        {
             let hop = Hop {
                 node,
                 origin: Point::ZERO,
             };
-            let (handled, _) = self.deliver(hop, event, stamp, now, false);
+            let kp = KeyPass {
+                pass: Pass::Route,
+                key_code: code,
+            };
+            let (handled, _) = self.deliver_key(hop, event, stamp, now, kp);
             (handled == Handled::Yes).then_some(node)
         } else {
             None
@@ -2700,9 +3208,14 @@ impl Phases {
         from: usize,
         heard: Option<NodeId>,
         event: &Event<'_>,
+        code: Option<KeyCode>,
         stamp: Stamp,
         now: Instant,
     ) -> Option<NodeId> {
+        let kp = KeyPass {
+            pass: Pass::Route,
+            key_code: code,
+        };
         for i in from..self.input.focus_path.len() {
             let hop = self.input.focus_path[i];
             if Some(hop.node) == heard
@@ -2710,7 +3223,7 @@ impl Phases {
             {
                 continue;
             }
-            let (handled, ask) = self.deliver(hop, event, stamp, now, false);
+            let (handled, ask) = self.deliver_key(hop, event, stamp, now, kp);
             if ask == Ask::Release && self.input.captor == Some(hop.node) {
                 self.end_capture(stamp, now);
             }
@@ -2731,13 +3244,19 @@ impl Phases {
         )
     }
 
-    /// The last root with `KEYS`.
+    /// Exact byte size of `HeldKeys` (boxed in `InputState`).
+    #[cfg(test)]
+    pub(in crate::phase) const fn held_keys_size() -> usize {
+        size_of::<HeldKeys>()
+    }
+
+    /// The last root with `KEYS` or `MODAL`.
     fn key_root(&self) -> Option<NodeId> {
         let table = &self.tree.table;
         let mut root = table.roots().last();
         while let Some(node) = root {
             let entry = table.node(node)?;
-            if entry.flags().contains(NodeFlags::KEYS) {
+            if entry.flags().intersects(NodeFlags::KEYS | NodeFlags::MODAL) {
                 return Some(node);
             }
             root = entry.prev_sibling();
@@ -2760,6 +3279,7 @@ impl Phases {
     /// that passes every hidden node. Both pick the same node whenever the
     /// first pick is not hidden, since the second scan's stops are the
     /// first's less the hidden ones.
+    #[inline(never)]
     fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
         let table = &self.tree.table;
         let focus = self.input.focus;
@@ -3037,6 +3557,53 @@ impl Phases {
         self.deliver_plain(hop, event, stamp, now, down)
     }
 
+    /// Run `hop`'s handler for a coordinate-free key, command, modifier, or
+    /// cancel event with `kp` (`Pass` + optional `KeyCode`), skipping
+    /// `Event::relative_to` and keeping all arguments in registers.
+    fn deliver_key(
+        &mut self,
+        hop: Hop,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+        kp: KeyPass,
+    ) -> (Handled, Ask) {
+        self.text_reached(hop.node, event);
+        if !self.tree.table.contains(hop.node) {
+            return (Handled::No, Ask::Nothing);
+        }
+        let index = hop.node.index() as usize;
+        let Some(mut body) = self.tree.bodies[index].take() else {
+            return (Handled::No, Ask::Nothing);
+        };
+        let size = rect_size(&self.tree.rects[index]);
+        let mut cx = EventCx {
+            lease: self.lease(),
+            props: None,
+            node: hop.node,
+            origin: hop.origin,
+            size,
+            stamp,
+            now,
+            down: false,
+            ask: Ask::Nothing,
+            moving_focus: false,
+            focus: false,
+            pass: kp.pass,
+            key_code: kp.key_code,
+        };
+        let handled = body.event(&mut cx, event);
+        let ask = cx.ask;
+        if cx.focus && has(&self.tree.table, hop.node, NodeFlags::FOCUSABLE) {
+            self.input.asked = Asked::To(hop.node, event.cause());
+            self.input.armed = true;
+        }
+        if self.tree.table.contains(hop.node) {
+            self.tree.bodies[index] = Some(body);
+        }
+        (handled, ask)
+    }
+
     /// Run `hop`'s handler for `event`, moved to its origin: whether it
     /// handled it and what it asked. A node not mounted, or whose body is
     /// running, gets nothing. With no check for the text owner: for an
@@ -3071,6 +3638,8 @@ impl Phases {
             ask: Ask::Nothing,
             moving_focus: matches!(event, Event::FocusGained { .. } | Event::FocusLost),
             focus: false,
+            pass: Pass::Route,
+            key_code: None,
         };
         let handled = body.event(&mut cx, &event);
         let ask = cx.ask;

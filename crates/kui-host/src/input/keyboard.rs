@@ -36,7 +36,7 @@
 
 use std::fmt;
 
-use kui_types::TextCommand;
+use kui_types::{KeyCode, TextCommand};
 
 pub use winit::keyboard::KeyCode as PhysicalKeyCode;
 /// A key press's text: up to 23 bytes inline, and a longer one shared, so
@@ -72,6 +72,168 @@ impl PhysicalKey {
             Self::Unidentified => None,
         }
     }
+
+    /// The platform-independent USB HID keyboard usage ([`KeyCode`], page
+    /// `0x07`) for this physical key, or `None` when unidentified or not in
+    /// the standard keyboard/keypad usage set.
+    #[inline]
+    #[must_use]
+    pub const fn key_code(self) -> Option<KeyCode> {
+        match self {
+            Self::Code(code) => winit_to_key_code(code),
+            Self::Unidentified => None,
+        }
+    }
+
+    /// The physical key corresponding to USB HID keyboard usage `code`, or
+    /// [`Self::Unidentified`] when no winit key code maps to `code`.
+    #[inline]
+    #[must_use]
+    pub const fn from_key_code(code: KeyCode) -> Self {
+        match key_code_to_winit(code) {
+            Some(winit_code) => Self::Code(winit_code),
+            None => Self::Unidentified,
+        }
+    }
+}
+
+macro_rules! key_code_map {
+    ($($winit:ident => $hid:ident),* $(,)?) => {
+        const fn winit_to_key_code(code: PhysicalKeyCode) -> Option<KeyCode> {
+            match code {
+                $(PhysicalKeyCode::$winit => Some(KeyCode::$hid),)*
+                _ => None,
+            }
+        }
+
+        const fn key_code_to_winit(code: KeyCode) -> Option<PhysicalKeyCode> {
+            match code {
+                $(KeyCode::$hid => Some(PhysicalKeyCode::$winit),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+key_code_map! {
+    KeyA => KEY_A,
+    KeyB => KEY_B,
+    KeyC => KEY_C,
+    KeyD => KEY_D,
+    KeyE => KEY_E,
+    KeyF => KEY_F,
+    KeyG => KEY_G,
+    KeyH => KEY_H,
+    KeyI => KEY_I,
+    KeyJ => KEY_J,
+    KeyK => KEY_K,
+    KeyL => KEY_L,
+    KeyM => KEY_M,
+    KeyN => KEY_N,
+    KeyO => KEY_O,
+    KeyP => KEY_P,
+    KeyQ => KEY_Q,
+    KeyR => KEY_R,
+    KeyS => KEY_S,
+    KeyT => KEY_T,
+    KeyU => KEY_U,
+    KeyV => KEY_V,
+    KeyW => KEY_W,
+    KeyX => KEY_X,
+    KeyY => KEY_Y,
+    KeyZ => KEY_Z,
+    Digit1 => DIGIT_1,
+    Digit2 => DIGIT_2,
+    Digit3 => DIGIT_3,
+    Digit4 => DIGIT_4,
+    Digit5 => DIGIT_5,
+    Digit6 => DIGIT_6,
+    Digit7 => DIGIT_7,
+    Digit8 => DIGIT_8,
+    Digit9 => DIGIT_9,
+    Digit0 => DIGIT_0,
+    Enter => ENTER,
+    Escape => ESCAPE,
+    Backspace => BACKSPACE,
+    Tab => TAB,
+    Space => SPACE,
+    Minus => MINUS,
+    Equal => EQUAL,
+    BracketLeft => BRACKET_LEFT,
+    BracketRight => BRACKET_RIGHT,
+    Backslash => BACKSLASH,
+    Semicolon => SEMICOLON,
+    Quote => QUOTE,
+    Backquote => BACKQUOTE,
+    Comma => COMMA,
+    Period => PERIOD,
+    Slash => SLASH,
+    CapsLock => CAPS_LOCK,
+    F1 => F1,
+    F2 => F2,
+    F3 => F3,
+    F4 => F4,
+    F5 => F5,
+    F6 => F6,
+    F7 => F7,
+    F8 => F8,
+    F9 => F9,
+    F10 => F10,
+    F11 => F11,
+    F12 => F12,
+    PrintScreen => PRINT_SCREEN,
+    ScrollLock => SCROLL_LOCK,
+    Pause => PAUSE,
+    Insert => INSERT,
+    Home => HOME,
+    PageUp => PAGE_UP,
+    Delete => DELETE,
+    End => END,
+    PageDown => PAGE_DOWN,
+    ArrowRight => ARROW_RIGHT,
+    ArrowLeft => ARROW_LEFT,
+    ArrowDown => ARROW_DOWN,
+    ArrowUp => ARROW_UP,
+    NumLock => NUM_LOCK,
+    NumpadDivide => NUMPAD_DIVIDE,
+    NumpadMultiply => NUMPAD_MULTIPLY,
+    NumpadSubtract => NUMPAD_SUBTRACT,
+    NumpadAdd => NUMPAD_ADD,
+    NumpadEnter => NUMPAD_ENTER,
+    Numpad1 => NUMPAD_1,
+    Numpad2 => NUMPAD_2,
+    Numpad3 => NUMPAD_3,
+    Numpad4 => NUMPAD_4,
+    Numpad5 => NUMPAD_5,
+    Numpad6 => NUMPAD_6,
+    Numpad7 => NUMPAD_7,
+    Numpad8 => NUMPAD_8,
+    Numpad9 => NUMPAD_9,
+    Numpad0 => NUMPAD_0,
+    NumpadDecimal => NUMPAD_DECIMAL,
+    IntlBackslash => INTL_BACKSLASH,
+    ContextMenu => CONTEXT_MENU,
+    NumpadEqual => NUMPAD_EQUAL,
+    F13 => F13,
+    F14 => F14,
+    F15 => F15,
+    F16 => F16,
+    F17 => F17,
+    F18 => F18,
+    F19 => F19,
+    F20 => F20,
+    F21 => F21,
+    F22 => F22,
+    F23 => F23,
+    F24 => F24,
+    ControlLeft => CONTROL_LEFT,
+    ShiftLeft => SHIFT_LEFT,
+    AltLeft => ALT_LEFT,
+    SuperLeft => SUPER_LEFT,
+    ControlRight => CONTROL_RIGHT,
+    ShiftRight => SHIFT_RIGHT,
+    AltRight => ALT_RIGHT,
+    SuperRight => SUPER_RIGHT,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

@@ -133,6 +133,7 @@ fn short(event: &Event<'_>) -> String {
             repeat: false,
         } => format!("command {command:?} {text:?}"),
         Event::Command { command, text, .. } => format!("command {command:?} {text:?} repeat"),
+        Event::Modifiers { modifiers } => format!("modifiers {modifiers:?}"),
     }
 }
 
@@ -941,7 +942,7 @@ fn a_key_goes_to_the_last_root_with_keys() {
         let text = pending.text("a");
         pending.push(Input::Key {
             key: Key::Character('a'),
-            scancode: None,
+            code: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,

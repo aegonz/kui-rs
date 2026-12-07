@@ -206,7 +206,7 @@ fn click(at: Point) -> [Input; 2] {
 fn named_key(named: NamedKey, modifiers: Modifiers, pressed: bool, repeat: bool) -> Input {
     Input::Key {
         key: Key::Named(named),
-        scancode: None,
+        code: None,
         pressed,
         repeat,
         modifiers,
@@ -231,7 +231,7 @@ fn char_key(pending: &mut Pending, ch: char, modifiers: Modifiers, text: &str) -
     };
     Input::Key {
         key: Key::Character(ch),
-        scancode: None,
+        code: None,
         pressed: true,
         repeat: false,
         modifiers,
@@ -253,7 +253,7 @@ fn type_str(phases: &mut Phases, pending: &mut Pending, delta: &mut FrameDelta, 
         };
         pending.push(Input::Key {
             key,
-            scancode: None,
+            code: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -263,7 +263,7 @@ fn type_str(phases: &mut Phases, pending: &mut Pending, delta: &mut FrameDelta, 
         });
         pending.push(Input::Key {
             key,
-            scancode: None,
+            code: None,
             pressed: false,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -1926,7 +1926,7 @@ fn size_boundary_typing_200_chars_triggers_zero_measure_and_place_and_disabled_i
         let down_ev = char_key(&mut pending, ch, Modifiers::NONE, slice);
         let up_ev = Input::Key {
             key: Key::Character(ch),
-            scancode: None,
+            code: None,
             pressed: false,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -3967,6 +3967,17 @@ fn click_on_button_or_toggle_leaves_focus_on_text_field_while_tab_reaches_all() 
     assert!(has_click_focus(field_node));
     assert!(!has_click_focus(btn_node));
     assert!(!has_click_focus(tog_node));
+    let has_text_entry = |id| {
+        phases
+            .nodes()
+            .node(id)
+            .unwrap()
+            .flags()
+            .contains(NodeFlags::TEXT_ENTRY)
+    };
+    assert!(has_text_entry(field_node));
+    assert!(!has_text_entry(btn_node));
+    assert!(!has_text_entry(tog_node));
 
     // Click TextField -> focuses it; Button/Toggle fire without stealing focus.
     let field_pt = node_center(&phases, field_node);
@@ -3993,7 +4004,7 @@ fn click_on_button_or_toggle_leaves_focus_on_text_field_while_tab_reaches_all() 
         for pressed in [true, false] {
             pending.push(Input::Key {
                 key: Key::Named(NamedKey::Tab),
-                scancode: None,
+                code: None,
                 pressed,
                 repeat: false,
                 modifiers: Modifiers::NONE,

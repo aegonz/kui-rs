@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kui_app::testing::{Env, Harness};
+use kui_app::testing::{Env, Harness, KeyCode, KeyEdge, Modifiers as CoreModifiers};
 use kui_app::{CoreWindow, Viewport};
 use kui_core::cells::Local;
 use kui_core::input::{
-    CursorIcon, Event, Handled, ImeSnapshot, ImeSnapshotLocal, Input, PendingMutant, Point, Stamp,
-    TextCommand, TextEvent, Utf16Range, WheelPhase,
+    CursorIcon, Event, Handled, ImeSnapshot, ImeSnapshotLocal, Input, Pass, PendingMutant, Point,
+    Stamp, TextCommand, TextEvent, Utf16Range, WheelPhase,
 };
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
@@ -164,6 +164,7 @@ fn short(event: &Event<'_>) -> String {
             text,
             repeat: true,
         } => format!("command {command:?} {text:?} repeat"),
+        Event::Modifiers { modifiers } => format!("modifiers {modifiers:?}"),
     }
 }
 
@@ -2581,4 +2582,244 @@ fn an_allocating_handler_fails_the_floor() {
         x += 1.0;
         harness.pointer_move(x, 7.0);
     });
+}
+
+/// MT-24 (§6.4): end-to-end Harness seam (`key`, `modifiers`, `blur`,
+/// `command_repeat`, `command_at`, `menu_took`), `Event::Modifiers` with `H`
+/// declining builds the parent commit's frame count (0 extra frames), and
+/// `KeyCode` translation + `fresh_modifiers` / `last_key_up` flow through
+/// `CoreWindow` cleanly.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn harness_mt24_seam_key_code_modifiers_zero_frame_decline_and_freshness() {
+    #[derive(Debug, Clone)]
+    struct Hit {
+        pass: Pass,
+        code: Option<KeyCode>,
+        fresh: CoreModifiers,
+        last_up: bool,
+        focus_takes_text: bool,
+        modal: bool,
+        kind: &'static str,
+    }
+    struct HotkeyProbe {
+        hits: Arc<Mutex<Vec<Hit>>>,
+    }
+    impl Body for HotkeyProbe {
+        fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+            let kind = match event {
+                Event::Key {
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => "key_down",
+                Event::Key {
+                    pressed: true,
+                    repeat: true,
+                    ..
+                } => "key_repeat",
+                Event::Key { pressed: false, .. } => "key_up",
+                Event::Modifiers { .. } => "mods",
+                Event::Command { repeat: true, .. } => "cmd_repeat",
+                Event::Command { repeat: false, .. } => "cmd",
+                Event::Cancel => "cancel",
+                _ => "other",
+            };
+            self.hits.lock().unwrap().push(Hit {
+                pass: cx.pass(),
+                code: cx.key_code(),
+                fresh: cx.fresh_modifiers(),
+                last_up: cx.last_key_up().is_some(),
+                focus_takes_text: cx.focus_takes_text(),
+                modal: cx.modal(),
+                kind,
+            });
+            match *event {
+                Event::Modifiers { .. } => Handled::No,
+                Event::Command {
+                    command: kui_types::Command::App(kui_types::CommandId(1)),
+                    ..
+                } if cx.pass() == Pass::LastStop => Handled::Yes,
+                Event::Key { .. } if cx.pass() == Pass::Preempt => {
+                    if cx.key_code() == Some(KeyCode::F13) {
+                        Handled::Yes
+                    } else {
+                        Handled::No
+                    }
+                }
+                Event::Key { .. } if cx.pass() == Pass::LastStop => {
+                    if cx.key_code() == Some(KeyCode::KEY_B) {
+                        Handled::Yes
+                    } else {
+                        Handled::No
+                    }
+                }
+                _ => Handled::No,
+            }
+        }
+    }
+
+    struct DummyField;
+    impl Body for DummyField {
+        fn event(&mut self, _cx: &mut EventCx<'_>, _event: &Event<'_>) -> Handled {
+            Handled::Yes
+        }
+    }
+
+    let hits = Arc::new(Mutex::new(Vec::<Hit>::new()));
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    let text_field = harness.edit(|lease| {
+        setup(lease, None);
+        let root = lease.root();
+        lease.set_flags(root, NodeFlags::POINTER).unwrap();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec {
+                    flags: NodeFlags::HOTKEYS,
+                    hotkeys_preempt: true,
+                    ..MountSpec::new(NodeKind::new(2))
+                },
+                HotkeyProbe {
+                    hits: Arc::clone(&hits),
+                },
+            )
+            .unwrap();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec {
+                    flags: NodeFlags::FOCUSABLE
+                        | NodeFlags::CLICK_FOCUS
+                        | NodeFlags::TEXT_ENTRY
+                        | NodeFlags::POINTER,
+                    ..MountSpec::new(NodeKind::new(3))
+                },
+                DummyField,
+            )
+            .unwrap()
+    });
+    harness.steps(4);
+    hits.lock().unwrap().clear();
+
+    // 1. Shift tap via Harness::modifiers: reaches H as Event::Modifiers (Direct)
+    //    and with H declining builds 0 frames!
+    harness.modifiers(CoreModifiers::SHIFT, Duration::from_millis(5));
+    let s1 = harness.step();
+    harness.modifiers(CoreModifiers::NONE, Duration::from_millis(1));
+    let s2 = harness.step();
+    assert_eq!(s1.frames, 0, "declining Event::Modifiers builds 0 frames");
+    assert_eq!(
+        s2.frames, 0,
+        "declining Event::Modifiers release builds 0 frames"
+    );
+    {
+        let log = hits.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!((log[0].pass, log[0].kind), (Pass::Direct, "mods"));
+        assert_eq!((log[1].pass, log[1].kind), (Pass::Direct, "mods"));
+    }
+    hits.lock().unwrap().clear();
+
+    // 2. Focus TEXT_ENTRY node; preempt F13 beats it and sees focus_takes_text() == true!
+    harness.edit(|lease| lease.focus(Some(text_field)));
+    harness.steps(4);
+    hits.lock().unwrap().clear();
+    harness.key(
+        KeyCode::F13,
+        CoreModifiers::NONE,
+        KeyEdge::PRESS,
+        Duration::from_millis(2),
+    );
+    harness.key(
+        KeyCode::F13,
+        CoreModifiers::NONE,
+        KeyEdge::RELEASE,
+        Duration::from_millis(1),
+    );
+    harness.step();
+    {
+        let log = hits.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(
+            (
+                log[0].pass,
+                log[0].code,
+                log[0].focus_takes_text,
+                log[0].kind
+            ),
+            (Pass::Preempt, Some(KeyCode::F13), true, "key_down")
+        );
+        assert_eq!(
+            (log[1].pass, log[1].code, log[1].kind),
+            (Pass::Direct, Some(KeyCode::F13), "key_up")
+        );
+    }
+
+    // 3. Shift down -> MenuTook -> B press sees Shift stale; blur sends Cancel for held B.
+    harness.edit(|lease| lease.focus(None));
+    harness.steps(4);
+    hits.lock().unwrap().clear();
+    harness.modifiers(CoreModifiers::SHIFT, Duration::from_millis(10));
+    harness.menu_took(Duration::from_millis(5));
+    harness.key(
+        KeyCode::KEY_B,
+        CoreModifiers::SHIFT,
+        KeyEdge::PRESS,
+        Duration::from_millis(1),
+    );
+    harness.step();
+    {
+        let log = hits.lock().unwrap();
+        let last_stop = log
+            .iter()
+            .find(|h| h.pass == Pass::LastStop && h.code == Some(KeyCode::KEY_B))
+            .expect("B reached H at LastStop");
+        assert_eq!(
+            last_stop.fresh,
+            CoreModifiers::NONE,
+            "MenuTook staled Shift"
+        );
+        assert!(last_stop.last_up, "earlier F13 release set last_key_up");
+        assert!(!last_stop.modal);
+    }
+    hits.lock().unwrap().clear();
+    harness.blur();
+    harness.step();
+    {
+        let log = hits.lock().unwrap();
+        assert!(
+            log.iter()
+                .any(|h| h.pass == Pass::Direct && h.kind == "cancel"),
+            "blur cancelled held B on H: {log:?}"
+        );
+    }
+
+    // 4. Command::App(1) with repeat=true answers Yes with no beep.
+    let _ = harness.take_host_calls();
+    hits.lock().unwrap().clear();
+    harness.command_repeat(kui_types::Command::App(kui_types::CommandId(1)), true);
+    harness.command_at(
+        kui_types::Command::App(kui_types::CommandId(1)),
+        false,
+        Duration::from_millis(1),
+    );
+    harness.step();
+    assert!(
+        !harness.take_host_calls().beep,
+        "handled App command + repeat must not beep"
+    );
+    {
+        let log = hits.lock().unwrap();
+        assert!(
+            log.iter()
+                .any(|h| h.pass == Pass::LastStop && h.kind == "cmd_repeat")
+        );
+        assert!(
+            log.iter()
+                .any(|h| h.pass == Pass::LastStop && h.kind == "cmd")
+        );
+    }
 }

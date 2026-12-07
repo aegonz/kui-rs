@@ -6064,7 +6064,11 @@ impl Lease<'_> {
     /// As [`NodeTable::set_flags`].
     pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let phases = &mut *self.phases;
-        phases.tree.set_flags(node, flags)
+        let old = phases.tree.set_flags(node, flags)?;
+        if phases.focused() == Some(node) {
+            phases.sync_focus_takes_text();
+        }
+        Ok(old)
     }
 
     /// Set palette slots from `first`; the next frame publishes them, and
@@ -6504,6 +6508,8 @@ mod focus_tests;
 mod gesture_tests;
 #[cfg(all(test, not(loom)))]
 mod hit_tests;
+#[cfg(all(test, not(loom)))]
+mod hotkey_tests;
 #[cfg(all(test, not(loom)))]
 mod ime_tests;
 #[cfg(all(test, not(loom)))]

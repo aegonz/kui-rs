@@ -38,8 +38,8 @@ pub mod incremental;
 
 pub use drawn::{Drawn, Last, Rec, Seg, Tapped, tap};
 pub use floors::ALLOC_WARM_UP;
-pub use harness::{CompositeHarness, Env, Harness, PacedSurface, Step};
-pub use kui_core::input::{Modifiers, NamedKey};
+pub use harness::{CompositeHarness, Env, Harness, KeyEdge, PacedSurface, Step};
+pub use kui_core::input::{KeyCode, Modifiers, NamedKey};
 pub use kui_counters::alloc::{Counting, Snapshot};
 pub use kui_render::regions::AllocRegion;
 

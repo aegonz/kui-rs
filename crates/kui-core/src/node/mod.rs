@@ -114,6 +114,12 @@ impl LaneBits {
         self.0 & other.0 == other.0
     }
 
+    /// Whether any bit of `other` is set.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
     /// Whether no bit is set.
     #[must_use]
     pub const fn is_empty(self) -> bool {
@@ -218,8 +224,15 @@ impl NodeFlags {
     /// of any other is dropped.
     pub const PAINTS: Self = Self(1 << 9);
     /// The flags fixed at mount: [`NodeTable::set_flags`] keeps them.
-    pub const AT_MOUNT: Self =
-        Self(Self::OVERLAY.0 | Self::ORIGIN.0 | Self::PAINTS.0 | Self::WAKES.0 | Self::WALL.0);
+    pub const AT_MOUNT: Self = Self(
+        Self::OVERLAY.0
+            | Self::ORIGIN.0
+            | Self::PAINTS.0
+            | Self::MODAL.0
+            | Self::HOTKEYS.0
+            | Self::WAKES.0
+            | Self::WALL.0,
+    );
     /// The node edits text. While it has the focus, the host routes keys
     /// through its text system, and the text and editing commands the
     /// system produces come to it as [`crate::input::Event::Text`]. A
@@ -234,14 +247,28 @@ impl NodeFlags {
     /// otherwise match. Separate from [`Self::TEXT_INPUT`], which turns on
     /// the host's text system. Dynamic (not in [`Self::AT_MOUNT`]).
     pub const TEXT_ENTRY: Self = Self(1 << 11);
+    /// On a table root: a modal layer. While any `MODAL` root is mounted,
+    /// [`crate::phase::EventCx::modal`] is true; mounting one clears a focus
+    /// outside it at the next input or hover re-test, and it counts as a key
+    /// root so keys and Tab stay inside it. Requires [`Self::POINTER`]
+    /// (refused with [`NodeError::ModalWithoutPointer`] without it) and is
+    /// fixed at mount ([`Self::AT_MOUNT`]). Ignored on non-roots (debug
+    /// assertion).
+    pub const MODAL: Self = Self(1 << 12);
+    /// The window's hotkey node (`H`): receives [`crate::input::Pass::Preempt`]
+    /// (when [`MountSpec::hotkeys_preempt`] is set),
+    /// [`crate::input::Pass::LastStop`], and [`crate::input::Event::Modifiers`]
+    /// with [`crate::input::Pass::Direct`]. Fixed at mount
+    /// ([`Self::AT_MOUNT`]); at most one per window (a second is a debug
+    /// assertion and ignored & counted in release).
+    pub const HOTKEYS: Self = Self(1 << 13);
     /// The node may ask, from its Paint, to paint again at a later frame
     /// time ([`crate::phase::PaintCx::repaint_at`]): its wake entry is
     /// reserved at mount, so an ask never allocates. Fixed at mount. Paint
     /// runs only on a segment node, so it needs a segment
     /// ([`MountSpec::segment`]): a debug build stops without one, and an
     /// ask from a node mounted without it stops a debug build (a release
-    /// build drops and counts it). Bits 12 and 13 are reserved for the input
-    /// flags.
+    /// build drops and counts it).
     pub const WAKES: Self = Self(1 << 14);
     /// The node reads wall time from its Paint
     /// ([`crate::phase::PaintCx::wall_ns`], [`crate::phase::PaintCx::at_wall`]):
@@ -280,6 +307,12 @@ impl NodeFlags {
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// Whether any bit of `other` is set.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
     }
 
     /// Whether no bit is set.
@@ -349,6 +382,10 @@ pub struct MountSpec {
     /// `RowKind::Scroll` row). Only valid on a root ([`NodeFlags::ORIGIN`])
     /// with `row < rows`; fixed at mount.
     pub child_row: Option<u8>,
+    /// With [`NodeFlags::HOTKEYS`]: whether this hotkey node declares any
+    /// preempt bindings; fixed at mount. When false, dispatch skips the
+    /// [`crate::input::Pass::Preempt`] delivery entirely.
+    pub hotkeys_preempt: bool,
 }
 
 impl MountSpec {
@@ -363,6 +400,7 @@ impl MountSpec {
             rows: 0,
             segment: None,
             child_row: None,
+            hotkeys_preempt: false,
         }
     }
 
@@ -430,6 +468,10 @@ pub enum NodeError {
     /// without [`NodeFlags::ORIGIN`], or [`NodeTable::set_rows`] was called
     /// on a node whose child row was fixed at mount.
     InvalidChildRow,
+    /// A [`NodeFlags::MODAL`] root was mounted without [`NodeFlags::POINTER`],
+    /// or [`NodeTable::set_flags`] attempted to clear [`NodeFlags::POINTER`]
+    /// on a mounted [`NodeFlags::MODAL`] root.
+    ModalWithoutPointer,
 }
 
 impl fmt::Display for NodeError {
@@ -457,6 +499,9 @@ impl fmt::Display for NodeError {
             Self::InvalidChildRow => f.write_str(
                 "child_row requires a root node with an owned row in 0..rows, and its row \
                  block is fixed at mount",
+            ),
+            Self::ModalWithoutPointer => f.write_str(
+                "a MODAL root must carry POINTER to block pointer input to layers below it",
             ),
         }
     }
@@ -487,6 +532,12 @@ pub enum Mutant {
 /// descendants (valid owned row indices are `0..MAX_NODE_ROWS`).
 const NO_CHILD_ROW: u8 = u8::MAX;
 
+/// Bit flags packed into [`NodeTable::hotkeys_flags`].
+const HOTKEYS_PREEMPT: u8 = 1 << 0;
+const MODAL_CLEAR_OWED: u8 = 1 << 1;
+const TEXT_FLAGS_CHANGED: u8 = 1 << 2;
+const INPUT_SYNC_PENDING: u8 = MODAL_CLEAR_OWED | TEXT_FLAGS_CHANGED;
+
 /// The node table: dense header columns by node index.
 pub struct NodeTable {
     ids: Ids<Node>,
@@ -507,10 +558,24 @@ pub struct NodeTable {
     /// Nodes mounted or moved under a labelled parent since the last
     /// [`NodeTable::label_pending`].
     pending: Vec<NodeId>,
-    order: OrderStats,
+    /// Flat [`OrderStats`] counters (stored inline to avoid 4 B tail padding
+    /// on `OrderStats`, keeping `size_of::<NodeTable>()` and `size_of::<Phases>()`
+    /// unchanged in both default and `mutants` builds).
+    order_labelled: u64,
+    order_relabelled: u64,
+    order_respreads: u64,
+    order_largest_window: u32,
     /// The most slots the table leases: [`NodeTable::MAX_NODES`], lowered
     /// only by a test.
     max_slots: u32,
+    /// Slot index of the mounted [`NodeFlags::HOTKEYS`] node, or `NIL`.
+    hotkeys_slot: u32,
+    /// Count of mounted [`NodeFlags::MODAL`] roots (recounted on unmount if saturated).
+    modal_roots: u8,
+    /// Refused second [`NodeFlags::HOTKEYS`] mounts in release (saturating).
+    hotkeys_refused: u8,
+    /// Packed `HOTKEYS_PREEMPT` and `MODAL_CLEAR_OWED` flags.
+    hotkeys_flags: u8,
     row_alloc: RowAlloc,
     totals: ReserveTotals,
     largest: RecordReserve,
@@ -557,13 +622,15 @@ impl NodeTable {
             links: Links::new(),
             label: Vec::new(),
             pending: Vec::new(),
-            order: OrderStats {
-                labelled: 0,
-                relabelled: 0,
-                respreads: 0,
-                largest_window: 0,
-            },
+            order_labelled: 0,
+            order_relabelled: 0,
+            order_respreads: 0,
+            order_largest_window: 0,
             max_slots: Self::MAX_NODES,
+            hotkeys_slot: NIL,
+            modal_roots: 0,
+            hotkeys_refused: 0,
+            hotkeys_flags: 0,
             row_alloc: RowAlloc::new(),
             totals: ReserveTotals {
                 record_bytes: 0,
@@ -629,7 +696,21 @@ impl NodeTable {
         let pos = self.resolve(parent, at)?;
         // The flags it takes, the overlay its segment or parent gives
         // included.
-        let flags = self.mount_flags(parent, spec);
+        let mut flags = self.mount_flags(parent, spec);
+        if flags.contains(NodeFlags::MODAL) {
+            if parent == NIL {
+                if !flags.contains(NodeFlags::POINTER) {
+                    return Err(NodeError::ModalWithoutPointer);
+                }
+                debug_assert!(
+                    flags.contains(NodeFlags::KEYS),
+                    "a MODAL root should carry NodeFlags::KEYS"
+                );
+            } else {
+                debug_assert!(false, "NodeFlags::MODAL is only valid on a root node");
+                flags.remove(NodeFlags::MODAL);
+            }
+        }
         if self.pointer_in_nested_overlay(parent, flags) {
             return Err(NodeError::PointerInNestedOverlay);
         }
@@ -653,6 +734,19 @@ impl NodeTable {
         } else {
             RowSpan::default()
         };
+        let mut register_hotkeys = false;
+        if flags.contains(NodeFlags::HOTKEYS) {
+            if self.hotkeys_slot == NIL {
+                register_hotkeys = true;
+            } else {
+                debug_assert!(
+                    false,
+                    "a window can mount at most one NodeFlags::HOTKEYS node"
+                );
+                self.hotkeys_refused = self.hotkeys_refused.saturating_add(1);
+                flags.remove(NodeFlags::HOTKEYS);
+            }
+        }
         #[cfg(feature = "mutants")]
         self.planted_rows(rows);
         let Some(id) = self.ids.lease() else {
@@ -684,6 +778,18 @@ impl NodeTable {
             self.origin[i] = origin;
             self.child_row[i] = child_row;
             self.label[i] = order::UNLABELLED;
+        }
+        if register_hotkeys {
+            self.hotkeys_slot = index;
+            if spec.hotkeys_preempt {
+                self.hotkeys_flags |= HOTKEYS_PREEMPT;
+            } else {
+                self.hotkeys_flags &= !HOTKEYS_PREEMPT;
+            }
+        }
+        if parent == NIL && flags.contains(NodeFlags::MODAL) {
+            self.modal_roots = self.modal_roots.saturating_add(1);
+            self.hotkeys_flags |= MODAL_CLEAR_OWED;
         }
         self.links.reset(index);
         self.links.link(parent, index, pos);
@@ -884,8 +990,15 @@ impl NodeTable {
         if old == flags {
             return Ok(old);
         }
+        if old.contains(NodeFlags::MODAL) && !flags.contains(NodeFlags::POINTER) {
+            return Err(NodeError::ModalWithoutPointer);
+        }
         if self.pointer_in_nested_overlay(self.parent[index], flags) {
             return Err(NodeError::PointerInNestedOverlay);
+        }
+        if (old.bits() ^ flags.bits()) & (NodeFlags::TEXT_ENTRY | NodeFlags::TEXT_INPUT).bits() != 0
+        {
+            self.hotkeys_flags |= TEXT_FLAGS_CHANGED;
         }
         self.flags[index] = flags;
         Ok(old)
@@ -1023,6 +1136,87 @@ impl NodeTable {
         flags
     }
 
+    /// The mounted [`NodeFlags::HOTKEYS`] node, if any.
+    #[inline]
+    #[must_use]
+    pub fn hotkey_node(&self) -> Option<NodeId> {
+        (self.hotkeys_slot != NIL)
+            .then(|| self.ids.live_at(self.hotkeys_slot))
+            .flatten()
+    }
+
+    /// Whether a [`NodeFlags::HOTKEYS`] node is mounted.
+    #[must_use]
+    pub const fn has_hotkeys(&self) -> bool {
+        self.hotkeys_slot != NIL
+    }
+
+    /// Whether the mounted [`NodeFlags::HOTKEYS`] node opted into preempt
+    /// delivery (`MountSpec::hotkeys_preempt`).
+    #[must_use]
+    pub const fn hotkeys_preempt(&self) -> bool {
+        self.hotkeys_slot != NIL && self.hotkeys_flags & HOTKEYS_PREEMPT != 0
+    }
+
+    /// Refused second [`NodeFlags::HOTKEYS`] mounts counted in release builds.
+    #[must_use]
+    pub const fn hotkeys_refused(&self) -> u32 {
+        self.hotkeys_refused as u32
+    }
+
+    /// Count of mounted [`NodeFlags::MODAL`] roots.
+    #[must_use]
+    pub const fn modal_roots(&self) -> u32 {
+        self.modal_roots as u32
+    }
+
+    /// Cold exact recount of mounted `MODAL` roots when `modal_roots` reached
+    /// `u8::MAX` (called after `unmount` already unlinked the freeing root).
+    #[cold]
+    #[inline(never)]
+    fn count_modal_roots_capped(&self) -> u8 {
+        let mut count: u8 = 0;
+        for root in self.roots() {
+            if self.flags[root.index() as usize].contains(NodeFlags::MODAL) {
+                count = count.saturating_add(1);
+                if count == u8::MAX {
+                    break;
+                }
+            }
+        }
+        count
+    }
+
+    /// Whether at least one [`NodeFlags::MODAL`] root is mounted.
+    #[must_use]
+    pub const fn has_modal(&self) -> bool {
+        self.modal_roots != 0
+    }
+
+    /// Whether a [`NodeFlags::MODAL`] root mounted or a node's text-entry
+    /// flags changed since the last input check.
+    #[inline]
+    pub(crate) const fn input_sync_pending(&self) -> bool {
+        self.hotkeys_flags & INPUT_SYNC_PENDING != 0
+    }
+
+    /// Whether a [`NodeFlags::MODAL`] root mounted since the last focus check.
+    pub(crate) const fn modal_clear_owed(&self) -> bool {
+        self.hotkeys_flags & MODAL_CLEAR_OWED != 0
+    }
+
+    /// Clear the pending modal focus-clear flag after checking focus.
+    pub(crate) const fn clear_modal_clear_owed(&mut self) {
+        self.hotkeys_flags &= !MODAL_CLEAR_OWED;
+    }
+
+    /// Take and clear the pending text-flags-changed bit.
+    pub(crate) const fn take_text_flags_changed(&mut self) -> bool {
+        let changed = self.hotkeys_flags & TEXT_FLAGS_CHANGED != 0;
+        self.hotkeys_flags &= !TEXT_FLAGS_CHANGED;
+        changed
+    }
+
     /// `id`'s index when it is mounted.
     fn index_of(&self, id: NodeId) -> Option<u32> {
         self.ids.contains(id).then_some(id.index())
@@ -1109,6 +1303,17 @@ impl NodeTable {
         self.origin[i] = RowSpan::default();
         self.child_row[i] = NO_CHILD_ROW;
         self.totals.sub(gone.reserve);
+        if self.parent[i] == NIL && gone.flags.contains(NodeFlags::MODAL) {
+            if self.modal_roots == u8::MAX {
+                self.modal_roots = self.count_modal_roots_capped();
+            } else {
+                self.modal_roots -= 1;
+            }
+        }
+        if self.hotkeys_slot == index {
+            self.hotkeys_slot = NIL;
+            self.hotkeys_flags &= !HOTKEYS_PREEMPT;
+        }
         self.ids.release(id);
         gone
     }

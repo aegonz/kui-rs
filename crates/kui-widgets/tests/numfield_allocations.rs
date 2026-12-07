@@ -142,7 +142,7 @@ fn nodes_of<B: Body>(phases: &Phases) -> Vec<NodeId> {
 fn key_named(named: NamedKey, modifiers: Modifiers, now: Instant) -> Input {
     Input::Key {
         key: Key::Named(named),
-        scancode: None,
+        code: None,
         pressed: true,
         repeat: false,
         modifiers,

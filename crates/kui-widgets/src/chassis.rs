@@ -1511,7 +1511,7 @@ mod tests {
         let mut pending = Pending::new();
         let tab_in = |t: Instant, pressed: bool| Input::Key {
             key: Key::Named(NamedKey::Tab),
-            scancode: None,
+            code: None,
             pressed,
             repeat: false,
             modifiers: Modifiers::NONE,

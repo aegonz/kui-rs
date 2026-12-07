@@ -316,7 +316,7 @@ fn fixed_flags_come_from_the_mount_and_set_flags_keeps_them() {
     let mut t = NodeTable::new();
     let fixed = NodeFlags::OVERLAY | NodeFlags::ORIGIN | NodeFlags::PAINTS;
     assert_eq!(
-        fixed | NodeFlags::WAKES | NodeFlags::WALL,
+        fixed | NodeFlags::WAKES | NodeFlags::WALL | NodeFlags::MODAL | NodeFlags::HOTKEYS,
         NodeFlags::AT_MOUNT
     );
     let flags = |t: &NodeTable, id| t.node(id).unwrap().flags();
@@ -1170,4 +1170,249 @@ fn text_entry_flag_is_bit_11_and_dynamic() {
             .flags()
             .contains(NodeFlags::TEXT_ENTRY)
     );
+}
+
+#[test]
+fn text_entry_and_modal_flags_tracking() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+
+    // TEXT_ENTRY is dynamic (not in AT_MOUNT) and distinct from TEXT_INPUT.
+    assert!(!NodeFlags::AT_MOUNT.contains(NodeFlags::TEXT_ENTRY));
+    assert_ne!(NodeFlags::TEXT_ENTRY, NodeFlags::TEXT_INPUT);
+    let field = t
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec {
+                flags: NodeFlags::FOCUSABLE | NodeFlags::TEXT_ENTRY,
+                ..spec()
+            },
+        )
+        .unwrap();
+    assert!(
+        t.node(field)
+            .unwrap()
+            .flags()
+            .contains(NodeFlags::TEXT_ENTRY)
+    );
+    t.set_flags(field, NodeFlags::FOCUSABLE).unwrap();
+    assert!(
+        !t.node(field)
+            .unwrap()
+            .flags()
+            .contains(NodeFlags::TEXT_ENTRY)
+    );
+    t.set_flags(field, NodeFlags::FOCUSABLE | NodeFlags::TEXT_ENTRY)
+        .unwrap();
+    assert!(
+        t.node(field)
+            .unwrap()
+            .flags()
+            .contains(NodeFlags::TEXT_ENTRY)
+    );
+
+    // MODAL and HOTKEYS are fixed at mount (AT_MOUNT): set_flags ignores them.
+    assert!(NodeFlags::AT_MOUNT.contains(NodeFlags::MODAL));
+    assert!(NodeFlags::AT_MOUNT.contains(NodeFlags::HOTKEYS));
+    t.set_flags(field, NodeFlags::MODAL | NodeFlags::HOTKEYS)
+        .unwrap();
+    assert!(!t.node(field).unwrap().flags().contains(NodeFlags::MODAL));
+    assert!(!t.node(field).unwrap().flags().contains(NodeFlags::HOTKEYS));
+    assert_eq!(t.hotkey_node(), None);
+    assert!(!t.has_modal());
+
+    // MODAL root without POINTER is refused at mount.
+    assert_eq!(
+        t.mount(
+            None,
+            At::End,
+            MountSpec {
+                flags: NodeFlags::MODAL | NodeFlags::KEYS,
+                ..spec()
+            },
+        ),
+        Err(NodeError::ModalWithoutPointer)
+    );
+    assert!(!t.has_modal());
+    assert_eq!(t.modal_roots(), 0);
+
+    // Valid MODAL root tracks count, sets modal_clear_owed, and refuses clearing POINTER.
+    let m1 = t
+        .mount(
+            None,
+            At::End,
+            MountSpec {
+                flags: NodeFlags::MODAL | NodeFlags::POINTER | NodeFlags::KEYS,
+                ..spec()
+            },
+        )
+        .unwrap();
+    assert!(t.has_modal());
+    assert_eq!(t.modal_roots(), 1);
+    assert!(t.modal_clear_owed());
+    t.clear_modal_clear_owed();
+    assert!(!t.modal_clear_owed());
+    assert_eq!(
+        t.set_flags(m1, NodeFlags::KEYS),
+        Err(NodeError::ModalWithoutPointer)
+    );
+    assert!(t.node(m1).unwrap().flags().contains(NodeFlags::POINTER));
+
+    // Stacking a second MODAL root and unmounting one keeps has_modal() true.
+    let m2 = t
+        .mount(
+            None,
+            At::End,
+            MountSpec {
+                flags: NodeFlags::MODAL | NodeFlags::POINTER | NodeFlags::KEYS,
+                ..spec()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.modal_roots(), 2);
+    assert!(t.modal_clear_owed());
+    t.unmount(m2, |_| {}).unwrap();
+    assert!(t.has_modal());
+    assert_eq!(t.modal_roots(), 1);
+    t.unmount(m1, |_| {}).unwrap();
+    assert!(!t.has_modal());
+    assert_eq!(t.modal_roots(), 0);
+}
+
+#[test]
+fn hotkeys_flag_and_table_tracking() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+
+    // HOTKEYS tracks slot + hotkeys_preempt, clears on unmount, and allows remount.
+    let h1 = t
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec {
+                flags: NodeFlags::HOTKEYS,
+                hotkeys_preempt: true,
+                ..spec()
+            },
+        )
+        .unwrap();
+    assert!(t.has_hotkeys());
+    assert_eq!(t.hotkey_node(), Some(h1));
+    assert!(t.hotkeys_preempt());
+    t.unmount(h1, |_| {}).unwrap();
+    assert!(!t.has_hotkeys());
+    assert_eq!(t.hotkey_node(), None);
+    assert!(!t.hotkeys_preempt());
+
+    let h2 = t
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec {
+                flags: NodeFlags::HOTKEYS,
+                hotkeys_preempt: false,
+                ..spec()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.hotkey_node(), Some(h2));
+    assert!(!t.hotkeys_preempt());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "NodeFlags::MODAL is only valid on a root node")]
+fn modal_on_non_root_panics_in_debug() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let _ = t.mount(
+        Some(root),
+        At::End,
+        MountSpec {
+            flags: NodeFlags::MODAL | NodeFlags::POINTER | NodeFlags::KEYS,
+            ..spec()
+        },
+    );
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn modal_on_non_root_is_ignored_in_release() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let child = t
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec {
+                flags: NodeFlags::MODAL | NodeFlags::POINTER | NodeFlags::KEYS,
+                ..spec()
+            },
+        )
+        .unwrap();
+    assert!(!t.node(child).unwrap().flags().contains(NodeFlags::MODAL));
+    assert!(!t.has_modal());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a MODAL root should carry NodeFlags::KEYS")]
+fn modal_root_without_keys_panics_in_debug() {
+    let mut t = NodeTable::new();
+    let _ = t.mount(
+        None,
+        At::End,
+        MountSpec {
+            flags: NodeFlags::MODAL | NodeFlags::POINTER,
+            ..spec()
+        },
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a window can mount at most one NodeFlags::HOTKEYS node")]
+fn second_hotkeys_mount_panics_in_debug() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let hspec = MountSpec {
+        flags: NodeFlags::HOTKEYS,
+        ..spec()
+    };
+    let _ = t.mount(Some(root), At::End, hspec).unwrap();
+    let _ = t.mount(Some(root), At::End, hspec);
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn second_hotkeys_mount_is_refused_and_counted_in_release() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let h1 = t
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec {
+                flags: NodeFlags::HOTKEYS,
+                hotkeys_preempt: true,
+                ..spec()
+            },
+        )
+        .unwrap();
+    let h2 = t
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec {
+                flags: NodeFlags::HOTKEYS,
+                hotkeys_preempt: false,
+                ..spec()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.hotkey_node(), Some(h1));
+    assert!(t.hotkeys_preempt());
+    assert_eq!(t.hotkeys_refused(), 1);
+    assert!(!t.node(h2).unwrap().flags().contains(NodeFlags::HOTKEYS));
 }

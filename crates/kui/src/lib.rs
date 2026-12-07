@@ -431,12 +431,13 @@ pub mod body {
     };
     // What its event, cursor and text hooks take and give back.
     pub use kui_core::input::{
-        CursorIcon, Event, FocusCause, Handled, ImeSnapshotLocal, TextEvent, Utf16Range,
+        CursorIcon, Event, FocusCause, Handled, ImeSnapshotLocal, KeysDown, Pass, TextEvent,
+        Utf16Range,
     };
     // The key an event names, and the editing command it asks a text
     // field for.
     pub use kui_core::input::{
-        EditDirection, EditUnit, Key, Modifiers, NamedKey, TextCommand, text_command,
+        EditDirection, EditUnit, Key, KeyCode, Modifiers, NamedKey, TextCommand, text_command,
     };
     // What its parent's layout gives it, and its size and points (the
     // prelude's own, so the two globs do not clash), and a rect.

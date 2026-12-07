@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
 use kui_core::host::{HostJob, HostOutbox};
-use kui_core::input::{Modifiers as CoreModifiers, NamedKey};
+use kui_core::input::{KeyCode, Modifiers as CoreModifiers, NamedKey};
 use kui_core::node::{LaneBits, NodeId};
 use kui_core::phase::{Body, Config, Lease};
 use kui_core::time::{FrameInstant, WallAnchor, WallSource};
@@ -54,6 +54,128 @@ const TIMINGS_RING: usize = 256;
 /// Default wall-clock origin for [`Env::PANEL`]: `2023-11-14T22:13:20Z`
 /// (an exact whole UTC second, in signed nanoseconds since the Unix epoch).
 const DEFAULT_WALL_NS: i64 = 1_700_000_000_000_000_000;
+/// Edge of a physical key event sent through [`Harness::key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEdge {
+    /// `true` for a key press (fresh or repeat), `false` for a release.
+    pub pressed: bool,
+    /// `true` for an auto-repeat press (`pressed` should also be `true`).
+    pub repeat: bool,
+}
+
+impl KeyEdge {
+    /// Fresh key down (`pressed: true, repeat: false`).
+    pub const PRESS: Self = Self {
+        pressed: true,
+        repeat: false,
+    };
+    /// Auto-repeat key down (`pressed: true, repeat: true`).
+    pub const REPEAT: Self = Self {
+        pressed: true,
+        repeat: true,
+    };
+    /// Key release (`pressed: false, repeat: false`).
+    pub const RELEASE: Self = Self {
+        pressed: false,
+        repeat: false,
+    };
+}
+
+/// Default logical key and typed text for a physical [`KeyCode`] sent through
+/// [`Harness::key`].
+fn key_for_code(code: KeyCode, modifiers: CoreModifiers) -> (Key, Option<KeyText>) {
+    let shift = modifiers.contains(CoreModifiers::SHIFT);
+    let plain =
+        !modifiers.contains(CoreModifiers::SUPER) && !modifiers.contains(CoreModifiers::CONTROL);
+    let char_key = |lower: char, upper: char| -> (Key, Option<KeyText>) {
+        let ch = if shift { upper } else { lower };
+        let mut utf8 = [0_u8; 4];
+        let text = plain.then(|| KeyText::new(ch.encode_utf8(&mut utf8)));
+        (Key::Character(ch), text)
+    };
+    match code {
+        KeyCode::KEY_A => char_key('a', 'A'),
+        KeyCode::KEY_B => char_key('b', 'B'),
+        KeyCode::KEY_C => char_key('c', 'C'),
+        KeyCode::KEY_D => char_key('d', 'D'),
+        KeyCode::KEY_E => char_key('e', 'E'),
+        KeyCode::KEY_F => char_key('f', 'F'),
+        KeyCode::KEY_G => char_key('g', 'G'),
+        KeyCode::KEY_H => char_key('h', 'H'),
+        KeyCode::KEY_I => char_key('i', 'I'),
+        KeyCode::KEY_J => char_key('j', 'J'),
+        KeyCode::KEY_K => char_key('k', 'K'),
+        KeyCode::KEY_L => char_key('l', 'L'),
+        KeyCode::KEY_M => char_key('m', 'M'),
+        KeyCode::KEY_N => char_key('n', 'N'),
+        KeyCode::KEY_O => char_key('o', 'O'),
+        KeyCode::KEY_P => char_key('p', 'P'),
+        KeyCode::KEY_Q => char_key('q', 'Q'),
+        KeyCode::KEY_R => char_key('r', 'R'),
+        KeyCode::KEY_S => char_key('s', 'S'),
+        KeyCode::KEY_T => char_key('t', 'T'),
+        KeyCode::KEY_U => char_key('u', 'U'),
+        KeyCode::KEY_V => char_key('v', 'V'),
+        KeyCode::KEY_W => char_key('w', 'W'),
+        KeyCode::KEY_X => char_key('x', 'X'),
+        KeyCode::KEY_Y => char_key('y', 'Y'),
+        KeyCode::KEY_Z => char_key('z', 'Z'),
+        KeyCode::DIGIT_1 => char_key('1', '!'),
+        KeyCode::DIGIT_2 => char_key('2', '@'),
+        KeyCode::DIGIT_3 => char_key('3', '#'),
+        KeyCode::DIGIT_4 => char_key('4', '$'),
+        KeyCode::DIGIT_5 => char_key('5', '%'),
+        KeyCode::DIGIT_6 => char_key('6', '^'),
+        KeyCode::DIGIT_7 => char_key('7', '&'),
+        KeyCode::DIGIT_8 => char_key('8', '*'),
+        KeyCode::DIGIT_9 => char_key('9', '('),
+        KeyCode::DIGIT_0 => char_key('0', ')'),
+        KeyCode::NUMPAD_0 => char_key('0', '0'),
+        KeyCode::NUMPAD_1 => char_key('1', '1'),
+        KeyCode::NUMPAD_2 => char_key('2', '2'),
+        KeyCode::NUMPAD_3 => char_key('3', '3'),
+        KeyCode::NUMPAD_4 => char_key('4', '4'),
+        KeyCode::NUMPAD_5 => char_key('5', '5'),
+        KeyCode::NUMPAD_6 => char_key('6', '6'),
+        KeyCode::NUMPAD_7 => char_key('7', '7'),
+        KeyCode::NUMPAD_8 => char_key('8', '8'),
+        KeyCode::NUMPAD_9 => char_key('9', '9'),
+        KeyCode::ENTER | KeyCode::NUMPAD_ENTER => (Key::Named(NamedKey::Enter), None),
+        KeyCode::ESCAPE => (Key::Named(NamedKey::Escape), None),
+        KeyCode::BACKSPACE => (Key::Named(NamedKey::Backspace), None),
+        KeyCode::TAB => (Key::Named(NamedKey::Tab), None),
+        KeyCode::SPACE => (
+            Key::Named(NamedKey::Space),
+            plain.then(|| KeyText::new(" ")),
+        ),
+        KeyCode::DELETE => (Key::Named(NamedKey::Delete), None),
+        KeyCode::HOME => (Key::Named(NamedKey::Home), None),
+        KeyCode::END => (Key::Named(NamedKey::End), None),
+        KeyCode::PAGE_UP => (Key::Named(NamedKey::PageUp), None),
+        KeyCode::PAGE_DOWN => (Key::Named(NamedKey::PageDown), None),
+        KeyCode::ARROW_RIGHT => (Key::Named(NamedKey::ArrowRight), None),
+        KeyCode::ARROW_LEFT => (Key::Named(NamedKey::ArrowLeft), None),
+        KeyCode::ARROW_DOWN => (Key::Named(NamedKey::ArrowDown), None),
+        KeyCode::ARROW_UP => (Key::Named(NamedKey::ArrowUp), None),
+        KeyCode::F1 => (Key::Named(NamedKey::F1), None),
+        KeyCode::F2 => (Key::Named(NamedKey::F2), None),
+        KeyCode::F3 => (Key::Named(NamedKey::F3), None),
+        KeyCode::F4 => (Key::Named(NamedKey::F4), None),
+        KeyCode::F5 => (Key::Named(NamedKey::F5), None),
+        KeyCode::F6 => (Key::Named(NamedKey::F6), None),
+        KeyCode::F7 => (Key::Named(NamedKey::F7), None),
+        KeyCode::F8 => (Key::Named(NamedKey::F8), None),
+        KeyCode::F9 => (Key::Named(NamedKey::F9), None),
+        KeyCode::F10 => (Key::Named(NamedKey::F10), None),
+        KeyCode::F11 => (Key::Named(NamedKey::F11), None),
+        KeyCode::F12 => (Key::Named(NamedKey::F12), None),
+        KeyCode::SHIFT_LEFT | KeyCode::SHIFT_RIGHT => (Key::Named(NamedKey::Shift), None),
+        KeyCode::CONTROL_LEFT | KeyCode::CONTROL_RIGHT => (Key::Named(NamedKey::Control), None),
+        KeyCode::ALT_LEFT | KeyCode::ALT_RIGHT => (Key::Named(NamedKey::Alt), None),
+        KeyCode::SUPER_LEFT | KeyCode::SUPER_RIGHT => (Key::Named(NamedKey::Super), None),
+        _ => (Key::Unidentified, None),
+    }
+}
 
 /// The window a harness runs: its size, its display's refresh, its screen's
 /// maximum drawable size, and whether it draws.
@@ -1012,6 +1134,95 @@ impl Harness {
                 modifiers: host_mods,
             },
             timestamp,
+        }));
+    }
+
+    /// Send a physical key edge (`code`, `modifiers`, `edge`) stamped
+    /// `earlier_by` before `self.now()` (received at `self.now()`).
+    pub fn key(
+        &self,
+        code: KeyCode,
+        modifiers: CoreModifiers,
+        edge: KeyEdge,
+        earlier_by: Duration,
+    ) {
+        let now = self.now();
+        let os = now.checked_sub(earlier_by).unwrap_or(now);
+        let timestamp = EventTimestamp::new(os, now, 0);
+        let (key, text) = key_for_code(code, modifiers);
+        let physical_key = PhysicalKey::from_key_code(code);
+        let host_mods = host_modifiers(modifiers);
+        let event = if edge.pressed {
+            KeyboardEvent::Pressed {
+                key,
+                physical_key,
+                modifiers: host_mods,
+                repeat: edge.repeat,
+                text,
+                command: None,
+            }
+        } else {
+            KeyboardEvent::Released {
+                key,
+                physical_key,
+                modifiers: host_mods,
+            }
+        };
+        self.send(WindowEvent::Input(InputEvent::Keyboard {
+            event,
+            timestamp,
+        }));
+    }
+
+    /// Send a modifier state change (`InputEvent::Keyboard(ModifiersChanged)`)
+    /// stamped `earlier_by` before `self.now()`.
+    pub fn modifiers(&self, modifiers: CoreModifiers, earlier_by: Duration) {
+        let now = self.now();
+        let os = now.checked_sub(earlier_by).unwrap_or(now);
+        let timestamp = EventTimestamp::new(os, now, 0);
+        self.send(WindowEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::ModifiersChanged {
+                modifiers: host_modifiers(modifiers),
+            },
+            timestamp,
+        }));
+    }
+
+    /// Send a window blur (`InputEvent::WindowFocusLost`) stamped at `self.now()`.
+    pub fn blur(&self) {
+        let now = self.now();
+        self.send(WindowEvent::Input(InputEvent::WindowFocusLost {
+            timestamp: EventTimestamp::new(now, now, 0),
+        }));
+    }
+
+    /// Send a menu-taken notice (`InputEvent::MenuTook`, F-552) stamped
+    /// `earlier_by` before `self.now()`.
+    pub fn menu_took(&self, earlier_by: Duration) {
+        let now = self.now();
+        let os = now.checked_sub(earlier_by).unwrap_or(now);
+        self.send(WindowEvent::Input(InputEvent::MenuTook {
+            timestamp: EventTimestamp::new(os, now, 0),
+        }));
+    }
+
+    /// Send a menu's `command` with explicit `repeat` flag, stamped at
+    /// `self.now()`.
+    pub fn command_repeat(&self, command: Command, repeat: bool) {
+        self.command_at(command, repeat, Duration::ZERO);
+    }
+
+    /// Send a menu's `command` with explicit `repeat` flag, stamped
+    /// `earlier_by` before `self.now()`.
+    pub fn command_at(&self, command: Command, repeat: bool, earlier_by: Duration) {
+        let now = self.now();
+        let os = now.checked_sub(earlier_by).unwrap_or(now);
+        self.send(WindowEvent::Input(InputEvent::Command {
+            command,
+            text: String::new(),
+            seen: 0,
+            repeat,
+            timestamp: EventTimestamp::new(os, now, 0),
         }));
     }
 

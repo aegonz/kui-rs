@@ -7578,6 +7578,7 @@ fn spec(rng: &mut Rng) -> MountSpec {
         rows: rows(rng),
         segment: segment(rng),
         child_row: None,
+        hotkeys_preempt: false,
     }
 }
 

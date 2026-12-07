@@ -119,7 +119,7 @@ fn key_tap(named: NamedKey) -> [Input; 2] {
     let now = Instant::now();
     let mk = |pressed| Input::Key {
         key: Key::Named(named),
-        scancode: None,
+        code: None,
         pressed,
         repeat: false,
         modifiers: Modifiers::NONE,
