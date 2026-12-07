@@ -3454,18 +3454,9 @@ impl AnimTable {
                 Some(t) => Some(value.sample(t, scale)),
                 None => Some((value.target(), 0.0)),
             },
-            AnimKind::Pending { .. } => Self::sample_pending(&self.entries[idx].kind),
-            AnimKind::Ambient { .. } => None,
-        }
-    }
-
-    /// Cold path of [`Self::sample`] for a hidden snapped `Pending` entry when
-    /// `lanes_with_anim` was skipped (F-627) and `Props` ran for another reason
-    /// (e.g. a FULL frame or cell write).
-    #[cold]
-    #[inline(never)]
-    fn sample_pending(kind: &AnimKind) -> Option<(f32, f32)> {
-        match *kind {
+            // F-627: when every one-shot is hidden, `lanes_with_anim` does not
+            // run, so a hidden snapped staged shot can still be `Pending` if a
+            // FULL frame or cell write runs `Props` on that node while hidden.
             AnimKind::Pending {
                 shot, snap: true, ..
             } => Some((shot.target(), 0.0)),
@@ -3473,7 +3464,7 @@ impl AnimTable {
                 debug_assert!(false, "an unsnapped staged one-shot outlived prepare_props");
                 None
             }
-            _ => None,
+            AnimKind::Ambient { .. } => None,
         }
     }
 
