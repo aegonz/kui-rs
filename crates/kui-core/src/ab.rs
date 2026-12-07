@@ -3927,10 +3927,11 @@ mod tests {
     }
 
     /// `core/oneshot_hidden_64` keeps 64 live hidden one-shots while a visible
-    /// sibling ticker drives frames, with zero idle demand once the ticker is
-    /// quiet.
+    /// sibling ticker drives frames: warm, only the 1 visible ticker runs
+    /// `Props` and writes 1 prop row per frame (0 hidden `Props` runs, F-627).
     #[test]
     fn hidden_oneshot_load_keeps_64_hidden_shots_and_drives_ticker() {
+        let frames = 60;
         let mut load = HiddenOneshotLoad::new();
         assert_eq!(load.phases().active_animations(), HIDDEN_ONESHOTS);
         let next = load.start + std::time::Duration::from_millis(16);
@@ -3938,8 +3939,28 @@ mod tests {
             !load.phases().wants_frame_at(next),
             "hidden one-shots ask for no frame"
         );
-        let written = load.frame(0);
-        assert!(written >= 2, "ticker row written and frame shown");
+        load.frame(0);
+        let before = load.visits();
+        let mut written = 0;
+        for k in 1..=frames {
+            written += load.frame(k);
+        }
+        let visits = load.visits().since(before);
+        assert_eq!(
+            visits.lane(PROPS),
+            frames,
+            "only the visible ticker runs Props; 64 hidden one-shots do 0 Props work: {visits:?}"
+        );
+        assert_eq!(
+            visits.lane(MEASURE) + visits.lane(PLACE) + visits.lane(PAINT),
+            0,
+            "{visits:?}"
+        );
+        assert_eq!(
+            written,
+            2 * frames,
+            "1 ticker prop row written + 1 frame shown per frame (0 hidden row writes)"
+        );
         assert_eq!(load.phases().active_animations(), HIDDEN_ONESHOTS);
     }
 }
