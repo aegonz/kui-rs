@@ -618,3 +618,74 @@ fn loom_stop_loops_races_start_loop_and_stop_loop() {
         "control: interleaving where start_loop lands after stop_loops must be explored"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Council Fix 1 (loom): hidden `start_loop` racing `play(alert)` on `Stopped`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_hidden_start_loop_racing_play_never_strands_alert() {
+    let saw_loop_first = StdArc::new(StdAtomicUsize::new(0));
+    let m_loop_first = StdArc::clone(&saw_loop_first);
+
+    loom::model(move || {
+        // Output is Stopped and all windows are hidden (`visible_mask == 0`).
+        let proto = Arc::new(Protocol::new(4, RunState::Stopped));
+        let unit_on = Arc::new(AtomicBool::new(false));
+
+        let c_proto = Arc::clone(&proto);
+        let c_unit = Arc::clone(&unit_on);
+        let ctrl = thread::spawn(move || {
+            let mut started = false;
+            loop {
+                if c_proto.wanted() {
+                    let step = c_proto.control_start(&mut started, || {
+                        c_unit.store(true, Ordering::Release);
+                        Ok(())
+                    });
+                    assert_eq!(step, ControlStep::Ok);
+                    break;
+                }
+                thread::park();
+                loom::sync::atomic::fence(Ordering::SeqCst);
+            }
+        });
+        proto.register_control_thread(ctrl.thread().clone());
+
+        let l_proto = Arc::clone(&proto);
+        let t_loop = thread::spawn(move || {
+            let st = l_proto.load_state();
+            l_proto
+                .start_app_loop_with_state(st, 1, 0, 0)
+                .expect("loop slot and ring space available")
+        });
+
+        let a_proto = Arc::clone(&proto);
+        let t_alert = thread::spawn(move || {
+            assert_eq!(a_proto.push_command(alert_cmd(42)), Sent::Queued);
+        });
+
+        let _id = t_loop.join().expect("start_loop");
+        t_alert.join().expect("play(alert)");
+        ctrl.join()
+            .expect("control must wake and never strand queued alert");
+
+        assert_eq!(proto.load_state(), RunState::Running);
+        assert!(unit_on.load(Ordering::Acquire));
+
+        let c0 = proto.ring.pop().expect("first command");
+        let c1 = proto.ring.pop().expect("second command");
+        assert!(proto.ring.pop().is_none());
+
+        let saw_alert = (c0.slot == 42) || (c1.slot == 42);
+        assert!(saw_alert, "queued alert must be present in ring");
+        if c0.slot != 42 && c1.slot == 42 {
+            m_loop_first.fetch_add(1, StdOrdering::Relaxed);
+        }
+    });
+
+    assert!(
+        saw_loop_first.load(StdOrdering::Relaxed) > 0,
+        "control: interleaving where hidden start_loop claims slot 0 ahead of alert at slot 1 must be explored"
+    );
+}

@@ -6,6 +6,8 @@
 //! IO thread reads the active [`BankTable`] with one `Acquire` pointer load
 //! and zero locks or allocations.
 
+#![deny(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+
 use core::fmt;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +28,8 @@ pub enum LoadError {
     EmptyClip,
     /// Stereo clip left and right channels have different frame counts.
     ChannelLengthMismatch { left: usize, right: usize },
+    /// A clip contains a non-finite (`NaN` or `±Inf`) PCM sample.
+    NonFiniteSample,
 }
 
 impl fmt::Display for LoadError {
@@ -42,6 +46,7 @@ impl fmt::Display for LoadError {
                     "stereo channel length mismatch: left={left}, right={right}"
                 )
             }
+            Self::NonFiniteSample => f.write_str("audio clip contains a non-finite sample"),
         }
     }
 }
@@ -51,6 +56,7 @@ impl std::error::Error for LoadError {}
 /// Pre-decoded floating-point PCM clip at the output sample rate.
 ///
 /// Mono clips store a single buffer and feed both stereo output channels.
+/// All samples are validated finite at construction time.
 #[derive(Clone, Debug)]
 pub struct PcmClip {
     left: Box<[f32]>,
@@ -59,9 +65,15 @@ pub struct PcmClip {
 
 impl PcmClip {
     /// Builds a mono clip that feeds both stereo channels.
+    ///
+    /// Rejects empty clips and clips containing non-finite (`NaN` / `±Inf`)
+    /// samples.
     pub fn mono(samples: Vec<f32>) -> Result<Self, LoadError> {
         if samples.is_empty() {
             return Err(LoadError::EmptyClip);
+        }
+        if !samples.iter().all(|s| s.is_finite()) {
+            return Err(LoadError::NonFiniteSample);
         }
         Ok(Self {
             left: samples.into_boxed_slice(),
@@ -70,6 +82,9 @@ impl PcmClip {
     }
 
     /// Builds a non-interleaved stereo clip.
+    ///
+    /// Rejects empty clips, mismatched channel lengths, and clips containing
+    /// non-finite (`NaN` / `±Inf`) samples.
     pub fn stereo(left: Vec<f32>, right: Vec<f32>) -> Result<Self, LoadError> {
         if left.is_empty() {
             return Err(LoadError::EmptyClip);
@@ -79,6 +94,9 @@ impl PcmClip {
                 left: left.len(),
                 right: right.len(),
             });
+        }
+        if !left.iter().all(|s| s.is_finite()) || !right.iter().all(|s| s.is_finite()) {
+            return Err(LoadError::NonFiniteSample);
         }
         Ok(Self {
             left: left.into_boxed_slice(),
@@ -128,7 +146,11 @@ impl BankTable {
 
     fn clone_slots(&self) -> Self {
         Self {
-            banks: core::array::from_fn(|i| self.banks[i].as_ref().map(Arc::clone)),
+            banks: core::array::from_fn(|i| {
+                self.banks
+                    .get(i)
+                    .and_then(|slot| slot.as_ref().map(Arc::clone))
+            }),
         }
     }
 
@@ -227,11 +249,13 @@ impl BankStore {
         // SAFETY: `inner.current` is a live `BankTable` allocated via `Box::into_raw`.
         #[allow(unsafe_code)]
         let mut next = unsafe { (*inner.current).clone_slots() };
-        next.banks[idx] = Some(Arc::new(PcmBank {
-            bank,
-            bank_addr,
-            clips: clips.into_boxed_slice(),
-        }));
+        if let Some(dst) = next.banks.get_mut(idx) {
+            *dst = Some(Arc::new(PcmBank {
+                bank,
+                bank_addr,
+                clips: clips.into_boxed_slice(),
+            }));
+        }
         let next_raw = Box::into_raw(Box::new(next));
         let old = core::mem::replace(&mut inner.current, next_raw);
         inner.retired.push(old);
@@ -239,7 +263,9 @@ impl BankStore {
         // Publish IO table first so any command accepted through `caller_banks`
         // finds the decoded bank immediately on the IO thread.
         self.io_table.store(next_raw, Ordering::Release);
-        protocol.caller_banks[idx].store(bank_ptr.cast_mut(), Ordering::Release);
+        if let Some(caller_slot) = protocol.caller_banks.get(idx) {
+            caller_slot.store(bank_ptr.cast_mut(), Ordering::Release);
+        }
         Ok(())
     }
 
@@ -264,11 +290,15 @@ impl BankStore {
 
         // Clear callers' slot first so no new push finds this bank, then publish
         // the updated IO table with this slot emptied.
-        protocol.caller_banks[idx].store(core::ptr::null_mut(), Ordering::Release);
+        if let Some(caller_slot) = protocol.caller_banks.get(idx) {
+            caller_slot.store(core::ptr::null_mut(), Ordering::Release);
+        }
         // SAFETY: `inner.current` is a live `BankTable` allocated via `Box::into_raw`.
         #[allow(unsafe_code)]
         let mut next = unsafe { (*inner.current).clone_slots() };
-        next.banks[idx] = None;
+        if let Some(dst) = next.banks.get_mut(idx) {
+            *dst = None;
+        }
         let next_raw = Box::into_raw(Box::new(next));
         let old = core::mem::replace(&mut inner.current, next_raw);
         inner.retired.push(old);

@@ -37,13 +37,86 @@ impl Default for FakeOutputConfig {
     }
 }
 
+/// Bit 31: `stop()` is in progress (blocks new callbacks until active == 0).
+const GATE_STOPPING: u32 = 1 << 31;
+/// Bit 30: `Audio` is dropping / disposed (permanently blocks new callbacks).
+const GATE_DISPOSED: u32 = 1 << 30;
+/// Low 30 bits: number of in-flight `drive_callback_into` calls.
+const GATE_ACTIVE_MASK: u32 = !(GATE_STOPPING | GATE_DISPOSED);
+
 struct FakeShared {
     started: AtomicBool,
     disposed: AtomicBool,
+    callback_gate: AtomicU32,
     sample_rate: AtomicU32,
     out_latency_ns: AtomicU64,
     buffer_frames: AtomicU32,
     pending_event: Mutex<Option<DeviceEvent>>,
+}
+
+struct CallbackGuard<'a> {
+    fake: &'a FakeShared,
+}
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        self.fake.callback_gate.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl FakeShared {
+    fn new(config: AudioConfig, fake_cfg: &FakeOutputConfig) -> Self {
+        Self {
+            started: AtomicBool::new(false),
+            disposed: AtomicBool::new(false),
+            callback_gate: AtomicU32::new(0),
+            sample_rate: AtomicU32::new(fake_cfg.sample_rate.max(1)),
+            out_latency_ns: AtomicU64::new(fake_cfg.out_latency_ns),
+            buffer_frames: AtomicU32::new(config.frames.max(1)),
+            pending_event: Mutex::new(None),
+        }
+    }
+
+    /// Enters an IO callback without allocating; returns `None` while stopped
+    /// for a barrier or once permanently disposed.
+    #[inline]
+    fn try_enter_callback(&self) -> Option<CallbackGuard<'_>> {
+        let mut cur = self.callback_gate.load(Ordering::Acquire);
+        loop {
+            if (cur & (GATE_STOPPING | GATE_DISPOSED)) != 0 {
+                return None;
+            }
+            match self.callback_gate.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(CallbackGuard { fake: self }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Mirrors `AudioOutputUnitStop`'s barrier: prevents new callbacks from
+    /// entering and waits for any in-flight callback to finish before the
+    /// control/drop thread touches `Ring::pop`.
+    fn stop_barrier(&self, permanent: bool) {
+        let flag = if permanent {
+            GATE_DISPOSED
+        } else {
+            GATE_STOPPING
+        };
+        self.callback_gate.fetch_or(flag, Ordering::AcqRel);
+        while (self.callback_gate.load(Ordering::Acquire) & GATE_ACTIVE_MASK) != 0 {
+            std::hint::spin_loop();
+            std::thread::yield_now();
+        }
+        if !permanent {
+            self.callback_gate
+                .fetch_and(!GATE_STOPPING, Ordering::Release);
+        }
+    }
 }
 
 struct FakeBackend {
@@ -62,9 +135,11 @@ impl AudioBackend for FakeBackend {
 
     fn stop(&mut self) {
         self.fake.started.store(false, Ordering::Release);
+        self.fake.stop_barrier(false);
     }
 
     fn dispose(&mut self) {
+        self.fake.stop_barrier(true);
         self.fake.disposed.store(true, Ordering::Release);
     }
 
@@ -106,14 +181,7 @@ impl FakeOutput {
         } else {
             RunState::Stopped
         };
-        let fake = Arc::new(FakeShared {
-            started: AtomicBool::new(false),
-            disposed: AtomicBool::new(false),
-            sample_rate: AtomicU32::new(fake_cfg.sample_rate.max(1)),
-            out_latency_ns: AtomicU64::new(fake_cfg.out_latency_ns),
-            buffer_frames: AtomicU32::new(config.frames.max(1)),
-            pending_event: Mutex::new(None),
-        });
+        let fake = Arc::new(FakeShared::new(config, &fake_cfg));
         let backend = FakeBackend {
             fake: Arc::clone(&fake),
             on_start: fake_cfg.on_start,
@@ -141,15 +209,17 @@ impl FakeOutput {
         } else {
             RunState::Stopped
         };
-        let fake = Arc::new(FakeShared {
-            started: AtomicBool::new(false),
-            disposed: AtomicBool::new(false),
-            sample_rate: AtomicU32::new(fake_cfg.sample_rate.max(1)),
-            out_latency_ns: AtomicU64::new(fake_cfg.out_latency_ns),
-            buffer_frames: AtomicU32::new(config.frames.max(1)),
-            pending_event: Mutex::new(None),
-        });
-        let audio = Audio::open_manual(config, initial)?;
+        let fake = Arc::new(FakeShared::new(config, &fake_cfg));
+        let drop_fake = Arc::clone(&fake);
+        let audio = Audio::open_manual(
+            config,
+            initial,
+            Box::new(move || {
+                drop_fake.started.store(false, Ordering::Release);
+                drop_fake.stop_barrier(true);
+                drop_fake.disposed.store(true, Ordering::Release);
+            }),
+        )?;
         let out = Self {
             shared: Arc::clone(&audio.shared),
             fake,
@@ -231,6 +301,19 @@ impl FakeOutput {
             let _ = std::hint::black_box(Box::new(1_u8));
         }
         let frames = left.len().min(right.len());
+        let Some(_guard) = self.fake.try_enter_callback() else {
+            if let Some(out_l) = left.get_mut(..frames) {
+                out_l.fill(0.0);
+            }
+            if let Some(out_r) = right.get_mut(..frames) {
+                out_r.fill(0.0);
+            }
+            return RenderResult {
+                is_silence: true,
+                active_voices: 0,
+                drained: 0,
+            };
+        };
         let latency = self.fake.out_latency_ns.load(Ordering::Relaxed);
         self.core.render(
             &self.shared,
@@ -296,6 +379,7 @@ impl FakeOutput {
             .protocol
             .control_poll_stopping(at_deadline, &mut started, || {
                 fake.started.store(false, Ordering::Release);
+                fake.stop_barrier(false);
             });
         matches!(out, StopOutcome::Stopped | StopOutcome::RestartWanted)
     }
@@ -306,6 +390,7 @@ impl FakeOutput {
         let fake = &self.fake;
         let _ = self.shared.protocol.control_device_lost(&mut started, || {
             fake.started.store(false, Ordering::Release);
+            fake.stop_barrier(false);
         });
     }
 

@@ -26,7 +26,11 @@ pub fn mix_add_ramp_scalar(dst: &mut [f32], src: &[f32], start_gain: f32, step_g
 }
 
 /// Scalar hard clamp to `[-1.0, 1.0]`, preserving signed zero and matching
-/// NEON `vminq_f32(vmaxq_f32(v, -1.0), 1.0)` bit-for-bit.
+/// NEON `vminq_f32(vmaxq_f32(v, -1.0), 1.0)` bit-for-bit across all finite
+/// values, `±0.0` and `±Inf`.
+///
+/// Production PCM (`PcmClip`) and gain (`Audio::set_gain`) reject non-finite
+/// values, so NaN inputs cannot reach the IO mixer.
 #[inline]
 pub fn clamp_scalar(buf: &mut [f32]) {
     for s in buf.iter_mut() {
@@ -119,7 +123,8 @@ pub fn mix_add_ramp_neon(dst: &mut [f32], src: &[f32], start_gain: f32, step_gai
     }
 }
 
-/// `aarch64` NEON hard clamp to `[-1.0, 1.0]`, bit-exact with [`clamp_scalar`].
+/// `aarch64` NEON hard clamp to `[-1.0, 1.0]`, bit-exact with [`clamp_scalar`]
+/// across all finite values, `±0.0` and `±Inf`.
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[inline]
