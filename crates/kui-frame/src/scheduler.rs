@@ -741,10 +741,10 @@ impl FrameScheduler {
     ///   late, and exactly on `at` when `at` is a slot boundary; a real
     ///   timer's `δ ≥ 1 ns` on such an `at` lands a whole `T` late.
     ///
-    /// The frame starts `TICK_JITTER_TOLERANCE` before `at`, so it has
-    /// `P - at + TICK_JITTER_TOLERANCE` to make its refresh `P`; one that
-    /// needs more presents a refresh later (sampled for `P`). Only the
-    /// scheduler's own slot grid can start it at `L(k)` instead (F-446).
+    /// The frame starts `first_lead` before `at`, so it has
+    /// `P - at + first_lead` to make its refresh `P`; one that needs more
+    /// presents a refresh later (sampled for `P`). Only the scheduler's own
+    /// slot grid can start it at `L(k)` instead (F-446).
     pub const fn first_lead() -> Duration {
         Duration::from_nanos(TICK_JITTER_TOLERANCE_NS + 1)
     }
@@ -756,6 +756,16 @@ impl FrameScheduler {
     /// that holds a copy of the grid (a core that rounds a timed wake to
     /// the last frame's refresh grid) drops it then. Reads and clears one
     /// flag: no clock read.
+    ///
+    /// Each tick or reading is compared with the anchor before it, not with
+    /// the copy a host holds, and within both tolerances the anchor follows
+    /// it unflagged. So a same-rate grid within the jitter tolerance of the
+    /// old one, or a period within T/1024 of it, is not a move: a copy then
+    /// trails or leads the slots by up to the tolerance, plus the period
+    /// difference times the periods a parked wake extrapolates it, and steps
+    /// under both tolerances add up. The tolerances are the labelling
+    /// tolerance and the native period's hold; tighter ones would flag a
+    /// link's own jitter and a display clock's ppm drift.
     #[inline]
     pub const fn take_grid_moved(&mut self) -> bool {
         let moved = self.grid_moved;
@@ -2495,7 +2505,7 @@ mod tests {
         assert!(!s.has_pending());
     }
 
-    /// F-635, F-650 R4: waking `FrameScheduler::first_lead()` before a target
+    /// F-635, F-650: waking `FrameScheduler::first_lead()` before a target
     /// `at` and firing `δ` late puts `now + TICK_JITTER_TOLERANCE =
     /// at - 1 ns + δ`, so every phase across a slot (an exact slot boundary
     /// and inside the jitter band included) produces a frame whose target is
@@ -2579,7 +2589,7 @@ mod tests {
         }
     }
 
-    /// F-650 R1: a scheduler whose initial frame went out on a tick at `v`
+    /// F-650: a scheduler whose initial frame went out on a tick at `v`
     /// and whose link then stopped after its idle slots (ticks at `v + T`
     /// to `v + 3T`), with the grid flag read.
     fn stopped(v: Instant) -> FrameScheduler {
@@ -2595,7 +2605,7 @@ mod tests {
         s
     }
 
-    /// F-650 R1: a tick on the grid the old anchor extrapolates leaves it,
+    /// F-650: a tick on the grid the old anchor extrapolates leaves it,
     /// also with jitter within the tolerance and a measured spacing within
     /// T/1024; one off it by more than the tolerance, or at a period more
     /// than T/1024 off, moves it, once until read. The first anchor moves
@@ -2627,7 +2637,7 @@ mod tests {
         assert!(!s.take_grid_moved(), "stale and duplicate ticks");
     }
 
-    /// F-650 R1 (b): a stopped link restarted on another display that
+    /// F-650: a stopped link restarted on another display that
     /// reports no period: its first tick, many slots out, at the old rate
     /// but another phase moves the grid; at the old phase it does not; at
     /// another rate it does.
@@ -2652,7 +2662,7 @@ mod tests {
         assert!(s.take_grid_moved(), "another rate");
     }
 
-    /// F-650 R1 (a): a host's reading moves the grid of a stopped link when
+    /// F-650: a host's reading moves the grid of a stopped link when
     /// it moves the period by more than T/1024. While the link ticks it is
     /// ignored and moves nothing, and the next tick, carrying the new
     /// period, moves the grid.

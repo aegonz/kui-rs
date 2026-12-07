@@ -176,9 +176,10 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     /// [`FrameScheduler::first_lead`] before `at`, so it can present a
     /// refresh after its target (sampled for it) when its work needs more
     /// than the target less that start; the scheduler's slot grid, not this
-    /// reset, can start it at L(k) (F-446). Called at the open (the opening
-    /// display) and once a change, before that wake check, off the frame
-    /// path. By default the core keeps nothing.
+    /// reset, can start it at L(k) (F-446). Called at the open on a display
+    /// with a period (an open with none has no grid to drop yet) and once a
+    /// change, before that wake check, off the frame path. By default the
+    /// core keeps nothing.
     fn grid_reset(&mut self, lead: Duration) {
         let _ = lead;
     }
@@ -1018,6 +1019,14 @@ where
     /// event that can move the slots, so the flag never outlives the
     /// iteration it was set in. Under the pacer, which times every frame on
     /// its own grid, the flag is dropped.
+    ///
+    /// The reset costs the next timed wake its planned lead: it starts
+    /// [`FrameScheduler::first_lead`] before its time, as the first after
+    /// any reset (F-446 starts it at `L(k)`). A link whose restart lands
+    /// more than the jitter tolerance off its old grid (a deadline grid
+    /// re-phased at each start, or a display link that drifted that far
+    /// over a long park) resets the core after each timed wake's fire,
+    /// since the fire restarts the link.
     #[inline]
     fn grid_changed(&mut self) {
         if self.scheduler.take_grid_moved() && !self.paced() {
@@ -1128,7 +1137,7 @@ where
                     // loop leaves the pacer for the scheduler's slots, as on
                     // a display with none, rather than keep pacing the last
                     // period's grid, whose stale vsyncs a paced present
-                    // would miss (ruling, F-650 R5, 2026-12-07).
+                    // would miss (as ruled for F-650).
                     Some(display) => self.follow(PaceDisplay {
                         period_ns,
                         ..display
@@ -1138,6 +1147,9 @@ where
                     // core's old grid is dropped, so a parked wake re-arms
                     // on the new slots (F-635); while the link ticks the
                     // reading waits for the tick that carries it (F-650).
+                    // A zero interval is no reading (no period, as on the
+                    // pacer's arm): the slots keep their period and phase.
+                    None if interval.is_zero() => {}
                     None => {
                         self.scheduler.observe(SchedulerEvent::Period(*interval));
                         self.link.set_period(*interval);
@@ -3501,8 +3513,8 @@ mod tests {
     /// to a display with no period, a zero frame interval, or an unpaced rate
     /// change. The same display or rate within T/1024 tells it nothing, nor
     /// does a new maximum drawable size alone, a duplicate period-less
-    /// display, another period-less display (F-650 R3: the slots have not
-    /// moved), or frames.
+    /// display, another period-less display (F-650: the slots have not
+    /// moved), a zero frame interval off the pacer (no reading), or frames.
     #[test]
     fn a_new_display_or_rate_tells_the_core_the_first_frames_lead_once() {
         // The lead of a frame the pacer would start now, on a copy.
@@ -3588,7 +3600,7 @@ mod tests {
         assert_eq!(
             told(&rig),
             (4, Some(FrameScheduler::first_lead())),
-            "another period-less display tells nothing (F-650 R3)"
+            "another period-less display tells nothing (F-650)"
         );
         let adaptive = PaceDisplay {
             kind: RefreshKind::Adaptive,
@@ -3623,9 +3635,21 @@ mod tests {
             (1, Some(FrameScheduler::first_lead())),
             "unpaced rate within T/1024 tells nothing"
         );
+        // Off the pacer a zero interval is no reading: the slots keep the
+        // display's period, and the core its grid.
+        let period = unpaced.window_loop.scheduler.config().period;
+        send(&mut unpaced, rate(0));
+        assert_eq!(
+            (
+                told(&unpaced),
+                unpaced.window_loop.scheduler.config().period
+            ),
+            ((1, Some(FrameScheduler::first_lead())), period),
+            "zero frame interval off the pacer tells nothing"
+        );
     }
 
-    /// F-650 R1: off the pacer, a tick that moves the scheduler's slots (to
+    /// F-650: off the pacer, a tick that moves the scheduler's slots (to
     /// another phase, or another period) tells the core the slots' first
     /// lead, once a move; ticks on the grid tell it nothing, as do ticks
     /// within the jitter tolerance or at a spacing within T/1024. Under the
