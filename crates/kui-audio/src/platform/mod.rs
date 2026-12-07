@@ -357,9 +357,11 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     }
 
     fn start(&mut self) -> Result<(), ()> {
-        // MT-D5 §2.10: write `kAudioHardwarePropertySleepingIsAllowed = 1` at
-        // every start (AU-3 adds the `0` branch while `always_live`).
-        self.hal.set_sleeping_is_allowed(true);
+        // MT-D5 §2.10: `kAudioHardwarePropertySleepingIsAllowed` is 0 while
+        // `always_live` (holds off idle sleep for an audible hidden alarm) and
+        // 1 otherwise.
+        let sleeping_allowed = !self.shared.protocol.is_always_live();
+        self.hal.set_sleeping_is_allowed(sleeping_allowed);
         let client_rate = self.client_format_rate();
         if !self.format_applied {
             if self.hal.apply_stream_format(client_rate).is_err() {
@@ -413,10 +415,12 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     }
 
     fn on_running_wake(&mut self, proto: &Protocol) {
-        // MT-D5 §2.9–§2.10: refresh `SleepingIsAllowed` and the UI-sound
-        // setting on each control wake while running.
+        // MT-D5 §2.9–§2.10: refresh `SleepingIsAllowed` (`0` while
+        // `always_live`, `1` otherwise) and the UI-sound setting on each
+        // control wake while running.
         self.hal.sync_overloads();
-        self.hal.set_sleeping_is_allowed(true);
+        let sleeping_allowed = !proto.is_always_live();
+        self.hal.set_sleeping_is_allowed(sleeping_allowed);
         let ui_on = self.hal.read_ui_sounds();
         proto.ui_sound_enabled.store(ui_on, Ordering::Relaxed);
     }

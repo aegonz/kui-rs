@@ -1,0 +1,871 @@
+//! `Scope::Always` loop slot, reserved voice, `always_live`, `SleepingIsAllowed`,
+//! device loss/return, quit, bank unload, and stall-restart `Always` arm
+//! (MT-D5 §2.4, §2.8, §2.10, §5 AU-3 tests 1–8).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use kui_audio::testing::{FakeDeviceSpec, FakeOutput, FakeOutputConfig, FakePropertySource};
+use kui_audio::{
+    Audio, AudioConfig, Clip, OutputLatency, PcmClip, RunState, Scope, Sent, Sound, SoundBank,
+    Source,
+};
+
+static ALWAYS_BANK: SoundBank = SoundBank {
+    name: "always-test-bank",
+    clips: &[
+        Clip {
+            name: "alarm_a",
+            wav: &[],
+        },
+        Clip {
+            name: "alarm_b",
+            wav: &[],
+        },
+        Clip {
+            name: "app_loop",
+            wav: &[],
+        },
+        Clip {
+            name: "alert",
+            wav: &[],
+        },
+        Clip {
+            name: "feel",
+            wav: &[],
+        },
+    ],
+};
+
+static SECONDARY_BANK: SoundBank = SoundBank {
+    name: "always-secondary-bank",
+    clips: &[Clip {
+        name: "alt_alarm",
+        wav: &[],
+    }],
+};
+
+const ALARM_A: Sound = Sound::new(&ALWAYS_BANK, 0);
+const ALARM_B: Sound = Sound::new(&ALWAYS_BANK, 1);
+const APP_LOOP: Sound = Sound::new(&ALWAYS_BANK, 2);
+const ALERT: Sound = Sound::new(&ALWAYS_BANK, 3);
+const FEEL: Sound = Sound::new(&ALWAYS_BANK, 4);
+const ALT_ALARM: Sound = Sound::new(&SECONDARY_BANK, 0);
+
+fn load_always_bank(audio: &Audio) {
+    let clips = vec![
+        PcmClip::mono(vec![0.4; 512]).expect("alarm_a"),
+        PcmClip::mono(vec![0.7; 512]).expect("alarm_b"),
+        PcmClip::mono(vec![0.2; 512]).expect("app_loop"),
+        PcmClip::mono(vec![0.05; 1024]).expect("alert"),
+        PcmClip::mono(vec![0.02; 1024]).expect("feel"),
+    ];
+    audio
+        .load_pcm(&ALWAYS_BANK, clips)
+        .expect("load ALWAYS_BANK");
+}
+
+fn load_secondary_bank(audio: &Audio) {
+    let clips = vec![PcmClip::mono(vec![0.35; 512]).expect("alt_alarm")];
+    audio
+        .load_pcm(&SECONDARY_BANK, clips)
+        .expect("load SECONDARY_BANK");
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 test 1: Always loop keeps playing hidden (mask == 0), stops == 0,
+// control wakes at most once per idle_tail
+// ---------------------------------------------------------------------------
+
+#[test]
+fn always_loop_keeps_playing_hidden_with_zero_stops_and_bounded_control_wakes() {
+    let clock = Arc::new(AtomicU64::new(100_000_000));
+    let idle_tail = Duration::from_millis(80);
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail,
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            out_latency_ns: 0,
+            scripted_clock: Some(Arc::clone(&clock)),
+            ..Default::default()
+        },
+    )
+    .expect("open FakeOutput");
+    load_always_bank(&audio);
+
+    // Every window is hidden (`visible_mask == 0`).
+    let tx = audio.tx();
+    let _id = tx
+        .start_loop(ALARM_A, Scope::Always)
+        .expect("start Always loop");
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    // Drain initial command and establish steady-state callbacks across > 3 idle_tails.
+    let mut t_ns = 100_000_000_u64;
+    let (l, _, res) = fake.drive_callback(t_ns, t_ns, true);
+    assert_eq!(res.drained, 1);
+    assert!(!res.is_silence);
+    assert!((l[16] - 0.4).abs() < 0.01, "expected 0.4, got {}", l[16]);
+
+    let wakes_start = audio.control_wakes();
+    // Run 3.5 idle_tails (280 ms wall time) driving callbacks every 10 ms.
+    for _ in 0..28 {
+        std::thread::sleep(Duration::from_millis(10));
+        t_ns += 10_000_000;
+        clock.store(t_ns, Ordering::Release);
+        let (l, _, r) = fake.drive_callback(t_ns, t_ns, true);
+        assert!(!r.is_silence, "Always loop must mix in every callback");
+        assert!(
+            (l[16] - 0.4).abs() < 0.01,
+            "Always loop sample expected 0.4, got {}",
+            l[16]
+        );
+    }
+
+    assert_eq!(audio.stats().stops, 0, "Always loop must never idle-stop");
+    assert_eq!(audio.run_state(), RunState::Running);
+    let wakes_delta = audio.control_wakes() - wakes_start;
+    // 280 ms / 80 ms = 3.5 idle_tails -> at most 4 wakes (<= 1 per idle_tail + 1 boundary).
+    assert!(
+        wakes_delta <= 5,
+        "expected at most ~1 control wake per idle_tail over 3.5 idle_tails, got {wakes_delta}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 test 2: Plain App loop still parks beside live Always loop; after Always
+// stops, output stops after idle_tail and takes 0 callbacks & 0 wakes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn app_loop_still_parks_beside_always_loop_and_output_idles_after_always_stops() {
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_millis(60),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            out_latency_ns: 0,
+            scripted_clock: None,
+            ..Default::default()
+        },
+    )
+    .expect("open FakeOutput");
+    load_always_bank(&audio);
+
+    let tx = audio.tx();
+    let slot = tx.window_slot().expect("window slot");
+    slot.visible(0);
+
+    let _app_id = tx.start_loop(APP_LOOP, Scope::App).expect("start App loop");
+    let _always_id = tx
+        .start_loop(ALARM_A, Scope::Always)
+        .expect("start Always loop");
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    // Both play while visible: 0.2 + 0.4 = 0.6.
+    let now = kui_frame::timings::stamp_ns(Instant::now());
+    let (l, _, res) = fake.drive_callback(now, now, true);
+    assert_eq!(res.drained, 2);
+    assert!(
+        (l[16] - 0.6).abs() < 0.02,
+        "visible: expected App(0.2)+Always(0.4)=0.6, got {}",
+        l[16]
+    );
+
+    // Hide the window: App loop must park (0.0) while Always loop keeps mixing (0.4).
+    slot.hidden();
+    let now2 = kui_frame::timings::stamp_ns(Instant::now());
+    let (l2, _, res2) = fake.drive_callback(now2, now2, true);
+    assert!(!res2.is_silence);
+    assert!(
+        (l2[16] - 0.4).abs() < 0.02,
+        "hidden: App loop must park (0.0) while Always mixes (0.4), got {}",
+        l2[16]
+    );
+
+    // Stop Always loop -> fades out over 64 samples, then silence -> output stops after idle_tail.
+    tx.stop_loops(Scope::Always);
+    let now3 = kui_frame::timings::stamp_ns(Instant::now());
+    let (l3, _, _) = fake.drive_callback(now3, now3, true);
+    // First 64 samples fade out, samples [64..128] are silent.
+    assert!(
+        l3[0] > 0.05 && l3[0] < 0.41,
+        "expected fade tail at 0, got {}",
+        l3[0]
+    );
+    assert!(
+        l3[64].abs() < 1e-6,
+        "expected silence after 64-sample fade, got {}",
+        l3[64]
+    );
+
+    let now4 = kui_frame::timings::stamp_ns(Instant::now());
+    let (_, _, res4) = fake.drive_callback(now4, now4, true);
+    assert!(res4.is_silence);
+
+    // Drive callbacks until control initiates Stopping and IO acknowledges Quiesced.
+    let stop_deadline = Instant::now() + Duration::from_secs(2);
+    while audio.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = fake.drive_callback(t, t, true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        audio.run_state(),
+        RunState::Stopped,
+        "output must stop after idle_tail once Always stops"
+    );
+
+    // Confirm zero control wakes while idle and stopped.
+    std::thread::sleep(Duration::from_millis(30));
+    let wakes_before = audio.control_wakes();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        audio.control_wakes(),
+        wakes_before,
+        "stopped output with parked App loop must take 0 control wakes"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 test 3: Stop paths (`stop_loop(id)`, `stop_loops(Always)` from a clone,
+// stale id, 64-sample fade, immediate slot free, start+stop before drain,
+// start A -> stop -> start B before drain)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn always_stop_paths_fade_tail_stale_id_and_pre_drain_generation_rules() {
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_millis(60),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            out_latency_ns: 0,
+            scripted_clock: None,
+            ..Default::default()
+        },
+    )
+    .expect("open FakeOutput");
+    load_always_bank(&audio);
+
+    let tx1 = audio.tx();
+    let tx_clone = tx1.clone();
+
+    // 1. Start -> stop before first callback: places nothing (`stale` +1) and stops after idle_tail.
+    let id_pre = tx1.start_loop(ALARM_A, Scope::Always).expect("start pre");
+    tx1.stop_loop(id_pre);
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    let now = kui_frame::timings::stamp_ns(Instant::now());
+    let (_, _, r_pre) = fake.drive_callback(now, now, true);
+    assert_eq!(r_pre.drained, 1);
+    assert!(
+        r_pre.is_silence,
+        "stopped-before-drain Always must place nothing"
+    );
+    assert_eq!(audio.stats().stale, 1);
+
+    let stop_deadline = Instant::now() + Duration::from_secs(2);
+    while audio.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = fake.drive_callback(t, t, true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(audio.run_state(), RunState::Stopped);
+
+    // 2. While stopped: start A -> stop -> start B before drain -> places ONLY B.
+    let id_a = tx1.start_loop(ALARM_A, Scope::Always).expect("start A");
+    tx_clone.stop_loops(Scope::Always);
+    let _id_b = tx1.start_loop(ALARM_B, Scope::Always).expect("start B");
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    let now = kui_frame::timings::stamp_ns(Instant::now());
+    let (l_b, _, r_b) = fake.drive_callback(now, now, true);
+    assert_eq!(r_b.drained, 2);
+    assert!(
+        (l_b[16] - 0.7).abs() < 0.01,
+        "only ALARM_B (0.7) must play, got {}",
+        l_b[16]
+    );
+    assert_eq!(audio.stats().stale, 2, "ALARM_A must drop as stale");
+
+    // 3. Stale `id_a` stops NOTHING while `id_b` is live.
+    tx1.stop_loop(id_a);
+    let now = kui_frame::timings::stamp_ns(Instant::now());
+    let (l_still_b, _, _) = fake.drive_callback(now, now, true);
+    assert!(
+        (l_still_b[16] - 0.7).abs() < 0.01,
+        "stale id_a must not stop id_b, got {}",
+        l_still_b[16]
+    );
+
+    // 4. `stop_loops(Scope::Always)` from a clone that never saw `id_b`:
+    // frees slot AT ONCE (next start answers Ok) and ends `id_b` with 64-sample fade.
+    tx_clone.stop_loops(Scope::Always);
+    let id_c = tx1
+        .start_loop(ALARM_A, Scope::Always)
+        .expect("slot must free at once after stop_loops");
+    let now = kui_frame::timings::stamp_ns(Instant::now());
+    let (l_fade_and_c, _, _) = fake.drive_callback(now, now, true);
+    // At sample 0: ALARM_B fade (~0.689) + ALARM_A (0.4) -> clamped to 1.0;
+    // at sample 64 (after 64-sample fade finishes): strictly ALARM_A (0.4).
+    assert!(
+        l_fade_and_c[0] > 0.9,
+        "fade tail + new loop expected >0.9 at 0, got {}",
+        l_fade_and_c[0]
+    );
+    assert!(
+        (l_fade_and_c[64] - 0.4).abs() < 0.01,
+        "after 64-sample fade only ALARM_A (0.4) remains, got {}",
+        l_fade_and_c[64]
+    );
+
+    // 5. `stop_loop(id_c)` ends it with 64-sample fade and lets output stop.
+    tx1.stop_loop(id_c);
+    let now = kui_frame::timings::stamp_ns(Instant::now());
+    let (l_end, _, _) = fake.drive_callback(now, now, true);
+    assert!(l_end[0] > 0.1 && l_end[0] < 0.41);
+    assert!(l_end[64].abs() < 1e-6);
+
+    let stop_deadline = Instant::now() + Duration::from_secs(2);
+    while audio.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = fake.drive_callback(t, t, true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(audio.run_state(), RunState::Stopped);
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 test 4 (headless): Cap of 1 (`Busy` + `always_refused`), 4 App loops
+// alongside it, 4 parked App loops + Always, 8 feel + 24 alerts (32 shared
+// voices full) + Always mixes on first draining callback without stealing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn always_cap_of_one_and_reserved_voice_outside_shared_32_pool() {
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_secs(5),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            out_latency_ns: 0,
+            scripted_clock: None,
+            ..Default::default()
+        },
+    )
+    .expect("open FakeOutput");
+    load_always_bank(&audio);
+
+    let tx = audio.tx();
+    let slot = tx.window_slot().expect("window slot");
+    slot.visible(0);
+
+    // Start 4 App loops while visible, then hide so all 4 park.
+    let mut app_ids = Vec::new();
+    for _ in 0..4 {
+        app_ids.push(tx.start_loop(APP_LOOP, Scope::App).expect("app loop"));
+    }
+    assert_eq!(tx.start_loop(APP_LOOP, Scope::App), Err(Sent::Busy));
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (_, _, r) = fake.drive_callback(t, t, true);
+    assert_eq!(r.drained, 4);
+
+    slot.hidden();
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (_, _, r) = fake.drive_callback(t, t, true);
+    assert!(r.is_silence, "all 4 parked app loops must be silent");
+
+    // Start Always loop beside the 4 parked app loops: must mix with 0 refused_voice.
+    let always_1 = tx.start_loop(ALARM_A, Scope::Always).expect("Always start");
+    // Second concurrent Always start answers Busy and counts `always_refused`.
+    assert_eq!(tx.start_loop(ALARM_B, Scope::Always), Err(Sent::Busy));
+    assert_eq!(audio.stats().always_refused, 1);
+
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (l, _, r) = fake.drive_callback(t, t, true);
+    assert_eq!(r.drained, 1, "Busy second Always must have pushed nothing");
+    assert!((l[16] - 0.4).abs() < 0.01);
+    assert_eq!(audio.stats().refused_voice, 0);
+
+    // Clear all loops, fill ALL 32 shared voices (8 feel + 24 alerts), then start Always.
+    for id in app_ids {
+        tx.stop_loop(id);
+    }
+    tx.stop_loop(always_1);
+    // Drain fade tail.
+    for _ in 0..2 {
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = fake.drive_callback(t, t, true);
+    }
+
+    for _ in 0..8 {
+        assert_eq!(tx.cue_at_ns(FEEL, 0, Source::Feel), Sent::Queued);
+    }
+    for _ in 0..24 {
+        assert_eq!(tx.play(ALERT), Sent::Queued);
+    }
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (_, _, r32) = fake.drive_callback(t, t, true);
+    assert_eq!(r32.drained, 32);
+    assert_eq!(r32.active_voices, 32);
+    assert_eq!(audio.stats().stolen, 0);
+    assert_eq!(audio.stats().refused_voice, 0);
+
+    // Now start Always loop with all 32 shared voices busy!
+    // Must mix in the first draining callback, steal nothing, refuse nothing.
+    let _always_2 = tx
+        .start_loop(ALARM_B, Scope::Always)
+        .expect("Always start beside 32 busy voices");
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (l33, _, r33) = fake.drive_callback(t, t, true);
+    assert_eq!(r33.drained, 1);
+    assert_eq!(
+        r33.active_voices, 33,
+        "32 shared voices + 1 reserved Always voice"
+    );
+    assert_eq!(audio.stats().stolen, 0, "Always loop must steal nothing");
+    assert_eq!(
+        audio.stats().refused_voice,
+        0,
+        "Always loop must never be refused"
+    );
+    // 8*0.02 + 24*0.05 + 0.7 = 0.16 + 1.20 + 0.70 = 2.06 -> clamped to 1.0 (while without Always
+    // wait: verify with reduced gain so it does NOT clamp!).
+    assert!(l33[16] >= 0.99);
+
+    // Repeat the 32+1 amplitude check at lower gain (0.1) so we prove exact sum (not saturated):
+    audio.set_gain(Source::App, 0.1);
+    audio.set_gain(Source::Feel, 0.1);
+    // 8*0.002 + 24*0.005 + 0.07 = 0.016 + 0.120 + 0.070 = 0.206 (without Always: 0.136).
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (l_exact, _, r_exact) = fake.drive_callback(t, t, true);
+    assert_eq!(r_exact.active_voices, 33);
+    assert!(
+        (l_exact[16] - 0.206).abs() < 0.005,
+        "expected exact 32 shared + Always mix 0.206, got {}",
+        l_exact[16]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 test 5 + AU-1c test 11 Always arm + SleepingIsAllowed(0)/(1):
+// lost/returned device with Always live, start during NoOutput, stall restart
+// with Always live & every window hidden, and SleepingIsAllowed=0 while live
+// ---------------------------------------------------------------------------
+
+#[test]
+fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
+    let dev = FakeDeviceSpec {
+        id: 10,
+        alive: true,
+        sample_rate: 48_000,
+        buffer_frames: 128,
+        latency: OutputLatency {
+            device_ns: 1_000_000,
+            stream_ns: 500_000,
+            unit_ns: 0,
+            safety_offset_ns: 250_000,
+            out_latency_ns: 1_500_000,
+            buffer_frames: 128,
+            sample_rate: 48_000,
+        },
+    };
+    let (audio, mut src) = FakePropertySource::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_millis(80),
+            ..Default::default()
+        },
+        Some(dev),
+        None,
+    )
+    .expect("open FakePropertySource");
+    load_always_bank(&audio);
+    let tx = audio.tx();
+
+    // 1. Start Always loop hidden -> output starts and writes `SleepingIsAllowed = false (0)`.
+    let id1 = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert_eq!(
+        src.last_sleeping_allowed(),
+        Some(false),
+        "SleepingIsAllowed must be 0 (false) while always_live"
+    );
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (l, _, r) = src.drive_callback(t, t, true);
+    assert_eq!(r.drained, 1);
+    assert!((l[16] - 0.4).abs() < 0.01);
+
+    // 2. Device dies -> NoOutput; kept Always voice survives; device returns ->
+    // output auto-starts (because `always_live`) and resumes mixing!
+    src.set_device_alive(10, false);
+    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    // Second Always start while already claimed during NoOutput still answers Busy!
+    assert_eq!(tx.start_loop(ALARM_B, Scope::Always), Err(Sent::Busy));
+
+    src.set_device_alive(10, true);
+    assert!(
+        src.wait_until_state(RunState::Running, Duration::from_secs(1)),
+        "returning device with always_live must auto-start output"
+    );
+    assert_eq!(src.last_sleeping_allowed(), Some(false));
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (l2, _, r2) = src.drive_callback(t, t, true);
+    assert!(
+        !r2.is_silence,
+        "kept Always voice must resume mixing after device return"
+    );
+    assert!((l2[16] - 0.4).abs() < 0.01);
+
+    // 3. Stop Always loop while running -> on next running wake, SleepingIsAllowed flips back to 1 (true).
+    tx.stop_loop(id1);
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let _ = src.drive_callback(t, t, true); // fade tail
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while src.last_sleeping_allowed() != Some(true) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        src.last_sleeping_allowed(),
+        Some(true),
+        "SleepingIsAllowed must return to 1 (true) once always_live clears"
+    );
+
+    // 4. Arm 2: start Always loop DURING `NoOutput` -> answers Ok (does not wake)
+    // and mixes in the first callback after device returns!
+    src.set_device_alive(10, false);
+    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    let wakes_before = audio.control_wakes();
+    let _id2 = tx
+        .start_loop(ALARM_B, Scope::Always)
+        .expect("Always start during NoOutput must answer Ok");
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(
+        audio.control_wakes(),
+        wakes_before,
+        "Always start during NoOutput must not unpark control"
+    );
+
+    src.set_device_alive(10, true);
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert_eq!(src.last_sleeping_allowed(), Some(false));
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (l3, _, r3) = src.drive_callback(t, t, true);
+    assert_eq!(r3.drained, 1);
+    assert!(
+        (l3[16] - 0.7).abs() < 0.01,
+        "Always started during NoOutput must mix on first callback after return, got {}",
+        l3[16]
+    );
+
+    // 5. Rate change (48 kHz -> 96 kHz) while Always loop plays hidden:
+    // resamples banks, swaps table, scales `always_voice` position, and keeps mixing!
+    src.set_device_rate(10, 96_000);
+    assert!(
+        src.wait_until_sample_rate(96_000, Duration::from_secs(2)),
+        "rate change while Always plays hidden must commit 96 kHz"
+    );
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (l4, _, r4) = src.drive_callback(t, t, true);
+    assert!(
+        !r4.is_silence,
+        "Always voice must keep mixing after 48 kHz -> 96 kHz rate swap"
+    );
+    assert!(
+        (l4[16] - 0.7).abs() < 0.05,
+        "Always voice sample expected ~0.7 after rate swap, got {}",
+        l4[16]
+    );
+}
+
+#[test]
+fn stall_restart_always_loop_arm_with_every_window_hidden() {
+    let clock = Arc::new(AtomicU64::new(1_000_000_000));
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_millis(50),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            out_latency_ns: 0,
+            scripted_clock: Some(Arc::clone(&clock)),
+            ..Default::default()
+        },
+    )
+    .expect("open FakeOutput");
+    load_always_bank(&audio);
+
+    // No `hold_warm`, every window hidden (`visible_mask == 0`), only `Always` loop live.
+    let tx = audio.tx();
+    let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    let (l0, _, r0) = fake.drive_callback(1_000_000_000, 1_000_000_000, true);
+    assert_eq!(r0.drained, 1);
+    assert!((l0[16] - 0.4).abs() < 0.01);
+
+    // Control 1: 400 ms gap restarts nothing.
+    let starts_before = audio.stats().starts;
+    clock.store(1_400_000_000, Ordering::Release);
+    fake.wake_control();
+    std::thread::sleep(Duration::from_millis(45));
+    assert_eq!(audio.stats().stall_restarts, 0);
+
+    // Control 2: device event at 1.4 s, then 300 ms later at 1.7 s restarts nothing.
+    fake.inject_device_activity();
+    std::thread::sleep(Duration::from_millis(25));
+    clock.store(1_700_000_000, Ordering::Release);
+    fake.wake_control();
+    std::thread::sleep(Duration::from_millis(45));
+    assert_eq!(audio.stats().stall_restarts, 0);
+
+    // Trigger: advance to 1.9 s (500 ms past device event, 900 ms past last callback)
+    // -> restarts through `Starting`, `stall_restarts == 1`, and loop mixes when callbacks return!
+    clock.store(1_900_000_000, Ordering::Release);
+    fake.wake_control();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while audio.stats().stall_restarts == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(audio.stats().stall_restarts, 1);
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert_eq!(audio.stats().starts, starts_before + 1);
+
+    let (l1, _, r1) = fake.drive_callback(1_900_000_000, 1_900_000_000, true);
+    assert!(
+        !r1.is_silence,
+        "Always loop must keep mixing after stall restart"
+    );
+    assert!((l1[16] - 0.4).abs() < 0.01);
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 test 6: Quit (`Audio::drop`) while Always loop plays hidden
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audio_drop_with_live_always_loop_returns_promptly_and_closes_tx() {
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_secs(10),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            out_latency_ns: 0,
+            scripted_clock: None,
+            ..Default::default()
+        },
+    )
+    .expect("open FakeOutput");
+    load_always_bank(&audio);
+
+    let tx = audio.tx();
+    let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (_, _, r) = fake.drive_callback(t, t, true);
+    assert!(!r.is_silence);
+
+    // Drop Audio on a helper thread with a hard 1 s timeout so a buggy drop
+    // that waits for `wanted` to fall fails cleanly rather than hanging forever.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let drop_thread = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        drop(audio);
+        let _ = done_tx.send(t0.elapsed());
+    });
+    let elapsed = done_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Audio::drop with live Always loop must join within 1 s");
+    drop_thread.join().expect("drop thread");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "drop join took unexpectedly long: {elapsed:?}"
+    );
+    assert!(
+        fake.is_disposed(),
+        "unit must be stopped and disposed on drop"
+    );
+
+    // Held SoundTx answers NoOutput for both play and Always start; stop_loops is a no-op.
+    assert_eq!(tx.play(ALERT), Sent::NoOutput);
+    assert_eq!(tx.start_loop(ALARM_B, Scope::Always), Err(Sent::NoOutput));
+    tx.stop_loops(Scope::Always);
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 test 8: Bank unload of Always loop between start and drain frees slot,
+// counts `unknown_at_io` and `always_dropped`, lets next start answer Ok and
+// output stop after idle_tail
+// ---------------------------------------------------------------------------
+
+#[test]
+fn always_bank_unload_between_start_and_drain_frees_slot_and_counts() {
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_millis(60),
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            sample_rate: 48_000,
+            out_latency_ns: 0,
+            scripted_clock: None,
+            ..Default::default()
+        },
+    )
+    .expect("open FakeOutput");
+    load_always_bank(&audio);
+    load_secondary_bank(&audio);
+
+    let tx = audio.tx();
+    // Start Always on SECONDARY_BANK, then immediately unload SECONDARY_BANK BEFORE drain!
+    let _id = tx
+        .start_loop(ALT_ALARM, Scope::Always)
+        .expect("start ALT_ALARM");
+    audio.unload(&SECONDARY_BANK);
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    // Drain callback drops the Always command (`unknown_at_io` +1, `always_dropped` +1)
+    // and frees slot 4!
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (_, _, r) = fake.drive_callback(t, t, true);
+    assert_eq!(r.drained, 1);
+    assert!(r.is_silence);
+    let st = audio.stats();
+    assert_eq!(st.unknown_at_io, 1);
+    assert_eq!(st.always_dropped, 1);
+
+    // With nothing else live, output must stop after `idle_tail` (slot was freed!).
+    let stop_deadline = Instant::now() + Duration::from_secs(2);
+    while audio.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = fake.drive_callback(t, t, true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        audio.run_state(),
+        RunState::Stopped,
+        "dropped Always loop must free slot so output stops after idle_tail"
+    );
+
+    // Next Always start immediately answers Ok and plays cleanly!
+    let next_id = tx
+        .start_loop(ALARM_A, Scope::Always)
+        .expect("slot must be free after always_dropped");
+    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let (l, _, r2) = fake.drive_callback(t, t, true);
+    assert_eq!(r2.drained, 1);
+    assert!((l[16] - 0.4).abs() < 0.01);
+
+    // Unloading the bank while `always_voice` is already playing keeps its old
+    // table generation pinned until stopped!
+    audio.unload(&ALWAYS_BANK);
+    for _ in 0..4 {
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let (l_held, _, r_held) = fake.drive_callback(t, t, true);
+        assert!(
+            !r_held.is_silence,
+            "live Always voice must keep playing from old generation"
+        );
+        assert!((l_held[16] - 0.4).abs() < 0.01);
+    }
+    tx.stop_loop(next_id);
+    for _ in 0..2 {
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = fake.drive_callback(t, t, true);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real-device macOS AUHAL proof (`#[ignore]`, gain 0.0, zero windows)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_os = "macos", not(feature = "force-stub")))]
+mod macos_always_hardware {
+    use std::time::{Duration, Instant};
+
+    use kui_audio::testing::macos_timing_snapshot;
+    use kui_audio::{Audio, AudioConfig, RunState, Scope, Source};
+
+    use super::{ALARM_A, load_always_bank};
+
+    fn wait_state(audio: &Audio, target: RunState, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if audio.run_state() == target {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        audio.run_state() == target
+    }
+
+    #[test]
+    #[ignore = "real macOS AUHAL Scope::Always hidden playback + stop_loops proof (gain 0.0)"]
+    fn macos_real_device_always_loop_hidden_stays_running_and_stops_on_stop_loops() {
+        let audio = Audio::open(AudioConfig {
+            frames: 128,
+            idle_tail: Duration::from_millis(120),
+            ..Default::default()
+        })
+        .expect("Audio::open macOS AUHAL");
+        audio.set_gain(Source::App, 0.0);
+        audio.set_gain(Source::Feel, 0.0);
+        load_always_bank(&audio);
+
+        let tx = audio.tx();
+        let _id = tx
+            .start_loop(ALARM_A, Scope::Always)
+            .expect("start Always loop on real macOS AUHAL");
+        assert!(wait_state(
+            &audio,
+            RunState::Running,
+            Duration::from_secs(2)
+        ));
+
+        // Stay running across > 3 idle_tails (400 ms) with zero windows open.
+        std::thread::sleep(Duration::from_millis(400));
+        let cb_running = macos_timing_snapshot(&audio).callbacks;
+        assert_eq!(audio.run_state(), RunState::Running);
+        assert_eq!(audio.stats().stops, 0);
+        assert!(
+            cb_running > 10,
+            "expected active IO callbacks, got {cb_running}"
+        );
+
+        // Stop via `stop_loops(Scope::Always)` -> must stop after `idle_tail`.
+        tx.stop_loops(Scope::Always);
+        assert!(
+            wait_state(&audio, RunState::Stopped, Duration::from_secs(2)),
+            "real AUHAL output must stop after stop_loops(Scope::Always)"
+        );
+        let cb_stopped = macos_timing_snapshot(&audio).callbacks;
+        println!(
+            "AU3A_MACOS_ALWAYS cb_running={cb_running} cb_stopped={cb_stopped} starts={} stops={}",
+            audio.stats().starts,
+            audio.stats().stops
+        );
+        assert_eq!(audio.stats().stops, 1);
+    }
+}

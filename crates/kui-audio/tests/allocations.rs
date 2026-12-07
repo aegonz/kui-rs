@@ -87,12 +87,18 @@ fn zero_allocations_in_play_and_10000_callbacks_with_positive_control() {
     let _ = tx.cue_at_ns(FEEL, ts, Source::Feel);
     let _ = tx.warm();
     let loop_id = tx.start_loop(LOOP_SND, Scope::App).expect("loop");
+    let always_id = tx.start_loop(LOOP_SND, Scope::Always).expect("always loop");
     slot.hidden();
     slot.visible(ts);
     audio.hold_warm(true);
     audio.hold_warm(false);
     tx.stop_loop(loop_id);
     tx.stop_loops(Scope::App);
+    tx.stop_loop(always_id);
+    let _ = tx
+        .start_loop(LOOP_SND, Scope::Always)
+        .expect("always loop 2");
+    tx.stop_loops(Scope::Always);
     let send_delta = Snapshot::now().since(before_send);
     assert_eq!(
         send_delta.allocs(),

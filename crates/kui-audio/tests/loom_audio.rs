@@ -1019,3 +1019,300 @@ fn loom_bank_unload_while_stopped_vs_start_never_frees_live_table() {
         "control: independent IO callback during Starting/Running must be explored"
     );
 }
+
+// ---------------------------------------------------------------------------
+// AU-3 Test 4a (loom): two producers race `start_loop(Scope::Always)` —
+// exactly one gets `Ok`, the other gets `Busy` (`always_refused == 1`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_always_two_producers_racing_starts_exactly_one_ok() {
+    loom::model(|| {
+        let proto = Arc::new(Protocol::new(4, RunState::Running));
+
+        let p1 = Arc::clone(&proto);
+        let t1 = thread::spawn(move || p1.claim_and_fence_always_loop());
+
+        let p2 = Arc::clone(&proto);
+        let t2 = thread::spawn(move || p2.claim_and_fence_always_loop());
+
+        let r1 = t1.join().expect("p1");
+        let r2 = t2.join().expect("p2");
+
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        let busy_count = usize::from(r1 == Err(Sent::Busy)) + usize::from(r2 == Err(Sent::Busy));
+        assert_eq!(
+            ok_count, 1,
+            "two racing Always starts must produce exactly one Ok (r1={r1:?}, r2={r2:?})"
+        );
+        assert_eq!(busy_count, 1);
+        assert_eq!(proto.stats.always_refused.load(Ordering::Relaxed), 1);
+        assert!(proto.is_always_live());
+    });
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 Test 4b (loom): producer whose push answers `Full` releases its claim
+// via CAS while racing `stop_loops(Scope::Always)` and a second producer's
+// `start_loop(Scope::Always)` — stale `Full` release must never wipe a newer
+// generation's live claim
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_always_start_stop_loops_and_full_release_preserves_live_claim() {
+    let saw_full_after_new_claim = StdArc::new(StdAtomicUsize::new(0));
+    let m_race = StdArc::clone(&saw_full_after_new_claim);
+
+    loom::model(move || {
+        // Capacity 2 ring pre-filled with 2 items so producer 1's push answers `Full`.
+        let proto = Arc::new(Protocol::new(2, RunState::Running));
+        assert!(proto.ring.push(alert_cmd(1)).is_ok());
+        assert!(proto.ring.push(alert_cmd(2)).is_ok());
+
+        // Producer 1 claims gen 0 before racing `stop_loops` + Producer 2.
+        let id1 = proto.claim_and_fence_always_loop().expect("initial claim");
+
+        // Thread 1 (Producer 1): tries to push into the full ring, gets `Full`,
+        // and releases `id1` via `release_loop_slot` (CAS from `(0, live)` to `(1, clear)`).
+        let p1 = Arc::clone(&proto);
+        let t_full = thread::spawn(move || p1.push_always_loop_claimed(id1, 0x1000, 0, 0));
+
+        // Thread 2: calls `stop_loops(Scope::Always)`, then frees one ring slot
+        // and launches a fresh `Always` claim + push (gen 1 or 2).
+        let p2 = Arc::clone(&proto);
+        let t_stop_and_restart = thread::spawn(move || {
+            p2.stop_all_always_loops();
+            let _ = p2.ring.pop();
+            let id2 = p2
+                .claim_and_fence_always_loop()
+                .expect("slot must be free after stop_loops");
+            let res = p2.push_always_loop_claimed(id2, 0x1000, 1, 0);
+            (id2, res)
+        });
+
+        let r1 = t_full.join().expect("t_full");
+        let (id2, r2) = t_stop_and_restart.join().expect("t_stop_and_restart");
+
+        assert!(matches!(r1, Err(Sent::Full) | Ok(_)));
+        assert!(matches!(r2, Ok(_) | Err(Sent::Full)));
+
+        if r1 == Err(Sent::Full) && r2 == Ok(id2) {
+            m_race.fetch_add(1, StdOrdering::Relaxed);
+            // Producer 2's live claim MUST remain live — Producer 1's stale
+            // `Full` release for `id1` must never clear `id2`!
+            assert!(
+                proto.is_loop_live(id2),
+                "stale Full release wiped newer live Always claim id2={id2:?}!"
+            );
+            assert!(proto.is_always_live());
+        }
+    });
+
+    assert!(
+        saw_full_after_new_claim.load(StdOrdering::Relaxed) > 0,
+        "control: Full release racing stop_loops + new Always claim must be explored"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 Test 7a (loom): three-thread stop with `visible_mask == 0` throughout
+// and a split `Always` producer (claim + fence, yield for bank scan/tail CAS,
+// ring push + fence + post-load) racing `Stopping` / `Quiesced`.
+//
+// Invariants (MT-D5 §5 AU-3 test 7):
+// - No start check whose fence follows the claim's stops the unit (`stops == 0`).
+// - The loop is placed by the first callback reading `Running`/`Starting` after
+//   its command is published.
+// - The state ends `Running`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_always_three_thread_stop_never_stops_after_claim() {
+    let saw_claim_before_quiesced_check = StdArc::new(StdAtomicUsize::new(0));
+    let m_claim_before = StdArc::clone(&saw_claim_before_quiesced_check);
+
+    loom::model(move || {
+        // Mask is empty (`visible_mask == 0`) throughout!
+        let proto = Arc::new(Protocol::new(4, RunState::Running));
+        let unit_on = Arc::new(AtomicBool::new(true));
+        let claim_fenced = Arc::new(AtomicBool::new(false));
+        let producer_woke = Arc::new(AtomicBool::new(false));
+        let placed_id = Arc::new(loom::sync::atomic::AtomicU32::new(0));
+
+        // Thread 1: split `Always` producer:
+        // (1) claim + SeqCst fence -> (2) yield (bank scan / unpublished window)
+        // -> (3) ring push + SeqCst fence + post-load wake check.
+        let p_proto = Arc::clone(&proto);
+        let p_fenced = Arc::clone(&claim_fenced);
+        let p_woke = Arc::clone(&producer_woke);
+        let producer = thread::spawn(move || {
+            let id = p_proto.claim_and_fence_always_loop().expect("claim Always");
+            p_fenced.store(true, Ordering::Relaxed);
+            // Explicitly expose the window where slot 4 is claimed+fenced while
+            // the command is NOT yet published in the ring!
+            thread::yield_now();
+            let cmd = Command::start_loop(0x2000, 0, 0, id.to_raw());
+            assert!(p_proto.ring.push(cmd).is_ok());
+            loom::sync::atomic::fence(Ordering::SeqCst);
+            let post = p_proto.load_state();
+            if !matches!(post, RunState::Running | RunState::NoOutput) {
+                p_woke.store(true, Ordering::Release);
+            }
+            id
+        });
+
+        // Thread 2: IO callback runs once while unit is on.
+        let io_proto = Arc::clone(&proto);
+        let io_placed = Arc::clone(&placed_id);
+        let io = thread::spawn(move || {
+            if io_proto.io_enter_callback(false) == IoAction::DrainAndMix
+                && let Some(cmd) = io_proto.ring.pop()
+            {
+                io_placed.store(cmd.loop_id, Ordering::Release);
+            }
+        });
+
+        // Thread 3: Control thread executes the idle-stop handshake with mask == 0.
+        let mut started = true;
+        assert_eq!(proto.control_begin_stop(), ControlStep::Ok);
+
+        let mut claim_was_fenced_before_poll = false;
+        let stop_fn = || {
+            unit_on.store(false, Ordering::Release);
+        };
+        let mut outcome = proto.control_poll_stopping(false, &mut started, stop_fn);
+        if outcome == StopOutcome::WaitMore {
+            thread::yield_now();
+            // Observe if producer already completed its claim+fence before our
+            // final poll (which runs `fence(SeqCst)` then `wanted()` on `Quiesced`).
+            claim_was_fenced_before_poll = claim_fenced.load(Ordering::Relaxed);
+            outcome = proto.control_poll_stopping(true, &mut started, stop_fn);
+        }
+        if claim_was_fenced_before_poll {
+            m_claim_before.fetch_add(1, StdOrdering::Relaxed);
+            assert_eq!(
+                proto.stats.stops.load(Ordering::Relaxed),
+                0,
+                "control stopped the unit after Always claim+fence! (outcome={outcome:?})"
+            );
+        }
+        if outcome == StopOutcome::RestartWanted {
+            assert_eq!(
+                proto.control_start(&mut started, || {
+                    unit_on.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                ControlStep::Ok
+            );
+        }
+
+        let id = producer.join().expect("producer");
+        io.join().expect("io");
+
+        if outcome == StopOutcome::Stopped
+            && producer_woke.load(Ordering::Acquire)
+            && proto.wanted()
+        {
+            assert_eq!(
+                proto.control_start(&mut started, || {
+                    unit_on.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                ControlStep::Ok
+            );
+        }
+
+        // Invariant: state ends Running, unit is on, and if IO didn't already
+        // place the Always loop, the very next callback on Running places it!
+        assert_eq!(proto.load_state(), RunState::Running);
+        assert!(unit_on.load(Ordering::Acquire));
+        if placed_id.load(Ordering::Acquire) == 0 {
+            assert_eq!(proto.io_enter_callback(false), IoAction::DrainAndMix);
+            let cmd = proto
+                .ring
+                .pop()
+                .expect("unplaced Always command must be in ring");
+            assert_eq!(cmd.loop_id, id.to_raw());
+            assert!(proto.is_loop_live(id));
+        } else {
+            assert_eq!(placed_id.load(Ordering::Acquire), id.to_raw());
+        }
+    });
+
+    assert!(
+        saw_claim_before_quiesced_check.load(StdOrdering::Relaxed) > 0,
+        "control: interleaving where Always claim+fence precedes control's stop poll must be explored"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AU-3 Test 7b (loom): drop racing an `Always` start — answers `Ok` or
+// `NoOutput`, `NoOutput` releases its claim, state ends `Closed`, join returns
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loom_drop_racing_always_start_ends_closed_and_releases_on_no_output() {
+    let saw_no_output = StdArc::new(StdAtomicUsize::new(0));
+    let m_no_output = StdArc::clone(&saw_no_output);
+
+    loom::model(move || {
+        let proto = Arc::new(Protocol::new(4, RunState::Stopped));
+        let unit_on = Arc::new(AtomicBool::new(false));
+
+        let c_proto = Arc::clone(&proto);
+        let c_unit = Arc::clone(&unit_on);
+        let ctrl = thread::spawn(move || {
+            let mut started = false;
+            let step = c_proto.control_start(&mut started, || {
+                c_unit.store(true, Ordering::Release);
+                thread::yield_now();
+                Ok(())
+            });
+            if step != ControlStep::Drop {
+                for _ in 0..2 {
+                    if c_proto.load_state() == RunState::Closed {
+                        break;
+                    }
+                    thread::park();
+                }
+            }
+            if step == ControlStep::Drop || c_proto.load_state() == RunState::Closed {
+                c_proto.control_drop_path(&mut started, |was_started| {
+                    if was_started {
+                        c_unit.store(false, Ordering::Release);
+                    }
+                });
+            }
+        });
+        proto.register_control_thread(ctrl.thread().clone());
+
+        let p_proto = Arc::clone(&proto);
+        let prod = thread::spawn(move || {
+            if p_proto.load_state() == RunState::Closed {
+                return Err(Sent::NoOutput);
+            }
+            let id = p_proto.claim_and_fence_always_loop()?;
+            p_proto.push_always_loop_claimed(id, 0x3000, 0, 0)
+        });
+
+        proto.drop_close();
+        ctrl.join().expect("control join must return");
+        let res = prod.join().expect("producer");
+
+        assert!(matches!(res, Ok(_) | Err(Sent::NoOutput)));
+        if res == Err(Sent::NoOutput) {
+            m_no_output.fetch_add(1, StdOrdering::Relaxed);
+            assert!(
+                !proto.is_always_live(),
+                "NoOutput from Always start racing drop must release its slot claim"
+            );
+        }
+        assert_eq!(proto.load_state(), RunState::Closed);
+        assert!(!unit_on.load(Ordering::Acquire));
+    });
+
+    assert!(
+        saw_no_output.load(StdOrdering::Relaxed) > 0,
+        "control: Always start returning NoOutput against drop must be explored"
+    );
+}
