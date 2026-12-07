@@ -1118,3 +1118,40 @@ fn child_row_validates_root_and_range_and_fixes_rows() {
     assert_eq!(reused.index(), scroll.index());
     assert_eq!(t.node(reused).unwrap().child_row(), None);
 }
+
+#[test]
+fn text_entry_flag_is_bit_11_and_dynamic() {
+    assert_eq!(NodeFlags::TEXT_ENTRY.bits(), 1 << 11);
+    assert!(!NodeFlags::AT_MOUNT.contains(NodeFlags::TEXT_ENTRY));
+
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let child_spec = MountSpec {
+        flags: NodeFlags::FOCUSABLE | NodeFlags::TEXT_ENTRY,
+        ..spec()
+    };
+    let node = t.mount(Some(root), At::End, child_spec).unwrap();
+    assert!(
+        t.node(node)
+            .unwrap()
+            .flags()
+            .contains(NodeFlags::TEXT_ENTRY)
+    );
+
+    t.set_flags(node, NodeFlags::FOCUSABLE).unwrap();
+    assert!(
+        !t.node(node)
+            .unwrap()
+            .flags()
+            .contains(NodeFlags::TEXT_ENTRY)
+    );
+
+    t.set_flags(node, NodeFlags::FOCUSABLE | NodeFlags::TEXT_ENTRY)
+        .unwrap();
+    assert!(
+        t.node(node)
+            .unwrap()
+            .flags()
+            .contains(NodeFlags::TEXT_ENTRY)
+    );
+}

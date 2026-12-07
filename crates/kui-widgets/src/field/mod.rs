@@ -57,8 +57,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button as PointerButton, Command, CursorIcon, EditDirection, EditUnit, Event, Handled,
-    ImeSnapshotLocal, Key, Modifiers, NamedKey, Point, TextCommand, TextEvent, text_command,
+    Button as PointerButton, Command, CursorIcon, EditDirection, EditUnit, Event, FocusCause,
+    Handled, ImeSnapshotLocal, Key, Modifiers, NamedKey, Point, TextCommand, TextEvent,
+    text_command,
 };
 use kui_core::layout::{Align2, EdgeInsets, Size, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
@@ -820,10 +821,12 @@ pub struct TextField<Src = StateId<FieldState>, OnChg = (), OnSub = ()> {
     /// The most bytes a paste may leave in the field: see
     /// [`TextField::max_bytes`].
     pub max_bytes: usize,
+    /// Entry mode: see [`TextField::entry`].
+    pub entry: bool,
     /// Action fired whenever user input changes the field's text.
     pub on_change: OnChg,
     /// Action fired on bare Enter (`!repeat`); when unconfigured (`()`), Enter
-    /// bubbles (`Handled::No`).
+    /// bubbles (`Handled::No`) unless [`Self::entry`] is set.
     pub on_submit: OnSub,
 }
 
@@ -840,6 +843,7 @@ impl TextField<StateId<FieldState>, (), ()> {
             reserve_glyphs: DEFAULT_FIELD_RESERVE,
             secure: false,
             max_bytes: DEFAULT_FIELD_MAX_BYTES,
+            entry: false,
             on_change: (),
             on_submit: (),
         }
@@ -860,6 +864,7 @@ impl TextField<StateId<FieldState>, (), ()> {
             reserve_glyphs: DEFAULT_FIELD_RESERVE,
             secure: false,
             max_bytes: DEFAULT_FIELD_MAX_BYTES,
+            entry: false,
             on_change: (),
             on_submit: (),
         }
@@ -985,6 +990,27 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
         self
     }
 
+    /// Entry mode (for single-value fields such as a symbol box):
+    ///
+    /// - Gaining focus snapshots the field's text and selects all so typing
+    ///   replaces it (a first click that focuses the field keeps that
+    ///   select-all until a subsequent click positions the caret).
+    /// - Bare Enter (`!repeat`) commits via `on_submit` (when configured) and
+    ///   clears keyboard focus (`Lease::focus(None)`). Held-Enter repeats are
+    ///   consumed without firing `on_submit` again.
+    /// - Bare Escape (`!repeat`) restores the text snapshotted at focus gain
+    ///   and clears keyboard focus (`Lease::focus(None)`).
+    /// - Losing focus without committing (`Event::FocusLost`) restores the
+    ///   snapshotted text.
+    ///
+    /// Without `.entry(true)`, Escape stays [`Handled::No`] and focus neither
+    /// selects all nor auto-reverts.
+    #[must_use]
+    pub const fn entry(mut self, entry: bool) -> Self {
+        self.entry = entry;
+        self
+    }
+
     /// Fire `on_change` whenever user input modifies the text.
     #[must_use]
     pub fn on_change<C: FieldAction>(self, on_change: C) -> TextField<Src, C, OnSub> {
@@ -997,13 +1023,15 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
             reserve_glyphs: self.reserve_glyphs,
             secure: self.secure,
             max_bytes: self.max_bytes,
+            entry: self.entry,
             on_change,
             on_submit: self.on_submit,
         }
     }
 
     /// Fire `on_submit` on bare Enter (`!repeat`) and consume the key. Without
-    /// `on_submit`, Enter returns `Handled::No` and bubbles.
+    /// `on_submit`, Enter returns `Handled::No` and bubbles unless
+    /// [`Self::entry`] is enabled.
     #[must_use]
     pub fn on_submit<Sub: FieldAction>(self, on_submit: Sub) -> TextField<Src, OnChg, Sub> {
         TextField {
@@ -1015,6 +1043,7 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
             reserve_glyphs: self.reserve_glyphs,
             secure: self.secure,
             max_bytes: self.max_bytes,
+            entry: self.entry,
             on_change: self.on_change,
             on_submit,
         }
@@ -1030,14 +1059,22 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
         // A password field takes text from the host's text system, so its
         // answer (secure) reaches the host; a plain one takes keys only,
         // for now: it does not take text from the host's text system yet.
+        // Both set `TEXT_ENTRY` while enabled so key routers know plain keys
+        // type into the field.
         let flags = match (self.enabled, self.secure) {
             (true, true) => {
                 NodeFlags::POINTER
                     | NodeFlags::CURSOR
                     | NodeFlags::FOCUSABLE
                     | NodeFlags::TEXT_INPUT
+                    | NodeFlags::TEXT_ENTRY
             }
-            (true, false) => NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::FOCUSABLE,
+            (true, false) => {
+                NodeFlags::POINTER
+                    | NodeFlags::CURSOR
+                    | NodeFlags::FOCUSABLE
+                    | NodeFlags::TEXT_ENTRY
+            }
             (false, _) => NodeFlags::POINTER | NodeFlags::CURSOR,
         };
         let placeholder_len = self
@@ -1073,6 +1110,11 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             focused: false,
             taken: false,
             secure: false,
+            just_focused_by_pointer: false,
+            first_click_hold: false,
+            has_entry_snapshot: false,
+            entry_committed: false,
+            entry_snapshot: String::new(),
             stops_cache: CaretStopCache::new(),
             scratch_text: String::new(),
             bullets: String::new(),
@@ -1483,6 +1525,20 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
     taken: bool,
     /// The props' [`TextField::secure`], as the handler in progress read it.
     secure: bool,
+    /// Entry-mode focus gained via pointer down: the immediately following
+    /// `Event::Down` preserves select-all instead of collapsing the caret.
+    just_focused_by_pointer: bool,
+    /// Holding the pointer down from the click that gained focus in entry mode,
+    /// so its matching `Up` is consumed cleanly without dragging.
+    first_click_hold: bool,
+    /// Whether `entry_snapshot` holds a valid focus-gain text snapshot to
+    /// restore on Escape or uncommitted `FocusLost`.
+    has_entry_snapshot: bool,
+    /// Set on bare Enter commit in entry mode so the subsequent `FocusLost`
+    /// does not revert the committed text.
+    entry_committed: bool,
+    /// Reusable buffer storing the field's text at focus gain in entry mode.
+    entry_snapshot: String,
     stops_cache: CaretStopCache,
     /// Reusable text scratch for disjoint borrow of state & `TextEngine` in
     /// `event` (allocates at most on growth, `0` allocs on steady frames). A
@@ -1772,6 +1828,38 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         }
     }
 
+    /// Restore the entry-mode focus-gain snapshot into `source` (reusing
+    /// `self.entry_snapshot`'s capacity for non-secure fields, and dropping its
+    /// buffer immediately on secure fields).
+    fn restore_entry_snapshot(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        source: Src,
+        style: StyleId,
+        insets: EdgeInsets,
+        on_change: OnChg,
+    ) where
+        Src: FieldSource,
+        OnChg: FieldAction,
+    {
+        if !self.has_entry_snapshot {
+            return;
+        }
+        self.has_entry_snapshot = false;
+        let mut snap = std::mem::take(&mut self.entry_snapshot);
+        let applied =
+            self.apply_edit_and_scroll(cx, source, style, insets, Edit::SetText(&snap), false);
+        if self.secure {
+            let_go(&mut snap);
+        } else {
+            snap.clear();
+            self.entry_snapshot = snap;
+        }
+        if applied.text {
+            on_change.fire(cx.lease());
+        }
+    }
+
     /// Handle a key-down press while the field is enabled.
     #[expect(
         clippy::too_many_arguments,
@@ -1783,6 +1871,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         source: Src,
         style: StyleId,
         insets: EdgeInsets,
+        entry: bool,
         on_change: OnChg,
         on_submit: OnSub,
         key: Key,
@@ -1796,6 +1885,15 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         OnChg: FieldAction,
         OnSub: FieldAction,
     {
+        self.just_focused_by_pointer = false;
+        if entry && key == Key::Named(NamedKey::Escape) && modifiers.is_empty() {
+            if !repeat {
+                self.entry_committed = false;
+                self.restore_entry_snapshot(cx, source, style, insets, on_change);
+                cx.lease().focus(None);
+            }
+            return Handled::Yes;
+        }
         if let Some(edit) = resolve_command_edit(key, modifiers, command) {
             let applied = self.apply_edit_and_scroll(cx, source, style, insets, edit, false);
             if applied.text {
@@ -1803,7 +1901,22 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             }
             Handled::Yes
         } else if key == Key::Named(NamedKey::Enter) && modifiers.is_empty() {
-            if on_submit.is_configured() {
+            if entry {
+                if !repeat {
+                    self.entry_committed = true;
+                    self.has_entry_snapshot = false;
+                    if self.secure {
+                        let_go(&mut self.entry_snapshot);
+                    } else {
+                        self.entry_snapshot.clear();
+                    }
+                    if on_submit.is_configured() {
+                        on_submit.fire(cx.lease());
+                    }
+                    cx.lease().focus(None);
+                }
+                Handled::Yes
+            } else if on_submit.is_configured() {
                 if !repeat {
                     on_submit.fire(cx.lease());
                 }
@@ -2343,10 +2456,11 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let Some(field) = cx.widget::<TextField<Src, OnChg, OnSub>>() else {
             return Handled::No;
         };
-        let (source, style, enabled, on_change, on_submit, look, max_bytes) = (
+        let (source, style, enabled, entry, on_change, on_submit, look, max_bytes) = (
             field.source,
             field.style,
             field.enabled,
+            field.entry,
             field.on_change,
             field.on_submit,
             field.look,
@@ -2360,6 +2474,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let before_focused = self.focused && enabled;
         if !enabled {
             self.dragging = false;
+            self.first_click_hold = false;
+            self.just_focused_by_pointer = false;
         }
 
         let handled = match *event {
@@ -2372,18 +2488,56 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 self.taken = false;
                 Handled::No
             }
-            Event::FocusGained { .. } => {
+            Event::FocusGained { by, .. } => {
                 self.focused = true;
+                self.entry_committed = false;
+                if enabled && entry {
+                    self.entry_snapshot.clear();
+                    {
+                        let lease = cx.lease();
+                        if let Some(state) = source.get(lease) {
+                            self.entry_snapshot.push_str(state.get(lease).text());
+                        }
+                    }
+                    self.has_entry_snapshot = true;
+                    let _ = self.apply_edit_and_scroll(
+                        cx,
+                        source,
+                        style,
+                        insets,
+                        Edit::SelectAll,
+                        false,
+                    );
+                    self.just_focused_by_pointer = by == FocusCause::Pointer;
+                } else {
+                    self.has_entry_snapshot = false;
+                    self.just_focused_by_pointer = false;
+                }
                 Handled::No
             }
             Event::FocusLost => {
                 self.focused = false;
                 self.dragging = false;
+                self.first_click_hold = false;
+                self.just_focused_by_pointer = false;
+                if entry && self.has_entry_snapshot && !self.entry_committed {
+                    self.restore_entry_snapshot(cx, source, style, insets, on_change);
+                } else {
+                    self.has_entry_snapshot = false;
+                    if self.secure {
+                        let_go(&mut self.entry_snapshot);
+                    } else {
+                        self.entry_snapshot.clear();
+                    }
+                }
+                self.entry_committed = false;
                 Handled::No
             }
             Event::Cancel => {
                 self.dragging = false;
                 self.taken = false;
+                self.first_click_hold = false;
+                self.just_focused_by_pointer = false;
                 Handled::No
             }
             Event::Down {
@@ -2395,9 +2549,16 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 if !enabled {
                     self.taken = true;
                     self.dragging = false;
+                    self.first_click_hold = false;
+                } else if self.just_focused_by_pointer {
+                    self.just_focused_by_pointer = false;
+                    cx.capture();
+                    self.dragging = false;
+                    self.first_click_hold = true;
                 } else {
                     cx.capture();
                     self.dragging = true;
+                    self.first_click_hold = false;
                     self.pointer_select(
                         cx.lease(),
                         source,
@@ -2425,9 +2586,13 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             }
             Event::Up { button, at, .. } => {
                 self.over = inside(at, size);
-                if button == PointerButton::Primary && (self.dragging || self.taken) {
+                if button == PointerButton::Primary
+                    && (self.dragging || self.taken || self.first_click_hold)
+                {
                     self.dragging = false;
                     self.taken = false;
+                    self.first_click_hold = false;
+                    self.just_focused_by_pointer = false;
                     Handled::Yes
                 } else {
                     Handled::No
@@ -2448,8 +2613,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 text,
                 command,
             } if enabled => self.handle_key_down(
-                cx, source, style, insets, on_change, on_submit, key, repeat, modifiers, text,
-                command,
+                cx, source, style, insets, entry, on_change, on_submit, key, repeat, modifiers,
+                text, command,
             ),
             Event::Command {
                 command,
@@ -2459,6 +2624,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 cx, source, style, insets, on_change, command, text, repeat, max_bytes,
             ),
             Event::Text(input) if enabled => {
+                self.just_focused_by_pointer = false;
                 self.handle_text(cx, source, style, insets, on_change, input)
             }
             _ => Handled::No,
