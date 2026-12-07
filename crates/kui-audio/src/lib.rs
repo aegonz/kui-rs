@@ -15,34 +15,40 @@
 mod bank;
 mod core;
 mod mixer;
+mod resample;
 mod ring;
 mod state;
 mod sync;
 pub mod testing;
 mod trace;
+mod wav;
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kui_frame::qos::set_current_thread_user_interactive;
+use kui_frame::qos::{set_current_thread_user_initiated, set_current_thread_user_interactive};
 use kui_frame::timings::{stamp_ns, timing_epoch};
 pub use kui_types::sound::{Clip, Sound, SoundBank, Source};
 
-use crate::bank::BankStore;
+use crate::bank::{BankStore, PcmBank, resample_snapshot};
 use crate::ring::Command;
-use crate::state::{ControlStep, DeviceReturnOutcome, Protocol, StopOutcome};
+use crate::state::{ControlStep, DeviceReturnOutcome, MAX_BANKS, Protocol, StopOutcome};
 use crate::sync::{Ordering, fence};
 use crate::trace::TraceRing;
 
-pub use crate::bank::{LoadError, PcmClip};
+pub use crate::bank::{LoadError, MAX_BANK_BYTES, MAX_CLIP_DURATION_SECS, PcmClip};
 pub use crate::core::{
     MAX_APP_LOOP_VOICES, MAX_FEEL_VOICES, MAX_HORIZON_NS, MAX_TAILS, MAX_VOICES, RAMP_SAMPLES,
     RenderResult, STALE_FEEL_NS,
 };
+pub use crate::resample::{resample_channel, resample_clip};
 pub use crate::state::{AudioStats, LoopId, RunState, Scope, Sent};
 pub use crate::trace::{TRACE_CAPACITY, VoiceTrace};
+pub use crate::wav::{DecodedWav, MAX_SAMPLE_RATE, decode_wav};
 
 /// Configuration for [`Audio::open`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,12 +119,20 @@ impl std::error::Error for AudioError {}
 pub(crate) enum DeviceEvent {
     Lost,
     Returned,
+    RateChanged(u32),
 }
 
 pub(crate) trait AudioBackend: Send {
+    fn initial_sample_rate(&self) -> u32 {
+        48_000
+    }
     fn start(&mut self) -> Result<(), ()>;
     fn stop(&mut self);
     fn dispose(&mut self);
+    fn set_format_rate(&mut self, _sample_rate: u32) {}
+    fn on_resample_hook(&self) -> Option<Arc<dyn Fn(u32) + Send + Sync>> {
+        None
+    }
     fn buffer_period(&self) -> Duration;
     fn take_device_event(&mut self) -> Option<DeviceEvent>;
 }
@@ -153,10 +167,10 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    fn new(ring_capacity: u32, initial_state: RunState) -> Self {
+    fn new(ring_capacity: u32, initial_state: RunState, sample_rate: u32) -> Self {
         Self {
             protocol: Protocol::new(ring_capacity, initial_state),
-            banks: BankStore::new(),
+            banks: BankStore::new(sample_rate),
             trace: TraceRing::new(),
         }
     }
@@ -202,7 +216,8 @@ impl Audio {
         // start or `play_at` call (MT-D5 §4).
         let _ = timing_epoch();
 
-        let shared = Arc::new(Shared::new(config.ring, initial_state));
+        let sample_rate = backend.initial_sample_rate().max(1);
+        let shared = Arc::new(Shared::new(config.ring, initial_state, sample_rate));
         let ctrl_shared = Arc::clone(&shared);
         let idle_tail = config.idle_tail;
         let handle = thread::Builder::new()
@@ -226,11 +241,12 @@ impl Audio {
     pub(crate) fn open_manual(
         config: AudioConfig,
         initial_state: RunState,
+        sample_rate: u32,
         on_drop: Box<dyn FnOnce() + Send>,
     ) -> Result<Self, AudioError> {
         validate_config(config)?;
         let _ = timing_epoch();
-        let shared = Arc::new(Shared::new(config.ring, initial_state));
+        let shared = Arc::new(Shared::new(config.ring, initial_state, sample_rate.max(1)));
         Ok(Self {
             shared,
             control: None,
@@ -238,8 +254,17 @@ impl Audio {
         })
     }
 
-    /// Loads pre-decoded PCM clips for `bank` (AU-1a seam; AU-1b adds WAV
-    /// decoding and resampling in `Audio::load`).
+    /// Decodes WAV clips in `bank` (PCM16, PCM24 or IEEE-754 f32, mono or
+    /// stereo), resamples them to the active output sample rate on the
+    /// caller's thread, and publishes them to the IO thread (MT-D5 §2.3, §2.9).
+    ///
+    /// At most 16 banks may be loaded simultaneously. Enforces the 10 s per-clip
+    /// and 16 MiB per-bank caps.
+    pub fn load(&self, bank: &'static SoundBank) -> Result<(), LoadError> {
+        self.shared.banks.load_wav(&self.shared.protocol, bank)
+    }
+
+    /// Loads pre-decoded PCM clips for `bank` at the active output sample rate.
     pub fn load_pcm(&self, bank: &'static SoundBank, clips: Vec<PcmClip>) -> Result<(), LoadError> {
         self.shared
             .banks
@@ -248,6 +273,8 @@ impl Audio {
 
     /// Unloads `bank`. Voices already playing finish from the retired table;
     /// queued commands not yet drained drop at IO with `unknown_at_io`.
+    /// When the output is stopped and no kept voice references the old table,
+    /// its memory is freed immediately.
     pub fn unload(&self, bank: &'static SoundBank) {
         self.shared.banks.unload(&self.shared.protocol, bank);
     }
@@ -302,11 +329,14 @@ impl Drop for Audio {
             // barrier before draining leftover ring items.
             let mut started = false;
             let dispose = self.manual_dispose.take();
+            let banks = &self.shared.banks;
             self.shared.protocol.control_drop_path(&mut started, |_| {
                 if let Some(dispose) = dispose {
                     dispose();
                 }
+                banks.mark_unit_stopped();
             });
+            self.shared.banks.reclaim_retired(&self.shared.protocol);
         }
     }
 }
@@ -504,14 +534,70 @@ impl IdleTracker {
     }
 }
 
+type ResampleResult = Result<[Option<Arc<PcmBank>>; MAX_BANKS], LoadError>;
+
+struct ResampleJob {
+    target_rate: u32,
+    source_version: u64,
+    result: Arc<Mutex<Option<ResampleResult>>>,
+    done: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+fn spawn_resample_job(
+    shared: &Arc<Shared>,
+    target_rate: u32,
+    on_resample: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+) -> Option<ResampleJob> {
+    let (source_version, sources) = shared.banks.snapshot_sources();
+    let result: Arc<Mutex<Option<ResampleResult>>> = Arc::new(Mutex::new(None));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let w_result = Arc::clone(&result);
+    let w_done = Arc::clone(&done);
+    let w_shared = Arc::clone(shared);
+    let handle = thread::Builder::new()
+        .name("kui-audio-load".to_owned())
+        .spawn(move || {
+            let _ = set_current_thread_user_initiated();
+            if let Some(hook) = on_resample {
+                hook(target_rate);
+            }
+            let res = resample_snapshot(&sources, target_rate);
+            *w_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+            w_done.store(true, Ordering::Release);
+            w_shared.protocol.unpark_control();
+        })
+        .ok()?;
+
+    Some(ResampleJob {
+        target_rate,
+        source_version,
+        result,
+        done,
+        handle,
+    })
+}
+
 fn try_start_unit(
-    proto: &Protocol,
+    shared: &Shared,
     backend: &mut dyn AudioBackend,
     started: &mut bool,
     idle: &mut IdleTracker,
 ) -> ControlStep {
+    let proto = &shared.protocol;
+    let banks = &shared.banks;
     let t0 = Instant::now();
-    let step = proto.control_start(started, || backend.start());
+    let step = proto.control_start(started, || {
+        banks.mark_unit_starting();
+        let res = backend.start();
+        if res.is_err() {
+            banks.mark_unit_stopped();
+        }
+        res
+    });
     if step == ControlStep::Ok {
         proto.stats.record_start_ns(t0.elapsed().as_nanos() as u64);
         idle.on_started(proto);
@@ -520,11 +606,13 @@ fn try_start_unit(
 }
 
 fn run_stop_handshake(
-    proto: &Protocol,
+    shared: &Shared,
     backend: &mut dyn AudioBackend,
     started: &mut bool,
     idle: &mut IdleTracker,
 ) -> bool {
+    let proto = &shared.protocol;
+    let banks = &shared.banks;
     let stop_timeout = backend
         .buffer_period()
         .saturating_mul(2)
@@ -536,7 +624,10 @@ fn run_stop_handshake(
         .max(Duration::from_micros(250));
     loop {
         let at_deadline = Instant::now() >= deadline;
-        match proto.control_poll_stopping(at_deadline, started, || backend.stop()) {
+        match proto.control_poll_stopping(at_deadline, started, || {
+            backend.stop();
+            banks.mark_unit_stopped();
+        }) {
             StopOutcome::WaitMore => {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 thread::park_timeout(rem.min(poll_slice));
@@ -547,15 +638,179 @@ fn run_stop_handshake(
             }
             StopOutcome::Stopped => {
                 idle.on_stopped();
+                banks.reclaim_retired(proto);
                 return false;
             }
             StopOutcome::RestartWanted => {
                 idle.on_stopped();
-                return try_start_unit(proto, backend, started, idle) == ControlStep::Drop;
+                banks.reclaim_retired(proto);
+                return try_start_unit(shared, backend, started, idle) == ControlStep::Drop;
             }
             StopOutcome::Drop => return true,
         }
     }
+}
+
+/// Applies a completed rate-change resample job according to the current run
+/// state (MT-D5 §2.9). Returns `(should_drop, retry_resample)`.
+fn apply_prepared_rate_swap(
+    shared: &Shared,
+    backend: &mut dyn AudioBackend,
+    started: &mut bool,
+    idle: &mut IdleTracker,
+    target_rate: u32,
+    source_version: u64,
+    entries: [Option<Arc<PcmBank>>; MAX_BANKS],
+) -> (bool, bool) {
+    let proto = &shared.protocol;
+    let banks = &shared.banks;
+
+    match proto.load_state() {
+        RunState::Closed => (true, false),
+        RunState::Stopped | RunState::NoOutput => {
+            if !banks.commit_rate_swap(proto, target_rate, source_version, entries) {
+                return (false, true);
+            }
+            backend.set_format_rate(target_rate);
+            (false, false)
+        }
+        RunState::Running => {
+            match proto.control_begin_rate_swap() {
+                ControlStep::Drop => return (true, false),
+                ControlStep::Retry => return (false, true),
+                ControlStep::Ok => {}
+            }
+            if *started {
+                backend.stop();
+                *started = false;
+                banks.mark_unit_stopped();
+                proto.stats.stops.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let committed = banks.commit_rate_swap(proto, target_rate, source_version, entries);
+            if committed {
+                backend.set_format_rate(target_rate);
+            }
+
+            banks.mark_unit_starting();
+            let start_res = backend.start();
+            if start_res.is_ok() {
+                *started = true;
+                proto.stats.starts.fetch_add(1, Ordering::Relaxed);
+                match proto.control_finish_rate_swap() {
+                    ControlStep::Drop => return (true, false),
+                    ControlStep::Ok | ControlStep::Retry => {}
+                }
+                idle.on_started(proto);
+                (false, !committed)
+            } else {
+                banks.mark_unit_stopped();
+                let should_drop = proto.control_rate_swap_failed() == ControlStep::Drop;
+                idle.on_stopped();
+                (should_drop, false)
+            }
+        }
+        RunState::Starting | RunState::Stopping | RunState::Quiesced => (false, true),
+    }
+}
+
+/// Drains pending device events from `backend`, returning `true` if `Closed`
+/// was observed and the control loop must exit to the drop path.
+fn handle_device_events(
+    shared: &Shared,
+    backend: &mut dyn AudioBackend,
+    started: &mut bool,
+    idle: &mut IdleTracker,
+    pending_rate: &mut Option<u32>,
+    deferred_events: &mut VecDeque<DeviceEvent>,
+) -> bool {
+    let proto = &shared.protocol;
+    let banks = &shared.banks;
+    while let Some(ev) = backend.take_device_event() {
+        deferred_events.push_back(ev);
+    }
+    while let Some(event) = deferred_events.pop_front() {
+        match event {
+            DeviceEvent::Lost => {
+                if proto.control_device_lost(started, || {
+                    backend.stop();
+                    banks.mark_unit_stopped();
+                }) == ControlStep::Drop
+                {
+                    return true;
+                }
+                idle.on_stopped();
+                banks.reclaim_retired(proto);
+            }
+            DeviceEvent::Returned => match proto.control_device_returned() {
+                DeviceReturnOutcome::Drop => return true,
+                DeviceReturnOutcome::StartWanted => {
+                    if try_start_unit(shared, backend, started, idle) == ControlStep::Drop {
+                        return true;
+                    }
+                }
+                DeviceReturnOutcome::Stopped | DeviceReturnOutcome::Unchanged => {}
+            },
+            DeviceEvent::RateChanged(new_rate) => {
+                if new_rate > 0 && new_rate <= MAX_SAMPLE_RATE {
+                    *pending_rate = Some(new_rate);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Polls any active resample worker and dispatches a new one if `pending_rate`
+/// differs from the active rate. Returns `true` if `Closed` was observed.
+fn drive_rate_resampler(
+    shared: &Arc<Shared>,
+    backend: &mut dyn AudioBackend,
+    started: &mut bool,
+    idle: &mut IdleTracker,
+    pending_rate: &mut Option<u32>,
+    resample_job: &mut Option<ResampleJob>,
+) -> bool {
+    if resample_job
+        .as_ref()
+        .is_some_and(|job| job.done.load(Ordering::Acquire))
+        && let Some(job) = resample_job.take()
+    {
+        let _ = job.handle.join();
+        let res = job
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if *pending_rate == Some(job.target_rate)
+            && let Some(Ok(entries)) = res
+        {
+            let (drop_now, retry) = apply_prepared_rate_swap(
+                shared,
+                backend,
+                started,
+                idle,
+                job.target_rate,
+                job.source_version,
+                entries,
+            );
+            if drop_now {
+                return true;
+            }
+            if !retry {
+                *pending_rate = None;
+            }
+        }
+    }
+
+    if let Some(target_rate) = *pending_rate {
+        if target_rate == shared.banks.active_sample_rate.load(Ordering::Acquire) {
+            *pending_rate = None;
+        } else if resample_job.is_none() {
+            *resample_job = spawn_resample_job(shared, target_rate, backend.on_resample_hook());
+        }
+    }
+    false
 }
 
 fn run_control_thread(
@@ -565,40 +820,44 @@ fn run_control_thread(
 ) {
     let _ = set_current_thread_user_interactive();
     let proto = &shared.protocol;
+    let banks = &shared.banks;
     let mut started = false;
     let mut idle = IdleTracker::new(proto.io_activity_seq.load(Ordering::Relaxed));
+    let mut pending_rate: Option<u32> = None;
+    let mut resample_job: Option<ResampleJob> = None;
+    let mut deferred_events: VecDeque<DeviceEvent> = VecDeque::new();
 
     loop {
-        if let Some(event) = backend.take_device_event() {
-            match event {
-                DeviceEvent::Lost => {
-                    if proto.control_device_lost(&mut started, || backend.stop())
-                        == ControlStep::Drop
-                    {
-                        break;
-                    }
-                    idle.on_stopped();
-                }
-                DeviceEvent::Returned => match proto.control_device_returned() {
-                    DeviceReturnOutcome::Drop => break,
-                    DeviceReturnOutcome::StartWanted => {
-                        if try_start_unit(proto, &mut *backend, &mut started, &mut idle)
-                            == ControlStep::Drop
-                        {
-                            break;
-                        }
-                    }
-                    DeviceReturnOutcome::Stopped | DeviceReturnOutcome::Unchanged => {}
-                },
-            }
+        if handle_device_events(
+            &shared,
+            &mut *backend,
+            &mut started,
+            &mut idle,
+            &mut pending_rate,
+            &mut deferred_events,
+        ) {
+            break;
         }
+
+        if drive_rate_resampler(
+            &shared,
+            &mut *backend,
+            &mut started,
+            &mut idle,
+            &mut pending_rate,
+            &mut resample_job,
+        ) {
+            break;
+        }
+
+        banks.reclaim_retired(proto);
 
         match proto.load_state() {
             RunState::Closed => break,
             RunState::NoOutput => thread::park(),
             RunState::Stopped => {
                 if proto.wanted() {
-                    if try_start_unit(proto, &mut *backend, &mut started, &mut idle)
+                    if try_start_unit(&shared, &mut *backend, &mut started, &mut idle)
                         == ControlStep::Drop
                     {
                         break;
@@ -632,7 +891,7 @@ fn run_control_thread(
                             ControlStep::Retry => continue,
                             ControlStep::Ok => {}
                         }
-                        if run_stop_handshake(proto, &mut *backend, &mut started, &mut idle) {
+                        if run_stop_handshake(&shared, &mut *backend, &mut started, &mut idle) {
                             break;
                         }
                     } else {
@@ -647,21 +906,31 @@ fn run_control_thread(
                 }
             }
             RunState::Stopping | RunState::Quiesced => {
-                match proto.control_poll_stopping(true, &mut started, || backend.stop()) {
+                match proto.control_poll_stopping(true, &mut started, || {
+                    backend.stop();
+                    banks.mark_unit_stopped();
+                }) {
                     StopOutcome::Drop => break,
                     StopOutcome::Aborted => idle.on_stop_aborted(proto),
                     StopOutcome::Stopped | StopOutcome::RestartWanted | StopOutcome::WaitMore => {
                         idle.on_stopped();
+                        banks.reclaim_retired(proto);
                     }
                 }
             }
         }
     }
 
+    if let Some(job) = resample_job.take() {
+        let _ = job.handle.join();
+    }
+
     proto.control_drop_path(&mut started, |was_started| {
         if was_started {
             backend.stop();
         }
+        banks.mark_unit_stopped();
         backend.dispose();
     });
+    banks.reclaim_retired(proto);
 }

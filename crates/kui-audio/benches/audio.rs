@@ -10,6 +10,8 @@
 //! - `audio/drain_64`: draining and placing 64 commands in one 128-frame
 //!   callback.
 //! - `audio/callback_allocs`: 32-voice callback allocation gate (0 allocs).
+//! - `audio/bank_load`: WAV PCM16 44.1 -> 48 kHz decode, windowed-sinc
+//!   resample, publish and stopped-mode unload (MT-D5 §5 AU-1b test 4).
 
 use std::time::{Duration, Instant};
 
@@ -41,6 +43,92 @@ static BENCH_BANK: SoundBank = SoundBank {
 
 const LONG_STEREO: Sound = Sound::new(&BENCH_BANK, 0);
 const SHORT_MONO: Sound = Sound::new(&BENCH_BANK, 1);
+
+const fn const_bench_wav<const N: usize, const TOTAL: usize>(sample_rate: u32) -> [u8; TOTAL] {
+    assert!(TOTAL == 44 + N * 2);
+    let mut out = [0u8; TOTAL];
+    let data_bytes = (N * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let byte_rate = sample_rate * 2;
+    out[0] = b'R';
+    out[1] = b'I';
+    out[2] = b'F';
+    out[3] = b'F';
+    let rs = riff_size.to_le_bytes();
+    out[4] = rs[0];
+    out[5] = rs[1];
+    out[6] = rs[2];
+    out[7] = rs[3];
+    out[8] = b'W';
+    out[9] = b'A';
+    out[10] = b'V';
+    out[11] = b'E';
+    out[12] = b'f';
+    out[13] = b'm';
+    out[14] = b't';
+    out[15] = b' ';
+    out[16] = 16;
+    out[20] = 1;
+    out[22] = 1;
+    let sr = sample_rate.to_le_bytes();
+    out[24] = sr[0];
+    out[25] = sr[1];
+    out[26] = sr[2];
+    out[27] = sr[3];
+    let br = byte_rate.to_le_bytes();
+    out[28] = br[0];
+    out[29] = br[1];
+    out[30] = br[2];
+    out[31] = br[3];
+    out[32] = 2;
+    out[34] = 16;
+    out[36] = b'd';
+    out[37] = b'a';
+    out[38] = b't';
+    out[39] = b'a';
+    let ds = data_bytes.to_le_bytes();
+    out[40] = ds[0];
+    out[41] = ds[1];
+    out[42] = ds[2];
+    out[43] = ds[3];
+    let mut i = 0;
+    while i < N {
+        let sample = (((i % 64) as i32) - 32) * 256;
+        let b = (sample as i16).to_le_bytes();
+        out[44 + i * 2] = b[0];
+        out[44 + i * 2 + 1] = b[1];
+        i += 1;
+    }
+    out
+}
+
+// 4 clips × ~50 ms @ 44.1 kHz PCM16 mono (~8,820 frames total, resampled to 48 kHz).
+static BENCH_WAV_0: [u8; 44 + 2_205 * 2] = const_bench_wav::<2_205, { 44 + 2_205 * 2 }>(44_100);
+static BENCH_WAV_1: [u8; 44 + 2_205 * 2] = const_bench_wav::<2_205, { 44 + 2_205 * 2 }>(44_100);
+static BENCH_WAV_2: [u8; 44 + 2_205 * 2] = const_bench_wav::<2_205, { 44 + 2_205 * 2 }>(44_100);
+static BENCH_WAV_3: [u8; 44 + 2_205 * 2] = const_bench_wav::<2_205, { 44 + 2_205 * 2 }>(44_100);
+
+static BENCH_WAV_BANK: SoundBank = SoundBank {
+    name: "bench-wav-bank",
+    clips: &[
+        Clip {
+            name: "click",
+            wav: &BENCH_WAV_0,
+        },
+        Clip {
+            name: "tick",
+            wav: &BENCH_WAV_1,
+        },
+        Clip {
+            name: "fill",
+            wav: &BENCH_WAV_2,
+        },
+        Clip {
+            name: "warn",
+            wav: &BENCH_WAV_3,
+        },
+    ],
+};
 
 struct BenchFixture {
     _audio: Audio,
@@ -240,6 +328,49 @@ fn audio_benches(c: &mut Criterion) {
             b.iter_custom(|iters| run(fx, iters));
         });
     }
+    let mut loaded: Option<Audio> = None;
+    group.bench_function("bank_load", move |b| {
+        let audio = loaded.get_or_insert_with(|| {
+            let (audio, _fake) = FakeOutput::open_manual(
+                AudioConfig::default(),
+                FakeOutputConfig {
+                    sample_rate: 48_000,
+                    ..Default::default()
+                },
+            )
+            .expect("manual open");
+            // Warm up once, then capture deterministic allocation totals over 16 loads.
+            audio.load(&BENCH_WAV_BANK).expect("warmup load");
+            audio.unload(&BENCH_WAV_BANK);
+            let sample = 16_u64;
+            let start = Snapshot::now();
+            for _ in 0..sample {
+                audio.load(&BENCH_WAV_BANK).expect("sample load");
+                audio.unload(&BENCH_WAV_BANK);
+            }
+            let counts = Snapshot::now().since(start).region(0);
+            let totals = AllocTotals {
+                iters: sample,
+                allocs: counts.allocs,
+                deallocs: counts.deallocs,
+                alloc_bytes: counts.alloc_bytes,
+                dealloc_bytes: counts.dealloc_bytes,
+            };
+            eprintln!(
+                "{}",
+                kui_perf_schema::format_alloc_totals_line("audio/bank_load", &totals)
+            );
+            audio
+        });
+        b.iter_custom(|iters| {
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                audio.load(&BENCH_WAV_BANK).expect("bench load");
+                audio.unload(&BENCH_WAV_BANK);
+            }
+            t0.elapsed()
+        });
+    });
     group.finish();
 }
 

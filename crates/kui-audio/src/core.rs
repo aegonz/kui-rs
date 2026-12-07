@@ -12,7 +12,7 @@ use core::sync::atomic::Ordering;
 use kui_types::sound::Source;
 
 use crate::Shared;
-use crate::bank::{BankTable, PcmBank, PcmClip};
+use crate::bank::{BankStore, BankTable, PcmBank, PcmClip};
 use crate::mixer::{clamp, mix_add, mix_add_ramp};
 use crate::ring::{CmdKind, Command, MAX_DRAIN_PER_CALLBACK};
 use crate::state::{IoAction, LoopId};
@@ -101,6 +101,7 @@ enum VoiceState {
 #[derive(Clone, Copy)]
 struct Voice {
     table_ptr: *const BankTable,
+    table_gen: u64,
     bank_addr: u64,
     bank_index: u8,
     clip_slot: u16,
@@ -113,6 +114,7 @@ struct Voice {
 #[derive(Clone, Copy)]
 struct FadeTail {
     table_ptr: *const BankTable,
+    table_gen: u64,
     bank_addr: u64,
     bank_index: u8,
     clip_slot: u16,
@@ -129,13 +131,14 @@ pub(crate) struct AudioCore {
     next_birth: u64,
     sample_rate: u32,
     seen_start_epoch: u64,
+    seen_rate_swap_epoch: u64,
     first_after_start: bool,
 }
 
 // SAFETY: `AudioCore` is owned exclusively by the single audio IO consumer
 // (`FakeOutput` or CoreAudio's IO callback); the `*const BankTable` pointers
 // inside `Voice`/`FadeTail` point to immutable `BankTable` allocations kept
-// alive by `Arc<Shared>` until all consumers have dropped.
+// alive until the IO thread acknowledges past their `table_gen` or drops.
 #[allow(unsafe_code)]
 unsafe impl Send for AudioCore {}
 
@@ -147,6 +150,7 @@ impl AudioCore {
             next_birth: 1,
             sample_rate: sample_rate.max(1),
             seen_start_epoch: 0,
+            seen_rate_swap_epoch: 0,
             first_after_start: false,
         }
     }
@@ -203,9 +207,10 @@ impl AudioCore {
         let has_work = self.has_live_or_pending_voice(visible_now);
         let action = proto.io_enter_callback(has_work);
 
-        let drained = match action {
+        let (drained, cur_gen_opt) = match action {
             IoAction::Silence => {
                 proto.io_active.0.store(false, Ordering::Release);
+                shared.banks.record_io_kept_only(self.min_held_table_gen());
                 return RenderResult {
                     is_silence: true,
                     active_voices: 0,
@@ -216,11 +221,23 @@ impl AudioCore {
                 let mut cmds = [Command::EMPTY; MAX_DRAIN_PER_CALLBACK];
                 let count = proto.ring.drain_into(&mut cmds);
                 let io_table_ptr = shared.banks.load_io_table_ptr();
+                // SAFETY: `io_table_ptr` was loaded on the active IO callback
+                // and cannot be reclaimed until we acknowledge past its gen.
+                #[allow(unsafe_code)]
+                let cur_gen = unsafe { BankStore::table_generation(io_table_ptr) };
+
+                let swap_epoch = shared.banks.rate_swap_epoch.load(Ordering::Acquire);
+                if swap_epoch != self.seen_rate_swap_epoch {
+                    self.seen_rate_swap_epoch = swap_epoch;
+                    self.apply_rate_swap(shared, io_table_ptr, cur_gen);
+                }
+
                 if self.first_after_start {
                     self.first_after_start = false;
                     self.place_first_after_start(
                         shared,
                         io_table_ptr,
+                        cur_gen,
                         cmds.get(..count).unwrap_or(&[]),
                         entry_ns,
                         buf_hw_ns,
@@ -236,6 +253,7 @@ impl AudioCore {
                         self.place_command(
                             shared,
                             io_table_ptr,
+                            cur_gen,
                             cmd,
                             entry_ns,
                             buf_hw_ns,
@@ -248,9 +266,9 @@ impl AudioCore {
                         );
                     }
                 }
-                count
+                (count, Some(cur_gen))
             }
-            IoAction::MixOnlyClosed => 0,
+            IoAction::MixOnlyClosed => (0, None),
         };
 
         // Wake pending one-shots and parked app loops whose start/resume falls
@@ -261,6 +279,13 @@ impl AudioCore {
         if mixed {
             clamp(out_l);
             clamp(out_r);
+        }
+
+        let min_held = self.min_held_table_gen();
+        if let Some(cur_gen) = cur_gen_opt {
+            shared.banks.record_io_ack(cur_gen, min_held);
+        } else {
+            shared.banks.record_io_kept_only(min_held);
         }
 
         let active_voices = self.count_live_or_pending_voices(visible_now);
@@ -275,6 +300,82 @@ impl AudioCore {
             is_silence: !mixed,
             active_voices,
             drained,
+        }
+    }
+
+    fn min_held_table_gen(&self) -> Option<u64> {
+        let mut min_gen: Option<u64> = None;
+        for voice in self.voices.iter().flatten() {
+            min_gen = Some(min_gen.map_or(voice.table_gen, |m| m.min(voice.table_gen)));
+        }
+        for tail in self.tails.iter().flatten() {
+            min_gen = Some(min_gen.map_or(tail.table_gen, |m| m.min(tail.table_gen)));
+        }
+        min_gen
+    }
+
+    /// Rebinds voices and scales playback positions after a forced rate-change
+    /// swap (`MT-D5 §2.9`). Zero locks and zero heap allocations.
+    fn apply_rate_swap(&mut self, shared: &Shared, new_table_ptr: *const BankTable, new_gen: u64) {
+        let old_rate = self.sample_rate.max(1);
+        let new_rate = shared
+            .banks
+            .active_sample_rate
+            .load(Ordering::Acquire)
+            .max(1);
+        self.sample_rate = new_rate;
+
+        let stats = &shared.protocol.stats;
+        // Fade tails interrupted by the forced stop cannot continue smoothly
+        // at the new rate; clear them and count hard cuts.
+        for tail in &mut self.tails {
+            if tail.take().is_some() {
+                stats.hard_cuts.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for slot in &mut self.voices {
+            let Some(voice) = slot.as_mut() else {
+                continue;
+            };
+            let Some((_bank, new_clip)) = lookup_in_table(
+                new_table_ptr,
+                voice.bank_index,
+                voice.bank_addr,
+                voice.clip_slot,
+            ) else {
+                // Bank was unloaded before the swap: drop the voice so it
+                // releases the old table generation, counting hard_cuts if active.
+                let was_audible = matches!(voice.state, VoiceState::Playing { .. })
+                    && !matches!(voice.kind, VoiceKind::AppLoop { parked: true, .. });
+                *slot = None;
+                if was_audible {
+                    stats.hard_cuts.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            };
+
+            let clip_len = new_clip.len();
+            voice.table_ptr = new_table_ptr;
+            voice.table_gen = new_gen;
+
+            if let VoiceState::Playing { pos, .. } = &mut voice.state {
+                let scaled = ((*pos as u128).saturating_mul(u128::from(new_rate))
+                    / u128::from(old_rate)) as usize;
+                match voice.kind {
+                    VoiceKind::AppLoop { .. } => {
+                        *pos = if clip_len > 0 { scaled % clip_len } else { 0 };
+                    }
+                    VoiceKind::OneShot => {
+                        if scaled < clip_len {
+                            *pos = scaled;
+                        } else {
+                            *slot = None;
+                            stats.hard_cuts.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -342,6 +443,7 @@ impl AudioCore {
         &mut self,
         shared: &Shared,
         io_table_ptr: *const BankTable,
+        io_table_gen: u64,
         cmds: &[Command],
         entry_ns: u64,
         buf_hw_ns: u64,
@@ -359,6 +461,7 @@ impl AudioCore {
                 self.place_command(
                     shared,
                     io_table_ptr,
+                    io_table_gen,
                     cmd,
                     entry_ns,
                     buf_hw_ns,
@@ -390,6 +493,7 @@ impl AudioCore {
                 self.place_command(
                     shared,
                     io_table_ptr,
+                    io_table_gen,
                     cmd,
                     entry_ns,
                     buf_hw_ns,
@@ -409,6 +513,7 @@ impl AudioCore {
         &mut self,
         shared: &Shared,
         io_table_ptr: *const BankTable,
+        io_table_gen: u64,
         cmd: Command,
         entry_ns: u64,
         buf_hw_ns: u64,
@@ -424,6 +529,7 @@ impl AudioCore {
             CmdKind::Loop => self.place_loop_command(
                 shared,
                 io_table_ptr,
+                io_table_gen,
                 cmd,
                 entry_ns,
                 buf_hw_ns,
@@ -433,6 +539,7 @@ impl AudioCore {
             CmdKind::Play => self.place_play_command(
                 shared,
                 io_table_ptr,
+                io_table_gen,
                 cmd,
                 entry_ns,
                 buf_hw_ns,
@@ -450,6 +557,7 @@ impl AudioCore {
         &mut self,
         shared: &Shared,
         io_table_ptr: *const BankTable,
+        io_table_gen: u64,
         cmd: Command,
         entry_ns: u64,
         buf_hw_ns: u64,
@@ -478,6 +586,7 @@ impl AudioCore {
         if let Some(dst) = self.voices.get_mut(slot_idx) {
             *dst = Some(Voice {
                 table_ptr: io_table_ptr,
+                table_gen: io_table_gen,
                 bank_addr: cmd.bank_addr,
                 bank_index: cmd.bank_index,
                 clip_slot: cmd.slot,
@@ -513,6 +622,7 @@ impl AudioCore {
         &mut self,
         shared: &Shared,
         io_table_ptr: *const BankTable,
+        io_table_gen: u64,
         cmd: Command,
         entry_ns: u64,
         buf_hw_ns: u64,
@@ -604,6 +714,7 @@ impl AudioCore {
         if let Some(dst) = self.voices.get_mut(slot_idx) {
             *dst = Some(Voice {
                 table_ptr: io_table_ptr,
+                table_gen: io_table_gen,
                 bank_addr: cmd.bank_addr,
                 bank_index: cmd.bank_index,
                 clip_slot: cmd.slot,
@@ -720,6 +831,7 @@ impl AudioCore {
             if tail.is_none() {
                 *tail = Some(FadeTail {
                     table_ptr: victim.table_ptr,
+                    table_gen: victim.table_gen,
                     bank_addr: victim.bank_addr,
                     bank_index: victim.bank_index,
                     clip_slot: victim.clip_slot,

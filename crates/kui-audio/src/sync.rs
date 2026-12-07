@@ -4,8 +4,9 @@
 //! `cfg(all(test, loom))`.
 
 #[cfg(not(all(test, loom)))]
+#[allow(unused_imports)]
 pub(crate) use std::sync::{
-    OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering, fence},
 };
 #[cfg(not(all(test, loom)))]
@@ -17,7 +18,7 @@ pub(crate) use loom::cell::UnsafeCell;
 #[cfg(all(test, loom))]
 #[allow(unused_imports)]
 pub(crate) use loom::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering, fence},
 };
 #[cfg(all(test, loom))]

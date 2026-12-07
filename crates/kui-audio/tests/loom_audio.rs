@@ -25,6 +25,11 @@
 //! - `audio_start_plain_running` (test 2 drop.1: plain Running store after start)
 //! - `audio_stop_plain_stopped` (test 2 drop.2: plain Stopped store after stop)
 //! - `audio_loops_separate_count` (test 8: separate count zeroed by stop_loops)
+//! - `audio_loop_no_tail_beyond` (hidden start_loop skips tail-beyond wake relay)
+//! - `audio_bank_free_immediately` (AU-1b: unload frees old table immediately)
+//! - `audio_bank_ack_ignores_voice_gen` (AU-1b: IO ack ignores held voice gen)
+//! - `audio_bank_caller_before_io_table` (AU-1b: load publishes caller slot before IO table)
+//! - `audio_bank_stopped_free_skips_unit_lock` (AU-1b: stopped free skips unit_running lock)
 
 #![cfg(loom)]
 
@@ -40,16 +45,29 @@ mod ring;
 #[path = "../src/state.rs"]
 mod state;
 
+#[allow(dead_code, unused_imports)]
+#[path = "../src/wav.rs"]
+mod wav;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/resample.rs"]
+mod resample;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/bank.rs"]
+mod bank;
+
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{
     AtomicBool as StdAtomicBool, AtomicUsize as StdAtomicUsize, Ordering as StdOrdering,
 };
 
-use kui_types::sound::Source;
+use kui_types::sound::{Clip, SoundBank, Source};
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, Ordering};
 use loom::thread;
 
+use crate::bank::{BankStore, PcmClip};
 use crate::ring::{Command, Ring};
 use crate::state::{ControlStep, IoAction, Protocol, RunState, Sent, StopOutcome};
 
@@ -687,5 +705,283 @@ fn loom_hidden_start_loop_racing_play_never_strands_alert() {
     assert!(
         saw_loop_first.load(StdOrdering::Relaxed) > 0,
         "control: interleaving where hidden start_loop claims slot 0 ahead of alert at slot 1 must be explored"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AU-1b Test 2 (loom): `load` and `unload` against `play` and the callback;
+// no freed table is ever read
+// ---------------------------------------------------------------------------
+
+static LOOM_BANK: SoundBank = SoundBank {
+    name: "loom-bank",
+    clips: &[Clip {
+        name: "tone",
+        wav: &[],
+    }],
+};
+
+#[test]
+fn loom_bank_load_unload_against_play_and_callback() {
+    let saw_played_valid = StdArc::new(StdAtomicUsize::new(0));
+    let saw_unknown_at_io = StdArc::new(StdAtomicUsize::new(0));
+    let saw_reclaimed = StdArc::new(StdAtomicUsize::new(0));
+
+    let m_played = StdArc::clone(&saw_played_valid);
+    let m_unknown = StdArc::clone(&saw_unknown_at_io);
+    let m_reclaimed = StdArc::clone(&saw_reclaimed);
+
+    loom::model(move || {
+        let proto = Arc::new(Protocol::new(4, RunState::Running));
+        let banks = Arc::new(BankStore::new(48_000));
+        banks.mark_unit_starting();
+        let unloaded = Arc::new(AtomicBool::new(false));
+
+        let bank_addr = core::ptr::from_ref(&LOOM_BANK) as usize as u64;
+
+        // Thread 1: load -> unload -> reclaim (concurrent with play + IO).
+        let l_proto = Arc::clone(&proto);
+        let l_banks = Arc::clone(&banks);
+        let l_unloaded = Arc::clone(&unloaded);
+        let t_loader = thread::spawn(move || {
+            l_banks
+                .load_pcm(
+                    &l_proto,
+                    &LOOM_BANK,
+                    vec![PcmClip::mono(vec![0.5; 4]).unwrap()],
+                )
+                .expect("load_pcm");
+            l_unloaded.store(true, Ordering::Release);
+            l_banks.unload(&l_proto, &LOOM_BANK);
+            l_banks.reclaim_retired(&l_proto);
+        });
+
+        // Thread 2: producer scanning `caller_banks` and pushing a play command.
+        let p_proto = Arc::clone(&proto);
+        let t_play = thread::spawn(move || {
+            if let Some(idx) = p_proto.find_bank_index(&LOOM_BANK) {
+                let cmd = Command::play(0, bank_addr, 0, idx, false, Source::App);
+                assert_eq!(p_proto.push_command(cmd), Sent::Queued);
+                true
+            } else {
+                false
+            }
+        });
+
+        // Thread 3: IO callback draining a play command and looking it up in
+        // the published `BankTable` before acknowledging the observed gen.
+        let io_proto = Arc::clone(&proto);
+        let io_banks = Arc::clone(&banks);
+        let io_unloaded = Arc::clone(&unloaded);
+        let io_unknown = StdArc::clone(&m_unknown);
+        let io_played = StdArc::clone(&m_played);
+        let t_io = thread::spawn(move || {
+            let cmd = io_proto.ring.pop();
+            let ptr = io_banks.load_io_table_ptr();
+            // SAFETY: `ptr` cannot be reclaimed until we ack past its gen.
+            let table_gen = unsafe { BankStore::table_generation(ptr) };
+            if let Some(cmd) = cmd {
+                let tbl = unsafe { &*ptr };
+                if let Some((_b, clip)) = tbl.lookup(cmd.bank_index, cmd.bank_addr, cmd.slot) {
+                    assert_eq!(clip.channels().0[0], 0.5);
+                    io_played.fetch_add(1, StdOrdering::Relaxed);
+                } else {
+                    // Must ONLY drop as `unknown_at_io` if `unload` already began!
+                    assert!(
+                        io_unloaded.load(Ordering::Acquire),
+                        "freshly loaded bank must be visible on IO before caller_banks publish"
+                    );
+                    io_unknown.fetch_add(1, StdOrdering::Relaxed);
+                }
+            }
+            io_banks.record_io_ack(table_gen, None);
+        });
+
+        t_loader.join().expect("loader");
+        let _ = t_play.join().expect("play");
+        t_io.join().expect("io");
+
+        // Final idle callback ensures IO observes final post-unload table, then
+        // reclaim must free every retired generation cleanly.
+        let final_ptr = banks.load_io_table_ptr();
+        let final_gen = unsafe { BankStore::table_generation(final_ptr) };
+        banks.record_io_ack(final_gen, None);
+        banks.reclaim_retired(&proto);
+        assert_eq!(
+            banks.retired_table_count(),
+            0,
+            "all retired tables must reclaim once IO acknowledges final gen"
+        );
+        m_reclaimed.fetch_add(1, StdOrdering::Relaxed);
+    });
+
+    assert!(
+        saw_played_valid.load(StdOrdering::Relaxed) > 0,
+        "control: play seeing loaded bank on IO must be explored"
+    );
+    assert!(
+        saw_unknown_at_io.load(StdOrdering::Relaxed) > 0,
+        "control: push-before-unload drained after unload must be explored"
+    );
+    assert!(saw_reclaimed.load(StdOrdering::Relaxed) > 0);
+}
+
+#[test]
+fn loom_bank_held_voice_generation_prevents_reclaim() {
+    let saw_live_after_reclaim = StdArc::new(StdAtomicUsize::new(0));
+    let m_live = StdArc::clone(&saw_live_after_reclaim);
+
+    loom::model(move || {
+        let proto = Arc::new(Protocol::new(4, RunState::Running));
+        let banks = Arc::new(BankStore::new(48_000));
+        banks.mark_unit_starting();
+        banks
+            .load_pcm(
+                &proto,
+                &LOOM_BANK,
+                vec![PcmClip::mono(vec![0.5; 4]).unwrap()],
+            )
+            .expect("initial load_pcm");
+
+        let bank_addr = core::ptr::from_ref(&LOOM_BANK) as usize as u64;
+        // Simulate a voice already placed from generation 1 before `unload` races.
+        let pinned_ptr = banks.load_io_table_ptr();
+        let pinned_gen = unsafe { BankStore::table_generation(pinned_ptr) };
+        let pinned_addr = pinned_ptr as usize;
+        banks.record_io_ack(pinned_gen, Some(pinned_gen));
+
+        let cb_a_acked_newer = Arc::new(AtomicBool::new(false));
+        let reclaim_ran_after_cb_a = Arc::new(AtomicBool::new(false));
+
+        // Thread 1: unload bank (retiring `pinned_gen`) and call `reclaim_retired`
+        // after Callback A may have advanced `io_ack_below` past `pinned_gen`.
+        let u_proto = Arc::clone(&proto);
+        let u_banks = Arc::clone(&banks);
+        let u_cb_a = Arc::clone(&cb_a_acked_newer);
+        let u_reclaimed = Arc::clone(&reclaim_ran_after_cb_a);
+        let t_unload = thread::spawn(move || {
+            u_banks.unload(&u_proto, &LOOM_BANK);
+            let saw_newer = u_cb_a.load(Ordering::Acquire);
+            u_banks.reclaim_retired(&u_proto);
+            if saw_newer {
+                u_reclaimed.store(true, Ordering::Release);
+            }
+        });
+
+        // Thread 2: IO callbacks A and B both mix from the held voice's pinned
+        // `BankTable` (`pinned_gen`), releasing it only at the end of Callback B.
+        let io_banks = Arc::clone(&banks);
+        let io_cb_a = Arc::clone(&cb_a_acked_newer);
+        let io_reclaimed = Arc::clone(&reclaim_ran_after_cb_a);
+        let io_live = StdArc::clone(&m_live);
+        let t_io = thread::spawn(move || {
+            let v_ptr = pinned_addr as *const crate::bank::BankTable;
+
+            // Callback A: observe current table gen (may be gen 2 after unload),
+            // mix pinned voice, and publish `io_ack_below = gen_a` while keeping
+            // `io_kept_min_gen = pinned_gen`.
+            let ptr_a = io_banks.load_io_table_ptr();
+            let gen_a = unsafe { BankStore::table_generation(ptr_a) };
+            let (_b, clip_a) = unsafe { &*v_ptr }
+                .lookup(0, bank_addr, 0)
+                .expect("held voice table must stay live in callback A");
+            assert_eq!(clip_a.channels().0[0], 0.5);
+            io_banks.record_io_ack(gen_a, Some(pinned_gen));
+            if gen_a > pinned_gen {
+                io_cb_a.store(true, Ordering::Release);
+            }
+
+            // Callback B: mix pinned voice one more buffer even if `reclaim_retired`
+            // ran after Callback A advanced `io_ack_below > pinned_gen`!
+            let ptr_b = io_banks.load_io_table_ptr();
+            let gen_b = unsafe { BankStore::table_generation(ptr_b) };
+            let (_b, clip_b) = unsafe { &*v_ptr }
+                .lookup(0, bank_addr, 0)
+                .expect("held voice table must stay live in callback B");
+            assert_eq!(clip_b.channels().0[0], 0.5);
+            if io_reclaimed.load(Ordering::Acquire) {
+                io_live.fetch_add(1, StdOrdering::Relaxed);
+            }
+            io_banks.record_io_ack(gen_b, None);
+        });
+
+        t_unload.join().expect("unload");
+        t_io.join().expect("io");
+
+        let final_ptr = banks.load_io_table_ptr();
+        let final_gen = unsafe { BankStore::table_generation(final_ptr) };
+        banks.record_io_ack(final_gen, None);
+        banks.reclaim_retired(&proto);
+        assert_eq!(banks.retired_table_count(), 0);
+    });
+
+    assert!(
+        saw_live_after_reclaim.load(StdOrdering::Relaxed) > 0,
+        "control: reclaim running after callback A acked newer gen while voice held old gen must be explored"
+    );
+}
+
+#[test]
+fn loom_bank_unload_while_stopped_vs_start_never_frees_live_table() {
+    let saw_stopped_immediate_free = StdArc::new(StdAtomicUsize::new(0));
+    let m_imm = StdArc::clone(&saw_stopped_immediate_free);
+
+    loom::model(move || {
+        let proto = Arc::new(Protocol::new(4, RunState::Stopped));
+        let banks = Arc::new(BankStore::new(48_000));
+        banks
+            .load_pcm(
+                &proto,
+                &LOOM_BANK,
+                vec![PcmClip::mono(vec![0.25; 4]).unwrap()],
+            )
+            .expect("initial load while stopped");
+        assert_eq!(banks.retired_table_count(), 0);
+
+        // Thread 1: unload while output is initially Stopped (may race start!).
+        let u_proto = Arc::clone(&proto);
+        let u_banks = Arc::clone(&banks);
+        let u_imm = StdArc::clone(&m_imm);
+        let t_unload = thread::spawn(move || {
+            u_banks.unload(&u_proto, &LOOM_BANK);
+            if u_banks.retired_table_count() == 0 {
+                u_imm.fetch_add(1, StdOrdering::Relaxed);
+            }
+        });
+
+        // Thread 2: control starts the unit (`mark_unit_starting` + `Running`)
+        // and runs the first IO callback reading `io_table_ptr`.
+        let c_proto = Arc::clone(&proto);
+        let c_banks = Arc::clone(&banks);
+        let t_start_io = thread::spawn(move || {
+            let mut started = false;
+            let step = c_proto.control_start(&mut started, || {
+                c_banks.mark_unit_starting();
+                Ok(())
+            });
+            assert_eq!(step, ControlStep::Ok);
+
+            let ptr = c_banks.load_io_table_ptr();
+            // SAFETY: `ptr` MUST be live; `unload` must never have freed it!
+            let cur_gen = unsafe { BankStore::table_generation(ptr) };
+            let tbl = unsafe { &*ptr };
+            let bank_addr = core::ptr::from_ref(&LOOM_BANK) as usize as u64;
+            if let Some((_b, clip)) = tbl.lookup(0, bank_addr, 0) {
+                assert_eq!(clip.channels().0[0], 0.25);
+            }
+            c_banks.record_io_ack(cur_gen, None);
+        });
+
+        t_unload.join().expect("unload");
+        t_start_io.join().expect("start_io");
+
+        banks.mark_unit_stopped();
+        banks.reclaim_retired(&proto);
+        assert_eq!(banks.retired_table_count(), 0);
+    });
+
+    assert!(
+        saw_stopped_immediate_free.load(StdOrdering::Relaxed) > 0,
+        "control: immediate stopped-mode reclaim path must be explored"
     );
 }
