@@ -1253,6 +1253,86 @@ fn tab_starts_and_wraps_past_hidden_nodes() {
     assert_eq!(w.phases.focused(), Some(fa), "nor a node two levels new");
 }
 
+/// Tab's second scan skips hidden subtrees without losing tree order when
+/// the current focus sits inside a hidden subtree (either hidden before
+/// `rehover` runs, or focused on trust while a frame is wanted), skips
+/// zero-area nodes alongside hidden subtrees, and visits newly mounted
+/// stops under visible subtrees while skipping newly mounted nodes under
+/// hidden subtrees (F-626).
+#[test]
+fn tab_from_focus_inside_hidden_subtree_preserves_order() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let fa = w.add(root, "fa", [0.0, 0.0, 100.0, 20.0], field());
+    let pane = w.add(root, "pane", [0.0, 30.0, 200.0, 100.0], PLAIN);
+    let inner_before = w.add(pane, "inner_before", [0.0, 0.0, 100.0, 20.0], field());
+    let inner_mid = w.add(pane, "inner_mid", [0.0, 25.0, 100.0, 20.0], field());
+    let _inner_after = w.add(pane, "inner_after", [0.0, 50.0, 100.0, 20.0], field());
+    let _zero = w.add(root, "zero", [0.0, 130.0, 0.0, 20.0], field());
+    let fb = w.add(root, "fb", [0.0, 140.0, 100.0, 20.0], field());
+    let fc = w.add(root, "fc", [0.0, 170.0, 100.0, 20.0], field());
+    w.frame();
+
+    // Focus `inner_mid` inside `pane`, then hide `pane` (root's child 1)
+    // without calling `rehover` yet so `focus` still sits inside the hidden
+    // subtree.
+    click(&mut w, 10.0, 58.0);
+    assert_eq!(w.phases.focused(), Some(inner_mid));
+    w.hide(root, 1, true);
+    w.frame();
+    assert_eq!(w.phases.focused(), Some(inner_mid));
+
+    // Forward Tab from hidden `inner_mid` must land on `fb` (skipping the
+    // hidden subtree's tail AND zero-area `_zero`, not wrapping to `fa`).
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fb), "forward past hidden subtree");
+
+    // Re-focus `inner_mid` on trust while a frame is wanted (no rehover yet),
+    // then Shift-Tab must land on `fa` (not wrap to `fc`).
+    w.hide(root, 1, true);
+    w.phases.lease().focus(Some(inner_mid));
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(inner_mid), "trusted focus");
+    press(&mut w, TAB, Modifiers::SHIFT);
+    assert_eq!(w.phases.focused(), Some(fa), "backward past hidden subtree");
+
+    // Same when the focused node is newly mounted inside the hidden subtree
+    // (`committed == None` and `!built.since_mount()`, hidden via ancestor).
+    let fresh_hidden = w.add(
+        inner_before,
+        "fresh_hidden",
+        [0.0, 0.0, 50.0, 20.0],
+        field(),
+    );
+    w.phases.lease().focus(Some(fresh_hidden));
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(fresh_hidden));
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(
+        w.phases.focused(),
+        Some(fb),
+        "forward from newly mounted focus under hidden ancestor"
+    );
+
+    // Meanwhile a newly mounted stop under a visible node (`fb`) is still
+    // reached across the hidden subtree and zero-area node, while
+    // `fresh_hidden` is skipped.
+    let fresh_shown = w.add(fb, "fresh_shown", [0.0, 0.0, 50.0, 20.0], field());
+    w.phases.lease().focus(Some(fa));
+    w.send(&[]);
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fb));
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(
+        w.phases.focused(),
+        Some(fresh_shown),
+        "newly mounted stop under visible node is kept"
+    );
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fc));
+}
+
 /// A hidden node stays hidden across the frame count's wrap, which forgets
 /// every Build stamp: Tab still passes it, and shown again it is a stop.
 #[test]
