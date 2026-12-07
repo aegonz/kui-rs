@@ -161,6 +161,8 @@ kui_core::state! {
 /// its scopes and fixed blocks.
 struct Registry {
     schemes: Vec<Scheme>,
+    /// Pre-solved chrome entries per registered scheme (1:1 with `schemes`).
+    scheme_entries: Vec<[PaletteEntry; CHROME_TOKENS]>,
     palettes: Vec<Palette>,
     feels: Vec<&'static Feel>,
     scheme: SchemeId,
@@ -231,6 +233,19 @@ enum Axis {
 impl Registry {
     fn scheme(&self) -> &Scheme {
         &self.schemes[usize::from(self.scheme.0)]
+    }
+
+    fn chrome_entries(&self, id: SchemeId) -> [PaletteEntry; CHROME_TOKENS] {
+        self.scheme_entries[usize::from(id.0)]
+    }
+
+    fn intern_scheme(&mut self, scheme: &Scheme) -> usize {
+        if let Some(i) = self.schemes.iter().position(|s| s == scheme) {
+            return i;
+        }
+        self.schemes.push(*scheme);
+        self.scheme_entries.push(scheme.entries());
+        self.schemes.len() - 1
     }
 
     /// Resolve `under` to the scheme id active under the window's current state.
@@ -309,7 +324,7 @@ impl Registry {
             unreachable!("chrome_mask only marks mode-following chrome pairs");
         };
         let target = if self.pairs_dark { dark } else { light };
-        (block, self.schemes[usize::from(target.0)].entries())
+        (block, self.chrome_entries(target))
     }
 
     /// Accent block `i`'s base slot and current entries.
@@ -403,8 +418,9 @@ impl Themes {
     pub(crate) fn install(theme: &Theme, lease: &mut Lease<'_>) -> Self {
         assert_fits(theme.feel());
         let scheme = theme.scheme();
+        let scheme_entries = scheme.entries();
         let palette = theme.palette();
-        write(lease, ChromeBlock::AMBIENT.base(), &scheme.entries());
+        write(lease, ChromeBlock::AMBIENT.base(), &scheme_entries);
         write(
             lease,
             AccentBlock::AMBIENT.base(),
@@ -414,6 +430,7 @@ impl Themes {
         let root = lease.insert_state(|cx| Scope::new(cx, feel));
         let reg = Registry {
             schemes: vec![scheme],
+            scheme_entries: vec![scheme_entries],
             palettes: vec![palette],
             feels: vec![feel],
             scheme: SchemeId::INSTALLED,
@@ -477,7 +494,7 @@ impl Themes {
     ///
     /// When the window's themes were removed.
     pub fn add_scheme(self, w: &mut impl ThemeWrite, scheme: Scheme) -> SchemeId {
-        self.with(w, |reg| SchemeId(id(intern(&mut reg.schemes, scheme))))
+        self.with(w, |reg| SchemeId(id(reg.intern_scheme(&scheme))))
     }
 
     /// Register `palette`; registered already (an equal one), its id.
@@ -634,7 +651,7 @@ impl Themes {
             let duration = duration_override.unwrap_or(reg.crossfade);
             reg.scheme = scheme;
             Some((
-                reg.scheme().entries(),
+                reg.chrome_entries(scheme),
                 reg.accent_entries(None, AccentUnder::Window),
                 duration,
             ))
@@ -807,7 +824,7 @@ impl Themes {
     /// when the window's themes were removed.
     pub fn fixed_chrome(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> Option<ChromeBlock> {
         let (block, entries) = self.try_with(w, |reg| {
-            let held = reg.schemes.get(usize::from(scheme.0))?;
+            let entries = *reg.scheme_entries.get(usize::from(scheme.0))?;
             let found = reg.fixed.iter().find_map(|fixed| match *fixed {
                 Fixed::Chrome {
                     block,
@@ -819,7 +836,6 @@ impl Themes {
             if let Some(block) = found {
                 return Some((block, None));
             }
-            let entries = held.entries();
             let block = ChromeBlock::at(take_block(reg, CHROME_TOKENS)?);
             reg.fixed.push(Fixed::Chrome {
                 block,
@@ -854,8 +870,8 @@ impl Themes {
             return self.fixed_chrome(w, dark);
         }
         let (block, entries) = self.try_with(w, |reg| {
-            let dark_scheme = reg.schemes.get(usize::from(dark.0))?;
-            let light_scheme = reg.schemes.get(usize::from(light.0))?;
+            let dark_entries = *reg.scheme_entries.get(usize::from(dark.0))?;
+            let light_entries = *reg.scheme_entries.get(usize::from(light.0))?;
             let found = reg.fixed.iter().find_map(|fixed| match *fixed {
                 Fixed::Chrome {
                     block,
@@ -868,9 +884,9 @@ impl Themes {
                 return Some((block, None));
             }
             let initial = if reg.scheme().is_dark() {
-                dark_scheme.entries()
+                dark_entries
             } else {
-                light_scheme.entries()
+                light_entries
             };
             let block = ChromeBlock::at(take_block(reg, CHROME_TOKENS)?);
             reg.fixed.push(Fixed::Chrome {
