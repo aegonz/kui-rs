@@ -21,15 +21,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
+use kui_core::input::{Input, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::Align;
 use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
     BUILD, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
 };
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_records::{DeltaCapacity, FrameDelta, KindId};
-use kui_table::{Cell, Col, Level, RowInk, RowKey, Slot, Source, Table, TableState, Tone};
+use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, KindId, QuadRec};
+use kui_table::{
+    Cell, Col, Level, RowAction, RowInk, RowKey, Slot, Source, Table, TableState, Tone,
+};
 use kui_text::{DeclaredStyles, StyleId, TextStyle};
+use kui_widgets::feel::Finish;
 use kui_widgets::{Component, Ui};
 
 #[global_allocator]
@@ -80,6 +84,20 @@ kui_core::state! {
 }
 
 static WORDS: [&str; 3] = ["LIVE", "WAIT", "DONE"];
+
+static ACTIONS: [RowAction; 3] = [
+    RowAction::new(0, "Add")
+        .width(40.0)
+        .finish(Finish::Positive),
+    RowAction::new(1, "Drop")
+        .width(40.0)
+        .finish(Finish::Negative)
+        .group(1),
+    RowAction::new(2, "Flat")
+        .width(40.0)
+        .finish(Finish::Warning)
+        .group(1),
+];
 
 static COLS: [Col; 8] = [
     Col {
@@ -185,6 +203,7 @@ struct Screen {
     source: Source<ShelfState, ProductRow>,
     figures: StyleId,
     text: StyleId,
+    actions: &'static [RowAction],
 }
 
 impl Component for Screen {
@@ -192,6 +211,7 @@ impl Component for Screen {
         ui.add(
             Table::new(&COLS, self.source, cell_fn, ink_fn)
                 .words(&WORDS)
+                .row_actions(self.actions)
                 .styles(self.figures, self.text),
         );
     }
@@ -201,6 +221,16 @@ fn setup(
     total_keys: usize,
     slots: u16,
     initial: impl IntoIterator<Item = Slot>,
+) -> (Phases, StateId<ShelfState>, FrameDelta) {
+    setup_with(total_keys, slots, initial, (960, 1_100), &[])
+}
+
+fn setup_with(
+    total_keys: usize,
+    slots: u16,
+    initial: impl IntoIterator<Item = Slot>,
+    viewport: (u32, u32),
+    actions: &'static [RowAction],
 ) -> (Phases, StateId<ShelfState>, FrameDelta) {
     let fonts = Arc::new(kui_text::testing::plex_sans());
     let base = TextStyle::default().font_size(12.0).line_height(1.25);
@@ -215,7 +245,7 @@ fn setup(
         ..Config::default()
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
-    unrooted.set_viewport(960, 1_100, 1.0);
+    unrooted.set_viewport(viewport.0, viewport.1, 1.0);
     let (themes, state) = {
         let mut lease = unrooted.lease();
         let themes = kui_widgets::probe::THEME.install(&mut lease);
@@ -235,6 +265,7 @@ fn setup(
         source,
         figures,
         text,
+        actions,
     }));
     let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     phases.frame(true, &mut delta);
@@ -569,5 +600,202 @@ fn level_flips_and_a_first_overflow_mark_allocate_zero() {
         fits.0,
         "the overflowing figure draws its 4-character mark where 7 digits fit: \
          {overflow:?} vs {fits:?}"
+    );
+}
+
+#[test]
+fn tick_256x50_with_row_actions_allocates_zero_and_draws_no_microkey_quads() {
+    let (mut phases, state, mut delta) = setup_with(
+        256,
+        50,
+        (0..50_u32).map(|i| Slot::row(i * 5)),
+        (1_120, 1_100),
+        &ACTIONS,
+    );
+
+    // Positive control: the counting allocator observes a planted allocation.
+    let ctrl_start = Snapshot::now();
+    let planted = black_box(Box::new(7_u64));
+    let ctrl = Snapshot::now().since(ctrl_start).region(0);
+    drop(planted);
+    assert_eq!(ctrl.allocs, 1, "positive control must count 1 allocation");
+
+    // Warm up one tick so delta scratch has peak capacity.
+    {
+        let mut lease = phases.lease();
+        lease.update(state, |s, marks| {
+            for (k, cell) in s.rows.iter_mut().enumerate() {
+                cell.edit_if(marks, |r| {
+                    r.low += 1 + (k as i64 & 1);
+                    ((), true)
+                });
+            }
+        });
+    }
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let start = Snapshot::now();
+    for tick in 1..=60_i64 {
+        let before = phases.visits();
+        {
+            let mut lease = phases.lease();
+            lease.update(state, |s, marks| {
+                for (k, cell) in s.rows.iter_mut().enumerate() {
+                    cell.edit_if(marks, |r| {
+                        r.low = 10_000 + (k as i64) * 5 + tick;
+                        r.high = r.low + 10;
+                        r.mid = r.low + 5;
+                        r.change = (tick % 19) - 9;
+                        r.units = r.units.wrapping_add(1);
+                        r.word = ((tick as usize + k) % WORDS.len()) as u8;
+                        ((), true)
+                    });
+                }
+            });
+        }
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+        assert_eq!(
+            (
+                v.lane(BUILD),
+                v.lane(MEASURE),
+                v.lane(PLACE),
+                v.lane(PROPS),
+                v.lane(PAINT)
+            ),
+            (0, 0, 0, 0, 50)
+        );
+        // Non-hovered ticking slots emit flat action labels only: zero quads/shadows!
+        let mut total_quads = 0_usize;
+        let mut total_glyphs = 0_usize;
+        for seg in delta.segments() {
+            for run in delta.runs_of(seg) {
+                if let Some(q) = delta.run_records::<QuadRec>(run) {
+                    total_quads += q.len();
+                }
+                if let Some(g) = delta.run_records::<GlyphRec>(run) {
+                    total_glyphs += g.len();
+                }
+            }
+        }
+        assert_eq!(
+            total_quads, 0,
+            "non-hovered ticking rows with row_actions must draw 0 quads/shadows"
+        );
+        assert!(
+            total_glyphs > 0,
+            "ticking rows must still draw figures and action labels"
+        );
+    }
+    let counts = Snapshot::now().since(start).region(0);
+    assert_eq!(
+        (counts.allocs, counts.alloc_bytes),
+        (0, 0),
+        "60 live 256x50 ticks with row actions must allocate 0: {counts:?}"
+    );
+}
+
+#[test]
+fn hover_and_wheel_over_rows_allocate_zero_with_positive_control() {
+    let (mut phases, _state, mut delta) =
+        setup_with(80, 50, (0..50_u32).map(Slot::row), (1_120, 220), &ACTIONS);
+
+    // Warm up hover + wheel once so Hover segment & scroll scratch hold capacity.
+    let t0 = Instant::now();
+    let mut pending = Pending::new();
+    for step in 0..3_u32 {
+        let now = t0 + Duration::from_millis(u64::from(step) * 8);
+        pending.push(Input::Move {
+            at: Point::new(1_040.0, 30.0 + (step as f32) * 20.0),
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        delta.reset();
+        phases.frame(false, &mut delta);
+    }
+    pending.push(Input::Move {
+        at: Point::new(1_040.0, 70.0),
+        stamp: Stamp::at(t0 + Duration::from_millis(40)),
+    });
+    pending.push(Input::Wheel {
+        delta: Point::new(0.0, -20.0),
+        phase: WheelPhase::None,
+        stamp: Stamp::at(t0 + Duration::from_millis(40)),
+    });
+    phases.dispatch(&mut pending, t0 + Duration::from_millis(40));
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    // Positive control.
+    let ctrl_start = Snapshot::now();
+    let planted = black_box(Box::new(19_u64));
+    let ctrl = Snapshot::now().since(ctrl_start).region(0);
+    drop(planted);
+    assert_eq!(ctrl.allocs, 1, "positive control must count 1 allocation");
+
+    let start = Snapshot::now();
+    let mut ts = t0 + Duration::from_millis(80);
+    // 25 pointer moves across rows and action buttons: 0 B/M/P, 1 Hover Paint, 0 allocs.
+    for i in 0..25_u32 {
+        ts += Duration::from_millis(8);
+        let before = phases.visits();
+        let x = 995.0 + ((i % 3) as f32) * 42.0;
+        let y = 30.0 + ((i % 8) as f32) * 20.0;
+        pending.push(Input::Move {
+            at: Point::new(x, y),
+            stamp: Stamp::at(ts),
+        });
+        phases.dispatch(&mut pending, ts);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+        assert_eq!(
+            (
+                v.lane(BUILD),
+                v.lane(MEASURE),
+                v.lane(PLACE),
+                v.lane(PROPS),
+                v.lane(PAINT)
+            ),
+            (0, 0, 0, 0, 1),
+            "hover move #{i} must run strictly 1 Hover Paint and 0 B/M/P/Props"
+        );
+    }
+    // 10 steady wheel ticks over rows (already past offset 0): 0 B/M/P, 2 Props, 1 Hover Paint, 0 allocs.
+    for i in 0..10_u32 {
+        ts += Duration::from_millis(8);
+        let before = phases.visits();
+        pending.push(Input::Move {
+            at: Point::new(1_040.0, 90.0),
+            stamp: Stamp::at(ts),
+        });
+        pending.push(Input::Wheel {
+            delta: Point::new(0.0, -20.0),
+            phase: WheelPhase::None,
+            stamp: Stamp::at(ts),
+        });
+        phases.dispatch(&mut pending, ts);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+        assert_eq!(
+            (
+                v.lane(BUILD),
+                v.lane(MEASURE),
+                v.lane(PLACE),
+                v.lane(PROPS),
+                v.lane(PAINT)
+            ),
+            (0, 0, 0, 2, 1),
+            "steady wheel tick #{i} over rows must run 0 B/M/P, 2 Props, 1 Hover Paint"
+        );
+    }
+    let counts = Snapshot::now().since(start).region(0);
+    assert_eq!(
+        (counts.allocs, counts.alloc_bytes),
+        (0, 0),
+        "hover moves and wheel ticks over rows must allocate 0: {counts:?}"
     );
 }

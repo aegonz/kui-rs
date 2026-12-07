@@ -595,7 +595,7 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
                 parent_bump: cx.local(0),
             });
             lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-                s.table.set_rows(marks, (0..6_u32).map(Slot::row), 32);
+                s.table.set_rows(marks, (0..6_u32).map(Slot::row), 6);
             });
             (themes, st)
         };
@@ -635,7 +635,7 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
         // Append one row (count 6 -> 7).
         let before = phases.visits();
         phases.lease().update(state, |s, marks| {
-            s.table.set_rows(marks, (0..7_u32).map(Slot::row), 32);
+            s.table.set_rows(marks, (0..7_u32).map(Slot::row), 7);
         });
         delta.reset();
         phases.frame(false, &mut delta);
@@ -717,7 +717,7 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
             next[1] = Slot::row(20);
             next[3] = Slot::row(21);
             next[5] = Slot::row(22);
-            s.table.set_rows(marks, next, 32);
+            s.table.set_rows(marks, next, 7);
         });
         delta.reset();
         phases.frame(false, &mut delta);
@@ -1005,8 +1005,11 @@ fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
         let before = phases.visits();
         let now = Instant::now();
         let mut pending = Pending::new();
+        // Pointer over the sticky Head (y = 10 < head_h 20): scrolling never
+        // hovers rows, so steady wheel runs 0 Paint and 2 Props, and crossing 0
+        // paints Head alone (MT-D3 §3.3, §6 MT-13 test 6a).
         pending.push(Input::Move {
-            at: Point::new(100.0, 100.0),
+            at: Point::new(100.0, 10.0),
             stamp: Stamp::at(now),
         });
         pending.push(Input::Wheel {

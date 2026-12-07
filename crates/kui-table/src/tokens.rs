@@ -29,10 +29,6 @@ pub(crate) enum Role {
     /// Sticky header column title ink.
     HeadInk,
     /// Opt-in translucent row alert fill.
-    #[allow(
-        dead_code,
-        reason = "mapped here for single-file token ownership (MT-13)"
-    )]
     Alert,
     /// Row figure/word ink under [`crate::Level::Muted`].
     MutedInk,
