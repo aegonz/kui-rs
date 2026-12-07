@@ -449,7 +449,7 @@ impl SizedBox {
     }
 
     /// Its own bounds clamped into `c` (Flutter's `enforce`).
-    fn within(self, c: Constraints) -> Constraints {
+    pub(super) fn within(self, c: Constraints) -> Constraints {
         let clamp = |value: f32, min: f32, max: f32| value.max(min).min(max);
         Constraints {
             min: Size::new(

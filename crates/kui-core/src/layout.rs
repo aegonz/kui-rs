@@ -305,6 +305,376 @@ impl ParentData {
     }
 }
 
+/// Sanitize a minimum bound (NaN, negative, or non-finite becomes `0.0`; `-0.0` becomes `+0.0`).
+#[inline]
+const fn clean_min(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// Sanitize a maximum bound (NaN becomes `+∞`; negative or `-0.0` becomes `+0.0`).
+#[inline]
+const fn clean_max(v: f32) -> f32 {
+    if v.is_nan() {
+        f32::INFINITY
+    } else if v <= 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Sanitize an aspect ratio (NaN, non-finite, or `<= 0.0` becomes `0.0`).
+#[inline]
+const fn clean_aspect(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// Sanitize a single positioned inset (unset or non-finite becomes `0.0`; `-0.0` becomes `+0.0`).
+#[inline]
+const fn clean_inset(v: f32, active: bool) -> f32 {
+    if active && v.is_finite() {
+        if v == 0.0 { 0.0 } else { v }
+    } else {
+        0.0
+    }
+}
+
+/// A node's own size bounds, applied by the Measure runner around the body's
+/// measure without wrapping the node in a [`SizedBox`].
+///
+/// Every stored field is NaN-free (unset `inset` slots are `0.0`, `aspect` is
+/// `0.0` when unset, `min` is finite `>= 0.0`, `max` is `>= 0.0` or `+∞`), so
+/// `PartialEq` is reflexive and an equal box marks nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxProps {
+    /// Minimum logical size (`Size::ZERO` = no minimum).
+    pub min: Size,
+    /// Maximum logical size (`f32::INFINITY` = no maximum).
+    pub max: Size,
+    /// Target `width / height` ratio (`0.0` = none; applied when `> 0.0`).
+    pub aspect: f32,
+    /// Positioned child's `[left, top, right, bottom]` insets (`F-430`; `0.0` when unset).
+    pub inset: [f32; 4],
+    /// Bitmask of which `inset` edges are set (`INSET_*`).
+    pub set: u8,
+}
+
+impl Default for BoxProps {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl BoxProps {
+    /// No size bounds, no aspect ratio, and no positioned insets.
+    pub const NONE: Self = Self {
+        min: Size::ZERO,
+        max: Size::new(f32::INFINITY, f32::INFINITY),
+        aspect: 0.0,
+        inset: [0.0; 4],
+        set: 0,
+    };
+
+    /// Bit in [`Self::set`] indicating `inset[0]` (`left`) is set (`F-430`).
+    pub const INSET_LEFT: u8 = 1 << 0;
+    /// Bit in [`Self::set`] indicating `inset[1]` (`top`) is set (`F-430`).
+    pub const INSET_TOP: u8 = 1 << 1;
+    /// Bit in [`Self::set`] indicating `inset[2]` (`right`) is set (`F-430`).
+    pub const INSET_RIGHT: u8 = 1 << 2;
+    /// Bit in [`Self::set`] indicating `inset[3]` (`bottom`) is set (`F-430`).
+    pub const INSET_BOTTOM: u8 = 1 << 3;
+
+    /// Exactly `w` wide (clamped into parent constraints), any height.
+    #[inline]
+    #[must_use]
+    pub const fn width(w: f32) -> Self {
+        let w = clean_min(w);
+        Self {
+            min: Size::new(w, 0.0),
+            max: Size::new(w, f32::INFINITY),
+            ..Self::NONE
+        }
+    }
+
+    /// Exactly `h` tall (clamped into parent constraints), any width.
+    #[inline]
+    #[must_use]
+    pub const fn height(h: f32) -> Self {
+        let h = clean_min(h);
+        Self {
+            min: Size::new(0.0, h),
+            max: Size::new(f32::INFINITY, h),
+            ..Self::NONE
+        }
+    }
+
+    /// Exactly `size` (clamped into parent constraints).
+    #[inline]
+    #[must_use]
+    pub const fn fixed(size: Size) -> Self {
+        let s = Size::new(clean_min(size.width), clean_min(size.height));
+        Self {
+            min: s,
+            max: s,
+            ..Self::NONE
+        }
+    }
+
+    /// At least `min`.
+    #[inline]
+    #[must_use]
+    pub const fn min_size(min: Size) -> Self {
+        Self {
+            min: Size::new(clean_min(min.width), clean_min(min.height)),
+            ..Self::NONE
+        }
+    }
+
+    /// At most `max`.
+    #[inline]
+    #[must_use]
+    pub const fn max_size(max: Size) -> Self {
+        Self {
+            max: Size::new(clean_max(max.width), clean_max(max.height)),
+            ..Self::NONE
+        }
+    }
+
+    /// Target `width / height` aspect ratio (`<= 0.0` or non-finite means none).
+    #[inline]
+    #[must_use]
+    pub const fn aspect(ratio: f32) -> Self {
+        Self {
+            aspect: clean_aspect(ratio),
+            ..Self::NONE
+        }
+    }
+
+    /// Set exact width `w`, keeping height bounds, aspect, and insets.
+    #[inline]
+    #[must_use]
+    pub const fn with_width(self, w: f32) -> Self {
+        let w = clean_min(w);
+        Self {
+            min: Size::new(w, self.min.height),
+            max: Size::new(w, self.max.height),
+            ..self
+        }
+    }
+
+    /// Set exact height `h`, keeping width bounds, aspect, and insets.
+    #[inline]
+    #[must_use]
+    pub const fn with_height(self, h: f32) -> Self {
+        let h = clean_min(h);
+        Self {
+            min: Size::new(self.min.width, h),
+            max: Size::new(self.max.width, h),
+            ..self
+        }
+    }
+
+    /// Set minimum size `min`, keeping maximum, aspect, and insets.
+    #[inline]
+    #[must_use]
+    pub const fn with_min_size(self, min: Size) -> Self {
+        Self {
+            min: Size::new(clean_min(min.width), clean_min(min.height)),
+            ..self
+        }
+    }
+
+    /// Set maximum size `max`, keeping minimum, aspect, and insets.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_size(self, max: Size) -> Self {
+        Self {
+            max: Size::new(clean_max(max.width), clean_max(max.height)),
+            ..self
+        }
+    }
+
+    /// Set target aspect ratio `ratio`, keeping size bounds and insets.
+    #[inline]
+    #[must_use]
+    pub const fn with_aspect(self, ratio: f32) -> Self {
+        Self {
+            aspect: clean_aspect(ratio),
+            ..self
+        }
+    }
+
+    /// Whether this record sets no size bounds, no aspect ratio, and no insets.
+    #[inline]
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        *self == Self::NONE
+    }
+
+    /// Return a NaN-free canonical copy (used when storing in the layout slab
+    /// so `PartialEq` is guaranteed reflexive even if fields were written directly).
+    #[inline]
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        let set = self.set & 0x0F;
+        Self {
+            min: Size::new(clean_min(self.min.width), clean_min(self.min.height)),
+            max: Size::new(clean_max(self.max.width), clean_max(self.max.height)),
+            aspect: clean_aspect(self.aspect),
+            inset: [
+                clean_inset(self.inset[0], set & Self::INSET_LEFT != 0),
+                clean_inset(self.inset[1], set & Self::INSET_TOP != 0),
+                clean_inset(self.inset[2], set & Self::INSET_RIGHT != 0),
+                clean_inset(self.inset[3], set & Self::INSET_BOTTOM != 0),
+            ],
+            set,
+        }
+    }
+
+    /// The constraints the body measures under: these bounds clamped into `c`
+    /// (matching [`SizedBox`]'s `enforce` rule), then the aspect ratio if set.
+    ///
+    /// Parent constraints always win (Flutter semantics): the returned
+    /// constraints are always valid and contained within `c`.
+    #[must_use]
+    pub fn within(&self, c: Constraints) -> Constraints {
+        let clamp = |value: f32, min: f32, max: f32| value.max(min).min(max);
+        let max_w = clamp(clean_max(self.max.width), c.min.width, c.max.width);
+        let max_h = clamp(clean_max(self.max.height), c.min.height, c.max.height);
+        let min_w = clamp(clean_min(self.min.width), c.min.width, c.max.width).min(max_w);
+        let min_h = clamp(clean_min(self.min.height), c.min.height, c.max.height).min(max_h);
+        let inner = Constraints {
+            min: Size::new(min_w, min_h),
+            max: Size::new(max_w, max_h),
+        };
+        let ratio = clean_aspect(self.aspect);
+        if ratio == 0.0 || inner.is_tight() {
+            return inner;
+        }
+        apply_aspect(inner, ratio)
+    }
+
+    /// Whether `c`'s tight bounds completely override every size hint declared
+    /// on this record (used by debug builds to count inert hints in
+    /// `Visits::overridden_boxes`).
+    #[cfg(debug_assertions)]
+    #[must_use]
+    pub(crate) fn overridden_by_tight(&self, c: Constraints) -> bool {
+        let has_w = self.min.width > 0.0 || self.max.width.is_finite();
+        let has_h = self.min.height > 0.0 || self.max.height.is_finite();
+        let has_aspect = self.aspect.is_finite() && self.aspect > 0.0;
+        if !(has_w || has_h || has_aspect) {
+            return false;
+        }
+        let tight_w = c.min.width == c.max.width;
+        let tight_h = c.min.height == c.max.height;
+        (!has_w || tight_w) && (!has_h || tight_h) && (!has_aspect || (tight_w && tight_h))
+    }
+}
+
+/// Apply a positive finite `width / height` aspect `ratio` inside `inner`
+/// (Flutter `RenderAspectRatio` cascade, clamped to `inner` so parent
+/// constraints always win).
+fn apply_aspect(inner: Constraints, ratio: f32) -> Constraints {
+    let (mut w, mut h) = if inner.max.width.is_finite() {
+        (inner.max.width, inner.max.width / ratio)
+    } else if inner.max.height.is_finite() {
+        (inner.max.height * ratio, inner.max.height)
+    } else if inner.min.width > 0.0 {
+        (inner.min.width, inner.min.width / ratio)
+    } else if inner.min.height > 0.0 {
+        (inner.min.height * ratio, inner.min.height)
+    } else {
+        // Completely unbounded (0..∞ on both axes): leave constraints loose
+        // rather than collapsing to 0×0.
+        return inner;
+    };
+    if w > inner.max.width {
+        w = inner.max.width;
+        h = w / ratio;
+    }
+    if h > inner.max.height {
+        h = inner.max.height;
+        w = h * ratio;
+    }
+    if w < inner.min.width {
+        w = inner.min.width;
+        h = w / ratio;
+    }
+    if h < inner.min.height {
+        h = inner.min.height;
+        w = h * ratio;
+    }
+    let size = inner.constrain(Size::new(
+        if w.is_finite() { w } else { inner.min.width },
+        if h.is_finite() { h } else { inner.min.height },
+    ));
+    Constraints::tight(size)
+}
+
+/// What a naming call gives besides the props: optional key, parent data, and
+/// optional node-level [`BoxProps`].
+///
+/// `has_box` lets the common unboxed naming call test one byte and one index
+/// instead of comparing `BoxProps`'s 37 bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hints {
+    /// Optional explicit reconcile key.
+    pub key: Option<u64>,
+    /// Per-child parent layout data (8 bytes).
+    pub data: ParentData,
+    /// Whether `boxp` carries a box record.
+    pub has_box: bool,
+    /// Node-level size bounds, aspect ratio, and positioned insets.
+    pub boxp: BoxProps,
+}
+
+impl Default for Hints {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl Hints {
+    /// No key, [`ParentData::NONE`], and no box record.
+    pub const NONE: Self = Self {
+        key: None,
+        data: ParentData::NONE,
+        has_box: false,
+        boxp: BoxProps::NONE,
+    };
+
+    /// Set the reconcile key.
+    #[inline]
+    #[must_use]
+    pub const fn with_key(self, key: u64) -> Self {
+        Self {
+            key: Some(key),
+            ..self
+        }
+    }
+
+    /// Set the parent data.
+    #[inline]
+    #[must_use]
+    pub const fn with_data(self, data: ParentData) -> Self {
+        Self { data, ..self }
+    }
+
+    /// Set the box props (`has_box = true`).
+    #[inline]
+    #[must_use]
+    pub const fn with_box(self, boxp: BoxProps) -> Self {
+        Self {
+            has_box: true,
+            boxp,
+            ..self
+        }
+    }
+}
+
 /// A width and a height; in layout, in logical units. It is kui-types'
 /// `Size`, the one the renderer and the host use too, so a size crosses
 /// from the core to them with no conversion.
@@ -630,5 +1000,84 @@ mod tests {
             ParentData::align_self(AlignSelf::Stretch)
         );
         assert_ne!(ParentData::POSITIONED, ParentData::BREAK);
+    }
+
+    #[test]
+    fn box_props_within_matches_sized_box_across_random_constraints_and_scales() {
+        let mut seed = 0x4270_9a01_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+        let pick_dim = |raw: u64, allow_inf: bool| -> f32 {
+            if allow_inf && raw.is_multiple_of(5) {
+                f32::INFINITY
+            } else {
+                (raw % 401) as f32 * 0.5
+            }
+        };
+        for scale in [1.0_f32, 1.5, 2.0] {
+            for _ in 0..500 {
+                let c_min_w = pick_dim(next(), false);
+                let c_max_w = pick_dim(next(), true).max(c_min_w);
+                let c_min_h = pick_dim(next(), false);
+                let c_max_h = pick_dim(next(), true).max(c_min_h);
+                let c = Constraints {
+                    min: Size::new(c_min_w, c_min_h),
+                    max: Size::new(c_max_w, c_max_h),
+                }
+                .snap(scale);
+
+                let b_min_w = pick_dim(next(), false);
+                let b_max_w = pick_dim(next(), true).max(b_min_w);
+                let b_min_h = pick_dim(next(), false);
+                let b_max_h = pick_dim(next(), true).max(b_min_h);
+
+                let sb = SizedBox::new(Size::new(b_min_w, b_min_h), Size::new(b_max_w, b_max_h));
+                let bp = BoxProps::min_size(Size::new(b_min_w, b_min_h))
+                    .with_max_size(Size::new(b_max_w, b_max_h));
+
+                let expected = sb.within(c).snap(scale);
+                let actual = bp.within(c).snap(scale);
+                assert_eq!(actual, expected, "scale={scale} c={c:?} bp={bp:?}");
+                assert!(actual.is_valid(), "actual={actual:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn box_props_sanitize_and_aspect_ratio_obey_parent_constraints() {
+        // NaN fields sanitize to a reflexive NaN-free record.
+        let dirty = BoxProps {
+            min: Size::new(f32::NAN, -5.0),
+            max: Size::new(f32::NAN, -0.0),
+            aspect: f32::NAN,
+            inset: [f32::NAN, 4.0, -0.0, 8.0],
+            set: BoxProps::INSET_TOP | BoxProps::INSET_RIGHT,
+        }
+        .sanitized();
+        assert_eq!(dirty, dirty);
+        assert_eq!(dirty.min, Size::ZERO);
+        assert_eq!(dirty.max, Size::new(f32::INFINITY, 0.0));
+        assert_eq!(dirty.aspect, 0.0);
+        assert_eq!(dirty.inset, [0.0, 4.0, 0.0, 0.0]);
+        assert_eq!(dirty.set, BoxProps::INSET_TOP | BoxProps::INSET_RIGHT);
+
+        // Aspect ratio derives tight size inside loose constraints.
+        let wide = BoxProps::aspect(2.0).within(Constraints::loose(Size::new(200.0, 300.0)));
+        assert_eq!(wide, Constraints::tight(Size::new(200.0, 100.0)));
+        // Height-capped aspect shrinks width to keep 2:1 ratio.
+        let capped = BoxProps::aspect(2.0).within(Constraints::loose(Size::new(200.0, 60.0)));
+        assert_eq!(capped, Constraints::tight(Size::new(120.0, 60.0)));
+        // Tight parent wins over aspect ratio (Flutter rule).
+        let tight = Constraints::tight(Size::new(100.0, 100.0));
+        assert_eq!(BoxProps::aspect(2.0).within(tight), tight);
+        // Unbounded on both axes stays loose (no collapse to 0x0).
+        assert_eq!(
+            BoxProps::aspect(2.0).within(Constraints::UNBOUNDED),
+            Constraints::UNBOUNDED
+        );
     }
 }

@@ -588,7 +588,7 @@ impl fmt::Debug for ModelText {
 /// stacks its measured children in a column.
 mod rules {
     use kui_core::layout::{
-        AlignSelf, Constraints, Cross, EdgeInsets, Flex, Main, ParentData, Size,
+        AlignSelf, BoxProps, Constraints, Cross, EdgeInsets, Flex, Main, ParentData, Size,
     };
 
     /// Whether a column never measures a child of `kind` (a row measures
@@ -686,6 +686,22 @@ mod rules {
             (kind % DATA.len() as u16) as u8
         }
     }
+
+    /// The node-level [`BoxProps`] [`super::Op::Box`] sets, by index. Distinct,
+    /// so a new index is a new box (`0` = `BoxProps::NONE`, removing the box).
+    /// Covers fixed widths (including wider-than-tight to exercise Flutter
+    /// parent-wins and `BoxOnHit`), fixed height, tight fixed box, loose
+    /// min/max range, off-grid max bounds (text re-wrap), and aspect ratio.
+    pub(super) const BOXES: [BoxProps; 8] = [
+        BoxProps::NONE,
+        BoxProps::width(110.0),
+        BoxProps::width(240.0),
+        BoxProps::height(44.0),
+        BoxProps::fixed(Size::new(140.0, 36.0)),
+        BoxProps::min_size(Size::new(60.0, 20.0)).with_max_size(Size::new(180.0, 90.0)),
+        BoxProps::max_size(Size::new(95.5, 64.5)),
+        BoxProps::aspect(2.0),
+    ];
 
     /// A root of `kind`'s row: its cross alignment by `kind % 4`, its gap
     /// by `kind % 3`, and its padding by `(kind / 4) % 3` (off the grid at
@@ -1158,6 +1174,14 @@ pub enum Op {
         /// The data's index.
         data: u8,
     },
+    /// Give `key` node-level [`kui_core::layout::BoxProps`] `boxp` (an index
+    /// into `rules::BOXES`; `0` removes the box): a change runs `key`'s Measure.
+    Box {
+        /// The node.
+        key: Key,
+        /// The box's index.
+        boxp: u8,
+    },
     /// Bind keyed child `key` to `props`: its parent's reconcile names it
     /// again. Equal props re-run nothing; unequal ones re-run the lanes
     /// that read them.
@@ -1249,6 +1273,7 @@ impl Op {
             Self::Viewport { .. } => "viewport",
             Self::Sidebar { .. } => "sidebar",
             Self::Data { .. } => "data",
+            Self::Box { .. } => "box",
             Self::Rebind { .. } => "rebind",
             Self::Reorder { .. } => "reorder",
             Self::Fire { .. } => "fire",
@@ -1306,6 +1331,7 @@ impl Op {
             }),
             Self::Sidebar { width } => side.sidebar(width),
             Self::Data { key, data } => side.data(key, data),
+            Self::Box { key, boxp } => side.box_props(key, boxp),
             Self::Rebind { key, props } => side.rebind(key, props),
             Self::Reorder { parent, how } => side.reorder(parent, how),
             Self::Fire { local, value } => side.fire(local, value),
@@ -1355,6 +1381,8 @@ pub trait Verbs {
     fn sidebar(&mut self, width: u16);
     /// Give `key` parent data `data`.
     fn data(&mut self, key: Key, data: u8);
+    /// Give `key` node-level box props `boxp`.
+    fn box_props(&mut self, key: Key, boxp: u8);
     /// Bind keyed child `key` to `props`.
     fn rebind(&mut self, key: Key, props: u64);
     /// Reorder keyed parent `parent`'s children by `how`.
@@ -1507,6 +1535,8 @@ struct Node {
     props: u64,
     /// Its parent data, as an index into [`rules::DATA`].
     data: u8,
+    /// Its node-level box props, as an index into [`rules::BOXES`] (`0`: none).
+    boxp: u8,
     /// A virtual list's items, as its last Build kept them.
     items: u8,
     /// A two-pass parent's Measure reads as its last run logged them: its
@@ -1568,6 +1598,10 @@ struct Charge {
 #[derive(Debug, Clone, Copy, Default)]
 struct Entry {
     committed: Option<Constraints>,
+    /// Inner constraints of the last commit (after applying `BoxProps`).
+    inner: Option<Constraints>,
+    /// A box was added or removed since the last commit run.
+    rebox: bool,
     size: Size,
     /// The outermost run that last committed it.
     run: u32,
@@ -1692,6 +1726,7 @@ impl Runner {
     /// `id` measured under `c` at `level`, and committed.
     fn run_node(&mut self, model: &Reference, level: usize, id: Id, c: Constraints) -> Size {
         let start = self.get(id);
+        let inner = model.box_inner(id, c, self.scale);
         self.touched
             .entry(id)
             .or_insert(start.committed.map(|_| start.size));
@@ -1701,7 +1736,7 @@ impl Runner {
         self.logs[level].clear();
         let raw = model.measure_node(
             id,
-            c,
+            inner,
             &mut Sim {
                 runner: self,
                 id,
@@ -1709,20 +1744,22 @@ impl Runner {
                 charge: None,
             },
         );
-        let size = fit(raw, c, self.scale);
+        let size = fit(raw, inner, self.scale);
         if let Id::Node(key) = id
             && model.node(key).text().is_some()
-            && start
-                .committed
-                .is_none_or(|before| before.max.width != c.max.width)
+            && (start.rebox
+                || start
+                    .inner
+                    .is_none_or(|before| before.max.width != inner.max.width))
         {
             self.repaint.insert(key);
         }
         let run = self.run;
         let entry = self.entry(id);
-        let request = entry.reads_c && entry.committed != Some(c);
+        let rebox = std::mem::take(&mut entry.rebox);
+        let request = entry.reads_c && (rebox || entry.inner != Some(inner));
         entry.reads_c &= !request;
-        (entry.committed, entry.size, entry.run) = (Some(c), size, run);
+        (entry.committed, entry.inner, entry.size, entry.run) = (Some(c), Some(inner), size, run);
         if let Id::Node(key) = id {
             self.commits.push(key);
             if request {
@@ -1787,6 +1824,7 @@ impl Runner {
 
     /// `id` measured in dry mode under `c`, its reads charged to `charge`.
     fn dry_run(&mut self, model: &Reference, charge: Charge, id: Id, c: Constraints) -> Size {
+        let inner = model.box_inner(id, c, self.scale);
         self.dry_runs += 1;
         self.entry(id).dry_used = true;
         if let Id::Node(key) = id {
@@ -1794,7 +1832,7 @@ impl Runner {
         }
         let raw = model.measure_node(
             id,
-            c,
+            inner,
             &mut Sim {
                 runner: self,
                 id,
@@ -1802,7 +1840,7 @@ impl Runner {
                 charge: Some(charge),
             },
         );
-        fit(raw, c, self.scale)
+        fit(raw, inner, self.scale)
     }
 }
 
@@ -1822,24 +1860,28 @@ trait Measurer {
 /// kept but those within an answer.
 #[derive(Default)]
 struct Scratch {
-    laid: Vec<(Id, Constraints, Size)>,
+    laid: Vec<(Id, Constraints, Constraints, Size)>,
     asking: u32,
 }
 
 impl Measurer for Scratch {
     fn commit(&mut self, model: &Reference, child: Id, c: Constraints) -> Size {
-        let c = c.snap(model.screen.scale());
-        let size = fit(model.measure_node(child, c, self), c, model.screen.scale());
+        let scale = model.screen.scale();
+        let c = c.snap(scale);
+        let inner = model.box_inner(child, c, scale);
+        let size = fit(model.measure_node(child, inner, self), inner, scale);
         if self.asking == 0 {
-            self.laid.push((child, c, size));
+            self.laid.push((child, c, inner, size));
         }
         size
     }
 
     fn ask(&mut self, model: &Reference, child: Id, c: Constraints) -> Size {
         self.asking += 1;
-        let c = c.snap(model.screen.scale());
-        let size = fit(model.measure_node(child, c, self), c, model.screen.scale());
+        let scale = model.screen.scale();
+        let c = c.snap(scale);
+        let inner = model.box_inner(child, c, scale);
+        let size = fit(model.measure_node(child, inner, self), inner, scale);
         self.asking -= 1;
         size
     }
@@ -1892,11 +1934,12 @@ impl Measurer for Sim<'_> {
     }
 }
 
-/// A measured node's layout in the model: the constraints it is
-/// committed under, and its rect (offset from its parent, and size).
+/// A measured node's layout in the model: the outer and inner constraints it
+/// is committed under, and its rect (offset from its parent, and size).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Laid {
     c: Constraints,
+    inner: Constraints,
     rect: [f32; 4],
 }
 
@@ -2539,7 +2582,10 @@ impl Reference {
             }
             let entry = runner.entry(Id::Node(key));
             entry.reads_c = true;
-            let (want, have) = (rules::items(entry.committed), self.node(key).items);
+            let (want, have) = (
+                rules::items(entry.inner.or(entry.committed)),
+                self.node(key).items,
+            );
             if want == have {
                 continue;
             }
@@ -2763,10 +2809,11 @@ impl Reference {
                 let Some(c) = entry.committed else {
                     continue;
                 };
+                let inner = entry.inner.unwrap_or(c);
                 match id {
                     Id::Node(key) => {
                         let rect = [0.0, 0.0, entry.size.width, entry.size.height];
-                        self.layout.insert(key, Laid { c, rect });
+                        self.layout.insert(key, Laid { c, inner, rect });
                     }
                     Id::Item(list, _) => {
                         self.items.insert(list, entry.size);
@@ -2779,22 +2826,38 @@ impl Reference {
         for &root in &self.roots {
             scratch.commit(self, Id::Node(root), self.screen.root());
         }
-        for (id, c, size) in scratch.laid {
+        for (id, c, inner, size) in scratch.laid {
             let entry = runner.get(id);
-            if entry.committed != Some(c) || entry.size != size {
+            if entry.committed != Some(c) || entry.inner != Some(inner) || entry.size != size {
                 runner.faults.push(format!(
-                    "the runner's model holds {id:?} at {:?} under {:?}, the fresh layout \
-                     {size:?} under {c:?}",
-                    entry.size, entry.committed
+                    "the runner's model holds {id:?} at {:?} under {:?} (inner {:?}), the fresh \
+                     layout {size:?} under {c:?} (inner {inner:?})",
+                    entry.size, entry.committed, entry.inner
                 ));
             }
             match id {
                 Id::Node(key) => {
                     let rect = [0.0, 0.0, size.width, size.height];
-                    self.layout.insert(key, Laid { c, rect });
+                    self.layout.insert(key, Laid { c, inner, rect });
                 }
                 Id::Item(list, _) => {
                     self.items.insert(list, size);
+                }
+            }
+        }
+    }
+
+    /// Inner constraints for `id` under outer `c` at `scale`, applying its
+    /// [`rules::BOXES`] entry when non-zero.
+    fn box_inner(&self, id: Id, c: Constraints, scale: f32) -> Constraints {
+        match id {
+            Id::Item(..) => c,
+            Id::Node(key) => {
+                let idx = self.node(key).boxp;
+                if idx == 0 {
+                    c
+                } else {
+                    rules::BOXES[usize::from(idx)].within(c).snap(scale)
                 }
             }
         }
@@ -3052,8 +3115,8 @@ impl Reference {
             let node = self.node(key);
             let height = laid.rect[3];
             if node.text() != Some(WRAP)
-                || laid.c.max.width <= 0.0
-                || !(laid.c.min.height < height && height < laid.c.max.height)
+                || laid.inner.max.width <= 0.0
+                || !(laid.inner.min.height < height && height < laid.inner.max.height)
                 || self.deferred.contains(&(key, MEASURE))
             {
                 return false;
@@ -3068,7 +3131,7 @@ impl Reference {
                 && !sidebar
                 && self
                     .text
-                    .wraps(&Words { kind, sum }.to_string(), WRAP, laid.c, scale)
+                    .wraps(&Words { kind, sum }.to_string(), WRAP, laid.inner, scale)
         })
     }
 
@@ -3082,7 +3145,7 @@ impl Reference {
         self.layout.iter().any(|(&key, laid)| {
             let node = self.node(key);
             if node.text() != Some(CUT)
-                || laid.rect[2] >= laid.c.max.width
+                || laid.rect[2] >= laid.inner.max.width
                 || self.deferred.contains(&(key, MEASURE))
             {
                 return false;
@@ -3093,7 +3156,7 @@ impl Reference {
                 sum,
             }
             .to_string();
-            let cut = self.text.size(&text, CUT, laid.c, scale).width;
+            let cut = self.text.size(&text, CUT, laid.inner, scale).width;
             pixels(laid.rect[2], scale) == pixels(cut, scale)
                 && cut < self.text.size(&text, CUT, free, scale).width
         })
@@ -3279,7 +3342,7 @@ impl Reference {
                     sum,
                 };
                 let paint = Paint::slot(((sum >> 3) & 0xff) as u16);
-                Some((style, words.to_string(), laid.c, paint))
+                Some((style, words.to_string(), laid.inner, paint))
             });
             expected.insert(
                 key,
@@ -3380,6 +3443,12 @@ impl Reference {
                     data: node.data,
                 });
             }
+            if node.boxp != 0 {
+                then.push(Op::Box {
+                    key,
+                    boxp: node.boxp,
+                });
+            }
             if node.props != 0 {
                 then.push(Op::Rebind {
                     key,
@@ -3421,6 +3490,7 @@ impl Verbs for Reference {
             spin: 0,
             hidden,
             data: rules::data(spec.kind.get()),
+            boxp: 0,
             keyed,
             props: 0,
             items: 0,
@@ -3580,6 +3650,21 @@ impl Verbs for Reference {
         if std::mem::replace(&mut node.data, data) != data {
             let parent = node.parent;
             self.mark_parent(parent);
+        }
+    }
+
+    /// As `BuildCx::set_box_props`: a changed box marks the node's own Measure,
+    /// and adding or removing a box sets `rebox` for its next commit run.
+    fn box_props(&mut self, key: Key, boxp: u8) {
+        let old = std::mem::replace(&mut self.node_mut(key).boxp, boxp);
+        if old == boxp {
+            return;
+        }
+        self.due.insert((key, MEASURE));
+        if (old == 0) != (boxp == 0) {
+            let entry = self.runner.entry(Id::Node(key));
+            entry.inner = entry.committed;
+            entry.rebox = true;
         }
     }
 
@@ -4336,6 +4421,14 @@ impl Root {
                 };
                 if let Err(error) = cx.set_parent_data(id, rules::DATA[usize::from(data)]) {
                     self.report.refused.push(format!("data {key}: {error}"));
+                }
+            }
+            Op::Box { key, boxp } => {
+                let Some(id) = self.id(key, verb) else {
+                    return;
+                };
+                if let Err(error) = cx.set_box_props(id, rules::BOXES[usize::from(boxp)]) {
+                    self.report.refused.push(format!("box {key}: {error}"));
                 }
             }
             Op::Unmount { key } => {
@@ -5728,10 +5821,11 @@ fn painted_off_width(reference: &Reference, live: &Live) -> Option<String> {
             .nodes
             .get(key as usize)
             .is_some_and(Option::is_some)
-            && px != want.and_then(|laid| ModelText::px(laid.c.max.width, scale))
+            && px != want.and_then(|laid| ModelText::px(laid.inner.max.width, scale))
     })?;
     Some(format!(
-        "text leaf {key} painted at {px:?} px, under {:?}",
+        "text leaf {key} painted at {px:?} px, under inner {:?} (outer {:?})",
+        reference.layout.get(&key).map(|laid| laid.inner),
         reference.layout.get(&key).map(|laid| laid.c)
     ))
 }
@@ -6876,11 +6970,25 @@ fn draw_sidebar(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> 
     Some(Op::Sidebar { width })
 }
 
-/// Any node's parent data, now and then the one it has.
+/// Any node's parent data, or now and then its node-level box props (picked
+/// from a copy of the stream at another state, as [`draw_set`] does, so the
+/// main op stream stays aligned with existing mutant hunts).
 fn draw_data(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
-    (!reference.is_empty()).then(|| Op::Data {
-        key: any_live(rng, reference),
-        data: rng.below(rules::DATA.len()) as u8,
+    if reference.is_empty() {
+        return None;
+    }
+    let key = any_live(rng, reference);
+    let data = rng.below(rules::DATA.len()) as u8;
+    let mut side = Rng(rng.0 ^ 0x424f_5850_524f_5053);
+    Some(if side.chance(50) {
+        let boxp = if side.chance(30) {
+            0
+        } else {
+            side.below(rules::BOXES.len()) as u8
+        };
+        Op::Box { key, boxp }
+    } else {
+        Op::Data { key, data }
     })
 }
 

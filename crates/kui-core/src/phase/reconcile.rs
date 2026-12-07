@@ -63,7 +63,7 @@ use super::{
     TextInputCx, Tree, seal,
 };
 use crate::input::{CursorIcon, Event, Handled};
-use crate::layout::{ParentData, Size};
+use crate::layout::{BoxProps, Hints, ParentData, Size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, RecordReserve,
     Unmounted,
@@ -503,6 +503,33 @@ impl Kids<'_> {
         Ok((node, named))
     }
 
+    /// [`Self::child_named`], taking full [`Hints`] (`data` and optional
+    /// [`BoxProps`]). When `!hints.has_box` and the child has no stored box,
+    /// the box check is a single byte and index test.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::node::NodeTable::mount`], when it mounts.
+    ///
+    /// # Panics
+    ///
+    /// When `key` names the building node ([`BuildCx::children_of`]).
+    pub fn child_named_hints<B: Body, P: PartialEq + Send + 'static>(
+        &mut self,
+        key: u64,
+        spec: MountSpec,
+        props: P,
+        hints: Hints,
+        make: impl FnOnce() -> B,
+    ) -> Result<(NodeId, Named), NodeError> {
+        let mut named = Named::Kept;
+        let node = self.name(key, move || spec, props, make, &mut named)?;
+        self.tree.give_data(node, Some(self.parent), hints.data);
+        self.tree
+            .give_box(node, Some(self.parent), hints.has_box, hints.boxp);
+        Ok((node, named))
+    }
+
     /// Name a child for [`Self::child`], [`Self::child_with`] and
     /// [`Self::child_named`], writing how into `named` (left as it is for
     /// an equal child). The spec is made only on a mount: a kept child, a
@@ -641,6 +668,15 @@ impl Kids<'_> {
         data: ParentData,
     ) -> Result<ParentData, NodeError> {
         self.tree.set_parent_data(node, data)
+    }
+
+    /// Give `node` node-level [`BoxProps`], as [`BuildCx::set_box_props`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Stale`] when `node` is not mounted.
+    pub fn set_box_props(&mut self, node: NodeId, boxp: BoxProps) -> Result<BoxProps, NodeError> {
+        self.tree.set_box_props(node, boxp)
     }
 
     /// Replace `node`'s record reserve, as [`BuildCx::set_reserve`] does.

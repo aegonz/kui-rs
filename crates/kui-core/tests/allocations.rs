@@ -9,15 +9,15 @@
 //! The mount churn floor has its own control, a body whose box allocates.
 
 use kui_core::ab::{
-    CellStore, CellStoreEqual, LayoutLoad, LayoutStep, PaintKind, PaintLoad, PaintWakeKind,
-    PaintWakeLoad,
+    BoxedLoad, CellStore, CellStoreEqual, LayoutLoad, LayoutStep, PaintKind, PaintLoad,
+    PaintWakeKind, PaintWakeLoad,
 };
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Never, Tail, TryPushError};
 use kui_core::latest_map::LatestMap;
 use kui_core::layout::{
-    Align2, AlignSelf, Constraints, Cross, EdgeInsets, Flex, ParentData, SelfAlign, Size, Stack,
-    StackFit,
+    Align2, AlignSelf, BoxProps, Constraints, Cross, EdgeInsets, Flex, ParentData, SelfAlign, Size,
+    Stack, StackFit,
 };
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use kui_core::phase::{
@@ -968,4 +968,86 @@ fn layout_resize_100k_allocates_nothing() {
         }
     });
     assert_eq!(measured, 0);
+}
+
+/// `core/layout_boxed_1k` (1,000 boxed leaves) and warm in-place `BoxProps`
+/// edits / clear-rebox cycles allocate nothing per frame once the slab is warm.
+#[test]
+fn box_props_and_layout_boxed_1k_allocate_nothing() {
+    let mut load = BoxedLoad::new();
+    for k in 1..8 {
+        std::hint::black_box(load.frame(k));
+    }
+    let measured = allocations(|| {
+        for k in 8..200 {
+            std::hint::black_box(load.frame(k));
+        }
+    });
+    assert_eq!(measured, 0, "BoxedLoad warm frames must allocate nothing");
+
+    // In-place BoxProps edits + clear-to-NONE + re-add reuse existing slab
+    // slots with zero allocations.
+    struct AdaptiveLeaf;
+    impl Body for AdaptiveLeaf {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let _ = cx.constraints();
+        }
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(40.0, 18.0))
+        }
+    }
+
+    let mut phases = Phases::new(Config::default(), || {}, Flex::column().cross(Cross::Start));
+    phases.set_viewport(400, 300, 1.0);
+    let spec = MountSpec::new(NodeKind::new(1));
+    let leaf = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let id = lease
+            .mount(Some(root), At::End, spec, AdaptiveLeaf)
+            .expect("leaf");
+        lease
+            .set_box_props(id, BoxProps::width(120.0))
+            .expect("box");
+        id
+    };
+    let mut delta = FrameDelta::new();
+    for k in 0..4_u32 {
+        phases
+            .lease()
+            .set_box_props(leaf, BoxProps::width(100.0 + k as f32 * 10.0))
+            .expect("box");
+        phases.frame(false, &mut delta);
+        delta.reset();
+    }
+    // Warm up the free-list vector with one clear + re-add before measuring.
+    phases
+        .lease()
+        .set_box_props(leaf, BoxProps::NONE)
+        .expect("clear");
+    phases.frame(false, &mut delta);
+    delta.reset();
+    phases
+        .lease()
+        .set_box_props(leaf, BoxProps::width(120.0))
+        .expect("re-add");
+    phases.frame(false, &mut delta);
+    delta.reset();
+
+    let measured = allocations(|| {
+        for k in 0..100_u32 {
+            let boxp = match k % 3 {
+                0 => BoxProps::width(120.0),
+                1 => BoxProps::fixed(Size::new(160.0, 28.0)),
+                _ => BoxProps::NONE,
+            };
+            phases.lease().set_box_props(leaf, boxp).expect("set");
+            phases.frame(false, &mut delta);
+            delta.reset();
+        }
+    });
+    assert_eq!(
+        measured, 0,
+        "warm BoxProps edits and slab reuse must allocate nothing"
+    );
 }

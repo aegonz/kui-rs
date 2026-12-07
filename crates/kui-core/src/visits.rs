@@ -54,6 +54,7 @@ pub struct Visits {
     rounds: u64,
     round_caps: u64,
     check_skips: u64,
+    overridden_boxes: u64,
     #[cfg(any(test, feature = "counters"))]
     overflows: u64,
 }
@@ -107,6 +108,7 @@ impl Visits {
         rounds: 0,
         round_caps: 0,
         check_skips: 0,
+        overridden_boxes: 0,
         #[cfg(any(test, feature = "counters"))]
         overflows: 0,
     };
@@ -362,6 +364,21 @@ impl Visits {
         self.overflows
     }
 
+    /// One commit run where tight parent constraints completely overrode a
+    /// node's `BoxProps` size hint (debug builds only; 0 in release).
+    #[cfg(debug_assertions)]
+    #[inline]
+    pub const fn overridden_box(&mut self) {
+        self.overridden_boxes += 1;
+    }
+
+    /// Size hints completely overridden by tight parent constraints in debug
+    /// builds (not in [`Self::total`]; 0 in release builds).
+    #[must_use]
+    pub const fn overridden_boxes(&self) -> u64 {
+        self.overridden_boxes
+    }
+
     /// Read edges written or removed (not in [`Self::total`]).
     #[must_use]
     pub const fn edge_writes(&self) -> u64 {
@@ -426,6 +443,7 @@ impl Visits {
             rounds: self.rounds - before.rounds,
             round_caps: self.round_caps - before.round_caps,
             check_skips: self.check_skips - before.check_skips,
+            overridden_boxes: self.overridden_boxes - before.overridden_boxes,
             #[cfg(any(test, feature = "counters"))]
             overflows: self.overflows - before.overflows,
         }
@@ -453,6 +471,7 @@ impl Visits {
             rounds: self.rounds + other.rounds,
             round_caps: self.round_caps + other.round_caps,
             check_skips: self.check_skips + other.check_skips,
+            overridden_boxes: self.overridden_boxes + other.overridden_boxes,
             #[cfg(any(test, feature = "counters"))]
             overflows: self.overflows + other.overflows,
         }

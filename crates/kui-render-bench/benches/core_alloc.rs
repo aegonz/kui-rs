@@ -41,6 +41,9 @@
 //!   (`kui_core::ab::LayoutLoad::new(LayoutStep::Resize100k)`): 100,002 nodes
 //!   (4.8 MB `Entry` column past L2 cache) resizing by a device pixel a frame,
 //!   allocating nothing once warm.
+//! - `core/layout_boxed_1k`, the timing check's row of the same name
+//!   (`kui_core::ab::BoxedLoad::new()`): 1,000 leaves given `BoxProps::width(120)`
+//!   whose height ticks per frame, allocating nothing once warm.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
@@ -54,8 +57,8 @@ use std::time::Duration;
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use kui_core::ab::{
-    FocusTabsLoad, HiddenOneshotLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
-    PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad,
+    BoxedLoad, FocusTabsLoad, HiddenOneshotLoad, LayoutLoad, LayoutStep, LoopOutsideKind,
+    LoopOutsideLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
@@ -167,6 +170,27 @@ fn core_alloc(c: &mut Criterion) {
                     kui_perf_schema::format_alloc_totals_line("core/layout_resize_100k", &totals)
                 );
                 empty.insert((load, LAYOUT_100K_WARMUP + LAYOUT_100K_SAMPLE))
+            }
+        };
+        b.iter(|| {
+            *k += 1;
+            black_box(load.frame(*k))
+        });
+    });
+    let mut layout_boxed: Option<(BoxedLoad, u64)> = None;
+    group.bench_function("layout_boxed_1k", move |b| {
+        let (load, k) = match &mut layout_boxed {
+            Some(load) => load,
+            empty => {
+                let mut load = BoxedLoad::new();
+                let totals = sample(WAKE_WARMUP, |k| {
+                    black_box(load.frame(k));
+                });
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line("core/layout_boxed_1k", &totals)
+                );
+                empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
             }
         };
         b.iter(|| {

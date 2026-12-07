@@ -24,7 +24,7 @@ use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
 use crate::anim::{AnimState, AnimTable, MotionMode};
 use crate::band::{BandPlay, BandStats};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
-use crate::layout::{Constraints, ParentData, Size, snap, text_px};
+use crate::layout::{BoxProps, Constraints, ParentData, Size, snap, text_px};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeRows, NodeTable, RecordReserve,
     Unmounted,
@@ -666,14 +666,17 @@ impl BuildCx<'_> {
 
     /// The constraints of the node's last commit (`None` before its first
     /// and once unmeasured), for a build that depends on its layout (a
-    /// virtual list, F-132). Measure committing it under new ones builds it
-    /// again in the same frame, in a layout round: at most once a round
-    /// and twice a frame, in up to [`MAX_ROUNDS`](super::MAX_ROUNDS)
-    /// rounds; a Build past that waits for the next frame.
+    /// virtual list, F-132). For a boxed node, returns the stored inner
+    /// constraints it was last measured under (§3.3). Measure committing it
+    /// under new ones builds it again in the same frame, in a layout round:
+    /// at most once a round and twice a frame, in up to
+    /// [`MAX_ROUNDS`](super::MAX_ROUNDS) rounds; a Build past that waits for
+    /// the next frame.
     pub fn constraints(&mut self) -> Option<Constraints> {
-        let entry = &mut self.tree.entries[self.node.index() as usize];
+        let i = self.node.index() as usize;
+        let entry = &mut self.tree.entries[i];
         entry.reads_constraints = true;
-        entry.committed
+        self.tree.boxes.committed_inner(i, entry.committed)
     }
 
     /// Mount a node with `body` under `parent` (a root when `None`) at
@@ -792,6 +795,19 @@ impl BuildCx<'_> {
         data: ParentData,
     ) -> Result<ParentData, NodeError> {
         self.tree.set_parent_data(node, data)
+    }
+
+    /// Give `node` node-level [`BoxProps`] applied by the Measure runner around
+    /// its body's measure; a size/aspect change marks `node`'s Measure (and a
+    /// positioned `inset` change marks its parent's Measure and Place). Passing
+    /// [`BoxProps::NONE`] removes the box and recycles its slab slot. Returns
+    /// the old box props.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Stale`] when `node` is not mounted.
+    pub fn set_box_props(&mut self, node: NodeId, boxp: BoxProps) -> Result<BoxProps, NodeError> {
+        self.tree.set_box_props(node, boxp)
     }
 }
 
@@ -1267,7 +1283,7 @@ impl MeasureCx<'_> {
     pub fn text_args(&mut self, args: fmt::Arguments<'_>, style: StyleId) -> TextSize {
         let literal = args.as_str();
         if literal.is_none() {
-            let scratch = &mut self.nest.layout.scratch;
+            let scratch: &mut String = &mut self.nest.layout.scratch;
             scratch.clear();
             fmt::Write::write_fmt(scratch, args)
                 .expect("a Display implementation returned an error");
@@ -1601,6 +1617,8 @@ pub struct PaintCx<'a> {
     /// ([`Self::measured`], [`Self::text_width_px`]), so a Paint that
     /// draws no text pays nothing for it (F-335).
     pub(crate) entries: &'a [Entry],
+    /// Node-level `BoxProps` storage, for inner constraints on boxed text nodes.
+    pub(crate) boxes: &'a measure::BoxStore,
     pub(crate) scale: f32,
     /// The window's text engine, glyph slot cache and format scratch, bundled
     /// behind one pointer so non-text Paints pay nothing for it.
@@ -2560,7 +2578,8 @@ impl PaintCx<'_> {
     /// it draws no text.
     #[must_use]
     pub const fn measured(&self) -> bool {
-        self.committed().is_some()
+        let index = self.node.index() as usize;
+        index < self.entries.len() && self.entries[index].committed.is_some()
     }
 
     /// The width, in whole device pixels, the node's text was measured at
@@ -2568,18 +2587,19 @@ impl PaintCx<'_> {
     /// made, a hit. `None` for no width, or for a node not measured
     /// ([`Self::measured`]).
     ///
-    /// It is the width of the node's last commit, so it is Measure's text
-    /// width only for a node whose last Measure run measured its text: a
-    /// body that draws text it did not measure has no Paint mark when its
-    /// width changes at an unchanged size.
+    /// It is the width of the node's last commit (its inner constraints when
+    /// boxed), so it is Measure's text width only for a node whose last
+    /// Measure run measured its text: a body that draws text it did not
+    /// measure has no Paint mark when its width changes at an unchanged size.
     #[must_use]
     pub fn text_width_px(&self) -> Option<u32> {
         self.committed()
             .and_then(|c| text_px(c.max.width, self.scale))
     }
 
-    /// The committed `constraints.max.width` in logical points, or
-    /// `f32::INFINITY` when unbounded or unmeasured.
+    /// The committed `constraints.max.width` in logical points (the inner
+    /// constraints when boxed), or `f32::INFINITY` when unbounded or
+    /// unmeasured.
     ///
     /// Take a control's chrome away from it in whole device pixels, as
     /// `Padding` takes its insets, and pass the rest to
@@ -2588,18 +2608,19 @@ impl PaintCx<'_> {
     /// can fall off the grid, and [`text_px`](crate::layout::text_px) floors
     /// it a pixel short.
     #[must_use]
-    pub const fn committed_max_width(&self) -> f32 {
+    pub fn committed_max_width(&self) -> f32 {
         match self.committed() {
             Some(c) => c.max.width,
             None => f32::INFINITY,
         }
     }
 
-    /// The node's committed constraints; `None` when it is unmeasured.
-    const fn committed(&self) -> Option<Constraints> {
+    /// The node's committed inner constraints; `None` when it is unmeasured.
+    fn committed(&self) -> Option<Constraints> {
         let index = self.node.index() as usize;
         if index < self.entries.len() {
-            self.entries[index].committed
+            self.boxes
+                .committed_inner(index, self.entries[index].committed)
         } else {
             None
         }
