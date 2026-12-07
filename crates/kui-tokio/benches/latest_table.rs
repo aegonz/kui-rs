@@ -1,9 +1,12 @@
 //! The multi-reader latest table's rows for `cargo perfcheck` (MT-34, RD:1039):
 //!
-//! - `latest_table/read_1w`: lock-free read of a one-word `u64` across a
-//!   64-key table (each slot padded to a 128-byte cache line).
-//! - `latest_table/read_4w`: lock-free read of a four-word `[u64; 4]` (the
-//!   max `Words` width, matching a quote-book row) across a 64-key table.
+//! - `latest_table/read_1w`: true data-dependent single-read latency of a
+//!   one-word `u64` across a 64-key table (each slot padded to a 128-byte
+//!   Apple Silicon cache line). Each read's returned value selects the next
+//!   key, preventing out-of-order overlap from masking load-to-use latency.
+//! - `latest_table/read_4w`: true data-dependent single-read latency of a
+//!   four-word `[u64; 4]` (max `Words` width, quote-book row shape) across
+//!   a 64-key table; all four words feed the next key.
 //! - `latest_table/write_4w`: steady-state single-writer store of a four-word
 //!   `[u64; 4]` across a 64-key table.
 //!
@@ -21,8 +24,8 @@ use kui_tokio::latest_table::{LatestTable, LatestTableTx};
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
 
-/// Fixed key count (64 × 128 B = 8 KiB, fitting comfortably in L1 while
-/// cycling across distinct cache-line-isolated slots).
+/// Fixed key count (64 × 128 B = 8 KiB, cycling across 64 cache-line-isolated
+/// slots).
 const KEYS: usize = 64;
 const KEY_MASK: u64 = (KEYS as u64) - 1;
 /// Operations before each allocation sample.
@@ -45,9 +48,13 @@ impl State {
         let (table_1w, mut tx_1w) = LatestTable::<u16, u64>::new(KEYS);
         let (table_4w, mut tx_4w) = LatestTable::<u16, [u64; 4]>::new(KEYS);
         for key in 0..KEYS as u16 {
-            let v = u64::from(key) + 1;
-            tx_1w.set(key, v).expect("in range");
-            tx_4w.set(key, [v, v + 1, v + 2, v + 3]).expect("in range");
+            let next = (u64::from(key) + 1) & KEY_MASK;
+            tx_1w.set(key, next | 0x1000).expect("in range");
+            // XOR of all four words keeps `next` in the low 6 bits so every
+            // word sits on the read dependency chain.
+            tx_4w
+                .set(key, [next | 0x1000, 0x2000, 0x4000, 0x8000])
+                .expect("in range");
         }
         Self {
             table_1w,
@@ -60,29 +67,32 @@ impl State {
 
     fn read_1w(&mut self, iters: u64) -> Duration {
         let table = &self.table_1w;
-        let start = Instant::now();
+        let mut key = black_box(0_u16);
         let mut acc = 0_u64;
-        for i in 0..iters {
-            let key = (i & KEY_MASK) as u16;
-            let val = table.get(black_box(key)).expect("populated");
+        let start = Instant::now();
+        for _ in 0..iters {
+            let val = table.get(key).expect("populated");
             acc = acc.wrapping_add(val);
+            key = (val & KEY_MASK) as u16;
         }
         let elapsed = start.elapsed();
-        black_box(acc);
+        black_box((acc, key));
         elapsed
     }
 
     fn read_4w(&mut self, iters: u64) -> Duration {
         let table = &self.table_4w;
-        let start = Instant::now();
+        let mut key = black_box(0_u16);
         let mut acc = 0_u64;
-        for i in 0..iters {
-            let key = (i & KEY_MASK) as u16;
-            let words = table.get(black_box(key)).expect("populated");
-            acc = acc.wrapping_add(words[0]).wrapping_add(words[3]);
+        let start = Instant::now();
+        for _ in 0..iters {
+            let words = table.get(key).expect("populated");
+            let mix = words[0] ^ words[1] ^ words[2] ^ words[3];
+            acc = acc.wrapping_add(mix);
+            key = (mix & KEY_MASK) as u16;
         }
         let elapsed = start.elapsed();
-        black_box(acc);
+        black_box((acc, key));
         elapsed
     }
 
