@@ -18,6 +18,9 @@ pub(crate) const MAX_BANKS: usize = 16;
 /// Number of app-scoped loop slots (MT-D5 §2.8).
 pub(crate) const APP_LOOP_SLOTS: usize = 4;
 
+/// Dedicated fifth loop slot reserved for `Scope::Always` (MT-D5 §2.8).
+pub(crate) const ALWAYS_LOOP_SLOT: usize = 4;
+
 const SLOT_BITS: u32 = 3;
 const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
 const GEN_MASK: u32 = (1 << (32 - SLOT_BITS)) - 1;
@@ -31,7 +34,8 @@ pub enum Sent {
     /// Command ring was full (or a non-running feel cue was shed to preserve
     /// alert headroom).
     Full,
-    /// Loop slot limit reached (4 live app loops).
+    /// Loop slot limit reached (4 live app loops, or 1 live `Scope::Always`
+    /// loop).
     Busy,
     /// Sound's bank is not loaded.
     Unknown,
@@ -46,9 +50,13 @@ pub enum Sent {
 pub enum Scope {
     /// Parked while no window is visible; resumes in phase when exposed.
     App,
+    /// Never parked: plays while every window is hidden, until the app stops
+    /// it. At most one live at a time (MT-D5 §2.8, D12).
+    Always,
 }
 
-/// Handle identifying a live loop slot and its generation.
+/// Handle identifying a live loop slot (`0..=3` for `App`, `4` for `Always`)
+/// and its generation.
 ///
 /// A stale `LoopId` (whose slot was stopped or reused) stops nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,6 +71,11 @@ impl LoopId {
     #[inline]
     pub(crate) const fn slot(self) -> usize {
         (self.0 & SLOT_MASK) as usize
+    }
+
+    #[inline]
+    pub(crate) const fn is_always(self) -> bool {
+        self.slot() == ALWAYS_LOOP_SLOT
     }
 
     #[inline]
@@ -168,6 +181,11 @@ pub struct AudioStats {
     pub stall_restarts: u64,
     pub cold_start_ns_max: u64,
     pub last_start_ns: u64,
+    /// `Scope::Always` starts refused with `Sent::Busy` because one is live.
+    pub always_refused: u64,
+    /// `Scope::Always` starts dropped at the IO thread due to bank mismatch
+    /// (freeing the slot so the output can idle and a retry answers `Ok`).
+    pub always_dropped: u64,
 }
 
 /// Relaxed atomic counters backing [`AudioStats`].
@@ -194,6 +212,8 @@ pub(crate) struct StatsAtomics {
     pub(crate) stall_restarts: AtomicU64,
     pub(crate) cold_start_ns_max: AtomicU64,
     pub(crate) last_start_ns: AtomicU64,
+    pub(crate) always_refused: AtomicU64,
+    pub(crate) always_dropped: AtomicU64,
 }
 
 impl StatsAtomics {
@@ -221,6 +241,8 @@ impl StatsAtomics {
             stall_restarts: AtomicU64::new(0),
             cold_start_ns_max: AtomicU64::new(0),
             last_start_ns: AtomicU64::new(0),
+            always_refused: AtomicU64::new(0),
+            always_dropped: AtomicU64::new(0),
         }
     }
 
@@ -254,6 +276,8 @@ impl StatsAtomics {
             stall_restarts: self.stall_restarts.load(Ordering::Relaxed),
             cold_start_ns_max: self.cold_start_ns_max.load(Ordering::Relaxed),
             last_start_ns: self.last_start_ns.load(Ordering::Relaxed),
+            always_refused: self.always_refused.load(Ordering::Relaxed),
+            always_dropped: self.always_dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -339,6 +363,9 @@ pub(crate) struct Protocol {
     pub(crate) resume_at_ns: AtomicU64,
     /// Packed `(generation << 1) | live_bit` for the 4 app-scoped loops.
     pub(crate) app_loops: [AtomicU32; APP_LOOP_SLOTS],
+    /// Packed `(generation << 1) | live_bit` for the 5th `Scope::Always` loop
+    /// slot (MT-D5 §2.8).
+    pub(crate) always_loop: AtomicU32,
     #[cfg(all(loom, loom_mutant = "audio_loops_separate_count"))]
     pub(crate) buggy_loop_count: AtomicU32,
     pub(crate) hold_warm: CachePadded<AtomicBool>,
@@ -366,6 +393,7 @@ impl Protocol {
             slot_allocated: AtomicU64::new(0),
             resume_at_ns: AtomicU64::new(0),
             app_loops: std::array::from_fn(|_| AtomicU32::new(0)),
+            always_loop: AtomicU32::new(0),
             #[cfg(all(loom, loom_mutant = "audio_loops_separate_count"))]
             buggy_loop_count: AtomicU32::new(0),
             hold_warm: CachePadded::new(AtomicBool::new(false)),
@@ -441,11 +469,24 @@ impl Protocol {
         }
     }
 
-    /// Whether the loop slot named by `id` is still live at `id`'s generation.
+    /// Whether the dedicated `Scope::Always` loop slot is currently live
+    /// (`always_live`, MT-D5 §2.4, §2.8).
+    #[inline]
+    pub(crate) fn is_always_live(&self) -> bool {
+        (self.always_loop.load(Ordering::Acquire) & 1) != 0
+    }
+
+    /// Whether the loop slot named by `id` (App `0..=3` or Always `4`) is still
+    /// live at `id`'s generation.
     #[inline]
     pub(crate) fn is_loop_live(&self, id: LoopId) -> bool {
-        let Some(slot) = self.app_loops.get(id.slot()) else {
-            return false;
+        let slot = if id.is_always() {
+            &self.always_loop
+        } else {
+            let Some(slot) = self.app_loops.get(id.slot()) else {
+                return false;
+            };
+            slot
         };
         let val = slot.load(Ordering::Acquire);
         (val & 1) != 0 && (val >> 1) == id.generation()
@@ -456,14 +497,17 @@ impl Protocol {
         self.visible_mask.0.load(Ordering::Acquire) != 0 && self.any_app_loop_live()
     }
 
-    /// The start check (MT-D5 §2.4): ring non-empty, visible app loops, or
-    /// `hold_warm`.
+    /// The start check (MT-D5 §2.4): ring non-empty, visible app loops,
+    /// `always_live`, or `hold_warm`.
     #[inline]
     pub(crate) fn wanted(&self) -> bool {
         if cfg!(all(loom, loom_mutant = "audio_wanted_ring_only")) {
             return self.ring.has_published();
         }
-        self.ring.has_published() || self.loops_wanted() || self.hold_warm.0.load(Ordering::Acquire)
+        self.ring.has_published()
+            || self.loops_wanted()
+            || self.is_always_live()
+            || self.hold_warm.0.load(Ordering::Acquire)
     }
 
     /// Whether idle stop may begin while `Running` (no active IO voices, empty
@@ -532,15 +576,88 @@ impl Protocol {
         None
     }
 
-    /// Releases a claimed loop slot from `(gen, live)` to `(gen + 1, clear)`.
-    #[inline]
-    pub(crate) fn release_app_loop_slot(&self, id: LoopId) {
-        let Some(slot) = self.app_loops.get(id.slot()) else {
-            return;
+    /// Claims the dedicated 5th `Scope::Always` loop slot with one CAS from
+    /// `(g, clear)` to `(g, live)` (MT-D5 §2.8).
+    pub(crate) fn claim_always_loop_slot(&self) -> Option<LoopId> {
+        let mut cur = self.always_loop.load(Ordering::Acquire);
+        while (cur & 1) == 0 {
+            let next = cur | 1;
+            match self.always_loop.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(LoopId::new(ALWAYS_LOOP_SLOT as u8, cur >> 1)),
+                Err(actual) => cur = actual,
+            }
+        }
+        None
+    }
+
+    /// Claims the `Scope::Always` slot and executes the `SeqCst` fence required
+    /// before bank scan and ring push so any control start check whose fence
+    /// follows the claim sees `always_live == true` even while the push is
+    /// unpublished (MT-D5 §2.4, §5 AU-3 test 7).
+    pub(crate) fn claim_and_fence_always_loop(&self) -> Result<LoopId, Sent> {
+        let Some(id) = self.claim_always_loop_slot() else {
+            self.stats.always_refused.fetch_add(1, Ordering::Relaxed);
+            return Err(Sent::Busy);
         };
+        fence(Ordering::SeqCst);
+        Ok(id)
+    }
+
+    /// Pushes a claimed `Scope::Always` loop command into the ring, releasing
+    /// the claim via CAS if the ring is `Full` or state became `Closed`. Does
+    /// not unpark when state reads `Running` or `NoOutput` (MT-D5 §2.4, §2.8).
+    pub(crate) fn push_always_loop_claimed(
+        &self,
+        id: LoopId,
+        bank_addr: u64,
+        clip_slot: u16,
+        bank_index: u8,
+    ) -> Result<LoopId, Sent> {
+        let cmd = Command::start_loop(bank_addr, clip_slot, bank_index, id.to_raw());
+        if self.ring.push(cmd).is_err() {
+            self.release_loop_slot(id);
+            self.stats.full.fetch_add(1, Ordering::Relaxed);
+            return Err(Sent::Full);
+        }
+        if !cfg!(all(loom, loom_mutant = "audio_producer_no_fence")) {
+            fence(Ordering::SeqCst);
+        }
+        let post = self.load_state();
+        if post == RunState::Closed {
+            self.release_loop_slot(id);
+            return Err(Sent::NoOutput);
+        }
+        if !matches!(post, RunState::Running | RunState::NoOutput) {
+            self.unpark_control();
+        }
+        self.stats.queued.fetch_add(1, Ordering::Relaxed);
+        Ok(id)
+    }
+
+    /// Releases a claimed loop slot (`App` `0..=3` or `Always` `4`) from
+    /// `(gen, live)` to `(gen + 1, clear)` with one CAS (MT-D5 §2.8).
+    #[inline]
+    pub(crate) fn release_loop_slot(&self, id: LoopId) {
         let generation = id.generation();
         let expected = (generation << 1) | 1;
         let next = (generation.wrapping_add(1) & GEN_MASK) << 1;
+        if id.is_always() {
+            let _ = self.always_loop.compare_exchange(
+                expected,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            return;
+        }
+        let Some(slot) = self.app_loops.get(id.slot()) else {
+            return;
+        };
         let res = slot.compare_exchange(expected, next, Ordering::AcqRel, Ordering::Relaxed);
         #[cfg(all(loom, loom_mutant = "audio_loops_separate_count"))]
         if res.is_ok() {
@@ -548,6 +665,12 @@ impl Protocol {
         }
         #[cfg(not(all(loom, loom_mutant = "audio_loops_separate_count")))]
         let _ = res;
+    }
+
+    /// Releases a claimed app loop slot (alias kept for existing tests/loom).
+    #[inline]
+    pub(crate) fn release_app_loop_slot(&self, id: LoopId) {
+        self.release_loop_slot(id);
     }
 
     /// Producer path for `start_loop(..., Scope::App)` once the initial state
@@ -609,6 +732,25 @@ impl Protocol {
         }
         #[cfg(all(loom, loom_mutant = "audio_loops_separate_count"))]
         self.buggy_loop_count.store(0, Ordering::Release);
+    }
+
+    /// Stops the live `Scope::Always` loop (if any) without needing its id,
+    /// bumping its generation and clearing its live bit in one CAS (MT-D5 §2.8).
+    pub(crate) fn stop_all_always_loops(&self) {
+        let mut cur = self.always_loop.load(Ordering::Acquire);
+        while (cur & 1) != 0 {
+            let generation = cur >> 1;
+            let next = (generation.wrapping_add(1) & GEN_MASK) << 1;
+            match self.always_loop.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Allocates one of 64 window visibility bits.

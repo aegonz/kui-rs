@@ -82,6 +82,11 @@ enum VoiceKind {
         origin_ns: u64,
         parked: bool,
     },
+    /// Never-parked `Scope::Always` loop residing in its reserved voice slot
+    /// outside the shared 32-voice pool (MT-D5 §2.8).
+    AlwaysLoop {
+        id: LoopId,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -124,9 +129,11 @@ struct FadeTail {
     remaining: u16,
 }
 
-/// Platform-free audio IO core (voices, fade tails, placement and mixer).
+/// Platform-free audio IO core (32 shared voices, 1 reserved `Scope::Always`
+/// voice, 4 fade tails, placement and mixer).
 pub(crate) struct AudioCore {
     voices: [Option<Voice>; MAX_VOICES],
+    always_voice: Option<Voice>,
     tails: [Option<FadeTail>; MAX_TAILS],
     next_birth: u64,
     sample_rate: u32,
@@ -146,6 +153,7 @@ impl AudioCore {
     pub(crate) fn new(sample_rate: u32) -> Self {
         Self {
             voices: [None; MAX_VOICES],
+            always_voice: None,
             tails: [None; MAX_TAILS],
             next_birth: 1,
             sample_rate: sample_rate.max(1),
@@ -200,9 +208,9 @@ impl AudioCore {
         let feel_gain = effective_gain(proto, Source::Feel);
         let app_gain = effective_gain(proto, Source::App);
 
-        // Sync stopped or parked app loops before deciding whether the IO
-        // thread still has live work for the `Stopping` handshake.
-        self.sync_app_loops(shared, visible_now, app_gain);
+        // Sync stopped loops (both App and Always) and parked app loops before
+        // deciding whether the IO thread still has live work for `Stopping`.
+        self.sync_loops(shared, visible_now, app_gain);
 
         let has_work = self.has_live_or_pending_voice(visible_now);
         let action = proto.io_enter_callback(has_work);
@@ -308,6 +316,9 @@ impl AudioCore {
         for voice in self.voices.iter().flatten() {
             min_gen = Some(min_gen.map_or(voice.table_gen, |m| m.min(voice.table_gen)));
         }
+        if let Some(voice) = self.always_voice.as_ref() {
+            min_gen = Some(min_gen.map_or(voice.table_gen, |m| m.min(voice.table_gen)));
+        }
         for tail in self.tails.iter().flatten() {
             min_gen = Some(min_gen.map_or(tail.table_gen, |m| m.min(tail.table_gen)));
         }
@@ -334,7 +345,11 @@ impl AudioCore {
             }
         }
 
-        for slot in &mut self.voices {
+        for slot in self
+            .voices
+            .iter_mut()
+            .chain(core::iter::once(&mut self.always_voice))
+        {
             let Some(voice) = slot.as_mut() else {
                 continue;
             };
@@ -348,9 +363,17 @@ impl AudioCore {
                 // releases the old table generation, counting hard_cuts if active.
                 let was_audible = matches!(voice.state, VoiceState::Playing { .. })
                     && !matches!(voice.kind, VoiceKind::AppLoop { parked: true, .. });
+                let dropped_always_id = match voice.kind {
+                    VoiceKind::AlwaysLoop { id } => Some(id),
+                    _ => None,
+                };
                 *slot = None;
                 if was_audible {
                     stats.hard_cuts.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(id) = dropped_always_id {
+                    shared.protocol.release_loop_slot(id);
+                    stats.always_dropped.fetch_add(1, Ordering::Relaxed);
                 }
                 continue;
             };
@@ -363,7 +386,7 @@ impl AudioCore {
                 let scaled = ((*pos as u128).saturating_mul(u128::from(new_rate))
                     / u128::from(old_rate)) as usize;
                 match voice.kind {
-                    VoiceKind::AppLoop { .. } => {
+                    VoiceKind::AppLoop { .. } | VoiceKind::AlwaysLoop { .. } => {
                         *pos = if clip_len > 0 { scaled % clip_len } else { 0 };
                     }
                     VoiceKind::OneShot => {
@@ -379,8 +402,8 @@ impl AudioCore {
         }
     }
 
-    fn sync_app_loops(&mut self, shared: &Shared, visible_now: bool, app_gain: f32) {
-        let mut to_tail = [None; MAX_APP_LOOP_VOICES];
+    fn sync_loops(&mut self, shared: &Shared, visible_now: bool, app_gain: f32) {
+        let mut to_tail = [None; MAX_APP_LOOP_VOICES + 1];
         let mut tail_count = 0usize;
 
         for slot in &mut self.voices {
@@ -403,23 +426,37 @@ impl AudioCore {
             }
         }
 
+        // The reserved `Scope::Always` voice never parks on `!visible_now`; it
+        // only moves to a 64-sample fade tail when its slot generation is no
+        // longer live (freeing `always_voice` before this callback drains).
+        if let Some(voice) = self.always_voice
+            && let VoiceKind::AlwaysLoop { id } = voice.kind
+            && !shared.protocol.is_loop_live(id)
+        {
+            self.always_voice = None;
+            if let Some(dst) = to_tail.get_mut(tail_count) {
+                *dst = Some(voice);
+                tail_count += 1;
+            }
+        }
+
         for victim in to_tail.iter().take(tail_count).flatten() {
             self.start_fade_tail(shared, *victim, app_gain);
         }
     }
 
     fn has_live_or_pending_voice(&self, visible_now: bool) -> bool {
-        if self.tails.iter().any(Option::is_some) {
+        if self.always_voice.is_some() || self.tails.iter().any(Option::is_some) {
             return true;
         }
         self.voices.iter().flatten().any(|v| match v.kind {
-            VoiceKind::OneShot => true,
+            VoiceKind::OneShot | VoiceKind::AlwaysLoop { .. } => true,
             VoiceKind::AppLoop { .. } => visible_now,
         })
     }
 
     fn count_live_or_pending_voices(&self, visible_now: bool) -> u32 {
-        let mut count = 0u32;
+        let mut count = u32::from(self.always_voice.is_some());
         for tail in &self.tails {
             if tail.is_some() {
                 count += 1;
@@ -427,7 +464,7 @@ impl AudioCore {
         }
         for voice in self.voices.iter().flatten() {
             match voice.kind {
-                VoiceKind::OneShot => count += 1,
+                VoiceKind::OneShot | VoiceKind::AlwaysLoop { .. } => count += 1,
                 VoiceKind::AppLoop { .. } if visible_now => count += 1,
                 VoiceKind::AppLoop { .. } => {}
             }
@@ -535,6 +572,7 @@ impl AudioCore {
                 buf_hw_ns,
                 audible_ns,
                 visible_now,
+                app_gain,
             ),
             CmdKind::Play => self.place_play_command(
                 shared,
@@ -563,6 +601,7 @@ impl AudioCore {
         buf_hw_ns: u64,
         audible_ns: u64,
         visible_now: bool,
+        app_gain: f32,
     ) {
         let stats = &shared.protocol.stats;
         let loop_id = LoopId::from_raw(cmd.loop_id);
@@ -574,17 +613,21 @@ impl AudioCore {
             lookup_in_table(io_table_ptr, cmd.bank_index, cmd.bank_addr, cmd.slot)
         else {
             stats.unknown_at_io.fetch_add(1, Ordering::Relaxed);
+            if loop_id.is_always() {
+                shared.protocol.release_loop_slot(loop_id);
+                stats.always_dropped.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         };
         let bank_ref = pcm_bank.bank;
-        let Some(slot_idx) = self.alloc_loop_slot() else {
-            stats.refused_voice.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
         let birth = self.next_birth;
         self.next_birth = self.next_birth.wrapping_add(1);
-        if let Some(dst) = self.voices.get_mut(slot_idx) {
-            *dst = Some(Voice {
+
+        if loop_id.is_always() {
+            if let Some(prev) = self.always_voice.take() {
+                self.start_fade_tail(shared, prev, app_gain);
+            }
+            self.always_voice = Some(Voice {
                 table_ptr: io_table_ptr,
                 table_gen: io_table_gen,
                 bank_addr: cmd.bank_addr,
@@ -592,17 +635,39 @@ impl AudioCore {
                 clip_slot: cmd.slot,
                 source: Source::App,
                 birth,
-                kind: VoiceKind::AppLoop {
-                    id: loop_id,
-                    origin_ns: audible_ns,
-                    parked: !visible_now,
-                },
+                kind: VoiceKind::AlwaysLoop { id: loop_id },
                 state: VoiceState::Playing {
                     pos: 0,
                     fade_in_rem: 0,
                     start_offset: 0,
                 },
             });
+        } else {
+            let Some(slot_idx) = self.alloc_loop_slot() else {
+                stats.refused_voice.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if let Some(dst) = self.voices.get_mut(slot_idx) {
+                *dst = Some(Voice {
+                    table_ptr: io_table_ptr,
+                    table_gen: io_table_gen,
+                    bank_addr: cmd.bank_addr,
+                    bank_index: cmd.bank_index,
+                    clip_slot: cmd.slot,
+                    source: Source::App,
+                    birth,
+                    kind: VoiceKind::AppLoop {
+                        id: loop_id,
+                        origin_ns: audible_ns,
+                        parked: !visible_now,
+                    },
+                    state: VoiceState::Playing {
+                        pos: 0,
+                        fade_in_rem: 0,
+                        start_offset: 0,
+                    },
+                });
+            }
         }
         shared.trace.record(
             bank_ref,
@@ -776,7 +841,7 @@ impl AudioCore {
                             oldest_alert = Some((i, v.birth));
                         }
                     }
-                    (VoiceKind::AppLoop { .. }, _) => {}
+                    (VoiceKind::AppLoop { .. } | VoiceKind::AlwaysLoop { .. }, _) => {}
                 },
             }
         }
@@ -823,7 +888,10 @@ impl AudioCore {
         let VoiceState::Playing { pos, .. } = victim.state else {
             return;
         };
-        let is_loop = matches!(victim.kind, VoiceKind::AppLoop { .. });
+        let is_loop = matches!(
+            victim.kind,
+            VoiceKind::AppLoop { .. } | VoiceKind::AlwaysLoop { .. }
+        );
         if let VoiceKind::AppLoop { parked: true, .. } = victim.kind {
             return;
         }
@@ -937,6 +1005,7 @@ impl AudioCore {
                         }
                     }
                 }
+                VoiceKind::AlwaysLoop { .. } => {}
             }
         }
     }
@@ -964,7 +1033,11 @@ impl AudioCore {
     ) -> bool {
         let mut mixed_any = false;
 
-        for slot in &mut self.voices {
+        for slot in self
+            .voices
+            .iter_mut()
+            .chain(core::iter::once(&mut self.always_voice))
+        {
             let Some(voice) = slot.as_mut() else {
                 continue;
             };
@@ -999,7 +1072,10 @@ impl AudioCore {
                 Source::Feel => feel_gain,
                 Source::App => app_gain,
             };
-            let is_loop = matches!(voice.kind, VoiceKind::AppLoop { .. });
+            let is_loop = matches!(
+                voice.kind,
+                VoiceKind::AppLoop { .. } | VoiceKind::AlwaysLoop { .. }
+            );
             let mut dst_pos = *start_offset;
             *start_offset = 0;
 

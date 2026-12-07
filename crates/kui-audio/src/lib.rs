@@ -9,7 +9,8 @@
 //!   command ring.
 //! - `Audio::open` selects macOS AUHAL (`DefaultOutput`) on macOS and the
 //!   `NoOutput` stub elsewhere (or under `--features force-stub`).
-//! - `Scope::Always` lands in AU-3; frame-clock staging lands in AU-2.
+//! - Includes `Scope::Always` (never-parked 5th loop slot, reserved voice,
+//!   `always_live`, and `SleepingIsAllowed(0)`); frame-clock staging lands in AU-2.
 
 #![deny(unsafe_code)]
 
@@ -469,37 +470,59 @@ impl SoundTx {
 
     /// Starts a looping sound under `scope`.
     ///
-    /// Returns `Err(Sent::Busy)` when four app loops are live, `Err(Sent::Full)`
-    /// when the ring is full (nothing is claimed), `Err(Sent::Unknown)` for an
-    /// unloaded bank, or `Err(Sent::NoOutput)` when closed / without output.
+    /// - `Scope::App`: fails with `Err(Sent::Busy)` when four app loops are
+    ///   live, or `Err(Sent::NoOutput)` in `NoOutput`/`Closed`.
+    /// - `Scope::Always`: fails with `Err(Sent::Busy)` (counted
+    ///   `always_refused`) while one is live; allowed during `NoOutput` (claims
+    ///   and pushes without waking so it sounds once a device returns) and
+    ///   refused with `Err(Sent::NoOutput)` only when `Closed`.
+    /// - `Err(Sent::Full)` means only that the ring was full (nothing claimed).
     pub fn start_loop(&self, sound: Sound, scope: Scope) -> Result<LoopId, Sent> {
         let proto = &self.shared.protocol;
         let st = proto.load_state();
-        if matches!(st, RunState::NoOutput | RunState::Closed) {
-            proto.stats.no_output.fetch_add(1, Ordering::Relaxed);
-            return Err(Sent::NoOutput);
-        }
-        let Some(bank_index) = proto.find_bank_index(sound.bank()) else {
-            proto.stats.unknown.fetch_add(1, Ordering::Relaxed);
-            return Err(Sent::Unknown);
-        };
-        let bank_addr = ::core::ptr::from_ref(sound.bank()) as usize as u64;
         match scope {
-            Scope::App => proto.start_app_loop_with_state(st, bank_addr, sound.slot(), bank_index),
+            Scope::App => {
+                if matches!(st, RunState::NoOutput | RunState::Closed) {
+                    proto.stats.no_output.fetch_add(1, Ordering::Relaxed);
+                    return Err(Sent::NoOutput);
+                }
+                let Some(bank_index) = proto.find_bank_index(sound.bank()) else {
+                    proto.stats.unknown.fetch_add(1, Ordering::Relaxed);
+                    return Err(Sent::Unknown);
+                };
+                let bank_addr = ::core::ptr::from_ref(sound.bank()) as usize as u64;
+                proto.start_app_loop_with_state(st, bank_addr, sound.slot(), bank_index)
+            }
+            Scope::Always => {
+                if st == RunState::Closed {
+                    proto.stats.no_output.fetch_add(1, Ordering::Relaxed);
+                    return Err(Sent::NoOutput);
+                }
+                let id = proto.claim_and_fence_always_loop()?;
+                let Some(bank_index) = proto.find_bank_index(sound.bank()) else {
+                    proto.release_loop_slot(id);
+                    proto.stats.unknown.fetch_add(1, Ordering::Relaxed);
+                    return Err(Sent::Unknown);
+                };
+                let bank_addr = ::core::ptr::from_ref(sound.bank()) as usize as u64;
+                proto.push_always_loop_claimed(id, bank_addr, sound.slot(), bank_index)
+            }
         }
     }
 
-    /// Stops the loop identified by `id`. Infallible; a stale id stops nothing.
+    /// Stops the loop identified by `id` (`Scope::App` or `Scope::Always`).
+    /// Infallible; a stale id stops nothing.
     #[inline]
     pub fn stop_loop(&self, id: LoopId) {
-        self.shared.protocol.release_app_loop_slot(id);
+        self.shared.protocol.release_loop_slot(id);
     }
 
-    /// Stops every live loop of `scope`. Infallible.
+    /// Stops every live loop of `scope`. Infallible; a no-op after `Audio` drop.
     #[inline]
     pub fn stop_loops(&self, scope: Scope) {
         match scope {
             Scope::App => self.shared.protocol.stop_all_app_loops(),
+            Scope::Always => self.shared.protocol.stop_all_always_loops(),
         }
     }
 
@@ -1127,7 +1150,10 @@ fn handle_running_state(
         );
     } else {
         idle.idle_since = None;
-        if proto.hold_warm.0.load(Ordering::Acquire) || proto.loops_wanted() {
+        if proto.hold_warm.0.load(Ordering::Acquire)
+            || proto.loops_wanted()
+            || proto.is_always_live()
+        {
             idle.min_idle_start_ns = now_ns;
         }
         park_control(
