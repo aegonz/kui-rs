@@ -62,7 +62,7 @@ impl Tiles for Desk {
 struct Screen(Dashboard<Desk>);
 
 impl Component for Screen {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
         ui.add(self.0);
     }
 }
@@ -82,8 +82,8 @@ struct Switcher {
 }
 
 impl Component for Switcher {
-    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let state = *rd.local(&rd.state(self.which).at);
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let state = *ui.read(&ui.state(self.which).at);
         ui.add(Dashboard {
             state,
             page: self.page,
@@ -98,8 +98,8 @@ impl Component for Switcher {
 struct Probe(Dashboard<Desk>, Look);
 
 impl Body for Probe {
-    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        Ui::new(cx.kids(), self.1).add(self.0);
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        Ui::with_reader(cx.kids(), rd, self.1).add(self.0);
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {

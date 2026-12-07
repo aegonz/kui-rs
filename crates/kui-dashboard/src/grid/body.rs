@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 
 use kui_core::layout::{Constraints, Size};
 use kui_core::phase::{Body, BuildCx, MeasureCx, PlaceCx, Rd, StateId, lane};
-use kui_widgets::{Ui, WidgetProps};
+use kui_widgets::{Lay, Ui, WidgetProps};
 
 use super::{DashGrid, Geometry};
 use crate::frame::TileFrame;
@@ -55,14 +55,17 @@ impl<A: Tiles> Body for GridBody<A> {
         let members = rd.local(&rd.state(grid.state).members);
         self.order.clear();
         self.order.extend(members.iter().map(|member| member.slot));
-        let mut ui = Ui::new(cx.kids(), grid.look);
+        let mut ui = Ui::with_reader(cx.kids(), rd, grid.look);
         for member in members {
-            ui.key(member.id.get()).add(TileFrame {
-                tiles: grid.tiles,
-                id: member.id,
-                kind: member.kind,
-                scroll: member.scroll,
-            });
+            ui.add(
+                TileFrame {
+                    tiles: grid.tiles,
+                    id: member.id,
+                    kind: member.kind,
+                    scroll: member.scroll,
+                }
+                .key(member.id.get()),
+            );
         }
     }
 

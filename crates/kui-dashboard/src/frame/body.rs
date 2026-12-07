@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use kui_core::layout::{Constraints, Size};
 use kui_core::phase::{Body, BuildCx, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, lane};
 use kui_records::{RowIndex, RowKind, RowLocal};
-use kui_widgets::{Finish, Part, PartDraw, Scroll, State, Ui, WidgetProps, paint_part};
+use kui_widgets::{Finish, Lay, Part, PartDraw, State, Ui, WidgetProps, paint_part};
 
 use super::overflow::content_constraints;
 use super::{
@@ -93,7 +93,7 @@ impl<A: Tiles> Body for TileFrameBody<A> {
             self.built = Some(want);
         }
         let frame = rd.widget::<TileFrame<A>>();
-        let mut ui = Ui::new(cx.kids(), frame.look);
+        let mut ui = Ui::with_reader(cx.kids(), rd, frame.look);
         self.named = Named::default();
         let (Some(tier), Some(sizing)) = (self.built, frame.tiles.sizing(frame.kind)) else {
             return;
@@ -104,10 +104,13 @@ impl<A: Tiles> Body for TileFrameBody<A> {
             tier,
         };
         if sizing.header() > 0.0 {
-            ui.key(GRIP_KEY).add(Grip {
-                tiles: frame.tiles,
-                at,
-            });
+            ui.add(
+                Grip {
+                    tiles: frame.tiles,
+                    at,
+                }
+                .key(GRIP_KEY),
+            );
             self.named.grip = true;
         }
         let content = TileContent {
@@ -116,19 +119,23 @@ impl<A: Tiles> Body for TileFrameBody<A> {
         };
         match (sizing.overflow(), frame.scroll) {
             (Overflow::Scroll(axes), Some(state)) => {
-                let scroll = Scroll::new(state).axes(axes).scrollbar(true);
-                ui.key(CONTENT_KEY).scroll(scroll, |ui| {
-                    ui.add(content);
-                });
+                ui.build()
+                    .scroll(state)
+                    .axes(axes)
+                    .scrollbar(true)
+                    .key(CONTENT_KEY)
+                    .show(|ui| {
+                        ui.add(content);
+                    });
             }
             _ => {
-                ui.key(CONTENT_KEY).add(content);
+                ui.add(content.key(CONTENT_KEY));
             }
         }
         self.named.content = true;
         for (i, edge) in Edge::ALL.into_iter().enumerate() {
             if sizing.handles().contains(edge.handle()) {
-                ui.key(HANDLE_KEY + i as u64).add(Handle(edge));
+                ui.add(Handle(edge).key(HANDLE_KEY + i as u64));
                 self.named.handles[i] = true;
             }
         }

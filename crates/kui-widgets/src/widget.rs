@@ -7,7 +7,7 @@ use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{BUILD, Body, BuildCx, Lease, MeasureCx, Rd, lane};
 
 use crate::look::{Look, Mute, WidgetProps};
-use crate::{Surface, Themes, Ui};
+use crate::{Elevation, Themes, Ui};
 
 /// A node the builder names, with this value its props.
 ///
@@ -254,7 +254,7 @@ impl<C: Component> Body for Root<C> {
 /// A window's root on its installed theme: the deck, the window's ground,
 /// under `C`'s view (`kui::App` makes one; an app does not).
 ///
-/// Its Build names one deck [`Surface`] first, which draws the scheme's
+/// Its Build names one deck [`crate::Surface`] first, which draws the scheme's
 /// [`Token::Bg`](crate::Token::Bg) through the palette, then runs `C`'s
 /// view beside it. The deck alone is committed tight to the window, so it
 /// covers every pixel; the view's top nodes are laid out as under a
@@ -303,7 +303,7 @@ impl<C: Component> AppRoot<C> {
 impl<C: Component> Body for AppRoot<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let mut ui = Ui::with_reader(cx.kids(), rd, self.look);
-        ui.surface(Surface::deck(), |_| {});
+        ui.build().surface(Elevation::Deck).show(|_| {});
         self.component.view(rd, &mut ui);
     }
 
@@ -330,8 +330,6 @@ impl<C: Component> Body for AppRoot<C> {
 
 #[cfg(test)]
 mod tests {
-    use kui_core::phase::{Rd, lane};
-
     use super::{AppRoot, Component, Root};
     use crate::Ui;
     use crate::look::{Look, Mute};
@@ -340,7 +338,7 @@ mod tests {
     struct Blank;
 
     impl Component for Blank {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+        fn view_ui(&self, _ui: &mut Ui<'_>) {}
     }
 
     /// `AppRoot` binds its look as `Root::with_look` does (F-407): the
