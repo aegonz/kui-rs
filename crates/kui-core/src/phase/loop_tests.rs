@@ -1026,16 +1026,17 @@ fn unmounting_a_subtree_with_loops_clears_every_slot_it_frees() {
         assert!(!phases.tree.anim.loops.owns_any_at(slot), "slot {slot}");
     }
 
-    let mut lease = phases.lease();
-    let mut taken: Vec<u32> = (0..freed.len())
-        .map(|_| {
-            lease
-                .mount(Some(outer), At::End, leaf_spec(false), LoopLeaf::new())
-                .unwrap()
-                .index()
-        })
-        .collect();
-    drop(lease);
+    let mut taken: Vec<u32> = {
+        let mut lease = phases.lease();
+        (0..freed.len())
+            .map(|_| {
+                lease
+                    .mount(Some(outer), At::End, leaf_spec(false), LoopLeaf::new())
+                    .unwrap()
+                    .index()
+            })
+            .collect()
+    };
     taken.sort_unstable();
     let mut freed = freed;
     freed.sort_unstable();

@@ -35,8 +35,8 @@
 //!   `core/loop_toggle` and `core/loop_move_all`, the timing check's rows of
 //!   those names (`kui_core::ab::LoopOutsideLoad`, F-631): 128 loops beside
 //!   a scrolled port or a moved group, the last of them cancelled and
-//!   registered again by turns, or all of them under a moved group. A loop's count upkeep writes within the reserve, so
-//!   each allocates nothing.
+//!   registered again by turns, or all of them under a moved group. A
+//!   loop's counts are sized at its node's mount, so each allocates nothing.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
