@@ -1474,6 +1474,256 @@ impl FocusLoad {
     }
 }
 
+crate::state! {
+    /// [`FocusTabsLoad`]'s active tab page index (`0..FocusTabsLoad::PAGES`).
+    struct FocusTabsState {
+        active: Local<usize>,
+    }
+}
+
+/// [`FocusTabsLoad`]'s root: a header field, [`FocusTabsLoad::PAGES`] tab
+/// pages (each holding [`FocusTabsLoad::PER_PAGE`] focusable tiles), and a
+/// footer field. Only the header, the active page, and the footer are
+/// measured; the other pages stay hidden by skipped Measure.
+struct TabDeck {
+    st: Option<StateId<FocusTabsState>>,
+}
+
+impl Body for TabDeck {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let active = self.st.map_or(0, |st| *rd.local(&rd.state(st).active));
+        let tile = Constraints::loose(Size::new(PITCH, PITCH));
+        let page = Constraints::loose(Size::new(
+            FocusTabsLoad::COLUMNS as f32 * PITCH,
+            FocusTabsLoad::PAGE_ROWS as f32 * PITCH,
+        ));
+        let mut child = cx.first_child();
+        let mut index = 0usize;
+        while let Some(at) = child {
+            if index == 0 || index == FocusTabsLoad::PAGES + 1 {
+                cx.measure(at, tile);
+            } else if index == active + 1 {
+                cx.measure(at, page);
+            }
+            child = cx.next_sibling(at);
+            index += 1;
+        }
+        cx.constraints().max
+    }
+
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let active = self.st.map_or(0, |st| *rd.local(&rd.state(st).active));
+        let mut child = cx.first_child();
+        let mut index = 0usize;
+        while let Some(at) = child {
+            if index == 0 {
+                cx.place(at, 0.0, 0.0);
+            } else if index == active + 1 {
+                cx.place(at, 0.0, PITCH);
+            } else if index == FocusTabsLoad::PAGES + 1 {
+                cx.place(at, 0.0, FocusTabsLoad::FOOTER_Y);
+            }
+            child = cx.next_sibling(at);
+            index += 1;
+        }
+    }
+}
+
+/// `core/focus_tabs_1k`'s window and frame (F-626).
+///
+/// Four tab pages of 250 focusable tiles each (1,000 page fields total)
+/// between an always-shown header field and footer field. Only one middle
+/// page (`1` or `2`) is measured at a time, leaving three pages (750 fields)
+/// hidden around it. Each 4-frame cycle:
+/// - `k % 4 == 0`: clicks the header and presses Tab forward across the
+///   leading hidden page(s) into the active page's first field
+///   (`tab_past_hidden(false)`).
+/// - `k % 4 == 1`: clicks the footer and presses Shift-Tab backward across
+///   the trailing hidden page(s) into the active page's last field
+///   (`tab_past_hidden(true)`).
+/// - `k % 4 == 2`: presses Tab forward from the active page's last field
+///   across the trailing hidden page(s) to the footer
+///   (`tab_past_hidden(false)`).
+/// - `k % 4 == 3`: clicks the active page's first field, then switches the
+///   active tab (`1 <-> 2`), hiding the focused page and showing the other
+///   so `frame` unmeasures the hidden subtree and `rehover` runs
+///   `check_hidden` focus fallback.
+pub struct FocusTabsLoad {
+    phases: Phases,
+    pending: Pending,
+    delta: FrameDelta,
+    st: StateId<FocusTabsState>,
+    active: usize,
+    /// The one clock sample every dispatch takes.
+    now: Instant,
+}
+
+impl FocusTabsLoad {
+    /// Tab pages in the deck.
+    const PAGES: usize = 4;
+    /// Focusable fields per page (`4 * 250 = 1,000`).
+    const PER_PAGE: usize = 250;
+    /// Fields per row inside a page.
+    const COLUMNS: usize = 32;
+    /// Rows needed for [`Self::PER_PAGE`] fields (`ceil(250 / 32) = 8`).
+    const PAGE_ROWS: usize = Self::PER_PAGE.div_ceil(Self::COLUMNS);
+    /// Y coordinate of the footer field below the active page.
+    const FOOTER_Y: f32 = (Self::PAGE_ROWS as f32 + 2.0) * PITCH;
+
+    /// `core/focus_tabs_1k`: the window, laid out once with page `1` active
+    /// and pages `0`, `2`, `3` (750 fields) hidden.
+    ///
+    /// # Panics
+    ///
+    /// Never: the root takes every page and field.
+    #[must_use]
+    pub fn focus_tabs_1k() -> Self {
+        let config = Config {
+            cells: 64,
+            nodes: Self::PAGES * Self::PER_PAGE + 64,
+            rows: 64,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, TabDeck { st: None });
+        let root = phases.root();
+        let st = {
+            let mut lease = phases.lease();
+            let st = lease.insert_state(|cx| FocusTabsState {
+                active: cx.local(1),
+            });
+            lease.body_mut::<TabDeck>(root).expect("root is TabDeck").st = Some(st);
+            lease
+                .set_flags(root, NodeFlags::KEYS)
+                .expect("root takes KEYS");
+            st
+        };
+        phases.set_viewport(
+            Self::COLUMNS as u32 * PITCH as u32,
+            (Self::PAGE_ROWS as u32 + 4) * PITCH as u32,
+            1.0,
+        );
+        let tile_spec = || MountSpec {
+            flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        phases
+            .lease()
+            .mount(Some(root), At::End, tile_spec(), Tile)
+            .expect("header mounts");
+        for _ in 0..Self::PAGES {
+            let page = phases
+                .lease()
+                .mount(
+                    Some(root),
+                    At::End,
+                    MountSpec::new(NodeKind::new(2)),
+                    Board {
+                        columns: Self::COLUMNS,
+                    },
+                )
+                .expect("page mounts");
+            for _ in 0..Self::PER_PAGE {
+                phases
+                    .lease()
+                    .mount(Some(page), At::End, tile_spec(), Tile)
+                    .expect("field mounts");
+            }
+        }
+        phases
+            .lease()
+            .mount(Some(root), At::End, tile_spec(), Tile)
+            .expect("footer mounts");
+        let mut load = Self {
+            phases,
+            pending: Pending::new(),
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 4 << 10,
+                segments: 8,
+                runs: 8,
+                edits: 8,
+                ids: 8,
+            }),
+            st,
+            active: 1,
+            now: Instant::now(),
+        };
+        // Initial frame lays out header, page 1, and footer while leaving
+        // pages 0, 2, and 3 built-but-unmeasured (hidden).
+        let _ = load.phases.frame(false, &mut load.delta);
+        load.delta.reset();
+        load.phases.rehover(load.now);
+        load
+    }
+
+    fn push_click(&mut self, at: Point, stamp: Stamp) {
+        let (button, modifiers) = (Button::Primary, Modifiers::NONE);
+        self.pending.push(Input::Down {
+            button,
+            at,
+            modifiers,
+            stamp,
+        });
+        self.pending.push(Input::Up {
+            button,
+            at,
+            modifiers,
+            stamp,
+        });
+    }
+
+    fn push_tab(&mut self, modifiers: Modifiers, stamp: Stamp) {
+        for pressed in [true, false] {
+            self.pending.push(Input::Key {
+                key: Key::Named(NamedKey::Tab),
+                scancode: None,
+                pressed,
+                repeat: false,
+                modifiers,
+                text: Text::EMPTY,
+                command: None,
+                stamp,
+            });
+        }
+    }
+
+    /// Frame `k`; returns whether it showed plus whether a node has the
+    /// focus, summed into nothing the frame reads.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let stamp = Stamp::at(self.now);
+        match k % 4 {
+            0 => {
+                self.push_click(Point::new(5.0, 5.0), stamp);
+                self.push_tab(Modifiers::NONE, stamp);
+                self.phases.dispatch(&mut self.pending, self.now);
+            }
+            1 => {
+                self.push_click(Point::new(5.0, Self::FOOTER_Y + 5.0), stamp);
+                self.push_tab(Modifiers::SHIFT, stamp);
+                self.phases.dispatch(&mut self.pending, self.now);
+            }
+            2 => {
+                self.push_tab(Modifiers::NONE, stamp);
+                self.phases.dispatch(&mut self.pending, self.now);
+            }
+            _ => {
+                self.push_click(Point::new(5.0, PITCH + 5.0), stamp);
+                self.phases.dispatch(&mut self.pending, self.now);
+                self.active = if self.active == 1 { 2 } else { 1 };
+                let next = self.active;
+                let st = self.st;
+                self.phases.lease().update(st, |state, marks| {
+                    state.active.set(marks, next);
+                });
+            }
+        }
+        let shown = self.phases.frame(false, &mut self.delta).shown;
+        self.delta.reset();
+        self.phases.rehover(self.now);
+        u64::from(shown) + u64::from(self.phases.focused().is_some())
+    }
+}
+
 /// `core/reconcile_*`'s window and frames, and the reconcile bars'
 /// (`tests/reconcile_bars.rs`).
 ///
@@ -2761,12 +3011,13 @@ mod tests {
 
     use super::{
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
-        EQUAL, FocusLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad, LABELS, LayoutLoad,
-        LayoutStep, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind,
-        PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad,
-        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED,
-        grid_lines, resize_width, strip_quads,
+        EQUAL, FocusLoad, FocusTabsLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad, LABELS,
+        LayoutLoad, LayoutStep, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES,
+        PaintKind, PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP,
+        ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS,
+        WAKE_SCROLLED, grid_lines, resize_width, strip_quads,
     };
+    use crate::node::NodeId;
     use crate::phase::{MEASURE, PAINT, PLACE, PROPS};
 
     fn fonts() -> Arc<FontLibrary> {
@@ -3389,6 +3640,51 @@ mod tests {
             let next = (clicked + 1) % FocusLoad::TILES;
             assert_eq!(load.phases.focused(), Some(tiles[next]));
         }
+    }
+
+    /// `core/focus_tabs_1k` Tabs forward and backward across hidden pages,
+    /// and hides the focused page while showing the next page each cycle,
+    /// exercising both `tab_past_hidden` and `check_hidden` (F-626).
+    #[test]
+    fn the_focus_tabs_load_tabs_across_hidden_pages_and_hides_and_shows() {
+        let mut load = FocusTabsLoad::focus_tabs_1k();
+        let root = load.phases.root();
+        let children: Vec<_> = load.phases.nodes().children(root).unwrap().iter().collect();
+        assert_eq!(children.len(), FocusTabsLoad::PAGES + 2);
+        let footer = children[FocusTabsLoad::PAGES + 1];
+        let page_fields: Vec<Vec<NodeId>> = (0..FocusTabsLoad::PAGES)
+            .map(|p| {
+                load.phases
+                    .nodes()
+                    .children(children[p + 1])
+                    .unwrap()
+                    .iter()
+                    .collect()
+            })
+            .collect();
+        assert_eq!(page_fields[1].len(), FocusTabsLoad::PER_PAGE);
+        assert_eq!(page_fields[2].len(), FocusTabsLoad::PER_PAGE);
+
+        // Two full 4-frame cycles: active = 1, then active = 2, then back to 1.
+        for (cycle, active) in [(0u64, 1usize), (1u64, 2usize)] {
+            let base = cycle * 4;
+            // Frame 0: click header + Tab across leading hidden page(s) -> active[0].
+            assert_eq!(load.frame(base), 1);
+            assert_eq!(load.phases.focused(), Some(page_fields[active][0]));
+            // Frame 1: click footer + Shift-Tab across trailing hidden page(s) -> active[249].
+            assert_eq!(load.frame(base + 1), 1);
+            assert_eq!(
+                load.phases.focused(),
+                Some(page_fields[active][FocusTabsLoad::PER_PAGE - 1])
+            );
+            // Frame 2: Tab from active[249] across trailing hidden page(s) -> footer.
+            assert_eq!(load.frame(base + 2), 1);
+            assert_eq!(load.phases.focused(), Some(footer));
+            // Frame 3: click active[0], switch tab -> hidden focus falls back via check_hidden.
+            assert_eq!(load.frame(base + 3), 0);
+            assert_eq!(load.phases.focused(), None);
+        }
+        assert_eq!(load.active, 1);
     }
 
     /// An equal frame re-runs the root alone and compares every child,

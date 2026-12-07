@@ -61,6 +61,12 @@
 //!   which moves the focus to the next tile, its scan passing every tile
 //!   before it in tree order; then the frame, and the hover's re-test
 //!   after the present.
+//! - `core/focus_tabs_1k`: four tab pages of 250 focusable tiles each
+//!   (1,000 page fields) between an always-shown header and footer field,
+//!   with three pages (750 fields) hidden by skipped Measure. Each 4-frame
+//!   cycle Tabs forward and backward across hidden pages (`tab_past_hidden`),
+//!   then focuses a field on the active page and switches tabs so a hide
+//!   and show run with `check_hidden` focus fallback (F-626).
 //! - `core/reconcile_10k_{equal,one,move,move_down}`: a root that
 //!   reconciles 10,000 keyed children, each bound to a `u64` its Paint
 //!   reads. Per frame the root's Build re-runs and compares every child:
@@ -123,8 +129,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_core::ab::{
-    CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, FocusLoad, GridLoad,
-    HitLoad, LayoutLoad, LayoutStep, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind,
+    CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, FocusLoad, FocusTabsLoad,
+    GridLoad, HitLoad, LayoutLoad, LayoutStep, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind,
     PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
@@ -183,8 +189,9 @@ const HITS: [&str; 4] = [
     "core/hit_10k_move",
 ];
 
-/// The click and Tab workload.
+/// The click and Tab workloads.
 const FOCUS: &str = "core/focus_1k";
+const FOCUS_TABS: &str = "core/focus_tabs_1k";
 
 /// The reconcile workloads: all children equal, one unequal, one moved
 /// up, one moved down.
@@ -240,7 +247,7 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 43] = [
+pub const NAMES: [&str; 44] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -262,6 +269,7 @@ pub const NAMES: [&str; 43] = [
     HITS[2],
     HITS[3],
     FOCUS,
+    FOCUS_TABS,
     RECONCILE[0],
     RECONCILE[1],
     RECONCILE[2],
@@ -315,6 +323,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == FOCUS {
         let mut load = FocusLoad::focus_1k();
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == FOCUS_TABS {
+        let mut load = FocusTabsLoad::focus_tabs_1k();
         return measure(name, advisory, |k| {
             black_box(load.frame(k));
         });
