@@ -848,28 +848,41 @@ fn kept_pushes(w: &Window) -> u64 {
     w.phases.paint_stats().kept_pushes
 }
 
+/// Run footprints FULL frames kept from their writes so far.
+fn kept_feet(w: &Window) -> u64 {
+    w.phases.paint_stats().kept_feet
+}
+
 #[test]
 fn a_full_publish_keeps_footprints_until_the_chunk_is_written() {
     let mut w = Window::new();
     let node = w.mount(RecordReserve::NONE.records(KindId::Quad, 2), quads(0.0));
-    let start = kept_pushes(&w);
+    let (pushes, feet) = (kept_pushes(&w), kept_feet(&w));
     assert_eq!(strip(&replayed(&mut w, node)), quads_run(0.0));
-    assert_eq!(kept_pushes(&w), start, "nothing is kept before a FULL");
+    assert_eq!(kept_pushes(&w), pushes, "nothing is kept before a FULL");
+    // The FULL frame writes the run, working its footprint out over its
+    // records, and keeps that footprint.
     w.frame(true);
     assert_eq!(strip(&w.runs(node)), quads_run(0.0));
-    let full = kept_pushes(&w);
-    assert_eq!(full, start + 1, "the FULL frame pushed the kept run");
+    assert_eq!(kept_feet(&w), feet + 1, "the FULL frame kept the footprint");
+    assert_eq!(kept_pushes(&w), pushes, "from the run it wrote");
     assert_eq!(strip(&replayed(&mut w, node)), quads_run(0.0));
-    assert_eq!(kept_pushes(&w), full + 1, "and so does a replay after it");
+    assert_eq!(kept_pushes(&w), pushes + 1, "a replay after it pushes it");
+    w.frame(true);
+    assert_eq!(strip(&w.runs(node)), quads_run(0.0));
+    assert_eq!(kept_pushes(&w), pushes + 2, "and so does the next FULL");
+    assert_eq!(kept_feet(&w), feet + 1, "which keeps nothing anew");
     // A write forgets them: the replay works the new records out.
     w.edit(node, quads(20.0));
     w.frame(false);
     assert_eq!(strip(&w.runs(node)), quads_run(20.0));
     assert_eq!(strip(&replayed(&mut w, node)), quads_run(20.0));
-    assert_eq!(kept_pushes(&w), full + 1, "the written chunk keeps none");
+    assert_eq!(kept_pushes(&w), pushes + 2, "the written chunk keeps none");
     w.frame(true);
     assert_eq!(strip(&w.runs(node)), quads_run(20.0));
-    assert_eq!(kept_pushes(&w), full + 2, "until the next FULL");
+    assert_eq!(kept_feet(&w), feet + 2, "until the next FULL");
+    assert_eq!(strip(&replayed(&mut w, node)), quads_run(20.0));
+    assert_eq!(kept_pushes(&w), pushes + 3, "which keeps the new footprint");
 }
 
 #[test]
@@ -906,14 +919,19 @@ fn kept_footprints_grow_with_the_runs_and_an_unmount_frees_them() {
     }
     w.edit(node, items);
     w.frame(false);
-    let kept = kept_pushes(&w);
+    let (pushes, feet) = (kept_pushes(&w), kept_feet(&w));
     w.frame(true);
-    let quad_runs: Vec<_> = strip(&w.runs(node))
-        .into_iter()
-        .filter(|run| run.0 == KindId::Quad)
-        .collect();
-    assert_eq!(quad_runs, [0.0, 20.0, 40.0].map(|x| quads_run(x)[0]));
-    assert_eq!(kept_pushes(&w), kept + 3, "each quad run kept");
+    let quad_runs = |runs: &[Run]| -> Vec<_> {
+        strip(runs)
+            .into_iter()
+            .filter(|run| run.0 == KindId::Quad)
+            .collect()
+    };
+    let want = [0.0, 20.0, 40.0].map(|x| quads_run(x)[0]);
+    assert_eq!(quad_runs(&w.runs(node)), want);
+    assert_eq!(kept_feet(&w), feet + 3, "each quad run kept");
+    assert_eq!(quad_runs(&replayed(&mut w, node)), want);
+    assert_eq!(kept_pushes(&w), pushes + 3, "and pushed with its footprint");
     assert_eq!(
         chunks(&w),
         empty + 2,
@@ -940,13 +958,14 @@ fn a_reused_index_keeps_the_footprints_of_its_own_records() {
     let node = w.mount(RecordReserve::NONE.records(KindId::Quad, 2), quads(30.0));
     assert_eq!(node.index(), gone.index(), "anchor: the index is reused");
     let other = w.mount(RecordReserve::NONE.records(KindId::Quad, 2), quads(60.0));
-    let kept = kept_pushes(&w);
+    let (pushes, feet) = (kept_pushes(&w), kept_feet(&w));
     w.frame(true);
     assert_eq!(strip(&w.runs(node)), quads_run(30.0));
     assert_eq!(strip(&w.runs(other)), quads_run(60.0));
-    assert_eq!(kept_pushes(&w), kept + 2, "each node's own run kept");
+    assert_eq!(kept_feet(&w), feet + 2, "each node's own run kept");
     assert_eq!(strip(&replayed(&mut w, node)), quads_run(30.0));
     assert_eq!(strip(&replayed(&mut w, other)), quads_run(60.0));
+    assert_eq!(kept_pushes(&w), pushes + 4, "two replays of both");
     assert_eq!(chunks(&w), empty + 4);
     for id in [node, other] {
         w.phases.lease().unmount(id).expect("an unmount");
@@ -963,7 +982,7 @@ fn a_quad_run_of_two_rows_keeps_no_footprint() {
         Item::QuadInGroup([10.0, 0.0, 14.0, 4.0]),
     ];
     let node = w.mount_rows(RecordReserve::NONE.records(KindId::Quad, 2), 1, items);
-    let start = kept_pushes(&w);
+    let (pushes, feet) = (kept_pushes(&w), kept_feet(&w));
     w.frame(true);
     let runs = strip(&w.runs(node));
     assert_eq!(runs.len(), 2, "anchor: pushed as a run a row: {runs:?}");
@@ -973,5 +992,46 @@ fn a_quad_run_of_two_rows_keeps_no_footprint() {
         runs,
         "a FULL after it pushes the same"
     );
-    assert_eq!(kept_pushes(&w), start, "with no kept footprint");
+    assert_eq!(kept_feet(&w), feet, "with no kept footprint");
+    assert_eq!(kept_pushes(&w), pushes, "nor any pushed");
+}
+
+/// A run of two rows pushed as a run a row, then a glyph run and a quad
+/// run of one row: the FULL frame keeps the last run's footprint alone,
+/// read past the two runs the first one wrote and the glyph run, and a
+/// replay pushes the same runs with it.
+#[test]
+fn a_run_of_two_rows_before_others_leaves_theirs_kept() {
+    let mut w = Window::new();
+    let items = vec![
+        Item::Quad([0.0, 0.0, 4.0, 4.0]),
+        Item::QuadInGroup([10.0, 0.0, 14.0, 4.0]),
+        glyph(20.0, 1, LEFT, 0.0),
+        Item::Quad([30.0, 2.0, 34.0, 6.0]),
+        Item::Quad([40.0, 0.0, 44.0, 8.0]),
+    ];
+    let node = w.mount_rows(RecordReserve::NONE.records(KindId::Quad, 4), 1, items);
+    let (pushes, feet) = (kept_pushes(&w), kept_feet(&w));
+    w.frame(true);
+    let runs = strip(&w.runs(node));
+    let kinds: Vec<_> = runs.iter().map(|run| run.0).collect();
+    assert_eq!(
+        kinds,
+        [KindId::Quad, KindId::Quad, KindId::Glyph, KindId::Quad],
+        "anchor: a run a row, the glyph run, the last quad run: {runs:?}"
+    );
+    assert_eq!(
+        kept_feet(&w),
+        feet + 1,
+        "the last quad run's footprint kept"
+    );
+    assert_eq!(strip(&replayed(&mut w, node)), runs);
+    assert_eq!(kept_pushes(&w), pushes + 1, "and pushed with it");
+    w.frame(true);
+    assert_eq!(
+        strip(&w.runs(node)),
+        runs,
+        "a FULL after it pushes the same"
+    );
+    assert_eq!(kept_pushes(&w), pushes + 2);
 }
