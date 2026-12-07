@@ -162,7 +162,7 @@ use crate::cells::{CellId, Changes, Feed, Rows};
 use crate::inbox::{Budget, Inbox};
 use crate::input::{CursorIcon, Event, Handled};
 use crate::latest_map::{DenseKey, LatestMap};
-use crate::layout::{Constraints, ParentData, Size, snap_size};
+use crate::layout::{BoxProps, Constraints, ParentData, Size, snap_size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, RecordReserve,
     SegmentSpec, Unmounted,
@@ -745,6 +745,9 @@ pub(crate) struct Tree {
     /// Each node's layout state off the commit path: its dry-query state,
     /// its Build stamp and its ask ([`measure::Dry`]).
     dry: Vec<Dry>,
+    /// Cold node-level [`BoxProps`] index column and free-list slab (boxed to
+    /// hold `size_of::<Phases>()` flat).
+    boxes: Box<measure::BoxStore>,
     /// The deepest depth mounted so far: the log stack's size.
     deepest: u16,
     /// Mounts, unmounts, order-changing moves and `POINTER` or `CURSOR`
@@ -1219,6 +1222,7 @@ impl Tree {
             "{node:?} mounted in a slot with stale own loops"
         );
         self.dry[index] = Dry::default();
+        self.boxes.on_mount(index);
         self.work.dry_used[index] = false;
         if self
             .table
@@ -1366,6 +1370,120 @@ impl Tree {
         old
     }
 
+    /// Give `node` node-level [`BoxProps`]; passing [`BoxProps::NONE`] clears
+    /// the box and recycles its slab slot. Returns the old box props.
+    fn set_box_props(&mut self, node: NodeId, boxp: BoxProps) -> Result<BoxProps, NodeError> {
+        let parent = self.table.node(node).ok_or(NodeError::Stale)?.parent();
+        Ok(self.give_box(node, parent, true, boxp))
+    }
+
+    /// Write `node`'s box record when `parent` is already known (reconcile's
+    /// `child_named_hints` and `set_box_props`). The common unboxed path
+    /// (`!has_box` and `slot == 0`) tests one byte and one `u32`.
+    #[inline]
+    fn give_box(
+        &mut self,
+        node: NodeId,
+        parent: Option<NodeId>,
+        has_box: bool,
+        boxp: BoxProps,
+    ) -> BoxProps {
+        let i = node.index() as usize;
+        let raw = self.boxes.index[i];
+        let old_slot = raw & measure::BOX_SLOT_MASK;
+        if !has_box && old_slot == 0 {
+            return BoxProps::NONE;
+        }
+        self.give_box_slow(node, parent, i, old_slot, has_box, boxp)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn give_box_slow(
+        &mut self,
+        node: NodeId,
+        parent: Option<NodeId>,
+        i: usize,
+        old_slot: u32,
+        has_box: bool,
+        boxp: BoxProps,
+    ) -> BoxProps {
+        debug_assert_eq!(
+            self.table.node(node).map(NodeRef::parent),
+            Some(parent),
+            "the box's node is mounted under the parent given"
+        );
+        let boxp = if has_box {
+            boxp.sanitized()
+        } else {
+            BoxProps::NONE
+        };
+        let want_box = has_box && !boxp.is_none();
+        #[cfg(feature = "mutants")]
+        let skip_mark = self.boxes.no_box_mark;
+        #[cfg(not(feature = "mutants"))]
+        let skip_mark = false;
+
+        match (old_slot, want_box) {
+            (0, false) => BoxProps::NONE,
+            (0, true) => {
+                // Box added: preserve last commit's outer constraints as the
+                // initial inner so `BuildCx::constraints()` sees what the last
+                // commit actually ran under, and set `BOX_REBOX`.
+                let slot = self.boxes.alloc(boxp, self.entries[i].committed);
+                self.boxes.index[i] = slot | measure::BOX_REBOX;
+                if !skip_mark {
+                    dirty(&mut self.table, &mut self.work, node, MEASURE);
+                    if boxp.set != 0
+                        && let Some(parent) = parent
+                    {
+                        dirty(&mut self.table, &mut self.work, parent, MEASURE);
+                        dirty(&mut self.table, &mut self.work, parent, PLACE);
+                    }
+                }
+                BoxProps::NONE
+            }
+            (slot, false) => {
+                // Box removed: recycle the slab slot and leave `BOX_REBOX` set
+                // for the next commit run so `reads_constraints` and text
+                // repaint both fire once.
+                let old = self.boxes.slots[(slot - 1) as usize].props;
+                self.boxes.free.push(slot);
+                self.boxes.index[i] = measure::BOX_REBOX;
+                if !skip_mark {
+                    dirty(&mut self.table, &mut self.work, node, MEASURE);
+                    if old.set != 0
+                        && let Some(parent) = parent
+                    {
+                        dirty(&mut self.table, &mut self.work, parent, MEASURE);
+                        dirty(&mut self.table, &mut self.work, parent, PLACE);
+                    }
+                }
+                old
+            }
+            (slot, true) => {
+                let slot_ref = &mut self.boxes.slots[(slot - 1) as usize];
+                if slot_ref.props == boxp {
+                    return boxp;
+                }
+                let old = std::mem::replace(&mut slot_ref.props, boxp);
+                let bounds_changed =
+                    old.min != boxp.min || old.max != boxp.max || old.aspect != boxp.aspect;
+                let inset_changed = old.set != boxp.set || old.inset != boxp.inset;
+                if !skip_mark {
+                    if bounds_changed {
+                        dirty(&mut self.table, &mut self.work, node, MEASURE);
+                    }
+                    if inset_changed && let Some(parent) = parent {
+                        dirty(&mut self.table, &mut self.work, parent, MEASURE);
+                        dirty(&mut self.table, &mut self.work, parent, PLACE);
+                    }
+                }
+                old
+            }
+        }
+    }
+
     /// Replace `node`'s flags but the ones fixed at mount
     /// ([`NodeFlags::AT_MOUNT`], `OVERLAY` among them, so the overlay
     /// edges keep their order): a change to what a hit test finds is a
@@ -1468,6 +1586,7 @@ impl Tree {
             }
             self.bodies[node.index() as usize] = None;
             self.child_offsets[node.index() as usize] = [0.0; 2];
+            self.boxes.release(node.index() as usize);
             self.hits.gone(node);
         }
         if let Some(text) = text {
@@ -2109,6 +2228,7 @@ impl Phases {
             offset_epoch: 0,
             entries: Vec::with_capacity(config.nodes),
             dry: Vec::with_capacity(config.nodes),
+            boxes: Box::new(measure::BoxStore::with_capacity(config.nodes)),
             deepest: 0,
             restructures: 0,
             cursor_rebound: false,
@@ -2297,6 +2417,7 @@ impl Phases {
         self.layout.mutant = Some(mutant);
         self.tree.no_parent_mark = mutant == LayoutMutant::NoParentMark;
         self.tree.no_data_mark = mutant == LayoutMutant::NoDataMark;
+        self.tree.boxes.no_box_mark = mutant == LayoutMutant::BoxNoMark;
         self.tree.work.no_dry_walk = mutant == LayoutMutant::NoDryWalk;
     }
 
@@ -2422,6 +2543,36 @@ impl Phases {
             return None;
         }
         self.tree.entries[node.index() as usize].committed
+    }
+
+    /// The inner constraints of `node`'s last commit (after applying any
+    /// [`BoxProps`]): `None` before its first commit, once unmeasured, or when
+    /// not mounted.
+    #[must_use]
+    pub fn inner_constraints(&self, node: NodeId) -> Option<Constraints> {
+        if !self.tree.table.contains(node) {
+            return None;
+        }
+        let i = node.index() as usize;
+        self.tree
+            .boxes
+            .committed_inner(i, self.tree.entries[i].committed)
+    }
+
+    /// `node`'s current [`BoxProps`] ([`BoxProps::NONE`] when unboxed or not
+    /// mounted).
+    #[must_use]
+    pub fn box_props(&self, node: NodeId) -> BoxProps {
+        if !self.tree.table.contains(node) {
+            return BoxProps::NONE;
+        }
+        self.tree.boxes.props(node.index() as usize)
+    }
+
+    /// `(total_slab_slots, free_slab_slots)` for box-slab reuse tests.
+    #[cfg(test)]
+    pub(crate) fn box_slab_counts(&self) -> (usize, usize) {
+        (self.tree.boxes.slots.len(), self.tree.boxes.free.len())
     }
 
     /// The nodes whose size changed in the last frame, each once: a new
@@ -5348,6 +5499,7 @@ impl Phases {
             rects,
             entries,
             dry,
+            boxes,
             work,
             ..
         } = tree;
@@ -5363,6 +5515,7 @@ impl Phases {
             entries,
             dry,
             dry_used: &mut work.dry_used,
+            boxes,
             layout,
             visits,
             text: text.as_deref_mut(),
@@ -5525,6 +5678,7 @@ fn paint_kept<const WAKES: bool>(
         rects,
         paint,
         entries,
+        boxes,
         ..
     } = &mut *tree;
     let index = node.index() as usize;
@@ -5544,6 +5698,7 @@ fn paint_kept<const WAKES: bool>(
                 recheck: false,
                 text_call: 0,
                 entries,
+                boxes,
                 scale,
                 text,
             },
@@ -5665,6 +5820,7 @@ fn paint_call(
         rects,
         paint,
         entries,
+        boxes,
         ..
     } = tree;
     let spot = paint.spot(node, table, rects, scale, recheck);
@@ -5684,6 +5840,7 @@ fn paint_call(
             recheck,
             text_call: 0,
             entries,
+            boxes,
             scale,
             text,
         },
@@ -6204,6 +6361,19 @@ impl Lease<'_> {
         data: ParentData,
     ) -> Result<ParentData, NodeError> {
         self.phases.tree.set_parent_data(node, data)
+    }
+
+    /// Give `node` node-level [`BoxProps`] applied by the Measure runner around
+    /// its body's measure; a size/aspect change runs `node`'s Measure next
+    /// frame (and an `inset` change runs its parent's Measure and Place).
+    /// Passing [`BoxProps::NONE`] removes the box and recycles its slab slot.
+    /// Returns the old box props.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Stale`] when `node` is not mounted.
+    pub fn set_box_props(&mut self, node: NodeId, boxp: BoxProps) -> Result<BoxProps, NodeError> {
+        self.phases.tree.set_box_props(node, boxp)
     }
 
     /// `node`'s body, if it is a `B`.

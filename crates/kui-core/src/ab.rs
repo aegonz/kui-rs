@@ -24,7 +24,10 @@ use crate::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{Button, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text};
-use crate::layout::{Align2, Constraints, Flex, Grid, ParentData, Size, Track};
+use crate::layout::{
+    Align2, BoxProps, Constraints, Cross as LayoutCross, Flex, Grid, ParentData, Size, SizedBox,
+    Track,
+};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
 };
@@ -447,6 +450,178 @@ impl LayoutLoad {
     #[must_use]
     pub const fn phases(&self) -> &Phases {
         &self.phases
+    }
+}
+
+/// `core/layout_boxed_1k`'s leaves: 1,000 boxed leaves in one column.
+pub const BOXED_LEAVES: usize = 1_000;
+
+crate::state! {
+    /// [`BoxedLoad`]'s leaf height, varied per frame so all 1,000 leaves
+    /// re-measure under their fixed box width.
+    struct BoxedHeight {
+        height: Local<f32>,
+    }
+}
+
+/// One of `core/layout_boxed_1k`'s leaves: wants `(80.0, height)` within its
+/// constraints (its width is fixed to `120.0` by either `BoxProps` or a
+/// `SizedBox` wrapper).
+struct BoxedBar {
+    st: StateId<BoxedHeight>,
+}
+
+impl Body for BoxedBar {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let height = *rd.local(&rd.state(self.st).height);
+        cx.constraints().constrain(Size::new(80.0, height))
+    }
+}
+
+/// `core/layout_boxed_1k`'s window and frame (ADR-056 §3.6).
+///
+/// A window of 1,002 nodes (`BoxedLoad::new()`, using node-level
+/// [`BoxProps::width`]) or 2,002 nodes (`BoxedLoad::wrapped()`, using a
+/// [`SizedBox`] wrapper per leaf): root, a `Flex` column (`Cross::Start`), and
+/// 1,000 leaves each fixed to 120 pt wide whose height ticks per frame
+/// (`12..16` pt). Each frame marks every leaf's Measure, running 1,000
+/// `boxed_inner` clamps and 1,001 Measure visits (`BoxProps`) vs 2,001 Measure
+/// visits and 1,001 Place visits (`SizedBox` wrappers), with identical leaf
+/// rects and zero allocations once warm.
+pub struct BoxedLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    height: StateId<BoxedHeight>,
+    first: NodeId,
+    last: NodeId,
+}
+
+impl BoxedLoad {
+    /// The `BoxProps` window (`core/layout_boxed_1k`), after its first frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::build(false)
+    }
+
+    /// The control window using 1,000 [`SizedBox`] wrappers around the same
+    /// 1,000 leaves, after its first frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn wrapped() -> Self {
+        Self::build(true)
+    }
+
+    fn build(wrapped: bool) -> Self {
+        let nodes = 2 + if wrapped {
+            2 * BOXED_LEAVES
+        } else {
+            BOXED_LEAVES
+        };
+        let config = Config {
+            nodes,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, ());
+        phases.set_viewport(800, 20_000, 1.0);
+        let spec = MountSpec::new(NodeKind::new(1));
+        let (height, first, last) = {
+            let mut lease = phases.lease();
+            let height = lease.insert_state(|cx| BoxedHeight {
+                height: cx.local(12.0),
+            });
+            let root = lease.root();
+            let column = lease
+                .mount(
+                    Some(root),
+                    At::End,
+                    spec,
+                    Flex::column().cross(LayoutCross::Start),
+                )
+                .expect("column");
+            let mut first = None;
+            let mut last = None;
+            for _ in 0..BOXED_LEAVES {
+                let leaf = if wrapped {
+                    let sized = lease
+                        .mount(Some(column), At::End, spec, SizedBox::width(120.0))
+                        .expect("sized box");
+                    lease
+                        .mount(Some(sized), At::End, spec, BoxedBar { st: height })
+                        .expect("leaf")
+                } else {
+                    let leaf = lease
+                        .mount(Some(column), At::End, spec, BoxedBar { st: height })
+                        .expect("leaf");
+                    lease
+                        .set_box_props(leaf, BoxProps::width(120.0))
+                        .expect("box");
+                    leaf
+                };
+                first.get_or_insert(leaf);
+                last = Some(leaf);
+            }
+            (height, first.expect("first"), last.expect("last"))
+        };
+        let mut load = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 4 << 10,
+                segments: 8,
+                runs: 8,
+                edits: 8,
+                ids: 8,
+            }),
+            height,
+            first,
+            last,
+        };
+        load.frame(0);
+        load
+    }
+
+    /// Frame `k`; returns the last leaf's bottom edge in points.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let h = 12.0 + (k % 4) as f32;
+        self.phases
+            .lease()
+            .update(self.height, |state, marks| state.height.set(marks, h));
+        self.phases.frame(false, &mut self.delta);
+        self.delta.reset();
+        self.phases
+            .abs_rect(self.last)
+            .map_or(0, |rect| (rect[1] + rect[3]) as u64)
+    }
+
+    /// The window (tests).
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
+    }
+
+    /// The first leaf's id (tests).
+    #[must_use]
+    pub const fn first(&self) -> NodeId {
+        self.first
+    }
+
+    /// The last leaf's id (tests).
+    #[must_use]
+    pub const fn last(&self) -> NodeId {
+        self.last
+    }
+}
+
+impl Default for BoxedLoad {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -4359,5 +4534,54 @@ mod tests {
             rows * (super::BARS as u64 - 1),
             "{visits:?}"
         );
+    }
+
+    /// `core/layout_boxed_1k`: 1,000 leaves with node-level `BoxProps::width(120)`
+    /// produce identical leaf rects to 1,000 `SizedBox::width(120)` + leaf pairs
+    /// while holding half the nodes (1,002 vs 2,002), half the Measure visits
+    /// (1,001 vs 2,001), and 1 vs 1,001 Place visits per frame.
+    #[test]
+    fn boxed_load_matches_sized_box_and_halves_measure_visits() {
+        let mut boxed = super::BoxedLoad::new();
+        let mut wrapped = super::BoxedLoad::wrapped();
+        let n = super::BOXED_LEAVES as u64;
+        assert_eq!(boxed.phases().nodes().len(), 2 + super::BOXED_LEAVES);
+        assert_eq!(wrapped.phases().nodes().len(), 2 + 2 * super::BOXED_LEAVES);
+
+        for k in 1..=6 {
+            let b_before = boxed.phases().visits();
+            let w_before = wrapped.phases().visits();
+            let b_out = boxed.frame(k);
+            let w_out = wrapped.frame(k);
+            let b_v = boxed.phases().visits().since(b_before);
+            let w_v = wrapped.phases().visits().since(w_before);
+
+            assert_eq!(b_out, w_out, "frame {k}: identical total height");
+            assert_eq!(
+                boxed.phases().abs_rect(boxed.first()),
+                wrapped.phases().abs_rect(wrapped.first()),
+                "frame {k}: first leaf abs_rect"
+            );
+            assert_eq!(
+                boxed.phases().abs_rect(boxed.last()),
+                wrapped.phases().abs_rect(wrapped.last()),
+                "frame {k}: last leaf abs_rect"
+            );
+            assert_eq!(
+                boxed.phases().rect(boxed.first()).unwrap()[2],
+                120.0,
+                "frame {k}: fixed width 120"
+            );
+            assert_eq!(
+                (b_v.lane(MEASURE), b_v.lane(PLACE), b_v.placements()),
+                (n + 1, n + 1, n),
+                "frame {k} boxed: {b_v:?}"
+            );
+            assert_eq!(
+                (w_v.lane(MEASURE), w_v.lane(PLACE), w_v.placements()),
+                (2 * n + 1, 2 * n + 1, 2 * n),
+                "frame {k} wrapped: {w_v:?}"
+            );
+        }
     }
 }

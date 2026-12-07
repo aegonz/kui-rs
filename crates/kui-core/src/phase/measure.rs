@@ -38,7 +38,9 @@ use super::text::WindowText;
 use super::{BUILDS_PER_FRAME, Body, Built, MAX_ROUNDS, MEASURE};
 use crate::cells::Rows;
 
-use crate::layout::{Constraints, ParentData, Size, fit, snap};
+#[cfg(feature = "mutants")]
+use crate::layout::snap_size;
+use crate::layout::{BoxProps, Constraints, ParentData, Size, fit, snap};
 use crate::node::{LaneBits, NodeId, NodeTable};
 use crate::visits::Visits;
 
@@ -106,6 +108,197 @@ pub enum LayoutMutant {
     NoTextRepaint,
     /// Measure's text is shaped with no width (F-211c).
     TextIgnoresWidth,
+    /// The Measure runner ignores node-level `BoxProps` (`F-427`).
+    BoxIgnored,
+    /// Changing a node's `BoxProps` marks nothing (`F-427`).
+    BoxNoMark,
+    /// A cache hit on a boxed node returns a wrongly clamped size (`F-427`).
+    BoxOnHit,
+    /// `measure::run` compares outer constraints instead of inner constraints
+    /// for `reads_constraints` and text repaint (`F-427`).
+    BoxKeepsOuterCompare,
+}
+
+/// High bit of [`BoxStore::index`]: a box was added or removed on the node
+/// since its last commit run, forcing both the `reads_constraints` Build
+/// request and text repaint compares true on that one run.
+pub(crate) const BOX_REBOX: u32 = 1 << 31;
+/// Low 31 bits of [`BoxStore::index`]: `0` = no box; `1..` = 1-based slot
+/// index into [`BoxStore::slots`].
+pub(crate) const BOX_SLOT_MASK: u32 = !BOX_REBOX;
+
+/// One live slab entry for a node carrying [`BoxProps`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoxSlot {
+    /// Sanitized (NaN-free) box props.
+    pub(crate) props: BoxProps,
+    /// Inner constraints of the node's last commit (`None` before its first
+    /// commit or once unmeasured).
+    pub(crate) inner: Option<Constraints>,
+}
+
+/// Cold per-window storage for node-level [`BoxProps`]: a per-node index
+/// column (`0` = no box and no rebox) plus a free-list slab of [`BoxSlot`]s.
+/// Boxed on `Tree` so `size_of::<Phases>()` stays pinned.
+#[derive(Debug, Default)]
+pub(crate) struct BoxStore {
+    /// Per-node slot index (`0` = none) OR'd with [`BOX_REBOX`].
+    pub(crate) index: Vec<u32>,
+    /// Live and recycled slab slots (addressed 1-based by `index & BOX_SLOT_MASK`).
+    pub(crate) slots: Vec<BoxSlot>,
+    /// Recycled 1-based slot indices.
+    pub(crate) free: Vec<u32>,
+    /// [`LayoutMutant::BoxNoMark`] is planted.
+    #[cfg(feature = "mutants")]
+    pub(crate) no_box_mark: bool,
+}
+
+impl BoxStore {
+    pub(crate) fn with_capacity(nodes: usize) -> Self {
+        Self {
+            index: Vec::with_capacity(nodes),
+            slots: Vec::new(),
+            free: Vec::new(),
+            #[cfg(feature = "mutants")]
+            no_box_mark: false,
+        }
+    }
+
+    /// Ensure `index` covers `idx` and reset it to `0` at mount.
+    #[inline]
+    pub(crate) fn on_mount(&mut self, idx: usize) {
+        if self.index.len() <= idx {
+            self.index.resize(idx + 1, 0);
+        }
+        debug_assert_eq!(
+            self.index[idx] & BOX_SLOT_MASK,
+            0,
+            "unmounted node slot {idx} still held a live box slab entry"
+        );
+        self.index[idx] = 0;
+    }
+
+    /// Recycle any slab entry held by unmounted node `idx`.
+    #[inline]
+    pub(crate) fn release(&mut self, idx: usize) {
+        if let Some(entry) = self.index.get_mut(idx) {
+            let slot = *entry & BOX_SLOT_MASK;
+            *entry = 0;
+            if slot != 0 {
+                self.free.push(slot);
+            }
+        }
+    }
+
+    /// Stored `BoxProps` for `idx` (`BoxProps::NONE` when unboxed).
+    #[inline]
+    pub(crate) fn props(&self, idx: usize) -> BoxProps {
+        let slot = self.index.get(idx).copied().unwrap_or(0) & BOX_SLOT_MASK;
+        if slot == 0 {
+            BoxProps::NONE
+        } else {
+            self.slots[(slot - 1) as usize].props
+        }
+    }
+
+    /// Inner constraints of `idx`'s last commit given its outer `committed`
+    /// constraints (`None` when uncommitted).
+    #[inline]
+    pub(crate) fn committed_inner(
+        &self,
+        idx: usize,
+        committed: Option<Constraints>,
+    ) -> Option<Constraints> {
+        let outer = committed?;
+        let slot = self.index.get(idx).copied().unwrap_or(0) & BOX_SLOT_MASK;
+        if slot == 0 {
+            Some(outer)
+        } else {
+            self.slots[(slot - 1) as usize].inner.or(Some(outer))
+        }
+    }
+
+    /// Allocate a 1-based slab slot (reusing `free` first) initialized with
+    /// `props` and `inner`.
+    pub(crate) fn alloc(&mut self, props: BoxProps, inner: Option<Constraints>) -> u32 {
+        let slot_val = BoxSlot { props, inner };
+        if let Some(slot) = self.free.pop() {
+            self.slots[(slot - 1) as usize] = slot_val;
+            slot
+        } else {
+            self.slots.push(slot_val);
+            let slot = u32::try_from(self.slots.len()).expect("fewer than 2^31 boxed nodes");
+            debug_assert!(
+                slot & BOX_REBOX == 0,
+                "box slab overflowed 31-bit slot index"
+            );
+            slot
+        }
+    }
+}
+
+/// Apply node `raw_box`'s [`BoxProps`] to `c` on the grid of `scale`. Out of
+/// line and cold so unboxed nodes pay a single `u32 == 0` test in `run`.
+#[cold]
+#[inline(never)]
+fn boxed_inner(
+    boxes: &BoxStore,
+    raw_box: u32,
+    c: Constraints,
+    scale: f32,
+    visits: Option<&mut Visits>,
+) -> Constraints {
+    let slot = raw_box & BOX_SLOT_MASK;
+    if slot == 0 {
+        return c;
+    }
+    let props = boxes.slots[(slot - 1) as usize].props;
+    let inner = props.within(c).snap(scale);
+    debug_assert!(
+        inner.is_valid(),
+        "boxed inner constraints invalid: {inner:?}"
+    );
+    #[cfg(debug_assertions)]
+    if let Some(visits) = visits
+        && props.overridden_by_tight(c)
+    {
+        visits.overridden_box();
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = visits;
+    inner
+}
+
+/// Record `inner` on node `i`'s slab slot, clear [`BOX_REBOX`], and return
+/// `(prev_inner, reboxed)`. Out of line and cold.
+#[cold]
+#[inline(never)]
+fn commit_box_inner(
+    boxes: &mut BoxStore,
+    i: usize,
+    raw_box: u32,
+    inner: Constraints,
+) -> (Option<Constraints>, bool) {
+    let slot = raw_box & BOX_SLOT_MASK;
+    let reboxed = (raw_box & BOX_REBOX) != 0;
+    boxes.index[i] = slot;
+    if slot == 0 {
+        (None, reboxed)
+    } else {
+        let prev = boxes.slots[(slot - 1) as usize].inner.replace(inner);
+        (prev, reboxed)
+    }
+}
+
+/// Clear stored `inner` and [`BOX_REBOX`] when a boxed node is unmeasured.
+#[cold]
+#[inline(never)]
+fn unmeasure_box(boxes: &mut BoxStore, i: usize, raw_box: u32) {
+    let slot = raw_box & BOX_SLOT_MASK;
+    boxes.index[i] = slot;
+    if slot != 0 {
+        boxes.slots[(slot - 1) as usize].inner = None;
+    }
 }
 
 /// Sentinel stored in [`Entry::baseline`] and [`Touched::baseline`] when a
@@ -359,9 +552,10 @@ pub(crate) struct Layout {
     /// across frames until that re-test runs, and the re-test sets it again
     /// while the focus still has no layout.
     pub(crate) hid: bool,
-    /// The bytes [`MeasureCx::text_args`] formats into: kept, so a label
-    /// grows it once.
-    pub(crate) scratch: String,
+    /// The bytes [`MeasureCx::text_args`] formats into: boxed to keep
+    /// `size_of::<Phases>()` pinned, and kept so a label grows it once.
+    #[allow(clippy::box_collection)]
+    pub(crate) scratch: Box<String>,
     /// Text verb calls in a window with no text engine
     /// ([`super::Phases::textless_measures`]).
     pub(crate) textless: u64,
@@ -373,7 +567,7 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             root: Constraints::tight(Size::ZERO),
             scale: 1.0,
@@ -395,7 +589,7 @@ impl Layout {
             asked: 0,
             stale_sizes: false,
             hid: false,
-            scratch: String::new(),
+            scratch: Box::new(String::new()),
             textless: 0,
             #[cfg(any(test, feature = "counters"))]
             last_overflow: None,
@@ -454,6 +648,7 @@ pub(crate) struct Nest<'a> {
     pub(crate) entries: &'a mut [Entry],
     pub(crate) dry: &'a mut [Dry],
     pub(crate) dry_used: &'a mut [bool],
+    pub(crate) boxes: &'a mut BoxStore,
     pub(crate) layout: &'a mut Layout,
     pub(crate) visits: &'a mut Visits,
     /// The window's text engine and per-node handle cache, for the text verbs
@@ -478,6 +673,7 @@ impl Nest<'_> {
             entries: self.entries,
             dry: self.dry,
             dry_used: self.dry_used,
+            boxes: self.boxes,
             layout: self.layout,
             visits: self.visits,
             text: self.text.as_deref_mut(),
@@ -518,9 +714,44 @@ impl Nest<'_> {
         let i = child.index() as usize;
         let committed = self.entries[i].committed?;
         if committed == c || planted!(self.layout, HitIgnoresConstraints) {
+            #[cfg(feature = "mutants")]
+            if self.layout.planted(LayoutMutant::BoxOnHit) {
+                return Some(self.mutant_box_on_hit(i, committed));
+            }
             return Some(rect_size(&self.rects[i]));
         }
         self.mutant_hit(i, c)
+    }
+
+    /// [`LayoutMutant::BoxOnHit`]: on a cache hit of a boxed node, wrongly
+    /// clamp against the raw box bounds (ignoring parent constraints) or
+    /// inner minimum instead of returning the committed rect size untouched.
+    #[cfg(feature = "mutants")]
+    fn mutant_box_on_hit(&self, i: usize, committed: Constraints) -> Size {
+        let size = rect_size(&self.rects[i]);
+        let slot = self.boxes.index[i] & BOX_SLOT_MASK;
+        if slot == 0 {
+            return size;
+        }
+        let slot_ref = self.boxes.slots[(slot - 1) as usize];
+        let p = slot_ref.props;
+        let raw_clamped = snap_size(
+            Size::new(
+                size.width.max(p.min.width).min(p.max.width),
+                size.height.max(p.min.height).min(p.max.height),
+            ),
+            self.layout.scale,
+        );
+        if raw_clamped != size {
+            raw_clamped
+        } else {
+            let inner = slot_ref.inner.unwrap_or(committed);
+            if inner.min != size {
+                inner.min
+            } else {
+                Size::new(size.width + 1.0 / self.layout.scale, size.height)
+            }
+        }
     }
 
     /// [`LayoutMutant::CommitHitsPrevious`]: the commit before last
@@ -739,14 +970,20 @@ fn dry_run(
     };
     let body = bodies[i].as_deref().expect("a mounted node has its body");
     let scale = nest.layout.scale;
-    let mut cx = MeasureCx::new(node, c, queue, nest.deeper(), Some(charge));
+    let raw_box = nest.boxes.index[i];
+    let inner = if (raw_box & BOX_SLOT_MASK) == 0 || planted!(nest.layout, BoxIgnored) {
+        c
+    } else {
+        boxed_inner(nest.boxes, raw_box, c, scale, None)
+    };
+    let mut cx = MeasureCx::new(node, inner, queue, nest.deeper(), Some(charge));
     let raw = body.measure(&Rd::new(rows, states, memos, prev, log, node), &mut cx);
     let baseline = cx.declared();
     debug_assert!(
-        !raw.width.is_nan() && !raw.height.is_nan() && c.constrain(raw).is_finite(),
-        "{node:?} measured {raw:?} under {c:?}: a size must be finite"
+        !raw.width.is_nan() && !raw.height.is_nan() && inner.constrain(raw).is_finite(),
+        "{node:?} measured {raw:?} under {inner:?}: a size must be finite"
     );
-    (fit(raw, c, scale), on_grid(baseline, scale))
+    (fit(raw, inner, scale), on_grid(baseline, scale))
 }
 
 /// A declared baseline on the grid of `scale`; one that is not finite is
@@ -777,6 +1014,13 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     );
     let i = node.index() as usize;
     nest.layout.touch(nest.entries, nest.rects, node);
+    let scale = nest.layout.scale;
+    let raw_box = nest.boxes.index[i];
+    let inner = if raw_box == 0 || planted!(nest.layout, BoxIgnored) {
+        c
+    } else {
+        boxed_inner(nest.boxes, raw_box, c, scale, Some(nest.visits))
+    };
     let (rows, states, memos, edges, levels, bodies) = (
         nest.rows,
         nest.states,
@@ -791,22 +1035,32 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     let body = bodies[i].as_deref().expect("a mounted node has its body");
     nest.visits.node(MEASURE);
     let (raw, baseline, shaped) = {
-        let mut cx = MeasureCx::new(node, c, queue, nest.deeper(), None);
+        let mut cx = MeasureCx::new(node, inner, queue, nest.deeper(), None);
         let raw = body.measure(&Rd::new(rows, states, memos, prev, log, node), &mut cx);
         (raw, cx.declared(), cx.shaped())
     };
     unmeasure_unvisited(nest, queue, node);
     debug_assert!(
-        !raw.width.is_nan() && !raw.height.is_nan() && c.constrain(raw).is_finite(),
-        "{node:?} measured {raw:?} under {c:?}: a size must be finite (a release build takes \
+        !raw.width.is_nan() && !raw.height.is_nan() && inner.constrain(raw).is_finite(),
+        "{node:?} measured {raw:?} under {inner:?}: a size must be finite (a release build takes \
          the constraints' min)"
     );
-    let scale = nest.layout.scale;
-    let size = fit(raw, c, scale);
+    let size = fit(raw, inner, scale);
     nest.keep_previous(i);
     let entry = &mut nest.entries[i];
+    let (cmp_prev, cmp_new, reboxed) = if planted!(nest.layout, BoxKeepsOuterCompare) {
+        if raw_box != 0 {
+            let _ = commit_box_inner(nest.boxes, i, raw_box, inner);
+        }
+        (entry.committed, c, false)
+    } else if raw_box == 0 {
+        (entry.committed, inner, false)
+    } else {
+        let (prev_inner, reboxed) = commit_box_inner(nest.boxes, i, raw_box, inner);
+        (prev_inner, inner, reboxed)
+    };
     if entry.reads_constraints
-        && entry.committed != Some(c)
+        && (reboxed || cmp_prev != Some(cmp_new))
         && !planted!(nest.layout, NoSecondRound)
     {
         entry.reads_constraints = false;
@@ -819,9 +1073,7 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     // differ exactly when their pixels do (a scale change repaints
     // everything).
     if shaped
-        && entry
-            .committed
-            .is_none_or(|before| before.max.width != c.max.width)
+        && (reboxed || cmp_prev.is_none_or(|before| before.max.width != cmp_new.max.width))
         && !planted!(nest.layout, NoTextRepaint)
     {
         entry.repaint = true;
@@ -903,6 +1155,10 @@ fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {
             nest.layout.touch(nest.entries, nest.rects, node);
             nest.entries[i].committed = None;
             nest.entries[i].baseline = NO_BASELINE;
+            let raw_box = nest.boxes.index[i];
+            if raw_box != 0 {
+                unmeasure_box(nest.boxes, i, raw_box);
+            }
             nest.rects[i][2] = 0.0;
             nest.rects[i][3] = 0.0;
         }

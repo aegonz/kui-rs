@@ -1506,3 +1506,656 @@ fn stack_padding_matches_padding_wrapper_at_three_scales() {
     assert_eq!(tight_stack.rect(stack), [0.0, 0.0, 8.0, 6.0]);
     assert_eq!(tight_stack.rect(skid), [10.0, 10.0, 0.0, 0.0]);
 }
+
+/// Equal `BoxProps` bound again across 10,000 keyed children via
+/// `Kids::child_named_hints` runs 0 Measure and 0 Place visits, and allocates
+/// no extra box slab slots.
+#[test]
+fn equal_box_props_rebind_on_10k_nodes_runs_zero_measure() {
+    use crate::phase::{BUILD, BuildCx};
+
+    crate::state! {
+        struct RebindTick {
+            tick: Local<u64>,
+        }
+    }
+
+    struct BoxedParent {
+        st: StateId<RebindTick>,
+        count: usize,
+        boxp: BoxProps,
+    }
+
+    struct FixedLeaf;
+    impl Body for FixedLeaf {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(30.0, 10.0))
+        }
+    }
+
+    impl Body for BoxedParent {
+        fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let _ = *rd.local(&rd.state(self.st).tick);
+            let spec = MountSpec::new(NodeKind::new(1));
+            let boxp = self.boxp;
+            cx.children(|kids| {
+                for k in 0..self.count as u64 {
+                    let hints = Hints::NONE.with_key(k).with_box(boxp);
+                    kids.child_named_hints(k, spec, k, hints, || FixedLeaf)
+                        .expect("table holds 10k children");
+                }
+            });
+        }
+    }
+
+    const COUNT: usize = 10_000;
+    let mut phases = Phases::new(
+        Config {
+            nodes: COUNT + 8,
+            ..Config::default()
+        },
+        || {},
+        (),
+    );
+    phases.set_viewport(800, 600, 1.0);
+    let st = phases
+        .lease()
+        .insert_state(|cx| RebindTick { tick: cx.local(0) });
+    let root = phases.root();
+    let boxp = BoxProps::fixed(Size::new(60.0, 20.0));
+    let parent = phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(1)),
+            BoxedParent {
+                st,
+                count: COUNT,
+                boxp,
+            },
+        )
+        .expect("parent");
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    assert_eq!(phases.box_slab_counts(), (COUNT, 0));
+
+    // Re-run parent's Build with identical props & BoxProps across all 10,000 children.
+    phases.lease().update(st, |s, m| s.tick.set(m, 1));
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    let step = phases.visits().since(before);
+    assert_eq!(
+        (
+            step.lane(BUILD),
+            step.compares(),
+            step.skips(),
+            step.lane(MEASURE),
+            step.lane(PLACE),
+        ),
+        (1, COUNT as u64, COUNT as u64, 0, 0),
+        "equal rebind of 10k boxed children must run 0 Measure/Place: {step:?}"
+    );
+    assert_eq!(phases.box_slab_counts(), (COUNT, 0));
+    let first_child = phases
+        .nodes()
+        .children(parent)
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    assert_eq!(phases.rect(first_child), Some([0.0, 0.0, 60.0, 20.0]));
+}
+
+/// A node whose `Build` reads `cx.constraints()` receives a second-round Build
+/// when its `BoxProps` is added, edited in place under unchanged outer
+/// constraints, or removed; and `BuildCx::constraints()` returns the inner
+/// constraints of the last commit.
+#[test]
+fn box_props_reads_constraints_gets_second_round_build_and_sees_inner() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::phase::{BUILD, BuildCx};
+
+    crate::state! {
+        struct Trigger {
+            n: Local<u64>,
+        }
+    }
+
+    struct Adaptive {
+        st: StateId<Trigger>,
+        seen: Arc<Mutex<Vec<Option<Constraints>>>>,
+    }
+
+    impl Body for Adaptive {
+        fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let _ = *rd.local(&rd.state(self.st).n);
+            self.seen.lock().unwrap().push(cx.constraints());
+        }
+
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(50.0, 20.0))
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(400, 300, 1.0);
+    let st = phases.lease().insert_state(|cx| Trigger { n: cx.local(0) });
+    let root = phases.root();
+    let spec = MountSpec::new(NodeKind::new(1));
+    let align = phases
+        .lease()
+        .mount(Some(root), At::End, spec, AlignBox::default())
+        .expect("align");
+    let node = phases
+        .lease()
+        .mount(
+            Some(align),
+            At::End,
+            spec,
+            Adaptive {
+                st,
+                seen: Arc::clone(&seen),
+            },
+        )
+        .expect("adaptive");
+    let mut delta = FrameDelta::new();
+    let outer = Constraints::loose(Size::new(400.0, 300.0));
+
+    // Frame 1 (unboxed): round 1 sees None, Measure commits outer -> round 2 sees outer.
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let step = phases.visits().since(before);
+    assert_eq!(step.rounds(), 1);
+    assert_eq!(*seen.lock().unwrap(), vec![None, Some(outer)]);
+    seen.lock().unwrap().clear();
+
+    // Frame 2 (add box under UNCHANGED outer): rebox triggers round 2 Build with inner width 200.
+    phases
+        .lease()
+        .set_box_props(node, BoxProps::width(200.0))
+        .expect("mounted");
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let step = phases.visits().since(before);
+    let inner_200 = Constraints {
+        min: Size::new(200.0, 0.0),
+        max: Size::new(200.0, 300.0),
+    };
+    assert_eq!((step.lane(BUILD), step.rounds()), (1, 1), "{step:?}");
+    assert_eq!(*seen.lock().unwrap(), vec![Some(inner_200)]);
+    assert_eq!(phases.inner_constraints(node), Some(inner_200));
+    assert_eq!(phases.constraints(node), Some(outer));
+    seen.lock().unwrap().clear();
+
+    // Frame 3 (edit box in place 200 -> 120 + dirty Build in same frame, UNCHANGED outer):
+    // round 1 Build MUST still see previous inner (200), then Measure commits 120 and
+    // triggers round 2 Build which sees 120!
+    phases.lease().update(st, |s, m| s.n.set(m, 1));
+    phases
+        .lease()
+        .set_box_props(node, BoxProps::width(120.0))
+        .expect("mounted");
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let step = phases.visits().since(before);
+    let inner_120 = Constraints {
+        min: Size::new(120.0, 0.0),
+        max: Size::new(120.0, 300.0),
+    };
+    assert_eq!((step.lane(BUILD), step.rounds()), (2, 1), "{step:?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![Some(inner_200), Some(inner_120)]
+    );
+    assert_eq!(phases.inner_constraints(node), Some(inner_120));
+    seen.lock().unwrap().clear();
+
+    // Frame 4 (remove box back to NONE under UNCHANGED outer):
+    // rebox triggers round 2 Build which sees outer (0..400 x 0..300) again.
+    phases
+        .lease()
+        .set_box_props(node, BoxProps::NONE)
+        .expect("mounted");
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let step = phases.visits().since(before);
+    assert_eq!((step.lane(BUILD), step.rounds()), (1, 1), "{step:?}");
+    assert_eq!(*seen.lock().unwrap(), vec![Some(outer)]);
+    assert_eq!(phases.inner_constraints(node), Some(outer));
+    assert_eq!(phases.box_slab_counts(), (1, 1));
+}
+
+/// Text shaped under a changed `BoxProps` max width at an unchanged committed
+/// size MUST still repaint (`entry.repaint`) and `PaintCx::text_width_px()`
+/// MUST report the inner box width rather than the outer parent width.
+#[test]
+fn boxed_text_rewrap_at_unchanged_size_repaints_with_inner_width() {
+    use std::sync::{Arc, Mutex};
+
+    use kui_text::{DeclaredStyles, StyleId, TextStyle};
+
+    use crate::node::SegmentSpec;
+    use crate::phase::{PAINT, PaintCx, TextConfig};
+
+    struct FixedSizeText {
+        style: StyleId,
+        paint_widths: Arc<Mutex<Vec<Option<u32>>>>,
+    }
+
+    impl Body for FixedSizeText {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            // Shapes at inner max width, then reports a constant size (100x40)
+            // so narrowing the box from max_width=200 to max_width=140 keeps
+            // the committed size unchanged while changing line wrapping.
+            let _ = cx.text(
+                "alpha beta gamma delta epsilon zeta eta theta iota",
+                self.style,
+            );
+            cx.constraints().constrain(Size::new(100.0, 40.0))
+        }
+
+        fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            self.paint_widths.lock().unwrap().push(cx.text_width_px());
+        }
+    }
+
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let mut styles = DeclaredStyles::new();
+    let style = styles.declare(&TextStyle::default().font_size(13.0));
+    let mut phases = Phases::new(
+        Config::default().with_text(TextConfig::new(fonts, styles)),
+        || {},
+        (),
+    );
+    phases.set_viewport(400, 300, 1.0);
+    let spec = MountSpec::new(NodeKind::new(1));
+    let seg_spec = spec.segment(SegmentSpec::default());
+    let paint_widths = Arc::new(Mutex::new(Vec::new()));
+    let root = phases.root();
+    let align = phases
+        .lease()
+        .mount(Some(root), At::End, spec, AlignBox::default())
+        .expect("align");
+    let leaf = phases
+        .lease()
+        .mount(
+            Some(align),
+            At::End,
+            seg_spec,
+            FixedSizeText {
+                style,
+                paint_widths: Arc::clone(&paint_widths),
+            },
+        )
+        .expect("leaf");
+    phases
+        .lease()
+        .set_box_props(leaf, BoxProps::max_size(Size::new(200.0, 100.0)))
+        .expect("box");
+
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    assert_eq!(phases.rect(leaf), Some([0.0, 0.0, 100.0, 40.0]));
+    assert_eq!(*paint_widths.lock().unwrap(), vec![Some(200)]);
+    paint_widths.lock().unwrap().clear();
+
+    // Narrow max width from 200 to 140 under UNCHANGED outer constraints (0..400):
+    // committed size stays 100x40 (resized is empty!), yet Paint MUST re-run with
+    // inner pixel width 140!
+    phases
+        .lease()
+        .set_box_props(leaf, BoxProps::max_size(Size::new(140.0, 100.0)))
+        .expect("box");
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    let step = phases.visits().since(before);
+    assert!(phases.resized().is_empty(), "committed size did not change");
+    assert_eq!(step.lane(MEASURE), 1, "{step:?}");
+    assert_eq!(
+        step.lane(PAINT),
+        1,
+        "inner width change must trigger Paint: {step:?}"
+    );
+    assert_eq!(*paint_widths.lock().unwrap(), vec![Some(140)]);
+    paint_widths.lock().unwrap().clear();
+
+    // Remove the box back to NONE under unchanged outer constraints: rebox fires
+    // Paint with the outer width 400!
+    phases
+        .lease()
+        .set_box_props(leaf, BoxProps::NONE)
+        .expect("unbox");
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    let step = phases.visits().since(before);
+    assert!(phases.resized().is_empty());
+    assert_eq!(
+        step.lane(PAINT),
+        1,
+        "box removal must trigger Paint: {step:?}"
+    );
+    assert_eq!(*paint_widths.lock().unwrap(), vec![Some(400)]);
+}
+
+/// A tight-boxed label whose text changes runs 1 Measure visit (itself) and
+/// 0 for its parent: the relayout cutoff stops at the label itself, one level
+/// lower than with a `SizedBox` wrapper.
+#[test]
+fn tight_boxed_label_text_change_stops_at_leaf_zero_parent_measure() {
+    use std::sync::Arc;
+
+    use kui_text::{DeclaredStyles, StyleId, TextStyle};
+
+    use crate::phase::TextConfig;
+
+    crate::state! {
+        struct PriceText {
+            cents: Local<u64>,
+        }
+    }
+
+    struct LabelLeaf {
+        st: StateId<PriceText>,
+        style: StyleId,
+    }
+
+    impl Body for LabelLeaf {
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let cents = *rd.local(&rd.state(self.st).cents);
+            cx.text_args(
+                format_args!("${}.{:02}", cents / 100, cents % 100),
+                self.style,
+            )
+            .size
+        }
+    }
+
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let mut styles = DeclaredStyles::new();
+    let style = styles.declare(&TextStyle::default().font_size(13.0).max_lines(1));
+    let mut phases = Phases::new(
+        Config::default().with_text(TextConfig::new(fonts, styles)),
+        || {},
+        (),
+    );
+    phases.set_viewport(400, 300, 1.0);
+    let st = phases.lease().insert_state(|cx| PriceText {
+        cents: cx.local(1_000),
+    });
+    let spec = MountSpec::new(NodeKind::new(1));
+    let root = phases.root();
+    let align = phases
+        .lease()
+        .mount(Some(root), At::End, spec, AlignBox::default())
+        .expect("align");
+    let col = phases
+        .lease()
+        .mount(
+            Some(align),
+            At::End,
+            spec,
+            Flex::column().cross(Cross::Start),
+        )
+        .expect("col");
+    let label = phases
+        .lease()
+        .mount(Some(col), At::End, spec, LabelLeaf { st, style })
+        .expect("label");
+    phases
+        .lease()
+        .set_box_props(label, BoxProps::fixed(Size::new(140.0, 24.0)))
+        .expect("fixed box");
+
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    assert_eq!(phases.rect(label), Some([0.0, 0.0, 140.0, 24.0]));
+
+    // Drastically lengthen the label text (4 chars -> 11 chars): tight box keeps
+    // size 140x24, so Measure stops at the label itself (1 Measure, 0 Place, 0 parent).
+    phases
+        .lease()
+        .update(st, |s, m| s.cents.set(m, 999_999_999));
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    let step = phases.visits().since(before);
+    assert_eq!(phases.rect(label), Some([0.0, 0.0, 140.0, 24.0]));
+    assert!(phases.resized().is_empty());
+    assert_eq!(
+        (step.lane(MEASURE), step.lane(PLACE)),
+        (1, 0),
+        "tight-boxed label text change must visit only the label: {step:?}"
+    );
+}
+
+/// Box slab slots are recycled on both unmount and clear-to-`BoxProps::NONE`,
+/// keeping peak slab size bounded across mount/clear/remount churn.
+#[test]
+fn box_slab_reuses_slots_on_unmount_and_clear_to_none() {
+    let mut lay = Lay::new(400, 300, 1.0);
+    let root = lay.phases.root();
+    let col = lay.mount(Some(root), Flex::column());
+    let spec = MountSpec::new(NodeKind::new(1));
+
+    let mut ids = Vec::new();
+    for _ in 0..32 {
+        let id = lay
+            .phases
+            .lease()
+            .mount(Some(col), At::End, spec, ())
+            .expect("mount");
+        lay.phases
+            .lease()
+            .set_box_props(id, BoxProps::width(80.0))
+            .expect("box");
+        ids.push(id);
+    }
+    lay.frame();
+    assert_eq!(lay.phases.box_slab_counts(), (32, 0));
+
+    // Clear half to NONE -> 16 freed.
+    for &id in &ids[..16] {
+        let old = lay
+            .phases
+            .lease()
+            .set_box_props(id, BoxProps::NONE)
+            .expect("clear");
+        assert_eq!(old, BoxProps::width(80.0));
+    }
+    assert_eq!(lay.phases.box_slab_counts(), (32, 16));
+
+    // Unmount the other half -> all 32 freed.
+    for &id in &ids[16..] {
+        lay.phases.lease().unmount(id).expect("unmount");
+    }
+    assert_eq!(lay.phases.box_slab_counts(), (32, 32));
+    // Also unmount the cleared half.
+    for &id in &ids[..16] {
+        lay.phases.lease().unmount(id).expect("unmount");
+    }
+    lay.frame();
+    assert_eq!(lay.phases.box_slab_counts(), (32, 32));
+
+    // 50 rounds of mounting 32 boxed nodes, framing, and clearing/unmounting
+    // must never grow the slab past peak 32.
+    for round in 0..50_u32 {
+        let mut round_ids = Vec::with_capacity(32);
+        for k in 0..32_u32 {
+            let id = lay
+                .phases
+                .lease()
+                .mount(Some(col), At::End, spec, ())
+                .expect("mount");
+            lay.phases
+                .lease()
+                .set_box_props(id, BoxProps::fixed(Size::new(40.0 + (k % 5) as f32, 16.0)))
+                .expect("box");
+            round_ids.push(id);
+        }
+        lay.frame();
+        assert_eq!(lay.phases.box_slab_counts(), (32, 0), "round {round}");
+        for (idx, &id) in round_ids.iter().enumerate() {
+            if idx % 2 == 0 {
+                lay.phases
+                    .lease()
+                    .set_box_props(id, BoxProps::NONE)
+                    .expect("clear");
+            }
+            lay.phases.lease().unmount(id).expect("unmount");
+        }
+        assert_eq!(lay.phases.box_slab_counts(), (32, 32), "round {round}");
+    }
+}
+
+/// Flutter semantics (ADR-056 §3.4): parent constraints win, and debug builds
+/// count boxes whose constrained axes are completely overridden by tight parent
+/// constraints (`Visits::overridden_boxes()`).
+#[test]
+fn overridden_boxes_debug_counter_counts_tight_parent_override() {
+    // 1. Tight 180x100 parent (`SizedBox::fixed`) + BoxProps::width(220): parent wins at 180x100, debug counts 1.
+    let mut lay = Lay::new(180, 100, 1.0);
+    let tight = lay.mount(None, SizedBox::fixed(Size::new(180.0, 100.0)));
+    let leaf = lay.leaf(tight, 0);
+    lay.want(0, 50.0, 20.0);
+    lay.phases
+        .lease()
+        .set_box_props(leaf, BoxProps::width(220.0))
+        .expect("box");
+    let step = lay.frame();
+    assert_eq!(lay.rect(leaf), [0.0, 0.0, 180.0, 100.0]);
+    #[cfg(debug_assertions)]
+    assert_eq!(step.overridden_boxes(), 1, "{step:?}");
+    #[cfg(not(debug_assertions))]
+    assert_eq!(step.overridden_boxes(), 0, "{step:?}");
+
+    // 2. Loose parent (0..180 x 0..100) + BoxProps::width(120): NOT overridden (count 0).
+    let mut lay = Lay::new(180, 100, 1.0);
+    let align = lay.mount(None, AlignBox::default());
+    let leaf = lay.leaf(align, 0);
+    lay.want(0, 50.0, 20.0);
+    lay.phases
+        .lease()
+        .set_box_props(leaf, BoxProps::width(120.0))
+        .expect("box");
+    let step = lay.frame();
+    assert_eq!(lay.rect(leaf), [0.0, 0.0, 120.0, 20.0]);
+    assert_eq!(step.overridden_boxes(), 0, "{step:?}");
+
+    // 3. Tight width 180, loose height (Flex::column with Cross::Stretch):
+    //    - width(220) only constrains width, which is tight -> completely overridden (1 in debug).
+    //    - fixed(220, 40) constrains both; height 40 still takes effect -> NOT completely overridden (0).
+    let mut lay = Lay::new(180, 300, 1.0);
+    let col = lay.mount(None, Flex::column().cross(Cross::Stretch));
+    let a = lay.leaf(col, 0);
+    let b = lay.leaf(col, 1);
+    lay.want(0, 50.0, 20.0);
+    lay.want(1, 50.0, 20.0);
+    lay.phases
+        .lease()
+        .set_box_props(a, BoxProps::width(220.0))
+        .expect("box a");
+    lay.phases
+        .lease()
+        .set_box_props(b, BoxProps::fixed(Size::new(220.0, 40.0)))
+        .expect("box b");
+    let step = lay.frame();
+    assert_eq!(lay.rect(a), [0.0, 0.0, 180.0, 20.0]);
+    assert_eq!(lay.rect(b), [0.0, 20.0, 180.0, 40.0]);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        step.overridden_boxes(),
+        1,
+        "only `a` is completely overridden: {step:?}"
+    );
+}
+
+/// `Kids::child_named_hints` updates both `ParentData` and `BoxProps` in one
+/// call and recycles slab slots when `has_box` turns false.
+#[test]
+fn child_named_hints_applies_and_clears_box_props_and_parent_data() {
+    use crate::phase::{BuildCx, PlaceCx};
+
+    crate::state! {
+        struct Mode {
+            boxed: Local<bool>,
+        }
+    }
+
+    struct DynamicRow {
+        st: StateId<Mode>,
+    }
+
+    struct TinyLeaf;
+    impl Body for TinyLeaf {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(30.0, 15.0))
+        }
+    }
+
+    impl Body for DynamicRow {
+        fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let boxed = *rd.local(&rd.state(self.st).boxed);
+            let spec = MountSpec::new(NodeKind::new(1));
+            cx.children(|kids| {
+                let mut hints = Hints::NONE
+                    .with_key(1)
+                    .with_data(ParentData::align_self(AlignSelf::Center));
+                if boxed {
+                    hints = hints.with_box(BoxProps::fixed(Size::new(90.0, 25.0)));
+                }
+                kids.child_named_hints(1, spec, (), hints, || TinyLeaf)
+                    .expect("child");
+            });
+        }
+
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            Flex::row().measure(rd, cx)
+        }
+
+        fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+            Flex::row().place(rd, cx);
+        }
+    }
+
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(200, 100, 1.0);
+    let st = phases.lease().insert_state(|cx| Mode {
+        boxed: cx.local(true),
+    });
+    let root = phases.root();
+    let row = phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(1)),
+            DynamicRow { st },
+        )
+        .expect("row");
+    phases
+        .lease()
+        .set_box_props(row, BoxProps::fixed(Size::new(200.0, 100.0)))
+        .expect("tight row");
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let child = phases.nodes().children(row).unwrap().iter().next().unwrap();
+    assert_eq!(phases.rect(child), Some([0.0, 38.0, 90.0, 25.0]));
+    assert_eq!(phases.box_slab_counts(), (2, 0));
+
+    // Toggle boxed off -> child's slot recycled, leaf returns to 30x15 centered vertically.
+    phases.lease().update(st, |s, m| s.boxed.set(m, false));
+    phases.frame(false, &mut delta);
+    delta.reset();
+    assert_eq!(phases.rect(child), Some([0.0, 43.0, 30.0, 15.0]));
+    assert_eq!(phases.box_slab_counts(), (2, 1));
+}

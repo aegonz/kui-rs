@@ -574,6 +574,7 @@ mod tests {
                 "core/layout_leaf_1k",
                 "core/layout_resize_1k",
                 "core/layout_resize_100k",
+                "core/layout_boxed_1k",
                 "core/layout_grid_auto_1k",
                 "core/layout_text_1k",
                 "core/layout_text_resize_1k",

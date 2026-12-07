@@ -347,8 +347,8 @@ pub mod prelude {
     // their children, and a child's place in its parent's layout
     // (kui-core).
     pub use kui_core::layout::{
-        Align, Align2, AlignSelf, Cross, EdgeInsets, Flex, Main, MainSize, ParentData, SelfAlign,
-        SizedBox, Stack, StackFit, Track,
+        Align, Align2, AlignSelf, BoxProps, Cross, EdgeInsets, Flex, Hints, Main, MainSize,
+        ParentData, SelfAlign, SizedBox, Stack, StackFit, Track,
     };
 }
 

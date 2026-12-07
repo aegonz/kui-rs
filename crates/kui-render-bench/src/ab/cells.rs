@@ -23,6 +23,10 @@
 //!   row and the row's flex leaf run Measure), or the viewport widens by a
 //!   device pixel (every row and flex leaf run, W5's step); then Build to
 //!   Props. `layout_resize_100k` measures 60 frames after 20.
+//! - `core/layout_boxed_1k`: a window of 1,002 nodes, a `Flex` column of
+//!   1,000 leaves each given `BoxProps::width(120)` whose height ticks per
+//!   frame (1,000 `boxed_inner` clamps, 1,001 Measure visits, half of
+//!   1,000 `SizedBox` + leaf pairs); then Build to Props.
 //! - `core/layout_grid_auto_1k`: a window of 1,026 nodes, a `Grid` of 8
 //!   auto columns of 128 bars. Per frame, one bar's width changes its
 //!   column's: the grid asks each bar its width in dry mode (1,024 dry
@@ -141,10 +145,10 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_core::ab::{
-    CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, FocusLoad, FocusTabsLoad,
-    GridLoad, HiddenOneshotLoad, HitLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
-    NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad,
-    RowsLoad, TextLoad, TextStep,
+    BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, FocusLoad,
+    FocusTabsLoad, GridLoad, HiddenOneshotLoad, HitLoad, LayoutLoad, LayoutStep, LoopOutsideKind,
+    LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad,
+    PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -173,6 +177,9 @@ const LAYOUT: &[(&str, LayoutStep)] = &[
     ("core/layout_resize_1k", LayoutStep::Resize),
     ("core/layout_resize_100k", LayoutStep::Resize100k),
 ];
+
+/// The boxed-leaf layout workload (1,000 `BoxProps`-sized leaves).
+const BOXED: &str = "core/layout_boxed_1k";
 
 /// The auto-sized grid's workload.
 const GRID: &str = "core/layout_grid_auto_1k";
@@ -286,6 +293,7 @@ pub const NAMES: &[&str] = &[
     LAYOUT[0].0,
     LAYOUT[1].0,
     LAYOUT[2].0,
+    BOXED,
     GRID,
     TEXT[0].0,
     TEXT[1].0,
@@ -341,6 +349,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, step)) = LAYOUT.iter().find(|workload| workload.0 == name) {
         return layout(name, advisory, step);
+    }
+    if name == BOXED {
+        return boxed(name, advisory);
     }
     if name == GRID {
         return grid(name, advisory);
@@ -478,6 +489,14 @@ fn layout(name: &str, advisory: bool, step: LayoutStep) -> WorkloadRun {
     })
 }
 
+/// `core/layout_boxed_1k`.
+fn boxed(name: &str, advisory: bool) -> WorkloadRun {
+    let mut load = BoxedLoad::new();
+    measure(name, advisory, |k| {
+        black_box(load.frame(k));
+    })
+}
+
 /// `core/layout_grid_auto_1k`.
 fn grid(name: &str, advisory: bool) -> WorkloadRun {
     let mut load = GridLoad::new();
@@ -607,5 +626,50 @@ mod tests {
             widths.push((name, load.phases().viewport().width));
         }
         assert_eq!(widths, [(TEXT_CUT, 801.0), (TEXT_CUT_JUMP, 1_197.0)]);
+    }
+
+    /// `core/layout_boxed_1k`: 1,000 leaves with node-level `BoxProps::width(120)`
+    /// execute fewer instructions per frame than 1,000 `SizedBox` + leaf pairs.
+    #[test]
+    fn boxed_1k_uses_fewer_instructions_than_sized_box_wrappers() {
+        use std::hint::black_box;
+
+        use kui_core::ab::BoxedLoad;
+        use kui_counters::cpu::CpuReading;
+
+        const WARM: u64 = 60;
+        const MEASURED: u64 = 240;
+
+        let mut boxed = BoxedLoad::new();
+        for k in 0..WARM {
+            black_box(boxed.frame(k));
+        }
+        let b0 = CpuReading::start();
+        for k in WARM..WARM + MEASURED {
+            black_box(boxed.frame(k));
+        }
+        let b_instr = CpuReading::end().since(b0).thread_instructions;
+
+        let mut wrapped = BoxedLoad::wrapped();
+        for k in 0..WARM {
+            black_box(wrapped.frame(k));
+        }
+        let w0 = CpuReading::start();
+        for k in WARM..WARM + MEASURED {
+            black_box(wrapped.frame(k));
+        }
+        let w_instr = CpuReading::end().since(w0).thread_instructions;
+
+        eprintln!(
+            "core/layout_boxed_1k vs SizedBox wrappers ({MEASURED} frames): \
+             boxed={}/f, wrapped={}/f ({:+.2}%)",
+            b_instr / MEASURED,
+            w_instr / MEASURED,
+            (b_instr as f64 / w_instr as f64 - 1.0) * 100.0
+        );
+        assert!(
+            b_instr < w_instr,
+            "BoxProps ({b_instr}) must use fewer instructions than SizedBox wrappers ({w_instr})"
+        );
     }
 }

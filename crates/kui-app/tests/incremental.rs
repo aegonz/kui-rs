@@ -71,6 +71,7 @@ fn passes_and_covers(run: Run, plant: impl FnOnce(&mut Phases)) {
         "viewport",
         "sidebar",
         "data",
+        "box",
         "rebind",
         "reorder",
         "fire",
@@ -502,6 +503,44 @@ fn text_at_a_new_width_left_unpainted_is_caught_by_the_layout() {
 #[test]
 fn text_shaped_with_no_width_is_caught() {
     hunt_layout(LayoutMutant::TextIgnoresWidth, Check::Layout);
+}
+
+/// F-427: Measure runner skipping node-level `BoxProps` leaves boxed nodes at
+/// their outer constraints.
+#[test]
+fn box_props_ignored_by_runner_is_caught() {
+    hunt_layout(LayoutMutant::BoxIgnored, Check::Layout);
+}
+
+/// F-427: Changing a node's `BoxProps` without marking its Measure leaves
+/// stale sizes and skips the expected Measure run.
+#[test]
+fn box_props_change_that_marks_nothing_is_caught() {
+    hunt_layout(LayoutMutant::BoxNoMark, Check::Layout);
+}
+
+#[test]
+fn box_props_change_that_marks_nothing_is_caught_by_the_lanes_that_run() {
+    hunt_layout(LayoutMutant::BoxNoMark, Check::Lanes);
+}
+
+/// F-427: A cache hit on a boxed node that wrongly re-clamps instead of
+/// returning the committed size is caught by the layout check.
+#[test]
+fn box_props_wrong_clamp_on_hit_is_caught() {
+    hunt_layout(LayoutMutant::BoxOnHit, Check::Layout);
+}
+
+/// F-427: Comparing outer instead of inner constraints misses second-round
+/// Builds and text repaints when a box changes under unchanged outer bounds.
+#[test]
+fn box_props_outer_compare_is_caught() {
+    hunt_layout_over(LayoutMutant::BoxKeepsOuterCompare, Check::Layout, LONG_HUNT);
+}
+
+#[test]
+fn box_props_outer_compare_is_caught_by_the_lanes_that_run() {
+    hunt_layout_over(LayoutMutant::BoxKeepsOuterCompare, Check::Lanes, LONG_HUNT);
 }
 
 /// A run with `mutant` planted on the live `Shared` writers, `ignore` not
