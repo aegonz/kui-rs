@@ -30,6 +30,7 @@ const GPU: Duration = Duration::from_millis(1);
 const HZ_120: Duration = Duration::from_nanos(8_333_333);
 const HZ_165: Duration = Duration::from_nanos(6_057_669);
 const HZ_75: Duration = Duration::from_nanos(13_333_333);
+const HZ_60: Duration = Duration::from_nanos(16_666_667);
 
 /// What a waker asks in each Paint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,9 @@ enum Ask {
     After(Duration),
     /// `by` after each Paint's sample, every Paint.
     Every(Duration),
+    /// `first` after the sample of the next Paint, then as [`Ask::Every`]
+    /// with `every`: a wake, then one `every` after each fire.
+    AfterThenEvery(Duration, Duration),
 }
 
 /// A node that asks `ask` and draws its Paint count (each Paint's records
@@ -79,6 +83,10 @@ impl Body for Waker {
             Ask::Once(at) if at > sample => cx.repaint_at(at),
             Ask::Once(_) => self.ask = Ask::Nothing,
             Ask::Every(by) => cx.repaint_at(sample + by),
+            Ask::AfterThenEvery(first, every) => {
+                self.ask = Ask::Every(every);
+                cx.repaint_at(sample + first);
+            }
         }
         #[allow(clippy::cast_precision_loss)]
         let width = 1.0 + (self.samples.len() % 100) as f32;
@@ -1007,6 +1015,276 @@ fn a_periodless_switch_with_nothing_parked_arms_and_builds_nothing() {
         assert_eq!(harness.armed(), None, "{name}: none armed");
         assert_eq!(harness.core().builds(), builds, "{name}: no build");
     }
+}
+
+/// F-650 R1 (a): an unpaced window (the scheduler's slots) parked on a wake
+/// about a second out sees its display's rate change one refresh after its
+/// last frame, while its link still runs its idle slots. The scheduler
+/// ignores the reading then (DLH-c) and takes the new grid from the next
+/// tick, which tells the core ([`UiCore::grid_reset`]). At 14 wake phases
+/// 1 ms apart, dropping to 75 Hz and rising to 165 Hz, the wake fires once,
+/// in one build, with no clean build, under one new refresh late.
+///
+/// Before F-650 (ada06de7d) the reset was keyed on the reading, which the
+/// ticking scheduler ignored, so the core kept the 120 Hz grid and the
+/// asking frame's lead, and the wake fired on the old grid: a clean build
+/// first at some phases, more than a new refresh late at others.
+#[test]
+fn a_slots_wake_across_a_rate_change_while_the_link_ticks_fires_once() {
+    for (name, to) in [("120 -> 75 Hz", HZ_75), ("120 -> 165 Hz", HZ_165)] {
+        let mut max_late = Duration::ZERO;
+        for k in 0..14_u32 {
+            let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing]);
+            let node = nodes[0];
+            set_ask(&mut harness, node, Ask::After(S + k * MS), true);
+            harness.step();
+            let Some(&Waker {
+                ask: Ask::Once(at), ..
+            }) = harness.body::<Waker>(node)
+            else {
+                panic!("{name}, +{k} ms: the waker asked");
+            };
+            harness.step();
+            assert!(
+                harness.link_running() && harness.armed().is_some(),
+                "{name}, +{k} ms: the link still ticks, the wake armed"
+            );
+            harness.change_period(to);
+            let before = paints(&harness, node);
+            let (builds, clean) = (harness.core().builds(), harness.core().clean());
+            let refreshes = u32::try_from((3 * S / 2).as_nanos() / to.as_nanos()).expect("a count");
+            harness.steps(refreshes);
+            assert_eq!(
+                paints(&harness, node),
+                before + 1,
+                "{name}, +{k} ms: fired once"
+            );
+            assert_eq!(
+                (
+                    harness.core().builds() - builds,
+                    harness.core().clean() - clean
+                ),
+                (1, 0),
+                "{name}, +{k} ms: one build, zero clean"
+            );
+            let fired = *samples(&harness, node).last().expect("a Paint");
+            assert!(fired >= at, "{name}, +{k} ms: at or after its wake");
+            assert!(
+                fired - at < to,
+                "{name}, +{k} ms: {:?} late, not under {to:?}",
+                fired - at
+            );
+            max_late = max_late.max(fired - at);
+        }
+        println!("{name}: max late {max_late:?} (< {to:?})");
+    }
+}
+
+/// What one wake's fire measured, from the step before it to its Paint.
+#[derive(Debug)]
+struct Fire {
+    /// Builds, and of them builds that presented nothing.
+    builds: u64,
+    clean: u64,
+    /// The fire's sample after its wake.
+    late: Duration,
+    /// Its sample.
+    sampled: FrameInstant,
+}
+
+/// Step `harness` a refresh at a time (`wake_once` while its link is
+/// stopped and `by_wakes`, else `step`) until `node` paints again, for at
+/// most `within`. Returns what the fire of a wake at `at` measured.
+fn fire(
+    name: &str,
+    harness: &mut Harness,
+    node: NodeId,
+    at: FrameInstant,
+    within: Duration,
+    by_wakes: bool,
+) -> Fire {
+    let before = paints(harness, node);
+    let (builds, clean) = (harness.core().builds(), harness.core().clean());
+    let far = harness.now() + within;
+    while paints(harness, node) == before {
+        assert!(harness.now() < far, "{name}: fired within {within:?}");
+        if by_wakes && !harness.link_running() {
+            assert!(
+                harness.wake_once(far).is_some(),
+                "{name}: woken by its deadline"
+            );
+        } else {
+            harness.step();
+        }
+    }
+    assert_eq!(paints(harness, node), before + 1, "{name}: fired once");
+    let sampled = *samples(harness, node).last().expect("a Paint");
+    assert!(sampled >= at, "{name}: at or after its wake");
+    Fire {
+        builds: harness.core().builds() - builds,
+        clean: harness.core().clean() - clean,
+        late: sampled - at,
+        sampled,
+    }
+}
+
+/// A window of `env` asking a wake `first` after its next Paint and one
+/// `every` after each fire, parked on the first with its link stopped: the
+/// harness, the waker and the first wake.
+fn parked_twice(
+    name: &str,
+    env: Env,
+    first: Duration,
+    every: Duration,
+) -> (Harness, NodeId, FrameInstant) {
+    let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+    let node = nodes[0];
+    set_ask(&mut harness, node, Ask::AfterThenEvery(first, every), true);
+    harness.step();
+    let at = *samples(&harness, node).last().expect("the asking Paint") + first;
+    harness.steps(12);
+    assert!(
+        !harness.link_running() && harness.armed().is_some(),
+        "{name}: parked on its wake"
+    );
+    (harness, node, at)
+}
+
+/// F-650 R1 (b): an unpaced window (the scheduler's slots, its link
+/// stopped) parked on a wake about a second out moves to a display that
+/// reports no period but refreshes on another grid than the old one (60
+/// Hz, 165 Hz, or 120 Hz at another phase; its first vsync 3.1 ms after the
+/// move), which the loop learns only from the ticks of the link that the
+/// wake's own frame restarts. The waker asks again a second and `k` times
+/// 0.6 ms after each fire, so the second wake sweeps a whole old refresh
+/// (the first fire samples on the old grid). At 14 such phases, each fire
+/// is one build with no clean build: the first under one old refresh late
+/// (on the old grid's slots, the only grid the loop knows then), the second
+/// under one new refresh late and on the new grid.
+///
+/// Before F-650 (ada06de7d) the core kept the first fire's grid, from the
+/// old display's slots, for the second wake (rounded up to that grid, less
+/// the first fire's lead): the second fire then built clean first, or came
+/// more than a new refresh late, at some phases.
+#[test]
+fn a_periodless_display_hiding_a_new_grid_fires_the_next_wake_on_it() {
+    let phase = Duration::from_micros(3_100);
+    let env = Env::PANEL.with_period(HZ_120);
+    for (name, to) in [
+        ("-> 60 Hz, no period", HZ_60),
+        ("-> 165 Hz, no period", HZ_165),
+        ("-> 120 Hz at another phase, no period", HZ_120),
+    ] {
+        let mut max_late = Duration::ZERO;
+        for k in 0..14_u32 {
+            let label = format!("{name}, +{k} ms");
+            let every = S + k * Duration::from_micros(600);
+            let (mut harness, node, at) = parked_twice(&label, env, S + k * MS, every);
+            let max = harness.env().max_drawable_px;
+            let grid = FrameInstant::from_input(
+                harness.change_display_on_grid(PERIODLESS, max, to, phase),
+            );
+            let first = fire(&label, &mut harness, node, at, 2 * S, true);
+            assert_eq!(
+                (first.builds, first.clean),
+                (1, 0),
+                "{label}: the first fire, one build, zero clean: {first:?}"
+            );
+            assert!(
+                first.late < HZ_120,
+                "{label}: the first fire under one old refresh late: {first:?}"
+            );
+            let next = first.sampled + every;
+            let second = fire(&label, &mut harness, node, next, 2 * S, true);
+            assert_eq!(
+                (second.builds, second.clean),
+                (1, 0),
+                "{label}: the second fire, one build, zero clean: {second:?}"
+            );
+            assert!(
+                second.late < to,
+                "{label}: the second fire under one new refresh late: {second:?}"
+            );
+            assert_eq!(
+                (second.sampled - grid).as_nanos() % to.as_nanos(),
+                0,
+                "{label}: the second fire on the new grid: {second:?}"
+            );
+            max_late = max_late.max(second.late);
+        }
+        println!("{name}: second fires' max late {max_late:?} (< {to:?})");
+    }
+}
+
+/// F-650 R2: each build takes 2 ms before its present call (u + r). A
+/// paced window parked on a wake about a second out moves to a display
+/// that reports no period (the same physical grid; its drawables reach the
+/// glass at the first vsync after their present call), and the waker asks
+/// again a second after each fire. The first fire starts
+/// [`kui_frame::FrameScheduler::first_lead`] before its wake, so where its
+/// refresh comes under 1.75 ms after the wake it reaches the glass a
+/// refresh late (sampled for its refresh: F-446 moves that start onto the
+/// slots' L(k)). Its build then stores the slot's planned lead, so the
+/// second fire starts at L(k) and makes its refresh: at 14 wake phases
+/// 1 ms apart, every second fire's glass reading is under one refresh
+/// after its wake, in one build with no clean build.
+///
+/// Before F-650 (ada06de7d) the first fire's lead, its target less its
+/// start, stuck for later timed wakes, so the second fire started as late
+/// and missed its refresh at the same phases (its glass two refreshes
+/// after its wake, less 40 ns).
+#[test]
+fn a_slots_wake_after_a_grid_reset_makes_its_refresh_from_the_second_fire() {
+    let cost = 2 * MS;
+    let env = Env::PANEL
+        .with_period(HZ_120)
+        .paced(RefreshKind::Adaptive, GPU, 2);
+    let mut first_missed = 0;
+    for k in 0..14_u32 {
+        let label = format!("+{k} ms");
+        let (mut harness, node, at) = parked_twice(&label, env, S + k * MS, S);
+        let max = harness.env().max_drawable_px;
+        harness.change_display(PERIODLESS, max);
+        harness.set_glass_depth(0);
+        harness.charge_builds(cost);
+        let first = fire(&label, &mut harness, node, at, 2 * S, true);
+        assert_eq!(
+            (first.builds, first.clean),
+            (1, 0),
+            "{label}: the first fire, one build, zero clean: {first:?}"
+        );
+        let glass = FrameInstant::from_input(harness.last_glass().expect("presented"));
+        let first_glass = glass - at;
+        assert!(
+            first_glass < 2 * HZ_120,
+            "{label}: the first fire's glass under two refreshes late: {first_glass:?}"
+        );
+        if first_glass >= HZ_120 {
+            first_missed += 1;
+        }
+        let next = first.sampled + S;
+        let second = fire(&label, &mut harness, node, next, 2 * S, true);
+        assert_eq!(
+            (second.builds, second.clean),
+            (1, 0),
+            "{label}: the second fire, one build, zero clean: {second:?}"
+        );
+        let glass = FrameInstant::from_input(harness.last_glass().expect("presented"));
+        println!(
+            "{label}: the first fire's glass {first_glass:?} after its wake, the second's {:?}",
+            glass - next
+        );
+        assert!(
+            glass >= next && glass - next < HZ_120,
+            "{label}: the second fire reaches the glass under one refresh late: {:?}",
+            glass - next
+        );
+    }
+    // The positive control: the knob makes the first fire miss somewhere.
+    assert!(
+        first_missed > 0,
+        "the build cost made no first fire miss its refresh"
+    );
 }
 
 /// Refreshes a paced window takes to settle: its pacer skips a refresh

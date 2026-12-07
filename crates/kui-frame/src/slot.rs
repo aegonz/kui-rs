@@ -85,6 +85,21 @@ impl Anchor {
         })
     }
 
+    /// How far `at` lies from the nearest boundary of this anchor's grid
+    /// (`begin + n·period` for any whole `n`, before the anchor too): zero on
+    /// the grid, at most half a period. In `u64` nanoseconds (584 years),
+    /// one remainder: a 128-bit one would be a library call on every tick.
+    pub(crate) fn off_grid(self, at: Instant) -> Duration {
+        let Slot { begin, period, .. } = self.0;
+        let span = at
+            .checked_duration_since(begin)
+            .unwrap_or_else(|| begin.duration_since(at));
+        let nanos = |span: Duration| u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
+        let period = nanos(period).max(1);
+        let phase = nanos(span) % period;
+        Duration::from_nanos(phase.min(period - phase))
+    }
+
     /// The index a tick at `timestamp` gets: the anchor's index plus the
     /// rounded number of periods since the anchor (so timestamp jitter
     /// below T/2 cannot shift it). `None` for a stale tick.
@@ -152,5 +167,23 @@ mod tests {
         assert_eq!(a.index_of_tick(v + T * 3), Some(7));
         assert_eq!(a.index_of_tick(v + Duration::from_micros(10)), Some(4));
         assert_eq!(a.index_of_tick(v - T), None);
+    }
+
+    /// F-650: the distance to the nearest boundary of the grid, on either
+    /// side of the anchor and on either side of a boundary, many periods
+    /// out (a stopped link's extrapolation).
+    #[test]
+    fn off_grid_is_the_distance_to_the_nearest_boundary() {
+        let v = Instant::now() + T * 1_000;
+        let a = anchor(v, 1_000);
+        let us = Duration::from_micros;
+        assert_eq!(a.off_grid(v), Duration::ZERO);
+        assert_eq!(a.off_grid(v + T * 120), Duration::ZERO);
+        assert_eq!(a.off_grid(v + T * 120 + us(300)), us(300));
+        assert_eq!(a.off_grid(v + T * 121 - us(300)), us(300));
+        assert_eq!(a.off_grid(v - T * 7 + us(40)), us(40));
+        assert_eq!(a.off_grid(v - T * 7 - us(40)), us(40));
+        // Half a period is the farthest a point can lie.
+        assert_eq!(a.off_grid(v + T * 3 + T / 2), T / 2);
     }
 }

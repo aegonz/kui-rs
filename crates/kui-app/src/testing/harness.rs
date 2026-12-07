@@ -1125,11 +1125,48 @@ impl Harness {
         self.driver.change_display(display, max_drawable_px)
     }
 
+    /// The window moves to `display`, whose vsyncs run every `period` from
+    /// `phase` after the clock on, whatever `display` reports: a display
+    /// with no period hides its grid from the loop until its link ticks. It
+    /// gets `DisplayChanged` at the next step. Returns the new grid's first
+    /// vsync ([`HeadlessLoop::change_display_on_grid`]).
+    ///
+    /// # Panics
+    ///
+    /// When `phase` is zero or over `period`.
+    pub fn change_display_on_grid(
+        &mut self,
+        display: kui_frame::PaceDisplay,
+        max_drawable_px: Option<(u32, u32)>,
+        period: Duration,
+        phase: Duration,
+    ) -> Instant {
+        self.driver
+            .change_display_on_grid(display, max_drawable_px, period, phase)
+    }
+
     /// A paced window's display reaches the glass `depth` refreshes after
     /// the first vsync after a present call from the next frame on
     /// ([`HeadlessLoop::set_glass_depth`]).
     pub fn set_glass_depth(&mut self, depth: u32) {
         self.driver.set_glass_depth(depth);
+    }
+
+    /// The glass time of the newest frame presented under a glass depth
+    /// ([`Self::set_glass_depth`]: at 0, the first vsync after its present
+    /// call), or `None` ([`HeadlessLoop::last_glass`]).
+    pub const fn last_glass(&self) -> Option<Instant> {
+        self.driver.last_glass()
+    }
+
+    /// From the next frame on, each build takes `cost` on the window's
+    /// clock: the clock moves on by `cost` after its phases sampled, before
+    /// its present call, as the UI and render work of a real frame does,
+    /// and the loop measures it as the frame's stage cost. It takes the
+    /// window's delta tap ([`CoreWindow::tap`]).
+    pub fn charge_builds(&mut self, cost: Duration) {
+        let clock = Arc::clone(self.driver.clock());
+        self.core_mut().tap(move |_| clock.advance(cost));
     }
 
     /// The OS colour scheme changes to `scheme`, as the main thread
