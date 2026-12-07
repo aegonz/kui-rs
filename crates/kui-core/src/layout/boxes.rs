@@ -163,6 +163,180 @@ impl Stack {
     }
 }
 
+/// Signed whole device pixels for positioned insets (negative offsets allowed).
+#[inline]
+fn signed_px(value: f32, scale: f32) -> i64 {
+    let pixels = (value * scale).round();
+    if pixels.is_finite() { pixels as i64 } else { 0 }
+}
+
+struct StackDeferred {
+    inner: Constraints,
+    tight_x: bool,
+    tight_y: bool,
+    dry_single: bool,
+    non_stretch_x: usize,
+    non_stretch_y: usize,
+    max_w: f32,
+    max_h: f32,
+}
+
+impl Stack {
+    #[cold]
+    #[inline(never)]
+    fn measure_deferred(&self, cx: &mut MeasureCx<'_>, mut state: StackDeferred) -> (f32, f32) {
+        let (inner, tight_x, tight_y) = (state.inner, state.tight_x, state.tight_y);
+        if state.dry_single {
+            let mut next = cx.first_child();
+            while let Some(child) = next {
+                next = cx.next_sibling(child);
+                let data = cx.parent_data(child);
+                if data.is_positioned() {
+                    continue;
+                }
+                let align = data.align;
+                let sx = stack_stretches(self.fit, align.x());
+                let sy = stack_stretches(self.fit, align.y());
+                let def_x = sx && !tight_x;
+                let def_y = sy && !tight_y;
+                if def_x == def_y {
+                    continue;
+                }
+                let min_w = if sx && tight_x { inner.max.width } else { 0.0 };
+                let min_h = if sy && tight_y { inner.max.height } else { 0.0 };
+                let dry = cx.size_of(
+                    child,
+                    Constraints {
+                        min: Size::new(min_w, min_h),
+                        max: inner.max,
+                    },
+                );
+                if !sx {
+                    state.non_stretch_x += 1;
+                    state.max_w = state.max_w.max(dry.width);
+                }
+                if !sy {
+                    state.non_stretch_y += 1;
+                    state.max_h = state.max_h.max(dry.height);
+                }
+            }
+        }
+
+        let stretch_axis = |non_stretch: usize, largest: f32, min: f32, max: f32| {
+            if non_stretch > 0 {
+                let target = largest.max(min).min(max);
+                (target, target)
+            } else if max.is_finite() {
+                (max, max)
+            } else {
+                (0.0, max)
+            }
+        };
+        let width_bounds = stretch_axis(
+            state.non_stretch_x,
+            state.max_w,
+            inner.min.width,
+            inner.max.width,
+        );
+        let height_bounds = stretch_axis(
+            state.non_stretch_y,
+            state.max_h,
+            inner.min.height,
+            inner.max.height,
+        );
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let data = cx.parent_data(child);
+            if data.is_positioned() {
+                continue;
+            }
+            let align: SelfAlign = data.align;
+            let sx = stack_stretches(self.fit, align.x());
+            let sy = stack_stretches(self.fit, align.y());
+            if (tight_x || !sx) && (tight_y || !sy) {
+                continue;
+            }
+            let (min_w, limit_w) = if sx {
+                if tight_x {
+                    (inner.max.width, inner.max.width)
+                } else {
+                    width_bounds
+                }
+            } else {
+                (0.0, inner.max.width)
+            };
+            let (min_h, limit_h) = if sy {
+                if tight_y {
+                    (inner.max.height, inner.max.height)
+                } else {
+                    height_bounds
+                }
+            } else {
+                (0.0, inner.max.height)
+            };
+            let measured = cx.measure(
+                child,
+                Constraints {
+                    min: Size::new(min_w, min_h),
+                    max: Size::new(limit_w, limit_h),
+                },
+            );
+            state.max_w = state.max_w.max(measured.width);
+            state.max_h = state.max_h.max(measured.height);
+        }
+        (state.max_w, state.max_h)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn measure_positioned(
+        cx: &mut MeasureCx<'_>,
+        stack_size: Size,
+        pad_x: u64,
+        pad_y: u64,
+        scale: f32,
+    ) {
+        let inner_w = device_px(stack_size.width, scale).saturating_sub(pad_x) as i64;
+        let inner_h = device_px(stack_size.height, scale).saturating_sub(pad_y) as i64;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            if !cx.parent_data(child).is_positioned() {
+                continue;
+            }
+            let bp = cx.box_props(child);
+            let (min_w, max_w) = if bp.has_left() && bp.has_right() {
+                let span = inner_w
+                    .saturating_sub(signed_px(bp.inset[0], scale))
+                    .saturating_sub(signed_px(bp.inset[2], scale))
+                    .max(0) as f32
+                    / scale;
+                (span, span)
+            } else {
+                (0.0, f32::INFINITY)
+            };
+            let (min_h, max_h) = if bp.has_top() && bp.has_bottom() {
+                let span = inner_h
+                    .saturating_sub(signed_px(bp.inset[1], scale))
+                    .saturating_sub(signed_px(bp.inset[3], scale))
+                    .max(0) as f32
+                    / scale;
+                (span, span)
+            } else {
+                (0.0, f32::INFINITY)
+            };
+            let _ = cx.measure(
+                child,
+                Constraints {
+                    min: Size::new(min_w, min_h),
+                    max: Size::new(max_w, max_h),
+                },
+            );
+        }
+    }
+}
+
 impl Body for Stack {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let (c, scale) = (cx.constraints(), cx.scale());
@@ -178,15 +352,30 @@ impl Body for Stack {
         let (mut max_w, mut max_h) = (0.0_f32, 0.0_f32);
         let (mut non_stretch_x, mut non_stretch_y) = (0_usize, 0_usize);
         let mut deferred = 0_usize;
+        let (mut has_def_x, mut has_def_y) = (false, false);
+        let mut single_axis_deferred = false;
+        let mut has_positioned = false;
 
         let mut next = cx.first_child();
         while let Some(child) = next {
             next = cx.next_sibling(child);
-            let align: SelfAlign = cx.parent_data(child).align;
+            let data = cx.parent_data(child);
+            if data.is_positioned() {
+                has_positioned = true;
+                continue;
+            }
+            let align: SelfAlign = data.align;
             let sx = stack_stretches(self.fit, align.x());
             let sy = stack_stretches(self.fit, align.y());
-            if (sx && !tight_x) || (sy && !tight_y) {
+            let def_x = sx && !tight_x;
+            let def_y = sy && !tight_y;
+            if def_x || def_y {
                 deferred += 1;
+                has_def_x |= def_x;
+                has_def_y |= def_y;
+                if def_x != def_y {
+                    single_axis_deferred = true;
+                }
                 continue;
             }
             let min_w = if sx { inner.max.width } else { 0.0 };
@@ -209,65 +398,34 @@ impl Body for Stack {
         }
 
         if deferred > 0 {
-            let stretch_axis = |non_stretch: usize, largest: f32, min: f32, max: f32| {
-                if non_stretch > 0 {
-                    let target = largest.max(min).min(max);
-                    (target, target)
-                } else if max.is_finite() {
-                    (max, max)
-                } else {
-                    (0.0, max)
-                }
-            };
-            let width_bounds = stretch_axis(non_stretch_x, max_w, inner.min.width, inner.max.width);
-            let height_bounds =
-                stretch_axis(non_stretch_y, max_h, inner.min.height, inner.max.height);
-            let mut next = cx.first_child();
-            while let Some(child) = next {
-                next = cx.next_sibling(child);
-                let align: SelfAlign = cx.parent_data(child).align;
-                let sx = stack_stretches(self.fit, align.x());
-                let sy = stack_stretches(self.fit, align.y());
-                if (tight_x || !sx) && (tight_y || !sy) {
-                    continue;
-                }
-                let (min_w, limit_w) = if sx {
-                    if tight_x {
-                        (inner.max.width, inner.max.width)
-                    } else {
-                        width_bounds
-                    }
-                } else {
-                    (0.0, inner.max.width)
-                };
-                let (min_h, limit_h) = if sy {
-                    if tight_y {
-                        (inner.max.height, inner.max.height)
-                    } else {
-                        height_bounds
-                    }
-                } else {
-                    (0.0, inner.max.height)
-                };
-                let measured = cx.measure(
-                    child,
-                    Constraints {
-                        min: Size::new(min_w, min_h),
-                        max: Size::new(limit_w, limit_h),
-                    },
-                );
-                max_w = max_w.max(measured.width);
-                max_h = max_h.max(measured.height);
-            }
+            (max_w, max_h) = self.measure_deferred(
+                cx,
+                StackDeferred {
+                    inner,
+                    tight_x,
+                    tight_y,
+                    dry_single: single_axis_deferred && has_def_x && has_def_y,
+                    non_stretch_x,
+                    non_stretch_y,
+                    max_w,
+                    max_h,
+                },
+            );
         }
 
         let size = Size::new(max_w, max_h);
-        if pad_x == 0 && pad_y == 0 {
+        let stack_size = if pad_x == 0 && pad_y == 0 {
             c.constrain(size)
         } else {
             let more = |value: f32, inset: u64| (device_px(value, scale) + inset) as f32 / scale;
             c.constrain(Size::new(more(size.width, pad_x), more(size.height, pad_y)))
+        };
+
+        if has_positioned {
+            Self::measure_positioned(cx, stack_size, pad_x, pad_y, scale);
         }
+
+        stack_size
     }
 
     fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
@@ -292,15 +450,43 @@ impl Body for Stack {
         while let Some(child) = next {
             next = cx.next_sibling(child);
             let child_size = cx.child_size(child);
-            let align = cx.parent_data(child).align;
+            let data = cx.parent_data(child);
+            let align = data.align;
             let ax = resolve_align(self.align.horizontal, align.x());
             let ay = resolve_align(self.align.vertical, align.y());
-            let x = left + lead(ax, width.saturating_sub(device_px(child_size.width, scale)));
-            let y = top
-                + lead(
-                    ay,
-                    height.saturating_sub(device_px(child_size.height, scale)),
-                );
+            if !data.is_positioned() {
+                let x = left + lead(ax, width.saturating_sub(device_px(child_size.width, scale)));
+                let y = top
+                    + lead(
+                        ay,
+                        height.saturating_sub(device_px(child_size.height, scale)),
+                    );
+                cx.place(child, x as f32 / scale, y as f32 / scale);
+                continue;
+            }
+            let bp = cx.box_props(child);
+            let cw = device_px(child_size.width, scale);
+            let ch = device_px(child_size.height, scale);
+            let x = if bp.has_left() {
+                (left as i64).saturating_add(signed_px(bp.inset[0], scale))
+            } else if bp.has_right() {
+                (left as i64)
+                    .saturating_add(width as i64)
+                    .saturating_sub(signed_px(bp.inset[2], scale))
+                    .saturating_sub(cw as i64)
+            } else {
+                (left + lead(ax, width.saturating_sub(cw))) as i64
+            };
+            let y = if bp.has_top() {
+                (top as i64).saturating_add(signed_px(bp.inset[1], scale))
+            } else if bp.has_bottom() {
+                (top as i64)
+                    .saturating_add(height as i64)
+                    .saturating_sub(signed_px(bp.inset[3], scale))
+                    .saturating_sub(ch as i64)
+            } else {
+                (top + lead(ay, height.saturating_sub(ch))) as i64
+            };
             cx.place(child, x as f32 / scale, y as f32 / scale);
         }
     }

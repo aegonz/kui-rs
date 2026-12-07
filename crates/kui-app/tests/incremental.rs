@@ -167,6 +167,13 @@ fn passes_and_covers(run: Run, plant: impl FnOnce(&mut Phases)) {
         summary.probe_hits > 0,
         "no probe found a target: {summary:?}"
     );
+    assert!(
+        summary.wrap_steps > 0 && summary.shrink_steps > 0 && summary.positioned_steps > 0,
+        "F-430 oracle coverage missing (wrap={}, shrink={}, positioned={}): {summary:?}",
+        summary.wrap_steps,
+        summary.shrink_steps,
+        summary.positioned_steps,
+    );
 }
 
 /// A run with `mutant` planted on the live table: it must fail.
@@ -535,7 +542,25 @@ fn box_props_wrong_clamp_on_hit_is_caught() {
 /// Builds and text repaints when a box changes under unchanged outer bounds.
 #[test]
 fn box_props_outer_compare_is_caught() {
-    hunt_layout_over(LayoutMutant::BoxKeepsOuterCompare, Check::Layout, LONG_HUNT);
+    let run = Run {
+        ignore: &[
+            Check::Frames,
+            Check::Lanes,
+            Check::Edges,
+            Check::EdgeWrites,
+            Check::Fresh,
+            Check::Hits,
+            Check::Totals,
+        ],
+        ops: LONG_HUNT,
+        ..Run::HUNT
+    };
+    let failure = incremental::check_with(&run, |phases| {
+        phases.plant_layout(LayoutMutant::BoxKeepsOuterCompare);
+    })
+    .expect_err("the planted bug went unseen");
+    println!("BoxKeepsOuterCompare: {failure}");
+    assert!(failure.failed(Check::Layout), "Layout: {failure}");
 }
 
 #[test]

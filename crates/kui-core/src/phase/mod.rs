@@ -1429,16 +1429,23 @@ impl Tree {
         match (old_slot, want_box) {
             (0, false) => BoxProps::NONE,
             (0, true) => {
+                let bounds_changed = boxp.has_bounds();
                 // Box added: preserve last commit's outer constraints as the
                 // initial inner so `BuildCx::constraints()` sees what the last
-                // commit actually ran under, and set `BOX_REBOX`.
+                // commit actually ran under; set `BOX_REBOX` when bounds apply.
                 let slot = self.boxes.alloc(boxp, self.entries[i].committed);
-                self.boxes.index[i] = slot | measure::BOX_REBOX;
+                self.boxes.index[i] = if bounds_changed {
+                    slot | measure::BOX_REBOX
+                } else {
+                    slot
+                };
                 if old_raw == 0 {
                     self.boxes.active_or_rebox += 1;
                 }
                 if !skip_mark {
-                    dirty(&mut self.table, &mut self.work, node, MEASURE);
+                    if bounds_changed {
+                        dirty(&mut self.table, &mut self.work, node, MEASURE);
+                    }
                     if boxp.set != 0
                         && let Some(parent) = parent
                     {
@@ -1449,14 +1456,24 @@ impl Tree {
                 BoxProps::NONE
             }
             (slot, false) => {
-                // Box removed: recycle the slab slot and leave `BOX_REBOX` set
-                // for the next commit run so `reads_constraints` and text
-                // repaint both fire once.
+                // Box removed: recycle the slab slot. Leave `BOX_REBOX` set
+                // when bounds existed on a committed node so `reads_constraints`
+                // and text repaint both fire once; otherwise clear `index[i]`
+                // immediately so `boxes.is_empty()` stays exact.
                 let old = self.boxes.slots[(slot - 1) as usize].props;
+                let bounds_changed = old.has_bounds();
                 self.boxes.free.push(slot);
-                self.boxes.index[i] = measure::BOX_REBOX;
+                if bounds_changed && self.entries[i].committed.is_some() {
+                    self.boxes.index[i] = measure::BOX_REBOX;
+                } else {
+                    self.boxes.index[i] = 0;
+                    debug_assert!(self.boxes.active_or_rebox > 0);
+                    self.boxes.active_or_rebox -= 1;
+                }
                 if !skip_mark {
-                    dirty(&mut self.table, &mut self.work, node, MEASURE);
+                    if bounds_changed {
+                        dirty(&mut self.table, &mut self.work, node, MEASURE);
+                    }
                     if old.set != 0
                         && let Some(parent) = parent
                     {
@@ -5315,6 +5332,7 @@ impl Phases {
                 table,
                 rects,
                 entries,
+                boxes,
                 ..
             } = &mut *tree;
             let mut cx = PlaceCx {
@@ -5323,6 +5341,7 @@ impl Phases {
                 table,
                 rects,
                 entries,
+                boxes: (!boxes.is_empty()).then_some(&**boxes),
                 moved: &mut layout.moved,
                 paint_moved: &mut layout.paint_moved,
                 visits,

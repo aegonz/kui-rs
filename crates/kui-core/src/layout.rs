@@ -44,6 +44,8 @@ mod flex;
 mod grid;
 #[cfg(not(all(test, loom)))]
 mod split;
+#[cfg(not(all(test, loom)))]
+mod wrap;
 
 #[cfg(not(all(test, loom)))]
 pub use boxes::{AlignBox, Padding, SizedBox, Stack, StackFit};
@@ -53,6 +55,8 @@ pub use flex::{Axis, Cross, Flex, Main, MainSize};
 pub use grid::{Grid, Track};
 #[cfg(not(all(test, loom)))]
 pub use split::device_px;
+#[cfg(not(all(test, loom)))]
+pub use wrap::Wrap;
 // Alignment on one axis and on both, and the space inside each edge, are
 // kui-types' own, as `Size` is (w-design ruling 12's rule: one type a
 // concept), so the core, the text engine, the renderer and the host share
@@ -303,6 +307,74 @@ impl ParentData {
     pub const fn with_align_self(self, align: AlignSelf) -> Self {
         self.with_align(SelfAlign::both(align))
     }
+
+    /// Opt-in flex shrink weight (`0`: rigid) with no flex factor.
+    #[must_use]
+    pub const fn shrink(factor: u8) -> Self {
+        Self {
+            shrink: factor,
+            ..Self::NONE
+        }
+    }
+
+    /// Set opt-in flex shrink weight (`0`: rigid), keeping all other fields.
+    #[must_use]
+    pub const fn with_shrink(self, factor: u8) -> Self {
+        Self {
+            shrink: factor,
+            ..self
+        }
+    }
+
+    /// Out-of-flow positioned child inside a [`Stack`], placed by its [`BoxProps`] insets.
+    #[must_use]
+    pub const fn positioned() -> Self {
+        Self {
+            flags: Self::POSITIONED,
+            ..Self::NONE
+        }
+    }
+
+    /// Mark this child as out-of-flow positioned inside a [`Stack`], keeping all other fields.
+    #[must_use]
+    pub const fn with_positioned(self) -> Self {
+        Self {
+            flags: self.flags | Self::POSITIONED,
+            ..self
+        }
+    }
+
+    /// Force a new line before this child inside a [`Wrap`] (or a new row in a grid).
+    #[must_use]
+    pub const fn line_break() -> Self {
+        Self {
+            flags: Self::BREAK,
+            ..Self::NONE
+        }
+    }
+
+    /// Force a new line before this child inside a [`Wrap`], keeping all other fields.
+    #[must_use]
+    pub const fn with_break(self) -> Self {
+        Self {
+            flags: self.flags | Self::BREAK,
+            ..self
+        }
+    }
+
+    /// Whether [`Self::POSITIONED`] is set.
+    #[inline]
+    #[must_use]
+    pub const fn is_positioned(self) -> bool {
+        (self.flags & Self::POSITIONED) != 0
+    }
+
+    /// Whether [`Self::BREAK`] is set.
+    #[inline]
+    #[must_use]
+    pub const fn is_break(self) -> bool {
+        (self.flags & Self::BREAK) != 0
+    }
 }
 
 /// Sanitize a minimum bound (NaN, negative, or non-finite becomes `0.0`; `-0.0` becomes `+0.0`).
@@ -503,6 +575,134 @@ impl BoxProps {
             aspect: clean_aspect(ratio),
             ..self
         }
+    }
+
+    /// Positioned insets on all four edges (`[left, top, right, bottom] = v`).
+    #[inline]
+    #[must_use]
+    pub const fn inset_all(v: f32) -> Self {
+        let v = clean_inset(v, true);
+        Self {
+            inset: [v, v, v, v],
+            set: Self::INSET_LEFT | Self::INSET_TOP | Self::INSET_RIGHT | Self::INSET_BOTTOM,
+            ..Self::NONE
+        }
+    }
+
+    /// Positioned insets from optional `(left, top, right, bottom)` edge offsets.
+    #[inline]
+    #[must_use]
+    pub const fn inset_edges(
+        left: Option<f32>,
+        top: Option<f32>,
+        right: Option<f32>,
+        bottom: Option<f32>,
+    ) -> Self {
+        let mut out = Self::NONE;
+        if let Some(v) = left {
+            out = out.with_left(v);
+        }
+        if let Some(v) = top {
+            out = out.with_top(v);
+        }
+        if let Some(v) = right {
+            out = out.with_right(v);
+        }
+        if let Some(v) = bottom {
+            out = out.with_bottom(v);
+        }
+        out
+    }
+
+    /// Set positioned left inset (`inset[0]`) and mark [`Self::INSET_LEFT`].
+    #[inline]
+    #[must_use]
+    pub const fn with_left(self, left: f32) -> Self {
+        let mut inset = self.inset;
+        inset[0] = clean_inset(left, true);
+        Self {
+            inset,
+            set: self.set | Self::INSET_LEFT,
+            ..self
+        }
+    }
+
+    /// Set positioned top inset (`inset[1]`) and mark [`Self::INSET_TOP`].
+    #[inline]
+    #[must_use]
+    pub const fn with_top(self, top: f32) -> Self {
+        let mut inset = self.inset;
+        inset[1] = clean_inset(top, true);
+        Self {
+            inset,
+            set: self.set | Self::INSET_TOP,
+            ..self
+        }
+    }
+
+    /// Set positioned right inset (`inset[2]`) and mark [`Self::INSET_RIGHT`].
+    #[inline]
+    #[must_use]
+    pub const fn with_right(self, right: f32) -> Self {
+        let mut inset = self.inset;
+        inset[2] = clean_inset(right, true);
+        Self {
+            inset,
+            set: self.set | Self::INSET_RIGHT,
+            ..self
+        }
+    }
+
+    /// Set positioned bottom inset (`inset[3]`) and mark [`Self::INSET_BOTTOM`].
+    #[inline]
+    #[must_use]
+    pub const fn with_bottom(self, bottom: f32) -> Self {
+        let mut inset = self.inset;
+        inset[3] = clean_inset(bottom, true);
+        Self {
+            inset,
+            set: self.set | Self::INSET_BOTTOM,
+            ..self
+        }
+    }
+
+    /// Whether [`Self::INSET_LEFT`] is set.
+    #[inline]
+    #[must_use]
+    pub const fn has_left(self) -> bool {
+        (self.set & Self::INSET_LEFT) != 0
+    }
+
+    /// Whether [`Self::INSET_TOP`] is set.
+    #[inline]
+    #[must_use]
+    pub const fn has_top(self) -> bool {
+        (self.set & Self::INSET_TOP) != 0
+    }
+
+    /// Whether [`Self::INSET_RIGHT`] is set.
+    #[inline]
+    #[must_use]
+    pub const fn has_right(self) -> bool {
+        (self.set & Self::INSET_RIGHT) != 0
+    }
+
+    /// Whether [`Self::INSET_BOTTOM`] is set.
+    #[inline]
+    #[must_use]
+    pub const fn has_bottom(self) -> bool {
+        (self.set & Self::INSET_BOTTOM) != 0
+    }
+
+    /// Whether this record sets any size bound or aspect ratio (`min`, `max`, or `aspect`).
+    #[inline]
+    #[must_use]
+    pub const fn has_bounds(&self) -> bool {
+        self.min.width != 0.0
+            || self.min.height != 0.0
+            || self.max.width.is_finite()
+            || self.max.height.is_finite()
+            || self.aspect != 0.0
     }
 
     /// Whether this record sets no size bounds, no aspect ratio, and no insets.
