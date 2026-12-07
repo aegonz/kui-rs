@@ -271,9 +271,10 @@ pub const TOOL: Tool = Tool {
 
 fn names() -> Vec<String> {
     host::NAMES
-        .into_iter()
+        .iter()
         .chain(cells::NAMES)
         .chain(widgets::NAMES)
+        .copied()
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
         .chain([COMPOSITE_ONLY, BAND_TICK, BAND_TICK_BUSY, FX_BURST_64])
         .map(str::to_owned)
@@ -288,15 +289,18 @@ fn selects(selectors: &[String], name: &str) -> bool {
 
 fn run(selectors: &[String]) -> Vec<WorkloadRun> {
     let host = host::NAMES
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|name| selects(selectors, name))
         .map(|name| host::run_one(name, TOOL.is_advisory(name)));
     let cells = cells::NAMES
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|name| selects(selectors, name))
         .map(|name| cells::run_one(name, TOOL.is_advisory(name)));
     let widgets = widgets::NAMES
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|name| selects(selectors, name))
         .map(|name| widgets::run_one(name, TOOL.is_advisory(name)));
     let render = RUNS

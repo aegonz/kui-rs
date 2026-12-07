@@ -65,7 +65,7 @@ const SCHEME_FADE_FRAME: &str = "widgets/scheme_fade_frame_1k";
 const FEEL_SWITCH_PARTS: &str = "widgets/feel_switch_parts";
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 8] = [
+pub const NAMES: &[&str] = &[
     THEMES[0].0,
     THEMES[1].0,
     THEMES[2].0,

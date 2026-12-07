@@ -182,7 +182,7 @@ const TEXT_CUTS: [(&str, MakeText); 2] = [
 ];
 
 /// The hit-test workloads.
-const HITS: [&str; 4] = [
+const HITS: &[&str] = &[
     "core/pointer_1k",
     "core/hit_100k",
     "core/hit_100k_append",
@@ -195,7 +195,7 @@ const FOCUS_TABS: &str = "core/focus_tabs_1k";
 
 /// The reconcile workloads: all children equal, one unequal, one moved
 /// up, one moved down.
-const RECONCILE: [&str; 4] = [
+const RECONCILE: &[&str] = &[
     "core/reconcile_10k_equal",
     "core/reconcile_10k_one",
     "core/reconcile_10k_move",
@@ -247,7 +247,7 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 44] = [
+pub const NAMES: &[&str] = &[
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,

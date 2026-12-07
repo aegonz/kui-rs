@@ -81,7 +81,7 @@ const WARMUP: u64 = 600;
 const FRAMES: u64 = 2_400;
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 6] = [
+pub const NAMES: &[&str] = &[
     "host/idle_tick",
     "host/pointer_frame",
     "host/paced_idle",
