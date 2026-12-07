@@ -78,11 +78,11 @@ pub struct BandStats {
 }
 
 /// Outcome of [`BandTable::play`], returning whether an accepted entry is
-/// looping so callers never re-inspect `rec.life_ms()`.
+/// looping and how `owner`'s looping count changed (`-1`, `0`, or `+1`; F-631).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BandPlay {
     Refused,
-    Accepted { is_ambient: bool },
+    Accepted { is_ambient: bool, ambient_delta: i8 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -247,6 +247,11 @@ impl BandTable {
     #[inline]
     pub(crate) const fn has_ambient(&self) -> bool {
         self.ambient_count > 0
+    }
+
+    #[inline]
+    pub(crate) const fn ambient_count(&self) -> usize {
+        self.ambient_count
     }
 
     #[inline]
@@ -424,6 +429,66 @@ impl BandTable {
             self.debug_assert_invariants();
         }
         changed
+    }
+
+    /// Update out-of-view culling for looping band emitters owned by `owner`
+    /// alone (F-631). Returns `true` if any entry's visibility changed; the
+    /// caller runs [`Self::finish_visibility_sync`] once after the pass.
+    pub(crate) fn retest_node(&mut self, owner: NodeId, in_view: bool) -> bool {
+        if self.ambient_count == 0 {
+            return false;
+        }
+        let next_culled = !in_view;
+        let mut changed = false;
+        for e in &mut self.entries {
+            if e.is_ambient && e.owner == owner && next_culled != e.culled {
+                e.culled = next_culled;
+                if next_culled {
+                    e.needs_initial = false;
+                    e.next_due = None;
+                } else {
+                    e.needs_initial = true;
+                    e.next_due = None;
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Recompute caches and mark the band dirty after a scoped visibility pass
+    /// flipped at least one looping emitter (F-631).
+    pub(crate) fn finish_visibility_sync(&mut self) {
+        self.dirty = true;
+        self.recompute_caches();
+        self.debug_assert_invariants();
+    }
+
+    /// Debug builds: every looping band emitter's `culled` matches
+    /// `!is_visible(owner)` (F-631).
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_assert_visibility_fresh(&self, mut is_visible: impl FnMut(NodeId) -> bool) {
+        for e in &self.entries {
+            if e.is_ambient {
+                let in_view = is_visible(e.owner);
+                debug_assert_eq!(
+                    e.culled, !in_view,
+                    "band loop on {:?} slot {} has stale visibility after scoped sync",
+                    e.owner, e.slot
+                );
+            }
+        }
+    }
+
+    /// Debug builds: invoke `f` once for each live looping band emitter's owner
+    /// (F-631).
+    #[cfg(debug_assertions)]
+    pub(crate) fn for_each_ambient_owner(&self, mut f: impl FnMut(NodeId)) {
+        for e in &self.entries {
+            if e.is_ambient {
+                f(e.owner);
+            }
+        }
     }
 
     /// Hide or show each finite one-shot by `is_hidden(owner)` (F-622): an
@@ -664,7 +729,10 @@ impl BandTable {
             self.dirty = true;
         }
         self.debug_assert_invariants();
-        BandPlay::Accepted { is_ambient }
+        BandPlay::Accepted {
+            is_ambient,
+            ambient_delta: i8::from(is_ambient),
+        }
     }
 
     #[expect(
@@ -724,7 +792,10 @@ impl BandTable {
         }
         self.recompute_caches();
         self.debug_assert_invariants();
-        BandPlay::Accepted { is_ambient }
+        BandPlay::Accepted {
+            is_ambient,
+            ambient_delta: i8::from(is_ambient) - i8::from(old.is_ambient),
+        }
     }
 
     /// Update the stamped loop at `idx` in place to `rec`, which differs
@@ -749,7 +820,10 @@ impl BandTable {
             }
         }
         self.debug_assert_invariants();
-        BandPlay::Accepted { is_ambient: true }
+        BandPlay::Accepted {
+            is_ambient: true,
+            ambient_delta: 0,
+        }
     }
 
     fn evict_and_insert_oneshot(
@@ -789,7 +863,10 @@ impl BandTable {
         self.dirty = true;
         self.recompute_caches();
         self.debug_assert_invariants();
-        BandPlay::Accepted { is_ambient: false }
+        BandPlay::Accepted {
+            is_ambient: false,
+            ambient_delta: 0,
+        }
     }
 
     fn remove_at(&mut self, idx: usize) -> BandEntry {
@@ -803,11 +880,10 @@ impl BandTable {
         removed
     }
 
-    /// Retire one `(owner, slot)` emitter. Returns `true` if one was removed.
-    pub(crate) fn retire(&mut self, owner: NodeId, slot: u8) -> bool {
-        let Some(idx) = self.find(owner, slot) else {
-            return false;
-        };
+    /// Retire one `(owner, slot)` emitter. Returns `Some(was_ambient)` if one
+    /// was removed, or `None` if absent.
+    pub(crate) fn retire(&mut self, owner: NodeId, slot: u8) -> Option<bool> {
+        let idx = self.find(owner, slot)?;
         let removed = self.remove_at(idx);
         if self.entries.is_empty() && !self.published {
             self.dirty = false;
@@ -816,20 +892,22 @@ impl BandTable {
         }
         self.recompute_caches();
         self.debug_assert_invariants();
-        true
+        Some(removed.is_ambient)
     }
 
-    /// Retire every emitter owned by `owner`. Returns how many were removed.
-    pub(crate) fn retire_owner(&mut self, owner: NodeId) -> usize {
+    /// Retire every emitter owned by `owner`. Returns `(removed, removed_ambient)`.
+    pub(crate) fn retire_owner(&mut self, owner: NodeId) -> (usize, usize) {
         if self.entries.is_empty() {
-            return 0;
+            return (0, 0);
         }
         let mut removed = 0usize;
+        let mut removed_ambient = 0usize;
         let mut removed_oneshot = false;
         let mut i = 0;
         while i < self.entries.len() {
             if self.entries[i].owner == owner {
                 let e = self.remove_at(i);
+                removed_ambient += usize::from(e.is_ambient);
                 removed_oneshot |= !e.is_ambient;
                 removed += 1;
             } else {
@@ -845,21 +923,24 @@ impl BandTable {
             self.recompute_caches();
             self.debug_assert_invariants();
         }
-        removed
+        (removed, removed_ambient)
     }
 
     /// Single `O(band)` pass after `NodeTable::unmount` (`WFX1a R4`): retires
-    /// every emitter whose owner is no longer live in `table`.
-    pub(crate) fn retire_unmounted(&mut self, table: &NodeTable) -> usize {
+    /// every emitter whose owner is no longer live in `table`. Returns
+    /// `(removed, removed_ambient)`.
+    pub(crate) fn retire_unmounted(&mut self, table: &NodeTable) -> (usize, usize) {
         if self.entries.is_empty() {
-            return 0;
+            return (0, 0);
         }
         let mut removed = 0usize;
+        let mut removed_ambient = 0usize;
         let mut removed_oneshot = false;
         let mut i = 0;
         while i < self.entries.len() {
             if !table.contains(self.entries[i].owner) {
                 let e = self.remove_at(i);
+                removed_ambient += usize::from(e.is_ambient);
                 removed_oneshot |= !e.is_ambient;
                 removed += 1;
             } else {
@@ -875,7 +956,7 @@ impl BandTable {
             self.recompute_caches();
             self.debug_assert_invariants();
         }
-        removed
+        (removed, removed_ambient)
     }
 
     /// Apply an effective [`MotionMode`] change to the emitter table.
