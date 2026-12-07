@@ -78,42 +78,6 @@ impl Word for bool {
     }
 }
 
-impl Word for crate::input::Modifiers {
-    fn to_word(self) -> u64 {
-        let mut bits = 0_u64;
-        if self.contains(Self::SHIFT) {
-            bits |= 1;
-        }
-        if self.contains(Self::CONTROL) {
-            bits |= 1 << 1;
-        }
-        if self.contains(Self::ALT) {
-            bits |= 1 << 2;
-        }
-        if self.contains(Self::SUPER) {
-            bits |= 1 << 3;
-        }
-        bits
-    }
-
-    fn from_word(word: u64) -> Self {
-        let mut out = Self::NONE;
-        if (word & 1) != 0 {
-            out |= Self::SHIFT;
-        }
-        if (word & (1 << 1)) != 0 {
-            out |= Self::CONTROL;
-        }
-        if (word & (1 << 2)) != 0 {
-            out |= Self::ALT;
-        }
-        if (word & (1 << 3)) != 0 {
-            out |= Self::SUPER;
-        }
-        out
-    }
-}
-
 /// A `Copy` value a [`Latest`] carries: up to four words. Implemented for
 /// every [`Word`], for tuples of two to four of them and for arrays of one
 /// to four; implement it for a small struct by hand.
@@ -461,29 +425,5 @@ mod tests {
             last = words[0];
         }
         writer.join().unwrap();
-    }
-
-    #[test]
-    fn modifiers_word_round_trips_all_combinations() {
-        use crate::input::Modifiers;
-
-        for bits in 0_u64..16 {
-            let mut m = Modifiers::NONE;
-            if (bits & 1) != 0 {
-                m |= Modifiers::SHIFT;
-            }
-            if (bits & 2) != 0 {
-                m |= Modifiers::CONTROL;
-            }
-            if (bits & 4) != 0 {
-                m |= Modifiers::ALT;
-            }
-            if (bits & 8) != 0 {
-                m |= Modifiers::SUPER;
-            }
-            assert_eq!(m.to_word(), bits);
-            assert_eq!(Modifiers::from_word(bits), m);
-            assert_eq!(Modifiers::from_word(bits | 0xff00), m);
-        }
     }
 }

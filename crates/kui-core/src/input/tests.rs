@@ -298,3 +298,27 @@ fn each_broken_rule_fails_its_check() {
         assert!(!rule(&mut pending), "{mutant:?} passed {name}");
     }
 }
+
+#[test]
+fn modifiers_word_round_trips_all_combinations() {
+    use crate::cells::Word;
+
+    for bits in 0_u64..16 {
+        let mut m = Modifiers::NONE;
+        if (bits & 1) != 0 {
+            m |= Modifiers::SHIFT;
+        }
+        if (bits & 2) != 0 {
+            m |= Modifiers::CONTROL;
+        }
+        if (bits & 4) != 0 {
+            m |= Modifiers::ALT;
+        }
+        if (bits & 8) != 0 {
+            m |= Modifiers::SUPER;
+        }
+        assert_eq!(m.to_word(), bits);
+        assert_eq!(Modifiers::from_word(bits), m);
+        assert_eq!(Modifiers::from_word(bits | 0xff00), m);
+    }
+}

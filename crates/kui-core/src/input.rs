@@ -156,6 +156,46 @@ impl BitOrAssign for Modifiers {
     }
 }
 
+/// Packs the four modifier keys into the low four bits of one word, so a
+/// `Latest<Modifiers>` mirror works like any other `Copy` value. It lives here,
+/// not in `cells/latest.rs`, because the loom models include that file by path
+/// without this module.
+impl crate::cells::Word for Modifiers {
+    fn to_word(self) -> u64 {
+        let mut bits = 0_u64;
+        if self.contains(Self::SHIFT) {
+            bits |= 1;
+        }
+        if self.contains(Self::CONTROL) {
+            bits |= 1 << 1;
+        }
+        if self.contains(Self::ALT) {
+            bits |= 1 << 2;
+        }
+        if self.contains(Self::SUPER) {
+            bits |= 1 << 3;
+        }
+        bits
+    }
+
+    fn from_word(word: u64) -> Self {
+        let mut out = Self::NONE;
+        if (word & 1) != 0 {
+            out |= Self::SHIFT;
+        }
+        if (word & (1 << 1)) != 0 {
+            out |= Self::CONTROL;
+        }
+        if (word & (1 << 2)) != 0 {
+            out |= Self::ALT;
+        }
+        if (word & (1 << 3)) != 0 {
+            out |= Self::SUPER;
+        }
+        out
+    }
+}
+
 /// A logical key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Key {
