@@ -3220,6 +3220,11 @@ pub enum LoopOutsideKind {
     /// registered again by turns: a registration's upkeep, and the whole
     /// visibility sync it owes.
     Toggle,
+    /// `core/loop_move_all`: the [`LOOP_NODES`] loops themselves under a
+    /// group its parent moves a point a frame: every move re-tests every
+    /// loop, the case a scoped visibility sync cannot shorten, so it bounds
+    /// what the scoping costs where it cannot help.
+    MoveAll,
 }
 
 /// A loop of a [`LoopOutsideLoad`]: a fixed rect whose Props reads its
@@ -3251,7 +3256,8 @@ fn loop_spec() -> LoopSpec {
 enum LoopDriven {
     /// [`LoopOutsideKind::Scroll`]'s port.
     Port(NodeId),
-    /// [`LoopOutsideKind::Move`]'s group's parent.
+    /// [`LoopOutsideKind::Move`]'s group's parent, or
+    /// [`LoopOutsideKind::MoveAll`]'s loops' parent.
     Shift(NodeId),
     /// [`LoopOutsideKind::Toggle`]'s loop.
     Loop(NodeId),
@@ -3348,9 +3354,22 @@ impl LoopOutsideLoad {
                 plain(lease, group);
                 Some(LoopDriven::Shift(shift))
             }
-            LoopOutsideKind::Toggle => None,
+            LoopOutsideKind::Toggle | LoopOutsideKind::MoveAll => None,
         };
+        // The move-all row's loops hang under the node its frames move.
         let mut group = root;
+        let mut moved = None;
+        if kind == LoopOutsideKind::MoveAll {
+            group = lease
+                .mount(
+                    Some(root),
+                    At::End,
+                    MountSpec::new(NodeKind::new(6)),
+                    WakeShift { x: 0.0 },
+                )
+                .expect("the shift fits the window");
+            moved = Some(LoopDriven::Shift(group));
+        }
         for _ in 0..2 {
             group = lease
                 .mount(
@@ -3373,7 +3392,7 @@ impl LoopOutsideLoad {
                 .expect("the loops fit the window");
             assert!(lease.register_loop(last, 0, start, loop_spec()));
         }
-        driven.unwrap_or(LoopDriven::Loop(last))
+        driven.or(moved).unwrap_or(LoopDriven::Loop(last))
     }
 
     /// Frame `k`, sampled `k + 1` refreshes after the first; returns the
@@ -4227,6 +4246,32 @@ mod tests {
             }
             assert_eq!(load.phases().active_animations(), LOOP_NODES, "{kind:?}");
         }
+    }
+
+    /// `core/loop_move_all`'s counts, warm: each frame the shift's Place
+    /// runs and moves all [`LOOP_NODES`] loops, and no loop's Props runs.
+    #[test]
+    fn loop_move_all_load_moves_every_loop_and_runs_no_loop() {
+        let frames = 60;
+        let mut load = LoopOutsideLoad::new(LoopOutsideKind::MoveAll);
+        assert_eq!(load.phases().active_animations(), LOOP_NODES);
+        load.frame(0);
+        let before = load.visits();
+        for k in 1..=frames {
+            load.frame(k);
+        }
+        let visits = load.visits().since(before);
+        assert_eq!(
+            (
+                visits.lane(MEASURE),
+                visits.lane(PLACE),
+                visits.lane(PROPS),
+                visits.lane(PAINT)
+            ),
+            (0, frames, 0, 0),
+            "{visits:?}"
+        );
+        assert_eq!(load.phases().active_animations(), LOOP_NODES);
     }
 
     /// `core/loop_toggle`'s counts, warm: an even frame cancels the last
