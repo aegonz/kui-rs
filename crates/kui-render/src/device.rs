@@ -12,7 +12,7 @@
 //! met included. A window is `Send`, so it can live on its own render
 //! thread; it is not `Sync` and is never shared.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -234,49 +234,78 @@ impl std::error::Error for NoAdapter {}
 /// The sleep between the zero-timeout polls of [`DeviceShared::wait`].
 const WAIT_STEP: Duration = Duration::from_micros(50);
 
-/// What the maintain lock guards: nothing in a build without
-/// `readback-diagnostics`, the device's newest submissions with it
-/// (`Recent`).
-#[cfg(not(any(test, feature = "readback-diagnostics")))]
-type Maintained = ();
-#[cfg(any(test, feature = "readback-diagnostics"))]
+/// What the maintain lock guards: the device's newest submissions (`Recent`),
+/// used both for device-wide glyph-atlas retirement fencing and (with
+/// `readback-diagnostics`) for diagnosing stalled readbacks.
 type Maintained = Recent;
 
 /// How many of its newest submissions the device keeps ([`Recent`]).
-#[cfg(any(test, feature = "readback-diagnostics"))]
 pub(crate) const RECENT: usize = 64;
 
-/// The device's newest submissions, kept under the maintain lock so that a
-/// readback past its bound can tell whether the GPU still finishes work
+/// Lock-free view of the device's monotonic submission and completion epochs,
+/// shared between [`DeviceShared`] (writer, strictly under its maintain lock)
+/// and [`GlyphAtlas`] (reader, under the atlas lock).
+///
+/// Submissions are numbered starting at `1` in [`DeviceShared::submit_counted`]
+/// order; `0` means no submission has been issued/completed yet.
+#[derive(Debug, Default)]
+pub(crate) struct SubmissionEpochs {
+    submitted: AtomicU64,
+    completed: AtomicU64,
+}
+
+impl SubmissionEpochs {
+    #[inline]
+    pub(crate) fn submitted(&self) -> u64 {
+        self.submitted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn completed(&self) -> u64 {
+        self.completed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn note_submitted(&self, epoch: u64) {
+        self.submitted.store(epoch, Ordering::Release);
+    }
+
+    #[inline]
+    fn note_completed(&self, epoch: u64) {
+        self.completed.store(epoch, Ordering::Release);
+    }
+}
+
+/// The device's newest submissions, kept under the maintain lock so that
+/// glyph-atlas eviction never overwrites blocks still read by an in-flight GPU
+/// submission (`F-415`) and (with `readback-diagnostics`) a readback past its
+/// bound can tell whether the GPU still finishes work
 /// ([`DeviceShared::finished`], F-503). Submission `n` (counted from 1, in
 /// the order of [`DeviceShared::submit`]'s calls) sits in slot
-/// `(n - 1) % RECENT`. Only with `readback-diagnostics`, which only
-/// kui-render's dev-dependency on itself turns on (a workspace-wide test
-/// build has it in every member's tests): in a product's build and the
-/// timing check's (kui-render-bench) the lock guards nothing, and the
-/// submit is as it was.
-#[cfg(any(test, feature = "readback-diagnostics"))]
+/// `(n - 1) % RECENT`.
 struct Recent {
     submitted: u64,
+    completed: u64,
     ring: [Option<wgpu::SubmissionIndex>; RECENT],
 }
 
-#[cfg(any(test, feature = "readback-diagnostics"))]
 impl Default for Recent {
     fn default() -> Self {
         Self {
             submitted: 0,
+            completed: 0,
             ring: [const { None }; RECENT],
         }
     }
 }
 
-#[cfg(any(test, feature = "readback-diagnostics"))]
 impl Recent {
-    /// Keep `index`, the next submission's.
-    fn note(&mut self, index: &wgpu::SubmissionIndex) {
+    /// Keep `index`, the next submission's, and return its monotonic epoch
+    /// (counted from 1).
+    fn note(&mut self, index: &wgpu::SubmissionIndex) -> u64 {
         self.ring[(self.submitted % RECENT as u64) as usize] = Some(index.clone());
         self.submitted += 1;
+        self.submitted
     }
 }
 
@@ -340,11 +369,15 @@ fn newest_finished<T>(
 /// submit or poll never holds the lock while blocked: [`Self::wait`] polls
 /// with a zero timeout and sleeps between polls without it.
 ///
-/// With `readback-diagnostics` (test builds only), the lock also
-/// keeps the device's newest submissions (`Recent`): a submit stores its
-/// index in a ring slot while it holds the lock, with no lock, atomic or
-/// allocation of its own. Only a readback past its bound reads the ring
-/// (`Self::finished`). Any other build guards nothing with the lock.
+/// The lock also keeps the device's newest submissions (`Recent`): a submit
+/// stores its index in a fixed ring slot and publishes its monotonic epoch
+/// while it holds the lock (no extra lock or allocation), and a poll that sees
+/// [`wgpu::PollStatus::QueueEmpty`] advances the completed epoch. Off the
+/// frame path, the glyph atlas reads those epochs (and polls non-blockingly
+/// only when its heap needs space) so eviction never overwrites a glyph block
+/// still read by an in-flight GPU submission (`F-415`); with
+/// `readback-diagnostics`, a readback past its bound also reads the ring
+/// (`Self::finished`).
 ///
 /// A configure holds the lock until the GPU has drained: with several
 /// windows, another window's submit or poll waits that long, and counts the
@@ -371,6 +404,7 @@ pub struct DeviceShared {
     timestamp_period: Option<f32>,
     max_texture_dimension_2d: u32,
     pub(crate) lost: Arc<AtomicBool>,
+    epochs: Arc<SubmissionEpochs>,
     maintain: Mutex<Maintained>,
     pub(crate) kinds: Kinds,
     pub(crate) composite: composite::Pipelines,
@@ -470,7 +504,13 @@ impl DeviceShared {
         let max_texture_dimension_2d = device.limits().max_texture_dimension_2d.max(1);
         let kinds = Kinds::new(&device);
         let composite = composite::Pipelines::new(&device);
-        let atlas = GlyphAtlas::new(&device, route, options.glyph_heap_bytes);
+        let epochs = Arc::new(SubmissionEpochs::default());
+        let atlas = GlyphAtlas::new(
+            &device,
+            route,
+            options.glyph_heap_bytes,
+            Arc::clone(&epochs),
+        );
         let shared = Self {
             device,
             queue,
@@ -479,9 +519,7 @@ impl DeviceShared {
             timestamp_period,
             max_texture_dimension_2d,
             lost,
-            #[cfg(not(any(test, feature = "readback-diagnostics")))]
-            maintain: Mutex::new(()),
-            #[cfg(any(test, feature = "readback-diagnostics"))]
+            epochs,
             maintain: Mutex::new(Recent::default()),
             kinds,
             composite,
@@ -501,21 +539,9 @@ impl DeviceShared {
         self.submit_counted(commands, &mut LockWaits::default())
     }
 
-    /// As [`Self::submit`], counting a wait for the lock in `waits`.
-    #[cfg(not(any(test, feature = "readback-diagnostics")))]
-    pub fn submit_counted(
-        &self,
-        commands: wgpu::CommandBuffer,
-        waits: &mut LockWaits,
-    ) -> wgpu::SubmissionIndex {
-        let _maintain = self.maintain(waits);
-        self.queue.submit(std::iter::once(commands))
-    }
-
-    /// As [`Self::submit`], counting a wait for the lock in `waits`, and
-    /// keeping the submission in the device's ring (`Recent`,
-    /// `readback-diagnostics`).
-    #[cfg(any(test, feature = "readback-diagnostics"))]
+    /// As [`Self::submit`], counting a wait for the lock in `waits`, keeping
+    /// the submission in the device's ring (`Recent`), and advancing the
+    /// device-wide submitted submission epoch.
     pub fn submit_counted(
         &self,
         commands: wgpu::CommandBuffer,
@@ -523,7 +549,8 @@ impl DeviceShared {
     ) -> wgpu::SubmissionIndex {
         let mut recent = self.maintain(waits);
         let index = self.queue.submit(std::iter::once(commands));
-        recent.note(&index);
+        let epoch = recent.note(&index);
+        self.epochs.note_submitted(epoch);
         index
     }
 
@@ -540,8 +567,77 @@ impl DeviceShared {
         poll: wgpu::PollType,
         waits: &mut LockWaits,
     ) -> Result<wgpu::PollStatus, wgpu::PollError> {
-        let _maintain = self.maintain(waits);
-        self.device.poll(poll)
+        let mut recent = self.maintain(waits);
+        let status = self.device.poll(poll);
+        if matches!(status, Ok(wgpu::PollStatus::QueueEmpty)) && recent.submitted > recent.completed
+        {
+            recent.completed = recent.submitted;
+            self.epochs.note_completed(recent.completed);
+        }
+        status
+    }
+
+    /// Advance the device-wide completed submission epoch via zero-timeout
+    /// polls under the maintain lock and return the new completed epoch.
+    ///
+    /// Called off the frame path (on the raster worker or `fill_glyph`) only
+    /// when the glyph heap needs to reclaim in-flight blocks.
+    pub(crate) fn poll_completed_epoch(&self) -> u64 {
+        let mut recent = self.maintain(&mut LockWaits::default());
+        let submitted = recent.submitted;
+        if recent.completed >= submitted {
+            return recent.completed;
+        }
+        // Fast check: try the newest submission first. When the queue has
+        // drained (the common case), one zero-timeout poll retires every
+        // epoch through `submitted`.
+        let newest_slot = ((submitted - 1) % RECENT as u64) as usize;
+        if let Some(index) = recent.ring[newest_slot].clone() {
+            match self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: Some(Duration::ZERO),
+            }) {
+                Ok(_) => {
+                    recent.completed = submitted;
+                    self.epochs.note_completed(submitted);
+                    return submitted;
+                }
+                Err(wgpu::PollError::Timeout) => {}
+                Err(_) => return recent.completed,
+            }
+        }
+        // The newest submission is still in flight; binary-search the older
+        // slots held in `ring` above `recent.completed` so earlier retired
+        // frames can still be reclaimed without head-of-line delay.
+        let oldest_held = submitted.saturating_sub(RECENT as u64) + 1;
+        let mut lo = (recent.completed + 1).max(oldest_held);
+        let mut hi = submitted.saturating_sub(1);
+        let mut best = recent.completed;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let slot = ((mid - 1) % RECENT as u64) as usize;
+            let done = recent.ring[slot].clone().is_some_and(|index| {
+                self.device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: Some(index),
+                        timeout: Some(Duration::ZERO),
+                    })
+                    .is_ok()
+            });
+            if done {
+                best = mid;
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if best > recent.completed {
+            recent.completed = best;
+            self.epochs.note_completed(best);
+        }
+        recent.completed
     }
 
     /// Configure `surface` with `config` on the device, under the device's
@@ -683,7 +779,7 @@ impl DeviceShared {
         key: kui_records::GlyphKeyBits,
         raster: &atlas::GlyphRaster<'_>,
     ) -> Result<(), atlas::GlyphUnplaced> {
-        let placed = self.atlas.fill(&self.queue, &self.lost, key, raster);
+        let placed = self.atlas.fill(self, key, raster);
         self.atlas.wake_owed(&mut Vec::new());
         placed
     }

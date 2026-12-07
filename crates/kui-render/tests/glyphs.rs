@@ -2503,3 +2503,99 @@ fn a_lost_device_places_no_raster_on_either_route() {
         );
     }
 }
+
+#[test]
+fn eviction_never_overwrites_in_flight_glyph_and_reclaims_after_retirement() {
+    common::busy_group();
+    // A 2048 B glyph heap fits one 40x40 (1600 B) raster at a time. Frame n
+    // keeps the GPU busy before drawing raster A (coverage 255). While frame n
+    // is still in flight, frame n+1 drops A's slot reference (unpinning A) and
+    // tries to place raster B (coverage 64, 1600 B): live device-wide
+    // submission fencing must refuse eviction (transient AtlasFull) so unified
+    // memory is not overwritten under frame n. Once frame n completes, B must
+    // recover automatically from transient AtlasFull, evict A, and draw exact.
+    let shared = common::device(&DeviceOptions {
+        glyph_heap_bytes: 2048,
+        ..DeviceOptions::default()
+    });
+    let busy = common::busy_pipeline(&shared, 20_000);
+    let mut scene = GlyphScene::new(1024, 1024, 1.0, common::root_row(1.0, 0.0, 0.0));
+    let slot = scene.add(Raster::solid(40, 40, [0, -40], 255), 1);
+    scene.rasters.push(Raster::solid(40, 40, [0, -40], 64));
+    let glyph = |slot| {
+        Run::Glyphs(vec![GlyphRec::new(
+            [30.0, 90.0],
+            slot,
+            Paint::slot(1),
+            row(0),
+        )])
+    };
+    scene.segments.push(glyph(slot));
+    assert_eq!(
+        shared.fill_glyph(scene.key(0), &scene.rasters[0].raster()),
+        Ok(())
+    );
+    let (width, height) = (scene.width, scene.height);
+    let drawn = |pixels: Vec<u8>| {
+        image::RgbaImage::from_raw(width, height, to_rgba(pixels)).expect("pixels")
+    };
+    let oracle_a = scene.oracle();
+    let mut window = WindowRenderer::new(&shared, scene.config());
+    let target = RetainedTarget::new(&shared, scene.width, scene.height);
+    window.apply(&scene.full());
+    window.render_full(&target);
+    let report = oracle_a.compare(&drawn(target.read_pixels(&shared)), OracleTolerance::EXACT);
+    assert!(report.passed, "warm-up drew raster A: {report}");
+    assert!(window.begin_frame(), "GPU idle before frame n");
+
+    // Frame n spins on the GPU before reading raster A from offset 0.
+    window.render_full_after(&target, |encoder| {
+        common::busy_pass(encoder, &busy, &target)
+    });
+    let frame_n = target.copy_out(&shared);
+
+    // Unpin A while frame n is still in flight on the GPU.
+    let mut reset = FrameDelta::new();
+    reset.flags.insert(DeltaFlags::SLOTS_RESET);
+    let applied = window.apply(&reset);
+    assert!(
+        !applied.in_place,
+        "frame n must still be running on the GPU while A is unpinned"
+    );
+
+    // Attempting to place B must NOT evict/overwrite in-flight raster A.
+    assert_eq!(
+        shared.fill_glyph(scene.key(1), &scene.rasters[1].raster()),
+        Err(GlyphUnplaced::AtlasFull),
+        "in-flight glyph A must not be overwritten before frame n completes"
+    );
+    assert_eq!(shared.glyph_atlas_stats().evicted, 0);
+
+    // Wait for frame n via readback and confirm raster A rendered uncorrupted.
+    let report = oracle_a.compare(&drawn(frame_n.read(&shared)), OracleTolerance::EXACT);
+    assert!(report.passed, "frame n drew uncorrupted raster A: {report}");
+
+    // Now that frame n retired, B must automatically recover from transient
+    // AtlasFull, evict A, and render pixel-exact in frame n+2.
+    assert_eq!(
+        shared.fill_glyph(scene.key(1), &scene.rasters[1].raster()),
+        Ok(()),
+        "transient AtlasFull must recover once frame n retires"
+    );
+    assert_eq!(shared.glyph_atlas_stats().evicted, 1);
+
+    let next_slot = slot.reused();
+    scene.segments[0] = glyph(next_slot);
+    scene.slots[0] = (next_slot.generation(), 1);
+    let mut delta = FrameDelta::new();
+    delta
+        .assign_slot(next_slot, scene.key(1))
+        .expect("a glyph slot");
+    scene.write_segment(&mut delta, 0);
+    window.apply(&delta);
+    window.render_full(&target);
+    let report = scene
+        .oracle()
+        .compare(&drawn(target.read_pixels(&shared)), OracleTolerance::EXACT);
+    assert!(report.passed, "frame n+2 drew raster B: {report}");
+}

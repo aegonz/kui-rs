@@ -62,12 +62,12 @@ mod wait;
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use kui_records::{GLYPH_SLOTS, GlyphKeyBits};
 
-use crate::device::{LockWaits, lock_counted};
+use crate::device::{DeviceShared, LockWaits, SubmissionEpochs, lock_counted};
 use crate::upload::UploadRoute;
 use crate::upload::mapped::MappedSlab;
 use heap::HeapAlloc;
@@ -433,13 +433,25 @@ pub(crate) struct AtlasState {
     /// Recycled [`State::Free`] entry indices ready for reuse by [`Self::add`].
     free_entries: Vec<u32>,
     /// Evicted heap blocks waiting for in-flight GPU submissions to complete.
-    deferred_frees: VecDeque<DeferredFree>,
+    deferred_frees: Vec<DeferredFree>,
     /// Total bytes currently held in [`Self::deferred_frees`].
     deferred_free_bytes: u64,
+    /// Shared device-wide submission/completion epochs written under
+    /// `DeviceShared`'s maintain lock.
+    epochs: Arc<SubmissionEpochs>,
     /// Latest GPU submission epoch recorded on the device.
     current_submission: u64,
     /// Highest GPU submission epoch known complete.
     completed_submission: u64,
+    /// Number of entries currently in `State::Unplaced(GlyphUnplaced::AtlasFull)`.
+    /// Zero on steady frames, gating `clear_atlas_full_entries` at O(1).
+    atlas_full_entries: u32,
+    /// Monotonic counter bumped whenever heap space becomes free or newly
+    /// reclaimable, so transient `AtlasFull` entries recover on retry.
+    space_epoch: u64,
+    /// Value of [`Self::space_epoch`] when the newest `AtlasFull` entry was
+    /// recorded.
+    last_atlas_full_epoch: u64,
     /// Word cursor where the next CLOCK sweep resumes.
     clock_word: usize,
     alloc: HeapAlloc,
@@ -474,7 +486,7 @@ pub(crate) struct AtlasState {
 impl AtlasState {
     /// An empty map with room for `reserved` entries and [`ROOM`] more,
     /// over `alloc`: the room is free from the start.
-    fn new(alloc: HeapAlloc, reserved: usize) -> Self {
+    fn new(alloc: HeapAlloc, reserved: usize, epochs: Arc<SubmissionEpochs>) -> Self {
         let cap = reserved + ROOM;
         let mut map = HashMap::default();
         map.reserve(cap);
@@ -487,10 +499,14 @@ impl AtlasState {
             gpu_visible_bits: BitSet::with_bit_capacity(cap),
             release_submission: Vec::with_capacity(cap),
             free_entries: Vec::new(),
-            deferred_frees: VecDeque::new(),
+            deferred_frees: Vec::new(),
             deferred_free_bytes: 0,
+            epochs,
             current_submission: 0,
             completed_submission: 0,
+            atlas_full_entries: 0,
+            space_epoch: 0,
+            last_atlas_full_epoch: 0,
             clock_word: 0,
             stats: AtlasStats {
                 heap_bytes: u64::from(alloc.capacity()),
@@ -542,6 +558,9 @@ impl AtlasState {
     /// first-use queue if it is not there yet. Also whether the entry was
     /// pushed onto the first-use queue (the worker is owed a notify).
     pub(crate) fn request(&mut self, key: GlyphKeyBits, window: u32) -> (Lookup, bool) {
+        if self.atlas_full_entries > 0 {
+            self.sync_submissions();
+        }
         let id = if let Some(&id) = self.map.get(&MapKey(key)) {
             id
         } else {
@@ -665,12 +684,24 @@ impl AtlasState {
         }
         entry.refs -= 1;
         if entry.refs == 0 {
+            let state = entry.state;
             self.stats.referenced -= 1;
             self.pinned_bits.clear(id);
             // Recently unpinned entries keep a second chance in CLOCK and
-            // record the latest submission that may still read their block.
+            // record the latest device submission that may still read their block.
             self.referenced_bits.set(id);
+            let submitted = self.epochs.submitted();
+            if submitted > self.current_submission {
+                self.record_submission(submitted);
+            }
             self.release_submission[id as usize] = self.current_submission;
+            if state == State::Resident && self.resident_bits.get(id) {
+                self.note_space_available();
+            } else if state == State::Unplaced(GlyphUnplaced::AtlasFull)
+                && self.space_epoch > self.last_atlas_full_epoch
+            {
+                self.clear_atlas_full_entries();
+            }
         }
     }
 
@@ -704,26 +735,32 @@ impl AtlasState {
         if entry.size[0] > 0 && entry.size[1] > 0 {
             self.alloc.free(entry.location);
             self.stats.heap_used = u64::from(self.alloc.used());
+            self.note_space_available();
         }
     }
 
     /// Drain every deferred free whose GPU submission is now complete:
-    /// returns the bytes returned to [`Self::alloc`].
+    /// returns the bytes returned to [`Self::alloc`]. Uses `swap_remove` so an
+    /// older retired submission behind a newer in-flight submission is never
+    /// head-of-line blocked.
     fn drain_deferred(&mut self) -> u64 {
         let mut freed = 0u64;
-        while let Some(&front) = self.deferred_frees.front() {
-            if front.submission > self.completed_submission {
-                break;
+        let mut i = 0;
+        while i < self.deferred_frees.len() {
+            if self.deferred_frees[i].submission <= self.completed_submission {
+                let item = self.deferred_frees.swap_remove(i);
+                let got = u64::from(self.alloc.free(item.offset));
+                self.deferred_free_bytes = self
+                    .deferred_free_bytes
+                    .saturating_sub(u64::from(item.bytes));
+                freed += got;
+            } else {
+                i += 1;
             }
-            self.deferred_frees.pop_front();
-            let got = u64::from(self.alloc.free(front.offset));
-            self.deferred_free_bytes = self
-                .deferred_free_bytes
-                .saturating_sub(u64::from(front.bytes));
-            freed += got;
         }
         if freed > 0 {
             self.stats.heap_used = u64::from(self.alloc.used());
+            self.note_space_available();
         }
         freed
     }
@@ -775,7 +812,7 @@ impl AtlasState {
         }
 
         if defer {
-            self.deferred_frees.push_back(DeferredFree {
+            self.deferred_frees.push(DeferredFree {
                 offset: location,
                 bytes: block_bytes,
                 submission: release_sub,
@@ -785,6 +822,7 @@ impl AtlasState {
         } else {
             let freed = self.alloc.free(location);
             self.stats.heap_used = u64::from(self.alloc.used());
+            self.note_space_available();
             (freed, 0)
         }
     }
@@ -831,9 +869,22 @@ impl AtlasState {
         None
     }
 
+    /// Note that heap space became available or newly reclaimable, clearing any
+    /// transient `AtlasFull` entries so later requests retry cleanly.
+    #[inline]
+    fn note_space_available(&mut self) {
+        self.space_epoch = self.space_epoch.wrapping_add(1);
+        if self.atlas_full_entries > 0 {
+            self.clear_atlas_full_entries();
+        }
+    }
+
     /// Clear `State::Unplaced(GlyphUnplaced::AtlasFull)` entries once space
-    /// has been reclaimed by an explicit trim, so later requests retry them.
+    /// has been reclaimed or a GPU submission retired, so later requests retry.
     fn clear_atlas_full_entries(&mut self) {
+        if self.atlas_full_entries == 0 {
+            return;
+        }
         for idx in 0..self.entries.len() {
             if self.entries[idx].state == State::Unplaced(GlyphUnplaced::AtlasFull)
                 && self.entries[idx].refs == 0
@@ -843,6 +894,7 @@ impl AtlasState {
                 let key = self.entries[idx].key;
                 self.map.remove(&MapKey(key));
                 self.stats.entries -= 1;
+                self.atlas_full_entries -= 1;
                 let slot = &mut self.entries[idx];
                 slot.turn = NO_TURN;
                 if slot.queued_copies == 0 {
@@ -853,6 +905,41 @@ impl AtlasState {
                 }
             }
         }
+    }
+
+    /// Sync [`Self::current_submission`] and [`Self::completed_submission`]
+    /// from the device's shared [`SubmissionEpochs`].
+    fn sync_submissions(&mut self) {
+        let submitted = self.epochs.submitted();
+        if submitted > self.current_submission {
+            self.record_submission(submitted);
+        }
+        let completed = self.epochs.completed();
+        if completed > self.completed_submission {
+            self.retire_submission(completed);
+        }
+    }
+
+    /// Whether a non-blocking device poll could plausibly retire an in-flight
+    /// GPU submission and unlock heap space (either deferred frees or unpinned
+    /// GPU-visible resident blocks while `completed < submitted`).
+    fn has_in_flight_blocks(&self) -> bool {
+        if self.epochs.completed() >= self.epochs.submitted() {
+            return false;
+        }
+        if !self.deferred_frees.is_empty() {
+            return true;
+        }
+        let words = self.resident_bits.word_count();
+        for w in 0..words {
+            let unpinned_visible = self.resident_bits.words[w]
+                & !self.pinned_bits.words[w]
+                & self.gpu_visible_bits.words[w];
+            if unpinned_visible != 0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// Explicit on-demand trim (e.g. under memory pressure — never called
@@ -900,28 +987,39 @@ impl AtlasState {
 
     /// Record that a new GPU submission epoch `submission` was submitted
     /// (blocks released at or before it defer reuse until it completes).
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn record_submission(&mut self, submission: u64) {
         self.current_submission = self.current_submission.max(submission);
     }
 
-    /// Mark submissions up through `completed` done and drain any deferred
-    /// frees tagged with `<= completed`: returns bytes returned to the heap.
-    #[cfg_attr(not(test), expect(dead_code))]
+    /// Mark submissions up through `completed` done, drain any deferred frees
+    /// tagged with `<= completed`, and clear transient `AtlasFull` entries when
+    /// the completed epoch advanced: returns bytes returned to the heap.
     pub(crate) fn retire_submission(&mut self, completed: u64) -> u64 {
-        self.completed_submission = self.completed_submission.max(completed);
-        self.drain_deferred()
+        let advanced = completed > self.completed_submission;
+        if advanced {
+            self.completed_submission = completed;
+        }
+        let freed = self.drain_deferred();
+        if advanced {
+            self.note_space_available();
+        }
+        freed
     }
 
     /// Entry `id` will never be placed, for `reason` (counted once): its
     /// waiters are told.
     fn unplace(&mut self, id: u32, reason: GlyphUnplaced) {
         let entry = &mut self.entries[id as usize];
+        debug_assert!(!matches!(entry.state, State::Unplaced(_)));
         if entry.state == State::Queued {
             self.stats.queued -= 1;
         }
         entry.state = State::Unplaced(reason);
         let waiters = std::mem::take(&mut entry.waiters);
+        if reason == GlyphUnplaced::AtlasFull {
+            self.atlas_full_entries += 1;
+            self.last_atlas_full_epoch = self.space_epoch;
+        }
         let count = match reason {
             GlyphUnplaced::AtlasFull => &mut self.stats.atlas_full,
             GlyphUnplaced::TooLarge => &mut self.stats.too_large,
@@ -959,25 +1057,40 @@ impl AtlasState {
     /// holds the writer lock, as every writer does from `begin` to
     /// `finish`: an entry still being written was left by a writer that
     /// panicked, and is made unplaced ([`GlyphUnplaced::Lost`]).
-    fn begin(
+    /// One attempt at taking a block for `key`'s raster under the state lock.
+    ///
+    /// When `allow_poll` is true and heap placement fails (or finds a stale
+    /// `AtlasFull` entry) while unpolled in-flight GPU submissions hold
+    /// unpinned/deferred blocks, returns [`BeginAttempt::NeedsPoll`] without
+    /// modifying the key map so [`GlyphAtlas::fill`] can drop the atlas lock,
+    /// run a zero-timeout poll on `DeviceShared`, retire completed epochs, and
+    /// retry with `allow_poll = false`.
+    fn begin_attempt(
         &mut self,
         key: GlyphKeyBits,
         raster: &GlyphRaster<'_>,
         lost: bool,
-    ) -> Result<Option<(u32, u32)>, GlyphUnplaced> {
-        let id = match self.map.get(&MapKey(key)) {
+        allow_poll: bool,
+    ) -> BeginAttempt {
+        self.sync_submissions();
+        let existing_id = match self.map.get(&MapKey(key)) {
             Some(&id) => match self.entries[id as usize].state {
-                State::Unplaced(reason) => return Err(reason),
-                State::Resident => return Ok(None),
+                State::Unplaced(GlyphUnplaced::AtlasFull)
+                    if allow_poll && self.has_in_flight_blocks() =>
+                {
+                    return BeginAttempt::NeedsPoll;
+                }
+                State::Unplaced(reason) => return BeginAttempt::Ready(Err(reason)),
+                State::Resident => return BeginAttempt::Ready(Ok(None)),
                 State::Writing => {
                     self.free_writing_block(id);
                     self.unplace(id, GlyphUnplaced::Lost);
-                    return Err(GlyphUnplaced::Lost);
+                    return BeginAttempt::Ready(Err(GlyphUnplaced::Lost));
                 }
-                State::Queued => id,
+                State::Queued => Some(id),
                 State::Evicted | State::Free => unreachable!("evicted entry in map"),
             },
-            None => self.add(key),
+            None => None,
         };
         let bytes = u32::from(raster.size[0]) * u32::from(raster.size[1]);
         let placed = if lost {
@@ -987,23 +1100,24 @@ impl AtlasState {
         } else if !self.alloc.could_hold(bytes) {
             Err(GlyphUnplaced::TooLarge)
         } else {
-            self.alloc
-                .alloc(bytes)
-                .or_else(|| {
-                    if self.drain_deferred() > 0
-                        && let Some(off) = self.alloc.alloc(bytes)
-                    {
-                        return Some(off);
-                    }
-                    self.evict_for(bytes)
-                })
-                .map(Some)
-                .ok_or(GlyphUnplaced::AtlasFull)
+            let allocated = self.alloc.alloc(bytes).or_else(|| {
+                if self.drain_deferred() > 0
+                    && let Some(off) = self.alloc.alloc(bytes)
+                {
+                    return Some(off);
+                }
+                self.evict_for(bytes)
+            });
+            if allocated.is_none() && allow_poll && self.has_in_flight_blocks() {
+                return BeginAttempt::NeedsPoll;
+            }
+            allocated.map(Some).ok_or(GlyphUnplaced::AtlasFull)
         };
+        let id = existing_id.unwrap_or_else(|| self.add(key));
         let entry = &mut self.entries[id as usize];
         entry.size = raster.size;
         entry.bearing = raster.bearing;
-        match placed {
+        let result = match placed {
             Ok(None) => {
                 self.make_resident(id, false);
                 Ok(None)
@@ -1019,6 +1133,20 @@ impl AtlasState {
                 self.unplace(id, reason);
                 Err(reason)
             }
+        };
+        BeginAttempt::Ready(result)
+    }
+
+    #[cfg(test)]
+    fn begin(
+        &mut self,
+        key: GlyphKeyBits,
+        raster: &GlyphRaster<'_>,
+        lost: bool,
+    ) -> Result<Option<(u32, u32)>, GlyphUnplaced> {
+        match self.begin_attempt(key, raster, lost, false) {
+            BeginAttempt::Ready(result) => result,
+            BeginAttempt::NeedsPoll => unreachable!("allow_poll is false"),
         }
     }
 
@@ -1234,6 +1362,12 @@ impl AtlasState {
     }
 }
 
+/// Result of [`AtlasState::begin_attempt`].
+enum BeginAttempt {
+    Ready(Result<Option<(u32, u32)>, GlyphUnplaced>),
+    NeedsPoll,
+}
+
 /// The heap's writer: its mapped slab, or the buffer the queue writes.
 enum Writer {
     Mapped(MappedSlab),
@@ -1304,7 +1438,12 @@ impl std::fmt::Debug for GlyphAtlas {
 impl GlyphAtlas {
     /// A heap of `bytes` (rounded down to 16-byte units, within the
     /// device's storage-binding limit, at least one unit) on `route`.
-    pub(crate) fn new(device: &wgpu::Device, route: UploadRoute, bytes: u64) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        route: UploadRoute,
+        bytes: u64,
+        epochs: Arc<SubmissionEpochs>,
+    ) -> Self {
         let limits = device.limits();
         let most = limits
             .max_storage_buffer_binding_size
@@ -1330,7 +1469,11 @@ impl GlyphAtlas {
             Writer::Mapped(slab) => slab.buffer().clone(),
             Writer::Queued(buffer) => buffer.clone(),
         };
-        let state = AtlasState::new(HeapAlloc::new(bytes as u32), reserved_entries(bytes));
+        let state = AtlasState::new(
+            HeapAlloc::new(bytes as u32),
+            reserved_entries(bytes),
+            epochs,
+        );
         let work = Condvar::new();
         // std's condvar on macOS boxes its pthread condvar on first use: a
         // notify here makes that box now, and not in a frame's first
@@ -1382,8 +1525,7 @@ impl GlyphAtlas {
     /// ([`Self::chunk_done`]).
     pub(crate) fn fill(
         &self,
-        queue: &wgpu::Queue,
-        lost: &AtomicBool,
+        shared: &DeviceShared,
         key: GlyphKeyBits,
         raster: &GlyphRaster<'_>,
     ) -> Result<(), GlyphUnplaced> {
@@ -1399,13 +1541,34 @@ impl GlyphAtlas {
             return Err(GlyphUnplaced::Malformed);
         }
         let mut writer = lock_counted(&self.writer, &mut waits);
-        let gone = lost.load(Ordering::Acquire);
-        let Some((id, location)) = self.lock(&mut waits).begin(key, raster, gone)? else {
+        let gone = shared.is_lost();
+        let attempt = self.lock(&mut waits).begin_attempt(key, raster, gone, true);
+        let placed = match attempt {
+            BeginAttempt::Ready(result) => result,
+            BeginAttempt::NeedsPoll => {
+                // Atlas state lock is already dropped before taking the device
+                // maintain lock inside `poll_completed_epoch`.
+                let completed = shared.poll_completed_epoch();
+                let gone = shared.is_lost();
+                let mut state = self.lock(&mut waits);
+                state.retire_submission(completed);
+                match state.begin_attempt(key, raster, gone, false) {
+                    BeginAttempt::Ready(result) => result,
+                    BeginAttempt::NeedsPoll => unreachable!("allow_poll is false"),
+                }
+            }
+        };
+        let Some((id, location)) = placed? else {
             return Ok(());
         };
-        let written = !lost.load(Ordering::Acquire) && {
+        let written = !shared.is_lost() && {
             let (writer, scratch) = &mut *writer;
-            writer.write(queue, u64::from(location), raster.coverage, scratch)
+            writer.write(
+                shared.queue(),
+                u64::from(location),
+                raster.coverage,
+                scratch,
+            )
         };
         // Every byte of the raster is stored before the entry says it is
         // resident: a frame thread that finds it so (under the lock, taken
@@ -1565,7 +1728,11 @@ mod tests {
     }
 
     pub(super) fn state(bytes: u32) -> AtlasState {
-        AtlasState::new(HeapAlloc::new(bytes), 0)
+        AtlasState::new(
+            HeapAlloc::new(bytes),
+            0,
+            Arc::new(SubmissionEpochs::default()),
+        )
     }
 
     /// `key` requested by a slot of the window at `window`, which keeps
@@ -2427,13 +2594,91 @@ mod tests {
             "block still held until submission completes"
         );
 
-        // Once submission 1 retires, the block returns to HeapAlloc and a new key fits.
+        // Once submission 1 retires, the block returns to HeapAlloc and
+        // `k3`'s transient `AtlasFull` entry is cleared automatically.
         assert_eq!(state.retire_submission(1), 32);
         assert!(state.deferred_frees.is_empty());
         assert_eq!(state.stats.heap_used, 32);
-        state.clear_atlas_full_entries();
+        assert_eq!(look(&state, k3), None, "retire clears transient AtlasFull");
         let id3 = place_key(&mut state, k3, [4, 8]);
         assert!(matches!(state.lookup(id3), Lookup::Resident { .. }));
+        state.alloc.check_invariants();
+    }
+
+    #[test]
+    fn transient_atlas_full_recovers_after_in_flight_submission_retires() {
+        let mut state = state(32);
+        state.record_submission(1);
+        let k1 = key([211, 1, 0, 0]);
+        let k2 = key([211, 2, 0, 0]);
+
+        // Fill heap completely with `k1`, show it on GPU, then unpin while sub 1 is in flight.
+        let id1 = place_key(&mut state, k1, [4, 8]); // 32 B
+        state.retain(id1);
+        state.mark_shown(id1);
+        state.release(id1);
+        assert_eq!(state.release_submission[id1 as usize], 1);
+
+        // `k2` hits transient `AtlasFull` while `k1` stays resident (deferred_frees empty).
+        assert_eq!(
+            state.begin(k2, &raster([4, 8]), false),
+            Err(GlyphUnplaced::AtlasFull)
+        );
+        assert!(state.deferred_frees.is_empty());
+        assert_eq!(state.atlas_full_entries, 1);
+        assert_eq!(look(&state, k2), Some(Lookup::Unplaced));
+
+        // Retiring submission 1 unlocks `k1` and automatically clears `k2`'s AtlasFull entry
+        // even though `deferred_frees` was empty.
+        assert_eq!(state.retire_submission(1), 0);
+        assert_eq!(state.atlas_full_entries, 0);
+        assert_eq!(look(&state, k2), None);
+
+        // Re-placing `k2` now evicts `k1` and succeeds.
+        let id2 = place_key(&mut state, k2, [4, 8]);
+        assert!(matches!(state.lookup(id2), Lookup::Resident { .. }));
+        assert_eq!(state.stats.evicted, 1);
+        state.alloc.check_invariants();
+    }
+
+    #[test]
+    fn deferred_frees_reclaim_out_of_order_submissions_without_hol_blocking() {
+        let mut state = state(64);
+        let k_new = key([212, 1, 0, 0]); // index 0 -> released at newer submission 5
+        let k_old = key([212, 2, 0, 0]); // index 1 -> released at older submission 2
+
+        let id_new = place_key(&mut state, k_new, [4, 8]); // 32 B
+        state.retain(id_new);
+        state.mark_shown(id_new);
+        let id_old = place_key(&mut state, k_old, [4, 8]); // 32 B
+        state.retain(id_old);
+        state.mark_shown(id_old);
+
+        // Unpin index 1 at submission 2, then index 0 at submission 5.
+        state.record_submission(2);
+        state.release(id_old);
+        state.record_submission(5);
+        state.release(id_new);
+        assert_eq!(state.release_submission[id_old as usize], 2);
+        assert_eq!(state.release_submission[id_new as usize], 5);
+
+        // `trim(true)` visits index 0 before index 1, queuing `[sub=5, sub=2]`.
+        let trimmed = state.trim(true);
+        assert_eq!((trimmed.evicted, trimmed.deferred_bytes), (2, 64));
+        assert_eq!(state.deferred_frees.len(), 2);
+        assert_eq!(state.deferred_frees[0].submission, 5);
+        assert_eq!(state.deferred_frees[1].submission, 2);
+
+        // Retiring submission 2 must immediately reclaim index 1's 32 B without waiting on sub 5.
+        assert_eq!(state.retire_submission(2), 32);
+        assert_eq!(state.deferred_frees.len(), 1);
+        assert_eq!(state.deferred_frees[0].submission, 5);
+        assert_eq!(state.stats.heap_used, 32);
+
+        // Retiring submission 5 reclaims the remaining 32 B.
+        assert_eq!(state.retire_submission(5), 32);
+        assert!(state.deferred_frees.is_empty());
+        assert_eq!(state.stats.heap_used, 0);
         state.alloc.check_invariants();
     }
 

@@ -225,8 +225,7 @@ impl RasterWorker {
 
     /// Put `raster` in the heap for `key` (`crate::atlas`'s `fill`).
     fn fill(&self, key: GlyphKeyBits, raster: &GlyphRaster<'_>) -> Result<(), GlyphUnplaced> {
-        let shared = &*self.shared;
-        shared.atlas.fill(shared.queue(), &shared.lost, key, raster)
+        self.shared.atlas.fill(&self.shared, key, raster)
     }
 }
 
