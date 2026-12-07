@@ -14,7 +14,7 @@ use kui_core::visits::Visits;
 #[cfg(feature = "metrics")]
 use kui_frame::PaceStart;
 use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome, timing_epoch};
-use kui_frame::{ControlFlow, SlotOutcome};
+use kui_frame::{ControlFlow, SlotOutcome, SystemClock};
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::ime_slot::ImeSlotTx;
 use kui_host::app::wake::{WakeReason, WakeSlot};
@@ -31,6 +31,7 @@ use kui_types::Color;
 use winit::window::CursorIcon;
 
 use crate::drawing::{Drawable, Drawing, Drawn, Present};
+use crate::wall::SystemWall;
 
 /// Frames in a row a window asks for while its renderer asks for FULL.
 ///
@@ -608,6 +609,50 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
     true
 }
 
+/// Build the window's unrooted phases wired to its paint/feed wake closures.
+fn unrooted_for_window(
+    config: Config,
+    wake: &Arc<WakeSlot>,
+    cover: &Arc<Cover>,
+) -> kui_core::phase::Unrooted {
+    let (paint_wake, feed_wake) = (Arc::clone(wake), Arc::clone(wake));
+    let (paint_cover, feed_cover) = (Arc::clone(cover), Arc::clone(cover));
+    // Visible, a cell write is new paint until the scheduler reads the
+    // demand class (`Phases::pending_class`), and a feed's wakes add
+    // nothing: the frames take it. Covered, the scheduler ingests feed
+    // data alone: a cell's write wakes nothing (the exposure frame
+    // reads its value), the first feed data since the last ingest, from
+    // any feed, wakes the window once (`WAITING`), and an inbox filling up
+    // at once (`FILLING`). The loads are relaxed. A write that races the
+    // cover may wake for nothing, or skip a `WAITING` for data the cover's
+    // ingest takes: that ingest follows the store and takes each
+    // feed's lock, so every write after it sees the cover. Exposure
+    // clears the flag through `Changes::uncover`, so a write that races
+    // it and still sees the cover set the summary before the exposure
+    // frame's drain, which takes it (`set_occluded`).
+    Phases::unrooted(
+        config,
+        move || {
+            if !paint_cover.covered.load(Ordering::Relaxed) {
+                paint_wake.signal(WakeReason::PAINT);
+            }
+        },
+        move |data| {
+            if !feed_cover.covered.load(Ordering::Relaxed) {
+                return;
+            }
+            match data {
+                Feed::Waiting => {
+                    if !feed_cover.fed.swap(true, Ordering::AcqRel) {
+                        feed_wake.signal(WakeReason::WAITING);
+                    }
+                }
+                Feed::Filling => feed_wake.signal(WakeReason::FILLING),
+            }
+        },
+    )
+}
+
 /// A window's cover, as its writers' wakers see it (`CoreWindow::new`).
 #[derive(Default)]
 struct Cover {
@@ -892,8 +937,6 @@ impl CoreWindow {
     ) -> Self {
         let delta = FrameDelta::with_capacity(delta_capacity(&config));
         let cover = Arc::new(Cover::default());
-        let (paint_wake, feed_wake) = (Arc::clone(wake), Arc::clone(wake));
-        let (paint_cover, feed_cover) = (Arc::clone(&cover), Arc::clone(&cover));
         #[cfg(feature = "metrics")]
         let counts = Arc::new(WindowCounts {
             wake: Arc::clone(wake),
@@ -902,40 +945,7 @@ impl CoreWindow {
             ingests: std::sync::atomic::AtomicU64::new(0),
             replans: std::sync::atomic::AtomicU64::new(0),
         });
-        // Visible, a cell write is new paint until the scheduler reads the
-        // demand class (`Phases::pending_class`), and a feed's wakes add
-        // nothing: the frames take it. Covered, the scheduler ingests feed
-        // data alone: a cell's write wakes nothing (the exposure frame
-        // reads its value), the first feed data since the last ingest, from
-        // any feed, wakes the window once (`WAITING`), and an inbox filling up
-        // at once (`FILLING`). The loads are relaxed. A write that races the
-        // cover may wake for nothing, or skip a `WAITING` for data the cover's
-        // ingest takes: that ingest follows the store and takes each
-        // feed's lock, so every write after it sees the cover. Exposure
-        // clears the flag through `Changes::uncover`, so a write that races
-        // it and still sees the cover set the summary before the exposure
-        // frame's drain, which takes it (`set_occluded`).
-        let mut unrooted = Phases::unrooted(
-            config,
-            move || {
-                if !paint_cover.covered.load(Ordering::Relaxed) {
-                    paint_wake.signal(WakeReason::PAINT);
-                }
-            },
-            move |data| {
-                if !feed_cover.covered.load(Ordering::Relaxed) {
-                    return;
-                }
-                match data {
-                    Feed::Waiting => {
-                        if !feed_cover.fed.swap(true, Ordering::AcqRel) {
-                            feed_wake.signal(WakeReason::WAITING);
-                        }
-                    }
-                    Feed::Filling => feed_wake.signal(WakeReason::FILLING),
-                }
-            },
-        );
+        let mut unrooted = unrooted_for_window(config, wake, &cover);
         unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
         unrooted.set_motion_cap(os_motion_cap(appearance));
         #[cfg(feature = "metrics")]
@@ -965,7 +975,8 @@ impl CoreWindow {
             let body = root(&mut cx);
             (body, cx.on_appearance, cx.background)
         };
-        let phases = unrooted.root(body);
+        let mut phases = unrooted.root(body);
+        phases.set_wall_source(Box::new(SystemWall::new(Arc::new(SystemClock))));
         let epoch = timing_epoch();
         Self {
             phases,
@@ -1835,6 +1846,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             WindowEvent::Occluded { occluded: false } => {
                 self.set_occluded(false);
                 self.repaint_owed = true;
+                self.phases.reanchor_wall();
                 if std::mem::take(&mut self.ime_unmeasured) {
                     // The exposure frame stores the answer with its rects.
                     self.phases.owe_ime();

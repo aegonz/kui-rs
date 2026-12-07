@@ -39,6 +39,7 @@ static TEST_ALLOCATOR: kui_counters::alloc::Counting = kui_counters::alloc::Coun
 mod drawing;
 mod glyphs;
 mod runner;
+mod wall;
 mod window;
 
 pub use drawing::{Drawable, Drawing};
@@ -48,6 +49,7 @@ pub use kui_host::app::host_calls::ProcessActivity;
 pub use kui_host::metrics::window_timings::WindowTimings;
 pub use kui_host::window::{SystemAppearance, SystemColorScheme};
 pub use runner::{OpenError, RendererCapacity, RunError, WindowOptions, run};
+pub use wall::SystemWall;
 #[cfg(feature = "metrics")]
 pub use window::{
     AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, FrameRecordFn, WindowCounts,
