@@ -30,7 +30,7 @@ use kui_core::phase::{
 };
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
-use kui_widgets::{Button, Component, Label, Look, Toggle, Ui, Widget, key_at};
+use kui_widgets::{Button, Component, Label, Lay, Look, Toggle, Ui, Widget, key_at};
 
 /// A leaf, 10 points square.
 #[derive(PartialEq)]
@@ -577,5 +577,335 @@ fn nested_components_skip_on_equal_props_and_keyed_widgets_reorder_without_remou
         toggles_after[4..7],
         [keyed_before[2], keyed_before[0], keyed_before[1]],
         "keyed widgets reordered without remounting"
+    );
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "probe of `Node::show` + `Lay` inlined into two callers"
+)]
+#[inline(always)]
+fn show_inlined(ui: &mut Ui<'_>) -> (Named, Named) {
+    let mut inner = None;
+    let show_line = line!() + 1;
+    let node = ui.build().column().gap(4.0).show(|ui| {
+        let leaf_line = line!() + 1;
+        let leaf = ui.add(Leaf(1).flex(1));
+        inner = Some(named(ui, leaf, leaf_line, None));
+    });
+    (named(ui, node, show_line, None), inner.expect("inner"))
+}
+
+#[inline(never)]
+fn show_outlined(ui: &mut Ui<'_>) -> Named {
+    let show_line = line!() + 1;
+    let node = ui.build().row().gap(2.0).center().show(|ui| {
+        ui.add(Leaf(2));
+    });
+    named(ui, node, show_line, None)
+}
+
+#[inline(never)]
+fn show_generic<T>(ui: &mut Ui<'_>) -> Named {
+    let show_line = line!() + 1;
+    let node = ui.build().column().show(|ui| {
+        ui.add(Leaf(size_of::<T>() as u64));
+    });
+    named(ui, node, show_line, None)
+}
+
+#[inline(never)]
+fn show_and_lay_explicit(ui: &mut Ui<'_>) -> (Named, Named) {
+    let mut inner = None;
+    let show_line = line!() + 1;
+    let node = ui.build().column().key(11).show(|ui| {
+        let leaf_line = line!() + 1;
+        let leaf = ui.add(Leaf(9).key(9).flex(1));
+        inner = Some(named(ui, leaf, leaf_line, Some(9)));
+    });
+    (named(ui, node, show_line, Some(11)), inner.expect("inner"))
+}
+
+mod new_one {
+    use super::{Named, Ui};
+
+    #[inline(never)]
+    pub fn show_inlined(ui: &mut Ui<'_>) -> (Named, Named) {
+        super::show_inlined(ui)
+    }
+
+    #[inline(never)]
+    pub fn show_outlined(ui: &mut Ui<'_>) -> Named {
+        super::show_outlined(ui)
+    }
+}
+
+mod new_two {
+    use super::{Named, Ui};
+
+    #[inline(never)]
+    pub fn show_inlined(ui: &mut Ui<'_>) -> (Named, Named) {
+        super::show_inlined(ui)
+    }
+
+    #[inline(never)]
+    pub fn show_outlined(ui: &mut Ui<'_>) -> Named {
+        super::show_outlined(ui)
+    }
+}
+
+struct NewProbes {
+    seen: Vec<Named>,
+    same_line: Vec<Named>,
+    nodes: Vec<NodeId>,
+}
+
+impl Body for NewProbes {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        self.seen.clear();
+        self.same_line.clear();
+        self.nodes.clear();
+        let mut ui = Ui::with_reader(cx.kids(), rd, Look::BARE);
+        let mut push_col = |k: u64, f: &mut dyn FnMut(&mut Ui<'_>)| {
+            let n = ui.build().column().key(k).show(f).expect("mount");
+            self.nodes.push(n);
+        };
+        push_col(0, &mut |ui| {
+            let (p, c) = new_one::show_inlined(ui);
+            self.seen.push(p);
+            self.seen.push(c);
+        });
+        push_col(1, &mut |ui| {
+            let (p, c) = new_two::show_inlined(ui);
+            self.seen.push(p);
+            self.seen.push(c);
+        });
+        push_col(2, &mut |ui| self.seen.push(new_one::show_outlined(ui)));
+        push_col(3, &mut |ui| self.seen.push(new_two::show_outlined(ui)));
+        push_col(4, &mut |ui| self.seen.push(show_generic::<u8>(ui)));
+        push_col(5, &mut |ui| self.seen.push(show_generic::<u64>(ui)));
+        let closure = |ui: &mut Ui<'_>| {
+            let show_line = line!() + 1;
+            let node = ui.build().row().show(|ui| {
+                ui.add(Leaf(3).flex(1));
+            });
+            named(ui, node, show_line, None)
+        };
+        push_col(6, &mut |ui| self.seen.push(closure(ui)));
+        push_col(7, &mut |ui| self.seen.push(closure(ui)));
+        push_col(8, &mut |ui| {
+            let (p, c) = show_and_lay_explicit(ui);
+            self.seen.push(p);
+            self.seen.push(c);
+        });
+        // Two `.show(..)` calls on one source line differ by column alone.
+        #[rustfmt::skip]
+        push_col(9, &mut |ui| {
+            let line = line!() + 1;
+            let a = { let n = ui.build().row().show(|_| {}); named(ui, n, line, None) }; let b = { let n = ui.build().row().show(|_| {}); named(ui, n, line, None) };
+            self.same_line.push(a);
+            self.same_line.push(b);
+        });
+    }
+}
+
+/// MT-9 profile gate: `Node::show` and `Lay`/`Hinted` (`Ui::add`) keys equal
+/// `key_at` across inlining, monomorphization, closures, and explicit keys,
+/// two `.show` calls on one line differ by column, and a Build re-run keeps
+/// every node.
+#[test]
+fn node_show_and_lay_keys_are_source_text_in_every_profile() {
+    let cfg = Config {
+        nodes: 256,
+        rows: 64,
+        ..Config::default()
+    };
+    let mut phases = Phases::new(
+        cfg,
+        || {},
+        NewProbes {
+            seen: Vec::new(),
+            same_line: Vec::new(),
+            nodes: Vec::new(),
+        },
+    );
+    phases.set_viewport(400, 400, 1.0);
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let root = phases.root();
+    let read = |phases: &Phases| {
+        let p = phases.body::<NewProbes>(root).expect("root");
+        (p.seen.clone(), p.same_line.clone(), p.nodes.clone())
+    };
+    let (seen, same_line, nodes) = read(&phases);
+    assert_eq!(seen.len(), 12);
+    // Inlined parent & child from two callers match.
+    assert_eq!(seen[0].key, seen[2].key, "inlined show parent");
+    assert_eq!(seen[1].key, seen[3].key, "inlined Lay::flex leaf");
+    // Outlined, generic, and closure `Node::show` pairs match.
+    assert_eq!(seen[4].key, seen[5].key, "outlined show");
+    assert_eq!(seen[6].key, seen[7].key, "generic show");
+    assert_eq!(seen[8].key, seen[9].key, "closure show");
+    // Distinct sites differ.
+    let distinct = [
+        seen[0].key,
+        seen[4].key,
+        seen[6].key,
+        seen[8].key,
+        seen[10].key,
+    ];
+    for (i, a) in distinct.iter().enumerate() {
+        for b in &distinct[i + 1..] {
+            assert_ne!(a, b, "distinct Node::show sites");
+        }
+    }
+    // Every key equals `key_at` of its site text and explicit key.
+    for entry in seen.iter().chain(&same_line) {
+        let site = entry.site;
+        let expected = key_at(
+            entry.seed,
+            site.file(),
+            site.line(),
+            site.column(),
+            entry.explicit,
+        );
+        assert_eq!(entry.key, expected, "{entry:?}");
+        assert_eq!((site.file(), site.line()), (file!(), entry.line));
+    }
+    assert_eq!(seen[10].explicit, Some(11));
+    assert_eq!(seen[11].explicit, Some(9));
+    // Two `.show` calls on the exact same line differ by column.
+    assert_eq!(same_line.len(), 2);
+    assert_eq!(same_line[0].site.line(), same_line[1].site.line());
+    assert_ne!(same_line[0].site.column(), same_line[1].site.column());
+    assert_ne!(same_line[0].key, same_line[1].key);
+    // Re-running Build keeps every parent and child node with identical keys.
+    phases.lease().dirty(root, LaneBits::from_bits(1 << BUILD));
+    phases.frame(false, &mut delta);
+    let (seen2, same_line2, nodes2) = read(&phases);
+    assert_eq!(nodes2, nodes, "every wrapper column kept");
+    assert_eq!(seen2, seen, "every Node::show and Lay node kept");
+    assert_eq!(same_line2, same_line, "same-line show nodes kept");
+}
+
+#[derive(PartialEq)]
+struct ViewUiChild<T: PartialEq + Send + 'static> {
+    tag: T,
+    builds: ByPtr<Arc<AtomicU64>>,
+}
+
+impl<T: PartialEq + Send + 'static> Component for ViewUiChild<T> {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        ui.build().column().show(|ui| {
+            ui.add(Leaf(1));
+        });
+    }
+}
+
+#[derive(PartialEq)]
+struct ViewUiOuter {
+    st: StateId<NestState>,
+    u8_builds: ByPtr<Arc<AtomicU64>>,
+    u64_builds: ByPtr<Arc<AtomicU64>>,
+}
+
+impl Component for ViewUiOuter {
+    fn view_ui(&self, ui: &mut Ui<'_>) {
+        let state = ui.state(self.st);
+        let _ = *ui.read(&state.outer_tick);
+        let order = ui.read(&state.order);
+        ui.build().column().show(|ui| {
+            ui.add(ViewUiChild {
+                tag: 1_u8,
+                builds: self.u8_builds.share(),
+            });
+            ui.add(ViewUiChild {
+                tag: 1_u64,
+                builds: self.u64_builds.share(),
+            });
+            for &id in order {
+                ui.add(Leaf(id).key(id));
+            }
+        });
+    }
+}
+
+#[test]
+fn view_ui_components_skip_on_equal_props_and_lay_key_reorders_without_remounting() {
+    let cfg = Config {
+        nodes: 256,
+        rows: 64,
+        ..Config::default()
+    };
+    let u8_builds = Arc::new(AtomicU64::new(0));
+    let u64_builds = Arc::new(AtomicU64::new(0));
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 400, 1.0);
+    let st = unrooted.lease().insert_state(|cx| NestState {
+        outer_tick: cx.local(0),
+        order: cx.local(vec![10, 20, 30]),
+    });
+    let mut phases = unrooted.root(kui_widgets::Root::new(ViewUiOuter {
+        st,
+        u8_builds: ByPtr::new(Arc::clone(&u8_builds)),
+        u64_builds: ByPtr::new(Arc::clone(&u64_builds)),
+    }));
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    phases.frame(true, &mut delta);
+    delta.reset();
+    assert_eq!(
+        (
+            u8_builds.load(Ordering::Relaxed),
+            u64_builds.load(Ordering::Relaxed)
+        ),
+        (1, 1)
+    );
+    let col = phases
+        .nodes()
+        .children(phases.root())
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    let kids_before: Vec<NodeId> = phases.nodes().children(col).unwrap().iter().collect();
+    assert_eq!(
+        kids_before.len(),
+        5,
+        "2 generic components + 3 keyed leaves"
+    );
+
+    let before = phases.visits();
+    phases
+        .lease()
+        .update(st, |m, marks| m.outer_tick.edit(marks, |t| *t += 1));
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let v = phases.visits().since(before);
+    assert_eq!(v.lane(BUILD), 1, "only outer rebuilt");
+    assert_eq!(
+        v.compares(),
+        6,
+        "column + 2 components + 3 leaves = 6 compares (0 inner)"
+    );
+    assert_eq!(
+        (
+            u8_builds.load(Ordering::Relaxed),
+            u64_builds.load(Ordering::Relaxed)
+        ),
+        (1, 1)
+    );
+
+    phases
+        .lease()
+        .update(st, |m, marks| m.order.set(marks, vec![30, 10, 20]));
+    phases.frame(false, &mut delta);
+    let kids_after: Vec<NodeId> = phases.nodes().children(col).unwrap().iter().collect();
+    assert_eq!(kids_after[..2], kids_before[..2]);
+    assert_eq!(
+        kids_after[2..5],
+        [kids_before[4], kids_before[2], kids_before[3]],
+        "Lay::key reordered leaves without remounting"
     );
 }
