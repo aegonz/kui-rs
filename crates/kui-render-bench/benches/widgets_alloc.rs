@@ -23,7 +23,7 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
-use kui_widgets::ab::{RebindLoad, RebindStep};
+use kui_widgets::ab::{FeelSwitchPartsLoad, RebindLoad, RebindStep};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -87,6 +87,36 @@ fn widgets_alloc(c: &mut Criterion) {
         "rebind_1k_buttons_one_changed",
         RebindStep::OneChanged,
     );
+    let mut parts: Option<FeelSwitchPartsLoad> = None;
+    group.bench_function("feel_switch_parts", move |b| {
+        let load = match &mut parts {
+            Some(load) => load,
+            empty => {
+                let mut load = FeelSwitchPartsLoad::new();
+                for _ in 0..WARMUP_FRAMES {
+                    black_box(load.frame());
+                }
+                let start = Snapshot::now();
+                for _ in 0..SAMPLE_FRAMES {
+                    black_box(load.frame());
+                }
+                let counts = Snapshot::now().since(start).region(0);
+                let totals = AllocTotals {
+                    iters: SAMPLE_FRAMES,
+                    allocs: counts.allocs,
+                    deallocs: counts.deallocs,
+                    alloc_bytes: counts.alloc_bytes,
+                    dealloc_bytes: counts.dealloc_bytes,
+                };
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line("widgets/feel_switch_parts", &totals)
+                );
+                empty.insert(load)
+            }
+        };
+        b.iter(|| black_box(load.frame()));
+    });
     group.finish();
 }
 

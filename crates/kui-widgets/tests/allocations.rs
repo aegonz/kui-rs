@@ -23,7 +23,9 @@ use kui_core::phase::{BUILD, Body, Config, MeasureCx, PAINT, Phases, Rd, StateId
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::ab::{BuilderLoad, KEYS, RebindLoad, RebindStep, ThemeLoad, ThemeStep};
+use kui_widgets::ab::{
+    BuilderLoad, FeelSwitchPartsLoad, KEYS, RebindLoad, RebindStep, ThemeLoad, ThemeStep,
+};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::{Scheme, Srgb};
 use kui_widgets::{
@@ -762,4 +764,28 @@ fn a_thousand_controls_rest_press_release_and_settle_allocate_nothing() {
     });
     assert_eq!(post_allocs, 0);
     assert_eq!(post_visits.nodes_visited(), 0);
+}
+
+/// MT-D6 §11 test 11: `widgets/feel_switch_parts` switches a scope holding all
+/// 26 parts across every finish (plus all 4 positions × 2 axes on positioned
+/// parts = 235 tiles) with 0 allocations and exact Paint visits, while a
+/// switch to the same feel visits 0 nodes (positive control).
+#[test]
+fn feel_switch_parts_allocates_nothing_and_same_feel_visits_zero() {
+    let mut load = FeelSwitchPartsLoad::new();
+    assert_eq!(load.tile_count(), 235);
+    for _ in 0..8 {
+        load.frame();
+    }
+    let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
+    assert_eq!(allocs, 0, "warm feel_switch_parts allocates 0");
+    assert!(folded > 0, "every switch painted all 235 part tiles");
+
+    let (same_allocs, same_visits) = allocations(|| load.same_feel_frame());
+    assert_eq!(same_allocs, 0, "same-feel switch allocates 0");
+    assert_eq!(
+        same_visits,
+        Visits::default(),
+        "positive control: switching to the same feel visits 0 nodes"
+    );
 }

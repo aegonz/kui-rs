@@ -608,6 +608,7 @@ mod tests {
                 "widgets/release_ease_1k",
                 "widgets/scheme_fade_start_1k",
                 "widgets/scheme_fade_frame_1k",
+                "widgets/feel_switch_parts",
                 "render/rrect_tick",
                 "render/lines_tick",
                 "render/quads_145k_churn",

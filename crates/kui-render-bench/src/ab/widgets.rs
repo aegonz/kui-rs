@@ -27,7 +27,8 @@ use std::hint::black_box;
 
 use kui_theme_rubber::RUBBER;
 use kui_widgets::ab::{
-    BuilderLoad, ReleaseEaseLoad, SchemeFadeLoad, SchemeFadeStep, ThemeLoad, ThemeStep,
+    BuilderLoad, FeelSwitchPartsLoad, ReleaseEaseLoad, SchemeFadeLoad, SchemeFadeStep, ThemeLoad,
+    ThemeStep,
 };
 use kui_widgets::feel::{Feel, Finish, Part};
 
@@ -59,8 +60,12 @@ const SCHEME_FADE_START: &str = "widgets/scheme_fade_start_1k";
 /// Mid-flight sampled scheme cross-fade frame across 5 blocks (`WT2 S5`).
 const SCHEME_FADE_FRAME: &str = "widgets/scheme_fade_frame_1k";
 
+/// Every [`Part`] (all 26 parts × 5 finishes + 4 positions × 2 axes on
+/// positioned parts) switching feel with 0 allocations (`MT-D6 §11` item 11).
+const FEEL_SWITCH_PARTS: &str = "widgets/feel_switch_parts";
+
 /// The workloads, in report order.
-pub const NAMES: [&str; 7] = [
+pub const NAMES: [&str; 8] = [
     THEMES[0].0,
     THEMES[1].0,
     THEMES[2].0,
@@ -68,6 +73,7 @@ pub const NAMES: [&str; 7] = [
     RELEASE_EASE,
     SCHEME_FADE_START,
     SCHEME_FADE_FRAME,
+    FEEL_SWITCH_PARTS,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -99,6 +105,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             kui_theme_rubber::THEME,
             crate::scenes::widgets::NIGHT,
         );
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
+    if name == FEEL_SWITCH_PARTS {
+        let mut load = FeelSwitchPartsLoad::new();
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });

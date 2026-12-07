@@ -20,7 +20,7 @@ use crate::feel::Corners;
 use kui_core::anim::{Activity, Curve as FxCurve};
 use kui_core::cells::Local;
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp};
-use kui_core::layout::{Flex, Size, SizedBox};
+use kui_core::layout::{Axis, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, BUILD, Body, Config, MEASURE, Marks, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
@@ -31,7 +31,10 @@ use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, PresentTime, RowWrite
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
 use crate::chassis::CH_PRESS;
-use crate::feel::{Curve, Feel, Finish, MOTION_MS, Part, Press, Recipe, Sweep, Transition};
+use crate::feel::{
+    Curve, FINISHES, Feel, Finish, Layer, MOTION_MS, PARTS, Part, PartDraw, Position, Press,
+    Recipe, State, Sweep, Transition, paint_part,
+};
 use crate::fx::{Ambient, AmbientKind, Anchor, Blend, EffectSet, Emitter, Sprite, States};
 use crate::look::{Theme, WidgetProps};
 use crate::probe;
@@ -1217,10 +1220,10 @@ impl ScrollKeysLoad {
 pub enum SchemeFadeStep {
     /// `widgets/scheme_fade_start_1k`: flips dark <-> light scheme (`180 ms`
     /// `SCHEME_FADE`) across ambient chrome/accent + 3 following fixed blocks
-    /// (5 concurrent fades, 199 slots) and steps its first sampled frame.
+    /// (5 concurrent fades, 245 slots) and steps its first sampled frame.
     Start,
     /// `widgets/scheme_fade_frame_1k`: one mid-flight sampled frame advancing
-    /// those 5 concurrent fading blocks (199 slots) with 0 node visits, 0
+    /// those 5 concurrent fading blocks (245 slots) with 0 node visits, 0
     /// segment writes, and 0 heap allocations.
     Frame,
 }
@@ -1229,7 +1232,7 @@ pub enum SchemeFadeStep {
 ///
 /// Mounts ambient chrome/accent plus 3 scheme-following fixed blocks
 /// (`fixed_chrome_pair`, `fixed_accent_pair`, and scheme-following
-/// `fixed_accent` = 5 active fading blocks, 199 slots total).
+/// `fixed_accent` = 5 active fading blocks, 245 slots total).
 pub struct SchemeFadeLoad {
     phases: Phases,
     themes: Themes,
@@ -1404,5 +1407,321 @@ impl SchemeFadeLoad {
         self.bg = bg;
         self.delta.reset();
         fold(visits)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `widgets/feel_switch_parts` (MT-D6 §11 test 11): scope holding every one of
+// the 26 parts across all 5 finishes (plus all 4 positions × 2 axes on every
+// positioned part) switching feels with 0 allocations and exact Paint visits.
+// ---------------------------------------------------------------------------
+
+const ALT_OUTSIDE_RING: &[Layer] = &[Layer::Ring {
+    grow: 3.0,
+    width: 2.5,
+    token: Token::Success,
+}];
+const ALT_FLUSH_RING: &[Layer] = &[Layer::Ring {
+    grow: 0.0,
+    width: 2.5,
+    token: Token::Success,
+}];
+
+#[allow(clippy::large_stack_arrays)]
+static PARTS_SWITCH_RECIPES: [[Recipe; FINISHES]; PARTS] = {
+    let mut out = [[*probe::FEEL.recipe(Part::Key, Finish::Neutral); FINISHES]; PARTS];
+    let mut p = 0;
+    while p < PARTS {
+        let part = Part::ALL[p];
+        let mut f = 0;
+        while f < FINISHES {
+            let mut r = *probe::FEEL.recipe(part, Finish::ALL[f]);
+            match part {
+                Part::FocusRing | Part::FieldRing => {
+                    r.radius = Corners::all(5.0);
+                    let mut s = 0;
+                    while s < r.states.len() {
+                        r.states[s].layers = ALT_OUTSIDE_RING;
+                        s += 1;
+                    }
+                }
+                Part::SegmentRing => {
+                    r.radius = Corners::all(5.0);
+                    let mut s = 0;
+                    while s < r.states.len() {
+                        r.states[s].layers = ALT_FLUSH_RING;
+                        s += 1;
+                    }
+                }
+                _ => {
+                    r.radius = Corners::all(7.0);
+                    r.border_w = 1.5;
+                    if part.positioned() {
+                        r.seam_w = 1.5;
+                    }
+                    r.states[State::Idle as usize].border = Token::AccentRing;
+                }
+            }
+            out[p][f] = r;
+            f += 1;
+        }
+        p += 1;
+    }
+    out
+};
+
+static PARTS_SWITCH: Feel = {
+    let mut table = [[&PARTS_SWITCH_RECIPES[0][0]; FINISHES]; PARTS];
+    let mut p = 0;
+    while p < PARTS {
+        let mut f = 0;
+        while f < FINISHES {
+            table[p][f] = &PARTS_SWITCH_RECIPES[p][f];
+            f += 1;
+        }
+        p += 1;
+    }
+    Feel::new("bench parts switch", table, probe::SCROLL_METRICS)
+};
+
+const _: () = assert!(PARTS_SWITCH.fits());
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PartBenchTile {
+    part: Part,
+    finish: Finish,
+    position: Position,
+    axis: Axis,
+}
+
+struct PartBenchTileBody;
+
+impl Body for PartBenchTileBody {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let t = rd.widget::<PartBenchTile>();
+        let recipe = t.look.recipe(rd, t.part, t.finish);
+        let ring = t.part.ring().map(|r| t.look.recipe(rd, r, t.finish));
+        let size = cx.size();
+        let rect = [0.0, 0.0, size.width, size.height];
+        let draw = if t.part.positioned() {
+            PartDraw::new(recipe, State::Idle, rect)
+                .run(t.position, t.axis)
+                .ring(ring)
+        } else {
+            PartDraw::new(recipe, State::Idle, rect).ring(ring)
+        };
+        let _ = paint_part(cx, t.look, draw);
+    }
+}
+
+impl Widget for PartBenchTile {
+    type Body = PartBenchTileBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            reserve: Part::Key.chassis().reserve,
+            ..MountSpec::new(NodeKind::new(250)).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> PartBenchTileBody {
+        PartBenchTileBody
+    }
+}
+
+#[derive(PartialEq)]
+struct PartsBoard {
+    tiles: Vec<PartBenchTile>,
+}
+
+impl Component for PartsBoard {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let fixed = SizedBox::fixed(Size::new(48.0, 24.0));
+        ui.column(Flex::column().gap(2.0), |ui| {
+            for (r, row) in self.tiles.chunks(16).enumerate() {
+                ui.key(r as u64).row(Flex::row().gap(2.0), |ui| {
+                    for (c, &tile) in row.iter().enumerate() {
+                        ui.key(c as u64).sized(fixed, |ui| {
+                            ui.add(tile);
+                        });
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// `widgets/feel_switch_parts` (`MT-D6 §11` item 11): switches a scope holding
+/// every [`Part`].
+///
+/// Mounts all 26 [`Part`]s across all 5 [`Finish`]es (plus all 4 [`Position`]s
+/// × 2 [`Axis`]es on every positioned part = 235 tiles). Every switch frame
+/// asserts zero Build/Measure/Place visits, exact Paint visits equal to the
+/// tile count, and every tile segment written again.
+pub struct FeelSwitchPartsLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    themes: Themes,
+    other: FeelId,
+    flipped: bool,
+    tiles: usize,
+}
+
+impl FeelSwitchPartsLoad {
+    /// Mount all 26 parts under `probe::THEME` and alternate against a feel
+    /// with a distinct same-layout recipe for every `(Part, Finish)`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_feels(probe::THEME, &PARTS_SWITCH)
+    }
+
+    /// Mount all 26 parts under `theme` and alternate against `other_feel`
+    /// (every `(Part, Finish)` must differ in recipe address and keep equal
+    /// layouts).
+    #[must_use]
+    pub fn with_feels(theme: Theme, other_feel: &'static Feel) -> Self {
+        let mut tiles = Vec::with_capacity(235);
+        for part in Part::ALL {
+            for finish in Finish::ALL {
+                if part.positioned() {
+                    for position in [
+                        Position::Only,
+                        Position::First,
+                        Position::Middle,
+                        Position::Last,
+                    ] {
+                        for axis in [Axis::Row, Axis::Column] {
+                            tiles.push(PartBenchTile {
+                                part,
+                                finish,
+                                position,
+                                axis,
+                            });
+                        }
+                    }
+                } else {
+                    tiles.push(PartBenchTile {
+                        part,
+                        finish,
+                        position: Position::Only,
+                        axis: Axis::Row,
+                    });
+                }
+            }
+        }
+        let tile_count = tiles.len();
+        let config = Config {
+            nodes: 1_024,
+            rows: 1_024,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(1_024, 1_024, 1.0);
+        let (themes, other) = {
+            let mut lease = unrooted.lease();
+            let themes = theme.install(&mut lease);
+            let other = themes.add_feel(&mut lease, other_feel);
+            (themes, other)
+        };
+        let mut phases = unrooted.root(themes.root(PartsBoard { tiles }));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 512 << 10,
+            segments: tile_count + 64,
+            runs: tile_count * 2 + 128,
+            edits: tile_count + 64,
+            ids: tile_count + 64,
+        });
+        phases.frame(true, &mut delta);
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            themes,
+            other,
+            flipped: false,
+            tiles: tile_count,
+        }
+    }
+
+    /// Number of mounted part tiles (`235`: 115 unpositioned + 120 positioned).
+    #[must_use]
+    pub const fn tile_count(&self) -> usize {
+        self.tiles
+    }
+
+    /// Flip the window's feel and step one frame, asserting exact Paint visits
+    /// equal to [`Self::tile_count`] and zero Build/Measure/Place visits.
+    ///
+    /// # Panics
+    ///
+    /// When the switch fails, runs any lane other than Paint, or repaints a
+    /// different tile count.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        let before = self.phases.visits();
+        self.flipped = !self.flipped;
+        let target = if self.flipped {
+            self.other
+        } else {
+            FeelId::INSTALLED
+        };
+        assert!(
+            self.themes.set_feel(&mut self.phases.lease(), target),
+            "each feel_switch_parts frame flips feel"
+        );
+        self.phases.frame(false, &mut self.delta);
+        let visits = self.phases.visits().since(before);
+        let want = self.tiles as u64;
+        assert_eq!(visits.lane(BUILD), 0, "feel_switch_parts runs 0 Build");
+        assert_eq!(visits.lane(MEASURE), 0, "feel_switch_parts runs 0 Measure");
+        assert_eq!(visits.lane(PLACE), 0, "feel_switch_parts runs 0 Place");
+        assert_eq!(
+            visits.lane(PAINT),
+            want,
+            "feel_switch_parts paints every mounted part tile"
+        );
+        assert_eq!(
+            self.delta.segments().len(),
+            self.tiles,
+            "every mounted part tile emits updated records"
+        );
+        self.delta.reset();
+        fold(visits)
+    }
+
+    /// Positive control (`MT-D6 §11` item 11): switching to the already-held
+    /// feel returns `false`, visits 0 nodes in every lane, and writes 0
+    /// segments.
+    ///
+    /// # Panics
+    ///
+    /// When a no-op switch reports a change or writes any segment.
+    pub fn same_feel_frame(&mut self) -> Visits {
+        let before = self.phases.visits();
+        let current = if self.flipped {
+            self.other
+        } else {
+            FeelId::INSTALLED
+        };
+        assert!(
+            !self.themes.set_feel(&mut self.phases.lease(), current),
+            "switching to the active feel is a no-op"
+        );
+        self.phases.frame(false, &mut self.delta);
+        assert!(
+            self.delta.segments().is_empty(),
+            "same-feel switch writes 0 segments"
+        );
+        self.delta.reset();
+        self.phases.visits().since(before)
+    }
+}
+
+impl Default for FeelSwitchPartsLoad {
+    fn default() -> Self {
+        Self::new()
     }
 }

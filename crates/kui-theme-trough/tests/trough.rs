@@ -19,7 +19,7 @@
 //!   with exact `Paint` counts.
 
 use kui_core::cells::Local;
-use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{Axis, EdgeInsets, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::{BUILD, Body, Config, PAINT, PaintCx, Phases, Rd, StateId, lane};
 use kui_core::visits::Visits;
@@ -37,8 +37,8 @@ use kui_widgets::feel::Press;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
 use kui_widgets::{
     Button, Component, Elevation, Feel, FeelId, Finish, Look, Palette, PaletteId, Part, PartDraw,
-    Scheme, SchemeId, State, Surface, Theme, Themes, Token, Ui, Widget, WidgetProps, paint_part,
-    probe,
+    Position, Scheme, SchemeId, State, Surface, Theme, Themes, Token, Ui, Widget, WidgetProps,
+    paint_part, probe,
 };
 
 const ALL_PALETTES: [Palette; 5] = [PERSIMMON, GLACIER, PLUM, CLOUD, CYAN];
@@ -1291,4 +1291,472 @@ fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// MT-D6 §11 Tests 4 & 4b: Full distinct-recipe pixel oracle matrix and
+// Refused pixel distinctness gate (>= 32 px at 1x by >= 8/255, scaling with
+// scale^2) across TROUGH, RUBBER placeholders, and probe::FEEL.
+// ---------------------------------------------------------------------------
+
+const MATRIX_W: f32 = 32.0;
+const MATRIX_H: f32 = 18.0;
+const MATRIX_PAD: f32 = 4.0;
+const MATRIX_COLS: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RunSwatch {
+    part: Part,
+    finish: Finish,
+    state: State,
+    ring: bool,
+    position: Position,
+    axis: Axis,
+}
+
+struct RunSwatchBody;
+
+impl Body for RunSwatchBody {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let s = rd.widget::<RunSwatch>();
+        let recipe = s.look.recipe(rd, s.part, s.finish);
+        let ring = if s.ring {
+            s.part.ring().map(|r| s.look.recipe(rd, r, s.finish))
+        } else {
+            None
+        };
+        let size = cx.size();
+        let draw = PartDraw::new(recipe, s.state, [0.0, 0.0, size.width, size.height])
+            .run(s.position, s.axis)
+            .ring(ring);
+        let _ = paint_part(cx, s.look, draw);
+    }
+}
+
+impl Widget for RunSwatch {
+    type Body = RunSwatchBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            reserve: RecordReserve::NONE
+                .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
+            ..MountSpec::new(NodeKind::new(3)).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> RunSwatchBody {
+        RunSwatchBody
+    }
+}
+
+#[derive(PartialEq)]
+struct RunGrid {
+    swatches: Vec<RunSwatch>,
+    cols: usize,
+    cell_w: f32,
+    cell_h: f32,
+}
+
+impl Component for RunGrid {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let fixed = SizedBox::fixed(Size::new(self.cell_w, self.cell_h));
+        ui.padding(EdgeInsets::all(MATRIX_PAD), |ui| {
+            ui.column(Flex::column().gap(MATRIX_PAD), |ui| {
+                for (r, row) in self.swatches.chunks(self.cols).enumerate() {
+                    ui.key(r as u64).row(Flex::row().gap(MATRIX_PAD), |ui| {
+                        for (c, &sw) in row.iter().enumerate() {
+                            ui.key(c as u64).sized(fixed, |ui| {
+                                ui.add(sw);
+                            });
+                        }
+                    });
+                }
+            });
+        });
+    }
+}
+
+fn render_run_grid(
+    theme: &Theme,
+    swatches: &[RunSwatch],
+    cols: usize,
+    cell_w: f32,
+    cell_h: f32,
+    scale: f32,
+) -> (FrameDelta, OracleFrame) {
+    let rows = swatches.len().div_ceil(cols);
+    let logical_w = MATRIX_PAD + cols as f32 * (cell_w + MATRIX_PAD);
+    let logical_h = MATRIX_PAD + rows as f32 * (cell_h + MATRIX_PAD);
+    let config = Config {
+        nodes: (swatches.len() * 2 + rows * 2 + 64).max(1024),
+        rows: (swatches.len() * 2 + rows * 2 + 64).max(1024),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(
+        (logical_w * scale).ceil() as u32,
+        (logical_h * scale).ceil() as u32,
+        scale,
+    );
+    let themes = theme.install(&mut unrooted.lease());
+    let mut phases = unrooted.root(themes.root(RunGrid {
+        swatches: swatches.to_vec(),
+        cols,
+        cell_w,
+        cell_h,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 1 << 20,
+        segments: swatches.len() + 64,
+        runs: swatches.len() * 2 + 128,
+        edits: swatches.len() + 64,
+        ids: swatches.len() + 64,
+    });
+    phases.frame(true, &mut delta);
+    let frame = render_delta(&delta, &theme.scheme(), logical_w, logical_h, scale);
+    (delta, frame)
+}
+
+fn distinct_matrix_swatches() -> Vec<RunSwatch> {
+    let mut out = Vec::new();
+    for part in Part::ALL {
+        for finish in Finish::ALL {
+            if finish != Finish::Neutral && !part.toned(finish) {
+                continue;
+            }
+            if part.positioned() {
+                for state in State::ALL {
+                    for position in [
+                        Position::Only,
+                        Position::First,
+                        Position::Middle,
+                        Position::Last,
+                    ] {
+                        for axis in [Axis::Row, Axis::Column] {
+                            out.push(RunSwatch {
+                                part,
+                                finish,
+                                state,
+                                ring: state == State::Idle,
+                                position,
+                                axis,
+                            });
+                        }
+                    }
+                }
+            } else {
+                for state in State::ALL {
+                    out.push(RunSwatch {
+                        part,
+                        finish,
+                        state,
+                        ring: part.ring().is_some() && state == State::Idle,
+                        position: Position::Only,
+                        axis: Axis::Row,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn diff_pixels_in_cell(
+    frame: &OracleFrame,
+    cell_a: (usize, usize),
+    cell_b: (usize, usize),
+    cell_size: (f32, f32),
+    scale: f32,
+    min_channel_delta: u8,
+) -> usize {
+    let img = frame.image();
+    let (row_a, col_a) = cell_a;
+    let (row_b, col_b) = cell_b;
+    let (cell_w, cell_h) = cell_size;
+    let left_a = ((MATRIX_PAD + col_a as f32 * (cell_w + MATRIX_PAD)) * scale).floor() as u32;
+    let top_a = ((MATRIX_PAD + row_a as f32 * (cell_h + MATRIX_PAD)) * scale).floor() as u32;
+    let left_b = ((MATRIX_PAD + col_b as f32 * (cell_w + MATRIX_PAD)) * scale).floor() as u32;
+    let top_b = ((MATRIX_PAD + row_b as f32 * (cell_h + MATRIX_PAD)) * scale).floor() as u32;
+    let w = (cell_w * scale).floor() as u32;
+    let h = (cell_h * scale).floor() as u32;
+    let mut count = 0usize;
+    for dy in 0..h {
+        for dx in 0..w {
+            let pa = img.get_pixel(left_a + dx, top_a + dy).0;
+            let pb = img.get_pixel(left_b + dx, top_b + dy).0;
+            let max_d = (0..4).map(|c| pa[c].abs_diff(pb[c])).max().unwrap_or(0);
+            if max_d >= min_channel_delta {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn min_refused_diff_pixels(
+    theme: &Theme,
+    part: Part,
+    position: Position,
+    axis: Axis,
+    scale: f32,
+) -> usize {
+    let cell_w = 64.0;
+    let cell_h = 32.0;
+    let cols = State::ALL.len();
+    let mut swatches = Vec::with_capacity(Finish::ALL.len() * cols);
+    for finish in Finish::ALL {
+        for state in State::ALL {
+            swatches.push(RunSwatch {
+                part,
+                finish,
+                state,
+                ring: false,
+                position,
+                axis,
+            });
+        }
+    }
+    let (_, frame) = render_run_grid(theme, &swatches, cols, cell_w, cell_h, scale);
+    let refused_col = State::Refused as usize;
+    let mut min_diff = usize::MAX;
+    for f in 0..Finish::ALL.len() {
+        for s in 0..State::ALL.len() {
+            if s == refused_col {
+                continue;
+            }
+            let diff =
+                diff_pixels_in_cell(&frame, (f, refused_col), (f, s), (cell_w, cell_h), scale, 8);
+            min_diff = min_diff.min(diff);
+        }
+    }
+    min_diff
+}
+
+/// MT-D6 §11 test 4: oracle pixels per distinct recipe × state × feel (and ×
+/// position × axis for positioned parts) across `probe::FEEL`, `TROUGH`, and
+/// `RUBBER`'s placeholders at 1x, 2x, and 1.5x scales.
+#[test]
+fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
+    let swatches = distinct_matrix_swatches();
+    // 38 unpositioned distinct (part, finish) × 7 states + 12 positioned × 7 × 4 × 2 = 938.
+    assert_eq!(swatches.len(), 38 * 7 + 12 * 7 * 4 * 2);
+
+    let probe_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &probe::FEEL);
+    let trough_light = THEME_LIGHT;
+    let rubber_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &RUBBER);
+
+    for scale in [1.0_f32, 2.0_f32, 1.5_f32] {
+        let (delta_t, img_t) = render_run_grid(
+            &trough_light,
+            &swatches,
+            MATRIX_COLS,
+            MATRIX_W,
+            MATRIX_H,
+            scale,
+        );
+        assert_no_color_literals(&delta_t);
+        let (_, img_t_again) = render_run_grid(
+            &trough_light,
+            &swatches,
+            MATRIX_COLS,
+            MATRIX_W,
+            MATRIX_H,
+            scale,
+        );
+        let (_, img_p) = render_run_grid(
+            &probe_light,
+            &swatches,
+            MATRIX_COLS,
+            MATRIX_W,
+            MATRIX_H,
+            scale,
+        );
+        let (delta_r, img_r) = render_run_grid(
+            &rubber_light,
+            &swatches,
+            MATRIX_COLS,
+            MATRIX_W,
+            MATRIX_H,
+            scale,
+        );
+        assert_no_color_literals(&delta_r);
+
+        assert_eq!(
+            img_t.image().as_raw(),
+            img_t_again.image().as_raw(),
+            "full distinct matrix must be bit-exact deterministic at scale {scale}"
+        );
+
+        let count_diff = |a: &OracleFrame, b: &OracleFrame| -> usize {
+            a.image()
+                .as_raw()
+                .chunks_exact(4)
+                .zip(b.image().as_raw().chunks_exact(4))
+                .filter(|(pa, pb)| pa != pb)
+                .count()
+        };
+        assert!(
+            count_diff(&img_t, &img_p) > 5_000,
+            "TROUGH vs probe::FEEL must differ materially at scale {scale}"
+        );
+        assert!(
+            count_diff(&img_t, &img_r) > 5_000,
+            "TROUGH vs RUBBER must differ materially at scale {scale}"
+        );
+        assert!(
+            count_diff(&img_r, &img_p) > 5_000,
+            "RUBBER vs probe::FEEL must differ materially at scale {scale}"
+        );
+
+        // Positive control: TROUGH's 19 new parts alone differ visually from RUBBER's placeholders.
+        let new_only: Vec<RunSwatch> = swatches
+            .iter()
+            .copied()
+            .filter(|s| (s.part as usize) >= 7 && s.state == State::Idle)
+            .collect();
+        let (_, new_t) = render_run_grid(
+            &trough_light,
+            &new_only,
+            MATRIX_COLS,
+            MATRIX_W,
+            MATRIX_H,
+            scale,
+        );
+        let (_, new_r) = render_run_grid(
+            &rubber_light,
+            &new_only,
+            MATRIX_COLS,
+            MATRIX_W,
+            MATRIX_H,
+            scale,
+        );
+        assert!(
+            count_diff(&new_t, &new_r) > 500,
+            "TROUGH new-part recipes must visually differ from RUBBER placeholders at scale {scale}"
+        );
+    }
+
+    assert_positioned_runs_render_distinct_pixels(&trough_light);
+}
+
+fn assert_positioned_runs_render_distinct_pixels(theme: &Theme) {
+    // Positive control: positioned runs visibly differ across First/Middle/Last/Only and Row/Column.
+    let pos_cases = [
+        (Position::Only, Axis::Row),
+        (Position::First, Axis::Row),
+        (Position::Middle, Axis::Row),
+        (Position::Last, Axis::Row),
+        (Position::First, Axis::Column),
+        (Position::Last, Axis::Column),
+    ];
+    let pos_swatches: Vec<RunSwatch> = pos_cases
+        .iter()
+        .map(|&(position, axis)| RunSwatch {
+            part: Part::GroupSegment,
+            finish: Finish::Neutral,
+            state: State::Idle,
+            ring: true,
+            position,
+            axis,
+        })
+        .collect();
+    let (_, pos_frame) = render_run_grid(theme, &pos_swatches, pos_cases.len(), 64.0, 32.0, 1.0);
+    for a in 0..pos_cases.len() {
+        for b in (a + 1)..pos_cases.len() {
+            let d = diff_pixels_in_cell(&pos_frame, (0, a), (0, b), (64.0, 32.0), 1.0, 8);
+            assert!(
+                d > 0,
+                "positioned GroupSegment {:?} and {:?} must render distinct pixels",
+                pos_cases[a],
+                pos_cases[b]
+            );
+        }
+    }
+}
+
+/// MT-D6 §11 test 4b: `Refused` differs from every other state in every finish
+/// and scheme by at least 32 pixels at 1x (scaled by `scale^2`) by >= 8/255 in
+/// one channel, at `Only`/`First`/`Last` for `ExecPad` and `Only` for `Readout`,
+/// plus a planted negative control that passes `fits()` and fails 4b.
+#[test]
+fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
+    let themes = [
+        ("TROUGH light", THEME_LIGHT),
+        ("TROUGH dark", THEME_DARK),
+        ("RUBBER dark", Theme::new(DARK_TITANIUM, PERSIMMON, &RUBBER)),
+        (
+            "RUBBER light",
+            Theme::new(CERAMIC_FIELD, PERSIMMON, &RUBBER),
+        ),
+    ];
+
+    for scale in [1.0_f32, 2.0_f32, 1.5_f32] {
+        let min_px = (32.0 * scale * scale).ceil() as usize;
+        for (label, theme) in &themes {
+            for (pos, axis) in [
+                (Position::Only, Axis::Row),
+                (Position::First, Axis::Row),
+                (Position::Last, Axis::Row),
+                (Position::First, Axis::Column),
+                (Position::Last, Axis::Column),
+            ] {
+                let diff = min_refused_diff_pixels(theme, Part::ExecPad, pos, axis, scale);
+                assert!(
+                    diff >= min_px,
+                    "{label} ExecPad {pos:?}/{axis:?} at {scale}x: min_diff={diff} < {min_px}"
+                );
+            }
+            let diff =
+                min_refused_diff_pixels(theme, Part::Readout, Position::Only, Axis::Row, scale);
+            assert!(
+                diff >= min_px,
+                "{label} Readout Only at {scale}x: min_diff={diff} < {min_px}"
+            );
+        }
+    }
+
+    // Planted control (MT-D6 §11 test 4b): a Refused whose only change is a face
+    // token holding the exact same scheme Srgb value passes `fits()` and fails 4b!
+    use kui_widgets::feel::{Fill, Layer, Recipe, StateLook};
+    const SAME_COLOR_SCHEME: Scheme = CERAMIC_FIELD.derive("same-bay-presslo").with(
+        Token::PressLo,
+        match CERAMIC_FIELD.value(Token::Bay) {
+            Some(v) => v,
+            None => panic!("Bay is a chrome token"),
+        },
+    );
+    static FAKE_REFUSED_LAYERS: [Layer; 1] = [Layer::Face(Fill::Flat(Token::PressLo))];
+    static FAKE_IDLE_LAYERS: [Layer; 1] = [Layer::Face(Fill::Flat(Token::Bay))];
+    static FAKE_READOUT: Recipe = {
+        let mut r = *TROUGH.recipe(Part::Readout, Finish::Neutral);
+        let idle = StateLook {
+            border: Token::BezelRim,
+            ink: Token::Text,
+            layers: &FAKE_IDLE_LAYERS,
+        };
+        let refused = StateLook {
+            border: Token::BezelRim,
+            ink: Token::Text,
+            layers: &FAKE_REFUSED_LAYERS,
+        };
+        r.states = [idle, idle, idle, idle, idle, idle, refused];
+        r
+    };
+    static FAKE_FEEL: Feel = TROUGH
+        .derive("fake-refused-same-color")
+        .part(Part::Readout, &FAKE_READOUT);
+    assert!(
+        FAKE_FEEL.fits(),
+        "planted control must pass structural Feel::fits()"
+    );
+    let fake_theme = Theme::new(SAME_COLOR_SCHEME, PERSIMMON, &FAKE_FEEL);
+    let fake_diff =
+        min_refused_diff_pixels(&fake_theme, Part::Readout, Position::Only, Axis::Row, 1.0);
+    assert_eq!(
+        fake_diff, 0,
+        "planted control with equal scheme color must fail 4b (diff={fake_diff} < 32)"
+    );
 }
