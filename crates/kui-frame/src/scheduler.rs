@@ -90,8 +90,10 @@ const TICK_JITTER_TOLERANCE: Duration = Duration::from_nanos(TICK_JITTER_TOLERAN
 /// and a link's measured tick spacing do not move it (F-650).
 #[inline]
 fn period_moved(held: Duration, period: Duration) -> bool {
-    let held = held.as_nanos();
-    period.as_nanos().abs_diff(held) > held / NATIVE_PERIOD_PRECISION_DIVISOR
+    period != held && {
+        let held = held.as_nanos();
+        period.as_nanos().abs_diff(held) > held / NATIVE_PERIOD_PRECISION_DIVISOR
+    }
 }
 
 /// Pointer receipts in one slot from which the pointer counts as faster than
@@ -1274,11 +1276,14 @@ impl FrameScheduler {
         self.costs.reset(self.budgets.serial());
     }
 
-    fn tick_index(&self, tick: &LinkTick) -> Option<u64> {
+    /// The tick's slot index, and how far it lies from the nearest
+    /// boundary of the grid the anchor extrapolates, in nanoseconds (zero
+    /// with no anchor).
+    fn tick_index(&self, tick: &LinkTick) -> Option<(u64, u64)> {
         let Some(anchor) = self.anchor else {
-            return Some(0);
+            return Some((0, 0));
         };
-        let mut index = anchor.index_of_tick(tick.timestamp)?;
+        let (mut index, off_grid) = anchor.index_of_tick(tick.timestamp)?;
         if let Some(p) = self.produced
             && p.at + anchor.0.period / 2 < tick.timestamp
         {
@@ -1287,11 +1292,11 @@ impl FrameScheduler {
             // earlier one, whatever the rounding said.
             index = index.max(p.index + 1);
         }
-        Some(index)
+        Some((index, off_grid))
     }
 
     fn on_tick(&mut self, tick: LinkTick) {
-        let Some(index) = self.tick_index(&tick) else {
+        let Some((index, off_grid)) = self.tick_index(&tick) else {
             return;
         };
         if self.last_tick.is_some_and(|last| index <= last) {
@@ -1330,8 +1335,8 @@ impl FrameScheduler {
         // `LinkTick::period` is the measured spacing, so an exact compare
         // would mark every tick (F-650).
         if let Some(old) = self.anchor {
-            self.grid_moved |= period_moved(old.0.period, period)
-                || old.off_grid(tick.timestamp) > TICK_JITTER_TOLERANCE;
+            self.grid_moved |=
+                off_grid > TICK_JITTER_TOLERANCE_NS || period_moved(old.0.period, period);
         }
         self.anchor = Some(Anchor(Slot {
             index,
