@@ -4,8 +4,9 @@
 //! choices backed by window-scoped state cells (`Local`, `Latest`, or `Shared`,
 //! bound through a [`Lens`](kui_core::phase::Lens) or
 //! [`LensAt`](kui_core::phase::LensAt)) and themed exclusively through
-//! [`Part::SegmentGroup`], [`Part::GroupSegment`], [`Part::SegmentRing`], and
-//! [`Part::Hint`]:
+//! [`Part::SegmentGroup`], [`Part::GroupSegment`], [`Part::SegmentRing`],
+//! [`Part::Hint`], [`Part::Strip`], [`Part::StripSegment`], and
+//! [`Part::StripKey`]:
 //!
 //! - **Live updates in Paint only:** selection index, blocked mask, and
 //!   disabled mask cells are read in Paint (never Build, Measure, or Place), so
@@ -35,6 +36,7 @@
 mod group;
 mod hint;
 mod sources;
+mod strip;
 
 use kui_core::cells::Local;
 use kui_core::layout::Axis;
@@ -49,6 +51,7 @@ pub use sources::{
     BoolSource, CopyCell, CountSource, CustomSeg, HintList, IndexSource, MaskSource, OnSelect,
     SegmentedStore,
 };
+pub use strip::StripPageKeyBody;
 
 /// Maximum number of preset segments supported by one [`Segmented`] control
 /// (matching the 32-bit [`Segmented::blocked`] and [`Segmented::disabled`]
@@ -80,8 +83,8 @@ pub enum Variant {
     Group,
     /// Flat windowed strip ([`Part::Strip`](crate::Part::Strip) +
     /// [`Part::StripSegment`](crate::Part::StripSegment) +
-    /// [`Part::StripKey`](crate::Part::StripKey)); windowing and strip recipes
-    /// are wired in `MT-20`.
+    /// [`Part::StripKey`](crate::Part::StripKey)) that overflows by windowing
+    /// with `‹`/`›` page keys and never captures the scroll wheel.
     Strip,
 }
 
@@ -119,21 +122,52 @@ pub struct FocusState {
     pub(crate) slot: u8,
 }
 
+/// Requested window start written by `‹`/`›` page keys and keyboard navigation
+/// in `Event`, and read by [`SegmentedBody`]'s `Measure`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StripAnchor {
+    /// Requested first visible segment ordinal (`0..total`).
+    pub(crate) start: u8,
+    /// When `true`, `start` was explicitly paged via `‹`/`›` while selection
+    /// equaled `pinned_sel`; once selection changes, follow-selection resumes.
+    pub(crate) paged: bool,
+    pub(crate) pinned_sel: Option<u8>,
+    /// Monotonic revision bumped on every `Event` write so `Measure` knows
+    /// whether `start` is a fresh event request vs retaining the last placed window.
+    pub(crate) rev: u32,
+}
+
+/// Committed window geometry written by [`SegmentedBody`]'s `Place` and read
+/// by [`StripPageKeyBody`]'s `Paint` (and peeked untracked in `Event`).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StripWindow {
+    pub(crate) start: u8,
+    pub(crate) len: u8,
+    pub(crate) total: u8,
+    pub(crate) overflow: bool,
+}
+
 kui_core::state! {
-    /// Window-scoped layout and focus cells for one [`Segmented`] control.
+    /// Window-scoped layout, focus, and strip-windowing cells for one
+    /// [`Segmented`] control.
     ///
     /// Insert once at setup (`lease.insert_state(SegmentedState::new)`) or
     /// embed as a field inside an app `state!` struct and pass its
     /// [`Lens`](kui_core::phase::Lens) (or
     /// [`LensAtMut`](kui_core::phase::LensAtMut)) to [`Segmented::of`].
     ///
-    /// Its cells are private so Build and Measure cannot read them and trigger
-    /// deferred phase writes; `Place` writes per-slot positions and narrow-tier
-    /// flags via [`kui_core::phase::PlaceCx::update`] so `Paint` sees them in
-    /// the same frame with `0` deferred writes.
+    /// Its cells follow the strict phase DAG so Build/Measure/Place never
+    /// trigger deferred writes: `Event` writes `strip_anchor` (`Measure` reads
+    /// it), `Place` writes `slots`/`focus`/`strip_window` via
+    /// [`kui_core::phase::PlaceCx::update`], and `Paint` reads them in the
+    /// same frame with `0` deferred writes.
     pub struct SegmentedState {
         pub(crate) slots: [Local<SlotLayout>; MAX_SLOTS],
         pub(crate) focus: Local<FocusState>,
+        pub(crate) strip_anchor: Local<StripAnchor>,
+        pub(crate) strip_window: Local<StripWindow>,
     }
 }
 
@@ -144,6 +178,8 @@ impl SegmentedState {
         Self {
             slots: std::array::from_fn(|_| cx.local(SlotLayout::default())),
             focus: cx.local(FocusState::default()),
+            strip_anchor: cx.local(StripAnchor::default()),
+            strip_window: cx.local(StripWindow::default()),
         }
     }
 }

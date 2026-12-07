@@ -14,7 +14,7 @@ use crate::label::LabelSource;
 
 use super::group::Seg;
 use super::hint::Hint;
-use super::{FocusState, InlineList, SegmentedState, SlotLayout};
+use super::{FocusState, InlineList, SegmentedState, SlotLayout, StripAnchor, StripWindow};
 
 mod sealed {
     pub trait Sealed {}
@@ -315,6 +315,15 @@ pub trait SegmentedStore: sealed::Sealed + Copy + PartialEq + Send + 'static {
     fn peek_focus(self, lease: &Lease<'_>) -> FocusState;
 
     #[doc(hidden)]
+    fn read_strip_anchor(self, rd: &Rd<'_, lane::Measure>) -> StripAnchor;
+
+    #[doc(hidden)]
+    fn read_strip_window(self, rd: &Rd<'_, lane::Paint>) -> StripWindow;
+
+    #[doc(hidden)]
+    fn peek_strip_window(self, lease: &Lease<'_>) -> StripWindow;
+
+    #[doc(hidden)]
     fn write_in_place(
         self,
         cx: &mut PlaceCx<'_>,
@@ -346,6 +355,23 @@ impl SegmentedStore for StateId<SegmentedState> {
         lease
             .state(self)
             .map_or(FocusState::default(), |st| *st.focus.get(lease))
+    }
+
+    #[inline]
+    fn read_strip_anchor(self, rd: &Rd<'_, lane::Measure>) -> StripAnchor {
+        *rd.local(&rd.state(self).strip_anchor)
+    }
+
+    #[inline]
+    fn read_strip_window(self, rd: &Rd<'_, lane::Paint>) -> StripWindow {
+        *rd.local(&rd.state(self).strip_window)
+    }
+
+    #[inline]
+    fn peek_strip_window(self, lease: &Lease<'_>) -> StripWindow {
+        lease
+            .state(self)
+            .map_or(StripWindow::default(), |st| *st.strip_window.get(lease))
     }
 
     #[inline]
@@ -386,6 +412,25 @@ impl<S: State> SegmentedStore for Lens<S, SegmentedState> {
     }
 
     #[inline]
+    fn read_strip_anchor(self, rd: &Rd<'_, lane::Measure>) -> StripAnchor {
+        *rd.local(&rd.field(self).strip_anchor)
+    }
+
+    #[inline]
+    fn read_strip_window(self, rd: &Rd<'_, lane::Paint>) -> StripWindow {
+        *rd.local(&rd.field(self).strip_window)
+    }
+
+    #[inline]
+    fn peek_strip_window(self, lease: &Lease<'_>) -> StripWindow {
+        lease
+            .state(self.state())
+            .map_or(StripWindow::default(), |s| {
+                *self.get(s).strip_window.get(lease)
+            })
+    }
+
+    #[inline]
     fn write_in_place(
         self,
         cx: &mut PlaceCx<'_>,
@@ -420,6 +465,25 @@ impl<S: State> SegmentedStore for LensAtMut<S, SegmentedState> {
         lease
             .state(self.state())
             .map_or(FocusState::default(), |s| *self.get(s).focus.get(lease))
+    }
+
+    #[inline]
+    fn read_strip_anchor(self, rd: &Rd<'_, lane::Measure>) -> StripAnchor {
+        *rd.local(&rd.field_at(self.read()).strip_anchor)
+    }
+
+    #[inline]
+    fn read_strip_window(self, rd: &Rd<'_, lane::Paint>) -> StripWindow {
+        *rd.local(&rd.field_at(self.read()).strip_window)
+    }
+
+    #[inline]
+    fn peek_strip_window(self, lease: &Lease<'_>) -> StripWindow {
+        lease
+            .state(self.state())
+            .map_or(StripWindow::default(), |s| {
+                *self.get(s).strip_window.get(lease)
+            })
     }
 
     #[inline]
