@@ -37,6 +37,10 @@
 //!   a scrolled port or a moved group, the last of them cancelled and
 //!   registered again by turns, or all of them under a moved group. A
 //!   loop's counts are sized at its node's mount, so each allocates nothing.
+//! - `core/layout_resize_100k`, the timing check's row of the same name
+//!   (`kui_core::ab::LayoutLoad::new(LayoutStep::Resize100k)`): 100,002 nodes
+//!   (4.8 MB `Entry` column past L2 cache) resizing by a device pixel a frame,
+//!   allocating nothing once warm.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
@@ -50,8 +54,8 @@ use std::time::Duration;
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use kui_core::ab::{
-    FocusTabsLoad, HiddenOneshotLoad, LoopOutsideKind, LoopOutsideLoad, PaintKind, PaintLoad,
-    PaintWakeKind, PaintWakeLoad, TextLoad,
+    FocusTabsLoad, HiddenOneshotLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
+    PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
@@ -67,26 +71,35 @@ const PAINT_WARMUP: u64 = 600;
 const TEXT_WARMUP: u64 = 60;
 /// The wake windows' frames before their sample, as the timing check's.
 const WAKE_WARMUP: u64 = 60;
+/// Warm-up and sample frames for `core/layout_resize_100k`.
+const LAYOUT_100K_WARMUP: u64 = 10;
+const LAYOUT_100K_SAMPLE: u64 = 30;
+
 /// Frames in each allocation sample.
 const SAMPLE_FRAMES: u64 = 240;
 
-/// The counts of `frame` over [`SAMPLE_FRAMES`] frames, after `warmup`.
-fn sample(warmup: u64, mut frame: impl FnMut(u64)) -> AllocTotals {
+/// The counts of `frame` over `frames` frames, after `warmup`.
+fn sample_for(warmup: u64, frames: u64, mut frame: impl FnMut(u64)) -> AllocTotals {
     for k in 0..warmup {
         frame(k);
     }
     let start = Snapshot::now();
-    for k in warmup..warmup + SAMPLE_FRAMES {
+    for k in warmup..warmup + frames {
         frame(k);
     }
     let counts = Snapshot::now().since(start).region(0);
     AllocTotals {
-        iters: SAMPLE_FRAMES,
+        iters: frames,
         allocs: counts.allocs,
         deallocs: counts.deallocs,
         alloc_bytes: counts.alloc_bytes,
         dealloc_bytes: counts.dealloc_bytes,
     }
+}
+
+/// The counts of `frame` over [`SAMPLE_FRAMES`] frames, after `warmup`.
+fn sample(warmup: u64, frame: impl FnMut(u64)) -> AllocTotals {
+    sample_for(warmup, SAMPLE_FRAMES, frame)
 }
 
 fn core_alloc(c: &mut Criterion) {
@@ -140,6 +153,27 @@ fn core_alloc(c: &mut Criterion) {
     ] {
         loop_row(&mut group, id, kind);
     }
+    let mut layout_100k: Option<(LayoutLoad, u64)> = None;
+    group.bench_function("layout_resize_100k", move |b| {
+        let (load, k) = match &mut layout_100k {
+            Some(load) => load,
+            empty => {
+                let mut load = LayoutLoad::new(LayoutStep::Resize100k);
+                let totals = sample_for(LAYOUT_100K_WARMUP, LAYOUT_100K_SAMPLE, |k| {
+                    black_box(load.frame(k));
+                });
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line("core/layout_resize_100k", &totals)
+                );
+                empty.insert((load, LAYOUT_100K_WARMUP + LAYOUT_100K_SAMPLE))
+            }
+        };
+        b.iter(|| {
+            *k += 1;
+            black_box(load.frame(*k))
+        });
+    });
     group.finish();
 }
 

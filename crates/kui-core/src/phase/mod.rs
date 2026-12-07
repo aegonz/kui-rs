@@ -5272,7 +5272,8 @@ impl Phases {
                 self.memo_commits();
             }
             self.commit_deferred();
-            let changed = size != before || self.tree.entries[index].baseline != baseline;
+            let changed = size != before
+                || measure::baseline_changed(self.tree.entries[index].baseline, baseline);
             if computed {
                 self.memo_upgrades();
             }
@@ -5426,7 +5427,7 @@ impl Phases {
                 if repaint && end.is_some() {
                     dirty(table, work, node, PAINT);
                 }
-                if start.baseline != entries[index].baseline
+                if measure::baseline_changed(start.baseline, entries[index].baseline)
                     && let Some(parent) = parent
                 {
                     dirty(table, work, parent, PLACE);

@@ -108,6 +108,40 @@ pub enum LayoutMutant {
     TextIgnoresWidth,
 }
 
+/// Sentinel stored in [`Entry::baseline`] and [`Touched::baseline`] when a
+/// node declared no baseline, holding [`Entry`] at 48 bytes alongside an
+/// 8-byte [`ParentData`]. Always compared with [`baseline_changed`] (`to_bits`).
+pub(crate) const NO_BASELINE: f32 = f32::NAN;
+
+/// Decode a stored baseline (`NO_BASELINE` -> `None`, finite value -> `Some`).
+#[inline]
+pub(crate) const fn decode_baseline(raw: f32) -> Option<f32> {
+    if raw.is_nan() { None } else { Some(raw) }
+}
+
+/// Encode an optional finite baseline (`None` -> [`NO_BASELINE`]), normalizing
+/// `-0.0` to `+0.0` so bit comparison treats equal zero baselines identically.
+#[inline]
+pub(crate) fn encode_baseline(baseline: Option<f32>) -> f32 {
+    match baseline {
+        Some(y) if y.is_finite() => {
+            if y == 0.0 {
+                0.0
+            } else {
+                y
+            }
+        }
+        _ => NO_BASELINE,
+    }
+}
+
+/// Whether two encoded baselines differ, compared by bits so
+/// `NO_BASELINE` equals `NO_BASELINE`.
+#[inline]
+pub(crate) const fn baseline_changed(a: f32, b: f32) -> bool {
+    a.to_bits() != b.to_bits()
+}
+
 /// A node's layout entry.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Entry {
@@ -123,12 +157,13 @@ pub(crate) struct Entry {
     pub(crate) touched: u32,
     /// The frame it last moved in: [`Layout::moved`] holds it once.
     pub(crate) moved: u32,
-    /// What it tells its parent's layout (its flex factor).
+    /// What it tells its parent's layout (8 bytes: flex, fit, self-alignment,
+    /// and reserved `F-430` fields).
     pub(crate) data: ParentData,
     /// Its first baseline from its top, on the grid, as its last commit
-    /// declared it ([`MeasureCx::set_baseline`]): a declared output the
-    /// cutoff compares.
-    pub(crate) baseline: Option<f32>,
+    /// declared it ([`MeasureCx::set_baseline`]), or [`NO_BASELINE`] (`f32::NAN`)
+    /// when none: a declared output the cutoff compares via [`baseline_changed`].
+    pub(crate) baseline: f32,
     /// Its Build read its constraints since it last built
     /// ([`super::BuildCx::constraints`]): new ones list its Build (F-132).
     pub(crate) reads_constraints: bool,
@@ -161,7 +196,7 @@ impl Entry {
         touched: 0,
         moved: 0,
         data: ParentData::NONE,
-        baseline: None,
+        baseline: NO_BASELINE,
         reads_constraints: false,
         repaint: false,
         paints: false,
@@ -240,12 +275,12 @@ impl Dry {
 }
 
 /// A node's state at the frame's start: its size (`None`: uncommitted)
-/// and baseline.
+/// and encoded baseline ([`NO_BASELINE`] when none).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Touched {
     pub(crate) node: NodeId,
     pub(crate) size: Option<Size>,
-    pub(crate) baseline: Option<f32>,
+    pub(crate) baseline: f32,
 }
 
 /// A read list waiting for the outermost run to return.
@@ -602,7 +637,10 @@ pub(crate) fn query(
     if !other && nest.answers(child, c) {
         nest.dry[i].hit = Some((run, charge.node, charge.level as u16));
         nest.visits.layout_hit();
-        return (rect_size(&nest.rects[i]), nest.entries[i].baseline);
+        return (
+            rect_size(&nest.rects[i]),
+            decode_baseline(nest.entries[i].baseline),
+        );
     }
     let outlives = planted!(nest.layout, SpareOutlivesRun);
     if let Some(spare) = nest.dry[i].spare
@@ -789,7 +827,7 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
         entry.repaint = true;
     }
     entry.committed = Some(c);
-    entry.baseline = on_grid(baseline, scale);
+    entry.baseline = encode_baseline(on_grid(baseline, scale));
     entry.run = nest.layout.run;
     nest.rects[i][2] = size.width;
     nest.rects[i][3] = size.height;
@@ -864,7 +902,7 @@ fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {
             }
             nest.layout.touch(nest.entries, nest.rects, node);
             nest.entries[i].committed = None;
-            nest.entries[i].baseline = None;
+            nest.entries[i].baseline = NO_BASELINE;
             nest.rects[i][2] = 0.0;
             nest.rects[i][3] = 0.0;
         }

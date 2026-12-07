@@ -1002,6 +1002,7 @@ impl MeasureCx<'_> {
     }
 
     /// What `child` tells the node's layout ([`BuildCx::set_parent_data`]).
+    #[inline]
     #[must_use]
     pub fn parent_data(&self, child: NodeId) -> ParentData {
         self.debug_child(child, "parent data");
@@ -1031,6 +1032,11 @@ impl MeasureCx<'_> {
     /// When `child` is not the node's child, or this run measured it
     /// already (a parent measures each child once a run); in a debug
     /// build, when `c`'s min is infinite or above its max.
+    // Always inline into container `measure` loops alongside `measure::commit`
+    // and `Nest::hit` (measured: an out-of-line call here costs the layout
+    // workloads ~2.5–3 %).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn measure(&mut self, child: NodeId, c: Constraints) -> Size {
         let (c, clean) = child_constraints!(self, child, c, "measured");
         if self.charge.is_some() {
@@ -1082,7 +1088,7 @@ impl MeasureCx<'_> {
             {
                 baseline
             }
-            _ => entry.baseline,
+            _ => measure::decode_baseline(entry.baseline),
         }
     }
 
@@ -1453,7 +1459,7 @@ impl PlaceCx<'_> {
     #[must_use]
     pub fn baseline(&self, child: NodeId) -> Option<f32> {
         self.check_child(child, "read the baseline of");
-        self.entries[child.index() as usize].baseline
+        measure::decode_baseline(self.entries[child.index() as usize].baseline)
     }
 
     /// Device pixels per logical unit.
@@ -1463,6 +1469,7 @@ impl PlaceCx<'_> {
     }
 
     /// What `child` tells the node's layout ([`BuildCx::set_parent_data`]).
+    #[inline]
     pub fn parent_data(&self, child: NodeId) -> ParentData {
         debug_assert!(
             self.table.node(child).and_then(NodeRef::parent) == Some(self.node),

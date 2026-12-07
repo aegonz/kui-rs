@@ -9,7 +9,7 @@
 use kui_types::{Align, Align2, EdgeInsets};
 
 use super::split::device_px;
-use super::{Constraints, Size};
+use super::{AlignSelf, Constraints, SelfAlign, Size};
 use crate::phase::{Body, MeasureCx, PlaceCx, Rd, lane};
 
 /// The device pixels before a child aligned by `align` on one axis, in
@@ -20,6 +20,27 @@ const fn lead(align: Align, free: u64) -> u64 {
         Align::Min => 0,
         Align::Center => free - free / 2,
         Align::Max => free,
+    }
+}
+
+/// Resolve a child's one-axis [`AlignSelf`] against a container default [`Align`].
+#[inline]
+const fn resolve_align(default: Align, self_align: AlignSelf) -> Align {
+    match self_align {
+        AlignSelf::Auto => default,
+        AlignSelf::Start | AlignSelf::Stretch | AlignSelf::Baseline => Align::Min,
+        AlignSelf::Center => Align::Center,
+        AlignSelf::End => Align::Max,
+    }
+}
+
+/// Whether a [`Stack`] child stretches on one axis.
+#[inline]
+const fn stack_stretches(fit: StackFit, self_align: AlignSelf) -> bool {
+    match self_align {
+        AlignSelf::Stretch => true,
+        AlignSelf::Auto => matches!(fit, StackFit::Expand),
+        AlignSelf::Start | AlignSelf::Center | AlignSelf::End | AlignSelf::Baseline => false,
     }
 }
 
@@ -59,6 +80,26 @@ fn largest(cx: &mut MeasureCx<'_>, c: Constraints) -> Size {
     size
 }
 
+/// Shrink `c` by `(pad_x, pad_y)` device pixels on each finite bound.
+pub(super) fn shrink_constraints(
+    c: Constraints,
+    pad_x: u64,
+    pad_y: u64,
+    scale: f32,
+) -> Constraints {
+    let less = |value: f32, inset: u64| {
+        if value.is_finite() {
+            device_px(value, scale).saturating_sub(inset) as f32 / scale
+        } else {
+            value
+        }
+    };
+    Constraints {
+        min: Size::new(less(c.min.width, pad_x), less(c.min.height, pad_y)),
+        max: Size::new(less(c.max.width, pad_x), less(c.max.height, pad_y)),
+    }
+}
+
 /// How a [`Stack`] constrains its children.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum StackFit {
@@ -70,40 +111,198 @@ pub enum StackFit {
     Expand,
 }
 
-/// Children on top of one another (the default rule,
-/// [`MeasureCx::stack`], with alignment): as large as the largest child
-/// (its constraints' min with none), each child placed in that by
-/// [`Align2`].
+/// Children on top of one another with alignment, per-child [`SelfAlign`],
+/// and [`EdgeInsets`] padding.
+///
+/// Sized to the largest child plus padding (its constraints' min with none),
+/// with each child placed by its own [`SelfAlign`] or the stack's [`Align2`].
 ///
 /// Children sit on whole device pixels; [`Align::Center`] puts the odd
-/// pixel before the child.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+/// pixel before the child. A child that stretches on an axis (via
+/// [`AlignSelf::Stretch`] or [`StackFit::Expand`]) commits tight to the
+/// inner axis when tight, to the largest non-stretching child when mixed
+/// under loose constraints, or to the bounded inner max when every child
+/// stretches on that axis.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Stack {
-    /// Where each child sits.
+    /// Where each child sits when its [`SelfAlign`] is [`AlignSelf::Auto`].
     pub align: Align2,
-    /// How its children are constrained.
+    /// How its children are constrained when their [`SelfAlign`] is [`AlignSelf::Auto`].
     pub fit: StackFit,
+    /// The space inside each edge, in logical units (not negative).
+    pub padding: EdgeInsets,
+}
+
+impl Stack {
+    /// A loose top-left stack with no padding.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            align: Align2::LEFT_TOP,
+            fit: StackFit::Loose,
+            padding: EdgeInsets::ZERO,
+        }
+    }
+
+    /// With `align` as the default child alignment.
+    #[must_use]
+    pub const fn align(self, align: Align2) -> Self {
+        Self { align, ..self }
+    }
+
+    /// With `fit` as the default child sizing rule.
+    #[must_use]
+    pub const fn fit(self, fit: StackFit) -> Self {
+        Self { fit, ..self }
+    }
+
+    /// With `padding` inside each edge.
+    #[must_use]
+    pub const fn padding(self, padding: EdgeInsets) -> Self {
+        Self { padding, ..self }
+    }
 }
 
 impl Body for Stack {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let c = cx.constraints();
-        let inner = match self.fit {
-            StackFit::Loose => c.loosen(),
-            StackFit::Expand => {
-                let side = |max: f32| if max.is_finite() { max } else { 0.0 };
-                Constraints {
-                    min: Size::new(side(c.max.width), side(c.max.height)),
-                    max: c.max,
-                }
-            }
+        let (c, scale) = (cx.constraints(), cx.scale());
+        let (inner, pad_x, pad_y) = if self.padding.is_zero() {
+            (c, 0, 0)
+        } else {
+            let [left, top, right, bottom] = inset_pixels(self.padding, scale);
+            let (pad_x, pad_y) = (left + right, top + bottom);
+            (shrink_constraints(c, pad_x, pad_y, scale), pad_x, pad_y)
         };
-        let size = largest(cx, inner);
-        c.constrain(size)
+        let tight_x = inner.min.width == inner.max.width;
+        let tight_y = inner.min.height == inner.max.height;
+        let (mut max_w, mut max_h) = (0.0_f32, 0.0_f32);
+        let (mut non_stretch_x, mut non_stretch_y) = (0_usize, 0_usize);
+        let mut deferred = 0_usize;
+
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let align: SelfAlign = cx.parent_data(child).align;
+            let sx = stack_stretches(self.fit, align.x());
+            let sy = stack_stretches(self.fit, align.y());
+            if (sx && !tight_x) || (sy && !tight_y) {
+                deferred += 1;
+                continue;
+            }
+            let min_w = if sx { inner.max.width } else { 0.0 };
+            let min_h = if sy { inner.max.height } else { 0.0 };
+            let measured = cx.measure(
+                child,
+                Constraints {
+                    min: Size::new(min_w, min_h),
+                    max: inner.max,
+                },
+            );
+            if !sx {
+                non_stretch_x += 1;
+            }
+            if !sy {
+                non_stretch_y += 1;
+            }
+            max_w = max_w.max(measured.width);
+            max_h = max_h.max(measured.height);
+        }
+
+        if deferred > 0 {
+            let stretch_axis = |non_stretch: usize, largest: f32, min: f32, max: f32| {
+                if non_stretch > 0 {
+                    let target = largest.max(min).min(max);
+                    (target, target)
+                } else if max.is_finite() {
+                    (max, max)
+                } else {
+                    (0.0, max)
+                }
+            };
+            let width_bounds = stretch_axis(non_stretch_x, max_w, inner.min.width, inner.max.width);
+            let height_bounds =
+                stretch_axis(non_stretch_y, max_h, inner.min.height, inner.max.height);
+            let mut next = cx.first_child();
+            while let Some(child) = next {
+                next = cx.next_sibling(child);
+                let align: SelfAlign = cx.parent_data(child).align;
+                let sx = stack_stretches(self.fit, align.x());
+                let sy = stack_stretches(self.fit, align.y());
+                if (tight_x || !sx) && (tight_y || !sy) {
+                    continue;
+                }
+                let (min_w, limit_w) = if sx {
+                    if tight_x {
+                        (inner.max.width, inner.max.width)
+                    } else {
+                        width_bounds
+                    }
+                } else {
+                    (0.0, inner.max.width)
+                };
+                let (min_h, limit_h) = if sy {
+                    if tight_y {
+                        (inner.max.height, inner.max.height)
+                    } else {
+                        height_bounds
+                    }
+                } else {
+                    (0.0, inner.max.height)
+                };
+                let measured = cx.measure(
+                    child,
+                    Constraints {
+                        min: Size::new(min_w, min_h),
+                        max: Size::new(limit_w, limit_h),
+                    },
+                );
+                max_w = max_w.max(measured.width);
+                max_h = max_h.max(measured.height);
+            }
+        }
+
+        let size = Size::new(max_w, max_h);
+        if pad_x == 0 && pad_y == 0 {
+            c.constrain(size)
+        } else {
+            let more = |value: f32, inset: u64| (device_px(value, scale) + inset) as f32 / scale;
+            c.constrain(Size::new(more(size.width, pad_x), more(size.height, pad_y)))
+        }
     }
 
     fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
-        place_aligned(cx, self.align);
+        let (size, scale) = (cx.size(), cx.scale());
+        let (left, top, width, height) = if self.padding.is_zero() {
+            (
+                0_u64,
+                0_u64,
+                device_px(size.width, scale),
+                device_px(size.height, scale),
+            )
+        } else {
+            let [left, top, right, bottom] = inset_pixels(self.padding, scale);
+            (
+                left,
+                top,
+                device_px(size.width, scale).saturating_sub(left + right),
+                device_px(size.height, scale).saturating_sub(top + bottom),
+            )
+        };
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let child_size = cx.child_size(child);
+            let align = cx.parent_data(child).align;
+            let ax = resolve_align(self.align.horizontal, align.x());
+            let ay = resolve_align(self.align.vertical, align.y());
+            let x = left + lead(ax, width.saturating_sub(device_px(child_size.width, scale)));
+            let y = top
+                + lead(
+                    ay,
+                    height.saturating_sub(device_px(child_size.height, scale)),
+                );
+            cx.place(child, x as f32 / scale, y as f32 / scale);
+        }
     }
 }
 
@@ -139,7 +338,7 @@ impl Body for AlignBox {
 
 /// Each of `insets` (left, top, right, bottom) in whole device pixels at
 /// `scale`.
-fn inset_pixels(insets: EdgeInsets, scale: f32) -> [u64; 4] {
+pub(super) fn inset_pixels(insets: EdgeInsets, scale: f32) -> [u64; 4] {
     [insets.left, insets.top, insets.right, insets.bottom].map(|inset| device_px(inset, scale))
 }
 

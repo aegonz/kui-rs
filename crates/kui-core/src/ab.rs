@@ -287,8 +287,11 @@ impl RowsLoad {
     }
 }
 
-/// `core/layout_*`'s rows: a `Flex` column of this many rows.
+/// `core/layout_*_1k`'s rows: a `Flex` column of this many rows.
 const ROWS: usize = 32;
+/// `core/layout_resize_100k`'s rows: 3,125 × (1 row + 31 children) + 2 = 100,002 nodes
+/// (4.8 MB `Entry` column, past L2 cache per ADR-056 §3.5).
+const ROWS_100K: usize = 3_125;
 /// Each row's children: a flex leaf first, then fixed bars.
 const BARS: usize = 31;
 
@@ -323,6 +326,9 @@ pub enum LayoutStep {
     /// `core/layout_resize_1k`: the viewport one device pixel wider each
     /// frame, from 800 to 1823 and round again.
     Resize,
+    /// `core/layout_resize_100k`: the same viewport resize across 100,002 nodes
+    /// (3,125 rows of 31 children; 4.8 MB `Entry` column past L2 cache).
+    Resize100k,
 }
 
 /// `core/layout_*`'s window and frame.
@@ -352,8 +358,12 @@ impl LayoutLoad {
     /// Never: the table holds its nodes.
     #[must_use]
     pub fn new(step: LayoutStep) -> Self {
+        let rows = match step {
+            LayoutStep::Leaf | LayoutStep::Resize => ROWS,
+            LayoutStep::Resize100k => ROWS_100K,
+        };
         let config = Config {
-            nodes: 1 + 1 + ROWS * (1 + BARS),
+            nodes: 1 + 1 + rows * (1 + BARS),
             ..Config::default()
         };
         let mut phases = Phases::new(config, || {}, ());
@@ -369,7 +379,7 @@ impl LayoutLoad {
                 .mount(Some(root), At::End, spec, Flex::column())
                 .expect("a mount");
             let mut flex = None;
-            for row in 0..ROWS {
+            for row in 0..rows {
                 let row_id = lease
                     .mount(Some(column), At::End, spec, Flex::row())
                     .expect("a mount");
@@ -423,7 +433,7 @@ impl LayoutLoad {
                     .lease()
                     .update(self.toggled, |state, marks| state.width.set(marks, width));
             }
-            LayoutStep::Resize => {
+            LayoutStep::Resize | LayoutStep::Resize100k => {
                 let width = 800 + (k % 1_024) as u32;
                 self.phases.set_viewport(width, 600, 1.0);
             }
@@ -4325,5 +4335,29 @@ mod tests {
             let live = LOOP_NODES - usize::from(k.is_multiple_of(2));
             assert_eq!(load.phases().active_animations(), live, "frame {k}");
         }
+    }
+
+    /// `core/layout_resize_100k`: 100,002 nodes (3,125 rows of 31 children,
+    /// plus root and column) resize with every row and flex leaf measuring
+    /// while all fixed bars hit their committed entries.
+    #[test]
+    fn a_layout_resize_100k_frame_runs_every_row_and_flex_leaf() {
+        let mut load = LayoutLoad::new(LayoutStep::Resize100k);
+        assert_eq!(
+            load.phases().nodes().len(),
+            1 + 1 + super::ROWS_100K * (1 + super::BARS)
+        );
+        let before = load.phases().visits();
+        let width = load.frame(1);
+        let visits = load.phases().visits().since(before);
+        // Viewport 801 - 30 * 20 = 201 for the flex leaf.
+        assert_eq!(width, 201);
+        let rows = super::ROWS_100K as u64;
+        assert_eq!(visits.lane(MEASURE), 2 + 2 * rows, "{visits:?}");
+        assert_eq!(
+            visits.layout_hits(),
+            rows * (super::BARS as u64 - 1),
+            "{visits:?}"
+        );
     }
 }
