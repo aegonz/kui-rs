@@ -322,27 +322,32 @@ impl Phases {
         } = input
             && let Some(key) = typed_key(text)
         {
-            for (pressed, text) in [(true, text), (false, "")] {
-                // A press that unmounted the focus gets no release: the
-                // focus path stays whole, so the next input's check falls
-                // back to the nearest live ancestor, as after a real press.
-                if !pressed
-                    && self
-                        .input
-                        .focus
-                        .is_some_and(|node| !self.tree.table.contains(node))
-                {
-                    break;
-                }
-                let event = Event::Key {
+            // A typed single character on a non-text focus goes as a fresh
+            // press followed by its release to the holder (F-494), skipping
+            // the release if the press unmounted the holder or nobody
+            // handled the press.
+            let press = Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                text,
+                command: None,
+            };
+            self.input.key_modality = true;
+            let by = self.key_route(&press, stamp, now);
+            if let Some(holder) = by
+                && self.tree.table.contains(holder)
+            {
+                let release = Event::Key {
                     key,
-                    pressed,
+                    pressed: false,
                     repeat: false,
                     modifiers,
-                    text,
+                    text: "",
                     command: None,
                 };
-                self.key(&event, stamp, now);
+                self.deliver_held(holder, &release, stamp, now);
             }
             return;
         }
@@ -377,7 +382,8 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) -> Handled {
-        self.fill_focus_path(owner);
+        debug_assert_eq!(self.input.focus, Some(owner));
+        self.ensure_focus_origins();
         let handled = match self.input.focus_path.first() {
             Some(&hop) => self.deliver(hop, event, stamp, now, false).0,
             None => Handled::No,
@@ -527,6 +533,11 @@ impl Phases {
     /// is not the one last published, its rects are published again.
     #[inline]
     pub(in crate::phase) fn text_after_frame(&mut self) {
+        if self.input.focus.is_some()
+            && (!self.layout.moved.is_empty() || self.tree.offset_epoch != self.input.offset_epoch)
+        {
+            self.input.flags |= super::INPUT_FOCUS_ORIGINS_STALE;
+        }
         if let Some(owner) = self.input.ime_owner {
             self.owner_after_frame(owner);
         }

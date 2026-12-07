@@ -3828,3 +3828,182 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
         "incremental FieldRing feel switch must match fresh build byte-for-byte"
     );
 }
+
+kui_core::state! {
+    struct FocusPolicyForm {
+        field: FieldState,
+        clicks: Local<u64>,
+        checked: Local<bool>,
+    }
+}
+
+fn focus_policy_bump(
+    cx: &mut kui_core::phase::ActionCx<'_>,
+    st: StateId<FocusPolicyForm>,
+    (): (),
+    (): (),
+) {
+    cx.update(st, |m, marks| m.clicks.edit(marks, |n| *n += 1));
+}
+
+fn focus_policy_flip(
+    cx: &mut kui_core::phase::ActionCx<'_>,
+    st: StateId<FocusPolicyForm>,
+    (): (),
+    (): (),
+) {
+    cx.update(st, |m, marks| m.checked.edit(marks, |b| *b = !*b));
+}
+
+#[derive(PartialEq)]
+struct FocusPolicyScreen {
+    st: StateId<FocusPolicyForm>,
+    style: StyleId,
+}
+
+impl Component for FocusPolicyScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let checked = *ui.read(&ui.state(self.st).checked);
+        ui.column().gap(10.0).show(|ui| {
+            ui.add(TextField::of(FocusPolicyForm::field(self.st), self.style).width(180.0));
+            ui.add(kui_widgets::Button::labeled(
+                "Send",
+                self.style,
+                Action::new(self.st, (), focus_policy_bump),
+            ));
+            ui.add(kui_widgets::Toggle::labeled(
+                checked,
+                "Armed",
+                self.style,
+                Action::new(self.st, (), focus_policy_flip),
+            ));
+        });
+    }
+}
+
+fn node_center(phases: &Phases, id: NodeId) -> Point {
+    let [x, y, w, h] = phases.rect(id).unwrap();
+    let (mut ox, mut oy) = (x, y);
+    for anc in phases.nodes().ancestors(id).skip(1) {
+        let [ax, ay, ..] = phases.rect(anc).unwrap();
+        ox += ax;
+        oy += ay;
+    }
+    Point::new(ox + w * 0.5, oy + h * 0.5)
+}
+
+fn click_point(
+    phases: &mut Phases,
+    pending: &mut Pending,
+    delta: &mut FrameDelta,
+    at: Point,
+    now: Instant,
+) {
+    let stamp = Stamp::at(now);
+    pending.push(Input::Move { at, stamp });
+    pending.push(Input::Down {
+        button: kui_core::input::Button::Primary,
+        at,
+        modifiers: Modifiers::NONE,
+        stamp,
+    });
+    pending.push(Input::Up {
+        button: kui_core::input::Button::Primary,
+        at,
+        modifiers: Modifiers::NONE,
+        stamp,
+    });
+    phases.dispatch(pending, now);
+    step_frame(phases, delta, false);
+}
+
+/// MT-24a / MT-D2 D18: clicking a `TextField` focuses it, clicking a `Button`
+/// or `Toggle` fires it while leaving focus on the `TextField`, and Tab still
+/// reaches every control (`TextField`, `Button`, `Toggle`).
+#[test]
+fn click_on_button_or_toggle_leaves_focus_on_text_field_while_tab_reaches_all() {
+    let (cfg, style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 300, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| FocusPolicyForm {
+            field: FieldState::new(cx),
+            clicks: cx.local(0),
+            checked: cx.local(false),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(FocusPolicyScreen { st, style }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    let now = Instant::now();
+    step_frame(&mut phases, &mut delta, true);
+
+    let nodes: Vec<NodeId> = phases
+        .nodes()
+        .preorder(phases.root())
+        .unwrap()
+        .filter(|&id| {
+            phases
+                .nodes()
+                .node(id)
+                .unwrap()
+                .flags()
+                .contains(NodeFlags::FOCUSABLE)
+        })
+        .collect();
+    assert_eq!(nodes.len(), 3, "TextField, Button, Toggle");
+    let (field_node, btn_node, tog_node) = (nodes[0], nodes[1], nodes[2]);
+    let has_click_focus = |id| {
+        phases
+            .nodes()
+            .node(id)
+            .unwrap()
+            .flags()
+            .contains(NodeFlags::CLICK_FOCUS)
+    };
+    assert!(has_click_focus(field_node));
+    assert!(!has_click_focus(btn_node));
+    assert!(!has_click_focus(tog_node));
+
+    // Click TextField -> focuses it; Button/Toggle fire without stealing focus.
+    let field_pt = node_center(&phases, field_node);
+    let btn_pt = node_center(&phases, btn_node);
+    let tog_pt = node_center(&phases, tog_node);
+    click_point(&mut phases, &mut pending, &mut delta, field_pt, now);
+    assert_eq!(phases.focused(), Some(field_node));
+    click_point(&mut phases, &mut pending, &mut delta, btn_pt, now);
+    assert_eq!(phases.focused(), Some(field_node));
+    {
+        let lease = phases.lease();
+        assert_eq!(*lease.state(st).unwrap().clicks.get(&lease), 1);
+    }
+    click_point(&mut phases, &mut pending, &mut delta, tog_pt, now);
+    assert_eq!(phases.focused(), Some(field_node));
+    {
+        let lease = phases.lease();
+        assert!(*lease.state(st).unwrap().checked.get(&lease));
+    }
+
+    // Tab still reaches Button and Toggle in order.
+    for expected in [btn_node, tog_node] {
+        let stamp = Stamp::at(now);
+        for pressed in [true, false] {
+            pending.push(Input::Key {
+                key: Key::Named(NamedKey::Tab),
+                scancode: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+                text: kui_core::input::Text::EMPTY,
+                command: None,
+                stamp,
+            });
+        }
+        phases.dispatch(&mut pending, now);
+        step_frame(&mut phases, &mut delta, false);
+        assert_eq!(phases.focused(), Some(expected));
+    }
+}

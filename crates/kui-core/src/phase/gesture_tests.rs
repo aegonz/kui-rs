@@ -338,7 +338,7 @@ fn a_long_press_handler_can_take_the_focus() {
     for later in [false, true] {
         let mut w = Win::new();
         let root = w.root();
-        let flags = NodeFlags::POINTER | NodeFlags::FOCUSABLE;
+        let flags = NodeFlags::POINTER | NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS;
         let list = As {
             flags: flags | NodeFlags::GESTURES,
             handles: true,

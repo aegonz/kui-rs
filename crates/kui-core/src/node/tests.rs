@@ -400,6 +400,22 @@ fn fixed_flags_come_from_the_mount_and_set_flags_keeps_them() {
         NodeFlags::WALL | NodeFlags::WAKES | NodeFlags::PAINTS | NodeFlags::KEYS,
         "set_flags keeps WALL and WAKES"
     );
+    // CLICK_FOCUS (1<<16) and BLUR_OUTSIDE (1<<17) are dynamic (not AT_MOUNT).
+    assert_eq!(NodeFlags::CLICK_FOCUS.bits(), 1 << 16);
+    assert_eq!(NodeFlags::BLUR_OUTSIDE.bits(), 1 << 17);
+    assert!(!NodeFlags::AT_MOUNT.contains(NodeFlags::CLICK_FOCUS));
+    assert!(!NodeFlags::AT_MOUNT.contains(NodeFlags::BLUR_OUTSIDE));
+    t.set_flags(
+        plain,
+        NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS | NodeFlags::BLUR_OUTSIDE,
+    )
+    .unwrap();
+    assert_eq!(
+        flags(&t, plain),
+        NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS | NodeFlags::BLUR_OUTSIDE
+    );
+    t.set_flags(plain, NodeFlags::FOCUSABLE).unwrap();
+    assert_eq!(flags(&t, plain), NodeFlags::FOCUSABLE);
     for id in [
         root, plain, asked, leaf, scroll, overlay, inside, deeper, by_flag, below, waker, wall,
     ] {

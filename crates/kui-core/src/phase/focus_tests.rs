@@ -15,6 +15,8 @@ use crate::input::{
 };
 
 const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
+const CLICK_FOCUS: NodeFlags = NodeFlags::CLICK_FOCUS;
+const BLUR_OUTSIDE: NodeFlags = NodeFlags::BLUR_OUTSIDE;
 const KEYS: NodeFlags = NodeFlags::KEYS;
 const POINTER: NodeFlags = NodeFlags::POINTER;
 const TAB: Key = Key::Named(NamedKey::Tab);
@@ -27,9 +29,9 @@ fn how(flags: NodeFlags, handles: bool) -> As {
     }
 }
 
-/// A field: it takes the focus and pointer input, and handles nothing.
+/// A field: it takes pointer-down focus and pointer input, and handles nothing.
 fn field() -> As {
-    how(FOCUSABLE | POINTER, false)
+    how(FOCUSABLE | CLICK_FOCUS | POINTER, false)
 }
 
 /// `key` pressed with `modifiers`; returns the log.
@@ -62,20 +64,20 @@ fn click(w: &mut Win, x: f32, y: f32) -> Vec<String> {
 fn a_down_focuses_the_deepest_focusable_ancestor_first() {
     let mut w = Win::new();
     let root = w.root();
-    // A card that takes the focus but no pointer input; in it a button
-    // that takes pointer input but not the focus, and a field.
+    // A card that takes click focus but no pointer input; in it a button
+    // that takes pointer input but not click focus, and a field.
     let card = w.add(
         root,
         "card",
         [100.0, 100.0, 300.0, 300.0],
-        how(FOCUSABLE, false),
+        how(FOCUSABLE | CLICK_FOCUS, false),
     );
     w.add(card, "button", [10.0, 10.0, 50.0, 50.0], HANDLES);
     let field = w.add(
         card,
         "field",
         [100.0, 10.0, 100.0, 30.0],
-        how(FOCUSABLE | POINTER, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
     );
     w.add(field, "label", [5.0, 5.0, 20.0, 20.0], TAKES);
     w.add(root, "other", [600.0, 600.0, 50.0, 50.0], HANDLES);
@@ -182,7 +184,7 @@ fn the_window_losing_key_focus_cancels_the_keys_held() {
         root,
         "button",
         [0.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
     );
     w.frame();
     click(&mut w, 10.0, 10.0);
@@ -207,9 +209,9 @@ fn the_window_losing_key_focus_cancels_the_keys_held() {
     assert!(w.send(&[blur]).is_empty(), "a press no node handled");
 }
 
-/// A key's hold stays with the node that handled its first down: a repeat
-/// another node handles (the focus moved while the key was held) moves
-/// nothing, so the blur cancels the first node. A fresh press no node
+/// A key's hold stays with the node that handled its first down: once focus
+/// moves away, repeats are dropped (neither the new focus nor the old holder
+/// hears them) and blur still cancels the first node. A fresh press no node
 /// handles ends an earlier hold whose release never came.
 #[test]
 fn a_repeat_moves_no_hold_and_an_unhandled_press_ends_one() {
@@ -219,13 +221,13 @@ fn a_repeat_moves_no_hold_and_an_unhandled_press_ends_one() {
         root,
         "button",
         [0.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
     );
     let other = w.add(
         root,
         "other",
         [200.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER | KEYS, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER | KEYS, true),
     );
     w.frame();
     click(&mut w, 10.0, 10.0);
@@ -236,7 +238,10 @@ fn a_repeat_moves_no_hold_and_an_unhandled_press_ends_one() {
     click(&mut w, 210.0, 10.0);
     assert_eq!(w.phases.focused(), Some(other));
     let repeat = w.send(&[key_at(space, true, true)]);
-    assert_eq!(repeat, [r#"other key Named(Space) "" @200 0"#]);
+    assert!(
+        repeat.is_empty(),
+        "repeat dropped once holder lost focus: {repeat:?}"
+    );
     assert_eq!(w.send(&[blur]), ["button cancel"], "the first down's node");
     w.send(&[key_at(space, false, false)]);
     w.send(&[key_at(space, true, false)]);
@@ -258,13 +263,13 @@ fn a_swallowed_repeat_is_no_keyboard_use() {
         root,
         "button",
         [0.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
     );
     let other = w.add(
         root,
         "other",
         [200.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
     );
     w.frame();
     click(&mut w, 10.0, 10.0);
@@ -280,9 +285,9 @@ fn a_swallowed_repeat_is_no_keyboard_use() {
 }
 
 /// The keys held never outgrow their list: past eight, the oldest goes,
-/// so its release after the blur is not swallowed while the others' are.
-/// A fresh press of a key still held (its release was lost) makes it the
-/// newest, and the blurred go first.
+/// so its entry is no longer held (and its unrecorded release reaches no
+/// node under D19). A fresh press of a key still held (its release was
+/// lost) makes it the newest, and the blurred entries go first.
 #[test]
 fn the_keys_held_keep_to_their_list() {
     let mut w = Win::new();
@@ -291,7 +296,7 @@ fn the_keys_held_keep_to_their_list() {
         root,
         "button",
         [0.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
     );
     w.frame();
     click(&mut w, 10.0, 10.0);
@@ -304,25 +309,31 @@ fn the_keys_held_keep_to_their_list() {
     w.send(&[key_at(keys[0], true, false), key_at(keys[8], true, false)]);
     assert_eq!(w.phases.keys_held(), (8, capacity), "no growth");
     assert_eq!(w.send(&[Input::Blur { stamp: stamp() }]), ["button cancel"]);
-    let b = w.send(&[key_at(keys[1], false, false)]);
-    assert_eq!(
-        b,
-        [r#"button key Character('b') "" @0 0"#],
-        "the oldest went"
-    );
+    // 'b' was evicted before blur: its unrecorded release reaches no node
+    // and leaves the 8 blurred entries intact.
+    assert!(w.send(&[key_at(keys[1], false, false)]).is_empty());
+    assert_eq!(w.phases.keys_held().0, 8, "the oldest ('b') already went");
+    // 'a' was refreshed before 'i', so it stayed and its release removes
+    // its blurred entry (swallowed).
     let a = w.send(&[key_at(keys[0], false, false)]);
     assert!(a.is_empty(), "the one pressed again stayed: {a:?}");
+    assert_eq!(w.phases.keys_held().0, 7, "'a' was removed on release");
     for key in ['j', 'k', 'l'].map(Key::Character) {
         w.send(&[key_at(key, true, false)]);
     }
     assert_eq!(w.phases.keys_held(), (8, capacity), "no growth");
-    let c = w.send(&[key_at(keys[2], false, false)]);
-    assert_eq!(
-        c,
-        [r#"button key Character('c') "" @0 0"#],
-        "blurred go first"
-    );
+    // Blurred entries 'c' and 'd' went first when 'j', 'k', 'l' pushed;
+    // releasing evicted 'c' does not shrink the list, while releasing still-
+    // blurred 'e' removes it and releasing held 'j' reaches `button`.
+    assert!(w.send(&[key_at(keys[2], false, false)]).is_empty());
+    assert_eq!(w.phases.keys_held().0, 8, "blurred 'c' evicted first");
     assert!(w.send(&[key_at(keys[4], false, false)]).is_empty());
+    assert_eq!(w.phases.keys_held().0, 7, "blurred 'e' still tracked");
+    assert_eq!(
+        w.send(&[key_at(Key::Character('j'), false, false)]),
+        [r#"button key Character('j') "" @0 0"#],
+        "held 'j' still releases to its holder"
+    );
 }
 
 /// `key` at the keyboard's `scan` going down or up, with no text.
@@ -351,7 +362,7 @@ fn a_key_let_go_under_another_name_ends_its_hold() {
         root,
         "button",
         [0.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
     );
     w.frame();
     click(&mut w, 10.0, 10.0);
@@ -390,7 +401,7 @@ fn two_keys_that_type_one_character_hold_apart() {
         root,
         "button",
         [0.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
     );
     w.frame();
     click(&mut w, 10.0, 10.0);
@@ -418,13 +429,13 @@ fn the_blur_cancels_each_node_holding_a_key() {
         root,
         "button",
         [0.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
     );
     let other = w.add(
         root,
         "other",
         [200.0, 0.0, 100.0, 100.0],
-        how(FOCUSABLE | POINTER | KEYS, true),
+        how(FOCUSABLE | CLICK_FOCUS | POINTER | KEYS, true),
     );
     w.frame();
     let (space, enter) = (Key::Named(NamedKey::Space), Key::Named(NamedKey::Enter));
@@ -539,7 +550,7 @@ fn a_keys_captor_on_the_focus_path_hears_a_key_once() {
         panel,
         "knob",
         [200.0, 20.0, 50.0, 50.0],
-        how(FOCUSABLE | KEYS | POINTER, false),
+        how(FOCUSABLE | CLICK_FOCUS | KEYS | POINTER, false),
     );
     {
         let mut lease = w.phases.lease();
@@ -626,14 +637,18 @@ fn with_no_focus_a_keys_captor_hears_a_key_before_the_key_root() {
     assert_eq!(press(&mut w, a, Modifiers::NONE), [line("root", "0 0")]);
 }
 
-/// A captor's key handler does not give the pointer back: a grip that
-/// asks to on Esc still holds it after, and the next move comes to it.
+/// A captor's key handler may release its own capture (F-494 addendum):
+/// a grip that cancels a drag on Esc calls `EventCx::release`, ending the
+/// capture so the next move goes to the hover target instead. Control: a
+/// non-captor's key handler calling `EventCx::release` cannot end another
+/// node's capture.
 #[test]
-fn a_keys_captors_key_handler_keeps_the_capture() {
+fn a_keys_captors_key_handler_may_release_its_own_capture() {
     let esc = Key::Named(NamedKey::Escape);
+    let a = Key::Character('a');
     let mut w = Win::new();
     let root = w.root();
-    w.add(root, "field", [0.0, 0.0, 100.0, 30.0], field());
+    let field = w.add(root, "field", [0.0, 0.0, 100.0, 30.0], field());
     let grip = w.add(
         root,
         "grip",
@@ -644,18 +659,38 @@ fn a_keys_captors_key_handler_keeps_the_capture() {
         let mut lease = w.phases.lease();
         let pad = lease.body_mut::<Pad>(grip).unwrap();
         pad.drags = true;
-        pad.releases_on = "key";
+        pad.passes = "key Character('a')";
+        pad.releases_on = "key Named(Escape)";
+        lease.body_mut::<Pad>(field).unwrap().releases_on = "key Character('a')";
     }
     w.frame();
     click(&mut w, 10.0, 10.0);
     w.send(&[down(210.0, 210.0), mv(230.0, 210.0)]);
     assert_eq!(w.phases.captor(), Some(grip));
+    // Non-captor (`field`) asking to release on 'a' does not end `grip`'s capture.
+    assert_eq!(
+        press(&mut w, a, Modifiers::NONE),
+        [
+            r#"grip key Character('a') "a" @200 200"#,
+            r#"field key Character('a') "a" @0 0"#,
+        ]
+    );
+    assert_eq!(
+        w.phases.captor(),
+        Some(grip),
+        "non-captor cannot release another node's capture"
+    );
+    // Captor (`grip`) releasing on Esc ends its own capture cleanly.
     assert_eq!(
         press(&mut w, esc, Modifiers::NONE),
         [r#"grip key Named(Escape) "" @200 200"#]
     );
-    assert_eq!(w.phases.captor(), Some(grip));
+    assert_eq!(w.phases.captor(), None, "captor released its own capture");
     assert_eq!(w.send(&[mv(240.0, 210.0)]), ["grip move 40 10"]);
+    assert_eq!(
+        w.send(&[mv(10.0, 10.0)]),
+        ["grip leave", "field enter", "field move 10 10"]
+    );
 }
 
 /// A `KEYS` captor whose handler unmounts the focus's popup and passes the
@@ -1796,4 +1831,472 @@ fn the_text_focus_rides_in_the_snapshot() {
 
 fn field_flags() -> NodeFlags {
     field().flags
+}
+
+/// F-494 & D19 (MT-D2 §6.4a): a focused route node handles a press, then
+/// mid-press focus moves to another field, is cleared by an outside press
+/// (`BLUR_OUTSIDE`), is cleared by `Lease::focus(None)` from outside a
+/// handler, or a `KEYS` overlay root mounts: repeats type nothing anywhere
+/// (neither in the new focus nor in the old holder) while the release still
+/// reaches the first node.
+#[test]
+fn held_press_owns_repeats_and_release_across_focus_changes() {
+    let key_a = Key::Character('a');
+    let a_key = |w: &mut Win, pressed: bool, repeat: bool| {
+        let text = if pressed {
+            w.pending.text("a")
+        } else {
+            Text::EMPTY
+        };
+        Input::Key {
+            key: key_a,
+            scancode: Some(ScanCode(4)),
+            pressed,
+            repeat,
+            modifiers: Modifiers::NONE,
+            text,
+            command: None,
+            stamp: stamp(),
+        }
+    };
+
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let f1 = w.add(
+        root,
+        "f1",
+        [0.0, 0.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | BLUR_OUTSIDE | POINTER, true),
+    );
+    let f2 = w.add(
+        root,
+        "f2",
+        [0.0, 40.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
+    );
+    w.frame();
+
+    // 1. Focus moves mid-press from f1 to f2: repeat drops everywhere, release reaches f1.
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(f1));
+    let down = a_key(&mut w, true, false);
+    assert_eq!(w.send(&[down]), [r#"f1 key Character('a') "a" @0 0"#]);
+    click(&mut w, 10.0, 50.0);
+    assert_eq!(w.phases.focused(), Some(f2));
+    let rep = a_key(&mut w, true, true);
+    assert!(w.send(&[rep]).is_empty(), "repeat dropped after focus move");
+    let up = a_key(&mut w, false, false);
+    assert_eq!(
+        w.send(&[up]),
+        [r#"f1 key Character('a') "" @0 0"#],
+        "release still reaches f1"
+    );
+
+    // 2. Focus cleared mid-press by an outside click on empty space (`BLUR_OUTSIDE`).
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(f1));
+    let down = a_key(&mut w, true, false);
+    w.send(&[down]);
+    click(&mut w, 500.0, 500.0);
+    assert_eq!(w.phases.focused(), None, "BLUR_OUTSIDE cleared focus");
+    let rep = a_key(&mut w, true, true);
+    assert!(
+        w.send(&[rep]).is_empty(),
+        "repeat dropped after BLUR_OUTSIDE clear"
+    );
+    let up = a_key(&mut w, false, false);
+    assert_eq!(
+        w.send(&[up]),
+        [r#"f1 key Character('a') "" @0 0"#],
+        "release still reaches f1 after outside blur"
+    );
+
+    // 3. Focus cleared mid-press by `Lease::focus(None)` from outside a handler.
+    click(&mut w, 10.0, 10.0);
+    let down = a_key(&mut w, true, false);
+    w.send(&[down]);
+    w.phases.lease().focus(None);
+    let rep = a_key(&mut w, true, true);
+    assert_eq!(
+        w.send(&[rep]),
+        ["f1 lost @0 0"],
+        "Lease::focus(None) lands first; repeat dropped everywhere"
+    );
+    assert_eq!(w.phases.focused(), None);
+    let up = a_key(&mut w, false, false);
+    assert_eq!(
+        w.send(&[up]),
+        [r#"f1 key Character('a') "" @0 0"#],
+        "release still reaches f1 after Lease::focus(None)"
+    );
+
+    // 4. Overlay root with `KEYS` mounts mid-press: release still reaches f1.
+    click(&mut w, 10.0, 10.0);
+    let down = a_key(&mut w, true, false);
+    w.send(&[down]);
+    let overlay = w.add_root("overlay", how(NodeFlags::OVERLAY | KEYS | POINTER, true));
+    w.frame();
+    let up = a_key(&mut w, false, false);
+    assert_eq!(
+        w.send(&[up]),
+        [r#"f1 key Character('a') "" @0 0"#],
+        "release still reaches f1 even after KEYS overlay mounts"
+    );
+    w.phases.lease().unmount(overlay).unwrap();
+    w.frame();
+}
+
+/// MT-D2 §6.4a: an unhandled Tab held down cycles focus across repeats while
+/// its release reaches no node; a handled Tab's repeats go to its holder and
+/// never cycle focus.
+#[test]
+fn held_tab_repeats_cycle_only_when_unhandled() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let f1 = w.add(
+        root,
+        "f1",
+        [0.0, 0.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, false),
+    );
+    let f2 = w.add(
+        root,
+        "f2",
+        [0.0, 40.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, false),
+    );
+    w.frame();
+
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(f1));
+    w.send(&[key_at(TAB, true, false)]);
+    assert_eq!(w.phases.focused(), Some(f2), "initial Tab moves to f2");
+    w.send(&[key_at(TAB, true, true)]);
+    assert_eq!(w.phases.focused(), Some(f1), "Tab repeat wraps to f1");
+    w.send(&[key_at(TAB, true, true)]);
+    assert_eq!(w.phases.focused(), Some(f2), "Tab repeat cycles again");
+    assert!(
+        w.send(&[key_at(TAB, false, false)]).is_empty(),
+        "unhandled Tab release reaches no node"
+    );
+
+    // Control: a handled Tab's repeat goes to its holder and does NOT cycle focus.
+    w.phases.lease().body_mut::<Pad>(f2).unwrap().handles = true;
+    assert_eq!(
+        w.send(&[key_at(TAB, true, false)]),
+        [r#"f2 key Named(Tab) "" @0 40"#]
+    );
+    assert_eq!(w.phases.focused(), Some(f2));
+    assert_eq!(
+        w.send(&[key_at(TAB, true, true)]),
+        [r#"f2 key Named(Tab) "" @0 40"#]
+    );
+    assert_eq!(w.phases.focused(), Some(f2), "handled Tab never cycles");
+    assert_eq!(
+        w.send(&[key_at(TAB, false, false)]),
+        [r#"f2 key Named(Tab) "" @0 40"#]
+    );
+}
+
+/// MT-D2 §6.4a [C5, RC4]: with no focus, a `KEYS` root handles a Down press
+/// and receives its repeats and release; when a field in ANOTHER root takes
+/// focus mid-press, the old root gets the release only and the new field
+/// hears no repeat; when a field INSIDE that same root takes focus instead,
+/// the root stays on the focus path and keeps its repeats.
+#[test]
+fn no_focus_key_root_holder_repeat_and_release_rules() {
+    let down_key = Key::Named(NamedKey::ArrowDown);
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    w.phases.lease().body_mut::<Pad>(root).unwrap().handles = true;
+    let inner = w.add(root, "inner", [0.0, 0.0, 100.0, 20.0], field());
+    let other_root = w.add_root("other_root", PLAIN);
+    let foreign = w.add(other_root, "foreign", [200.0, 0.0, 100.0, 20.0], field());
+    w.frame();
+    assert_eq!(w.phases.focused(), None);
+
+    // 1. With no focus, `root` (the key root) gets press, repeat, and release.
+    assert_eq!(
+        w.send(&[key_at(down_key, true, false)]),
+        [r#"root key Named(ArrowDown) "" @0 0"#]
+    );
+    assert_eq!(
+        w.send(&[key_at(down_key, true, true)]),
+        [r#"root key Named(ArrowDown) "" @0 0"#],
+        "key root receives repeats while no focus"
+    );
+    assert_eq!(
+        w.send(&[key_at(down_key, false, false)]),
+        [r#"root key Named(ArrowDown) "" @0 0"#]
+    );
+
+    // 2. Focus moves to `foreign` in ANOTHER root mid-press: repeat dropped,
+    //    `foreign` hears nothing, release reaches `root`.
+    w.send(&[key_at(down_key, true, false)]);
+    w.phases.lease().focus(Some(foreign));
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(foreign));
+    assert!(
+        w.send(&[key_at(down_key, true, true)]).is_empty(),
+        "foreign focus drops old root's repeat and hears none"
+    );
+    assert_eq!(
+        w.send(&[key_at(down_key, false, false)]),
+        [r#"root key Named(ArrowDown) "" @0 0"#],
+        "release still reaches old root"
+    );
+
+    // 3. Focus moves to `inner` INSIDE `root` mid-press: `root` stays on the
+    //    focus path (`KEYS` ancestor) and keeps its repeats + release.
+    w.phases.lease().focus(None);
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), None);
+    w.send(&[key_at(down_key, true, false)]);
+    w.phases.lease().focus(Some(inner));
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(inner));
+    assert_eq!(
+        w.send(&[key_at(down_key, true, true)]),
+        [r#"root key Named(ArrowDown) "" @0 0"#],
+        "root stays on focus path and keeps its repeats"
+    );
+    assert_eq!(
+        w.send(&[key_at(down_key, false, false)]),
+        [r#"root key Named(ArrowDown) "" @0 0"#]
+    );
+}
+
+/// MT-D2 §6.4a (D19, C6): orphan releases with no recorded press reach no
+/// node; unmounted press holders get no repeat or release; a `KEYS` captor
+/// no longer intercepts the rest of a press another node handled, while
+/// modifier down AND up edges still take the route to a `KEYS` captor.
+#[test]
+fn orphan_releases_unmounted_holders_and_modifier_edges() {
+    let a = Key::Character('a');
+    let shift = Key::Named(NamedKey::Shift);
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let f1 = w.add(
+        root,
+        "f1",
+        [0.0, 0.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
+    );
+    let grip = w.add(
+        root,
+        "grip",
+        [200.0, 200.0, 50.0, 50.0],
+        how(KEYS | POINTER, true),
+    );
+    w.phases.lease().body_mut::<Pad>(grip).unwrap().drags = true;
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(f1));
+
+    // Orphan release with no recorded press reaches no node.
+    assert!(
+        w.send(&[key_at(a, false, false)]).is_empty(),
+        "orphan release reaches no node"
+    );
+
+    // f1 handles 'a', then grip captures mid-press:
+    // - grip hears Shift down AND Shift up (modifier edges take the route, C6),
+    // - grip does NOT hear 'a' repeat or 'a' release (direct to f1, F-494).
+    assert_eq!(
+        w.send(&[key_at(a, true, false)]),
+        [r#"f1 key Character('a') "" @0 0"#]
+    );
+    w.send(&[down(210.0, 210.0), mv(230.0, 210.0)]);
+    assert_eq!(w.phases.captor(), Some(grip));
+    assert_eq!(
+        w.send(&[key_at(shift, true, false), key_at(shift, false, false)]),
+        [
+            r#"grip key Named(Shift) "" @200 200"#,
+            r#"grip key Named(Shift) "" @200 200"#,
+        ],
+        "modifier down and up both reach KEYS captor"
+    );
+    assert_eq!(
+        w.send(&[key_at(a, true, true), key_at(a, false, false)]),
+        [
+            r#"f1 key Character('a') "" @0 0"#,
+            r#"f1 key Character('a') "" @0 0"#,
+        ],
+        "captor does not intercept rest of f1's held press"
+    );
+    w.send(&[up(230.0, 210.0)]);
+
+    // Holder unmounted mid-press: repeat and release reach no node.
+    w.send(&[key_at(a, true, false)]);
+    w.phases.lease().unmount(f1).unwrap();
+    assert!(
+        w.send(&[key_at(a, true, true), key_at(a, false, false)])
+            .is_empty(),
+        "unmounted holder's repeats and release reach no node"
+    );
+}
+
+/// MT-D2 §6.4a (D18, A5, C3): `CLICK_FOCUS` gates pointer-down focus (so a
+/// `FOCUSABLE`-only control leaves focus untouched while Tab still reaches
+/// it, and clicking a button inside a `CLICK_FOCUS` table focuses the
+/// table); `BLUR_OUTSIDE` clears focus on outside clicks (empty space or
+/// non-`CLICK_FOCUS` controls) while keeping focus on clicks inside its own
+/// subtree (stepper); both flags are dynamic across `set_flags` (reconcile).
+#[test]
+fn click_focus_and_blur_outside_and_dynamic_flags() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+
+    // Entry field with a non-CLICK_FOCUS stepper child inside its subtree.
+    let entry = w.add(
+        root,
+        "entry",
+        [0.0, 0.0, 140.0, 30.0],
+        how(FOCUSABLE | CLICK_FOCUS | BLUR_OUTSIDE | POINTER, false),
+    );
+    let _stepper = w.add(
+        entry,
+        "stepper",
+        [110.0, 0.0, 30.0, 30.0],
+        how(POINTER, true),
+    );
+
+    // Plain FOCUSABLE button (no CLICK_FOCUS).
+    let btn = w.add(
+        root,
+        "btn",
+        [0.0, 50.0, 100.0, 30.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+
+    // Table with a FOCUSABLE-only button child inside it; table starts
+    // without CLICK_FOCUS (NavKeys::NONE), then gains CLICK_FOCUS dynamically.
+    let table = w.add(
+        root,
+        "table",
+        [0.0, 100.0, 200.0, 60.0],
+        how(FOCUSABLE | POINTER, false),
+    );
+    let _row_btn = w.add(
+        table,
+        "row_btn",
+        [10.0, 10.0, 80.0, 30.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+
+    // Plain text field without BLUR_OUTSIDE initially; gains it dynamically.
+    let plain_field = w.add(
+        root,
+        "plain_field",
+        [0.0, 180.0, 140.0, 30.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, false),
+    );
+    // Node with CLICK_FOCUS alone (not FOCUSABLE): never takes focus.
+    let _click_only = w.add(
+        root,
+        "click_only",
+        [250.0, 0.0, 80.0, 30.0],
+        how(CLICK_FOCUS | POINTER, false),
+    );
+    w.frame();
+
+    // Clicking FOCUSABLE-only button or CLICK_FOCUS-only node focuses nothing.
+    click(&mut w, 10.0, 60.0);
+    assert_eq!(w.phases.focused(), None);
+    click(&mut w, 260.0, 10.0);
+    assert_eq!(w.phases.focused(), None);
+
+    // Tab still reaches every FOCUSABLE control (including btn).
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(entry));
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(btn));
+
+    // Clicking plain_field focuses it; clicking btn or empty space preserves it.
+    click(&mut w, 10.0, 190.0);
+    assert_eq!(w.phases.focused(), Some(plain_field));
+    click(&mut w, 10.0, 60.0);
+    assert_eq!(w.phases.focused(), Some(plain_field));
+    click(&mut w, 600.0, 600.0);
+    assert_eq!(w.phases.focused(), Some(plain_field));
+
+    // Dynamically enable BLUR_OUTSIDE on plain_field (reconcile to entry mode).
+    w.phases
+        .lease()
+        .set_flags(
+            plain_field,
+            FOCUSABLE | CLICK_FOCUS | BLUR_OUTSIDE | POINTER,
+        )
+        .unwrap();
+    click(&mut w, 600.0, 600.0);
+    assert_eq!(w.phases.focused(), None);
+
+    // Entry field: own stepper keeps focus; outside btn blurs BEFORE down delivery.
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(entry));
+    click(&mut w, 120.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(entry));
+    let log = click(&mut w, 10.0, 60.0);
+    assert_eq!(w.phases.focused(), None);
+    let lost_idx = log
+        .iter()
+        .position(|s| s.starts_with("entry lost"))
+        .unwrap();
+    let down_idx = log.iter().position(|s| s.starts_with("btn down")).unwrap();
+    assert!(lost_idx < down_idx, "FocusLost before down: {log:?}");
+
+    // NavKeys::NONE table blurs entry without taking focus; dynamic CLICK_FOCUS
+    // lets a click on its row button focus the table.
+    click(&mut w, 10.0, 10.0);
+    click(&mut w, 20.0, 120.0);
+    assert_eq!(w.phases.focused(), None);
+    w.phases
+        .lease()
+        .set_flags(table, FOCUSABLE | CLICK_FOCUS | POINTER)
+        .unwrap();
+    click(&mut w, 20.0, 120.0);
+    assert_eq!(w.phases.focused(), Some(table));
+}
+
+/// Walking `focus_path` in place lazily refreshes cached hop origins after
+/// a layout move so key handlers always see up-to-date window coordinates.
+#[test]
+fn in_place_focus_path_refreshes_origins_after_move() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let panel = w.add(root, "panel", [10.0, 20.0, 200.0, 100.0], how(KEYS, false));
+    let fd = w.add(panel, "field", [5.0, 5.0, 100.0, 20.0], field());
+    w.frame();
+    click(&mut w, 20.0, 30.0);
+    assert_eq!(w.phases.focused(), Some(fd));
+    assert_eq!(
+        press(&mut w, Key::Character('x'), Modifiers::NONE),
+        [
+            r#"field key Character('x') "x" @15 25"#,
+            r#"panel key Character('x') "x" @10 20"#,
+            r#"root key Character('x') "x" @0 0"#,
+        ]
+    );
+    // Move `panel` from (10, 20) to (100, 200) and run a frame (no rehover!).
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Pad>(root).unwrap().kids[0] = [100.0, 200.0];
+        lease.dirty(root, LaneBits::from_bits(1 << PLACE));
+    }
+    w.frame();
+    assert_eq!(
+        press(&mut w, Key::Character('x'), Modifiers::NONE),
+        [
+            r#"field key Character('x') "x" @105 205"#,
+            r#"panel key Character('x') "x" @100 200"#,
+            r#"root key Character('x') "x" @0 0"#,
+        ],
+        "cached focus_path origins refreshed in place after Place move"
+    );
 }

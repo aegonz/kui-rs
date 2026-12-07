@@ -1064,6 +1064,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
                 NodeFlags::POINTER
                     | NodeFlags::CURSOR
                     | NodeFlags::FOCUSABLE
+                    | NodeFlags::CLICK_FOCUS
                     | NodeFlags::TEXT_INPUT
                     | NodeFlags::TEXT_ENTRY
             }
@@ -1071,6 +1072,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
                 NodeFlags::POINTER
                     | NodeFlags::CURSOR
                     | NodeFlags::FOCUSABLE
+                    | NodeFlags::CLICK_FOCUS
                     | NodeFlags::TEXT_ENTRY
             }
             (false, _) => NodeFlags::POINTER | NodeFlags::CURSOR,

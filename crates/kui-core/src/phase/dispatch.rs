@@ -70,10 +70,13 @@
 //! ([`Input::Key`]'s `scancode`) when the host gives one, and by its
 //! logical key otherwise, so Shift+A coming up as 'a' still ends its press.
 //!
-//! **Focus.** A down focuses the deepest [`NodeFlags::FOCUSABLE`] node
-//! among its target's ancestors (the target first, `POINTER` or not),
-//! before the down is delivered; a down with none keeps the focus, as
-//! `AppKit` does. [`Event::FocusLost`] goes to the node that had it, then
+//! **Focus.** A down focuses the deepest node carrying both
+//! [`NodeFlags::FOCUSABLE`] and [`NodeFlags::CLICK_FOCUS`] among its
+//! target's ancestors (the target first, `POINTER` or not), before the
+//! down is delivered. With none, if the currently focused node carries
+//! [`NodeFlags::BLUR_OUTSIDE`] and the down lies outside its subtree (or
+//! on empty space), the focus clears (`FocusCause::Pointer`) before the
+//! down is delivered; otherwise the focus stays, as `AppKit` does. [`Event::FocusLost`] goes to the node that had it, then
 //! [`Event::FocusGained`] to the new one, at the produce point. When the
 //! focused node unmounts, the focus falls to the deepest live `FOCUSABLE`
 //! node on its last path, or to none: at the next input, or at the hover
@@ -91,23 +94,34 @@
 //! was a key press, set as each input is dispatched.
 //!
 //! **Keys** take the key route, as any event that goes their way will. A
-//! key goes first to the captor, when it has [`NodeFlags::KEYS`], so Esc
-//! mid-drag reaches the drag's captor wherever the focus is; a captor
-//! passes on what it does not handle (a body's default). Unless the captor
-//! handled it, it goes on to the focused node, then up its ancestors to
-//! each node with `KEYS`, until one handles it, passing the captor over: a
-//! node hears a key once. With no focus, it goes to the last root with
-//! `KEYS` (unless that is the captor), so a tooltip root does not silence
-//! the main root's keys and a modal root takes them by carrying it. A key's
-//! handler neither takes nor gives back the pointer. An unhandled Tab, or
-//! Shift-Tab, moves the focus to the next, or previous, `FOCUSABLE` node in
-//! tree order within the focused node's root, passing a node laid out at
-//! zero size (only the node's own size counts, not its ancestors') and a
-//! hidden one (a node mounted since the last frame, not laid out yet, is a
-//! stop unless an ancestor is hidden), wrapping once (with no focus: the
-//! first, or last, in the last root with `KEYS`, or else in the window's
-//! first root). So a modal root keeps the focus that is in it. That is
-//! O(the root's nodes), on that key's frame only.
+//! fresh press (and each modifier edge) goes first to the captor, when it
+//! has [`NodeFlags::KEYS`], so Esc mid-drag reaches the drag's captor
+//! wherever the focus is; a captor passes on what it does not handle (a
+//! body's default). Unless the captor handled it, it goes on to the
+//! focused node, then up its ancestors to each node with `KEYS`, until one
+//! handles it, passing the captor over: a node hears a key once. With no
+//! focus, it goes to the last root with `KEYS` (unless that is the
+//! captor), so a tooltip root does not silence the main root's keys and a
+//! modal root takes them by carrying it. Once a node handles a
+//! non-modifier press, that press's repeats and release go directly to
+//! that holder rather than back along the key route: its repeats only
+//! while a fresh press would still reach the holder (it is the focus, a
+//! `KEYS` ancestor on the focus path, the `KEYS` captor, or with no focus
+//! the key root), else dropped; its release always reaches the holder
+//! while mounted, even if focus moved or cleared or a `KEYS` overlay
+//! mounted mid-press. A press nobody handled, a release with no recorded
+//! press, and the rest of a press whose holder unmounted reach no node. A
+//! key's handler never takes the pointer, though the captor may give its
+//! own capture back with [`EventCx::release`]. An unhandled Tab, or
+//! Shift-Tab (including its repeats), moves the focus to the next, or
+//! previous, `FOCUSABLE` node in tree order within the focused node's
+//! root, passing a node laid out at zero size (only the node's own size
+//! counts, not its ancestors') and a hidden one (a node mounted since the
+//! last frame, not laid out yet, is a stop unless an ancestor is hidden),
+//! wrapping once (with no focus: the first, or last, in the last root with
+//! `KEYS`, or else in the window's first root). So a modal root keeps the
+//! focus that is in it. That is O(the root's nodes), on that key's frame
+//! only.
 //!
 //! **Gestures.** They follow the first button of a press, on its target,
 //! by the OS's stamps, and bubble up the target's `POINTER` ancestors as
@@ -503,6 +517,12 @@ impl Asked {
     }
 }
 
+/// Bit flags packed into [`InputState::flags`] so adding small per-window
+/// booleans never grows `size_of::<Phases>()`.
+const INPUT_BEEP: u8 = 1 << 0;
+const INPUT_COPIED: u8 = 1 << 1;
+const INPUT_FOCUS_ORIGINS_STALE: u8 = 1 << 2;
+
 /// The pointer's state between dispatches.
 #[derive(Debug)]
 pub(super) struct InputState {
@@ -545,8 +565,10 @@ pub(super) struct InputState {
     /// after the next frame judges it, long before the byte comes round.
     trusted: Option<u8>,
     /// The focused node, then its ancestors up to its root, each at its
-    /// origin in the window: rebuilt when the focus moves and for each
-    /// key, and kept for the fallback when the focused node unmounts.
+    /// origin in the window: filled when the focus moves, walked in place
+    /// on key events (origins refreshed lazily when layout moves or child
+    /// offsets change), and kept for the fallback when the focused node
+    /// unmounts.
     focus_path: Vec<Hop>,
     /// The focus asked for, the last ask winning. A handler's ask
     /// ([`EventCx::focus`], or its lease's) is taken at its input's end; a
@@ -588,12 +610,9 @@ pub(super) struct InputState {
     pub(super) last_user_activity: Option<Instant>,
     /// Text inputs dropped at a focus that takes no text.
     text_dropped: u64,
-    /// A command no node handled, or a node asked for the beep, since the
-    /// last take: the window beeps.
-    beep: bool,
-    /// A node put text on the clipboard since the last take, kept in
-    /// [`ImeState::clipboard`]: the take reads the box only when it is set.
-    copied: bool,
+    /// Packed booleans (`INPUT_BEEP`, `INPUT_COPIED`,
+    /// `INPUT_FOCUS_ORIGINS_STALE`).
+    flags: u8,
     /// The focused node when it takes text, as last seen: inline, since
     /// each delivered event compares it and each Place, Paint and Props
     /// pass loads it.
@@ -639,8 +658,7 @@ impl InputState {
             key_modality: false,
             last_user_activity: None,
             text_dropped: 0,
-            beep: false,
-            copied: false,
+            flags: 0,
             ime_owner: None,
             ime: Box::new(ImeState::new()),
         }
@@ -663,7 +681,7 @@ impl Lease<'_> {
         let ime = &mut self.phases.input.ime;
         ime.clipboard_writes = ime.clipboard_writes.wrapping_add(1);
         ime.clipboard = Some(Arc::from(text));
-        self.phases.input.copied = true;
+        self.phases.input.flags |= INPUT_COPIED;
     }
 
     /// Ask the host for the system beep: what the user asked cannot be
@@ -671,7 +689,7 @@ impl Lease<'_> {
     /// node handled, between two of the host's takes sound once
     /// ([`Phases::take_beep`]).
     pub const fn beep(&mut self) {
-        self.phases.input.beep = true;
+        self.phases.input.flags |= INPUT_BEEP;
     }
 }
 
@@ -841,8 +859,9 @@ impl<'a> EventCx<'a> {
     }
 
     /// Give the pointer back, when this node holds it: in a handler for a
-    /// move, a button or a wheel the captor gets. A gesture's handler
-    /// (a drag's start, a long press, a click) cannot, nor a key's.
+    /// move, a button, a wheel, or a key the captor gets. A gesture's
+    /// handler (a drag's start, a long press, a click) cannot, nor a key
+    /// handler on a node that does not hold the capture.
     pub const fn release(&mut self) {
         self.ask = Ask::Release;
     }
@@ -1176,7 +1195,9 @@ impl Phases {
     /// ([`Event::Command`]): the host then beeps, once however many there
     /// were, as a Mac app does for a command nothing answers.
     pub const fn take_beep(&mut self) -> bool {
-        std::mem::replace(&mut self.input.beep, false)
+        let owed = self.input.flags & INPUT_BEEP != 0;
+        self.input.flags &= !INPUT_BEEP;
+        owed
     }
 
     /// The text a node put on the clipboard since the last take
@@ -1188,7 +1209,9 @@ impl Phases {
     /// reference to the text; the take clones it (no copy). With nothing
     /// written it reads one flag, not the boxed text state.
     pub fn take_clipboard(&mut self) -> Option<(u32, Arc<str>)> {
-        if std::mem::replace(&mut self.input.copied, false) {
+        let copied = self.input.flags & INPUT_COPIED != 0;
+        self.input.flags &= !INPUT_COPIED;
+        if copied {
             let ime = &self.input.ime;
             ime.clipboard
                 .as_ref()
@@ -1489,9 +1512,12 @@ impl Phases {
         self.unmark_owner(stamp, now);
     }
 
-    /// A key input ([`Input::Key`]): swallowed when it is the rest of a
-    /// press a blur cancelled; else along the key route, held by the node
-    /// that handled its press, and an unhandled Tab moves the focus.
+    /// A key input ([`Input::Key`]): modifier edges take the key route
+    /// with no held entry; a fresh non-modifier press runs the key route
+    /// and records its holder; repeats go directly to that holder only
+    /// while a fresh press would still reach it (and unhandled Tab repeats
+    /// still move focus); releases go directly to the recorded holder
+    /// while mounted, and releases with no recorded press reach no node.
     #[inline(never)]
     fn key_input(&mut self, input: &Input, arena: &str, stamp: Stamp, now: Instant) {
         let Input::Key {
@@ -1508,9 +1534,6 @@ impl Phases {
             return;
         };
         let text = text.of(arena);
-        if self.swallowed(KeyId::of(key, scancode), pressed, repeat) {
-            return;
-        }
         let event = Event::Key {
             key,
             pressed,
@@ -1519,15 +1542,98 @@ impl Phases {
             text,
             command,
         };
-        let by = self.key(&event, stamp, now);
-        self.hold(KeyId::of(key, scancode), pressed, repeat, by);
-        let back = modifiers == Modifiers::SHIFT;
-        if by.is_none()
-            && pressed
-            && key == Key::Named(NamedKey::Tab)
-            && (back || modifiers.is_empty())
-        {
-            self.tab(back, stamp, now);
+        // Modifier keys' own edges are not presses in F-494's sense: both
+        // down and up take the key route with no holder and never set key
+        // modality (MT-D2 §3.1 [C6]).
+        if is_modifier(key) {
+            self.key_route(&event, stamp, now);
+            return;
+        }
+        let id = KeyId::of(key, scancode);
+        if pressed {
+            let unhandled = if !repeat {
+                let keys = &mut self.input.keys;
+                if let Some(i) = keys.position(id) {
+                    keys.remove(i);
+                }
+                self.input.key_modality = true;
+                let by = self.key_route(&event, stamp, now);
+                if let Some(holder) = by
+                    && self.tree.table.contains(holder)
+                {
+                    self.input.keys.push((id, Some(holder)));
+                }
+                by.is_none()
+            } else if let Some(i) = self.input.keys.position(id) {
+                if let Some(holder) = self.input.keys.as_slice()[i].1 {
+                    if !self.tree.table.contains(holder) {
+                        self.input.keys.remove(i);
+                    } else if self.holder_takes_repeat(holder) {
+                        self.input.key_modality = true;
+                        self.deliver_held(holder, &event, stamp, now);
+                    }
+                }
+                false
+            } else {
+                true
+            };
+            let back = modifiers == Modifiers::SHIFT;
+            if unhandled && key == Key::Named(NamedKey::Tab) && (back || modifiers.is_empty()) {
+                self.input.key_modality = true;
+                self.tab(back, stamp, now);
+            }
+            return;
+        }
+        if let Some(i) = self.input.keys.position(id) {
+            let by = self.input.keys.as_slice()[i].1;
+            self.input.keys.remove(i);
+            if let Some(holder) = by
+                && self.tree.table.contains(holder)
+            {
+                self.deliver_held(holder, &event, stamp, now);
+            }
+        }
+    }
+
+    /// Whether `holder` (a live route node holding a key's press) would
+    /// still be reached by a fresh press: it is the `KEYS` captor, the
+    /// focus, a `KEYS` ancestor on the focus path, or — with no focus —
+    /// the key root (MT-D2 §3.1 [C5, RC4]).
+    fn holder_takes_repeat(&self, holder: NodeId) -> bool {
+        if self.key_captor() == Some(holder) {
+            return true;
+        }
+        match self.input.focus {
+            Some(focus) => {
+                focus == holder
+                    || (has(&self.tree.table, holder, NodeFlags::KEYS)
+                        && self
+                            .input
+                            .focus_path
+                            .iter()
+                            .skip(1)
+                            .any(|hop| hop.node == holder))
+            }
+            None => self.key_root() == Some(holder),
+        }
+    }
+
+    /// Deliver a held key's repeat or release directly to its recorded
+    /// `holder`, honouring own-capture release if `holder` holds capture.
+    pub(super) fn deliver_held(
+        &mut self,
+        holder: NodeId,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+    ) {
+        let hop = Hop {
+            node: holder,
+            origin: self.origin_of(holder),
+        };
+        let (_, ask) = self.deliver(hop, event, stamp, now, false);
+        if ask == Ask::Release && self.input.captor == Some(holder) {
+            self.end_capture(stamp, now);
         }
     }
 
@@ -1556,14 +1662,14 @@ impl Phases {
                     if kept.len() > kui_types::PASTE_CEILING {
                         // As the host refuses it once it takes the write.
                         if !repeat {
-                            self.input.beep = true;
+                            self.input.flags |= INPUT_BEEP;
                         }
                         return;
                     }
                     self.route_command(command, &kept, repeat, stamp, now);
                     return;
                 }
-            } else if !self.input.copied {
+            } else if self.input.flags & INPUT_COPIED == 0 {
                 // The host has the last write: the window's copy goes,
                 // freed after the delivery.
                 let released = self.input.ime.clipboard.take();
@@ -1600,7 +1706,7 @@ impl Phases {
             _ => self.key_route(&event, stamp, now),
         };
         if by.is_none() && !repeat {
-            self.input.beep = true;
+            self.input.flags |= INPUT_BEEP;
         }
     }
 
@@ -1620,25 +1726,18 @@ impl Phases {
         now: Instant,
     ) -> Option<NodeId> {
         let captor = self.key_captor().filter(|&node| node != owner);
-        // As on the key route, the path is filled before the captor's
-        // handler runs. With no captor the owner's delivery fills it.
-        if captor.is_some() {
-            self.fill_focus_path(owner);
-        }
+        // Refresh cached focus-path origins in place before the captor's
+        // handler runs (it may unmount the focus; the route still walks
+        // `focus_path` in place).
+        self.ensure_focus_origins();
         if self.captor_handles(captor, event, stamp, now) {
             return captor;
         }
         if self.text_owner() != Some(owner) {
             return self.past_captor(captor, event, stamp, now);
         }
-        // The owner's delivery filled the focus path before its handler
-        // ran (`deliver_to_owner`), and a handler's focus ask waits for the
-        // dispatch's end, so the path is still the owner's.
         self.owner_command(TextCommand::SelectAll, stamp, now)
-            .or_else(|| {
-                self.input.path.clone_from(&self.input.focus_path);
-                self.keys_along(1, captor, event, stamp, now)
-            })
+            .or_else(|| self.keys_along(1, captor, event, stamp, now))
     }
 
     /// A pointer event at `at`: to the captor, or else to the hit target
@@ -1653,7 +1752,7 @@ impl Phases {
     ) -> Outcome {
         if let Some(captor) = self.input.captor {
             if down {
-                self.focus_down(captor, stamp, now);
+                self.focus_down(Some(captor), stamp, now);
             }
             let hop = Hop {
                 node: captor,
@@ -1669,7 +1768,7 @@ impl Phases {
         }
         self.hover(at, stamp, now);
         let target = self.input.hover.last().map(|hop| hop.node);
-        if down && let Some(target) = target {
+        if down {
             self.focus_down(target, stamp, now);
         }
         let mut out = Outcome {
@@ -1852,46 +1951,6 @@ impl Phases {
         }
     }
 
-    /// Whether a key input is the rest of a press the window's blur
-    /// cancelled: its repeats and its release are, and its release ends
-    /// that; a fresh press is not. A key is known by its [`KeyId`].
-    fn swallowed(&mut self, id: KeyId, pressed: bool, repeat: bool) -> bool {
-        let keys = &mut self.input.keys;
-        let Some(i) = keys
-            .position(id)
-            .filter(|&i| keys.as_slice()[i].1.is_none())
-        else {
-            return false;
-        };
-        if pressed && repeat {
-            return true;
-        }
-        keys.remove(i);
-        !pressed
-    }
-
-    /// Keep the node that handled `key`'s fresh press (`by`) until its
-    /// release. A repeat leaves the press with the node that handled its
-    /// first down; a fresh press or a release ends any earlier hold of the
-    /// key, and a fresh press a node handled is kept as the newest. The
-    /// list keeps the oldest first and never grows past [`KEYS_HELD`]: when
-    /// it is full, the oldest entry goes. A blur turns every hold into a
-    /// key held across it, so those are always the oldest, and go first.
-    /// A key is known by its [`KeyId`], so a press and its release pair
-    /// when their logical keys differ.
-    fn hold(&mut self, id: KeyId, pressed: bool, repeat: bool, by: Option<NodeId>) {
-        if pressed && repeat {
-            return;
-        }
-        let keys = &mut self.input.keys;
-        if let Some(i) = keys.position(id) {
-            keys.remove(i);
-        }
-        if pressed && by.is_some() {
-            keys.push((id, by));
-        }
-    }
-
     /// End the capture, if any, and re-test the hover chain.
     fn end_capture(&mut self, stamp: Stamp, now: Instant) {
         if self.input.captor.take().is_none() {
@@ -1976,15 +2035,41 @@ impl Phases {
         self.set_focus(to, FocusCause::Program, stamp, now);
     }
 
-    /// A down on `target` focuses the deepest `FOCUSABLE` node among its
-    /// ancestors, itself first; with none, the focus stays.
-    fn focus_down(&mut self, target: NodeId, stamp: Stamp, now: Instant) {
+    /// A down on `target` (or empty space when `None`) focuses the deepest
+    /// ancestor, itself first, carrying both `FOCUSABLE` and `CLICK_FOCUS`.
+    /// When none matches and the current focus carries `BLUR_OUTSIDE`, a
+    /// down outside its subtree clears the focus (`FocusCause::Pointer`)
+    /// before the down is delivered; otherwise the focus stays.
+    fn focus_down(&mut self, target: Option<NodeId>, stamp: Stamp, now: Instant) {
         let table = &self.tree.table;
-        let to = table
-            .ancestors(target)
-            .find(|&node| has(table, node, NodeFlags::FOCUSABLE));
+        let to = target.and_then(|node| {
+            table
+                .ancestors(node)
+                .find(|&up| has(table, up, NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS))
+        });
         if to.is_some() {
             self.set_focus(to, FocusCause::Pointer, stamp, now);
+        } else if let Some(focused) = self.input.focus
+            && has(table, focused, NodeFlags::BLUR_OUTSIDE)
+        {
+            self.blur_outside(target, focused, stamp, now);
+        }
+    }
+
+    /// Clear `focused` (`BLUR_OUTSIDE`) when `target` is empty space or lies
+    /// outside `focused`'s subtree.
+    #[cold]
+    #[inline(never)]
+    fn blur_outside(
+        &mut self,
+        target: Option<NodeId>,
+        focused: NodeId,
+        stamp: Stamp,
+        now: Instant,
+    ) {
+        let table = &self.tree.table;
+        if !target.is_some_and(|node| table.ancestors(node).any(|up| up == focused)) {
+            self.set_focus(None, FocusCause::Pointer, stamp, now);
         }
     }
 
@@ -2383,6 +2468,7 @@ impl Phases {
         }
         self.input.trusted = None;
         self.input.focus_path.clear();
+        self.input.flags &= !INPUT_FOCUS_ORIGINS_STALE;
         if let Some(node) = from {
             let hop = Hop {
                 node,
@@ -2403,9 +2489,34 @@ impl Phases {
         self.follow_owner();
     }
 
-    /// Rebuild the focus path from `node`.
+    /// Rebuild the focus path from `node` and mark its origins fresh.
     fn fill_focus_path(&mut self, node: NodeId) {
         fill_path(&self.tree, node, &mut self.input.focus_path);
+        self.input.flags &= !INPUT_FOCUS_ORIGINS_STALE;
+    }
+
+    /// Ensure cached `focus_path` origins reflect the latest layout/scroll.
+    #[inline]
+    pub(super) fn ensure_focus_origins(&mut self) {
+        if self.input.flags & INPUT_FOCUS_ORIGINS_STALE != 0 {
+            self.refresh_focus_origins();
+        }
+    }
+
+    /// Recompute `focus_path` origins in place after a frame that moved
+    /// nodes or changed child offsets. Cold: steady typing never runs this.
+    #[cold]
+    #[inline(never)]
+    fn refresh_focus_origins(&mut self) {
+        self.input.flags &= !INPUT_FOCUS_ORIGINS_STALE;
+        let mut origin = Point::ZERO;
+        for hop in self.input.focus_path.iter_mut().rev() {
+            debug_assert!(self.tree.table.contains(hop.node));
+            let [x, y, ..] = self.tree.rects[hop.node.index() as usize];
+            origin = Point::new(origin.x + x, origin.y + y);
+            hop.origin = origin;
+            origin = child_origin(&self.tree.child_offsets, hop.node, origin);
+        }
     }
 
     /// Re-test the hover chain at `at`: `Leave` to the nodes that left it,
@@ -2485,34 +2596,24 @@ impl Phases {
         self.input.hover.clear();
     }
 
-    /// A key, along the key route ([`Self::key_route`]); returns the node
-    /// that handled it. A press other than a modifier's is keyboard use.
-    fn key(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) -> Option<NodeId> {
-        if let Event::Key {
-            key, pressed: true, ..
-        } = *event
-            && !is_modifier(key)
-        {
-            self.input.key_modality = true;
-        }
-        self.key_route(event, stamp, now)
-    }
-
-    /// The key route, which a key takes and any event that goes the keys'
-    /// way (a menu's command): first to the captor
-    /// when it has `KEYS`; unless it handled the event, to the focused
-    /// node, then up its ancestors with `KEYS` until one handles it,
-    /// passing the captor; with no focus, to the last root with `KEYS`
-    /// unless that is the captor. A captor that does not handle the event
-    /// (a body's default) passes it on. Returns the node that handled it.
-    fn key_route(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) -> Option<NodeId> {
+    /// The key route, which a fresh key press, modifier edge, or menu
+    /// command takes: first to the captor when it has `KEYS`; unless it
+    /// handled the event, to the focused node, then up its ancestors with
+    /// `KEYS` in place until one handles it, passing the captor; with no
+    /// focus, to the last root with `KEYS` unless that is the captor. A
+    /// captor that does not handle the event (a body's default) passes it
+    /// on. Returns the node that handled it.
+    pub(super) fn key_route(
+        &mut self,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Option<NodeId> {
         let captor = self.key_captor();
-        // The focus's path is filled before the captor's handler runs: that
-        // may unmount the focus, and the rest of the route and the focus's
-        // fallback (`check_live`) then read the path the focus had.
-        if let Some(focus) = self.input.focus {
-            self.fill_focus_path(focus);
-        }
+        // Refresh cached focus-path origins in place if a frame moved or
+        // scrolled anything since `set_focus` (before the captor's handler
+        // runs, in case it unmounts the focus).
+        self.ensure_focus_origins();
         if self.captor_handles(captor, event, stamp, now) {
             return captor;
         }
@@ -2525,7 +2626,8 @@ impl Phases {
     }
 
     /// `event` to `captor`, when there is one, at its origin: whether it
-    /// handled it.
+    /// handled it. Honours own-capture release (`EventCx::release`) if
+    /// `captor` still holds the capture.
     fn captor_handles(
         &mut self,
         captor: Option<NodeId>,
@@ -2538,14 +2640,17 @@ impl Phases {
                 node,
                 origin: self.origin_of(node),
             };
-            self.deliver(hop, event, stamp, now, false).0 == Handled::Yes
+            let (handled, ask) = self.deliver(hop, event, stamp, now, false);
+            if ask == Ask::Release && self.input.captor == Some(node) {
+                self.end_capture(stamp, now);
+            }
+            handled == Handled::Yes
         })
     }
 
     /// The key route after the captor (`heard`, which passed `event` on):
-    /// the focus path filled before the captor's handler ran, or with no
-    /// focus the last root with `KEYS` unless that is the captor. Returns
-    /// the node that handled it.
+    /// the focus path walked in place, or with no focus the last root with
+    /// `KEYS` unless that is the captor. Returns the node that handled it.
     fn past_captor(
         &mut self,
         heard: Option<NodeId>,
@@ -2554,7 +2659,6 @@ impl Phases {
         now: Instant,
     ) -> Option<NodeId> {
         if self.input.focus.is_some() {
-            self.input.path.clone_from(&self.input.focus_path);
             self.keys_along(0, heard, event, stamp, now)
         } else if let Some(node) = self.key_root().filter(|&node| Some(node) != heard) {
             let hop = Hop {
@@ -2568,7 +2672,7 @@ impl Phases {
         }
     }
 
-    /// An event on the key route along the focus path from its node
+    /// An event on the key route along `focus_path` in place from index
     /// `from`: to its first node (when `from` is 0), then to each later one
     /// with `KEYS`, until one handles it, passing `heard` (the captor,
     /// which heard it first). Returns the node that handled it.
@@ -2580,14 +2684,18 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) -> Option<NodeId> {
-        for i in from..self.input.path.len() {
-            let hop = self.input.path[i];
+        for i in from..self.input.focus_path.len() {
+            let hop = self.input.focus_path[i];
             if Some(hop.node) == heard
                 || (i > 0 && !has(&self.tree.table, hop.node, NodeFlags::KEYS))
             {
                 continue;
             }
-            if self.deliver(hop, event, stamp, now, false).0 == Handled::Yes {
+            let (handled, ask) = self.deliver(hop, event, stamp, now, false);
+            if ask == Ask::Release && self.input.captor == Some(hop.node) {
+                self.end_capture(stamp, now);
+            }
+            if handled == Handled::Yes {
                 return Some(hop.node);
             }
         }
@@ -2643,30 +2751,40 @@ impl Phases {
         let Some(order) = scope.and_then(|root| table.preorder(root)) else {
             return;
         };
-        let (mut first, mut last, mut before, mut after) = (None, None, None, None);
-        let mut past = false;
-        for node in order {
-            if Some(node) == focus {
-                if back && before.is_some() {
-                    break;
-                }
-                past = true;
-            } else if has(table, node, NodeFlags::FOCUSABLE) && tab_stop(&self.tree, node) {
-                first = first.or(Some(node));
-                last = Some(node);
-                if !past {
-                    before = Some(node);
-                } else if after.is_none() {
-                    after = Some(node);
-                    if !back {
+        let mut to = if back {
+            let (mut last, mut before) = (None, None);
+            let mut past = false;
+            for node in order {
+                if Some(node) == focus {
+                    if before.is_some() {
                         break;
+                    }
+                    past = true;
+                } else if has(table, node, NodeFlags::FOCUSABLE) && tab_stop(&self.tree, node) {
+                    last = Some(node);
+                    if !past {
+                        before = Some(node);
                     }
                 }
             }
-        }
-        let mut to = if back {
             before.or(last)
         } else {
+            let mut first = None;
+            let mut past = false;
+            let mut after = None;
+            for node in order {
+                if Some(node) == focus {
+                    past = true;
+                } else if has(table, node, NodeFlags::FOCUSABLE) && tab_stop(&self.tree, node) {
+                    if past {
+                        after = Some(node);
+                        break;
+                    }
+                    if first.is_none() {
+                        first = Some(node);
+                    }
+                }
+            }
             after.or(first)
         };
         if let Some(node) = to

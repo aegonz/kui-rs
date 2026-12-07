@@ -12,6 +12,7 @@ use super::*;
 use crate::input::{Command, CommandId, Input, Pending, Text};
 
 const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
+const CLICK_FOCUS: NodeFlags = NodeFlags::CLICK_FOCUS;
 const KEYS: NodeFlags = NodeFlags::KEYS;
 const POINTER: NodeFlags = NodeFlags::POINTER;
 
@@ -23,9 +24,9 @@ fn how(flags: NodeFlags, handles: bool) -> As {
     }
 }
 
-/// A field: it takes the focus and pointer input, and handles nothing.
+/// A field: it takes pointer-down focus and pointer input, and handles nothing.
 fn field() -> As {
-    how(FOCUSABLE | POINTER, false)
+    how(FOCUSABLE | CLICK_FOCUS | POINTER, false)
 }
 
 fn click(w: &mut Win, x: f32, y: f32) -> Vec<String> {

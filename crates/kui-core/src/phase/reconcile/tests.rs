@@ -2028,7 +2028,7 @@ impl Body for Taps {
         ids.clear();
         // A segment: a tap may read its props in Paint.
         let spec = MountSpec {
-            flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+            flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS,
             ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec::default())
         };
         cx.children(|kids| {

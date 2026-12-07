@@ -1966,7 +1966,7 @@ impl FocusLoad {
         let root = phases.root();
         for _ in 0..Self::TILES {
             let spec = MountSpec {
-                flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+                flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS,
                 ..MountSpec::new(NodeKind::new(1))
             };
             phases
@@ -2168,7 +2168,7 @@ impl FocusTabsLoad {
             1.0,
         );
         let tile_spec = || MountSpec {
-            flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+            flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS,
             ..MountSpec::new(NodeKind::new(1))
         };
         phases
@@ -5138,8 +5138,11 @@ mod tests {
         let mut load = KeyRouteLoad::new();
         assert!(load.phases.focused().is_some());
         let first = load.frame(0);
-        assert_eq!(first, 2, "unhandled press and release both reach root");
-        assert_eq!(load.frame(1), 4);
+        assert_eq!(
+            first, 1,
+            "unhandled press reaches root; its unrecorded release goes to no node"
+        );
+        assert_eq!(load.frame(1), 2);
     }
 
     /// An equal frame re-runs the root alone and compares every child,
