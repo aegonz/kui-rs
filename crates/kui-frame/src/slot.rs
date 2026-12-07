@@ -90,32 +90,34 @@ impl Anchor {
     /// below T/2 cannot shift it). With it, how far the tick lies from that
     /// boundary of the anchor's grid, the nearest one, in nanoseconds: zero
     /// on the grid, at most half a period, from the remainder of the same
-    /// division (F-650: one multiply and a subtraction a tick). `None` for
-    /// a stale tick.
+    /// division (F-650). `None` for a stale tick, over half a period before
+    /// the anchor.
+    ///
+    /// In `u64` nanoseconds (584 years): the division is one instruction,
+    /// where a 128-bit one is a library call, and it runs on every tick.
     pub(crate) fn index_of_tick(self, timestamp: Instant) -> Option<(u64, u64)> {
         let Slot {
             index,
             begin,
             period,
         } = self.0;
+        let period = nanos(period).max(1);
         let half = period / 2;
-        if timestamp + half < begin {
-            return None;
-        }
         let Some(ahead) = timestamp.checked_duration_since(begin) else {
             // Under half a period before the anchor: the anchor's own slot.
-            let off = begin.duration_since(timestamp).as_nanos();
-            return Some((index, u64::try_from(off).unwrap_or(u64::MAX)));
+            let back = nanos(begin.duration_since(timestamp));
+            return (back <= half).then_some((index, back));
         };
-        let span = (ahead + half).as_nanos();
-        let period = period.as_nanos();
+        let span = nanos(ahead).saturating_add(half);
         let n = span / period;
-        let off = (span - n * period).abs_diff(half.as_nanos());
-        Some((
-            index.saturating_add(u64::try_from(n).unwrap_or(u64::MAX)),
-            u64::try_from(off).unwrap_or(u64::MAX),
-        ))
+        let off = (span - n * period).abs_diff(half);
+        Some((index.saturating_add(n), off))
     }
+}
+
+/// `span` in whole nanoseconds, saturating at `u64::MAX` (584 years).
+fn nanos(span: Duration) -> u64 {
+    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
