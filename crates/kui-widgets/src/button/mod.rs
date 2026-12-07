@@ -833,10 +833,11 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
             }
             None => look.recipe(rd, Part::Key, button.finish),
         };
-        let ring = self
-            .interaction
-            .ring(button.enabled)
-            .then(|| look.recipe(rd, Part::FocusRing, button.finish));
+        let ring = if self.interaction.ring(button.enabled) {
+            Part::Key.ring().map(|r| look.recipe(rd, r, button.finish))
+        } else {
+            None
+        };
         if !button.enabled && !cx.is_recheck() {
             self.interaction.release();
         }

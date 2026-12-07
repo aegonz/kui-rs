@@ -33,7 +33,7 @@
 //! separate theme crates (such as `kui-theme-rubber` and `kui-theme-trough`)
 //! built on [`Feel::new`].
 
-pub use kui_core::layout::{EdgeInsets, Size};
+pub use kui_core::layout::{Axis, EdgeInsets, Size};
 use kui_core::node::{RecordReserve, SegmentSpec};
 use kui_core::paint::{Border, Shadow};
 pub use kui_core::paint::{CornerRadii, GradientAngle, QuadRadii, ShadowShape};
@@ -62,10 +62,50 @@ pub enum Part {
     Raised,
     /// Depth-+2 floating panel surface (deep/tight drop, `FloatHi`→`FloatLo`, `FloatRim`).
     Float,
+    /// Generic table row hover/pressed/selected look (table-owned node).
+    Row,
+    /// Ladder half-row hover/pressed/selected look (table-owned node).
+    HalfRow,
+    /// Ladder strike cell selected look (table-owned node).
+    StrikeCell,
+    /// Table row edge mark whose finishes are roles: `Neutral` is the tint
+    /// mark, `Primary` is the pivot edge, and `Warning` is the stale edge.
+    RowMark,
+    /// Sticky table header scrolled shadow strip.
+    TableHead,
+    /// Compact key used for table row actions (table-owned, no chassis rows)
+    /// or standalone steppers (`Part::MicroKey.chassis()`, 2 rows + `FocusRing`).
+    MicroKey,
+    /// In-row segmented group cushion (table-owned).
+    SegmentGroupInRow,
+    /// Standalone segmented group cushion.
+    SegmentGroup,
+    /// Segment inside a segmented group (positioned, flush `SegmentRing`).
+    GroupSegment,
+    /// Flush focus ring drawn inside a segment or pad (`grow <= 0`, instant).
+    SegmentRing,
+    /// Compact keycap hint badge (`Idle`, `Disabled`).
+    Hint,
+    /// Expiry strip cushion.
+    Strip,
+    /// Segment inside an expiry strip (positioned, flush `SegmentRing`).
+    StripSegment,
+    /// Expiry strip page key (`‹` / `›`, standalone cushion with `FocusRing`).
+    StripKey,
+    /// Execution pad bay cushion.
+    ExecBay,
+    /// Execution pad (positioned, refusable, flush `SegmentRing`).
+    ExecPad,
+    /// Status chip pill (toned in all five finishes).
+    Chip,
+    /// Status LED indicator (pip + glow, toned in all five finishes).
+    Led,
+    /// Outcome/risk readout well (refusable; `Positive`/`Negative` tone its side edge).
+    Readout,
 }
 
 /// How many parts there are.
-pub const PARTS: usize = 7;
+pub const PARTS: usize = 26;
 
 impl Part {
     /// Every part, in order.
@@ -77,6 +117,25 @@ impl Part {
         Self::Bay,
         Self::Raised,
         Self::Float,
+        Self::Row,
+        Self::HalfRow,
+        Self::StrikeCell,
+        Self::RowMark,
+        Self::TableHead,
+        Self::MicroKey,
+        Self::SegmentGroupInRow,
+        Self::SegmentGroup,
+        Self::GroupSegment,
+        Self::SegmentRing,
+        Self::Hint,
+        Self::Strip,
+        Self::StripSegment,
+        Self::StripKey,
+        Self::ExecBay,
+        Self::ExecPad,
+        Self::Chip,
+        Self::Led,
+        Self::Readout,
     ];
 
     /// The most records a recipe of this part may draw in one state: the
@@ -85,43 +144,106 @@ impl Part {
     #[must_use]
     pub const fn cap(self) -> u32 {
         match self {
-            // Elevated key: two outer shadows, face, two inner shadows.
-            Self::Key => 5,
-            Self::FocusRing | Self::FieldRing | Self::Deck => 1,
-            // Bay: face + two inner shadows.
-            Self::Bay => 3,
-            // Raised slab and Float: two outer shadows, face, inner catchlight.
-            Self::Raised | Self::Float => 4,
+            // Elevated key, table row/half-row, group/strip cushions, refusable pad & readout.
+            Self::Key
+            | Self::Row
+            | Self::HalfRow
+            | Self::SegmentGroupInRow
+            | Self::SegmentGroup
+            | Self::Strip
+            | Self::ExecPad
+            | Self::Readout => 5,
+            // Rings, flat deck, row edge mark, table head shadow strip.
+            Self::FocusRing
+            | Self::FieldRing
+            | Self::SegmentRing
+            | Self::Deck
+            | Self::RowMark
+            | Self::TableHead => 1,
+            // Status LED: pip + glow.
+            Self::Led => 2,
+            // Bay, strike cell, keycap hint.
+            Self::Bay | Self::StrikeCell | Self::Hint => 3,
+            // Slabs, micro key, segments, strip page key, exec bay, chip.
+            Self::Raised
+            | Self::Float
+            | Self::MicroKey
+            | Self::GroupSegment
+            | Self::StripSegment
+            | Self::StripKey
+            | Self::ExecBay
+            | Self::Chip => 4,
         }
+    }
+
+    /// The focus-ring part drawn for a standalone interactive node of this
+    /// part, or `None` when the part takes no focus ring.
+    ///
+    /// Every place that resolves a focus ring asks `part.ring()`: `Key`,
+    /// `MicroKey` and `StripKey` take [`Self::FocusRing`], while
+    /// `GroupSegment`, `StripSegment` and `ExecPad` take [`Self::SegmentRing`].
+    #[must_use]
+    pub const fn ring(self) -> Option<Self> {
+        match self {
+            Self::Key | Self::MicroKey | Self::StripKey => Some(Self::FocusRing),
+            Self::GroupSegment | Self::StripSegment | Self::ExecPad => Some(Self::SegmentRing),
+            _ => None,
+        }
+    }
+
+    /// Whether this part participates in a contiguous positioned run
+    /// ([`PartDraw::run`], [`Layer::Seam`], non-zero [`Recipe::seam_w`]).
+    #[must_use]
+    pub const fn positioned(self) -> bool {
+        matches!(
+            self,
+            Self::GroupSegment | Self::StripSegment | Self::ExecPad
+        )
+    }
+
+    /// Whether [`Feel::fits`] requires [`State::Refused`] to differ from
+    /// every other state in drawn layers or border in every finish.
+    #[must_use]
+    pub const fn refusable(self) -> bool {
+        matches!(self, Self::ExecPad | Self::Readout)
+    }
+
+    /// Whether `finish` is a toned (non-neutral) column with its own recipe
+    /// in the shipped feels (describing the oracle set; not a [`Feel::fits`]
+    /// rule). Every other column aliases [`Finish::Neutral`].
+    #[must_use]
+    pub const fn toned(self, finish: Finish) -> bool {
+        matches!(
+            (self, finish),
+            (
+                Self::Key,
+                Finish::Primary | Finish::Positive | Finish::Negative
+            ) | (Self::RowMark, Finish::Primary | Finish::Warning)
+                | (
+                    Self::GroupSegment | Self::StripSegment | Self::ExecPad,
+                    Finish::Positive | Finish::Negative | Finish::Warning,
+                )
+                | (
+                    Self::Chip | Self::Led,
+                    Finish::Primary | Finish::Positive | Finish::Negative | Finish::Warning,
+                )
+                | (Self::Readout, Finish::Positive | Finish::Negative)
+        )
     }
 
     /// Mount facts for a node whose chassis draws this part: its record
     /// reserve, owned row count, and segment settings.
     ///
-    /// Interactive parts ([`Self::Key`]) include [`Self::FocusRing`] in their
-    /// base reserve, mount as segment roots (`segment.root = true`), and own
-    /// 2 chassis rows (`row(0)` affine for `press.scale` / release return,
-    /// `row(1)` opacity for destination-state `Fade` transitions and the
-    /// label ink's cross-fade).
+    /// Interactive parts (those with [`Self::ring`] `Some`) include their
+    /// ring's cap in their base reserve, mount as segment roots
+    /// (`segment.root = true`), and own 2 chassis rows (`row(0)` affine for
+    /// `press.scale` / release return, `row(1)` opacity for destination-state
+    /// `Fade` transitions and the label ink's cross-fade).
     #[must_use]
     pub const fn chassis(self) -> ChassisSpec {
-        let quads = match self {
-            Self::Key => Self::Key.cap() + Self::FocusRing.cap(),
-            Self::FocusRing
-            | Self::FieldRing
-            | Self::Deck
-            | Self::Bay
-            | Self::Raised
-            | Self::Float => self.cap(),
-        };
-        let (rows, root) = match self {
-            Self::Key => (2, true),
-            Self::FocusRing
-            | Self::FieldRing
-            | Self::Deck
-            | Self::Bay
-            | Self::Raised
-            | Self::Float => (0, false),
+        let (quads, rows, root) = match self.ring() {
+            Some(ring) => (self.cap() + ring.cap(), 2, true),
+            None => (self.cap(), 0, false),
         };
         ChassisSpec {
             quads,
@@ -144,13 +266,13 @@ impl Part {
 /// here instead of every control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChassisSpec {
-    /// Base quad count reserved for this part's chassis (and [`Part::FocusRing`]
+    /// Base quad count reserved for this part's chassis (plus [`Part::ring`]
     /// for interactive parts).
     pub quads: u32,
     /// Base record reserve for this part's chassis (one quad run of [`Self::quads`]).
     pub reserve: RecordReserve,
-    /// Number of owned rows reserved for the chassis itself (`0` until motion
-    /// turns chassis rows on).
+    /// Number of owned rows reserved for the chassis itself (`2` for
+    /// interactive parts, `0` otherwise).
     pub rows: u8,
     /// Segment placement (`overlay` / `root`) for the chassis node.
     pub segment: SegmentSpec,
@@ -165,28 +287,40 @@ impl ChassisSpec {
     }
 }
 
-/// A recipe's finish: the colour family a control takes within a feel.
+/// A recipe's finish: the colour family or role a control takes within a feel.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Finish {
-    /// The neutral material finish of the feel.
+    /// The neutral material finish of the feel (or tint mark on [`Part::RowMark`]).
     #[default]
     Neutral,
-    /// The solid accent dome: a form's submit.
+    /// Role finish: the solid accent dome on a [`Part::Key`] (a form's submit),
+    /// or the pivot edge on [`Part::RowMark`].
     Primary,
     /// The tinted positive finish (buy, accept, confirm).
     Positive,
     /// The tinted negative finish (sell, deny, guarded destructive).
     Negative,
+    /// The tinted warning finish (caution chips, pads, segments, or a stale
+    /// row's leading edge on [`Part::RowMark`]).
+    ///
+    /// Parts without a toned warning face (including [`Part::Key`]) alias
+    /// [`Self::Neutral`] by design.
+    Warning,
 }
 
 /// How many finishes there are.
-pub const FINISHES: usize = 4;
+pub const FINISHES: usize = 5;
 
 impl Finish {
     /// Every finish, in order.
-    pub const ALL: [Self; FINISHES] =
-        [Self::Neutral, Self::Primary, Self::Positive, Self::Negative];
+    pub const ALL: [Self; FINISHES] = [
+        Self::Neutral,
+        Self::Primary,
+        Self::Positive,
+        Self::Negative,
+        Self::Warning,
+    ];
 }
 
 /// A control's state, as a recipe draws it. Focus is not one: the focus
@@ -209,10 +343,14 @@ pub enum State {
     /// The disabled look on a control that still takes the click (an exec
     /// pad that flashes the risk readout).
     Blocked,
+    /// A refusal state on refusable parts ([`Part::ExecPad`], [`Part::Readout`]):
+    /// guaranteed distinct from every other state in drawn layers or border in
+    /// every finish ([`Feel::fits`]).
+    Refused,
 }
 
 /// How many states there are.
-pub const STATES: usize = 6;
+pub const STATES: usize = 7;
 
 impl State {
     /// Every state, in order.
@@ -223,7 +361,40 @@ impl State {
         Self::Selected,
         Self::Disabled,
         Self::Blocked,
+        Self::Refused,
     ];
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < PARTS {
+        assert!(Part::ALL[i] as usize == i, "Part::ALL is in enum order");
+        i += 1;
+    }
+    let mut i = 0;
+    while i < FINISHES {
+        assert!(Finish::ALL[i] as usize == i, "Finish::ALL is in enum order");
+        i += 1;
+    }
+    let mut i = 0;
+    while i < STATES {
+        assert!(State::ALL[i] as usize == i, "State::ALL is in enum order");
+        i += 1;
+    }
+};
+
+/// A positioned item's place in a contiguous run along an [`Axis`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Position {
+    /// Standalone item: keeps all four corners and draws no trailing seam.
+    #[default]
+    Only,
+    /// First item in the run: keeps leading corners and draws its trailing seam.
+    First,
+    /// Interior item in the run: zeroes all corners and draws its trailing seam.
+    Middle,
+    /// Last item in the run: keeps trailing corners and draws no trailing seam.
+    Last,
 }
 
 /// A shadow, as a recipe gives it.
@@ -327,6 +498,36 @@ impl Corners {
     pub const fn packed(&self) -> QuadRadii {
         self.packed
     }
+
+    /// Mask these corners for position `at` along `axis`, zeroing both the
+    /// `f32` radii and the packed [`QuadRadii`] words without repacking.
+    ///
+    /// - In a [`Axis::Row`]: `First` keeps top-left and bottom-left; `Last`
+    ///   keeps top-right and bottom-right.
+    /// - In a [`Axis::Column`]: `First` keeps top-left and top-right; `Last`
+    ///   keeps bottom-right and bottom-left.
+    /// - `Middle` keeps none; `Only` keeps all four.
+    #[must_use]
+    pub const fn run(self, at: Position, axis: Axis) -> Self {
+        let (tl, tr, br, bl) = match (at, axis) {
+            (Position::Only, _) => (true, true, true, true),
+            (Position::First, Axis::Row) => (true, false, false, true),
+            (Position::Last, Axis::Row) => (false, true, true, false),
+            (Position::First, Axis::Column) => (true, true, false, false),
+            (Position::Last, Axis::Column) => (false, false, true, true),
+            (Position::Middle, _) => (false, false, false, false),
+        };
+        let r = self.radii;
+        Self {
+            radii: CornerRadii {
+                top_left: if tl { r.top_left } else { 0.0 },
+                top_right: if tr { r.top_right } else { 0.0 },
+                bottom_right: if br { r.bottom_right } else { 0.0 },
+                bottom_left: if bl { r.bottom_left } else { 0.0 },
+            },
+            packed: self.packed.keep(tl, tr, br, bl),
+        }
+    }
 }
 
 /// A face's fill.
@@ -368,6 +569,12 @@ pub enum Layer {
         grow: f32,
         /// Its width, inward from its outer edge.
         width: f32,
+        /// Its colour.
+        token: Token,
+    },
+    /// The trailing seam: one snapped, square quad `seam_w` wide inside the
+    /// box, at [`Position::First`] and [`Position::Middle`] only.
+    Seam {
         /// Its colour.
         token: Token,
     },
@@ -547,6 +754,9 @@ pub struct Recipe {
     /// moves no footprint. An inner shadow's rect is the face shrunk by
     /// it.
     pub border_w: f32,
+    /// The trailing seam's width in points (`0.0` = none; non-zero only on
+    /// positioned parts).
+    pub seam_w: f32,
     /// What each state draws, by [`State`].
     pub states: [StateLook; STATES],
     /// Its room, shared by the part's finishes.
@@ -570,6 +780,7 @@ impl Recipe {
         Self {
             radius: Corners::new(radius),
             border_w,
+            seam_w: 0.0,
             states: [look; STATES],
             layout,
             press: Press::NONE,
@@ -843,12 +1054,18 @@ impl Feel {
 
     /// Whether every recipe stays within its part's cap
     /// ([`Part::cap`]), a part's finishes share one layout, every ring part
-    /// ([`Part::FocusRing`] and [`Part::FieldRing`]) draws rings only, every
-    /// transition stays within [`MOTION_MS`], press parameters are finite and
-    /// positive, every cue effect stays within the `WFX1` budgets, and
-    /// scrollbar metrics are finite and positive. A feel that does not is
-    /// refused: a `const` / `static` feel asserted with `fits()` does not
-    /// compile, and [`crate::Theme::install`] stops on an app's.
+    /// ([`Part::FocusRing`], [`Part::FieldRing`], [`Part::SegmentRing`]) draws
+    /// rings only (with `grow <= 0` on [`Part::SegmentRing`]), every ring has
+    /// `width > 0`, all ring, seam and shade geometry is finite, seams and
+    /// positive `seam_w` appear only on positioned parts (with `seam_w > 0`
+    /// whenever a [`Layer::Seam`] is present), every refusable part
+    /// ([`Part::ExecPad`], [`Part::Readout`]) has a [`State::Refused`] look
+    /// distinct from every other state in drawn layers or border in every
+    /// finish, every transition stays within [`MOTION_MS`], press parameters
+    /// are finite and positive, every cue effect stays within the `WFX1`
+    /// budgets, and scrollbar metrics are finite and positive. A feel that
+    /// does not is refused: a `const` / `static` feel asserted with `fits()`
+    /// does not compile, and [`crate::Theme::install`] stops on an app's.
     #[must_use]
     pub const fn fits(&self) -> bool {
         if !(self.scroll.thickness.is_finite()
@@ -869,7 +1086,8 @@ impl Feel {
                 let recipe = self.recipes[p][f];
                 if recipe.most_layers() > part.cap() as usize
                     || !same_layout(recipe.layout, first)
-                    || (matches!(part, Part::FocusRing | Part::FieldRing) && !rings_only(recipe))
+                    || !recipe_layers_fit(part, recipe)
+                    || (part.refusable() && !refused_distinct(recipe))
                     || !recipe_motion_fits(recipe)
                     || !self.fx[p][f].fits_part(part)
                 {
@@ -907,17 +1125,176 @@ pub const fn recipe_motion_fits(recipe: &Recipe) -> bool {
     true
 }
 
-/// Whether every state of `recipe` draws rings only.
-const fn rings_only(recipe: &Recipe) -> bool {
+/// Whether `recipe`'s layers and seam width satisfy `part`'s structural rules:
+/// finite geometry, ring-only ring parts (`grow <= 0` on `SegmentRing`),
+/// `width > 0` on every ring, and seams / positive `seam_w` only on positioned
+/// parts (`seam_w > 0` whenever a `Layer::Seam` is present).
+const fn recipe_layers_fit(part: Part, recipe: &Recipe) -> bool {
+    if !recipe.seam_w.is_finite() || recipe.seam_w < 0.0 {
+        return false;
+    }
+    if !part.positioned() && recipe.seam_w > 0.0 {
+        return false;
+    }
+    let is_ring_part = matches!(part, Part::FocusRing | Part::FieldRing | Part::SegmentRing);
+    let flush_only = matches!(part, Part::SegmentRing);
     let mut s = 0;
     while s < STATES {
         let layers = recipe.states[s].layers;
         let mut l = 0;
         while l < layers.len() {
-            if !matches!(layers[l], Layer::Ring { .. }) {
-                return false;
+            match layers[l] {
+                Layer::Outer(shade) | Layer::Inner(shade) => {
+                    if is_ring_part {
+                        return false;
+                    }
+                    let geom = shade.shape();
+                    let [dx, dy] = geom.offset();
+                    if !(dx.is_finite()
+                        && dy.is_finite()
+                        && geom.sigma().is_finite()
+                        && geom.spread().is_finite())
+                    {
+                        return false;
+                    }
+                }
+                Layer::Face(_) => {
+                    if is_ring_part {
+                        return false;
+                    }
+                }
+                Layer::Ring { grow, width, .. } => {
+                    if !(grow.is_finite() && width.is_finite() && width > 0.0) {
+                        return false;
+                    }
+                    if flush_only && grow > 0.0 {
+                        return false;
+                    }
+                }
+                Layer::Seam { .. } => {
+                    if is_ring_part || !part.positioned() || recipe.seam_w <= 0.0 {
+                        return false;
+                    }
+                }
             }
             l += 1;
+        }
+        s += 1;
+    }
+    true
+}
+
+const fn has_face(layers: &[Layer]) -> bool {
+    let mut i = 0;
+    while i < layers.len() {
+        if matches!(layers[i], Layer::Face(_)) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Effective drawn border token for `look` under `recipe`: `Token::Clear`
+/// unless `border_w > 0`, `look.border != Clear`, and the look draws a face.
+const fn drawn_border(recipe: &Recipe, look: &StateLook) -> Token {
+    if recipe.border_w > 0.0 && !matches!(look.border, Token::Clear) && has_face(look.layers) {
+        look.border
+    } else {
+        Token::Clear
+    }
+}
+
+/// Whether `layer` is ignored when comparing drawn looks for [`State::Refused`]:
+/// every `Token::Clear` layer and every [`Layer::Seam`] (not drawn at `Last`/`Only`).
+const fn layer_dropped(layer: &Layer) -> bool {
+    match *layer {
+        Layer::Outer(shade) | Layer::Inner(shade) => matches!(shade.token(), Token::Clear),
+        Layer::Face(Fill::Flat(token)) => matches!(token, Token::Clear),
+        Layer::Face(Fill::Gradient { from, to, .. }) => {
+            matches!(from, Token::Clear) && matches!(to, Token::Clear)
+        }
+        Layer::Ring { token, .. } => matches!(token, Token::Clear),
+        Layer::Seam { .. } => true,
+    }
+}
+
+const fn same_fill(a: Fill, b: Fill) -> bool {
+    match (a, b) {
+        (Fill::Flat(ta), Fill::Flat(tb)) => ta as u16 == tb as u16,
+        (
+            Fill::Gradient {
+                angle: aa,
+                from: fa,
+                to: ta,
+            },
+            Fill::Gradient {
+                angle: ab,
+                from: fb,
+                to: tb,
+            },
+        ) => aa.turn() == ab.turn() && fa as u16 == fb as u16 && ta as u16 == tb as u16,
+        _ => false,
+    }
+}
+
+const fn same_layer(a: &Layer, b: &Layer) -> bool {
+    match (*a, *b) {
+        (Layer::Outer(sa), Layer::Outer(sb)) | (Layer::Inner(sa), Layer::Inner(sb)) => {
+            sa.token() as u16 == sb.token() as u16 && sa.shape().same(&sb.shape())
+        }
+        (Layer::Face(fa), Layer::Face(fb)) => same_fill(fa, fb),
+        (
+            Layer::Ring {
+                grow: ga,
+                width: wa,
+                token: ta,
+            },
+            Layer::Ring {
+                grow: gb,
+                width: wb,
+                token: tb,
+            },
+        ) => ta as u16 == tb as u16 && ga == gb && wa == wb,
+        (Layer::Seam { token: ta }, Layer::Seam { token: tb }) => ta as u16 == tb as u16,
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` draw the same effective border and non-dropped layers
+/// (ignoring `ink`, borderless borders, `Clear` layers, and `Seam` layers).
+const fn same_drawn_look(recipe: &Recipe, a: &StateLook, b: &StateLook) -> bool {
+    if drawn_border(recipe, a) as u16 != drawn_border(recipe, b) as u16 {
+        return false;
+    }
+    let mut ia = 0;
+    let mut ib = 0;
+    loop {
+        while ia < a.layers.len() && layer_dropped(&a.layers[ia]) {
+            ia += 1;
+        }
+        while ib < b.layers.len() && layer_dropped(&b.layers[ib]) {
+            ib += 1;
+        }
+        if ia == a.layers.len() || ib == b.layers.len() {
+            return ia == a.layers.len() && ib == b.layers.len();
+        }
+        if !same_layer(&a.layers[ia], &b.layers[ib]) {
+            return false;
+        }
+        ia += 1;
+        ib += 1;
+    }
+}
+
+/// Whether `recipe`'s [`State::Refused`] look differs from every other state
+/// in drawn layers or effective border (MT-D6 §4).
+const fn refused_distinct(recipe: &Recipe) -> bool {
+    let refused = &recipe.states[State::Refused as usize];
+    let mut s = 0;
+    while s < STATES {
+        if s != State::Refused as usize && same_drawn_look(recipe, refused, &recipe.states[s]) {
+            return false;
         }
         s += 1;
     }
@@ -948,23 +1325,40 @@ pub struct PartDraw<'r> {
     state: State,
     rect: [f32; 4],
     ring: Option<&'r Recipe>,
+    radii: Corners,
+    at: Position,
+    axis: Axis,
 }
 
 impl<'r> PartDraw<'r> {
     /// `recipe` in `state` over `rect`, the part's box in the node's local
-    /// points, with no focus ring.
+    /// points, with no focus ring and [`Position::Only`].
     pub const fn new(recipe: &'r Recipe, state: State, rect: [f32; 4]) -> Self {
         Self {
             recipe,
             state,
             rect,
             ring: None,
+            radii: recipe.radius,
+            at: Position::Only,
+            axis: Axis::Row,
         }
     }
 
     /// With the focus ring recipe `ring` around it (`None`: no ring).
     pub const fn ring(mut self, ring: Option<&'r Recipe>) -> Self {
         self.ring = ring;
+        self
+    }
+
+    /// Position this part inside a contiguous run at `at` along `axis`:
+    /// masks its radii with [`Corners::run`], draws [`Layer::Seam`] at
+    /// `First`/`Middle`, and shrinks inner shadows on the trailing edge by
+    /// `recipe.seam_w`.
+    pub const fn run(mut self, at: Position, axis: Axis) -> Self {
+        self.radii = self.recipe.radius.run(at, axis);
+        self.at = at;
+        self.axis = axis;
         self
     }
 }
@@ -981,15 +1375,8 @@ impl<'r> PartDraw<'r> {
 /// draw as one record (a mirrored pair).
 #[inline]
 pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token {
-    let PartDraw {
-        recipe,
-        state,
-        rect,
-        ring,
-    } = part;
-    let st = recipe.look(state);
-    let radii = recipe.radius;
-    let (mut under, over) = match ring {
+    let st = part.recipe.look(part.state);
+    let (mut under, over) = match part.ring {
         Some(ring) if outside(ring) => (Some(ring), None),
         ring => (None, ring),
     };
@@ -1001,18 +1388,18 @@ pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token
             && matches!(*layer, Layer::Face(_))
         {
             under = None;
-            paint_ring(cx, look, ring, rect, radii.radii());
+            paint_ring(cx, look, ring, part.rect, part.radii.radii());
         }
         if let Some((shade, mirror)) = mirrored_pair(layers, idx) {
-            inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
+            inner_pair(cx, look, &part, st.border, shade, mirror);
             idx += 2;
             continue;
         }
-        paint_one_layer(cx, look, recipe, st, rect, radii, layer);
+        paint_one_layer(cx, look, &part, st, layer);
         idx += 1;
     }
     if let Some(ring) = under.or(over) {
-        paint_ring(cx, look, ring, rect, radii.radii());
+        paint_ring(cx, look, ring, part.rect, part.radii.radii());
     }
     st.ink
 }
@@ -1031,15 +1418,8 @@ pub(crate) fn paint_part_styled(
     fade_mask: u8,
     ring_fade: bool,
 ) -> Token {
-    let PartDraw {
-        recipe,
-        state,
-        rect,
-        ring,
-    } = part;
-    let st = recipe.look(state);
-    let radii = recipe.radius;
-    let (mut under, over) = match ring {
+    let st = part.recipe.look(part.state);
+    let (mut under, over) = match part.ring {
         Some(ring) if outside(ring) => (Some(ring), None),
         ring => (None, ring),
     };
@@ -1053,7 +1433,7 @@ pub(crate) fn paint_part_styled(
         if matches!(*layer, Layer::Face(_))
             && let Some(ring) = under.take()
         {
-            paint_ring_in(cx, ring_row, look, ring, rect, radii.radii());
+            paint_ring_in(cx, ring_row, look, ring, part.rect, part.radii.radii());
         }
         // A mirrored pair is one record, so both its layers ride one row.
         if let Some((shade, mirror)) = mirrored_pair(layers, idx)
@@ -1061,25 +1441,25 @@ pub(crate) fn paint_part_styled(
         {
             if let Some(row) = target_row {
                 cx.group(row, |cx| {
-                    inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
+                    inner_pair(cx, look, &part, st.border, shade, mirror);
                 });
             } else {
-                inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
+                inner_pair(cx, look, &part, st.border, shade, mirror);
             }
             idx += 2;
             continue;
         }
         if let Some(row) = target_row {
             cx.group(row, |cx| {
-                paint_one_layer(cx, look, recipe, st, rect, radii, layer);
+                paint_one_layer(cx, look, &part, st, layer);
             });
         } else {
-            paint_one_layer(cx, look, recipe, st, rect, radii, layer);
+            paint_one_layer(cx, look, &part, st, layer);
         }
         idx += 1;
     }
     if let Some(ring) = under.or(over) {
-        paint_ring_in(cx, ring_row, look, ring, rect, radii.radii());
+        paint_ring_in(cx, ring_row, look, ring, part.rect, part.radii.radii());
     }
     st.ink
 }
@@ -1119,34 +1499,55 @@ fn paint_face(
 fn paint_one_layer(
     cx: &mut PaintCx<'_>,
     look: Look,
-    recipe: &Recipe,
+    part: &PartDraw<'_>,
     st: &StateLook,
-    rect: [f32; 4],
-    radii: Corners,
     layer: &Layer,
 ) {
     match *layer {
-        Layer::Outer(shade) => cx.outer_shadow(rect, radii.packed(), shade.shadow(look)),
-        Layer::Face(fill) => paint_face(cx, look, recipe, st, rect, radii.packed(), fill),
-        Layer::Inner(shade) => inner(cx, look, recipe, st.border, rect, shade),
-        Layer::Ring { grow, width, token } => {
-            ring_at(cx, look, rect, radii.radii(), grow, width, token);
+        Layer::Outer(shade) => cx.outer_shadow(part.rect, part.radii.packed(), shade.shadow(look)),
+        Layer::Face(fill) => {
+            paint_face(
+                cx,
+                look,
+                part.recipe,
+                st,
+                part.rect,
+                part.radii.packed(),
+                fill,
+            );
         }
+        Layer::Inner(shade) => inner(cx, look, part, st.border, shade),
+        Layer::Ring { grow, width, token } => {
+            ring_at(cx, look, part.rect, part.radii.radii(), grow, width, token);
+        }
+        Layer::Seam { token } => seam(cx, look, part, token),
     }
 }
 
-/// Draw an inner shadow clipped inside the face (shrunk by the recipe's
-/// border when `border != Token::Clear` and `recipe.border_w > 0.0`).
+/// Draw the trailing seam at `First` and `Middle` only: one snapped, square
+/// quad `seam_w` wide inside the trailing edge (right in a `Row`, bottom in a
+/// `Column`).
 #[inline]
-fn inner(
-    cx: &mut PaintCx<'_>,
-    look: Look,
-    recipe: &Recipe,
-    border: Token,
-    rect: [f32; 4],
-    shade: Shade,
-) {
-    if let Some((rect, radii)) = inner_box(recipe, border, rect) {
+fn seam(cx: &mut PaintCx<'_>, look: Look, part: &PartDraw<'_>, token: Token) {
+    if !matches!(part.at, Position::First | Position::Middle) || part.recipe.seam_w <= 0.0 {
+        return;
+    }
+    let [x0, y0, x1, y1] = part.rect;
+    let w = part.recipe.seam_w;
+    let rect = match part.axis {
+        Axis::Row => [(x1 - w).max(x0), y0, x1, y1],
+        Axis::Column => [x0, (y1 - w).max(y0), x1, y1],
+    };
+    if rect[0] < rect[2] && rect[1] < rect[3] {
+        cx.fill_rect(rect, look.paint(token));
+    }
+}
+
+/// Draw an inner shadow clipped inside the face (shrunk on the trailing edge
+/// by `seam_w` at `First`/`Middle` and by `border_w` when bordered).
+#[inline]
+fn inner(cx: &mut PaintCx<'_>, look: Look, part: &PartDraw<'_>, border: Token, shade: Shade) {
+    if let Some((rect, radii)) = inner_box(part, border) {
         cx.inset_shadow(rect, radii, shade.shadow(look));
     }
 }
@@ -1158,36 +1559,40 @@ fn inner(
 fn inner_pair(
     cx: &mut PaintCx<'_>,
     look: Look,
-    recipe: &Recipe,
+    part: &PartDraw<'_>,
     border: Token,
-    rect: [f32; 4],
     shade: Shade,
     mirror: Token,
 ) {
-    if let Some((rect, radii)) = inner_box(recipe, border, rect) {
+    if let Some((rect, radii)) = inner_box(part, border) {
         cx.inset_shadow_pair(rect, radii, shade.shadow(look), look.paint(mirror));
     }
 }
 
-/// The face's padding box an inner shadow is cast in, and its radii: the
-/// face shrunk by the border when it draws one. Without a border they are
-/// the recipe's, packed already; a border's shrunk radii are packed here.
+/// The face's padding box an inner shadow is cast in, and its radii: shrunk
+/// on the trailing side by `seam_w` at `First`/`Middle`, and shrunk by the
+/// border when it draws one. Without a border the masked packed radii are
+/// reused directly with no repack.
 #[inline]
-fn inner_box(
-    recipe: &Recipe,
-    border: Token,
-    [x0, y0, x1, y1]: [f32; 4],
-) -> Option<([f32; 4], QuadRadii)> {
+fn inner_box(part: &PartDraw<'_>, border: Token) -> Option<([f32; 4], QuadRadii)> {
+    let [x0, y0, mut x1, mut y1] = part.rect;
+    let recipe = part.recipe;
+    if matches!(part.at, Position::First | Position::Middle) && recipe.seam_w > 0.0 {
+        match part.axis {
+            Axis::Row => x1 -= recipe.seam_w,
+            Axis::Column => y1 -= recipe.seam_w,
+        }
+    }
     let bordered = border != Token::Clear && recipe.border_w > 0.0;
     if !bordered {
-        return (x0 < x1 && y0 < y1).then_some(([x0, y0, x1, y1], recipe.radius.packed()));
+        return (x0 < x1 && y0 < y1).then_some(([x0, y0, x1, y1], part.radii.packed()));
     }
     let inset = recipe.border_w;
     let rect = [x0 + inset, y0 + inset, x1 - inset, y1 - inset];
     if !(rect[0] < rect[2] && rect[1] < rect[3]) {
         return None;
     }
-    let r = recipe.radius.radii();
+    let r = part.radii.radii();
     let shrink = |v: f32| if v > 0.0 { (v - inset).max(0.0) } else { 0.0 };
     let radii = CornerRadii {
         top_left: shrink(r.top_left),
@@ -1287,4 +1692,179 @@ pub mod fidelity {
     /// Whether row-opacity ambient pulses ([`crate::fx::AmbientKind::Pulse`])
     /// play: gated off until R5 dirty-subtree row resolve (`w-design` ruling 10).
     pub const AMBIENT_PULSES: bool = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe;
+    use crate::{Component, Ui, Widget, WidgetProps};
+    use kui_core::layout::Size;
+    use kui_core::node::{MountSpec, NodeKind};
+    use kui_core::phase::{Body, Config, MeasureCx, Phases, Rd, lane};
+    use kui_records::{FrameDelta, QuadRec, QuadVariant};
+
+    #[test]
+    fn corners_run_matches_from_corners_for_all_positions_and_axes() {
+        let samples = [
+            CornerRadii::all(12.0),
+            CornerRadii::all(13.0),
+            CornerRadii {
+                top_left: 2.5,
+                top_right: 5.0,
+                bottom_right: 7.5,
+                bottom_left: 10.0,
+            },
+            CornerRadii::ZERO,
+        ];
+        let masks: [(Position, Axis, [bool; 4]); 8] = [
+            (Position::Only, Axis::Row, [true, true, true, true]),
+            (Position::Only, Axis::Column, [true, true, true, true]),
+            (Position::First, Axis::Row, [true, false, false, true]),
+            (Position::Last, Axis::Row, [false, true, true, false]),
+            (Position::First, Axis::Column, [true, true, false, false]),
+            (Position::Last, Axis::Column, [false, false, true, true]),
+            (Position::Middle, Axis::Row, [false, false, false, false]),
+            (Position::Middle, Axis::Column, [false, false, false, false]),
+        ];
+        for r in samples {
+            let corners = Corners::new(r);
+            for (pos, axis, [tl, tr, br, bl]) in masks {
+                let got = corners.run(pos, axis);
+                let want = CornerRadii {
+                    top_left: if tl { r.top_left } else { 0.0 },
+                    top_right: if tr { r.top_right } else { 0.0 },
+                    bottom_right: if br { r.bottom_right } else { 0.0 },
+                    bottom_left: if bl { r.bottom_left } else { 0.0 },
+                };
+                assert_eq!(got.radii(), want, "r={r:?} pos={pos:?} axis={axis:?}");
+                assert_eq!(
+                    got.packed(),
+                    QuadRadii::from_corners(want),
+                    "packed r={r:?} pos={pos:?} axis={axis:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paint_part_styled_uses_masked_radii_seam_shrink_and_square_middle_ring() {
+        static LAYOUT: Layout = Layout::NONE;
+        static RECIPE: Recipe = Recipe {
+            radius: Corners::new(CornerRadii {
+                top_left: 6.0,
+                top_right: 8.0,
+                bottom_right: 10.0,
+                bottom_left: 12.0,
+            }),
+            border_w: 0.0,
+            seam_w: 2.0,
+            states: [StateLook {
+                border: Token::Clear,
+                ink: Token::TextStrong,
+                layers: &[
+                    Layer::Face(Fill::Flat(Token::RaiseHi)),
+                    Layer::Inner(Shade::new(1.0, 2.0, 2.0, Token::ShadowInsetDark)),
+                    Layer::Seam {
+                        token: Token::KeySeam,
+                    },
+                ],
+            }; STATES],
+            layout: &LAYOUT,
+            press: Press::NONE,
+            motion: [Transition::INSTANT; MOTIONS],
+        };
+        static RING: Recipe = Recipe::ring(&[Layer::Ring {
+            grow: 0.0,
+            width: 2.0,
+            token: Token::Accent,
+        }]);
+
+        #[derive(Clone, Copy, PartialEq)]
+        struct StyledSwatch(Position, Axis, bool);
+        struct StyledBody;
+        impl Body for StyledBody {
+            fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+                cx.constraints().constrain(Size::new(80.0, 30.0))
+            }
+
+            fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+                let w = rd.widget::<StyledSwatch>();
+                let size = cx.size();
+                let draw = PartDraw::new(&RECIPE, State::Idle, [0.0, 0.0, size.width, size.height])
+                    .run(w.0, w.1)
+                    .ring(Some(&RING));
+                let chassis = cx.row(0);
+                let fade = cx.row(1);
+                let _ = paint_part_styled(cx, w.look, draw, chassis, fade, 0b010, w.2);
+            }
+        }
+        impl Widget for StyledSwatch {
+            type Body = StyledBody;
+            fn spec(&self) -> MountSpec {
+                let ch = Part::GroupSegment.chassis();
+                MountSpec {
+                    reserve: ch.reserve,
+                    rows: ch.rows,
+                    ..MountSpec::new(NodeKind::new(240)).segment(ch.segment)
+                }
+            }
+            fn make() -> StyledBody {
+                StyledBody
+            }
+        }
+        #[derive(PartialEq)]
+        struct One(Position, Axis, bool);
+        impl Component for One {
+            fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+                ui.add(StyledSwatch(self.0, self.1, self.2));
+            }
+        }
+
+        let run = |pos: Position, axis: Axis, ring_fade: bool| -> Vec<QuadRec> {
+            let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+            unrooted.set_viewport(80, 30, 1.0);
+            let themes = probe::THEME.install(&mut unrooted.lease());
+            let mut phases = unrooted.root(themes.root(One(pos, axis, ring_fade)));
+            let mut delta = FrameDelta::new();
+            phases.frame(true, &mut delta);
+            delta
+                .segments()
+                .iter()
+                .flat_map(|s| delta.runs_of(s).iter())
+                .filter_map(|r| delta.run_records::<QuadRec>(r))
+                .flatten()
+                .copied()
+                .collect()
+        };
+
+        // First in Row: face(tl/bl kept), inner(shrunk right by seam_w=2), seam(right 2pt), ring(tl/bl kept).
+        let first_row = run(Position::First, Axis::Row, false);
+        assert_eq!(first_row.len(), 4);
+        assert_eq!(first_row[0].radii_f32(), [6.0, 0.0, 0.0, 12.0]);
+        assert_eq!(first_row[1].variant(), Some(QuadVariant::InsetShadow));
+        assert_eq!(first_row[1].rect, [0.0, 0.0, 78.0, 30.0]);
+        assert_eq!(first_row[1].radii_f32(), [6.0, 0.0, 0.0, 12.0]);
+        assert_eq!(first_row[2].rect, [78.0, 0.0, 80.0, 30.0]);
+        assert_eq!(first_row[2].radii_f32(), [0.0; 4]);
+        assert_eq!(first_row[3].radii_f32(), [6.0, 0.0, 0.0, 12.0]);
+
+        // Middle in Row (including ring_fade=true): all corners square, including the flush SegmentRing!
+        for ring_fade in [false, true] {
+            let mid_row = run(Position::Middle, Axis::Row, ring_fade);
+            assert_eq!(mid_row.len(), 4);
+            for q in &mid_row {
+                assert_eq!(q.radii_f32(), [0.0; 4], "Middle corners must be square");
+            }
+            assert_eq!(mid_row[1].rect, [0.0, 0.0, 78.0, 30.0]);
+        }
+
+        // Last in Column: no seam, unshrunk inner, bottom corners kept.
+        let last_col = run(Position::Last, Axis::Column, true);
+        assert_eq!(last_col.len(), 3, "Last omits Seam");
+        assert_eq!(last_col[0].radii_f32(), [0.0, 0.0, 10.0, 12.0]);
+        assert_eq!(last_col[1].rect, [0.0, 0.0, 80.0, 30.0]);
+        assert_eq!(last_col[1].radii_f32(), [0.0, 0.0, 10.0, 12.0]);
+        assert_eq!(last_col[2].radii_f32(), [0.0, 0.0, 10.0, 12.0]);
+    }
 }

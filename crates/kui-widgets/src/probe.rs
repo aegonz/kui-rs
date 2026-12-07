@@ -3,7 +3,7 @@
 
 use crate::feel::{
     CornerRadii, Corners, EdgeInsets, FINISHES, Feel, Fill, Layer, Layout, MOTIONS, Press, Recipe,
-    ScrollMetrics, Shade, Size, StateLook, Transition,
+    STATES, ScrollMetrics, Shade, Size, StateLook, Transition,
 };
 use crate::look::Theme;
 use crate::theme::{ACCENT_TOKENS, ALL, CHROME_TOKENS, Palette, Scheme, Srgb, Token};
@@ -142,6 +142,7 @@ const KEY_PRESSED: &[Layer] = &[
 static PROBE_KEY: Recipe = Recipe {
     radius: Corners::all(10.0),
     border_w: 1.0,
+    seam_w: 0.0,
     states: [
         StateLook {
             border: Token::RaiseRim,
@@ -181,6 +182,11 @@ static PROBE_KEY: Recipe = Recipe {
             ink: Token::MutedDim,
             layers: KEY_INTERLOCK,
         },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: KEY_INTERLOCK,
+        },
     ],
     layout: &KEY_LAYOUT,
     press: Press {
@@ -193,6 +199,7 @@ static PROBE_KEY: Recipe = Recipe {
 static PROBE_PRIMARY: Recipe = Recipe {
     radius: Corners::all(10.0),
     border_w: 1.0,
+    seam_w: 0.0,
     states: [
         StateLook {
             border: Token::PrimaryRim,
@@ -227,6 +234,11 @@ static PROBE_PRIMARY: Recipe = Recipe {
                 Layer::Outer(Shade::new(0.0, 0.0, 6.0, Token::AccentGlow)),
                 Layer::Face(Fill::Flat(Token::PrimaryPrsHi)),
             ],
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: KEY_INTERLOCK,
         },
         StateLook {
             border: Token::Clear,
@@ -306,6 +318,180 @@ static PROBE_FLOAT: Recipe = Recipe::uniform(
     &FLOAT_LAYOUT,
 );
 
+static PROBE_MARK_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::ZERO,
+    min: Size::new(2.0, 2.0),
+};
+
+static PROBE_COMPACT_LAYOUT: Layout = Layout {
+    insets: EdgeInsets {
+        top: 4.0,
+        right: 8.0,
+        bottom: 4.0,
+        left: 8.0,
+    },
+    min: Size::new(24.0, 24.0),
+};
+
+static PROBE_LED_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::ZERO,
+    min: Size::new(8.0, 8.0),
+};
+
+static PROBE_ROW: Recipe = Recipe::flat(&[Layer::Face(Fill::Flat(Token::RowHover))], Token::Text);
+static PROBE_ROW_MARK: Recipe = Recipe::uniform(
+    CornerRadii::ZERO,
+    0.0,
+    StateLook {
+        border: Token::Clear,
+        ink: Token::Text,
+        layers: &[Layer::Face(Fill::Flat(Token::Hairline))],
+    },
+    &PROBE_MARK_LAYOUT,
+);
+static PROBE_TABLE_HEAD: Recipe =
+    Recipe::flat(&[Layer::Face(Fill::Flat(Token::HeadShadow))], Token::Text);
+static PROBE_MICRO_KEY: Recipe = Recipe::uniform(
+    CornerRadii::all(8.0),
+    1.0,
+    StateLook {
+        border: Token::RaiseRim,
+        ink: Token::TextStrong,
+        layers: &[
+            Layer::Face(Fill::Flat(Token::RaiseHi)),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::ShadowLift)),
+        ],
+    },
+    &PROBE_COMPACT_LAYOUT,
+);
+static PROBE_SEGMENT_RING: Recipe = Recipe::ring(&[Layer::Ring {
+    grow: 0.0,
+    width: 2.0,
+    token: Token::Accent,
+}]);
+static PROBE_HINT: Recipe = Recipe::uniform(
+    CornerRadii::all(6.0),
+    1.0,
+    StateLook {
+        border: Token::Hairline,
+        ink: Token::Muted,
+        layers: &[Layer::Face(Fill::Flat(Token::RaiseLo))],
+    },
+    &PROBE_COMPACT_LAYOUT,
+);
+static PROBE_SEGMENT: Recipe = Recipe {
+    radius: Corners::all(10.0),
+    border_w: 0.0,
+    seam_w: 1.0,
+    states: [StateLook {
+        border: Token::Clear,
+        ink: Token::TextStrong,
+        layers: &[
+            Layer::Face(Fill::Flat(Token::RaiseHi)),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::ShadowLift)),
+            Layer::Seam {
+                token: Token::KeySeam,
+            },
+        ],
+    }; STATES],
+    layout: &PROBE_COMPACT_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+static PROBE_EXEC_PAD: Recipe = {
+    let normal = StateLook {
+        border: Token::Clear,
+        ink: Token::TextStrong,
+        layers: &[
+            Layer::Face(Fill::Flat(Token::RaiseHi)),
+            Layer::Inner(Shade::new(2.0, 3.0, 3.0, Token::ShadowInsetDark)),
+            Layer::Seam {
+                token: Token::KeySeam,
+            },
+        ],
+    };
+    let refused = StateLook {
+        border: Token::Clear,
+        ink: Token::Danger,
+        layers: &[
+            Layer::Face(Fill::Flat(Token::PressHi)),
+            Layer::Inner(Shade::new(2.0, 3.0, 3.0, Token::ShadowInsetDark)),
+            Layer::Seam {
+                token: Token::KeySeam,
+            },
+            Layer::Ring {
+                grow: 0.0,
+                width: 2.0,
+                token: Token::Danger,
+            },
+        ],
+    };
+    Recipe {
+        radius: Corners::all(10.0),
+        border_w: 0.0,
+        seam_w: 1.0,
+        states: [normal, normal, normal, normal, normal, normal, refused],
+        layout: &KEY_LAYOUT,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    }
+};
+static PROBE_CHIP: Recipe = Recipe::uniform(
+    CornerRadii::all(8.0),
+    1.0,
+    StateLook {
+        border: Token::Hairline,
+        ink: Token::Text,
+        layers: &[Layer::Face(Fill::Flat(Token::RaiseHi))],
+    },
+    &PROBE_COMPACT_LAYOUT,
+);
+static PROBE_LED: Recipe = Recipe::uniform(
+    CornerRadii::all(4.0),
+    0.0,
+    StateLook {
+        border: Token::Clear,
+        ink: Token::Text,
+        layers: &[
+            Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::AccentGlow)),
+            Layer::Face(Fill::Flat(Token::Accent)),
+        ],
+    },
+    &PROBE_LED_LAYOUT,
+);
+static PROBE_READOUT: Recipe = {
+    let normal = StateLook {
+        border: Token::PressRim,
+        ink: Token::Text,
+        layers: &[
+            Layer::Face(Fill::Flat(Token::Bay)),
+            Layer::Inner(Shade::new(3.0, 4.0, 5.0, Token::ShadowInsetDark)),
+        ],
+    };
+    let refused = StateLook {
+        border: Token::Danger,
+        ink: Token::Danger,
+        layers: &[
+            Layer::Face(Fill::Flat(Token::Bay)),
+            Layer::Inner(Shade::new(3.0, 4.0, 5.0, Token::ShadowInsetDark)),
+            Layer::Ring {
+                grow: 0.0,
+                width: 2.0,
+                token: Token::Danger,
+            },
+        ],
+    };
+    Recipe {
+        radius: Corners::all(10.0),
+        border_w: 1.0,
+        seam_w: 0.0,
+        states: [normal, normal, normal, normal, normal, normal, refused],
+        layout: &BAY_LAYOUT,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    }
+};
+
 /// Neutral probe scrollbar metrics.
 pub const SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
     thickness: 6.0,
@@ -317,13 +503,38 @@ pub const SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
 pub static FEEL: Feel = Feel::new(
     "Probe",
     [
-        [&PROBE_KEY, &PROBE_PRIMARY, &PROBE_KEY, &PROBE_KEY],
+        [
+            &PROBE_KEY,
+            &PROBE_PRIMARY,
+            &PROBE_KEY,
+            &PROBE_KEY,
+            &PROBE_KEY,
+        ],
         [&PROBE_RING; FINISHES],
         [&PROBE_FIELD_RING; FINISHES],
         [&PROBE_DECK; FINISHES],
         [&PROBE_BAY; FINISHES],
         [&PROBE_RAISED; FINISHES],
         [&PROBE_FLOAT; FINISHES],
+        [&PROBE_ROW; FINISHES],
+        [&PROBE_ROW; FINISHES],
+        [&PROBE_ROW; FINISHES],
+        [&PROBE_ROW_MARK; FINISHES],
+        [&PROBE_TABLE_HEAD; FINISHES],
+        [&PROBE_MICRO_KEY; FINISHES],
+        [&PROBE_BAY; FINISHES],
+        [&PROBE_BAY; FINISHES],
+        [&PROBE_SEGMENT; FINISHES],
+        [&PROBE_SEGMENT_RING; FINISHES],
+        [&PROBE_HINT; FINISHES],
+        [&PROBE_BAY; FINISHES],
+        [&PROBE_SEGMENT; FINISHES],
+        [&PROBE_MICRO_KEY; FINISHES],
+        [&PROBE_BAY; FINISHES],
+        [&PROBE_EXEC_PAD; FINISHES],
+        [&PROBE_CHIP; FINISHES],
+        [&PROBE_LED; FINISHES],
+        [&PROBE_READOUT; FINISHES],
     ],
     SCROLL_METRICS,
 );

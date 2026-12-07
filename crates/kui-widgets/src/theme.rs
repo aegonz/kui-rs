@@ -24,6 +24,8 @@
 use kui_records::{Paint, PaletteEntry};
 use kui_types::{Color, srgb_to_linear, srgb8_to_linear};
 
+use crate::feel::Finish;
+
 /// A colour role and state: what a widget draws with, resolved through
 /// its [`crate::Look`]'s blocks to a palette slot.
 ///
@@ -115,7 +117,7 @@ pub enum Token {
     KeySeam,
     KeyLiftSeam,
     KeyLiftStrip,
-    // Tinted semantic finishes (positive / negative).
+    // Tinted semantic finishes (positive / negative / warning).
     TintShade,
     PositiveHi,
     PositiveLo,
@@ -135,6 +137,15 @@ pub enum Token {
     NegativeInk,
     NegativeInkHover,
     NegativeSheen,
+    WarningHi,
+    WarningLo,
+    WarningHoverHi,
+    WarningHoverLo,
+    WarningPressHi,
+    WarningPressLo,
+    WarningInk,
+    WarningInkHover,
+    WarningSheen,
     // The accent block.
     Accent,
     AccentHi,
@@ -213,6 +224,7 @@ const TRANSLUCENT: &[Token] = &[
     Token::TintShade,
     Token::PositiveSheen,
     Token::NegativeSheen,
+    Token::WarningSheen,
     Token::PrimaryRim,
     Token::PrimaryRimHover,
     Token::PrimaryRimPress,
@@ -673,6 +685,8 @@ impl AccentBlock {
 /// The first slot after the ambient blocks: where fixed blocks go.
 pub(crate) const FIXED_SLOTS: u16 = AccentBlock::AMBIENT.0 + ACCENT_TOKENS as u16;
 
+const _: () = assert!(FIXED_SLOTS as usize + 4 * CHROME_TOKENS <= APP_SLOTS as usize);
+
 /// An accent token's index in its block.
 const fn acc(token: Token) -> usize {
     token as usize - CHROME_TOKENS
@@ -694,6 +708,69 @@ pub(crate) const fn paint(token: Token, chrome: ChromeBlock, accent: AccentBlock
         Token::Clear => Paint::CLEAR,
         _ if token.is_accent() => Paint::slot(accent.0 + (token as u16 - CHROME_TOKENS as u16)),
         _ => Paint::slot(chrome.0 + token as u16),
+    }
+}
+
+/// Semantic ink and face tone shared by table cells, readout figures, and
+/// chips (MT-D6 §7, MT-D3 §3.11).
+///
+/// - A toned element's face reads `recipe(part, tone.finish())`; when its
+///   finish is not [`Finish::Neutral`], a chip takes the ink returned by
+///   [`crate::paint_part`].
+/// - Every other ink (Plain and Muted chips, table cells, readout figures,
+///   overflow marks, and faceless elements) reads [`Self::ink`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Tone {
+    /// Default body ink (`Token::Text`), neutral face.
+    #[default]
+    Plain,
+    /// Positive / buy / filled ink (`Token::Success`), positive face.
+    Positive,
+    /// Negative / sell / refused ink (`Token::Danger`), negative face.
+    Negative,
+    /// Warning / caution / stale ink (`Token::Warning`), warning face.
+    Warning,
+    /// Secondary / muted ink (`Token::Muted`), neutral face.
+    Muted,
+    /// Accent / highlighted ink (`Token::Accent`), primary face.
+    Accent,
+}
+
+impl Tone {
+    /// Every tone, in discriminant order.
+    pub const ALL: [Self; 6] = [
+        Self::Plain,
+        Self::Positive,
+        Self::Negative,
+        Self::Warning,
+        Self::Muted,
+        Self::Accent,
+    ];
+
+    /// The ink token for faceless elements and neutral-face chips.
+    #[must_use]
+    pub const fn ink(self) -> Token {
+        match self {
+            Self::Plain => Token::Text,
+            Self::Positive => Token::Success,
+            Self::Negative => Token::Danger,
+            Self::Warning => Token::Warning,
+            Self::Muted => Token::Muted,
+            Self::Accent => Token::Accent,
+        }
+    }
+
+    /// The recipe finish column for a toned element's face.
+    #[must_use]
+    pub const fn finish(self) -> Finish {
+        match self {
+            Self::Plain | Self::Muted => Finish::Neutral,
+            Self::Positive => Finish::Positive,
+            Self::Negative => Finish::Negative,
+            Self::Warning => Finish::Warning,
+            Self::Accent => Finish::Primary,
+        }
     }
 }
 
@@ -867,6 +944,15 @@ pub const ALL: [Token; CHROME_TOKENS + ACCENT_TOKENS] = {
         T::NegativeInk,
         T::NegativeInkHover,
         T::NegativeSheen,
+        T::WarningHi,
+        T::WarningLo,
+        T::WarningHoverHi,
+        T::WarningHoverLo,
+        T::WarningPressHi,
+        T::WarningPressLo,
+        T::WarningInk,
+        T::WarningInkHover,
+        T::WarningSheen,
         T::Accent,
         T::AccentHi,
         T::AccentLo,
@@ -958,5 +1044,56 @@ mod tests {
         assert!(Token::Accent.is_accent() && Token::PrimaryInset.is_accent());
         assert!(!Token::KeyLift.is_accent() && Token::KeyLift.backdrop() == Token::Bg);
         assert!(!Token::Clear.is_opaque() && !Token::Clear.is_accent());
+        // The nine Warning* face tokens: eight opaque, WarningSheen translucent over Bg.
+        for tok in [
+            Token::WarningHi,
+            Token::WarningLo,
+            Token::WarningHoverHi,
+            Token::WarningHoverLo,
+            Token::WarningPressHi,
+            Token::WarningPressLo,
+            Token::WarningInk,
+            Token::WarningInkHover,
+        ] {
+            assert!(tok.is_opaque(), "{tok:?} must be opaque");
+            assert!(!tok.is_accent(), "{tok:?} must be a chrome token");
+        }
+        assert!(!Token::WarningSheen.is_opaque());
+        assert!(!Token::WarningSheen.is_accent());
+        assert_eq!(Token::WarningSheen.backdrop(), Token::Bg);
+        assert_eq!(CHROME_TOKENS, 97);
+        assert_eq!(FIXED_SLOTS, 115);
+    }
+
+    #[test]
+    #[should_panic(expected = "a token has no value")]
+    fn scheme_missing_warning_hi_panics() {
+        let mut chrome = [Srgb::hex(0x20_24_28); CHROME_TOKENS];
+        for (i, slot) in chrome.iter_mut().enumerate() {
+            if !ALL[i].is_opaque() {
+                *slot = Srgb::white(0.12);
+            }
+        }
+        chrome[Token::WarningHi as usize] = Srgb::UNSET;
+        let _ = Scheme::new("MissingWarningHi", true, chrome);
+    }
+
+    #[test]
+    fn tone_maps_ink_and_finish_tables() {
+        let expected = [
+            (Tone::Plain, Token::Text, Finish::Neutral),
+            (Tone::Positive, Token::Success, Finish::Positive),
+            (Tone::Negative, Token::Danger, Finish::Negative),
+            (Tone::Warning, Token::Warning, Finish::Warning),
+            (Tone::Muted, Token::Muted, Finish::Neutral),
+            (Tone::Accent, Token::Accent, Finish::Primary),
+        ];
+        assert_eq!(Tone::ALL.len(), expected.len());
+        for (i, (tone, ink, finish)) in expected.into_iter().enumerate() {
+            assert_eq!(Tone::ALL[i], tone);
+            assert_eq!(tone as usize, i);
+            assert_eq!(tone.ink(), ink);
+            assert_eq!(tone.finish(), finish);
+        }
     }
 }

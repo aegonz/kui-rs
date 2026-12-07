@@ -233,7 +233,8 @@ pub struct Showcase {
 const PALETTES: [&str; 5] = ["Persimmon", "Glacier", "Plum", "Cloud", "Cyan"];
 
 /// The finishes' names, in [`Finish::ALL`]'s order.
-const FINISHES: [&str; 4] = ["Neutral", "Primary", "Positive", "Negative"];
+const FINISHES: [&str; kui_widgets::feel::FINISHES] =
+    ["Neutral", "Primary", "Positive", "Negative", "Warning"];
 
 /// A captioned row of keys on a raised surface, keyed `key` among its
 /// siblings.

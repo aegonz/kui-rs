@@ -385,10 +385,11 @@ impl<C: OnToggle> Body for ToggleBody<C> {
         let toggle = rd.widget::<Toggle<C>>();
         let look = toggle.look;
         let recipe = look.recipe(rd, Part::Key, toggle.finish);
-        let ring = self
-            .interaction
-            .ring(toggle.enabled)
-            .then(|| look.recipe(rd, Part::FocusRing, toggle.finish));
+        let ring = if self.interaction.ring(toggle.enabled) {
+            Part::Key.ring().map(|r| look.recipe(rd, r, toggle.finish))
+        } else {
+            None
+        };
         if !toggle.enabled && !cx.is_recheck() {
             self.interaction.release();
         }
