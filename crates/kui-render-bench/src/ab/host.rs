@@ -80,7 +80,8 @@ const WARMUP: u64 = 600;
 /// Measured refreshes.
 const FRAMES: u64 = 2_400;
 
-/// The workloads, in report order.
+/// The workloads, in report order: a slice, as [`super::cells::NAMES`]
+/// explains.
 pub const NAMES: &[&str] = &[
     "host/idle_tick",
     "host/pointer_frame",

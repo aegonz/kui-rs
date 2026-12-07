@@ -42,7 +42,7 @@ static OVERRIDE: Feel = RUBBER.derive("bench override").with(
 );
 
 /// The theme workloads: name and step.
-const THEMES: [(&str, ThemeStep); 3] = [
+const THEMES: &[(&str, ThemeStep)] = &[
     ("widgets/feel_switch_1k", ThemeStep::Feel),
     ("widgets/feel_override_1k", ThemeStep::Override),
     ("widgets/scheme_switch_1k", ThemeStep::Scheme),
@@ -64,7 +64,8 @@ const SCHEME_FADE_FRAME: &str = "widgets/scheme_fade_frame_1k";
 /// positioned parts) switching feel with 0 allocations (`MT-D6 §11` item 11).
 const FEEL_SWITCH_PARTS: &str = "widgets/feel_switch_parts";
 
-/// The workloads, in report order.
+/// The workloads, in report order: a slice, as [`super::cells::NAMES`]
+/// explains.
 pub const NAMES: &[&str] = &[
     THEMES[0].0,
     THEMES[1].0,

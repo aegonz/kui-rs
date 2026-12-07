@@ -63,7 +63,7 @@ const FX_FRAMES: u64 = 60;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
-const RUNS: [(&str, MakeGrid, Phase, Drawn); 28] = [
+const RUNS: &[(&str, MakeGrid, Phase, Drawn)] = &[
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -304,7 +304,8 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .filter(|name| selects(selectors, name))
         .map(|name| widgets::run_one(name, TOOL.is_advisory(name)));
     let render = RUNS
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|(name, _, _, _)| selects(selectors, name))
         .map(|(name, grid, phase, drawn)| run_one(name, grid, phase, drawn));
     let composite = std::iter::once(COMPOSITE_ONLY)
