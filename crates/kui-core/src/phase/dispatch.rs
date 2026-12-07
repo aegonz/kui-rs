@@ -306,7 +306,7 @@ use crate::visits::Visits;
 
 /// Nodes the hover chain and the scan's path hold before they allocate.
 const DEPTH: usize = 64;
-/// Keys held at once: the list never grows past them ([`Phases::hold`]).
+/// Keys held at once: the list never grows past them ([`Phases::key_input`]).
 const KEYS_HELD: usize = 8;
 
 /// What pairs a key's press with its release: its place on the keyboard
@@ -324,10 +324,10 @@ impl KeyId {
 }
 
 /// Each key whose press a node handled and whose release has not come,
-/// with that node; or with none, a key held when the window lost key
-/// focus, whose repeats and release are swallowed until it is pressed
-/// afresh. One entry per key, the oldest first, at most [`KEYS_HELD`],
-/// inline.
+/// with that node; or with none, a key whose press was cancelled by a
+/// window blur or whose holder unmounted, whose repeats and release are
+/// swallowed until its release or a fresh press. One entry per key, the
+/// oldest first, at most [`KEYS_HELD`], inline.
 #[derive(Debug)]
 struct HeldKeys {
     entries: [(KeyId, Option<NodeId>); KEYS_HELD],
@@ -1558,16 +1558,15 @@ impl Phases {
                 }
                 self.input.key_modality = true;
                 let by = self.key_route(&event, stamp, now);
-                if let Some(holder) = by
-                    && self.tree.table.contains(holder)
-                {
-                    self.input.keys.push((id, Some(holder)));
+                if let Some(holder) = by {
+                    let live = self.tree.table.contains(holder).then_some(holder);
+                    self.input.keys.push((id, live));
                 }
                 by.is_none()
             } else if let Some(i) = self.input.keys.position(id) {
                 if let Some(holder) = self.input.keys.as_slice()[i].1 {
                     if !self.tree.table.contains(holder) {
-                        self.input.keys.remove(i);
+                        self.input.keys.as_mut_slice()[i].1 = None;
                     } else if self.holder_takes_repeat(holder) {
                         self.input.key_modality = true;
                         self.deliver_held(holder, &event, stamp, now);
@@ -1929,8 +1928,8 @@ impl Phases {
     /// key's press, once, unless the pointer's cancel `reached` it; the
     /// rest of each press is swallowed.
     fn cancel_keys(&mut self, reached: [Option<NodeId>; 3], stamp: Stamp, now: Instant) {
-        // Delivering a Cancel never touches the list (only `swallowed` and
-        // `hold` do), so it is read afresh by index around each delivery.
+        // Delivering a Cancel never touches the list (only `Phases::key_input`
+        // does), so it is read afresh by index around each delivery.
         for i in 0..self.input.keys.as_slice().len() {
             let held = self.input.keys.as_slice();
             let by = held[i].1;
