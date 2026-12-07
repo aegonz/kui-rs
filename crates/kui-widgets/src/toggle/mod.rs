@@ -24,6 +24,7 @@ use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_
 use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
 use crate::look::{Look, Mute, Themed, WidgetInput, WidgetProps};
+use crate::segmented::BoolSource;
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -72,14 +73,38 @@ pub const fn toggle_state(interaction: Interaction, enabled: bool, checked: bool
     }
 }
 
+/// Visual recipe state for a toggle with optional blocked cell look.
+///
+/// Disabled beats all; `blocked` selects [`State::Blocked`] (still taking
+/// clicks); `checked` selects [`State::Selected`] (outranking hover);
+/// otherwise falls through to transient [`Interaction`].
+#[inline]
+const fn toggle_visual_state(
+    interaction: Interaction,
+    enabled: bool,
+    checked: bool,
+    blocked: bool,
+) -> State {
+    if !enabled {
+        State::Disabled
+    } else if blocked {
+        State::Blocked
+    } else if checked {
+        State::Selected
+    } else {
+        interaction.state(true)
+    }
+}
+
 /// Indicator pip token: never a literal colour.
 ///
-/// Disabled toggles preserve a checked signal by token alone: [`Token::Muted`]
-/// when `checked && !enabled` versus [`Token::MutedDim`] when unchecked.
-const fn indicator_token(finish: Finish, enabled: bool, checked: bool) -> Token {
+/// Disabled or blocked toggles preserve a checked signal by token alone:
+/// [`Token::Muted`] when `checked && (!enabled || blocked)` versus
+/// [`Token::MutedDim`] when unchecked.
+const fn indicator_token(finish: Finish, enabled: bool, checked: bool, blocked: bool) -> Token {
     if !checked {
         Token::MutedDim
-    } else if !enabled {
+    } else if !enabled || blocked {
         Token::Muted
     } else if matches!(finish, Finish::Primary) {
         Token::AccentInk
@@ -94,7 +119,9 @@ const fn indicator_token(finish: Finish, enabled: bool, checked: bool) -> Token 
 /// When `checked` is `true` and `enabled` is `true`, the toggle draws in
 /// [`State::Selected`] (sunken face and [`Token::Accent`] ink on Neutral feels,
 /// outranking hover so hovering a latched toggle does not pop it back up or
-/// dirty Paint).
+/// dirty Paint). With [`Self::blocked`], a blocked cell draws [`State::Blocked`]
+/// in Paint only (`0` Build/Measure/Place) while still taking presses and
+/// firing `on_toggle`.
 ///
 /// ```
 /// use kui_widgets::{Finish, Toggle};
@@ -105,7 +132,7 @@ const fn indicator_token(finish: Finish, enabled: bool, checked: bool) -> Token 
 /// assert!(t.label.is_none());
 /// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct Toggle<C = ()> {
+pub struct Toggle<C = (), Blk = ()> {
     /// Whether the control is currently latched on.
     pub checked: bool,
     /// Action fired when activated (click, Enter, Space).
@@ -118,9 +145,11 @@ pub struct Toggle<C = ()> {
     pub enabled: bool,
     /// Per-instance overlay-band effect override (`.fx` / `.fx_also`).
     fx: FxOverride,
+    /// Optional blocked look source (`()` = never blocked), read in Paint only.
+    blocked: Blk,
 }
 
-impl<C: OnToggle> Toggle<C> {
+impl<C: OnToggle> Toggle<C, ()> {
     /// A neutral, enabled toggle with latched state `checked` and handler
     /// `on_toggle`.
     pub const fn new(checked: bool, on_toggle: C) -> Self {
@@ -131,6 +160,7 @@ impl<C: OnToggle> Toggle<C> {
             finish: Finish::Neutral,
             enabled: true,
             fx: FxOverride::Theme,
+            blocked: (),
         }
     }
 
@@ -145,9 +175,12 @@ impl<C: OnToggle> Toggle<C> {
             finish: Finish::Neutral,
             enabled: true,
             fx: FxOverride::Theme,
+            blocked: (),
         }
     }
+}
 
+impl<C: OnToggle, Blk: BoolSource> Toggle<C, Blk> {
     /// Attach or replace the toggle's label (`text` in declared `style`).
     #[must_use]
     pub fn label(mut self, text: impl Into<Text>, style: StyleId) -> Self {
@@ -173,6 +206,24 @@ impl<C: OnToggle> Toggle<C> {
     pub const fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
+    }
+
+    /// Draw the [`State::Blocked`] interlock look from `blocked` (`bool` or a
+    /// `bool` cell lens read in Paint only with `0` Build/Measure/Place).
+    ///
+    /// Unlike [`Self::enabled`], a blocked toggle still takes pointer and key
+    /// presses and fires `on_toggle` (raising [`crate::Cue::Blocked`]).
+    #[must_use]
+    pub fn blocked<B: BoolSource>(self, blocked: B) -> Toggle<C, B> {
+        Toggle {
+            checked: self.checked,
+            on_toggle: self.on_toggle,
+            label: self.label,
+            finish: self.finish,
+            enabled: self.enabled,
+            fx: self.fx,
+            blocked,
+        }
     }
 
     /// Replace the theme feel's [`EffectSet`] for this toggle instance.
@@ -209,8 +260,8 @@ impl<C: OnToggle> Toggle<C> {
     }
 }
 
-impl<C: OnToggle> Widget for Toggle<C> {
-    type Body = ToggleBody<C>;
+impl<C: OnToggle, Blk: BoolSource> Widget for Toggle<C, Blk> {
+    type Body = ToggleBody<C, Blk>;
 
     fn spec(&self) -> MountSpec {
         control_spec(
@@ -222,7 +273,7 @@ impl<C: OnToggle> Widget for Toggle<C> {
         )
     }
 
-    fn make() -> ToggleBody<C> {
+    fn make() -> ToggleBody<C, Blk> {
         ToggleBody {
             interaction: Interaction::default(),
             motion: ChassisMotion::new(),
@@ -232,13 +283,13 @@ impl<C: OnToggle> Widget for Toggle<C> {
 }
 
 /// [`Toggle`]'s body: transient [`Interaction`] and chassis motion state.
-pub struct ToggleBody<C> {
+pub struct ToggleBody<C, Blk = ()> {
     interaction: Interaction,
     motion: ChassisMotion,
-    toggle: PhantomData<fn() -> C>,
+    toggle: PhantomData<fn() -> (C, Blk)>,
 }
 
-impl<C> ToggleBody<C> {
+impl<C, Blk> ToggleBody<C, Blk> {
     /// Its transient interaction state.
     #[must_use]
     pub const fn interaction(&self) -> Interaction {
@@ -262,7 +313,7 @@ impl<C> ToggleBody<C> {
     fn paint_cold(
         &mut self,
         cx: &mut PaintCx<'_>,
-        toggle: &Toggle<C>,
+        toggle: &Toggle<C, Blk>,
         look: Look,
         recipe: &Recipe,
         state: State,
@@ -351,7 +402,7 @@ impl<C> ToggleBody<C> {
         &mut self,
         rd: &Rd<'_, lane::Props>,
         cx: &mut PropsCx<'_>,
-        toggle: &Themed<Toggle<C>>,
+        toggle: &Themed<Toggle<C, Blk>>,
     ) {
         let look = toggle.look;
         let feel = look.props_feel(rd, cx);
@@ -368,9 +419,9 @@ impl<C> ToggleBody<C> {
     }
 }
 
-impl<C: OnToggle> Body for ToggleBody<C> {
+impl<C: OnToggle, Blk: BoolSource> Body for ToggleBody<C, Blk> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let toggle = rd.widget::<Toggle<C>>();
+        let toggle = rd.widget::<Toggle<C, Blk>>();
         self.motion.note_look(toggle.look);
         let layout = toggle.look.layout(rd, Part::Key);
         let extra_w = if toggle.label.is_some() {
@@ -382,7 +433,7 @@ impl<C: OnToggle> Body for ToggleBody<C> {
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let toggle = rd.widget::<Toggle<C>>();
+        let toggle = rd.widget::<Toggle<C, Blk>>();
         let look = toggle.look;
         let recipe = look.recipe(rd, Part::Key, toggle.finish);
         let ring = if self.interaction.ring(toggle.enabled) {
@@ -397,7 +448,8 @@ impl<C: OnToggle> Body for ToggleBody<C> {
         if !cx.is_recheck() {
             self.motion.note_size(cx, size);
         }
-        let state = toggle_state(self.interaction, toggle.enabled, toggle.checked);
+        let blocked = toggle.blocked.read_bool(rd);
+        let state = toggle_visual_state(self.interaction, toggle.enabled, toggle.checked, blocked);
         let insets = recipe.layout.insets;
         let inner_w = (size.width - insets.left - insets.right).max(0.0);
         let inner_h = (size.height - insets.top - insets.bottom).max(0.0);
@@ -408,7 +460,7 @@ impl<C: OnToggle> Body for ToggleBody<C> {
             insets.left + 0.5 * (inner_w - INDICATOR_SIZE)
         };
         let pip_y = center_y - 0.5 * INDICATOR_SIZE;
-        let pip_tok = indicator_token(toggle.finish, toggle.enabled, toggle.checked);
+        let pip_tok = indicator_token(toggle.finish, toggle.enabled, toggle.checked, blocked);
         let pip_rect = [pip_x, pip_y, pip_x + INDICATOR_SIZE, pip_y + INDICATOR_SIZE];
         let pip_radii = CornerRadii::all(INDICATOR_SIZE * 0.5);
         let pip_paint = look.paint(pip_tok);
@@ -431,7 +483,7 @@ impl<C: OnToggle> Body for ToggleBody<C> {
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        let toggle = rd.widget::<Toggle<C>>();
+        let toggle = rd.widget::<Toggle<C, Blk>>();
         if cx.whole_pass() || self.motion.needs_ambient_sync() || toggle.fx.is_override() {
             self.props_ambient_cold(rd, cx, toggle);
             return;
@@ -440,17 +492,19 @@ impl<C: OnToggle> Body for ToggleBody<C> {
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(toggle) = cx.widget::<Toggle<C>>() else {
+        let Some(toggle) = cx.widget::<Toggle<C, Blk>>() else {
             return Handled::No;
         };
-        let (look, finish, enabled, checked, on_toggle, fx) = (
+        let (look, finish, enabled, checked, on_toggle, fx, blocked_src) = (
             toggle.look,
             toggle.finish,
             toggle.enabled,
             toggle.checked,
             toggle.on_toggle,
             toggle.fx,
+            toggle.blocked,
         );
+        let blocked = blocked_src.peek_bool(cx.lease());
         let out = chassis::react_with(
             cx,
             &mut self.interaction,
@@ -462,7 +516,7 @@ impl<C: OnToggle> Body for ToggleBody<C> {
                 checked: Some(checked),
                 fx,
             },
-            |i| toggle_state(i, enabled, checked),
+            |i| toggle_visual_state(i, enabled, checked, blocked),
         );
         if out.activate {
             on_toggle.toggle(cx.lease());
@@ -471,7 +525,7 @@ impl<C: OnToggle> Body for ToggleBody<C> {
     }
 
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
-        let toggle = cx.widget::<Toggle<C>>()?;
+        let toggle = cx.widget::<Toggle<C, Blk>>()?;
         Some(control_cursor(toggle.enabled))
     }
 }

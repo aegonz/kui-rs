@@ -2,27 +2,35 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
 use kui_core::input::{Button as PointerButton, CursorIcon, Event, Handled, Key, NamedKey, Point};
-use kui_core::layout::{Align2, Size};
-use kui_core::node::MountSpec;
+use kui_core::layout::{Align2, Axis, Size};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId};
 use kui_core::phase::{
-    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, PropsCx, Rd, State as CoreState,
-    StateId, lane,
+    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PAINT, PaintCx, PropsCx, Rd,
+    State as CoreState, StateId, lane,
 };
+use kui_core::time::FrameInstant;
 use kui_records::RowIndex;
 use kui_text::StyleId;
 
 use crate::chassis::{self, ChassisMotion, Cue, Cues};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
+use crate::exec::{
+    Hold, HoldBind, HoldRecognizer, HoldSource, HoldSpec, HoldStep, InstantSource, StagedSource,
+    Timed, drive_hold_event, paint_hold_fill, sample_hold_progress,
+};
 use crate::feel::{
-    Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled, recipe_motion_fits,
+    Finish, Part, PartDraw, Position, Recipe, State, paint_part, paint_part_styled,
+    recipe_motion_fits,
 };
 use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
 use crate::look::{Look, Mute, RecipeRef, Themed, WidgetInput, WidgetProps};
+use crate::segmented::BoolSource;
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -458,8 +466,33 @@ fn inside(at: Point, size: Size) -> bool {
     at.x >= 0.0 && at.y >= 0.0 && at.x < size.width && at.y < size.height
 }
 
-/// The key button: a [`Part::Key`] in its finish, optionally drawing its own
-/// text label, which runs `on_click` when activated (a click, Enter, Space).
+/// Visual recipe state for a [`Button`].
+///
+/// Disabled beats all; `blocked` selects [`State::Blocked`] (while still taking
+/// presses); `staged` selects [`State::Selected`] (outranking hover); otherwise
+/// falls through to transient [`Interaction`].
+#[must_use]
+pub const fn button_state(
+    interaction: Interaction,
+    enabled: bool,
+    staged: bool,
+    blocked: bool,
+) -> State {
+    if !enabled {
+        State::Disabled
+    } else if blocked {
+        State::Blocked
+    } else if staged {
+        State::Selected
+    } else {
+        interaction.state(true)
+    }
+}
+
+/// The key button: a [`Part::Key`] in its finish with optional text label.
+///
+/// Runs `on_click` when activated by a click, Enter, Space, or a completed
+/// press-and-hold when built with [`Self::hold_ms`].
 ///
 /// Use [`Button::new`] for a chassis-only key or [`Button::labeled`] (or
 /// [`Self::label`]) for a text-bearing button. When labeled, Measure sizes the
@@ -467,6 +500,13 @@ fn inside(at: Point, size: Size) -> bool {
 /// first baseline; Paint draws the label centered inside the padded content box
 /// in the state ink token returned by [`paint_part`], shifted vertically by the
 /// recipe's `press.dy` while pressed.
+///
+/// Reactive looks ([`Self::staged`], [`Self::blocked`], [`Self::hold`]) are
+/// read in `Paint` only (`0` Build, `0` Measure, `0` Place on cell updates).
+/// Unlike [`Self::enabled`], a blocked button still takes presses and fires
+/// `on_click` (raising [`Cue::Blocked`]). Calling [`Self::keys`] with `false`
+/// gates keyboard activation (`Enter`/`Space`) only: the node remains focusable
+/// and pointer/accessible presses still work.
 ///
 /// A disabled key leaves the Tab order and shows `not-allowed`; it still takes
 /// the pointer, so it can say so. Enabled or not, it takes its primary press,
@@ -488,7 +528,7 @@ fn inside(at: Point, size: Size) -> bool {
 /// assert!(submit.label.is_none());
 /// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct Button<C = (), W = ()> {
+pub struct Button<C = (), W = (), Stg = (), Blk = (), Hld = ()> {
     /// What activating it does.
     pub on_click: C,
     /// Optional text label drawn inside the key's padded content box.
@@ -497,15 +537,24 @@ pub struct Button<C = (), W = ()> {
     pub finish: Finish,
     /// Whether it takes input.
     pub enabled: bool,
+    /// Whether bare Enter/Space activate this button when focused (`true` by
+    /// default).
+    pub keys: bool,
     /// Optional pinned per-instance recipe overriding subtree and app feels.
     recipe: Option<RecipeRef>,
     /// Per-instance overlay-band effect override (`.fx` / `.fx_also`).
     fx: FxOverride,
     /// Optional `Props`-lane counter watcher installed via [`Self::cue_on`].
     cue_watch: W,
+    /// Optional staged look source (`State::Selected`), read in Paint only.
+    staged: Stg,
+    /// Optional blocked look source (`State::Blocked`), read in Paint only.
+    blocked: Blk,
+    /// Optional hold cell and/or built-in hold duration.
+    hold: Hld,
 }
 
-impl<C: Click> Button<C, ()> {
+impl<C: Click> Button<C, (), (), (), ()> {
     /// A neutral, enabled key that runs `on_click`.
     pub const fn new(on_click: C) -> Self {
         Self {
@@ -513,9 +562,13 @@ impl<C: Click> Button<C, ()> {
             label: None,
             finish: Finish::Neutral,
             enabled: true,
+            keys: true,
             recipe: None,
             fx: FxOverride::Theme,
             cue_watch: (),
+            staged: (),
+            blocked: (),
+            hold: (),
         }
     }
 
@@ -528,14 +581,20 @@ impl<C: Click> Button<C, ()> {
             label: Some((text.into(), style)),
             finish: Finish::Neutral,
             enabled: true,
+            keys: true,
             recipe: None,
             fx: FxOverride::Theme,
             cue_watch: (),
+            staged: (),
+            blocked: (),
+            hold: (),
         }
     }
 }
 
-impl<C: Click, W: CueTrigger> Button<C, W> {
+impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
+    Button<C, W, Stg, Blk, Hld>
+{
     /// Attach or replace the button's label (`text` in declared `style`).
     #[must_use]
     pub fn label(mut self, text: impl Into<Text>, style: StyleId) -> Self {
@@ -556,11 +615,129 @@ impl<C: Click, W: CueTrigger> Button<C, W> {
         self.finish(Finish::Primary)
     }
 
+    /// With the Positive finish.
+    #[must_use]
+    pub const fn positive(self) -> Self {
+        self.finish(Finish::Positive)
+    }
+
+    /// With the Negative finish.
+    #[must_use]
+    pub const fn negative(self) -> Self {
+        self.finish(Finish::Negative)
+    }
+
     /// Enabled or not.
     #[must_use]
     pub const fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
+    }
+
+    /// Whether bare Enter/Space activate this button when focused (`true` by
+    /// default). Setting `false` gates keyboard events only: the button stays
+    /// focusable and pointer/accessible activation still works.
+    #[must_use]
+    pub const fn keys(mut self, keys: bool) -> Self {
+        self.keys = keys;
+        self
+    }
+
+    /// Draw the [`State::Selected`] staged look from `staged` (`bool`, a `bool`
+    /// cell lens, or a [`Timed`] timestamp lens), read in Paint only (`0`
+    /// Build/Measure/Place).
+    #[must_use]
+    pub fn staged<S: StagedSource>(self, staged: S) -> Button<C, W, S, Blk, Hld> {
+        Button {
+            on_click: self.on_click,
+            label: self.label,
+            finish: self.finish,
+            enabled: self.enabled,
+            keys: self.keys,
+            recipe: self.recipe,
+            fx: self.fx,
+            cue_watch: self.cue_watch,
+            staged,
+            blocked: self.blocked,
+            hold: self.hold,
+        }
+    }
+
+    /// Draw the [`State::Selected`] staged look while `sample_time < staged_at + ttl`
+    /// using a Paint wake (`0` Build/Measure/Place, no timer writing state).
+    #[must_use]
+    pub fn staged_for<Src: InstantSource>(
+        self,
+        staged_at: Src,
+        ttl: Duration,
+    ) -> Button<C, W, Timed<Src>, Blk, Hld> {
+        self.staged(Timed::new(staged_at, ttl))
+    }
+
+    /// Draw the [`State::Blocked`] interlock look from `blocked` (`bool` or a
+    /// `bool` cell lens), read in Paint only (`0` Build/Measure/Place).
+    ///
+    /// Unlike [`Self::enabled`], a blocked button still takes presses and fires
+    /// `on_click` (raising [`Cue::Blocked`]).
+    #[must_use]
+    pub fn blocked<B: BoolSource>(self, blocked: B) -> Button<C, W, Stg, B, Hld> {
+        Button {
+            on_click: self.on_click,
+            label: self.label,
+            finish: self.finish,
+            enabled: self.enabled,
+            keys: self.keys,
+            recipe: self.recipe,
+            fx: self.fx,
+            cue_watch: self.cue_watch,
+            staged: self.staged,
+            blocked,
+            hold: self.hold,
+        }
+    }
+
+    /// Bind an external [`Hold`] cell (`Lens`, `LensAt`, or `LensAtMut` over
+    /// `Local<Hold>` / `Shared<Hold>`) to paint hold progress in Paint via
+    /// `repaint_next_frame()` (not an animation, so Reduce Motion never snaps
+    /// it full). Preserves any duration already configured via [`Self::hold_ms`].
+    #[must_use]
+    pub fn hold<Src: HoldSource>(self, source: Src) -> Button<C, W, Stg, Blk, HoldBind<Src>> {
+        let ms = self.hold.duration_ms();
+        Button {
+            on_click: self.on_click,
+            label: self.label,
+            finish: self.finish,
+            enabled: self.enabled,
+            keys: self.keys,
+            recipe: self.recipe,
+            fx: self.fx,
+            cue_watch: self.cue_watch,
+            staged: self.staged,
+            blocked: self.blocked,
+            hold: HoldBind { source, ms },
+        }
+    }
+
+    /// Require holding the pointer (or Space/Enter when `.keys(true)`) for `ms`
+    /// milliseconds before firing `on_click` once, using the shared
+    /// [`HoldRecognizer`]. Blur cancels a live hold. Preserves any cell already
+    /// bound via [`Self::hold`].
+    #[must_use]
+    pub fn hold_ms(self, ms: u16) -> Button<C, W, Stg, Blk, HoldBind<Hld::Source>> {
+        let source = self.hold.source();
+        Button {
+            on_click: self.on_click,
+            label: self.label,
+            finish: self.finish,
+            enabled: self.enabled,
+            keys: self.keys,
+            recipe: self.recipe,
+            fx: self.fx,
+            cue_watch: self.cue_watch,
+            staged: self.staged,
+            blocked: self.blocked,
+            hold: HoldBind { source, ms },
+        }
     }
 
     /// Pin this button's key recipe (for the key body itself; the focus ring
@@ -642,7 +819,7 @@ impl<C: Click, W: CueTrigger> Button<C, W> {
         state: StateId<S>,
         selector: fn(&S) -> &Local<V>,
         cue: Cue,
-    ) -> Button<C, CueWatch<S, V>>
+    ) -> Button<C, CueWatch<S, V>, Stg, Blk, Hld>
     where
         S: CoreState + 'static,
         V: Copy + PartialEq + Send + 'static,
@@ -656,6 +833,7 @@ impl<C: Click, W: CueTrigger> Button<C, W> {
             label: self.label,
             finish: self.finish,
             enabled: self.enabled,
+            keys: self.keys,
             recipe: self.recipe,
             fx: self.fx,
             cue_watch: CueWatch {
@@ -663,47 +841,65 @@ impl<C: Click, W: CueTrigger> Button<C, W> {
                 selector,
                 cue,
             },
+            staged: self.staged,
+            blocked: self.blocked,
+            hold: self.hold,
         }
     }
 }
 
-impl<C: Click, W: CueTrigger> Widget for Button<C, W> {
-    type Body = ButtonBody<C, W>;
+impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec> Widget
+    for Button<C, W, Stg, Blk, Hld>
+{
+    type Body = ButtonBody<C, W, Stg, Blk, Hld>;
 
     fn spec(&self) -> MountSpec {
-        control_spec(
+        let mut spec = control_spec(
             kinds::BUTTON,
             Part::Key.chassis(),
-            0,
+            u32::from(Hld::IS_HOLD),
             self.enabled,
             self.label.as_ref(),
-        )
+        );
+        if Hld::IS_HOLD || Stg::NEEDS_WAKE {
+            spec.flags |= NodeFlags::WAKES;
+        }
+        if self.hold.duration_ms() > 0 {
+            spec.flags |= NodeFlags::GESTURES;
+        }
+        spec
     }
 
-    fn make() -> ButtonBody<C, W> {
+    fn make() -> ButtonBody<C, W, Stg, Blk, Hld> {
         ButtonBody {
             interaction: Interaction::default(),
             motion: ChassisMotion::new(),
             cue_watch: W::State::default(),
+            hold: Hld::BodyState::default(),
             click: PhantomData,
         }
     }
 }
 
-/// A key button's body: its transient interaction and chassis motion state.
-pub struct ButtonBody<C, W: CueTrigger = ()> {
+type ButtonMarker<C, Stg, Blk, Hld> = PhantomData<fn() -> (C, Stg, Blk, Hld)>;
+
+/// A key button's body: its transient interaction, chassis motion, and
+/// optional press-and-hold recognizer state.
+pub struct ButtonBody<C, W: CueTrigger = (), Stg = (), Blk = (), Hld: HoldSpec = ()> {
     interaction: Interaction,
     motion: ChassisMotion,
     cue_watch: W::State,
-    click: PhantomData<fn() -> C>,
+    hold: Hld::BodyState,
+    click: ButtonMarker<C, Stg, Blk, Hld>,
 }
 
-impl<C, W: CueTrigger> ButtonBody<C, W> {
+impl<C, W: CueTrigger, Stg, Blk, Hld: HoldSpec> ButtonBody<C, W, Stg, Blk, Hld> {
     /// Its interaction state.
     #[must_use]
     pub const fn interaction(&self) -> Interaction {
         self.interaction
     }
+
     /// Cold paint path for buttons with active press scale, release ease, or
     /// fade routing (`P1`). Resting buttons record ungrouped on `origin_row`.
     #[cold]
@@ -715,12 +911,13 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
     fn paint_cold(
         &mut self,
         cx: &mut PaintCx<'_>,
-        button: &Button<C, W>,
+        button: &Button<C, W, Stg, Blk, Hld>,
         look: Look,
         recipe: &Recipe,
         state: State,
         size: Size,
         ring: Option<&Recipe>,
+        hold_frac: f32,
     ) {
         let tracks_size = self.motion.tracks_size();
         let chassis_row = tracks_size.then(|| self.motion.chassis_row(cx)).flatten();
@@ -728,6 +925,18 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
         if ring.is_none() && !self.motion.has_fade() {
             let draw_plain = |cx: &mut PaintCx<'_>| {
                 let ink = paint_part(cx, look, part);
+                if hold_frac > 0.0 {
+                    paint_hold_fill(
+                        cx,
+                        look,
+                        recipe,
+                        state,
+                        size,
+                        Position::Only,
+                        Axis::Row,
+                        hold_frac,
+                    );
+                }
                 if let Some(ref label) = button.label
                     && ink != Token::Clear
                 {
@@ -747,6 +956,33 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
         let ink_fade = !muted && self.motion.ink_fade();
         let fade_row = cx.row(1);
         let ink = paint_part_styled(cx, look, part, chassis_row, fade_row, fade_mask, ring_fade);
+        if hold_frac > 0.0 {
+            if let Some(row) = chassis_row {
+                cx.group(row, |cx| {
+                    paint_hold_fill(
+                        cx,
+                        look,
+                        recipe,
+                        state,
+                        size,
+                        Position::Only,
+                        Axis::Row,
+                        hold_frac,
+                    );
+                });
+            } else {
+                paint_hold_fill(
+                    cx,
+                    look,
+                    recipe,
+                    state,
+                    size,
+                    Position::Only,
+                    Axis::Row,
+                    hold_frac,
+                );
+            }
+        }
         if let Some(ref label) = button.label {
             // F-579: a hover's or a release's ink cross-fade. The label in
             // `under` stays at full opacity under the one in `over`, which
@@ -792,7 +1028,7 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
         &mut self,
         rd: &Rd<'_, lane::Props>,
         cx: &mut PropsCx<'_>,
-        button: &Themed<Button<C, W>>,
+        button: &Themed<Button<C, W, Stg, Blk, Hld>>,
     ) {
         let look = button.look;
         let feel = look.props_feel(rd, cx);
@@ -812,9 +1048,39 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
     }
 }
 
-impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
+impl<C: Click, W: CueTrigger, Stg, Blk, Src: HoldSource> ButtonBody<C, W, Stg, Blk, HoldBind<Src>> {
+    /// The button's press-and-hold recognizer state.
+    #[must_use]
+    pub const fn hold_recognizer(&self) -> &HoldRecognizer {
+        &self.hold
+    }
+
+    /// Poll a live press-and-hold against `at`, firing `on_click` once and
+    /// clearing `source` when the hold completes before release.
+    pub fn poll_hold(
+        &mut self,
+        lease: &mut Lease<'_>,
+        node: NodeId,
+        source: Src,
+        on_click: C,
+        at: FrameInstant,
+    ) -> bool {
+        if self.hold.poll(at) == HoldStep::Fired {
+            source.write_hold(lease, Hold::IDLE);
+            lease.dirty(node, LaneBits::from_bits(1 << PAINT));
+            on_click.click(lease);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec> Body
+    for ButtonBody<C, W, Stg, Blk, Hld>
+{
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let button = rd.widget::<Button<C, W>>();
+        let button = rd.widget::<Button<C, W, Stg, Blk, Hld>>();
         self.motion.note_look(button.look);
         let layout = match button.recipe {
             Some(recipe) => recipe.0.layout,
@@ -824,7 +1090,7 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let button = rd.widget::<Button<C, W>>();
+        let button = rd.widget::<Button<C, W, Stg, Blk, Hld>>();
         let look = button.look;
         let recipe = match button.recipe {
             Some(recipe) => {
@@ -840,16 +1106,38 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
         };
         if !button.enabled && !cx.is_recheck() {
             self.interaction.release();
+            if let Some(rec) = Hld::recognizer_mut(&mut self.hold) {
+                let _ = rec.cancel();
+            }
         }
         let size = cx.size();
         if !cx.is_recheck() {
             W::note_size(&mut self.cue_watch, size);
             self.motion.note_size(cx, size);
         }
-        let state = self.interaction.state(button.enabled);
+        let staged = button.staged.read_staged(rd, cx);
+        let blocked = button.blocked.read_bool(rd);
+        let hold_frac = if Hld::IS_HOLD {
+            sample_hold_progress(cx, button.hold.paint_hold(rd, &self.hold))
+        } else {
+            0.0
+        };
+        let state = button_state(self.interaction, button.enabled, staged, blocked);
         if ring.is_none() && !self.motion.is_active() {
             let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]);
             let ink = paint_part(cx, look, part);
+            if hold_frac > 0.0 {
+                paint_hold_fill(
+                    cx,
+                    look,
+                    recipe,
+                    state,
+                    size,
+                    Position::Only,
+                    Axis::Row,
+                    hold_frac,
+                );
+            }
             if let Some(ref label) = button.label
                 && ink != Token::Clear
             {
@@ -857,11 +1145,11 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
             }
             return;
         }
-        self.paint_cold(cx, button, look, recipe, state, size, ring);
+        self.paint_cold(cx, button, look, recipe, state, size, ring, hold_frac);
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        let button = rd.widget::<Button<C, W>>();
+        let button = rd.widget::<Button<C, W, Stg, Blk, Hld>>();
         if cx.whole_pass() || self.motion.needs_ambient_sync() || button.fx.is_override() {
             self.props_ambient_cold(rd, cx, button);
             return;
@@ -878,17 +1166,47 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(button) = cx.widget::<Button<C, W>>() else {
+        let Some(button) = cx.widget::<Button<C, W, Stg, Blk, Hld>>() else {
             return Handled::No;
         };
-        let (look, finish, enabled, on_click, pinned, fx) = (
+        let (look, finish, enabled, keys, on_click, pinned, fx, staged_src, blocked_src, hold) = (
             button.look,
             button.finish,
             button.enabled,
+            button.keys,
             button.on_click,
             button.recipe.map(|r| r.0),
             button.fx,
+            button.staged,
+            button.blocked,
+            button.hold,
         );
+        if !keys && matches!(event, Event::Key { .. }) {
+            return Handled::No;
+        }
+        let now = FrameInstant::from_input(cx.now());
+        let staged = staged_src.peek_staged(cx.lease(), now);
+        let blocked = blocked_src.peek_bool(cx.lease());
+        let hold_ms = hold.duration_ms();
+        if hold_ms > 0
+            && let Some(rec) = Hld::recognizer_mut(&mut self.hold)
+        {
+            let (handled, fired, _) = drive_hold_event(
+                cx,
+                &mut self.interaction,
+                rec,
+                hold.source(),
+                event,
+                enabled,
+                keys,
+                hold_ms,
+                |i| button_state(i, enabled, staged, blocked),
+            );
+            if fired {
+                on_click.click(cx.lease());
+            }
+            return handled;
+        }
         let out = chassis::react_with(
             cx,
             &mut self.interaction,
@@ -900,7 +1218,7 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
                 checked: None,
                 fx,
             },
-            |i| i.state(enabled),
+            |i| button_state(i, enabled, staged, blocked),
         );
         if out.activate {
             on_click.click(cx.lease());
@@ -909,7 +1227,7 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
     }
 
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
-        let button = cx.widget::<Button<C, W>>()?;
+        let button = cx.widget::<Button<C, W, Stg, Blk, Hld>>()?;
         Some(control_cursor(button.enabled))
     }
 }

@@ -100,6 +100,7 @@ mod clip;
 mod container;
 mod control;
 mod divider;
+pub mod exec;
 pub mod feel;
 mod field;
 pub mod fx;
@@ -146,7 +147,10 @@ pub(crate) mod kinds {
     pub(crate) const SEGMENTED_ITEM: NodeKind = NodeKind::new(14);
     pub(crate) const HINT: NodeKind = NodeKind::new(15);
     pub(crate) const STRIP_KEY: NodeKind = NodeKind::new(16);
-    // Kinds 17..=26 are reserved for MT-21..MT-23 controls.
+    pub(crate) const EXEC_BAY: NodeKind = NodeKind::new(17);
+    pub(crate) const EXEC_PAD: NodeKind = NodeKind::new(18);
+    pub(crate) const EXEC_PAD_HINT: NodeKind = NodeKind::new(19);
+    // Kinds 20..=26 are reserved for MT-22a..MT-23 controls.
     pub(crate) const KEYMAP: NodeKind = NodeKind::new(27);
     pub(crate) const KEYMAP_ROW: NodeKind = NodeKind::new(28);
     pub(crate) const LEGEND: NodeKind = NodeKind::new(29);
@@ -165,11 +169,19 @@ pub(crate) const fn non_negative(value: f32) -> f32 {
 #[cfg(test)]
 mod tests;
 
-pub use button::{Button, ButtonBody, Click, CueTrigger, CueWatch, Interaction, Response};
+pub use button::{
+    Button, ButtonBody, Click, CueTrigger, CueWatch, Interaction, Response, button_state,
+};
 pub use chassis::{CUES, Cue, Cues};
 pub use clip::{Clip, ClipBody};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
+pub use exec::{
+    ExecBay, ExecBayBody, ExecBayState, ExecBayStore, ExecPad, ExecPadBody, Hold, HoldBind,
+    HoldCell, HoldOrigin, HoldOutcome, HoldRecognizer, HoldSource, HoldSpec, HoldStep, Holds,
+    InstantCell, InstantSource, Line2Spec, MAX_EXEC_PADS, OnPress, PadHints, PadList,
+    RefusedSource, StagedSource, Timed, exec_pad_state, refuse,
+};
 pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Position, Recipe, State, paint_part};
 pub use field::{
     DEFAULT_FIELD_MAX_BYTES, DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldSource,

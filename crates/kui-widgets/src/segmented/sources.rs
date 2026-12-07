@@ -241,18 +241,43 @@ impl<S: State, C: CopyCell<u32>> MaskSource for LensAt<S, C> {
     }
 }
 
-/// A boolean source for [`super::Hint::disabled`]: static `bool`, [`Lens`], or
-/// [`LensAt`] over a `bool` cell. Read in Paint only. Sealed.
+/// A boolean source read in `Paint` (and peeked untracked in input handlers).
+///
+/// Used by [`super::Hint::disabled`], [`crate::Button::staged`],
+/// [`crate::Button::blocked`], [`crate::Toggle::blocked`], and
+/// [`crate::ExecPad::blocked`]: accepts `()` (`false`), static `bool`, [`Lens`],
+/// or [`LensAt`] over a `bool` cell (`Local`, `Latest`, or `Shared`). Sealed.
 pub trait BoolSource: sealed::Sealed + Copy + PartialEq + Send + 'static {
     /// Read the boolean in `Paint`.
     #[doc(hidden)]
     fn read_bool(self, rd: &Rd<'_, lane::Paint>) -> bool;
+
+    /// Untracked read of the boolean for input handling.
+    #[doc(hidden)]
+    fn peek_bool(self, lease: &Lease<'_>) -> bool;
+}
+
+impl BoolSource for () {
+    #[inline]
+    fn read_bool(self, _rd: &Rd<'_, lane::Paint>) -> bool {
+        false
+    }
+
+    #[inline]
+    fn peek_bool(self, _lease: &Lease<'_>) -> bool {
+        false
+    }
 }
 
 impl sealed::Sealed for bool {}
 impl BoolSource for bool {
     #[inline]
     fn read_bool(self, _rd: &Rd<'_, lane::Paint>) -> bool {
+        self
+    }
+
+    #[inline]
+    fn peek_bool(self, _lease: &Lease<'_>) -> bool {
         self
     }
 }
@@ -262,12 +287,26 @@ impl<S: State, C: CopyCell<bool>> BoolSource for Lens<S, C> {
     fn read_bool(self, rd: &Rd<'_, lane::Paint>) -> bool {
         rd.field(self).read(rd)
     }
+
+    #[inline]
+    fn peek_bool(self, lease: &Lease<'_>) -> bool {
+        lease
+            .state(self.state())
+            .is_some_and(|s| self.get(s).peek(lease))
+    }
 }
 
 impl<S: State, C: CopyCell<bool>> BoolSource for LensAt<S, C> {
     #[inline]
     fn read_bool(self, rd: &Rd<'_, lane::Paint>) -> bool {
         rd.field_at(self).read(rd)
+    }
+
+    #[inline]
+    fn peek_bool(self, lease: &Lease<'_>) -> bool {
+        lease
+            .state(self.state())
+            .is_some_and(|s| self.get(s).peek(lease))
     }
 }
 
