@@ -870,6 +870,35 @@ impl Protocol {
         }
     }
 
+    /// Control thread: begin a forced rate-change restart (`Running -> Starting`,
+    /// MT-D5 §2.9).
+    pub(crate) fn control_begin_rate_swap(&self) -> ControlStep {
+        match self.cas_state(RunState::Running, RunState::Starting) {
+            Ok(()) => ControlStep::Ok,
+            Err(RunState::Closed) => ControlStep::Drop,
+            Err(_) => ControlStep::Retry,
+        }
+    }
+
+    /// Control thread: finish a forced rate-change restart (`Starting -> Running`).
+    pub(crate) fn control_finish_rate_swap(&self) -> ControlStep {
+        match self.cas_state(RunState::Starting, RunState::Running) {
+            Ok(()) => ControlStep::Ok,
+            Err(RunState::Closed) => ControlStep::Drop,
+            Err(_) => ControlStep::Retry,
+        }
+    }
+
+    /// Control thread: move `Starting -> NoOutput` if restart fails during a
+    /// rate swap.
+    pub(crate) fn control_rate_swap_failed(&self) -> ControlStep {
+        match self.cas_state(RunState::Starting, RunState::NoOutput) {
+            Ok(()) => ControlStep::Ok,
+            Err(RunState::Closed) => ControlStep::Drop,
+            Err(_) => ControlStep::Retry,
+        }
+    }
+
     /// Dropping thread: atomically swap `Closed` (`SeqCst`), fence, and unpark
     /// control. Using `swap` (an RMW) keeps `Closed` totally ordered with every
     /// CAS in the run-state modification order.

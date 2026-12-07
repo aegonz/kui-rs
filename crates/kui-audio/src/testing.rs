@@ -1,6 +1,7 @@
 //! Deterministic headless test harness (`FakeOutput`) and mixer comparison
 //! hooks (MT-D5 §2.1, §2.5, §5).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +25,9 @@ pub struct FakeOutputConfig {
     /// Optional hook invoked inside `start()` on the control thread (for
     /// testing drop racing a blocked start).
     pub on_start: Option<Box<dyn Fn() + Send>>,
+    /// Optional hook invoked on the rate-change resample worker thread before
+    /// resampling finishes (for deterministic concurrency tests).
+    pub on_resample: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
 
 impl Default for FakeOutputConfig {
@@ -33,6 +37,7 @@ impl Default for FakeOutputConfig {
             out_latency_ns: 0,
             initial_no_output: false,
             on_start: None,
+            on_resample: None,
         }
     }
 }
@@ -51,7 +56,7 @@ struct FakeShared {
     sample_rate: AtomicU32,
     out_latency_ns: AtomicU64,
     buffer_frames: AtomicU32,
-    pending_event: Mutex<Option<DeviceEvent>>,
+    pending_events: Mutex<VecDeque<DeviceEvent>>,
 }
 
 struct CallbackGuard<'a> {
@@ -73,7 +78,7 @@ impl FakeShared {
             sample_rate: AtomicU32::new(fake_cfg.sample_rate.max(1)),
             out_latency_ns: AtomicU64::new(fake_cfg.out_latency_ns),
             buffer_frames: AtomicU32::new(config.frames.max(1)),
-            pending_event: Mutex::new(None),
+            pending_events: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -122,9 +127,14 @@ impl FakeShared {
 struct FakeBackend {
     fake: Arc<FakeShared>,
     on_start: Option<Box<dyn Fn() + Send>>,
+    on_resample: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
 
 impl AudioBackend for FakeBackend {
+    fn initial_sample_rate(&self) -> u32 {
+        self.fake.sample_rate.load(Ordering::Acquire).max(1)
+    }
+
     fn start(&mut self) -> Result<(), ()> {
         if let Some(hook) = &self.on_start {
             hook();
@@ -143,6 +153,16 @@ impl AudioBackend for FakeBackend {
         self.fake.disposed.store(true, Ordering::Release);
     }
 
+    fn set_format_rate(&mut self, sample_rate: u32) {
+        self.fake
+            .sample_rate
+            .store(sample_rate.max(1), Ordering::Release);
+    }
+
+    fn on_resample_hook(&self) -> Option<Arc<dyn Fn(u32) + Send + Sync>> {
+        self.on_resample.clone()
+    }
+
     fn buffer_period(&self) -> Duration {
         let frames = u64::from(self.fake.buffer_frames.load(Ordering::Relaxed).max(1));
         let rate = u64::from(self.fake.sample_rate.load(Ordering::Relaxed).max(1));
@@ -152,10 +172,10 @@ impl AudioBackend for FakeBackend {
 
     fn take_device_event(&mut self) -> Option<DeviceEvent> {
         self.fake
-            .pending_event
+            .pending_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .pop_front()
     }
 }
 
@@ -185,6 +205,7 @@ impl FakeOutput {
         let backend = FakeBackend {
             fake: Arc::clone(&fake),
             on_start: fake_cfg.on_start,
+            on_resample: fake_cfg.on_resample,
         };
         let audio = Audio::open_with_backend(config, initial, Box::new(backend))?;
         let out = Self {
@@ -214,6 +235,7 @@ impl FakeOutput {
         let audio = Audio::open_manual(
             config,
             initial,
+            fake_cfg.sample_rate.max(1),
             Box::new(move || {
                 drop_fake.started.store(false, Ordering::Release);
                 drop_fake.stop_barrier(true);
@@ -241,11 +263,61 @@ impl FakeOutput {
         self.fake.out_latency_ns.store(ns, Ordering::Relaxed);
     }
 
-    /// Updates the scripted sample rate in Hz.
+    /// Updates the scripted sample rate in Hz (manual/immediate helper).
     pub fn set_sample_rate(&mut self, rate: u32) {
         let rate = rate.max(1);
-        self.fake.sample_rate.store(rate, Ordering::Relaxed);
+        self.fake.sample_rate.store(rate, Ordering::Release);
+        self.shared
+            .banks
+            .active_sample_rate
+            .store(rate, Ordering::Release);
         self.core.set_sample_rate(rate);
+    }
+
+    /// Requests an asynchronous sample-rate change handled by the background
+    /// resample worker and control-thread forced-stop swap (MT-D5 §2.9).
+    pub fn request_rate_change(&self, new_rate: u32) {
+        self.fake
+            .pending_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(DeviceEvent::RateChanged(new_rate));
+        self.shared.protocol.unpark_control();
+    }
+
+    /// Active output sample rate currently installed on the backend.
+    pub fn current_sample_rate(&self) -> u32 {
+        self.fake.sample_rate.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `timeout` for the backend's active sample rate to reach
+    /// `target_rate`.
+    pub fn wait_until_sample_rate(&self, target_rate: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.current_sample_rate() == target_rate {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.current_sample_rate() == target_rate
+    }
+
+    /// Number of retired `BankTable` generations currently awaiting IO
+    /// acknowledgement before reclamation.
+    pub fn retired_table_count(&self) -> usize {
+        self.shared.banks.retired_table_count()
+    }
+
+    /// Active `BankTable` generation number.
+    pub fn bank_table_generation(&self) -> u64 {
+        self.shared.banks.current_generation()
+    }
+
+    /// Triggers retired-table reclamation explicitly (useful in `open_manual`
+    /// tests that have no background control thread).
+    pub fn reclaim_retired_banks(&self) {
+        self.shared.banks.reclaim_retired(&self.shared.protocol);
     }
 
     /// Toggles the UI-sound preference flag (affects `Source::Feel` only).
@@ -264,11 +336,11 @@ impl FakeOutput {
         } else {
             DeviceEvent::Lost
         };
-        *self
-            .fake
-            .pending_event
+        self.fake
+            .pending_events
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ev);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(ev);
         self.shared.protocol.unpark_control();
     }
 
@@ -357,7 +429,9 @@ impl FakeOutput {
     pub fn manual_start(&self) -> bool {
         let mut started = self.is_started();
         let fake = &self.fake;
+        let banks = &self.shared.banks;
         let step = self.shared.protocol.control_start(&mut started, || {
+            banks.mark_unit_starting();
             fake.started.store(true, Ordering::Release);
             Ok(())
         });
@@ -374,24 +448,33 @@ impl FakeOutput {
     pub fn manual_poll_stopping(&self, at_deadline: bool) -> bool {
         let mut started = self.is_started();
         let fake = &self.fake;
+        let banks = &self.shared.banks;
         let out = self
             .shared
             .protocol
             .control_poll_stopping(at_deadline, &mut started, || {
                 fake.started.store(false, Ordering::Release);
                 fake.stop_barrier(false);
+                banks.mark_unit_stopped();
             });
-        matches!(out, StopOutcome::Stopped | StopOutcome::RestartWanted)
+        let stopped = matches!(out, StopOutcome::Stopped | StopOutcome::RestartWanted);
+        if stopped {
+            banks.reclaim_retired(&self.shared.protocol);
+        }
+        stopped
     }
 
     /// Manual control step: simulate device lost -> `NoOutput`.
     pub fn manual_device_lost(&self) {
         let mut started = self.is_started();
         let fake = &self.fake;
+        let banks = &self.shared.banks;
         let _ = self.shared.protocol.control_device_lost(&mut started, || {
             fake.started.store(false, Ordering::Release);
             fake.stop_barrier(false);
+            banks.mark_unit_stopped();
         });
+        banks.reclaim_retired(&self.shared.protocol);
     }
 
     /// Manual control step: simulate device return `NoOutput -> Stopped` (and
