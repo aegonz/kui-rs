@@ -321,6 +321,20 @@ where
         self.clock.now()
     }
 
+    /// The scripted clock this loop runs on (for test harnesses that pair a
+    /// wall-time source against the loop's [`ManualClock`]; MT-7b).
+    pub const fn clock(&self) -> &Arc<ManualClock> {
+        &self.clock
+    }
+
+    /// Jump the scripted clock forward by `by` without delivering ticks or
+    /// intermediate deadlines (models sleep on platforms whose monotonic
+    /// clock advances across sleep; MT-D4 §5.2 test 20).
+    pub fn advance_clock(&mut self, by: Duration) {
+        self.clock.advance(by);
+        self.follow_clock();
+    }
+
     /// The core: on the stub, what the loop asked of it so far.
     pub const fn core(&self) -> &U {
         self.window_loop.core()

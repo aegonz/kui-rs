@@ -8,6 +8,7 @@ use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
 use kui_core::input::{Modifiers as CoreModifiers, NamedKey};
 use kui_core::node::{LaneBits, NodeId};
 use kui_core::phase::{Body, Config, Lease};
+use kui_core::time::{FrameInstant, WallAnchor, WallSource};
 use kui_core::visits::Visits;
 use kui_counters::alloc::Snapshot;
 use kui_frame::link_thread::LinkControl;
@@ -47,6 +48,10 @@ const SETTLE: u32 = 16;
 #[cfg(feature = "metrics")]
 const TIMINGS_RING: usize = 256;
 
+/// Default wall-clock origin for [`Env::PANEL`]: `2023-11-14T22:13:20Z`
+/// (an exact whole UTC second, in signed nanoseconds since the Unix epoch).
+const DEFAULT_WALL_NS: i64 = 1_700_000_000_000_000_000;
+
 /// The window a harness runs: its size, its display's refresh, its screen's
 /// maximum drawable size, and whether it draws.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,6 +76,9 @@ pub struct Env {
     /// The display the pacer paces the window on ([`Self::paced`]); `None`
     /// steps the scheduler's slots.
     pub paced: Option<PacedSurface>,
+    /// Initial UTC wall time at the harness clock's origin, in signed
+    /// nanoseconds since the Unix epoch ([`Self::with_wall`], MT-7b).
+    pub wall: i64,
 }
 
 /// A paced harness's display and its fake surface ([`Env::paced`]).
@@ -107,7 +115,18 @@ impl Env {
         },
         pixels: false,
         paced: None,
+        wall: DEFAULT_WALL_NS,
     };
+
+    /// This window with initial UTC wall time `utc_ns` (signed nanoseconds
+    /// since the Unix epoch) at the harness clock's origin (MT-D4 §2.1).
+    #[must_use]
+    pub const fn with_wall(self, utc_ns: i64) -> Self {
+        Self {
+            wall: utc_ns,
+            ..self
+        }
+    }
 
     /// This window, drawing with kui-render on the process's device.
     #[must_use]
@@ -246,10 +265,99 @@ impl Step {
     }
 }
 
+/// Piecewise-linear scripted wall clock paired against a [`ManualClock`]
+/// (MT-D4 §2.1): supports steps, absolute resets, continuous slew (in ppm),
+/// and counts every [`WallSource::pair`] call.
+#[derive(Debug)]
+struct ManualWallState {
+    base_at: Instant,
+    base_utc_ns: i64,
+    slew_ppm: i32,
+    reads: u64,
+}
+
+impl ManualWallState {
+    fn utc_at(&self, now: Instant) -> i64 {
+        let dt_ns: i128 = if now >= self.base_at {
+            i128::try_from(now.duration_since(self.base_at).as_nanos()).unwrap_or(i128::MAX)
+        } else {
+            -i128::try_from(self.base_at.duration_since(now).as_nanos()).unwrap_or(i128::MAX)
+        };
+        let slew_ns = dt_ns.saturating_mul(i128::from(self.slew_ppm)) / 1_000_000;
+        let sum = i128::from(self.base_utc_ns)
+            .saturating_add(dt_ns)
+            .saturating_add(slew_ns);
+        i64::try_from(sum.clamp(i128::from(i64::MIN), i128::from(i64::MAX))).unwrap_or(i64::MAX)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ManualWall {
+    clock: Arc<ManualClock>,
+    state: Arc<Mutex<ManualWallState>>,
+}
+
+impl ManualWall {
+    fn new(clock: Arc<ManualClock>, initial_utc_ns: i64) -> Self {
+        let base_at = clock.origin();
+        Self {
+            clock,
+            state: Arc::new(Mutex::new(ManualWallState {
+                base_at,
+                base_utc_ns: initial_utc_ns,
+                slew_ppm: 0,
+                reads: 0,
+            })),
+        }
+    }
+
+    fn set(&self, now: Instant, utc_ns: i64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.base_at = now;
+        state.base_utc_ns = utc_ns;
+    }
+
+    fn step(&self, now: Instant, by_ns: i64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur = state.utc_at(now);
+        state.base_at = now;
+        state.base_utc_ns = cur.saturating_add(by_ns);
+    }
+
+    fn slew(&self, now: Instant, ppm: i32) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur = state.utc_at(now);
+        state.base_at = now;
+        state.base_utc_ns = cur;
+        state.slew_ppm = ppm;
+    }
+
+    fn reads(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reads
+    }
+}
+
+impl WallSource for ManualWall {
+    fn pair(&mut self) -> WallAnchor {
+        let now = self.clock.now();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.reads += 1;
+        WallAnchor {
+            at: FrameInstant::from_input(now),
+            utc_ns: state.utc_at(now),
+        }
+    }
+}
+
 /// A kui-core window stepped one refresh at a time. See the module doc.
 pub struct Harness {
     driver: HeadlessLoop<CoreWindow>,
     env: Env,
+    /// Scripted wall clock paired against `driver`'s [`ManualClock`] (MT-7b).
+    wall: ManualWall,
     /// The host calls the window writes, as a runner's cell takes them
     /// ([`Self::take_host_calls`]).
     host_calls: Arc<HostCallCell>,
@@ -477,10 +585,18 @@ impl Harness {
             ))
         });
         #[cfg(feature = "metrics")]
-        let driver = driver.with_timings(std::sync::Arc::clone(&timings));
+        let mut driver = driver.with_timings(std::sync::Arc::clone(&timings));
+        #[cfg(not(feature = "metrics"))]
+        let mut driver = driver;
+        let wall = ManualWall::new(Arc::clone(driver.clock()), env.wall);
+        driver
+            .core_mut()
+            .phases_mut()
+            .set_wall_source(Box::new(wall.clone()));
         let mut harness = Self {
             driver,
             env,
+            wall,
             host_calls,
             opened_on,
             glyphs: None,
@@ -541,6 +657,66 @@ impl Harness {
     /// it.
     pub fn now(&self) -> Instant {
         self.driver.now()
+    }
+
+    /// Set the scripted wall clock to `utc_ns` at [`Self::now`] and re-anchor
+    /// the window's phases, as a host clock-changed fact would report
+    /// (MT-D4 §2.1, A3). Signals the window loop only if the re-anchor marked
+    /// work.
+    pub fn set_wall(&mut self, utc_ns: i64) {
+        let now = self.now();
+        self.wall.set(now, utc_ns);
+        self.driver.core_mut().phases_mut().reanchor_wall();
+        if self.core().phases().wants_frame() {
+            self.driver.wake().signal(WakeReason::PAINT);
+        }
+    }
+
+    /// Silently step the scripted wall clock by `by_ns` at [`Self::now`]
+    /// (models an unnotified NTP or user step; MT-D4 §2.1, A6).
+    pub fn step_wall(&mut self, by_ns: i64) {
+        let now = self.now();
+        self.wall.step(now, by_ns);
+    }
+
+    /// Set the scripted wall clock's slew rate to `ppm` parts per million
+    /// continuously from [`Self::now`] (MT-D4 §2.1, A4).
+    pub fn slew_wall(&mut self, ppm: i32) {
+        let now = self.now();
+        self.wall.slew(now, ppm);
+    }
+
+    /// Total [`WallSource::pair`] readings taken by this window so far
+    /// (MT-D4 §2.1, test 21).
+    #[must_use]
+    pub fn wall_reads(&self) -> u64 {
+        self.wall.reads()
+    }
+
+    /// Nodes in view whose Paint wake is due within this window's refresh
+    /// period of the last sampled frame (MT-D4 §2.1, idle-gate diagnostics).
+    #[must_use]
+    pub fn every_frame_wakers(&self) -> Vec<NodeId> {
+        self.core().phases().every_frame_wakers(self.period())
+    }
+
+    /// Lose the renderer's slab contents (`Env::with_pixels`; MT-D4 §2.1).
+    /// No-op when the window does not draw.
+    pub fn lose_content(&mut self) {
+        self.core_mut().lose_content();
+    }
+
+    /// Mark the device as lost for wake scheduling, as a renderer report with
+    /// `device_lost` does (MT-D4 §2.1).
+    pub fn lose_device(&mut self) {
+        self.core_mut().plant_device_lost();
+    }
+
+    /// Jump the harness's manual clock forward by `by` without delivering
+    /// intermediate ticks or deadlines (models sleep on platforms where the
+    /// monotonic clock keeps advancing across sleep; MT-D4 §5.2 test 20).
+    pub fn advance_clock(&mut self, by: Duration) {
+        self.driver.advance_clock(by);
     }
 
     /// The display's refresh period: the window's, or the last
@@ -1413,6 +1589,8 @@ impl CompositeHarness {
         if let Some(bg) = env.background {
             core = core.with_background(bg);
         }
+        let wall = ManualWall::new(Arc::clone(&clock), env.wall);
+        core.phases_mut().set_wall_source(Box::new(wall));
         let mut presenter = OffscreenSurface::new(
             shared,
             Arc::clone(&clock),
