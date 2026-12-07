@@ -158,9 +158,11 @@ impl NodeFlags {
     /// hidden (a parent's run did not measure it).
     pub const FOCUSABLE: Self = Self(1);
     /// The node handles key events that bubble through it from the
-    /// focused node, and hears each key first while it holds the pointer's
-    /// capture. A captor acts on a fresh press: it also hears the repeats
-    /// and the release of a key pressed before it took the pointer.
+    /// focused node, and hears fresh key presses (and modifier edges)
+    /// first while it holds the pointer's capture (and may release its own
+    /// capture with [`crate::phase::EventCx::release`]). Once a node
+    /// handles a non-modifier press, that press's repeats and release go
+    /// directly to that holder rather than back along the key route.
     pub const KEYS: Self = Self(1 << 1);
     /// The node is in the overlay band: its Paint and Props demand is the
     /// overlay class, and its segment draws in [`kui_records::Layer::Overlay`].
@@ -246,6 +248,21 @@ impl NodeFlags {
     /// implies [`Self::WAKES`] and keeps the window's wall anchor alive while
     /// mounted. Fixed at mount; needs a segment ([`MountSpec::segment`]).
     pub const WALL: Self = Self(1 << 15);
+    /// A pointer down focuses this node (when it also carries
+    /// [`Self::FOCUSABLE`]): text and numeric fields, and keyed tables
+    /// that opt in. Other focusable controls (buttons, toggles, segmented
+    /// controls) leave the focus where it was on a click while Tab and
+    /// programmatic focus still reach them. Dynamic (not in
+    /// [`Self::AT_MOUNT`]).
+    pub const CLICK_FOCUS: Self = Self(1 << 16);
+    /// While this node has the focus, a pointer down outside its subtree
+    /// that focuses no other node clears the focus
+    /// ([`crate::input::FocusCause::Pointer`]) before the down is
+    /// delivered. Entry fields set it so clicking empty space or a
+    /// non-`CLICK_FOCUS` control blurs them while clicking a descendant
+    /// inside the field (such as its stepper) keeps the focus. Dynamic
+    /// (not in [`Self::AT_MOUNT`]).
+    pub const BLUR_OUTSIDE: Self = Self(1 << 17);
 
     /// The bits `bits`.
     #[must_use]

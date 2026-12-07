@@ -555,10 +555,11 @@ impl Component for Menu {
     }
 }
 
-/// The ring shows for keyboard focus only: a click focuses without it, a
-/// Tab shows it, and a pointer down on the focused key clears it. The
-/// program's focus follows the core's advice (`visible`), never the
-/// cause: no ring after a click, the ring after a key press.
+/// The ring shows for keyboard focus only: clicking a button leaves focus
+/// untouched (D18), Tab focuses each button with the ring, and a pointer
+/// down on the focused button clears its ring. The program's focus follows
+/// the core's advice (`visible`), never the cause: no ring after a click,
+/// the ring after a key press.
 #[test]
 fn the_ring_follows_keyboard_focus() {
     let keys = [Spec::new(0), Spec::new(1)];
@@ -566,12 +567,19 @@ fn the_ring_follows_keyboard_focus() {
     let k = w.keys();
     let (a, b) = (w.at(k[0], 0.5, 0.5), w.at(k[1], 0.5, 0.5));
     w.send(&click(a));
-    assert_eq!(w.phases.focused(), Some(k[0]), "a click focuses");
+    assert_eq!(
+        w.phases.focused(),
+        None,
+        "clicking a button leaves focus where it was"
+    );
     assert!(!w.interaction(k[0]).ring(true), "with no ring");
     assert_eq!(
         w.quads(k[0]).len(),
         flat_count(Finish::Neutral, State::Hover)
     );
+    w.send(&tab());
+    assert_eq!(w.phases.focused(), Some(k[0]));
+    assert!(w.interaction(k[0]).ring(true));
     w.send(&tab());
     assert_eq!(w.phases.focused(), Some(k[1]));
     assert!(w.interaction(k[1]).ring(true));
@@ -858,8 +866,10 @@ fn the_keys_pixels_at_three_scales() {
             near(held, bg, 1),
             "{scale}x a held key casts no drop: {held:?}"
         );
-        // Let go (still over it), Tab to the dome and hold it with Space.
+        // Let go (still over it), Tab twice to the dome (clicking a button
+        // leaves focus untouched) and hold it with Space.
         w.send(&[up(a)]);
+        w.send(&tab());
         w.send(&tab());
         w.send(&[key(NamedKey::Space, true, false)]);
         let frame = w.pixels();
@@ -936,6 +946,7 @@ fn incremental_equals_fresh_for_the_root_look() {
     check(&live, &keys, &[move_to(c0), down(c0)], "pressed", &mut last);
     live.send(&[up(c0)]);
     check(&live, &keys, &[move_to(c0)], "released", &mut last);
+    live.send(&tab());
     live.send(&tab());
     let to_k1 = [move_to(c0), tab_down, tab_up, tab_down, tab_up];
     check(&live, &keys, &to_k1, "the ring on the dome", &mut last);

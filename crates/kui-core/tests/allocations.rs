@@ -1480,3 +1480,29 @@ fn nested_stretching_shrink_rows_allocate_nothing_once_warm() {
         "warm nested overflowing shrink rows must allocate nothing"
     );
 }
+
+/// Key dispatch allocates nothing once warm (MT-24a / F-494 exact gate):
+/// unhandled presses, handled press/repeat/release cycles, and `KeyRouteLoad`
+/// all run in place with 0 heap allocations. Positive control checks the
+/// counting allocator sees a `Box`.
+#[test]
+fn key_events_allocate_nothing_once_warm() {
+    let planted = allocations(|| {
+        std::hint::black_box(Box::new(0_u64));
+    });
+    assert_eq!(planted, 1, "positive control: counting allocator works");
+
+    let mut load = kui_core::ab::KeyRouteLoad::new();
+    for k in 0..16 {
+        std::hint::black_box(load.frame(k));
+    }
+    let measured = allocations(|| {
+        for k in 16..1_016 {
+            std::hint::black_box(load.frame(k));
+        }
+    });
+    assert_eq!(
+        measured, 0,
+        "1,000 KeyRouteLoad frames allocated {measured}"
+    );
+}

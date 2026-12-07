@@ -17,6 +17,7 @@ use crate::slots::At;
 
 const FIELD: NodeFlags = NodeFlags::from_bits(
     NodeFlags::FOCUSABLE.bits()
+        | NodeFlags::CLICK_FOCUS.bits()
         | NodeFlags::KEYS.bits()
         | NodeFlags::POINTER.bits()
         | NodeFlags::TEXT_INPUT.bits(),
@@ -491,7 +492,10 @@ fn a_typed_key_is_pressed_then_released_unless_the_press_unmounts_it() {
             log: Arc::clone(&t.w.log),
         };
         let spec = MountSpec {
-            flags: NodeFlags::FOCUSABLE | NodeFlags::KEYS | NodeFlags::POINTER,
+            flags: NodeFlags::FOCUSABLE
+                | NodeFlags::CLICK_FOCUS
+                | NodeFlags::KEYS
+                | NodeFlags::POINTER,
             ..MountSpec::new(NodeKind::new(3))
         };
         let mut lease = t.w.phases.lease();
@@ -855,7 +859,7 @@ fn an_event_asks_the_owner_only_when_it_reaches_it() {
     assert_eq!(t.publish(), None);
     assert_eq!(t.w.phases.ime_asks(), asks + 1, "the wheel reached \"b\"");
 
-    t.w.send(&[down(20.0, 120.0), up(20.0, 120.0)]);
+    t.w.send(&[tab(), tab()]);
     let _ = t.publish();
     assert_ne!(t.w.phases.focused(), Some(t.a), "the button took the focus");
     let asks = t.w.phases.ime_asks();

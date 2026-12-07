@@ -630,8 +630,11 @@ fn assert_toggle_keyboard_and_disable(
     tb: NodeId,
 ) {
     let at_a = center_of(phases, ta);
-    // Clicking ta already focused it; Space toggles checked_a back off.
+    // Clicking ta does not steal focus (D18); Tab focuses ta, then Space toggles checked_a back off.
+    assert_eq!(phases.focused(), None);
+    let (v_tab_a, _) = send_inputs(phases, pending, delta, &tab());
     assert_eq!(phases.focused(), Some(ta));
+    assert_eq!(v_tab_a.lane(PAINT), 1);
     send_inputs(
         phases,
         pending,
@@ -645,10 +648,10 @@ fn assert_toggle_keyboard_and_disable(
         let lease = phases.lease();
         assert!(!*lease.state(st).unwrap().checked_a.get(&lease));
     }
-    // Tab moves keyboard focus to tb and shows the keyboard focus ring on tb.
+    // Tab moves keyboard focus from ta to tb (clears ta's ring, draws tb's ring).
     let (v_tab, _) = send_inputs(phases, pending, delta, &tab());
     assert_eq!(phases.focused(), Some(tb));
-    assert_eq!(v_tab.lane(PAINT), 1);
+    assert_eq!(v_tab.lane(PAINT), 2);
     send_inputs(phases, pending, delta, &[key_input(NamedKey::Enter, true)]);
     {
         let lease = phases.lease();
