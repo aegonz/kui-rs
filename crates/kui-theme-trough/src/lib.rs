@@ -937,13 +937,13 @@ static TROUGH_FLOAT: Recipe = Recipe::uniform(
 );
 
 // ---------------------------------------------------------------------------
-// MT-11b-1 minimal placeholder recipes for the 19 added parts (MT-D6 §2, §6).
-// Full plain recipes land in MT-11b-2.
+// CNC Trough plain material recipes for the 19 MT-11b parts (MT-D6 §2, §4–§6,
+// MT-D3 §3.11). Every new recipe has instant motion and `EffectSet::NONE`.
 // ---------------------------------------------------------------------------
 
 static MARK_LAYOUT: Layout = Layout {
     insets: EdgeInsets::ZERO,
-    min: Size::new(2.0, 2.0),
+    min: Size::new(3.0, 2.0),
 };
 static COMPACT_LAYOUT: Layout = Layout {
     insets: EdgeInsets {
@@ -954,10 +954,36 @@ static COMPACT_LAYOUT: Layout = Layout {
     },
     min: Size::new(24.0, 24.0),
 };
+static STRIP_SEG_LAYOUT: Layout = Layout {
+    insets: EdgeInsets {
+        top: 4.0,
+        right: 10.0,
+        bottom: 4.0,
+        left: 10.0,
+    },
+    min: Size::new(32.0, 26.0),
+};
+static HINT_LAYOUT: Layout = Layout {
+    insets: EdgeInsets {
+        top: 2.0,
+        right: 6.0,
+        bottom: 2.0,
+        left: 6.0,
+    },
+    min: Size::new(18.0, 18.0),
+};
+static CUSHION_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::all(2.0),
+    min: Size::ZERO,
+};
 static LED_LAYOUT: Layout = Layout {
     insets: EdgeInsets::ZERO,
     min: Size::new(8.0, 8.0),
 };
+
+const COMPACT_DROP: Shade = Shade::new(0.0, 1.5, 2.0, Token::ShadowDrop);
+const COMPACT_INSET: Shade = Shade::new(0.0, 2.0, 3.0, Token::ShadowInsetDark);
+const PAD_INSET: Shade = Shade::new(0.0, 3.0, 4.0, Token::ShadowInsetDark);
 
 const fn plain_part(
     radius: f32,
@@ -979,24 +1005,237 @@ const fn plain_part(
     )
 }
 
-const fn seg_part(radius: f32, ink: Token, layers: &'static [Layer]) -> Recipe {
+#[derive(Clone, Copy)]
+struct SegPalette {
+    hi: Token,
+    lo: Token,
+    hov_hi: Token,
+    hov_lo: Token,
+    press_hi: Token,
+    press_lo: Token,
+    sheen: Token,
+    sel_border: Token,
+    ink: Token,
+    ink_hover: Token,
+    ink_selected: Token,
+}
+
+const SEG_PAL_NEUTRAL: SegPalette = SegPalette {
+    hi: Token::RaiseHi,
+    lo: Token::RaiseLo,
+    hov_hi: Token::RaiseHoverHi,
+    hov_lo: Token::RaiseHoverLo,
+    press_hi: Token::PressHi,
+    press_lo: Token::PressLo,
+    sheen: Token::RaiseRim,
+    sel_border: Token::AccentRing,
+    ink: Token::TextStrong,
+    ink_hover: Token::TextStrong,
+    ink_selected: Token::Accent,
+};
+const SEG_PAL_POSITIVE: SegPalette = SegPalette {
+    hi: Token::PositiveHi,
+    lo: Token::PositiveLo,
+    hov_hi: Token::PositiveHoverHi,
+    hov_lo: Token::PositiveHoverLo,
+    press_hi: Token::PositivePressHi,
+    press_lo: Token::PositivePressLo,
+    sheen: Token::PositiveSheen,
+    sel_border: Token::PositiveSheen,
+    ink: Token::PositiveInk,
+    ink_hover: Token::PositiveInkHover,
+    ink_selected: Token::PositiveInkHover,
+};
+const SEG_PAL_NEGATIVE: SegPalette = SegPalette {
+    hi: Token::NegativeHi,
+    lo: Token::NegativeLo,
+    hov_hi: Token::NegativeHoverHi,
+    hov_lo: Token::NegativeHoverLo,
+    press_hi: Token::NegativePressHi,
+    press_lo: Token::NegativePressLo,
+    sheen: Token::NegativeSheen,
+    sel_border: Token::NegativeSheen,
+    ink: Token::NegativeInk,
+    ink_hover: Token::NegativeInkHover,
+    ink_selected: Token::NegativeInkHover,
+};
+const SEG_PAL_WARNING: SegPalette = SegPalette {
+    hi: Token::WarningHi,
+    lo: Token::WarningLo,
+    hov_hi: Token::WarningHoverHi,
+    hov_lo: Token::WarningHoverLo,
+    press_hi: Token::WarningPressHi,
+    press_lo: Token::WarningPressLo,
+    sheen: Token::WarningSheen,
+    sel_border: Token::WarningSheen,
+    ink: Token::WarningInk,
+    ink_hover: Token::WarningInkHover,
+    ink_selected: Token::WarningInkHover,
+};
+
+struct SegLayers {
+    idle: [Layer; 3],
+    hover: [Layer; 3],
+    pressed: [Layer; 3],
+    selected: [Layer; 4],
+}
+
+const fn seg_layers(p: SegPalette) -> SegLayers {
+    SegLayers {
+        idle: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: p.hi,
+                to: p.lo,
+            }),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, p.sheen)),
+            Layer::Seam { token: Token::Seam },
+        ],
+        hover: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: p.hov_hi,
+                to: p.hov_lo,
+            }),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRimHover)),
+            Layer::Seam { token: Token::Seam },
+        ],
+        pressed: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: p.press_hi,
+                to: p.press_lo,
+            }),
+            Layer::Inner(COMPACT_INSET),
+            Layer::Seam { token: Token::Seam },
+        ],
+        selected: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: p.press_hi,
+                to: p.press_lo,
+            }),
+            Layer::Inner(COMPACT_INSET),
+            Layer::Inner(Shade::new(0.0, -1.0, 0.0, p.sel_border)),
+            Layer::Seam { token: Token::Seam },
+        ],
+    }
+}
+
+const SEG_DISABLED_LAYERS: &[Layer] = &[
+    Layer::Face(Fill::Flat(Token::BezelBg)),
+    Layer::Inner(COMPACT_INSET),
+    Layer::Seam { token: Token::Seam },
+];
+
+const fn seg_recipe(
+    radius: f32,
+    p: SegPalette,
+    layers: &'static SegLayers,
+    layout: &'static Layout,
+) -> Recipe {
+    let disabled = StateLook {
+        border: Token::Clear,
+        ink: Token::MutedDim,
+        layers: SEG_DISABLED_LAYERS,
+    };
     Recipe {
         radius: Corners::all(radius),
         border_w: 1.0,
         seam_w: 1.0,
-        states: [StateLook {
-            border: Token::Hairline,
-            ink,
-            layers,
-        }; STATES],
-        layout: &COMPACT_LAYOUT,
+        states: [
+            StateLook {
+                border: Token::Hairline,
+                ink: p.ink,
+                layers: &layers.idle,
+            },
+            StateLook {
+                border: Token::RaiseRimHover,
+                ink: p.ink_hover,
+                layers: &layers.hover,
+            },
+            StateLook {
+                border: Token::Hairline,
+                ink: p.ink_hover,
+                layers: &layers.pressed,
+            },
+            StateLook {
+                border: p.sel_border,
+                ink: p.ink_selected,
+                layers: &layers.selected,
+            },
+            disabled,
+            disabled,
+            disabled,
+        ],
+        layout,
         press: Press::NONE,
         motion: [Transition::INSTANT; MOTIONS],
     }
 }
 
+struct PadLayers {
+    idle: [Layer; 4],
+    hover: [Layer; 4],
+    pressed: [Layer; 3],
+    selected: [Layer; 4],
+}
+
+const fn pad_layers(p: SegPalette) -> PadLayers {
+    PadLayers {
+        idle: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: p.hi,
+                to: p.lo,
+            }),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
+            Layer::Inner(Shade::new(1.0, 0.0, 0.0, p.sheen)),
+            Layer::Seam { token: Token::Seam },
+        ],
+        hover: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: p.hov_hi,
+                to: p.hov_lo,
+            }),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRimHover)),
+            Layer::Inner(Shade::new(1.0, 0.0, 0.0, p.sheen)),
+            Layer::Seam { token: Token::Seam },
+        ],
+        pressed: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: p.press_hi,
+                to: p.press_lo,
+            }),
+            Layer::Inner(PAD_INSET),
+            Layer::Seam { token: Token::Seam },
+        ],
+        selected: [
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: p.press_hi,
+                to: p.press_lo,
+            }),
+            Layer::Inner(PAD_INSET),
+            Layer::Inner(Shade::new(0.0, -1.0, 0.0, p.sel_border)),
+            Layer::Seam { token: Token::Seam },
+        ],
+    }
+}
+
+const PAD_INTERLOCK: &[Layer] = &[
+    Layer::Face(Fill::Flat(Token::BezelBg)),
+    Layer::Inner(Shade::new(2.0, 3.0, 4.0, Token::ShadowInsetDark)),
+    Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+    Layer::Seam { token: Token::Seam },
+];
+
 const PAD_REFUSED: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::PressHi)),
+    Layer::Face(Fill::Flat(Token::BezelBg)),
+    Layer::Inner(Shade::new(2.0, 3.0, 4.0, Token::ShadowInsetDark)),
+    Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
     Layer::Seam { token: Token::Seam },
     Layer::Ring {
         grow: 0.0,
@@ -1005,11 +1244,11 @@ const PAD_REFUSED: &[Layer] = &[
     },
 ];
 
-const fn pad_part(ink: Token, layers: &'static [Layer]) -> Recipe {
-    let normal = StateLook {
-        border: Token::Hairline,
-        ink,
-        layers,
+const fn pad_recipe(p: SegPalette, layers: &'static PadLayers) -> Recipe {
+    let blocked = StateLook {
+        border: Token::Clear,
+        ink: Token::MutedDim,
+        layers: PAD_INTERLOCK,
     };
     let refused = StateLook {
         border: Token::Danger,
@@ -1020,17 +1259,41 @@ const fn pad_part(ink: Token, layers: &'static [Layer]) -> Recipe {
         radius: Corners::all(10.0),
         border_w: 1.0,
         seam_w: 1.0,
-        states: [normal, normal, normal, normal, normal, normal, refused],
+        states: [
+            StateLook {
+                border: Token::Hairline,
+                ink: p.ink,
+                layers: &layers.idle,
+            },
+            StateLook {
+                border: Token::RaiseRimHover,
+                ink: p.ink_hover,
+                layers: &layers.hover,
+            },
+            StateLook {
+                border: Token::Hairline,
+                ink: p.ink_hover,
+                layers: &layers.pressed,
+            },
+            StateLook {
+                border: p.sel_border,
+                ink: p.ink_selected,
+                layers: &layers.selected,
+            },
+            blocked,
+            blocked,
+            refused,
+        ],
         layout: &KEY_LAYOUT,
         press: Press::NONE,
         motion: [Transition::INSTANT; MOTIONS],
     }
 }
 
-const fn readout_part(idle: &'static [Layer], refused: &'static [Layer]) -> Recipe {
+const fn readout_recipe(ink: Token, idle: &'static [Layer], refused: &'static [Layer]) -> Recipe {
     let normal = StateLook {
         border: Token::BezelRim,
-        ink: Token::Text,
+        ink,
         layers: idle,
     };
     let ref_look = StateLook {
@@ -1049,7 +1312,120 @@ const fn readout_part(idle: &'static [Layer], refused: &'static [Layer]) -> Reci
     }
 }
 
-static TROUGH_ROW: Recipe = Recipe::flat(&[Layer::Face(Fill::Flat(Token::RowHover))], Token::Text);
+// Table parts (MT-D3 §3.11)
+const ROW_IDLE: StateLook = StateLook {
+    border: Token::Clear,
+    ink: Token::Text,
+    layers: &[Layer::Face(Fill::Flat(Token::Bg))],
+};
+
+static TROUGH_ROW: Recipe = Recipe {
+    radius: Corners::all(6.0),
+    border_w: 1.0,
+    seam_w: 0.0,
+    states: [
+        ROW_IDLE,
+        StateLook {
+            border: Token::Hairline,
+            ink: Token::TextStrong,
+            layers: &[Layer::Face(Fill::Flat(Token::RowHover))],
+        },
+        StateLook {
+            border: Token::Hairline,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Face(Fill::Flat(Token::PressLo)),
+                Layer::Inner(COMPACT_INSET),
+            ],
+        },
+        StateLook {
+            border: Token::AccentRing,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Face(Fill::Flat(Token::AccentSoft)),
+                Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
+                Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::Accent)),
+            ],
+        },
+        ROW_IDLE,
+        ROW_IDLE,
+        ROW_IDLE,
+    ],
+    layout: &Layout::NONE,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+static TROUGH_HALF_ROW: Recipe = Recipe {
+    radius: Corners::all(4.0),
+    border_w: 1.0,
+    seam_w: 0.0,
+    states: [
+        ROW_IDLE,
+        StateLook {
+            border: Token::Hairline,
+            ink: Token::TextStrong,
+            layers: &[Layer::Face(Fill::Flat(Token::RowHover))],
+        },
+        StateLook {
+            border: Token::Hairline,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Face(Fill::Flat(Token::PressHi)),
+                Layer::Inner(COMPACT_INSET),
+            ],
+        },
+        StateLook {
+            border: Token::AccentRing,
+            ink: Token::TextStrong,
+            layers: &[
+                Layer::Face(Fill::Flat(Token::AccentSoft)),
+                Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::ShadowInsetDark)),
+                Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::Hairline)),
+                Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::Accent)),
+            ],
+        },
+        ROW_IDLE,
+        ROW_IDLE,
+        ROW_IDLE,
+    ],
+    layout: &Layout::NONE,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+const STRIKE_IDLE: StateLook = StateLook {
+    border: Token::Hairline,
+    ink: Token::Text,
+    layers: &[Layer::Face(Fill::Flat(Token::Bay))],
+};
+
+static TROUGH_STRIKE_CELL: Recipe = Recipe {
+    radius: Corners::all(4.0),
+    border_w: 1.0,
+    seam_w: 0.0,
+    states: [
+        STRIKE_IDLE,
+        STRIKE_IDLE,
+        STRIKE_IDLE,
+        StateLook {
+            border: Token::AccentRing,
+            ink: Token::Accent,
+            layers: &[
+                Layer::Face(Fill::Flat(Token::AccentSoft)),
+                Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
+                Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::Accent)),
+            ],
+        },
+        STRIKE_IDLE,
+        STRIKE_IDLE,
+        STRIKE_IDLE,
+    ],
+    layout: &Layout::NONE,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
 static TROUGH_MARK_TINT: Recipe = plain_part(
     0.0,
     0.0,
@@ -1062,142 +1438,320 @@ static TROUGH_MARK_PIVOT: Recipe = plain_part(
     0.0,
     0.0,
     Token::Clear,
-    Token::Text,
-    &[Layer::Face(Fill::Flat(Token::Seam))],
+    Token::Accent,
+    &[Layer::Face(Fill::Flat(Token::Accent))],
     &MARK_LAYOUT,
 );
 static TROUGH_MARK_STALE: Recipe = plain_part(
     0.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Warning,
     &[Layer::Face(Fill::Flat(Token::Warning))],
     &MARK_LAYOUT,
 );
-static TROUGH_TABLE_HEAD: Recipe =
-    Recipe::flat(&[Layer::Face(Fill::Flat(Token::HeadShadow))], Token::Text);
-static TROUGH_MICRO_KEY: Recipe = Recipe {
-    press: TROUGH_PRESS,
-    ..plain_part(
-        7.0,
-        1.0,
-        Token::Hairline,
-        Token::TextStrong,
-        &[Layer::Face(Fill::Flat(Token::RaiseHi))],
-        &COMPACT_LAYOUT,
-    )
-};
-static TROUGH_STRIP_KEY: Recipe = plain_part(
-    8.0,
-    1.0,
-    Token::Hairline,
-    Token::TextStrong,
-    &[Layer::Face(Fill::Flat(Token::RaiseHi))],
-    &COMPACT_LAYOUT,
+
+static TROUGH_TABLE_HEAD: Recipe = Recipe::flat(
+    &[Layer::Face(Fill::Gradient {
+        angle: GradientAngle::deg(180.0),
+        from: Token::HeadShadow,
+        to: Token::Clear,
+    })],
+    Token::Text,
 );
-static TROUGH_CUSHION: Recipe = plain_part(
+
+const COMPACT_KEY_DISABLED: StateLook = StateLook {
+    border: Token::Clear,
+    ink: Token::MutedDim,
+    layers: INTERLOCK,
+};
+
+const COMPACT_KEY_STATES: [StateLook; STATES] = [
+    StateLook {
+        border: Token::Hairline,
+        ink: Token::TextStrong,
+        layers: &[
+            Layer::Outer(COMPACT_DROP),
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: Token::RaiseHi,
+                to: Token::RaiseLo,
+            }),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
+        ],
+    },
+    StateLook {
+        border: Token::RaiseRimHover,
+        ink: Token::TextStrong,
+        layers: &[
+            Layer::Outer(COMPACT_DROP),
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: Token::RaiseHoverHi,
+                to: Token::RaiseHoverLo,
+            }),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRimHover)),
+        ],
+    },
+    StateLook {
+        border: Token::Hairline,
+        ink: Token::TextStrong,
+        layers: &[
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: Token::PressHi,
+                to: Token::PressLo,
+            }),
+            Layer::Inner(COMPACT_INSET),
+        ],
+    },
+    StateLook {
+        border: Token::AccentRing,
+        ink: Token::Accent,
+        layers: &[
+            Layer::Face(Fill::Gradient {
+                angle: GradientAngle::deg(180.0),
+                from: Token::PressHi,
+                to: Token::PressLo,
+            }),
+            Layer::Inner(COMPACT_INSET),
+        ],
+    },
+    COMPACT_KEY_DISABLED,
+    COMPACT_KEY_DISABLED,
+    COMPACT_KEY_DISABLED,
+];
+
+static TROUGH_MICRO_KEY: Recipe = Recipe {
+    radius: Corners::all(7.0),
+    border_w: 1.0,
+    seam_w: 0.0,
+    states: COMPACT_KEY_STATES,
+    layout: &COMPACT_LAYOUT,
+    press: TROUGH_PRESS,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+static TROUGH_STRIP_KEY: Recipe = Recipe {
+    radius: Corners::all(8.0),
+    border_w: 1.0,
+    seam_w: 0.0,
+    states: COMPACT_KEY_STATES,
+    layout: &COMPACT_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+// Cushion bays (in-row group, standalone group, strip, exec bay)
+static TROUGH_SEG_GROUP_IN_ROW: Recipe = plain_part(
+    9.0,
+    1.0,
+    Token::BezelRim,
+    Token::Text,
+    &[
+        Layer::Face(Fill::Flat(Token::BezelBg)),
+        Layer::Inner(Shade::new(0.0, 1.5, 2.5, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+    ],
+    &Layout::NONE,
+);
+static TROUGH_SEG_GROUP: Recipe = plain_part(
     10.0,
     1.0,
     Token::BezelRim,
     Token::Text,
-    &[Layer::Face(Fill::Flat(Token::BezelBg))],
-    &Layout::NONE,
+    &[
+        Layer::Outer(Shade::new(0.0, 1.5, 2.5, Token::ShadowDrop)),
+        Layer::Face(Fill::Flat(Token::BezelBg)),
+        Layer::Inner(Shade::new(1.5, 2.0, 3.0, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+    ],
+    &CUSHION_LAYOUT,
 );
+static TROUGH_STRIP: Recipe = plain_part(
+    10.0,
+    1.0,
+    Token::BezelRim,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(0.0, 1.5, 2.5, Token::ShadowDrop)),
+        Layer::Face(Fill::Flat(Token::BezelBg)),
+        Layer::Inner(Shade::new(1.5, 2.0, 3.0, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+    ],
+    &CUSHION_LAYOUT,
+);
+static TROUGH_EXEC_BAY: Recipe = plain_part(
+    12.0,
+    1.0,
+    Token::BezelRim,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(0.0, 2.0, 3.0, Token::ShadowDrop)),
+        Layer::Face(Fill::Flat(Token::BezelBg)),
+        Layer::Inner(Shade::new(2.0, 3.0, 3.5, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+    ],
+    &CUSHION_LAYOUT,
+);
+
 static TROUGH_SEGMENT_RING: Recipe = Recipe::ring(&[Layer::Ring {
     grow: 0.0,
-    width: 1.5,
+    width: 2.0,
     token: Token::Accent,
 }]);
-static TROUGH_HINT: Recipe = plain_part(
-    5.0,
-    1.0,
-    Token::Hairline,
-    Token::Muted,
-    &[Layer::Face(Fill::Flat(Token::RaiseLo))],
-    &COMPACT_LAYOUT,
-);
 
-const SEG_N: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::RaiseHi)),
-    Layer::Seam { token: Token::Seam },
-];
-const SEG_P: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::PositiveHi)),
-    Layer::Seam { token: Token::Seam },
-];
-const SEG_X: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::NegativeHi)),
-    Layer::Seam { token: Token::Seam },
-];
-const SEG_W: &[Layer] = &[
-    Layer::Face(Fill::Flat(Token::WarningHi)),
-    Layer::Seam { token: Token::Seam },
-];
+const HINT_IDLE: StateLook = StateLook {
+    border: Token::Hairline,
+    ink: Token::Muted,
+    layers: &[
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(180.0),
+            from: Token::RaiseHi,
+            to: Token::RaiseLo,
+        }),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::Hairline)),
+    ],
+};
 
-static TROUGH_GROUP_SEG: Recipe = seg_part(9.0, Token::TextStrong, SEG_N);
-static TROUGH_GROUP_SEG_POS: Recipe = seg_part(9.0, Token::PositiveInk, SEG_P);
-static TROUGH_GROUP_SEG_NEG: Recipe = seg_part(9.0, Token::NegativeInk, SEG_X);
-static TROUGH_GROUP_SEG_WARN: Recipe = seg_part(9.0, Token::WarningInk, SEG_W);
+static TROUGH_HINT: Recipe = Recipe {
+    radius: Corners::all(5.0),
+    border_w: 1.0,
+    seam_w: 0.0,
+    states: [
+        HINT_IDLE,
+        HINT_IDLE,
+        HINT_IDLE,
+        HINT_IDLE,
+        COMPACT_KEY_DISABLED,
+        COMPACT_KEY_DISABLED,
+        COMPACT_KEY_DISABLED,
+    ],
+    layout: &HINT_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
 
-static TROUGH_STRIP_SEG: Recipe = seg_part(8.0, Token::TextStrong, SEG_N);
-static TROUGH_STRIP_SEG_POS: Recipe = seg_part(8.0, Token::PositiveInk, SEG_P);
-static TROUGH_STRIP_SEG_NEG: Recipe = seg_part(8.0, Token::NegativeInk, SEG_X);
-static TROUGH_STRIP_SEG_WARN: Recipe = seg_part(8.0, Token::WarningInk, SEG_W);
+// Positioned segments & execution pads
+static SEG_LAYERS_N: SegLayers = seg_layers(SEG_PAL_NEUTRAL);
+static SEG_LAYERS_P: SegLayers = seg_layers(SEG_PAL_POSITIVE);
+static SEG_LAYERS_X: SegLayers = seg_layers(SEG_PAL_NEGATIVE);
+static SEG_LAYERS_W: SegLayers = seg_layers(SEG_PAL_WARNING);
 
-static TROUGH_EXEC_PAD: Recipe = pad_part(Token::TextStrong, SEG_N);
-static TROUGH_EXEC_PAD_POS: Recipe = pad_part(Token::PositiveInk, SEG_P);
-static TROUGH_EXEC_PAD_NEG: Recipe = pad_part(Token::NegativeInk, SEG_X);
-static TROUGH_EXEC_PAD_WARN: Recipe = pad_part(Token::WarningInk, SEG_W);
+static TROUGH_GROUP_SEG: Recipe = seg_recipe(8.0, SEG_PAL_NEUTRAL, &SEG_LAYERS_N, &COMPACT_LAYOUT);
+static TROUGH_GROUP_SEG_POS: Recipe =
+    seg_recipe(8.0, SEG_PAL_POSITIVE, &SEG_LAYERS_P, &COMPACT_LAYOUT);
+static TROUGH_GROUP_SEG_NEG: Recipe =
+    seg_recipe(8.0, SEG_PAL_NEGATIVE, &SEG_LAYERS_X, &COMPACT_LAYOUT);
+static TROUGH_GROUP_SEG_WARN: Recipe =
+    seg_recipe(8.0, SEG_PAL_WARNING, &SEG_LAYERS_W, &COMPACT_LAYOUT);
 
+static TROUGH_STRIP_SEG: Recipe =
+    seg_recipe(8.0, SEG_PAL_NEUTRAL, &SEG_LAYERS_N, &STRIP_SEG_LAYOUT);
+static TROUGH_STRIP_SEG_POS: Recipe =
+    seg_recipe(8.0, SEG_PAL_POSITIVE, &SEG_LAYERS_P, &STRIP_SEG_LAYOUT);
+static TROUGH_STRIP_SEG_NEG: Recipe =
+    seg_recipe(8.0, SEG_PAL_NEGATIVE, &SEG_LAYERS_X, &STRIP_SEG_LAYOUT);
+static TROUGH_STRIP_SEG_WARN: Recipe =
+    seg_recipe(8.0, SEG_PAL_WARNING, &SEG_LAYERS_W, &STRIP_SEG_LAYOUT);
+
+static PAD_LAYERS_N: PadLayers = pad_layers(SEG_PAL_NEUTRAL);
+static PAD_LAYERS_P: PadLayers = pad_layers(SEG_PAL_POSITIVE);
+static PAD_LAYERS_X: PadLayers = pad_layers(SEG_PAL_NEGATIVE);
+static PAD_LAYERS_W: PadLayers = pad_layers(SEG_PAL_WARNING);
+
+static TROUGH_EXEC_PAD: Recipe = pad_recipe(SEG_PAL_NEUTRAL, &PAD_LAYERS_N);
+static TROUGH_EXEC_PAD_POS: Recipe = pad_recipe(SEG_PAL_POSITIVE, &PAD_LAYERS_P);
+static TROUGH_EXEC_PAD_NEG: Recipe = pad_recipe(SEG_PAL_NEGATIVE, &PAD_LAYERS_X);
+static TROUGH_EXEC_PAD_WARN: Recipe = pad_recipe(SEG_PAL_WARNING, &PAD_LAYERS_W);
+
+// Status chips (all five finishes toned; each toned ink differs from Neutral's TextStrong)
 static TROUGH_CHIP: Recipe = plain_part(
     7.0,
     1.0,
     Token::Hairline,
-    Token::Text,
-    &[Layer::Face(Fill::Flat(Token::RaiseHi))],
-    &COMPACT_LAYOUT,
+    Token::TextStrong,
+    &[
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(180.0),
+            from: Token::RaiseHi,
+            to: Token::RaiseLo,
+        }),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
+    ],
+    &HINT_LAYOUT,
 );
 static TROUGH_CHIP_PRIMARY: Recipe = plain_part(
     7.0,
     1.0,
-    Token::AccentRing,
-    Token::Accent,
-    &[Layer::Face(Fill::Flat(Token::AccentSoft))],
-    &COMPACT_LAYOUT,
+    Token::PrimaryRim,
+    Token::AccentInk,
+    &[
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(180.0),
+            from: Token::AccentHi,
+            to: Token::AccentLo,
+        }),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::PrimaryRim)),
+    ],
+    &HINT_LAYOUT,
 );
 static TROUGH_CHIP_POS: Recipe = plain_part(
     7.0,
     1.0,
-    Token::PositiveSheen,
+    Token::Hairline,
     Token::PositiveInk,
-    &[Layer::Face(Fill::Flat(Token::PositiveHi))],
-    &COMPACT_LAYOUT,
+    &[
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(180.0),
+            from: Token::PositiveHi,
+            to: Token::PositiveLo,
+        }),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::PositiveSheen)),
+    ],
+    &HINT_LAYOUT,
 );
 static TROUGH_CHIP_NEG: Recipe = plain_part(
     7.0,
     1.0,
-    Token::NegativeSheen,
+    Token::Hairline,
     Token::NegativeInk,
-    &[Layer::Face(Fill::Flat(Token::NegativeHi))],
-    &COMPACT_LAYOUT,
+    &[
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(180.0),
+            from: Token::NegativeHi,
+            to: Token::NegativeLo,
+        }),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::NegativeSheen)),
+    ],
+    &HINT_LAYOUT,
 );
 static TROUGH_CHIP_WARN: Recipe = plain_part(
     7.0,
     1.0,
-    Token::WarningSheen,
+    Token::Hairline,
     Token::WarningInk,
-    &[Layer::Face(Fill::Flat(Token::WarningHi))],
-    &COMPACT_LAYOUT,
+    &[
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(180.0),
+            from: Token::WarningHi,
+            to: Token::WarningLo,
+        }),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::WarningSheen)),
+    ],
+    &HINT_LAYOUT,
 );
 
+// Status LEDs (all five finishes toned; pip + glow)
 static TROUGH_LED: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Muted,
     &[
-        Layer::Outer(Shade::new(0.0, 0.0, 3.0, Token::ShadowLift)),
         Layer::Face(Fill::Flat(Token::Muted)),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
     ],
     &LED_LAYOUT,
 );
@@ -1205,9 +1759,9 @@ static TROUGH_LED_PRIMARY: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Accent,
     &[
-        Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::AccentGlow)),
+        Layer::Outer(Shade::new(0.0, 0.0, 3.0, Token::AccentGlow)),
         Layer::Face(Fill::Flat(Token::Accent)),
     ],
     &LED_LAYOUT,
@@ -1216,9 +1770,9 @@ static TROUGH_LED_POS: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Success,
     &[
-        Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::SuccessGlow)),
+        Layer::Outer(Shade::new(0.0, 0.0, 3.0, Token::SuccessGlow)),
         Layer::Face(Fill::Flat(Token::Success)),
     ],
     &LED_LAYOUT,
@@ -1227,9 +1781,9 @@ static TROUGH_LED_NEG: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Danger,
     &[
-        Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::DangerGlow)),
+        Layer::Outer(Shade::new(0.0, 0.0, 3.0, Token::DangerGlow)),
         Layer::Face(Fill::Flat(Token::Danger)),
     ],
     &LED_LAYOUT,
@@ -1238,22 +1792,26 @@ static TROUGH_LED_WARN: Recipe = plain_part(
     4.0,
     0.0,
     Token::Clear,
-    Token::Text,
+    Token::Warning,
     &[
-        Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::WarningGlow)),
+        Layer::Outer(Shade::new(0.0, 0.0, 3.0, Token::WarningGlow)),
         Layer::Face(Fill::Flat(Token::Warning)),
     ],
     &LED_LAYOUT,
 );
 
-static TROUGH_READOUT: Recipe = readout_part(
+// Outcome / risk readout wells (refusable; Positive/Negative tone the 3 pt side edge)
+static TROUGH_READOUT: Recipe = readout_recipe(
+    Token::Text,
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::Hairline)),
+        Layer::Inner(Shade::new(2.0, 3.0, 3.5, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
     ],
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::Hairline)),
+        Layer::Inner(Shade::new(2.0, 3.0, 3.5, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
         Layer::Ring {
             grow: 0.0,
             width: 2.0,
@@ -1261,14 +1819,19 @@ static TROUGH_READOUT: Recipe = readout_part(
         },
     ],
 );
-static TROUGH_READOUT_POS: Recipe = readout_part(
+static TROUGH_READOUT_POS: Recipe = readout_recipe(
+    Token::PositiveInk,
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::PositiveInk)),
+        Layer::Inner(Shade::new(2.0, 3.0, 3.5, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+        Layer::Inner(Shade::new(3.0, 0.0, 0.0, Token::PositiveInk)),
     ],
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::PositiveInk)),
+        Layer::Inner(Shade::new(2.0, 3.0, 3.5, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+        Layer::Inner(Shade::new(3.0, 0.0, 0.0, Token::PositiveInk)),
         Layer::Ring {
             grow: 0.0,
             width: 2.0,
@@ -1276,14 +1839,19 @@ static TROUGH_READOUT_POS: Recipe = readout_part(
         },
     ],
 );
-static TROUGH_READOUT_NEG: Recipe = readout_part(
+static TROUGH_READOUT_NEG: Recipe = readout_recipe(
+    Token::NegativeInk,
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::NegativeInk)),
+        Layer::Inner(Shade::new(2.0, 3.0, 3.5, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+        Layer::Inner(Shade::new(3.0, 0.0, 0.0, Token::NegativeInk)),
     ],
     &[
         Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::NegativeInk)),
+        Layer::Inner(Shade::new(2.0, 3.0, 3.5, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+        Layer::Inner(Shade::new(3.0, 0.0, 0.0, Token::NegativeInk)),
         Layer::Ring {
             grow: 0.0,
             width: 2.0,
@@ -1321,8 +1889,8 @@ pub static TROUGH: Feel = Feel::new(
         [&TROUGH_RAISED; FINISHES],
         [&TROUGH_FLOAT; FINISHES],
         [&TROUGH_ROW; FINISHES],
-        [&TROUGH_ROW; FINISHES],
-        [&TROUGH_ROW; FINISHES],
+        [&TROUGH_HALF_ROW; FINISHES],
+        [&TROUGH_STRIKE_CELL; FINISHES],
         [
             &TROUGH_MARK_TINT,
             &TROUGH_MARK_PIVOT,
@@ -1332,8 +1900,8 @@ pub static TROUGH: Feel = Feel::new(
         ],
         [&TROUGH_TABLE_HEAD; FINISHES],
         [&TROUGH_MICRO_KEY; FINISHES],
-        [&TROUGH_CUSHION; FINISHES],
-        [&TROUGH_CUSHION; FINISHES],
+        [&TROUGH_SEG_GROUP_IN_ROW; FINISHES],
+        [&TROUGH_SEG_GROUP; FINISHES],
         [
             &TROUGH_GROUP_SEG,
             &TROUGH_GROUP_SEG,
@@ -1343,7 +1911,7 @@ pub static TROUGH: Feel = Feel::new(
         ],
         [&TROUGH_SEGMENT_RING; FINISHES],
         [&TROUGH_HINT; FINISHES],
-        [&TROUGH_CUSHION; FINISHES],
+        [&TROUGH_STRIP; FINISHES],
         [
             &TROUGH_STRIP_SEG,
             &TROUGH_STRIP_SEG,
@@ -1352,7 +1920,7 @@ pub static TROUGH: Feel = Feel::new(
             &TROUGH_STRIP_SEG_WARN,
         ],
         [&TROUGH_STRIP_KEY; FINISHES],
-        [&TROUGH_CUSHION; FINISHES],
+        [&TROUGH_EXEC_BAY; FINISHES],
         [
             &TROUGH_EXEC_PAD,
             &TROUGH_EXEC_PAD,
