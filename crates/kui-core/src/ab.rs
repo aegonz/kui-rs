@@ -3263,12 +3263,14 @@ enum LoopDriven {
     Loop(NodeId),
 }
 
-/// `core/loop_scroll_outside`'s, `core/loop_move_outside`'s and
-/// `core/loop_toggle`'s window and frame (F-631).
+/// `core/loop_scroll_outside`'s, `core/loop_move_outside`'s,
+/// `core/loop_toggle`'s and `core/loop_move_all`'s window and frame
+/// (F-631).
 ///
 /// A window of the default config at the owner's panel's size and scale,
 /// with [`LOOP_NODES`] looping animations registered on tiles two groups
-/// below the root, all in view and drawn in the first (FULL) frame, whose
+/// below the root (below the moved node for the move-all row), all in view
+/// and drawn in the first (FULL) frame, whose
 /// frames are sampled a refresh apart. A loop's next step is past every
 /// measured frame, so a warm frame runs no loop's Props.
 pub struct LoopOutsideLoad {

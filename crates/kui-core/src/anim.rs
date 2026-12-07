@@ -3790,6 +3790,16 @@ impl LoopIndex {
         }
     }
 
+    /// A count written for a node its mount did not size: a broken
+    /// invariant (debug builds stop here). Release builds grow, so the
+    /// counts stay exact rather than dropping the write.
+    #[cold]
+    #[inline(never)]
+    fn grow_missed(&mut self, node: NodeId) {
+        debug_assert!(false, "{node:?} was mounted past the loop counts");
+        self.grow_to(node.index() as usize + 1);
+    }
+
     #[inline]
     pub(crate) const fn clear_dirty(&mut self) {
         self.dirty_len = 0;
@@ -3815,13 +3825,10 @@ impl LoopIndex {
 
     pub(crate) fn add_below(&mut self, node: NodeId, by: i64) {
         let idx = node.index() as usize;
-        debug_assert!(
-            idx < self.below.len(),
-            "{node:?} was mounted past the counts"
-        );
-        let Some(below) = self.below.get_mut(idx) else {
-            return;
-        };
+        if idx >= self.below.len() {
+            self.grow_missed(node);
+        }
+        let below = &mut self.below[idx];
         let next = i64::from(*below) + by;
         debug_assert!(next >= 0, "{node:?} holds fewer loops than it loses");
         *below = u32::try_from(next).unwrap_or(0);
@@ -3829,10 +3836,10 @@ impl LoopIndex {
 
     fn add_own_anim(&mut self, node: NodeId, by: i64) {
         let idx = node.index() as usize;
-        debug_assert!(idx < self.own.len(), "{node:?} was mounted past the counts");
-        let Some(&packed) = self.own.get(idx) else {
-            return;
-        };
+        if idx >= self.own.len() {
+            self.grow_missed(node);
+        }
+        let packed = self.own[idx];
         let next = i64::from(packed & OWN_ANIM_MASK) + by;
         debug_assert!(
             (0..=i64::from(OWN_ANIM_MASK)).contains(&next),
@@ -3844,10 +3851,10 @@ impl LoopIndex {
 
     fn add_own_band(&mut self, node: NodeId, by: i64) {
         let idx = node.index() as usize;
-        debug_assert!(idx < self.own.len(), "{node:?} was mounted past the counts");
-        let Some(&packed) = self.own.get(idx) else {
-            return;
-        };
+        if idx >= self.own.len() {
+            self.grow_missed(node);
+        }
+        let packed = self.own[idx];
         let next = i64::from(packed >> OWN_BAND_SHIFT) + by;
         debug_assert!(
             (0..=i64::from(u32::MAX >> OWN_BAND_SHIFT)).contains(&next),
