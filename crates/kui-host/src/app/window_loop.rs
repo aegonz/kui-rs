@@ -163,16 +163,22 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     }
 
     /// The loop left its refresh grid (a new display, rate or kind under the
-    /// pacer, a switch to a display that reports no refresh period, or an
-    /// unpaced rate change): until the next build no grid is known, and a
-    /// core parked on a timed wake answers its next [`Self::next_wake`] as
-    /// `lead` before the wake, rounded to no grid. On a paced display `lead`
-    /// is the pacer's first frame lead (the first frame samples the wake
-    /// itself, F-629); on the scheduler's slots `lead` is
-    /// [`FrameScheduler::first_lead`] (the firing slot targets `[at, at + T)`
-    /// in one build, F-635). Called at the open (the opening display) and
-    /// once a change, before that wake check, off the frame path. By default
-    /// the core keeps nothing.
+    /// pacer, a switch from the pacer to a display that reports no refresh
+    /// period, or, off the pacer, the scheduler's slots moving: a rate
+    /// change, or a tick off the grid they extrapolated): until the next
+    /// build no grid is known, and a core parked on a timed wake answers its
+    /// next [`Self::next_wake`] as `lead` before the wake, rounded to no
+    /// grid. On a paced display `lead` is the pacer's first frame lead (the
+    /// first frame samples the wake itself, F-629). On the scheduler's slots
+    /// `lead` is [`FrameScheduler::first_lead`] (F-635): the firing frame's
+    /// target is never before the wake `at`, and under `T + δ` after it for
+    /// a timer that fires `δ` late, in one build. That frame starts only
+    /// [`FrameScheduler::first_lead`] before `at`, so it can present a
+    /// refresh after its target (sampled for it) when its work needs more
+    /// than the target less that start; the scheduler's slot grid, not this
+    /// reset, can start it at L(k) (F-446). Called at the open (the opening
+    /// display) and once a change, before that wake check, off the frame
+    /// path. By default the core keeps nothing.
     fn grid_reset(&mut self, lead: Duration) {
         let _ = lead;
     }
@@ -958,11 +964,13 @@ where
     /// and the scheduler's period, the link's, and the presented depth and
     /// reserve follow it too. The core is told the lead of the first frame
     /// there ([`UiCore::grid_reset`]), once a change: the pacer's first lead
-    /// when `display` reports a period (F-629), else
-    /// [`FrameScheduler::first_lead`] for the scheduler's slots (F-635). The
-    /// same display at a period within the scheduler's T/1024 hold (the
-    /// link's interval against the screen's) is the same rate: nothing
-    /// changes.
+    /// when `display` reports a period (F-629), else, leaving the pacer,
+    /// [`FrameScheduler::first_lead`] for the scheduler's slots (F-635). From
+    /// one display with no period to another the slots have not moved yet,
+    /// so the core keeps its grid and lead until a tick moves them
+    /// ([`Self::grid_changed`], F-650). The same display at a period within
+    /// the scheduler's T/1024 hold (the link's interval against the
+    /// screen's) is the same rate: nothing changes.
     fn follow(&mut self, display: PaceDisplay) {
         if self.pacer.display().is_some_and(|now| {
             now.id == display.id
@@ -971,6 +979,7 @@ where
         }) {
             return;
         }
+        let was_paced = self.paced();
         let steady = self.pacer.follow(display);
         let drawables = self
             .rest
@@ -987,15 +996,33 @@ where
             if let Some(lead) = self.pacer.first_lead_ns(work) {
                 self.core.grid_reset(Duration::from_nanos(lead));
             }
-        } else {
-            // The display reports no refresh period, so the loop steps on
-            // the scheduler's slots: drop the old grid and aim a parked wake
-            // `FrameScheduler::first_lead` before its time, so this
-            // iteration's wake check re-arms it for a single firing build
-            // targeting `[at, at + T)` (F-635).
+            // Under the pacer the scheduler's slots time no frame: the
+            // reading's move of them is read and dropped here.
+            self.grid_changed();
+        } else if was_paced {
+            // The display reports no refresh period, so the loop leaves the
+            // pacer for the scheduler's slots: drop the pacer's grid and aim
+            // a parked wake `FrameScheduler::first_lead` before its time, so
+            // this iteration's wake check re-arms it for a single firing
+            // build targeting `[at, at + T)` (F-635).
             self.core.grid_reset(FrameScheduler::first_lead());
         }
         self.presented.restart();
+    }
+
+    /// The scheduler moved its slot grid ([`FrameScheduler::take_grid_moved`]:
+    /// a tick off the grid it extrapolated, or a rate reading): on its slots
+    /// the core's grid, kept from its last build, is stale, so it is dropped
+    /// as at a switch to a display with no period, and a parked wake is
+    /// re-armed by this iteration's wake check (F-650). Read after every
+    /// event that can move the slots, so the flag never outlives the
+    /// iteration it was set in. Under the pacer, which times every frame on
+    /// its own grid, the flag is dropped.
+    #[inline]
+    fn grid_changed(&mut self) {
+        if self.scheduler.take_grid_moved() && !self.paced() {
+            self.core.grid_reset(FrameScheduler::first_lead());
+        }
     }
 
     /// Drain a bounded, coalesced batch of window events. `false` when every
@@ -1096,21 +1123,25 @@ where
                 match self.pacer.display() {
                     // Another refresh rate is another display, or a mode
                     // change on this one: the pacer's grid belongs to the
-                    // old one (`follow` holds a rate within T/1024).
+                    // old one (`follow` holds a rate within T/1024). A zero
+                    // interval means the display reports no period: the
+                    // loop leaves the pacer for the scheduler's slots, as on
+                    // a display with none, rather than keep pacing the last
+                    // period's grid, whose stale vsyncs a paced present
+                    // would miss (ruling, F-650 R5, 2026-12-07).
                     Some(display) => self.follow(PaceDisplay {
                         period_ns,
                         ..display
                     }),
                     // So do the depth and the reserve learned so far. When
-                    // the scheduler adopts a new period, drop the core's old
-                    // grid so a parked wake re-arms on the new slots (F-635).
+                    // the scheduler's slots move with the reading, the
+                    // core's old grid is dropped, so a parked wake re-arms
+                    // on the new slots (F-635); while the link ticks the
+                    // reading waits for the tick that carries it (F-650).
                     None => {
-                        let before = self.scheduler.config().period;
                         self.scheduler.observe(SchedulerEvent::Period(*interval));
                         self.link.set_period(*interval);
-                        if self.scheduler.config().period != before {
-                            self.core.grid_reset(FrameScheduler::first_lead());
-                        }
+                        self.grid_changed();
                         self.presented.restart();
                     }
                 }
@@ -1227,6 +1258,7 @@ where
             && let Some(tick) = self.wake.take_link()
         {
             self.scheduler.observe(SchedulerEvent::Link(tick));
+            self.grid_changed();
         }
         let lanes = reasons.lanes();
         if !lanes.is_empty() {
@@ -3469,7 +3501,8 @@ mod tests {
     /// to a display with no period, a zero frame interval, or an unpaced rate
     /// change. The same display or rate within T/1024 tells it nothing, nor
     /// does a new maximum drawable size alone, a duplicate period-less
-    /// display, or frames.
+    /// display, another period-less display (F-650 R3: the slots have not
+    /// moved), or frames.
     #[test]
     fn a_new_display_or_rate_tells_the_core_the_first_frames_lead_once() {
         // The lead of a frame the pacer would start now, on a copy.
@@ -3546,6 +3579,17 @@ mod tests {
             (4, Some(FrameScheduler::first_lead())),
             "duplicate period-less display tells nothing"
         );
+        let other = PaceDisplay {
+            id: 9,
+            period_ns: 0,
+            kind: RefreshKind::Adaptive,
+        };
+        send(&mut rig, display(other));
+        assert_eq!(
+            told(&rig),
+            (4, Some(FrameScheduler::first_lead())),
+            "another period-less display tells nothing (F-650 R3)"
+        );
         let adaptive = PaceDisplay {
             kind: RefreshKind::Adaptive,
             ..DELL
@@ -3579,6 +3623,82 @@ mod tests {
             (1, Some(FrameScheduler::first_lead())),
             "unpaced rate within T/1024 tells nothing"
         );
+    }
+
+    /// F-650 R1: off the pacer, a tick that moves the scheduler's slots (to
+    /// another phase, or another period) tells the core the slots' first
+    /// lead, once a move; ticks on the grid tell it nothing, as do ticks
+    /// within the jitter tolerance or at a spacing within T/1024. Under the
+    /// pacer the same ticks tell it nothing: the pacer's own grid times its
+    /// frames. Every tick is delivered as a running link delivers it.
+    #[test]
+    fn a_tick_that_moves_the_slots_tells_an_unpaced_core_once() {
+        let told = |rig: &Rig| rig.window_loop.core().grid_resets();
+        let tick = |rig: &mut Rig, at: Instant, period: Duration| {
+            rig.clock.set(at.max(rig.clock.now()));
+            rig.wake.set_link_quiet(false);
+            rig.wake.tick(LinkTick {
+                timestamp: at,
+                target: at + period,
+                period,
+                native_period: period,
+            });
+            rig.settle();
+        };
+        let us = Duration::from_micros;
+        let lg = Duration::from_nanos(LG.period_ns);
+        for paced in [false, true] {
+            let mut rig = if paced {
+                Rig::paced(LG)
+            } else {
+                Rig::new(false)
+            };
+            rig.settle();
+            let base = told(&rig);
+            let moved = u64::from(!paced);
+            let v = rig.clock.now() + PERIOD;
+            tick(&mut rig, v, PERIOD);
+            let after_first = told(&rig);
+            if !paced {
+                // The first frame's anchor is the open's clock reading, a
+                // period before `v`.
+                assert_eq!(after_first, base, "a tick on the first frame's grid");
+            }
+            tick(&mut rig, v + PERIOD, PERIOD);
+            tick(&mut rig, v + PERIOD * 2 + us(200), PERIOD);
+            tick(&mut rig, v + PERIOD * 3 + us(200), PERIOD + PERIOD / 2048);
+            assert_eq!(
+                told(&rig),
+                after_first,
+                "paced {paced}: on the grid, jitter and spacing within their tolerances"
+            );
+            let w = v + PERIOD * 4 + us(200) + Duration::from_millis(3);
+            tick(&mut rig, w, PERIOD);
+            assert_eq!(
+                told(&rig),
+                after_first + moved,
+                "paced {paced}: another phase"
+            );
+            tick(&mut rig, w + lg, lg);
+            assert_eq!(
+                told(&rig),
+                after_first + 2 * moved,
+                "paced {paced}: another period"
+            );
+            tick(&mut rig, w + lg * 2, lg);
+            assert_eq!(
+                told(&rig),
+                after_first + 2 * moved,
+                "paced {paced}: the new grid"
+            );
+            if !paced {
+                assert_eq!(
+                    rig.window_loop.core().last_grid_lead(),
+                    Some(FrameScheduler::first_lead()),
+                    "the slots' first lead"
+                );
+            }
+        }
     }
 
     /// The slot path's learned reserve reaches the scheduler only while it

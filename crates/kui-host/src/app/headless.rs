@@ -480,11 +480,61 @@ where
         origin
     }
 
+    /// The window moves to `display`, whose vsyncs run every `period` from
+    /// `phase` after the clock's reading on, whatever `display` reports: a
+    /// display that reports no period (`period_ns == 0`) hides from the loop
+    /// a grid that may differ from the old one in period and phase, and the
+    /// loop learns it only from the ticks of its restarted link (F-650 R1).
+    /// The window gets [`WindowEvent::DisplayChanged`]; the ticks, the
+    /// vsyncs and the readings move to the new grid as in
+    /// [`Self::change_period`]. Returns the new grid's first vsync. Out of
+    /// the refresh path.
+    ///
+    /// # Panics
+    ///
+    /// When `phase` is zero or over `period`, or as [`Self::send`].
+    pub fn change_display_on_grid(
+        &mut self,
+        display: PaceDisplay,
+        max_drawable_px: Option<(u32, u32)>,
+        period: Duration,
+        phase: Duration,
+    ) -> Instant {
+        assert!(
+            !phase.is_zero() && phase <= period,
+            "the new grid's first vsync is after the clock, within a period"
+        );
+        let origin = self.clock.now() + phase;
+        // The grid counts from its last vsync at or before the clock, as
+        // the clock's own vsync does.
+        self.vsync = origin - period;
+        self.move_grid_to(self.vsync, period);
+        self.send(WindowEvent::DisplayChanged {
+            display,
+            max_drawable_px,
+        });
+        origin
+    }
+
+    /// The glass time of the newest drawable, under a glass depth
+    /// ([`Self::with_glass_depth`]; depth 0 reads each at the first vsync
+    /// after its present call): when it reached the display, as its reading
+    /// will say. `None` before the first present under one.
+    pub const fn last_glass(&self) -> Option<Instant> {
+        self.window_loop.presenter().last_glass
+    }
+
     /// Move the vsync grid to `period` from the last vsync (see
     /// [`Self::change_period`]). Returns that vsync.
     fn move_grid(&mut self, period: Duration) -> Instant {
-        self.period = period;
         let origin = self.vsync;
+        self.move_grid_to(origin, period);
+        origin
+    }
+
+    /// Move the vsync grid to `period` from `origin`.
+    fn move_grid_to(&mut self, origin: Instant, period: Duration) {
+        self.period = period;
         let surface = self.window_loop.presenter_mut();
         surface.origin = origin;
         surface.period = period;
@@ -494,7 +544,6 @@ where
             let refreshes = nanos(last.saturating_duration_since(origin)) / step;
             surface.last_glass = Some(origin + Duration::from_nanos(refreshes * step));
         }
-        origin
     }
 
     /// Deliver the link's tick for the current vsync, iterate until the

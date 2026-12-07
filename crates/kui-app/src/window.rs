@@ -14,7 +14,7 @@ use kui_core::visits::Visits;
 #[cfg(feature = "metrics")]
 use kui_frame::PaceStart;
 use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome, timing_epoch};
-use kui_frame::{ControlFlow, SlotOutcome, SystemClock};
+use kui_frame::{ControlFlow, FrameScheduler, SlotOutcome, SystemClock};
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::ime_slot::ImeSlotTx;
 use kui_host::app::wake::{WakeReason, WakeSlot};
@@ -1890,14 +1890,21 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     }
 
     /// The loop left its refresh grid (a new display, rate or kind under the
-    /// pacer, a switch to a display with no refresh period, or an unpaced
-    /// rate change): until the next build no grid is known, and a timed wake
-    /// is aimed at its own time less `lead` (the pacer's first lead on a
-    /// paced display, F-629; [`kui_frame::FrameScheduler::first_lead`] on
-    /// the scheduler's slots, F-635), so a wake parked across the change
-    /// fires in one build without an early clean build or more than a slot
-    /// of lateness (MT-D4 §4). The deadline is re-armed by the wake check
-    /// that follows; with no wake, none is.
+    /// pacer, a switch from the pacer to a display with no refresh period,
+    /// or the scheduler's slots moving under an unpaced window): until the
+    /// next build no grid is known, and a timed wake is aimed at its own
+    /// time less `lead` (the pacer's first lead on a paced display, F-629;
+    /// [`kui_frame::FrameScheduler::first_lead`] on the scheduler's slots,
+    /// F-635, F-650), so a wake parked across the change fires in one build
+    /// without an early clean build (MT-D4 §4). On a paced display it samples
+    /// the wake itself. On the slots it targets the first refresh at or after
+    /// the wake, under one slot plus the timer's lateness after it, but it
+    /// starts only `first_lead` before the wake, so a frame whose work needs
+    /// more than that refresh less its start presents a refresh later (F-446
+    /// moves that start onto the slots' L(k)); its build then stores the
+    /// slot's planned lead, so later wakes start at L(k).
+    /// The deadline is re-armed by the wake check that follows; with no
+    /// wake, none is.
     fn grid_reset(&mut self, lead: Duration) {
         self.lead = lead;
         self.period = Duration::ZERO;
@@ -1986,12 +1993,21 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         let target = frame.produce.info.target.max(self.target);
         self.target = target;
         // The scheduler's own lead, not the held target's: a target held
-        // past a lower one does not stretch it.
-        self.lead = frame
-            .produce
-            .info
-            .target
-            .saturating_duration_since(self.now);
+        // past a lower one does not stretch it. On the scheduler's slots it
+        // is at least the slot's planned lead, its target less L(k) (the
+        // estimate and m), and at least `first_lead`: a frame started late in
+        // its slot (a timed wake's first fire after a grid reset, a key
+        // press) would hand its short lead to every later timed wake, each
+        // then starting too late to make its refresh (F-650 R2). It stays
+        // within the slot, so a later wake still labels the slot of its own
+        // refresh. A paced frame keeps its own: the pacer planned it.
+        let planned = frame.produce.info.target;
+        self.lead = match frame.pace {
+            Some(_) => planned.saturating_duration_since(self.now),
+            None => planned
+                .saturating_duration_since(self.now.min(frame.produce.latch.at))
+                .max(FrameScheduler::first_lead()),
+        };
         self.period = frame.produce.info.period;
         // `stamp_ns`'s count, from the epoch read at open: a paced target is
         // the pacer's own stamp back.
