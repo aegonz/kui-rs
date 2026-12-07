@@ -71,9 +71,11 @@ impl States {
     pub const DISABLED: Self = Self::of(State::Disabled);
     /// Blocked state.
     pub const BLOCKED: Self = Self::of(State::Blocked);
+    /// Refused state.
+    pub const REFUSED: Self = Self::of(State::Refused);
     /// Visible keyboard focus ring active on the control.
     pub const FOCUS: Self = Self(1u8 << (STATES as u8));
-    /// All six visual [`State`] variants.
+    /// All seven visual [`State`] variants.
     pub const ALL: Self = Self((1u8 << STATES) - 1);
 
     /// Singleton set containing `state`.
@@ -1017,7 +1019,19 @@ pub(crate) fn play_recipe(
 
 #[cfg(test)]
 mod tests {
-    use super::SPARK_MAX_LEN_SCALE;
+    use super::{SPARK_MAX_LEN_SCALE, States};
+    use crate::feel::State;
+
+    #[test]
+    fn states_bitset_holds_seven_states_and_focus_bit() {
+        assert_eq!(States::ALL.bits(), 0x7F);
+        assert_eq!(States::FOCUS.bits(), 0x80);
+        assert_eq!(States::REFUSED.bits(), 1u8 << 6);
+        assert!(States::ALL.contains(State::Refused));
+        assert!(States::REFUSED.matches(State::Refused, false));
+        assert!(!States::ALL.contains_focus());
+        assert!(States::FOCUS.contains_focus());
+    }
 
     /// The reach bound's spark length cap is the emitter shader's
     /// (fix-check N3): the shader's text declares the same value.

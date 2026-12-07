@@ -230,6 +230,16 @@ impl QuadRadii {
         let (br, bl) = f16::unpack2(self.0[1]);
         [tl, tr, br, bl]
     }
+
+    /// Keep the corners whose flag is `true` and zero the rest without
+    /// repacking (two bitwise ANDs).
+    #[must_use]
+    #[allow(clippy::fn_params_excessive_bools)]
+    pub const fn keep(self, tl: bool, tr: bool, br: bool, bl: bool) -> Self {
+        let m0 = (if tl { 0x0000_FFFF } else { 0 }) | (if tr { 0xFFFF_0000 } else { 0 });
+        let m1 = (if br { 0x0000_FFFF } else { 0 }) | (if bl { 0xFFFF_0000 } else { 0 });
+        Self([self.0[0] & m0, self.0[1] & m1])
+    }
 }
 
 impl From<CornerRadii> for QuadRadii {
@@ -302,6 +312,13 @@ impl ShadowShape {
         // Our offset negated is its offset, and the blur is the same.
         let negated = self.mirror_bits;
         negated == other.offset_bits && self.aux == other.aux
+    }
+
+    /// Whether `other` has the same geometry as this shadow, to the record's
+    /// packed bits (offset, sigma and spread).
+    #[must_use]
+    pub const fn same(&self, other: &Self) -> bool {
+        self.offset_bits == other.offset_bits && self.aux == other.aux
     }
 }
 
@@ -1023,5 +1040,66 @@ mod tests {
         let plain = QuadRec::new([0.0; 4], Paint::slot(1), RowIndex::ZERO);
         assert!(!plain.is_gradient());
         assert_eq!(plain.gradient_end_paint(), None);
+    }
+
+    #[test]
+    fn quad_radii_keep_matches_zeroed_corners_for_every_mask() {
+        for corners in [
+            CornerRadii {
+                top_left: 12.0,
+                top_right: 12.0,
+                bottom_right: 12.0,
+                bottom_left: 12.0,
+            },
+            CornerRadii {
+                top_left: 2.5,
+                top_right: 5.25,
+                bottom_right: 8.75,
+                bottom_left: 13.0,
+            },
+            CornerRadii {
+                top_left: 0.0,
+                top_right: 13.0,
+                bottom_right: 0.5,
+                bottom_left: 0.0,
+            },
+        ] {
+            let packed = QuadRadii::from_corners(corners);
+            for mask in 0u8..16 {
+                let (tl, tr, br, bl) = (
+                    (mask & 1) != 0,
+                    (mask & 2) != 0,
+                    (mask & 4) != 0,
+                    (mask & 8) != 0,
+                );
+                let zeroed = CornerRadii {
+                    top_left: if tl { corners.top_left } else { 0.0 },
+                    top_right: if tr { corners.top_right } else { 0.0 },
+                    bottom_right: if br { corners.bottom_right } else { 0.0 },
+                    bottom_left: if bl { corners.bottom_left } else { 0.0 },
+                };
+                assert_eq!(
+                    packed.keep(tl, tr, br, bl),
+                    QuadRadii::from_corners(zeroed),
+                    "corners={corners:?} mask={mask:#06b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_shape_same_compares_packed_geometry() {
+        let a = ShadowShape::new([2.0, -3.5], 4.0, -1.0);
+        let b = ShadowShape::new([2.0, -3.5], 4.0, -1.0);
+        let neg_zero = ShadowShape::new([-0.0, 0.0], -1.0, -0.0);
+        let pos_zero = ShadowShape::new([0.0, 0.0], 0.0, 0.0);
+        let diff_off = ShadowShape::new([-2.0, -3.5], 4.0, -1.0);
+        let diff_sigma = ShadowShape::new([2.0, -3.5], 4.5, -1.0);
+        let diff_spread = ShadowShape::new([2.0, -3.5], 4.0, 0.0);
+        assert!(a.same(&b));
+        assert!(neg_zero.same(&pos_zero));
+        assert!(!a.same(&diff_off));
+        assert!(!a.same(&diff_sigma));
+        assert!(!a.same(&diff_spread));
     }
 }

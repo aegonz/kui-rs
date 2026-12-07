@@ -799,7 +799,7 @@ pub(crate) fn react_with(
         let recipe = spec
             .pinned
             .or_else(|| feel.map(|f| f.recipe(target.part, target.finish)));
-        let ring = feel.map(|f| f.recipe(Part::FocusRing, target.finish));
+        let ring = feel.and_then(|f| target.part.ring().map(|r| f.recipe(r, target.finish)));
         (feel, recipe, ring)
     };
 
@@ -1214,7 +1214,7 @@ impl TransitionCx<'_, '_> {
         self.dirty_paint = true;
     }
 
-    /// Start or retarget `Part::FocusRing`'s focus-in fade on `CH_FADE`.
+    /// Start or retarget the part's focus-ring focus-in fade on `CH_FADE`.
     fn apply_focus_ring(&mut self, motion: &mut ChassisMotion, ring: &Recipe) {
         let tr = pick_ring_transition(ring);
         if self.motion_allowed && tr.ms > 0 && matches!(tr.sweep, Sweep::Fade(mask) if mask != 0) {
@@ -1285,5 +1285,373 @@ const fn pick_ring_transition(ring: &Recipe) -> Transition {
         sel
     } else {
         ring.motion[Motion::Hover as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    use kui_core::input::{
+        Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text,
+    };
+    use kui_core::layout::Size;
+    use kui_core::node::{MountSpec, NodeFlags, NodeKind};
+    use kui_core::phase::{Body, Config, MeasureCx, Phases, Rd, lane};
+    use kui_records::{FrameDelta, QuadRec, QuadVariant};
+
+    use crate::feel::{Curve, MOTIONS, PartDraw, paint_part, paint_part_styled};
+    use crate::look::{Theme, WidgetInput, WidgetProps};
+    use crate::probe;
+    use crate::{Component, Ui, Widget};
+
+    const RING_FADE: [Transition; MOTIONS] = [
+        Transition::INSTANT,
+        Transition::INSTANT,
+        Transition::INSTANT,
+        Transition::INSTANT,
+        Transition {
+            ms: 110,
+            curve: Curve::Ease,
+            sweep: Sweep::Fade(0b001),
+        },
+    ];
+    const KEY_SCALE_RELEASE: [Transition; MOTIONS] = [
+        Transition::INSTANT,
+        Transition {
+            ms: 110,
+            curve: Curve::EaseOut,
+            sweep: Sweep::Scale,
+        },
+        Transition::INSTANT,
+        Transition::INSTANT,
+        Transition::INSTANT,
+    ];
+
+    static FADE_FOCUS_RING: Recipe = Recipe {
+        motion: RING_FADE,
+        ..*probe::FEEL.recipe(Part::FocusRing, Finish::Neutral)
+    };
+    static ANIM_KEY: Recipe = Recipe {
+        press: Press {
+            scale: 0.982,
+            dy: 0.0,
+        },
+        motion: KEY_SCALE_RELEASE,
+        ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    };
+    static RUBBER_MICRO: Recipe = Recipe {
+        press: Press {
+            scale: 0.982,
+            dy: 0.0,
+        },
+        motion: [Transition::INSTANT; MOTIONS],
+        ..*probe::FEEL.recipe(Part::MicroKey, Finish::Neutral)
+    };
+    static TROUGH_MICRO: Recipe = Recipe {
+        press: Press {
+            scale: 1.0,
+            dy: 0.5,
+        },
+        motion: [Transition::INSTANT; MOTIONS],
+        ..*probe::FEEL.recipe(Part::MicroKey, Finish::Neutral)
+    };
+    static STRIP_KEY_RECIPE: Recipe = Recipe {
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+        ..*probe::FEEL.recipe(Part::StripKey, Finish::Neutral)
+    };
+    static RUBBER_LIKE: Feel = probe::FEEL
+        .derive("rubber-like")
+        .part(Part::Key, &ANIM_KEY)
+        .part(Part::FocusRing, &FADE_FOCUS_RING)
+        .part(Part::MicroKey, &RUBBER_MICRO)
+        .part(Part::StripKey, &STRIP_KEY_RECIPE);
+    static TROUGH_LIKE: Feel = probe::FEEL
+        .derive("trough-like")
+        .part(Part::Key, &ANIM_KEY)
+        .part(Part::FocusRing, &FADE_FOCUS_RING)
+        .part(Part::MicroKey, &TROUGH_MICRO)
+        .part(Part::StripKey, &STRIP_KEY_RECIPE);
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct PartControl {
+        part: Part,
+        checked: Option<bool>,
+    }
+
+    struct PartControlBody {
+        interaction: Interaction,
+        motion: ChassisMotion,
+    }
+
+    impl Body for PartControlBody {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(80.0, 32.0))
+        }
+
+        fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            let w = rd.widget::<PartControl>();
+            let recipe = w.look.recipe(rd, w.part, Finish::Neutral);
+            let ring = if self.interaction.ring(true) {
+                w.part.ring().map(|r| w.look.recipe(rd, r, Finish::Neutral))
+            } else {
+                None
+            };
+            let size = cx.size();
+            self.motion.note_size(cx, size);
+            let state = match w.checked {
+                Some(true) => State::Selected,
+                _ => self.interaction.state(true),
+            };
+            let draw = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
+            if self.motion.is_active() {
+                let cr = if self.motion.tracks_size() {
+                    self.motion.chassis_row(cx)
+                } else {
+                    None
+                };
+                let fr = if self.motion.has_fade() {
+                    cx.row(1)
+                } else {
+                    None
+                };
+                let _ = paint_part_styled(
+                    cx,
+                    w.look,
+                    draw,
+                    cr,
+                    fr,
+                    self.motion.fade_mask(),
+                    self.motion.ring_fade(),
+                );
+            } else {
+                let _ = paint_part(cx, w.look, draw);
+            }
+        }
+
+        fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+            let w = rd.widget::<PartControl>();
+            self.motion.write_props(cx, w.look, true);
+        }
+
+        fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> kui_core::input::Handled {
+            let Some(w) = cx.widget::<PartControl>() else {
+                return kui_core::input::Handled::No;
+            };
+            let (look, part, checked) = (w.look, w.part, w.checked);
+            react_with(
+                cx,
+                &mut self.interaction,
+                &mut self.motion,
+                event,
+                ReactSpec {
+                    target: ControlTarget::new(look, part, Finish::Neutral, true),
+                    pinned: None,
+                    checked,
+                    fx: FxOverride::Theme,
+                },
+                |i| match checked {
+                    Some(true) => State::Selected,
+                    _ => i.state(true),
+                },
+            )
+            .handled
+        }
+    }
+
+    impl Widget for PartControl {
+        type Body = PartControlBody;
+        fn spec(&self) -> MountSpec {
+            let ch = self.part.chassis();
+            MountSpec {
+                flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+                reserve: ch.reserve,
+                rows: ch.rows,
+                ..MountSpec::new(NodeKind::new(241)).segment(ch.segment)
+            }
+        }
+        fn make() -> PartControlBody {
+            PartControlBody {
+                interaction: Interaction::default(),
+                motion: ChassisMotion::default(),
+            }
+        }
+    }
+
+    #[derive(PartialEq)]
+    struct One(Part, Option<bool>);
+    impl Component for One {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.add(PartControl {
+                part: self.0,
+                checked: self.1,
+            });
+        }
+    }
+
+    fn drive_part(
+        feel: &'static Feel,
+        part: Part,
+        checked: Option<bool>,
+    ) -> (usize, bool, u64, u64, u64, Vec<QuadRec>) {
+        let t0 = Instant::now();
+        let theme = Theme::new(probe::SCHEME, probe::PALETTE, feel);
+        let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+        unrooted.set_viewport(120, 60, 1.0);
+        let themes = theme.install(&mut unrooted.lease());
+        let mut phases = unrooted.root(themes.root(One(part, checked)));
+        let mut delta = FrameDelta::new();
+        phases.frame_sampled(true, t0, &mut delta);
+        delta.reset();
+
+        // Tab to focus-in (focus-visible).
+        let mut pending = Pending::new();
+        let tab_in = |t: Instant, pressed: bool| Input::Key {
+            key: Key::Named(NamedKey::Tab),
+            scancode: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text: Text::EMPTY,
+            command: None,
+            stamp: Stamp::at(t),
+        };
+        let t1 = t0 + Duration::from_millis(10);
+        pending.push(tab_in(t1, true));
+        pending.push(tab_in(t1, false));
+        let before_focus = phases.visits();
+        phases.dispatch(&mut pending, t1);
+        phases.frame_sampled(false, t1, &mut delta);
+        let focus_anims = phases.active_animations();
+        let focus_wants = phases.wants_frame();
+        let focus_props = phases.visits().since(before_focus).lane(PROPS);
+        let focus_quads: Vec<QuadRec> = delta
+            .segments()
+            .iter()
+            .flat_map(|s| delta.runs_of(s).iter())
+            .filter_map(|r| delta.run_records::<QuadRec>(r))
+            .flatten()
+            .copied()
+            .collect();
+        delta.reset();
+
+        // Advance past any focus ring fade, then hover, press, release.
+        let t2 = t1 + Duration::from_millis(200);
+        phases.frame_sampled(false, t2, &mut delta);
+        delta.reset();
+
+        let pt = Point::new(20.0, 16.0);
+        pending.push(Input::Move {
+            at: pt,
+            stamp: Stamp::at(t2),
+        });
+        phases.dispatch(&mut pending, t2);
+        phases.frame_sampled(false, t2, &mut delta);
+        delta.reset();
+        assert_eq!(phases.active_animations(), 0, "{part:?} hover anims");
+
+        let t3 = t2 + Duration::from_millis(10);
+        let before_press = phases.visits();
+        pending.push(Input::Down {
+            button: Pointer::Primary,
+            at: pt,
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(t3),
+        });
+        phases.dispatch(&mut pending, t3);
+        phases.frame_sampled(false, t3, &mut delta);
+        let press_props = phases.visits().since(before_press).lane(PROPS);
+        assert_eq!(phases.active_animations(), 0, "{part:?} press anims");
+        delta.reset();
+
+        let t4 = t3 + Duration::from_millis(10);
+        let before_rel = phases.visits();
+        pending.push(Input::Up {
+            button: Pointer::Primary,
+            at: pt,
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(t4),
+        });
+        phases.dispatch(&mut pending, t4);
+        phases.frame_sampled(false, t4, &mut delta);
+        let rel_props = phases.visits().since(before_rel).lane(PROPS);
+        if part != Part::Key {
+            assert_eq!(phases.active_animations(), 0, "{part:?} release anims");
+            assert!(!phases.wants_frame(), "{part:?} release wants_frame");
+        }
+        (
+            focus_anims,
+            focus_wants,
+            focus_props,
+            press_props,
+            rel_props,
+            focus_quads,
+        )
+    }
+
+    /// MT-D6 §11 test 9: nothing animates on the new interactive parts except
+    /// the outside `FocusRing` on standalone `MicroKey` and `StripKey`.
+    #[test]
+    fn nothing_animates_but_the_outside_focus_ring() {
+        for feel in [&RUBBER_LIKE, &TROUGH_LIKE] {
+            // (a) Segments and ExecPad: 0 tracks, 0 frames, 0 Props, flush SegmentRing inside box.
+            for (part, checked) in [
+                (Part::GroupSegment, Some(false)),
+                (Part::StripSegment, Some(false)),
+                (Part::ExecPad, Some(false)),
+            ] {
+                let (focus_anims, focus_wants, focus_props, press_props, rel_props, quads) =
+                    drive_part(feel, part, checked);
+                assert_eq!(focus_anims, 0, "{} {part:?} focus anims", feel.name);
+                assert!(!focus_wants, "{} {part:?} focus wants_frame", feel.name);
+                assert_eq!(focus_props, 0, "{} {part:?} focus props", feel.name);
+                assert_eq!(press_props, 0, "{} {part:?} press props", feel.name);
+                assert_eq!(rel_props, 0, "{} {part:?} release props", feel.name);
+                let ring = quads
+                    .iter()
+                    .find(|q| {
+                        q.variant() == Some(QuadVariant::Rect)
+                            && q.fill_paint() == Some(kui_records::Paint::CLEAR)
+                    })
+                    .expect("flush SegmentRing drawn");
+                assert_eq!(
+                    ring.rect,
+                    [0.0, 0.0, 80.0, 32.0],
+                    "SegmentRing is flush inside box"
+                );
+            }
+
+            // (b) Standalone MicroKey and StripKey: FocusRing fade on focus-in, outside box;
+            // MicroKey under RUBBER_LIKE dirties Props once on press & release (scale != 1.0).
+            for part in [Part::MicroKey, Part::StripKey] {
+                let (focus_anims, focus_wants, _focus_props, press_props, rel_props, quads) =
+                    drive_part(feel, part, None);
+                assert_eq!(focus_anims, 1, "{} {part:?} FocusRing CH_FADE", feel.name);
+                assert!(focus_wants, "{} {part:?} focus wants_frame", feel.name);
+                let ring = quads
+                    .iter()
+                    .find(|q| {
+                        q.variant() == Some(QuadVariant::Rect)
+                            && q.fill_paint() == Some(kui_records::Paint::CLEAR)
+                    })
+                    .expect("outside FocusRing drawn");
+                assert!(
+                    ring.rect[0] < 0.0 && ring.rect[2] > 80.0,
+                    "FocusRing grows outside box"
+                );
+                let expect_scale_props =
+                    std::ptr::eq(feel, &raw const RUBBER_LIKE) && part == Part::MicroKey;
+                let want = u64::from(expect_scale_props);
+                assert_eq!(press_props, want, "{} {part:?} press props", feel.name);
+                assert_eq!(rel_props, want, "{} {part:?} release props", feel.name);
+            }
+
+            // Positive control: Key still starts its FocusRing fade.
+            let (key_anims, key_wants, ..) = drive_part(feel, Part::Key, None);
+            assert_eq!(key_anims, 1, "positive control: Key starts FocusRing fade");
+            assert!(key_wants);
+        }
     }
 }

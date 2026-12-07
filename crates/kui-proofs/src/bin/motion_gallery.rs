@@ -1269,11 +1269,13 @@ mod tests {
     #[test]
     fn each_keys_own_effect_plays_on_its_cue() {
         let mut rig = Rig::new();
-        // The Controls panel's four finishes and Disabled, then Burst,
+        let base = kui_widgets::feel::FINISHES + 1;
+        // The Controls panel's finishes and Disabled, then Burst,
         // Ring, Sparks and Focus.
         let keys = rig.nodes::<ButtonBody<(), ()>>();
-        assert_eq!(keys.len(), 9);
-        let [burst_key, ring_key, sparks_key, focus_key] = [keys[5], keys[6], keys[7], keys[8]];
+        assert_eq!(keys.len(), base + 4);
+        let [burst_key, ring_key, sparks_key, focus_key] =
+            [keys[base], keys[base + 1], keys[base + 2], keys[base + 3]];
         rig.click(burst_key);
         rig.frame();
         assert_eq!(
@@ -1307,10 +1309,15 @@ mod tests {
         let themes = rig.catalog.themes;
         assert!(themes.set_feel(&mut rig.phases.lease(), rig.catalog.still));
         rig.frames(2);
+        let base = kui_widgets::feel::FINISHES + 1;
         let keys = rig.nodes::<ButtonBody<(), ()>>();
-        rig.click(keys[5]);
+        rig.click(keys[base]);
         rig.frame();
-        assert_eq!(played(&rig, keys[5], |_| true), 0, "no burst under Still");
+        assert_eq!(
+            played(&rig, keys[base], |_| true),
+            0,
+            "no burst under Still"
+        );
         assert_eq!(rig.phases.band_stats().live_emitters, 0);
         rig.set_ambients(true);
         rig.frames(2);

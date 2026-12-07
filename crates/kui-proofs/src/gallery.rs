@@ -970,7 +970,8 @@ impl Component for FollowPanel {
 }
 
 /// The finishes' names, in [`Finish::ALL`]'s order.
-const FINISHES: [&str; 4] = ["Neutral", "Primary", "Positive", "Negative"];
+const FINISHES: [&str; kui_widgets::feel::FINISHES] =
+    ["Neutral", "Primary", "Positive", "Negative", "Warning"];
 
 /// Controls: the chassis's own motion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -158,7 +158,7 @@ pub use chassis::{CUES, Cue, Cues};
 pub use clip::{Clip, ClipBody};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
-pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
+pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Position, Recipe, State, paint_part};
 pub use field::{
     DEFAULT_FIELD_MAX_BYTES, DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldSource,
     FieldState, FieldValue, MIN_FIELD_HEIGHT, TextField, TextFieldBody,
@@ -185,7 +185,7 @@ pub use surface::{
     chassis_clip_box,
 };
 pub use text::{InlineText, InlineTextFull, Text};
-pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token};
+pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token, Tone};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use toggle::{OnToggle, Toggle, ToggleBody, toggle_state};
 pub use ui::{Hinted, IntoNode, Lay, Next, Node, ParentBuilder, ParentNode, Ui};

@@ -10,7 +10,7 @@
 
 use kui_widgets::feel::{
     CornerRadii, Corners, Curve, EdgeInsets, FINISHES, Fill, GradientAngle, Layer, Layout, MOTIONS,
-    Press, Recipe, ScrollMetrics, Shade, Size, StateLook, Sweep, Transition,
+    Press, Recipe, STATES, ScrollMetrics, Shade, Size, StateLook, Sweep, Transition,
 };
 use kui_widgets::theme::{ACCENT_TOKENS, CHROME_TOKENS, Srgb};
 use kui_widgets::{Feel, Palette, Scheme, Theme, Token};
@@ -119,6 +119,16 @@ const fn dark_titanium_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::NegativeInk as usize] = Srgb::hex(0xfd_a4_af);
     c[T::NegativeInkHover as usize] = Srgb::hex(0xff_e4_e6);
     c[T::NegativeSheen as usize] = Srgb::rgba(255, 107, 118, 0.16);
+    // Smoked amber (Warning): warning hue over raise, hover and press faces at emerald's percentages (MT-D6 §6).
+    c[T::WarningHi as usize] = warning.mix(0.15, raise_hi);
+    c[T::WarningLo as usize] = warning.mix(0.05, raise_lo);
+    c[T::WarningHoverHi as usize] = warning.mix(0.24, hover_hi);
+    c[T::WarningHoverLo as usize] = warning.mix(0.09, hover_lo);
+    c[T::WarningPressHi as usize] = warning.mix(0.12, press_hi);
+    c[T::WarningPressLo as usize] = warning.mix(0.05, press_lo);
+    c[T::WarningInk as usize] = Srgb::hex(0xf5_d0_7a);
+    c[T::WarningInkHover as usize] = Srgb::hex(0xfe_f3_c7);
+    c[T::WarningSheen as usize] = Srgb::rgba(245, 208, 122, 0.16);
     c
 }
 
@@ -260,6 +270,7 @@ const KEY_PRESSED: &[Layer] = &[
 static RUBBER_KEY: Recipe = Recipe {
     radius: Corners::all(13.0),
     border_w: 1.0,
+    seam_w: 0.0,
     states: [
         StateLook {
             border: Token::Clear,
@@ -310,6 +321,11 @@ static RUBBER_KEY: Recipe = Recipe {
             ink: Token::MutedDim,
             layers: INTERLOCK,
         },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
+        },
     ],
     layout: &KEY_LAYOUT,
     press: Press {
@@ -337,6 +353,7 @@ const DOME_PRESSED: &[Layer] = &[
 static RUBBER_DOME: Recipe = Recipe {
     radius: Corners::all(13.0),
     border_w: 1.0,
+    seam_w: 0.0,
     states: [
         StateLook {
             border: Token::PrimaryRim,
@@ -386,6 +403,11 @@ static RUBBER_DOME: Recipe = Recipe {
             ink: Token::MutedDim,
             layers: INTERLOCK,
         },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
+        },
     ],
     layout: &KEY_LAYOUT,
     press: Press {
@@ -410,6 +432,7 @@ const RUBBER_POSITIVE_PRESSED: &[Layer] = &[
 static RUBBER_POSITIVE: Recipe = Recipe {
     radius: Corners::all(13.0),
     border_w: 1.0,
+    seam_w: 0.0,
     states: [
         StateLook {
             border: Token::Clear,
@@ -461,6 +484,11 @@ static RUBBER_POSITIVE: Recipe = Recipe {
             ink: Token::MutedDim,
             layers: INTERLOCK,
         },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
+        },
     ],
     layout: &KEY_LAYOUT,
     press: Press {
@@ -485,6 +513,7 @@ const RUBBER_NEGATIVE_PRESSED: &[Layer] = &[
 static RUBBER_NEGATIVE: Recipe = Recipe {
     radius: Corners::all(13.0),
     border_w: 1.0,
+    seam_w: 0.0,
     states: [
         StateLook {
             border: Token::Clear,
@@ -525,6 +554,11 @@ static RUBBER_NEGATIVE: Recipe = Recipe {
             border: Token::Clear,
             ink: Token::NegativeInkHover,
             layers: RUBBER_NEGATIVE_PRESSED,
+        },
+        StateLook {
+            border: Token::Clear,
+            ink: Token::MutedDim,
+            layers: INTERLOCK,
         },
         StateLook {
             border: Token::Clear,
@@ -645,6 +679,376 @@ static RUBBER_FLOAT: Recipe = Recipe::uniform(
     &FLOAT_LAYOUT,
 );
 
+// ---------------------------------------------------------------------------
+// MT-11b-1 minimal placeholder recipes for the 19 added parts (MT-D6 §2, §6).
+// Full plain recipes land in MT-11b-2 and Soft Rubber values in MT-11c.
+// ---------------------------------------------------------------------------
+
+static MARK_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::ZERO,
+    min: Size::new(2.0, 2.0),
+};
+static COMPACT_LAYOUT: Layout = Layout {
+    insets: EdgeInsets {
+        top: 4.0,
+        right: 8.0,
+        bottom: 4.0,
+        left: 8.0,
+    },
+    min: Size::new(24.0, 24.0),
+};
+static LED_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::ZERO,
+    min: Size::new(8.0, 8.0),
+};
+
+const fn plain_part(
+    radius: f32,
+    border_w: f32,
+    border: Token,
+    ink: Token,
+    layers: &'static [Layer],
+    layout: &'static Layout,
+) -> Recipe {
+    Recipe::uniform(
+        CornerRadii::all(radius),
+        border_w,
+        StateLook {
+            border,
+            ink,
+            layers,
+        },
+        layout,
+    )
+}
+
+const fn seg_part(radius: f32, ink: Token, layers: &'static [Layer]) -> Recipe {
+    Recipe {
+        radius: Corners::all(radius),
+        border_w: 0.0,
+        seam_w: 1.0,
+        states: [StateLook {
+            border: Token::Clear,
+            ink,
+            layers,
+        }; STATES],
+        layout: &COMPACT_LAYOUT,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    }
+}
+
+const PAD_REFUSED: &[Layer] = &[
+    Layer::Face(Fill::Flat(Token::PressHi)),
+    Layer::Seam {
+        token: Token::KeySeam,
+    },
+    Layer::Ring {
+        grow: 0.0,
+        width: 2.0,
+        token: Token::Danger,
+    },
+];
+
+const fn pad_part(ink: Token, layers: &'static [Layer]) -> Recipe {
+    let normal = StateLook {
+        border: Token::Clear,
+        ink,
+        layers,
+    };
+    let refused = StateLook {
+        border: Token::Clear,
+        ink: Token::Danger,
+        layers: PAD_REFUSED,
+    };
+    Recipe {
+        radius: Corners::all(13.0),
+        border_w: 0.0,
+        seam_w: 1.0,
+        states: [normal, normal, normal, normal, normal, normal, refused],
+        layout: &KEY_LAYOUT,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    }
+}
+
+const fn readout_part(idle: &'static [Layer], refused: &'static [Layer]) -> Recipe {
+    let normal = StateLook {
+        border: Token::PressRim,
+        ink: Token::Text,
+        layers: idle,
+    };
+    let ref_look = StateLook {
+        border: Token::Danger,
+        ink: Token::Danger,
+        layers: refused,
+    };
+    Recipe {
+        radius: Corners::all(10.0),
+        border_w: 1.0,
+        seam_w: 0.0,
+        states: [normal, normal, normal, normal, normal, normal, ref_look],
+        layout: &BAY_LAYOUT,
+        press: Press::NONE,
+        motion: [Transition::INSTANT; MOTIONS],
+    }
+}
+
+static RUBBER_ROW: Recipe = Recipe::flat(&[Layer::Face(Fill::Flat(Token::RowHover))], Token::Text);
+static RUBBER_MARK_TINT: Recipe = plain_part(
+    0.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &[Layer::Face(Fill::Flat(Token::Hairline))],
+    &MARK_LAYOUT,
+);
+static RUBBER_MARK_PIVOT: Recipe = plain_part(
+    0.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &[Layer::Face(Fill::Flat(Token::Seam))],
+    &MARK_LAYOUT,
+);
+static RUBBER_MARK_STALE: Recipe = plain_part(
+    0.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &[Layer::Face(Fill::Flat(Token::Warning))],
+    &MARK_LAYOUT,
+);
+static RUBBER_TABLE_HEAD: Recipe =
+    Recipe::flat(&[Layer::Face(Fill::Flat(Token::HeadShadow))], Token::Text);
+// Standalone MicroKey scales like RUBBER_KEY (MT-D6 §2, §11 test 9b).
+static RUBBER_MICRO_KEY: Recipe = Recipe {
+    press: Press {
+        scale: 0.982,
+        dy: 0.0,
+    },
+    ..plain_part(
+        8.0,
+        0.0,
+        Token::Clear,
+        Token::TextStrong,
+        &[Layer::Face(Fill::Flat(Token::KeyFaceHi))],
+        &COMPACT_LAYOUT,
+    )
+};
+static RUBBER_STRIP_KEY: Recipe = plain_part(
+    11.0,
+    0.0,
+    Token::Clear,
+    Token::TextStrong,
+    &[Layer::Face(Fill::Flat(Token::KeyFaceHi))],
+    &COMPACT_LAYOUT,
+);
+static RUBBER_CUSHION: Recipe = plain_part(
+    13.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &[Layer::Face(Fill::Flat(Token::Bay))],
+    &Layout::NONE,
+);
+static RUBBER_SEGMENT_RING: Recipe = Recipe::ring(&[Layer::Ring {
+    grow: 0.0,
+    width: 2.0,
+    token: Token::Accent,
+}]);
+static RUBBER_HINT: Recipe = plain_part(
+    6.0,
+    1.0,
+    Token::RaiseRim,
+    Token::Muted,
+    &[Layer::Face(Fill::Flat(Token::KeyFaceLo))],
+    &COMPACT_LAYOUT,
+);
+
+const SEG_N: &[Layer] = &[
+    Layer::Face(Fill::Flat(Token::KeyFaceHi)),
+    Layer::Seam {
+        token: Token::KeySeam,
+    },
+];
+const SEG_P: &[Layer] = &[
+    Layer::Face(Fill::Flat(Token::PositiveHi)),
+    Layer::Seam {
+        token: Token::KeySeam,
+    },
+];
+const SEG_X: &[Layer] = &[
+    Layer::Face(Fill::Flat(Token::NegativeHi)),
+    Layer::Seam {
+        token: Token::KeySeam,
+    },
+];
+const SEG_W: &[Layer] = &[
+    Layer::Face(Fill::Flat(Token::WarningHi)),
+    Layer::Seam {
+        token: Token::KeySeam,
+    },
+];
+
+static RUBBER_GROUP_SEG: Recipe = seg_part(12.0, Token::TextStrong, SEG_N);
+static RUBBER_GROUP_SEG_POS: Recipe = seg_part(12.0, Token::PositiveInk, SEG_P);
+static RUBBER_GROUP_SEG_NEG: Recipe = seg_part(12.0, Token::NegativeInk, SEG_X);
+static RUBBER_GROUP_SEG_WARN: Recipe = seg_part(12.0, Token::WarningInk, SEG_W);
+
+static RUBBER_STRIP_SEG: Recipe = seg_part(11.0, Token::TextStrong, SEG_N);
+static RUBBER_STRIP_SEG_POS: Recipe = seg_part(11.0, Token::PositiveInk, SEG_P);
+static RUBBER_STRIP_SEG_NEG: Recipe = seg_part(11.0, Token::NegativeInk, SEG_X);
+static RUBBER_STRIP_SEG_WARN: Recipe = seg_part(11.0, Token::WarningInk, SEG_W);
+
+static RUBBER_EXEC_PAD: Recipe = pad_part(Token::TextStrong, SEG_N);
+static RUBBER_EXEC_PAD_POS: Recipe = pad_part(Token::PositiveInk, SEG_P);
+static RUBBER_EXEC_PAD_NEG: Recipe = pad_part(Token::NegativeInk, SEG_X);
+static RUBBER_EXEC_PAD_WARN: Recipe = pad_part(Token::WarningInk, SEG_W);
+
+static RUBBER_CHIP: Recipe = plain_part(
+    9.0,
+    1.0,
+    Token::Hairline,
+    Token::Text,
+    &[Layer::Face(Fill::Flat(Token::RaiseHi))],
+    &COMPACT_LAYOUT,
+);
+static RUBBER_CHIP_PRIMARY: Recipe = plain_part(
+    9.0,
+    1.0,
+    Token::AccentRing,
+    Token::Accent,
+    &[Layer::Face(Fill::Flat(Token::AccentSoft))],
+    &COMPACT_LAYOUT,
+);
+static RUBBER_CHIP_POS: Recipe = plain_part(
+    9.0,
+    1.0,
+    Token::PositiveSheen,
+    Token::PositiveInk,
+    &[Layer::Face(Fill::Flat(Token::PositiveHi))],
+    &COMPACT_LAYOUT,
+);
+static RUBBER_CHIP_NEG: Recipe = plain_part(
+    9.0,
+    1.0,
+    Token::NegativeSheen,
+    Token::NegativeInk,
+    &[Layer::Face(Fill::Flat(Token::NegativeHi))],
+    &COMPACT_LAYOUT,
+);
+static RUBBER_CHIP_WARN: Recipe = plain_part(
+    9.0,
+    1.0,
+    Token::WarningSheen,
+    Token::WarningInk,
+    &[Layer::Face(Fill::Flat(Token::WarningHi))],
+    &COMPACT_LAYOUT,
+);
+
+static RUBBER_LED: Recipe = plain_part(
+    4.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(0.0, 0.0, 3.0, Token::ShadowLift)),
+        Layer::Face(Fill::Flat(Token::Muted)),
+    ],
+    &LED_LAYOUT,
+);
+static RUBBER_LED_PRIMARY: Recipe = plain_part(
+    4.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::AccentGlow)),
+        Layer::Face(Fill::Flat(Token::Accent)),
+    ],
+    &LED_LAYOUT,
+);
+static RUBBER_LED_POS: Recipe = plain_part(
+    4.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::SuccessGlow)),
+        Layer::Face(Fill::Flat(Token::Success)),
+    ],
+    &LED_LAYOUT,
+);
+static RUBBER_LED_NEG: Recipe = plain_part(
+    4.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::DangerGlow)),
+        Layer::Face(Fill::Flat(Token::Danger)),
+    ],
+    &LED_LAYOUT,
+);
+static RUBBER_LED_WARN: Recipe = plain_part(
+    4.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &[
+        Layer::Outer(Shade::new(0.0, 0.0, 4.0, Token::WarningGlow)),
+        Layer::Face(Fill::Flat(Token::Warning)),
+    ],
+    &LED_LAYOUT,
+);
+
+static RUBBER_READOUT: Recipe = readout_part(
+    &[
+        Layer::Face(Fill::Flat(Token::Bay)),
+        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::Hairline)),
+    ],
+    &[
+        Layer::Face(Fill::Flat(Token::Bay)),
+        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::Hairline)),
+        Layer::Ring {
+            grow: 0.0,
+            width: 2.0,
+            token: Token::Danger,
+        },
+    ],
+);
+static RUBBER_READOUT_POS: Recipe = readout_part(
+    &[
+        Layer::Face(Fill::Flat(Token::Bay)),
+        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::PositiveInk)),
+    ],
+    &[
+        Layer::Face(Fill::Flat(Token::Bay)),
+        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::PositiveInk)),
+        Layer::Ring {
+            grow: 0.0,
+            width: 2.0,
+            token: Token::Danger,
+        },
+    ],
+);
+static RUBBER_READOUT_NEG: Recipe = readout_part(
+    &[
+        Layer::Face(Fill::Flat(Token::Bay)),
+        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::NegativeInk)),
+    ],
+    &[
+        Layer::Face(Fill::Flat(Token::Bay)),
+        Layer::Inner(Shade::new(2.0, 0.0, 0.0, Token::NegativeInk)),
+        Layer::Ring {
+            grow: 0.0,
+            width: 2.0,
+            token: Token::Danger,
+        },
+    ],
+);
+
 /// Soft Rubber's default scrollbar metrics: 6 pt pill track/thumb inset 2 pt
 /// from the port edge with a 24 pt minimum thumb length.
 pub const RUBBER_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
@@ -663,6 +1067,7 @@ pub static RUBBER: Feel = Feel::new(
             &RUBBER_DOME,
             &RUBBER_POSITIVE,
             &RUBBER_NEGATIVE,
+            &RUBBER_KEY,
         ],
         [&FOCUS_RING; FINISHES],
         [&FIELD_RING; FINISHES],
@@ -670,6 +1075,67 @@ pub static RUBBER: Feel = Feel::new(
         [&RUBBER_BAY; FINISHES],
         [&RUBBER_RAISED; FINISHES],
         [&RUBBER_FLOAT; FINISHES],
+        [&RUBBER_ROW; FINISHES],
+        [&RUBBER_ROW; FINISHES],
+        [&RUBBER_ROW; FINISHES],
+        [
+            &RUBBER_MARK_TINT,
+            &RUBBER_MARK_PIVOT,
+            &RUBBER_MARK_TINT,
+            &RUBBER_MARK_TINT,
+            &RUBBER_MARK_STALE,
+        ],
+        [&RUBBER_TABLE_HEAD; FINISHES],
+        [&RUBBER_MICRO_KEY; FINISHES],
+        [&RUBBER_CUSHION; FINISHES],
+        [&RUBBER_CUSHION; FINISHES],
+        [
+            &RUBBER_GROUP_SEG,
+            &RUBBER_GROUP_SEG,
+            &RUBBER_GROUP_SEG_POS,
+            &RUBBER_GROUP_SEG_NEG,
+            &RUBBER_GROUP_SEG_WARN,
+        ],
+        [&RUBBER_SEGMENT_RING; FINISHES],
+        [&RUBBER_HINT; FINISHES],
+        [&RUBBER_CUSHION; FINISHES],
+        [
+            &RUBBER_STRIP_SEG,
+            &RUBBER_STRIP_SEG,
+            &RUBBER_STRIP_SEG_POS,
+            &RUBBER_STRIP_SEG_NEG,
+            &RUBBER_STRIP_SEG_WARN,
+        ],
+        [&RUBBER_STRIP_KEY; FINISHES],
+        [&RUBBER_CUSHION; FINISHES],
+        [
+            &RUBBER_EXEC_PAD,
+            &RUBBER_EXEC_PAD,
+            &RUBBER_EXEC_PAD_POS,
+            &RUBBER_EXEC_PAD_NEG,
+            &RUBBER_EXEC_PAD_WARN,
+        ],
+        [
+            &RUBBER_CHIP,
+            &RUBBER_CHIP_PRIMARY,
+            &RUBBER_CHIP_POS,
+            &RUBBER_CHIP_NEG,
+            &RUBBER_CHIP_WARN,
+        ],
+        [
+            &RUBBER_LED,
+            &RUBBER_LED_PRIMARY,
+            &RUBBER_LED_POS,
+            &RUBBER_LED_NEG,
+            &RUBBER_LED_WARN,
+        ],
+        [
+            &RUBBER_READOUT,
+            &RUBBER_READOUT,
+            &RUBBER_READOUT_POS,
+            &RUBBER_READOUT_NEG,
+            &RUBBER_READOUT,
+        ],
     ],
     RUBBER_SCROLL_METRICS,
 );

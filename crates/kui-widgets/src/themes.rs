@@ -1066,7 +1066,9 @@ fn assert_fits(feel: &Feel) {
     assert!(
         feel.fits(),
         "the feel {:?} draws past a part's cap, splits a part's layout across its finishes, \
-         or gives a focus ring a layer that is not a ring",
+         gives a ring part a non-ring or growing SegmentRing layer, uses a zero-width ring or \
+         non-finite geometry, puts a seam on an unpositioned part or with zero seam_w, or leaves \
+         a refusable part's Refused look equal to another state",
         feel.name
     );
 }
