@@ -892,3 +892,64 @@ fn seeded_random_differential_scoped_vs_whole_loop_visibility() {
         "scoped climbs ({total_scoped_climbs}) should be under half of whole ({total_whole_climbs})"
     );
 }
+
+/// Cancelling through a stale id whose slot a live node took again does
+/// nothing (F-642): the live node keeps its loop, and its own and its
+/// ancestors' loop counts stay exact.
+#[test]
+fn cancel_node_animations_ignores_a_stale_id_on_a_reused_slot() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(400, 300, 1.0);
+    let t0 = Instant::now();
+    let (root, group, stale, live) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let group = lease
+            .mount(
+                Some(root),
+                At::End,
+                plain_spec(),
+                FlexBox::new(200.0, 200.0, false),
+            )
+            .unwrap();
+        let stale = lease
+            .mount(Some(group), At::End, leaf_spec(false), LoopLeaf::new())
+            .unwrap();
+        assert!(lease.register_loop(stale, 0, t0, test_loop_spec()));
+        assert!(lease.unmount(stale).is_ok());
+        let live = lease
+            .mount(Some(group), At::End, leaf_spec(false), LoopLeaf::new())
+            .unwrap();
+        assert_eq!(live.index(), stale.index(), "the slot is taken again");
+        assert_ne!(live, stale);
+        assert!(lease.register_loop(live, 0, t0, test_loop_spec()));
+        (root, group, stale, live)
+    };
+    let _ = step_frame(&mut phases, t0, true);
+    let counts = |phases: &Phases| {
+        let loops = &phases.tree.anim.loops;
+        (
+            phases.active_animations(),
+            loops.own_total(live),
+            loops.below(live),
+            loops.below(group),
+            loops.below(root),
+        )
+    };
+    assert_eq!(counts(&phases), (1, 1, 1, 1, 1));
+
+    assert_eq!(phases.lease().cancel_node_animations(stale), 0);
+    assert_eq!(
+        counts(&phases),
+        (1, 1, 1, 1, 1),
+        "the stale id touched nothing"
+    );
+    let _ = step_frame(&mut phases, t0 + FRAME_DT, false);
+
+    assert_eq!(phases.lease().cancel_node_animations(live), 1);
+    assert_eq!(
+        counts(&phases),
+        (0, 0, 0, 0, 0),
+        "the live id cancels its loop"
+    );
+}
