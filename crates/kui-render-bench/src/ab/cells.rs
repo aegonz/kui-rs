@@ -145,7 +145,7 @@ const FRAMES: u64 = 2_400;
 
 /// The cell-row workloads: name, cells, and cells of each kind stored a
 /// frame.
-const ROWS: [(&str, usize, usize); 6] = [
+const ROWS: &[(&str, usize, usize)] = &[
     ("core/rows_1k_none", 1_024, 0),
     ("core/rows_1k_1pct", 1_024, 5),
     ("core/rows_1k_all", 1_024, 512),
@@ -155,7 +155,7 @@ const ROWS: [(&str, usize, usize); 6] = [
 ];
 
 /// The layout workloads: name and step.
-const LAYOUT: [(&str, LayoutStep); 2] = [
+const LAYOUT: &[(&str, LayoutStep)] = &[
     ("core/layout_leaf_1k", LayoutStep::Leaf),
     ("core/layout_resize_1k", LayoutStep::Resize),
 ];
@@ -164,7 +164,7 @@ const LAYOUT: [(&str, LayoutStep); 2] = [
 const GRID: &str = "core/layout_grid_auto_1k";
 
 /// The text layout workloads: name and step.
-const TEXT: [(&str, TextStep); 3] = [
+const TEXT: &[(&str, TextStep)] = &[
     ("core/layout_text_1k", TextStep::Tick),
     ("core/layout_text_resize_1k", TextStep::Resize),
     ("core/layout_text_resize_seen_1k", TextStep::ResizeSeen),
@@ -176,7 +176,7 @@ const TEXT_CUT_JUMP: &str = "core/layout_text_resize_cut_jump_1k";
 /// A text window's constructor.
 type MakeText = fn(Arc<FontLibrary>) -> TextLoad;
 /// The cut resizes: name and window.
-const TEXT_CUTS: [(&str, MakeText); 2] = [
+const TEXT_CUTS: &[(&str, MakeText)] = &[
     (TEXT_CUT, TextLoad::resize_cut),
     (TEXT_CUT_JUMP, TextLoad::resize_cut_jump),
 ];
@@ -205,14 +205,14 @@ const RECONCILE: &[&str] = &[
 const SIBLINGS: usize = 10_000;
 
 /// The paint workloads: name and what a frame changes.
-const PAINTS: [(&str, PaintKind); 3] = [
+const PAINTS: &[(&str, PaintKind)] = &[
     ("core/paint_tick", PaintKind::Tick),
     ("core/paint_equal", PaintKind::Equal),
     ("core/paint_full", PaintKind::Full),
 ];
 
 /// The Paint wake workloads: name and what the window holds.
-const WAKES: [(&str, PaintWakeKind); 9] = [
+const WAKES: &[(&str, PaintWakeKind)] = &[
     ("core/paint_wake_frame", PaintWakeKind::Frame),
     ("core/paint_wake_128", PaintWakeKind::Many),
     ("core/paint_wake_sparse", PaintWakeKind::Sparse),
@@ -234,7 +234,7 @@ const WAKES: [(&str, PaintWakeKind); 9] = [
 ];
 
 /// The option-chain workloads: name and arm.
-const CHAINS: [(&str, ChainTickArm); 3] = [
+const CHAINS: &[(&str, ChainTickArm)] = &[
     ("core/chain_tick_pct10", ChainTickArm::Pct10),
     ("core/chain_tick_pct100", ChainTickArm::Pct100),
     ("core/chain_tick_sub", ChainTickArm::SubPrecision),
@@ -247,6 +247,10 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 
 /// The workloads, in report order.
+///
+/// Every workload table in `ab` is a slice, not a counted array: two
+/// branches that each add a row then merge with no length to keep in
+/// step.
 pub const NAMES: &[&str] = &[
     "core/cell_store",
     "core/cell_store_equal",
@@ -527,7 +531,7 @@ mod tests {
     fn each_cut_resize_runs_its_own_window() {
         let fonts = Arc::new(kui_text::testing::plex_sans());
         let mut widths = Vec::new();
-        for (name, make) in TEXT_CUTS {
+        for &(name, make) in TEXT_CUTS {
             assert!(NAMES.contains(&name), "{name} is listed");
             let mut load = make(Arc::clone(&fonts));
             load.frame(1);
