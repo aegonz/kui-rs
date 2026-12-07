@@ -1908,13 +1908,19 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         if self.resync || needs_redraw {
             return ControlFlow::Continue;
         }
-        let probe = self.target.max(now);
+        // Work at the last frame's sample: the next frame (how a live ease
+        // or a node that repaints every frame gets every refresh). A step or
+        // wake due only after it stays a present deadline once its time
+        // has passed (F-446 r2): the loop woke at the start it solved for
+        // the first frame on the glass at or after it, which can come after
+        // the deadline itself (a frame whose glass offset is short), and as
+        // plain demand the pacer would plan that frame again from the clock,
+        // a refresh or two later (the 1 Hz clock's second tick after a rate
+        // change, kui-app's `paint_wakes`).
+        let probe = self.target;
         if self.phases.wants_frame_at(probe) {
             return ControlFlow::Continue;
         }
-        // A Paint wake due by the probe: the next frame (how a node that
-        // repaints every frame gets every refresh). A later one takes the
-        // animations' path, the earlier of the two.
         let paint = self.phases.next_paint_wake();
         if paint.is_some_and(|at| at <= probe) {
             return ControlFlow::Continue;
