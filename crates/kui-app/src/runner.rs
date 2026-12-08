@@ -62,10 +62,12 @@
 //! - **Close and quit.** The close button, the app menu's Quit (⌘Q), the
 //!   OS's quit request (the Dock's Quit, the app switcher's ⌘Q, a logout,
 //!   a restart or a shutdown: kui-host's [`QuitRequests`]) and a first
-//!   `SIGINT` or `SIGTERM` (kui-host's [`SignalQuit`]; a second one ends
-//!   the process at once) each ask the loop to end and hide the window,
-//!   once, and record why ([`ExitReason`]: the first route wins, a death
-//!   overrides). The UI thread runs the window's close handlers
+//!   `SIGINT` or `SIGTERM` (kui-host's [`SignalQuit`]; the rules for a
+//!   second one, and for one during the exit, are [`run_scoped`]'s) each
+//!   ask the loop to end and hide the window, once, and record why
+//!   ([`ExitReason`]: a death wins, then AppKit's `terminate:` or a window
+//!   that did not open, then the system's quit, then the first of the
+//!   rest). The UI thread runs the window's close handlers
 //!   ([`SetupCx::on_close`]) as its loop ends. The main thread waits for
 //!   the UI thread to end, for at most [`UI_THREAD_EXIT_TIMEOUT`] after
 //!   the close, then drops the window and exits the event loop. The UI
@@ -511,10 +513,11 @@ where
 /// (`EINTR`); the standard library and tokio retry.
 ///
 /// What no hook covers: `SIGKILL`, a force quit, a crash, a UI-thread
-/// panic in a `panic = "abort"` build (KUI's release profile), and a
+/// panic in a `panic = "abort"` build (KUI's release profile), a
 /// main-thread panic inside the event loop's handlers (the window's root
-/// included, which runs as the window opens) end the process, or unwind
-/// out of `run_scoped`, without the hook. `SIGHUP` (the terminal closed)
+/// included, which runs as the window opens), and AppKit's `terminate:`
+/// called from inside one of those handlers (hop to the main queue first)
+/// end the process, or unwind out of `run_scoped`, without the hook. `SIGHUP` (the terminal closed)
 /// and `SIGQUIT` keep their default actions. A child process forked
 /// without `exec` keeps the do-nothing handler and no watch, so `SIGINT`
 /// and `SIGTERM` do nothing to it.
@@ -787,9 +790,10 @@ impl Default for Ending {
 impl Ending {
     /// The run ends by `route`. Precedence: a death (the window's close
     /// handlers did not all run), then AppKit's `terminate:` (the process
-    /// ends as the hook returns), then the system's quit (the OS waits,
-    /// not for ever), then the first of the rest (a quit after the close
-    /// button is still a closed window).
+    /// ends as the hook returns) or a window that did not open (a fact
+    /// about the window, not a route), then the system's quit (the OS
+    /// waits, not for ever), then the first of the rest (a quit after the
+    /// close button is still a closed window).
     fn record(&mut self, route: ExitReason) {
         if self.reason.is_none_or(|now| rank(route) > rank(now)) {
             self.reason = Some(route);
@@ -841,7 +845,7 @@ impl Ending {
 const fn rank(route: ExitReason) -> u8 {
     match route {
         ExitReason::Died => 3,
-        ExitReason::Terminated => 2,
+        ExitReason::Terminated | ExitReason::NotOpened => 2,
         ExitReason::System => 1,
         _ => 0,
     }
@@ -3242,8 +3246,9 @@ mod tests {
         assert_eq!(panicked.reason(), ExitReason::Died);
     }
 
-    /// The precedence: a death, then AppKit's `terminate:`, then the
-    /// system's quit, then the first of the rest, whatever their order.
+    /// The precedence: a death, then AppKit's `terminate:` (or a window
+    /// that did not open), then the system's quit, then the first of the
+    /// rest, whatever their order.
     #[test]
     fn a_death_then_a_terminate_then_the_system_override_the_first_route() {
         let ranked = [ExitReason::Died, ExitReason::Terminated, ExitReason::System];
@@ -3265,6 +3270,15 @@ mod tests {
         ending.record(ExitReason::System);
         ending.record(ExitReason::System);
         assert_eq!(ending.reason(), ExitReason::System);
+        for order in [
+            [ExitReason::NotOpened, ExitReason::System],
+            [ExitReason::System, ExitReason::NotOpened],
+        ] {
+            let mut ending = Ending::default();
+            ending.record(order[0]);
+            ending.record(order[1]);
+            assert_eq!(ending.reason(), ExitReason::NotOpened, "{order:?}");
+        }
     }
 
     /// A foreign `terminate:` with the window open: AppKit closed the
