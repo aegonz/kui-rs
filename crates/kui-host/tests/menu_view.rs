@@ -930,7 +930,10 @@ mod mac {
         // Arm, Remove, Keep, the six Edit items, Minimize and Close.
         assert_eq!(aim(&t.main, &t.view), 11, "the items the view answers");
         SYSTEM_TARGET.set(Retained::as_ptr(&t.system).cast_mut().cast());
-        // Release builds' mode and arm, whatever the shell set.
+        // Release builds' mode, whatever the shell set, and the menu's own
+        // search: these checks count its searches, and the route's arms
+        // fall back to it; the arms' own checks below set the route's arm
+        // (`menu_fire::ROUTE`) and put this one back.
         menu_chords::set_mode(Mode::Skip);
         assert!(menu_fire::set_fire(Fire::Menu), "a testing build's switch");
         for (name, check) in CHECKS {

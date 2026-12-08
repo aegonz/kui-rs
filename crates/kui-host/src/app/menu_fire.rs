@@ -1,23 +1,29 @@
-//! How the view fires a chord the menu holds (F-563's no-flash arm).
+//! How the view fires a chord the menu holds (F-563).
 //!
 //! Through the menu's own key-equivalent search, which highlights the
 //! item's menu title in the bar, or by the view's own find of the item,
-//! sent with the highlight or without it: a dev switch.
+//! sent with the highlight or without it. Every build takes [`ROUTE`],
+//! the one switch point: `send`, the view's find with no highlight. A dev
+//! build's switch picks another arm.
 //!
 //! F-563's window run (run-1, 2026-12-01) put a taken chord's 27-38 ms
 //! before its action, and only for a chord that follows another closely (a
 //! rapid pair, a held key's repeats): AppKit makes a key equivalent wait
 //! while the previous one's title highlight still runs. A lone press waits
-//! 0.5-4 ms. Before MT-24's key route fires the app's chords ahead of the
-//! menu, this switch sizes the saving: one dev build fires the same chords
-//! both ways, switched at run time, and the view's search line names the
-//! arm (`fire`).
+//! 0.5-4 ms. Headless, the wait follows the highlight: `menu` and `item`
+//! keep 60-70 ms on the presses of a rapid burst, `send` takes under
+//! 0.3 ms on every press. So the route is `send` until the owner-attended
+//! window run confirms it (it also shows whether AppKit then delays the
+//! next key-down's delivery, which headless cannot); a reversal is
+//! [`ROUTE`]'s one line. A dev build fires the same chords each way,
+//! switched at run time, and the view's search line names the arm
+//! (`fire`).
 //!
 //! **The arms** ([`Fire`]) take the wait apart: the search and the
 //! highlight, the highlight alone, or neither.
 //! - `menu`: the main menu's `performKeyEquivalent:`, which finds the
 //!   item, validates it, highlights its menu's title and sends its action.
-//!   Release builds' only arm.
+//!   The other arms fall back to it when they find no item.
 //! - `item`: the view finds the item itself (`find`: the first item of
 //!   the main menu, depth first, whose key equivalent and modifiers
 //!   `takes` the key-down), validates it as AppKit does (its target along
@@ -29,7 +35,7 @@
 //!   "will also highlight the menu (if present in the main menu)".
 //! - `send`: as `item`, but the application sends the action
 //!   (`sendAction:to:from:`): no search, no highlight and no notice. The
-//!   no-flash arm.
+//!   no-flash arm, and the route ([`ROUTE`]).
 //!
 //! The view's arms fire a chord only when its key types one character
 //! with its modifiers and without them, up to a letter's case (so a
@@ -48,32 +54,36 @@
 //! window's enabled and checked bits), with the copies as senders. Firing
 //! the live item takes away the search, and in `send` the highlight too:
 //! the same item, sender, responder chain and validation run, and `send`
-//! is the route MT-24 would take (KUI matches the chord from its own table
-//! and sends it).
+//! is the route KUI takes (it matches the chord from the live bar and
+//! sends it).
 //!
-//! **The switch** ([`fire`]): `KUI_DEV_MENU_FIRE` ([`FIRE_VAR`]), `menu`
-//! (the default), `item` or `send`, read once as the bar is installed;
-//! [`set_fire`] changes it at run time (menu_edit's digit keys). Dev builds
-//! and the `testing` feature only: a release build always fires through
-//! the menu, a constant, and [`set_fire`] does nothing there.
+//! **The switch** ([`fire`]): `KUI_DEV_MENU_FIRE` ([`FIRE_VAR`]), `menu`,
+//! `item` or `send` (unset: [`ROUTE`]), read once as the bar is
+//! installed; [`set_fire`] changes it at run time (menu_edit's digit
+//! keys). Dev builds and the `testing` feature only: a release build
+//! always fires by [`ROUTE`], a constant, and [`set_fire`] does nothing
+//! there.
 //!
-//! **Cost.** Release builds: none, the arm is a constant. Dev builds, per
-//! search the view makes: one relaxed load; in the no-flash arms, a walk
-//! of the main menu's items (a few dozen; its time is the line's
-//! `find_micros`), one target lookup and one validation.
+//! **Cost.** Per search the view makes, in the arms that find the item
+//! (the route among them): a walk of the main menu's items (a few dozen;
+//! its time is the line's `find_micros`, tens of microseconds), one target
+//! lookup and one validation, in place of AppKit's own search, which walks
+//! the same items. Release builds read no switch; dev builds add one
+//! relaxed load.
 
 /// How the view fires a chord it searches the menu for (module doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Fire {
     /// The main menu's `performKeyEquivalent:`, with the title highlight.
-    /// Release builds' only arm, and the default.
+    /// The other arms' fall back.
     Menu = 0,
     /// The item found by the view, its action sent by its menu
     /// (`performActionForItemAtIndex:`): no search, but the highlight.
     Item = 1,
     /// The item found by the view, its action sent by the application
     /// (`sendAction:to:from:`): no search, no highlight, no menu notice.
+    /// The route ([`ROUTE`]).
     Send = 2,
 }
 
@@ -96,18 +106,23 @@ impl Fire {
     }
 }
 
-/// The switch's environment variable: `menu` (the default), `item` or
-/// `send` ([`Fire`]). Read in dev builds only.
+/// The route: the arm every build fires a chord by, unless a dev build's
+/// switch picks another (F-563). The one switch point: `send` until
+/// F-563's window run confirms or reverses it (module doc).
+pub const ROUTE: Fire = Fire::Send;
+
+/// The switch's environment variable: `menu`, `item` or `send`
+/// ([`Fire`]); unset, [`ROUTE`]. Read in dev builds only.
 pub const FIRE_VAR: &str = "KUI_DEV_MENU_FIRE";
 
-/// The arm in force. Release builds: [`Fire::Menu`], a constant. Dev
-/// builds: [`FIRE_VAR`] as read once ([`read_switch`]), or as
-/// [`set_fire`] last set it. One relaxed load once read.
+/// The arm in force. Release builds: [`ROUTE`], a constant. Dev builds:
+/// [`FIRE_VAR`] as read once ([`read_switch`]), or as [`set_fire`] last
+/// set it. One relaxed load once read.
 #[inline]
 pub fn fire() -> Fire {
     #[cfg(not(any(debug_assertions, feature = "testing")))]
     {
-        Fire::Menu
+        ROUTE
     }
     #[cfg(any(debug_assertions, feature = "testing"))]
     {
@@ -125,7 +140,7 @@ pub fn read_switch() {
 }
 
 /// Set the arm from now on, from any thread (menu_edit's digit keys, the
-/// tests); whether it took. Release builds keep [`Fire::Menu`]: false.
+/// tests); whether it took. Release builds keep [`ROUTE`]: false.
 pub fn set_fire(fire: Fire) -> bool {
     #[cfg(any(debug_assertions, feature = "testing"))]
     {
@@ -170,21 +185,22 @@ mod switch {
         }
     }
 
-    /// The switch's value: [`super::FIRE_VAR`] in a dev build, `menu` when
-    /// unset or unknown (a warning names the values); `menu` in a release
-    /// build with the testing hooks.
-    fn read() -> Fire {
+    /// The switch's value: [`super::FIRE_VAR`] in a dev build, the route
+    /// ([`super::ROUTE`]) when unset or unknown (a warning names the
+    /// values); the route in a release build with the testing hooks.
+    pub(super) fn read() -> Fire {
         #[cfg(debug_assertions)]
         {
             let value = std::env::var(super::FIRE_VAR).ok();
-            let fire = value.as_deref().map_or(Some(Fire::Menu), Fire::named);
+            let fire = value.as_deref().map_or(Some(super::ROUTE), Fire::named);
             let Some(fire) = fire else {
                 tracing::warn!(
                     value = value.as_deref().unwrap_or_default(),
-                    "{} takes menu, item or send: menu",
-                    super::FIRE_VAR
+                    "{} takes menu, item or send: {}",
+                    super::FIRE_VAR,
+                    super::ROUTE.name()
                 );
-                return Fire::Menu;
+                return super::ROUTE;
             };
             tracing::debug!(
                 fire = fire.name(),
@@ -195,7 +211,7 @@ mod switch {
         }
         #[cfg(not(debug_assertions))]
         {
-            Fire::Menu
+            super::ROUTE
         }
     }
 
@@ -467,6 +483,29 @@ mod tests {
             shift: true,
             ..keyed
         }
+    }
+
+    /// Unset, a dev build's switch reads the route (F-563's one switch
+    /// point), as a release build fires by it: the switch's default and the
+    /// release constant are one value. Skipped when the shell set the
+    /// switch.
+    #[cfg(any(debug_assertions, feature = "testing"))]
+    #[test]
+    fn an_unset_switch_reads_the_route() {
+        if std::env::var_os(super::FIRE_VAR).is_some() {
+            return;
+        }
+        assert_eq!(super::switch::read(), super::ROUTE);
+    }
+
+    /// A release build fires by the route, a constant its switch cannot
+    /// change.
+    #[cfg(not(any(debug_assertions, feature = "testing")))]
+    #[test]
+    fn a_release_build_fires_by_the_route() {
+        assert_eq!(super::fire(), super::ROUTE);
+        assert!(!super::set_fire(Fire::Menu), "no switch in a release build");
+        assert_eq!(super::fire(), super::ROUTE);
     }
 
     /// The switch's values name the three arms, and only they.

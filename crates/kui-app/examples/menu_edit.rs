@@ -125,16 +125,15 @@
 //!     down` line for `b` and no `command` line.
 //! 15. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
 //!     closes it, which ends the run.
-//! 16. F-563's no-flash arm (kui-host's `menu_fire`; the window run
-//!     follows its own written steps). A
-//!     chord the view searches the menu for is fired either by the menu's
-//!     own search (`menu`, which flashes the item's menu title) or by the
-//!     view's own find of the item, sent by its menu (`item`, which
-//!     AppKit's header says highlights it too) or by the application
-//!     (`send`, no highlight). `KUI_DEV_MENU_FIRE` sets the arm at start;
-//!     typing 1, 2 or 3 with no modifier switches it to `menu`, `item` or
-//!     `send` while it runs, with an `arm ...` line on stdout when the arm
-//!     changes. Each search line on stderr names its arm (`fire`) and the
+//! 16. F-563's route (kui-host's `menu_fire`). A chord the view searches
+//!     the menu for is fired either by the menu's own search (`menu`,
+//!     which flashes the item's menu title) or by the view's own find of
+//!     the item, sent by its menu (`item`, which AppKit's header says
+//!     highlights it too) or by the application (`send`, no highlight; the
+//!     route, `menu_fire::ROUTE`). `KUI_DEV_MENU_FIRE` sets the arm at
+//!     start (unset, the route); typing 1, 2 or 3 with no modifier
+//!     switches it to `menu`, `item` or `send` while it runs, with an
+//!     `arm ...` line on stdout when the arm changes. Each search line on stderr names its arm (`fire`) and the
 //!     key-down's own time (`key_at`). The question: with `send`, does
 //!     Cmd-A still flash the Edit title, and does a rapid pair or a held
 //!     repeat still wait about 27 ms before its action; with `item`, does
@@ -516,8 +515,8 @@ fn main() -> ExitCode {
     println!("menu search timing: {}", on(search));
     println!("menu prefilter lines: {}", on(prefilter));
     // The fire switch (step 16): whether the host's switch takes an arm (a
-    // dev build's does; the switch reads `KUI_DEV_MENU_FIRE` here, `menu`
-    // when unset), and the arm at start.
+    // dev build's does; the switch reads `KUI_DEV_MENU_FIRE` here, the
+    // route when unset), and the arm at start.
     let arm = menu_fire::fire();
     println!("menu fire switch: {}", on(menu_fire::set_fire(arm)));
     println!("menu fire arm: {}", arm.name());
