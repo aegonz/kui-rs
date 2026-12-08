@@ -1058,8 +1058,10 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
         // answer (secure) reaches the host; a plain one takes keys only,
         // for now: it does not take text from the host's text system yet.
         // Both set `TEXT_ENTRY` while enabled so key routers know plain keys
-        // type into the field.
-        let flags = match (self.enabled, self.secure) {
+        // type into the field, and `CLICK_FOCUS` so a click focuses it. An
+        // entry field also sets `BLUR_OUTSIDE`: a press outside it that
+        // focuses nothing leaves it, and its focus loss restores the text.
+        let mut flags = match (self.enabled, self.secure) {
             (true, true) => {
                 NodeFlags::POINTER
                     | NodeFlags::CURSOR
@@ -1077,6 +1079,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             }
             (false, _) => NodeFlags::POINTER | NodeFlags::CURSOR,
         };
+        if self.enabled && self.entry {
+            flags |= NodeFlags::BLUR_OUTSIDE;
+        }
         let placeholder_len = self
             .placeholder
             .as_ref()

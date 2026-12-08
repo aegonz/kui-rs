@@ -1121,7 +1121,14 @@ where
     fn spec(&self) -> MountSpec {
         let mut flags = NodeFlags::POINTER | NodeFlags::CURSOR;
         if self.enabled {
-            flags |= NodeFlags::FOCUSABLE | NodeFlags::TEXT_ENTRY;
+            // A click focuses the field (`CLICK_FOCUS`). A field that leaves
+            // on commit (entry mode) also leaves on a press outside it that
+            // focuses nothing (`BLUR_OUTSIDE`), reverting the draft; a press
+            // on its own stepper keys lands on this node and keeps the focus.
+            flags |= NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS | NodeFlags::TEXT_ENTRY;
+            if self.leave_on_commit {
+                flags |= NodeFlags::BLUR_OUTSIDE;
+            }
             if self.stepper {
                 flags |= NodeFlags::GESTURES;
             }
