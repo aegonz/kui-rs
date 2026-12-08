@@ -1632,7 +1632,9 @@ fn numfield_entry_mode_full_lifecycle() {
     assert_eq!(rig.text(), "42");
     assert!(rig.dirty());
 
-    // Clicking away onto another focusable control (FocusLost) reverts "42" -> "37".
+    // Clicking away onto a button reverts "42" -> "37": the button takes no
+    // focus from a click, so the press focuses nothing and lands outside the
+    // entry field, which leaves (`BLUR_OUTSIDE`, then FocusLost).
     let btn_b = bounds_of(&rig.phases, rig.other_btn);
     let btn_pt = Point::new(0.5 * (btn_b[0] + btn_b[2]), 0.5 * (btn_b[1] + btn_b[3]));
     let now2 = Instant::now();
@@ -1642,7 +1644,7 @@ fn numfield_entry_mode_full_lifecycle() {
         &mut rig.delta,
         &[down_at(btn_pt, Modifiers::NONE, now2), up_at(btn_pt, now2)],
     );
-    assert_eq!(rig.phases.focused(), Some(rig.other_btn));
+    assert_eq!(rig.phases.focused(), None, "the button takes no focus");
     assert_eq!(rig.text(), "37", "click away reverts uncommitted draft");
     assert!(!rig.dirty());
     assert_eq!(rig.committed(), vec![fx(37, 0)]);
@@ -1703,12 +1705,13 @@ fn numfield_entry_mode_steps_edit_the_draft_until_enter() {
     assert_eq!(rig.phases.focused(), None);
     assert_eq!(rig.committed(), vec![fx(12, 0)], "Escape commits nothing");
 
-    // Up, Up, then a click on the button (a blur): back to 12, no commit.
+    // Up, Up, then a click on the button (a press outside that focuses
+    // nothing, so the field leaves): back to 12, no commit.
     rig.phases.lease().focus(Some(rig.field));
     keys(&mut rig, &mut t, &[up, up]);
     assert_eq!(rig.text(), "14");
     click(&mut rig, &mut t, btn_pt, Modifiers::NONE);
-    assert_eq!(rig.phases.focused(), Some(rig.other_btn));
+    assert_eq!(rig.phases.focused(), None);
     assert_eq!(rig.text(), "12");
     assert!(!rig.dirty());
     assert_eq!(rig.committed(), vec![fx(12, 0)], "a blur commits nothing");
@@ -2621,4 +2624,159 @@ fn numfield_exact_integer_precision_fixed_sizing_and_disabled() {
     let lease = phases.lease();
     assert_eq!(lease.state(st).unwrap().limit.committed(&lease), fx(295, 2));
     assert!(lease.state(st).unwrap().committed.get(&lease).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Click focus and outside presses on a NumField and an entry TextField
+// ---------------------------------------------------------------------------
+
+/// A click on a NumField focuses it; a click on a button then leaves the
+/// focus, and the draft, on the field (a field that does not leave on
+/// commit has no outside-press rule).
+#[test]
+fn a_click_focuses_a_numfield_and_a_button_click_leaves_the_focus_there() {
+    let mut rig = TicketRig::new(fx(37, 0), None, None, false, false, Some(180.0));
+    let mut t = Instant::now();
+    let b = bounds_of(&rig.phases, rig.field);
+    let field_pt = Point::new(b[0] + 16.0, 0.5 * (b[1] + b[3]));
+    let btn_b = bounds_of(&rig.phases, rig.other_btn);
+    let btn_pt = Point::new(0.5 * (btn_b[0] + btn_b[2]), 0.5 * (btn_b[1] + btn_b[3]));
+
+    click(&mut rig, &mut t, field_pt, Modifiers::NONE);
+    assert_eq!(rig.phases.focused(), Some(rig.field));
+    let inputs = [
+        key_char(&mut rig.pending, "4"),
+        key_char(&mut rig.pending, "2"),
+    ];
+    keys(&mut rig, &mut t, &inputs);
+    assert!(rig.dirty());
+    let draft = rig.text();
+
+    click(&mut rig, &mut t, btn_pt, Modifiers::NONE);
+    assert_eq!(
+        rig.phases.focused(),
+        Some(rig.field),
+        "a button takes no focus from a click"
+    );
+    assert_eq!(rig.text(), draft, "the draft stays");
+    assert!(rig.dirty());
+}
+
+/// An entry NumField, focused and dirty, leaves on a press in empty space
+/// (it focuses nothing and lands outside the field), and the draft reverts;
+/// a press on its own stepper keeps the focus and steps the draft.
+#[test]
+fn an_entry_numfield_leaves_on_a_press_in_empty_space_and_keeps_its_stepper() {
+    let mut rig = TicketRig::new(
+        fx(37, 0),
+        Some(Steps::uniform(fx(1, 0))),
+        Some((fx(1, 0), fx(999, 0))),
+        true,
+        true,
+        Some(180.0),
+    );
+    let mut t = Instant::now();
+    let b = bounds_of(&rig.phases, rig.field);
+    let plus_pt = Point::new(b[2] - 14.0, 0.5 * (b[1] + b[3]));
+    let btn_b = bounds_of(&rig.phases, rig.other_btn);
+    // Below the button, inside the window: no node but the root is there.
+    let empty = Point::new(300.0, btn_b[3] + 20.0);
+    assert!(empty.y < 200.0, "the empty point is inside the viewport");
+
+    rig.phases.lease().focus(Some(rig.field));
+    let inputs = [
+        key_char(&mut rig.pending, "4"),
+        key_char(&mut rig.pending, "2"),
+    ];
+    keys(&mut rig, &mut t, &inputs);
+    assert_eq!(rig.text(), "42");
+
+    click(&mut rig, &mut t, plus_pt, Modifiers::NONE);
+    assert_eq!(
+        rig.phases.focused(),
+        Some(rig.field),
+        "its stepper keeps it"
+    );
+    assert_eq!(rig.text(), "43");
+    assert!(rig.dirty());
+
+    click(&mut rig, &mut t, empty, Modifiers::NONE);
+    assert_eq!(rig.phases.focused(), None, "an outside press leaves");
+    assert_eq!(rig.text(), "37", "and the draft reverts");
+    assert!(!rig.dirty());
+    assert!(rig.committed().is_empty(), "nothing commits");
+}
+
+/// An entry `TextField`, focused by a click and edited, leaves on a press in
+/// empty space and its text reverts; a plain `TextField` keeps the focus on
+/// the same press, as it sets no `BLUR_OUTSIDE`.
+#[test]
+fn an_entry_text_field_leaves_on_a_press_in_empty_space_and_a_plain_one_stays() {
+    let (cfg, _, plain) = config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 200, 2.0);
+    let (st, themes) = {
+        let mut lease = unrooted.lease();
+        let themes = TEST_THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| TextEntryState {
+            symbol: FieldState::with_text(cx, "alpha"),
+            plain: FieldState::with_text(cx, "note"),
+            submits: cx.local(Vec::new()),
+        });
+        (st, themes)
+    };
+    let mut phases = unrooted.root(themes.root(TextEntryScreen { st, style: plain }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    step_frame(&mut phases, &mut delta, true);
+
+    type EntryBody =
+        TextFieldBody<Lens<TextEntryState, FieldState>, (), Action<TextEntryState, (), ()>>;
+    type PlainBody = TextFieldBody<Lens<TextEntryState, FieldState>, (), ()>;
+    let entry_node = nodes_of::<EntryBody>(&phases)[0];
+    let plain_node = nodes_of::<PlainBody>(&phases)[0];
+    let btn = nodes_of::<kui_widgets::ButtonBody<(), ()>>(&phases)[0];
+    let mid = |phases: &Phases, node| {
+        let b = bounds_of(phases, node);
+        Point::new(0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]))
+    };
+    // Below the button, inside the window: no node but the root is there.
+    let empty = Point::new(300.0, bounds_of(&phases, btn)[3] + 20.0);
+    assert!(empty.y < 200.0, "the empty point is inside the viewport");
+    let now = Instant::now();
+    let press = |at: Point| [down_at(at, Modifiers::NONE, now), up_at(at, now)];
+
+    let at = mid(&phases, entry_node);
+    dispatch(&mut phases, &mut pending, &mut delta, &press(at));
+    assert_eq!(phases.focused(), Some(entry_node), "a click focuses it");
+    let typed = [
+        key_char(&mut pending, "b"),
+        key_char(&mut pending, "e"),
+        key_char(&mut pending, "t"),
+        key_char(&mut pending, "a"),
+    ];
+    dispatch(&mut phases, &mut pending, &mut delta, &typed);
+    {
+        let lease = phases.lease();
+        assert_eq!(lease.state(st).unwrap().symbol.text(&lease), "beta");
+    }
+    dispatch(&mut phases, &mut pending, &mut delta, &press(empty));
+    assert_eq!(phases.focused(), None, "an outside press leaves");
+    {
+        let lease = phases.lease();
+        assert_eq!(lease.state(st).unwrap().symbol.text(&lease), "alpha");
+        assert!(lease.state(st).unwrap().submits.get(&lease).is_empty());
+    }
+
+    let at = mid(&phases, plain_node);
+    dispatch(&mut phases, &mut pending, &mut delta, &press(at));
+    assert_eq!(phases.focused(), Some(plain_node), "a click focuses it");
+    let typed = [key_char(&mut pending, "!")];
+    dispatch(&mut phases, &mut pending, &mut delta, &typed);
+    dispatch(&mut phases, &mut pending, &mut delta, &press(empty));
+    assert_eq!(phases.focused(), Some(plain_node), "a plain field stays");
+    {
+        let lease = phases.lease();
+        assert_eq!(lease.state(st).unwrap().plain.text(&lease).len(), 5);
+    }
 }
