@@ -3,15 +3,23 @@
 //! Keys are sorted, each level is one tab deeper, and `&`, `<` and `>` are
 //! escaped. The end-to-end test converts a written `Info.plist` with
 //! `plutil` and expects the same text back.
+//!
+//! Keys sort by their bytes. `plutil` sorts by UTF-16 code units, which is
+//! the same order for ASCII keys: the template's keys are ASCII, and the
+//! metadata reader refuses a pass-through key that is not.
 
 /// One property-list value. Only the kinds an `Info.plist` here needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     String(String),
     Bool(bool),
+    Integer(i64),
     Array(Vec<Value>),
-    Dict(Vec<(&'static str, Value)>),
+    Dict(Vec<Entry>),
 }
+
+/// One dictionary entry: a key and its value.
+pub type Entry = (String, Value);
 
 impl Value {
     /// A string value.
@@ -20,12 +28,17 @@ impl Value {
     }
 }
 
+/// A dictionary entry.
+pub fn entry(key: &str, value: Value) -> Entry {
+    (key.to_owned(), value)
+}
+
 const HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n";
 
 /// The XML text of a property list whose root is the dictionary `root`.
-pub fn to_xml(root: &[(&'static str, Value)]) -> String {
+pub fn to_xml(root: &[Entry]) -> String {
     let mut out = String::from(HEADER);
     write_dict(&mut out, root, 0);
     out.push_str("</plist>\n");
@@ -54,9 +67,9 @@ fn indent(out: &mut String, depth: usize) {
     }
 }
 
-fn write_dict(out: &mut String, entries: &[(&'static str, Value)], depth: usize) {
-    let mut sorted: Vec<&(&'static str, Value)> = entries.iter().collect();
-    sorted.sort_by_key(|(key, _)| *key);
+fn write_dict(out: &mut String, entries: &[Entry], depth: usize) {
+    let mut sorted: Vec<&Entry> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
     debug_assert!(
         sorted.windows(2).all(|pair| pair[0].0 != pair[1].0),
         "a property-list dictionary has one entry per key"
@@ -90,6 +103,12 @@ fn write_value(out: &mut String, value: &Value, depth: usize) {
             indent(out, depth);
             out.push_str("<false/>\n");
         }
+        Value::Integer(number) => {
+            indent(out, depth);
+            out.push_str("<integer>");
+            out.push_str(&number.to_string());
+            out.push_str("</integer>\n");
+        }
         Value::Array(items) => {
             indent(out, depth);
             out.push_str("<array>\n");
@@ -105,7 +124,7 @@ fn write_value(out: &mut String, value: &Value, depth: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Value, escape_into, to_xml};
+    use super::{Value, entry, escape_into, to_xml};
 
     #[test]
     fn escapes_the_three_markup_characters_and_nothing_else() {
@@ -117,16 +136,17 @@ mod tests {
     #[test]
     fn writes_plutils_form_with_keys_sorted() {
         let xml = to_xml(&[
-            ("b", Value::string("x & <y>")),
-            ("a", Value::Bool(true)),
-            (
+            entry("b", Value::string("x & <y>")),
+            entry("a", Value::Bool(true)),
+            entry(
                 "c",
                 Value::Array(vec![Value::Dict(vec![
-                    ("z", Value::string("1")),
-                    ("y", Value::Array(vec![Value::string("s")])),
+                    entry("z", Value::string("1")),
+                    entry("y", Value::Array(vec![Value::string("s")])),
                 ])]),
             ),
-            ("d", Value::Bool(false)),
+            entry("d", Value::Bool(false)),
+            entry("e", Value::Integer(-7)),
         ]);
         // The text `plutil -convert xml1` writes for the same dictionary.
         let expected = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
@@ -150,6 +170,8 @@ mod tests {
 \t</array>
 \t<key>d</key>
 \t<false/>
+\t<key>e</key>
+\t<integer>-7</integer>
 </dict>
 </plist>
 ";

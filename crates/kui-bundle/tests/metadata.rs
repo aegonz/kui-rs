@@ -5,6 +5,7 @@ use std::path::Path;
 
 use kui_bundle::Error;
 use kui_bundle::meta::{DocumentType, Facts, Rank, Role, TargetKind, resolve};
+use kui_bundle::plist::{self, entry};
 use serde_json::{Value, json};
 
 /// One package's entry in `cargo metadata`'s JSON, with `bundle` as its
@@ -77,6 +78,8 @@ fn a_binary_takes_every_key_of_the_package_table() {
                     content_types: vec!["public.plain-text".to_owned()],
                 },
             ],
+            local_network_usage: None,
+            plist: Vec::new(),
         }
     );
 }
@@ -94,6 +97,156 @@ fn only_the_id_is_required() {
     assert_eq!(facts.version, "1.2.3");
     assert!(facts.icon.is_none() && facts.category.is_none());
     assert!(facts.url_schemes.is_empty() && facts.document_types.is_empty());
+    assert!(facts.local_network_usage.is_none() && facts.plist.is_empty());
+}
+
+/// The pass-through table's values arrive as written, each kind as its
+/// plist kind, and the Local Network text with them.
+#[test]
+fn pass_through_keys_and_the_local_network_text_are_read_as_written() {
+    let facts = resolve(
+        &package(json!({
+            "id": "dev.kui.ledger",
+            "local_network_usage": "Ledger reads prices from a server on your network.",
+            "plist": {
+                "LSUIElement": true,
+                "NSAppleEventsUsageDescription": "Ledger & <friends>",
+                "LSMultipleInstancesProhibited": false,
+                "NSAppTransportSecurity.Level": -3,
+                "LSArchitecturePriority": ["arm64", "x86_64"],
+                "UIEmpty": [],
+            },
+        })),
+        TargetKind::Bin,
+        "ledger",
+    )
+    .expect("resolves");
+    assert_eq!(
+        facts.local_network_usage.as_deref(),
+        Some("Ledger reads prices from a server on your network.")
+    );
+    let mut got = facts.plist;
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        got,
+        [
+            entry(
+                "LSArchitecturePriority",
+                plist::Value::Array(vec![
+                    plist::Value::string("arm64"),
+                    plist::Value::string("x86_64")
+                ])
+            ),
+            entry("LSMultipleInstancesProhibited", plist::Value::Bool(false)),
+            entry("LSUIElement", plist::Value::Bool(true)),
+            entry("NSAppTransportSecurity.Level", plist::Value::Integer(-3)),
+            entry(
+                "NSAppleEventsUsageDescription",
+                plist::Value::string("Ledger & <friends>")
+            ),
+            entry("UIEmpty", plist::Value::Array(Vec::new())),
+        ]
+    );
+}
+
+/// An example takes the package's pass-through keys and Local Network text
+/// unless its own table sets them, which replaces them whole.
+#[test]
+fn an_example_inherits_the_pass_through_table_unless_it_sets_its_own() {
+    let bundle = json!({
+        "id": "dev.kui.ledger",
+        "local_network_usage": "the app's",
+        "plist": { "LSUIElement": true, "NSFoo": "x" },
+        "examples": {
+            "probe": { "local_network_usage": "the probe's", "plist": { "NSBar": 1 } },
+        },
+    });
+    let inherited =
+        resolve(&package(bundle.clone()), TargetKind::Example, "menu_edit").expect("menu_edit");
+    assert_eq!(inherited.local_network_usage.as_deref(), Some("the app's"));
+    assert_eq!(inherited.plist.len(), 2);
+    let own = resolve(&package(bundle), TargetKind::Example, "probe").expect("probe");
+    assert_eq!(own.local_network_usage.as_deref(), Some("the probe's"));
+    assert_eq!(own.plist, [entry("NSBar", plist::Value::Integer(1))]);
+}
+
+const PLIST_TABLE: &str = "ledger: [package.metadata.kui.bundle.plist]";
+
+/// A pass-through key the template writes is refused by name, with what
+/// sets it, whether or not this bundle writes it; so is every value kind
+/// the template cannot write as given.
+#[test]
+fn pass_through_mistakes_name_the_key() {
+    let pass = |keys: Value| json!({ "id": "a.b", "plist": keys });
+    for (key, set_by) in [
+        ("CFBundleIdentifier", "from `id`"),
+        ("LSMinimumSystemVersion", "KUI's floor, 14.0"),
+        ("CFBundleURLTypes", "from `url_schemes`"),
+        ("CFBundleIconFile", "from `icon`"),
+        (
+            "NSLocalNetworkUsageDescription",
+            "from `local_network_usage`",
+        ),
+        ("NSSupportsSuddenTermination", "always false"),
+    ] {
+        fails(
+            &pass(json!({ key: "x" })),
+            PLIST_TABLE,
+            &format!("`{key}` is the template's ({set_by}); a pass-through key may not set it"),
+        );
+    }
+    let kinds = "must be a string, a boolean, an integer or an array of strings";
+    fails(
+        &pass(json!({ "NSFoo": 1.5 })),
+        PLIST_TABLE,
+        &format!("`NSFoo` {kinds}"),
+    );
+    fails(&pass(json!({ "NSFoo": { "a": 1 } })), PLIST_TABLE, kinds);
+    fails(&pass(json!({ "NSFoo": [1] })), PLIST_TABLE, kinds);
+    fails(&pass(json!({ "NSFoo": [["a"]] })), PLIST_TABLE, kinds);
+    fails(&pass(json!({ "NSFoo": null })), PLIST_TABLE, kinds);
+    fails(&pass(json!({ "NSFoo": u64::MAX })), PLIST_TABLE, kinds);
+    fails(
+        &pass(json!({ "NSFoo": "a\u{1}" })),
+        PLIST_TABLE,
+        "`NSFoo` = \"a\\u{1}\": control characters",
+    );
+    fails(
+        &pass(json!({ "NSFoo": ["ok", "a\u{1}"] })),
+        PLIST_TABLE,
+        "control characters",
+    );
+    fails(
+        &pass(json!({ "NS Foo": "x" })),
+        PLIST_TABLE,
+        "`NS Foo` = \"NS Foo\": an Info.plist key is printable ASCII",
+    );
+    fails(
+        &pass(json!({ "NSFoé": "x" })),
+        PLIST_TABLE,
+        "printable ASCII",
+    );
+    fails(&pass(json!({ "": "x" })), PLIST_TABLE, "printable ASCII");
+    fails(
+        &json!({ "id": "a.b", "plist": ["NSFoo"] }),
+        TABLE,
+        "`plist` must be a table of Info.plist keys",
+    );
+    fails(
+        &json!({ "id": "a.b", "local_network_usage": " " }),
+        TABLE,
+        "`local_network_usage` = \" \": the Local Network prompt's text",
+    );
+    fails(
+        &json!({ "id": "a.b", "local_network_usage": true }),
+        TABLE,
+        "`local_network_usage` must be a string",
+    );
+    fails(
+        &json!({ "id": "a.b", "examples": { "probe": { "plist": { "CFBundleName": "x" } } } }),
+        "ledger: [package.metadata.kui.bundle.examples.probe.plist]",
+        "`CFBundleName` is the template's",
+    );
 }
 
 /// An example gets its own id and name, keeps the app's look and build, and
@@ -185,8 +338,8 @@ fn keys_are_named_when_missing_unknown_or_of_the_wrong_type() {
     fails(
         &json!({ "id": "a.b", "idd": "a.b" }),
         TABLE,
-        "unknown key `idd` (known keys: build, category, document_types, examples, icon, id, name, \
-         url_schemes)",
+        "unknown key `idd` (known keys: build, category, document_types, examples, icon, id, \
+         local_network_usage, name, plist, url_schemes)",
     );
     fails(&json!({ "id": 5 }), TABLE, "`id` must be a string");
     fails(

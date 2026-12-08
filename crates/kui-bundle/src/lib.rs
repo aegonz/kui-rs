@@ -1,12 +1,16 @@
 //! kui-bundle: builds a KUI program through cargo and packages it as an
 //! ad hoc signed macOS `.app` for development and tests (roadmap 1.11b,
-//! extending F-559). Run it as `cargo kui-bundle` inside KUI's workspace;
-//! the crate's README has the metadata keys and the signing recipe.
+//! extending F-559). Run it as `cargo kui-bundle`: inside KUI's workspace
+//! through the workspace's alias, anywhere else once installed
+//! (`cargo install --path crates/kui-bundle` puts `cargo-kui-bundle` where
+//! cargo finds subcommands). The crate's README has the metadata keys and
+//! the signing recipe.
 //!
 //! - [`meta`] reads the bundle facts from `[package.metadata.kui.bundle]`.
 //! - [`template`] writes the Info.plist through [`plist`]'s XML writer.
 //! - [`bundle`] builds the target and lays out, signs and checks the bundle.
-//! - [`launch`] is the proof launch (`--launch`).
+//! - [`launch`] launches the bundle: `--open`, `--run`, and F-559's proof
+//!   record (`--open --wait --record-assertions`, or `--launch`).
 //!
 //! Release signing, notarization and updates stay with the app (ruling 4,
 //! 2026-12-07); the hardened runtime and entitlements come in roadmap 2.15.
@@ -23,8 +27,11 @@ pub mod template;
 
 pub use error::Error;
 
-/// Runs the tool on `args`, the arguments after the program's name. The
-/// bundle's path is printed last on stdout; progress goes to stderr.
+/// Runs the tool on `args`, the arguments after the program's name.
+///
+/// The bundle's path is printed on stdout once it is signed and checked,
+/// before any launch (a `--run` app's own output follows it); progress goes
+/// to stderr.
 pub fn run(args: &[String]) -> Result<(), Error> {
     let options = args::parse(args)?;
     if options.help {
@@ -42,10 +49,19 @@ pub fn run(args: &[String]) -> Result<(), Error> {
         built.app.display(),
         built.facts.id
     );
-    if options.launch {
-        let record = launch::launch(&built, &options.launch_args, options.launch_every)?;
-        eprintln!("kui-bundle: launch proof passed: {}", record.display());
-    }
     println!("{}", built.app.display());
+    let (env, app_args) = (&options.env, &options.app_args);
+    match &options.launch {
+        args::Launch::None => {}
+        args::Launch::Open(how) => {
+            if let Some(every) = how.record {
+                let record = launch::prove(&built, how, every, env, app_args)?;
+                eprintln!("kui-bundle: launch proof passed: {}", record.display());
+            } else {
+                launch::open(&built, how, env, app_args)?;
+            }
+        }
+        args::Launch::Run => launch::run(&built, env, app_args)?,
+    }
     Ok(())
 }

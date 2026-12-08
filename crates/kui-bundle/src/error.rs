@@ -31,6 +31,13 @@ pub enum Error {
         value: String,
         why: &'static str,
     },
+    /// A pass-through key names a key the template writes; `set_by` says
+    /// what sets it.
+    TemplateKey {
+        table: String,
+        key: String,
+        set_by: &'static str,
+    },
     /// The program to bundle could not be chosen; the text says why.
     Target(String),
     /// A command the tool runs failed or said something unexpected.
@@ -40,7 +47,8 @@ pub enum Error {
         what: String,
         source: std::io::Error,
     },
-    /// The launch proof did not pass; its record says why.
+    /// A launch failed, the run app exited with an error, or the launch
+    /// proof did not pass (its record says why).
     Launch(String),
 }
 
@@ -80,6 +88,10 @@ impl fmt::Display for Error {
                 value,
                 why,
             } => write!(f, "{table}: `{key}` = {value:?}: {why}"),
+            Self::TemplateKey { table, key, set_by } => write!(
+                f,
+                "{table}: `{key}` is the template's ({set_by}); a pass-through key may not set it"
+            ),
             Self::Tool { what, detail } => write!(f, "{what} failed: {detail}"),
             Self::Io { what, source } => write!(f, "{what}: {source}"),
         }

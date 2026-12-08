@@ -21,6 +21,9 @@ workspace = true
 [dependencies]
 serde_json.workspace = true
 
+# Named so that `cargo install --path crates/kui-bundle` makes
+# `cargo kui-bundle` a cargo subcommand in any repository; the workspace's
+# alias (`.cargo/config.toml`) runs the same binary.
 [[bin]]
-name = "kui-bundle"
+name = "cargo-kui-bundle"
 path = "src/main.rs"
