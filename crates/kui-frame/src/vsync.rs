@@ -179,16 +179,22 @@ impl DeadlineGrid {
 
     /// The deadline a start at `now` arms: the first point of the kept
     /// lattice after `now` (one remainder), or a period after `now` on a
-    /// grid that never ran.
+    /// grid that never ran. The kept point can lie ahead of `now` (a stop
+    /// and start inside one period, or a shorter period set since): the
+    /// lattice then steps back from it, so the deadline is never more than
+    /// a period away.
     fn first_after(&self, now: Instant) -> Instant {
         let Some(point) = self.lattice else {
             return now + self.period;
         };
-        let Some(behind) = now.checked_duration_since(point) else {
-            return point;
-        };
         let period = self.period.as_nanos();
-        let ahead = period - behind.as_nanos() % period;
+        let ahead = match now.checked_duration_since(point) {
+            Some(behind) => period - behind.as_nanos() % period,
+            None => match (point - now).as_nanos() % period {
+                0 => period,
+                ahead => ahead,
+            },
+        };
         now + Duration::from_nanos(u64::try_from(ahead).unwrap_or(u64::MAX))
     }
 
@@ -450,8 +456,9 @@ mod tests {
     /// F-659: a restarted grid resumes its lattice at the first point after
     /// the clock, never re-phased by the restart: at once (its next point
     /// still ahead), and after a long park (the point a remainder past the
-    /// clock, `first_after`), at the period in force. A grid that never ran
-    /// starts a period after the clock.
+    /// clock, `first_after`), at the period in force, a shorter one with the
+    /// kept point still ahead too. A grid that never ran starts a period
+    /// after the clock.
     #[test]
     fn a_restarted_grid_resumes_its_lattice() {
         let recorder = Arc::new(Recorder::default());
@@ -463,8 +470,27 @@ mod tests {
         let first = grid.next_deadline().expect("running");
         grid.poll(first);
         grid.stop();
+        // At once, on a made-up clock half a period before the kept point
+        // (`first + period`): a start resumes on that point. The real start
+        // lands on the lattice whatever the real clock read (polled ahead of
+        // it here), and the point it armed is the one a stop keeps.
+        assert_eq!(
+            grid.first_after(first + period / 2),
+            first + period,
+            "at once"
+        );
+        assert_eq!(
+            grid.first_after(first + period),
+            first + period * 2,
+            "on the kept point: the next one"
+        );
         grid.start();
-        assert_eq!(grid.next_deadline(), Some(first + period), "at once");
+        let kept = grid.next_deadline().expect("running");
+        assert_eq!(
+            (kept - first).as_nanos() % period.as_nanos(),
+            0,
+            "started on the lattice"
+        );
         grid.stop();
         let lattice = |at: Instant| (at - first).as_nanos() % period.as_nanos();
         for park in [
@@ -486,10 +512,25 @@ mod tests {
             on + period,
             "on a point: the next one"
         );
+        // The kept point ahead of the clock under a shorter period: the
+        // first point a whole number of new periods before it, after the
+        // clock; on one, the next.
+        let ms = Duration::from_millis;
+        grid.set_period(ms(3));
+        assert_eq!(
+            grid.first_after(kept - Duration::from_micros(7_500)),
+            kept - ms(6),
+            "a shorter period"
+        );
+        assert_eq!(
+            grid.first_after(kept - ms(6)),
+            kept - ms(3),
+            "a shorter period, on a point"
+        );
         grid.set_period(Duration::from_millis(5));
         let next = grid.first_after(first + Duration::from_secs(1));
         assert_eq!(
-            (next - (first + period)).as_nanos() % 5_000_000,
+            (next - kept).as_nanos() % 5_000_000,
             0,
             "the new period from the kept point"
         );

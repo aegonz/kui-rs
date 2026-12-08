@@ -559,9 +559,10 @@ fn a_paced_wake_across_a_refresh_change_fires_once_at_or_after_it() {
 /// late; where the new lead reaches the wake, its frame samples the wake
 /// itself (glass error 0), at some `ahead` on each rate (on the rise at
 /// every one). Before F-629 the window stayed parked to its old deadline
-/// and fired a new lead past it; before F-446 r2 a wake the new lead could
-/// not reach waited a whole new period, for the lattice through its own
-/// glass (its frame landed a period late).
+/// and fired a new lead past it; before the present deadline took the
+/// first target the work can make (F-446), a wake the new lead could not
+/// reach waited a whole new period, for the lattice through its own glass
+/// (its frame landed a period late).
 #[test]
 fn a_paced_wake_inside_the_new_lead_is_solved_again_at_the_change() {
     let env = Env::PANEL.paced(RefreshKind::Adaptive, GPU, 2);
@@ -1915,18 +1916,20 @@ fn fire_late(
 /// fires in one build with no clean build, in the first frame whose glass
 /// on the new grid is at or after it: under one new refresh late, on the
 /// new display's vsyncs; the same when every timer fires 300 us late
-/// (under the start's tolerance: a late wake keeps its frame).
+/// (under the start's tolerance: a late wake keeps its frame). The frame's
+/// own glass reading is on a new vsync too, a whole number of new
+/// refreshes after its sample, at most the display's depth: the pacer has
+/// not yet learned the new display's floor from its readings (F-449).
 ///
 /// Before F-446 a second wake before the first on-grid frame woke at its
 /// old present less the lead and the pacer, with no plan in hand, replanned
-/// it from `now + work + m`: on F-650 (d6505e96f) every phase of the drop
-/// landed one or two refreshes late (15 to 27 ms;
-/// target/f446r2/clock-f650.out). F-446 r2 needed two fixes for it: the
-/// loop waits for the first reading on the new display's refreshes, not
-/// the old (a drop's reading came after the wait, and the second tick was
-/// solved on the first frame's off-grid anchor), and a wake whose start
-/// comes after its time stays a present deadline (as plain demand, a timer
-/// a little late lost the frame it woke for).
+/// it from `now + work + m`: on F-650 every phase of the drop landed one or
+/// two refreshes late (15 to 27 ms). The present deadline needed two more
+/// fixes for it: the loop waits for the first reading on the new display's
+/// refreshes, not the old (a drop's reading came after the wait, and the
+/// second tick was solved on the first frame's off-grid anchor), and a wake
+/// whose start comes after its time stays a present deadline (as plain
+/// demand, a timer a little late lost the frame it woke for).
 #[test]
 fn a_one_hertz_clocks_second_tick_after_a_rate_change_lands_on_the_new_grid() {
     let adaptive = RefreshKind::Adaptive;
@@ -1985,9 +1988,30 @@ fn a_one_hertz_clocks_second_tick_after_a_rate_change_lands_on_the_new_grid() {
             );
             let second = fire_late(&label, &mut harness, node, first.sampled + S, slack);
             let phase = (second.sampled - grid).as_nanos() % to.as_nanos();
-            println!("{label}: second tick {second:?}, {phase} ns past a new vsync");
-            if (second.builds, second.clean) != (1, 0) || second.late >= to || phase != 0 {
-                failures.push(format!("{label}: {second:?}, {phase} ns past a new vsync"));
+            // The frame's own glass reading, not only its sample (the
+            // pacer's glass estimate, which agreeing with itself would prove
+            // nothing): on a new vsync, and a whole number of new refreshes
+            // after the sample, at most the display's depth (the pacer has
+            // not yet learned the new display's floor from its readings).
+            let glass = harness.last_glass().map(FrameInstant::from_input);
+            let on_glass = glass.is_some_and(|glass| {
+                let behind = glass - second.sampled;
+                glass >= second.sampled
+                    && (glass - grid).as_nanos().is_multiple_of(to.as_nanos())
+                    && behind.as_nanos().is_multiple_of(to.as_nanos())
+                    && behind <= to * depth
+            });
+            println!(
+                "{label}: second tick {second:?}, {phase} ns past a new vsync, glass {glass:?}"
+            );
+            if (second.builds, second.clean) != (1, 0)
+                || second.late >= to
+                || phase != 0
+                || !on_glass
+            {
+                failures.push(format!(
+                    "{label}: {second:?}, {phase} ns past a new vsync, glass {glass:?}"
+                ));
             }
         }
         assert!(failures.is_empty(), "{name}: {failures:#?}");

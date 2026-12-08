@@ -66,7 +66,7 @@ use crate::cost_join::RenderCost;
 use crate::demand::{ControlFlow, FrameDemand, Lane};
 use crate::info::{FrameInfo, FrameKind, SlotIndex};
 use crate::latch::{LATCH_RESERVE, StageBudgets, StageCostEstimator, latch_point, latch_reserve};
-use crate::slot::{Anchor, Slot};
+use crate::slot::{Anchor, Slot, times};
 use crate::vsync::rate::NATIVE_PERIOD_PRECISION_DIVISOR;
 use crate::vsync::{LinkTick, sanitize_period};
 
@@ -83,6 +83,17 @@ const TICK_JITTER_TOLERANCE_NS: u64 = 250_000;
 /// that tick's slot, and without ticks an extrapolated slot starts this long
 /// after its extrapolated V(k).
 const TICK_JITTER_TOLERANCE: Duration = Duration::from_nanos(TICK_JITTER_TOLERANCE_NS);
+
+/// How long the slots may extrapolate a stopped link's last tick before a
+/// timed registration's frame restarts the link to anchor them again. A
+/// tick's period differs from the display's by the two clocks' drift, tens
+/// of ppm, while a clock parked for minutes would see its labels slide a
+/// refresh. The restart comes at the first timed frame past the bound, so
+/// the slots extrapolate up to the bound plus the gap between timed frames
+/// (a 1 Hz clock: about 2 s, 100 us at 50 ppm), well under
+/// [`TICK_JITTER_TOLERANCE`]; at most one restart a second while only timed
+/// frames run (a 1 Hz clock: one every other second).
+const STALE_SLOTS_AFTER: Duration = Duration::from_secs(1);
 
 /// Pointer receipts in one slot from which the pointer counts as faster than
 /// the refresh rate, so the next slot's frame late-latches at L(k). Reports
@@ -528,7 +539,8 @@ pub struct FrameScheduler {
     /// ticked while it ran: the slots extrapolate a grid the display may
     /// have left (another phase, or a display that reports no period), so
     /// the next timed registration's frame restarts the link
-    /// ([`Self::display_changed`]).
+    /// ([`Self::display_changed`]). Slots extrapolated for longer than
+    /// [`STALE_SLOTS_AFTER`] restart it too.
     unconfirmed: bool,
     idle_slots: u32,
     produced_since_tick: bool,
@@ -656,11 +668,15 @@ impl FrameScheduler {
         }
         // A timed registration's frame (a start or present deadline, all
         // that is pending) leaves a stopped link stopped, unless the slots
-        // are unconfirmed: then it restarts it, so its ticks anchor the
-        // slots on the display's grid before the next deadline is solved on
-        // them (F-446, F-650). The frame keeps no slot busy, so the link
-        // stops after its idle slots.
-        if self.unconfirmed && !self.needs_link() {
+        // are unconfirmed (a display change or a period reading since the
+        // link last ticked while it ran) or stale (extrapolated from a tick
+        // over STALE_SLOTS_AFTER ago): then it restarts it, so its ticks
+        // anchor the slots on the display's grid before the next deadline
+        // is solved on them (F-446, F-650). The frame keeps no slot busy and
+        // the idle count is already past the bound, so the link stops at
+        // its first tick, which anchors the slots; a tick that confirms
+        // them after a change keeps it for its idle slots (`on_tick`).
+        if !self.needs_link() && (self.unconfirmed || self.slots_stale(current.index)) {
             self.activate_link();
         }
         // Inside the tick grace window (or within the jitter tolerance of an
@@ -771,6 +787,14 @@ impl FrameScheduler {
     /// reading does the same on its own.
     pub const fn display_changed(&mut self) {
         self.unconfirmed = true;
+    }
+
+    /// The slots at `index` extrapolate a tick over [`STALE_SLOTS_AFTER`]
+    /// old, or no tick at all.
+    fn slots_stale(&self, index: u64) -> bool {
+        self.last_tick.is_none_or(|last| {
+            times(self.slot_period(), index.saturating_sub(last)) > STALE_SLOTS_AFTER
+        })
     }
 
     fn activate_link(&mut self) {
@@ -1330,6 +1354,12 @@ impl FrameScheduler {
         // only, until the restarted link's first tick carries both periods.
         let running = self.wants_link();
         let periods = running || !self.reading_since_tick;
+        // The tick that confirms the slots after a change may be one the
+        // old display sent before it, taken after it: the link then runs
+        // its idle slots after this tick, so the display's next ticks
+        // anchor the slots, and a stale tick cannot be the one that stops
+        // it on the old grid.
+        let confirms = running && self.unconfirmed;
         self.ticking = running;
         if running {
             self.reading_since_tick = false;
@@ -1350,7 +1380,7 @@ impl FrameScheduler {
         if periods {
             self.set_native_period(tick.native_period);
         }
-        if self.needs_link() || self.produced_since_tick {
+        if self.needs_link() || self.produced_since_tick || confirms {
             self.idle_slots = 0;
         } else {
             let advanced = u32::try_from(advanced).unwrap_or(u32::MAX);
@@ -2152,8 +2182,9 @@ mod tests {
 
     #[test]
     fn a_period_change_on_a_stopped_link_keeps_the_produced_slot() {
-        // A caret blinks on a stopped link (WaitUntil registrations do not
-        // restart it), so its frames take extrapolated slots. A new period
+        // A caret blinks on a stopped link, so its frames take extrapolated
+        // slots (WaitUntil registrations restart it only once the slots are
+        // over STALE_SLOTS_AFTER old, and no tick comes here). A new period
         // must not map `now` below the last of them: every slot up to it
         // would read as taken and the window would stall.
         let mut s = scheduler();
@@ -2178,7 +2209,7 @@ mod tests {
                 published: Some(id),
             });
         }
-        assert!(!s.wants_link());
+        assert!(s.wants_link(), "stale slots restarted it");
         s.observe(SchedulerEvent::Period(T * 2));
         at += blink;
         s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(at)));
@@ -2779,8 +2810,10 @@ mod tests {
     /// link, so its ticks anchor the slots on the display's grid before the
     /// next deadline is solved on them; the link then stops after its idle
     /// slots, and the next timed frame, the grid confirmed by a running
-    /// tick, leaves it stopped. Without a change none restarts it
-    /// (`parked_deadline_frames_do_not_extend_the_links_idle_lifetime`).
+    /// tick, leaves it stopped. Without a change none restarts it while the
+    /// slots extrapolate a tick under `STALE_SLOTS_AFTER` old
+    /// (`parked_deadline_frames_do_not_extend_the_links_idle_lifetime`;
+    /// `a_timed_frame_on_stale_slots_restarts_the_link_to_anchor_them`).
     #[test]
     fn a_timed_frame_after_a_display_change_restarts_the_link_once() {
         let v = Instant::now();
@@ -2826,6 +2859,137 @@ mod tests {
                 assert!(!s.wants_link(), "{name}, {change}: confirmed, left stopped");
             }
         }
+    }
+
+    /// F-446, replacing F-650's first-lead sweep: on a stopped link a
+    /// present deadline `at` at every phase across a slot (on a boundary,
+    /// either side of the jitter band, mid-slot, a nanosecond short of the
+    /// next) waits for the start of the first slot whose target is at or
+    /// after it, and its timer firing late (by up to half a period: the
+    /// slot's start plus the lateness and the jitter tolerance stays inside
+    /// the slot) still produces that slot's frame: its target is at or
+    /// after `at` and under a period after it.
+    #[test]
+    fn a_late_fire_keeps_a_present_deadlines_slot_at_every_phase() {
+        let ns = Duration::from_nanos;
+        let us = Duration::from_micros;
+        let offsets = [
+            Duration::ZERO,
+            ns(1),
+            us(100),
+            TICK_JITTER_TOLERANCE - ns(1),
+            TICK_JITTER_TOLERANCE,
+            TICK_JITTER_TOLERANCE + ns(1),
+            T / 2,
+            T - TICK_JITTER_TOLERANCE - ns(1),
+            T - TICK_JITTER_TOLERANCE,
+            T - us(100),
+            T - ns(1),
+        ];
+        let latenesses = [Duration::ZERO, ns(1), us(50), us(1_000), T / 2];
+        let v = Instant::now();
+        for offset in offsets {
+            for late in latenesses {
+                let mut s = stopped(v);
+                let at = v + T * 20 + offset;
+                s.observe(SchedulerEvent::Registrations(ControlFlow::PresentAt(at)));
+                let Decision::WaitUntil(due) = s.step(v + T * 4) else {
+                    panic!("{offset:?}: parked");
+                };
+                let target = produce(s.step(due + late)).info.target;
+                assert!(
+                    target >= at && target - at < T,
+                    "{offset:?} {late:?}: target {target:?} for {at:?}"
+                );
+            }
+        }
+    }
+
+    /// A tick the old display sent before a display change, taken after it
+    /// as the link's last idle slot ends, confirms the slots but cannot stop
+    /// the link on the old grid: the link runs its idle slots after it, and
+    /// the new display's ticks anchor the slots before it stops.
+    #[test]
+    fn a_stale_tick_after_a_display_change_cannot_stop_the_link_on_the_old_grid() {
+        let v = Instant::now();
+        let mut s = scheduler();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(tick(v + T));
+        s.observe(tick(v + T * 2));
+        assert!(s.wants_link(), "one idle slot to go");
+        s.display_changed();
+        s.observe(tick(v + T * 3));
+        assert!(s.wants_link(), "the stale tick does not stop it");
+        // The new display: 120 Hz at another phase.
+        let new = v + T * 4 + Duration::from_millis(3);
+        s.observe(tick(new));
+        assert!(s.wants_link(), "its idle slots after the confirming tick");
+        s.observe(tick(new + T));
+        assert!(!s.wants_link(), "stopped on the new grid");
+        let present = new + T * 50 + T * 3 / 10;
+        s.observe(SchedulerEvent::Registrations(ControlFlow::PresentAt(
+            present,
+        )));
+        parked_start(&s, new + T * 2, present, (new, T, TICK_JITTER_TOLERANCE));
+    }
+
+    /// A stopped link's slots extrapolate its last tick, whose period is
+    /// the display's give or take the two clocks' drift. A timed frame on
+    /// slots extrapolated for over `STALE_SLOTS_AFTER` restarts the link,
+    /// and its next tick anchors them again, so a 1 Hz clock keeps every
+    /// frame on the display's refresh: over 20 s on a display 50 ppm slower
+    /// than its ticks say, each frame's target is within the jitter
+    /// tolerance of a vsync, and the link restarts every other second.
+    /// Extrapolated for the whole run the slots would drift 1 ms off it.
+    #[test]
+    fn a_timed_frame_on_stale_slots_restarts_the_link_to_anchor_them() {
+        let v = Instant::now();
+        let vsync = T + T / 20_000;
+        let run = 20_u32;
+        assert!(
+            (vsync - T) * 120 * run > TICK_JITTER_TOLERANCE * 3,
+            "the drift a run without restarts would reach"
+        );
+        let off_grid = |at: Instant| {
+            let off = (at - v).as_nanos() % vsync.as_nanos();
+            off.min(vsync.as_nanos() - off)
+        };
+        let mut s = scheduler();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        let mut k = 1_u32;
+        while s.wants_link() {
+            s.observe(tick(v + vsync * k));
+            k += 1;
+        }
+        let mut restarts = 0;
+        for n in 1..=run {
+            let at = v + Duration::from_secs(u64::from(n));
+            s.observe(SchedulerEvent::Registrations(ControlFlow::PresentAt(at)));
+            let Decision::WaitUntil(due) = s.step(v + vsync * k) else {
+                panic!("{n}: parked");
+            };
+            let info = produce(s.step(due)).info;
+            assert!(
+                off_grid(info.target) <= TICK_JITTER_TOLERANCE.as_nanos(),
+                "{n}: target {:?} off the display's refresh",
+                Duration::from_nanos(u64::try_from(off_grid(info.target)).unwrap_or(0))
+            );
+            s.observe(SchedulerEvent::Completed {
+                published: Some(u64::from(n) + 1),
+            });
+            s.observe(SchedulerEvent::Registrations(ControlFlow::Break));
+            restarts += u32::from(s.wants_link());
+            k = u32::try_from((due - v).as_nanos() / vsync.as_nanos()).unwrap_or(0) + 1;
+            while s.wants_link() {
+                s.observe(tick(v + vsync * k));
+                k += 1;
+            }
+        }
+        assert_eq!(restarts, run / 2, "every other second");
     }
 
     /// A pacer's plan for a frame started at `now`: two refreshes on, called
