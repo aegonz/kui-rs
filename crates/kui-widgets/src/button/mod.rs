@@ -8,10 +8,10 @@ use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
 use kui_core::input::{Button as PointerButton, CursorIcon, Event, Handled, Key, NamedKey, Point};
 use kui_core::layout::{Align2, Axis, Size};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId};
+use kui_core::node::{MountSpec, NodeFlags};
 use kui_core::phase::{
-    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PAINT, PaintCx, PropsCx, Rd,
-    State as CoreState, StateId, lane,
+    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, PropsCx, Rd, State as CoreState,
+    StateId, lane,
 };
 use kui_core::time::FrameInstant;
 use kui_records::RowIndex;
@@ -20,8 +20,8 @@ use kui_text::StyleId;
 use crate::chassis::{self, ChassisMotion, Cue, Cues};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
 use crate::exec::{
-    Hold, HoldBind, HoldRecognizer, HoldSource, HoldSpec, HoldStep, InstantSource, StagedSource,
-    Timed, drive_hold_event, paint_hold_fill, sample_hold_progress,
+    HoldBind, HoldSource, HoldSpec, InstantSource, StagedSource, Timed, drive_hold_event,
+    paint_hold_fill, sample_hold_progress,
 };
 use crate::feel::{
     Finish, Part, PartDraw, Position, Recipe, State, paint_part, paint_part_styled,
@@ -1053,34 +1053,6 @@ impl<C, W: CueTrigger, Stg, Blk, Hld: HoldSpec> ButtonBody<C, W, Stg, Blk, Hld> 
         button
             .cue_watch
             .poll(&mut self.cue_watch, rd, cx, look, button.finish, button.fx);
-    }
-}
-
-impl<C: Click, W: CueTrigger, Stg, Blk, Src: HoldSource> ButtonBody<C, W, Stg, Blk, HoldBind<Src>> {
-    /// The button's press-and-hold recognizer state.
-    #[must_use]
-    pub const fn hold_recognizer(&self) -> &HoldRecognizer {
-        &self.hold
-    }
-
-    /// Poll a live press-and-hold against `at`, firing `on_click` once and
-    /// clearing `source` when the hold completes before release.
-    pub fn poll_hold(
-        &mut self,
-        lease: &mut Lease<'_>,
-        node: NodeId,
-        source: Src,
-        on_click: C,
-        at: FrameInstant,
-    ) -> bool {
-        if self.hold.poll(at) == HoldStep::Fired {
-            source.write_hold(lease, Hold::IDLE);
-            lease.dirty(node, LaneBits::from_bits(1 << PAINT));
-            on_click.click(lease);
-            true
-        } else {
-            false
-        }
     }
 }
 

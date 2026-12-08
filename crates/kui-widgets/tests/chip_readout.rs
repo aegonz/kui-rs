@@ -22,14 +22,14 @@ use kui_records::{
 use kui_text::{
     DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextOverflow, TextShaping, TextStyle,
 };
-use kui_widgets::chip::{Chip, ChipValue, Led, chip_word_ink};
-use kui_widgets::exec::refuse;
 use kui_widgets::feel::{
     CornerRadii, Corners, Feel, Fill, Finish, Layer, Layout, MOTIONS, Part, Press, Recipe, Shade,
     State, StateLook, Transition,
 };
-use kui_widgets::readout::{Readout, ReadoutRow};
-use kui_widgets::{Component, InlineText, Look, Text, Theme, Token, Tone, Ui};
+use kui_widgets::{
+    Chip, ChipValue, Component, InlineText, Led, Look, Readout, ReadoutRow, Text, Theme, Token,
+    Tone, Ui, chip_word_ink, refuse,
+};
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 256 << 10,

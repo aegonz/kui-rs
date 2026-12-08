@@ -23,10 +23,10 @@ use kui::core::time::FrameInstant;
 use kui::core::visits::Visits;
 use kui::records::{DeltaCapacity, FrameDelta, GlyphRec, QuadRec};
 use kui::text::{DeclaredStyles, FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle};
-use kui::widgets::chip::{Chip, ChipValue, Led, chip_word_ink};
-use kui::widgets::exec::refuse;
-use kui::widgets::readout::{Readout, ReadoutRow};
-use kui::widgets::{Component, Finish, InlineText, Part, State, Token, Tone, Ui};
+use kui::widgets::{
+    Chip, ChipValue, Component, Finish, InlineText, Led, Part, Readout, ReadoutRow, State, Token,
+    Tone, Ui, chip_word_ink, refuse,
+};
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 128 << 10,

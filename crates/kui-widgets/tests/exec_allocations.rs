@@ -20,8 +20,10 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
-use kui_widgets::exec::{ExecBay, ExecBayState, ExecPad, Hold, Holds, refuse};
-use kui_widgets::{Button, Component, InlineText, Theme, Toggle, Ui};
+use kui_widgets::{
+    Button, Component, ExecBay, ExecBayState, ExecPad, Hold, Holds, InlineText, Theme, Toggle, Ui,
+    refuse,
+};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
