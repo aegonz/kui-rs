@@ -87,20 +87,35 @@ mod mac {
         dispatch_why(id, None)
     }
 
+    /// How a quit reason is written into the event: as a type code
+    /// (`'type'`) or as an enumerated one (`'enum'`).
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        Type,
+        Enum,
+    }
+
     /// [`dispatch`], the event carrying `why` as its quit-reason attribute
-    /// (`'why?'`, an enumerated code), as the system's quit event for a
-    /// logout, a restart or a shutdown does.
-    fn dispatch_why(id: &[u8; 4], why: Option<&[u8; 4]>) -> (i16, bool) {
+    /// (`'why?'`) in `shape`, as the system's quit event for a logout, a
+    /// restart or a shutdown does.
+    fn dispatch_why(id: &[u8; 4], why: Option<(&[u8; 4], Shape)>) -> (i16, bool) {
         let (event, reply) = (apple_event(id), apple_event(b"ansr"));
-        if let Some(why) = why {
+        if let Some((why, shape)) = why {
+            let why = u32::from_be_bytes(*why);
             // SAFETY: the descriptor's methods, with their signatures: a
             // `u32` code in and a descriptor out; a descriptor and a
             // keyword (a `u32` code) in, nothing out.
             unsafe {
-                let code: Retained<AnyObject> = msg_send![
-                    class!(NSAppleEventDescriptor),
-                    descriptorWithEnumCode: u32::from_be_bytes(*why)
-                ];
+                let code: Retained<AnyObject> = match shape {
+                    Shape::Type => msg_send![
+                        class!(NSAppleEventDescriptor),
+                        descriptorWithTypeCode: why
+                    ],
+                    Shape::Enum => msg_send![
+                        class!(NSAppleEventDescriptor),
+                        descriptorWithEnumCode: why
+                    ],
+                };
                 let () = msg_send![
                     &*event,
                     setAttributeDescriptor: &*code,
@@ -310,18 +325,25 @@ mod mac {
         assert_eq!(count(), 1);
 
         // Why: a logout, a restart or a shutdown is the system's (each with
-        // its dialog or not); another reason is the user's.
-        for why in [b"logo", b"rlgo", b"rrst", b"rest", b"rsdn", b"shut"] {
-            assert_eq!(dispatch_why(b"quit", Some(why)), (0, false), "handled");
-            assert_eq!(last(), Some(QuitKind::System), "{why:?}");
+        // its dialog or not), whether the reason is a type code or an
+        // enumerated one; another reason is the user's.
+        for shape in [Shape::Type, Shape::Enum] {
+            for why in [b"logo", b"rlgo", b"rrst", b"rest", b"rsdn", b"shut"] {
+                assert_eq!(
+                    dispatch_why(b"quit", Some((why, shape))),
+                    (0, false),
+                    "handled"
+                );
+                assert_eq!(last(), Some(QuitKind::System), "{why:?} {shape:?}");
+            }
+            assert_eq!(dispatch_why(b"quit", Some((b"kuiz", shape))), (0, false));
+            assert_eq!(last(), Some(QuitKind::Quit), "another reason, {shape:?}");
         }
-        assert_eq!(dispatch_why(b"quit", Some(b"kuiz")), (0, false));
-        assert_eq!(last(), Some(QuitKind::Quit), "another reason");
-        assert_eq!(count(), 8);
+        assert_eq!(count(), 15);
 
         // Dropped: the event has no handler, and the callback is gone.
         drop(requests);
         assert_eq!(dispatch(b"quit").0, NOT_HANDLED, "the handler is removed");
-        assert_eq!(count(), 8);
+        assert_eq!(count(), 15);
     }
 }

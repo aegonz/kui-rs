@@ -1,16 +1,23 @@
-//! `SIGINT` and `SIGTERM` reach the app's callback on the main thread, and
-//! a second one ends the process (host-seam note §3.3, decision 14).
+//! `SIGINT` and `SIGTERM` reach the app's callback, and a second one ends
+//! the process (host-seam note §3.3, decision 14).
 //!
 //! A signal acts on a whole process, so each case runs in a child process
-//! of this test's own binary (`harness = false`: `main` is the process's
-//! main thread, whose run loop drains the main queue). The parent reads
-//! how the child ended:
+//! of this test's own binary (`harness = false`), which first puts both
+//! signals at their default action. The parent reads how the child ended:
 //! - the first `SIGINT` calls back once and the process lives; a second
 //!   ends it with `SIGINT`;
 //! - a `SIGTERM` calls back the same way; a `SIGINT` after it ends the
 //!   process;
 //! - two signals that arrive before the first is handled end the process,
 //!   with no call back;
+//! - a second signal ends the process while its main thread is blocked
+//!   (an exit hook that hangs);
+//! - once armed (the exit under way), the first signal ends it, with no
+//!   call back;
+//! - a process the app starts gets the default action back: `SIGINT` ends
+//!   it;
+//! - a signal the process already handles is not watched, and a handler
+//!   installed after the watch stays at its drop;
 //! - dropping the watch puts the default action back: a `SIGINT` then ends
 //!   the process at once;
 //! - the control: with no watch, `SIGINT` ends the process before the
@@ -33,21 +40,24 @@ mod mac {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use kui_host::app::signals::SignalQuit;
-    use objc2_core_foundation_03::{CFRunLoop, kCFRunLoopDefaultMode};
 
     const SIGINT: c_int = 2;
     const SIGTERM: c_int = 15;
+    /// `SIG_DFL`, as `signal` takes it.
+    const SIG_DFL: usize = 0;
     /// The environment variable that makes the binary a child running one
     /// case.
     const CASE: &str = "KUI_SIGNALS_CASE";
 
-    // SAFETY: the C library's `kill`, which every process links.
+    // SAFETY: the C library's `kill` and `signal`, which every process
+    // links; a handler is passed as a pointer-sized value.
     unsafe extern "C" {
         fn kill(pid: c_int, sig: c_int) -> c_int;
+        fn signal(sig: c_int, handler: usize) -> usize;
     }
 
     /// Send `signal_number` to this process, as Ctrl-C and `kill` do. (A
@@ -60,12 +70,11 @@ mod mac {
         assert_eq!(sent, 0, "kill({signal_number})");
     }
 
-    /// Turn the main run loop until `done` holds or two seconds pass.
-    fn turn_until(done: impl Fn() -> bool) {
+    /// Wait until `done` holds, or two seconds pass.
+    fn wait_until(done: impl Fn() -> bool) {
         let until = Instant::now() + Duration::from_secs(2);
         while !done() && Instant::now() < until {
-            // SAFETY: the default mode is a static CFString.
-            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, true);
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -89,8 +98,30 @@ mod mac {
         (quit, calls)
     }
 
+    /// Set by [`custom`], a handler of the process's own.
+    static CUSTOM: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn custom(_signal: c_int) {
+        CUSTOM.store(true, Ordering::Relaxed);
+    }
+
+    /// Handle `signal_number` with [`custom`].
+    fn handle_custom(signal_number: c_int) {
+        // SAFETY: `signal` with a valid signal number and a handler that
+        // stores to an atomic.
+        unsafe {
+            signal(signal_number, custom as extern "C" fn(c_int) as usize);
+        }
+    }
+
     /// One case, in the child.
     fn child(case: &str) {
+        for signal_number in [SIGINT, SIGTERM] {
+            // SAFETY: `signal` with a valid signal number and `SIG_DFL`.
+            unsafe {
+                signal(signal_number, SIG_DFL);
+            }
+        }
         match case {
             "second-ends" | "term-then-int" => {
                 let (_quit, calls) = watch();
@@ -100,32 +131,93 @@ mod mac {
                     SIGTERM
                 };
                 send(first);
-                turn_until(|| calls.load(Ordering::Relaxed) == 1);
+                wait_until(|| calls.load(Ordering::Relaxed) == 1);
                 assert_eq!(calls.load(Ordering::Relaxed), 1, "the first called back");
-                turn_until(|| false);
+                wait_until(|| false);
                 assert_eq!(calls.load(Ordering::Relaxed), 1, "once");
                 say("alive after the first");
                 send(SIGINT);
-                turn_until(|| false);
+                wait_until(|| false);
                 say("survived the second");
             }
             "coalesced" => {
                 let (_quit, _calls) = watch();
                 send(SIGINT);
                 send(SIGINT);
-                turn_until(|| false);
+                wait_until(|| false);
                 say("survived two");
+            }
+            "blocked" => {
+                let (_quit, calls) = watch();
+                send(SIGINT);
+                wait_until(|| calls.load(Ordering::Relaxed) == 1);
+                say("blocking");
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    send(SIGINT);
+                });
+                // The main thread is blocked, as by an exit hook that hangs.
+                std::thread::sleep(Duration::from_secs(3));
+                say("survived blocked");
+            }
+            "armed" => {
+                let (quit, _calls) = watch();
+                quit.arm();
+                say("armed");
+                send(SIGINT);
+                std::thread::sleep(Duration::from_secs(2));
+                say("survived armed");
+            }
+            "child-default" => {
+                let (_quit, _calls) = watch();
+                let status = Command::new("/bin/sh")
+                    .args(["-c", "kill -INT $$; echo survived"])
+                    .status()
+                    .expect("sh ran");
+                say(&format!("child {:?}", status.signal()));
+            }
+            "handled" => {
+                handle_custom(SIGINT);
+                let (quit, calls) = watch();
+                send(SIGINT);
+                wait_until(|| CUSTOM.load(Ordering::Relaxed));
+                assert!(
+                    CUSTOM.load(Ordering::Relaxed),
+                    "the process's own handler ran"
+                );
+                assert_eq!(calls.load(Ordering::Relaxed), 0, "SIGINT is not watched");
+                say("custom kept");
+                send(SIGTERM);
+                wait_until(|| calls.load(Ordering::Relaxed) == 1);
+                say("term watched");
+                drop(quit);
+                CUSTOM.store(false, Ordering::Relaxed);
+                send(SIGINT);
+                wait_until(|| CUSTOM.load(Ordering::Relaxed));
+                assert!(CUSTOM.load(Ordering::Relaxed), "still the process's own");
+                say("custom after the drop");
+            }
+            "replaced" => {
+                let (quit, _calls) = watch();
+                handle_custom(SIGINT);
+                drop(quit);
+                send(SIGINT);
+                wait_until(|| CUSTOM.load(Ordering::Relaxed));
+                assert!(CUSTOM.load(Ordering::Relaxed), "the later handler stayed");
+                say("later handler kept");
             }
             "dropped" => {
                 let (quit, _calls) = watch();
                 drop(quit);
                 say("dropped");
                 send(SIGINT);
+                std::thread::sleep(Duration::from_secs(2));
                 say("survived after the drop");
             }
             "control" => {
                 say("unwatched");
                 send(SIGINT);
+                std::thread::sleep(Duration::from_secs(2));
                 say("survived unwatched");
             }
             other => panic!("no case {other}"),
@@ -149,38 +241,91 @@ mod mac {
         )
     }
 
+    /// Run `case` and check its stdout and the signal that ended it.
+    fn check(name: &str, case: &str, out: &str, ended_by: Option<i32>, why: &str) {
+        let started = Instant::now();
+        let (got, signal) = run_case(case);
+        assert_eq!(got, out, "{name}: {why}");
+        assert_eq!(signal, ended_by, "{name}: {why}");
+        println!("test signals::{name} ... ok ({:?})", started.elapsed());
+    }
+
     pub(super) fn run() {
         if let Ok(case) = std::env::var(CASE) {
             child(&case);
             return;
         }
-        let (out, signal) = run_case("second-ends");
-        assert_eq!(
-            out, "called back\nalive after the first\n",
-            "the first SIGINT called back once and the process lived"
+        let once = "called back\nalive after the first\n";
+        check(
+            "a_second_sigint_ends_the_process",
+            "second-ends",
+            once,
+            Some(SIGINT),
+            "the first SIGINT called back once, the second ended it",
         );
-        assert_eq!(signal, Some(SIGINT), "the second SIGINT ended it");
-        println!("test signals::a_second_sigint_ends_the_process ... ok");
-
-        let (out, signal) = run_case("term-then-int");
-        assert_eq!(out, "called back\nalive after the first\n");
-        assert_eq!(signal, Some(SIGINT), "a SIGINT after a SIGTERM ended it");
-        println!("test signals::sigterm_calls_back_too ... ok");
-
-        let (out, signal) = run_case("coalesced");
-        assert_eq!(out, "", "two before the first was handled: no call back");
-        assert_eq!(signal, Some(SIGINT));
-        println!("test signals::two_coalesced_signals_end_the_process ... ok");
-
-        let (out, signal) = run_case("dropped");
-        assert_eq!(out, "dropped\n", "the default action was back");
-        assert_eq!(signal, Some(SIGINT));
-        println!("test signals::the_drop_restores_the_default_action ... ok");
-
-        let (out, signal) = run_case("control");
-        assert_eq!(out, "unwatched\n", "an unwatched SIGINT ends the process");
-        assert_eq!(signal, Some(SIGINT));
-        println!("test signals::control_an_unwatched_sigint_ends_the_process ... ok");
-        println!("test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+        check(
+            "sigterm_calls_back_too",
+            "term-then-int",
+            once,
+            Some(SIGINT),
+            "a SIGINT after a SIGTERM ended it",
+        );
+        check(
+            "two_coalesced_signals_end_the_process",
+            "coalesced",
+            "",
+            Some(SIGINT),
+            "two before the first was handled: no call back",
+        );
+        check(
+            "a_second_signal_ends_a_blocked_main_thread",
+            "blocked",
+            "called back\nblocking\n",
+            Some(SIGINT),
+            "the second ended it with the main thread blocked",
+        );
+        check(
+            "an_armed_watch_ends_at_the_first_signal",
+            "armed",
+            "armed\n",
+            Some(SIGINT),
+            "armed, the first signal ended it with no call back",
+        );
+        check(
+            "a_started_process_gets_the_default_action",
+            "child-default",
+            "child Some(2)\n",
+            None,
+            "the started shell died of its own SIGINT",
+        );
+        check(
+            "a_handled_signal_is_left_alone",
+            "handled",
+            "custom kept\ncalled back\nterm watched\ncustom after the drop\n",
+            None,
+            "SIGINT kept the process's handler before and after; SIGTERM was watched",
+        );
+        check(
+            "a_later_handler_stays_at_the_drop",
+            "replaced",
+            "later handler kept\n",
+            None,
+            "the drop left a handler installed after the watch",
+        );
+        check(
+            "the_drop_restores_the_default_action",
+            "dropped",
+            "dropped\n",
+            Some(SIGINT),
+            "the default action was back",
+        );
+        check(
+            "control_an_unwatched_sigint_ends_the_process",
+            "control",
+            "unwatched\n",
+            Some(SIGINT),
+            "an unwatched SIGINT ends the process",
+        );
+        println!("test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
     }
 }

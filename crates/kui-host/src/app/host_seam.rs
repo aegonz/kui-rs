@@ -463,13 +463,6 @@ impl ProcessExecutor {
         }
     }
 
-    /// Close the worker's queue and ask its thread to end after its
-    /// current job, waiting for nothing. A worker job handed off after
-    /// this answers `Closed`.
-    pub fn begin_stop(&self) {
-        self.seam.worker.begin_stop();
-    }
-
     /// At exit: [`Self::stop_main`], then [`Self::stop_worker`]. Returns
     /// whether the worker ended in time.
     pub fn stop(&self, within: Duration) -> bool {
