@@ -1,0 +1,884 @@
+//! Underline and strikethrough: where macOS draws them, and where an
+//! underline breaks for descender ink.
+//!
+//! [`DecorationGeometry::from_metrics`] is the rule TextKit 1 follows,
+//! fitted on its PDF strokes over five faces at 5 to 48 pt
+//! (`crates/kui-app/tests/data/coretext/FIT.md`): computed once per style,
+//! in points, from the style's primary face, one position per line. The
+//! engine reads the face's tables as CoreText reads them
+//! ([`DecorationMetrics::of_face`]); kui-app's fit test calls the same rule
+//! on CoreText's own metrics.
+//!
+//! The underline skips ink (`GlyphBounds::underline_cuts`): a glyph whose
+//! outline reaches the stroke's band cuts it over the outline's x-extent
+//! inside the band, widened on each side by the stroke's device thickness.
+//! The strikethrough never does.
+
+use swash::scale::ScaleContext;
+
+/// A face's metrics in points at one size, as CoreText reads them: hhea's
+/// ascender, descender and line gap (OS/2's `USE_TYPO_METRICS` ignored),
+/// post's underline thickness and OS/2's x-height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecorationMetrics {
+    /// hhea's ascender (`CTFontGetAscent`).
+    pub ascent: f64,
+    /// hhea's descender as a positive number (`CTFontGetDescent`).
+    pub descent: f64,
+    /// hhea's line gap (`CTFontGetLeading`); a negative gap reads 0.
+    pub line_gap: f64,
+    /// post's underline thickness (`CTFontGetUnderlineThickness`).
+    pub underline_thickness: f64,
+    /// OS/2's x-height (`CTFontGetXHeight`).
+    pub x_height: f64,
+}
+
+/// One decoration line in points, y down from the baseline: the top edge
+/// of a snapped stroke, or the centre of a hairline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stroke {
+    /// Points from the baseline, down: a snapped stroke's top edge, a
+    /// hairline's centre.
+    pub offset: f32,
+    /// Points.
+    pub thickness: f32,
+    /// A hairline: drawn at its exact width and offset, never snapped to
+    /// whole points. A snapped stroke's offset and thickness are whole
+    /// points.
+    pub hairline: bool,
+}
+
+impl Stroke {
+    /// The device rows the stroke covers at `scale`, down from its
+    /// whole-pixel baseline row: `[top, bottom)`, the stroke's band. A
+    /// hairline's is its exact extent. A snapped stroke's is the rows a
+    /// snapped line draws (`line.wgsl`): its device thickness rounded to
+    /// whole pixels (halves up, at least 1), its centre on a pixel centre
+    /// (odd widths) or edge (even), which at a whole scale is
+    /// `[offset, offset + thickness]` times the scale.
+    #[must_use]
+    pub fn band(self, scale: f32) -> [f32; 2] {
+        let (offset, thickness) = (self.offset * scale, self.thickness * scale);
+        if self.hairline {
+            return [offset - thickness * 0.5, offset + thickness * 0.5];
+        }
+        let width = (thickness + 0.5).floor().max(1.0);
+        let centre = offset + thickness * 0.5;
+        let centre = if (width as u32) & 1 == 1 {
+            centre.floor() + 0.5
+        } else {
+            (centre + 0.5).floor()
+        };
+        [centre - width * 0.5, centre + width * 0.5]
+    }
+}
+
+/// Where a style's underline and strikethrough go, in points
+/// ([`DecorationGeometry::from_metrics`]). Scale-free: a display move
+/// recomputes nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecorationGeometry {
+    /// The underline.
+    pub underline: Stroke,
+    /// The strikethrough.
+    pub strike: Stroke,
+}
+
+/// The relative amount each input is lowered by before any rounding:
+/// CoreText's values sit a hair under the exact table values (IBM Plex
+/// Sans at 40 pt has a descent of 10.9998 where its hhea gives 11), and
+/// the rule needs that side of each step.
+const LOWER: f64 = 1e-5;
+/// Below this thickness, in points, a stroke is a hairline.
+const HAIRLINE_BELOW: f64 = 0.35;
+/// Below this line descent, in points, the underline is a hairline.
+const SHORT_DESCENT_BELOW: f64 = 2.0;
+/// A hairline underline's centre, in floored descents below the baseline.
+const HAIRLINE_CENTRE: f64 = 0.4723;
+/// The strikethrough's thickness, per point of floored default line
+/// height.
+const STRIKE_PER_LINE: f64 = 0.04403;
+
+impl DecorationGeometry {
+    /// TextKit 1's rule (design note 1.13b, decision 11), from `metrics`.
+    ///
+    /// Each input is lowered by a relative 1e-5 first. `round(x)` is
+    /// `floor(x + 0.5)`; `A`, `D`, `L`, `T` and `xh` are the metrics.
+    /// - **Underline.** A hairline if `T < 0.35` or `round(D) + L < 2`: `T`
+    ///   thick, centred `0.4723 × floor(D)` below the baseline. Otherwise
+    ///   `t = ceil(T)` thick, its top `max(1, floor(D/2 − t/2 + e))` below
+    ///   the baseline, with `e` 0.5 for a face with a line gap and 0
+    ///   without (fitted on one face with a gap; provisional).
+    /// - **Strikethrough.** `r = 0.04403 × floor(round(A) + round(D) + L)`.
+    ///   A hairline if `r < 0.35`: `r` thick, centred `xh/2` above the
+    ///   baseline. Otherwise `t = ceil(r)` thick, its top
+    ///   `round(xh/2 + t/2)` above the baseline.
+    #[must_use]
+    pub fn from_metrics(metrics: &DecorationMetrics) -> Self {
+        let lower = |x: f64| x * (1.0 - LOWER);
+        let round = |x: f64| (x + 0.5).floor();
+        let ascent = lower(metrics.ascent);
+        let descent = lower(metrics.descent);
+        let gap = lower(metrics.line_gap.max(0.0));
+        let thickness = lower(metrics.underline_thickness);
+        let x_height = lower(metrics.x_height);
+        let underline = if thickness < HAIRLINE_BELOW || round(descent) + gap < SHORT_DESCENT_BELOW
+        {
+            Stroke {
+                offset: (HAIRLINE_CENTRE * descent.floor()) as f32,
+                thickness: thickness as f32,
+                hairline: true,
+            }
+        } else {
+            let t = thickness.ceil();
+            let e = if gap > 0.0 { 0.5 } else { 0.0 };
+            Stroke {
+                offset: (descent / 2.0 - t / 2.0 + e).floor().max(1.0) as f32,
+                thickness: t as f32,
+                hairline: false,
+            }
+        };
+        let r = STRIKE_PER_LINE * (round(ascent) + round(descent) + gap).floor();
+        let strike = if r < HAIRLINE_BELOW {
+            Stroke {
+                offset: (-x_height / 2.0) as f32,
+                thickness: r as f32,
+                hairline: true,
+            }
+        } else {
+            let t = r.ceil();
+            Stroke {
+                offset: -round(x_height / 2.0 + t / 2.0) as f32,
+                thickness: t as f32,
+                hairline: false,
+            }
+        };
+        Self { underline, strike }
+    }
+
+    /// The stroke of `kind`.
+    #[must_use]
+    pub const fn stroke(&self, kind: DecorationKind) -> Stroke {
+        match kind {
+            DecorationKind::Underline => self.underline,
+            DecorationKind::Strikethrough => self.strike,
+        }
+    }
+}
+
+/// Which line a decoration is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DecorationKind {
+    /// Below the baseline.
+    Underline,
+    /// Through the x-height.
+    Strikethrough,
+}
+
+/// How heavy a drawn decoration line is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DecorationWeight {
+    /// The style's own stroke.
+    #[default]
+    Regular,
+    /// Twice the style's stroke: twice its whole points for a snapped one,
+    /// twice its width for a hairline, which stays unsnapped. Provisional:
+    /// no native thick stroke is measured yet.
+    Thick,
+}
+
+/// How a drawn decoration line is dashed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DecorationDash {
+    /// Unbroken.
+    #[default]
+    Solid,
+    /// Dots one stroke long, one apart.
+    Dotted,
+    /// Dashes four strokes long, two apart.
+    Dashed,
+}
+
+/// One decoration line to draw beside text the caller places itself (an
+/// input method's clauses, a styled run): which line, how heavy and how
+/// dashed. It is drawn solid where the ink is, with no cuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DecorationLine {
+    /// Underline or strikethrough.
+    pub kind: DecorationKind,
+    /// Regular or thick.
+    pub weight: DecorationWeight,
+    /// Solid, dotted or dashed.
+    pub dash: DecorationDash,
+}
+
+impl DecorationLine {
+    /// A regular solid line of `kind`.
+    #[must_use]
+    pub const fn new(kind: DecorationKind) -> Self {
+        Self {
+            kind,
+            weight: DecorationWeight::Regular,
+            dash: DecorationDash::Solid,
+        }
+    }
+
+    /// The same line, thick.
+    #[must_use]
+    pub const fn thick(mut self) -> Self {
+        self.weight = DecorationWeight::Thick;
+        self
+    }
+
+    /// The same line with `dash`.
+    #[must_use]
+    pub const fn dash(mut self, dash: DecorationDash) -> Self {
+        self.dash = dash;
+        self
+    }
+
+    /// The stroke this line draws in a style of `geometry`: the style's
+    /// stroke of its kind, its thickness doubled when thick.
+    #[must_use]
+    pub const fn stroke(self, geometry: &DecorationGeometry) -> Stroke {
+        let mut stroke = geometry.stroke(self.kind);
+        if let DecorationWeight::Thick = self.weight {
+            stroke.thickness *= 2.0;
+        }
+        stroke
+    }
+}
+
+/// A big-endian `u16` at `at` in `table`, or `None` past its end.
+fn be_u16(table: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*table.get(at)?, *table.get(at + 1)?]))
+}
+
+/// A big-endian `i16` at `at` in `table`, or `None` past its end.
+fn be_i16(table: &[u8], at: usize) -> Option<i16> {
+    be_u16(table, at).map(|v| v as i16)
+}
+
+/// A face's values in points as its tables give them, before fallbacks:
+/// `None` where a table or field is missing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Read {
+    ascent: f64,
+    descent: f64,
+    line_gap: f64,
+    underline_thickness: Option<f64>,
+    x_height: Option<f64>,
+}
+
+impl DecorationMetrics {
+    /// `face`'s metrics at `size` points, read from its tables as CoreText
+    /// reads them ([`Self::from_read`] gives the fallbacks): hhea's
+    /// ascender, descender and line gap, post's underline thickness and
+    /// OS/2's x-height (version 2 on). The values are the tables' own:
+    /// a variable face's metric variations (`MVAR`) are not applied.
+    #[must_use]
+    pub(crate) fn of_face(face: swash::FontRef<'_>, size: f32) -> Self {
+        let tag = |name: &[u8; 4]| swash::Tag::from_be_bytes(*name);
+        let size = f64::from(size);
+        let em = face
+            .table(tag(b"head"))
+            .and_then(|head| be_u16(head, 18))
+            .filter(|&em| em > 0)
+            .map_or(1000.0, f64::from);
+        let points = |units: i16| f64::from(units) * size / em;
+        let hhea = face.table(tag(b"hhea"));
+        let hhea_at = |at: usize| hhea.and_then(|t| be_i16(t, at)).map_or(0.0, points);
+        let read = Read {
+            ascent: hhea_at(4),
+            descent: -hhea_at(6),
+            line_gap: hhea_at(8),
+            underline_thickness: face
+                .table(tag(b"post"))
+                .and_then(|post| be_i16(post, 10))
+                .map(points),
+            x_height: face
+                .table(tag(b"OS/2"))
+                .filter(|os2| be_u16(os2, 0).is_some_and(|version| version >= 2))
+                .and_then(|os2| be_i16(os2, 86))
+                .map(points),
+        };
+        Self::from_read(read, size, || x_outline_top(face, size))
+    }
+
+    /// The metrics `read` gives at `size` points, with fallbacks: a
+    /// thickness of 0 or none reads `size / 14`; an x-height of 0 or none
+    /// reads `x_top` (the top of the face's `x` outline), else half the
+    /// size; a negative line gap reads 0. A face with no hhea reads 0 for
+    /// its three values, which gives a hairline underline (the rule's
+    /// short-descent branch).
+    fn from_read(read: Read, size: f64, x_top: impl FnOnce() -> Option<f64>) -> Self {
+        Self {
+            ascent: read.ascent,
+            descent: read.descent,
+            line_gap: read.line_gap.max(0.0),
+            underline_thickness: read
+                .underline_thickness
+                .filter(|&t| t > 0.0)
+                .unwrap_or(size / 14.0),
+            x_height: read
+                .x_height
+                .filter(|&xh| xh > 0.0)
+                .or_else(x_top)
+                .unwrap_or(size / 2.0),
+        }
+    }
+
+    /// Metrics for a style no face matched, at `size` points: an ascent of
+    /// 0.8 em and a descent of 0.2 em with no gap, the fallback thickness
+    /// (`size / 14`) and half an em of x-height.
+    #[must_use]
+    pub(crate) fn without_face(size: f32) -> Self {
+        let size = f64::from(size);
+        Self::from_read(
+            Read {
+                ascent: 0.8 * size,
+                descent: 0.2 * size,
+                ..Read::default()
+            },
+            size,
+            || None,
+        )
+    }
+}
+
+/// The top of `face`'s `x` outline at `size` points, unhinted; `None`
+/// when the face has no `x` or it draws nothing.
+fn x_outline_top(face: swash::FontRef<'_>, size: f64) -> Option<f64> {
+    let glyph = face.charmap().map('x');
+    if glyph == 0 {
+        return None;
+    }
+    let mut context = ScaleContext::new();
+    let mut scaler = context.builder(face).size(size as f32).hint(false).build();
+    let outline = scaler.scale_outline(glyph)?;
+    let top = f64::from(outline.bounds().max.y);
+    (top > 0.0).then_some(top)
+}
+
+/// The end of a displayed run's cuts in a cut list.
+const RUN_END: [f32; 2] = [f32::INFINITY; 2];
+
+/// A shape's underline cuts: per displayed run, in order, the x spans
+/// (device pixels from the text's left, sorted, merged) the underline
+/// skips. Borrowed from the shape's cache slot ([`crate::TextEngine::underline_cuts`]).
+#[derive(Clone, Copy, Debug)]
+pub struct UnderlineCuts<'a> {
+    list: &'a [[f32; 2]],
+}
+
+impl<'a> UnderlineCuts<'a> {
+    /// The cuts in `list`, as [`close_run`] ends each run's.
+    pub(crate) const fn new(list: &'a [[f32; 2]]) -> Self {
+        Self { list }
+    }
+
+    /// Each displayed run's cuts, in the order of
+    /// [`ShapedText::displayed_runs`].
+    pub fn runs(self) -> impl Iterator<Item = &'a [[f32; 2]]> {
+        self.list
+            .split_inclusive(|cut| *cut == RUN_END)
+            .map(|run| &run[..run.len() - 1])
+    }
+}
+
+/// The pieces of the span `extent` outside `cuts` (sorted and merged):
+/// what an underline draws between a run's ink cuts. A cut that reaches
+/// past the span trims it; no piece is empty.
+pub fn underline_pieces(
+    extent: [f32; 2],
+    cuts: &[[f32; 2]],
+) -> impl Iterator<Item = [f32; 2]> + '_ {
+    let mut x = extent[0];
+    let mut rest = cuts.iter();
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        for &[c0, c1] in rest.by_ref() {
+            let piece = [x, c0.min(extent[1])];
+            x = x.max(c1);
+            if piece[1] > piece[0] {
+                return Some(piece);
+            }
+        }
+        done = true;
+        (extent[1] > x).then_some([x, extent[1]])
+    })
+}
+
+/// Sort and merge the cuts `list` holds past `start` (one displayed run's,
+/// one per glyph), then end the run with [`RUN_END`].
+pub(crate) fn close_run(list: &mut Vec<[f32; 2]>, start: usize) {
+    list[start..].sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut kept = start;
+    for at in start..list.len() {
+        let cut = list[at];
+        if kept > start && cut[0] <= list[kept - 1][1] {
+            list[kept - 1][1] = list[kept - 1][1].max(cut[1]);
+        } else {
+            list[kept] = cut;
+            kept += 1;
+        }
+    }
+    list.truncate(kept);
+    list.push(RUN_END);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metrics(ascent: f64, descent: f64, gap: f64, t: f64, xh: f64) -> DecorationMetrics {
+        DecorationMetrics {
+            ascent,
+            descent,
+            line_gap: gap,
+            underline_thickness: t,
+            x_height: xh,
+        }
+    }
+
+    #[test]
+    fn pieces_skip_the_cuts_and_keep_the_rest() {
+        let pieces = |extent, cuts: &[[f32; 2]]| underline_pieces(extent, cuts).collect::<Vec<_>>();
+        assert_eq!(pieces([0.0, 10.0], &[]), [[0.0, 10.0]]);
+        assert_eq!(
+            pieces([0.0, 10.0], &[[2.0, 3.0], [5.0, 7.0]]),
+            [[0.0, 2.0], [3.0, 5.0], [7.0, 10.0]]
+        );
+        assert_eq!(
+            pieces([0.0, 10.0], &[[-1.0, 1.0], [9.0, 11.0]]),
+            [[1.0, 9.0]]
+        );
+        assert_eq!(pieces([0.0, 10.0], &[[-1.0, 11.0]]), Vec::<[f32; 2]>::new());
+        assert_eq!(
+            pieces([0.0, 10.0], &[[0.0, 4.0], [4.0, 6.0]]),
+            [[6.0, 10.0]]
+        );
+    }
+
+    /// The rule's two branches for each stroke, with and without a line
+    /// gap, and its fallbacks' effects.
+    #[test]
+    fn the_rule_takes_each_branch() {
+        // IBM Plex Sans at 13 pt: snapped strokes, no line gap.
+        let plex = DecorationGeometry::from_metrics(&metrics(13.325, 3.575, 0.0, 0.78, 6.708));
+        assert_eq!(
+            plex.underline,
+            Stroke {
+                offset: 1.0,
+                thickness: 1.0,
+                hairline: false
+            }
+        );
+        // h = 13 + 4 = 17, r = 0.749, t = 1; top round(3.354 + 0.5) = 4.
+        assert_eq!(
+            plex.strike,
+            Stroke {
+                offset: -4.0,
+                thickness: 1.0,
+                hairline: false
+            }
+        );
+        // A thin underline is a hairline centred 0.4723 floor(D) down.
+        let thin = DecorationGeometry::from_metrics(&metrics(13.0, 3.2056, 0.0, 0.3174, 6.8));
+        assert!(thin.underline.hairline);
+        assert!((thin.underline.offset - 1.4169).abs() < 1e-4);
+        assert!((thin.underline.thickness - 0.3174).abs() < 1e-4);
+        // A short line descent is a hairline too, whatever T.
+        let short = DecorationGeometry::from_metrics(&metrics(6.0, 1.4, 0.0, 0.5, 3.0));
+        assert!(short.underline.hairline);
+        // A small line height gives a hairline strike, centred xh/2 up.
+        let small = DecorationGeometry::from_metrics(&metrics(4.0, 1.4, 0.0, 0.5, 2.5));
+        assert!(small.strike.hairline);
+        assert!((small.strike.offset + 1.25).abs() < 1e-4);
+        assert!((small.strike.thickness - 0.04403 * 5.0).abs() < 1e-6);
+        // A line gap hangs the underline half a point lower: D/2 − t/2 =
+        // 1.75 floors to 1 without, 2.25 to 2 with.
+        let without = DecorationGeometry::from_metrics(&metrics(16.0, 5.5, 0.0, 2.0, 8.0));
+        let with = DecorationGeometry::from_metrics(&metrics(16.0, 5.5, 0.5, 2.0, 8.0));
+        assert_eq!(
+            (without.underline.offset, with.underline.offset),
+            (1.0, 2.0)
+        );
+        // The top is at least a point down.
+        let tight = DecorationGeometry::from_metrics(&metrics(16.0, 2.5, 0.0, 2.0, 8.0));
+        assert_eq!(tight.underline.offset, 1.0);
+    }
+
+    /// The lowering keeps a value on its step's low side: an exact 11-point
+    /// descent with a 2.4-point stroke reads as CoreText's 10.9998.
+    #[test]
+    fn the_rule_lowers_each_input() {
+        let exact = metrics(41.0, 11.0, 0.0, 2.4, 20.64);
+        // floor(11/2 − 3/2) = 4 exactly; lowered, floor(3.99995) = 3.
+        assert_eq!(
+            DecorationGeometry::from_metrics(&exact).underline.offset,
+            3.0
+        );
+        // T = 3 exactly would give ceil(3) = 3 either way; T a hair above
+        // 3 from rounding in a table read still gives 3.
+        let whole = metrics(40.0, 11.0, 0.0, 3.0 * (1.0 + 1e-7), 20.0);
+        assert_eq!(
+            DecorationGeometry::from_metrics(&whole).underline.thickness,
+            3.0
+        );
+    }
+
+    /// A thickness of 0 or none reads an em over 14; an x-height of 0 or
+    /// none reads the `x` outline's top, else half an em; a negative gap
+    /// reads 0.
+    #[test]
+    fn missing_values_fall_back() {
+        let read = Read {
+            ascent: 10.0,
+            descent: 3.0,
+            line_gap: -1.0,
+            underline_thickness: Some(0.0),
+            x_height: Some(0.0),
+        };
+        let metrics = DecorationMetrics::from_read(read, 14.0, || Some(6.5));
+        assert_eq!(metrics.underline_thickness, 1.0);
+        assert_eq!(metrics.x_height, 6.5);
+        assert_eq!(metrics.line_gap, 0.0);
+        let none = Read {
+            underline_thickness: None,
+            x_height: None,
+            ..read
+        };
+        let metrics = DecorationMetrics::from_read(none, 14.0, || None);
+        assert_eq!((metrics.underline_thickness, metrics.x_height), (1.0, 7.0));
+        let given = Read {
+            underline_thickness: Some(0.7),
+            x_height: Some(7.3),
+            ..read
+        };
+        let metrics = DecorationMetrics::from_read(given, 14.0, || unreachable!());
+        assert_eq!((metrics.underline_thickness, metrics.x_height), (0.7, 7.3));
+    }
+
+    /// The tables as read for IBM Plex Sans (1000 units an em; hhea 1025,
+    /// -275 and 0; post thickness 60; OS/2 x-height 516), and its `x`
+    /// outline's top, the x-height fallback, within its overshoot.
+    #[test]
+    fn a_face_s_tables_are_read_in_points() {
+        let face = swash::FontRef::from_index(crate::library::tests::PLEX, 0).unwrap();
+        let metrics = DecorationMetrics::of_face(face, 20.0);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(metrics.ascent, 20.5), "{metrics:?}");
+        assert!(near(metrics.descent, 5.5), "{metrics:?}");
+        assert!(near(metrics.line_gap, 0.0), "{metrics:?}");
+        assert!(near(metrics.underline_thickness, 1.2), "{metrics:?}");
+        assert!(near(metrics.x_height, 10.32), "{metrics:?}");
+        let top = x_outline_top(face, 20.0).unwrap();
+        assert!((top - 10.32).abs() < 0.3, "the x reaches {top}");
+    }
+
+    #[test]
+    fn a_band_is_the_stroke_s_device_rows() {
+        let snapped = Stroke {
+            offset: 1.0,
+            thickness: 2.0,
+            hairline: false,
+        };
+        assert_eq!(snapped.band(2.0), [2.0, 6.0]);
+        assert_eq!(snapped.band(1.0), [1.0, 3.0]);
+        // At 1.25x a point is 1.25 px: the 2.5 px stroke draws 3 rows,
+        // centred on the row holding 2.5 px down.
+        assert_eq!(snapped.band(1.25), [1.0, 4.0]);
+        let thin = Stroke {
+            offset: 1.0,
+            thickness: 1.0,
+            hairline: false,
+        };
+        assert_eq!(thin.band(1.25), [1.0, 2.0]);
+        let hairline = Stroke {
+            offset: 1.4,
+            thickness: 0.4,
+            hairline: true,
+        };
+        let [top, bottom] = hairline.band(2.0);
+        assert!((top - 2.4).abs() < 1e-6 && (bottom - 3.2).abs() < 1e-6);
+    }
+}
+
+/// The engine's side: geometry per style, cuts per shape.
+#[cfg(test)]
+mod engine_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::library::tests::{PLEX, TUFFY, bundled};
+    use crate::{FontLibrary, TextEngine, TextOverflow, TextStyle};
+
+    fn library() -> FontLibrary {
+        bundled()
+            .font_data(PLEX)
+            .font_data(TUFFY)
+            .default_family("IBM Plex Sans")
+            .build()
+    }
+
+    fn plex(size: f32) -> TextStyle {
+        TextStyle::default()
+            .font_family("IBM Plex Sans")
+            .font_size(size)
+    }
+
+    /// `text`'s underline cuts in `style` at `scale`, per displayed run.
+    fn cuts(
+        engine: &mut TextEngine,
+        text: &str,
+        style: &TextStyle,
+        scale: f32,
+    ) -> Vec<Vec<[f32; 2]>> {
+        let id = engine.style(style);
+        let lines = engine
+            .decorated(text, id, None, scale, None)
+            .expect("an underlined style");
+        lines
+            .cuts
+            .expect("an underlined style has cuts")
+            .runs()
+            .map(<[[f32; 2]]>::to_vec)
+            .collect()
+    }
+
+    /// Sorted, apart (merged) and inside the run's extent widened by the
+    /// pad.
+    fn assert_well_formed(list: &[[f32; 2]], extent: [f32; 2], pad: f32) {
+        for cut in list {
+            assert!(cut[0] < cut[1], "{list:?}");
+            assert!(
+                cut[0] >= extent[0] - pad - 1.0 && cut[1] <= extent[1] + pad + 1.0,
+                "{list:?}"
+            );
+        }
+        for pair in list.windows(2) {
+            assert!(pair[0][1] < pair[1][0], "merged and sorted: {list:?}");
+        }
+    }
+
+    #[test]
+    fn the_geometry_is_the_rule_on_the_primary_face_s_tables() {
+        let mut engine = TextEngine::new(&library());
+        for size in [9.0, 13.0, 16.0, 20.0, 40.0] {
+            let id = engine.style(&plex(size));
+            let face = swash::FontRef::from_index(PLEX, 0).unwrap();
+            let expected =
+                DecorationGeometry::from_metrics(&DecorationMetrics::of_face(face, size));
+            assert_eq!(engine.decoration_geometry(id), Some(expected), "{size} pt");
+        }
+        // Kept: a second call reads the table.
+        let id = engine.style(&plex(13.0));
+        assert_eq!(
+            engine.decoration_geometry(id),
+            engine.decoration_geometry(id)
+        );
+        assert_eq!(engine.decoration_geometry(crate::StyleId::at(999)), None);
+    }
+
+    #[test]
+    fn descenders_cut_the_underline_and_other_glyphs_do_not() {
+        let mut engine = TextEngine::new(&library());
+        for scale in [1.0, 2.0] {
+            for size in [13.0, 16.0] {
+                let style = plex(size).underline();
+                let what = format!("{size} pt at {scale}x");
+                let none: [Vec<[f32; 2]>; 1] = [vec![]];
+                assert_eq!(cuts(&mut engine, "xoax", &style, scale), none, "{what}");
+                let one = cuts(&mut engine, "g", &style, scale);
+                assert_eq!(one[0].len(), 1, "{what}: {one:?}");
+                let text = "Ag gy fjord quay 1,234.56";
+                let id = engine.style(&style);
+                let shaped = Arc::clone(engine.shape(text, id, None, scale).unwrap());
+                let extent = shaped.displayed_runs()[0].extent().unwrap();
+                let list = &cuts(&mut engine, text, &style, scale)[0];
+                // g, gy, j, q and y, and the comma: five cuts or more,
+                // each apart from the next.
+                assert!(list.len() >= 5, "{what}: {list:?}");
+                let geometry = engine.decoration_geometry(id).unwrap();
+                assert_well_formed(list, extent, geometry.underline.thickness * scale);
+            }
+        }
+    }
+
+    /// One cut per glyph: Tuffy's `g`, whose loop crosses the band twice,
+    /// cuts once, its hull. Two glyphs whose cuts meet make one.
+    #[test]
+    fn one_cut_per_glyph_and_touching_cuts_merge() {
+        let mut engine = TextEngine::new(&library());
+        let tuffy = TextStyle::default()
+            .font_family("Tuffy")
+            .font_size(16.0)
+            .underline();
+        for scale in [1.0, 2.0] {
+            assert_eq!(
+                cuts(&mut engine, "g", &tuffy, scale)[0].len(),
+                1,
+                "{scale}x"
+            );
+            let gg = cuts(&mut engine, "gg", &tuffy.letter_spacing(-6.0), scale);
+            assert_eq!(
+                gg[0].len(),
+                1,
+                "{scale}x: the cuts overlap and merge: {gg:?}"
+            );
+        }
+    }
+
+    /// The cut list holds one entry per displayed run, in order, on wrapped
+    /// text and on a right-to-left line.
+    #[test]
+    fn cuts_follow_the_displayed_runs() {
+        let mut engine = TextEngine::new(&library());
+        let style = plex(13.0).underline().max_lines(2);
+        let id = engine.style(&style);
+        let text = "gg gg gg gg gg gg gg gg";
+        let lines = engine.decorated(text, id, Some(40), 1.0, None).unwrap();
+        let runs = lines.shaped.displayed_runs().len();
+        assert_eq!(runs, 2, "wrapped to two shown lines");
+        let lists: Vec<_> = lines.cuts.unwrap().runs().collect();
+        assert_eq!(lists.len(), runs);
+        for (run, list) in lines.shaped.displayed_runs().iter().zip(&lists) {
+            assert!(!list.is_empty());
+            assert_well_formed(list, run.extent().unwrap(), 1.0);
+        }
+        let rtl = cuts(&mut engine, "gאבג g", &plex(13.0).underline(), 1.0);
+        assert_eq!(rtl.len(), 1);
+        assert_eq!(rtl[0].len(), 2, "{rtl:?}");
+    }
+
+    /// Underline on and off on one label: no shape, the handle still
+    /// serves, and the cut pass runs once. A strikethrough cuts nothing,
+    /// and an undecorated style has no lines.
+    #[test]
+    fn the_toggle_reshapes_nothing_and_cuts_once() {
+        let mut engine = TextEngine::new(&library());
+        let plain = engine.style(&plex(13.0));
+        let underlined = engine.style(&plex(13.0).underline());
+        let struck = engine.style(&plex(13.0).strikethrough());
+        let text = "a quiet gully";
+        let (handle, _) = engine
+            .shape_with_handle(text, plain, None, 1.0, None)
+            .unwrap();
+        let shapes = engine.shape_invocations();
+        assert!(
+            engine
+                .decorated(text, plain, None, 1.0, Some(handle))
+                .is_none()
+        );
+        assert_eq!(engine.cut_passes(), 0);
+        let lines = engine
+            .decorated(text, underlined, None, 1.0, Some(handle))
+            .unwrap();
+        assert!(lines.decoration.underline && !lines.cuts.unwrap().list.is_empty());
+        assert_eq!(engine.cut_passes(), 1);
+        for _ in 0..3 {
+            engine.decorated(text, underlined, None, 1.0, Some(handle));
+            engine.decorated(text, underlined, None, 1.0, None);
+            let (again, _) = engine
+                .shape_with_handle(text, plain, None, 1.0, Some(handle))
+                .unwrap();
+            assert_eq!(again, handle, "the handle still serves");
+        }
+        assert_eq!(engine.cut_passes(), 1, "one cut pass a shape");
+        let lines = engine
+            .decorated(text, struck, None, 1.0, Some(handle))
+            .unwrap();
+        assert!(lines.cuts.is_none() && lines.decoration.strikethrough);
+        assert_eq!(engine.cut_passes(), 1, "a strikethrough cuts nothing");
+        assert_eq!(engine.shape_invocations(), shapes, "nothing reshaped");
+    }
+
+    /// A shape's slot keeps its cuts until it takes another shape.
+    #[test]
+    fn a_slot_drops_its_cuts_with_its_shape() {
+        let mut engine = TextEngine::new(&library());
+        let underlined = engine.style(&plex(13.0).underline());
+        engine.decorated("gully", underlined, None, 1.0, None);
+        assert_eq!(engine.cut_passes(), 1);
+        // A different scale is a different key and shape.
+        engine.decorated("gully", underlined, None, 2.0, None);
+        assert_eq!(engine.cut_passes(), 2);
+        let shapes = engine.shape_invocations();
+        for index in 0..20_000 {
+            engine.shape(&format!("w{index}"), underlined, None, 1.0);
+        }
+        assert!(engine.evictions() > 0, "anchor: the cache turned over");
+        engine.decorated("gully", underlined, None, 1.0, None);
+        assert!(engine.shape_invocations() > shapes);
+        assert_eq!(engine.cut_passes(), 3, "a new shape, new cuts");
+    }
+
+    /// Extents: left to right from the first pen to the last advance,
+    /// tracked (the letter spacing in), per wrapped line, right to left,
+    /// and an ellipsized label's (its ellipsis in).
+    #[test]
+    fn a_run_s_extent_spans_its_advances() {
+        let mut engine = TextEngine::new(&library());
+        let style = plex(13.0);
+        let width = |engine: &mut TextEngine, text: &str, style: &TextStyle| {
+            let shaped = engine.shape_style(text, style, None, 1.0);
+            let [x0, x1] = shaped.displayed_runs()[0].extent().unwrap();
+            assert!(x0.abs() < 1e-4, "{text:?} starts at its pen: {x0}");
+            x1 - x0
+        };
+        let plain = width(&mut engine, "Agjq", &style);
+        assert!((plain - engine.shape_style("Agjq", &style, None, 1.0).width()).abs() <= 1.0);
+        let tracked = width(&mut engine, "Agjq", &style.letter_spacing(2.0));
+        assert!(
+            (tracked - plain - 6.0).abs() < 1e-3,
+            "{tracked} against {plain}"
+        );
+        let rtl = engine.shape_style("אבג", &style, None, 1.0);
+        let [x0, x1] = rtl.displayed_runs()[0].extent().unwrap();
+        assert!(x0 >= -1e-4 && x1 > x0, "{x0} {x1}");
+        let wrapped = engine.shape_style("gg gg gg gg", &style.max_lines(0), Some(30), 1.0);
+        assert!(wrapped.displayed_runs().len() > 1);
+        for run in wrapped.displayed_runs() {
+            let [x0, x1] = run.extent().unwrap();
+            assert!(x0.abs() < 1e-4 && x1 <= 31.0, "{x0} {x1}");
+        }
+        let cut = style.overflow(TextOverflow::Ellipsis).max_lines(1);
+        let ellipsized = engine.shape_style("a long label cut short", &cut, Some(60), 1.0);
+        let [_, x1] = ellipsized.displayed_runs()[0].extent().unwrap();
+        assert!(x1 <= 60.0 && x1 > 40.0, "{x1}");
+    }
+
+    /// A colour glyph cuts nothing: an underlined "a😀gy" cuts as "agy"
+    /// does.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_colour_glyph_cuts_nothing() {
+        let library = FontLibrary::builder()
+            .system_fonts(crate::SystemFonts::Curated)
+            .app_family("Apple Color Emoji")
+            .font_data(PLEX)
+            .build();
+        let mut engine = TextEngine::new(&library);
+        let style = plex(16.0).underline();
+        let id = engine.style(&style);
+        let shaped = Arc::clone(engine.shape("a😀gy", id, None, 1.0).unwrap());
+        let emoji = shaped.displayed_runs()[0].located().nth(1).unwrap().0;
+        let first = shaped.displayed_runs()[0].located().next().unwrap().0;
+        assert_ne!(
+            emoji.face_index(),
+            first.face_index(),
+            "anchor: the emoji is in its own face"
+        );
+        let with = cuts(&mut engine, "a😀gy", &style, 1.0);
+        let without = cuts(&mut engine, "agy", &style, 1.0);
+        assert_eq!(
+            with[0].len(),
+            without[0].len(),
+            "{with:?} against {without:?}"
+        );
+    }
+}

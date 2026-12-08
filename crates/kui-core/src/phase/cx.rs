@@ -11,7 +11,7 @@ use kui_records::{
     AA_PAD_PX, EmitterRec, FrameDelta, GivenBounds, GlyphRec, GradientAngle, LineRec, Paint,
     PropId, QuadRadii, QuadRec, RowIndex, SNAP_PAD_PX, SlotRef, flags,
 };
-use kui_text::{GlyphPlace, StyleId, TextOverflow};
+use kui_text::{GlyphPlace, StyleId, TextDecoration, TextOverflow};
 use kui_types::{Align, Align2, CheckedBar};
 
 use super::edges::Fwd;
@@ -2158,10 +2158,18 @@ impl PaintCx<'_> {
     /// one snapped glyph run with [`ShapedText::ink`](kui_text::ShapedText::ink)
     /// bounds padded by [`AA_PAD_PX`] + [`SNAP_PAD_PX`].
     ///
+    /// A style's `decoration` is drawn after its glyphs, in `paint` and the
+    /// text's row: per displayed line one line record for a strikethrough,
+    /// and for an underline one per piece between the ink cuts of
+    /// descenders ([`TextEngine::decorated`](kui_text::TextEngine::decorated)),
+    /// where the style's [`DecorationGeometry`](kui_text::DecorationGeometry)
+    /// puts them below the line's whole-pixel baseline. A figure drawn from
+    /// its numeric table draws its decoration solid.
+    ///
     /// Unmeasured nodes, empty strings, and blank text with no inked glyphs
-    /// draw nothing. `TextStyle::color`, `decoration`, and `align` are ignored:
-    /// tint comes from `paint`, anchor alignment from `align`, and decorations
-    /// are drawn by the body. An unknown style or a window with no text engine
+    /// draw nothing, decorations included. `TextStyle::color` and `align` are
+    /// ignored: tint comes from `paint`, anchor alignment from `align`. An
+    /// unknown style or a window with no text engine
     /// draws nothing and counts
     /// ([`TextEngine::unknown_styles`](kui_text::TextEngine::unknown_styles),
     /// [`Phases::textless_paints`](super::Phases::textless_paints)); a debug
@@ -2423,6 +2431,7 @@ impl PaintCx<'_> {
         let Some(info) = text::place_numeric(table, bytes, text_style, scale, &mut placed) else {
             return text::NumericOutcome::Fallback;
         };
+        let decoration = text_style.decoration;
         match bound {
             // A `Visible` figure draws whole past its box, from the table;
             // only an ellipsizing one too wide for it falls back to be cut.
@@ -2497,6 +2506,16 @@ impl PaintCx<'_> {
                 });
         self.scratch
             .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
+        if decoration != TextDecoration::NONE {
+            let left = origin_px[0] as f32;
+            self.decorate_numeric(
+                style,
+                decoration,
+                [left, left + info.width_px],
+                origin_px[1] + positions[0][1],
+                paint,
+            );
+        }
         text::NumericOutcome::Handled(true)
     }
 
@@ -2516,19 +2535,58 @@ impl PaintCx<'_> {
             .as_deref()
             .is_some_and(|wt| wt.maybe_numeric(style))
         {
-            match self.try_emit_numeric(at, text.as_bytes(), style, bound, align, paint) {
-                text::NumericOutcome::Handled(drawn) => return drawn,
-                text::NumericOutcome::UnknownStyle => {
-                    debug_assert!(
-                        false,
-                        "{:?} drew text in {style:?}, which the window's engine does not know",
-                        self.node
-                    );
-                    return true;
-                }
-                text::NumericOutcome::Fallback => {}
-            }
+            return self.text_special(at, text, style, bound, align, paint);
         }
+        self.text_shaped(at, text, style, bound, align, paint);
+        true
+    }
+
+    /// [`Self::text_str_with_width`] for a style the window's pre-filter
+    /// marks (`WindowText::maybe_numeric`): numeric, decorated, or not yet
+    /// known. Its figures from the numeric table, else its shape, then its
+    /// decoration.
+    #[inline(never)]
+    fn text_special(
+        &mut self,
+        at: [f32; 2],
+        text: &str,
+        style: StyleId,
+        bound: Bound,
+        align: Align2,
+        paint: Paint,
+    ) -> bool {
+        match self.try_emit_numeric(at, text.as_bytes(), style, bound, align, paint) {
+            text::NumericOutcome::Handled(drawn) => return drawn,
+            text::NumericOutcome::UnknownStyle => {
+                debug_assert!(
+                    false,
+                    "{:?} drew text in {style:?}, which the window's engine does not know",
+                    self.node
+                );
+                return true;
+            }
+            text::NumericOutcome::Fallback => {}
+        }
+        let ordinal = self.text_call;
+        if let Some(origin_px) = self.text_shaped(at, text, style, bound, align, paint) {
+            self.decorate_shaped(text, style, bound, origin_px, ordinal, paint);
+        }
+        true
+    }
+
+    /// Shape `text` and push its glyph run; the text's whole-pixel origin
+    /// when it drew, `None` when it drew nothing.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn text_shaped(
+        &mut self,
+        at: [f32; 2],
+        text: &str,
+        style: StyleId,
+        bound: Bound,
+        align: Align2,
+        paint: Paint,
+    ) -> Option<[i32; 2]> {
         let max_px = match bound {
             Bound::Width(max_px) => max_px,
             Bound::Slot(_) => None,
@@ -2540,7 +2598,7 @@ impl PaintCx<'_> {
         let node = self.node;
         let Some(wt) = self.text.as_deref_mut() else {
             self.note_textless();
-            return true;
+            return None;
         };
         let WindowText {
             engine,
@@ -2568,10 +2626,10 @@ impl PaintCx<'_> {
                 false,
                 "{node:?} drew text in {style:?}, which the window's engine does not know"
             );
-            return true;
+            return None;
         };
         let Some([left, top, right, bottom]) = shaped.ink() else {
-            return true;
+            return None;
         };
         let size = shaped.size();
         let origin_px = anchor_origin_px(base, at, [size.width, size.height], align, scale);
@@ -2600,7 +2658,154 @@ impl PaintCx<'_> {
             });
         self.scratch
             .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, count, glyphs);
-        true
+        Some(origin_px)
+    }
+
+    /// Draw the decoration of `text`, just drawn in `style` at `origin_px`
+    /// (whole device pixels) as the node's text call `ordinal`: per
+    /// displayed line, a strikethrough and the underline's pieces between
+    /// its ink cuts, after the glyphs, in `paint` and the text's row.
+    #[cold]
+    #[inline(never)]
+    fn decorate_shaped(
+        &mut self,
+        text: &str,
+        style: StyleId,
+        bound: Bound,
+        origin_px: [i32; 2],
+        ordinal: u8,
+        paint: Paint,
+    ) {
+        let max_px = match bound {
+            Bound::Width(max_px) => max_px,
+            Bound::Slot(_) => None,
+        };
+        let (scale, row, node) = (self.scale, self.row, self.node);
+        let Some(wt) = self.text.as_deref_mut() else {
+            return;
+        };
+        // The handle the node's call just used, when it keeps one: the
+        // engine checks it and looks the shape up again when it does not
+        // serve.
+        let handle = wt
+            .node_shapes
+            .get(node.index() as usize)
+            .and_then(|entry| entry.handles.get(usize::from(ordinal)))
+            .copied()
+            .flatten();
+        let Some(lines) = wt.engine.decorated(text, style, max_px, scale, handle) else {
+            return;
+        };
+        let local = |px: f32| px / scale;
+        let mut cut_runs = lines.cuts.map(kui_text::UnderlineCuts::runs);
+        for run in lines.shaped.displayed_runs() {
+            let cuts = cut_runs.as_mut().and_then(Iterator::next);
+            let Some(extent) = run.extent() else {
+                continue;
+            };
+            // The glyphs' own baseline, in the units their origins take.
+            let baseline = local((origin_px[1] + run.baseline()) as f32);
+            let x = |px: f32| local(origin_px[0] as f32 + px);
+            if lines.decoration.strikethrough {
+                *self.scratch.slot() = decoration_record(
+                    lines.geometry.strike,
+                    [x(extent[0]), x(extent[1])],
+                    baseline,
+                    paint,
+                    row,
+                );
+            }
+            if let Some(cuts) = cuts {
+                for [x0, x1] in kui_text::underline_pieces(extent, cuts) {
+                    *self.scratch.slot() = decoration_record(
+                        lines.geometry.underline,
+                        [x(x0), x(x1)],
+                        baseline,
+                        paint,
+                        row,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Draw a numeric figure's decoration, solid: across `x` (whole device
+    /// pixels from the node's origin row) on the glyphs' `baseline` row.
+    #[cold]
+    #[inline(never)]
+    fn decorate_numeric(
+        &mut self,
+        style: StyleId,
+        decoration: TextDecoration,
+        x: [f32; 2],
+        baseline: i32,
+        paint: Paint,
+    ) {
+        let (scale, row) = (self.scale, self.row);
+        let Some(geometry) = self
+            .text
+            .as_deref_mut()
+            .and_then(|wt| wt.engine.decoration_geometry(style))
+        else {
+            return;
+        };
+        let x = [x[0] / scale, x[1] / scale];
+        let baseline = baseline as f32 / scale;
+        if decoration.strikethrough {
+            *self.scratch.slot() = decoration_record(geometry.strike, x, baseline, paint, row);
+        }
+        if decoration.underline {
+            *self.scratch.slot() = decoration_record(geometry.underline, x, baseline, paint, row);
+        }
+    }
+
+    /// Draw one decoration `line` of `style` across `x` (local points), hung
+    /// from the text baseline at `baseline`, in `paint`: for text the caller
+    /// places itself, such as an input method's clauses (one call each,
+    /// [`DecorationWeight::Thick`](kui_text::DecorationWeight::Thick) for
+    /// the selected one). It is drawn solid where the ink is, never cut.
+    ///
+    /// The line is where the style's own text draws it
+    /// ([`DecorationGeometry`](kui_text::DecorationGeometry)): a snapped
+    /// stroke on whole points below a baseline that snaps as a glyph's
+    /// origin does, or a hairline at its exact width and distance. A
+    /// window with no text engine, or an unknown style, draws nothing (a
+    /// debug build stops at it).
+    pub fn decoration(
+        &mut self,
+        x: [f32; 2],
+        baseline: f32,
+        style: StyleId,
+        line: kui_text::DecorationLine,
+        paint: Paint,
+    ) {
+        let Some(wt) = self.text.as_deref_mut() else {
+            self.note_textless();
+            return;
+        };
+        let Some(geometry) = wt.engine.decoration_geometry(style) else {
+            debug_assert!(
+                false,
+                "{:?} drew a decoration in {style:?}, which the window's engine does not know",
+                self.node
+            );
+            return;
+        };
+        let [bx, by] = self.base;
+        // The built-in dash ids (`DashEntry::BUILT_IN`).
+        let dash = match line.dash {
+            kui_text::DecorationDash::Solid => 0,
+            kui_text::DecorationDash::Dashed => 1,
+            kui_text::DecorationDash::Dotted => 2,
+        };
+        *self.scratch.slot() = decoration_record(
+            line.stroke(&geometry),
+            [x[0] + bx, x[1] + bx],
+            baseline + by,
+            paint,
+            self.row,
+        )
+        .with_dash(dash);
     }
 
     #[cold]
@@ -2994,6 +3199,39 @@ impl SemanticsCx {
 /// Whole-device-pixel run origin for `at` (local points) anchored by `align`
 /// against `extent_px` (device pixels), offset by `base` (segment-root points).
 #[inline]
+/// The line record of decoration `stroke` (points) across `x`, hung from
+/// `baseline` (both in the text's local units, points): butt-capped, in
+/// `paint` and `row`, snapping only where its glyphs snap
+/// (`LINE_SNAP_ON_SCALE`). A snapped stroke is centred `offset + thickness
+/// / 2` below the baseline, on whole points. A hairline is hung from the
+/// baseline (`LINE_BASELINE`): `a` on the baseline, `b` at its centre, so
+/// the renderer snaps the baseline as a glyph origin and keeps the
+/// hairline's exact distance and width.
+fn decoration_record(
+    stroke: kui_text::Stroke,
+    x: [f32; 2],
+    baseline: f32,
+    paint: Paint,
+    row: RowIndex,
+) -> LineRec {
+    if stroke.hairline {
+        LineRec::new(
+            [x[0], baseline],
+            [x[1], baseline + stroke.offset],
+            stroke.thickness,
+            paint,
+            row,
+        )
+        .with_common_flags(flags::SNAP)
+        .with_line_flags(flags::LINE_SNAP_ON_SCALE | flags::LINE_BASELINE)
+    } else {
+        let centre = baseline + stroke.offset + stroke.thickness * 0.5;
+        LineRec::new([x[0], centre], [x[1], centre], stroke.thickness, paint, row)
+            .with_common_flags(flags::SNAP)
+            .with_line_flags(flags::LINE_SNAP_ON_SCALE)
+    }
+}
+
 fn anchor_origin_px(
     base: [f32; 2],
     at: [f32; 2],

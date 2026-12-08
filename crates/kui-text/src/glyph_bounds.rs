@@ -24,6 +24,7 @@
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
+use crate::decoration::close_run;
 use crate::raster::{GlyphRasterizer, RasterFont};
 use crate::{GlyphKey, ShapedText};
 
@@ -100,6 +101,54 @@ impl GlyphBounds {
             }
         }
         ink
+    }
+
+    /// The underline's cuts for `shaped` ([`crate::UnderlineCuts`]): per
+    /// displayed run, each glyph whose box reaches the rows `band` (from
+    /// the run's baseline row, down, `[top, bottom)`) cuts the x-extent of
+    /// its outline within them ([`GlyphRasterizer::band_extent`]), widened
+    /// by `pad` on each side. A glyph's box is measured as [`Self::ink_of`]
+    /// measures it; its outline is scaled again, unkept.
+    pub(crate) fn underline_cuts(
+        &mut self,
+        shaped: &ShapedText,
+        band: [f32; 2],
+        pad: f32,
+        faces: &[(u16, RasterFont)],
+    ) -> Box<[[f32; 2]]> {
+        let mut list = Vec::new();
+        for run in shaped.displayed_runs() {
+            let start = list.len();
+            let baseline = run.baseline() as f32;
+            let (top, bottom) = (baseline + band[0], baseline + band[1]);
+            for (key, [x, y]) in run.located() {
+                let held = match self.boxes.get(&key) {
+                    Some(held) => *held,
+                    None => self.measure(key, faces),
+                };
+                let Some([_, ink_top, _, ink_bottom]) = held else {
+                    continue;
+                };
+                if (y + ink_bottom) as f32 <= top || (y + ink_top) as f32 >= bottom {
+                    continue;
+                }
+                let Ok(at) = faces.binary_search_by_key(&key.face_index(), |(face, _)| *face)
+                else {
+                    continue;
+                };
+                // The rows in the outline's frame: up from the glyph's own
+                // baseline row.
+                let (x, y) = (x as f32, y as f32);
+                if let Some([x0, x1]) =
+                    self.rasterizer
+                        .band_extent(&faces[at].1, key, y - bottom, y - top)
+                {
+                    list.push([x + x0 - pad, x + x1 + pad]);
+                }
+            }
+            close_run(&mut list, start);
+        }
+        list.into_boxed_slice()
     }
 
     /// Measure `key` and keep its box, clearing the map first when it is

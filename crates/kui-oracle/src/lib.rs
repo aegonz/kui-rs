@@ -121,12 +121,14 @@ impl OracleFrame {
 }
 
 /// Draw `items` in order over `scene`'s clear colour; glyphs draw nothing
-/// (they have no slots: [`render_with_glyphs`]).
+/// (they have no slots: [`render_with_glyphs`]), and with no window scale
+/// no row is on scale, so a line snapping only on scale does not snap.
 pub fn render(scene: &Scene<'_>, items: &[Item]) -> OracleFrame {
     render_with_glyphs(scene, &Glyphs::default(), items)
 }
 
-/// As [`render`], glyph records drawn from `glyphs`' slots at its scale.
+/// As [`render`], glyph records drawn from `glyphs`' slots at its scale,
+/// the window's scale for the lines that snap only on scale.
 pub fn render_with_glyphs(scene: &Scene<'_>, glyphs: &Glyphs<'_>, items: &[Item]) -> OracleFrame {
     let frame = PixelRect::frame(scene.width, scene.height);
     let mut canvas = Canvas::new(frame);
@@ -138,7 +140,7 @@ pub fn render_with_glyphs(scene: &Scene<'_>, glyphs: &Glyphs<'_>, items: &[Item]
     for item in items {
         match item {
             Item::Quad(quad) => draw_quad(&mut canvas, scene, quad),
-            Item::Line(line) => draw_line(&mut canvas, scene, line),
+            Item::Line(line) => draw_line(&mut canvas, scene, glyphs.scale, line),
             Item::Glyph(glyph) => draw_glyph(&mut canvas, scene, glyphs, glyph),
         }
     }
@@ -241,11 +243,11 @@ fn draw_glyph(canvas: &mut Canvas, scene: &Scene<'_>, glyphs: &Glyphs<'_>, glyph
     canvas.paint(&coverage, color);
 }
 
-fn draw_line(canvas: &mut Canvas, scene: &Scene<'_>, line: &LineRec) {
+fn draw_line(canvas: &mut Canvas, scene: &Scene<'_>, scale: f32, line: &LineRec) {
     let Some(row) = scene.rows.get(line.row() as usize) else {
         return;
     };
-    let Some(shape) = line::shape(line, row, scene.dashes) else {
+    let Some(shape) = line::shape(line, row, scene.dashes, scale) else {
         return;
     };
     let color = paint_linear(line.color_paint(), scene.palette).map(|c| c * row.opacity);

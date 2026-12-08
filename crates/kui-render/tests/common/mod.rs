@@ -8,7 +8,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use image::RgbaImage;
 use kui_oracle::{
-    Item, OracleFrame, OracleReport, OracleTolerance, Scene, clip_share, decode, encode, unorm,
+    Glyphs, Item, OracleFrame, OracleReport, OracleTolerance, Scene, clip_share, decode, encode,
+    unorm,
 };
 use kui_records::{
     AA_PAD_PX, DashEntry, DeltaFlags, FrameDelta, Layer, LineRec, PaletteEntry, PropId, QuadRec,
@@ -609,6 +610,9 @@ pub struct OracleScene {
     pub rows: Vec<RowLocal>,
     pub palette: Vec<PaletteEntry>,
     pub segments: Vec<Vec<Item>>,
+    /// The window's scale (1 unless set): where a line that snaps only on
+    /// scale snaps.
+    pub scale: f32,
 }
 
 impl OracleScene {
@@ -620,6 +624,7 @@ impl OracleScene {
             rows: vec![root],
             palette,
             segments: Vec::new(),
+            scale: 1.0,
         }
     }
 
@@ -739,7 +744,7 @@ impl OracleScene {
         let rows = self.resolved_rows();
         let dashes = DashEntry::default_table();
         let items: Vec<Item> = self.segments.concat();
-        kui_oracle::render(
+        kui_oracle::render_with_glyphs(
             &Scene {
                 width: self.width,
                 height: self.height,
@@ -747,6 +752,10 @@ impl OracleScene {
                 palette: &self.palette,
                 rows: &rows,
                 dashes: &dashes,
+            },
+            &Glyphs {
+                scale: self.scale,
+                slots: &[],
             },
             &items,
         )
@@ -757,6 +766,7 @@ impl OracleScene {
     pub fn drawn(&self) -> (WindowRenderer, RetainedTarget, ApplyReport) {
         let shared = shared();
         let (mut window, target) = window(&shared, self.width, self.height);
+        window.set_scale(self.scale);
         let report = window.apply(&self.full());
         window.render_full(&target);
         (window, target, report)
@@ -774,6 +784,7 @@ impl OracleScene {
     pub fn render_split(&self, slim_min: u32, slim: bool) -> (RgbaImage, FrameReport) {
         let shared = shared();
         let (mut window, target) = window(&shared, self.width, self.height);
+        window.set_scale(self.scale);
         window.set_quad_split(slim_min, slim);
         window.apply(&self.full());
         let report = window.render_full(&target);

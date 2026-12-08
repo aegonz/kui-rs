@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use kui_text::{
     ALPHABET, DeclaredStyles, FontLibrary, GlyphKey, GlyphPlace, GlyphRasterizer, NumericFace,
-    NumericStatus, PrewarmReport, RasterImage, ShapeHandle, ShapedText, StyleId, TextEngine,
-    TextOverflow, TextShaping, TextStyle,
+    NumericStatus, PrewarmReport, RasterImage, ShapeHandle, ShapedText, StyleId, TextDecoration,
+    TextEngine, TextOverflow, TextShaping, TextStyle,
 };
 
 use super::{Config, Lease, MeasureCx, PaintCx, Phases};
@@ -159,8 +159,10 @@ pub(crate) struct WindowText {
     /// [`Self::begin_frame`].
     seen_declared_gen: u64,
     /// Pre-filter bitmask for style indices `< 64`: bit `i` is `0` iff `i` is a
-    /// known non-numeric style (`1` for numeric-eligible, newly registered
-    /// prior to refresh, or unknown ids), rejecting ordinary styles in ~2 insns.
+    /// known non-numeric, undecorated style (`1` for numeric-eligible,
+    /// decorated, newly registered prior to refresh, or unknown ids),
+    /// rejecting ordinary styles in ~2 insns: Paint draws a decorated style's
+    /// lines past it, and Measure tries the numeric table for nothing.
     numeric_mask: u64,
     /// Per-style bitmask for indices `>= 64` (empty when `styles_len <= 64`).
     high_numeric_mask: Vec<u64>,
@@ -201,9 +203,10 @@ impl WindowText {
         wt
     }
 
-    /// Fast pre-filter: returns `false` for any known non-numeric style
-    /// without touching `TextEngine::styles`, and `true` for numeric-eligible,
-    /// freshly registered (pre-refresh), or unknown `StyleId`s.
+    /// Fast pre-filter: returns `false` for any known non-numeric,
+    /// undecorated style without touching `TextEngine::styles`, and `true`
+    /// for numeric-eligible, decorated, freshly registered (pre-refresh), or
+    /// unknown `StyleId`s.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn maybe_numeric(&self, id: StyleId) -> bool {
@@ -241,7 +244,9 @@ impl WindowText {
             }
         }
         for i in self.mask_styles..total {
-            let eligible = self.engine.style_at(i).is_none_or(is_numeric_eligible);
+            let eligible = self.engine.style_at(i).is_none_or(|style| {
+                is_numeric_eligible(style) || style.decoration != TextDecoration::NONE
+            });
             if i < 64 {
                 if eligible {
                     self.numeric_mask |= 1_u64 << i;

@@ -13,7 +13,13 @@
 // - A snapped line that is horizontal or vertical on the device is
 //   stroked on the device too, with a whole-pixel width (halves up, at
 //   least 1), its centre on a pixel centre (odd widths) or edge (even),
-//   and its ends on pixel edges. Its caps reach no further along the line
+//   and its ends on pixel edges. Under LINE_SNAP_ON_SCALE it snaps only
+//   under a row on the window's scale, where a glyph run snaps.
+// - A line hung from a baseline (LINE_BASELINE: a text decoration) is the
+//   stroke from a's x to b's x at b's height. Snapped, its baseline (a's
+//   height) goes to a pixel edge as a glyph origin does, the stroke keeps
+//   its device distance below it and its exact width, and its ends go to
+//   pixel edges. Its caps reach no further along the line
 //   than its footprint holds: the record's local reach as the row stretches
 //   it along, plus the pixel its ends' snap and the fringe leave. Where half
 //   the snapped width reaches further (a row stretched more across than
@@ -53,6 +59,11 @@ const LINE_SQUARE_REACH: f32 = 1.41421356;
 // The most dash periods a pixel sums, centred on the pixel's own.
 const LINE_MAX_PERIODS: i32 = 16;
 
+// How near a row's affine must be to the scale times the identity, as a
+// share of the scale, for a LINE_SNAP_ON_SCALE line to snap: glyph.wgsl's
+// GLYPH_SCALE_EPSILON, so the line snaps exactly where its glyphs do.
+const LINE_SCALE_EPSILON: f32 = 1.0e-5;
+
 struct LineOut {
     @builtin(position) position: vec4<f32>,
     // Linear premultiplied, with the row's opacity.
@@ -78,6 +89,14 @@ fn line_nothing() -> LineOut {
 
 fn line_perp(t: vec2<f32>) -> vec2<f32> {
     return vec2(-t.y, t.x);
+}
+
+// Whether the row's axes `ex` and `ey` are the window's `scale` times the
+// identity, as glyph.wgsl's glyph_on_scale decides.
+fn line_on_scale(ex: vec2<f32>, ey: vec2<f32>, scale: vec2<f32>) -> bool {
+    let tolerance = abs(scale) * LINE_SCALE_EPSILON;
+    return abs(ex.x - scale.x) <= tolerance.x && abs(ex.y) <= tolerance.x
+        && abs(ey.x) <= tolerance.y && abs(ey.y - scale.y) <= tolerance.y;
 }
 
 // The centre of a snapped line of whole-pixel `width` across the axis at
@@ -119,12 +138,18 @@ fn line_vertex(vertex: u32, record: u32) -> LineOut {
     }
     let row = kui_rows[line.row];
     let m = mat2x2(row.affine[0], row.affine[1]);
-    var a = kui_to_device(row, line.ab.xy);
-    var b = kui_to_device(row, line.ab.zw);
+    // A line hung from a baseline is stroked at b's height.
+    let hung = (line.flags & LINE_BASELINE) != 0u;
+    let ab = select(line.ab, line.ab.xwzw, hung);
+    var a = kui_to_device(row, ab.xy);
+    var b = kui_to_device(row, ab.zw);
     let fixed = (line.flags & FLAG_PIXEL_FIXED) != 0u;
     let horizontal = abs(a.y - b.y) <= LINE_AXIS_EPSILON;
     let vertical = abs(a.x - b.x) <= LINE_AXIS_EPSILON;
-    let snapped = (line.flags & FLAG_SNAP) != 0u && horizontal != vertical;
+    let snaps = (line.flags & FLAG_SNAP) != 0u
+        && ((line.flags & LINE_SNAP_ON_SCALE) == 0u
+            || line_on_scale(row.affine[0], row.affine[1], kui_globals.scale));
+    let snapped = snaps && horizontal != vertical;
     var origin: vec2<f32>;
     var u_cov: vec2<f32>;
     var v_cov: vec2<f32>;
@@ -137,11 +162,21 @@ fn line_vertex(vertex: u32, record: u32) -> LineOut {
     var squash = 1.0;
     if snapped || fixed {
         width = line.width;
-        if snapped {
+        if snapped && hung {
+            // Its exact width; its baseline on the pixel edge a glyph's
+            // origin snaps to, the stroke as far below it as it was.
+            if !fixed {
+                width = line.width * abs(determinant(m)) / length(m[0]);
+            }
+            let base = kui_to_device(row, line.ab.xy);
+            let y = kui_snap(base).y + (a.y - base.y);
+            a = vec2(kui_snap(a).x, y);
+            b = vec2(kui_snap(b).x, y);
+        } else if snapped {
             if !fixed {
                 // The local width as the row stretches it across the line,
                 // and the footprint's reach as it stretches it along.
-                let t = normalize(line.ab.zw - line.ab.xy);
+                let t = normalize(ab.zw - ab.xy);
                 let along = length(m * t);
                 width = line.width * abs(determinant(m)) / along;
                 let reach = line.width * 0.5 * select(1.0, LINE_SQUARE_REACH, cap == LINE_SQUARE);
@@ -173,7 +208,7 @@ fn line_vertex(vertex: u32, record: u32) -> LineOut {
             return line_nothing();
         }
         let inverse = mat2x2(m[1][1], -m[0][1], -m[1][0], m[0][0]) * (1.0 / det);
-        let d = line.ab.zw - line.ab.xy;
+        let d = ab.zw - ab.xy;
         len = length(d);
         let t = select(vec2(1.0, 0.0), d / len, len > 0.0);
         let n = line_perp(t);

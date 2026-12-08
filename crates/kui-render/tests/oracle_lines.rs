@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{OracleScene, root_row, turned_row};
+use common::{OracleScene, differing, root_row, turned_row};
 use kui_oracle::{Item, OracleReport, OracleTolerance};
 use kui_records::{LineCap, LineRec, Paint, PaletteEntry, RowIndex, RowKind, RowLocal, flags};
 use kui_types::Color;
@@ -442,6 +442,94 @@ fn line_snapped_caps_under_a_one_axis_stretch() {
 /// A loss of the slabs' contents takes the dash table with them: the FULL
 /// delta that rebuilds the window writes it again, so dashed lines draw as
 /// they did before the loss.
+/// `LINE_SNAP_ON_SCALE` (a text decoration's lines): in a 2x window, a
+/// snapped line snaps under a row on the window's scale, translated by any
+/// fraction, and draws as an unsnapped line under a row off it (a 1.1x
+/// zoom), where its glyphs do not snap either.
+#[test]
+fn a_decoration_line_snaps_only_on_scale() {
+    const SCALE: f32 = 2.0;
+    let decoration = |a, b, width, row, flags: u32| {
+        LineRec::new(a, b, width, Paint::slot(1), row)
+            .with_common_flags(flags & flags::SNAP)
+            .with_line_flags(flags)
+    };
+    let draw = |row: RowLocal, flags: u32| {
+        let mut scene = scene(70, 40, SCALE);
+        scene.scale = SCALE;
+        scene.rows[0] = row;
+        scene.push(
+            [([5.2, 10.3], 1.0), ([5.2, 20.6], 2.0), ([5.2, 30.45], 1.5)].map(|(a, width)| {
+                Item::Line(decoration(a, [60.7, a[1]], width, RowIndex::ZERO, flags))
+            }),
+        );
+        scene
+    };
+    let on_scale = flags::SNAP | flags::LINE_SNAP_ON_SCALE;
+    for (name, row) in [
+        ("on scale", root_row(SCALE, 0.0, 0.0)),
+        ("on scale, translated", root_row(SCALE, 3.37, 5.5)),
+        (
+            "zoomed",
+            turned_row(1.1 * SCALE, 1.1 * SCALE, 0.0, 3.0, 5.0),
+        ),
+    ] {
+        let scene = draw(row, on_scale);
+        let report = scene.compare(name, OracleTolerance::LINE_EDGES);
+        assert!(report.passed, "{name}: {report}");
+        // On scale it draws as a snapped line; off it, as a plain one.
+        let like = if name == "zoomed" { 0 } else { flags::SNAP };
+        let differ = differing(scene.render().as_raw(), draw(row, like).render().as_raw());
+        assert_eq!(
+            differ, 0,
+            "{name}: {differ} pixels differ from the line it should be"
+        );
+    }
+}
+
+/// `LINE_BASELINE` (a hairline decoration): the line hangs from a baseline
+/// that snaps as a glyph origin does (`floor(y + 0.5)` on the device), at
+/// its exact device distance below it and its exact width, unrounded. Under
+/// a root translated by 7.49, 7.5 and 7.51 device pixels the baseline
+/// (40 px down) goes to rows 47, 48 and 48, and the hairline's ink with it.
+#[test]
+fn a_hairline_hangs_from_its_snapped_baseline() {
+    const SCALE: f32 = 2.0;
+    const CENTRE: f32 = 1.4169;
+    const WIDTH: f32 = 0.3174;
+    for (dy, baseline) in [(7.49, 47.0), (7.5, 48.0), (7.51, 48.0)] {
+        let mut scene = scene(70, 40, SCALE);
+        scene.scale = SCALE;
+        scene.rows[0] = root_row(SCALE, 0.0, dy);
+        let hairline = LineRec::new(
+            [5.0, 20.0],
+            [60.0, 20.0 + CENTRE],
+            WIDTH,
+            Paint::slot(1),
+            RowIndex::ZERO,
+        )
+        .with_common_flags(flags::SNAP)
+        .with_line_flags(flags::LINE_SNAP_ON_SCALE | flags::LINE_BASELINE);
+        scene.push([Item::Line(hairline)]);
+        let name = format!("a hairline under a {dy} px translation");
+        let report = scene.compare(&name, OracleTolerance::LINE_EDGES);
+        assert!(report.passed, "{name}: {report}");
+        // Each row of one column covers what the exact stroke, hung below
+        // the snapped baseline, covers of it: no width snap.
+        let frame = scene.render();
+        let centre = baseline + CENTRE * SCALE;
+        let (top, bottom) = (centre - WIDTH * SCALE / 2.0, centre + WIDTH * SCALE / 2.0);
+        for y in 0..frame.height() {
+            let alpha = f32::from(frame.get_pixel(60, y).0[3]) / 255.0;
+            let covered = (bottom.min(y as f32 + 1.0) - top.max(y as f32)).max(0.0);
+            assert!(
+                (alpha - covered).abs() < 0.01,
+                "{name}: row {y} covers {alpha}, not {covered}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_content_loss_rewrites_the_dash_table() {
     let mut scene = scene(180, 60, 1.0);

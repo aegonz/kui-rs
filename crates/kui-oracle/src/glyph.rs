@@ -47,6 +47,17 @@ pub struct Glyphs<'a> {
 /// relative to the scale: the shader's own test.
 const SCALE_EPSILON: f32 = 1.0e-5;
 
+/// Whether a row's axes `ex` and `ey` are `scale` times the identity,
+/// within [`SCALE_EPSILON`]: where a glyph run, and a line that snaps only
+/// on scale, snap.
+pub(crate) fn on_scale(ex: [f32; 2], ey: [f32; 2], scale: f32) -> bool {
+    let tolerance = scale.abs() * SCALE_EPSILON;
+    (ex[0] - scale).abs() <= tolerance
+        && ex[1].abs() <= tolerance
+        && ey[0].abs() <= tolerance
+        && (ey[1] - scale).abs() <= tolerance
+}
+
 /// The largest a transformed part's terms and its inverse's may be: the
 /// shader's `GLYPH_FINITE`.
 const FINITE: f32 = 1.0e18;
@@ -128,12 +139,7 @@ pub(crate) fn coverage(
     ];
     let bearing = slot.bearing.map(f32::from);
     let scale = glyphs.scale;
-    let tolerance = scale.abs() * SCALE_EPSILON;
-    let normal = (ex[0] - scale).abs() <= tolerance
-        && ex[1].abs() <= tolerance
-        && ey[0].abs() <= tolerance
-        && (ey[1] - scale).abs() <= tolerance;
-    if normal {
+    if on_scale(ex, ey, scale) {
         origin = if glyph.flags() & flags::SNAP != 0 {
             origin.map(|v| (v + 0.5).floor())
         } else {
