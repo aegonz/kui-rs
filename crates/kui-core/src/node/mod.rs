@@ -244,8 +244,11 @@ impl NodeFlags {
     /// The node types plain keys (text and numeric fields): a field sets it
     /// while it is enabled and clears it when disabled, so key routing can
     /// tell that the focused node takes the plain keys a hotkey would
-    /// otherwise match. Separate from [`Self::TEXT_INPUT`], which turns on
-    /// the host's text system. Dynamic (not in [`Self::AT_MOUNT`]).
+    /// otherwise match. While it has the focus,
+    /// [`crate::phase::EventCx::focus_takes_text`] is true, so keyboard
+    /// `Skip` hotkey rows do not match. Separate from [`Self::TEXT_INPUT`],
+    /// which turns on the host's text system. Dynamic (not in
+    /// [`Self::AT_MOUNT`]).
     pub const TEXT_ENTRY: Self = Self(1 << 11);
     /// On a table root: a modal layer. While any `MODAL` root is mounted,
     /// [`crate::phase::EventCx::modal`] is true; mounting one clears a focus
