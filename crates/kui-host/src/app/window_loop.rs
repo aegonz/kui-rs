@@ -1350,7 +1350,8 @@ where
         let frame_id = self.next_frame_id;
         self.next_frame_id += 1;
         let mut info = produce.info;
-        let mut record = opened_record(frame_id, produce, now, pace);
+        let mut record = FrameTimings::new(frame_id);
+        open_record(&mut record, produce, now, pace);
         let context = FrameContext {
             frame_id,
             produce: *produce,
@@ -1656,18 +1657,19 @@ where
     }
 }
 
-/// The record of `frame_id`'s build of `produce`, opened at `now`: its
-/// refresh, slot, kind and latch, and a paced frame's glass estimate,
-/// unread until the pacer reads its presented time (F-451).
+/// Open `record`, a build of `produce` that starts at `now`: its refresh,
+/// slot, kind and latch, and a paced frame's glass estimate, unread until
+/// the pacer reads its presented time (F-451). It writes in place: a
+/// returned record was copied whole, about 100 instructions a frame
+/// (`host/pointer_frame`).
 #[inline]
-fn opened_record(
-    frame_id: u64,
+fn open_record(
+    record: &mut FrameTimings,
     produce: &Produce,
     now: Instant,
     pace: Option<PaceStart>,
-) -> FrameTimings {
+) {
     let info = &produce.info;
-    let mut record = FrameTimings::new(frame_id);
     if let Some(pace) = pace {
         (record.pace, record.glass_ns) = (PaceSample::Unread, pace.glass_ns);
     }
@@ -1678,7 +1680,6 @@ fn opened_record(
     // step from content and input by (F-671).
     record.kind = Some(info.kind);
     record.set_latch(produce.latch);
-    record
 }
 
 /// The GPU's time assumed for a frame when nothing was measured yet: an
