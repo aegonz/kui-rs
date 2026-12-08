@@ -2780,3 +2780,164 @@ fn an_entry_text_field_leaves_on_a_press_in_empty_space_and_a_plain_one_stays() 
         assert_eq!(lease.state(st).unwrap().plain.text(&lease).len(), 5);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Plain-key hotkeys and a focused NumField (the N2 verdict)
+// ---------------------------------------------------------------------------
+
+/// A hotkey node with a plain-key row for every character, as the input
+/// contract's keyboard rows are by default (they skip while text has the
+/// keys): at the last stop it fires an unmodified character only while the
+/// focus does not take text, and records each one it sees.
+struct PlainKeyHotkeys {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(char, bool)>>>,
+    fired: std::sync::Arc<std::sync::Mutex<Vec<char>>>,
+}
+
+impl Body for PlainKeyHotkeys {
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Event::Key {
+            key: Key::Character(c),
+            pressed: true,
+            modifiers,
+            ..
+        } = *event
+        else {
+            return Handled::No;
+        };
+        if cx.pass() != kui_core::input::Pass::LastStop || modifiers != Modifiers::NONE {
+            return Handled::No;
+        }
+        let takes_text = cx.focus_takes_text();
+        self.seen.lock().unwrap().push((c, takes_text));
+        if takes_text {
+            return Handled::No;
+        }
+        self.fired.lock().unwrap().push(c);
+        Handled::Yes
+    }
+}
+
+/// A letter or a space typed into a focused NumField fires no plain-key
+/// hotkey: the field declines it, so it reaches the hotkey node at the last
+/// stop, but the focus takes text (`TEXT_ENTRY`), so the row skips. With no
+/// focus, or the focus on a button, the same key fires; a digit the field
+/// takes never reaches the hotkey node. The hotkey node is a stand-in whose
+/// own check does what a keyboard row's `Skip` does; the real `Hotkeys`
+/// node (MT-29) should run this check again with its own rows.
+#[test]
+fn a_letter_typed_into_a_focused_numfield_fires_no_plain_key_hotkey() {
+    use kui_core::node::{MountSpec, NodeKind};
+    use kui_core::slots::At;
+
+    let (cfg, numeric, _) = config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(360, 200, 2.0);
+    let (st, themes) = {
+        let mut lease = unrooted.lease();
+        let themes = TEST_THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| TicketState {
+            limit: NumFieldState::new(cx, fx(37, 0)),
+            steps: cx.local(Some(Steps::uniform(fx(1, 0)))),
+            blocked: cx.local(false),
+            stale: cx.local(false),
+            committed: cx.local(Vec::new()),
+        });
+        (st, themes)
+    };
+    // No root that takes keys: a key the field declines goes on to the
+    // hotkey node's last stop.
+    let mut phases = unrooted.root(themes.root(TicketView {
+        st,
+        style: numeric,
+        clamp: None,
+        stepper: false,
+        entry: false,
+        width: Some(180.0),
+        enabled: true,
+    }));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fired = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    phases
+        .lease()
+        .mount(
+            None,
+            At::End,
+            MountSpec {
+                flags: NodeFlags::HOTKEYS,
+                ..MountSpec::new(NodeKind::new(900))
+            },
+            PlainKeyHotkeys {
+                seen: std::sync::Arc::clone(&seen),
+                fired: std::sync::Arc::clone(&fired),
+            },
+        )
+        .unwrap();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    step_frame(&mut phases, &mut delta, true);
+    let field = nodes_of::<TicketNumBody>(&phases)[0];
+    let button = nodes_of::<kui_widgets::ButtonBody<(), ()>>(&phases)[0];
+
+    // A click focuses the field (it carries CLICK_FOCUS).
+    let b = bounds_of(&phases, field);
+    let at = Point::new(b[0] + 16.0, 0.5 * (b[1] + b[3]));
+    let now = Instant::now();
+    dispatch(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[down_at(at, Modifiers::NONE, now), up_at(at, now)],
+    );
+    assert_eq!(phases.focused(), Some(field));
+
+    let q = key_char(&mut pending, "q");
+    let space = key_char(&mut pending, " ");
+    dispatch(&mut phases, &mut pending, &mut delta, &[q, space]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [('q', true), (' ', true)],
+        "the field declines both, and the hotkey node sees the focus take text"
+    );
+    assert!(
+        fired.lock().unwrap().is_empty(),
+        "no plain-key hotkey fires while the NumField has the focus"
+    );
+    {
+        let lease = phases.lease();
+        let limit = &lease.state(st).unwrap().limit;
+        assert_eq!(limit.text(&lease), "37");
+        assert!(!limit.is_dirty(&lease));
+    }
+
+    // The control: with no focus, and with the focus on the button, the
+    // same key fires.
+    phases.lease().focus(None);
+    let q = key_char(&mut pending, "q");
+    dispatch(&mut phases, &mut pending, &mut delta, &[q]);
+    phases.lease().focus(Some(button));
+    let q = key_char(&mut pending, "q");
+    dispatch(&mut phases, &mut pending, &mut delta, &[q]);
+    assert_eq!(*fired.lock().unwrap(), ['q', 'q']);
+    assert_eq!(
+        seen.lock().unwrap()[2..],
+        [('q', false), ('q', false)],
+        "a button's focus does not take text"
+    );
+
+    // A digit typed into the focused field is the field's: the hotkey node
+    // never sees it.
+    phases.lease().focus(Some(field));
+    let four = key_char(&mut pending, "4");
+    dispatch(&mut phases, &mut pending, &mut delta, &[four]);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        4,
+        "the digit stops at the field"
+    );
+    assert_eq!(*fired.lock().unwrap(), ['q', 'q']);
+    {
+        let lease = phases.lease();
+        assert!(lease.state(st).unwrap().limit.is_dirty(&lease), "it typed");
+    }
+}
