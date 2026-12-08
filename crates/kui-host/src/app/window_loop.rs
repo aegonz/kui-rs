@@ -1351,7 +1351,15 @@ where
         self.next_frame_id += 1;
         let mut info = produce.info;
         let mut record = FrameTimings::new(frame_id);
-        open_record(&mut record, produce, now, pace);
+        if let Some(pace) = pace {
+            // Read when the pacer reads its presented time (F-451).
+            (record.pace, record.glass_ns) = (PaceSample::Unread, pace.glass_ns);
+        }
+        record.set_stamp(FrameStage::ProduceStart, now);
+        record.set_link(info.begin, info.target, info.native_period);
+        record.slot_index = info.slot.0;
+        record.kind = Some(info.kind); // The readout's drift-step test (F-671).
+        record.set_latch(produce.latch);
         let context = FrameContext {
             frame_id,
             produce: *produce,
@@ -1655,31 +1663,6 @@ where
             self.link_quiet = quiet;
         }
     }
-}
-
-/// Open `record`, a build of `produce` that starts at `now`: its refresh,
-/// slot, kind and latch, and a paced frame's glass estimate, unread until
-/// the pacer reads its presented time (F-451). It writes in place: a
-/// returned record was copied whole, about 100 instructions a frame
-/// (`host/pointer_frame`).
-#[inline]
-fn open_record(
-    record: &mut FrameTimings,
-    produce: &Produce,
-    now: Instant,
-    pace: Option<PaceStart>,
-) {
-    let info = &produce.info;
-    if let Some(pace) = pace {
-        (record.pace, record.glass_ns) = (PaceSample::Unread, pace.glass_ns);
-    }
-    record.set_stamp(FrameStage::ProduceStart, now);
-    record.set_link(info.begin, info.target, info.native_period);
-    record.slot_index = info.slot.0;
-    // Why the scheduler asked for it, which a readout tells an animation's
-    // step from content and input by (F-671).
-    record.kind = Some(info.kind);
-    record.set_latch(produce.latch);
 }
 
 /// The GPU's time assumed for a frame when nothing was measured yet: an
