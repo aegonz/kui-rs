@@ -20,6 +20,7 @@
 mod color;
 mod frame_path;
 mod geometry;
+pub mod host;
 mod ime;
 mod key;
 mod menu;

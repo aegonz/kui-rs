@@ -21,7 +21,9 @@
 //! - [`paint`]: paint to records: the store, the cutoff and publish (S7);
 //! - [`remote`]: one request's state as plain data, which a view reads and
 //!   kui-tokio's calls drive (K1r), and the pooled reply and fold of the
-//!   one-reply inbox that settles it (B0).
+//!   one-reply inbox that settles it (B0);
+//! - [`host`]: a window's requests to the OS, started like kui-tokio's
+//!   calls and answered into a `Remote` (host-seam note, B1a).
 
 // On here though the workspace allows it (ADR-056 F-431): a value a caller
 // builds and drops by mistake is a compile error, not a silent no-op.
@@ -38,6 +40,8 @@ pub mod anim;
 pub mod band;
 pub mod cells;
 pub mod handle;
+#[cfg(not(all(test, loom)))]
+pub mod host;
 pub mod inbox;
 pub mod input;
 pub mod latest_map;

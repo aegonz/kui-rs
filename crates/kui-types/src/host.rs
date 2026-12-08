@@ -1,0 +1,577 @@
+//! The host seam's plain data (host-seam note §3.2, B1a).
+//!
+//! What app code asks the OS for ([`HostRequest`]), its answer
+//! ([`HostReply`] or [`HostError`]), and the job that carries a request
+//! from the window that asked to the thread that runs it ([`HostJob`]).
+//! kui-core builds requests (`kui_core::host::HostCall`,
+//! `Lease::host_send`) and kui-host runs them. Each can name this crate and
+//! neither can name the other (kui-core's `tests/dependency_gate.rs`), so
+//! the data lives here. It is std only.
+//!
+//! - **A request is plain data,** so a test's fake host can match on it.
+//!   The enums are `#[non_exhaustive]`: each service adds its request and
+//!   its reply (the open and save panels, the Keychain) in its own PR, with
+//!   its executor and its fake.
+//! - **Each request runs on one executor** ([`Executor`]): the main thread
+//!   (AppKit) or the host worker (calls that may block).
+//! - **A job answers once.** [`HostJob::answer`] gives its reply sink the
+//!   result. A job dropped unanswered answers [`HostError::Lost`] as it
+//!   drops (a panic in its work, the run ending with it queued), so no
+//!   requester waits for ever. A cancelled job's sink is dropped unanswered
+//!   instead ([`HostJob::forget`]): its requester no longer waits, and an
+//!   answer would only wake its window for nothing.
+
+use std::fmt;
+use std::num::NonZeroU64;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A request's process-wide number. A [`HostRequest::Cancel`] names the
+/// request it ends by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Ticket(NonZeroU64);
+
+impl Ticket {
+    /// The next ticket: one relaxed increment of a process-wide counter.
+    #[must_use]
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(NonZeroU64::new(n).expect("fewer than 2^64 tickets"))
+    }
+
+    /// Its number.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Where a request runs. Each request kind has one
+/// ([`HostRequest::executor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Executor {
+    /// The main thread, from the process executor's own run-loop source:
+    /// AppKit calls (panels, open URL, reveal, activate).
+    Main,
+    /// The host worker: calls that may block and are safe off the main
+    /// thread (the Keychain).
+    Worker,
+}
+
+/// Open a URL with the app the system picks for it (host-seam note §4 (c)).
+///
+/// [`Self::web`] takes an http or https link with a host (a sign-in page,
+/// a bank link); [`Self::any`] any URL with a scheme. Its `Debug` prints
+/// the scheme and the length only: a link can carry a token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpenUrl {
+    /// The URL, as given.
+    pub url: String,
+    /// Only an http or https URL with a host may open.
+    pub only_web: bool,
+}
+
+impl OpenUrl {
+    /// An http or https link with a host, opened in the default browser.
+    #[must_use]
+    pub fn web(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            only_web: true,
+        }
+    }
+
+    /// Any URL with a scheme, opened by the app that handles it.
+    #[must_use]
+    pub fn any(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            only_web: false,
+        }
+    }
+
+    /// Whether the URL may be opened, so the fake host and the system host
+    /// agree: every executor checks this first and answers its error.
+    ///
+    /// The URL must have a scheme (a letter, then letters, digits, `+`,
+    /// `-` or `.`, then `:`), and every character must be one RFC 3986
+    /// allows unencoded, or a `%` escape: the system host parses with
+    /// encoding off, so a string it would have to percent-encode is not a
+    /// URL. Under [`Self::only_web`] the scheme must be http or https (any
+    /// case), followed by `//` and a host that is not empty.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Invalid`], naming the rule the URL breaks.
+    pub fn check(&self) -> Result<(), HostError> {
+        let url = self.url.as_str();
+        let Some((scheme, rest)) = url.split_once(':') else {
+            return Err(HostError::Invalid("the URL has no scheme"));
+        };
+        let mut chars = scheme.bytes();
+        let scheme_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'));
+        if !scheme_ok {
+            return Err(HostError::Invalid("the URL has no scheme"));
+        }
+        if !url_chars_ok(url.as_bytes()) {
+            return Err(HostError::Invalid(
+                "the URL has a character it must percent-encode",
+            ));
+        }
+        if self.only_web {
+            if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+                return Err(HostError::Invalid("only an http or https URL opens here"));
+            }
+            if host_of(rest).is_none_or(str::is_empty) {
+                return Err(HostError::Invalid("the URL has no host"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for OpenUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = self.url.split_once(':').map_or("", |(scheme, _)| scheme);
+        f.debug_struct("OpenUrl")
+            .field("scheme", &scheme)
+            .field("len", &self.url.len())
+            .field("only_web", &self.only_web)
+            .finish()
+    }
+}
+
+/// Whether every byte of `url` is one RFC 3986 allows unencoded
+/// (unreserved, a general or a sub-delimiter), or starts a `%` escape of
+/// two hex digits.
+fn url_chars_ok(url: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(&c) = url.get(at) {
+        if c == b'%' {
+            let hex = |i: usize| url.get(i).is_some_and(u8::is_ascii_hexdigit);
+            if !(hex(at + 1) && hex(at + 2)) {
+                return false;
+            }
+            at += 3;
+            continue;
+        }
+        let allowed = c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b':'
+                    | b'/'
+                    | b'?'
+                    | b'#'
+                    | b'['
+                    | b']'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        if !allowed {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// The host of `rest`, the URL past its scheme's `:`, when it starts with
+/// `//`: the authority up to its path, query or fragment, past any user
+/// information, before any port. A bracketed (IPv6) host keeps its
+/// brackets' contents.
+fn host_of(rest: &str) -> Option<&str> {
+    let authority = rest.strip_prefix("//")?;
+    let end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+    let authority = &authority[..end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(bracketed) = host.strip_prefix('[') {
+        return Some(bracketed.split_once(']').map_or("", |(inner, _)| inner));
+    }
+    Some(host.split_once(':').map_or(host, |(name, _)| name))
+}
+
+/// A one-off piece of OS work with an optional answer. Requests queue in
+/// order; none replaces another (host calls, the newest-wins state, are
+/// kui-host's `HostCalls`).
+#[non_exhaustive]
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostRequest {
+    /// Open a URL (§4 (c)). Answers [`HostReply::Done`].
+    OpenUrl(OpenUrl),
+    /// Show files in the Finder, selected, after an export (§4 (c)).
+    /// Answers [`HostReply::Done`].
+    Reveal(Vec<PathBuf>),
+    /// Ask to bring the app forward, after a browser round trip (§4 (c)).
+    /// The OS may decline. Answers [`HostReply::Done`].
+    Activate,
+    /// End request `ticket`'s work, on `on`, the executor that runs it. A
+    /// queued job is removed unanswered; work already handed to the OS
+    /// may still finish. A cancel for a ticket the executor no longer
+    /// holds does nothing. It has no answer.
+    Cancel {
+        /// The request to end.
+        ticket: Ticket,
+        /// Its executor, which this cancel goes to.
+        on: Executor,
+    },
+}
+
+impl HostRequest {
+    /// The executor this request runs on.
+    #[must_use]
+    pub const fn executor(&self) -> Executor {
+        match self {
+            Self::OpenUrl(_) | Self::Reveal(_) | Self::Activate => Executor::Main,
+            Self::Cancel { on, .. } => *on,
+        }
+    }
+}
+
+impl From<OpenUrl> for HostRequest {
+    fn from(open: OpenUrl) -> Self {
+        Self::OpenUrl(open)
+    }
+}
+
+/// A request's answer. A user's Cancel in a panel is an answer (an empty
+/// one), not an error.
+#[non_exhaustive]
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostReply {
+    /// The work is done (open URL, reveal, activate).
+    Done,
+}
+
+/// Why a request gave no answer.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostError {
+    /// No such service in this build or on this OS.
+    Unsupported,
+    /// The host had ended: the request was never sent.
+    Closed,
+    /// The work ended without an answer.
+    Lost,
+    /// A sheet with no window to attach to.
+    NoWindow,
+    /// A sheet already shows on that window.
+    Busy,
+    /// A malformed request, such as a URL that does not parse.
+    Invalid(&'static str),
+    /// No app opens this URL.
+    NoHandler,
+    /// The user or the system refused.
+    Denied,
+    /// The call needs a prompt the system will not show.
+    NotAllowed,
+    /// Any other OS status.
+    Os(i64),
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("the service is not supported here"),
+            Self::Closed => f.write_str("the host had ended; the request was never sent"),
+            Self::Lost => f.write_str("the work ended without an answer"),
+            Self::NoWindow => f.write_str("no window to attach the sheet to"),
+            Self::Busy => f.write_str("a sheet already shows on that window"),
+            Self::Invalid(why) => write!(f, "invalid request: {why}"),
+            Self::NoHandler => f.write_str("no app opens this URL"),
+            Self::Denied => f.write_str("refused"),
+            Self::NotAllowed => f.write_str("the system will not show the prompt this needs"),
+            Self::Os(status) => write!(f, "OS status {status}"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// The typed answer a call wants, converted from the [`HostReply`] on the
+/// answering thread, never the UI thread.
+pub trait FromReply: Sized + Send + 'static {
+    /// The answer in `reply`.
+    ///
+    /// # Errors
+    ///
+    /// When `reply` is of another kind than this type's (a host bug).
+    fn from_reply(reply: HostReply) -> Result<Self, HostError>;
+}
+
+impl FromReply for () {
+    fn from_reply(reply: HostReply) -> Result<Self, HostError> {
+        match reply {
+            HostReply::Done => Ok(()),
+        }
+    }
+}
+
+/// Where a reply goes: a window's reply inbox (kui-core's `HostCall`), a
+/// future (kui-host's `HostFuture`). It runs on the answering thread, so
+/// it must not block.
+pub trait ReplySink: Send + 'static {
+    /// Deliver `result`.
+    fn reply(self: Box<Self>, result: Result<HostReply, HostError>);
+}
+
+/// A request on its way from the window that asked to the executor that
+/// runs it.
+///
+/// **It answers once:** [`Self::answer`] gives the sink the result; a job
+/// dropped with its sink still in it answers [`HostError::Lost`] as it
+/// drops, on the dropping thread. [`Self::forget`] drops the sink
+/// unanswered, for a cancelled job.
+pub struct HostJob {
+    /// The request's number.
+    pub ticket: Ticket,
+    /// The asking window's host id, set at the hand-off; `None` for a
+    /// request from outside a window.
+    pub window: Option<u64>,
+    /// The request.
+    pub request: HostRequest,
+    /// Where its answer goes; `None` when nobody waits for one.
+    pub reply: Option<Box<dyn ReplySink>>,
+}
+
+impl HostJob {
+    /// A job for `request` with a new ticket, answered into `reply`.
+    #[must_use]
+    pub fn new(request: HostRequest, reply: Option<Box<dyn ReplySink>>) -> Self {
+        Self {
+            ticket: Ticket::next(),
+            window: None,
+            request,
+            reply,
+        }
+    }
+
+    /// The executor it runs on.
+    #[must_use]
+    pub const fn executor(&self) -> Executor {
+        self.request.executor()
+    }
+
+    /// Answer `result`. Returns whether a sink took it (false when nobody
+    /// waits, or it was answered or forgotten before).
+    pub fn answer(mut self, result: Result<HostReply, HostError>) -> bool {
+        self.reply.take().is_some_and(|sink| {
+            sink.reply(result);
+            true
+        })
+    }
+
+    /// Drop the sink unanswered: the job was cancelled, and its requester
+    /// no longer waits.
+    pub fn forget(&mut self) {
+        self.reply = None;
+    }
+}
+
+impl Drop for HostJob {
+    /// A job dropped unanswered answers `Lost`: no requester waits for
+    /// ever.
+    fn drop(&mut self) {
+        if let Some(sink) = self.reply.take() {
+            sink.reply(Err(HostError::Lost));
+        }
+    }
+}
+
+impl fmt::Debug for HostJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostJob")
+            .field("ticket", &self.ticket)
+            .field("window", &self.window)
+            .field("request", &self.request)
+            .field("reply", &self.reply.is_some())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// What a recording sink was given.
+    type Log = Arc<Mutex<Vec<Result<HostReply, HostError>>>>;
+
+    /// A sink that records what it was given.
+    struct Record(Log);
+
+    impl ReplySink for Record {
+        fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+            self.0.lock().unwrap().push(result);
+        }
+    }
+
+    fn recorded() -> (Box<Record>, Log) {
+        let seen = Log::default();
+        (Box::new(Record(Arc::clone(&seen))), seen)
+    }
+
+    #[test]
+    fn tickets_are_new_each_time_and_never_zero() {
+        let a = Ticket::next();
+        let b = Ticket::next();
+        assert!(b > a, "{a:?} then {b:?}");
+        assert_ne!(a.get(), 0);
+    }
+
+    /// A job answers once: the answer goes to its sink, and its drop
+    /// after that answers nothing more.
+    #[test]
+    fn a_job_answers_once() {
+        let (sink, seen) = recorded();
+        let job = HostJob::new(HostRequest::Activate, Some(sink));
+        assert!(job.answer(Ok(HostReply::Done)));
+        assert_eq!(*seen.lock().unwrap(), [Ok(HostReply::Done)]);
+    }
+
+    /// A job dropped unanswered answers `Lost` as it drops; a forgotten
+    /// one (a cancel's) answers nothing; one with no sink answers nothing.
+    #[test]
+    fn a_job_dropped_unanswered_answers_lost_unless_forgotten() {
+        let (sink, seen) = recorded();
+        drop(HostJob::new(HostRequest::Activate, Some(sink)));
+        assert_eq!(*seen.lock().unwrap(), [Err(HostError::Lost)]);
+
+        let (sink, seen) = recorded();
+        let mut job = HostJob::new(HostRequest::Activate, Some(sink));
+        job.forget();
+        drop(job);
+        assert!(seen.lock().unwrap().is_empty(), "a forgotten job is silent");
+
+        let job = HostJob::new(HostRequest::Activate, None);
+        assert!(!job.answer(Ok(HostReply::Done)), "nobody waits");
+    }
+
+    #[test]
+    fn each_request_names_its_executor() {
+        assert_eq!(
+            HostRequest::from(OpenUrl::web("https://a.example")).executor(),
+            Executor::Main
+        );
+        assert_eq!(HostRequest::Reveal(Vec::new()).executor(), Executor::Main);
+        assert_eq!(HostRequest::Activate.executor(), Executor::Main);
+        let ticket = Ticket::next();
+        for on in [Executor::Main, Executor::Worker] {
+            assert_eq!(HostRequest::Cancel { ticket, on }.executor(), on);
+        }
+    }
+
+    #[test]
+    fn a_web_link_needs_http_or_https_and_a_host() {
+        for ok in [
+            "https://a.example",
+            "HTTPS://a.example/path?q=1#top",
+            "http://user:pw@a.example:8080/x",
+            "http://[::1]:8080/",
+            "https://a.example/%E2%82%AC",
+        ] {
+            assert_eq!(OpenUrl::web(ok).check(), Ok(()), "{ok}");
+        }
+        for (bad, why) in [
+            ("file:///etc/hosts", "only an http or https URL opens here"),
+            (
+                "myapp://auth/done",
+                "only an http or https URL opens here",
+            ),
+            ("https:a.example", "the URL has no host"),
+            ("https://", "the URL has no host"),
+            ("https:///path", "the URL has no host"),
+            ("https://user@:80/", "the URL has no host"),
+            ("http://[]/", "the URL has no host"),
+        ] {
+            assert_eq!(
+                OpenUrl::web(bad).check(),
+                Err(HostError::Invalid(why)),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_url_needs_a_scheme_and_no_character_to_encode() {
+        for ok in [
+            "myapp://auth/done?state=a1",
+            "mailto:a@b.example",
+            "x-y.z+1:rest",
+        ] {
+            assert_eq!(OpenUrl::any(ok).check(), Ok(()), "{ok}");
+        }
+        for (bad, why) in [
+            ("", "the URL has no scheme"),
+            ("no scheme here", "the URL has no scheme"),
+            (":empty", "the URL has no scheme"),
+            ("1http://a.example", "the URL has no scheme"),
+            ("ht tp://a", "the URL has no scheme"),
+            (
+                "https://a.example/a b",
+                "the URL has a character it must percent-encode",
+            ),
+            (
+                "https://a.example/€",
+                "the URL has a character it must percent-encode",
+            ),
+            (
+                "https://a.example/%zz",
+                "the URL has a character it must percent-encode",
+            ),
+            (
+                "https://a.example/%4",
+                "the URL has a character it must percent-encode",
+            ),
+            (
+                "https://a.example/<x>",
+                "the URL has a character it must percent-encode",
+            ),
+        ] {
+            assert_eq!(
+                OpenUrl::any(bad).check(),
+                Err(HostError::Invalid(why)),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A link's `Debug` keeps its path and query (a token) out of logs.
+    #[test]
+    fn an_open_urls_debug_prints_no_url() {
+        let shown = format!("{:?}", OpenUrl::web("https://a.example/link?token=s3cret"));
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("\"https\""), "{shown}");
+        let job = format!(
+            "{:?}",
+            HostJob::new(OpenUrl::web("https://a.example/?t=s3cret").into(), None)
+        );
+        assert!(!job.contains("s3cret"), "{job}");
+    }
+
+    #[test]
+    fn host_errors_read_plainly() {
+        assert_eq!(
+            HostError::Invalid("the URL has no host").to_string(),
+            "invalid request: the URL has no host"
+        );
+        assert_eq!(HostError::Os(-10814).to_string(), "OS status -10814");
+    }
+}

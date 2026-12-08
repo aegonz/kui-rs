@@ -8,7 +8,10 @@
 //!   gate half): `kui-core` reaches no window, GPU or AppKit crate,
 //!   `kui-host` reaches no core crate, and neither reaches `kui-app`, the
 //!   crate that joins them. Among KUI crates the core reaches only the
-//!   plain data and the text engine ([`CORE_ALLOWED`]). Only a
+//!   plain data and the text engine ([`CORE_ALLOWED`]). The host's direct
+//!   dependencies are held to an exact list ([`HOST_DIRECT`], host-seam
+//!   note §6), so a new OS binding (a Security, notifications or type
+//!   identifier crate) is a reviewed change. Only a
 //!   dev-dependency turns on `kui-core`'s `mutants` feature, so no build
 //!   that ships can carry a planted bug, and only the dev-dependency of a
 //!   package with no example, bench or bin turns on its `counters` (the
@@ -167,6 +170,33 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-theme-trough",
     "kui-tokio",
     "kui-widgets",
+];
+
+/// `kui-host`'s direct normal dependencies, every target platform: exactly
+/// these (host-seam note §6, B1a). The macOS rows are the objc2 bindings it
+/// calls AppKit, Foundation, Core Graphics, Metal and Quartz Core through,
+/// and `block2` for their completion blocks. A change here is a review of
+/// the host's OS surface: a new binding package (a Security, notifications
+/// or type-identifier crate) needs its own row, and the host-seam note
+/// prefers `#[link]` with raw declarations instead (decision 9).
+const HOST_DIRECT: &[&str] = &[
+    "arboard",
+    "block2",
+    "kui-frame",
+    "kui-types",
+    "objc2",
+    "objc2-app-kit",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-foundation",
+    "objc2-metal",
+    "objc2-quartz-core",
+    "parking_lot",
+    "serde",
+    "tracing",
+    "uuid",
+    "wgpu",
+    "winit",
 ];
 
 /// The async runtime and KUI's edge onto it: only `kui-tokio`, and the
@@ -681,6 +711,40 @@ fn the_dashboard_reaches_the_widgets_and_nothing_above_them() {
 fn the_host_reaches_no_core_crate() {
     let found = host_offences(graph());
     assert!(found.is_empty(), "kui-host reaches {found:?}");
+}
+
+/// The names `kui-host` adds to and drops from [`HOST_DIRECT`] in `graph`.
+fn host_direct_changes(graph: &Graph) -> (Vec<String>, Vec<String>) {
+    let direct = direct(graph, "kui-host");
+    let listed: BTreeSet<String> = HOST_DIRECT.iter().map(|&n| n.to_owned()).collect();
+    (
+        direct.difference(&listed).cloned().collect(),
+        listed.difference(&direct).cloned().collect(),
+    )
+}
+
+/// kui-host depends on exactly its list (host-seam note §6). The control:
+/// a planted edge to a crate already in the graph but not on the list
+/// (`serde_json`, a dev-dependency of the host's) is found as added, and
+/// a list whose one row the graph lacks is found as dropped.
+#[test]
+fn kui_host_depends_on_exactly_its_list() {
+    let graph = graph();
+    let (added, dropped) = host_direct_changes(graph);
+    assert!(
+        added.is_empty() && dropped.is_empty(),
+        "kui-host's normal dependencies changed: added {added:?}, dropped {dropped:?}. \
+         Check each added crate against the host's line (no core crate; a new OS binding \
+         is reviewed against the host-seam note's decision 9), then update HOST_DIRECT"
+    );
+    let (added, _) = host_direct_changes(&with_edge(graph, "kui-host", "serde_json"));
+    assert_eq!(
+        added,
+        ["serde_json"],
+        "a planted kui-host -> serde_json edge"
+    );
+    let (_, dropped) = host_direct_changes(&without_edge(graph, "kui-host", "uuid"));
+    assert_eq!(dropped, ["uuid"], "a removed kui-host -> uuid edge");
 }
 
 /// The clock's row is live: a planted `kui-widgets` to `kui-time` edge (the
