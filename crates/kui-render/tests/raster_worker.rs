@@ -5,7 +5,8 @@
 //! uses, and a first use no slot wants any more behind the wanted ones;
 //! terminal failures draw nothing and are counted by reason, and the
 //! worker outlives a source that panics; every raster gains an empty texel
-//! on each side; a stop ends a window's wait, a stopped worker returns and
+//! on each side, four bytes wide for an RGBA raster, which is placed and
+//! shown but draws nothing yet; a stop ends a window's wait, a stopped worker returns and
 //! no window waits for it, nor for a worker dropped unstopped, and a
 //! worker's stopper stops no later worker. Needs the Metal adapter; never
 //! skipped.
@@ -36,6 +37,8 @@ const PANICS: u32 = 4;
 const MALFORMED: u32 = 5;
 const HUGE: u32 = 6;
 const FLING_TILE: u32 = 7;
+const RGBA: u32 = 8;
+const RGBA_MALFORMED: u32 = 9;
 
 /// The fake source's coverage raster: 4 × 5 texels of 255, its top-left
 /// 5 pixels above the glyph's whole pixel.
@@ -85,7 +88,7 @@ impl RasterSource for Fake {
         self.gate.pass();
         self.log.lock().unwrap().push(key);
         let coverage = |out: &mut RasterOut, [w, h]: [u16; 2]| {
-            out.coverage.resize(usize::from(w) * usize::from(h), 255);
+            out.pixels.resize(usize::from(w) * usize::from(h), 255);
         };
         match key.words()[0] {
             COVERAGE => {
@@ -119,6 +122,23 @@ impl RasterSource for Fake {
                 Raster::Coverage {
                     size: [32, 32],
                     bearing: [0, -32],
+                }
+            }
+            RGBA => {
+                // The coverage raster's box in opaque orange texels.
+                let texels = usize::from(SIZE[0]) * usize::from(SIZE[1]);
+                out.pixels.extend([240, 120, 10, 255].repeat(texels));
+                Raster::Rgba {
+                    size: SIZE,
+                    bearing: BEARING,
+                }
+            }
+            RGBA_MALFORMED => {
+                // One byte a texel: coverage's length, not RGBA's.
+                coverage(out, SIZE);
+                Raster::Rgba {
+                    size: SIZE,
+                    bearing: BEARING,
                 }
             }
             kind => unreachable!("kind {kind}"),
@@ -622,6 +642,50 @@ fn terminal_failures_draw_nothing_and_are_counted_by_reason() {
     window.render(&target);
     let pixels = target.read_pixels(&rig.shared);
     assert_eq!(lit(&pixels, 160, [0, 0, 160, 64]), covered([10, 20]));
+}
+
+#[test]
+fn an_rgba_raster_is_padded_by_whole_texels_placed_and_draws_nothing_yet() {
+    let rig = Rig::new(&DeviceOptions::default(), true);
+    let mut window = rig.window(Duration::from_secs(5));
+    let target = RetainedTarget::new(&rig.shared, 64, 32);
+    let glyphs = [
+        (0, key(COVERAGE, 0), [10.0, 20.0]),
+        (1, key(RGBA, 0), [30.0, 20.0]),
+        (2, key(RGBA_MALFORMED, 0), [50.0, 20.0]),
+    ];
+    window.apply(&draw(&glyphs, true));
+    window.render(&target);
+    let counted = window.counters().glyphs;
+    assert_eq!(
+        (counted.landed, counted.unplaced, counted.pending),
+        (2, 1, 0),
+        "{counted:?}"
+    );
+    // Each raster gained a texel on each side: 6 × 7 coverage bytes (a
+    // 48-byte block) and 6 × 7 × 4 RGBA bytes (a 176-byte block).
+    let stats = rig.shared.glyph_atlas_stats();
+    assert_eq!(
+        (
+            stats.rasters,
+            stats.raster_bytes,
+            stats.heap_used,
+            stats.malformed
+        ),
+        (2, 42 + 168, 48 + 176, 1),
+        "{stats:?}"
+    );
+    assert_eq!(
+        (stats.color_resident, stats.color_bytes),
+        (1, 176),
+        "{stats:?}"
+    );
+    let pixels = target.read_pixels(&rig.shared);
+    assert_eq!(
+        lit(&pixels, 64, [0, 0, 64, 32]),
+        covered([10, 20]),
+        "only the coverage raster draws"
+    );
 }
 
 #[test]

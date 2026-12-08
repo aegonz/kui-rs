@@ -301,7 +301,8 @@ mod tests {
     const RASTER: GlyphRaster<'static> = GlyphRaster {
         size: [0, 0],
         bearing: [0, 0],
-        coverage: &[],
+        format: kui_records::SlotFormat::Coverage,
+        pixels: &[],
     };
 
     #[test]

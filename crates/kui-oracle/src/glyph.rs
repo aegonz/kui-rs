@@ -1,5 +1,7 @@
 //! Glyphs: a coverage raster placed as the glyph kind places it, from
-//! plain inputs (the oracle cannot reach the text crate).
+//! plain inputs (the oracle cannot reach the text crate). An RGBA slot
+//! draws nothing, as in the glyph kind, which does not draw colour rasters
+//! yet.
 //!
 //! The raster's coverage bytes are the glyph's coverage: there is no
 //! rasterizer to judge here, only the placement, the texel each pixel
@@ -13,7 +15,7 @@
 //! texels bilinearly, those past the raster reading 0. The row's clip is
 //! applied by the caller, as for every kind.
 
-use kui_records::{GlyphRec, Record, RowResolved, flags};
+use kui_records::{GlyphRec, Record, RowResolved, SlotFormat, flags};
 
 use crate::canvas::{Coverage, PixelRect};
 
@@ -28,8 +30,11 @@ pub struct GlyphSlot<'a> {
     /// The offset from the glyph's whole device pixel to the raster's
     /// top-left, x and y, y down, device pixels.
     pub bearing: [i16; 2],
-    /// w × h coverage bytes, rows top to bottom.
-    pub coverage: &'a [u8],
+    /// What its texels are; an RGBA slot draws nothing.
+    pub format: SlotFormat,
+    /// w × h texels, rows top to bottom, at the format's
+    /// [`SlotFormat::bytes_per_texel`].
+    pub pixels: &'a [u8],
 }
 
 /// What glyph records draw from: the window's scale (device pixels per
@@ -120,16 +125,17 @@ pub(crate) fn coverage(
     let [width, height] = slot.size;
     if slot.generation == 0
         || slot.generation != glyph.slot.generation()
+        || slot.format != SlotFormat::Coverage
         || width == 0
         || height == 0
-        || slot.coverage.len() != usize::from(width) * usize::from(height)
+        || slot.pixels.len() != usize::from(width) * usize::from(height)
     {
         return None;
     }
     let texels = Texels {
         width: i32::from(width),
         height: i32::from(height),
-        coverage: slot.coverage,
+        coverage: slot.pixels,
     };
     let size = [f32::from(width), f32::from(height)];
     let [ex, ey, shift] = row.affine;

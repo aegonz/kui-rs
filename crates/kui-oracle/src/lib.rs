@@ -260,7 +260,7 @@ fn draw_line(canvas: &mut Canvas, scene: &Scene<'_>, scale: f32, line: &LineRec)
 
 #[cfg(test)]
 mod tests {
-    use kui_records::{LineCap, Paint, RowIndex};
+    use kui_records::{LineCap, Paint, RowIndex, SlotFormat};
     use kui_types::Color;
 
     use super::*;
@@ -348,7 +348,8 @@ mod tests {
             generation: 4,
             size: [3, 2],
             bearing: [1, -2],
-            coverage: &coverage,
+            format: SlotFormat::Coverage,
+            pixels: &coverage,
         }];
         let glyphs = Glyphs {
             scale: 1.0,
@@ -396,7 +397,8 @@ mod tests {
             generation: 1,
             size: [3, 3],
             bearing: [0, 0],
-            coverage: &coverage,
+            format: SlotFormat::Coverage,
+            pixels: &coverage,
         }];
         let glyphs = Glyphs {
             scale: 1.0,
@@ -465,7 +467,8 @@ mod tests {
             generation: 1,
             size: [4, 4],
             bearing: [0, 0],
-            coverage: &coverage,
+            format: SlotFormat::Coverage,
+            pixels: &coverage,
         }];
         let glyphs = Glyphs {
             scale: 1.0,
@@ -501,7 +504,8 @@ mod tests {
             generation: 1,
             size: [4, 4],
             bearing: [0, 0],
-            coverage: &coverage,
+            format: SlotFormat::Coverage,
+            pixels: &coverage,
         }];
         let glyphs = Glyphs {
             scale: 1.0,
@@ -533,7 +537,8 @@ mod tests {
             generation: 1,
             size: [3, 1],
             bearing: [0, 0],
-            coverage: &coverage,
+            format: SlotFormat::Coverage,
+            pixels: &coverage,
         }];
         let glyphs = Glyphs {
             scale: 1.0,

@@ -21,7 +21,9 @@
 //!   ([`EncodeStats`]).
 //! - **Glyphs** draw coverage rasters from one heap the device's windows
 //!   share, each window naming them through its own slot table, assigned
-//!   in its deltas ([`GlyphStats`], [`AtlasStats`]). The device's raster
+//!   in its deltas ([`GlyphStats`], [`AtlasStats`]). The heap holds RGBA
+//!   rasters too, under an RGBA budget that orders evictions; the glyph
+//!   kind draws nothing for them yet. The device's raster
 //!   worker ([`RasterWorker`], on a thread its caller spawns) rasters the
 //!   keys a window's first use or prewarm queues, through a
 //!   [`RasterSource`] its caller builds over the fonts.

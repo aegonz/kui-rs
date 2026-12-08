@@ -76,7 +76,7 @@ impl RasterSource for TextSource {
                 ) else {
                     return Raster::TooLarge;
                 };
-                out.coverage.extend_from_slice(self.image.pixels());
+                out.pixels.extend_from_slice(self.image.pixels());
                 Raster::Coverage {
                     size: [w, h],
                     bearing: [x, y],
@@ -228,10 +228,10 @@ mod tests {
             }
         );
         assert!(y < 0 && h > 0, "a descender's top is above the baseline");
-        assert_eq!(out.coverage, image.pixels());
-        out.coverage.clear();
+        assert_eq!(out.pixels, image.pixels());
+        out.pixels.clear();
         assert_eq!(source.rasterize(bits(space), &mut out), Raster::Empty);
-        assert!(out.coverage.is_empty());
+        assert!(out.pixels.is_empty());
         assert_eq!(
             source.rasterize(GlyphKeyBits::from_words([0; 4]), &mut out),
             Raster::UnknownFace

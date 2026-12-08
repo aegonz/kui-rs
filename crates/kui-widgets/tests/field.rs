@@ -608,7 +608,8 @@ impl OracleMirror {
                 generation: s.generation,
                 size: s.size,
                 bearing: s.bearing,
-                coverage: &s.coverage,
+                format: kui_records::SlotFormat::Coverage,
+                pixels: &s.coverage,
             })
             .collect();
         kui_oracle::render_with_glyphs(

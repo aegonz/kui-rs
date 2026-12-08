@@ -1,16 +1,26 @@
-//! The glyph atlas: the device's one heap of coverage rasters, which every
+//! The glyph atlas: the device's one heap of glyph rasters, which every
 //! window draws from, the map from a glyph's key to its raster, each
 //! window's slot table into it ([`SlotTable`]), and the queues the raster
 //! worker serves (`crate::raster_worker`).
 //!
 //! - **The heap** is one storage buffer of `u32` words at
 //!   `bindings::GLYPH_HEAP`, made whole with the device (4 MB by default,
-//!   [`DEFAULT_HEAP_BYTES`]). A glyph's coverage is one block of w × h
-//!   bytes, rows top to bottom, four to a word, low byte first; blocks are
-//!   16-byte aligned, so no two glyphs share a word (`heap`). On the mapped
-//!   route the heap is a persistently mapped buffer written in place, at
-//!   most 64 KB a time under its guard; on the degraded route it is written
-//!   with `queue.write_buffer`.
+//!   [`DEFAULT_HEAP_BYTES`]). A glyph's raster is one block of w × h
+//!   texels, rows top to bottom, in its [`SlotFormat`]: coverage is one
+//!   byte a texel, four to a word, low byte first; RGBA is one word a
+//!   texel. Blocks are 16-byte aligned, so no two glyphs share a word
+//!   (`heap`). On the mapped route the heap is a persistently mapped buffer
+//!   written in place, at most 64 KB a time under its guard; on the
+//!   degraded route it is written with `queue.write_buffer`.
+//! - **Room** is taken from free heap space first, whatever the format.
+//!   With none, a CLOCK sweep evicts resident entries no window shows.
+//!   The RGBA budget ([`crate::DeviceOptions::rgba_budget_bytes`], a
+//!   quarter of the heap by default) orders that sweep and never refuses a
+//!   raster: while the RGBA blocks, the new raster's included, hold more
+//!   than the budget, the sweep evicts RGBA entries first, so colour
+//!   glyphs churning evict colour glyphs before cached text. A raster of
+//!   either format is unplaced for room only when everything resident is
+//!   shown, waited for or in flight ([`GlyphUnplaced::AtlasFull`]).
 //! - **The key map**: one mutex over the map from a glyph's key
 //!   ([`GlyphKeyBits`]) to its entry: its state (queued for the raster
 //!   worker, being written, resident, or never placed), where its raster
@@ -52,9 +62,10 @@
 //!   lock.
 //!
 //! A raster that cannot be placed (the heap is full, it is larger than the
-//! heap, it is a colour glyph, its face is unknown) is counted once and
-//! its entry says so: every slot assigned to it draws nothing, with no
-//! retry.
+//! heap, the raster source refused it as a colour glyph, its face is
+//! unknown) is counted once and its entry says so: every slot assigned to
+//! it draws nothing, with no retry. An RGBA raster is placed and shown as
+//! RGBA; the glyph kind draws nothing for it yet.
 
 mod heap;
 mod slots;
@@ -65,7 +76,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use kui_records::{GLYPH_SLOTS, GlyphKeyBits};
+use kui_records::{GLYPH_SLOTS, GlyphKeyBits, SlotFormat};
 
 use crate::device::{DeviceShared, LockWaits, SubmissionEpochs, lock_counted};
 use crate::upload::UploadRoute;
@@ -127,7 +138,17 @@ fn reserved_entries(bytes: u64) -> usize {
         .clamp(ROOM, 65_536)
 }
 
-/// A glyph's coverage raster, as a rasterizer gives it.
+/// The RGBA budget when [`crate::DeviceOptions`] names none: this share of
+/// the heap (a quarter: 1 MiB of the default heap, about 330 colour glyphs
+/// of 13 pt at 2x).
+const DEFAULT_RGBA_SHARE: u64 = 4;
+
+/// The RGBA budget of a heap of `heap_bytes` when none is named.
+pub(crate) const fn default_rgba_budget(heap_bytes: u64) -> u64 {
+    heap_bytes / DEFAULT_RGBA_SHARE
+}
+
+/// A glyph's raster, as a rasterizer gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlyphRaster<'a> {
     /// w and h, device pixels.
@@ -135,8 +156,26 @@ pub struct GlyphRaster<'a> {
     /// The offset from the glyph's whole device pixel to the raster's
     /// top-left, x and y, y down, device pixels.
     pub bearing: [i16; 2],
-    /// w × h coverage bytes, rows top to bottom.
-    pub coverage: &'a [u8],
+    /// What its texels are: one byte of coverage, or four of RGBA.
+    pub format: SlotFormat,
+    /// w × h texels, rows top to bottom, at the format's
+    /// [`SlotFormat::bytes_per_texel`].
+    pub pixels: &'a [u8],
+}
+
+/// The bytes a w × h raster of `format` takes: in `u64`, so no size
+/// overflows it.
+fn raster_bytes(size: [u16; 2], format: SlotFormat) -> u64 {
+    u64::from(size[0]) * u64::from(size[1]) * u64::from(format.bytes_per_texel())
+}
+
+/// The heap bytes `entry`'s block takes: its raster's bytes rounded up to
+/// whole units (a placed raster's bytes fit a `u32`), 0 for none.
+fn block_of(entry: &Entry) -> u32 {
+    u32::try_from(raster_bytes(entry.size, entry.format))
+        .ok()
+        .and_then(HeapAlloc::block_bytes)
+        .unwrap_or(0)
 }
 
 /// Why a glyph's raster is not in the atlas.
@@ -146,7 +185,7 @@ pub enum GlyphUnplaced {
     AtlasFull,
     /// It is larger than the whole heap.
     TooLarge,
-    /// Its coverage is not w × h bytes.
+    /// Its texels are not w × h × the format's bytes per texel.
     Malformed,
     /// The heap could not be written: the device is lost.
     Lost,
@@ -163,7 +202,7 @@ impl std::fmt::Display for GlyphUnplaced {
         f.write_str(match self {
             Self::AtlasFull => "the glyph heap is full",
             Self::TooLarge => "the glyph is larger than the glyph heap",
-            Self::Malformed => "the coverage is not width x height bytes",
+            Self::Malformed => "the raster is not width x height texels of its format",
             Self::Lost => "the device is lost",
             Self::Color => "colour glyphs are not drawn yet",
             Self::UnknownFace => "the raster source knows no face for the glyph",
@@ -190,6 +229,13 @@ pub struct AtlasStats {
     pub heap_used: u64,
     /// The heap's size in bytes.
     pub heap_bytes: u64,
+    /// Gauge: of the resident entries, those holding an RGBA block.
+    pub color_resident: u32,
+    /// Gauge: heap bytes their blocks hold.
+    pub color_bytes: u64,
+    /// The RGBA budget in bytes: past it, evictions take RGBA blocks
+    /// first.
+    pub rgba_budget: u64,
     /// Entries a window's first use made: a slot assigned to a key with
     /// none.
     pub first_use: u64,
@@ -211,7 +257,7 @@ pub struct AtlasStats {
     pub raster_ns: u64,
     /// Rasters written into the heap.
     pub rasters: u64,
-    /// Their coverage bytes.
+    /// Their bytes (one a coverage texel, four an RGBA texel).
     pub raster_bytes: u64,
     /// Glyphs not placed because the heap was full.
     pub atlas_full: u64,
@@ -221,8 +267,8 @@ pub struct AtlasStats {
     pub malformed: u64,
     /// Rasters whose heap write failed (a lost device).
     pub lost: u64,
-    /// Glyphs not placed because they are colour glyphs (drawn as
-    /// nothing).
+    /// Glyphs not placed because the raster source refused them as colour
+    /// glyphs (drawn as nothing).
     pub color: u64,
     /// Glyphs not placed because the raster source knew no face for them.
     pub unknown_face: u64,
@@ -269,6 +315,9 @@ struct Entry {
     location: u32,
     size: [u16; 2],
     bearing: [i16; 2],
+    /// Its texels' format: what a slot table tells the shader, and how
+    /// many bytes its block holds.
+    format: SlotFormat,
     /// Window slots that show it or wait for it.
     refs: u32,
     /// The windows waiting for it, one bit each (`wait`).
@@ -340,6 +389,13 @@ impl BitSet {
     const fn word_count(&self) -> usize {
         self.words.len()
     }
+
+    /// Word `w`, 0 past the words it holds: for a set grown only as bits
+    /// are set.
+    #[inline]
+    fn word(&self, w: usize) -> u64 {
+        self.words.get(w).copied().unwrap_or(0)
+    }
 }
 
 /// An evicted heap block whose GPU memory may still be read by submissions
@@ -362,13 +418,14 @@ pub(crate) struct TrimReport {
 /// What a slot assigned to a key shows, found under the atlas lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    /// Entry `id`'s raster: at `location` in the heap, `size` and
-    /// `bearing` as [`GlyphRaster`]'s.
+    /// Entry `id`'s raster: at `location` in the heap, `size`, `bearing`
+    /// and `format` as [`GlyphRaster`]'s.
     Resident {
         id: u32,
         location: u32,
         size: [u16; 2],
         bearing: [i16; 2],
+        format: SlotFormat,
     },
     /// Entry `id`, not in the heap yet.
     Pending { id: u32 },
@@ -425,6 +482,13 @@ pub(crate) struct AtlasState {
     referenced_bits: BitSet,
     /// Dense bitset: bit `id` is set iff `entries[id].refs > 0`.
     pinned_bits: BitSet,
+    /// Dense bitset: bit `id` is set iff entry `id` is in `resident_bits`
+    /// and its block is RGBA. Grown only as a bit is set (by a writer), so
+    /// a frame's new entries touch it not at all: a word past its end
+    /// reads 0.
+    color_bits: BitSet,
+    /// The RGBA budget in bytes ([`AtlasStats::rgba_budget`]).
+    rgba_budget: u64,
     /// Dense bitset: bit `id` is set once any window's GPU slot table has
     /// referenced entry `id`, so freeing it respects `release_submission`.
     gpu_visible_bits: BitSet,
@@ -454,6 +518,8 @@ pub(crate) struct AtlasState {
     last_atlas_full_epoch: u64,
     /// Word cursor where the next CLOCK sweep resumes.
     clock_word: usize,
+    /// Word cursor where the next RGBA-first sweep resumes.
+    color_clock_word: usize,
     alloc: HeapAlloc,
     stats: AtlasStats,
     /// Entries a window waits on that came since the worker's last chunk,
@@ -485,8 +551,14 @@ pub(crate) struct AtlasState {
 
 impl AtlasState {
     /// An empty map with room for `reserved` entries and [`ROOM`] more,
-    /// over `alloc`: the room is free from the start.
-    fn new(alloc: HeapAlloc, reserved: usize, epochs: Arc<SubmissionEpochs>) -> Self {
+    /// over `alloc`, whose RGBA blocks past `rgba_budget` bytes are evicted
+    /// first: the room is free from the start.
+    fn new(
+        alloc: HeapAlloc,
+        reserved: usize,
+        epochs: Arc<SubmissionEpochs>,
+        rgba_budget: u64,
+    ) -> Self {
         let cap = reserved + ROOM;
         let mut map = HashMap::default();
         map.reserve(cap);
@@ -496,6 +568,8 @@ impl AtlasState {
             resident_bits: BitSet::with_bit_capacity(cap),
             referenced_bits: BitSet::with_bit_capacity(cap),
             pinned_bits: BitSet::with_bit_capacity(cap),
+            color_bits: BitSet::default(),
+            rgba_budget,
             gpu_visible_bits: BitSet::with_bit_capacity(cap),
             release_submission: Vec::with_capacity(cap),
             free_entries: Vec::new(),
@@ -508,8 +582,10 @@ impl AtlasState {
             space_epoch: 0,
             last_atlas_full_epoch: 0,
             clock_word: 0,
+            color_clock_word: 0,
             stats: AtlasStats {
                 heap_bytes: u64::from(alloc.capacity()),
+                rgba_budget,
                 ..AtlasStats::default()
             },
             alloc,
@@ -540,6 +616,7 @@ impl AtlasState {
                 location: entry.location,
                 size: entry.size,
                 bearing: entry.bearing,
+                format: entry.format,
             },
         }
     }
@@ -626,6 +703,7 @@ impl AtlasState {
             location: 0,
             size: [0, 0],
             bearing: [0, 0],
+            format: SlotFormat::Coverage,
             refs: 0,
             waiters: 0,
             turn: NO_TURN,
@@ -633,6 +711,7 @@ impl AtlasState {
         let id = if let Some(id) = self.free_entries.pop() {
             let idx = id as usize;
             debug_assert_eq!(self.entries[idx].state, State::Free);
+            debug_assert!(!self.color_bits.get(id), "an evicted entry left RGBA");
             self.entries[idx] = fresh;
             self.release_submission[idx] = 0;
             self.resident_bits.clear(id);
@@ -714,6 +793,7 @@ impl AtlasState {
     /// Entry `id` is resident: its waiters are told. `has_block` is true
     /// iff it owns a non-empty allocation in [`Self::alloc`].
     fn make_resident(&mut self, id: u32, has_block: bool) {
+        let len = self.entries.len();
         let entry = &mut self.entries[id as usize];
         if entry.state == State::Queued {
             self.stats.queued -= 1;
@@ -721,6 +801,12 @@ impl AtlasState {
         entry.state = State::Resident;
         if has_block {
             self.resident_bits.set(id);
+            if entry.format == SlotFormat::Rgba8 {
+                self.color_bits.ensure_len(len);
+                self.color_bits.set(id);
+                self.stats.color_resident += 1;
+                self.stats.color_bytes += u64::from(block_of(entry));
+            }
         }
         let waiters = std::mem::take(&mut entry.waiters);
         self.stats.resident += 1;
@@ -784,12 +870,16 @@ impl AtlasState {
         debug_assert_eq!(entry.waiters, 0);
         let key = entry.key;
         let location = entry.location;
-        let raw_bytes = u32::from(entry.size[0]) * u32::from(entry.size[1]);
-        debug_assert!(raw_bytes > 0);
-        let block_bytes = HeapAlloc::block_bytes(raw_bytes).unwrap_or(0);
+        debug_assert!(raster_bytes(entry.size, entry.format) > 0);
+        let block_bytes = block_of(&entry);
         let release_sub = self.release_submission[idx];
         let defer = self.gpu_visible_bits.get(id) && release_sub > self.completed_submission;
 
+        if self.color_bits.get(id) {
+            self.color_bits.clear(id);
+            self.stats.color_resident -= 1;
+            self.stats.color_bytes -= u64::from(block_bytes);
+        }
         self.resident_bits.clear(id);
         self.referenced_bits.clear(id);
         self.gpu_visible_bits.clear(id);
@@ -803,6 +893,7 @@ impl AtlasState {
         slot.location = 0;
         slot.size = [0, 0];
         slot.bearing = [0, 0];
+        slot.format = SlotFormat::Coverage;
         slot.turn = NO_TURN;
         if slot.queued_copies == 0 {
             slot.state = State::Free;
@@ -830,23 +921,59 @@ impl AtlasState {
     /// On-demand two-pass second-chance CLOCK eviction over dense bitsets
     /// (`resident & !referenced & !pinned` scanned with `trailing_zeros`):
     /// reclaims only until [`HeapAlloc::alloc`] succeeds for `bytes`.
+    /// `color` is the new raster's own RGBA block bytes (0 for coverage).
+    /// While the RGBA blocks and `color` hold more than the RGBA budget, a
+    /// sweep over RGBA entries alone goes first; once they are within it,
+    /// or that sweep found no room, a sweep over entries of either format.
     /// Never evicts pinned (`refs > 0`) entries or overwrites blocks whose
     /// GPU submission is still in flight.
-    fn evict_for(&mut self, bytes: u32) -> Option<u32> {
+    fn evict_for(&mut self, bytes: u32, color: u64) -> Option<u32> {
+        if self.over_budget(color)
+            && let Some(offset) = self.sweep(bytes, color, true)
+        {
+            return Some(offset);
+        }
+        self.sweep(bytes, color, false)
+    }
+
+    /// Whether the resident RGBA blocks and `color` more bytes of them hold
+    /// more than the RGBA budget.
+    #[inline]
+    const fn over_budget(&self, color: u64) -> bool {
+        self.stats.color_bytes + color > self.rgba_budget
+    }
+
+    /// One CLOCK sweep of [`Self::evict_for`]: over RGBA entries only while
+    /// they are over the budget (`color_only`, with its own cursor), or
+    /// over every entry.
+    fn sweep(&mut self, bytes: u32, color: u64, color_only: bool) -> Option<u32> {
         let words = self.resident_bits.word_count();
         if words == 0 {
             return None;
         }
-        let start = self.clock_word % words;
+        let cursor = if color_only {
+            self.color_clock_word
+        } else {
+            self.clock_word
+        };
+        let start = cursor % words;
         for pass in 0..2 {
             for step in 0..words {
                 let w = (start + step) % words;
-                let unpinned = self.resident_bits.words[w] & !self.pinned_bits.words[w];
+                let mask = if color_only {
+                    self.color_bits.word(w)
+                } else {
+                    u64::MAX
+                };
+                let unpinned = self.resident_bits.words[w] & !self.pinned_bits.words[w] & mask;
                 if unpinned == 0 {
                     continue;
                 }
                 let mut cold = unpinned & !self.referenced_bits.words[w];
                 while cold != 0 {
+                    if color_only && !self.over_budget(color) {
+                        return None;
+                    }
                     let bit = cold.trailing_zeros();
                     cold &= cold - 1;
                     let id = (w as u32) * 64 + bit;
@@ -855,13 +982,18 @@ impl AtlasState {
                     }
                     self.evict_entry(id);
                     if let Some(offset) = self.alloc.alloc(bytes) {
-                        self.clock_word = if cold == 0 { (w + 1) % words } else { w };
+                        let next = if cold == 0 { (w + 1) % words } else { w };
+                        if color_only {
+                            self.color_clock_word = next;
+                        } else {
+                            self.clock_word = next;
+                        }
                         return Some(offset);
                     }
                 }
                 if pass == 0 {
                     let remaining_unpinned =
-                        self.resident_bits.words[w] & !self.pinned_bits.words[w];
+                        self.resident_bits.words[w] & !self.pinned_bits.words[w] & mask;
                     self.referenced_bits.words[w] &= !remaining_unpinned;
                 }
             }
@@ -1092,31 +1224,37 @@ impl AtlasState {
             },
             None => None,
         };
-        let bytes = u32::from(raster.size[0]) * u32::from(raster.size[1]);
-        let placed = if lost {
-            Err(GlyphUnplaced::Lost)
-        } else if bytes == 0 {
-            Ok(None)
-        } else if !self.alloc.could_hold(bytes) {
-            Err(GlyphUnplaced::TooLarge)
-        } else {
-            let allocated = self.alloc.alloc(bytes).or_else(|| {
-                if self.drain_deferred() > 0
-                    && let Some(off) = self.alloc.alloc(bytes)
-                {
-                    return Some(off);
+        // Past `u32` it is larger than any heap.
+        let bytes = u32::try_from(raster_bytes(raster.size, raster.format)).ok();
+        let placed = match bytes {
+            _ if lost => Err(GlyphUnplaced::Lost),
+            Some(0) => Ok(None),
+            Some(bytes) if self.alloc.could_hold(bytes) => {
+                // The block an RGBA raster adds to the RGBA bytes.
+                let color = match raster.format {
+                    SlotFormat::Coverage => 0,
+                    SlotFormat::Rgba8 => HeapAlloc::block_bytes(bytes).map_or(0, u64::from),
+                };
+                let allocated = self.alloc.alloc(bytes).or_else(|| {
+                    if self.drain_deferred() > 0
+                        && let Some(off) = self.alloc.alloc(bytes)
+                    {
+                        return Some(off);
+                    }
+                    self.evict_for(bytes, color)
+                });
+                if allocated.is_none() && allow_poll && self.has_in_flight_blocks() {
+                    return BeginAttempt::NeedsPoll;
                 }
-                self.evict_for(bytes)
-            });
-            if allocated.is_none() && allow_poll && self.has_in_flight_blocks() {
-                return BeginAttempt::NeedsPoll;
+                allocated.map(Some).ok_or(GlyphUnplaced::AtlasFull)
             }
-            allocated.map(Some).ok_or(GlyphUnplaced::AtlasFull)
+            _ => Err(GlyphUnplaced::TooLarge),
         };
         let id = existing_id.unwrap_or_else(|| self.add(key));
         let entry = &mut self.entries[id as usize];
         entry.size = raster.size;
         entry.bearing = raster.bearing;
+        entry.format = raster.format;
         let result = match placed {
             Ok(None) => {
                 self.make_resident(id, false);
@@ -1437,11 +1575,14 @@ impl std::fmt::Debug for GlyphAtlas {
 
 impl GlyphAtlas {
     /// A heap of `bytes` (rounded down to 16-byte units, within the
-    /// device's storage-binding limit, at least one unit) on `route`.
+    /// device's storage-binding limit, at least one unit) on `route`, with
+    /// `rgba_budget` bytes of RGBA blocks before evictions take them first
+    /// (a quarter of the heap when `None`).
     pub(crate) fn new(
         device: &wgpu::Device,
         route: UploadRoute,
         bytes: u64,
+        rgba_budget: Option<u64>,
         epochs: Arc<SubmissionEpochs>,
     ) -> Self {
         let limits = device.limits();
@@ -1473,6 +1614,7 @@ impl GlyphAtlas {
             HeapAlloc::new(bytes as u32),
             reserved_entries(bytes),
             epochs,
+            rgba_budget.unwrap_or(default_rgba_budget(bytes)),
         );
         let work = Condvar::new();
         // std's condvar on macOS boxes its pthread condvar on first use: a
@@ -1530,8 +1672,8 @@ impl GlyphAtlas {
         raster: &GlyphRaster<'_>,
     ) -> Result<(), GlyphUnplaced> {
         let mut waits = LockWaits::default();
-        let bytes = usize::from(raster.size[0]) * usize::from(raster.size[1]);
-        if raster.coverage.len() != bytes {
+        let bytes = raster_bytes(raster.size, raster.format);
+        if raster.pixels.len() as u64 != bytes {
             let mut state = self.lock(&mut waits);
             if state.map.contains_key(&MapKey(key)) {
                 state.fail(key, GlyphUnplaced::Malformed);
@@ -1563,12 +1705,7 @@ impl GlyphAtlas {
         };
         let written = !shared.is_lost() && {
             let (writer, scratch) = &mut *writer;
-            writer.write(
-                shared.queue(),
-                u64::from(location),
-                raster.coverage,
-                scratch,
-            )
+            writer.write(shared.queue(), u64::from(location), raster.pixels, scratch)
         };
         // Every byte of the raster is stored before the entry says it is
         // resident: a frame thread that finds it so (under the lock, taken
@@ -1577,7 +1714,7 @@ impl GlyphAtlas {
         // `mfence`, which drains the write-combining buffers the mapped
         // heap's stores wait in; the lock's release orders it for the CPU.
         fence(Ordering::SeqCst);
-        self.lock(&mut waits).finish(id, bytes as u64, written)
+        self.lock(&mut waits).finish(id, bytes, written)
     }
 
     /// `key`'s raster will never be placed, for `reason`: a queued entry is
@@ -1728,10 +1865,16 @@ mod tests {
     }
 
     pub(super) fn state(bytes: u32) -> AtlasState {
+        budgeted(bytes, default_rgba_budget(u64::from(bytes)))
+    }
+
+    /// A state over a heap of `bytes` with an RGBA budget of `budget`.
+    fn budgeted(bytes: u32, budget: u64) -> AtlasState {
         AtlasState::new(
             HeapAlloc::new(bytes),
             0,
             Arc::new(SubmissionEpochs::default()),
+            budget,
         )
     }
 
@@ -1755,7 +1898,16 @@ mod tests {
         GlyphRaster {
             size,
             bearing: [1, -9],
-            coverage: &[],
+            format: SlotFormat::Coverage,
+            pixels: &[],
+        }
+    }
+
+    /// An RGBA raster of `size` (its texels unread by `begin`).
+    fn rgba(size: [u16; 2]) -> GlyphRaster<'static> {
+        GlyphRaster {
+            format: SlotFormat::Rgba8,
+            ..raster(size)
         }
     }
 
@@ -1799,6 +1951,7 @@ mod tests {
                 location: 0,
                 size: [4, 4],
                 bearing: [1, -9],
+                format: SlotFormat::Coverage,
             })
         );
         let counted = state.stats;
@@ -2555,6 +2708,203 @@ mod tests {
         state.alloc.check_invariants();
     }
 
+    /// Place `raster` for `k` synchronously in `state`: its id and block.
+    fn place_raster(
+        state: &mut AtlasState,
+        k: GlyphKeyBits,
+        raster: &GlyphRaster<'_>,
+    ) -> (u32, u32) {
+        let (id, location) = state.begin(k, raster, false).expect("room").expect("block");
+        let bytes = raster_bytes(raster.size, raster.format);
+        state.finish(id, bytes, true).expect("finish");
+        (id, location)
+    }
+
+    /// Whether `k` is resident.
+    fn resident(state: &AtlasState, k: GlyphKeyBits) -> bool {
+        matches!(look(state, k), Some(Lookup::Resident { .. }))
+    }
+
+    #[test]
+    fn an_rgba_raster_takes_four_bytes_a_texel_and_keeps_its_format() {
+        let mut state = budgeted(256, 1024);
+        let [plain, color] = [1, 2].map(|n| key([300, n, 0, 0]));
+        let (_, at) = place_raster(&mut state, plain, &raster([4, 4]));
+        assert_eq!((at, state.stats.heap_used), (0, 16), "a byte a texel");
+        let (id, at) = place_raster(&mut state, color, &rgba([4, 4]));
+        assert_eq!((at, state.stats.heap_used), (16, 80), "a word a texel");
+        assert_eq!(
+            look(&state, color),
+            Some(Lookup::Resident {
+                id,
+                location: 16,
+                size: [4, 4],
+                bearing: [1, -9],
+                format: SlotFormat::Rgba8,
+            })
+        );
+        let counted = state.stats;
+        assert_eq!(
+            (
+                counted.color_resident,
+                counted.color_bytes,
+                counted.raster_bytes,
+                counted.rgba_budget
+            ),
+            (1, 64, 80, 1024)
+        );
+        // A heap of 48 bytes holds 4 × 4 coverage texels, not RGBA ones;
+        // an RGBA raster past `u32` bytes is too large, not wrapped.
+        let mut small = budgeted(48, 48);
+        assert_eq!(
+            small.begin(key([300, 3, 0, 0]), &rgba([4, 4]), false),
+            Err(GlyphUnplaced::TooLarge)
+        );
+        assert_eq!(
+            small.begin(key([300, 4, 0, 0]), &rgba([u16::MAX, u16::MAX]), false),
+            Err(GlyphUnplaced::TooLarge)
+        );
+        assert!(
+            small
+                .begin(key([300, 5, 0, 0]), &raster([4, 4]), false)
+                .expect("room")
+                .is_some()
+        );
+        // An empty RGBA raster takes no block and counts as no RGBA bytes.
+        let empty = key([300, 6, 0, 0]);
+        assert_eq!(state.begin(empty, &rgba([0, 3]), false), Ok(None));
+        assert!(resident(&state, empty));
+        assert_eq!((state.stats.color_resident, state.stats.heap_used), (1, 80));
+        // Evicted, its gauges give its block back.
+        let report = state.trim(true);
+        assert_eq!((report.evicted, report.freed_bytes), (2, 80));
+        let counted = state.stats;
+        assert_eq!((counted.color_resident, counted.color_bytes), (0, 0));
+        assert!(!state.color_bits.get(id));
+        state.alloc.check_invariants();
+    }
+
+    /// Four 64-byte blocks in a 256-byte heap with an RGBA budget of
+    /// `budget`: coverage, RGBA, RGBA, coverage (ids 0 to 3, in heap
+    /// order), none shown or referenced.
+    fn mixed(budget: u64) -> (AtlasState, [GlyphKeyBits; 4]) {
+        let mut state = budgeted(256, budget);
+        let keys = [1, 2, 3, 4].map(|n| key([301, n, 0, 0]));
+        for (n, &k) in keys.iter().enumerate() {
+            let raster = if n == 1 || n == 2 {
+                rgba([4, 4])
+            } else {
+                raster([8, 8])
+            };
+            let (id, at) = place_raster(&mut state, k, &raster);
+            assert_eq!((id, at), (n as u32, 64 * n as u32));
+        }
+        assert_eq!(state.stats.color_bytes, 128);
+        (state, keys)
+    }
+
+    #[test]
+    fn past_the_rgba_budget_a_sweep_evicts_rgba_entries_before_coverage() {
+        let (mut state, [plain, first, second, _]) = mixed(64);
+        // 128 RGBA bytes against a budget of 64: an RGBA entry goes,
+        // though CLOCK reaches the coverage entry first.
+        let new = key([301, 9, 0, 0]);
+        place_raster(&mut state, new, &raster([8, 8]));
+        assert!(resident(&state, plain), "coverage kept");
+        assert!(!resident(&state, first), "RGBA evicted");
+        assert_eq!(state.stats.color_bytes, 64);
+        // Within the budget, the sweep takes either format: CLOCK's next.
+        place_raster(&mut state, key([301, 10, 0, 0]), &raster([8, 8]));
+        assert!(!resident(&state, plain) && resident(&state, second));
+        // An RGBA raster that would take the RGBA bytes past the budget
+        // evicts an RGBA entry, though coverage is as cold.
+        let (mut state, [plain, first, _, last]) = mixed(128);
+        place_raster(&mut state, key([301, 11, 0, 0]), &rgba([4, 4]));
+        assert!(resident(&state, plain) && resident(&state, last));
+        assert!(!resident(&state, first));
+        assert_eq!(
+            (state.stats.color_resident, state.stats.color_bytes),
+            (2, 128)
+        );
+        state.alloc.check_invariants();
+    }
+
+    #[test]
+    fn within_the_rgba_budget_the_sweep_is_plain_clock() {
+        // The positive control of the test above: a budget of 128 holds
+        // both RGBA entries, so the coldest entry in CLOCK order goes.
+        let (mut state, [plain, first, ..]) = mixed(128);
+        place_raster(&mut state, key([301, 9, 0, 0]), &raster([8, 8]));
+        assert!(!resident(&state, plain) && resident(&state, first));
+        assert_eq!(state.stats.evicted, 1);
+    }
+
+    #[test]
+    fn the_rgba_first_sweep_stops_once_within_the_budget() {
+        // 128 RGBA bytes against 100: a 128-byte raster evicts the first
+        // RGBA entry (64 bytes left, within the budget), then CLOCK's next
+        // cold entry, the coverage block beside it, not the other RGBA one.
+        let (mut state, [plain, first, second, last]) = mixed(100);
+        let (_, at) = place_raster(&mut state, key([301, 9, 0, 0]), &raster([8, 16]));
+        assert_eq!(at, 0, "the two freed blocks, merged");
+        assert!(!resident(&state, plain) && !resident(&state, first));
+        assert!(resident(&state, second) && resident(&state, last));
+        assert_eq!(state.stats.evicted, 2);
+        state.alloc.check_invariants();
+    }
+
+    #[test]
+    fn no_sweep_evicts_a_pinned_entry_and_rgba_first_falls_back_to_coverage() {
+        let (mut state, [plain, first, second, last]) = mixed(0);
+        let pinned = state.map[&MapKey(first)];
+        state.retain(pinned);
+        // Over a budget of 0, the RGBA-first sweep passes the pinned entry.
+        let a = place_raster(&mut state, key([301, 9, 0, 0]), &raster([8, 8])).0;
+        state.retain(a);
+        assert!(resident(&state, first) && !resident(&state, second));
+        // Every RGBA entry left is pinned: the sweep over either format.
+        let b = place_raster(&mut state, key([301, 10, 0, 0]), &raster([8, 8])).0;
+        state.retain(b);
+        assert!(resident(&state, first) && !resident(&state, plain));
+        let c = place_raster(&mut state, key([301, 11, 0, 0]), &rgba([4, 4])).0;
+        state.retain(c);
+        assert!(!resident(&state, last));
+        // All pinned: refused for room, and nothing pinned evicted.
+        assert_eq!(
+            state.begin(key([301, 12, 0, 0]), &rgba([4, 4]), false),
+            Err(GlyphUnplaced::AtlasFull)
+        );
+        assert!(resident(&state, first));
+        assert_eq!((state.stats.evicted, state.stats.atlas_full), (3, 1));
+        state.alloc.check_invariants();
+    }
+
+    #[test]
+    fn the_rgba_budget_never_refuses_a_raster() {
+        // Pinned RGBA rasters past the budget all take free heap space.
+        let mut state = budgeted(256, 16);
+        for n in 0..4 {
+            let (id, _) = place_raster(&mut state, key([302, n, 0, 0]), &rgba([4, 4]));
+            state.retain(id);
+        }
+        assert_eq!(
+            (state.stats.color_resident, state.stats.color_bytes),
+            (4, 256)
+        );
+        assert_eq!((state.stats.evicted, state.stats.atlas_full), (0, 0));
+        // With only an unpinned coverage entry to give, an RGBA raster
+        // past the budget takes its room.
+        let mut state = budgeted(128, 0);
+        let plain = key([302, 8, 0, 0]);
+        place_raster(&mut state, plain, &raster([8, 8]));
+        let held = place_raster(&mut state, key([302, 9, 0, 0]), &rgba([4, 4])).0;
+        state.retain(held);
+        let (_, at) = place_raster(&mut state, key([302, 10, 0, 0]), &rgba([4, 4]));
+        assert_eq!(at, 0);
+        assert!(!resident(&state, plain));
+        assert_eq!(state.stats.atlas_full, 0);
+    }
+
     #[test]
     fn deferred_frees_hold_in_flight_blocks_until_submission_retires() {
         let mut state = state(64);
@@ -2786,7 +3136,7 @@ mod tests {
             state.clock_word = 0;
             let victim_key = key([240, N + r, 0, 0]);
             let start = std::time::Instant::now();
-            let off = state.evict_for(32).expect("tail entry evicted");
+            let off = state.evict_for(32, 0).expect("tail entry evicted");
             let ns = start.elapsed().as_nanos();
             best_ns = best_ns.min(ns);
             total_ns += ns;
