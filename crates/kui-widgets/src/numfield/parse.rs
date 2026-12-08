@@ -605,7 +605,7 @@ fn fit_scale(value: Fixed, scale: u8) -> Fixed {
     while fitted.scale > scale && fitted.raw % 10 == 0 {
         fitted = Fixed::new(fitted.raw / 10, fitted.scale - 1);
     }
-    fitted
+    if fitted.scale == scale { fitted } else { value }
 }
 
 /// Build a sizing template from a [`Fixed`] endpoint by replacing digits with
@@ -777,11 +777,17 @@ mod tests {
             step_value(Fixed::new(99, 0), 5, None, clamp),
             Fixed::new(100, 0)
         );
-        // Not exact at the step's decimals: the bound keeps its own.
+        // Not exact at the step's decimals: the bound keeps its own, all of
+        // them (100.50 stays 100.50, not 100.5).
         let clamp = Some((Fixed::new(0, 0), Fixed::new(1005, 1)));
         assert_eq!(
             step_value(Fixed::new(100, 0), 1, None, clamp),
             Fixed::new(1005, 1)
+        );
+        let clamp = Some((Fixed::new(0, 0), Fixed::new(10050, 2)));
+        assert_eq!(
+            step_value(Fixed::new(100, 0), 1, None, clamp),
+            Fixed::new(10050, 2)
         );
         // A grid step reaching a wall written with fewer decimals takes the
         // grid's (5 on a 0.05 grid is 5.00).
@@ -797,12 +803,14 @@ mod tests {
         let grid = Steps::uniform(Fixed::new(5, 2));
         // Off-grid walls: 0.03 and 4.97 on a 0.05 grid.
         let clamp = Some((Fixed::new(3, 2), Fixed::new(497, 2)));
-        // Up at the off-grid maximum stays (it used to snap down to 4.95).
+        // Up at the off-grid maximum stays there; it does not snap down to
+        // 4.95.
         assert_eq!(
             step_value(Fixed::new(497, 2), 1, Some(grid), clamp),
             Fixed::new(497, 2)
         );
-        // Down at the off-grid minimum stays (it used to snap up to 0.05).
+        // Down at the off-grid minimum stays there; it does not snap up to
+        // 0.05.
         assert_eq!(
             step_value(Fixed::new(3, 2), -1, Some(grid), clamp),
             Fixed::new(3, 2)

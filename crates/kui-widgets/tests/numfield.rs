@@ -1362,7 +1362,8 @@ fn numfield_press_at_each_clamp_wall_commits_nothing() {
 
 /// A step from a draft that does not parse starts from the app's latest
 /// value (`live`), not from the older committed one; at a wall it commits
-/// nothing, since no draft turned into a value.
+/// nothing, since no draft turned into a value (nor does a draft Enter
+/// would refuse).
 #[test]
 fn numfield_step_from_an_unparsable_draft_starts_at_the_app_value() {
     let mut rig = TicketRig::new(
@@ -1404,6 +1405,25 @@ fn numfield_step_from_an_unparsable_draft_starts_at_the_app_value() {
     assert_eq!(rig.text(), "5.00");
     assert!(!rig.dirty());
     assert_eq!(rig.committed(), vec![fx(360, 2)], "no commit at the wall");
+
+    // Nor from a number Enter would refuse (999 is over the 5.00 cap): the
+    // step lands on the app's value and throws the draft away.
+    let inputs = [
+        cmd(Command::SelectAll),
+        key_char(&mut rig.pending, "9"),
+        key_char(&mut rig.pending, "9"),
+        key_char(&mut rig.pending, "9"),
+    ];
+    keys(&mut rig, &mut t, &inputs);
+    assert!(rig.error().is_some(), "Enter would refuse 999");
+    keys(&mut rig, &mut t, &[up]);
+    assert_eq!(rig.text(), "5.00");
+    assert!(!rig.dirty());
+    assert_eq!(
+        rig.committed(),
+        vec![fx(360, 2)],
+        "no commit for a refused draft"
+    );
 }
 
 #[test]
@@ -1638,10 +1658,11 @@ fn numfield_entry_mode_steps_edit_the_draft_until_enter() {
     let escape = key_named(NamedKey::Escape, Modifiers::NONE, false);
     let mut t = Instant::now();
 
-    // Up, Up: the draft reads 12; nothing commits yet.
+    // Up, Up: the draft reads 12, all selected; nothing commits yet.
     rig.phases.lease().focus(Some(rig.field));
     keys(&mut rig, &mut t, &[up, up]);
     assert_eq!(rig.text(), "12");
+    assert_eq!(rig.selection(), NumSelection::all(2));
     assert!(rig.dirty());
     assert_eq!(rig.val(), fx(10, 0));
     assert!(
@@ -1655,10 +1676,14 @@ fn numfield_entry_mode_steps_edit_the_draft_until_enter() {
     assert!(!rig.dirty());
     assert_eq!(rig.phases.focused(), None);
 
-    // Up, Up, Escape: back to 12, no commit.
+    // Up, Up, a digit (it replaces the stepped draft), Escape: back to 12,
+    // no commit.
     rig.phases.lease().focus(Some(rig.field));
     keys(&mut rig, &mut t, &[up, up]);
     assert_eq!(rig.text(), "14");
+    let seven = key_char(&mut rig.pending, "7");
+    keys(&mut rig, &mut t, &[seven]);
+    assert_eq!(rig.text(), "7", "a digit replaces the stepped draft");
     keys(&mut rig, &mut t, &[escape]);
     assert_eq!(rig.text(), "12");
     assert!(!rig.dirty());
@@ -1679,6 +1704,7 @@ fn numfield_entry_mode_steps_edit_the_draft_until_enter() {
     rig.phases.lease().focus(Some(rig.field));
     keys(&mut rig, &mut t, &[up, down]);
     assert_eq!(rig.text(), "12");
+    assert_eq!(rig.selection(), NumSelection::all(2));
     assert!(!rig.dirty());
     keys(&mut rig, &mut t, &[escape]);
     assert_eq!(rig.committed(), vec![fx(12, 0)]);
@@ -1705,6 +1731,92 @@ fn numfield_entry_mode_steps_edit_the_draft_until_enter() {
     assert_eq!(rig.committed(), vec![fx(12, 0), fx(13, 0)]);
     assert_eq!(rig.val(), fx(13, 0));
     assert_eq!(rig.phases.focused(), None);
+}
+
+/// In entry mode a held `+` repeats into the draft: a move over the key at
+/// the hold delay, then (a second press) the long press. Nothing commits,
+/// and Escape after the release reverts all of it.
+#[test]
+fn numfield_entry_mode_stepper_hold_edits_the_draft() {
+    let mut rig = TicketRig::new(
+        fx(13, 0),
+        Some(Steps::uniform(fx(1, 0))),
+        Some((fx(1, 0), fx(999, 0))),
+        true,
+        true,
+        Some(180.0),
+    );
+    let b = bounds_of(&rig.phases, rig.field);
+    let plus_pt = Point::new(b[2] - 14.0, 0.5 * (b[1] + b[3]));
+    let escape = key_named(NamedKey::Escape, Modifiers::NONE, false);
+    let mut t = Instant::now();
+    dispatch_at(
+        &mut rig.phases,
+        &mut rig.pending,
+        &mut rig.delta,
+        &[down_at(plus_pt, Modifiers::NONE, t)],
+        t,
+    );
+    assert_eq!(rig.text(), "14");
+    let at = t + STEPPER_HOLD_DELAY;
+    dispatch_at(
+        &mut rig.phases,
+        &mut rig.pending,
+        &mut rig.delta,
+        &[move_at(plus_pt, at)],
+        at,
+    );
+    assert_eq!(rig.text(), "15", "a move past the hold delay repeats");
+    let at = at + Duration::from_millis(10);
+    dispatch_at(
+        &mut rig.phases,
+        &mut rig.pending,
+        &mut rig.delta,
+        &[up_at(plus_pt, at)],
+        at,
+    );
+    t = at + Duration::from_millis(600);
+    dispatch_at(
+        &mut rig.phases,
+        &mut rig.pending,
+        &mut rig.delta,
+        &[down_at(plus_pt, Modifiers::NONE, t)],
+        t,
+    );
+    assert_eq!(rig.text(), "16");
+    let deadline = rig
+        .phases
+        .next_deadline()
+        .expect("the stepper hold arms the long press");
+    rig.phases.dispatch(&mut rig.pending, deadline);
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+    assert_eq!(rig.text(), "17", "the long press repeats");
+    let at = deadline + Duration::from_millis(10);
+    dispatch_at(
+        &mut rig.phases,
+        &mut rig.pending,
+        &mut rig.delta,
+        &[up_at(plus_pt, at)],
+        at,
+    );
+    assert!(rig.dirty());
+    assert!(rig.committed().is_empty(), "a hold commits nothing");
+    t = at;
+    keys(&mut rig, &mut t, &[escape]);
+    assert_eq!(rig.text(), "13");
+    assert!(!rig.dirty());
+    assert!(rig.committed().is_empty());
+}
+
+/// Bounds are run-time data: `min > max` keeps the stricter cap,
+/// `(max, max)`, and stops nothing.
+#[test]
+fn numfield_clamp_with_min_over_max_keeps_the_max() {
+    let rig = TicketRig::new(fx(4, 0), None, None, false, false, None);
+    let field = NumField::of(TicketState::limit(rig.st), rig.style).clamp(fx(5, 0), fx(3, 0));
+    assert_eq!(field.clamp, Some((fx(3, 0), fx(3, 0))));
+    let field = NumField::of(TicketState::limit(rig.st), rig.style).clamp(fx(3, 0), fx(5, 0));
+    assert_eq!(field.clamp, Some((fx(3, 0), fx(5, 0))));
 }
 
 /// A clean app write keeps an entry field's select-all, so typing still
@@ -1865,6 +1977,7 @@ fn numfield_caret_follows_the_painted_digits_at_scale_one() {
     // caret stop is `k`.
     let at = |k: usize| Point::new(b[0] + xs[k] + 0.25 * pitch, mid_y);
 
+    let mut carets = vec![xs[0]];
     for (k, &x) in xs.iter().enumerate().skip(1) {
         click(&mut rig, &mut t, at(k), Modifiers::NONE);
         assert_eq!(
@@ -1883,6 +1996,19 @@ fn numfield_caret_follows_the_painted_digits_at_scale_one() {
             (caret[0][0] - x).abs() <= 1.0,
             "the caret before glyph {k} sits at its left edge: caret {:?}, glyph x {x}",
             caret[0],
+        );
+        carets.push(caret[0][0]);
+    }
+    // Whole-pixel pitch both ways: each caret step equals the painted
+    // digits' step exactly, so no drift builds up along the number.
+    let steps = carets.windows(2).zip(xs.windows(2)).enumerate().skip(1);
+    for (k, (caret, glyph)) in steps {
+        let (caret_step, glyph_step) = (caret[1] - caret[0], glyph[1] - glyph[0]);
+        assert!(
+            (caret_step - glyph_step).abs() <= 0.01,
+            "caret step {caret_step} vs glyph step {glyph_step} before glyph {}: \
+             carets {carets:?}, glyph xs {xs:?}",
+            k + 1
         );
     }
 
