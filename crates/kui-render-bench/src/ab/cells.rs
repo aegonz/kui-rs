@@ -44,6 +44,12 @@
 //!   pixels a frame, to a width far from the last and not seen before
 //!   (`_cut_jump_`: every frame cuts every note; 240 frames after 60;
 //!   advisory); then Build to Props.
+//! - `core/layout_text_tofu_resize_1k` and
+//!   `core/layout_text_tofu_basic_resize_1k` (F-741): the resize, over
+//!   IBM Plex Sans and the curated host fonts, each note holding U+27F3
+//!   (only Apple Symbols has it) and U+0378 (no face has it), its notes
+//!   shaped with Advanced or Basic shaping, so each note's shape walks the
+//!   fallback faces at each new width (240 frames after 60; advisory).
 //! - `core/layout_text_decorated_1k`: the tick window with its hundred
 //!   prices struck through and a hundred names underlined (with
 //!   descenders, so the underline is cut), those 200 labels drawing their
@@ -214,10 +220,28 @@ const TEXT_CUT: &str = "core/layout_text_resize_cut_1k";
 const TEXT_CUT_JUMP: &str = "core/layout_text_resize_cut_jump_1k";
 /// A text window's constructor.
 type MakeText = fn(Arc<FontLibrary>) -> TextLoad;
-/// The cut resizes: name and window.
-const TEXT_CUTS: &[(&str, MakeText)] = &[
-    (TEXT_CUT, TextLoad::resize_cut),
-    (TEXT_CUT_JUMP, TextLoad::resize_cut_jump),
+/// A text window's library.
+type Fonts = fn() -> FontLibrary;
+/// The resizes built by a constructor: name, window and library. The cut
+/// resizes over IBM Plex Sans alone, then the resizes whose notes hold
+/// characters the fonts lack (F-741), over the curated host fonts too.
+const TEXT_MADE: &[(&str, MakeText, Fonts)] = &[
+    (TEXT_CUT, TextLoad::resize_cut, kui_text::testing::plex_sans),
+    (
+        TEXT_CUT_JUMP,
+        TextLoad::resize_cut_jump,
+        kui_text::testing::plex_sans,
+    ),
+    (
+        "core/layout_text_tofu_resize_1k",
+        TextLoad::tofu_resize,
+        kui_text::testing::plex_sans_over_host,
+    ),
+    (
+        "core/layout_text_tofu_basic_resize_1k",
+        TextLoad::tofu_basic_resize,
+        kui_text::testing::plex_sans_over_host,
+    ),
 ];
 /// The tick with its prices struck through and a hundred names
 /// underlined.
@@ -329,9 +353,11 @@ pub const NAMES: &[&str] = &[
     TEXT[0].0,
     TEXT[1].0,
     TEXT[2].0,
-    TEXT_CUTS[0].0,
-    TEXT_CUTS[1].0,
+    TEXT_MADE[0].0,
+    TEXT_MADE[1].0,
     TEXT_DECORATED,
+    TEXT_MADE[2].0,
+    TEXT_MADE[3].0,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -394,8 +420,8 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if let Some(&(_, step)) = TEXT.iter().find(|workload| workload.0 == name) {
         return text(name, advisory, step);
     }
-    if let Some(&(_, make)) = TEXT_CUTS.iter().find(|workload| workload.0 == name) {
-        return text_cut(name, advisory, make);
+    if let Some(&(_, make, fonts)) = TEXT_MADE.iter().find(|workload| workload.0 == name) {
+        return text_made(name, advisory, make, fonts);
     }
     if name == TEXT_DECORATED {
         let mut load = DecoratedTextLoad::new(Arc::new(kui_text::testing::plex_sans()));
@@ -564,11 +590,14 @@ fn text(name: &str, advisory: bool, step: TextStep) -> WorkloadRun {
     })
 }
 
-/// `core/layout_text_resize_cut_1k` and `core/layout_text_resize_cut_jump_1k`:
-/// the resize with each note on one line, from `make`, 240 frames after 60,
-/// since its frames cut notes.
-fn text_cut(name: &str, advisory: bool, make: MakeText) -> WorkloadRun {
-    let mut load = make(Arc::new(kui_text::testing::plex_sans()));
+/// A [`TEXT_MADE`] row: `core/layout_text_resize_cut_1k` and
+/// `core/layout_text_resize_cut_jump_1k` (the resize with each note on one
+/// line), `core/layout_text_tofu_resize_1k` and
+/// `core/layout_text_tofu_basic_resize_1k` (the resize with each note
+/// holding characters the fonts lack): `make`'s window over `fonts`, 240
+/// frames after 60, since its frames shape notes.
+fn text_made(name: &str, advisory: bool, make: MakeText, fonts: Fonts) -> WorkloadRun {
+    let mut load = make(Arc::new(fonts()));
     measure_for(name, advisory, 60, 240, |k| {
         black_box(load.frame(k));
     })
@@ -654,7 +683,7 @@ mod tests {
 
     use super::{
         CHAINS, FRESH, HITS, LAYOUT, LOOPS, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_CUT,
-        TEXT_CUT_JUMP, TEXT_CUTS, TEXT_DECORATED, WAKES,
+        TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, WAKES,
     };
 
     /// Every row of every workload table is listed in [`NAMES`] exactly
@@ -664,7 +693,7 @@ mod tests {
         let rows = (ROWS.iter().map(|row| row.0))
             .chain(LAYOUT.iter().map(|row| row.0))
             .chain(TEXT.iter().map(|row| row.0))
-            .chain(TEXT_CUTS.iter().map(|row| row.0))
+            .chain(TEXT_MADE.iter().map(|row| row.0))
             .chain([TEXT_DECORATED])
             .chain(HITS.iter().copied())
             .chain(RECONCILE.iter().copied())
@@ -686,7 +715,7 @@ mod tests {
     fn each_cut_resize_runs_its_own_window() {
         let fonts = Arc::new(kui_text::testing::plex_sans());
         let mut widths = Vec::new();
-        for &(name, make) in TEXT_CUTS {
+        for &(name, make, _) in &TEXT_MADE[..2] {
             assert!(NAMES.contains(&name), "{name} is listed");
             let mut load = make(Arc::clone(&fonts));
             load.frame(1);

@@ -265,6 +265,16 @@ pub const TOOL: Tool = Tool {
             "its ten ellipsis cuts a frame are most of it, and allocate; \
              perfcheck holds its allocations",
         ),
+        (
+            "core/layout_text_tofu_resize_1k",
+            "its ten shapes a frame walk the host's fallback faces, which differ \
+             by machine; perfcheck holds its allocations",
+        ),
+        (
+            "core/layout_text_tofu_basic_resize_1k",
+            "its ten shapes a frame walk the host's fallback faces, which differ \
+             by machine; perfcheck holds its allocations",
+        ),
     ],
     run,
 };
@@ -588,6 +598,8 @@ mod tests {
                 "core/layout_text_resize_cut_1k",
                 "core/layout_text_resize_cut_jump_1k",
                 "core/layout_text_decorated_1k",
+                "core/layout_text_tofu_resize_1k",
+                "core/layout_text_tofu_basic_resize_1k",
                 "core/pointer_1k",
                 "core/hit_100k",
                 "core/hit_100k_append",
@@ -675,6 +687,8 @@ mod tests {
             "core/layout_text_resize_1k",
             "core/layout_text_resize_cut_1k",
             "core/layout_text_resize_cut_jump_1k",
+            "core/layout_text_tofu_resize_1k",
+            "core/layout_text_tofu_basic_resize_1k",
         ];
         assert_eq!(
             TOOL.advisory

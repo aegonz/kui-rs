@@ -16,6 +16,14 @@
 //!   pixels a frame (`kui_core::ab::TextLoad::resize_cut_jump`), to a width
 //!   far from the last and not seen before, so every frame cuts every
 //!   note: what a cut allocates when it misses.
+//! - `core/layout_text_tofu_resize_1k` and
+//!   `core/layout_text_tofu_basic_resize_1k` (F-741), the timing check's
+//!   rows of those names (`kui_core::ab::TextLoad::tofu_resize` and
+//!   `tofu_basic_resize`): the resize over IBM Plex Sans and the curated
+//!   host fonts, each wrapping note holding characters the fonts lack, so
+//!   each note's shape walks the fallback faces, under Advanced or Basic
+//!   shaping. What the walk allocates on each step of a live resize; it
+//!   depends on the machine's fonts.
 //! - `core/paint_wake_frame`, `core/paint_wake_128` and
 //!   `core/paint_wake_scroll`, the timing check's rows of those names
 //!   (`kui_core::ab::PaintWakeLoad`): one node, or 128, whose Paint asks
@@ -133,6 +141,7 @@ fn core_alloc(c: &mut Criterion) {
         &mut group,
         "layout_text_resize_cut_1k",
         TextLoad::resize_cut,
+        kui_text::testing::plex_sans,
     );
     for (id, kind) in [
         ("paint_wake_frame", PaintWakeKind::Frame),
@@ -145,6 +154,19 @@ fn core_alloc(c: &mut Criterion) {
         &mut group,
         "layout_text_resize_cut_jump_1k",
         TextLoad::resize_cut_jump,
+        kui_text::testing::plex_sans,
+    );
+    text_row(
+        &mut group,
+        "layout_text_tofu_resize_1k",
+        TextLoad::tofu_resize,
+        kui_text::testing::plex_sans_over_host,
+    );
+    text_row(
+        &mut group,
+        "layout_text_tofu_basic_resize_1k",
+        TextLoad::tofu_basic_resize,
+        kui_text::testing::plex_sans_over_host,
     );
     focus_tabs_row(&mut group);
     hidden_oneshot_row(&mut group);
@@ -227,12 +249,14 @@ fn focus_tabs_row(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
 }
 
-/// The text window row `core/<id>`, `make`'s window: its counts over
-/// [`SAMPLE_FRAMES`] frames after [`TEXT_WARMUP`], then one frame timed.
+/// The text window row `core/<id>`, `make`'s window over `fonts`' library:
+/// its counts over [`SAMPLE_FRAMES`] frames after [`TEXT_WARMUP`], then one
+/// frame timed.
 fn text_row(
     group: &mut BenchmarkGroup<'_, WallTime>,
     id: &str,
     make: fn(Arc<FontLibrary>) -> TextLoad,
+    fonts: fn() -> FontLibrary,
 ) {
     let row = format!("core/{id}");
     // Made on the first call: listing the row builds nothing.
@@ -241,7 +265,7 @@ fn text_row(
         let (load, k) = match &mut text {
             Some(load) => load,
             empty => {
-                let mut load = make(Arc::new(kui_text::testing::plex_sans()));
+                let mut load = make(Arc::new(fonts()));
                 let totals = sample(TEXT_WARMUP, |k| {
                     black_box(load.frame(k));
                 });

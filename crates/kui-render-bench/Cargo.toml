@@ -105,7 +105,9 @@ harness = false
 # The core's allocation rows: the paint floor's desk ticking (`core/paint_tick`),
 # the text window resizing with its notes cut (`core/layout_text_resize_cut_1k`),
 # the same cut resize jumping 397 pixels a frame
-# (`core/layout_text_resize_cut_jump_1k`), and the Paint wake windows
+# (`core/layout_text_resize_cut_jump_1k`), the resize whose notes walk the
+# fallback faces under each shaping (`core/layout_text_tofu_resize_1k`,
+# `core/layout_text_tofu_basic_resize_1k`), and the Paint wake windows
 # (`core/paint_wake_frame`, `core/paint_wake_128`, `core/paint_wake_scroll`).
 [[bench]]
 name = "core_alloc"
