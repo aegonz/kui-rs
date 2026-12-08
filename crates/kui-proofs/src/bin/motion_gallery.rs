@@ -67,8 +67,8 @@
 //!   presented `R` refreshes apart.
 //!
 //!   For F-446, run with `--ambients` (or click `Run ambients`) and leave
-//!   the window alone: the only no-visit frames are then the drift's steps. The drift changes
-//!   perceptibly every 2.6 ms, under any display's period, so it steps
+//!   the window alone: the only no-visit frames are then the drift's
+//!   steps. The drift changes perceptibly every 2.6 ms, under any display's period, so it steps
 //!   every refresh: every gap should be 1, and a gap of 2 or more is a step
 //!   that landed a refresh late, even when the pacer moved its target
 //!   before the build, which `late` cannot see.
@@ -336,6 +336,10 @@ struct Tally {
 /// not say which, so this cannot tell them apart. The scheduler's kind
 /// (kui-host writes it into each record, F-671) rules out the rest: a
 /// geometry change is a `Resize` frame, content demand a `Content` one.
+/// A step that shares its frame with content demand (a retry's paint, an
+/// exposure, a feed wake) is therefore not counted; it ends the run of
+/// no-visit frames, so it records no false gap, but a late step beside it
+/// goes unseen: a window check keeps the window quiet.
 fn no_visit(rec: &FrameTimings, seen: Option<Seen>) -> bool {
     seen.is_some_and(|s| s.visited == 0)
         && rec.input_count == 0
@@ -840,11 +844,10 @@ mod tests {
     use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PaceSample, PresentedSource};
     use kui_records::{DeltaCapacity, EmitterKind, EmitterRec, FrameDelta, PresentTime, RowIndex};
     use kui_text::FontLibraryBuilder;
-    use kui_widgets::{ButtonBody, CueWatch, OnToggle, Themes, ToggleBody};
+    use kui_widgets::{ButtonBody, CueWatch, OnToggle, ToggleBody};
 
     use super::gallery::{
-        APP_BURST, Catalog, Gallery, GalleryState, LaneBody, LaneKind, SPAN, SendLanes, SetFeel,
-        SetMotion,
+        APP_BURST, Catalog, GalleryState, LaneBody, LaneKind, SPAN, SendLanes, SetFeel, SetMotion,
     };
     use super::{
         Allocs, Args, Carry, Counts, Folder, FrameTimingsRing, GAPS, HOLD, Probe, Seen, Tally,
@@ -870,15 +873,18 @@ mod tests {
 
     impl Rig {
         fn new() -> Self {
+            Self::opened(false)
+        }
+
+        /// As `gallery::root` with `ambients` (`--ambients`), but for
+        /// following the OS scheme.
+        fn opened(ambients: bool) -> Self {
             let fonts = Arc::new(FontLibraryBuilder::default().build());
             let mut unrooted = Phases::unrooted(super::gallery::config(fonts), || {}, |_| {});
             unrooted.set_viewport(2_560, 1_600, SCALE);
-            // As `gallery::root`, but for following the OS scheme.
             let catalog = Catalog::install(&mut unrooted.lease());
-            catalog
-                .themes
-                .set_crossfade(&mut unrooted.lease(), Themes::SCHEME_FADE);
-            let phases = unrooted.root(catalog.themes.root(Gallery { catalog }));
+            let root = super::gallery::opened(&mut unrooted.lease(), catalog, ambients);
+            let phases = unrooted.root(root);
             let mut rig = Self {
                 phases,
                 delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
@@ -1014,7 +1020,7 @@ mod tests {
             key.toggle(&mut self.phases.lease());
         }
 
-        /// As the toggle, and as `--ambients` at open (`gallery::root`).
+        /// As the toggle (`--ambients` at open is [`Rig::opened`]).
         fn set_ambients(&mut self, on: bool) {
             self.catalog.run_ambients(&mut self.phases.lease(), on);
         }
@@ -1319,6 +1325,35 @@ mod tests {
         );
         rig.frame();
         assert!(rig.idle(), "the window goes idle");
+    }
+
+    /// `--ambients` mounts the drift on the window's first frame, as the
+    /// toggle does on the frame after its click, and its steps visit no
+    /// node (F-671).
+    #[test]
+    fn opened_with_ambients_the_first_frame_mounts_the_drift() {
+        assert_eq!(
+            Rig::new().phases.band_stats().live_emitters,
+            0,
+            "off by default"
+        );
+        let mut rig = Rig::opened(true);
+        assert_eq!(rig.phases.band_stats().live_emitters, 1, "the drift");
+        let loops = rig
+            .band()
+            .into_iter()
+            .filter(EmitterRec::is_looping)
+            .count();
+        assert_eq!(loops, 1, "the drift loops from the first frame");
+        rig.frames(30);
+        let before = rig.phases.visits();
+        rig.frame();
+        assert_eq!(rig.phases.band_stats().live_emitters, 1, "a drift step");
+        assert_eq!(
+            rig.phases.visits().since(before).nodes_visited(),
+            0,
+            "a drift step visits no node"
+        );
     }
 
     /// The records the last frame published on `node`'s row that `pick`

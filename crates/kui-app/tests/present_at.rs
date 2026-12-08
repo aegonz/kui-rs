@@ -473,6 +473,11 @@ fn drift() -> EmitterRec {
 /// drift-only paced window reads that way on every frame, and its steps
 /// reach the glass one refresh apart: every gap the readout counts is 1.
 /// Before F-671 no record carried a kind, so the readout counted none.
+///
+/// In this harness a step that lands a refresh late is a refresh with no
+/// frame, so a pacer that leaves a refresh between steps fails the frame
+/// count before the gaps are read; the gap check reads the steps as the
+/// readout does, and the F-446 tests own the late step itself.
 #[test]
 fn a_drift_only_window_reads_as_no_visit_steps_one_refresh_apart() {
     for display in DISPLAYS {

@@ -1273,8 +1273,13 @@ where
         {
             self.armed = None;
         }
+        // A paced loop takes no tick (its link is quiet and times nothing):
+        // one the slots' link stored before the wake slot went quiet would
+        // mark the link the display change detached as ticking again, with
+        // the old display's periods (F-666). The take still drops it.
         if reasons.contains(WakeReason::LINK)
             && let Some(tick) = self.wake.take_link()
+            && !self.paced()
         {
             self.scheduler.observe(SchedulerEvent::Link(tick));
         }
@@ -1345,18 +1350,7 @@ where
         let frame_id = self.next_frame_id;
         self.next_frame_id += 1;
         let mut info = produce.info;
-        let mut record = FrameTimings::new(frame_id);
-        if let Some(pace) = pace {
-            // Read when the pacer reads its presented time (F-451).
-            (record.pace, record.glass_ns) = (PaceSample::Unread, pace.glass_ns);
-        }
-        record.set_stamp(FrameStage::ProduceStart, now);
-        record.set_link(info.begin, info.target, info.native_period);
-        record.slot_index = info.slot.0;
-        // Why the scheduler asked for it, which a readout tells an
-        // animation's step from content and input by (F-671).
-        record.kind = Some(info.kind);
-        record.set_latch(produce.latch);
+        let mut record = opened_record(frame_id, produce, now, pace);
         let context = FrameContext {
             frame_id,
             produce: *produce,
@@ -1660,6 +1654,31 @@ where
             self.link_quiet = quiet;
         }
     }
+}
+
+/// The record of `frame_id`'s build of `produce`, opened at `now`: its
+/// refresh, slot, kind and latch, and a paced frame's glass estimate,
+/// unread until the pacer reads its presented time (F-451).
+#[inline]
+fn opened_record(
+    frame_id: u64,
+    produce: &Produce,
+    now: Instant,
+    pace: Option<PaceStart>,
+) -> FrameTimings {
+    let info = &produce.info;
+    let mut record = FrameTimings::new(frame_id);
+    if let Some(pace) = pace {
+        (record.pace, record.glass_ns) = (PaceSample::Unread, pace.glass_ns);
+    }
+    record.set_stamp(FrameStage::ProduceStart, now);
+    record.set_link(info.begin, info.target, info.native_period);
+    record.slot_index = info.slot.0;
+    // Why the scheduler asked for it, which a readout tells an animation's
+    // step from content and input by (F-671).
+    record.kind = Some(info.kind);
+    record.set_latch(produce.latch);
+    record
 }
 
 /// The GPU's time assumed for a frame when nothing was measured yet: an
@@ -3612,6 +3631,64 @@ mod tests {
             rig.window_loop.scheduler.budgets().ui,
             kui_frame::StageBudgets::for_period(slow, LATCH_RESERVE).ui,
             "the 75 Hz UI budget"
+        );
+    }
+
+    /// A tick the slots' link stored before the window went paced, taken
+    /// in the iteration that follows the display, does not mark the
+    /// detached link as ticking again: the 75 Hz display's period and
+    /// budgets stand (F-666).
+    #[test]
+    fn a_tick_in_flight_at_a_paced_display_change_keeps_the_displays_period() {
+        tick_in_flight(false);
+    }
+
+    /// As above, for a tick stored during that iteration's frame, before
+    /// the wake slot went quiet, and taken in the next one.
+    #[test]
+    fn a_tick_in_flight_after_a_paced_display_change_keeps_the_displays_period() {
+        tick_in_flight(true);
+    }
+
+    /// A slots window that ticked, a tick in flight (stored before the
+    /// display change, or `after` it) and a paced 75 Hz display.
+    fn tick_in_flight(after: bool) {
+        const LG: PaceDisplay = PaceDisplay {
+            id: 3,
+            period_ns: 13_333_333,
+            kind: RefreshKind::Fixed,
+        };
+        let slow = Duration::from_nanos(LG.period_ns);
+        let mut rig = Rig::new(false);
+        rig.settle();
+        rig.clock.advance(PERIOD);
+        rig.tick();
+        rig.settle();
+        assert!(rig.link.lock().running, "the slots' link runs");
+        rig.clock.advance(PERIOD);
+        if !after {
+            rig.tick();
+        }
+        rig.events
+            .send(WindowEvent::DisplayChanged {
+                display: LG,
+                max_drawable_px: None,
+            })
+            .expect("queued");
+        rig.settle();
+        assert!(rig.window_loop.paced(), "paced on the LG");
+        if after {
+            // Stored while the slot still woke on ticks.
+            rig.tick();
+            rig.wake.signal(WakeReason::LINK);
+            rig.settle();
+        }
+        let scheduler = &rig.window_loop.scheduler;
+        assert_eq!(scheduler.config().period, slow, "75 Hz (after {after})");
+        assert_eq!(
+            scheduler.budgets().ui,
+            kui_frame::StageBudgets::for_period(slow, LATCH_RESERVE).ui,
+            "the 75 Hz UI budget (after {after})"
         );
     }
 
