@@ -20,7 +20,9 @@ use kui_records::{
     RowKind, RowLocal, SegmentHeader, SegmentId, flags,
 };
 use kui_render::regions::{AllocRegion, current_index};
-use kui_render::{DeviceShared, Outcome, RetainedTarget, WindowConfig, WindowRenderer};
+use kui_render::{
+    DeviceOptions, DeviceShared, Outcome, RetainedTarget, WindowConfig, WindowRenderer,
+};
 use kui_types::Color;
 
 /// Thread-local counting allocator split by [`AllocRegion`], verifying zero
@@ -1388,6 +1390,74 @@ fn unnoted_band_composite_waits_in_release() {
     win.apply(&FrameDelta::new());
     win.render(&target);
     assert_eq!(win.counters().upload.unnoted_band_waits, 1);
+}
+
+/// A band composite whose submit a destroyed device refused (wgpu 31
+/// returns no index, before any poll ran the lost callback) leaves its host
+/// nothing to note. The refused submit sets the lost flag, so the next
+/// frame's begin neither panics in a debug build nor submits a fence: it
+/// counts the unnoted composite and moves on.
+#[test]
+fn a_band_composite_refused_by_an_unreported_destroy_needs_no_note() {
+    // Its own device: destroying the shared one would end the other tests.
+    let shared = common::device(&DeviceOptions::default());
+    let (mut win, target) = common::window(&shared, 64, 64);
+    let onto = drawable(&shared, 64, 64);
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 64.0, 64.0],
+        Color::rgb(10, 20, 30),
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 32.0, 32.0],
+        Color::rgb(220, 40, 40),
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    let numbered = win.last_submission();
+    let before = win.counters().upload;
+    shared.device().destroy();
+    assert!(!shared.is_lost(), "no poll has reported the loss yet");
+
+    let mut enc = encoder(&shared);
+    win.composite(&mut enc, &target, &onto);
+    assert!(
+        shared.submit(enc.finish()).is_none(),
+        "the destroyed device submits nothing"
+    );
+    assert!(shared.is_lost(), "the refused submit sets the lost flag");
+
+    // Never noted: there is no index. The next frame's begin must not panic.
+    let mut next = FrameDelta::new();
+    push_quad_seg(
+        &mut next,
+        1,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 32.0, 32.0],
+        Color::rgb(40, 220, 40),
+        RowIndex::ZERO,
+    );
+    win.apply(&next);
+    let upload = win.counters().upload;
+    assert_eq!(upload.unnoted_band_waits, 1, "{upload:?}");
+    assert_eq!(
+        upload.upload_waits, before.upload_waits,
+        "a lost device waits for nothing: {upload:?}"
+    );
+    assert_eq!(win.last_submission(), numbered, "no fence was submitted");
 }
 
 /// Calling `note_band_submission()` between `apply()` and `render()` of the
