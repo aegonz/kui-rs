@@ -92,6 +92,7 @@ fn a_static_family_at_two_weights_rasters_each_glyph_once() {
             .map(|(key, _)| key)
             .collect::<Vec<_>>()
     });
+    assert_eq!(at_400, at_700, "the same keys at both weights");
     // N: the glyphs of one weight's shape, each key once.
     let glyphs = at_400.iter().collect::<HashSet<_>>().len() as u64;
     let queued = device.prewarm_glyphs(
@@ -116,5 +117,4 @@ fn a_static_family_at_two_weights_rasters_each_glyph_once() {
         (glyphs, glyphs),
         "N entries and N rasters: {stats:?}"
     );
-    assert_eq!(at_400, at_700, "the same keys at both weights");
 }

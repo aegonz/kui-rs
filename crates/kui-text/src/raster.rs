@@ -15,10 +15,12 @@ use swash::zeno::{self, Angle, Command, Fill, Format, PathData, Transform, Vecto
 use crate::GlyphKey;
 
 /// A face of the font library at the weight it draws, as a style
-/// resolves it ([`crate::StylePrewarm::face`]): a static face at its own
-/// weight whatever weight was asked, a variable face at the asked weight
-/// clamped to its `wght` axis ([`DrawnWeight`]), so every asked weight a
-/// face draws alike makes one key.
+/// resolves it ([`crate::StylePrewarm::face`]).
+///
+/// A static face is at its own weight whatever weight was asked, a
+/// variable face at the asked weight clamped to its `wght` axis
+/// ([`DrawnWeight`]), so every asked weight a face draws alike makes one
+/// key.
 ///
 /// Equal in every engine built from one
 /// [`FontLibrary`](crate::FontLibrary). A glyph key names its face by

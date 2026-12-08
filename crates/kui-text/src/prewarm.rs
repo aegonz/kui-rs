@@ -850,7 +850,7 @@ mod tests {
                     spec: FontSpec::new(None, FontWeight::Normal),
                     face: Some(FaceKey {
                         id,
-                        weight: fontdb::Weight::NORMAL,
+                        weight: db.face(id).expect("a face").weight,
                     }),
                     scanned: false,
                     face_first_seen: false,

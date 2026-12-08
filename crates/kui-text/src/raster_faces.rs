@@ -55,7 +55,7 @@ pub struct RasterFaces {
     table: Arc<FaceTable>,
     tag: u32,
     /// By face index: a face opens once, at any weight; the weight a key
-    /// asks for is applied when it is rastered.
+    /// carries is applied when it is rastered.
     faces: Vec<Face>,
 }
 
