@@ -19,7 +19,9 @@ use std::time::Instant;
 use kui_core::cells::Local;
 use kui_core::input::{Button as PointerButton, Input, Modifiers, Pending, Stamp};
 use kui_core::layout::{EdgeInsets, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::node::{
+    CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
+};
 use kui_core::phase::{
     BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
 };
@@ -989,7 +991,7 @@ impl Widget for MuteProbe {
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: RecordReserve::NONE.records(KindId::Quad, 1),
-            ..MountSpec::new(NodeKind::new(200)).segment(SegmentSpec {
+            ..MountSpec::new(NodeKind::of(CatalogId::TEST, 200)).segment(SegmentSpec {
                 overlay: false,
                 root: false,
             })

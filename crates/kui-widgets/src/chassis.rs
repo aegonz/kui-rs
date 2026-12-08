@@ -1297,7 +1297,7 @@ mod tests {
         Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text,
     };
     use kui_core::layout::Size;
-    use kui_core::node::{MountSpec, NodeFlags, NodeKind};
+    use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeKind};
     use kui_core::phase::{Body, Config, MeasureCx, Phases, Rd, lane};
     use kui_records::{FrameDelta, QuadRec, QuadVariant};
 
@@ -1469,7 +1469,7 @@ mod tests {
                 flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
                 reserve: ch.reserve,
                 rows: ch.rows,
-                ..MountSpec::new(NodeKind::new(241)).segment(ch.segment)
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 241)).segment(ch.segment)
             }
         }
         fn make() -> PartControlBody {

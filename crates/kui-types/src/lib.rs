@@ -10,13 +10,15 @@
 //! vocabulary: an editing key's command and the UTF-16 ranges the host's
 //! text system counts in, the keys with a name ([`NamedKey`]), which key
 //! events and shortcuts share, and the menu bar's: the commands a menu
-//! sends and the bar an app declares ([`Menu`], [`check_bar`]). It also
+//! sends and the bar an app declares ([`Menu`], [`check_bar`]), and the
+//! catalogs that namespace node kinds ([`catalog`]). It also
 //! holds `wake_defer`, the UI thread's held task wakes (the host's loop and
 //! kui-tokio only; hidden from the docs). Layout policy is the core's
 //! (`kui-core`), not this crate's. It never depends on another KUI crate,
 //! winit or wgpu; kui-core's `tests/dependency_gate.rs` checks that and
 //! holds its direct dependencies to a reviewed list.
 
+pub mod catalog;
 mod color;
 mod frame_path;
 mod geometry;

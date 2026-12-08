@@ -1851,7 +1851,7 @@ mod tests {
     use crate::probe;
     use crate::{Component, Ui, Widget, WidgetProps};
     use kui_core::layout::Size;
-    use kui_core::node::{MountSpec, NodeKind};
+    use kui_core::node::{CatalogId, MountSpec, NodeKind};
     use kui_core::phase::{Body, Config, MeasureCx, Phases, Rd, lane};
     use kui_records::{FrameDelta, QuadRec, QuadVariant};
 
@@ -1957,7 +1957,7 @@ mod tests {
                 MountSpec {
                     reserve: ch.reserve,
                     rows: ch.rows,
-                    ..MountSpec::new(NodeKind::new(240)).segment(ch.segment)
+                    ..MountSpec::new(NodeKind::of(CatalogId::TEST, 240)).segment(ch.segment)
                 }
             }
             fn make() -> StyledBody {

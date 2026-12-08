@@ -63,7 +63,7 @@ use kui_core::input::{
     text_command,
 };
 use kui_core::layout::{Align2, EdgeInsets, Size, snap};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, SegmentSpec};
 #[cfg(debug_assertions)]
 use kui_core::phase::Untracked;
 use kui_core::phase::{
@@ -76,6 +76,7 @@ use kui_text::{ShapedText, StyleId, TextEngine, TextOverflow};
 use kui_types::Rect;
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
+use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
@@ -83,10 +84,6 @@ use crate::widget::Widget;
 
 /// Paint's lane bit, to mark on transient hover/focus changes.
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
-
-/// The text field's node kind (`0..=5` are containers, Button, Divider,
-/// Surface, Label, Toggle; `6` is reserved for Scroll).
-const KIND: NodeKind = NodeKind::new(7);
 
 /// Default preferred logical width of a [`TextField`] under loose or unbounded
 /// horizontal constraints.
@@ -1097,7 +1094,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             flags,
             reserve,
             rows: chassis.rows + 1,
-            ..MountSpec::new(KIND).segment(SegmentSpec {
+            ..MountSpec::new(kinds::TEXT_FIELD).segment(SegmentSpec {
                 root: true,
                 ..chassis.segment
             })

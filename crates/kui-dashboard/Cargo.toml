@@ -21,6 +21,8 @@ kui-core.workspace = true
 kui-widgets.workspace = true
 # The tile frame's lift and clip rows, and its chassis's record reserve.
 kui-records.workspace = true
+# The const checks on its node kinds (`catalog::distinct`, `within`).
+kui-types.workspace = true
 
 [dev-dependencies]
 # The overflow counter (`Visits::overflows`) a `Fit` tile's test holds at

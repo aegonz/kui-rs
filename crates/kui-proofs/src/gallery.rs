@@ -37,7 +37,9 @@ use kui_core::anim::{Activity, Curve, MotionMode, SpringConfig};
 use kui_core::cells::Local;
 use kui_core::input::{Event, Handled};
 use kui_core::layout::{EdgeInsets, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::node::{
+    CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
+};
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{
     Action, Body, BuildCx, Config, EventCx, Lease, Marks, MeasureCx, PaintCx, PropsCx, Rd, StateId,
@@ -89,8 +91,9 @@ const LANE_H: f32 = 18.0;
 const FOLLOW_H: f32 = 34.0;
 /// A lane name's width.
 const NAME_W: f32 = 120.0;
-/// The lane's node kind (the table stores it and never reads it).
-const LANE_KIND: NodeKind = NodeKind::new(0x4d47);
+/// The lane's node kind, in the first proof catalog (the table stores it
+/// and never reads it).
+const LANE_KIND: NodeKind = NodeKind::of(CatalogId::proof(0), 0);
 /// The track and its two end ticks on the origin row, the dot in its group.
 const LANE_RESERVE: RecordReserve = RecordReserve::NONE
     .records(KindId::Quad, 3)

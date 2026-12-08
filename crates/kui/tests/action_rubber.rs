@@ -20,7 +20,7 @@ use kui::core::cells::Local;
 use kui::core::input::{
     Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText,
 };
-use kui::core::node::{NodeId, NodeKind};
+use kui::core::node::{CatalogId, NodeId, NodeKind};
 use kui::core::phase::{Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, Phases, StateId};
 use kui::core::time::FrameInstant;
 use kui::core::visits::Visits;
@@ -39,7 +39,8 @@ const CAP: DeltaCapacity = DeltaCapacity {
 
 const MS: Duration = Duration::from_millis(1);
 const FLASH: Duration = Duration::from_millis(250);
-const KIND_ACTION_PAD: u16 = 18;
+// The action pad's kind: the dashboard catalog's local 0x81.
+const KIND_ACTION_PAD: u16 = NodeKind::of(CatalogId::DASHBOARD, 0x81).get();
 
 fn step_frame(phases: &mut Phases, full: bool, at: Instant, delta: &mut FrameDelta) -> Visits {
     let before = phases.visits();

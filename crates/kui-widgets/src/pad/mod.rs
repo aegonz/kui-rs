@@ -60,7 +60,7 @@ use crate::feel::{
     Finish, Layout, Part, PartDraw, Position, Recipe, State, paint_part, paint_part_styled,
 };
 use crate::fx::{EffectSet, FxOverride};
-use crate::kinds;
+use crate::kinds::dashboard;
 use crate::label::{LabelCell, LabelLens, LabelSlot, LabelSource, LabelValue};
 use crate::look::{Look, Mute, Themed, WidgetInput, WidgetProps};
 use crate::segmented::{BoolSource, HINT_GAP, Hint, InlineList, zeros_num};
@@ -1094,7 +1094,7 @@ impl<St: ActionBayStore, Pads: PadList> Widget for ActionBay<St, Pads> {
             flags: NodeFlags::NONE,
             reserve: ch.reserve,
             rows: ch.rows,
-            ..MountSpec::new(kinds::ACTION_BAY).segment(ch.segment)
+            ..MountSpec::new(dashboard::ACTION_BAY).segment(ch.segment)
         }
     }
 
@@ -1359,7 +1359,7 @@ where
             flags,
             reserve,
             rows: ch.rows,
-            ..MountSpec::new(kinds::ACTION_PAD).segment(ch.segment)
+            ..MountSpec::new(dashboard::ACTION_PAD).segment(ch.segment)
         }
     }
 
@@ -1934,7 +1934,7 @@ impl<Source: LabelSource, Dis: BoolSource, Stg: StagedSource> Widget
             flags,
             reserve: ch.reserve.glyph_run(self.hint.reserve_glyphs),
             rows: ch.rows,
-            ..MountSpec::new(kinds::ACTION_PAD_HINT).segment(ch.segment)
+            ..MountSpec::new(dashboard::ACTION_PAD_HINT).segment(ch.segment)
         }
     }
 
