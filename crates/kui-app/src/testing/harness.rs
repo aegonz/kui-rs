@@ -423,8 +423,8 @@ impl Harness {
     /// runs its root closure).
     ///
     /// Under `metrics`, any hub attached inside `root` via
-    /// [`SetupCx::attach_timings`] is handed to the headless loop instead
-    /// of creating a fresh default hub.
+    /// `SetupCx::attach_timings` (a `metrics` method) is handed to the
+    /// headless loop instead of creating a fresh default hub.
     ///
     /// # Panics
     ///
