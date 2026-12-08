@@ -624,12 +624,13 @@ where
     link_quiet: bool,
     /// Whether the paced step, in the iteration it last ran, parked on its
     /// solve of the frame's start with no frame due at that iteration's
-    /// `now` (nothing pending, or a start ahead). Nothing is written
-    /// between that solve and [`Self::sync_link`], which reads it in the
-    /// same iteration instead of solving again (F-721). The paced step runs
-    /// on every iteration of an uncovered paced window and sets it first;
-    /// the link reads it only there (on a covered window nothing is due,
-    /// whatever it holds).
+    /// `now` (nothing pending, or a start ahead). Between that solve and
+    /// [`Self::sync_link`], which reads it in the same iteration instead of
+    /// solving again (F-721), nothing the solve reads is written; `wait`
+    /// only arms or disarms the link. The paced step runs on every
+    /// iteration of an uncovered paced window and sets it first; the link
+    /// reads it only there (on a covered window nothing is due, whatever it
+    /// holds).
     none_due: bool,
     clock: Box<dyn Clock>,
     scheduler: FrameScheduler,
