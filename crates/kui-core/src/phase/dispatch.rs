@@ -408,7 +408,8 @@ impl HeldMods {
 /// Every fresh non-modifier press whose release has not come (both handled
 /// and unhandled, plus blurred presses awaiting release), held modifier
 /// timestamps, `last_key_up`, fresh-modifier cutoff, and the modal opener
-/// saved for W4 focus restore. One entry per key, oldest first, at most
+/// (the focus a sheet took, for its return when the sheet closes). One
+/// entry per key, oldest first, at most
 /// [`KEYS_HELD`], boxed in [`InputState`].
 #[derive(Debug)]
 struct HeldKeys {
@@ -418,7 +419,8 @@ struct HeldKeys {
     fresh: Modifiers,
     last_key_up: Option<Instant>,
     last_menu_or_cmd: Option<Instant>,
-    /// The focused node cleared by a `MODAL` mount, saved for W4 restore.
+    /// The focus the last `MODAL` mount took over: cleared by its check,
+    /// or none when there was none to take ([`Phases::modal_opener`]).
     modal_opener: Option<NodeId>,
 }
 
@@ -483,7 +485,7 @@ impl HeldKeys {
     /// oldest `Nobody`, oldest non-hotkey `Node`, else oldest hotkey `Node`.
     /// Returns the evicted `NodeId` when a `Node` entry was evicted so the
     /// caller can send `Event::Cancel` immediately.
-    fn evict_one(&mut self, hotkey: Option<NodeId>) -> Option<NodeId> {
+    fn evict_one(&mut self, hotkey: Option<NodeId>) -> Option<(NodeId, KeyId)> {
         debug_assert!(self.is_full(), "evict_one called on non-full HeldKeys");
         let slice = self.as_slice();
         let idx = slice
@@ -496,9 +498,9 @@ impl HeldKeys {
                     .position(|&(_, h)| matches!(h, Holder::Node(n) if Some(n) != hotkey))
             })
             .unwrap_or(0);
-        let evicted = match slice[idx].1 {
-            Holder::Node(n) => Some(n),
-            Holder::Nobody | Holder::Blurred => None,
+        let evicted = match slice[idx] {
+            (id, Holder::Node(n)) => Some((n, id)),
+            (_, Holder::Nobody | Holder::Blurred) => None,
         };
         self.remove(idx);
         evicted
@@ -956,7 +958,11 @@ impl<'a> EventCx<'a> {
         self.now
     }
 
-    /// Which routing pass delivered this event.
+    /// Which routing pass delivered this event. A key or a command reads
+    /// its pass; an event a key holder hears directly (a held key's repeat
+    /// or release, a key's [`Event::Cancel`]) reads [`Pass::Direct`]; any
+    /// other event (the pointer's, the focus's, the pointer's cancel, text)
+    /// reads [`Pass::Route`].
     #[must_use]
     pub const fn pass(&self) -> Pass {
         self.pass
@@ -969,7 +975,8 @@ impl<'a> EventCx<'a> {
     }
 
     /// The physical key code (USB HID page `0x07`) for an [`Event::Key`],
-    /// or `None` when unknown or for non-key events.
+    /// and for the [`Event::Cancel`] of a press evicted from the held keys;
+    /// `None` when unknown, for a blur's cancel and for other events.
     #[must_use]
     pub const fn key_code(&self) -> Option<KeyCode> {
         self.key_code
@@ -1606,8 +1613,11 @@ impl Phases {
         self.tree.table.has_modal()
     }
 
-    /// The focused node that was cleared when a [`NodeFlags::MODAL`] root
-    /// mounted, kept for W4 focus restore.
+    /// The focused node the last [`NodeFlags::MODAL`] root's mount took
+    /// over, for the focus's return when that root closes: the focus its
+    /// check cleared, or the one a focus ask replaced before that check (a
+    /// sheet that asks for its own focus as it mounts); `None` when there
+    /// was none. One opener: a sheet over a sheet replaces the first one's.
     #[must_use]
     pub const fn modal_opener(&self) -> Option<NodeId> {
         self.input.keys.modal_opener
@@ -1664,6 +1674,9 @@ impl Phases {
     /// loses the focus to its deepest shown `FOCUSABLE` ancestor, not back
     /// to the node that had it before the ask.
     fn take_asked(&mut self, stamp: Stamp, now: Instant) {
+        if self.tree.table.modal_clear_owed() {
+            self.note_modal_opener();
+        }
         match std::mem::replace(&mut self.input.asked, Asked::No) {
             Asked::To(node, by) if has(&self.tree.table, node, NodeFlags::FOCUSABLE) => {
                 let shown = self.tree.entries[node.index() as usize].committed.is_some()
@@ -1878,7 +1891,7 @@ impl Phases {
         };
         // Modifier keys' own edges are not presses in F-494's sense: both
         // down and up take the key route with no holder, never set key
-        // modality, and never update `last_key_up` (MT-D2 §3.1 [C6]).
+        // modality, and never update `last_key_up` (MT-D2 §3.1).
         if is_modifier(key) {
             self.key_route(&event, code, stamp, now);
             return;
@@ -1951,22 +1964,29 @@ impl Phases {
     }
 
     /// Evict one held key when `HeldKeys` is full and send `Event::Cancel`
-    /// if a live `Node` holder was evicted (MT-D2 §3.2).
+    /// if a live `Node` holder was evicted (MT-D2 §3.2), with the evicted
+    /// key's code when it has one: the holder can tell that press from the
+    /// ones it still holds.
     #[cold]
     #[inline(never)]
     fn evict_held_key(&mut self, stamp: Stamp, now: Instant) {
         let hotkey = self.tree.table.hotkey_node();
-        if let Some(evicted) = self.input.keys.evict_one(hotkey)
+        if let Some((evicted, id)) = self.input.keys.evict_one(hotkey)
             && self.tree.table.contains(evicted)
         {
-            self.deliver_cancel(evicted, stamp, now);
+            let code = match id {
+                KeyId::Code(code) => Some(code),
+                KeyId::Logical(_) => None,
+            };
+            self.deliver_cancel(evicted, code, stamp, now);
         }
     }
 
     /// Whether `holder` (a live route node holding a key's press) would
     /// still be reached by a fresh press: it is the `KEYS` captor, the
     /// focus, a `KEYS` ancestor on the focus path, or — with no focus —
-    /// the key root carrying `KEYS` (MT-D2 §3.1 [C5, RC4]).
+    /// the key root carrying `KEYS` (MT-D2 §3.1): a node the focus left
+    /// hears the release only.
     fn holder_takes_repeat(&self, holder: NodeId) -> bool {
         if self.key_captor() == Some(holder) {
             return true;
@@ -2040,8 +2060,10 @@ impl Phases {
         handled
     }
 
-    /// Deliver `Event::Cancel` directly (`Pass::Direct`) to a key holder.
-    fn deliver_cancel(&mut self, node: NodeId, stamp: Stamp, now: Instant) {
+    /// Deliver `Event::Cancel` directly (`Pass::Direct`) to a key holder:
+    /// `code` names the one press it ends (an eviction), `None` all of the
+    /// holder's presses (a blur), or one with no code.
+    fn deliver_cancel(&mut self, node: NodeId, code: Option<KeyCode>, stamp: Stamp, now: Instant) {
         let hop = Hop {
             node,
             origin: self.origin_of(node),
@@ -2053,7 +2075,7 @@ impl Phases {
             now,
             KeyPass {
                 pass: Pass::Direct,
-                key_code: None,
+                key_code: code,
             },
         );
     }
@@ -2376,7 +2398,7 @@ impl Phases {
                 && !reached.contains(&Some(node))
                 && self.tree.table.contains(node)
             {
-                self.deliver_cancel(node, stamp, now);
+                self.deliver_cancel(node, None, stamp, now);
             }
         }
         self.input.keys.blur_entries();
@@ -2449,33 +2471,57 @@ impl Phases {
 
     /// A [`NodeFlags::MODAL`] root mounted since the last focus check: if
     /// focus currently lies in a root below the topmost `MODAL` root, clear
-    /// it (`FocusCause::Program`) and remember the opener for W4 restore.
+    /// it (`FocusCause::Program`) and keep it as the opener
+    /// ([`Self::modal_opener`]). With no focus the opener is none, so an
+    /// earlier sheet's is not kept; a focus the sheet took already keeps
+    /// the opener its ask recorded ([`Self::note_modal_opener`]).
     #[cold]
     #[inline(never)]
     fn check_modal_focus(&mut self, stamp: Stamp, now: Instant) {
         self.tree.table.clear_modal_clear_owed();
-        let Some(focus) = self.input.focus else {
-            return;
-        };
-        let table = &self.tree.table;
-        let Some(focus_root) = table.ancestors(focus).last() else {
-            return;
-        };
-        let mut root = table.roots().last();
-        while let Some(node) = root {
-            if node == focus_root {
-                return;
-            }
-            let Some(entry) = table.node(node) else {
-                return;
-            };
-            if entry.flags().contains(NodeFlags::MODAL) {
+        match self.input.focus {
+            None => self.input.keys.modal_opener = None,
+            Some(focus) if self.below_modal(focus) => {
                 self.input.keys.modal_opener = Some(focus);
                 self.set_focus(None, FocusCause::Program, stamp, now);
-                return;
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// A focus ask is taken while a [`NodeFlags::MODAL`] mount's check is
+    /// owed: the focus the ask replaces is the opener (none when there is
+    /// none), unless the focus is the sheet's already (an earlier ask's
+    /// move, whose opener stands).
+    #[cold]
+    #[inline(never)]
+    fn note_modal_opener(&mut self) {
+        let focus = self.input.focus;
+        if focus.is_none_or(|focus| self.below_modal(focus)) {
+            self.input.keys.modal_opener = focus;
+        }
+    }
+
+    /// Whether `node` lies in a root below the topmost `MODAL` root.
+    fn below_modal(&self, node: NodeId) -> bool {
+        let table = &self.tree.table;
+        let Some(node_root) = table.ancestors(node).last() else {
+            return false;
+        };
+        let mut root = table.roots().last();
+        while let Some(at) = root {
+            if at == node_root {
+                return false;
+            }
+            let Some(entry) = table.node(at) else {
+                return false;
+            };
+            if entry.flags().contains(NodeFlags::MODAL) {
+                return true;
             }
             root = entry.prev_sibling();
         }
+        false
     }
 
     /// After a frame that hid a node, or while the focus has no layout: a
@@ -3220,8 +3266,12 @@ impl Phases {
             pass: Pass::Route,
             key_code: code,
         };
-        for i in from..self.input.focus_path.len() {
-            let hop = self.input.focus_path[i];
+        // By index, read again each turn: a handler may move the focus,
+        // which refills the path, so a shorter one ends the walk.
+        for i in from.. {
+            let Some(&hop) = self.input.focus_path.get(i) else {
+                break;
+            };
             if Some(hop.node) == heard
                 || (i > 0 && !has(&self.tree.table, hop.node, NodeFlags::KEYS))
             {

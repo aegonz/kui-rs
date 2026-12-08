@@ -742,6 +742,12 @@ pub enum Event<'a> {
     ///   the key's repeats and release are swallowed until it is pressed
     ///   afresh (the same physical key, [`KeyCode`], when the host gives
     ///   one).
+    /// - A key's first down the node handled, when the held keys' list is
+    ///   full and a newer press evicts it (the oldest a node other than the
+    ///   hotkey node holds, else the hotkey node's oldest): its repeats and
+    ///   release then reach no node. This one names the evicted key
+    ///   (`EventCx::key_code`, when the host gave one); a blur's names none,
+    ///   as it ends every press the node holds.
     ///
     /// A node holding both when the window loses key focus hears it once.
     Cancel,

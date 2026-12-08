@@ -149,6 +149,8 @@ struct Ime {
     w: Win,
     a: NodeId,
     b: NodeId,
+    /// A focusable button with no text.
+    button: NodeId,
     /// What the focus on "a" published.
     first: ImeSnapshot,
     /// The host's last number.
@@ -166,7 +168,7 @@ impl Ime {
             handles: true,
             ..PLAIN
         };
-        w.add(root, "button", [10.0, 110.0, 100.0, 30.0], button);
+        let button = w.add(root, "button", [10.0, 110.0, 100.0, 30.0], button);
         w.frame();
         w.send(&[down(20.0, 20.0), up(20.0, 20.0)]);
         assert_eq!(w.phases.focused(), Some(a));
@@ -177,6 +179,7 @@ impl Ime {
             w,
             a,
             b,
+            button,
             first,
             seq: 0,
         }
@@ -861,7 +864,11 @@ fn an_event_asks_the_owner_only_when_it_reaches_it() {
 
     t.w.send(&[tab(), tab()]);
     let _ = t.publish();
-    assert_ne!(t.w.phases.focused(), Some(t.a), "the button took the focus");
+    assert_eq!(
+        t.w.phases.focused(),
+        Some(t.button),
+        "the button took the focus"
+    );
     let asks = t.w.phases.ime_asks();
     t.w.send(&[key(Key::Named(NamedKey::ArrowLeft))]);
     let _ = t.publish();
