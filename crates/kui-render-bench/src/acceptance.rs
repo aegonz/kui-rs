@@ -18,7 +18,7 @@ use kui_render::{
 };
 
 use crate::counters::Snapshot as AllocSnapshot;
-use crate::scenes::board::QuoteBoard;
+use crate::scenes::board::CellBoard;
 use crate::scenes::glyphs::{GlyphLabels, GlyphStyle};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{FLUSH_FAMILY, ListRows, ListScene, ListSize, ListStyle};
@@ -999,7 +999,7 @@ const DAMAGE_CAPS: [usize; 3] = [8, 16, 32];
 /// then a summary per tick: the CPU p50 through `render` (or
 /// `render_full`) and the GPU p50 of each and their sum, the cost the cap
 /// is chosen on. The ticks: the rounded grid's and the line
-/// grid's 100 scattered rewrites (`tick_scattered`), the quote board's 30
+/// grid's 100 scattered rewrites (`tick_scattered`), the cell board's 30
 /// cells, and one and [`crate::scenes::list::TICK_ROWS`] list rows on
 /// screen.
 fn damage_main(shared: &Arc<DeviceShared>, frames: u32) {
@@ -1009,7 +1009,7 @@ fn damage_main(shared: &Arc<DeviceShared>, frames: u32) {
             Phase::Tick,
         ),
         (|| Box::new(LineGrid::new()), Phase::Tick),
-        (|| Box::new(QuoteBoard::new()), Phase::Tick),
+        (|| Box::new(CellBoard::new()), Phase::Tick),
         (
             || Box::new(ListScene::new(ListSize::Rows2k)),
             Phase::TickRow,

@@ -242,7 +242,7 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
 }
 
 /// The formatter's, the equal palette write's, the caret stops' and the
-/// option chain's workloads, measured through the binary as the gate does:
+/// numeric table's workloads, measured through the binary as the gate does:
 /// every frame measured, none allocating once warm.
 #[test]
 fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_warm() {

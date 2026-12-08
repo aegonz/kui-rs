@@ -35,7 +35,7 @@ pub struct ImeSnapshotLocal {
     /// insert or a mark it was sent. An unmark changes no text. The core
     /// predicts it from the host's inputs, so a change the host did not
     /// send shows even when it keeps the length, the selection and the
-    /// marked range ("AAPL" set to "MSFT").
+    /// marked range ("TEMP" set to "LOAD").
     pub revision: u32,
     /// The caret.
     pub caret: Rect,

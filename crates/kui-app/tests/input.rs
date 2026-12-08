@@ -1399,34 +1399,34 @@ fn the_harness_sees_the_beep_and_the_copy() {
     assert!(harness.take_host_calls().is_empty(), "taken once");
 }
 
-/// The app's items a window enables and checks: Buy is gated, Show Grid
+/// The app's items a window enables and checks: Bold is gated, Show Grid
 /// checkable, Live both.
-const BUY: kui_types::CommandId = kui_types::CommandId(1);
+const BOLD: kui_types::CommandId = kui_types::CommandId(1);
 const GRID: kui_types::CommandId = kui_types::CommandId(2);
 const LIVE: kui_types::CommandId = kui_types::CommandId(3);
 
-const TRADE_BAR: kui_types::CheckedBar = kui_types::assert_bar(&[
+const FORMAT_BAR: kui_types::CheckedBar = kui_types::assert_bar(&[
     kui_types::Menu::app(&[]),
     kui_types::Menu::new(
-        "Trade",
+        "Format",
         &[
-            kui_types::Item::new("Buy", BUY).gated(),
+            kui_types::Item::new("Bold", BOLD).gated(),
             kui_types::Item::new("Show Grid", GRID).checkable(),
             kui_types::Item::new("Live", LIVE).gated().checkable(),
         ],
     ),
 ]);
 
-/// A root whose `Props` writes Buy's and Show Grid's bits from its
+/// A root whose `Props` writes Bold's and Show Grid's bits from its
 /// fields, as a menu bridge does.
 struct MenuBridge {
-    buy: bool,
+    bold: bool,
     grid: bool,
 }
 
 impl Body for MenuBridge {
     fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        cx.set_command_enabled(BUY, self.buy);
+        cx.set_command_enabled(BOLD, self.bold);
         cx.set_command_checked(GRID, self.grid);
     }
 }
@@ -1435,7 +1435,7 @@ impl Body for MenuBridge {
 fn menu_item(harness: &Harness, id: kui_types::CommandId) -> (bool, Option<bool>) {
     harness
         .menu_words()
-        .item(ItemTag::of(id, TRADE_BAR.index()))
+        .item(ItemTag::of(id, FORMAT_BAR.index()))
 }
 
 /// The words a window writes reach the host's menu with no further input
@@ -1446,18 +1446,22 @@ fn menu_item(harness: &Harness, id: kui_types::CommandId) -> (bool, Option<bool>
 #[test]
 fn the_menu_words_reach_the_host_visible_and_covered() {
     let config = Config {
-        menu_bar: &TRADE_BAR,
+        menu_bar: &FORMAT_BAR,
         ..Config::default()
     };
     let mut harness = Harness::with_config(
         Env::PANEL,
         config,
         MenuBridge {
-            buy: false,
+            bold: false,
             grid: true,
         },
     );
-    assert_eq!(menu_item(&harness, BUY), (false, None), "Props greyed Buy");
+    assert_eq!(
+        menu_item(&harness, BOLD),
+        (false, None),
+        "Props greyed Bold"
+    );
     assert_eq!(
         menu_item(&harness, GRID),
         (true, Some(true)),
@@ -1470,10 +1474,10 @@ fn the_menu_words_reach_the_host_visible_and_covered() {
     );
     let root = harness.root();
     harness.edit_body::<MenuBridge, _>(root, LaneBits::from_bits(1 << PROPS), |bridge| {
-        bridge.buy = true;
+        bridge.bold = true;
     });
     harness.steps(1);
-    assert_eq!(menu_item(&harness, BUY), (true, None), "the next Props");
+    assert_eq!(menu_item(&harness, BOLD), (true, None), "the next Props");
     let (inbox, live) =
         kui_core::inbox::Inbox::new(harness.core().changes(), 8, kui_core::inbox::Never);
     harness.edit(|lease| {
@@ -1507,9 +1511,13 @@ fn the_menu_words_reach_the_host_visible_and_covered() {
         (false, Some(false)),
         "the covered ingest's apply"
     );
-    harness.edit(|lease| lease.set_command_enabled(BUY, false));
+    harness.edit(|lease| lease.set_command_enabled(BOLD, false));
     harness.run_until(covered + Duration::from_secs(2));
-    assert_eq!(menu_item(&harness, BUY), (false, None), "a covered lease's");
+    assert_eq!(
+        menu_item(&harness, BOLD),
+        (false, None),
+        "a covered lease's"
+    );
     assert_eq!(harness.presents(), presents, "no frame while covered");
 }
 
@@ -1520,25 +1528,25 @@ fn the_menu_words_reach_the_host_visible_and_covered() {
 #[test]
 fn a_cell_takes_the_menu_words_as_it_is_attached() {
     let config = Config {
-        menu_bar: &TRADE_BAR,
+        menu_bar: &FORMAT_BAR,
         ..Config::default()
     };
     let (calls, _sink) = HostCallCell::counting(WindowId::next());
     let held = Arc::clone(&calls);
-    let item = move |id| held.commands().item(ItemTag::of(id, TRADE_BAR.index()));
+    let item = move |id| held.commands().item(ItemTag::of(id, FORMAT_BAR.index()));
     let harness = Harness::with_attached(Env::PANEL, config, (), |mut core: CoreWindow| {
         let mut lease = core.phases_mut().lease();
-        lease.set_command_enabled(BUY, false);
+        lease.set_command_enabled(BOLD, false);
         lease.set_command_checked(LIVE, true);
-        assert_eq!(item(BUY), (true, None), "a new cell's defaults");
+        assert_eq!(item(BOLD), (true, None), "a new cell's defaults");
         let core = core.with_host_calls(calls);
-        assert_eq!(item(BUY), (false, None), "the setup's grey, attached");
+        assert_eq!(item(BOLD), (false, None), "the setup's grey, attached");
         assert_eq!(item(LIVE), (true, Some(true)), "and its check");
         core
     });
-    assert_eq!(item(BUY), (false, None), "after the first step");
+    assert_eq!(item(BOLD), (false, None), "after the first step");
     assert_eq!(
-        menu_item(&harness, BUY),
+        menu_item(&harness, BOLD),
         (true, None),
         "not the harness's cell"
     );

@@ -82,7 +82,7 @@ pub(crate) type Rect = [u32; 4];
 
 /// The rects a frame keeps by default. Measured at 8, 16 and 32 by the
 /// bench's damage family (`acceptance --family=damage`, 2026-11-21): 8
-/// redraws the 30-cell quote board whole every frame; 32 draws it in
+/// redraws the 30-cell board whole every frame; 32 draws it in
 /// rects at 0.48 ms of GPU time against 16's 0.79, but costs the
 /// scattered line tick about 180 µs more CPU a frame in `render` (0.33
 /// against 0.15 ms) for no GPU time saved, past the +20 µs bar.

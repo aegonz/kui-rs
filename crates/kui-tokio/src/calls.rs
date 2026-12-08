@@ -2,7 +2,7 @@
 //! (MT-5).
 //!
 //! The UI starts each by key and one task answers them all: the order path
-//! of an app such as a live dashboard, where each press is one key and one
+//! of an app such as a shop, where each press is one key and one
 //! visible pending row.
 //!
 //! [`table`] makes four ends: the UI's [`Calls`], the [`Rows`] a state keeps
@@ -186,7 +186,7 @@ impl<K: Copy, T, E> Row<K, T, E> {
     /// nothing. Sticky: a re-arm of the same key keeps it, so a
     /// row that timed out never reads "never sent" after its retry fails
     /// `Closed`, and only [`Rows::forget`] clears it, once the app has
-    /// reconciled the row. An order desk shows such a row as "unsure".
+    /// reconciled the row. An orders table shows such a row as "unsure".
     pub const fn is_unsure(&self) -> bool {
         self.unsure
     }
@@ -517,7 +517,7 @@ impl<T, E> Ack<T, E> {
     ///
     /// A cancelled request's answer gets here: the call's own answer when
     /// it answered before the cancel was taken, `Lost` when the cancel
-    /// stopped it running, `Closed` when it never ran. An order desk reads
+    /// stopped it running, `Closed` when it never ran. An orders table reads
     /// the id a late 201 names, learns it on the order's row
     /// ([`Rows::learn`], by the key it started that request with, from its
     /// own record of what [`Calls::try_start`] or [`Calls::cancel`]
@@ -831,7 +831,7 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
     /// so its one answer still comes, stale ([`Ack::late`]): the call's own
     /// when it had answered, else `Lost` (dropped while it ran). Until that
     /// answer is applied the row is kept ([`Row::is_kept`]): another key's
-    /// start does not take it, so an order desk learns a late order id on
+    /// start does not take it, so an orders table learns a late order id on
     /// it. A `Lost`, or any answer whose outcome is unknown, makes it
     /// unsure until [`Rows::forget`], and so does the server's end with that
     /// answer lost to a full inbox ([`Applied::Gone`]). Calls made

@@ -5,7 +5,7 @@
 //!   commands. A full, paused or closed queue refuses a send at once and
 //!   gives its item back ([`Rejected`]), in the caller's own frame.
 //! - **Newest mode** ([`newest`]): one slot where the newest value wins, for
-//!   a subscription set, a chart's visible range or a strike window.
+//!   a subscription set, a chart's visible range or a map's viewport.
 //!
 //! The UI's ends have no `async` method and take no lock: a send is a few
 //! atomics on memory the queue made once. The task's ends wait with poll

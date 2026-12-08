@@ -576,14 +576,14 @@ fn foreign_counts_what_the_host_did_not_send_as_applied() {
 }
 
 /// A program's edit that keeps the length, the selection and the marked
-/// range ("AAPL" set to "MSFT") is foreign by the edit count, and the
+/// range ("TEMP" set to "LOAD") is foreign by the edit count, and the
 /// lease that took the field's body asks it at the next take, with no
 /// frame. A lease on another node asks nothing.
 #[test]
 fn a_programs_edit_of_the_same_length_is_foreign() {
     let mut t = Ime::new();
-    let aapl = t.fresh(insert, "AAPL");
-    t.w.send(&[aapl]);
+    let temp = t.fresh(insert, "TEMP");
+    t.w.send(&[temp]);
     let before = t.publish().unwrap();
     assert_eq!(before.foreign, t.first.foreign, "applied as sent");
     let asks = t.w.phases.ime_asks();
@@ -593,11 +593,11 @@ fn a_programs_edit_of_the_same_length_is_foreign() {
     {
         let mut lease = t.w.phases.lease();
         let field = lease.body_mut::<Field>(t.a).unwrap();
-        let _ = field.buffer.apply(Edit::SetText("MSFT"), &PlainLine);
+        let _ = field.buffer.apply(Edit::SetText("LOAD"), &PlainLine);
         field.revision = field.revision.wrapping_add(1);
     }
     let after = t.w.phases.take_ime().expect("asked with no frame");
-    assert_eq!(t.text(t.a), "MSFT");
+    assert_eq!(t.text(t.a), "LOAD");
     let text = after.text.unwrap();
     assert_eq!(
         (text.utf16_len, text.selected, text.marked),

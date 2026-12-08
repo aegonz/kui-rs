@@ -8,7 +8,7 @@ The boundary is:
 - KUI owns runtime creation, shutdown cancellation, redraw hooks, and task
   supervision.
 - The app owns protocol clients and domain services: HTTP, WebSocket, MQTT,
-  gRPC, auth, market data, persistence, and compute services.
+  gRPC, auth, sensor feeds, persistence, and compute services.
 
 Window frame loops do not run on this runtime. Each window's loop runs on a UI
 thread of its own (`kui-ui-<window id>`) that enters the runtime, so a view can
@@ -44,45 +44,45 @@ use kui::state::Observable;
 use tokio::sync::mpsc;
 
 #[derive(Clone)]
-struct Quote {
-    symbol: String,
-    price: f64,
+struct Reading {
+    sensor: String,
+    value: f64,
 }
 
-enum MarketCommand {
+enum SensorCommand {
     Subscribe(String),
     Unsubscribe(String),
 }
 
 #[derive(Clone)]
-struct MarketDataService {
-    commands: mpsc::Sender<MarketCommand>,
-    latest_quote: Observable<Option<Quote>>,
+struct SensorService {
+    commands: mpsc::Sender<SensorCommand>,
+    latest_reading: Observable<Option<Reading>>,
 }
 
-impl MarketDataService {
+impl SensorService {
     fn new(runtime: &RuntimeContext) -> Self {
         let (commands, command_rx) = mpsc::channel(128);
-        let latest_quote = Observable::new(None);
+        let latest_reading = Observable::new(None);
 
-        runtime.spawn_supervised("market-data", {
-            let latest_quote = latest_quote.clone();
+        runtime.spawn_supervised("sensors", {
+            let latest_reading = latest_reading.clone();
             move |shutdown| async move {
-                run_market_data_loop(shutdown, command_rx, latest_quote).await
+                run_sensor_loop(shutdown, command_rx, latest_reading).await
             }
         });
 
         Self {
             commands,
-            latest_quote,
+            latest_reading,
         }
     }
 }
 
-async fn run_market_data_loop(
+async fn run_sensor_loop(
     shutdown: CancellationToken,
-    mut commands: mpsc::Receiver<MarketCommand>,
-    latest_quote: Observable<Option<Quote>>,
+    mut commands: mpsc::Receiver<SensorCommand>,
+    latest_reading: Observable<Option<Reading>>,
 ) -> Result<(), String> {
     // Replace this placeholder with a WebSocket, MQTT, or gRPC streaming
     // client owned by the app.
@@ -97,19 +97,19 @@ async fn run_market_data_loop(
             }
             Some(command) = commands.recv() => {
                 match command {
-                    MarketCommand::Subscribe(symbol) => {
+                    SensorCommand::Subscribe(sensor) => {
                         // Forward to the open connection.
-                        let _ = symbol;
+                        let _ = sensor;
                     }
-                    MarketCommand::Unsubscribe(symbol) => {
-                        let _ = symbol;
+                    SensorCommand::Unsubscribe(sensor) => {
+                        let _ = sensor;
                     }
                 }
             }
             _ = reconnect_delay.tick() => {
-                latest_quote.set(Some(Quote {
-                    symbol: "AAPL".to_string(),
-                    price: 195.42,
+                latest_reading.set(Some(Reading {
+                    sensor: "boiler-1".to_string(),
+                    value: 21.5,
                 }));
             }
         }
@@ -118,7 +118,7 @@ async fn run_market_data_loop(
 
 fn main() {
     App::new()
-        .env_with_runtime_context(MarketDataService::new)
+        .env_with_runtime_context(SensorService::new)
         .run();
 }
 ```

@@ -114,10 +114,10 @@ fn library_build_and_prewarm_by_part() {
                 ms(named.plan()),
             );
             let started = Instant::now();
-            let _ = engine.shape_style("AAPL 187.42", &TextStyle::default().bold(), None, 2.0);
+            let _ = engine.shape_style("TEMP 187.42", &TextStyle::default().bold(), None, 2.0);
             declared.push(started.elapsed());
             let started = Instant::now();
-            let _ = engine.shape_style("AAPL 187.42", &TextStyle::default().italic(), None, 2.0);
+            let _ = engine.shape_style("TEMP 187.42", &TextStyle::default().italic(), None, 2.0);
             undeclared.push(started.elapsed());
             assert_eq!(engine.undeclared_scans(), 1, "italic was not declared");
         }

@@ -408,7 +408,7 @@ fn alignment_anchors_on_whole_device_pixels_including_negative_and_odd_parity() 
     ];
     let mut nodes = Vec::new();
     for align in alignments {
-        let mut leaf = TextLeaf::new("Bid", styles[SINGLE]);
+        let mut leaf = TextLeaf::new("Box", styles[SINGLE]);
         leaf.at = [50.0, 20.0];
         leaf.align = align;
         leaf.fixed_size = Some(Size::new(100.0, 40.0));
@@ -426,7 +426,7 @@ fn alignment_anchors_on_whole_device_pixels_including_negative_and_odd_parity() 
     let shaped = phases
         .text_mut()
         .unwrap()
-        .shape("Bid", styles[SINGLE], Some(100), 1.0)
+        .shape("Box", styles[SINGLE], Some(100), 1.0)
         .unwrap()
         .clone();
     let w = shaped.size().width;
@@ -446,9 +446,9 @@ fn alignment_anchors_on_whole_device_pixels_including_negative_and_odd_parity() 
 
     // Negative origin translation invariance: shifting `at` by -30 px shifts
     // every glyph origin by exactly -30 px (no truncation-toward-zero skew).
-    let mut pos = TextLeaf::new("Bid", styles[SINGLE]);
+    let mut pos = TextLeaf::new("Box", styles[SINGLE]);
     pos.at = [10.0, 10.0];
-    let mut neg = TextLeaf::new("Bid", styles[SINGLE]);
+    let mut neg = TextLeaf::new("Box", styles[SINGLE]);
     neg.at = [-20.0, -20.0];
     let n_pos = phases
         .lease()
@@ -800,7 +800,7 @@ fn text_str_unbounded_draws_whole_past_a_narrow_box() {
         unbounded: true,
         ..TextLeaf::new("", styles[ELLIPSIS])
     });
-    let words = "Order book depth";
+    let words = "Disk queue depth";
     let n_line = mount(TextLeaf {
         unbounded: true,
         ..TextLeaf::new(words, styles[WRAP])
@@ -985,7 +985,7 @@ fn build_f398_window(scale: f32) -> (Phases, [NodeId; 3], Vec<StyleId>) {
             At::End,
             seg_spec(true),
             TextLeaf::new(
-                "Fills arrive in bursts at the open and the spread widens across levels",
+                "Birds gather in groups at the dawn and the breeze stalls across lakes",
                 styles[WRAP],
             ),
         )
@@ -996,7 +996,7 @@ fn build_f398_window(scale: f32) -> (Phases, [NodeId; 3], Vec<StyleId>) {
             Some(root),
             At::End,
             seg_spec(false),
-            TextLeaf::new("AAPL 184.25", styles[NUMERIC]),
+            TextLeaf::new("TEMP 184.25", styles[NUMERIC]),
         )
         .unwrap();
     let ellip = phases

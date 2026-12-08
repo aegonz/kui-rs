@@ -158,7 +158,7 @@ impl Component for W2aScrollScreen {
                                             |ui| {
                                                 ui.add(
                                                     Button::labeled(
-                                                        "Trade",
+                                                        "Share",
                                                         self.style,
                                                         Action::new(screen, (), on_btn),
                                                     )

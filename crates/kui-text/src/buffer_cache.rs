@@ -556,7 +556,7 @@ mod tests {
             TextStyle::default().letter_spacing(-0.5).single_line(),
         ];
         let texts = [
-            "AAPL 187.42 +1.3%",
+            "TEMP 187.42 +1.3%",
             "one\ntwo\nthree",
             "short\nlines",
             "\u{5e9}\u{5dc}\u{5d5}\u{5dd} 42",

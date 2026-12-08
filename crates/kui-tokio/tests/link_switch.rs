@@ -838,37 +838,33 @@ fn received_is_monotone_and_two_producers_keep_their_own_order() {
     );
 }
 
-/// An order's record: its cumulative filled quantity (the protocol's own
+/// A job's record: its cumulative done count (the protocol's own
 /// version) and the `n` it is stamped with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Fill {
-    filled: u32,
+struct Progress {
+    done: u32,
     n: u64,
 }
 
 /// The reference merge (D6): the record with the greater
-/// `(filled, n)` wins.
-fn by_version(a: Fill, b: Fill) -> Fill {
-    if (b.filled, b.n) > (a.filled, a.n) {
-        b
-    } else {
-        a
-    }
+/// `(done, n)` wins.
+fn by_version(a: Progress, b: Progress) -> Progress {
+    if (b.done, b.n) > (a.done, a.n) { b } else { a }
 }
 
 /// The rejected merge: a side read stamped at its return wins on a later
 /// or equal `n`.
-fn stamped_at_return(stream: Fill, read: Fill) -> Fill {
+fn stamped_at_return(stream: Progress, read: Progress) -> Progress {
     if read.n >= stream.n { read } else { stream }
 }
 
-/// Test 9's merge: a side read (a REST snapshot of an order) is stamped
-/// with `received()` taken before its request; a fill the stream delivers
+/// Test 9's merge: a side read (a REST snapshot of a job) is stamped
+/// with `received()` taken before its request; an update the stream delivers
 /// during the request (`n` above the stamp) beats it under the reference
 /// merge. The control: stamped at its return, the read wins and shows the
-/// older fill.
+/// older update.
 #[test]
-fn a_fill_read_during_a_side_request_wins_the_reference_merge() {
+fn an_update_read_during_a_side_request_wins_the_reference_merge() {
     let wire = Wire::new();
     let first = wire.open();
     let mut rig = Rig::new(wire, switch_spec(), 64, Knobs::default());
@@ -877,7 +873,7 @@ fn a_fill_read_during_a_side_request_wins_the_reference_merge() {
     rig.settle();
     // The side request is sent: the stamp before it.
     let stamp = rig.received();
-    // While it is in flight the stream delivers a fill of 5.
+    // While it is in flight the stream delivers an update of 5.
     first.data([5]);
     rig.settle();
     rig.drain_all();
@@ -888,24 +884,21 @@ fn a_fill_read_during_a_side_request_wins_the_reference_merge() {
             Ev::Data { v: 5, n, .. } => Some(*n),
             _ => None,
         })
-        .expect("the fill");
-    assert!(n > stamp, "the fill is read after the stamp");
-    let stream = Fill { filled: 5, n };
-    // The read returns the order as the server saw it before that fill.
-    let read = Fill {
-        filled: 3,
-        n: stamp,
-    };
+        .expect("the update");
+    assert!(n > stamp, "the update is read after the stamp");
+    let stream = Progress { done: 5, n };
+    // The read returns the job as the server saw it before that update.
+    let read = Progress { done: 3, n: stamp };
     assert_eq!(by_version(stream, read), stream);
     assert_eq!(by_version(read, stream), stream);
-    // The control: stamped at its return (after the fill was read).
-    let at_return = Fill {
-        filled: 3,
+    // The control: stamped at its return (after the update was read).
+    let at_return = Progress {
+        done: 3,
         n: rig.received(),
     };
     assert_eq!(
         stamped_at_return(stream, at_return),
         at_return,
-        "control: the stamp at return shows the older fill"
+        "control: the stamp at return shows the older update"
     );
 }

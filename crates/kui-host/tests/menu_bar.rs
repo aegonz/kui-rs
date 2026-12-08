@@ -15,7 +15,7 @@
 //!   A4 R2-1 window proof (2026-11-28) shows a typed one does not;
 //! - every item's title, action, key equivalent and modifiers, tag and
 //!   target, in the bar's order; an item's hint shows after its title,
-//!   "Buy (B)", with no key equivalent; a tag names its item's places
+//!   "Bold (B)", with no key equivalent; a tag names its item's places
 //!   among the gated and checkable items; the Window and Services menus are
 //!   the application's; window tabbing is off;
 //! - key-downs, with the characters the window server gives them, reach
@@ -72,7 +72,7 @@ mod mac {
     const SEND: CommandId = CommandId(8);
     const GRID: CommandId = CommandId(9);
     const REMOVE: CommandId = CommandId(10);
-    const BUY: CommandId = CommandId(11);
+    const BOLD: CommandId = CommandId(11);
 
     /// An app's bar: an item in the app menu, a File menu before Edit, and
     /// a View menu between Edit and Window. The anchor: it keeps the rules.
@@ -94,7 +94,7 @@ mod mac {
                 Item::new("Show Grid", GRID)
                     .function(6, PRIMARY.with(Modifiers::ALT))
                     .checkable(),
-                Item::new("Buy", BUY).hint("B").gated(),
+                Item::new("Bold", BOLD).hint("B").gated(),
             ],
         ),
         Menu::Window,
@@ -322,7 +322,7 @@ mod mac {
                     tag(GRID)
                 ),
                 // A hint is shown, never a key equivalent.
-                format!("Buy (B) | kuiCommand: |  | {}", tag(BUY)),
+                format!("Bold (B) | kuiCommand: |  | {}", tag(BOLD)),
             ],
             &[
                 "Minimize | performMiniaturize: | cmd+\"m\" | 0".to_owned(),
@@ -347,7 +347,7 @@ mod mac {
         // The tags name their items.
         assert_eq!(command(item(&submenu(main, 0), 2).tag()), Some(SETTINGS));
         assert_eq!(command(item(&submenu(main, 3), 0).tag()), Some(GRID));
-        // And their places: Show Grid the first checkable item, Buy the
+        // And their places: Show Grid the first checkable item, Bold the
         // first gated one.
         let places = |at| {
             let tag = ItemTag::from_tag(item(&submenu(main, 3), at).tag()).expect("a tag");

@@ -88,7 +88,7 @@ kui_core::state! {
         /// Stream events no row claims yet: (order id, event).
         held: Untracked<Vec<(u32, String)>>,
         /// Stream events joined to their row: (press key, event).
-        fills: Untracked<Vec<(Key, String)>>,
+        updates: Untracked<Vec<(Key, String)>>,
         /// The desk's own record of its starts: (request, key, body).
         sent: Untracked<Vec<(ReqId, Key, String)>>,
         /// Each row a settling ack left, in order.
@@ -98,13 +98,13 @@ kui_core::state! {
     }
 }
 
-/// The order id an answer names (`tsm-<id>`).
+/// The order id an answer names (`job-<id>`).
 fn order_id(value: &str) -> Option<u32> {
-    value.strip_prefix("tsm-")?.parse().ok()
+    value.strip_prefix("job-")?.parse().ok()
 }
 
 /// The ack inbox's apply: settle, then learn the order id an answer names
-/// (`tsm-<id>`), a settled row's or a late one's (a create cancelled after
+/// (`job-<id>`), a settled row's or a late one's (a create cancelled after
 /// its call answered, found by the desk's record of its request), and adopt
 /// the events held for it. It asks every ack for a late answer, so one
 /// handed out with a settle would show in `late`.
@@ -144,11 +144,11 @@ fn on_ack(s: &mut Desk, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String
     });
     if learnt {
         let held = s.held.get_mut();
-        let fills = s.fills.get_mut();
+        let updates = s.updates.get_mut();
         held.retain(|(order, event)| {
             let adopt = *order == id;
             if adopt {
-                fills.push((key, event.clone()));
+                updates.push((key, event.clone()));
             }
             !adopt
         });
@@ -163,7 +163,7 @@ fn on_event(s: &mut Desk, marks: &mut kui_core::phase::Marks, event: &mut (u32, 
         .rows
         .edit_if(marks, |rows| (rows.row(Order(id)).map(Row::key), false));
     match row {
-        Some(key) => s.fills.get_mut().push((key, text)),
+        Some(key) => s.updates.get_mut().push((key, text)),
         None => s.held.get_mut().push((id, text)),
     }
 }
@@ -237,7 +237,7 @@ impl Rig {
                 tasks: Untracked::new(tasks),
                 applied: Untracked::new(Vec::new()),
                 held: Untracked::new(Vec::new()),
-                fills: Untracked::new(Vec::new()),
+                updates: Untracked::new(Vec::new()),
                 sent: Untracked::new(Vec::new()),
                 outcomes: Untracked::new(Vec::new()),
                 late: Untracked::new(Vec::new()),
@@ -673,10 +673,10 @@ fn each_keys_calls_reach_the_server_in_order_and_its_row_shows_the_last() {
     }
 }
 
-/// The two-key join: a fill on the stream for order `tsm-7` arrives before
+/// The two-key join: an update on the stream for order `job-7` arrives before
 /// the press's 201 names that id. The app holds it; when the answer lands,
-/// the row learns `Order(7)` and the held fill is adopted, and the next
-/// fill finds the row by its order id at once.
+/// the row learns `Order(7)` and the held update is adopted, and the next
+// update finds the row by its order id at once.
 #[test]
 fn an_event_before_the_201_is_held_then_adopted() {
     let runtime = workers(2);
@@ -695,32 +695,36 @@ fn an_event_before_the_201_is_held_then_adopted() {
             }
         },
     );
-    assert_eq!(rig.start(Press(1), "tsm-7"), Ok(ReqId::new(1)));
-    rig.event(7, "fill 1 @ 2.15");
+    assert_eq!(rig.start(Press(1), "job-7"), Ok(ReqId::new(1)));
+    rig.event(7, "update 1 @ 2.15");
     assert_eq!(
         rig.read(|s, lease| s.held.get(lease).clone()),
-        [(7, "fill 1 @ 2.15".to_owned())],
+        [(7, "update 1 @ 2.15".to_owned())],
         "no row claims order 7 before its 201"
     );
     open.add_permits(1);
-    assert_eq!(rig.settled(Press(1)), ready(1, "tsm-7"));
-    let (held, fills, key) = rig.read(|s, lease| {
+    assert_eq!(rig.settled(Press(1)), ready(1, "job-7"));
+    let (held, updates, key) = rig.read(|s, lease| {
         let rows = s.rows.get(lease);
         (
             s.held.get(lease).clone(),
-            s.fills.get(lease).clone(),
+            s.updates.get(lease).clone(),
             rows.row(Order(7)).map(Row::key),
         )
     });
     assert!(held.is_empty(), "held: {held:?}");
-    assert_eq!(fills, [(Press(1), "fill 1 @ 2.15".to_owned())], "adopted");
-    assert_eq!(key, Some(Press(1)), "the row is found by its order id");
-    rig.event(7, "fill 2 @ 2.16");
     assert_eq!(
-        rig.read(|s, lease| s.fills.get(lease).clone()),
+        updates,
+        [(Press(1), "update 1 @ 2.15".to_owned())],
+        "adopted"
+    );
+    assert_eq!(key, Some(Press(1)), "the row is found by its order id");
+    rig.event(7, "update 2 @ 2.16");
+    assert_eq!(
+        rig.read(|s, lease| s.updates.get(lease).clone()),
         [
-            (Press(1), "fill 1 @ 2.15".to_owned()),
-            (Press(1), "fill 2 @ 2.16".to_owned())
+            (Press(1), "update 1 @ 2.15".to_owned()),
+            (Press(1), "update 2 @ 2.16".to_owned())
         ]
     );
 }
@@ -1499,17 +1503,17 @@ fn hold(runtime: &tokio::runtime::Runtime) -> mpsc::Sender<()> {
 }
 
 /// F-603: a create cancelled after its call answered still names its
-/// order. Its 201 (`tsm-9`) waits in the ack inbox when the desk cancels the
-/// press, and a fill for order 9 comes on the stream meanwhile. The frame
+/// order. Its 201 (`job-9`) waits in the ack inbox when the desk cancels the
+/// press, and an update for order 9 comes on the stream meanwhile. The frame
 /// applies the ack as stale with its request; the desk takes the late
 /// answer, learns order 9 on the press's row by its record of that request,
-/// and adopts the held fill; the next fill finds the row at once.
+/// and adopts the held update; the next update finds the row at once.
 #[test]
 fn a_create_cancelled_after_its_call_answered_still_names_its_order() {
     let runtime = workers(2);
     let started = Arc::new(Mutex::new(Vec::new()));
     let mut rig = Rig::new(&runtime, 2, Serve::default(), false, echo(&started));
-    assert_eq!(rig.start(Press(1), "tsm-9"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(1), "job-9"), Ok(ReqId::new(1)));
     logged(&started, 1);
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(
@@ -1519,34 +1523,38 @@ fn a_create_cancelled_after_its_call_answered_still_names_its_order() {
     );
     assert_eq!(rig.found(Press(1)), Some(Remote::Idle));
     rig.events
-        .try_push((9, "fill 1 @ 2.15".to_owned()))
+        .try_push((9, "update 1 @ 2.15".to_owned()))
         .expect("room in the stream inbox");
     rig.harness.step();
-    let (applied, late, held, fills, key) = rig.read(|s, lease| {
+    let (applied, late, held, updates, key) = rig.read(|s, lease| {
         (
             s.applied.get(lease).clone(),
             s.late.get(lease).clone(),
             s.held.get(lease).clone(),
-            s.fills.get(lease).clone(),
+            s.updates.get(lease).clone(),
             s.rows.get(lease).row(Order(9)).map(Row::key),
         )
     });
     assert_eq!(applied, [Applied::Stale { req: ReqId::new(1) }]);
-    assert_eq!(late, [(ReqId::new(1), Ok("tsm-9".to_owned()))]);
+    assert_eq!(late, [(ReqId::new(1), Ok("job-9".to_owned()))]);
     assert!(held.is_empty(), "held: {held:?}");
-    assert_eq!(fills, [(Press(1), "fill 1 @ 2.15".to_owned())], "matched");
+    assert_eq!(
+        updates,
+        [(Press(1), "update 1 @ 2.15".to_owned())],
+        "matched"
+    );
     assert_eq!(key, Some(Press(1)), "the row is found by its order id");
     assert_eq!(
         rig.found(Press(1)),
         Some(Remote::Idle),
         "and stays cancelled"
     );
-    rig.event(9, "fill 2 @ 2.16");
+    rig.event(9, "update 2 @ 2.16");
     assert_eq!(
-        rig.read(|s, lease| s.fills.get(lease).clone()),
+        rig.read(|s, lease| s.updates.get(lease).clone()),
         [
-            (Press(1), "fill 1 @ 2.15".to_owned()),
-            (Press(1), "fill 2 @ 2.16".to_owned())
+            (Press(1), "update 1 @ 2.15".to_owned()),
+            (Press(1), "update 2 @ 2.16".to_owned())
         ]
     );
 }
@@ -1563,14 +1571,14 @@ fn an_answer_waiting_for_a_full_inbox_when_its_cancel_is_taken_is_read_late() {
     let started = Arc::new(Mutex::new(Vec::new()));
     let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
     for n in 1..=6_u64 {
-        let body = format!("tsm-{n}");
+        let body = format!("job-{n}");
         assert_eq!(rig.start(Press(1), &body), Ok(ReqId::new(n)));
         logged(&started, n as usize);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(n))));
     }
-    assert_eq!(rig.start(Press(1), "tsm-7"), Ok(ReqId::new(7)));
-    assert_eq!(rig.settled(Press(1)), ready(7, "tsm-7"));
+    assert_eq!(rig.start(Press(1), "job-7"), Ok(ReqId::new(7)));
+    assert_eq!(rig.settled(Press(1)), ready(7, "job-7"));
     let mut want: Vec<Applied<Key>> = (1..=6)
         .map(|n| Applied::Stale { req: ReqId::new(n) })
         .collect();
@@ -1581,7 +1589,7 @@ fn an_answer_waiting_for_a_full_inbox_when_its_cancel_is_taken_is_read_late() {
         .into_iter()
         .map(|(req, late)| (req.get(), late.expect("an answer")))
         .collect();
-    let want: Vec<(u64, String)> = (1..=6).map(|n| (n, format!("tsm-{n}"))).collect();
+    let want: Vec<(u64, String)> = (1..=6).map(|n| (n, format!("job-{n}"))).collect();
     assert_eq!(late, want, "every cancelled create's answer read late");
 }
 
@@ -1595,7 +1603,7 @@ fn a_late_answer_the_last_ack_folded_into_is_read_late() {
     let runtime = workers(2);
     let started = Arc::new(Mutex::new(Vec::new()));
     let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
-    assert_eq!(rig.start(Press(1), "tsm-9"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(1), "job-9"), Ok(ReqId::new(1)));
     logged(&started, 1);
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
@@ -1607,7 +1615,7 @@ fn a_late_answer_the_last_ack_folded_into_is_read_late() {
     }
     rig.gone();
     assert_eq!(rig.applied(), [Applied::Gone(None)]);
-    assert_eq!(rig.late(), [(ReqId::new(1), Ok("tsm-9".to_owned()))]);
+    assert_eq!(rig.late(), [(ReqId::new(1), Ok("job-9".to_owned()))]);
     assert_eq!(
         rig.table(),
         [(Press(1), Some(Order(9)), ReqId::new(1), Remote::Idle)],
@@ -1684,8 +1692,8 @@ fn a_row_whose_outcome_is_unknown_or_that_learnt_an_id_is_never_taken() {
         Ok(body)
     });
     assert_eq!(rig.start(Press(1), "slow"), Ok(ReqId::new(1)));
-    assert_eq!(rig.start(Press(2), "tsm-5"), Ok(ReqId::new(2)));
-    assert_eq!(rig.settled(Press(2)), ready(2, "tsm-5"));
+    assert_eq!(rig.start(Press(2), "job-5"), Ok(ReqId::new(2)));
+    assert_eq!(rig.settled(Press(2)), ready(2, "job-5"));
     assert_eq!(rig.failed(Press(1)), Failure::TimedOut);
     let before = rig.table();
     assert_eq!(before[1].1, Some(Order(5)), "2's row learnt order 5");
@@ -1735,11 +1743,11 @@ fn echo_or_slow(
 }
 
 /// F-609: a create cancelled after it went out keeps its row until its
-/// answer comes. Its 201 (`tsm-9`) waits in the ack inbox when the desk
+/// answer comes. Its 201 (`job-9`) waits in the ack inbox when the desk
 /// cancels the press; another key's start takes the free row, never the
 /// kept one, and a third key is refused `Full`, changing nothing. The
 /// frame applies the 201 stale: the desk learns order 9 on the press's
-/// row, still there, and the fill for order 9 is matched. A call still
+/// row, still there, and the update for order 9 is matched. A call still
 /// running at its cancel answers `Lost`, stale: that row stays kept until
 /// the desk forgets it, and then a start takes it.
 #[test]
@@ -1747,7 +1755,7 @@ fn a_cancelled_create_keeps_its_row_for_its_late_answer_and_a_lost_one_until_for
     let runtime = workers(2);
     let started = Arc::new(Mutex::new(Vec::new()));
     let mut rig = Rig::new(&runtime, 2, Serve::default(), false, echo_or_slow(&started));
-    assert_eq!(rig.start(Press(1), "tsm-9"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(1), "job-9"), Ok(ReqId::new(1)));
     logged(&started, 1);
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
@@ -1771,19 +1779,23 @@ fn a_cancelled_create_keeps_its_row_for_its_late_answer_and_a_lost_one_until_for
     assert_eq!(rig.start(Press(3), "c"), Err(Refused::Full));
     assert_eq!(rig.table(), before, "nothing changed");
     rig.events
-        .try_push((9, "fill 1 @ 2.15".to_owned()))
+        .try_push((9, "update 1 @ 2.15".to_owned()))
         .expect("room in the stream inbox");
     rig.stale(1);
-    let (late, held, fills) = rig.read(|s, lease| {
+    let (late, held, updates) = rig.read(|s, lease| {
         (
             s.late.get(lease).clone(),
             s.held.get(lease).clone(),
-            s.fills.get(lease).clone(),
+            s.updates.get(lease).clone(),
         )
     });
-    assert_eq!(late, [(ReqId::new(1), Ok("tsm-9".to_owned()))]);
+    assert_eq!(late, [(ReqId::new(1), Ok("job-9".to_owned()))]);
     assert!(held.is_empty(), "held: {held:?}");
-    assert_eq!(fills, [(Press(1), "fill 1 @ 2.15".to_owned())], "matched");
+    assert_eq!(
+        updates,
+        [(Press(1), "update 1 @ 2.15".to_owned())],
+        "matched"
+    );
     assert_eq!(
         rig.read(|s, lease| s.rows.get(lease).row(Order(9)).map(Row::key)),
         Some(Press(1)),

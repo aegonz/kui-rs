@@ -1,9 +1,9 @@
-//! The quote board `ui/board`: [`CELLS`] cells, 6 × 5 over the target.
+//! The cell board `ui/board`: [`CELLS`] cells, 6 × 5 over the target.
 //!
 //! Each cell is two segments: a rounded background with a rule under it
-//! (still), and its price, [`DIGITS`] bars in a fixed box.
+//! (still), and its value, [`DIGITS`] bars in a fixed box.
 //!
-//! - **tick**: every cell's price a new colour, bar by bar, in the same
+//! - **tick**: every cell's value a new colour, bar by bar, in the same
 //!   boxes: 30 small boxes apart a frame, the shape the damage family
 //!   (`acceptance --family=damage`) measures the rect cap on beside the
 //!   scattered grid ticks.
@@ -20,7 +20,7 @@ use super::quads::{self, Phase, SCALE, TARGET};
 
 /// The board's cells.
 pub const CELLS: usize = 30;
-/// Bars a price draws.
+/// Bars a value draws.
 pub const DIGITS: usize = 6;
 const COLUMNS: usize = 6;
 const PALETTE: [Color; 4] = [
@@ -30,24 +30,24 @@ const PALETTE: [Color; 4] = [
     Color::rgb(200, 204, 214),
 ];
 
-/// The app side of the quote board.
+/// The app side of the cell board.
 #[derive(Debug, Clone)]
-pub struct QuoteBoard {
-    prices: Vec<[QuadRec; DIGITS]>,
+pub struct CellBoard {
+    values: Vec<[QuadRec; DIGITS]>,
     rng: u64,
 }
 
-impl Default for QuoteBoard {
+impl Default for CellBoard {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl QuoteBoard {
-    /// The board with every price in its first colours.
+impl CellBoard {
+    /// The board with every value in its first colours.
     pub fn new() -> Self {
         let mut board = Self {
-            prices: Vec::with_capacity(CELLS),
+            values: Vec::with_capacity(CELLS),
             rng: 0x5eed_b0a2_d000_0030,
         };
         for cell in 0..CELLS {
@@ -61,7 +61,7 @@ impl QuoteBoard {
                     RowIndex::ZERO,
                 )
             });
-            board.prices.push(digits);
+            board.values.push(digits);
         }
         board
     }
@@ -88,9 +88,9 @@ impl QuoteBoard {
         segment.finish();
     }
 
-    fn write_price(&self, delta: &mut FrameDelta, cell: usize) {
+    fn write_value(&self, delta: &mut FrameDelta, cell: usize) {
         let mut segment = delta.begin_segment(header(2 * cell + 1));
-        segment.push(&self.prices[cell]);
+        segment.push(&self.values[cell]);
         segment.finish();
     }
 }
@@ -116,7 +116,7 @@ fn header(index: usize) -> SegmentHeader {
     }
 }
 
-impl SceneGrid for QuoteBoard {
+impl SceneGrid for CellBoard {
     fn family(&self) -> &'static str {
         "ui/board"
     }
@@ -144,7 +144,7 @@ impl SceneGrid for QuoteBoard {
         delta.flags.insert(DeltaFlags::FULL);
         for cell in 0..CELLS {
             Self::write_background(&mut delta, cell);
-            self.write_price(&mut delta, cell);
+            self.write_value(&mut delta, cell);
         }
         let palette = PALETTE.map(PaletteEntry::from_color);
         quads::write_root_and_palette(&mut delta, &palette);
@@ -156,11 +156,11 @@ impl SceneGrid for QuoteBoard {
         delta.reset();
         if phase == Phase::Tick {
             for cell in 0..CELLS {
-                for digit in &mut self.prices[cell] {
+                for digit in &mut self.values[cell] {
                     let fill = Paint::Literal(quads::color(quads::step(&mut self.rng)));
                     *digit = digit.with_fill(fill);
                 }
-                self.write_price(delta, cell);
+                self.write_value(delta, cell);
             }
         }
     }

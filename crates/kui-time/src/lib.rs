@@ -1,4 +1,4 @@
-//! KUI's clock time: what a clock, a fill's time column or an "as of" stamp
+//! KUI's clock time: what a clock, a log's time column or an "as of" stamp
 //! needs to show a wall-clock instant in a zone, with no allocation and no
 //! zone lookup per frame.
 //!

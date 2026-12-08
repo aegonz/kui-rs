@@ -81,7 +81,7 @@ fn scene(db: &cosmic_text::fontdb::Database, styles: &[Attrs], limit: usize) -> 
     fonts.set_shape_plan_limit(limit);
     for attrs in styles {
         let mut buffer = Buffer::new_empty(Metrics::new(26.0, 32.0));
-        buffer.set_text("AAPL 187.42 +1.3%", attrs, Shaping::Advanced, None);
+        buffer.set_text("TEMP 187.42 +1.3%", attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut fonts, false);
     }
     fonts

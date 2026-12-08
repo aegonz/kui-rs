@@ -1278,12 +1278,12 @@ kui_core::state! {
     }
 }
 
-struct MeasureOnlyTicker {
+struct MeasureOnlyCounter {
     state: StateId<Price>,
     style: StyleId,
 }
 
-impl Body for MeasureOnlyTicker {
+impl Body for MeasureOnlyCounter {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let cents = *rd.local(&rd.state(self.state).cents);
         cx.text_args(
@@ -1327,7 +1327,7 @@ impl Body for TickingPainter {
 /// automatically re-seeds and regains handle hits once it stabilizes and the
 /// `u8` reprobe counter wraps.
 #[test]
-fn measure_only_ticker_bypasses_handle_and_recovers_after_reprobe() {
+fn measure_only_counter_bypasses_handle_and_recovers_after_reprobe() {
     let styles = make_styles();
     let mut phases = window_with_nodes(&styles, 16);
     phases.set_viewport(400, 120, 1.0);
@@ -1341,7 +1341,7 @@ fn measure_only_ticker_bypasses_handle_and_recovers_after_reprobe() {
             Some(root),
             At::End,
             MountSpec::new(NodeKind::new(30)),
-            MeasureOnlyTicker {
+            MeasureOnlyCounter {
                 state,
                 style: styles.body,
             },
@@ -1464,19 +1464,19 @@ fn unmount_clears_volatile_miss_state_on_slot_reuse() {
         cents: cx.local(30_000),
     });
     let root = phases.root();
-    let ticker = phases
+    let counter = phases
         .lease()
         .mount(
             Some(root),
             At::End,
             MountSpec::new(NodeKind::new(32)),
-            MeasureOnlyTicker {
+            MeasureOnlyCounter {
                 state,
                 style: styles.body,
             },
         )
         .unwrap();
-    let slot_index = ticker.index();
+    let slot_index = counter.index();
 
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
@@ -1487,9 +1487,9 @@ fn unmount_clears_volatile_miss_state_on_slot_reuse() {
         delta.reset();
         phases.frame(false, &mut delta);
     }
-    assert_eq!(phases.node_shape_handle(ticker), None, "ticker in bypass");
+    assert_eq!(phases.node_shape_handle(counter), None, "counter in bypass");
 
-    phases.lease().unmount(ticker).unwrap();
+    phases.lease().unmount(counter).unwrap();
     let fresh = phases
         .lease()
         .mount(

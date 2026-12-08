@@ -8,11 +8,11 @@ use kui_core::cells::Words;
 use kui_core::latest_map::DenseKey;
 use kui_tokio::latest_table::{LatestTable, OutOfRange};
 
-/// Custom dense key (e.g., an option contract slot index).
+/// Custom dense key (e.g., a table row index).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ContractSlot(u16);
+struct ItemSlot(u16);
 
-impl DenseKey for ContractSlot {
+impl DenseKey for ItemSlot {
     fn index(self) -> usize {
         usize::from(self.0)
     }
@@ -22,22 +22,22 @@ impl DenseKey for ContractSlot {
     }
 }
 
-/// Four-word quote snapshot matching a live table row shape.
+/// Four-word snapshot matching a price-table row shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct QuoteRow {
-    bid_e4: i64,
-    ask_e4: i64,
+struct PriceRow {
+    low_e4: i64,
+    high_e4: i64,
     sizes: u64,
     stamp_ns: u64,
 }
 
-impl Words for QuoteRow {
+impl Words for PriceRow {
     const WORDS: usize = 4;
 
     fn to_words(self) -> [u64; 4] {
         [
-            self.bid_e4.cast_unsigned(),
-            self.ask_e4.cast_unsigned(),
+            self.low_e4.cast_unsigned(),
+            self.high_e4.cast_unsigned(),
             self.sizes,
             self.stamp_ns,
         ]
@@ -45,8 +45,8 @@ impl Words for QuoteRow {
 
     fn from_words(w: [u64; 4]) -> Self {
         Self {
-            bid_e4: w[0].cast_signed(),
-            ask_e4: w[1].cast_signed(),
+            low_e4: w[0].cast_signed(),
+            high_e4: w[1].cast_signed(),
             sizes: w[2],
             stamp_ns: w[3],
         }
@@ -55,88 +55,88 @@ impl Words for QuoteRow {
 
 #[test]
 fn fixed_capacity_contract_empty_unknown_clear_and_no_truncation() {
-    let (table, mut tx) = LatestTable::<ContractSlot, QuoteRow>::new(4);
+    let (table, mut tx) = LatestTable::<ItemSlot, PriceRow>::new(4);
     assert_eq!(table.capacity(), 4);
     assert_eq!(tx.capacity(), 4);
 
     // Every valid slot starts empty; unknown keys past capacity read None.
     for i in 0..4 {
-        assert_eq!(table.get(ContractSlot(i)), None);
-        assert_eq!(tx.get(ContractSlot(i)), None);
+        assert_eq!(table.get(ItemSlot(i)), None);
+        assert_eq!(tx.get(ItemSlot(i)), None);
     }
-    assert_eq!(table.get(ContractSlot(4)), None);
-    assert_eq!(table.get(ContractSlot(u16::MAX)), None);
+    assert_eq!(table.get(ItemSlot(4)), None);
+    assert_eq!(table.get(ItemSlot(u16::MAX)), None);
 
     // Writing an out-of-range key returns OutOfRange without panicking or truncating.
-    let q1 = QuoteRow {
-        bid_e4: 100_0000,
-        ask_e4: 100_0500,
+    let q1 = PriceRow {
+        low_e4: 100_0000,
+        high_e4: 100_0500,
         sizes: 0x000a | (0x0014 << 32),
         stamp_ns: 1,
     };
     assert_eq!(
-        tx.set(ContractSlot(4), q1),
+        tx.set(ItemSlot(4), q1),
         Err(OutOfRange {
             index: 4,
             capacity: 4
         })
     );
     assert_eq!(
-        tx.clear(ContractSlot(9)),
+        tx.clear(ItemSlot(9)),
         Err(OutOfRange {
             index: 9,
             capacity: 4
         })
     );
     // Out-of-range writes did not touch slot 0 (no silent modulo wrap).
-    assert_eq!(table.get(ContractSlot(0)), None);
+    assert_eq!(table.get(ItemSlot(0)), None);
 
     // Normal set, overwrite, reader minting, and clone sharing.
-    tx.set(ContractSlot(1), q1).expect("in range");
+    tx.set(ItemSlot(1), q1).expect("in range");
     let clone = table.clone();
     let minted = tx.reader();
-    assert_eq!(table.get(ContractSlot(1)), Some(q1));
-    assert_eq!(clone.get(ContractSlot(1)), Some(q1));
-    assert_eq!(minted.get(ContractSlot(1)), Some(q1));
-    assert_eq!(tx.get(ContractSlot(1)), Some(q1));
+    assert_eq!(table.get(ItemSlot(1)), Some(q1));
+    assert_eq!(clone.get(ItemSlot(1)), Some(q1));
+    assert_eq!(minted.get(ItemSlot(1)), Some(q1));
+    assert_eq!(tx.get(ItemSlot(1)), Some(q1));
 
     // set_all validates every key before writing any slot (no partial write).
-    let q2 = QuoteRow {
-        bid_e4: 200_0000,
-        ask_e4: 200_1000,
+    let q2 = PriceRow {
+        low_e4: 200_0000,
+        high_e4: 200_1000,
         sizes: 0x0005 | (0x0008 << 32),
         stamp_ns: 2,
     };
     assert_eq!(
-        tx.set_all(&[(ContractSlot(0), q2), (ContractSlot(4), q2)]),
+        tx.set_all(&[(ItemSlot(0), q2), (ItemSlot(4), q2)]),
         Err(OutOfRange {
             index: 4,
             capacity: 4
         })
     );
-    assert_eq!(table.get(ContractSlot(0)), None, "no partial write");
+    assert_eq!(table.get(ItemSlot(0)), None, "no partial write");
 
     // Valid set_all writes every entry in the batch.
-    tx.set_all(&[(ContractSlot(0), q1), (ContractSlot(3), q2)])
+    tx.set_all(&[(ItemSlot(0), q1), (ItemSlot(3), q2)])
         .expect("in range");
-    assert_eq!(table.get(ContractSlot(0)), Some(q1));
-    assert_eq!(table.get(ContractSlot(3)), Some(q2));
+    assert_eq!(table.get(ItemSlot(0)), Some(q1));
+    assert_eq!(table.get(ItemSlot(3)), Some(q2));
 
     // Clear returns true once, false when already empty.
-    assert_eq!(tx.clear(ContractSlot(1)), Ok(true));
-    assert_eq!(table.get(ContractSlot(1)), None);
-    assert_eq!(tx.clear(ContractSlot(1)), Ok(false));
+    assert_eq!(tx.clear(ItemSlot(1)), Ok(true));
+    assert_eq!(table.get(ItemSlot(1)), None);
+    assert_eq!(tx.clear(ItemSlot(1)), Ok(false));
 
     // clear_all resets every slot back to empty.
     tx.clear_all();
     for i in 0..4 {
-        assert_eq!(table.get(ContractSlot(i)), None);
+        assert_eq!(table.get(ItemSlot(i)), None);
     }
 
     // Values written before dropping the writer remain readable.
-    tx.set(ContractSlot(2), q2).expect("in range");
+    tx.set(ItemSlot(2), q2).expect("in range");
     drop(tx);
-    assert_eq!(table.get(ContractSlot(2)), Some(q2));
+    assert_eq!(table.get(ItemSlot(2)), Some(q2));
 }
 
 #[test]

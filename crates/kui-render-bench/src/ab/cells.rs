@@ -117,14 +117,14 @@
 //! - `core/paint_wake_move_all`: 128 such nodes pending an hour out in one
 //!   group that moves a point each frame: what a move of the node holding
 //!   every pending wake costs.
-//! - `core/chain_tick_{pct10,pct100,sub}`: an option chain of 1,000
+//! - `core/chain_tick_{pct10,pct100,sub}`: a table of 1,000
 //!   fixed-column numeric cells painted through `PaintCx::numeric`, each
 //!   price a `Memo<NumBuf>` of its `f64`. Per frame 10 % or all of the
 //!   prices move a cent (their memo formats, Measure and Paint run), or
 //!   all move within the cent (`sub`: every memo formats and backdates, so
 //!   nothing else runs).
 //! - `core/num_format`: the number formatter alone, 1,000 `Num::format`
-//!   calls a frame (prices, grouped notionals, signed percents, integers).
+//!   calls a frame (decimals, grouped totals, signed percents, integers).
 //! - `core/palette_equal`: a palette write of 105 entries from slot 1
 //!   equal to those held (a scheme switch between two schemes of the same
 //!   chrome), then the frame, on a window with no node.
@@ -274,7 +274,7 @@ const WAKES: &[(&str, PaintWakeKind)] = &[
     ("core/paint_wake_move_all", PaintWakeKind::MoveAll),
 ];
 
-/// The option-chain workloads: name and arm.
+/// The numeric-table workloads: name and arm.
 const CHAINS: &[(&str, ChainTickArm)] = &[
     ("core/chain_tick_pct10", ChainTickArm::Pct10),
     ("core/chain_tick_pct100", ChainTickArm::Pct100),

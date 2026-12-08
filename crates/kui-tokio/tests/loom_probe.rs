@@ -237,7 +237,7 @@ fn the_waking_end_reads_no_woken_data() {
     loom::model(|| {
         let base = Instant::now();
         let probe = Probe::new(base);
-        // A quiet market: Stale(Silent), its last item read at 1 µs, one
+        // A quiet feed: Stale(Silent), its last item read at 1 µs, one
         // more item on the stream.
         probe.store_last_rx(at(base, 1));
         probe.store_word(State::new(Phase::Stale, Why::Silent, 0, WOKEN));

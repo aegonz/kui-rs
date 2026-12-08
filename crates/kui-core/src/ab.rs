@@ -754,11 +754,11 @@ const fn resize_width(stride: u64, k: u64) -> u32 {
 }
 /// A note's text after its number: wider than the widest viewport the
 /// resize variant reaches, so every note wraps at every step.
-const NOTE: &str = "Fills arrive in bursts at the open, and the book thins out by \
-    midday: the spread widens, the depth on each side falls away, and a \
-    resting order that sat comfortably inside the touch now finds itself \
-    alone at the top of the queue. The ladder keeps every level on its own \
-    row, so a price that moves a cent moves one label and nothing else, \
+const NOTE: &str = "Birds gather in groups at the dawn, and the haze thins out by \
+    midday: the breeze stalls, the grass on each bank bends over, and a \
+    patient heron that sat comfortably beside the shore now finds itself \
+    alone at the end of the creek. The layout keeps every label on its own \
+    row, so a value that moves a step moves one label and nothing else, \
     while this note wraps across lines that move only when the window does.";
 
 crate::state! {
@@ -2944,7 +2944,7 @@ impl PaintTextLoad {
     }
 }
 
-/// Option-chain cells in `core/chain_tick` (1,000 fixed-column numeric cells,
+/// Numeric table cells in `core/chain_tick` (1,000 fixed-column numeric cells,
 /// ~6,000 glyphs total).
 const CHAIN_CELLS: usize = 1_000;
 
@@ -2959,13 +2959,13 @@ pub enum ChainTickArm {
     Pct10,
     /// 100% (1,000 cells) tick to brand-new prices each frame.
     Pct100,
-    /// Underlying prices tick within sub-cent noise so `Memo<NumBuf>` backdates
+    /// Values tick within sub-cent noise so `Memo<NumBuf>` backdates
     /// and neither Measure nor Paint runs.
     SubPrecision,
 }
 
 crate::state! {
-    /// One option-chain cell's state: raw `f64` price and its `Memo<NumBuf>`
+    /// One numeric cell's state: raw `f64` value and its `Memo<NumBuf>`
     /// rounded to two decimal places.
     struct ChainCellState {
         price: Local<f64>,
@@ -3013,7 +3013,7 @@ pub struct ChainTickLoad {
 }
 
 impl ChainTickLoad {
-    /// Build the 1,000-cell option chain with `fonts`, wait for the numeric
+    /// Build the 1,000-cell numeric table with `fonts`, wait for the numeric
     /// table to land, warm all digit slots, and run its initial FULL frame.
     ///
     /// # Panics
@@ -3159,8 +3159,8 @@ pub const NUM_FORMATS: usize = 1_000;
 
 /// `core/num_format`'s frame: the number formatter alone (no window).
 ///
-/// [`NUM_FORMATS`] numbers formatted through [`Num::format`]: option-chain
-/// prices at two decimals (seven in ten), grouped notionals (one in ten),
+/// [`NUM_FORMATS`] numbers formatted through [`Num::format`]: values at
+/// two decimals (seven in ten), grouped totals (one in ten),
 /// signed percents (one in ten) and integer volumes (one in ten), each a
 /// new value every frame.
 pub struct NumFormatLoad {
@@ -3288,7 +3288,7 @@ impl CaretLoad {
         let shaped = (0..CARET_LABELS)
             .map(|i| {
                 let text = format!(
-                    "Order {i:04} filled: {} x AAPL @ {}.{:02} (NASDAQ, limit day)",
+                    "Scene {i:04} filmed: {} x WIDE @ {}.{:02} (STUDIO, early cut)",
                     100 + i * 7,
                     180 + i % 20,
                     i * 13 % 100
@@ -3372,11 +3372,11 @@ impl Body for HiddenShot {
 /// The visible sibling node driving frames in [`HiddenOneshotLoad`]: writes
 /// its own opacity row each frame so the frame runs for another reason while
 /// the hidden pane's one-shots remain live.
-struct HiddenTicker {
+struct HiddenPacer {
     opacity: f32,
 }
 
-impl Body for HiddenTicker {
+impl Body for HiddenPacer {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
         Size::new(80.0, 16.0)
     }
@@ -3400,11 +3400,11 @@ pub struct HiddenOneshotLoad {
     phases: Phases,
     delta: FrameDelta,
     start: Instant,
-    ticker: NodeId,
+    pacer: NodeId,
 }
 
 impl HiddenOneshotLoad {
-    /// Mount the pane and ticker, start all [`HIDDEN_ONESHOTS`] one-shots while
+    /// Mount the pane and pacer, start all [`HIDDEN_ONESHOTS`] one-shots while
     /// visible, then hide the pane so every one-shot is live and hidden.
     ///
     /// # Panics
@@ -3414,7 +3414,7 @@ impl HiddenOneshotLoad {
     pub fn new() -> Self {
         let mut phases = Phases::new(Config::default(), || {}, ());
         phases.set_viewport(3024, 1964, 2.0);
-        let (gate, ticker) = {
+        let (gate, pacer) = {
             let mut lease = phases.lease();
             let root = lease.root();
             let gate = lease
@@ -3443,19 +3443,19 @@ impl HiddenOneshotLoad {
                     Curve::Linear,
                 ));
             }
-            let ticker_spec = MountSpec {
+            let pacer_spec = MountSpec {
                 rows: 1,
                 ..MountSpec::new(NodeKind::new(3))
             };
-            let ticker = lease
+            let pacer = lease
                 .mount(
                     Some(root),
                     At::End,
-                    ticker_spec,
-                    HiddenTicker { opacity: 1.0 },
+                    pacer_spec,
+                    HiddenPacer { opacity: 1.0 },
                 )
-                .expect("the ticker fits the window");
-            (gate, ticker)
+                .expect("the pacer fits the window");
+            (gate, pacer)
         };
         let start = Instant::now();
         let mut delta = FrameDelta::new();
@@ -3473,21 +3473,21 @@ impl HiddenOneshotLoad {
             phases,
             delta,
             start: hide_at,
-            ticker,
+            pacer,
         }
     }
 
-    /// Frame `k`: dirties the visible ticker's `Props` and runs a sampled frame
+    /// Frame `k`: dirties the visible pacer's `Props` and runs a sampled frame
     /// while all [`HIDDEN_ONESHOTS`] one-shots stay hidden; returns the prop
     /// rows written plus one when the frame showed.
     #[inline]
     pub fn frame(&mut self, k: u64) -> u64 {
         {
             let mut lease = self.phases.lease();
-            if let Some(body) = lease.body_mut::<HiddenTicker>(self.ticker) {
+            if let Some(body) = lease.body_mut::<HiddenPacer>(self.pacer) {
                 body.opacity = if k.is_multiple_of(2) { 0.5 } else { 1.0 };
             }
-            lease.dirty(self.ticker, LaneBits::from_bits(1 << PROPS));
+            lease.dirty(self.pacer, LaneBits::from_bits(1 << PROPS));
         }
         let at = self.start + std::time::Duration::from_nanos((k + 1) * WAKE_PERIOD_NS);
         let frame = self.phases.frame_sampled(false, at, &mut self.delta);
@@ -4277,7 +4277,7 @@ mod tests {
             assert_eq!(
                 load.shapes(),
                 (shapes_before, evicted_before),
-                "{arm:?}: zero shapes on changed prices"
+                "{arm:?}: zero shapes on changed values"
             );
             let slots_after = load.slot_stats().unwrap();
             assert_eq!(
@@ -4546,10 +4546,10 @@ mod tests {
     }
 
     /// `core/oneshot_hidden_64` keeps 64 live hidden one-shots while a visible
-    /// sibling ticker drives frames: warm, only the 1 visible ticker runs
+    /// sibling pacer drives frames: warm, only the 1 visible pacer runs
     /// `Props` and writes 1 prop row per frame (0 hidden `Props` runs, F-627).
     #[test]
-    fn hidden_oneshot_load_keeps_64_hidden_shots_and_drives_ticker() {
+    fn hidden_oneshot_load_keeps_64_hidden_shots_and_drives_pacer() {
         let frames = 60;
         let mut load = HiddenOneshotLoad::new();
         assert_eq!(load.phases().active_animations(), HIDDEN_ONESHOTS);
@@ -4568,7 +4568,7 @@ mod tests {
         assert_eq!(
             visits.lane(PROPS),
             frames,
-            "only the visible ticker runs Props; 64 hidden one-shots do 0 Props work: {visits:?}"
+            "only the visible pacer runs Props; 64 hidden one-shots do 0 Props work: {visits:?}"
         );
         assert_eq!(
             visits.lane(MEASURE) + visits.lane(PLACE) + visits.lane(PAINT),
@@ -4578,7 +4578,7 @@ mod tests {
         assert_eq!(
             written,
             2 * frames,
-            "1 ticker prop row written + 1 frame shown per frame (0 hidden row writes)"
+            "1 pacer prop row written + 1 frame shown per frame (0 hidden row writes)"
         );
         assert_eq!(load.phases().active_animations(), HIDDEN_ONESHOTS);
     }

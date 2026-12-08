@@ -565,7 +565,7 @@ mod tests {
         for spec in declared() {
             for (size, width) in [(13.0, None), (21.0, Some(80))] {
                 let style = spec.text_style().font_size(size);
-                let _ = engine.shape_style("AAPL 187.42 +1.3%", &style, width, 2.0);
+                let _ = engine.shape_style("TEMP 187.42 +1.3%", &style, width, 2.0);
             }
         }
     }
@@ -712,7 +712,7 @@ mod tests {
             for size in [11.0, 13.0, 17.0, 24.0] {
                 for (scale, width) in [(1.0, None), (2.0, Some(180))] {
                     let _ = engine.shape_style(
-                        "AAPL 187.42 +1.3%",
+                        "TEMP 187.42 +1.3%",
                         &style.font_size(size),
                         width,
                         scale,
@@ -917,7 +917,7 @@ mod tests {
         let _ui = FramePath::Ui.enter();
         let before = FontMatchScans::this_thread();
         for id in ids {
-            let _ = second.shape("AAPL 187.42 +1.3%", id, None, 2.0);
+            let _ = second.shape("TEMP 187.42 +1.3%", id, None, 2.0);
         }
         assert_eq!(
             FontMatchScans::this_thread().since(before),

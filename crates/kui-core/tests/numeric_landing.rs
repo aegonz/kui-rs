@@ -613,7 +613,7 @@ fn text_within_and_text_str_within_hit_one_shape_and_mismatch_shapes_twice() {
     let library = fresh_plex_library();
     let mut styles = DeclaredStyles::new();
     let ellipsis = styles.declare(&TextStyle::default().font_size(14.0).single_line());
-    let sample = "Order Execution Latency Summary Beyond Box Width";
+    let sample = "Frame Rendering Latency Summary Beyond Box Width";
 
     // Matching inset (24 pt on both Measure and Paint): exactly 1 shape!
     {

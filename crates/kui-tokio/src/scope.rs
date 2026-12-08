@@ -240,8 +240,8 @@ impl Scope {
     /// ```
     /// # let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
     /// let mut scope = kui_tokio::Scope::new(runtime.handle());
-    /// let order = String::from("buy 1");
-    /// scope.spawn(move |_| async move { drop(order) }).unwrap();
+    /// let job = String::from("print 1");
+    /// scope.spawn(move |_| async move { drop(job) }).unwrap();
     /// ```
     ///
     /// A future that borrows a value the UI thread owns (a state's field,
@@ -250,8 +250,8 @@ impl Scope {
     /// ```compile_fail,E0597
     /// # let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
     /// let mut scope = kui_tokio::Scope::new(runtime.handle());
-    /// let order = String::from("buy 1");
-    /// let field = &order;
+    /// let job = String::from("print 1");
+    /// let field = &job;
     /// scope.spawn(move |_| async move { let _ = field.len(); }).unwrap();
     /// ```
     ///
@@ -275,8 +275,8 @@ impl Scope {
     /// let mut scope = kui_tokio::Scope::new(runtime.handle());
     /// let mut harness = Harness::with_config(Env::PANEL, kui_core::phase::Config::default(), ());
     /// harness.edit(|_lease| {
-    ///     let order = String::from("buy 1");
-    ///     scope.spawn(move |_| async move { drop(order) }).unwrap();
+    ///     let job = String::from("print 1");
+    ///     scope.spawn(move |_| async move { drop(job) }).unwrap();
     /// });
     /// ```
     pub fn spawn<F, Fut>(&mut self, task: F) -> Result<(), Cancelled>
