@@ -187,7 +187,7 @@ change 1). Upstream tracks it as **gfx-rs/wgpu#9937** (present's wall time
 regressed in wgpu 30, from #9361, the fix for #6748).
 
 **Numbers.** KUI's probe, a scratch test kept as a diff
-(in F-448's lane), draws one triangle a frame
+(outside the tree), draws one triangle a frame
 into a bare `CAMetalLayer` with no window, through the window surface's
 own device, queue and submit. On the frame thread it reads each wgpu
 site's allocations and the wall time of `queue.present`, and it counts
