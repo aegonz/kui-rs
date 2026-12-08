@@ -214,15 +214,15 @@ mod mac {
     }
 
     /// The four-character code in `event`'s quit-reason attribute, if it
-    /// has one: read as a type code (`typeCodeValue`), the shape the
-    /// system's quit event is commonly read with, else as an enumerated
-    /// one (`enumCodeValue`); each coerces, and gives 0 when it cannot.
+    /// has one, read as a type code (`typeCodeValue`). The read coerces, so
+    /// an enumerated descriptor gives its code too (the tests send both
+    /// shapes); it gives 0 when it cannot.
     fn quit_reason(event: &AnyObject) -> Option<u32> {
         // SAFETY: AppKit passes the quit event as an
         // `NSAppleEventDescriptor`, which answers these selectors: the
         // attribute lookup takes an `AEKeyword` (a `u32`) and returns a
-        // descriptor or nil; `typeCodeValue` and `enumCodeValue` return an
-        // `OSType` (a `u32`).
+        // descriptor or nil; `typeCodeValue` returns an `OSType` (a
+        // `u32`).
         unsafe {
             let responds: bool =
                 msg_send![event, respondsToSelector: sel!(attributeDescriptorForKeyword:)];
@@ -233,11 +233,6 @@ mod mac {
                 msg_send![event, attributeDescriptorForKeyword: QUIT_REASON];
             let reason = reason?;
             let code: u32 = msg_send![&*reason, typeCodeValue];
-            let code = if code == 0 {
-                msg_send![&*reason, enumCodeValue]
-            } else {
-                code
-            };
             (code != 0).then_some(code)
         }
     }

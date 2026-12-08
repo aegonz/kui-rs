@@ -503,7 +503,8 @@ where
 /// once, even with the main thread blocked; once the exit is under way,
 /// the first one does (kui-host's [`SignalQuit`]). A process the app
 /// starts gets their default actions back. Their earlier actions come back
-/// as it returns.
+/// as it returns. A caught signal can cut short, once, a call another
+/// thread is blocked in (`EINTR`); the standard library and tokio retry.
 ///
 /// What no hook covers: `SIGKILL`, a force quit, a crash, and a UI-thread
 /// panic in a `panic = "abort"` build (KUI's release profile) end the

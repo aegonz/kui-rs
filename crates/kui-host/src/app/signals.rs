@@ -31,6 +31,13 @@
 //! **Cost.** Nothing while no signal comes: a dispatch source is a kernel
 //! event its queue receives only when it fires. Per signal, one callback
 //! on a dispatch thread. None on the frame path or the main thread.
+//!
+//! **Interrupted calls.** A caught signal, unlike an ignored one, runs the
+//! handler on whichever thread the kernel picks, and a call there that
+//! `SA_RESTART` does not restart (`poll`, `select`, `kevent`, `nanosleep`)
+//! returns early with `EINTR`. The standard library's waits and tokio
+//! retry; it happens at most once per signal, and the app is quitting by
+//! then.
 
 /// Routes `SIGINT` and `SIGTERM` to a callback while it lives
 /// ([`Self::install`]). Its drop stops watching and puts back the actions
@@ -180,6 +187,7 @@ mod mac {
     /// The handler that catches a watched signal: it does nothing (the
     /// source sees the signal). Caught, not ignored, so a child process
     /// gets the default action back as it executes.
+    #[inline(never)]
     extern "C" fn caught(_signal: c_int) {}
 
     /// The address `sigaction` reports for [`caught`].
@@ -232,8 +240,12 @@ mod mac {
                 };
                 // SAFETY: `sigaction` with a valid signal number and a
                 // handler that touches nothing.
-                unsafe {
-                    sigaction(signal_number, &raw const catch, std::ptr::null_mut());
+                let status =
+                    unsafe { sigaction(signal_number, &raw const catch, std::ptr::null_mut()) };
+                if status != 0 {
+                    // Still at its default: nothing to watch for.
+                    stop(source);
+                    continue;
                 }
                 watches.push(Watch {
                     signal: signal_number,
@@ -383,6 +395,19 @@ mod tests {
     /// process of their own.)
     #[test]
     fn one_at_a_time_and_the_drop_restores() {
+        // The test process may have started with the signals ignored.
+        for signal_number in [SIGINT, SIGTERM] {
+            let default = SigAction {
+                handler: SIG_DFL,
+                mask: 0,
+                flags: 0,
+            };
+            // SAFETY: `sigaction` with a valid signal number and the
+            // default action.
+            unsafe {
+                super::mac::sigaction(signal_number, &raw const default, std::ptr::null_mut());
+            }
+        }
         let before = [SIGINT, SIGTERM].map(super::mac::action);
         let first = SignalQuit::install(|| {}).expect("installed");
         assert!(
