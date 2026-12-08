@@ -311,7 +311,9 @@ fn the_prewarm_face_is_the_shaped_face() {
 
 /// A face at the asked weight, or a variable face whose axis covers it,
 /// still wins as before: Plex Regular and Italic at 400, Tuffy at 500, and
-/// `.SF NS` instanced at 300 and 700.
+/// `.SF NS` instanced at 300 and 700. Here the CSS face is the same face;
+/// `an_exact_weight_wins_before_style_as_before` is the case where they
+/// differ.
 #[cfg(target_os = "macos")]
 #[test]
 fn exact_and_variable_faces_are_unchanged() {
@@ -339,6 +341,59 @@ fn exact_and_variable_faces_are_unchanged() {
     ];
     for (style, face, weight) in cases {
         assert_draws_in(library, &mut engine, SAMPLE, &style, face, weight);
+    }
+}
+
+/// The first pass takes a face at the asked weight before it matches style,
+/// where CSS matches stretch, then style, then weight; the patch's CSS order
+/// applies only when no face of the family has the weight. macOS's Didot
+/// ships Regular, Italic and Bold, no Bold Italic: bold italic draws Didot
+/// Bold with a synthetic slant, where fontdb's CSS query picks Didot Italic.
+/// This pins today's pick until KUI synthesizes bold (F-306); F-714 holds
+/// the order question. No bundled or curated family has that set of faces
+/// (Arial and Menlo ship all four), so the test loads Didot's file.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_exact_weight_wins_before_style_as_before() {
+    let didot =
+        std::fs::read("/System/Library/Fonts/Supplemental/Didot.ttc").expect("Didot (macOS)");
+    let library = bundled().font_data(didot).build();
+    let didot_face = |style: fontdb::Style, weight: u16| {
+        let faces: Vec<_> = faces_of(&library, "Didot")
+            .into_iter()
+            .filter(|id| {
+                library
+                    .db
+                    .face(*id)
+                    .is_some_and(|face| face.style == style && face.weight.0 == weight)
+            })
+            .collect();
+        assert_eq!(faces.len(), 1, "Didot {style:?} {weight}: {faces:?}");
+        faces[0]
+    };
+    let bold = didot_face(fontdb::Style::Normal, 700);
+    let italic = didot_face(fontdb::Style::Italic, 400);
+    assert_eq!(
+        faces_of(&library, "Didot").len(),
+        3,
+        "Regular, Italic, Bold"
+    );
+    let css = library.db.query(&fontdb::Query {
+        families: &[fontdb::Family::Name("Didot")],
+        weight: fontdb::Weight::BOLD,
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Italic,
+    });
+    assert_eq!(css, Some(italic), "CSS matches style before weight");
+
+    let mut engine = TextEngine::new(&library);
+    let style = TextStyle::default().font_family("Didot").bold().italic();
+    assert_draws_in(&library, &mut engine, SAMPLE, &style, bold, 700);
+    for (_, key) in drawn(&library, &mut engine, SAMPLE, &style) {
+        assert!(
+            key.flags().contains(CacheKeyFlags::FAKE_ITALIC),
+            "Didot Bold is upright, slanted for italic: {key:?}"
+        );
     }
 }
 
