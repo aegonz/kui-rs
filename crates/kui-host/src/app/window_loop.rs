@@ -1380,8 +1380,8 @@ where
         }
         let published = self.clock.now();
         record.set_stamp(FrameStage::Published, published);
-        self.cost_join
-            .note_ui(frame_id, published.saturating_duration_since(now));
+        let ui = published.saturating_duration_since(now);
+        self.cost_join.note_ui(frame_id, ui);
         self.scheduler.observe(SchedulerEvent::Completed {
             published: Some(frame_id),
         });
@@ -1441,13 +1441,10 @@ where
         // is moot and the failure run is over (H-3).
         self.retry.reset();
         self.presented_any = true;
+        let called = presentation.present_called;
         let render_cost = RenderCost {
-            render: presentation
-                .present_called
-                .saturating_duration_since(acquired),
-            present_call: presentation
-                .present_called
-                .saturating_duration_since(presentation.submitted),
+            render: called.saturating_duration_since(acquired),
+            present_call: called.saturating_duration_since(presentation.submitted),
         };
         let term = gpu_term(presentation.gpu_cost, self.scheduler.budgets().gpu);
         let joined = self
