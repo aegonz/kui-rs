@@ -816,6 +816,15 @@ fn the_native_decoration_geometry_is_recorded_and_checked() {
     }
 }
 
+/// `fit.json`'s rows: one decorated line per face, size and baseline phase.
+fn fit_rows() -> Vec<Json> {
+    let text = std::fs::read_to_string(data_dir().join("fit.json")).expect("fit.json");
+    match serde_json::from_str(&text).expect("fit.json is JSON") {
+        Json::Array(rows) => rows,
+        other => panic!("fit.json is not a list of rows: {other:?}"),
+    }
+}
+
 /// FIT.md's underline for one `fit.json` row: whether it snaps, its centre
 /// below the baseline and its thickness, in points.
 fn native_underline(row: &Json) -> (bool, f64, f64) {
@@ -828,7 +837,13 @@ fn native_underline(row: &Json) -> (bool, f64, f64) {
         return (false, 0.4723 * descent.floor(), thickness);
     }
     let t = (thickness - 1e-9).ceil();
-    let e = if row["face"] == "futura" { 0.5 } else { 0.0 };
+    // A face with a line gap hangs it half a point lower (fitted on one
+    // face, Futura; provisional until F-704 measures a second).
+    let e = if num(row, &["metrics_pt", "leading"]) > 0.0 {
+        0.5
+    } else {
+        0.0
+    };
     let top = phase.ceil() + (descent / 2.0 - t / 2.0 + e).floor().max(1.0);
     (true, top + t / 2.0 - phase, t)
 }
@@ -867,13 +882,11 @@ fn native_strike(row: &Json) -> (bool, f64, f64) {
 /// so FIT.md cannot go stale on its own.
 #[test]
 fn fit_md_rule_holds_on_fit_json() {
-    let text = std::fs::read_to_string(data_dir().join("fit.json")).expect("fit.json");
-    let fit: Json = serde_json::from_str(&text).expect("fit.json is JSON");
-    let rows = fit.as_array().expect("fit rows");
+    let rows = fit_rows();
     assert_eq!(rows.len(), 457);
     let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
     let (mut underline_misses, mut strike_misses) = (Vec::new(), Vec::new());
-    for row in rows {
+    for row in &rows {
         let id = format!(
             "{} {} {}",
             row["face"].as_str().unwrap_or("?"),
@@ -925,6 +938,71 @@ fn fit_md_rule_holds_on_fit_json() {
 /// Whether a `fit.json` stroke is on the point grid (snapped).
 fn snapped(stroke: &Json) -> bool {
     stroke["on_point_grid"] == true
+}
+
+/// The big-endian i16 at `at` in `font`'s table `tag` (an sfnt file).
+fn sfnt_i16(font: &[u8], tag: &[u8; 4], at: usize) -> f64 {
+    let be = |i: usize| (u32::from(font[i]) << 8) | u32::from(font[i + 1]);
+    let tables = be(4) as usize;
+    let record = (0..tables)
+        .map(|i| 12 + 16 * i)
+        .find(|r| &font[*r..*r + 4] == tag)
+        .unwrap_or_else(|| panic!("no {tag:?} table"));
+    let offset = ((be(record + 8) << 16) | be(record + 10)) as usize;
+    f64::from(be(offset + at) as u16 as i16)
+}
+
+/// FIT.md's knife edge: CoreText's Plex metrics sit a hair under the exact
+/// table values, and the rule needs that side. From the font's own tables
+/// it draws the 40 pt underline a point low and puts the 20 pt baseline a
+/// point low, unless each input is first lowered by a relative 1e-5.
+#[test]
+fn fit_md_knife_edge_holds() {
+    let font =
+        std::fs::read(workspace_root().join("crates/kui-text/fonts/IBMPlexSans-Regular.ttf"))
+            .expect("the bundled Plex");
+    let em = sfnt_i16(&font, b"head", 18);
+    // Font units to points at `size`, exactly (Plex's em is 1000 units).
+    let exact = |units: f64, size: f64| units * size / em;
+    let (ascent, descent) = (sfnt_i16(&font, b"hhea", 4), -sfnt_i16(&font, b"hhea", 6));
+    let thickness = sfnt_i16(&font, b"post", 10);
+    assert_eq!(sfnt_i16(&font, b"hhea", 8), 0.0, "Plex has no line gap");
+    let lowered = |x: f64| x * (1.0 - 1e-5);
+    let round = |x: f64| (x + 0.5).floor();
+    let top = |d: f64, t: f64| (d / 2.0 - t.ceil() / 2.0).floor().max(1.0);
+    let rows = fit_rows();
+    let plex = |size: f64| {
+        let on_grid = |r: &&Json| num(r, &["baseline_phase_pt"]) == 0.0;
+        (rows.iter())
+            .find(|r| r["face"] == "plex" && num(r, &["size_pt"]) == size && on_grid(r))
+            .unwrap_or_else(|| panic!("plex {size} pt"))
+    };
+    let at_40 = plex(40.0);
+    let native = num(at_40, &["underline", "centre_pt_below_baseline"])
+        - num(at_40, &["underline", "thickness_pt"]) / 2.0;
+    let (d, t) = (exact(descent, 40.0), exact(thickness, 40.0));
+    let (coretext, coretext_t) = (
+        num(at_40, &["metrics_pt", "descent"]),
+        num(at_40, &["metrics_pt", "underline_thickness"]),
+    );
+    assert!(
+        coretext < d && coretext > d - 1e-3,
+        "{coretext} against {d}"
+    );
+    assert_eq!(native, 3.0);
+    assert_eq!(top(coretext, coretext_t), native, "CoreText's descent");
+    assert_eq!(top(d, t), native + 1.0, "the exact descent: a point low");
+    assert_eq!(top(lowered(d), lowered(t)), native, "lowered by 1e-5");
+    let at_20 = plex(20.0);
+    let offset = num(at_20, &["textkit_line_pt", "baseline_offset"]);
+    let (a, coretext) = (exact(ascent, 20.0), num(at_20, &["metrics_pt", "ascent"]));
+    assert!(
+        coretext < a && coretext > a - 1e-3,
+        "{coretext} against {a}"
+    );
+    assert_eq!(round(coretext), offset, "CoreText's ascent");
+    assert_eq!(round(a), offset + 1.0, "the exact ascent: a point low");
+    assert_eq!(round(lowered(a)), offset, "lowered by 1e-5");
 }
 
 /// One CoreText picture against KUI's picture of the same polarity and

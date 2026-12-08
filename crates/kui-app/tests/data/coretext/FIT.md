@@ -38,7 +38,8 @@ so the native 2x picture is the 1x geometry times two.
   context it draws into. An offscreen 2x bitmap snaps to half points,
   which no window does. A PDF snaps to points, as a window does.
   Rasterized at 2x, the PDF reproduced the window captures of 2026-12-07
-  (taken at 1x and 2x) except:
+  (the 2x captures; at 1x the bitmap is native, and the PDF raster differs
+  from the 1x captures in about 6,400 glyph pixels) except:
   - 80 pixels of one glyph in the Tuffy 13 pt row (61 on the light side),
     about 0.01 of the row's ink;
   - on the light side, the translucent row: 2,598 pixels, each one or two
@@ -78,9 +79,12 @@ The inputs:
    - Below 9 pt, the `d < 2` arm adds the system font and Verdana at 6
      and 7 pt and Futura at 5 pt, whose `T` is 0.35 pt or more.
 2. **Snapped.** Otherwise, the thickness is `t = ceil(T)` and the top is
-   `B + max(1, floor(D/2 − t/2 + e))`, with `e = 0`.
-   - Futura needs `e = 0.5`. It is the only face here with a line gap; we
-     did not find why it needs the half point.
+   `B + max(1, floor(D/2 − t/2 + e))`, with `e = 0` for a face without a
+   line gap (`L = 0`) and `e = 0.5` for a face with one.
+   - `e = 0.5` is fitted on one face, Futura, the only one here with a
+     line gap: Futura gets 78 of its 82 rows with it, and 51 with
+     `e = 0`. It is provisional until a second face with a line gap is
+     measured (F-704). We did not find why Futura needs the half point.
    - The design note's `max(1, round(T))` gets the thickness of 296 of the
      413 snapped rows in `fit.json`; `ceil` gets all 413. For example,
      Plex at 17 pt has `T` = 1.02 pt, and the native underline is 2 pt
@@ -118,6 +122,15 @@ The inputs:
 down from the grid, every snapped stroke moves down a whole point. The
 exceptions are listed below.
 
+**Rounding.** `round(x)` is `floor(x + 0.5)`. CoreText's values sit a hair
+under the exact table values: Plex at 40 pt has `D` = 10.9998 where its
+hhea descender gives 11, and at 20 pt `A` = 20.4999 and `D` = 5.4999 where
+the tables give 20.5 and 5.5. The rule needs that side of each step.
+Computed exactly from the tables, Plex at 40 pt gets an underline top of
+4 pt where native draws 3, and Plex at 20 pt a baseline offset of 21 pt
+where TextKit's is 20, unless each input is first lowered by a relative
+1e-5.
+
 ## Rows the rule misses
 
 Of the 437 rows from 9 to 48 pt, the underline rule gets the hairline
@@ -132,9 +145,11 @@ misses:
 
 Notes on the misses:
 - Tuffy 20 pt off the grid follows the rule. Its native top stays at the
-  same absolute place for every phase from 0 to 63/64. This looks like
-  rounding noise in TextKit's own arithmetic: a value a hair above a whole
-  point.
+  same absolute place for every phase from 0 to 63/64. The cause is
+  unexplained. It is not rounding noise in the inputs: Tuffy's metrics are
+  exact binary fractions at whole sizes (2048 units per em), and the
+  floor's arguments at 19 and 20 pt (1.84 and 1.97) are not near a step.
+  F-704 bounds the effect with a sweep in tenths of a point.
 - Futura 13 pt steps at a phase of 33/64, not 1/64: its stroke hangs off
   the baseline plus half a point.
 
