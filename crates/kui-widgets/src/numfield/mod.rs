@@ -60,6 +60,7 @@ use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::field::MIN_FIELD_HEIGHT;
 use crate::kinds;
 use crate::look::{Look, WidgetInput, WidgetProps};
+use crate::segmented::BoolSource;
 use crate::theme::Token;
 use crate::widget::Widget;
 
@@ -488,12 +489,6 @@ mod sealed {
     impl<S: CoreState> StepsSourceSealed for Lens<S, Local<Option<Steps>>> {}
     impl<S: CoreState> StepsSourceSealed for LensAt<S, Local<Option<Steps>>> {}
     impl<S: CoreState> StepsSourceSealed for LensAtMut<S, Local<Option<Steps>>> {}
-
-    pub trait BoolSourceSealed {}
-    impl BoolSourceSealed for bool {}
-    impl<S: CoreState> BoolSourceSealed for Lens<S, Local<bool>> {}
-    impl<S: CoreState> BoolSourceSealed for LensAt<S, Local<bool>> {}
-    impl<S: CoreState> BoolSourceSealed for LensAtMut<S, Local<bool>> {}
 }
 
 /// Where a [`NumField`] reads and writes its [`NumFieldState`].
@@ -702,41 +697,6 @@ impl<S: CoreState> StepsSource for LensAtMut<S, Local<Option<Steps>>> {
         lease
             .state(lens.state())
             .and_then(|state| *lens.get(state).get(lease))
-    }
-}
-
-/// Source of a boolean visual flag on [`NumField`] (`blocked` or `stale`):
-/// either a plain `bool` or a tracked `Local<bool>` lens read in `Paint`.
-pub trait BoolSource: sealed::BoolSourceSealed + Copy + PartialEq + Send + 'static {
-    /// Tracked read in `Paint`.
-    fn read<L: lane::Lane>(&self, rd: &Rd<'_, L>) -> bool;
-}
-
-impl BoolSource for bool {
-    #[inline]
-    fn read<L: lane::Lane>(&self, _rd: &Rd<'_, L>) -> bool {
-        *self
-    }
-}
-
-impl<S: CoreState> BoolSource for Lens<S, Local<bool>> {
-    #[inline]
-    fn read<L: lane::Lane>(&self, rd: &Rd<'_, L>) -> bool {
-        *rd.local(rd.field(*self))
-    }
-}
-
-impl<S: CoreState> BoolSource for LensAt<S, Local<bool>> {
-    #[inline]
-    fn read<L: lane::Lane>(&self, rd: &Rd<'_, L>) -> bool {
-        *rd.local(rd.field_at(*self))
-    }
-}
-
-impl<S: CoreState> BoolSource for LensAtMut<S, Local<bool>> {
-    #[inline]
-    fn read<L: lane::Lane>(&self, rd: &Rd<'_, L>) -> bool {
-        *rd.local(rd.field_at(LensAtMut::read(*self)))
     }
 }
 
@@ -1013,8 +973,9 @@ impl<Src, Stp, OnCom, Blk, Stl> NumField<Src, Stp, OnCom, Blk, Stl> {
         self
     }
 
-    /// Visual-only blocked look (`State::Blocked` + muted ink), from a `bool`
-    /// or tracked `Local<bool>` lens. The field remains interactive.
+    /// Visual-only blocked look (`State::Blocked` + muted ink), from any
+    /// [`BoolSource`] (a `bool`, or a lens over a `bool` cell, read in
+    /// `Paint`). The field remains interactive.
     #[must_use]
     pub fn blocked<B: BoolSource>(self, blocked: B) -> NumField<Src, Stp, OnCom, B, Stl> {
         NumField {
@@ -1034,8 +995,9 @@ impl<Src, Stp, OnCom, Blk, Stl> NumField<Src, Stp, OnCom, Blk, Stl> {
         }
     }
 
-    /// Stale-source indicator (`Token::MutedDim` text ink), from a `bool` or
-    /// tracked `Local<bool>` lens.
+    /// Stale-source indicator (`Token::MutedDim` text ink), from any
+    /// [`BoolSource`] (a `bool`, or a lens over a `bool` cell, read in
+    /// `Paint`).
     #[must_use]
     pub fn stale<S: BoolSource>(self, stale: S) -> NumField<Src, Stp, OnCom, Blk, S> {
         NumField {
@@ -2339,8 +2301,8 @@ where
         let micro_recipe = look.recipe(rd, Part::MicroKey, Finish::Neutral);
         let value = field.source.read(rd).read(rd);
         let steps = field.steps.read(rd);
-        let blocked = field.blocked.read(rd);
-        let is_stale = field.stale.read(rd);
+        let blocked = field.blocked.read_bool(rd);
+        let is_stale = field.stale.read_bool(rd);
 
         if !field.enabled && !cx.is_recheck() {
             self.dragging = false;
