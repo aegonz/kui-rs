@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 330 128" width="330" height="128" role="img" aria-label="KUI">
+  <title>KUI</title>
+  <g transform="translate(0 0)">
+    <defs>
+      <linearGradient id="l-body" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#2a2e38"/><stop offset="0.55" stop-color="#1b1e25"/><stop offset="1" stop-color="#121418"/>
+      </linearGradient>
+      <linearGradient id="l-rim" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/><stop offset="0.5" stop-color="#ffffff" stop-opacity="0.06"/><stop offset="1" stop-color="#000000" stop-opacity="0.35"/>
+      </linearGradient>
+      <radialGradient id="l-led" cx="0.5" cy="0.5" r="0.5">
+        <stop offset="0" stop-color="#ff551a" stop-opacity="0.55"/><stop offset="1" stop-color="#ff551a" stop-opacity="0"/>
+      </radialGradient>
+      <filter id="l-drop" x="-30%" y="-30%" width="160%" height="170%">
+        <feDropShadow dx="0" dy="5.0" stdDeviation="5.0" flood-color="#000" flood-opacity="0.35"/>
+      </filter>
+    </defs>
+    <rect x="8.0" y="6.0" width="112.0" height="112.0" rx="32.0" fill="url(#l-body)" filter="url(#l-drop)"/>
+    <rect x="8.75" y="6.75" width="110.5" height="110.5" rx="31.25" fill="none" stroke="url(#l-rim)" stroke-width="1.5"/>
+    <g fill="none" stroke="#f2f4f8" stroke-width="12.0" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M44.0 30.0V92.0"/>
+      <path d="M80.0 52.0L50.0 74.0"/>
+      <path d="M60.0 67.0L82.0 92.0"/>
+    </g>
+    <circle cx="95.0" cy="29.0" r="13.0" fill="url(#l-led)"/>
+    <circle cx="95.0" cy="29.0" r="5.5" fill="#ff713d"/>
+  </g>
+  <g transform="translate(160 4)" fill="none" stroke="#14161a" stroke-width="12.0" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6.0 22.0V92.0"/>
+    <path d="M42.0 52.0L12.0 74.0"/>
+    <path d="M22.0 67.0L44.0 92.0"/>
+    <path d="M64.0 52.0V74.0A18.0 18.0 0 0 0 100.0 74.0V52.0M100.0 74.0V92.0"/>
+    <path d="M122.0 52.0V92.0"/>
+    <circle cx="122.0" cy="29.0" r="7.5" fill="#ff551a" stroke="none"/>
+  </g>
+</svg>

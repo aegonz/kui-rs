@@ -1,0 +1,256 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <img src="docs/assets/logo-light.svg" alt="KUI" width="300">
+  </picture>
+</p>
+
+<p align="center"><b>A native GPU UI framework for Rust, built around one rule: every frame on time, and no frame without a reason.</b></p>
+
+<p align="center">
+  <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-1f222a?style=flat-square">
+  <img alt="Rust 1.96" src="https://img.shields.io/badge/rust-1.96-1f222a?style=flat-square">
+  <img alt="macOS 14+ on Apple Silicon" src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1f222a?style=flat-square">
+  <img alt="Status: pre-1.0, v2 rewrite in progress" src="https://img.shields.io/badge/status-pre--1.0-ff551a?style=flat-square">
+</p>
+
+<!-- HERO -->
+
+KUI draws native desktop apps on the GPU with [wgpu](https://wgpu.rs) on Metal.
+You describe the screen in plain Rust: state cells, a view builder, widgets.
+KUI does the rest: layout, text, motion, input and the frame loop, down to
+when each frame reaches the glass.
+
+It targets apps that stay open all day and update constantly, such as
+dashboards, consoles and monitoring tools. Those apps need frames that are
+always on time, and they should cost nothing while nothing changes.
+
+## The frame contract
+
+These four rules are what KUI is for. Each one is checked by code in this
+repository, not just promised.
+
+| Rule | What it means | Where it is enforced |
+|---|---|---|
+| **Native refresh rate** | Frames follow the display's own refresh: 120 Hz on a ProMotion panel, 165 Hz on a fast external monitor. Every display has its own clock. | `kui-frame`'s vsync sources, driven by `NSView.displayLink` |
+| **Frames never tear** | Every present is synchronized to vsync. Latency comes from presenting later in the frame, never from tearing. | [`kui-app/tests/never_tear.rs`](crates/kui-app/tests/never_tear.rs) rejects any non-vsync present mode in the code |
+| **Idle renders nothing** | With nothing to animate and no input, KUI builds no frames and wakes no threads. Occluded windows pause. | [`kui-frame/tests/activity_policy.rs`](crates/kui-frame/tests/activity_policy.rs) and the scheduler's demand vocabulary |
+| **Zero allocations on steady frames** | Hovering, scrolling a 1,000-row list, typing and resizing allocate nothing once warm. | [`kui-reference/tests/allocations.rs`](crates/kui-reference/tests/allocations.rs), using a counting global allocator |
+
+The work for each frame is proportional to what changed. KUI does not diff
+the whole tree: state cells mark exactly the nodes they feed.
+
+## A taste of the API
+
+This is an excerpt from the [reference app](crates/kui-reference/src/lib.rs),
+which is built on the public `kui` crate alone:
+
+```rust
+use kui::prelude::*;
+
+state! {
+    pub struct AppState {
+        pub count: Local<u32>,
+        pub count_text: Local<InlineText<32>>,
+    }
+}
+
+fn increment(app: &mut AppState, marks: &mut Marks) {
+    let next = app.count.edit(marks, |n| {
+        *n = n.wrapping_add(1);
+        *n
+    });
+    app.count_text.set(marks, format_count(next));
+}
+
+impl Component for CounterPanel {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let inc = Action::on(self.app, increment);
+        ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
+            ui.row(Flex::row().gap(12.0).cross(Cross::Center), |ui| {
+                ui.add(Button::labeled("Increment", self.styles.body, inc));
+                ui.add(Label::of(AppState::count_text(self.app), self.styles.value));
+            });
+        });
+    }
+}
+
+pub fn app() -> App {
+    App::new(kui::theme_rubber::THEME)
+        .title("KUI reference")
+        .size(1280.0, 800.0)
+        .resizable(true)
+        .styles(&AppStyles::styles())
+}
+
+fn main() -> Result<(), RunError> {
+    app().run(Reference::new)
+}
+```
+
+The label is bound to the `count_text` cell, not to a copy of its value. A
+click writes the cell, and only the nodes that read it are rebuilt.
+
+## Quick start
+
+You need macOS 14 or later on Apple Silicon, the Xcode command line tools and
+[rustup](https://rustup.rs). The pinned toolchain (Rust 1.96) installs itself
+on the first build. KUI is not on crates.io yet, so clone the repository:
+
+```bash
+git clone https://github.com/aegonz/kui-rs
+cd kui-rs
+cargo run --release -p kui-proofs --bin motion_gallery               # every kind of motion
+cargo run --release -p kui-proofs --bin theme_switch -- --showcase   # two looks, live switching
+```
+
+The first release build takes a few minutes, because the release profile uses
+fat LTO. `motion_gallery` prints a live readout of the display's refresh
+period, late frames and allocations every second.
+
+## What's in the box
+
+- **State and views.** Typed state cells, an inbox for work from other
+  threads, and a view builder with rows, columns, grids, scrolling and keyed
+  lists.
+- **Widgets.** Buttons, toggles, segmented controls, chips, readouts, text
+  fields, scroll views and keyed lists, all styled by the theme rather than
+  one by one.
+- **Text.** Shaping and line layout through a patched
+  [cosmic-text](https://github.com/pop-os/cosmic-text), a shape cache, a
+  glyph atlas, IME composition and bidirectional text.
+- **Themes.** A look is a *scheme* × *palette* × *feel*, and each look ships
+  as its own crate. `kui-theme-rubber` is Dark Titanium chrome with a
+  Persimmon accent and a soft-rubber feel. `kui-theme-trough` is a light,
+  machined look.
+- **Motion.** Springs and timelines driven by the display clock. They stop
+  when they settle, so an app with nothing moving draws nothing.
+- **Dashboards.** `kui-dashboard` is a snap grid of tiles that change tier
+  as the window resizes.
+- **Async beside the UI.** `kui-tokio` runs tokio tasks that feed a window
+  without blocking it, with gRPC streaming through `tonic` (both behind
+  feature flags).
+- **Audio cues.** `kui-audio` is a lock-free, 32-voice mixer with a NEON
+  path, played through CoreAudio and started on the frame clock.
+- **Native shell.** The menu bar, the clipboard, time zones (via Jiff), and
+  `cargo kui-bundle`, which packages a program as a signed `.app` for
+  development.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    app["your app"] --> kui["kui · one crate to import"]
+    subgraph components["Components"]
+        widgets["kui-widgets<br/>view builder, widgets, theme"]
+        dashboard["kui-dashboard"]
+        themes["kui-theme-rubber<br/>kui-theme-trough"]
+    end
+    subgraph core_layer["UI core"]
+        core["kui-core<br/>state cells, inbox, node table"]
+        text["kui-text<br/>shaping, layout, glyphs"]
+        records["kui-records<br/>draw records, frame delta"]
+    end
+    subgraph window["Window and GPU"]
+        appc["kui-app<br/>window phases, runner"]
+        host["kui-host<br/>input, OS services, Metal layer"]
+        frame["kui-frame<br/>frame scheduler, vsync"]
+        render["kui-render<br/>vertex pulling, retained target"]
+    end
+    services["kui-tokio · kui-audio · kui-time"]
+    kui --> components & appc & services
+    components --> core
+    core --> text & records
+    appc --> core & host & render
+    host --> frame
+    render --> records
+```
+
+One frame works like this. Input or a cell write marks the nodes that changed.
+The app thread rebuilds only those nodes and writes the result as compact draw
+records in the GPU's byte layout. The render thread draws them by vertex
+pulling from persistently mapped GPU buffers into a retained target. The frame
+is presented on the display link's vsync and timed against the moment it
+reached the glass.
+
+| Crate | What it holds |
+|---|---|
+| `kui` | The one crate an app imports: a curated prelude, the app builder and the crates below. |
+| `kui-core` | The UI core: state cells, the inbox, the node table and handles, with work in proportion to change. |
+| `kui-widgets` | The view builder, its containers, the widgets, the theme and the elements. |
+| `kui-text` | The text engine: font library, shaping, line layout, shape cache and glyph rasterization. |
+| `kui-records` | Draw records in the GPU's layout, colour words, handles, property rows and the frame delta. |
+| `kui-render` | The renderer: records drawn by vertex pulling from persistently mapped GPU slabs into a retained target. |
+| `kui-app` | The core in a window: the window's phases, the runner, and a headless harness (feature `testing`). |
+| `kui-host` | The window host: input vocabulary, OS services, the Metal layer, GPU completion and frame-timing records. |
+| `kui-frame` | When a window makes a frame: the frame scheduler, demand vocabulary, activity policy and vsync sources. |
+| `kui-types` | Plain values: geometry, colour and the frame-path thread mark. |
+| `kui-dashboard` | A snap grid of tiles: the grid model, whole-pixel geometry and tile state. |
+| `kui-theme-rubber`, `kui-theme-trough` | Two complete looks, each a scheme, palette and feel. |
+| `kui-tokio`, `kui-audio`, `kui-time` | Async tasks beside the UI, audio cues, and clock time. |
+| `kui-reference` | The reference app: what an app built on `kui` alone looks like. |
+| `kui-proofs` | Self-driving on-screen window proofs and galleries. |
+| `kui-bundle` | `cargo kui-bundle`: packages a program as an ad hoc signed macOS `.app`. |
+| `kui-oracle` | The pixel oracle: draw records rasterized on the CPU by tiny-skia to judge the renderer's frames. |
+| `kui-counters`, `kui-perf-schema`, `kui-perfcheck`, `kui-render-bench` | Measurement: instructions retired, allocation counts by thread and region, and `cargo perfcheck`, the local performance regression gate. |
+
+See [architecture.md](architecture.md) for each crate's dependencies.
+
+## How it is verified
+
+- **4,800+ tests** across the workspace, including headless window tests that
+  step a real window one refresh at a time on a scripted clock.
+- **74 [loom](https://github.com/tokio-rs/loom) models** of the lock-free
+  handoffs between the app, render and audio threads.
+- **A pixel oracle.** Frames from the GPU renderer are compared against a CPU
+  rasterization of the same draw records.
+- **Allocation gates.** A counting global allocator fails a test if a steady
+  frame allocates.
+- **`cargo perfcheck`.** A local benchmark gate that compares timings against
+  a committed baseline before a change merges.
+- **Planned:** an extensive testing framework for apps built on KUI, which
+  will drive and assert on a real app end to end. It is designed but not yet
+  public.
+
+## Status and roadmap
+
+KUI is **pre-1.0**. The v2 rewrite of the core is in progress on this branch,
+so APIs change without notice. Today it runs on **macOS 14+ on Apple
+Silicon** only.
+
+- **Now:** finishing the v2 core, widget completeness and the reference app.
+- **Planned:** the public testing framework; Linux and Windows hosts (the
+  platform code already sits behind the host and frame seam); accessibility
+  with VoiceOver; a 1.0 release on crates.io.
+
+Comments and commit messages cite IDs such as `F-205`, `ADR-048` or `MT-8`.
+They point into the project's private design log and issue tracker. The code
+and tests here are the public record.
+
+## How it is built
+
+KUI is designed, directed and managed by [Leandro](https://github.com/aegonz).
+Most of the code was written by AI coding agents, mainly Anthropic's
+**Claude** (through Claude Code) and Google's **Antigravity**. They worked in
+parallel lanes under Leandro's plan, architecture decisions and reviews. Every
+change goes through review and the measured gates above before it merges, and
+the commit trailers record which agent wrote what.
+
+The result is a fast-moving codebase with long, careful comments, because the
+agents write down the reasoning behind each decision next to the code.
+
+## Contributing
+
+KUI is developed in a private working repository and mirrored here. Issues and
+discussion are welcome. Pull requests can't be merged directly while v2 is in
+flux, but good ideas will be carried over.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option. Third-party code and fonts keep
+their own licenses: see [THIRD-PARTY.md](THIRD-PARTY.md).
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in KUI by you, as defined in the Apache-2.0 license,
+shall be dual licensed as above, without any additional terms or conditions.
