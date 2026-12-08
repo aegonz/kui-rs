@@ -230,7 +230,9 @@ bytes = "1.10"
 # - cosmic-text 0.19.0 with a shape-plan limit its owner sets and a count of
 #   the plans it builds (F-321): kui-text keeps every plan its styles need,
 #   where cosmic-text keeps 6. And a family asked at a weight it lacks draws
-#   its nearest face, not a fallback family (F-688, CSS Fonts 4 §5.2).
+#   its nearest face, not a fallback family (F-688, CSS Fonts 4 §5.2). And
+#   Basic shaping looks a missing character up down the fallback list
+#   Advanced shaping walks (F-713).
 [patch.crates-io]
 wgpu-core = { path = "vendor/wgpu-core" }
 cosmic-text = { path = "vendor/cosmic-text" }

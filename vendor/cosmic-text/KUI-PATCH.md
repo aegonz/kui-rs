@@ -27,9 +27,12 @@
   0.19.0 is the newest release, and main still keeps 6 plans with no way to
   size or count them, so no upgrade replaces this patch yet. The second
   change (F-688, below) is upstream's issue 241, open since 2024, with an
-  open, unreviewed fix (PR 551, 2026-11-16).
-- Two changes, each its own commit after the plain copy's, so `git show` of
-  each is exactly that change: F-321 and F-688, below.
+  open, unreviewed fix (PR 551, 2026-11-16). The third (F-713, below) is
+  KUI's own: no upstream issue asks for it, and upstream chose one fallback
+  face for Basic shaping on purpose, to keep it cheap (PR 498, merged
+  2026-04-04, in 0.19.0).
+- Three changes, each its own commit after the plain copy's, so `git show`
+  of each is exactly that change: F-321, F-688 and F-713, below.
 
 ## The change (F-321)
 
@@ -117,23 +120,21 @@ What does not change:
   first pass found none. A shape-cache hit runs none of this.
 - The generic monospace family takes the same key, so its nearest face is
   tried before another monospace family's face at the asked weight. KUI
-  reaches that path only through cosmic-text's basic-shaping fallback.
+  reached that path only through upstream's basic-shaping fallback, which
+  F-713 (below) replaces, so KUI no longer reaches it.
 - Not covered by a test, read only: that monospace path; a nearest face that
   is variable with an axis that misses the asked weight (instanced at the
   axis end); a family of two or more static weights, neither asked (fontdb's
-  CSS order picks among them); Basic shaping (below).
+  CSS order picks among them).
 
-What does change under Basic shaping (`TextShaping::Basic`, which
-`TextStyle::disable_ligatures()` sets): cosmic-text's `shape_skip`
-(`src/shape.rs`) takes one font for the run and tries one more only for a
-named family with a glyph missing: the generic sans-serif (or monospace)
-family's face. A bold run in a family that lacks bold now draws in that
-family's nearest face, where the whole run drew in `.SF NS` before. A
-character that face lacks is then a missing glyph (tofu) unless the one
-extra font has it; it never does when the family is the app's default
-family (the generic family's face is that same face), and an unnamed family
-gets no extra font. The same already happened at an exact weight. F-713
-gives Basic shaping the full fallback walk.
+Under Basic shaping (`TextShaping::Basic`, which
+`TextStyle::disable_ligatures()` sets), upstream's `shape_skip` took one
+font for the run and tried one more only for a named family with a glyph
+missing: the generic sans-serif (or monospace) family's face. With F-688
+alone, a bold run in a family that lacks bold drew in that family's nearest
+face, where the whole run drew in `.SF NS` before, so a character that face
+lacked was a missing glyph (tofu) unless the one extra font had it. F-713
+(below) gives Basic shaping the full fallback walk.
 
 What KUI sees: `.bold()` on a family with no bold face and no covering axis
 draws the family's nearest face, not `.SF NS` Bold, until KUI synthesizes
@@ -146,6 +147,79 @@ Open Sans installed, they drew Open Sans at the weights it ships and now
 draw its nearest face at the others. kui-text's `src/nearest_weight.rs` tests
 the change (the cases with `.SF NS` or Didot run on macOS).
 
+## The change (F-713): Basic shaping walks the fallback list
+
+Upstream's Basic shaping (`shape_skip`, `src/shape.rs`) maps each character
+to a glyph of the run's face and, for a named family only, looks the missing
+characters up in one more face: the generic sans-serif or monospace family's
+(PR 498). A generic family gets no second face, and when the app's default
+family is the generic family, the second face is the run's own family again.
+A character neither face has draws as the missing glyph (tofu): a
+ligature-free IBM Plex Sans label's `⌘`, at 400 and, since F-688, at 700.
+Advanced shaping (`shape_run`) walks a list instead: the family's face, the
+run's scripts' fallback families, the common families, then every face, each
+next face tried for the clusters still missing.
+
+One file differs for this change, `src/shape.rs`:
+
+- `shape_skip` builds the run's fallback iterator as `shape_run` does (the
+  run's scripts, the run's text, `[&attrs.family]`) and, while a character
+  is missing, takes the next face and looks the missing characters up in its
+  character map. A face is opened at the asked weight; the glyph keeps the
+  asked weight and the attrs' flags (a synthesized italic if the face is
+  upright), as upstream's one extra face did.
+- A tab and a hidden character start no walk. A tab maps as a space
+  (`shape_skip_glyphs`), as Advanced shaping shapes it and the tab stops in
+  `ShapeLine::build` assume. One of harfrust's default-ignorables (a subset
+  of Unicode's `Default_Ignorable_Code_Point`: a direction mark, a word
+  joiner, a variation selector; like HarfBuzz, harfrust keeps the Hangul
+  fillers, U+180F and U+1BCA0-1BCA3 as glyphs) the run's face lacks takes
+  the face's space glyph and no advance but the letter spacing
+  (`is_default_ignorable`), as harfrust hides it. Other control characters
+  walk, as under Advanced shaping.
+- The generic-family step and its `get_font_matches` query are gone, and so
+  is the `Family` import it used. The `Shaping::Basic` doc says the walk.
+
+What changes: a character the run's face lacks draws from the face Advanced
+shaping would draw it from, with the same flags (kui-text's
+`src/basic_fallback.rs` compares the two, character by character, on nine
+strings in four libraries, at 400 and 700, upright and italic), except
+where harfrust's normalizer keeps a character the face lacks in the run's
+face, which Basic shaping, one character at a time, cannot: a missing space
+character (U+00A0, U+2000-200A, U+202F, U+205F, U+3000) takes the face's
+space glyph under Advanced shaping and walks under Basic; U+2011 takes
+U+2010's glyph under Advanced shaping and walks under Basic; a precomposed
+letter Advanced shaping decomposes into a base and a mark the face has
+draws whole from another face under Basic. A cluster of several characters
+(a variation selector, a ZWJ emoji sequence, a skin tone, a flag, a keycap)
+draws one glyph per character under Basic shaping, where Advanced shaping
+draws the cluster from the first face that has all of it. A
+default-ignorable character the face has draws as that face's glyph under
+Basic shaping (a soft hyphen draws as a hyphen); harfrust hides it. A named
+monospaced family's missing character no longer tries the generic monospace
+family's face first; it walks the lists Advanced shaping walks, as it does
+under Advanced shaping. Basic shaping now looks up one match list per run,
+the run's own, so kui-text's match ledger counts its scans exactly
+(`src/match_ledger.rs`).
+
+What it costs: shape time only, on a shape miss. A run with no missing
+character pays one pass over its characters for their scripts (Advanced
+shaping's own) and the fallback iterator's `Fallbacks::extend`: a `reserve`
+on the family list and one hash lookup per script found, and the first time
+a script is seen, an insert that can grow the map and the list. A
+default-ignorable character the face lacks reads the face's character map
+once for its space glyph. A run with a missing character opens and
+reads the character map of each face down the list until every character is
+found or the list ends; a character no face has walks every face, as under
+Advanced shaping, and the walk's last stage (every face) reads again the
+faces the earlier stages tried (upstream's own TODO in
+`src/font/fallback/mod.rs`). A run asking for `Family::Monospace` pays more
+on its first face: without cosmic-text's `monospace_fallback` feature, which
+KUI's build leaves off, the iterator counts every character unsupported, so
+it scans every match key and opens every monospaced face (Advanced shaping
+pays the same; KUI never asks for `Family::Monospace`). KUI's product code
+shapes nothing with Basic shaping today.
+
 ## Checking the copy
 
 To check the tree against the registry:
@@ -157,7 +231,10 @@ files the changes name: `src/shape.rs`, `src/font/system.rs` and
 ## When to remove it
 
 Delete `vendor/cosmic-text` and its `[patch.crates-io]` entry when a
-cosmic-text release ships an equivalent of both changes. For F-688: the
+cosmic-text release ships an equivalent of all three changes, or of the
+first two once KUI stops using Basic shaping. For F-713: Basic shaping
+walks the fallback list for a missing character; kui-text's
+`basic_fallback` tests must still pass on the release. For F-688: the
 asked family's nearest face wins over a fallback family (issue 241, PR 551);
 kui-text's `nearest_weight` tests must still pass on the release. For F-321:
 the font system's owner can size the plan cache (or it keeps enough plans)
