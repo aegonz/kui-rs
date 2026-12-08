@@ -1,0 +1,407 @@
+//! Tests: a family's nearest weight beats a fallback family (CSS Fonts 4
+//! §5.2), the second KUI patch in `vendor/cosmic-text` (`KUI-PATCH.md`,
+//! F-688).
+//!
+//! A style asks its family at a weight no face of the family has and no
+//! `wght` axis of its faces covers: Tuffy, whose one face is 500, at 400;
+//! IBM Plex Sans, bundled as Regular and Italic (both 400), at bold. The
+//! family's nearest face draws the text, as CSS and AppKit do, and not the
+//! first family on the fallback list (`.SF NS` on macOS). A character the
+//! family lacks still falls back, at the weight the style asked for.
+//!
+//! Without the patch the macOS cases draw in `.SF NS`. A library with no
+//! fallback family on its list (the bundled-only arm) drew the family
+//! before the patch too, through cosmic-text's last pass over every face.
+
+use cosmic_text::CacheKeyFlags;
+use kui_types::FramePath;
+
+use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled};
+use crate::{
+    FontFamily, FontLibrary, FontMatchScans, FontSpec, FontStyle, FontWeight, GlyphKey, TextEngine,
+    TextStyle,
+};
+
+const TUFFY_FAMILY: &str = "Tuffy";
+const PLEX_FAMILY: &str = "IBM Plex Sans";
+
+/// The library's faces whose family names include `family`.
+fn faces_of(library: &FontLibrary, family: &str) -> Vec<fontdb::ID> {
+    library
+        .db
+        .faces()
+        .filter(|face| face.families.iter().any(|(name, _)| name == family))
+        .map(|face| face.id)
+        .collect()
+}
+
+/// `family`'s one face in `style`, upright or italic.
+fn face(library: &FontLibrary, family: &str, style: fontdb::Style) -> fontdb::ID {
+    let faces: Vec<_> = faces_of(library, family)
+        .into_iter()
+        .filter(|id| library.db.face(*id).is_some_and(|face| face.style == style))
+        .collect();
+    assert_eq!(faces.len(), 1, "{family} {style:?}: {faces:?}");
+    faces[0]
+}
+
+/// Each glyph of `text` in `style`: the face it draws in and its key.
+fn drawn(
+    library: &FontLibrary,
+    engine: &mut TextEngine,
+    text: &str,
+    style: &TextStyle,
+) -> Vec<(fontdb::ID, GlyphKey)> {
+    let (table, _) = library.face_table();
+    let shaped = engine.shape_style(text, style, None, 1.0);
+    let drawn: Vec<_> = (shaped.glyph_runs().iter())
+        .flat_map(|run| run.located())
+        .map(|(key, _)| (table.id_of(key.face_index()).expect("a library face"), key))
+        .collect();
+    assert!(!drawn.is_empty(), "{text:?} drew nothing");
+    drawn
+}
+
+/// Asserts every glyph of `text` in `style` draws in `face` with keys at
+/// `weight`.
+fn assert_draws_in(
+    library: &FontLibrary,
+    engine: &mut TextEngine,
+    text: &str,
+    style: &TextStyle,
+    face: fontdb::ID,
+    weight: u16,
+) {
+    let name = |id: fontdb::ID| {
+        library
+            .db
+            .face(id)
+            .map_or_else(String::new, |face| face.post_script_name.clone())
+    };
+    for (id, key) in drawn(library, engine, text, style) {
+        assert_eq!(
+            (name(id), key.weight()),
+            (name(face), weight),
+            "{text:?} in {style:?}"
+        );
+    }
+}
+
+/// The bundled faces alone: no host font, no fallback family.
+fn bundled_only() -> FontLibrary {
+    bundled()
+        .font_data(TUFFY)
+        .font_data(PLEX)
+        .font_data(PLEX_ITALIC)
+        .default_family(TUFFY_FAMILY)
+        .build()
+}
+
+/// The bundled faces and the system UI face's file (`.SF NS`, first on
+/// cosmic-text's macOS fallback list), no other host font.
+#[cfg(target_os = "macos")]
+fn bundled_and_sf_ns() -> FontLibrary {
+    let sf_ns = std::fs::read("/System/Library/Fonts/SFNS.ttf").expect("the system UI face");
+    bundled()
+        .font_data(TUFFY)
+        .font_data(PLEX)
+        .font_data(PLEX_ITALIC)
+        .font_data(sf_ns)
+        .default_family(PLEX_FAMILY)
+        .build()
+}
+
+/// The bundled faces over the curated host fonts (the default
+/// [`crate::SystemFonts::Curated`]): what an app that bundles them gets.
+#[cfg(target_os = "macos")]
+fn curated() -> &'static FontLibrary {
+    static LIBRARY: std::sync::OnceLock<FontLibrary> = std::sync::OnceLock::new();
+    LIBRARY.get_or_init(|| {
+        FontLibrary::builder()
+            .font_data(TUFFY)
+            .font_data(PLEX)
+            .font_data(PLEX_ITALIC)
+            .build()
+    })
+}
+
+/// The system UI face, upright: one variable face of the family `.SF NS`.
+#[cfg(target_os = "macos")]
+fn sf_ns(library: &FontLibrary) -> fontdb::ID {
+    face(library, ".SF NS", fontdb::Style::Normal)
+}
+
+const SAMPLE: &str = "Sphinx of black quartz";
+
+/// With no fallback family in the library, cosmic-text's last pass found
+/// the family before the patch, and the patch's own pass finds it now: the
+/// family draws at every weight either way. A control for the macOS cases,
+/// which differ only by `.SF NS` being in the library.
+#[test]
+fn a_bundled_only_library_draws_the_family_at_every_weight() {
+    let library = bundled_only();
+    let mut engine = TextEngine::new(&library);
+    let tuffy = face(&library, TUFFY_FAMILY, fontdb::Style::Normal);
+    let plex = face(&library, PLEX_FAMILY, fontdb::Style::Normal);
+    let plex_italic = face(&library, PLEX_FAMILY, fontdb::Style::Italic);
+    for weight in [
+        FontWeight::Thin,
+        FontWeight::Normal,
+        FontWeight::Medium,
+        FontWeight::Bold,
+        FontWeight::Black,
+    ] {
+        let at = weight.to_numeric();
+        let style = TextStyle::default().weight(weight);
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, tuffy, at);
+        let style = style.font_family(TUFFY_FAMILY);
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, tuffy, at);
+        let style = style.font_family(PLEX_FAMILY);
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, plex, at);
+        let style = style.italic();
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, plex_italic, at);
+    }
+}
+
+/// Tuffy asked at 400 draws Tuffy's one face (500), in a library that holds
+/// `.SF NS` as a file and in the curated host fonts; so do 700 and 100.
+/// Without the patch the text draws in `.SF NS`.
+#[cfg(target_os = "macos")]
+#[test]
+fn tuffy_at_400_draws_tuffy_beside_sf_ns() {
+    let files = bundled_and_sf_ns();
+    for library in [&files, curated()] {
+        let mut engine = TextEngine::new(library);
+        let tuffy = face(library, TUFFY_FAMILY, fontdb::Style::Normal);
+        for weight in [
+            FontWeight::Normal,
+            FontWeight::Medium,
+            FontWeight::Bold,
+            FontWeight::Thin,
+        ] {
+            let style = TextStyle::default()
+                .font_family(TUFFY_FAMILY)
+                .weight(weight);
+            assert_draws_in(
+                library,
+                &mut engine,
+                SAMPLE,
+                &style,
+                tuffy,
+                weight.to_numeric(),
+            );
+        }
+    }
+}
+
+/// IBM Plex Sans, bundled as Regular and Italic, asked at bold draws Plex
+/// Regular (Italic for bold italic, its own slant), not `.SF NS` at 700.
+#[cfg(target_os = "macos")]
+#[test]
+fn plex_at_bold_draws_plex_regular_not_sf_ns_bold() {
+    let files = bundled_and_sf_ns();
+    for library in [&files, curated()] {
+        let mut engine = TextEngine::new(library);
+        let plex = face(library, PLEX_FAMILY, fontdb::Style::Normal);
+        let plex_italic = face(library, PLEX_FAMILY, fontdb::Style::Italic);
+        let bold = TextStyle::default().font_family(PLEX_FAMILY).bold();
+        assert_draws_in(library, &mut engine, SAMPLE, &bold, plex, 700);
+        assert_draws_in(
+            library,
+            &mut engine,
+            SAMPLE,
+            &bold.italic(),
+            plex_italic,
+            700,
+        );
+        for (_, key) in drawn(library, &mut engine, SAMPLE, &bold.italic()) {
+            assert!(
+                !key.flags().contains(CacheKeyFlags::FAKE_ITALIC),
+                "Plex Italic is a real italic: {key:?}"
+            );
+        }
+    }
+}
+
+/// A character Plex lacks (`⌘`) in a bold Plex label still falls back to
+/// `.SF NS`, instanced at the asked 700 (at 400 in a regular label), while
+/// the rest of the label draws in Plex Regular.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_glyph_the_family_lacks_falls_back_at_the_asked_weight() {
+    let library = curated();
+    let mut engine = TextEngine::new(library);
+    let plex = face(library, PLEX_FAMILY, fontdb::Style::Normal);
+    let sf_ns = sf_ns(library);
+    for weight in [FontWeight::Bold, FontWeight::Normal] {
+        let style = TextStyle::default().font_family(PLEX_FAMILY).weight(weight);
+        let glyphs = drawn(library, &mut engine, "Save \u{2318}S", &style);
+        let faces: Vec<_> = glyphs.iter().map(|(id, _)| *id).collect();
+        let at = weight.to_numeric();
+        assert_eq!(
+            faces,
+            [plex, plex, plex, plex, plex, sf_ns, plex],
+            "{weight:?}"
+        );
+        assert!(
+            glyphs.iter().all(|(_, key)| key.weight() == at),
+            "{weight:?}: {glyphs:?}"
+        );
+    }
+}
+
+/// Prewarm resolves a style's face as a shape does, so the face it reports
+/// (the one numeric tables and decoration metrics are read from) is the
+/// face the style's text draws in.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_prewarm_face_is_the_shaped_face() {
+    let library = curated();
+    let tuffy = FontFamily::intern(TUFFY_FAMILY);
+    let plex = FontFamily::intern(PLEX_FAMILY);
+    let specs = [
+        FontSpec::new(Some(tuffy), FontWeight::Normal),
+        FontSpec::new(Some(tuffy), FontWeight::Bold),
+        FontSpec::new(Some(plex), FontWeight::Bold),
+        FontSpec {
+            style: FontStyle::Italic,
+            ..FontSpec::new(Some(plex), FontWeight::SemiBold)
+        },
+        FontSpec::new(Some(FontFamily::intern("No Such Family")), FontWeight::Bold),
+    ];
+    let mut engine = TextEngine::new(library);
+    let report = engine.prewarm(&specs);
+    let mut shaper = TextEngine::new(library);
+    for (spec, style) in specs.iter().zip(&report.styles) {
+        let prewarmed = style.face.expect("a face");
+        let glyphs = drawn(library, &mut shaper, SAMPLE, &spec.text_style());
+        for (id, key) in glyphs {
+            assert_eq!(
+                (prewarmed.id, prewarmed.weight.0),
+                (id, key.weight()),
+                "{spec:?}"
+            );
+        }
+    }
+    let faces: Vec<_> = report.styles.iter().map(|style| style.face).collect();
+    let tuffy_face = face(library, TUFFY_FAMILY, fontdb::Style::Normal);
+    let plex_italic = face(library, PLEX_FAMILY, fontdb::Style::Italic);
+    let ids: Vec<_> = faces.iter().map(|face| face.map(|face| face.id)).collect();
+    assert_eq!(
+        ids,
+        [
+            Some(tuffy_face),
+            Some(tuffy_face),
+            Some(face(library, PLEX_FAMILY, fontdb::Style::Normal)),
+            Some(plex_italic),
+            Some(sf_ns(library)),
+        ],
+        "each family's own face; a missing family's fallback"
+    );
+}
+
+/// A face at the asked weight, or a variable face whose axis covers it,
+/// still wins as before: Plex Regular and Italic at 400, Tuffy at 500, and
+/// `.SF NS` instanced at 300 and 700.
+#[cfg(target_os = "macos")]
+#[test]
+fn exact_and_variable_faces_are_unchanged() {
+    let library = curated();
+    let mut engine = TextEngine::new(library);
+    let plex = TextStyle::default().font_family(PLEX_FAMILY);
+    let cases = [
+        (plex, face(library, PLEX_FAMILY, fontdb::Style::Normal), 400),
+        (
+            plex.italic(),
+            face(library, PLEX_FAMILY, fontdb::Style::Italic),
+            400,
+        ),
+        (
+            plex.font_family(TUFFY_FAMILY).weight(FontWeight::Medium),
+            face(library, TUFFY_FAMILY, fontdb::Style::Normal),
+            500,
+        ),
+        (
+            plex.font_family(".SF NS").weight(FontWeight::Light),
+            sf_ns(library),
+            300,
+        ),
+        (plex.font_family(".SF NS").bold(), sf_ns(library), 700),
+    ];
+    for (style, face, weight) in cases {
+        assert_draws_in(library, &mut engine, SAMPLE, &style, face, weight);
+    }
+}
+
+/// A family no face names falls back as before the patch: to `.SF NS` at
+/// the asked weight in the curated host fonts, reported once by name. In a
+/// bundled-only library, whose fallback list names no face it holds,
+/// cosmic-text's last pass takes the face nearest the asked weight of all
+/// (not the default family): Plex Regular at 400, Tuffy (500) at 700.
+#[test]
+fn a_family_no_font_has_falls_back_as_before() {
+    let missing = TextStyle::default().font_family("No Such Family");
+    let library = bundled_only();
+    let mut engine = TextEngine::new(&library);
+    let tuffy = face(&library, TUFFY_FAMILY, fontdb::Style::Normal);
+    let plex = face(&library, PLEX_FAMILY, fontdb::Style::Normal);
+    for (weight, nearest) in [(FontWeight::Normal, plex), (FontWeight::Bold, tuffy)] {
+        let style = missing.weight(weight);
+        let at = weight.to_numeric();
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, nearest, at);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let library = curated();
+        let mut engine = TextEngine::new(library);
+        for weight in [FontWeight::Normal, FontWeight::Bold] {
+            let style = missing.weight(weight);
+            let at = weight.to_numeric();
+            assert_draws_in(library, &mut engine, SAMPLE, &style, sf_ns(library), at);
+        }
+        let family = FontFamily::intern("No Such Family");
+        assert!(engine.missing_families().any(|named| named == family));
+        let fallback = engine.fallback_face(family).expect("named by a shape");
+        assert!(
+            library
+                .db
+                .face(sf_ns(library))
+                .is_some_and(|face| face.families.iter().any(|(name, _)| name == fallback)),
+            "{fallback}"
+        );
+    }
+}
+
+/// The patch reads the match list cosmic-text built for the style, so a
+/// style still scans the font database once on the UI thread, whether its
+/// family has the asked weight or not, and a declared one never.
+#[test]
+fn ui_thread_scans_are_unchanged() {
+    let library = bundled_only();
+    let tuffy_400 = TextStyle::default().font_family(TUFFY_FAMILY);
+    let plex_bold = TextStyle::default().font_family(PLEX_FAMILY).bold();
+    let plex_400 = TextStyle::default().font_family(PLEX_FAMILY);
+    let mut engine = TextEngine::new(&library);
+    let mut declared = TextEngine::new(&library);
+    let _ = declared.prewarm(&[FontSpec::of(&tuffy_400), FontSpec::of(&plex_bold)]);
+    let _ui = FramePath::Ui.enter();
+    for style in [tuffy_400, plex_bold, plex_400] {
+        let before = FontMatchScans::this_thread();
+        let _ = engine.shape_style("one", &style, None, 1.0);
+        let _ = engine.shape_style("two", &style, None, 2.0);
+        assert_eq!(
+            FontMatchScans::this_thread().since(before).ui_thread,
+            1,
+            "{style:?}"
+        );
+    }
+    let before = FontMatchScans::this_thread();
+    for style in [tuffy_400, plex_bold] {
+        let _ = declared.shape_style("three", &style, None, 1.0);
+    }
+    assert_eq!(
+        FontMatchScans::this_thread().since(before),
+        FontMatchScans::ZERO,
+        "declared styles scan nothing in the frame"
+    );
+}
