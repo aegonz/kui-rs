@@ -556,6 +556,19 @@ impl FromReply for () {
 pub trait ReplySink: Send + 'static {
     /// Deliver `result`.
     fn reply(self: Box<Self>, result: Result<HostReply, HostError>);
+
+    /// Whether a requester can still take the answer. An executor asks
+    /// just before it runs the job, and drops a job nobody wants unrun
+    /// ([`HostJob::wanted`]): a view's request whose state has gone (the
+    /// state removed, or its window closed, host-seam note §3.2's
+    /// cancellation table) is cancelled, like the cancel its drop sends.
+    /// By default a sink always wants its answer (a future cancels by its
+    /// own drop; a send nobody waits on asked for the effect alone). It
+    /// runs on the executor's thread, so it must be short and must not
+    /// block.
+    fn wanted(&self) -> bool {
+        true
+    }
 }
 
 /// A request on its way from the window that asked to the executor that
@@ -644,6 +657,14 @@ impl HostJob {
     #[must_use]
     pub const fn is_cancel(&self) -> bool {
         matches!(self.request, HostRequest::Cancel { .. })
+    }
+
+    /// Whether it should still run: a job with no sink, or whose sink
+    /// still has a requester ([`ReplySink::wanted`]). An executor drops a
+    /// job that is not, unrun ([`Self::forget`] first: nobody waits).
+    #[must_use]
+    pub fn wanted(&self) -> bool {
+        self.reply.as_ref().is_none_or(|sink| sink.wanted())
     }
 }
 

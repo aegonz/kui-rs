@@ -130,6 +130,10 @@ name = "quit_requests"
 harness = false
 
 [[test]]
+name = "signals"
+harness = false
+
+[[test]]
 name = "menu_bar"
 harness = false
 

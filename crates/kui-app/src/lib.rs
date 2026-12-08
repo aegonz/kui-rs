@@ -14,7 +14,9 @@
 //!
 //! [`run`] opens a `CoreWindow` on screen: winit on the main thread, which
 //! makes the window's host calls, and the window loop on the window's own
-//! UI thread.
+//! UI thread. [`run_scoped`] adds an app scope, made before the window,
+//! and an exit hook that gets it as the run ends ([`LaunchCx`],
+//! [`ExitCx`]).
 //!
 //! With the `testing` feature, the `testing` module steps a `CoreWindow`
 //! headless through kui-host's real window loop on a scripted clock, at
@@ -39,6 +41,7 @@ static TEST_ALLOCATOR: kui_counters::alloc::Counting = kui_counters::alloc::Coun
 mod drawing;
 mod glyphs;
 mod runner;
+mod scope;
 mod wall;
 mod window;
 
@@ -48,7 +51,8 @@ pub use kui_host::app::host_calls::ProcessActivity;
 #[cfg(feature = "metrics")]
 pub use kui_host::metrics::window_timings::WindowTimings;
 pub use kui_host::window::{SystemAppearance, SystemColorScheme};
-pub use runner::{OpenError, RendererCapacity, RunError, WindowOptions, run};
+pub use runner::{OpenError, RendererCapacity, RunError, WindowOptions, run, run_scoped};
+pub use scope::{ExitCx, ExitReason, LaunchCx};
 pub use wall::SystemWall;
 #[cfg(feature = "metrics")]
 pub use window::{

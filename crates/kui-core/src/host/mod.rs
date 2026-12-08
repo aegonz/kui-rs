@@ -41,6 +41,15 @@
 //!   loop ends, after its close handlers, and its `Phases` close the outbox
 //!   as they drop afterwards, so a call that outlives its window is refused
 //!   `Closed`.
+//! - **A request lives as long as its state** (B2a's ruling, host-seam
+//!   note §3.2's cancellation table). A state that drops while its request
+//!   still waits for an executor cancels it: in a live window its drop
+//!   sends the cancel; when the window closes, the outbox has closed and
+//!   no cancel can leave, so the executor reads the state's inbox closed
+//!   just before it would run the job ([`ReplySink::wanted`]) and drops it
+//!   unrun. A request that must outlive its window goes through the app
+//!   scope's handle, or through `Lease::host_send`, which asks for the
+//!   effect alone.
 //! - **No needless cancel:** a call sends a cancel (a superseding start,
 //!   [`HostCall::cancel`], a dropped call) only for a request whose answer
 //!   has not come, so removing a state whose request has settled sends the
@@ -345,6 +354,14 @@ impl<T: FromReply> ReplySink for InboxSink<T> {
         if let Some(sink) = guard.0.take() {
             sink.deliver(result);
         }
+    }
+
+    /// The state still owns the call's inbox. Once it has gone (removed,
+    /// or its window closed) nobody can see the answer, and the executor
+    /// drops the job unrun: the cancel the call's drop could not send
+    /// (its window's outbox had closed).
+    fn wanted(&self) -> bool {
+        !self.replies.is_closed()
     }
 }
 

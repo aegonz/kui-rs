@@ -22,9 +22,49 @@
 //! `terminate:` itself (no KUI code does) still ends the process there,
 //! after winit's `applicationWillTerminate:` has ended the loop.
 //!
+//! **Why it quits** ([`QuitKind`]). The quit event names a logout, a
+//! restart or a shutdown in its quit-reason attribute (`'why?'`); the
+//! callback is told [`QuitKind::System`] for those, so an app's exit may
+//! save less while the OS waits, and [`QuitKind::Quit`] for the menu's
+//! Quit and for a quit event with no such reason (the Dock's Quit, the app
+//! switcher's ⌘Q).
+//!
 //! **Cost.** One handler registration at install and its removal at drop,
-//! on the main thread; per request, one lock to clone the callback and the
-//! callback. None on the frame path.
+//! on the main thread; per request, one lock to clone the callback, for
+//! the event one attribute read, and the callback. None on the frame path.
+
+/// Why the app is asked to quit ([`QuitRequests`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitKind {
+    /// The user asked: the menu's Quit, the Dock's Quit, the app
+    /// switcher's ⌘Q, or a quit event from another app.
+    Quit,
+    /// A logout, a restart or a shutdown: the OS waits for the exit, but
+    /// not for ever.
+    System,
+}
+
+impl QuitKind {
+    /// The kind for a quit event whose quit-reason attribute holds `reason`
+    /// (a four-character code), or none: a logout, restart or shutdown
+    /// code, shown with its dialog or not, is [`Self::System`].
+    #[must_use]
+    pub const fn of_reason(reason: Option<u32>) -> Self {
+        const SYSTEM: [&[u8; 4]; 6] = [b"logo", b"rlgo", b"rrst", b"rest", b"rsdn", b"shut"];
+        let Some(reason) = reason else {
+            return Self::Quit;
+        };
+        let mut at = 0;
+        while at < SYSTEM.len() {
+            if reason == u32::from_be_bytes(*SYSTEM[at]) {
+                return Self::System;
+            }
+            at += 1;
+        }
+        Self::Quit
+    }
+}
 
 /// Routes the OS's quit requests to a callback while it lives.
 ///
@@ -45,12 +85,12 @@ impl std::fmt::Debug for QuitRequests {
 
 impl QuitRequests {
     /// Send the menu's Quit and the quit Apple Event to `on_quit`, once per
-    /// request; a panic in it aborts the process (it runs inside an
-    /// Objective-C method). It may drop these requests, unless a
-    /// [`MenuBar`](super::menu::MenuBar) holds them: the bar's Quit item
-    /// is running the callback, so drop the bar once it has returned (the
-    /// runner does, after the run). It runs on the main
-    /// thread for the menu and for an event from another process (the
+    /// request, with why it came ([`QuitKind`]); a panic in it aborts the
+    /// process (it runs inside an Objective-C method). It may drop these
+    /// requests, unless a [`MenuBar`](super::menu::MenuBar) holds them:
+    /// the bar's Quit item is running the callback, so drop the bar once
+    /// it has returned (the runner does, after the run). It runs on the
+    /// main thread for the menu and for an event from another process (the
     /// Dock, a logout), and on the sending thread for an event this process
     /// dispatches to itself, so it is `Send` and `Sync`.
     ///
@@ -62,13 +102,13 @@ impl QuitRequests {
     /// installed: the quit event is the process's, so one `QuitRequests`
     /// holds it at a time.
     #[cfg(target_os = "macos")]
-    pub fn install(on_quit: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+    pub fn install(on_quit: impl Fn(QuitKind) + Send + Sync + 'static) -> Option<Self> {
         mac::Installed::new(std::sync::Arc::new(on_quit)).map(|mac| Self { mac })
     }
 
     /// Off macOS the OS sends no such requests here.
     #[cfg(not(target_os = "macos"))]
-    pub fn install(on_quit: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+    pub fn install(on_quit: impl Fn(QuitKind) + Send + Sync + 'static) -> Option<Self> {
         let _ = on_quit;
         None
     }
@@ -109,9 +149,12 @@ mod mac {
     pub(super) const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
     /// `kAEQuitApplication`, `'quit'`.
     pub(super) const QUIT_APPLICATION: u32 = u32::from_be_bytes(*b"quit");
+    /// `kAEQuitReason`, `'why?'`: the quit event's attribute that names a
+    /// logout, a restart or a shutdown.
+    pub(super) const QUIT_REASON: u32 = u32::from_be_bytes(*b"why?");
 
     /// What a quit request calls.
-    pub(super) type Callback = Arc<dyn Fn() + Send + Sync>;
+    pub(super) type Callback = Arc<dyn Fn(super::QuitKind) + Send + Sync>;
 
     /// The callback of the live [`Installed`], if one is: set by its
     /// install, taken by its drop. A request clones it under the lock and
@@ -141,13 +184,14 @@ mod mac {
             /// The menu's Quit.
             #[unsafe(method(kuiQuit:))]
             fn menu_quit(&self, _sender: Option<&AnyObject>) {
-                call_back();
+                call_back(super::QuitKind::Quit);
             }
 
-            /// The quit Apple Event. The reply is left as it is: no error.
+            /// The quit Apple Event, its kind read from its quit reason.
+            /// The reply is left as it is: no error.
             #[unsafe(method(handleQuitEvent:withReplyEvent:))]
-            fn quit_event(&self, _event: Option<&AnyObject>, _reply: Option<&AnyObject>) {
-                call_back();
+            fn quit_event(&self, event: Option<&AnyObject>, _reply: Option<&AnyObject>) {
+                call_back(super::QuitKind::of_reason(event.and_then(quit_reason)));
             }
         }
     );
@@ -159,13 +203,34 @@ mod mac {
     /// frames, which the method's `C-unwind` ABI would allow, leaves them
     /// half run. The clone drops inside the guard too, and the panic's
     /// payload is never dropped, so no destructor unwinds past it.
-    fn call_back() {
+    fn call_back(kind: super::QuitKind) {
         let Some(on_quit) = active() else {
             return;
         };
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(move || on_quit())) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(move || on_quit(kind))) {
             std::mem::forget(payload);
             std::process::abort();
+        }
+    }
+
+    /// The four-character code in `event`'s quit-reason attribute, if it
+    /// has one: an `NSAppleEventDescriptor`'s `enumCodeValue`.
+    fn quit_reason(event: &AnyObject) -> Option<u32> {
+        // SAFETY: AppKit passes the quit event as an
+        // `NSAppleEventDescriptor`, which answers both selectors: the
+        // attribute lookup takes an `AEKeyword` (a `u32`) and returns a
+        // descriptor or nil; `enumCodeValue` returns an `OSType` (a `u32`).
+        unsafe {
+            let responds: bool =
+                msg_send![event, respondsToSelector: sel!(attributeDescriptorForKeyword:)];
+            if !responds {
+                return None;
+            }
+            let reason: Option<Retained<AnyObject>> =
+                msg_send![event, attributeDescriptorForKeyword: QUIT_REASON];
+            let reason = reason?;
+            let code: u32 = msg_send![&*reason, enumCodeValue];
+            (code != 0).then_some(code)
         }
     }
 
@@ -277,7 +342,7 @@ mod tests {
     use objc2_06::{msg_send, sel};
 
     use super::QuitRequests;
-    use super::mac::{ACTIVE, CORE_EVENT_CLASS, QUIT_APPLICATION, QuitTarget};
+    use super::mac::{ACTIVE, CORE_EVENT_CLASS, QUIT_APPLICATION, QUIT_REASON, QuitTarget};
 
     /// The menu's Quit and the quit Apple Event each run the live callback
     /// once, through the selectors the menu and the manager send, and with
@@ -293,7 +358,7 @@ mod tests {
         assert!(std::ptr::eq(target, QuitTarget::shared()), "one target");
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
-        *ACTIVE.lock().expect("not poisoned") = Some(Arc::new(move || {
+        *ACTIVE.lock().expect("not poisoned") = Some(Arc::new(move |_| {
             counted.fetch_add(1, Ordering::Relaxed);
         }));
         let menu_quit = || {
@@ -326,7 +391,7 @@ mod tests {
     /// runs one at a time.)
     #[test]
     fn requests_are_installed_on_the_main_thread_only() {
-        let off_main = std::thread::spawn(|| QuitRequests::install(|| {}).is_none());
+        let off_main = std::thread::spawn(|| QuitRequests::install(|_| {}).is_none());
         assert!(off_main.join().expect("the thread ran"));
     }
 
@@ -335,5 +400,26 @@ mod tests {
     fn the_event_codes_are_aevt_and_quit() {
         assert_eq!(CORE_EVENT_CLASS, 0x6165_7674);
         assert_eq!(QUIT_APPLICATION, 0x7175_6974);
+        assert_eq!(QUIT_REASON, 0x7768_793f);
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::QuitKind;
+
+    /// AppKit's logout, restart and shutdown codes (`kAELogOut`,
+    /// `kAEReallyLogOut`, `kAEShowRestartDialog`, `kAERestart`,
+    /// `kAEShowShutdownDialog`, `kAEShutDown`) are the system's; no reason,
+    /// or any other code, is the user's.
+    #[test]
+    fn a_logout_restart_or_shutdown_is_the_system_s() {
+        for code in [b"logo", b"rlgo", b"rrst", b"rest", b"rsdn", b"shut"] {
+            let reason = Some(u32::from_be_bytes(*code));
+            assert_eq!(QuitKind::of_reason(reason), QuitKind::System, "{code:?}");
+        }
+        assert_eq!(QuitKind::of_reason(None), QuitKind::Quit);
+        let other = Some(u32::from_be_bytes(*b"quit"));
+        assert_eq!(QuitKind::of_reason(other), QuitKind::Quit);
     }
 }

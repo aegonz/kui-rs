@@ -171,7 +171,7 @@ mod mac {
         println!("test menu_bar::appkit_reads_shift_from_the_character ... ok");
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
-        let quit = QuitRequests::install(move || {
+        let quit = QuitRequests::install(move |_| {
             counted.fetch_add(1, Ordering::Relaxed);
         })
         .expect("installed on the main thread");
@@ -691,7 +691,7 @@ mod mac {
         opener.setSubmenu(Some(&other_app));
         other.addItem(&opener);
         app.setMainMenu(Some(&other));
-        let quit = QuitRequests::install(|| {}).expect("the bar's requests are gone");
+        let quit = QuitRequests::install(|_| {}).expect("the bar's requests are gone");
         let again = MenuBar::install(&BAR, quit);
         assert!(
             holder.submenu().is_none(),

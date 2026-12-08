@@ -9,6 +9,9 @@
 //! - a quit Apple Event dispatched through Foundation's manager reaches the
 //!   callback once and leaves no error in the reply, and an event of
 //!   another id does not reach it;
+//! - the callback is told why: a quit event whose quit reason is a logout,
+//!   a restart or a shutdown is `QuitKind::System`, one with no reason or
+//!   another reason is `QuitKind::Quit`;
 //! - dropping the requests removes the handler (AppKit's is not put back:
 //!   the process is about to exit) and the callback;
 //! - a callback that drops its own requests runs to its end, and is
@@ -33,7 +36,9 @@ mod mac {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use kui_host::app::quit::QuitRequests;
+    use std::sync::Mutex;
+
+    use kui_host::app::quit::{QuitKind, QuitRequests};
     use objc2_06::rc::Retained;
     use objc2_06::rc::autoreleasepool;
     use objc2_06::runtime::{AnyClass, AnyObject, Sel};
@@ -79,7 +84,30 @@ mod mac {
     /// (`'aevt'`/`'ansr'`, as the Apple Event Manager makes one). The
     /// manager's error, and whether a handler wrote one into the reply.
     fn dispatch(id: &[u8; 4]) -> (i16, bool) {
+        dispatch_why(id, None)
+    }
+
+    /// [`dispatch`], the event carrying `why` as its quit-reason attribute
+    /// (`'why?'`, an enumerated code), as the system's quit event for a
+    /// logout, a restart or a shutdown does.
+    fn dispatch_why(id: &[u8; 4], why: Option<&[u8; 4]>) -> (i16, bool) {
         let (event, reply) = (apple_event(id), apple_event(b"ansr"));
+        if let Some(why) = why {
+            // SAFETY: the descriptor's methods, with their signatures: a
+            // `u32` code in and a descriptor out; a descriptor and a
+            // keyword (a `u32` code) in, nothing out.
+            unsafe {
+                let code: Retained<AnyObject> = msg_send![
+                    class!(NSAppleEventDescriptor),
+                    descriptorWithEnumCode: u32::from_be_bytes(*why)
+                ];
+                let () = msg_send![
+                    &*event,
+                    setAttributeDescriptor: &*code,
+                    forKeyword: u32::from_be_bytes(*b"why?")
+                ];
+            }
+        }
         let manager = NSAppleEventManager::sharedAppleEventManager();
         // `aeDesc` returns a `const AEDesc *`, and the dispatch takes two
         // of them and a reference constant: sent through `objc_msgSend`
@@ -196,16 +224,16 @@ mod mac {
     /// refused and the first keeps the event; after the drop, requests can
     /// be installed again.
     fn one_at_a_time() {
-        let first = QuitRequests::install(|| {}).expect("installed on the main thread");
+        let first = QuitRequests::install(|_| {}).expect("installed on the main thread");
         assert_eq!(dispatch(b"quit"), (0, false), "the event is handled");
         assert!(
-            QuitRequests::install(|| {}).is_none(),
+            QuitRequests::install(|_| {}).is_none(),
             "a second install while one is live"
         );
         assert_eq!(dispatch(b"quit"), (0, false), "the first still has it");
         drop(first);
         assert_eq!(dispatch(b"quit").0, NOT_HANDLED, "the drop removed it");
-        let again = QuitRequests::install(|| {});
+        let again = QuitRequests::install(|_| {});
         assert!(again.is_some(), "installed again after the drop");
     }
 
@@ -231,7 +259,7 @@ mod mac {
     fn a_callback_may_drop_its_requests() {
         FREED.store(false, Ordering::Relaxed);
         let freed = Freed;
-        let requests = QuitRequests::install(move || {
+        let requests = QuitRequests::install(move |_| {
             // Held by the callback, so it drops with it.
             std::hint::black_box(&freed);
             HELD.with(|held| drop(held.borrow_mut().take()));
@@ -260,25 +288,40 @@ mod mac {
     /// and drop them.
     fn the_quit_event_calls_back(calls: &Arc<AtomicUsize>) {
         let counted = Arc::clone(calls);
-        let requests = QuitRequests::install(move || {
+        let kinds = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&kinds);
+        let requests = QuitRequests::install(move |kind| {
             counted.fetch_add(1, Ordering::Relaxed);
+            seen.lock().expect("not poisoned").push(kind);
         })
         .expect("installed on the main thread");
         let count = || calls.load(Ordering::Relaxed);
+        let last = || kinds.lock().expect("not poisoned").last().copied();
 
         // The quit Apple Event: handled, with no error in the reply (a
         // logout reads one as the app refusing), once.
         assert_eq!(dispatch(b"quit"), (0, false), "the quit event is handled");
         assert_eq!(count(), 1);
+        assert_eq!(last(), Some(QuitKind::Quit), "no quit reason: the user's");
         // The controls: the reply check sees an error a handler writes, and
         // an event of another id is not the target's.
         assert_eq!(dispatch_refused(), (0, true), "a refusal is seen");
         assert_eq!(dispatch(b"kuix"), (NOT_HANDLED, false));
         assert_eq!(count(), 1);
 
+        // Why: a logout, a restart or a shutdown is the system's (each with
+        // its dialog or not); another reason is the user's.
+        for why in [b"logo", b"rlgo", b"rrst", b"rest", b"rsdn", b"shut"] {
+            assert_eq!(dispatch_why(b"quit", Some(why)), (0, false), "handled");
+            assert_eq!(last(), Some(QuitKind::System), "{why:?}");
+        }
+        assert_eq!(dispatch_why(b"quit", Some(b"kuiz")), (0, false));
+        assert_eq!(last(), Some(QuitKind::Quit), "another reason");
+        assert_eq!(count(), 8);
+
         // Dropped: the event has no handler, and the callback is gone.
         drop(requests);
         assert_eq!(dispatch(b"quit").0, NOT_HANDLED, "the handler is removed");
-        assert_eq!(count(), 1);
+        assert_eq!(count(), 8);
     }
 }
