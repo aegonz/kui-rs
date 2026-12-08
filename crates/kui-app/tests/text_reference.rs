@@ -386,6 +386,20 @@ fn family(face: &str) -> &'static str {
     }
 }
 
+/// Where a face's recorded file is: repository-relative, absolute, or
+/// `~/` under `HOME` (the tool records a file under the home directory in
+/// that form, so no recorded path names the user); `None` without `HOME`.
+fn face_path(file: &str) -> Option<PathBuf> {
+    if let Some(rest) = file.strip_prefix("~/") {
+        return std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest));
+    }
+    Some(if file.starts_with('/') {
+        PathBuf::from(file)
+    } else {
+        workspace_root().join(file)
+    })
+}
+
 /// The reference's text faces from the files they name, no host font, and
 /// the face ids in the library's face order. A face whose file is missing
 /// (an advisory face on another machine) is left out, and so is a face that
@@ -398,23 +412,16 @@ fn fonts(reference: &Reference) -> &'static (Arc<FontLibrary>, Vec<String>) {
         let mut order = Vec::new();
         let drawn = |id: &str| (reference.rows.iter()).any(|r| r.face == id && r.kind == "text");
         for face in reference.faces.iter().filter(|f| drawn(&f.id)) {
-            let file = &face.file;
-            let path = if file.starts_with('/') {
-                PathBuf::from(file)
-            } else {
-                workspace_root().join(file)
-            };
-            match std::fs::read(&path) {
+            let read = (face_path(&face.file).ok_or_else(|| "HOME is not set".to_owned()))
+                .and_then(|path| {
+                    std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+                });
+            match read {
                 Ok(bytes) => {
                     builder = builder.font_data(bytes);
                     order.push(face.id.clone());
                 }
-                Err(error) => assert!(
-                    !face.gated,
-                    "gated face {}: {}: {error}",
-                    face.id,
-                    path.display()
-                ),
+                Err(error) => assert!(!face.gated, "gated face {}: {error}", face.id),
             }
         }
         let library = builder.default_family(family("plex")).build();
@@ -598,6 +605,30 @@ fn a_reference_without_its_conditions_is_refused() {
         let changed = good.replacen(from, to, 1);
         assert_ne!(changed, good, "the reference holds `{from}`");
         assert!(Reference::parse(&changed).is_err(), "{to} is accepted");
+    }
+}
+
+/// A face under the home directory is recorded as `~/...` and read from
+/// `HOME`; the committed reference names no home directory.
+#[test]
+fn a_face_under_home_is_recorded_without_the_users_path() {
+    let home = std::env::var("HOME").expect("HOME");
+    let font = "Library/Fonts/JetBrainsMono-Regular.ttf";
+    assert_eq!(
+        face_path(&format!("~/{font}")),
+        Some(Path::new(&home).join(font))
+    );
+    assert_eq!(
+        face_path("/Library/x.ttf"),
+        Some(PathBuf::from("/Library/x.ttf"))
+    );
+    assert_eq!(
+        face_path("crates/x.ttf"),
+        Some(workspace_root().join("crates/x.ttf"))
+    );
+    let text = std::fs::read_to_string(data_dir().join("reference.json")).expect("reference.json");
+    if home.len() > 1 {
+        assert!(!text.contains(&home), "reference.json names {home}");
     }
 }
 
