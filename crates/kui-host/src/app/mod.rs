@@ -23,13 +23,16 @@ pub mod event_clock;
 pub mod headless;
 pub mod host_calls;
 pub mod host_seam;
+mod host_worker;
 pub mod ime_overlay;
 pub mod ime_slot;
+mod job_queue;
 pub mod menu;
 pub mod menu_chords;
 pub mod pace_wait;
 pub mod quit;
 pub mod rest_drawables;
+mod services;
 #[cfg(any(test, feature = "testing"))]
 pub mod stub_core;
 pub mod translate;

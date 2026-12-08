@@ -41,9 +41,26 @@
 //! not a call, but the state the window's text view reads when AppKit
 //! validates an app's item. The window stores them when they change, with
 //! no lock and no wake.
+//!
+//! **Request jobs (host-seam note §3.2, B1b).** The window's hand-off
+//! ([`HostCallCell::hand_off`]) stamps each job its app code started with
+//! the window's host id and routes it by executor. A main job goes into
+//! the cell's job field, which has a latch of its own: its clean-to-dirty
+//! edge wakes the process executor ([`JobRoute::main_jobs`]), which takes
+//! the jobs, makes the window's owed calls, then runs the jobs, in order
+//! ([`HostCallCell::take_jobs`] swaps in the executor's spare buffer). A
+//! worker job goes straight to the worker's queue ([`JobRoute::worker`]),
+//! waking no main thread. Jobs are not calls: they are taken only by the
+//! process executor, never by the text view's calls-only take before a
+//! Paste. A cancel whose request still waits in the field removes it there
+//! ([`HostJob::queue_into`]).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use kui_types::host::{Executor, HostError, HostJob};
+
+use crate::app::job_queue::JobQueue;
 
 use parking_lot::Mutex;
 use winit::window::{CursorGrabMode, CursorIcon, Window};
@@ -173,6 +190,39 @@ pub enum ProcessActivity {
     LatencyCritical,
 }
 
+/// A hand-off of more jobs than this from one step warns, once per process:
+/// a runaway `host_send` in a loop (host-seam note §3.2, the hand-off's
+/// step 6).
+pub const RUNAWAY_HAND_OFF: usize = 64;
+
+/// Warn, once per process, of a hand-off of `count` jobs.
+#[cold]
+fn runaway(count: usize) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            count,
+            limit = RUNAWAY_HAND_OFF,
+            "a window handed off more host requests in one step than the limit: a runaway request loop?"
+        );
+    }
+}
+
+/// Where a window's request jobs go: the process executor, woken for its
+/// main jobs, and the worker's queue.
+///
+/// In production the host seam (`crate::app::host_seam::HostSeam`); in
+/// tests the fake host, which takes the jobs at once.
+pub trait JobRoute: Send + Sync + 'static {
+    /// `cell` gained main jobs and its job latch was clean: wake their
+    /// executor, which takes them ([`HostCallCell::take_jobs`]). Called on
+    /// the UI thread at the hand-off, with no lock held. Must not block.
+    fn main_jobs(&self, cell: &HostCallCell);
+    /// Queue `job` on the worker (in arrival order). Must not block or run
+    /// the job here.
+    fn worker(&self, job: HostJob);
+}
+
 /// Where a [`HostCallCell`] sends its wake: in production the window's
 /// main-thread wake source, or the host's event-loop proxy for a window
 /// with none; either wakes the run loop without waiting.
@@ -200,11 +250,22 @@ pub struct HostCallCell {
     /// The window's menu words ([`Self::commands`]).
     commands: CommandWords,
     sink: Arc<dyn HostCallSink>,
+    /// The main jobs handed off and not taken yet ([`Self::hand_off`]),
+    /// with a latch of their own, as `queued` is the calls'.
+    jobs: JobQueue,
+    /// Where jobs go; with none, a main job waits in the field for a test
+    /// to take, and a worker job is answered `Unsupported`.
+    route: Option<Arc<dyn JobRoute>>,
+    /// The window's host id, stamped on each job ([`HostJob::window`]).
+    host_id: u64,
 }
 
 impl HostCallCell {
-    /// A clean cell for window `id`, waking its host through `sink`.
+    /// A clean cell for window `id`, waking its host through `sink`, with
+    /// no route for jobs ([`Self::with_route`]).
     pub fn new(id: WindowId, sink: Arc<dyn HostCallSink>) -> Self {
+        /// Host ids, from 1, process-wide.
+        static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
         Self {
             id,
             calls: Mutex::new(HostCalls::default()),
@@ -212,7 +273,73 @@ impl HostCallCell {
             clipboard_taken: AtomicU32::new(0),
             commands: CommandWords::new(),
             sink,
+            jobs: JobQueue::default(),
+            route: None,
+            host_id: NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// Route the window's request jobs through `route`.
+    #[must_use]
+    pub fn with_route(mut self, route: Arc<dyn JobRoute>) -> Self {
+        self.route = Some(route);
+        self
+    }
+
+    /// The window's id.
+    pub const fn id(&self) -> WindowId {
+        self.id
+    }
+
+    /// The window's host id, stamped on each of its jobs
+    /// ([`HostJob::window`]).
+    pub const fn host_id(&self) -> u64 {
+        self.host_id
+    }
+
+    /// UI thread: the hand-off. Drain `jobs` (the window's outbox's take),
+    /// in order: stamp each with the window's host id; a main job goes
+    /// into the job field ([`HostJob::queue_into`]: a cancel whose request
+    /// still waits there removes it), a worker job to the worker. When the
+    /// field gained a job and was clean, wake the process executor once.
+    /// `jobs` keeps its capacity. Never waits for the host: each lock is
+    /// held for one push.
+    pub fn hand_off(&self, jobs: &mut Vec<HostJob>) {
+        if jobs.len() > RUNAWAY_HAND_OFF {
+            runaway(jobs.len());
+        }
+        let mut wake = false;
+        for mut job in jobs.drain(..) {
+            job.window = Some(self.host_id);
+            match job.executor() {
+                Executor::Main => wake |= self.jobs.push(job),
+                Executor::Worker => match &self.route {
+                    Some(route) => route.worker(job),
+                    None => {
+                        job.answer(Err(HostError::Unsupported));
+                    }
+                },
+            }
+        }
+        // With no route the jobs wait for a test's take.
+        if wake && let Some(route) = &self.route {
+            route.main_jobs(self);
+        }
+    }
+
+    /// Host (the process executor): re-arm, then move every main job
+    /// handed off so far, in order, to the end of `into`. Into an empty
+    /// `into` it swaps the two buffers, so an executor that passes back
+    /// its last take's buffer, emptied, keeps both capacities. Returns how
+    /// many it moved.
+    pub fn take_jobs(&self, into: &mut Vec<HostJob>) -> usize {
+        self.jobs.take(into)
+    }
+
+    /// Host: whether the executor's wake for jobs is owed and not yet
+    /// answered (the latch [`Self::take_jobs`] re-arms). One load.
+    pub fn jobs_queued(&self) -> bool {
+        self.jobs.is_queued()
     }
 
     /// The window's menu words: the window stores them as they change, its
@@ -286,6 +413,18 @@ impl HostCallCell {
     pub fn counting(id: WindowId) -> (Arc<Self>, Arc<CountingSink>) {
         let sink = Arc::new(CountingSink::default());
         let cell = Self::new(id, Arc::clone(&sink) as Arc<dyn HostCallSink>);
+        (Arc::new(cell), sink)
+    }
+
+    /// [`Self::counting`], with its jobs routed through `route` (`test`,
+    /// `testing`): the harness routes them to its fake host.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn counting_routed(
+        id: WindowId,
+        route: Arc<dyn JobRoute>,
+    ) -> (Arc<Self>, Arc<CountingSink>) {
+        let sink = Arc::new(CountingSink::default());
+        let cell = Self::new(id, Arc::clone(&sink) as Arc<dyn HostCallSink>).with_route(route);
         (Arc::new(cell), sink)
     }
 }

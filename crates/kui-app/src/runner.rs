@@ -102,9 +102,11 @@ use kui_frame::link_thread::LinkThread;
 use kui_host::app::clipboard::{ClipboardService, SystemClipboardService};
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
-    HostCallCell, HostCallSink, HostCallTarget, ProcessActivity, WindowCalls, make_owed_host_calls,
-    read_clipboard,
+    HostCallCell, HostCallSink, HostCallTarget, JobRoute, ProcessActivity, WindowCalls,
+    make_owed_host_calls, read_clipboard,
 };
+#[cfg(target_os = "macos")]
+use kui_host::app::host_seam::{MainWindow, ProcessExecutor};
 use kui_host::app::ime_slot::{ImeWake, ime_slot};
 use kui_host::app::menu::{CommandWords, MenuBar};
 use kui_host::app::quit::QuitRequests;
@@ -535,6 +537,8 @@ where
         clock: Rc::new(RefCell::new(EventClock::new())),
         menu: None,
         clipboard: system_clipboard(),
+        #[cfg(target_os = "macos")]
+        host: ProcessExecutor::system(),
         open: None,
         result: Ok(()),
     };
@@ -572,8 +576,12 @@ struct CallsSink {
 
 impl CallsSink {
     /// A window's host-call cell, waking the main thread through the
-    /// returned sink: by `proxy` until [`Self::through`] names a view.
-    fn cell(proxy: EventLoopProxy<Notice>) -> (Arc<Self>, Arc<HostCallCell>) {
+    /// returned sink: by `proxy` until [`Self::through`] names a view. Its
+    /// host requests go through `route`.
+    fn cell(
+        proxy: EventLoopProxy<Notice>,
+        route: Arc<dyn JobRoute>,
+    ) -> (Arc<Self>, Arc<HostCallCell>) {
         let sink = Arc::new(Self {
             view: OnceLock::new(),
             proxy,
@@ -581,7 +589,8 @@ impl CallsSink {
         let cell = HostCallCell::new(
             HostWindowId::next(),
             Arc::clone(&sink) as Arc<dyn HostCallSink>,
-        );
+        )
+        .with_route(route);
         (sink, Arc::new(cell))
     }
 
@@ -630,8 +639,41 @@ struct App {
     /// The system pasteboard, which Paste reads and Copy and Cut write, on
     /// this thread ([`system_clipboard`]).
     clipboard: Option<Arc<dyn ClipboardService>>,
+    /// The process executor (host-seam note §3.2): runs each window's main
+    /// host requests, on this thread, in its own run-loop source's
+    /// callback, never inside winit's handler. Made before the event loop
+    /// runs; stopped at exit.
+    #[cfg(target_os = "macos")]
+    host: Rc<ProcessExecutor>,
     open: Option<Open>,
     result: Result<(), RunError>,
+}
+
+/// A window as the process executor serves it: its cell, and the host calls
+/// it owes, made on its window before its jobs run.
+#[cfg(target_os = "macos")]
+struct MainJobs {
+    /// The window, which the executor does not keep alive.
+    window: Weak<Window>,
+    calls: Arc<HostCallCell>,
+    clipboard: Option<Arc<dyn ClipboardService>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MainWindow for MainJobs {
+    fn cell(&self) -> &HostCallCell {
+        &self.calls
+    }
+
+    fn make_calls(&self) {
+        if let Some(window) = self.window.upgrade() {
+            let target = WindowCalls {
+                window: &window,
+                clipboard: self.clipboard.as_deref(),
+            };
+            make_owed_host_calls([(&*self.calls, &target)]);
+        }
+    }
 }
 
 /// The system pasteboard, or `None` (logged) when there is none: a Paste
@@ -1095,7 +1137,11 @@ impl App {
         let wake = WakeSlot::new();
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
         let outbox = Rc::new(Outbox::new(events));
-        let (sink, calls) = CallsSink::cell(self.proxy.clone());
+        #[cfg(target_os = "macos")]
+        let route = Arc::clone(self.host.seam()) as Arc<dyn JobRoute>;
+        #[cfg(not(target_os = "macos"))]
+        let route: Arc<dyn JobRoute> = Arc::new(kui_host::app::host_seam::Unsupported);
+        let (sink, calls) = CallsSink::cell(self.proxy.clone(), route);
         let translator = InputTranslator::new(scale);
         let numbers = Rc::new(TextNumbers::default());
         let (ime, ime_tx) = ime_slot(ImeSnapshot::NONE);
@@ -1223,6 +1269,12 @@ impl App {
         let preferences = SystemPreferencesObserver::new(move || {
             let _ = proxy.send_event(Notice::SystemPreferences);
         });
+        #[cfg(target_os = "macos")]
+        self.host.add(Rc::new(MainJobs {
+            window: Arc::downgrade(&window),
+            calls: Arc::clone(&calls),
+            clipboard: self.clipboard.clone(),
+        }));
         window.set_visible(true);
         window.focus_window();
         let mut open = Open {
@@ -1261,10 +1313,22 @@ impl App {
                 // while the view is still on the stack.
                 text.shut();
             }
-            let Open { window, thread, .. } = open;
+            let Open {
+                window,
+                thread,
+                calls,
+                ..
+            } = open;
             let exit = end(thread, window, wait, |window: &Window| {
                 window.set_visible(false);
             });
+            // After the UI thread's last hand-off: what it still holds moves
+            // to the process queue (answered `Lost` at exit, if the run
+            // ends now).
+            #[cfg(target_os = "macos")]
+            self.host.remove(calls.id());
+            #[cfg(not(target_os = "macos"))]
+            let _ = calls;
             if exit == UiThreadExit::Panicked && self.result.is_ok() {
                 self.result = Err(RunError::Died);
             }
@@ -1612,6 +1676,11 @@ impl ApplicationHandler<Notice> for App {
         // code outside KUI called AppKit's `terminate:`, which ends the
         // process after this: end the window first.
         self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
+        // Then the host's executors: the worker stops after its current
+        // job (detached past the bound), and every request still queued
+        // answers `Lost`.
+        #[cfg(target_os = "macos")]
+        self.host.stop(UI_THREAD_EXIT_TIMEOUT);
     }
 }
 

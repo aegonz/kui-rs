@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::{Changes, Feed};
+use kui_core::host::HostJob;
 use kui_core::input::{self, Input, Pending, Point, Stamp, Text, TextInput, WheelPhase};
 use kui_core::node::{NodeId, NodeTable};
 use kui_core::phase::{Body, Config, Lease, Phases};
@@ -141,8 +142,13 @@ pub struct CoreWindow {
     ingests: u64,
     ingested: u64,
     /// Where the cursor and the runtime background go to the host, when
-    /// it has one.
+    /// it has one, and the host requests app code started (the hand-off,
+    /// [`Self::hand_off_jobs`]).
     host_calls: Option<Arc<HostCallCell>>,
+    /// The hand-off's buffer: the outbox's take swaps into it and the
+    /// cell's hand-off drains it, so both keep their capacity and a steady
+    /// stream of requests allocates nothing here.
+    host_jobs: Vec<HostJob>,
     /// The OS appearance and motion and power preferences, as the host last
     /// reported them (`F-219`).
     appearance: SystemAppearance,
@@ -996,6 +1002,7 @@ impl CoreWindow {
             ingests: 0,
             ingested: 0,
             host_calls: None,
+            host_jobs: Vec::new(),
             appearance,
             on_appearance,
             background: None,
@@ -1570,6 +1577,33 @@ impl CoreWindow {
             cell.write(calls);
         }
         self.publish_commands();
+        self.hand_off_jobs();
+    }
+
+    /// The loop's catch-all hand-off, outside it: the host calls and the
+    /// requests app code started leave now (the harness's edit, which runs
+    /// app code between steps).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn hand_off_host(&mut self) {
+        self.send_host_calls();
+    }
+
+    /// The hand-off (host-seam note §3.2): the host requests app code
+    /// started since the last, after the host calls written before them,
+    /// from the window's outbox to its host's cell, which stamps and routes
+    /// them. With none started it costs one relaxed load. Without a
+    /// host-call cell they wait in the outbox (a test's harness takes them
+    /// there).
+    fn hand_off_jobs(&mut self) {
+        let Some(cell) = &self.host_calls else {
+            return;
+        };
+        let outbox = self.phases.host_outbox();
+        if !outbox.is_waiting() {
+            return;
+        }
+        outbox.take_into(&mut self.host_jobs);
+        cell.hand_off(&mut self.host_jobs);
     }
 
     /// The window's menu words to the host's menu when a write changed
@@ -2092,6 +2126,22 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                 self.band_submissions += 1;
             }
         }
+    }
+
+    /// The loop's catch-all hand-off, at the end of every iteration: the
+    /// requests started where no frame or dispatch sends host calls after
+    /// them (a covered window's ingest, a non-input event's handlers) leave
+    /// here, at once. Also the host calls written there.
+    fn hand_off(&mut self) {
+        self.send_host_calls();
+    }
+
+    /// The loop ends: what app code started last leaves. The window's
+    /// outbox closes after this, as the phases drop
+    /// (`kui_core::host::HostOutbox::close`): a request started later is
+    /// refused (`HostRefused`).
+    fn finish(&mut self) {
+        self.send_host_calls();
     }
 
     /// A background colour the host has not been given yet (`F-219`): the

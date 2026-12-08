@@ -1,0 +1,170 @@
+//! Open a URL in the default browser, reveal files in the Finder, bring
+//! the app forward (host-seam note §4 (c)): the first services on the
+//! seam. Main jobs, on the main thread, after the request's own check.
+//!
+//! - **Open URL.** The string is parsed with
+//!   `URLWithString:encodingInvalidCharacters:` and `NO` (macOS 14, KUI's
+//!   floor): plain `URLWithString:` percent-encodes invalid input for an app
+//!   linked on the 14 SDK and returns a URL, so a malformed string would
+//!   reach LaunchServices. A nil URL answers `Invalid`, and the scheme and
+//!   host checks run again on the parsed URL. Then `NSWorkspace`'s
+//!   asynchronous `openURL:configuration:completionHandler:`, with an open
+//!   configuration that activates the browser: its completion runs on a
+//!   private queue and answers there (`Done`, `NoHandler` or `Os`), never
+//!   through the main thread.
+//! - **Reveal.** `activateFileViewerSelectingURLs:` with a file URL for
+//!   each path. Answers `Done`.
+//! - **Activate.** `NSApplication`'s `activate` (macOS 14): cooperative, so
+//!   the OS may decline; it answers `Done` either way.
+//!
+//! The URL is never logged: it may carry a token.
+
+use kui_types::host::{HostError, HostJob, HostReply, HostRequest, OpenUrl};
+use objc2_06::MainThreadMarker;
+use objc2_06::rc::Retained;
+use objc2_app_kit_03::{
+    NSApplication, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
+};
+use objc2_foundation_03::{NSArray, NSError, NSString, NSURL};
+use parking_lot::Mutex;
+
+/// LaunchServices' `kLSApplicationNotFoundErr`: no app opens the URL.
+const APPLICATION_NOT_FOUND: isize = -10814;
+
+/// Run one checked main job: an open URL, a reveal or an activate.
+pub(super) fn run(job: HostJob) {
+    let result = match &job.request {
+        HostRequest::OpenUrl(open) => match parse(open) {
+            // Answered by the completion handler, on its queue.
+            Ok(url) => return open_url(&url, job),
+            Err(error) => Err(error),
+        },
+        HostRequest::Reveal(reveal) => {
+            reveal_paths(reveal.paths.iter().filter_map(|path| path.to_str()));
+            Ok(HostReply::Done)
+        }
+        HostRequest::Activate(_) => {
+            activate();
+            Ok(HostReply::Done)
+        }
+        _ => Err(HostError::Unsupported),
+    };
+    super::answer(job, result);
+}
+
+/// `open`'s URL, parsed by Foundation with no percent-encoding of invalid
+/// input, and checked again as parsed: a scheme, and for a web link http
+/// or https with a host.
+fn parse(open: &OpenUrl) -> Result<Retained<NSURL>, HostError> {
+    let string = NSString::from_str(&open.url);
+    let url = NSURL::URLWithString_encodingInvalidCharacters(&string, false)
+        .ok_or(HostError::Invalid("the URL does not parse"))?;
+    let scheme = url.scheme().map(|scheme| scheme.to_string());
+    let Some(scheme) = scheme.filter(|scheme| !scheme.is_empty()) else {
+        return Err(HostError::Invalid("the URL has no scheme"));
+    };
+    if open.only_web {
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+            return Err(HostError::Invalid("only an http or https URL opens here"));
+        }
+        if url.host().is_none_or(|host| host.length() == 0) {
+            return Err(HostError::Invalid("the URL has no host"));
+        }
+    }
+    Ok(url)
+}
+
+/// Hand `url` to LaunchServices; `job` answers from the completion
+/// handler, or `Lost` when the handler is dropped without running.
+fn open_url(url: &NSURL, job: HostJob) {
+    let configuration = NSWorkspaceOpenConfiguration::configuration();
+    configuration.setActivates(true);
+    let job = Mutex::new(Some(job));
+    let completion = block2_06::RcBlock::new(
+        move |_app: *mut NSRunningApplication, error: *mut NSError| {
+            let Some(job) = job.lock().take() else {
+                return;
+            };
+            // SAFETY: AppKit passes a valid `NSError` or null, alive for
+            // the handler's call.
+            let result = match unsafe { error.as_ref() } {
+                None => Ok(HostReply::Done),
+                Some(error) => Err(failure(error)),
+            };
+            super::answer(job, result);
+        },
+    );
+    NSWorkspace::sharedWorkspace().openURL_configuration_completionHandler(
+        url,
+        &configuration,
+        Some(&completion),
+    );
+}
+
+/// The host error an open's `NSError` stands for.
+fn failure(error: &NSError) -> HostError {
+    let code = error.code();
+    if code == APPLICATION_NOT_FOUND {
+        HostError::NoHandler
+    } else {
+        HostError::Os(code as i64)
+    }
+}
+
+/// Show `paths` selected in the Finder.
+fn reveal_paths<'a>(paths: impl Iterator<Item = &'a str>) {
+    let urls: Vec<Retained<NSURL>> = paths
+        .map(|path| NSURL::fileURLWithPath(&NSString::from_str(path)))
+        .collect();
+    let urls = NSArray::from_retained_slice(&urls);
+    NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
+}
+
+/// Ask to bring the app forward. On the main thread only; elsewhere (a
+/// test thread) it does nothing.
+fn activate() {
+    if let Some(main) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(main).activate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Foundation's parse, with no percent-encoding, refuses what the
+    /// kui-types check would let through to it, and the checks run again
+    /// on the parsed URL. Nothing opens: only `parse` runs.
+    #[test]
+    fn the_parse_refuses_what_foundation_would_encode() {
+        let ok = parse(&OpenUrl::web("https://a.example/path?q=1#top")).expect("parses");
+        assert_eq!(
+            ok.host().map(|host| host.to_string()).as_deref(),
+            Some("a.example")
+        );
+        assert!(parse(&OpenUrl::any("app-scheme:done?state=1")).is_ok());
+        assert_eq!(
+            parse(&OpenUrl::web("https://a.example/a b")).err(),
+            Some(HostError::Invalid("the URL does not parse")),
+        );
+        assert_eq!(
+            parse(&OpenUrl::web("https:///path")).err(),
+            Some(HostError::Invalid("the URL has no host")),
+        );
+        assert_eq!(
+            parse(&OpenUrl::web("file:///etc/hosts")).err(),
+            Some(HostError::Invalid("only an http or https URL opens here")),
+        );
+    }
+
+    /// LaunchServices' "no application" error is `NoHandler`; any other is
+    /// its status.
+    #[test]
+    fn an_open_error_maps_to_its_host_error() {
+        let domain = NSString::from_str("NSOSStatusErrorDomain");
+        let none = NSError::new(APPLICATION_NOT_FOUND, &domain);
+        assert_eq!(failure(&none), HostError::NoHandler);
+        let other = NSError::new(-50, &domain);
+        assert_eq!(failure(&other), HostError::Os(-50));
+    }
+}

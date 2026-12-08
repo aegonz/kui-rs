@@ -28,7 +28,8 @@
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::Local;
 use kui_core::host::{
-    Executor, HostCall, HostError, HostRefused, HostReply, HostRequest, OpenUrl, Ticket,
+    Activate, Executor, HostCall, HostError, HostJob, HostRefused, HostReply, HostRequest, OpenUrl,
+    Ticket,
 };
 use kui_core::node::{MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::lane::Paint;
@@ -36,6 +37,7 @@ use kui_core::phase::{Body, PaintCx, Rd, StateId, Untracked};
 use kui_core::remote::{Failure, Remote, ReqId};
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
+use kui_host::app::host_calls::{HostCallCell, JobRoute};
 use kui_host::app::host_seam::Seen;
 use kui_host::event::WindowEvent;
 use kui_records::KindId;
@@ -188,6 +190,21 @@ impl Window {
                         .get_mut()
                         .start(&mut s.opened, marks, OpenUrl::web(url))
                 })
+            })
+            .expect("the state")
+    }
+
+    /// [`Self::start`], on a lease taken directly: no iteration ends after
+    /// it, so the request waits in the window's outbox, not handed off.
+    fn start_not_handed_off(&mut self, url: &str) -> Result<ReqId, HostRefused> {
+        let st = self.st;
+        self.h
+            .core_mut()
+            .lease()
+            .update(st, |s, marks| {
+                s.call
+                    .get_mut()
+                    .start(&mut s.opened, marks, OpenUrl::web(url))
             })
             .expect("the state")
     }
@@ -556,12 +573,14 @@ fn removing_a_state_whose_request_was_answered_sends_nothing() {
     );
 }
 
-/// Once the window's host has ended, the requests still waiting answer
-/// `Closed`, and a start is refused `Closed`, changing nothing.
+/// Once the window's host has ended, the requests still waiting in the
+/// outbox answer `Closed`, and a start is refused `Closed`, changing
+/// nothing.
 #[test]
 fn a_closed_host_refuses_starts_and_answers_waiting_requests_closed() {
     let mut w = Window::new();
-    w.start("https://a.example").unwrap();
+    w.start_not_handed_off("https://a.example").unwrap();
+    assert!(w.h.host_outbox().is_waiting());
     w.h.host_outbox().close();
     w.h.step();
     assert_eq!(
@@ -604,12 +623,12 @@ fn a_covered_window_applies_an_answer_with_no_frame() {
 #[test]
 fn host_send_queues_a_request_nobody_waits_on() {
     let mut w = Window::new();
-    w.h.edit(|lease| lease.host_send(HostRequest::Activate));
+    w.h.edit(|lease| lease.host_send(Activate));
     w.h.step();
     let ticket = w.held();
     w.h.host().with_jobs(|jobs| {
         assert!(jobs[0].reply.is_none());
-        assert_eq!(jobs[0].request, HostRequest::Activate);
+        assert_eq!(jobs[0].request, HostRequest::Activate(Activate));
     });
     assert!(w.h.host().answer(ticket, HostReply::Done));
     assert_eq!(w.h.steps(8).frames, 0, "the answer woke nothing");
@@ -633,4 +652,152 @@ fn steady_frames_after_a_reply_allocate_nothing() {
         h.edit(|lease| lease.update(other, |s, marks| s.n.set(marks, n)));
     });
     assert_eq!(w.h.steps(8).frames, 0, "idle again");
+}
+
+/// Two starts in one step: the first request is still in the window's
+/// outbox when the second supersedes it, so it is removed there. A host
+/// that runs each request as it arrives (an executor running a batch in
+/// order) opens only the second, and sees no cancel.
+#[test]
+fn two_starts_in_one_step_open_only_the_second() {
+    let mut w = Window::new();
+    w.h.host().run_in_order(true);
+    let st = w.st;
+    w.h.edit(|lease| {
+        lease
+            .update(st, |s, marks| {
+                let call = s.call.get_mut();
+                call.start(&mut s.opened, marks, OpenUrl::web("https://a.example"))
+                    .expect("started");
+                call.start(&mut s.opened, marks, OpenUrl::web("https://b.example"))
+                    .expect("started");
+            })
+            .expect("the state");
+    });
+    let opened = w.h.host().with_ran(|jobs| {
+        jobs.iter()
+            .map(|job| match &job.request {
+                HostRequest::OpenUrl(open) => open.url.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(opened, ["https://b.example"], "a never reached the host");
+    assert_eq!(w.h.host().seen().len(), 1, "one request, no cancel");
+    w.h.step();
+    assert_eq!(w.opened(), ready(2), "the second's answer");
+}
+
+/// A request started in a state mounted and removed in the same step never
+/// leaves the window: the cancel removes it from the outbox, and nothing
+/// reaches the host, not even the cancel.
+#[test]
+fn a_mount_then_remove_in_one_step_sends_nothing() {
+    let mut w = Window::new();
+    w.h.host().run_in_order(true);
+    w.h.edit(|lease| {
+        let (call, replies) = lease.host_call::<()>();
+        let st = lease.insert_state(|cx| Link {
+            opened: cx.local(Remote::Idle),
+            call: Untracked::new(call),
+            next: Untracked::new(None),
+        });
+        lease.own_inbox(replies, st, |s: &mut Link, marks, reply| {
+            reply.apply(&mut s.opened, marks);
+        });
+        lease
+            .update(st, |s, marks| {
+                s.call
+                    .get_mut()
+                    .start(&mut s.opened, marks, OpenUrl::web("https://a.example"))
+            })
+            .expect("the state")
+            .expect("started");
+        assert!(lease.remove_state(st));
+    });
+    assert!(w.h.host().seen().is_empty(), "nothing left the window");
+    assert!(w.h.host().with_ran(<[HostJob]>::is_empty));
+    assert!(!w.h.host_outbox().is_waiting());
+}
+
+/// A request started in a covered window's ingest (an answer's apply
+/// starting the next) reaches the host at the end of that iteration, with
+/// no frame and no input: the loop's catch-all hand-off.
+#[test]
+fn a_request_from_a_covered_ingest_reaches_the_host_with_no_frame() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    w.h.step();
+    let a = w.held();
+    w.h.send(WindowEvent::Occluded { occluded: true });
+    let now = w.h.now();
+    w.h.run_until(now);
+    w.start_next_from_the_apply("https://b.example");
+    let (builds, presents) = (w.h.core().builds(), w.h.presents());
+    let wakes = w.h.host().main_wakes();
+    assert!(w.h.host().answer(a, HostReply::Done));
+    let now = w.h.now();
+    w.h.run_until(now);
+    let b = w.held();
+    assert_ne!(a, b, "the apply's request reached the host");
+    assert_eq!(w.h.host().main_wakes(), wakes + 1, "one main wake for it");
+    assert_eq!(w.h.core().builds(), builds, "with no frame");
+    assert_eq!(w.h.presents(), presents);
+}
+
+/// While a request waits and after its answer, an idle window runs no
+/// frame and wakes no main thread.
+#[test]
+fn an_idle_window_wakes_no_main_thread() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    w.h.step();
+    let ticket = w.held();
+    let wakes = w.h.host().main_wakes();
+    assert_eq!(wakes, 1, "the request's one wake");
+    assert_eq!(w.h.steps(8).frames, 0);
+    assert_eq!(w.h.host().main_wakes(), wakes, "none while it waits");
+    assert!(w.h.host().answer(ticket, HostReply::Done));
+    w.h.step();
+    assert_eq!(w.h.steps(8).frames, 0, "idle after the answer");
+    assert_eq!(w.h.host().main_wakes(), wakes, "none after it");
+}
+
+/// A Copy then an Open URL from one handler: the window writes the copy
+/// into its cell before it hands off the request, so an executor, which
+/// takes a window's jobs and then makes the calls the window owes, makes
+/// the copy first.
+#[test]
+fn a_copy_then_an_open_from_one_handler_reach_the_host_in_order() {
+    struct Order(std::sync::Mutex<Vec<&'static str>>);
+    impl JobRoute for Order {
+        fn main_jobs(&self, cell: &HostCallCell) {
+            let mut jobs = Vec::new();
+            cell.take_jobs(&mut jobs);
+            let mut order = self.0.lock().unwrap();
+            if cell
+                .take_if_queued()
+                .is_some_and(|calls| calls.clipboard.is_some())
+            {
+                order.push("copy");
+            }
+            order.extend(jobs.iter().map(|_| "open"));
+        }
+
+        fn worker(&self, _job: HostJob) {}
+    }
+    let order = std::sync::Arc::new(Order(std::sync::Mutex::new(Vec::new())));
+    let (cell, _) = HostCallCell::counting_routed(
+        kui_host::window::WindowId::next(),
+        std::sync::Arc::clone(&order) as std::sync::Arc<dyn JobRoute>,
+    );
+    let mut h =
+        Harness::with_attached(Env::PANEL, kui_core::phase::Config::default(), (), |core| {
+            core.with_host_calls(cell)
+        });
+    h.edit(|lease| {
+        lease.write_clipboard("copied");
+        lease.host_send(OpenUrl::web("https://a.example"));
+    });
+    assert_eq!(*order.0.lock().unwrap(), ["copy", "open"]);
 }

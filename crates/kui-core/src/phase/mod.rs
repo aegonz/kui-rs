@@ -2151,8 +2151,8 @@ pub struct Phases {
     /// is large and `Phases` moves whole.
     text: Option<Box<text::WindowText>>,
     /// The window's host outbox, which every `HostCall` also holds
-    /// ([`crate::host`], host-seam note B1a).
-    host: std::sync::Arc<crate::host::HostOutbox>,
+    /// ([`crate::host`], host-seam note B1a); it closes as `Phases` drop.
+    host: crate::host::WindowOutbox,
 }
 
 /// Zero-sized placeholder mounted at the root node by [`Phases::unrooted`]
@@ -2330,7 +2330,7 @@ impl Phases {
             root,
             input: dispatch::InputState::new(),
             text,
-            host: std::sync::Arc::default(),
+            host: crate::host::WindowOutbox::default(),
             config,
         })
     }
