@@ -1,6 +1,6 @@
 //! Text decorations drawn by the paint verbs: the line records a decorated
-//! style's text adds around its glyph run (the underline before it, the
-//! strike after; count, row, paint, cap, flags and where they hang), a
+//! style's text adds before its glyph run (the underline's pieces, then
+//! the strike; count, row, paint, cap, flags and where they hang), a
 //! wrapped and a right-to-left label's lines, the numeric path's solid
 //! lines, the recheck pass, one cut list for labels on even and odd rows,
 //! and `PaintCx::decoration`.
@@ -174,12 +174,12 @@ fn assert_decoration_line(line: &LineRec, glyph: &GlyphRec, paint: Paint) {
 }
 
 /// Plex 14 pt at 1x: a 1 pt underline whose top is 1 pt below the
-/// baseline, broken by the descenders, in a line run before the glyph run
-/// (under the glyphs, so stacked rows do not chain their layers), and a
-/// 1 pt strike whose top is 4 pt above it, unbroken, in one after it (over
-/// the glyphs), each in the text's row and paint.
+/// baseline, broken by the descenders, and a 1 pt strike whose top is 4 pt
+/// above it, unbroken, the underline's pieces first, in one line run
+/// before the glyph run (under the glyphs, so stacked rows do not chain
+/// their layers), each in the text's row and paint.
 #[test]
-fn a_decorated_label_draws_its_underline_before_its_glyphs_and_its_strike_after() {
+fn a_decorated_label_draws_its_lines_before_its_glyphs() {
     let base = plex(14.0);
     let (mut phases, ids) = window(
         &[
@@ -217,20 +217,11 @@ fn a_decorated_label_draws_its_underline_before_its_glyphs_and_its_strike_after(
     for (node, (strikes, underlines)) in nodes[1..].iter().zip([(0, pieces), (1, 0), (1, pieces)]) {
         let (runs, glyphs, lines) = records(&delta, *node);
         let kinds: Vec<KindId> = runs.iter().map(|run| run.kind).collect();
-        let order: &[KindId] = match (strikes, underlines) {
-            (0, _) => &[KindId::Line, KindId::Glyph],
-            (_, 0) => &[KindId::Glyph, KindId::Line],
-            _ => &[KindId::Line, KindId::Glyph, KindId::Line],
-        };
         assert_eq!(
-            kinds, order,
-            "the underline before the glyphs, the strike after"
+            kinds,
+            [KindId::Line, KindId::Glyph],
+            "the lines before the glyphs"
         );
-        if underlines > 0 && strikes > 0 {
-            // Each line run holds one stroke's records.
-            let first = delta.run_records::<LineRec>(&runs[0]).unwrap();
-            assert_eq!(first.len(), underlines, "the underline's pieces first");
-        }
         assert_eq!(lines.len(), strikes + underlines);
         let baseline = glyphs[0].origin[1];
         let left = glyphs[0].origin[0];
@@ -247,6 +238,9 @@ fn a_decorated_label_draws_its_underline_before_its_glyphs_and_its_strike_after(
         let struck = lines.iter().filter(|line| line.ab[1] == strike_y).count();
         let under: Vec<&LineRec> = lines.iter().filter(|line| line.ab[1] == under_y).collect();
         assert_eq!((struck, under.len()), (strikes, underlines));
+        if strikes > 0 {
+            assert_eq!(lines.last().unwrap().ab[1], strike_y, "the strike last");
+        }
         for pair in under.windows(2) {
             assert!(pair[0].ab[2] < pair[1].ab[0], "pieces apart, in order");
         }
@@ -287,8 +281,7 @@ fn a_hairline_hangs_from_the_glyph_baseline() {
 
 /// A wrapped label and a right-to-left one, underlined and struck: each
 /// displayed line has its own underline pieces and its own strike, hung
-/// from its own baseline, every underline record before the glyphs and
-/// every strike after them.
+/// from its own baseline, every line record before the glyphs.
 #[test]
 fn every_displayed_line_is_decorated_from_its_own_baseline() {
     let style = plex(14.0).max_lines(0).underline().strikethrough();
@@ -321,12 +314,9 @@ fn every_displayed_line_is_decorated_from_its_own_baseline() {
         let (runs, glyphs, lines) = records(&delta, *node);
         let kinds: Vec<KindId> = runs.iter().map(|run| run.kind).collect();
         assert_eq!(kinds.first(), Some(&KindId::Line), "{text:?}: {kinds:?}");
-        assert_eq!(kinds.last(), Some(&KindId::Line), "{text:?}: {kinds:?}");
         assert!(
-            kinds[1..kinds.len() - 1]
-                .iter()
-                .all(|&kind| kind == KindId::Glyph),
-            "{text:?}: the underline before the glyphs, the strike after: {kinds:?}"
+            kinds[1..].iter().all(|&kind| kind == KindId::Glyph),
+            "{text:?}: the lines before the glyphs: {kinds:?}"
         );
         let mut baselines: Vec<f32> = glyphs.iter().map(|glyph| glyph.origin[1]).collect();
         baselines.dedup();
@@ -395,8 +385,8 @@ fn even_and_odd_rows_share_one_cut_list() {
 }
 
 /// A figure drawn from its numeric table draws its decoration solid: the
-/// comma that cuts the shaped underline cuts nothing here. Its underline
-/// goes before its glyphs and its strike after them, as a shaped run's do.
+/// comma that cuts the shaped underline cuts nothing here. Its lines go
+/// before its glyphs, the underline first, as a shaped run's do.
 #[test]
 fn a_numeric_figure_draws_its_decoration_solid() {
     let style = plex(14.0)
@@ -433,8 +423,8 @@ fn a_numeric_figure_draws_its_decoration_solid() {
     let (runs, glyphs, lines) = records(&delta, node);
     assert_eq!(
         runs.iter().map(|run| run.kind).collect::<Vec<_>>(),
-        [KindId::Line, KindId::Glyph, KindId::Line],
-        "the underline before the glyphs, the strike after"
+        [KindId::Line, KindId::Glyph],
+        "the lines before the glyphs"
     );
     assert_eq!(lines.len(), 2, "one solid underline, one strike");
     let baseline = glyphs[0].origin[1];

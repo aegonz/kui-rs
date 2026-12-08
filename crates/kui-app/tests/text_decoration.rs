@@ -896,63 +896,81 @@ fn stacked_layers(
 /// line height of 1.0 with accented capitals a chain would be a stated
 /// limit; there is none.
 ///
-/// Labels both underlined and struck hold too, one a node, and so do
-/// underlined figures drawn from their numeric table (their underline
-/// pushed after them chained at a line height of 1.0, 20 layers at 10 and
-/// 200 at 100, where they hold at 2). In one node the
-/// strike of one label and the underline of the next are adjacent line
-/// records, so they join one run that spans both rows, and the rows chain:
-/// a stated limit, pinned at its count.
+/// Labels both underlined and struck hold too, and labels struck and
+/// underlined in turn (a ledger's settled rows beside its links), in one
+/// node or one a node, and so do underlined figures drawn from their
+/// numeric table (their underline pushed after them chained at a line
+/// height of 1.0, 20 layers at 10 and 200 at 100, where they hold at 2).
+/// Both lines go before the glyphs: pushed after them, one label's
+/// strike and the next one's underline in one node were adjacent line
+/// records of one row, which the recorder joins into one run spanning both
+/// rows, and the rows chained (21 layers at 10, 201 at 100).
 #[test]
 fn stacked_decorated_labels_do_not_chain_their_layers() {
     let text = "Ag gy fjord quay 1,234.56";
     let accented = "\u{c0}\u{c9}\u{ce} gy fjord quay 1,234.56";
     let underlined = face("plex", 13.0).underline();
     let both = underlined.strikethrough();
-    let layers = |text: &str, style: &TextStyle, pitch: f32, apart: bool| {
-        let (few, _) = stacked_layers(text, std::slice::from_ref(style), 10, pitch, apart);
-        let (many, _) = stacked_layers(text, std::slice::from_ref(style), 100, pitch, apart);
+    let struck = face("plex", 13.0).strikethrough();
+    let layers = |text: &str, styles: &[TextStyle], pitch: f32, apart: bool| {
+        let (few, _) = stacked_layers(text, styles, 10, pitch, apart);
+        let (many, _) = stacked_layers(text, styles, 100, pitch, apart);
         (few, many)
     };
     for apart in [false, true] {
         for pitch in [1.2, 1.0] {
             let sample = if pitch == 1.0 { accented } else { text };
-            let (few, many) = layers(sample, &underlined, pitch, apart);
+            let (few, many) = layers(sample, &[underlined], pitch, apart);
             assert_eq!(
                 few, many,
                 "underlined, line height {pitch}, apart {apart}: {few} layers at 10, {many} at 100"
             );
         }
-    }
-    let (few, many) = layers(text, &both, 1.2, true);
-    assert_eq!(
-        few, many,
-        "underlined and struck, one a node: {few} layers at 10, {many} at 100"
-    );
-    let figures = underlined
-        .max_lines(1)
-        .overflow(TextOverflow::Visible)
-        .shaping(TextShaping::Numeric);
-    let advanced = figures.shaping(TextShaping::Advanced);
-    for apart in [false, true] {
-        let (_, shaping) = stacked_layers("1,234.56", &[advanced], 10, 1.2, apart);
-        for pitch in [1.2, 1.0] {
-            let (few, shapes) = stacked_layers("1,234.56", &[figures], 10, pitch, apart);
-            let (many, _) = stacked_layers("1,234.56", &[figures], 100, pitch, apart);
-            assert!(
-                shapes < shaping,
-                "anchor: the figures drew from their table, {shapes} shapes to {shaping} shaped"
-            );
+        for (what, styles) in [
+            ("underlined and struck", &[both][..]),
+            ("struck and underlined in turn", &[struck, underlined][..]),
+        ] {
+            let (few, many) = layers(text, styles, 1.2, apart);
             assert_eq!(
                 few, many,
-                "underlined figures, line height {pitch}, apart {apart}: {few} layers at 10, {many} at 100"
+                "{what}, apart {apart}: {few} layers at 10, {many} at 100"
             );
         }
     }
-    let (few, many) = layers(text, &both, 1.2, false);
-    assert_eq!(
-        (few, many),
-        (21, 201),
-        "underlined and struck in one node, line height 1.2: the stated chain"
-    );
+    let numeric = |style: TextStyle| {
+        style
+            .max_lines(1)
+            .overflow(TextOverflow::Visible)
+            .shaping(TextShaping::Numeric)
+    };
+    let figures = numeric(underlined);
+    let cases: [(&str, Vec<TextStyle>, &[f32]); 3] = [
+        ("underlined figures", vec![figures], &[1.2, 1.0]),
+        ("underlined and struck figures", vec![numeric(both)], &[1.2]),
+        (
+            "struck and underlined figures in turn",
+            vec![numeric(struck), figures],
+            &[1.2],
+        ),
+    ];
+    for apart in [false, true] {
+        for (what, styles, pitches) in &cases {
+            let advanced: Vec<TextStyle> = (styles.iter())
+                .map(|style| style.shaping(TextShaping::Advanced))
+                .collect();
+            let (_, shaping) = stacked_layers("1,234.56", &advanced, 10, 1.2, apart);
+            for &pitch in *pitches {
+                let (few, shapes) = stacked_layers("1,234.56", styles, 10, pitch, apart);
+                let (many, _) = stacked_layers("1,234.56", styles, 100, pitch, apart);
+                assert!(
+                    shapes < shaping,
+                    "anchor: the {what} drew from their table, {shapes} shapes to {shaping} shaped"
+                );
+                assert_eq!(
+                    few, many,
+                    "{what}, line height {pitch}, apart {apart}: {few} layers at 10, {many} at 100"
+                );
+            }
+        }
+    }
 }
