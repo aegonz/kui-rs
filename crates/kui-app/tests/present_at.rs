@@ -305,16 +305,17 @@ impl Body for Waker {
 
 /// A paced window parked on a present deadline works on nothing until it
 /// comes: each stray tick of its stopped link runs one whole iteration of
-/// its loop, which reads its clock once (its own `now`: the one solve of
-/// the frame's start, the park's, reads none: F-721), allocates
-/// nothing, presents and builds nothing, makes no call on its link (no
-/// start, stop, arm or disarm: on a window each takes the link thread's
-/// lock) and keeps it stopped. Just after a burst's last frame, parked on
-/// the same deadline while the link runs for that frame's reading, an
-/// iteration does the same, though the start's solve then walks every
-/// target up to the after-idle edge before the closed form. On every
-/// display. (The perfcheck row `app/parked_iteration_paced` gates the
-/// same on the built-in panel in the bench profile.)
+/// its loop, which reads its clock once (its own `now`: the solve of the
+/// frame's start, the park's, reads none; one solve in release, F-721, and
+/// debug builds check it with a second), allocates nothing, presents and
+/// builds nothing, makes no call on its link (no start, stop, arm or
+/// disarm: on a window each takes the link thread's lock) and keeps it
+/// stopped. Just after a burst's last frame, parked on the same deadline
+/// while the link runs for that frame's reading, an iteration does the
+/// same, though the start's solve then walks every target up to the
+/// after-idle edge before the closed form. On every display. (The
+/// perfcheck row `app/parked_iteration_paced` gates the same on the
+/// built-in panel in the bench profile.)
 #[test]
 fn a_window_parked_on_a_present_deadline_works_on_nothing() {
     for (name, period, kind, depth) in DISPLAYS {

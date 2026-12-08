@@ -7,8 +7,12 @@
 
 use std::time::Instant;
 
+/// What [`StubCore::set_next_wake`] asks for, named here for a crate that
+/// steps the stub without depending on kui-frame (kui-render-bench's
+/// `host/` workloads).
+pub use kui_frame::ControlFlow;
 use kui_frame::timings::{FrameTimings, RenderOutcome};
-use kui_frame::{ControlFlow, PaceReading, PaceStart, Pacer, SlotOutcome};
+use kui_frame::{PaceReading, PaceStart, Pacer, SlotOutcome};
 
 use super::window_loop::{BuildOutcome, FrameContext, PaceNote, UiCore};
 use crate::event::WindowEvent;
@@ -89,7 +93,8 @@ impl StubCore {
     }
 
     /// Ask for frames of the core's own accord: `Continue` for one every
-    /// slot (an animation), `WaitUntil(t)` for one at `t`.
+    /// slot (an animation), `WaitUntil(t)` for one at `t`, `PresentAt(t)`
+    /// for the first frame on the glass at or after `t`.
     pub const fn set_next_wake(&mut self, flow: ControlFlow) {
         self.next_wake = flow;
     }

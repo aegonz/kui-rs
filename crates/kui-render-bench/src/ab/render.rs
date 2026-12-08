@@ -565,6 +565,7 @@ mod tests {
                 "host/idle_tick",
                 "host/pointer_frame",
                 "host/paced_idle",
+                "host/paced_parked",
                 "host/paced_frame",
                 "host/pointer_frame_deferring",
                 "host/paced_frame_deferring",
