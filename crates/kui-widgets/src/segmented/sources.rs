@@ -244,8 +244,9 @@ impl<S: State, C: CopyCell<u32>> MaskSource for LensAt<S, C> {
 /// A boolean source read in `Paint` (and peeked untracked in input handlers).
 ///
 /// Used by [`super::Hint::disabled`], [`crate::Button::staged`],
-/// [`crate::Button::blocked`], [`crate::Toggle::blocked`], and
-/// [`crate::ExecPad::blocked`]: accepts `()` (`false`), static `bool`, [`Lens`],
+/// [`crate::Button::blocked`], [`crate::Toggle::blocked`],
+/// [`crate::ExecPad::blocked`], [`crate::NumField::blocked`], and
+/// [`crate::NumField::stale`]: accepts `()` (`false`), static `bool`, [`Lens`],
 /// or [`LensAt`] over a `bool` cell (`Local`, `Latest`, or `Shared`). Sealed.
 pub trait BoolSource: sealed::Sealed + Copy + PartialEq + Send + 'static {
     /// Read the boolean in `Paint`.
