@@ -1,8 +1,10 @@
 //! The command line, parsed by hand: a dozen flags, named like cargo's.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::Error;
+use crate::launch::DEFAULT_EVERY;
 use crate::meta::TargetKind;
 
 /// The help text.
@@ -23,6 +25,8 @@ Options:
       --sign <identity>      codesign identity (default: -, ad hoc)
       --launch               launch the bundle as a proof run (F-559): open -n -W,
                              a separate caffeinate -d, and a pmset -g assertions record
+      --launch-every <s>     seconds between assertion readings (default 5; 0: read
+                             once, when the app appears)
   -h, --help                 print this text
 
 The bundle facts come from [package.metadata.kui.bundle] in the package's
@@ -67,6 +71,9 @@ pub struct Options {
     pub sign: String,
     /// `--launch`.
     pub launch: bool,
+    /// `--launch-every`: the time between two assertion readings; `None`
+    /// reads once, when the app appears.
+    pub launch_every: Option<Duration>,
     /// The arguments after `--`, passed to the launched app.
     pub launch_args: Vec<String>,
     /// `-h`/`--help`.
@@ -84,6 +91,7 @@ impl Default for Options {
             manifest_path: None,
             sign: "-".to_owned(),
             launch: false,
+            launch_every: Some(DEFAULT_EVERY),
             launch_args: Vec::new(),
             help: false,
         }
@@ -94,6 +102,7 @@ impl Default for Options {
 pub fn parse(args: &[String]) -> Result<Options, Error> {
     let mut options = Options::default();
     let mut profile_given = false;
+    let mut every_given = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         if arg == "--" {
@@ -115,6 +124,9 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             }
         };
         match flag {
+            "--locked" | "--launch" | "--release" | "-h" | "--help" if inline.is_some() => {
+                return Err(Error::Usage(format!("`{flag}` takes no value")));
+            }
             "-p" | "--package" => options.package = Some(value(flag)?),
             "--bin" | "--example" => {
                 if options.target.is_some() {
@@ -149,8 +161,12 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             "--features" => options.features = Some(value(flag)?),
             "--manifest-path" => options.manifest_path = Some(PathBuf::from(value(flag)?)),
             "--sign" => options.sign = value(flag)?,
-            "--locked" | "--launch" | "-h" | "--help" if inline.is_some() => {
-                return Err(Error::Usage(format!("`{flag}` takes no value")));
+            "--launch-every" => {
+                let seconds: u64 = value(flag)?.parse().map_err(|_| {
+                    Error::Usage("`--launch-every` takes whole seconds (0: one reading)".to_owned())
+                })?;
+                every_given = true;
+                options.launch_every = (seconds > 0).then(|| Duration::from_secs(seconds));
             }
             "--locked" => options.locked = true,
             "--launch" => options.launch = true,
@@ -170,6 +186,11 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     if !options.launch_args.is_empty() && !options.launch {
         return Err(Error::Usage(
             "arguments after `--` go to the launched app: add `--launch`".to_owned(),
+        ));
+    }
+    if every_given && !options.launch {
+        return Err(Error::Usage(
+            "`--launch-every` paces the launch proof: add `--launch`".to_owned(),
         ));
     }
     Ok(options)
@@ -196,7 +217,7 @@ mod tests {
     fn reads_every_flag_in_both_spellings() {
         let options = parse(&args(
             "-p app --example menu_edit --profile=profiling --features a,b --locked \
-             --manifest-path=../x/Cargo.toml --sign Dev --launch -- one two",
+             --manifest-path=../x/Cargo.toml --sign Dev --launch --launch-every 2 -- one two",
         ))
         .expect("parses");
         assert_eq!(options.package.as_deref(), Some("app"));
@@ -213,6 +234,17 @@ mod tests {
         );
         assert_eq!(options.sign, "Dev");
         assert_eq!(options.launch_args, ["one", "two"]);
+        assert_eq!(
+            options.launch_every,
+            Some(std::time::Duration::from_secs(2))
+        );
+        let once = parse(&args("--launch --launch-every=0")).expect("parses");
+        assert_eq!(once.launch_every, None);
+        assert_eq!(
+            parse(&args("--sign -")).expect("parses").sign,
+            "-",
+            "`-` alone is a value"
+        );
         let release = parse(&args("--bin app --release")).expect("parses");
         assert_eq!(release.profile, Profile::Release);
         assert_eq!(release.profile.cargo_args(), ["--release"]);
@@ -232,6 +264,9 @@ mod tests {
             ("--frobnicate", "unknown option `--frobnicate`"),
             ("stray", "unexpected argument `stray`"),
             ("--launch=yes", "`--launch` takes no value"),
+            ("--release=bogus", "`--release` takes no value"),
+            ("--launch --launch-every 1.5", "takes whole seconds"),
+            ("--launch-every 2", "add `--launch`"),
             ("--bin a -- x", "add `--launch`"),
         ];
         for (line, expected) in cases {

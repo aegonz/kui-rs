@@ -167,6 +167,31 @@ fn a_headless_crate_bundles_signs_and_checks() {
         "codesign accepted a changed Info.plist"
     );
 
+    // A given `.icns` is copied as it is (the one iconutil just made serves).
+    let icns_path = dir.join("icon.icns");
+    fs::write(&icns_path, &icns).unwrap();
+    let manifest = dir.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, text.replace("icon.png", "icon.icns")).unwrap();
+    let app = bundle_path(&kui_bundle(&dir, &[]));
+    assert_eq!(
+        fs::read(app.join("Contents/Resources/AppIcon.icns")).unwrap(),
+        icns
+    );
+
+    // The release profile: the bundle goes under its own folder.
+    let release = bundle_path(&kui_bundle(&dir, &["--release"]));
+    assert_eq!(
+        release,
+        dir.join("target/release/bundle")
+            .join(format!("{NAME}.app"))
+    );
+    assert!(
+        tool("/usr/bin/codesign", &["--verify", "--strict"], &release)
+            .status
+            .success()
+    );
+
     // An example: its own folder name and derived id, beside the binary's.
     let side = bundle_path(&kui_bundle(&dir, &["--example", "side"]));
     assert_eq!(side, dir.join("target/debug/bundle/side.app"));
@@ -187,7 +212,6 @@ fn a_headless_crate_bundles_signs_and_checks() {
     );
 
     // A metadata mistake stops the tool before it builds, naming the key.
-    let manifest = dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, text.replace("url_schemes", "url_schemez")).unwrap();
     let error = kui_bundle(&dir, &[]);
@@ -206,15 +230,16 @@ fn a_headless_crate_bundles_signs_and_checks() {
 fn the_launch_proof_passes_for_a_headless_probe() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-launch");
     probe_crate(&dir);
-    let output = kui_bundle(&dir, &["--launch", "--", "3000"]);
+    // The probe runs 3 s; a reading every second sees it several times.
+    let output = kui_bundle(&dir, &["--launch", "--launch-every", "1", "--", "3000"]);
     let app = bundle_path(&output);
     let root = app.parent().unwrap();
     let record = fs::read_to_string(root.join(format!("{NAME}.launch.txt"))).expect("the record");
     for line in [
         "no role pin",
-        "control (PreventUserIdleDisplaySleep owned by caffeinate's pid): seen",
-        "app still running after the reading: yes",
-        "assertions owned by or made for the app's pid: none",
+        "caffeinate -d -w",
+        "control (PreventUserIdleDisplaySleep owned by caffeinate's pid) seen; assertions owned \
+         by or made for the app's pid: none; app still running after it: yes",
         "verdict: PASS",
     ] {
         assert!(
@@ -222,6 +247,20 @@ fn the_launch_proof_passes_for_a_headless_probe() {
             "the record lacks `{line}`:\n{record}"
         );
     }
+    let readings = record
+        .lines()
+        .find_map(|l| l.strip_prefix("readings: "))
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("a readings line");
+    assert!(
+        readings >= 2,
+        "{readings} reading(s) over a 3 s run:\n{record}"
+    );
+    assert!(
+        !record.contains("NOT SEEN"),
+        "every reading saw the control:\n{record}"
+    );
     let stdout = fs::read_to_string(root.join(format!("{NAME}.stdout.txt"))).expect("stdout");
     assert_eq!(stdout, "probe ran\n");
     // Kept for the evidence folder; the next run replaces it.

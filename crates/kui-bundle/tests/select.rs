@@ -108,6 +108,25 @@ fn the_default_package_follows_the_current_directory() {
         (package["name"].as_str(), target.as_str()),
         (Some("here"), "here")
     );
+    // A root package's folder holds its member's: the nearest one wins, in
+    // either order.
+    let crates = dir.parent().unwrap().to_str().unwrap();
+    for (first, second) in [("outer", "inner"), ("inner", "outer")] {
+        let folder = |name: &str| {
+            if name == "outer" {
+                crates.to_owned()
+            } else {
+                dir.to_str().unwrap().to_owned()
+            }
+        };
+        let nested = json!({ "packages": [
+            member(first, &folder(first), &[(first, "bin")]),
+            member(second, &folder(second), &[(second, "bin")]),
+        ]});
+        let (package, _, _) =
+            select(&nested, &options(""), &dir.join("src")).expect("the nearest package");
+        assert_eq!(package["name"], "inner", "listed {first} first");
+    }
     let alone = json!({ "packages": [member("solo", "/ws/solo", &[("solo", "bin")])] });
     let (package, _, _) = select(&alone, &options(""), Path::new("/nowhere")).expect("only one");
     assert_eq!(package["name"], "solo");

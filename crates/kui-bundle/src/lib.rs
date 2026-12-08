@@ -43,7 +43,7 @@ pub fn run(args: &[String]) -> Result<(), Error> {
         built.facts.id
     );
     if options.launch {
-        let record = launch::launch(&built, &options.launch_args)?;
+        let record = launch::launch(&built, &options.launch_args, options.launch_every)?;
         eprintln!("kui-bundle: launch proof passed: {}", record.display());
     }
     println!("{}", built.app.display());
