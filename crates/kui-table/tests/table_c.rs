@@ -270,8 +270,8 @@ where
         } = *event
         {
             if pressed {
-                let shelf = props.shelf;
-                cx.update(shelf, |s, marks| {
+                let state = props.shelf;
+                cx.update(state, |s, marks| {
                     s.ancestor_keys
                         .edit(marks, |v| v.push((key, modifiers, true)));
                 });
