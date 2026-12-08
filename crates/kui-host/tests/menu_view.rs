@@ -764,7 +764,7 @@ mod mac {
 
     /// The checks, run in this order on one fixture: a constant, since as a
     /// function the list alone is longer than clippy's line cap.
-    const CHECKS: [Check; 41] = [
+    const CHECKS: [Check; 42] = [
         (
             "the_menu_passes_a_greyed_copys_typed_chord_by",
             the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -820,6 +820,10 @@ mod mac {
         (
             "a_chord_appkit_may_match_otherwise_is_left_to_its_search",
             a_chord_appkit_may_match_otherwise_is_left_to_its_search,
+        ),
+        (
+            "an_unheld_chord_in_a_wild_bar_is_searched_with_no_find",
+            an_unheld_chord_in_a_wild_bar_is_searched_with_no_find,
         ),
         ("a_new_bar_is_walked_again", a_new_bar_is_walked_again),
         (
@@ -929,6 +933,12 @@ mod mac {
     /// none under an arm that finds the item itself.
     fn by_menu() -> u32 {
         u32::from(menu_fire::fire() == Fire::Menu)
+    }
+
+    /// The view's walks of the main menu for a chord it would find: none
+    /// under the menu's own arm, one under an arm that finds the item.
+    fn by_find() -> u32 {
+        u32::from(menu_fire::fire() != Fire::Menu)
     }
 
     pub(super) fn run() {
@@ -1447,7 +1457,10 @@ mod mac {
     /// every arm. The controls: the digit, not localized, and Cmd-Right in
     /// a menu laid out left to right go by the arm. A first press after an
     /// item is added may prime (a localizable item walks the table again),
-    /// so the second press is the one counted.
+    /// so the second press is the one counted. The localized digit is left
+    /// to the menu's search with no walk of the bar, as no item opted out
+    /// of localization; the control, not localized, opts out, and the
+    /// route walks the bar for it.
     fn a_chord_appkit_may_match_otherwise_is_left_to_its_search(t: &mut Fixture) {
         let Keys {
             f, k, seven, right, ..
@@ -1458,14 +1471,20 @@ mod mac {
         assert!(t.offer(k), "walked");
         assert_eq!(sent().len(), 1);
         assert_eq!(took().len(), 1);
-        for (localize, main) in [(true, 1), (false, by_menu())] {
+        for (localize, main, walks) in [(true, 1, 0), (false, by_menu(), by_find())] {
             let (window, item) = t.add_item("7", NSEventModifierFlags::Command, localize);
             for press in 0..2 {
+                let finds = menu_fire::finds();
                 let (taken, view, searched) = t.dispatch_counted(&typed(seven, cmd));
                 let what = format!("Cmd-7, localized {localize}, press {press}");
                 assert!(taken && view == 1, "{what}");
                 if press == 1 {
                     assert_eq!(searched, main, "{what}: the main menu's searches");
+                    assert_eq!(
+                        menu_fire::finds() - finds,
+                        walks,
+                        "{what}: the find's walks"
+                    );
                 }
                 assert_eq!(SYSTEM.replace(0), 1, "{what}: its action ran once");
                 assert_eq!(took().len(), 1, "{what}: the press told");
@@ -1515,6 +1534,50 @@ mod mac {
         }
         // SAFETY: as above; back to left to right.
         let () = unsafe { msg_send![&*window, setUserInterfaceLayoutDirection: 0_isize] };
+        window.removeItem(&item);
+    }
+
+    /// A bar that holds a localizable chord (Cmd-7, as an app's Settings…
+    /// on Cmd-comma) is wild: the table cannot pass an unheld character
+    /// chord by, so the view searches it. The table holds no item on
+    /// Cmd-J by its key alone, so the view's find would miss: the view
+    /// fires it by the menu's own search, once, with no walk of the bar,
+    /// under every arm. The control, Cmd-K (Keep), held: the route walks
+    /// the bar for it.
+    fn an_unheld_chord_in_a_wild_bar_is_searched_with_no_find(t: &mut Fixture) {
+        let Keys { j, k, seven, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        let (window, item) = t.add_item("7", NSEventModifierFlags::Command, true);
+        // The first press after the item is added may prime: the bar is
+        // current after two.
+        for _ in 0..2 {
+            assert!(t.dispatch(&typed(seven, cmd)), "Cmd-7 taken");
+            assert_eq!(SYSTEM.replace(0), 1);
+            assert_eq!(took().len(), 1);
+        }
+        assert!(menu_chords::wild(), "a localizable chord: the bar is wild");
+        for press in 0..2 {
+            let what = format!("Cmd-J, press {press}");
+            let (finds, main) = (menu_fire::finds(), menu_chords::main_searches());
+            let (taken, view) = t.offer_counted(j, cmd);
+            assert_eq!((taken, view), (false, 1), "{what}: searched by the view");
+            assert_eq!(
+                menu_chords::main_searches() - main,
+                1,
+                "{what}: by the menu's search, once"
+            );
+            assert_eq!(menu_fire::finds(), finds, "{what}: no find");
+        }
+        let finds = menu_fire::finds();
+        assert!(t.offer(k), "Cmd-K taken");
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+        assert_eq!(menu_fire::finds() - finds, by_find(), "Cmd-K: the find");
         window.removeItem(&item);
     }
 
@@ -2848,8 +2911,9 @@ mod mac {
     /// presses 150 ms apart on the event clock log their own times. A key
     /// whose Command layer types another character (a layout that types
     /// `c` under Command on the `k` key, Keep's) falls back to the menu's
-    /// search (`fell_back=true`): AppKit may match it by the `c`. The
-    /// control, the menu's arm: `fire=menu`, no find's time.
+    /// search (`fell_back=true`): AppKit may match it by the `c`; its
+    /// find, a miss, is timed too (`find_micros`). The control, the menu's
+    /// arm: `fire=menu`, no find's time.
     fn a_no_flash_arm_logs_its_line(t: &mut Fixture) {
         let k = t.keys.k;
         t.focus(ImeMode::Disabled, false);
@@ -2931,10 +2995,9 @@ mod mac {
         sent();
         took();
         let line = search_line(&lines);
-        for field in [" fire=item", " fell_back=true"] {
+        for field in [" fire=item", " fell_back=true", " find_micros="] {
             assert!(line.contains(field), "{field:?} in {line:?}");
         }
-        assert!(!line.contains(" find_micros="), "no find: {line:?}");
         menu_fire::set_fire(Fire::Menu);
         let lines = captured(tracing::Level::DEBUG, || {
             assert!(t.offer(k), "the menu's search takes Cmd-K");

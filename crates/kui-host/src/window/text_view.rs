@@ -297,7 +297,7 @@ use kui_types::{
 use crate::app::ime_overlay::{Accessory, ImeOverlay};
 use crate::app::ime_slot::{ImeSlot, ImeWake};
 use crate::app::menu::{CommandWords, ItemTag};
-use crate::app::menu_chords::{self, Gate, Gated, Pass};
+use crate::app::menu_chords::{self, Chord, Gate, Gated, Pass};
 use crate::app::menu_fire::{self, Fire};
 use crate::input::{
     ImeReplace, KeyNote, KeyNotes, KeyText, KeyTime, Modifiers, TextFrom, TextInputEvent,
@@ -1482,25 +1482,30 @@ impl TextView {
             let Some(menu) = app.mainMenu() else {
                 return false;
             };
-            let Gated { gate, fixed } = if menu_chords::prefilter() {
+            let gated = if menu_chords::prefilter() {
                 menu_chords::gate(&menu, event, |tag, text_chord| {
                     self.validate(MenuAction::App, Some(tag), text_chord, false)
                 })
             } else {
-                Gated {
-                    gate: Gate::Search,
-                    fixed: false,
-                }
+                Gated::unread(Gate::Search, Chord::of(event))
             };
-            how.set(match gate {
+            how.set(match gated.gate {
                 Gate::Pass(why) => How::Passed(why),
                 Gate::Search | Gate::Prime => How::Searched,
             });
-            match gate {
+            let search = |prime| {
+                let menu = Searched {
+                    app: &app,
+                    menu: &menu,
+                    gated: &gated,
+                };
+                search_menu(menu, event, &self.ivars().search, prime, logging)
+            };
+            match gated.gate {
                 Gate::Pass(why) => {
                     // The offer runs only in the key window; said again
                     // here, where the mark is set.
-                    if fixed && window_key {
+                    if gated.fixed && window_key {
                         menu_chords::pass(event);
                     }
                     passed_by(event, why, start, logging);
@@ -1511,11 +1516,11 @@ impl TextView {
                 // it by, is dropped first (council c1, C1).
                 Gate::Search => {
                     menu_chords::clear();
-                    search_menu(&menu, event, &self.ivars().search, false, logging)
+                    search(false)
                 }
                 Gate::Prime => {
                     menu_chords::clear();
-                    let taken = search_menu(&menu, event, &self.ivars().search, true, logging);
+                    let taken = search(true);
                     menu_chords::walked(&menu);
                     taken
                 }
@@ -2665,15 +2670,28 @@ fn mods_of(flags: NSEventModifierFlags) -> &'static str {
         | bit(NSEventModifierFlags::Shift, 3)]
 }
 
-/// `menu`'s search for `event`'s item: whether it took the key. The view
-/// searches only a chord the menu's items could take
+/// The main menu a chord is searched in ([`search_menu`]), with what the
+/// view already read for it.
+#[derive(Clone, Copy)]
+struct Searched<'a> {
+    /// The application, which sends a found item's action.
+    app: &'a NSApplication,
+    /// The main menu.
+    menu: &'a NSMenu,
+    /// The gate's answer, with the key-down's chord.
+    gated: &'a Gated,
+}
+
+/// The main menu's search for `event`'s item: whether it took the key.
+/// The view searches only a chord the menu's items could take
 /// ([`menu_chords::gate`]); `prime`: the menu is walked after this search
 /// (logged as `prime`). The search is the view's own find and fire of the
 /// item by the route ([`menu_fire::ROUTE`], [`fire_chord`]), or the menu's
 /// own (`performKeyEquivalent:`) when the route finds no item, declines
 /// the one it finds, or a dev build's switch picks it; always the menu's
-/// own for the prime and while the chord table is open
-/// ([`menu_chords::is_open`]).
+/// own for the prime, while the chord table is open
+/// ([`menu_chords::is_open`]), and for a chord the current table holds no
+/// item on by its key alone ([`Gated::held`]): the find would miss.
 ///
 /// With debug events on, one debug line per search, as the beep's
 /// ([`crate::app::host_calls::system_beep`]): the search's time (`micros`),
@@ -2693,13 +2711,13 @@ fn mods_of(flags: NSEventModifierFlags) -> &'static str {
 /// around an action that does no work. The line also names the arm that
 /// fired the chord (`fire`, [`menu_fire::fire`]), whether an arm that
 /// finds the item found none and fell back to the menu's search
-/// (`fell_back`), the time such an arm took to find it (`find_micros`, inside
-/// `search_to_action`), and the key-down's own time (`key_at`, microseconds
-/// since boot), so a run's lines can be paired press by press (F-563's
-/// no-flash arm). A build that compiles debug events out (release) reads
-/// no clock and stamps nothing.
+/// (`fell_back`), the time such an arm's find took, hit or miss
+/// (`find_micros`, inside `search_to_action` when an action ran), and the
+/// key-down's own time (`key_at`, microseconds since boot), so a run's
+/// lines can be paired press by press (F-563's no-flash arm). A build that
+/// compiles debug events out (release) reads no clock and stamps nothing.
 fn search_menu(
-    menu: &NSMenu,
+    menu: Searched<'_>,
     event: &NSEvent,
     probe: &Cell<Option<SearchProbe>>,
     prime: bool,
@@ -2712,8 +2730,11 @@ fn search_menu(
     // the first search, before the walk that follows it) and any chord
     // while the table is open (a menu that fills itself inside a search).
     // With the dev switch's prefilter `off` nothing is walked, so neither
-    // applies: the arm in force fires every chord.
-    let fire = if prime || menu_chords::is_open() {
+    // applies: the arm in force fires every chord. A chord the current
+    // table holds no item on, by its key alone, is one the find would miss
+    // (a wild bar searches every character chord): the menu's own search,
+    // with no walk before it.
+    let fire = if prime || menu_chords::is_open() || !menu.gated.held {
         Fire::Menu
     } else {
         menu_fire::fire()
@@ -2774,26 +2795,26 @@ fn search_menu(
 struct Fired {
     /// The chord was taken.
     taken: bool,
-    /// When the view's arm found the item, in seconds on the key-down's
-    /// clock, while stamped; `None` for the menu's own search and when the
-    /// arm found none.
+    /// When the view's find returned, hit or miss, in seconds on the
+    /// key-down's clock, while stamped; `None` for the menu's own search.
     found_at: Option<f64>,
     /// The view's arm found no item, or declined the one it found, and the
     /// menu's own search ran.
     fell_back: bool,
 }
 
-/// Fire `event` through `menu`, the main menu, by the arm `fire`
-/// ([`menu_fire`]): the menu's own search (`performKeyEquivalent:`, with
-/// its title highlight), or the item the view finds ([`menu_fire::find`])
-/// sent by its menu (with the highlight) or by the application (without
-/// it) ([`menu_fire::fire_item`]), falling back to the menu's search when
-/// it finds none, or when the item it finds validates off: AppKit's search
-/// goes on past such an item to a later one on the same chord, and runs
-/// here, inside the view's offer, so a chord it takes is told
-/// (`MenuTook`). `stamp`: read the clock as the item is found (debug
-/// events on).
-fn fire_chord(menu: &NSMenu, event: &NSEvent, fire: Fire, stamp: bool) -> Fired {
+/// Fire `event` through the main menu, by the arm `fire` ([`menu_fire`]):
+/// the menu's own search (`performKeyEquivalent:`, with its title
+/// highlight), or the item the view finds ([`menu_fire::find`], by the
+/// chord the gate read) sent by its menu (with the highlight) or by the
+/// application (without it) ([`menu_fire::fire_item`]), falling back to the
+/// menu's search when it finds none, or when the item it finds validates
+/// off: AppKit's search goes on past such an item to a later one on the
+/// same chord, and runs here, inside the view's offer, so a chord it takes
+/// is told (`MenuTook`). `stamp`: read the clock as the find returns, hit
+/// or miss (debug events on).
+fn fire_chord(menu: Searched<'_>, event: &NSEvent, fire: Fire, stamp: bool) -> Fired {
+    let Searched { app, menu, gated } = menu;
     let search = |found_at, fell_back| Fired {
         taken: menu.performKeyEquivalent(event),
         found_at,
@@ -2802,12 +2823,12 @@ fn fire_chord(menu: &NSMenu, event: &NSEvent, fire: Fire, stamp: bool) -> Fired 
     if fire == Fire::Menu {
         return search(None, false);
     }
-    let Some(found) = menu_fire::find(menu, event) else {
-        return search(None, true);
-    };
+    let found = menu_fire::find(menu, &gated.chord, gated.opt_out);
     let found_at = stamp.then(uptime);
-    let app = NSApplication::sharedApplication(MainThreadMarker::from(menu));
-    if !menu_fire::fire_item(&app, &found, fire) {
+    let Some(found) = found else {
+        return search(found_at, true);
+    };
+    if !menu_fire::fire_item(app, &found, fire) {
         return search(found_at, true);
     }
     Fired {
