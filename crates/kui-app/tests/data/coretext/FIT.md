@@ -60,12 +60,12 @@ The inputs:
 - `b` is the baseline's y in points, with down positive.
 - `B = ceil(b)` is the first point-grid line at or below the baseline.
 - `S` is the font size.
-- From CoreText: `T` = `CTFontGetUnderlineThickness`, `D` =
-  `CTFontGetDescent`, `xh` = `CTFontGetXHeight`.
+- From CoreText: `T` = `CTFontGetUnderlineThickness`, `A` =
+  `CTFontGetAscent`, `D` = `CTFontGetDescent`, `L` = `CTFontGetLeading`
+  (the line gap), `xh` = `CTFontGetXHeight`.
 - `d` is TextKit's line descent: the line fragment's height minus the
-  baseline offset. On all 457 rows it equals `round(D)` plus CoreText's
-  leading (`CTFontGetLeading`, the line gap). Only Futura has a line gap.
-  The baseline offset equals `round(A)`, with `A` the ascent.
+  baseline offset. On all 457 rows it equals `round(D) + L`, and the
+  baseline offset equals `round(A)`. Only Futura has a line gap.
 
 **Underline.**
 
@@ -91,16 +91,28 @@ The inputs:
 1. **Position.** The top is `B − round(xh/2 + t/2)`: the stroke is centred
    on half the x-height and rounded to the point grid. This is exact on
    every snapped strikethrough (449 of 449 rows from 5 to 48 pt).
-2. **Thickness.** `t ≈ ceil(0.054 × S)`, close to one point per 18.5 pt in
-   every face. It does not follow the font's underline or OS/2 strikeout
-   thickness: the system font and Verdana share both, and still step at
-   different sizes. No exact rule was found; the misses are listed below.
-3. **Hairline strikethroughs** happen only below 7 pt:
-   - at 5 pt in every face, 0.2642 pt thick;
-   - at 6 pt in Tuffy, the system font and Verdana, 0.3082 pt thick.
+2. **Thickness.** It follows TextKit's line height `h`, which is
+   `round(A) + round(D) + L` on all 457 rows, with `L` CoreText's leading:
+   `r = 0.04403 × floor(h)`. If `r < 0.35 pt` the strikethrough is a
+   hairline (item 3); otherwise it is `t = ceil(r)` thick.
+   - It fits all 457 rows, and all 1,280 rows of the phase sweep.
+   - The snapped rows bound the constant to (0.04348, 0.04444]. The eight
+     hairline strikes pin it at 0.04403: each is that times `floor(h)`
+     thick.
+   - The floor matters only when `L` is fractional: without it, Futura at
+     5 pt misses.
+   - It does not follow the font's underline or OS/2 strikeout thickness.
+     The system font and Verdana share both, and step from 1 to 2 pt at
+     different sizes (20 and 19 pt), where each line height reaches 23 pt.
+3. **Hairline.** If `r < 0.35 pt`, the strikethrough is not snapped. It is
+   `r` thick, with its centre `xh/2` above the baseline, and it moves with
+   the baseline. All 8 hairline strikes are below 7 pt:
+   - at 5 pt in every face (`floor(h)` = 6), 0.2642 pt thick;
+   - at 6 pt in Tuffy, the system font and Verdana (`floor(h)` = 7),
+     0.3082 pt thick.
 
-   The thickness is the same in every face. No rule was found for when a
-   strikethrough is a hairline.
+   The data put the strike's threshold between 0.3082 and 0.3522 pt; the
+   underline's 0.35 pt lies inside.
 
 **Phase.** A snapped stroke hangs off `B`. When the baseline moves 1/64 pt
 down from the grid, every snapped stroke moves down a whole point. The
@@ -126,10 +138,11 @@ Notes on the misses:
 - Futura 13 pt steps at a phase of 33/64, not 1/64: its stroke hangs off
   the baseline plus half a point.
 
-The strikethrough position given its thickness is exact. The
-`ceil(0.054 × S)` thickness misses 11 of 437 rows, each by one point at a
-step: Plex 18 and 35 to 37 pt, Futura 18 and 35 to 37 pt, the system font
-19 and 38 pt, and Tuffy 38 pt.
+The strikethrough rule misses no row: the hairline decision, the
+thickness and the position are right on all 457. The first fit of its
+thickness, `ceil(0.054 × S)`, missed 11 of the 437 rows from 9 to 48 pt,
+each by one point at a step: Plex 18 and 35 to 37 pt, Futura 18 and 35
+to 37 pt, the system font 19 and 38 pt, and Tuffy 38 pt.
 
 The candidates first proposed for the underline's top, scored on the
 snapped rows from 9 to 48 pt (whole sizes with the baseline on the grid,
@@ -167,8 +180,10 @@ Against `fit.json`:
   rule above gets 192.
 - **Strikethrough thickness.** The note makes it the underline's snapped
   thickness with a one-point floor. Natively the strike is as thick as
-  the underline on 290 of the 405 rows from 9 to 48 pt where both snap;
-  `ceil(0.054 × S)` gets 426 of 437.
+  the underline on 290 of the 405 rows from 9 to 48 pt where both snap.
+  It follows the line height instead: `ceil(0.04403 × floor(h))`, a
+  hairline below 0.35 pt, gets all 457 rows. Of the 437 rows from 9 to 48
+  pt, `ceil(0.054 × S)` gets 426 and the one-point floor 306.
 - **Strikethrough position.** The note centres it on half the x-height,
   and that holds. Its rounding does not: `round(b − xh/2 − t/2)` gets 361
   of 449 snapped rows, and 122 of the 210 with the baseline off the grid.
