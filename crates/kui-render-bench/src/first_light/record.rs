@@ -735,8 +735,10 @@ pub struct Startup {
     pub first_presented_ns: u64,
     pub first_glass: Option<Glass>,
     /// Frames built before the first presented one whose drawable acquire
-    /// failed: wgpu-hal acquires nothing before the window server calls
-    /// the window visible, and the window loop retries each period.
+    /// failed, which the window loop retries each period. wgpu-hal 30
+    /// acquired nothing before the window server called the window visible;
+    /// wgpu-hal 31 refuses a drawable only once the window has been visible
+    /// and is occluded (gfx-rs/wgpu#10302).
     pub first_skipped: u32,
 }
 
