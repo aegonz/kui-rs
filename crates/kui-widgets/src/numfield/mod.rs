@@ -81,7 +81,9 @@ const CARET_WIDTH_PT: f32 = 1.5;
 const STEPPER_GAP: f32 = 4.0;
 
 /// Minimum inner logical width kept for editable digits before hiding the
-/// inline stepper keys at narrow width.
+/// inline stepper keys at narrow width. Measure reserves at least this much
+/// for a stepper field; the layout hides the keys only once the snapped room
+/// falls more than one device pixel below it.
 const MIN_TEXT_ROOM: f32 = 28.0;
 
 /// Initial pointer-hold delay before inline stepper auto-repeat fires.
@@ -262,7 +264,8 @@ impl NumFieldValue {
     /// focus, or Select All) keeps it selected, so the digits typed next
     /// still replace the value instead of appending to the app's. A write of
     /// the value a clean field already shows changes nothing, so a caret or
-    /// selection the user placed survives a feed that re-sets the same value.
+    /// selection the user placed survives a feed that re-sets the same value,
+    /// and so does an [`Self::error`] a refused Enter recorded on that text.
     fn apply_app_write(&mut self, next: Fixed) -> bool {
         if self.dirty {
             if self.live == next {

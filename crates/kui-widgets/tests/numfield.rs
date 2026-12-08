@@ -2319,6 +2319,55 @@ fn numfield_stepper_at_its_natural_width_shows_and_hits_its_keys() {
     }
 }
 
+/// The stepper keys hide one device pixel below the text room they need,
+/// not at it: each edge of the layout is snapped, so a field one device
+/// pixel narrower than its natural width still shows and hits its keys,
+/// and a field two device pixels narrower does not.
+#[test]
+fn numfield_stepper_keys_allow_one_device_pixel_of_slack() {
+    let rig = |width: Option<f32>, scale: f32| {
+        TicketRig::at_scale(
+            fx(5, 0),
+            None,
+            Some((fx(1, 0), fx(99, 0))),
+            true,
+            false,
+            width,
+            scale,
+        )
+    };
+    let plus_steps = |mut rig: TicketRig| {
+        let b = bounds_of(&rig.phases, rig.field);
+        let plus_pt = Point::new(b[2] - 14.0, 0.5 * (b[1] + b[3]));
+        let mut t = Instant::now();
+        click(&mut rig, &mut t, plus_pt, Modifiers::NONE);
+        let stepped = rig.val() == fx(6, 0);
+        let commits = if stepped { vec![fx(6, 0)] } else { Vec::new() };
+        assert_eq!(
+            rig.committed(),
+            commits,
+            "a step commits once, no step none"
+        );
+        stepped
+    };
+    for scale in [1.0, 2.0] {
+        let natural = {
+            let r = rig(None, scale);
+            let b = bounds_of(&r.phases, r.field);
+            b[2] - b[0]
+        };
+        let px = 1.0 / scale;
+        assert!(
+            plus_steps(rig(Some(natural - px), scale)),
+            "scale {scale}: one device pixel under {natural} pt still shows the keys"
+        );
+        assert!(
+            !plus_steps(rig(Some(natural - 2.0 * px), scale)),
+            "scale {scale}: two device pixels under {natural} pt hides the keys"
+        );
+    }
+}
+
 #[test]
 fn numfield_blocked_is_look_only_and_stale_uses_muted_dim_ink() {
     let mut rig = TicketRig::new(fx(295, 2), Some(two_tier_steps()), None, true, false, None);
