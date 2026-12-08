@@ -204,6 +204,11 @@ impl ThemeLoad {
     }
 
     /// The window's FULL replay: what the renderer's first frame draws.
+    ///
+    /// For a scene's setup, not a timed row: [`Phases::replay`] writes
+    /// every segment from its records, while a FULL frame publishes kept
+    /// runs, so a loop over this measures the plain write, not the FULL
+    /// publish.
     pub fn replay(&self, delta: &mut FrameDelta) {
         self.phases.replay(delta);
         for write in &self.initial_rows {
@@ -1176,6 +1181,8 @@ impl ScrollKeysLoad {
     }
 
     /// Replay the initial FULL frame including all resting chassis rows.
+    ///
+    /// For a scene's setup, not a timed row, as the window's replay above.
     pub fn replay(&self, delta: &mut FrameDelta) {
         self.phases.replay(delta);
         for write in &self.initial_rows {
