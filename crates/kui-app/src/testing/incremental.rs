@@ -444,6 +444,10 @@ struct Words {
 
 impl fmt::Display for Words {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Both `text_at_a_new_width_left_unpainted_is_caught_*` hunts in
+        // `tests/incremental.rs` catch their mutant only when these words
+        // break lines differently at the widths the seeds draw: a new list
+        // must keep both hunts catching it.
         const WORDS: [&str; 8] = [
             "till", "sprout", "folder", "bit", "testing", "depot", "queen", "torch",
         ];

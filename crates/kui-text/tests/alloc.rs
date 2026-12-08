@@ -337,11 +337,11 @@ fn miss_costs() {
             let texts: Vec<String> = (0..MISSES)
                 .map(|_| {
                     tick += 1;
-                    let price = format!("{}.{:02}", 100 + tick / 100, tick % 100);
+                    let value = format!("{}.{:02}", 100 + tick / 100, tick % 100);
                     if headline {
-                        format!("Apple shares close at {price} after the earnings call")
+                        format!("Maple leaves dance at {value} after the moorland rain")
                     } else {
-                        format!("TEMP {price} +1.3%")
+                        format!("TEMP {value} +1.3%")
                     }
                 })
                 .collect();

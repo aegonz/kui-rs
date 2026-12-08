@@ -1408,7 +1408,7 @@ fn disabling_button_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
             let enabled = *ui.read(&ui.state(self.st).enabled);
             let slot = kui_core::phase::LensAtMut::new(self.st, db_at, db_at_mut, 0);
             ui.add(
-                Button::labeled("FLATTEN", self.style, Action::on(self.st, on_dis_btn))
+                Button::labeled("REFRESH", self.style, Action::on(self.st, on_dis_btn))
                     .hold(slot)
                     .hold_ms(1000)
                     .enabled(enabled),

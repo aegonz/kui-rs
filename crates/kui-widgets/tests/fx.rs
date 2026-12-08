@@ -636,7 +636,7 @@ fn toggle_fx_also_rejects_invalid_set() {
 
 kui_core::state! {
     struct CounterState {
-        fills: Local<u64>,
+        hits: Local<u64>,
         checked: Local<bool>,
     }
 }
@@ -646,10 +646,10 @@ kui_core::state! {
 fn button_cue_on_rejects_non_app_cue() {
     let mut phases = Phases::new(Config::default(), || {}, ());
     let st = phases.lease().insert_state(|cx| CounterState {
-        fills: cx.local(0),
+        hits: cx.local(0),
         checked: cx.local(false),
     });
-    let _ = Button::new(()).cue_on(st, |s| &s.fills, Cue::PressIn);
+    let _ = Button::new(()).cue_on(st, |s| &s.hits, Cue::PressIn);
 }
 
 // ---------------------------------------------------------------------------
@@ -689,7 +689,7 @@ fn burst_and_ring_cue_playback_on_button_and_toggle_with_origin_row_and_expiry()
         let fx_a = themes.add_feel(&mut lease, &FEEL_FX_A);
         themes.set_feel(&mut lease, fx_a);
         let st = lease.insert_state(|cx| CounterState {
-            fills: cx.local(0),
+            hits: cx.local(0),
             checked: cx.local(false),
         });
         let toggle_action = Action::new(st, (), flip_checked);
@@ -1175,11 +1175,11 @@ impl Component for CueOnScreen {
             // 0: Pinned .fx(&CONFIRM_FX) + cue_on(App0).
             ui.add(Button::new(()).primary().fx(&CONFIRM_FX).cue_on(
                 self.st,
-                |s| &s.fills,
+                |s| &s.hits,
                 Cue::App0,
             ));
             // 1: Theme-supplied Cue::App1 (no .fx override) + cue_on(App1).
-            ui.add(Button::new(()).cue_on(self.st, |s| &s.fills, Cue::App1));
+            ui.add(Button::new(()).cue_on(self.st, |s| &s.hits, Cue::App1));
         });
     }
 }
@@ -1194,7 +1194,7 @@ fn button_cue_on_fires_in_props_only_with_zero_build_and_paint() {
         let fx_b = themes.add_feel(&mut lease, &FEEL_FX_B);
         themes.set_feel(&mut lease, fx_a);
         let st = lease.insert_state(|cx| CounterState {
-            fills: cx.local(0),
+            hits: cx.local(0),
             checked: cx.local(false),
         });
         (themes, st, fx_b)
@@ -1210,9 +1210,9 @@ fn button_cue_on_fires_in_props_only_with_zero_build_and_paint() {
     assert_eq!(phases.band_stats().live_emitters, 0);
     delta.reset();
 
-    // Bump fills 0 -> 1 when needs_anim_frame was false: tests props_pass band publish!
+    // Bump hits 0 -> 1 when needs_anim_frame was false: tests props_pass band publish!
     phases.lease().update(st, |s, m| {
-        s.fills.set(m, 1);
+        s.hits.set(m, 1);
     });
     let v_before = phases.visits();
     let f1 = step_frame_ns(
@@ -1224,7 +1224,7 @@ fn button_cue_on_fires_in_props_only_with_zero_build_and_paint() {
         &mut delta,
     );
     assert!(f1.shown);
-    // Two buttons watch `fills` -> 0 Build, 0 Measure, 0 Place, 0 Paint, 2 Props!
+    // Two buttons watch `hits` -> 0 Build, 0 Measure, 0 Place, 0 Paint, 2 Props!
     assert_eq!(lane_counts(&phases, v_before), [0, 0, 0, 0, 2]);
     assert_eq!(phases.band_stats().live_emitters, 2);
     let seg_id = phases
@@ -1255,7 +1255,7 @@ fn button_cue_on_fires_in_props_only_with_zero_build_and_paint() {
     );
     assert_eq!(phases.band_stats().live_emitters, 0);
 
-    // Switch feel to FEEL_FX_B (effects-only switch -> 0 cells/lanes!), then bump fills 1 -> 2.
+    // Switch feel to FEEL_FX_B (effects-only switch -> 0 cells/lanes!), then bump hits 1 -> 2.
     let v_switch = phases.visits();
     themes.set_feel(&mut phases.lease(), fx_b);
     let t2 = t0 + Duration::from_millis(900);
@@ -1264,7 +1264,7 @@ fn button_cue_on_fires_in_props_only_with_zero_build_and_paint() {
     assert_eq!(lane_counts(&phases, v_switch), [0, 0, 0, 0, 0]);
 
     phases.lease().update(st, |s, m| {
-        s.fills.set(m, 2);
+        s.hits.set(m, 2);
     });
     let v_bump = phases.visits();
     let t3 = t0 + Duration::from_millis(920);
@@ -1288,7 +1288,7 @@ fn single_cue_on_button_visits_exact_0_0_0_0_1() {
             ui.add(
                 Button::new(())
                     .fx(&CONFIRM_FX)
-                    .cue_on(self.0, |s| &s.fills, Cue::App0),
+                    .cue_on(self.0, |s| &s.hits, Cue::App0),
             );
         }
     }
@@ -1298,7 +1298,7 @@ fn single_cue_on_button_visits_exact_0_0_0_0_1() {
         let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
         let st = lease.insert_state(|cx| CounterState {
-            fills: cx.local(0),
+            hits: cx.local(0),
             checked: cx.local(false),
         });
         (themes, st)
@@ -1311,7 +1311,7 @@ fn single_cue_on_button_visits_exact_0_0_0_0_1() {
     delta.reset();
 
     phases.lease().update(st, |s, m| {
-        s.fills.set(m, 1);
+        s.hits.set(m, 1);
     });
     let v = phases.visits();
     let t1 = t0 + Duration::from_millis(16);
@@ -1590,7 +1590,7 @@ fn steady_cue_and_cue_on_playback_allocates_zero_bytes() {
         let fx_a = themes.add_feel(&mut lease, &FEEL_FX_A);
         themes.set_feel(&mut lease, fx_a);
         let st = lease.insert_state(|cx| CounterState {
-            fills: cx.local(0),
+            hits: cx.local(0),
             checked: cx.local(false),
         });
         (themes, st)
@@ -1623,7 +1623,7 @@ fn steady_cue_and_cue_on_playback_allocates_zero_bytes() {
     pending.push(up(pt, t0));
     phases.dispatch(&mut pending, t0);
     phases.lease().update(st, |s, m| {
-        s.fills.set(m, 1);
+        s.hits.set(m, 1);
     });
     delta.reset();
     phases.frame_sampled(false, t0, &mut delta);
@@ -1640,7 +1640,7 @@ fn steady_cue_and_cue_on_playback_allocates_zero_bytes() {
             pending.push(up(pt, t));
             phases.dispatch(&mut pending, t);
             phases.lease().update(st, |s, m| {
-                s.fills.set(m, round + 2);
+                s.hits.set(m, round + 2);
             });
             delta.reset();
             phases.frame_sampled(false, t, &mut delta);
