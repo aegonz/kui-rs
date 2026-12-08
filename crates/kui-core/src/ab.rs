@@ -3995,10 +3995,10 @@ mod tests {
         assert_eq!(full.frame(0), u64::from(segments) + 1);
     }
 
-    /// `core/paint_tick_full` writes every segment each frame, and its
-    /// FULL works out the footprints of the six live chunks the tick
-    /// wrote (and of the grid when it grows), keeping every other
-    /// chunk's: what a live resize's frames do.
+    /// `core/paint_tick_full` writes every segment each frame: its FULL
+    /// keeps the runs of the six live chunks the tick wrote (and of the
+    /// grid when it grows), and pushes every other chunk's kept runs: what
+    /// a live resize's frames do.
     #[test]
     fn a_tick_full_frame_replays_every_segment_and_keeps_the_rest() {
         let segments = u64::from(CHARTS * (1 + CHUNKS) + 3);
@@ -4008,22 +4008,22 @@ mod tests {
         let after = load.paint_stats();
         assert_eq!(after.fulls - before.fulls, 1);
         assert_eq!(
-            after.kept_feet - before.kept_feet,
+            after.kept_runs - before.kept_runs,
             u64::from(CHARTS),
-            "the live chunks' footprints worked out"
+            "the live chunks' runs kept"
         );
         assert_eq!(
             after.kept_pushes - before.kept_pushes,
             segments - u64::from(CHARTS),
-            "every other run pushed with its kept footprint"
+            "every other run pushed as kept"
         );
     }
 
     /// `core/paint_first_full` and `core/paint_second_full`: each frame
-    /// of a window just made writes every segment. The first works out
-    /// every quad and line run's footprint and pushes none kept; the
-    /// second pushes every one kept and works out none. A window's frame
-    /// runs once: the next needs a new window.
+    /// of a window just made writes every segment. The first keeps every
+    /// run and pushes none kept; the second pushes every one kept and
+    /// keeps none anew. A window's frame runs once: the next needs a new
+    /// window.
     #[test]
     fn fresh_full_frames_write_every_segment() {
         let segments = u64::from(CHARTS * (1 + CHUNKS) + 3);
@@ -4034,7 +4034,7 @@ mod tests {
             assert_eq!(first.frame(), segments + 1);
             let stats = first.paint_stats();
             assert_eq!(
-                (stats.fulls, stats.kept_feet, stats.kept_pushes),
+                (stats.fulls, stats.kept_runs, stats.kept_pushes),
                 (1, segments, 0)
             );
             second.prepare();
@@ -4044,7 +4044,7 @@ mod tests {
             assert_eq!(
                 (
                     after.fulls - before.fulls,
-                    after.kept_feet - before.kept_feet,
+                    after.kept_runs - before.kept_runs,
                     after.kept_pushes - before.kept_pushes,
                 ),
                 (1, 0, segments)
