@@ -368,7 +368,9 @@ impl DeclaredStyles {
 impl TextEngine {
     /// An engine over `library` with `declared`'s styles registered in
     /// order and their specs prewarmed ([`DeclaredStyles::specs`],
-    /// [`Self::prewarm`]), and what the prewarm cost.
+    /// [`Self::prewarm`]), the decoration geometry of each that draws one
+    /// worked out ([`Self::decoration_geometry`]), and what the prewarm
+    /// cost.
     ///
     /// The engine belongs to the thread that prepares it until
     /// [`Self::release`] hands it on. So the thread that builds a window
@@ -390,6 +392,7 @@ impl TextEngine {
         }
         let report = engine.prewarm(&declared.specs());
         engine.declared = declared.styles.len() as u32;
+        engine.prewarm_decorations();
         (engine, report)
     }
 

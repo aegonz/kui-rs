@@ -12,7 +12,9 @@
 //! The underline skips ink (`GlyphBounds::underline_cuts`): a glyph whose
 //! outline reaches the stroke's band cuts it over the outline's x-extent
 //! inside the band, widened on each side by the stroke's device thickness.
-//! The strikethrough never does.
+//! The strikethrough never does. Colour faces cut nothing, by face: every
+//! glyph of a face with any colour glyphs (colour outlines or bitmaps),
+//! its outline glyphs too, leaves the underline whole.
 
 use swash::scale::ScaleContext;
 
@@ -42,6 +44,12 @@ pub struct Stroke {
     pub offset: f32,
     /// Points.
     pub thickness: f32,
+    /// The thickness the rule started from, in points, before a snapped
+    /// stroke's ceil: post's underline thickness `T` for the underline,
+    /// `r` for the strikethrough (lowered as the rule lowers them). A
+    /// hairline's is its `thickness`. [`DecorationWeight::Thick`] is drawn
+    /// from it.
+    pub raw: f32,
     /// A hairline: drawn at its exact width and offset, never snapped to
     /// whole points. A snapped stroke's offset and thickness are whole
     /// points.
@@ -127,6 +135,7 @@ impl DecorationGeometry {
             Stroke {
                 offset: (HAIRLINE_CENTRE * descent.floor()) as f32,
                 thickness: thickness as f32,
+                raw: thickness as f32,
                 hairline: true,
             }
         } else {
@@ -135,6 +144,7 @@ impl DecorationGeometry {
             Stroke {
                 offset: (descent / 2.0 - t / 2.0 + e).floor().max(1.0) as f32,
                 thickness: t as f32,
+                raw: thickness as f32,
                 hairline: false,
             }
         };
@@ -143,6 +153,7 @@ impl DecorationGeometry {
             Stroke {
                 offset: (-x_height / 2.0) as f32,
                 thickness: r as f32,
+                raw: r as f32,
                 hairline: true,
             }
         } else {
@@ -150,6 +161,7 @@ impl DecorationGeometry {
             Stroke {
                 offset: -round(x_height / 2.0 + t / 2.0) as f32,
                 thickness: t as f32,
+                raw: r as f32,
                 hairline: false,
             }
         };
@@ -181,9 +193,12 @@ pub enum DecorationWeight {
     /// The style's own stroke.
     #[default]
     Regular,
-    /// Twice the style's stroke: twice its whole points for a snapped one,
-    /// twice its width for a hairline, which stays unsnapped. Provisional:
-    /// no native thick stroke is measured yet.
+    /// A snapped stroke `ceil(2T)` points thick with the regular stroke's
+    /// top, `T` the thickness the rule started from ([`Stroke::raw`]); a
+    /// hairline twice its width, still unsnapped. TextKit's
+    /// `NSUnderlineStyle.thick` on C1b's Plex 20 pt marked row is 3 pt at
+    /// `T` = 1.2 with the regular top. A thick strike's placement and other
+    /// sizes are not measured (F-706).
     Thick,
 }
 
@@ -238,12 +253,18 @@ impl DecorationLine {
     }
 
     /// The stroke this line draws in a style of `geometry`: the style's
-    /// stroke of its kind, its thickness doubled when thick.
+    /// stroke of its kind; when thick, a snapped stroke `ceil(2T)` points
+    /// thick from the same top, a hairline twice as wide
+    /// ([`DecorationWeight::Thick`]).
     #[must_use]
-    pub const fn stroke(self, geometry: &DecorationGeometry) -> Stroke {
+    pub fn stroke(self, geometry: &DecorationGeometry) -> Stroke {
         let mut stroke = geometry.stroke(self.kind);
         if matches!(self.weight, DecorationWeight::Thick) {
-            stroke.thickness *= 2.0;
+            stroke.thickness = if stroke.hairline {
+                stroke.thickness * 2.0
+            } else {
+                (stroke.raw * 2.0).ceil()
+            };
         }
         stroke
     }
@@ -471,23 +492,12 @@ mod tests {
     fn the_rule_takes_each_branch() {
         // IBM Plex Sans at 13 pt: snapped strokes, no line gap.
         let plex = DecorationGeometry::from_metrics(&metrics(13.325, 3.575, 0.0, 0.78, 6.708));
-        assert_eq!(
-            plex.underline,
-            Stroke {
-                offset: 1.0,
-                thickness: 1.0,
-                hairline: false
-            }
-        );
+        let fields = |s: Stroke| (s.offset, s.thickness, s.hairline);
+        assert_eq!(fields(plex.underline), (1.0, 1.0, false));
+        assert!((plex.underline.raw - 0.78).abs() < 1e-4);
         // h = 13 + 4 = 17, r = 0.749, t = 1; top round(3.354 + 0.5) = 4.
-        assert_eq!(
-            plex.strike,
-            Stroke {
-                offset: -4.0,
-                thickness: 1.0,
-                hairline: false
-            }
-        );
+        assert_eq!(fields(plex.strike), (-4.0, 1.0, false));
+        assert!((plex.strike.raw - 0.748_51).abs() < 1e-4);
         // A thin underline is a hairline centred 0.4723 floor(D) down.
         let thin = DecorationGeometry::from_metrics(&metrics(13.0, 3.2056, 0.0, 0.3174, 6.8));
         assert!(thin.underline.hairline);
@@ -587,6 +597,7 @@ mod tests {
         let snapped = Stroke {
             offset: 1.0,
             thickness: 2.0,
+            raw: 2.0,
             hairline: false,
         };
         assert_eq!(snapped.band(2.0), [2.0, 6.0]);
@@ -597,16 +608,47 @@ mod tests {
         let thin = Stroke {
             offset: 1.0,
             thickness: 1.0,
+            raw: 1.0,
             hairline: false,
         };
         assert_eq!(thin.band(1.25), [1.0, 2.0]);
         let hairline = Stroke {
             offset: 1.4,
             thickness: 0.4,
+            raw: 0.4,
             hairline: true,
         };
         let [top, bottom] = hairline.band(2.0);
         assert!((top - 2.4).abs() < 1e-6 && (bottom - 3.2).abs() < 1e-6);
+    }
+
+    /// Thick: a snapped stroke `ceil(2T)` points from the regular top (`T`
+    /// = 1.2 draws 3, where twice the whole points would draw 4; a whole
+    /// `T` doubles), a hairline twice as wide; regular is the style's.
+    #[test]
+    fn a_thick_line_is_ceil_2t_from_the_same_top() {
+        let thick = |t: f64| {
+            let geometry = DecorationGeometry::from_metrics(&metrics(20.5, 5.5, 0.0, t, 10.32));
+            let line = DecorationLine::new(DecorationKind::Underline);
+            (
+                geometry.underline,
+                line.thick().stroke(&geometry),
+                line.stroke(&geometry),
+            )
+        };
+        let (regular, wide, same) = thick(1.2);
+        assert_eq!(same, regular);
+        assert_eq!((regular.offset, regular.thickness), (1.0, 2.0));
+        assert_eq!(
+            (wide.offset, wide.thickness, wide.hairline),
+            (1.0, 3.0, false)
+        );
+        let (regular, wide, _) = thick(1.0);
+        assert_eq!((regular.thickness, wide.thickness), (1.0, 2.0));
+        assert_eq!(wide.offset, regular.offset);
+        let (regular, wide, _) = thick(0.3);
+        assert!(regular.hairline && wide.hairline);
+        assert!((wide.thickness - 2.0 * regular.thickness).abs() < 1e-6);
     }
 }
 
@@ -707,6 +749,42 @@ mod engine_tests {
         assert_eq!(
             engine.geometry_misses, 1,
             "a display move works nothing out"
+        );
+    }
+
+    /// A declared style that draws a decoration has its geometry from
+    /// `prepared` (start-up work), so its first decorated paint works
+    /// nothing out; a declared plain style and a style registered later
+    /// work theirs out on their first call, once each.
+    #[test]
+    fn a_declared_decorated_style_has_its_geometry_before_its_first_paint() {
+        let library = library();
+        let mut declared = crate::DeclaredStyles::new();
+        let underlined = declared.declare(&plex(13.0).underline());
+        let struck = declared.declare(&plex(16.0).strikethrough());
+        let plain = declared.declare(&plex(20.0));
+        let (mut engine, _) = TextEngine::prepared(&library, &declared);
+        for (id, scale) in [(underlined, 1.0), (struck, 2.0)] {
+            let lines = engine.decorated("a quiet gully", id, None, scale, None);
+            let geometry = lines.expect("decorated").geometry;
+            let style = *engine.text_style(id).expect("declared");
+            let mut fresh = TextEngine::new(&library);
+            let own = fresh.style(&style);
+            assert_eq!(fresh.decoration_geometry(own), Some(geometry));
+        }
+        assert_eq!(engine.geometry_misses, 0, "worked out in prepared");
+        engine.decoration_geometry(plain);
+        assert_eq!(
+            engine.geometry_misses, 1,
+            "a plain style, on its first call"
+        );
+        let later = engine.style(&plex(24.0).underline());
+        for _ in 0..2 {
+            engine.decorated("a quiet gully", later, None, 1.0, None);
+        }
+        assert_eq!(
+            engine.geometry_misses, 2,
+            "a later style, on its first call"
         );
     }
 
@@ -864,8 +942,9 @@ mod engine_tests {
         assert_eq!(engine.cut_passes(), 3);
     }
 
-    /// A slot drops its cuts with its shape. The first underlined paint
-    /// reserves room for every slot's cuts, and no later one moves it.
+    /// A slot drops its cuts with its shape. The room for the kept cuts
+    /// grows with the slots that have had them: nothing before the first
+    /// underline, and none of it reserved ahead.
     #[test]
     fn a_slot_drops_its_cuts_with_its_shape() {
         let mut engine = TextEngine::new(&library());
@@ -873,8 +952,9 @@ mod engine_tests {
         assert_eq!(engine.cuts_room(), 0, "nothing before an underline");
         engine.decorated("gully", underlined, None, 1.0, None);
         assert_eq!(engine.cut_passes(), 1);
+        let slots = usize::from(crate::engine::SHAPE_CACHE_CAPACITY.get());
         let room = engine.cuts_room();
-        assert_eq!(room, usize::from(crate::engine::SHAPE_CACHE_CAPACITY.get()));
+        assert!(room > 0 && room < slots, "room as far as the slot: {room}");
         // A different scale is a different key and shape.
         engine.decorated("gully", underlined, None, 2.0, None);
         assert_eq!(engine.cut_passes(), 2);
@@ -883,10 +963,10 @@ mod engine_tests {
             engine.decorated(&format!("w{index}"), underlined, None, 1.0, None);
         }
         assert!(engine.evictions() > 0, "anchor: the cache turned over");
-        assert_eq!(
-            engine.cuts_room(),
-            room,
-            "every slot cut, the room never moved"
+        let room = engine.cuts_room();
+        assert!(
+            (slots..2 * slots).contains(&room),
+            "every slot cut: room for {room}"
         );
         let passes = engine.cut_passes();
         engine.decorated("gully", underlined, None, 1.0, None);

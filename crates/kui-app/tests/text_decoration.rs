@@ -1,9 +1,10 @@
 //! Text decorations in the device's pictures (design note 1.13b §3.6):
 //! every gated decorated row of the CoreText reference (`tests/data/
 //! coretext/reference.json`) underlined and struck at 1x and 2x, read back
-//! against the native geometry; a label on an even and an odd baseline row
-//! at 2x; scroll offsets either side of a half pixel; a press-scaled row;
-//! and a stroke in another paint drawn over its glyphs.
+//! against the native geometry; the marked row's thick underline; a label
+//! on an even and an odd baseline row at 2x; scroll offsets either side of
+//! a half pixel; a press-scaled row; a stroke in another paint drawn over
+//! its glyphs; and the draws check of stacked decorated labels.
 //!
 //! A stroke is read from the difference between the decorated picture and
 //! the same text drawn plain, in linear coverage of black ink on white, so
@@ -631,6 +632,55 @@ fn every_gated_decorated_row_draws_the_native_strokes() {
     );
 }
 
+/// C1b's marked row, Plex 20 pt: TextKit's thick underline
+/// (`NSUnderlineStyle.thick`, the selected clause) is 3 pt thick, centred
+/// 2.5 pt below the baseline, and its single one 2 pt centred at 2, both
+/// from a 1 pt top. `DecorationLine::thick` draws the first and the
+/// regular line the second: `ceil(2T)` points at `T` = 1.2 from the
+/// regular top, where twice the whole points (4) would miss.
+#[test]
+fn the_marked_row_s_thick_underline_is_native() {
+    let doc = reference();
+    let native = (doc["readings"]["decoration_geometry"].as_array())
+        .expect("decoration_geometry")
+        .iter()
+        .find(|g| g["row"] == "plex-20-marked")
+        .expect("the marked row's geometry");
+    let pieces = native["underline"]["pieces_pt_from_pen"]
+        .as_array()
+        .expect("pieces");
+    let (thick, single) = (&pieces[0], &pieces[1]);
+    let mut engine = TextEngine::new(&fonts());
+    let id = engine.style(&face("plex", 20.0));
+    let geometry = engine.decoration_geometry(id).expect("a style");
+    assert!(
+        (geometry.underline.raw - 1.2).abs() < 1e-3,
+        "T: {geometry:?}"
+    );
+    let line = DecorationLine::new(DecorationKind::Underline);
+    for (what, stroke, piece) in [
+        ("thick", line.thick().stroke(&geometry), thick),
+        ("single", line.stroke(&geometry), single),
+    ] {
+        let (centre, t) = (num(&piece[2]), num(&piece[3]));
+        assert!(!stroke.hairline, "{what}");
+        assert_eq!(
+            rows_of(stroke, 0, 1.0),
+            [centre - t / 2.0, centre + t / 2.0],
+            "{what}: {stroke:?} against native's centre {centre}, thickness {t}"
+        );
+        for scale in [1.0_f32, 2.0] {
+            let rows = rows_of(stroke, 0, scale);
+            assert_eq!(rows.map(f64::fract), [0.0, 0.0], "{what} at {scale}x");
+            assert_eq!(
+                stroke.band(scale).map(f64::from),
+                rows,
+                "{what} at {scale}x"
+            );
+        }
+    }
+}
+
 /// The underlined labels a few tests draw: Plex 16 pt (snapped strokes)
 /// and Tuffy 13 pt (a hairline underline), both underlined only.
 const SAMPLES: [(&str, f32); 2] = [("plex", 16.0), ("tuffy", 13.0)];
@@ -803,21 +853,22 @@ fn a_stroke_in_another_paint_draws_over_the_glyphs() {
     }
 }
 
-/// The layers `count` labels in `style` stacked `pitch` × their size
-/// apart draw in at 1x, all in one node or `apart`, one a node: one past
-/// the last painter entry's layer; and how many times the window shaped.
+/// The layers `count` labels in `styles` (taken in turn) stacked `pitch`
+/// × the first's size apart draw in at 1x, all in one node or `apart`, one
+/// a node: one past the last painter entry's layer; and how many times the
+/// window shaped.
 fn stacked_layers(
     text: &str,
-    style: &TextStyle,
+    styles: &[TextStyle],
     count: usize,
     pitch: f32,
     apart: bool,
 ) -> (u32, u64) {
-    let size = style.font_size;
+    let size = styles[0].font_size;
     let labels: Vec<Label> = (0..count)
         .map(|i| Label {
             text: text.to_owned(),
-            style: *style,
+            style: styles[i % styles.len()],
             at: [PEN_X, 4.0 + i as f32 * pitch * size],
             verb: None,
         })
@@ -859,8 +910,8 @@ fn stacked_decorated_labels_do_not_chain_their_layers() {
     let underlined = face("plex", 13.0).underline();
     let both = underlined.strikethrough();
     let layers = |text: &str, style: &TextStyle, pitch: f32, apart: bool| {
-        let (few, _) = stacked_layers(text, style, 10, pitch, apart);
-        let (many, _) = stacked_layers(text, style, 100, pitch, apart);
+        let (few, _) = stacked_layers(text, std::slice::from_ref(style), 10, pitch, apart);
+        let (many, _) = stacked_layers(text, std::slice::from_ref(style), 100, pitch, apart);
         (few, many)
     };
     for apart in [false, true] {
@@ -884,10 +935,10 @@ fn stacked_decorated_labels_do_not_chain_their_layers() {
         .shaping(TextShaping::Numeric);
     let advanced = figures.shaping(TextShaping::Advanced);
     for apart in [false, true] {
-        let (_, shaping) = stacked_layers("1,234.56", &advanced, 10, 1.2, apart);
+        let (_, shaping) = stacked_layers("1,234.56", &[advanced], 10, 1.2, apart);
         for pitch in [1.2, 1.0] {
-            let (few, shapes) = stacked_layers("1,234.56", &figures, 10, pitch, apart);
-            let (many, _) = stacked_layers("1,234.56", &figures, 100, pitch, apart);
+            let (few, shapes) = stacked_layers("1,234.56", &[figures], 10, pitch, apart);
+            let (many, _) = stacked_layers("1,234.56", &[figures], 100, pitch, apart);
             assert!(
                 shapes < shaping,
                 "anchor: the figures drew from their table, {shapes} shapes to {shaping} shaped"

@@ -2719,16 +2719,32 @@ impl PaintCx<'_> {
             .and_then(|entry| entry.handles.get(usize::from(ordinal)))
             .copied()
             .flatten();
+        let place = GlyphPush {
+            origin_px,
+            ink,
+            scale,
+            paint,
+            row,
+            recheck,
+        };
         let Some(lines) = engine.decorated(text, style, max_px, scale, handle) else {
+            // Never for a style found decorated whose text just shaped; if
+            // it were, the glyphs still draw, with no lines.
+            debug_assert!(false, "{node:?}: {style:?} drew no decoration");
+            if let Some((_, shaped)) = engine.shape_with_handle(text, style, max_px, scale, handle)
+            {
+                place.push(self.scratch, slots, shaped);
+            }
             return;
         };
         let local = |px: f32| px / scale;
         let x = |px: f32| local(origin_px[0] as f32 + px);
         // The glyphs' own baseline, in the units their origins take.
         let baseline = |run: &kui_text::GlyphRun| local((origin_px[1] + run.baseline()) as f32);
+        let runs = lines.shaped.displayed_runs().iter().zip(lines.extents);
         if let Some(cuts) = lines.cuts {
-            for (run, cuts) in lines.shaped.displayed_runs().iter().zip(cuts.runs()) {
-                let Some(extent) = run.extent() else {
+            for ((run, extent), cuts) in runs.clone().zip(cuts.runs()) {
+                let Some(extent) = *extent else {
                     continue;
                 };
                 for [x0, x1] in kui_text::underline_pieces(extent, cuts) {
@@ -2742,23 +2758,15 @@ impl PaintCx<'_> {
                 }
             }
         }
-        let place = GlyphPush {
-            origin_px,
-            ink,
-            scale,
-            paint,
-            row,
-            recheck,
-        };
         place.push(self.scratch, slots, lines.shaped);
         if lines.decoration.strikethrough {
-            for run in lines.shaped.displayed_runs() {
-                let Some(extent) = run.extent() else {
+            for (run, extent) in runs {
+                let Some([x0, x1]) = *extent else {
                     continue;
                 };
                 *self.scratch.slot() = decoration_record(
                     lines.geometry.strike,
-                    [x(extent[0]), x(extent[1])],
+                    [x(x0), x(x1)],
                     baseline(run),
                     paint,
                     row,
@@ -2810,10 +2818,13 @@ impl PaintCx<'_> {
     ///
     /// The line is where the style's own text draws it
     /// ([`DecorationGeometry`](kui_text::DecorationGeometry)): a snapped
-    /// stroke on whole points below a baseline that snaps as a glyph's
-    /// origin does, or a hairline at its exact width and distance. A
-    /// window with no text engine, or an unknown style, draws nothing (a
-    /// debug build stops at it).
+    /// stroke on whole points below the baseline, or a hairline at its
+    /// exact width and distance. `x` and `baseline` snap to whole device
+    /// pixels as a text verb's run origin does (the node's offset and the
+    /// point each rounded, then added), so a `baseline` of a text's `at`
+    /// plus its first line's whole-pixel baseline lands on its glyphs'
+    /// row. A window with no text engine, or an unknown style, draws
+    /// nothing (a debug build stops at it).
     pub fn decoration(
         &mut self,
         x: [f32; 2],
@@ -2841,10 +2852,16 @@ impl PaintCx<'_> {
             kui_text::DecorationDash::Dashed => 1,
             kui_text::DecorationDash::Dotted => 2,
         };
+        // On whole device pixels as a text verb's run origin
+        // (`anchor_origin_px`): the base and the point each rounded, then
+        // added, so the baseline lands on the glyphs' row.
+        let scale = self.scale;
+        let snap =
+            |base: f32, at: f32| ((base * scale).round() + (at * scale + 0.5).floor()) / scale;
         *self.scratch.slot() = decoration_record(
             line.stroke(&geometry),
-            [x[0] + bx, x[1] + bx],
-            baseline + by,
+            [snap(bx, x[0]), snap(bx, x[1])],
+            snap(by, baseline),
             paint,
             self.row,
         )
