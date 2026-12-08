@@ -131,6 +131,7 @@ state! {
     pub struct AppState {
         pub count: Local<u32>,
         pub count_text: Local<InlineText<32>>,
+        // … the form's two fields and its readouts
     }
 }
 
@@ -143,21 +144,35 @@ fn increment(app: &mut AppState, marks: &mut Marks) {
 }
 
 impl Component for CounterPanel {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let styles = self.styles;
         let inc = Action::on(self.app, increment);
-        ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
-            ui.row(Flex::row().gap(12.0).cross(Cross::Center), |ui| {
-                ui.add(Button::labeled("Increment", self.styles.body, inc));
-                ui.add(Label::of(AppState::count_text(self.app), self.styles.value));
+        ui.surface(Elevation::Raised)
+            .padding(EdgeInsets::all(14.0))
+            .show(|ui| {
+                ui.column().gap(10.0).hug().stretch().show(|ui| {
+                    ui.add(Label::text("Counter", styles.caption).ink(Token::Muted));
+                    ui.row().gap(12.0).hug().center().show(|ui| {
+                        ui.add(Button::labeled("Increment", styles.body, inc));
+                        ui.sized(SizedBox::fixed(Size::new(160.0, 26.0)))
+                            .show(|ui| {
+                                ui.add(
+                                    Label::of(AppState::count_text(self.app), styles.value)
+                                        .align(Align2::LEFT_CENTER),
+                                );
+                            });
+                    });
+                });
             });
-        });
     }
 }
 
+pub const THEME: Theme = kui::theme_rubber::THEME;
+
 pub fn app() -> App {
-    App::new(kui::theme_rubber::THEME)
+    App::new(THEME)
         .title("KUI reference")
-        .size(1280.0, 800.0)
+        .size(WINDOW_SIZE.width, WINDOW_SIZE.height)
         .resizable(true)
         .styles(&AppStyles::styles())
 }
@@ -179,13 +194,18 @@ on the first build. KUI is not on crates.io yet, so clone the repository:
 ```bash
 git clone https://github.com/aegonz/kui-rs
 cd kui-rs
+cargo run --release -p kui-reference                                 # a counter, a form and a 1,000-row list
+cargo run --release -p kui-reference --example dashboard             # a system monitor; resize it
 cargo run --release -p kui-proofs --bin motion_gallery               # every kind of motion
 cargo run --release -p kui-proofs --bin theme_switch -- --showcase   # two looks, live switching
 ```
 
 The first release build takes a few minutes, because the release profile uses
-fat LTO. `motion_gallery` prints a live readout of the display's refresh
-period, late frames and allocations every second.
+fat LTO. `kui-reference` is written the way your own app would be, against
+the `kui` crate alone. Its `dashboard` example is a grid of system-monitor
+tiles that change tier as the window resizes. `motion_gallery` prints a live
+readout of the display's refresh period, late frames and allocations every
+second.
 
 To build your own app on KUI, follow
 [`docs/v2/outside-workspace.md`](docs/v2/outside-workspace.md). Your workspace
@@ -318,11 +338,11 @@ See [architecture.md](architecture.md) for each crate's dependencies.
 
 ## How it is verified
 
-- **4,800+ tests** across the workspace, including headless window tests that
+- **5,000+ tests** across the workspace, including headless window tests that
   step a real window one refresh at a time on a scripted clock.
-- **74 [loom](https://github.com/tokio-rs/loom) models** of the handoffs
+- **83 [loom](https://github.com/tokio-rs/loom) models** of the handoffs
   between threads: the main thread, each window's frame thread, the display
-  link, async tasks and the audio thread.
+  link, the host worker, async tasks and the audio thread.
 - **A pixel oracle.** Frames from the GPU renderer are compared against a CPU
   rasterization of the same draw records.
 - **Allocation gates.** A counting global allocator fails a test if a steady
@@ -349,6 +369,7 @@ when to remove it. The plain copy and each change are separate commits, so
 | | Hand the submitting thread its frame's Metal command buffers | KUI's own, Metal only | Each frame's real GPU end time, read from Metal without committing an extra buffer. |
 | | Skip the redundant surface transition at present | Upstream pull request [gfx-rs/wgpu#11101](https://github.com/gfx-rs/wgpu/pull/11101), in review, for [#9937](https://github.com/gfx-rs/wgpu/issues/9937) | `present` stops submitting an empty command buffer: 15 allocations become 0, and its time roughly halves in KUI's probe. |
 | `cosmic-text` 0.19.0 | Let the font system's owner size the shape-plan cache, and count plan builds | KUI's own, requested upstream in [pop-os/cosmic-text#556](https://github.com/pop-os/cosmic-text/issues/556) | With the fixed 6 slots, a frame that shapes text in four font faces rebuilt all 8 of its plans every frame, about 51 % more work. KUI keeps 64. |
+| | Draw a family's nearest weight before falling back to another family | KUI's own, for [pop-os/cosmic-text#241](https://github.com/pop-os/cosmic-text/issues/241), open since 2024; an outside fix, [#551](https://github.com/pop-os/cosmic-text/pull/551), awaits review | A family with no face at the asked weight draws its nearest face, as CSS does, instead of the system font: a one-weight family asked at 400, or a family without bold asked for bold. |
 
 An app outside this repository must repeat both `[patch.crates-io]` entries:
 [`docs/v2/outside-workspace.md`](docs/v2/outside-workspace.md) shows how, for
