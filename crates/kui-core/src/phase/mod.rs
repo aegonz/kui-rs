@@ -2641,6 +2641,14 @@ impl Phases {
     /// a test can apply it to an empty drawing side and compare that with
     /// the one the frames built.
     ///
+    /// It is the reference, not the FULL publish: every segment is written
+    /// from its stored records, never pushed as the runs the painter kept
+    /// for it, so a kept run out of step with its records shows as a
+    /// difference instead of looking right on both sides. A FULL frame
+    /// ([`Self::frame`]) publishes the same bytes through the painter's
+    /// keeping replay, which pushes kept runs and keeps new ones, so a
+    /// timed loop over this measures the plain write, not that publish.
+    ///
     /// Node-owned property rows ([`NodeRef::rows`], such as a scroll
     /// container's `RowKind::Scroll` row) have no CPU copy in the painter;
     /// on a real FULL / RESYNC frame they are re-emitted by

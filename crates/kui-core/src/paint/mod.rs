@@ -891,10 +891,10 @@ pub(crate) struct Painter {
     kept: Vec<Chunk>,
     stats: PaintStats,
     /// Runs a FULL publish pushed as they were kept. Counted only in
-    /// this crate's tests (an atomic, as [`Self::write_runs`] holds
-    /// `&self`).
+    /// this crate's tests, in a cell, as [`Self::write_runs`] holds `&self`
+    /// beside the entry and the kept runs it borrows.
     #[cfg(test)]
-    kept_pushes: std::sync::atomic::AtomicU64,
+    kept_pushes: std::cell::Cell<u64>,
     #[cfg(feature = "mutants")]
     mutant: Option<PaintMutant>,
 }
@@ -917,7 +917,7 @@ impl Painter {
             kept: Vec::new(),
             stats: PaintStats::default(),
             #[cfg(test)]
-            kept_pushes: std::sync::atomic::AtomicU64::new(0),
+            kept_pushes: std::cell::Cell::new(0),
             #[cfg(feature = "mutants")]
             mutant: None,
         }
@@ -935,7 +935,7 @@ impl Painter {
             bad_groups: self.scratch.bad_groups,
             pages: self.store.pages() as u64,
             #[cfg(test)]
-            kept_pushes: self.kept_pushes.load(std::sync::atomic::Ordering::Relaxed),
+            kept_pushes: self.kept_pushes.get(),
             #[cfg(test)]
             chunks: self.store.live(),
             ..self.stats
@@ -1861,8 +1861,7 @@ impl Painter {
             let (run, skip, blocks) = kept_of(kept.next().expect(COVER));
             at += skip;
             #[cfg(test)]
-            self.kept_pushes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.kept_pushes.set(self.kept_pushes.get() + 1);
             recorder.push_finished(&records[at..at + blocks], run);
             at += blocks;
         }

@@ -1333,11 +1333,16 @@ impl SegmentRecorder<'_> {
     /// and a row, as the recorder joins those.
     ///
     /// In every build the bytes must be as long as `run.count` records of
-    /// `run.kind`, one record or more: a renderer reads that many bytes at
-    /// the run's offset, so a run longer than its bytes would draw the
-    /// next run's records, or bytes past the arena's end, as its own. The
-    /// check is a multiply and a compare a run, and only a FULL publish
-    /// pushes finished runs. In debug builds also the run must not continue
+    /// `run.kind`, one record or more. A renderer reads that many bytes at
+    /// the run's offset, so for a caller that takes the run and its bytes
+    /// from two places, a run longer than its bytes would draw the next
+    /// run's records, or bytes past the arena's end, as its own. A caller
+    /// that slices the bytes by the run's own count (a FULL replay of kept
+    /// runs) cannot get the length wrong; there the check catches a run of
+    /// no records, such as a kept slot read past its last run, which would
+    /// otherwise draw nothing unseen and now panics. The check is a
+    /// multiply and a compare a run, and only a FULL publish pushes
+    /// finished runs. In debug builds also the run must not continue
     /// the run before it, the bytes must be its records', a run of a kind
     /// that carries its extent must have their footprint, bit for bit, and
     /// a run of a kind whose extent paint gives must have their row.
