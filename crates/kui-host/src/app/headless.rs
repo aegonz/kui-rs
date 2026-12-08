@@ -98,7 +98,7 @@ const GPU_PENDING: usize = 4;
 /// The deepest glass depth [`HeadlessLoop::with_glass_depth`] takes.
 ///
 /// At depth `n` a frame a refresh leaves `n + 1` readings waiting, and a
-/// queue the pacer has not drained yet one more, within [`READINGS`].
+/// queue the pacer has not drained yet one more, within `READINGS`.
 pub const MAX_GLASS_DEPTH: u32 = READINGS as u32 - 2;
 
 /// A window loop on a UI core (the stub by default), a fake surface and a
