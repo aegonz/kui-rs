@@ -25,7 +25,9 @@
 //!   the UI, and its first push asks a covered window to apply it at once.
 //!   [`Reply::apply`] is the inbox's apply: a stale reply marks nothing,
 //!   and the value it displaces goes back into the pooled reply, so the
-//!   worker's next push frees it, not the UI thread.
+//!   worker's next push frees it, not the UI thread. [`Reply`] and the fold
+//!   ([`Newer`]) are kui-core's ([`kui_core::remote`]), shared with the
+//!   host's requests; this crate re-exports `Reply`.
 //! - **No request hangs.** The server's drop (its scope's hard cancel, a
 //!   panic in the handler, the runtime's shutdown) closes the slot and
 //!   answers [`Failure::Lost`] for the request in flight and for one unread.
@@ -50,9 +52,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use kui_core::cells::{Changes, Local};
-use kui_core::inbox::{Inbox, Merge};
+use kui_core::inbox::Inbox;
 use kui_core::phase::Marks;
-use kui_core::remote::{Failure, Remote, ReqId};
+use kui_core::remote::{Failure, Newer, Remote, Reply, ReqId};
 
 use crate::outbox::{self, Newest, NewestRx};
 use crate::{Cancel, Sender};
@@ -74,62 +76,6 @@ impl<Req> Default for Request<Req> {
             req: ReqId::NONE,
             body: None,
         }
-    }
-}
-
-/// A reply in the reply inbox: the request it answers, and its result,
-/// which [`Self::apply`] takes. Pooled: the inbox keeps it for the next.
-#[derive(Debug)]
-pub struct Reply<T, E> {
-    /// The request it answers.
-    pub req: ReqId,
-    /// The result, until applied; then what applying it displaced.
-    pub result: Option<Result<T, Failure<E>>>,
-}
-
-impl<T, E> Default for Reply<T, E> {
-    fn default() -> Self {
-        Self {
-            req: ReqId::NONE,
-            result: None,
-        }
-    }
-}
-
-impl<T, E> Reply<T, E> {
-    /// The reply inbox's apply: settle `remote` when this answers its
-    /// pending request, marking it, and leave in this reply the value that
-    /// displaced (the inbox's next push frees it on the worker). A stale
-    /// reply (cancelled, superseded) changes and marks nothing. Returns
-    /// whether it settled the remote. Own the reply inbox with
-    /// `lease.own_inbox(replies, st, |s, marks, reply| { reply.apply(&mut
-    /// s.session, marks); })`.
-    pub fn apply(&mut self, remote: &mut Local<Remote<T, E>>, marks: &mut Marks) -> bool {
-        let req = self.req;
-        let result = &mut self.result;
-        remote.edit_if(marks, |remote| {
-            let settled = remote.finish_in(req, result);
-            (settled, settled)
-        })
-    }
-}
-
-/// Keep the newer request's reply: every push folds, so the one-reply inbox
-/// is never full.
-#[derive(Clone, Copy)]
-struct Newer;
-
-impl<T, E> Merge<Reply<T, E>> for Newer {
-    const FOLDS: bool = true;
-
-    fn fold(self, tail: &mut Reply<T, E>, new: &mut Reply<T, E>) -> bool {
-        // Strictly newer: a `Lost` for a request already answered (the
-        // server's drop after a panic in the answer's fill) never replaces
-        // the answer.
-        if new.req > tail.req {
-            std::mem::swap(tail, new);
-        }
-        true
     }
 }
 

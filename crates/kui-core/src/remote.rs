@@ -13,8 +13,18 @@
 //! - **No flash on a refresh.** A start keeps the value it replaces as
 //!   `last` (moved, never cloned), so a view can show it until the new one
 //!   lands, and a failure keeps it too.
+//! - **A reply comes back through a one-reply inbox.** [`Reply`] is the
+//!   pooled reply an answering end pushes, and [`Newer`] the inbox's fold,
+//!   which keeps the newer request's reply, so the inbox is never full and
+//!   the answering end never waits on the UI. [`Reply::apply`] is the
+//!   inbox's apply. kui-tokio's calls and the host's requests share them,
+//!   so one `Remote` has one reply type (host-seam note, B0).
 
 use std::fmt;
+
+use crate::cells::Local;
+use crate::inbox::Merge;
+use crate::phase::Marks;
 
 /// A request's stamp: the caller numbers its requests from 1, and 0 is no
 /// request (a pooled reply's default).
@@ -203,6 +213,63 @@ impl<T, E> Remote<T, E> {
     }
 }
 
+/// A reply in a one-reply inbox: the request it answers, and its result,
+/// which [`Self::apply`] takes. Pooled: the inbox keeps it for the next.
+#[derive(Debug)]
+pub struct Reply<T, E> {
+    /// The request it answers.
+    pub req: ReqId,
+    /// The result, until applied; then what applying it displaced.
+    pub result: Option<Result<T, Failure<E>>>,
+}
+
+impl<T, E> Default for Reply<T, E> {
+    fn default() -> Self {
+        Self {
+            req: ReqId::NONE,
+            result: None,
+        }
+    }
+}
+
+impl<T, E> Reply<T, E> {
+    /// The reply inbox's apply: settle `remote` when this answers its
+    /// pending request, marking it, and leave in this reply the value that
+    /// displaced (the inbox's next push frees it on the answering thread).
+    /// A stale reply (cancelled, superseded) changes and marks nothing.
+    /// Returns whether it settled the remote. Own the reply inbox with
+    /// `lease.own_inbox(replies, st, |s, marks, reply| { reply.apply(&mut
+    /// s.session, marks); })`.
+    pub fn apply(&mut self, remote: &mut Local<Remote<T, E>>, marks: &mut Marks) -> bool {
+        let req = self.req;
+        let result = &mut self.result;
+        remote.edit_if(marks, |remote| {
+            let settled = remote.finish_in(req, result);
+            (settled, settled)
+        })
+    }
+}
+
+/// The one-reply inbox's fold: keep the newer request's reply. Every push
+/// folds, so the inbox is never full. Make the inbox with
+/// `Inbox::new(changes, 1, Newer)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Newer;
+
+impl<T, E> Merge<Reply<T, E>> for Newer {
+    const FOLDS: bool = true;
+
+    fn fold(self, tail: &mut Reply<T, E>, new: &mut Reply<T, E>) -> bool {
+        // Strictly newer: a `Lost` for a request already answered (an
+        // answering end that drops after a panic in the answer's fill)
+        // never replaces the answer.
+        if new.req > tail.req {
+            std::mem::swap(tail, new);
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +325,75 @@ mod tests {
         idle.begin(ReqId::new(4));
         assert_eq!(idle.cancel(), Some(ReqId::new(4)));
         assert_eq!(idle, R::Idle);
+    }
+
+    fn reply(n: u64, result: Result<String, Failure<&'static str>>) -> Reply<String, &'static str> {
+        Reply {
+            req: ReqId::new(n),
+            result: Some(result),
+        }
+    }
+
+    /// The fold keeps the strictly newer reply: an older one, or a second
+    /// answer to the same request (a `Lost` after its value), folds away.
+    #[test]
+    fn the_fold_keeps_only_a_strictly_newer_reply() {
+        let mut tail = reply(2, Ok("two".into()));
+        for (n, result) in [(1, Ok("one".into())), (2, Err(Failure::Lost))] {
+            let mut new = reply(n, result);
+            assert!(Newer.fold(&mut tail, &mut new), "every push folds");
+            assert_eq!(tail.req, ReqId::new(2));
+            assert_eq!(tail.result, Some(Ok("two".into())), "the answer stays");
+        }
+        let mut new = reply(3, Ok("three".into()));
+        assert!(Newer.fold(&mut tail, &mut new));
+        assert_eq!(tail.req, ReqId::new(3));
+        assert_eq!(tail.result, Some(Ok("three".into())));
+        assert_eq!(
+            new.req,
+            ReqId::new(2),
+            "the older reply goes back to the pusher"
+        );
+    }
+
+    /// Applying the pending request's reply settles the remote, marks it
+    /// once, and leaves the displaced value in the reply; a stale reply
+    /// changes and marks nothing.
+    #[test]
+    fn an_apply_settles_only_the_pending_request_and_marks_only_then() {
+        let mut remote = Local::tracked(
+            R::Ready {
+                req: ReqId::new(1),
+                value: "old".into(),
+            },
+            7,
+        );
+        let mut marks = Marks::new();
+        remote.edit(&mut marks, |r| r.begin(ReqId::new(2)));
+        // A new run, so a second mark of the same local is not folded.
+        let marked = marks.begin();
+        let mut stale = reply(1, Ok("late".into()));
+        assert!(!stale.apply(&mut remote, &mut marks));
+        assert_eq!(marks.srcs().len(), marked, "a stale reply marks nothing");
+        assert_eq!(
+            stale.result,
+            Some(Ok("late".into())),
+            "and keeps its result"
+        );
+        let mut fresh = reply(2, Ok("new".into()));
+        assert!(fresh.apply(&mut remote, &mut marks));
+        assert_eq!(
+            marks.srcs()[marked..],
+            [7],
+            "the apply marks the remote once"
+        );
+        assert_eq!(fresh.result, Some(Ok("old".into())), "the displaced value");
+        assert_eq!(
+            remote.current(),
+            &R::Ready {
+                req: ReqId::new(2),
+                value: "new".into()
+            }
+        );
     }
 }

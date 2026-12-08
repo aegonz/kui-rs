@@ -20,7 +20,8 @@
 //!   until the phases dispatch it (S9a);
 //! - [`paint`]: paint to records: the store, the cutoff and publish (S7);
 //! - [`remote`]: one request's state as plain data, which a view reads and
-//!   kui-tokio's calls drive (K1r).
+//!   kui-tokio's calls drive (K1r), and the pooled reply and fold of the
+//!   one-reply inbox that settles it (B0).
 
 // On here though the workspace allows it (ADR-056 F-431): a value a caller
 // builds and drops by mistake is a compile error, not a silent no-op.
