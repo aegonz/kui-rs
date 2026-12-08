@@ -284,6 +284,15 @@ impl<'a> FontFallbackIter<'a> {
             .iter()
             .filter(|m_key| m_key.font_weight_diff == 0 || m_key.variable_weight_match)
             .find(|m_key| self.face_contains_family(m_key.id, default_family_name))
+            // KUI patch (`vendor/cosmic-text/KUI-PATCH.md`, F-688): a family with no face at the
+            // asked weight and no `wght` axis covering it is drawn in its nearest face (CSS Fonts
+            // 4 §5.2, fontdb's query), never skipped for a fallback family. The query's face is
+            // the first key when the family has one (`FontSystem::get_font_matches`).
+            .or_else(|| {
+                self.font_match_keys.first().filter(|m_key| {
+                    m_key.css_match && self.face_contains_family(m_key.id, default_family_name)
+                })
+            })
     }
 
     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {

@@ -26,7 +26,11 @@
 - **Upstream:** https://github.com/pop-os/cosmic-text/issues/556 (filed
   2026-11-23; no earlier request about the plan cache's size was found).
   0.19.0 is the newest release, and main still keeps 6 plans with no way to
-  size or count them, so no upgrade replaces this patch yet.
+  size or count them, so no upgrade replaces this patch yet. The second
+  change (F-688, below) is upstream's issue 241, open since 2024, with an
+  open, unreviewed fix (PR 551, 2026-11-16).
+- Two changes, each its own commit after the plain copy's, so `git show` of
+  each is exactly that change: F-321 and F-688, below.
 
 ## The change (F-321)
 
@@ -64,18 +68,75 @@ full and the bundled four-style frame's 8 plans behind 56 others in the same
 faces, that frame costs 9 % more (371,341 instructions against 341,514;
 `scene_frame_costs`), where rebuilding at 6 plans costs it 51 % more (514,812).
 
-The plain copy and the patch are separate commits, so `git show` of the
-second one is exactly KUI's change. To check the tree against the registry:
+## The change (F-688): a family's nearest weight
+
+cosmic-text picks a run's face in `FontFallbackIter`
+(`src/font/fallback/mod.rs`). Its first pass, over the asked family, keeps
+only a face at the asked weight or a variable face whose `wght` axis covers
+it. A family with neither is skipped: Tuffy, whose one face is 500, asked at
+400; IBM Plex Sans, bundled as Regular and Italic, asked at bold. The text
+then draws in the first fallback family the library holds (`.SF NS` on
+macOS), though the family is installed and kui-text reports it so. CSS
+Fonts 4 §5.2 (font-weight, step 4) draws the family's nearest face, and
+uses fallback families only for characters the family lacks. AppKit draws
+the nearest face too (it does not synthesize bold). A library with no
+fallback family drew the family before, by the last pass over every face,
+whose first key is that face.
+
+`FontSystem::get_font_matches` already finds the nearest face: it runs
+fontdb's CSS matcher (`Database::query`) for the family, stretch, style and
+weight, and moves that face to the front of the match list. The first pass
+ignored it. Two files differ for this change:
+
+- `src/font/system.rs`: `FontMatchKey` gets a last field, `css_match`, set
+  on the query's face. It follows the unique `id`, so the derived order of
+  the keys is unchanged.
+- `src/font/fallback/mod.rs`: `default_font_match_key` keeps its first
+  pass. When it finds no key of the family, it takes the list's first key if
+  that is the query's face and belongs to the family.
+
+What does not change:
+
+- The face is opened at the asked weight, as before: a static face ignores
+  it, a variable face is instanced at it, clamped to its axis. Characters the
+  family lacks fall back as before, at the asked weight: a bold Plex label's
+  `⌘` draws in `.SF NS` instanced at 700.
+- A face at the asked weight, or a variable face whose axis covers it, wins
+  first, as before.
+- A family no face names has no query face, so it falls back exactly as
+  before.
+- No scan is added. The query ran already, once per match list (cosmic-text
+  caches the list per attrs), and the new step reads one key, only when the
+  first pass found none. A shape-cache hit runs none of this.
+- The generic monospace family takes the same key, so its nearest face is
+  tried before another monospace family's face at the asked weight. KUI
+  reaches that path only through cosmic-text's basic-shaping fallback.
+
+What KUI sees: `.bold()` on a family with no bold face and no covering axis
+draws the family's nearest face, not `.SF NS` Bold, until KUI synthesizes
+bold (F-306). Prewarm resolves a style's face the same way, so a numeric
+table and decoration metrics are read from the family's face. Styles on the
+curated host fonts with no app family are unaffected: the generic
+sans-serif family (cosmic-text's "Open Sans") names no kept face, so they
+fall back to `.SF NS` as before. kui-text's `src/nearest_weight.rs` tests
+the change (the cases with `.SF NS` run on macOS).
+
+## Checking the copy
+
+To check the tree against the registry:
 `diff -r ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0 vendor/cosmic-text`
-lists only `.cargo-ok`, the three folders left out, this file and the two
-files above.
+lists only `.cargo-ok`, the three folders left out, this file and the three
+files the changes name: `src/shape.rs`, `src/font/system.rs` and
+`src/font/fallback/mod.rs`.
 
 ## When to remove it
 
 Delete `vendor/cosmic-text` and its `[patch.crates-io]` entry when a
-cosmic-text release ships an equivalent: the font system's owner can size the
-plan cache (or it keeps enough plans) and count the plans it builds (issue
-556; the request as filed is in
+cosmic-text release ships an equivalent of both changes. For F-688: the
+asked family's nearest face wins over a fallback family (issue 241, PR 551);
+kui-text's `nearest_weight` tests must still pass on the release. For F-321:
+the font system's owner can size the plan cache (or it keeps enough plans)
+and count the plans it builds (issue 556; the request as filed is in
 `docs/v2/upstream/cosmic-text-shape-plan-limit.md`). Then:
 1. `cargo update -p cosmic-text` to that release;
 2. point kui-text's `FontLibrary::font_system`, `TextEngine::shape_plans_built`,

@@ -9,7 +9,9 @@ third-party crates under `vendor/`:
   `wgpu::wgc::kui`) and the present's skipped submit (`gfx-rs/wgpu` PR 11101,
   `F-448`). See [`vendor/wgpu-core/KUI-PATCH.md`](../../vendor/wgpu-core/KUI-PATCH.md).
 - **`vendor/cosmic-text` (`0.19.0`)** — configurable shape-plan cache size and
-  build counter (`F-321`, `pop-os/cosmic-text#556`). See
+  build counter (`F-321`, `pop-os/cosmic-text#556`), and a family asked at a
+  weight it lacks drawn in its nearest face instead of a fallback family
+  (`F-688`, `pop-os/cosmic-text#241`). See
   [`vendor/cosmic-text/KUI-PATCH.md`](../../vendor/cosmic-text/KUI-PATCH.md).
 
 Cargo reads `[patch.crates-io]` **and `[profile.*]` only from the root manifest
@@ -161,5 +163,6 @@ KUI's integration tests cover these invariants as follows:
   upstream raw Metal command-buffer accessors for frame-end timing
   (`vendor/wgpu-core/KUI-PATCH.md`).
 - **`cosmic-text`:** remove when KUI upgrades to a `cosmic-text` release
-  shipping configurable shape-plan cache sizing (`pop-os/cosmic-text#556`,
-  `vendor/cosmic-text/KUI-PATCH.md`).
+  shipping configurable shape-plan cache sizing (`pop-os/cosmic-text#556`)
+  and the nearest-weight match (`pop-os/cosmic-text#241`)
+  (`vendor/cosmic-text/KUI-PATCH.md`).

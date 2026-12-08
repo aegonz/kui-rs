@@ -27,6 +27,11 @@ pub struct FontMatchKey {
     pub(crate) font_stretch: u16,
     pub(crate) id: fontdb::ID,
     pub(crate) variable_weight_match: bool,
+    /// KUI patch (`vendor/cosmic-text/KUI-PATCH.md`, F-688): this face is fontdb's CSS match
+    /// (`Database::query`) for the attrs' family, stretch, style and weight, the one
+    /// `FontSystem::get_font_matches` puts first. It follows the unique `id`, so the derived
+    /// order is unchanged.
+    pub(crate) css_match: bool,
 }
 
 impl FontMatchKey {
@@ -65,6 +70,7 @@ impl FontMatchKey {
             font_stretch,
             id,
             variable_weight_match,
+            css_match: false,
         }
     }
 }
@@ -408,11 +414,13 @@ impl FontSystem {
                         .map(|(i, _)| i)
                     {
                         // if exists move to front
-                        let match_key = font_match_keys.remove(i);
+                        let mut match_key = font_match_keys.remove(i);
+                        match_key.css_match = true;
                         font_match_keys.insert(0, match_key);
                     } else if let Some(face) = self.db.face(id) {
                         // else insert in front
-                        let match_key = FontMatchKey::new(attrs, face, &self.db);
+                        let mut match_key = FontMatchKey::new(attrs, face, &self.db);
+                        match_key.css_match = true;
                         font_match_keys.insert(0, match_key);
                     } else {
                         log::error!("Could not get face from db, that should've been there.");
