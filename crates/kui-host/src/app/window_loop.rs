@@ -1034,6 +1034,9 @@ where
         self.scheduler.display_changed();
         if display.period_ns > 0 {
             let period = Duration::from_nanos(display.period_ns);
+            // Paced from here, on a quiet link: the scheduler's last tick
+            // no longer carries the periods, this reading does (F-666).
+            self.scheduler.link_detached();
             self.scheduler.observe(SchedulerEvent::Period(period));
             self.link.set_period(period);
         }
@@ -1874,18 +1877,11 @@ impl PresentedTimes {
         }
         self.newest_noted = frame_id;
         let period_ns = u64::try_from(info.native_period.as_nanos()).unwrap_or(u64::MAX);
-        // Refreshes of the display the frame presents on: a paced frame's
-        // period is the pacer's, while the scheduler's native period can
-        // still be the old display's after a rate change (the link is quiet
-        // under the pacer, so the scheduler still counts it as ticking from
-        // its last tick and ignores the reading, DLH-c). Waited on the old
-        // one, a drop's first reading (120 -> 75 Hz) comes after the wait,
-        // the loop parks unread, and a timed wake solved before the reading
-        // moves its grid lands a refresh or two late (F-446). Once the
-        // scheduler's period follows a paced rate change, `info.period`
-        // alone will do.
-        let refresh = info.native_period.max(info.period);
-        self.reading_due = Some(present_called + refresh * READING_WAIT_REFRESHES);
+        // Refreshes of the grid the frame presents on: the pacer's on a
+        // paced frame, the slots' otherwise. Waited on an old display's
+        // refreshes, a drop's first reading (120 -> 75 Hz) would come after
+        // the wait (F-446).
+        self.reading_due = Some(present_called + info.period * READING_WAIT_REFRESHES);
         let _given_up = self.join.note(kui_frame::PendingPresent {
             frame_id,
             drawable_id,
@@ -3574,6 +3570,46 @@ mod tests {
                 "idle {idle}: the tick wakes the loop"
             );
         }
+    }
+
+    /// A window that took a running tick on the scheduler's slots and then
+    /// went paced has a quiet link (F-666): the paced display's rate, and a
+    /// later rate change on it (120 -> 75 Hz), move the scheduler's period
+    /// and budgets, which the last tick of a link counted as ticking would
+    /// otherwise hold at the old display's rate.
+    #[test]
+    fn a_paced_rate_change_after_a_running_tick_moves_the_schedulers_period() {
+        const PANEL: PaceDisplay = PaceDisplay {
+            id: 1,
+            period_ns: 8_333_333,
+            kind: RefreshKind::Adaptive,
+        };
+        let mut rig = Rig::new(false);
+        rig.settle();
+        assert!(rig.link.lock().running, "the first frame runs the link");
+        rig.clock.advance(PERIOD);
+        rig.tick();
+        rig.settle();
+        assert!(!rig.window_loop.paced(), "the slots took a running tick");
+        rig.events
+            .send(WindowEvent::DisplayChanged {
+                display: PANEL,
+                max_drawable_px: None,
+            })
+            .expect("queued");
+        rig.settle();
+        assert!(rig.window_loop.paced(), "paced on the panel");
+        let slow = Duration::from_nanos(13_333_333);
+        rig.events
+            .send(WindowEvent::FrameIntervalChanged { interval: slow })
+            .expect("queued");
+        rig.settle();
+        assert_eq!(rig.window_loop.scheduler.config().period, slow, "75 Hz");
+        assert_eq!(
+            rig.window_loop.scheduler.budgets().ui,
+            kui_frame::StageBudgets::for_period(slow, LATCH_RESERVE).ui,
+            "the 75 Hz UI budget"
+        );
     }
 
     /// A drawable's presented time reaches the core under its frame's id.
