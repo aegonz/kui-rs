@@ -30,8 +30,8 @@
 // non-native. The second drawing (`second_drawing`) holds the rows the
 // decoration and emoji PRs fit to; `render fit` sweeps sizes, faces and
 // baseline phases for the decoration rule (`fit.json`, `FIT.md`). Both files
-// record the same conditions, the tool's last commit among them; draw them
-// together, from a committed tool.
+// record the same conditions, the git blob id of this source file among
+// them; build the tool and draw both files in one step.
 //
 // From the repository root (no window opens, nothing prompts):
 //   mkdir -p target/coretext-ref
@@ -62,6 +62,7 @@
 
 import AppKit
 import CoreText
+import CryptoKit
 import ScreenCaptureKit
 
 // MARK: The matrix
@@ -1339,29 +1340,21 @@ func smoothingValue() -> Any {
 
 let toolFile = "crates/kui-app/tools/coretext-ref/render.swift"
 
-/// `git` in the repository: its output, trimmed; nil when it fails.
-func git(_ arguments: [String]) -> String? {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    process.arguments = ["-C", repoRoot.path] + arguments
-    let pipe = Pipe()
-    process.standardOutput = pipe
-    process.standardError = FileHandle.nullDevice
-    guard (try? process.run()) != nil else { return nil }
-    let output = pipe.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else { return nil }
-    return String(data: output, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-}
-
-/// The last commit that changed this tool, which the files were drawn by;
-/// "+modified" when the working copy differs from it (a broken copy, or
-/// work in progress), "unknown" outside a git checkout.
-func toolCommit() -> String {
-    guard let commit = git(["log", "-1", "--format=%H", "--", toolFile]), !commit.isEmpty else {
-        return "unknown"
+/// The tool's source as drawn: the git blob id of `toolFile` under the
+/// repository root, read when the tool runs and computed as `git
+/// hash-object` computes it (SHA-1 of "blob <size>", a NUL, then the
+/// bytes). It names the file's content only, so a rebase or the public
+/// export keeps it, and a tool change and its redraw fit in one commit;
+/// `git log --find-object=<id>` finds the commit. It describes the source,
+/// not the binary that ran: build the tool and draw in one step.
+func toolBlob() -> String {
+    guard let bytes = FileManager.default.contents(atPath: path(toolFile).path) else {
+        fail("cannot read \(toolFile) under the repository root (--repo)")
     }
-    return git(["diff", "--quiet", "HEAD", "--", toolFile]) != nil ? commit : commit + "+modified"
+    var sha1 = Insecure.SHA1()
+    sha1.update(data: Data("blob \(bytes.count)\u{0}".utf8))
+    sha1.update(data: bytes)
+    return sha1.finalize().map { String(format: "%02x", $0) }.joined()
 }
 
 /// What both `reference.json` and `fit.json` record about how they were
@@ -1369,7 +1362,7 @@ func toolCommit() -> String {
 func conditions(missing: [String], windowValidation: String) -> [String: Any] {
     let v = ProcessInfo.processInfo.operatingSystemVersion
     return [
-        "tool_commit": toolCommit(),
+        "tool_blob": toolBlob(),
         "macos_version": "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)",
         "macos_build": sysctl("kern.osversion"),
         // Absent (null) means smoothing on; 0 means off (System Settings'

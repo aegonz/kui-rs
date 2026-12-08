@@ -888,14 +888,15 @@ fn the_native_decoration_geometry_is_recorded_and_checked() {
 }
 
 /// `fit.json`'s rows, refused when the file does not record the conditions
-/// it was drawn under, or records another macOS build or tool revision
-/// than `reference` (`reference.json`): the two are drawn together, by one
-/// tool on one system.
+/// it was drawn under, or records another macOS build or tool source than
+/// `reference` (`reference.json`): the two are drawn together, by one tool
+/// on one system. The tool's source is its git blob id (`tool_blob`, 40 hex
+/// digits).
 fn parse_fit(text: &str, reference: &Json) -> Result<Vec<Json>, String> {
     let mut doc: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let conditions = field(&doc, "conditions", "fit.json")?;
     let drawn = field(reference, "conditions", "the reference")?;
-    for key in ["macos_build", "tool_commit"] {
+    for key in ["macos_build", "tool_blob"] {
         let ours = text_of(conditions, key, "fit.json's conditions")?;
         let theirs = text_of(drawn, key, "the reference's conditions")?;
         if ours.is_empty() || ours != theirs {
@@ -903,6 +904,12 @@ fn parse_fit(text: &str, reference: &Json) -> Result<Vec<Json>, String> {
                 "fit.json's `{key}` is {ours:?}, the reference's {theirs:?}: refused"
             ));
         }
+    }
+    let blob = text_of(conditions, "tool_blob", "fit.json's conditions")?;
+    if blob.len() != 40 || !blob.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!(
+            "`tool_blob` {blob:?} is not a git blob id: refused"
+        ));
     }
     match doc.get_mut("rows").map(Json::take) {
         Some(Json::Array(rows)) => Ok(rows),
@@ -917,8 +924,9 @@ fn fit_rows() -> Vec<Json> {
 }
 
 /// `fit.json` is refused without its conditions (the old bare list too),
-/// and when it records another macOS build or tool revision than
-/// `reference.json`, or none.
+/// and when it records another macOS build or tool source than
+/// `reference.json`, or none; a tool source in both that is not a blob id
+/// is refused too.
 #[test]
 fn a_fit_without_its_conditions_is_refused() {
     let reference = reference_doc();
@@ -935,7 +943,7 @@ fn a_fit_without_its_conditions_is_refused() {
         .expect("an object")
         .remove("conditions");
     refused(&bare, "no conditions");
-    for key in ["macos_build", "tool_commit"] {
+    for key in ["macos_build", "tool_blob"] {
         for value in ["", "26A1"] {
             let mut other = good.clone();
             other["conditions"][key] = Json::from(value);
@@ -946,6 +954,12 @@ fn a_fit_without_its_conditions_is_refused() {
         conditions.remove(key);
         refused(&gone, &format!("no {key}"));
     }
+    let malformed = Json::from("not a blob");
+    let (mut fit, mut reference) = (good, reference.clone());
+    fit["conditions"]["tool_blob"] = malformed.clone();
+    reference["conditions"]["tool_blob"] = malformed;
+    let error = parse_fit(&fit.to_string(), &reference).expect_err("a malformed id");
+    assert!(error.contains("not a git blob id"), "{error}");
 }
 
 /// The second drawing's decorated rows equal `fit.json`'s rows at the same
