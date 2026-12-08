@@ -8,11 +8,17 @@
 //! sans-serif or monospace family's, and only for a named family: with the
 //! app's default family as the generic family, that face was the run's own
 //! family again, so the character drew as a missing glyph.
+//!
+//! What Advanced shaping never reports missing starts no walk: a tab draws
+//! as the face's space, and a default-ignorable character the face lacks is
+//! hidden in it with no advance, as harfrust hides it.
+
+use cosmic_text::CacheKeyFlags;
 
 use crate::nearest_weight::{PLEX_FAMILY, bundled_only, drawn, face};
 #[cfg(target_os = "macos")]
-use crate::nearest_weight::{curated, sf_ns};
-use crate::{FontLibrary, FontWeight, TextEngine, TextShaping, TextStyle};
+use crate::nearest_weight::{bundled_and_sf_ns, curated, sf_ns};
+use crate::{FontLibrary, FontStyle, FontWeight, GlyphKey, TextEngine, TextShaping, TextStyle};
 
 /// IBM Plex Sans as the app's default family over the curated host fonts:
 /// the generic sans-serif names Plex, so upstream's one extra face was a
@@ -64,28 +70,57 @@ fn a_ligature_free_plex_label_draws_command_from_a_fallback_face() {
     }
 }
 
-/// Each glyph's face, and whether it is the missing glyph, for `text` in
-/// `style` under `shaping`.
+/// Each glyph's face, whether it is the missing glyph, and its flags (a
+/// fake italic), for `text` in `style` under `shaping`.
 fn faces_under(
     library: &FontLibrary,
     engine: &mut TextEngine,
     text: &str,
     style: TextStyle,
     shaping: TextShaping,
-) -> Vec<(fontdb::ID, bool)> {
+) -> Vec<(fontdb::ID, bool, CacheKeyFlags)> {
     let style = style.shaping(shaping);
     (drawn(library, engine, text, &style).into_iter())
-        .map(|(id, key)| (id, key.glyph_id() == 0))
+        .map(|(id, key)| (id, key.glyph_id() == 0, key.flags()))
         .collect()
 }
 
+/// [`faces_under`] without the flags.
+fn missing_under(
+    library: &FontLibrary,
+    engine: &mut TextEngine,
+    text: &str,
+    style: TextStyle,
+    shaping: TextShaping,
+) -> Vec<(fontdb::ID, bool)> {
+    (faces_under(library, engine, text, style, shaping).into_iter())
+        .map(|(id, missing, _)| (id, missing))
+        .collect()
+}
+
+/// The last glyph of `text` in `style` under `shaping`: its key and where
+/// it is drawn.
+fn last_glyph(
+    engine: &mut TextEngine,
+    text: &str,
+    style: TextStyle,
+    shaping: TextShaping,
+) -> (GlyphKey, [i32; 2]) {
+    let shaped = engine.shape_style(text, &style.shaping(shaping), None, 1.0);
+    (shaped.glyph_runs().iter())
+        .flat_map(|run| run.located())
+        .last()
+        .expect("a glyph")
+}
+
 /// Basic shaping draws each character in the face Advanced shaping draws
-/// it in: the family's, a common family's (`⌘`, `⌥`), an emoji's, a script
-/// family's (kana, Hangul, Armenian: without the run's scripts the walk
-/// would take them from a common family, Arial Unicode MS), and in a
-/// library with no face for a character, the missing glyph in the family's
-/// face under both. The strings have one glyph per character under either
-/// shaping.
+/// it in, with the same flags: the family's, a common family's (`⌘`, `⌥`),
+/// an emoji's, a script family's (kana, Hangul, Armenian: without the run's
+/// scripts the walk would take them from a common family, Arial Unicode
+/// MS), the family's for a tab and a word joiner, an upright fallback face
+/// faked italic for an italic style, and in a library with no face for a
+/// character, the missing glyph in the family's face under both. The
+/// strings have one glyph per character under either shaping.
 #[test]
 fn basic_shaping_draws_each_character_in_advanced_shapings_face() {
     let texts = [
@@ -94,29 +129,102 @@ fn basic_shaping_draws_each_character_in_advanced_shapings_face() {
         "Done \u{1F44D}",
         "Title \u{3042}\u{3044}",
         "\u{D55C}\u{AE00} \u{0531}\u{0532}",
+        "Tab\there",
+        "Word\u{2060}joiner",
     ];
     let bundled = bundled_only();
     #[cfg(not(target_os = "macos"))]
     let libraries = [&bundled];
     #[cfg(target_os = "macos")]
-    let libraries = [&bundled, curated(), plex_default()];
+    let with_sf_ns = bundled_and_sf_ns();
+    #[cfg(target_os = "macos")]
+    let libraries = [&bundled, &with_sf_ns, curated(), plex_default()];
     for library in libraries {
         let mut engine = TextEngine::new(library);
         for family in [None, Some(PLEX_FAMILY)] {
             for weight in [FontWeight::Normal, FontWeight::Bold] {
-                let mut style = TextStyle::default().weight(weight);
-                if let Some(family) = family {
-                    style = style.font_family(family);
-                }
-                for text in texts {
-                    let basic = faces_under(library, &mut engine, text, style, TextShaping::Basic);
-                    let advanced =
-                        faces_under(library, &mut engine, text, style, TextShaping::Advanced);
-                    assert_eq!(basic, advanced, "{text:?} in {style:?}");
+                for font_style in [FontStyle::Normal, FontStyle::Italic] {
+                    let mut style = TextStyle::default().weight(weight).style(font_style);
+                    if let Some(family) = family {
+                        style = style.font_family(family);
+                    }
+                    for text in texts {
+                        let basic =
+                            faces_under(library, &mut engine, text, style, TextShaping::Basic);
+                        let advanced =
+                            faces_under(library, &mut engine, text, style, TextShaping::Advanced);
+                        assert_eq!(basic, advanced, "{text:?} in {style:?}");
+                    }
                 }
             }
         }
     }
+}
+
+/// An italic Plex `⌘` falls back to the upright `.SF NS`, the only face
+/// with it, and is faked italic as under Advanced shaping.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_italic_fallback_character_is_faked_italic() {
+    let library = bundled_and_sf_ns();
+    let mut engine = TextEngine::new(&library);
+    let plex_italic = face(&library, PLEX_FAMILY, fontdb::Style::Italic);
+    let style = TextStyle::default()
+        .font_family(PLEX_FAMILY)
+        .italic()
+        .disable_ligatures();
+    let glyphs = faces_under(
+        &library,
+        &mut engine,
+        "S\u{2318}",
+        style,
+        TextShaping::Basic,
+    );
+    assert_eq!(glyphs[0].0, plex_italic);
+    assert!(!glyphs[0].2.contains(CacheKeyFlags::FAKE_ITALIC));
+    assert_eq!(glyphs[1].0, sf_ns(&library));
+    assert!(!glyphs[1].1);
+    assert!(glyphs[1].2.contains(CacheKeyFlags::FAKE_ITALIC));
+}
+
+/// What Advanced shaping never reports missing starts no walk under Basic
+/// shaping either. A tab draws as the family's space and stops where it
+/// stops under Advanced shaping; a default-ignorable character the family
+/// lacks is hidden in the family's face and takes no room; with `⌘`, which
+/// walks to `.SF NS`, its variation selector stays hidden in the family's
+/// face. Without that, each walked the list and drew from another face or
+/// as the missing glyph.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_tab_and_a_hidden_character_start_no_walk() {
+    let library = plex_default();
+    let mut engine = TextEngine::new(library);
+    let plex = face(library, PLEX_FAMILY, fontdb::Style::Normal);
+    let style = TextStyle::default()
+        .font_family(PLEX_FAMILY)
+        .disable_ligatures();
+    let hidden = ["a\u{200E}b", "a\u{2060}b", "a\u{FEFF}b"];
+    for text in std::iter::once("a\tb").chain(hidden) {
+        let glyphs = missing_under(library, &mut engine, text, style, TextShaping::Basic);
+        assert_eq!(glyphs, [(plex, false); 3], "{text:?}");
+    }
+    let ab = last_glyph(&mut engine, "ab", style, TextShaping::Basic);
+    for text in hidden {
+        let b = last_glyph(&mut engine, text, style, TextShaping::Basic);
+        assert_eq!(b, ab, "{text:?}");
+    }
+    assert_eq!(
+        last_glyph(&mut engine, "a\tb", style, TextShaping::Basic),
+        last_glyph(&mut engine, "a\tb", style, TextShaping::Advanced),
+    );
+    let glyphs = missing_under(
+        library,
+        &mut engine,
+        "\u{2318}\u{FE0F}",
+        style,
+        TextShaping::Basic,
+    );
+    assert_eq!(glyphs, [(sf_ns(library), false), (plex, false)]);
 }
 
 /// The bundled-only library has no face with `⌘`: Basic shaping walks every
@@ -129,7 +237,7 @@ fn a_character_no_face_has_stays_missing_in_the_familys_face() {
     let style = TextStyle::default()
         .font_family(PLEX_FAMILY)
         .disable_ligatures();
-    let glyphs = faces_under(
+    let glyphs = missing_under(
         &library,
         &mut engine,
         "S\u{2318}",
