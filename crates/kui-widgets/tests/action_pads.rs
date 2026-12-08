@@ -1,9 +1,8 @@
-//! Integration tests for `MT-21`: [`ExecBay`], [`ExecPad`], [`Hold`],
+//! Integration tests for `MT-21`: [`ActionBay`], [`ActionPad`], [`Hold`],
 //! [`Holds`], [`HoldRecognizer`], [`Button::staged`]/[`Button::blocked`]/
 //! [`Button::keys`]/[`Button::hold`], and [`Toggle::blocked`].
 //!
-//! Covers every `app-readiness.md` §1.5 (`RD:605-649`), `RD:1021`, and
-//! `MT-D6 §4, §5` contract under two distinct probe feels (`PROBE_FEEL_A`,
+//! Covers the action bay, action pad and hold contract (`MT-D6 §4, §5`) under two distinct probe feels (`PROBE_FEEL_A`,
 //! `PROBE_FEEL_B`), raw `probe::FEEL`, and `MotionMode::Off` (Reduce Motion).
 
 use std::collections::BTreeMap;
@@ -30,7 +29,7 @@ use kui_widgets::feel::{
     Corners, Fill, GradientAngle, Layer, MOTIONS, Press, Recipe, StateLook, Transition,
 };
 use kui_widgets::{
-    Button, ButtonBody, Component, ExecBay, ExecBayState, ExecPad, Feel, Finish, Hint, Hold,
+    ActionBay, ActionBayState, ActionPad, Button, ButtonBody, Component, Feel, Finish, Hint, Hold,
     HoldOrigin, HoldRecognizer, HoldStep, Holds, InlineText, Part, Position, State, Theme, Toggle,
     ToggleBody, Token, Ui, refuse,
 };
@@ -162,7 +161,7 @@ const fn flat_pad_recipe(
     staged_tok: Token,
     ink_tok: Token,
 ) -> Recipe {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::ExecPad, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::ActionPad, Finish::Neutral);
     let mut states = base.states;
     states[State::Idle as usize] = StateLook {
         border: Token::Clear,
@@ -275,18 +274,18 @@ static KEY_A: Recipe = {
 };
 
 static PROBE_FEEL_A: Feel = kui_widgets::probe::FEEL
-    .derive("exec-probe-a")
+    .derive("action-probe-a")
     .part(Part::Key, &KEY_A)
-    .with(Part::ExecPad, Finish::Neutral, &PAD_A_NEUTRAL)
-    .with(Part::ExecPad, Finish::Primary, &PAD_A_NEUTRAL)
-    .with(Part::ExecPad, Finish::Positive, &PAD_A_POS)
-    .with(Part::ExecPad, Finish::Negative, &PAD_A_NEG)
-    .with(Part::ExecPad, Finish::Warning, &PAD_A_NEUTRAL);
+    .with(Part::ActionPad, Finish::Neutral, &PAD_A_NEUTRAL)
+    .with(Part::ActionPad, Finish::Primary, &PAD_A_NEUTRAL)
+    .with(Part::ActionPad, Finish::Positive, &PAD_A_POS)
+    .with(Part::ActionPad, Finish::Negative, &PAD_A_NEG)
+    .with(Part::ActionPad, Finish::Warning, &PAD_A_NEUTRAL);
 
 /// Probe feel B: gradient faces, radius 13, seam 2 pt, distinct Selected/Blocked/Refused
 /// (fills cap 5 in Refused so hold-on-refused proves exact cap + 1 + ring reserve fit!).
 static PAD_B_POS: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::ExecPad, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::ActionPad, Finish::Neutral);
     let mut states = base.states;
     states[State::Idle as usize] = StateLook {
         border: Token::Clear,
@@ -425,13 +424,13 @@ static PAD_B_NEG: Recipe = {
 };
 
 static PROBE_FEEL_B: Feel = kui_widgets::probe::FEEL
-    .derive("exec-probe-b")
+    .derive("action-probe-b")
     .part(Part::Key, &KEY_A)
-    .with(Part::ExecPad, Finish::Neutral, &PAD_B_POS)
-    .with(Part::ExecPad, Finish::Primary, &PAD_B_POS)
-    .with(Part::ExecPad, Finish::Positive, &PAD_B_POS)
-    .with(Part::ExecPad, Finish::Negative, &PAD_B_NEG)
-    .with(Part::ExecPad, Finish::Warning, &PAD_B_POS);
+    .with(Part::ActionPad, Finish::Neutral, &PAD_B_POS)
+    .with(Part::ActionPad, Finish::Primary, &PAD_B_POS)
+    .with(Part::ActionPad, Finish::Positive, &PAD_B_POS)
+    .with(Part::ActionPad, Finish::Negative, &PAD_B_NEG)
+    .with(Part::ActionPad, Finish::Warning, &PAD_B_POS);
 
 const _: () = assert!(PROBE_FEEL_A.fits(), "PROBE_FEEL_A fits part caps");
 const _: () = assert!(PROBE_FEEL_B.fits(), "PROBE_FEEL_B fits part caps");
@@ -579,9 +578,9 @@ fn find_nodes_by_kind(phases: &Phases, kind_raw: u16) -> Vec<NodeId> {
     out
 }
 
-const KIND_EXEC_BAY: u16 = 17;
-const KIND_EXEC_PAD: u16 = 18;
-const KIND_EXEC_PAD_HINT: u16 = 19;
+const KIND_ACTION_BAY: u16 = 17;
+const KIND_ACTION_PAD: u16 = 18;
+const KIND_ACTION_PAD_HINT: u16 = 19;
 
 // ---------------------------------------------------------------------------
 // Test 1: Button.staged/.blocked/.keys(false) & Toggle.blocked (0 B/M/P)
@@ -776,146 +775,146 @@ fn button_staged_and_blocked_toggle_blocked_zero_bmp_and_blocked_press_reaches_h
 }
 
 // ---------------------------------------------------------------------------
-// Shared ExecBay fixture for Tests 2-9
+// Shared ActionBay fixture for Tests 2-9
 // ---------------------------------------------------------------------------
 
 const FLASH: Duration = Duration::from_millis(250);
 const STAGE_TTL: Duration = Duration::from_millis(500);
 
 kui_core::state! {
-    struct Ticket {
-        bay: ExecBayState,
+    struct Form {
+        bay: ActionBayState,
         holds: Holds,
-        buy_price: Local<InlineText<12>>,
-        sell_price: Local<InlineText<12>>,
-        buy_staged: Local<bool>,
-        buy_staged_at: Local<Option<FrameInstant>>,
-        buy_blocked: Local<bool>,
-        sell_blocked: Local<bool>,
-        buy_enabled: Local<bool>,
-        buy_refused: Local<Option<FrameInstant>>,
-        sell_refused: Local<Option<FrameInstant>>,
+        plus_value: Local<InlineText<12>>,
+        minus_value: Local<InlineText<12>>,
+        plus_staged: Local<bool>,
+        plus_staged_at: Local<Option<FrameInstant>>,
+        plus_blocked: Local<bool>,
+        minus_blocked: Local<bool>,
+        plus_enabled: Local<bool>,
+        plus_refused: Local<Option<FrameInstant>>,
+        minus_refused: Local<Option<FrameInstant>>,
         hint_send: Local<InlineText<12>>,
         hint_cancel: Local<InlineText<12>>,
-        buy_fires: Local<u32>,
-        sell_fires: Local<u32>,
+        plus_fires: Local<u32>,
+        minus_fires: Local<u32>,
         last_press_at: Local<Option<FrameInstant>>,
     }
 }
 
-fn on_buy_press(cx: &mut ActionCx<'_>, st: StateId<Ticket>, (): (), at: FrameInstant) {
+fn on_plus_press(cx: &mut ActionCx<'_>, st: StateId<Form>, (): (), at: FrameInstant) {
     cx.update(st, |t, marks| {
-        t.buy_fires.edit(marks, |n| *n += 1);
+        t.plus_fires.edit(marks, |n| *n += 1);
         t.last_press_at.set(marks, Some(at));
-        if *t.buy_blocked.current() {
-            refuse(&mut t.buy_refused, marks, at);
+        if *t.plus_blocked.current() {
+            refuse(&mut t.plus_refused, marks, at);
         }
     });
 }
 
-fn on_sell_press(cx: &mut ActionCx<'_>, st: StateId<Ticket>, (): (), at: FrameInstant) {
+fn on_minus_press(cx: &mut ActionCx<'_>, st: StateId<Form>, (): (), at: FrameInstant) {
     cx.update(st, |t, marks| {
-        t.sell_fires.edit(marks, |n| *n += 1);
+        t.minus_fires.edit(marks, |n| *n += 1);
         t.last_press_at.set(marks, Some(at));
-        if *t.sell_blocked.current() {
-            refuse(&mut t.sell_refused, marks, at);
+        if *t.minus_blocked.current() {
+            refuse(&mut t.minus_refused, marks, at);
         }
     });
 }
 
 #[inline(never)]
-fn hold_at(t: &Ticket, slot: u32) -> &Local<Hold> {
+fn hold_at(t: &Form, slot: u32) -> &Local<Hold> {
     t.holds.at(slot)
 }
 
 #[inline(never)]
-fn hold_at_mut(t: &mut Ticket, slot: u32) -> &mut Local<Hold> {
+fn hold_at_mut(t: &mut Form, slot: u32) -> &mut Local<Hold> {
     t.holds.at_mut(slot)
 }
 
 #[derive(PartialEq)]
-struct TicketView {
-    st: StateId<Ticket>,
+struct FormView {
+    st: StateId<Form>,
     l1: StyleId,
     l2: StyleId,
     hint_style: StyleId,
     timed_stage: bool,
-    buy_hold_ms: u16,
+    plus_hold_ms: u16,
     stack_below: f32,
 }
 
-impl Component for TicketView {
+impl Component for FormView {
     fn view(&self, ui: &mut Ui<'_>) {
-        let buy_enabled = *ui.read(&ui.state(self.st).buy_enabled);
+        let plus_enabled = *ui.read(&ui.state(self.st).plus_enabled);
         let hints = [
-            Hint::of(Ticket::hint_send(self.st), self.hint_style).fixed_chars(6),
-            Hint::of(Ticket::hint_cancel(self.st), self.hint_style).fixed_chars(6),
+            Hint::of(Form::hint_send(self.st), self.hint_style).fixed_chars(6),
+            Hint::of(Form::hint_cancel(self.st), self.hint_style).fixed_chars(6),
         ];
-        let buy_hold = kui_core::phase::LensAtMut::new(self.st, hold_at, hold_at_mut, 0);
-        let sell_hold = kui_core::phase::LensAt::new(self.st, hold_at, 1);
+        let plus_hold = kui_core::phase::LensAtMut::new(self.st, hold_at, hold_at_mut, 0);
+        let minus_hold = kui_core::phase::LensAt::new(self.st, hold_at, 1);
 
-        let sell_pad = ExecPad::negative()
-            .line1("SELL", self.l1)
+        let minus_pad = ActionPad::negative()
+            .line1("DROP", self.l1)
             .short("S")
-            .line2_of(Ticket::sell_price(self.st), self.l2)
+            .line2_of(Form::minus_value(self.st), self.l2)
             .fixed_chars(8)
-            .blocked(Ticket::sell_blocked(self.st))
-            .hold(sell_hold)
-            .refused(Ticket::sell_refused(self.st), FLASH)
-            .on_press(Action::new(self.st, (), on_sell_press));
+            .blocked(Form::minus_blocked(self.st))
+            .hold(minus_hold)
+            .refused(Form::minus_refused(self.st), FLASH)
+            .on_press(Action::new(self.st, (), on_minus_press));
 
         if self.timed_stage {
-            let mut buy = ExecPad::positive()
-                .line1("BUY", self.l1)
+            let mut plus = ActionPad::positive()
+                .line1("ADD", self.l1)
                 .short("B")
-                .line2_of(Ticket::buy_price(self.st), self.l2)
+                .line2_of(Form::plus_value(self.st), self.l2)
                 .fixed_chars(8)
                 .staged_hints(&hints)
-                .staged_for(Ticket::buy_staged_at(self.st), STAGE_TTL)
-                .blocked(Ticket::buy_blocked(self.st))
-                .hold(buy_hold)
-                .hold_ms(self.buy_hold_ms)
-                .refused(Ticket::buy_refused(self.st), FLASH)
-                .on_press(Action::new(self.st, (), on_buy_press));
-            buy.enabled = buy_enabled;
+                .staged_for(Form::plus_staged_at(self.st), STAGE_TTL)
+                .blocked(Form::plus_blocked(self.st))
+                .hold(plus_hold)
+                .hold_ms(self.plus_hold_ms)
+                .refused(Form::plus_refused(self.st), FLASH)
+                .on_press(Action::new(self.st, (), on_plus_press));
+            plus.enabled = plus_enabled;
             ui.add(
-                ExecBay::new(Ticket::bay(self.st))
+                ActionBay::new(Form::bay(self.st))
                     .stack_below(self.stack_below)
-                    .pad(buy)
-                    .pad(sell_pad),
+                    .pad(plus)
+                    .pad(minus_pad),
             );
         } else {
-            let mut buy = ExecPad::positive()
-                .line1("BUY", self.l1)
+            let mut plus = ActionPad::positive()
+                .line1("ADD", self.l1)
                 .short("B")
-                .line2_of(Ticket::buy_price(self.st), self.l2)
+                .line2_of(Form::plus_value(self.st), self.l2)
                 .fixed_chars(8)
                 .staged_hints(&hints)
-                .staged(Ticket::buy_staged(self.st))
-                .blocked(Ticket::buy_blocked(self.st))
-                .hold(buy_hold)
-                .hold_ms(self.buy_hold_ms)
-                .refused(Ticket::buy_refused(self.st), FLASH)
-                .on_press(Action::new(self.st, (), on_buy_press));
-            buy.enabled = buy_enabled;
+                .staged(Form::plus_staged(self.st))
+                .blocked(Form::plus_blocked(self.st))
+                .hold(plus_hold)
+                .hold_ms(self.plus_hold_ms)
+                .refused(Form::plus_refused(self.st), FLASH)
+                .on_press(Action::new(self.st, (), on_plus_press));
+            plus.enabled = plus_enabled;
             ui.add(
-                ExecBay::new(Ticket::bay(self.st))
+                ActionBay::new(Form::bay(self.st))
                     .stack_below(self.stack_below)
-                    .pad(buy)
-                    .pad(sell_pad),
+                    .pad(plus)
+                    .pad(minus_pad),
             );
         }
     }
 }
 
-fn setup_ticket(
+fn setup_form(
     theme: &Theme,
     width: u32,
     height: u32,
     timed_stage: bool,
-    buy_hold_ms: u16,
+    plus_hold_ms: u16,
     stack_below: f32,
-) -> (Phases, StateId<Ticket>, NodeId, NodeId, NodeId) {
+) -> (Phases, StateId<Form>, NodeId, NodeId, NodeId) {
     let mut styles = DeclaredStyles::new();
     let l1 = styles.declare(&TextStyle::default().font_size(14.0));
     let l2 = styles.declare(&TextStyle::default().font_size(12.0));
@@ -927,38 +926,38 @@ fn setup_ticket(
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(width, height, 1.0);
     let themes = theme.install(&mut unrooted.lease());
-    let st = unrooted.lease().insert_state(|cx| Ticket {
-        bay: ExecBayState::new(cx),
+    let st = unrooted.lease().insert_state(|cx| Form {
+        bay: ActionBayState::new(cx),
         holds: Holds::new(cx, 2),
-        buy_price: cx.local(inline12("101.25")),
-        sell_price: cx.local(inline12("101.20")),
-        buy_staged: cx.local(false),
-        buy_staged_at: cx.local(None),
-        buy_blocked: cx.local(false),
-        sell_blocked: cx.local(false),
-        buy_enabled: cx.local(true),
-        buy_refused: cx.local(None),
-        sell_refused: cx.local(None),
+        plus_value: cx.local(inline12("101.25")),
+        minus_value: cx.local(inline12("101.20")),
+        plus_staged: cx.local(false),
+        plus_staged_at: cx.local(None),
+        plus_blocked: cx.local(false),
+        minus_blocked: cx.local(false),
+        plus_enabled: cx.local(true),
+        plus_refused: cx.local(None),
+        minus_refused: cx.local(None),
         hint_send: cx.local(inline12("SEND")),
         hint_cancel: cx.local(inline12("ESC")),
-        buy_fires: cx.local(0),
-        sell_fires: cx.local(0),
+        plus_fires: cx.local(0),
+        minus_fires: cx.local(0),
         last_press_at: cx.local(None),
     });
-    let view = TicketView {
+    let view = FormView {
         st,
         l1,
         l2,
         hint_style,
         timed_stage,
-        buy_hold_ms,
+        plus_hold_ms,
         stack_below,
     };
     let mut phases = unrooted.root(themes.root(view));
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame_sampled(true, Instant::now(), &mut delta);
-    let bays = find_nodes_by_kind(&phases, KIND_EXEC_BAY);
-    let pads = find_nodes_by_kind(&phases, KIND_EXEC_PAD);
+    let bays = find_nodes_by_kind(&phases, KIND_ACTION_BAY);
+    let pads = find_nodes_by_kind(&phases, KIND_ACTION_PAD);
     assert_eq!(bays.len(), 1);
     assert_eq!(pads.len(), 2);
     (phases, st, bays[0], pads[0], pads[1])
@@ -970,24 +969,24 @@ fn setup_ticket(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn exec_pad_staged_and_blocked_from_cells_under_both_probe_feels_zero_bmp() {
+fn action_pad_staged_and_blocked_from_cells_under_both_probe_feels_zero_bmp() {
     for (name, theme) in [("PROBE_FEEL_A", &THEME_A), ("PROBE_FEEL_B", &THEME_B)] {
-        let (mut phases, st, _bay, buy, sell) = setup_ticket(theme, 280, 100, false, 0, 0.0);
-        let hints = find_nodes_by_kind(&phases, KIND_EXEC_PAD_HINT);
-        assert_eq!(hints.len(), 2, "{name}: BUY mounts 2 line-2 staged hints");
+        let (mut phases, st, _bay, plus, minus) = setup_form(theme, 280, 100, false, 0, 0.0);
+        let hints = find_nodes_by_kind(&phases, KIND_ACTION_PAD_HINT);
+        assert_eq!(hints.len(), 2, "{name}: ADD mounts 2 line-2 staged hints");
 
         let mut delta = FrameDelta::with_capacity(CAP);
         let t0 = Instant::now();
         let _ = step_frame(&mut phases, true, t0, &mut delta);
-        let buy_idle = segment_quads(&delta, buy);
-        let sell_idle = segment_quads(&delta, sell);
+        let plus_idle = segment_quads(&delta, plus);
+        let minus_idle = segment_quads(&delta, minus);
         assert!(
             segment_quads(&delta, hints[0]).is_empty(),
             "{name}: staged_hints draw nothing while idle"
         );
 
-        // Stage BUY -> 0 B/M/P, 0 Props, BUY draws Selected + its 2 staged hints appear; SELL untouched!
-        let _ = phases.lease().update(st, |s, m| s.buy_staged.set(m, true));
+        // Stage ADD -> 0 B/M/P, 0 Props, ADD draws Selected + its 2 staged hints appear; DROP untouched!
+        let _ = phases.lease().update(st, |s, m| s.plus_staged.set(m, true));
         delta.reset();
         let (v, _) = step_frame(&mut phases, false, t0 + 16 * MS, &mut delta);
         assert_eq!(v.lane(BUILD), 0, "{name}");
@@ -997,12 +996,12 @@ fn exec_pad_staged_and_blocked_from_cells_under_both_probe_feels_zero_bmp() {
         assert_eq!(
             v.lane(PAINT),
             3,
-            "{name}: BUY pad + its 2 staged hints repaint (SELL skipped)"
+            "{name}: ADD pad + its 2 staged hints repaint (DROP skipped)"
         );
-        let buy_staged = segment_quads(&delta, buy);
+        let plus_staged = segment_quads(&delta, plus);
         assert_ne!(
-            buy_staged, buy_idle,
-            "{name}: staged BUY must draw ExecPad State::Selected recipe"
+            plus_staged, plus_idle,
+            "{name}: staged ADD must draw ActionPad State::Selected recipe"
         );
         assert!(
             !segment_quads(&delta, hints[0]).is_empty(),
@@ -1020,40 +1019,40 @@ fn exec_pad_staged_and_blocked_from_cells_under_both_probe_feels_zero_bmp() {
         assert_eq!(v.lane(PLACE), 0, "{name}");
         assert_eq!(v.lane(PAINT), 1, "{name}: only 1 hint repaints");
 
-        // Block SELL -> 0 B/M/P, 1 Paint (SELL only), draws State::Blocked!
+        // Block DROP -> 0 B/M/P, 1 Paint (DROP only), draws State::Blocked!
         let _ = phases
             .lease()
-            .update(st, |s, m| s.sell_blocked.set(m, true));
+            .update(st, |s, m| s.minus_blocked.set(m, true));
         delta.reset();
         let (v, _) = step_frame(&mut phases, false, t0 + 48 * MS, &mut delta);
         assert_eq!(v.lane(BUILD), 0, "{name}");
         assert_eq!(v.lane(MEASURE), 0, "{name}");
         assert_eq!(v.lane(PLACE), 0, "{name}");
-        assert_eq!(v.lane(PAINT), 1, "{name}: only SELL repaints");
-        let sell_blocked = segment_quads(&delta, sell);
+        assert_eq!(v.lane(PAINT), 1, "{name}: only DROP repaints");
+        let minus_blocked = segment_quads(&delta, minus);
         assert_ne!(
-            sell_blocked, sell_idle,
-            "{name}: blocked SELL must draw ExecPad State::Blocked recipe"
+            minus_blocked, minus_idle,
+            "{name}: blocked DROP must draw ActionPad State::Blocked recipe"
         );
     }
 
     // Timed staged expiry (`staged_for(lens, STAGE_TTL)`): 1 Paint on, 1 Paint off at `staged_at + ttl`.
-    let (mut phases, st, _bay, buy, _sell) = setup_ticket(&THEME_A, 280, 100, true, 0, 0.0);
+    let (mut phases, st, _bay, plus, _minus) = setup_form(&THEME_A, 280, 100, true, 0, 0.0);
     let mut delta = FrameDelta::with_capacity(CAP);
     let t0 = Instant::now();
     let _ = step_frame(&mut phases, true, t0, &mut delta);
-    let buy_idle = segment_quads(&delta, buy);
+    let plus_idle = segment_quads(&delta, plus);
 
     let at = FrameInstant::from_input(t0 + 10 * MS);
     let _ = phases
         .lease()
-        .update(st, |s, m| s.buy_staged_at.set(m, Some(at)));
+        .update(st, |s, m| s.plus_staged_at.set(m, Some(at)));
     delta.reset();
     let (v, _) = step_frame(&mut phases, false, t0 + 10 * MS, &mut delta);
     assert_eq!(v.lane(BUILD), 0);
     assert_eq!(v.lane(MEASURE), 0);
     assert_eq!(v.lane(PLACE), 0);
-    assert_ne!(segment_quads(&delta, buy), buy_idle);
+    assert_ne!(segment_quads(&delta, plus), plus_idle);
     assert_eq!(phases.next_paint_wake(), Some(t0 + 10 * MS + STAGE_TTL));
 
     // Before expiry: 0 Paints.
@@ -1067,24 +1066,24 @@ fn exec_pad_staged_and_blocked_from_cells_under_both_probe_feels_zero_bmp() {
     assert_eq!(v.lane(BUILD), 0);
     assert_eq!(v.lane(MEASURE), 0);
     assert_eq!(v.lane(PLACE), 0);
-    assert_eq!(segment_quads(&delta, buy), buy_idle);
+    assert_eq!(segment_quads(&delta, plus), plus_idle);
     assert_eq!(phases.next_paint_wake(), None);
 }
 
 // ---------------------------------------------------------------------------
-// Test 3: Live price tick repaints ONLY 1 pad with 0 B/M/P/Props
+// Test 3: Live value tick repaints ONLY 1 pad with 0 B/M/P/Props
 // ---------------------------------------------------------------------------
 
 #[test]
-fn exec_pad_live_price_tick_repaints_one_pad_with_zero_bmp() {
-    let (mut phases, st, _bay, buy, _sell) = setup_ticket(&THEME_A, 280, 100, false, 0, 0.0);
+fn action_pad_live_value_tick_repaints_one_pad_with_zero_bmp() {
+    let (mut phases, st, _bay, plus, _minus) = setup_form(&THEME_A, 280, 100, false, 0, 0.0);
     let mut delta = FrameDelta::with_capacity(CAP);
     let t0 = Instant::now();
     let _ = step_frame(&mut phases, true, t0, &mut delta);
 
     let _ = phases
         .lease()
-        .update(st, |s, m| s.buy_price.set(m, inline12("101.30")));
+        .update(st, |s, m| s.plus_value.set(m, inline12("101.30")));
     delta.reset();
     let (v, _) = step_frame(&mut phases, false, t0 + 16 * MS, &mut delta);
     assert_eq!(v.lane(BUILD), 0);
@@ -1094,67 +1093,67 @@ fn exec_pad_live_price_tick_repaints_one_pad_with_zero_bmp() {
     assert_eq!(
         v.lane(PAINT),
         1,
-        "live price tick must repaint ONLY the one pad"
+        "live value tick must repaint ONLY the one pad"
     );
     assert_eq!(phases.paint_stats().over_reserve, 0);
     assert_eq!(phases.paint_stats().chunk_moves, 0);
-    assert!(!segment_quads(&delta, buy).is_empty());
+    assert!(!segment_quads(&delta, plus).is_empty());
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: Focused ExecPad ignores Enter & Space and draws flush SegmentRing
+// Test 4: Focused ActionPad ignores Enter & Space and draws flush SegmentRing
 // ---------------------------------------------------------------------------
 
 #[test]
-fn focused_exec_pad_ignores_enter_and_space_and_draws_flush_segment_ring() {
-    let (mut phases, st, bay, buy, _sell) = setup_ticket(&THEME_A, 280, 100, false, 0, 0.0);
+fn focused_action_pad_ignores_enter_and_space_and_draws_flush_segment_ring() {
+    let (mut phases, st, bay, plus, _minus) = setup_form(&THEME_A, 280, 100, false, 0, 0.0);
     let mut delta = FrameDelta::with_capacity(CAP);
     let t0 = Instant::now();
     let _ = step_frame(&mut phases, true, t0, &mut delta);
-    let buy_unfocused = segment_quads(&delta, buy);
+    let plus_unfocused = segment_quads(&delta, plus);
 
-    // Focus BUY by keyboard (Tab).
+    // Focus ADD by keyboard (Tab).
     send_key(&mut phases, NamedKey::Tab, true, false, t0 + 10 * MS);
     send_key(&mut phases, NamedKey::Tab, false, false, t0 + 14 * MS);
-    assert_eq!(phases.focused(), Some(buy), "Tab reaches BUY pad");
+    assert_eq!(phases.focused(), Some(plus), "Tab reaches ADD pad");
 
     delta.reset();
     let _ = step_frame(&mut phases, false, t0 + 16 * MS, &mut delta);
-    let buy_focused = segment_quads(&delta, buy);
+    let plus_focused = segment_quads(&delta, plus);
     let cushion_focused = segment_quads(&delta, bay);
     assert_eq!(
-        buy_focused.len(),
-        buy_unfocused.len() + 1,
+        plus_focused.len(),
+        plus_unfocused.len() + 1,
         "focused pad draws flush Part::SegmentRing"
     );
-    // Flush ring stays inside pad box (grow == 0) with masked BUY corners [10, 0, 0, 10].
-    let ring = buy_focused.last().expect("ring quad");
-    let buy_size = bounds_of(&phases, buy);
-    assert_eq!(ring.rect, [0.0, 0.0, buy_size[2], buy_size[3]]);
+    // Flush ring stays inside pad box (grow == 0) with masked ADD corners [10, 0, 0, 10].
+    let ring = plus_focused.last().expect("ring quad");
+    let plus_size = bounds_of(&phases, plus);
+    assert_eq!(ring.rect, [0.0, 0.0, plus_size[2], plus_size[3]]);
     assert_eq!(ring.radii_f32(), [10.0, 0.0, 0.0, 10.0]);
     assert!(
         cushion_focused.is_empty(),
-        "ExecBay cushion must never gain an outer focus ring"
+        "ActionBay cushion must never gain an outer focus ring"
     );
 
-    // Enter and Space on focused ExecPad (.keys(false) default) do NOTHING!
+    // Enter and Space on focused ActionPad (.keys(false) default) do NOTHING!
     send_key(&mut phases, NamedKey::Enter, true, false, t0 + 20 * MS);
     send_key(&mut phases, NamedKey::Enter, false, false, t0 + 24 * MS);
     send_key(&mut phases, NamedKey::Space, true, false, t0 + 28 * MS);
     send_key(&mut phases, NamedKey::Space, false, false, t0 + 32 * MS);
     assert_eq!(
-        read_state(&mut phases, st, |s, l| *s.buy_fires.get(l)),
+        read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)),
         0,
-        "focused ExecPad must ignore Enter and Space"
+        "focused ActionPad must ignore Enter and Space"
     );
 
     // Pointer click STILL fires on_press!
-    let pt_buy = center_of(&phases, buy);
-    send_click(&mut phases, pt_buy, t0 + 40 * MS);
+    let pt_plus = center_of(&phases, plus);
+    send_click(&mut phases, pt_plus, t0 + 40 * MS);
     assert_eq!(
-        read_state(&mut phases, st, |s, l| *s.buy_fires.get(l)),
+        read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)),
         1,
-        "pointer click still activates ExecPad"
+        "pointer click still activates ActionPad"
     );
 }
 
@@ -1165,15 +1164,17 @@ fn focused_exec_pad_ignores_enter_and_space_and_draws_flush_segment_ring() {
 #[test]
 fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
     for mode in [MotionMode::Full, MotionMode::Off] {
-        // Part A: External `Holds` cell on BUY pad (400 ms).
-        let (mut phases, st, _bay, buy, _sell) = setup_ticket(&THEME_A, 280, 100, false, 0, 0.0);
+        // Part A: External `Holds` cell on ADD pad (400 ms).
+        let (mut phases, st, _bay, plus, _minus) = setup_form(&THEME_A, 280, 100, false, 0, 0.0);
         phases.lease().set_motion_mode(mode);
         let mut delta = FrameDelta::with_capacity(CAP);
         let t0 = Instant::now();
         let _ = step_frame(&mut phases, true, t0, &mut delta);
-        let idle_count = segment_quads(&delta, buy).len();
-        let pad_w = bounds_of(&phases, buy)[2];
-        let seam_w = PROBE_FEEL_A.recipe(Part::ExecPad, Finish::Positive).seam_w;
+        let idle_count = segment_quads(&delta, plus).len();
+        let pad_w = bounds_of(&phases, plus)[2];
+        let seam_w = PROBE_FEEL_A
+            .recipe(Part::ActionPad, Finish::Positive)
+            .seam_w;
         let shrunk_w = pad_w - seam_w;
 
         let start = FrameInstant::from_input(t0);
@@ -1184,7 +1185,7 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
         // 100 ms -> 25% width (NOT snapped to 100% under MotionMode::Off!), asks next frame.
         delta.reset();
         let _ = step_frame(&mut phases, false, t0 + 100 * MS, &mut delta);
-        let q100 = segment_quads(&delta, buy);
+        let q100 = segment_quads(&delta, plus);
         assert_eq!(q100.len(), idle_count + 1);
         let fill100 = q100.last().expect("hold fill quad");
         assert!(
@@ -1201,7 +1202,7 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
         // 200 ms -> 50% width.
         delta.reset();
         let _ = step_frame(&mut phases, false, t0 + 200 * MS, &mut delta);
-        let q200 = segment_quads(&delta, buy);
+        let q200 = segment_quads(&delta, plus);
         let fill200 = q200.last().expect("hold fill quad");
         assert!(
             (fill200.rect[2] - shrunk_w * 0.50).abs() < 0.05,
@@ -1214,7 +1215,7 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
         // 400 ms -> 100% width; stale `since` stops waking (MT-D2 [M11])!
         delta.reset();
         let _ = step_frame(&mut phases, false, t0 + 400 * MS, &mut delta);
-        let q400 = segment_quads(&delta, buy);
+        let q400 = segment_quads(&delta, plus);
         let fill400 = q400.last().expect("hold fill quad");
         assert!(
             (fill400.rect[2] - shrunk_w).abs() < 0.05,
@@ -1228,14 +1229,14 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
             "mode={mode:?}: once sample >= since + ms, no further Paint wake is scheduled"
         );
 
-        // Part B: Built-in pointer-hold on ExecPad (500 ms -> fires ONCE at deadline via LongPress,
+        // Part B: Built-in pointer-hold on ActionPad (500 ms -> fires ONCE at deadline via LongPress,
         // and subsequent Up NEVER fires a second time!).
-        let (mut phases, st, _bay, buy, _sell) = setup_ticket(&THEME_A, 280, 100, false, 500, 0.0);
+        let (mut phases, st, _bay, plus, _minus) = setup_form(&THEME_A, 280, 100, false, 500, 0.0);
         phases.lease().set_motion_mode(mode);
         let mut delta = FrameDelta::with_capacity(CAP);
         let t0 = Instant::now();
         let _ = step_frame(&mut phases, true, t0, &mut delta);
-        let pt = center_of(&phases, buy);
+        let pt = center_of(&phases, plus);
 
         // Down at t0 -> starts hold.
         let mut p = Pending::new();
@@ -1250,24 +1251,26 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
             stamp: Stamp::at(t0),
         });
         phases.dispatch(&mut p, t0);
-        assert_eq!(read_state(&mut phases, st, |s, l| *s.buy_fires.get(l)), 0);
+        assert_eq!(read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)), 0);
 
         // Mid-hold at t0 + 250ms: progress is 50%, still 0 fires, wake armed.
         delta.reset();
         let _ = step_frame(&mut phases, false, t0 + 250 * MS, &mut delta);
-        let qmid = segment_quads(&delta, buy);
+        let qmid = segment_quads(&delta, plus);
         let fill_mid = qmid.last().expect("hold fill");
-        let shrunk_w = bounds_of(&phases, buy)[2]
-            - PROBE_FEEL_A.recipe(Part::ExecPad, Finish::Positive).seam_w;
+        let shrunk_w = bounds_of(&phases, plus)[2]
+            - PROBE_FEEL_A
+                .recipe(Part::ActionPad, Finish::Positive)
+                .seam_w;
         assert!((fill_mid.rect[2] - shrunk_w * 0.5).abs() < 0.05);
-        assert_eq!(read_state(&mut phases, st, |s, l| *s.buy_fires.get(l)), 0);
+        assert_eq!(read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)), 0);
 
         // At t0 + 500ms: core deadline fires LongPress -> recognizer fires ONCE!
         assert_eq!(phases.next_deadline(), Some(t0 + 500 * MS));
         let mut empty = Pending::new();
         phases.dispatch(&mut empty, t0 + 500 * MS);
         assert_eq!(
-            read_state(&mut phases, st, |s, l| *s.buy_fires.get(l)),
+            read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)),
             1,
             "mode={mode:?}: pointer-hold fires once at completion"
         );
@@ -1282,7 +1285,7 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
         });
         phases.dispatch(&mut up, t0 + 550 * MS);
         assert_eq!(
-            read_state(&mut phases, st, |s, l| *s.buy_fires.get(l)),
+            read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)),
             1,
             "mode={mode:?}: release after hold fire must NOT double-fire"
         );
@@ -1509,12 +1512,12 @@ fn disabling_button_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
 
 #[test]
 fn blur_mid_hold_cancels_pointer_and_key_holds() {
-    // 1. Pointer-hold on ExecPad cancelled by window blur (Input::Cancel).
-    let (mut phases, st, _bay, buy, _sell) = setup_ticket(&THEME_A, 280, 100, false, 400, 0.0);
+    // 1. Pointer-hold on ActionPad cancelled by window blur (Input::Cancel).
+    let (mut phases, st, _bay, plus, _minus) = setup_form(&THEME_A, 280, 100, false, 400, 0.0);
     let mut delta = FrameDelta::with_capacity(CAP);
     let t0 = Instant::now();
     let _ = step_frame(&mut phases, true, t0, &mut delta);
-    let pt = center_of(&phases, buy);
+    let pt = center_of(&phases, plus);
 
     let mut p = Pending::new();
     p.push(Input::Move {
@@ -1557,7 +1560,7 @@ fn blur_mid_hold_cancels_pointer_and_key_holds() {
     delta.reset();
     let _ = step_frame(&mut phases, false, t0 + 500 * MS, &mut delta);
     assert_eq!(
-        read_state(&mut phases, st, |s, l| *s.buy_fires.get(l)),
+        read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)),
         0,
         "blur mid-hold must prevent firing"
     );
@@ -1597,7 +1600,7 @@ fn blur_mid_hold_cancels_pointer_and_key_holds() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 7: Hold fill keeps square trailing corners, leaves BUY seam visible,
+// Test 7: Hold fill keeps square trailing corners, leaves ADD seam visible,
 //         and hold on blocked & refused pads stays within reserve
 // ---------------------------------------------------------------------------
 
@@ -1606,27 +1609,27 @@ fn disabling_pad_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
     // A pad disabled while its own pointer hold is live: Paint cancels the
     // recognizer but cannot write the bound cell, so the fill must not be drawn
     // from the stale cell, and the next event the pad gets must clear the cell.
-    let (mut phases, st, _bay, buy, _sell) = setup_ticket(&THEME_A, 280, 100, false, 1000, 0.0);
+    let (mut phases, st, _bay, plus, _minus) = setup_form(&THEME_A, 280, 100, false, 1000, 0.0);
     let mut delta = FrameDelta::with_capacity(CAP);
     let t0 = Instant::now();
     let _ = step_frame(&mut phases, true, t0, &mut delta);
-    let idle_count = segment_quads(&delta, buy).len();
+    let idle_count = segment_quads(&delta, plus).len();
     let set_enabled = |phases: &mut Phases, on: bool| {
-        let _ = phases.lease().update(st, |s, m| s.buy_enabled.set(m, on));
+        let _ = phases.lease().update(st, |s, m| s.plus_enabled.set(m, on));
     };
-    let buy_hold = |phases: &mut Phases| read_state(phases, st, |s, l| *s.holds.at(0).get(l));
+    let plus_hold = |phases: &mut Phases| read_state(phases, st, |s, l| *s.holds.at(0).get(l));
 
     set_enabled(&mut phases, false);
     delta.reset();
     let _ = step_frame(&mut phases, false, t0 + 10 * MS, &mut delta);
-    let disabled_count = segment_quads(&delta, buy).len();
+    let disabled_count = segment_quads(&delta, plus).len();
     assert!(disabled_count > 0, "the disabled pad repainted");
     set_enabled(&mut phases, true);
     delta.reset();
     let _ = step_frame(&mut phases, false, t0 + 20 * MS, &mut delta);
-    assert_eq!(segment_quads(&delta, buy).len(), idle_count);
+    assert_eq!(segment_quads(&delta, plus).len(), idle_count);
 
-    let pt = center_of(&phases, buy);
+    let pt = center_of(&phases, plus);
     let press_at = t0 + 30 * MS;
     let mut p = Pending::new();
     p.push(Input::Move {
@@ -1640,19 +1643,19 @@ fn disabling_pad_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
         stamp: Stamp::at(press_at),
     });
     phases.dispatch(&mut p, press_at);
-    assert!(buy_hold(&mut phases).is_active(), "the pad wrote its hold");
+    assert!(plus_hold(&mut phases).is_active(), "the pad wrote its hold");
 
     // Positive control: the live hold draws one fill quad.
     delta.reset();
     let _ = step_frame(&mut phases, false, press_at + 100 * MS, &mut delta);
-    assert_eq!(segment_quads(&delta, buy).len(), idle_count + 1);
+    assert_eq!(segment_quads(&delta, plus).len(), idle_count + 1);
 
     // Disabled mid-hold: no fill, and no wake to grow one.
     set_enabled(&mut phases, false);
     delta.reset();
     let _ = step_frame(&mut phases, false, press_at + 200 * MS, &mut delta);
     assert_eq!(
-        segment_quads(&delta, buy).len(),
+        segment_quads(&delta, plus).len(),
         disabled_count,
         "a disabled pad draws no hold fill"
     );
@@ -1663,7 +1666,7 @@ fn disabling_pad_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
     );
     delta.reset();
     let _ = step_frame(&mut phases, false, press_at + 1200 * MS, &mut delta);
-    let late = segment_quads(&delta, buy).len();
+    let late = segment_quads(&delta, plus).len();
     assert!(
         late == 0 || late == disabled_count,
         "past the deadline the disabled pad still draws no fill ({late} quads)"
@@ -1680,41 +1683,43 @@ fn disabling_pad_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
     });
     phases.dispatch(&mut up, release_at);
     assert_eq!(
-        buy_hold(&mut phases),
+        plus_hold(&mut phases),
         Hold::IDLE,
         "the stale hold cell is cleared"
     );
-    assert_eq!(read_state(&mut phases, st, |s, l| *s.buy_fires.get(l)), 0);
+    assert_eq!(read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)), 0);
 
     // Re-enabled: the idle look, with no leftover fill.
     set_enabled(&mut phases, true);
     delta.reset();
     let _ = step_frame(&mut phases, false, release_at + 100 * MS, &mut delta);
-    assert_eq!(segment_quads(&delta, buy).len(), idle_count);
+    assert_eq!(segment_quads(&delta, plus).len(), idle_count);
 }
 
 #[test]
 fn hold_fill_keeps_square_trailing_corners_leaves_seam_visible_and_fits_reserve() {
     // Use PROBE_FEEL_B: radius 13, seam_w 2 pt, Refused has full cap = 5 layers!
-    let (mut phases, st, _bay, buy, _sell) = setup_ticket(&THEME_B, 280, 100, false, 0, 0.0);
+    let (mut phases, st, _bay, plus, _minus) = setup_form(&THEME_B, 280, 100, false, 0, 0.0);
     let mut delta = FrameDelta::with_capacity(CAP);
     let t0 = Instant::now();
     let _ = step_frame(&mut phases, true, t0, &mut delta);
 
-    let pad_w = bounds_of(&phases, buy)[2];
-    let pad_h = bounds_of(&phases, buy)[3];
-    let seam_w = PROBE_FEEL_B.recipe(Part::ExecPad, Finish::Positive).seam_w;
+    let pad_w = bounds_of(&phases, plus)[2];
+    let pad_h = bounds_of(&phases, plus)[3];
+    let seam_w = PROBE_FEEL_B
+        .recipe(Part::ActionPad, Finish::Positive)
+        .seam_w;
     assert_eq!(seam_w, 2.0);
 
-    // Focus BUY so SegmentRing is ALSO drawn (worst-case quad count: 5 + 1 ring + 1 hold = 7).
+    // Focus ADD so SegmentRing is ALSO drawn (worst-case quad count: 5 + 1 ring + 1 hold = 7).
     send_key(&mut phases, NamedKey::Tab, true, false, t0);
     send_key(&mut phases, NamedKey::Tab, false, false, t0 + 2 * MS);
-    assert_eq!(phases.focused(), Some(buy));
+    assert_eq!(phases.focused(), Some(plus));
 
-    // (a) Hold at full width on a BLOCKED BUY pad.
+    // (a) Hold at full width on a BLOCKED ADD pad.
     let start = FrameInstant::from_input(t0);
     let _ = phases.lease().update(st, |s, m| {
-        s.buy_blocked.set(m, true);
+        s.plus_blocked.set(m, true);
         s.holds.set(m, 0, Hold::active(start, 400));
     });
     delta.reset();
@@ -1726,30 +1731,30 @@ fn hold_fill_keeps_square_trailing_corners_leaves_seam_visible_and_fits_reserve(
     );
     assert_eq!(phases.paint_stats().chunk_moves, 0);
 
-    let quads_blocked = segment_quads(&delta, buy);
+    let quads_blocked = segment_quads(&delta, plus);
     // Seam quad at [pad_w - seam_w, 0, pad_w, pad_h] must exist and be uncovered by fill!
     assert!(
         quads_blocked
             .iter()
             .any(|q| q.rect == [pad_w - seam_w, 0.0, pad_w, pad_h] && q.radii_f32() == [0.0; 4]),
-        "BUY trailing seam must be drawn at [pad_w - seam_w, 0, pad_w, pad_h]"
+        "ADD trailing seam must be drawn at [pad_w - seam_w, 0, pad_w, pad_h]"
     );
     let fill_quad = quads_blocked.last().expect("hold fill quad");
     assert_eq!(
         fill_quad.rect,
         [0.0, 0.0, pad_w - seam_w, pad_h],
-        "BUY full-width hold fill must end before seam (leaving BUY's seam visible)"
+        "ADD full-width hold fill must end before seam (leaving ADD's seam visible)"
     );
     assert_eq!(
         fill_quad.radii_f32(),
         [13.0, 0.0, 0.0, 13.0],
-        "BUY full-width hold fill must keep square trailing corners"
+        "ADD full-width hold fill must keep square trailing corners"
     );
 
-    // (b) Hold at full width on a REFUSED BUY pad (5 refused layers + 1 SegmentRing + 1 hold = 7).
+    // (b) Hold at full width on a REFUSED ADD pad (5 refused layers + 1 SegmentRing + 1 hold = 7).
     let _ = phases.lease().update(st, |s, m| {
         refuse(
-            &mut s.buy_refused,
+            &mut s.plus_refused,
             m,
             FrameInstant::from_input(t0 + 400 * MS),
         );
@@ -1762,7 +1767,7 @@ fn hold_fill_keeps_square_trailing_corners_leaves_seam_visible_and_fits_reserve(
         "hold on focused refused pad (cap 5 + ring 1 + fill 1 = 7) must stay inside reserve"
     );
     assert_eq!(phases.paint_stats().chunk_moves, 0);
-    let quads_refused = segment_quads(&delta, buy);
+    let quads_refused = segment_quads(&delta, plus);
     assert_eq!(quads_refused.len(), 7);
     assert_eq!(
         quads_refused.last().expect("fill").rect,
@@ -1787,19 +1792,19 @@ fn refusal_shows_and_clears_and_blocked_negative_pad_refusal_changes_records() {
         ("PROBE_FEEL_B", &THEME_B),
         ("RAW_PROBE", &kui_widgets::probe::THEME),
     ] {
-        let (mut phases, st, _bay, _buy, sell) = setup_ticket(theme, 280, 100, false, 0, 0.0);
+        let (mut phases, st, _bay, _plus, minus) = setup_form(theme, 280, 100, false, 0, 0.0);
         phases.lease().set_motion_mode(MotionMode::Off);
         let mut delta = FrameDelta::with_capacity(CAP);
         let t0 = Instant::now();
         let _ = step_frame(&mut phases, true, t0, &mut delta);
 
-        // Block SELL (Finish::Negative).
+        // Block DROP (Finish::Negative).
         let _ = phases
             .lease()
-            .update(st, |s, m| s.sell_blocked.set(m, true));
+            .update(st, |s, m| s.minus_blocked.set(m, true));
         delta.reset();
         let _ = step_frame(&mut phases, true, t0 + 16 * MS, &mut delta);
-        let blocked_quads = segment_quads(&delta, sell);
+        let blocked_quads = segment_quads(&delta, minus);
         assert!(
             !blocked_quads.is_empty(),
             "{name}: blocked pad has non-empty stored quads"
@@ -1807,10 +1812,10 @@ fn refusal_shows_and_clears_and_blocked_negative_pad_refusal_changes_records() {
 
         // Press blocked negative pad at t1 -> handler receives `at` and calls `refuse`.
         let t1 = t0 + 32 * MS;
-        let pt_sell = center_of(&phases, sell);
-        send_click(&mut phases, pt_sell, t1);
+        let pt_minus = center_of(&phases, minus);
+        send_click(&mut phases, pt_minus, t1);
         assert_eq!(
-            read_state(&mut phases, st, |s, l| *s.sell_fires.get(l)),
+            read_state(&mut phases, st, |s, l| *s.minus_fires.get(l)),
             1,
             "{name}: blocked negative pad press must reach handler"
         );
@@ -1822,7 +1827,7 @@ fn refusal_shows_and_clears_and_blocked_negative_pad_refusal_changes_records() {
         assert_eq!(v_on.lane(MEASURE), 0, "{name}");
         assert_eq!(v_on.lane(PLACE), 0, "{name}");
         assert_eq!(v_on.lane(PAINT), 1, "{name}: 1 Paint on");
-        let refused_quads = segment_quads(&delta, sell);
+        let refused_quads = segment_quads(&delta, minus);
         assert_ne!(
             refused_quads, blocked_quads,
             "{name}: refused look on blocked negative pad MUST change records under MotionMode::Off"
@@ -1842,7 +1847,7 @@ fn refusal_shows_and_clears_and_blocked_negative_pad_refusal_changes_records() {
         assert_eq!(v_off.lane(PLACE), 0, "{name}");
         assert_eq!(v_off.lane(PAINT), 1, "{name}: 1 Paint off");
         assert_eq!(
-            segment_quads(&delta, sell),
+            segment_quads(&delta, minus),
             blocked_quads,
             "{name}: records return to Blocked once flash expires"
         );
@@ -1858,51 +1863,51 @@ fn refusal_shows_and_clears_and_blocked_negative_pad_refusal_changes_records() {
 #[test]
 fn narrow_tier_flip_remasks_both_pads_and_incremental_equals_fresh() {
     let run_fresh = |w: u32, h: u32| -> (SceneSnapshot, [f32; 4], [f32; 4]) {
-        let (mut phases, _st, _bay, buy, sell) = setup_ticket(&THEME_A, w, h, false, 0, 180.0);
+        let (mut phases, _st, _bay, plus, minus) = setup_form(&THEME_A, w, h, false, 0, 180.0);
         let mut delta = FrameDelta::with_capacity(CAP);
         phases.frame_sampled(true, Instant::now(), &mut delta);
         (
             snapshot_scene(&phases),
-            bounds_of(&phases, buy),
-            bounds_of(&phases, sell),
+            bounds_of(&phases, plus),
+            bounds_of(&phases, minus),
         )
     };
 
-    let (fresh_row, fresh_row_buy, fresh_row_sell) = run_fresh(320, 100);
-    let (fresh_col, fresh_col_buy, fresh_col_sell) = run_fresh(140, 140);
+    let (fresh_row, fresh_row_plus, fresh_row_minus) = run_fresh(320, 100);
+    let (fresh_col, fresh_col_plus, fresh_col_minus) = run_fresh(140, 140);
 
     // Wide Row: equal widths, side by side.
-    assert!((fresh_row_buy[2] - fresh_row_sell[2]).abs() <= 1.0);
-    assert_eq!(fresh_row_buy[1], fresh_row_sell[1]);
-    assert!(fresh_row_sell[0] > fresh_row_buy[0]);
+    assert!((fresh_row_plus[2] - fresh_row_minus[2]).abs() <= 1.0);
+    assert_eq!(fresh_row_plus[1], fresh_row_minus[1]);
+    assert!(fresh_row_minus[0] > fresh_row_plus[0]);
 
     // Narrow Column: stacked vertically, equal widths spanning bay.
-    assert_eq!(fresh_col_buy[0], fresh_col_sell[0]);
-    assert!(fresh_col_sell[1] > fresh_col_buy[1]);
-    assert_eq!(fresh_col_buy[2], fresh_col_sell[2]);
+    assert_eq!(fresh_col_plus[0], fresh_col_minus[0]);
+    assert!(fresh_col_minus[1] > fresh_col_plus[1]);
+    assert_eq!(fresh_col_plus[2], fresh_col_minus[2]);
 
     // Now drive incrementally: Row (320x100) -> Column (140x140) -> Row (320x100).
-    let (mut phases, _st, _bay, buy, sell) = setup_ticket(&THEME_A, 320, 100, false, 0, 180.0);
+    let (mut phases, _st, _bay, plus, minus) = setup_form(&THEME_A, 320, 100, false, 0, 180.0);
     let mut delta = FrameDelta::with_capacity(CAP);
     let t0 = Instant::now();
     let _ = step_frame(&mut phases, true, t0, &mut delta);
 
-    // Verify Row masking: BUY has [10, 0, 0, 10] + right seam; SELL has [0, 10, 10, 0], no seam.
-    let buy_row_q = segment_quads(&delta, buy);
-    let sell_row_q = segment_quads(&delta, sell);
-    assert_eq!(buy_row_q[0].radii_f32(), [10.0, 0.0, 0.0, 10.0]);
-    assert_eq!(buy_row_q.len(), 2, "BUY Row has face + right seam");
+    // Verify Row masking: ADD has [10, 0, 0, 10] + right seam; DROP has [0, 10, 10, 0], no seam.
+    let plus_row_q = segment_quads(&delta, plus);
+    let minus_row_q = segment_quads(&delta, minus);
+    assert_eq!(plus_row_q[0].radii_f32(), [10.0, 0.0, 0.0, 10.0]);
+    assert_eq!(plus_row_q.len(), 2, "ADD Row has face + right seam");
     assert_eq!(
-        buy_row_q[1].rect,
+        plus_row_q[1].rect,
         [
-            fresh_row_buy[2] - 1.0,
+            fresh_row_plus[2] - 1.0,
             0.0,
-            fresh_row_buy[2],
-            fresh_row_buy[3]
+            fresh_row_plus[2],
+            fresh_row_plus[3]
         ]
     );
-    assert_eq!(sell_row_q[0].radii_f32(), [0.0, 10.0, 10.0, 0.0]);
-    assert_eq!(sell_row_q.len(), 1, "SELL Row has face only (no seam)");
+    assert_eq!(minus_row_q[0].radii_f32(), [0.0, 10.0, 10.0, 0.0]);
+    assert_eq!(minus_row_q.len(), 1, "DROP Row has face only (no seam)");
 
     // Flip to narrow Column (140x140).
     phases.set_viewport(140, 140, 1.0);
@@ -1916,29 +1921,29 @@ fn narrow_tier_flip_remasks_both_pads_and_incremental_equals_fresh() {
         "recheck_paint_at must pass cleanly after Row -> Column"
     );
 
-    let buy_col_q = segment_quads(&delta, buy);
-    let sell_col_q = segment_quads(&delta, sell);
+    let plus_col_q = segment_quads(&delta, plus);
+    let minus_col_q = segment_quads(&delta, minus);
     assert_eq!(
-        buy_col_q[0].radii_f32(),
+        plus_col_q[0].radii_f32(),
         [10.0, 10.0, 0.0, 0.0],
-        "BUY Column keeps top corners only"
+        "ADD Column keeps top corners only"
     );
     assert_eq!(
-        buy_col_q[1].rect,
+        plus_col_q[1].rect,
         [
             0.0,
-            fresh_col_buy[3] - 1.0,
-            fresh_col_buy[2],
-            fresh_col_buy[3]
+            fresh_col_plus[3] - 1.0,
+            fresh_col_plus[2],
+            fresh_col_plus[3]
         ],
-        "BUY Column draws bottom seam"
+        "ADD Column draws bottom seam"
     );
     assert_eq!(
-        sell_col_q[0].radii_f32(),
+        minus_col_q[0].radii_f32(),
         [0.0, 0.0, 10.0, 10.0],
-        "SELL Column keeps bottom corners only"
+        "DROP Column keeps bottom corners only"
     );
-    assert_eq!(sell_col_q.len(), 1, "SELL Column omits seam");
+    assert_eq!(minus_col_q.len(), 1, "DROP Column omits seam");
 
     // Full replay parity against fresh Column tree!
     assert_eq!(

@@ -2,15 +2,15 @@
 //! `State::Refused` as a Paint fact (`RD §1.6–§1.7`, `MT-D6 §2, §4, §7`).
 //!
 //! - Reserves a head line plus `N` uniform fixed-height rows at mount so a
-//!   ticket review or inline confirm panel never jumps height regardless of
+//!   review or inline confirm panel never jumps height regardless of
 //!   row content (`0` Build, `0` Measure, `0` Place on live value, tone,
 //!   blocker, finish, or refusal updates).
 //! - A blocker (`.blocker_of(...)`) takes row 1 (slot `0`) in `Paint` when
 //!   non-empty, suppressing row 1's normal values without resizing the readout.
 //! - Rows support single text, caption + figure pairs, dual values (caption +
 //!   figure + change), or caption + right-aligned [`Chip`] outcome badges.
-//! - `.refused(src, flash)` reuses [`crate::exec::refuse`] and
-//!   [`crate::exec::Timed`]: `Paint` draws `Part::Readout` in
+//! - `.refused(src, flash)` reuses [`crate::refuse`] and
+//!   [`crate::Timed`]: `Paint` draws `Part::Readout` in
 //!   [`State::Refused`] (in its own finish) while
 //!   `sample_time < refused_at + flash` and schedules
 //!   `repaint_at(refused_at + flash)` (`1` Paint on, `1` Paint off; works
@@ -29,7 +29,6 @@ use kui_core::phase::{Body, BuildCx, MeasureCx, Memo, PaintCx, PlaceCx, Rd, lane
 use kui_text::StyleId;
 
 use crate::chip::{Chip, ChipSource, ToneSource};
-use crate::exec::{InstantSource, RefusedSource, Timed};
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::kinds;
 use crate::label::{
@@ -37,6 +36,7 @@ use crate::label::{
 };
 use crate::look::WidgetProps;
 use crate::non_negative;
+use crate::pad::{InstantSource, RefusedSource, Timed};
 use crate::segmented::zeros_num;
 use crate::text::Text;
 use crate::theme::{Token, Tone};
@@ -560,7 +560,7 @@ impl<Cap: RowTextSpec, CapT: ToneSource, Src: ChipSource> RowMount
 
 /// A fixed-height readout well widget drawn through [`Part::Readout`].
 ///
-/// Reserves a head line plus `fixed_rows` uniform rows at mount so a ticket
+/// Reserves a head line plus `fixed_rows` uniform rows at mount so a
 /// review or inline confirm panel never jumps height across content updates,
 /// blocker activation on row 1, finish changes, or refusal flashes.
 ///
@@ -572,7 +572,7 @@ impl<Cap: RowTextSpec, CapT: ToneSource, Src: ChipSource> RowMount
 /// let head = styles.declare(&TextStyle::default().font_size(14.0));
 /// let body = styles.declare(&TextStyle::default().font_size(12.0));
 /// let r = Readout::new(3, body)
-///     .head("ORDER REVIEW", head)
+///     .head("REVIEW", head)
 ///     .positive()
 ///     .row(ReadoutRow::empty());
 /// assert_eq!(r.fixed_rows, 3);
@@ -666,20 +666,20 @@ impl<Fin, Ref, Head, Blk, BlkT, Rows> Readout<Fin, Ref, Head, Blk, BlkT, Rows> {
         self.finish(Finish::Neutral)
     }
 
-    /// Use the positive / buy side edge (`Finish::Positive`).
+    /// Use the positive edge (`Finish::Positive`).
     #[must_use]
     pub fn positive(self) -> Readout<Finish, Ref, Head, Blk, BlkT, Rows> {
         self.finish(Finish::Positive)
     }
 
-    /// Use the negative / sell side edge (`Finish::Negative`).
+    /// Use the negative edge (`Finish::Negative`).
     #[must_use]
     pub fn negative(self) -> Readout<Finish, Ref, Head, Blk, BlkT, Rows> {
         self.finish(Finish::Negative)
     }
 
-    /// Bind a refusal timestamp source (shared with [`crate::ExecPad::refused`]
-    /// and [`crate::exec::refuse`]) and app-configured `flash` duration.
+    /// Bind a refusal timestamp source (shared with [`crate::ActionPad::refused`]
+    /// and [`crate::refuse`]) and app-configured `flash` duration.
     ///
     /// While `sample_time < refused_at + flash`, `Paint` draws `Part::Readout`
     /// in [`State::Refused`] (in its own finish) and schedules

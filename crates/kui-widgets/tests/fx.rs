@@ -279,7 +279,7 @@ static KEY_FX_B: EffectSet = EffectSet::NONE
     .on(Cue::Activate, &RING_RIPPLE)
     .on(Cue::App1, &ALT_BURST);
 
-static BUY_FX: EffectSet = EffectSet::NONE
+static CONFIRM_FX: EffectSet = EffectSet::NONE
     .on(Cue::Activate, &FILL_BURST)
     .on(Cue::App0, &FILL_BURST);
 
@@ -306,7 +306,7 @@ const _: () = assert!(COMBO_PRESS.fits());
 const _: () = assert!(FILL_BURST.fits());
 const _: () = assert!(KEY_FX_A.fits());
 const _: () = assert!(KEY_FX_A.fits_part(Part::Key));
-const _: () = assert!(BUY_FX.fits_part(Part::Key));
+const _: () = assert!(CONFIRM_FX.fits_part(Part::Key));
 const _: () = assert!(EffectSet::NONE.fits());
 const _: () = assert!(FEEL_FX_A.fits());
 const _: () = assert!(FEEL_FX_B.fits());
@@ -920,7 +920,7 @@ fn auto_repeat_restarts_slot_in_place_without_stacking() {
     struct RepeatBtn;
     impl Component for RepeatBtn {
         fn view(&self, ui: &mut Ui<'_>) {
-            ui.add(Button::new(()).fx(&BUY_FX));
+            ui.add(Button::new(()).fx(&CONFIRM_FX));
         }
     }
 
@@ -990,12 +990,12 @@ impl Component for MuteAndSealedScreen {
         ui.column().gap(8.0).show(|ui| {
             // 0: Mute::EFFECTS on normal themed button -> suppressed.
             ui.look(base_look.mute(Mute::EFFECTS), |ui| {
-                ui.add(Button::new(()).fx(&BUY_FX));
+                ui.add(Button::new(()).fx(&CONFIRM_FX));
             });
             // 1: Mute::MOTION -> Still for the subtree: effects skipped too
             //    (design §4.3, WFX2 review S4).
             ui.look(base_look.mute(Mute::MOTION), |ui| {
-                ui.add(Button::new(()).fx(&BUY_FX));
+                ui.add(Button::new(()).fx(&CONFIRM_FX));
             });
             // 2: Look::sealed(&FEEL_SEALED_FX) -> plays unless MotionMode::Off or Mute::EFFECTS.
             ui.look(Look::sealed(&FEEL_SEALED_FX), |ui| {
@@ -1036,7 +1036,7 @@ fn mute_effects_and_motion_mode_off_suppress_including_sealed() {
     click(&mut phases, btns[3], t0 + Duration::from_millis(10));
     assert_eq!(phases.band_stats().live_emitters, 0);
 
-    // 1: Mute::MOTION -> BUY_FX is skipped (0 emitters).
+    // 1: Mute::MOTION -> CONFIRM_FX is skipped (0 emitters).
     click(&mut phases, btns[1], t0 + Duration::from_millis(20));
     assert_eq!(phases.band_stats().live_emitters, 0);
 
@@ -1172,13 +1172,12 @@ struct CueOnScreen {
 impl Component for CueOnScreen {
     fn view(&self, ui: &mut Ui<'_>) {
         ui.column().gap(8.0).show(|ui| {
-            // 0: Pinned .fx(&BUY_FX) + cue_on(App0).
-            ui.add(
-                Button::new(())
-                    .primary()
-                    .fx(&BUY_FX)
-                    .cue_on(self.st, |s| &s.fills, Cue::App0),
-            );
+            // 0: Pinned .fx(&CONFIRM_FX) + cue_on(App0).
+            ui.add(Button::new(()).primary().fx(&CONFIRM_FX).cue_on(
+                self.st,
+                |s| &s.fills,
+                Cue::App0,
+            ));
             // 1: Theme-supplied Cue::App1 (no .fx override) + cue_on(App1).
             ui.add(Button::new(()).cue_on(self.st, |s| &s.fills, Cue::App1));
         });
@@ -1274,7 +1273,7 @@ fn button_cue_on_fires_in_props_only_with_zero_build_and_paint() {
     assert_eq!(lane_counts(&phases, v_bump), [0, 0, 0, 0, 2]);
     let recs = band_records_in(&delta, seg_id).unwrap();
     assert_eq!(recs.len(), 2);
-    // Button 0 still plays pinned BUY_FX (32-count), Button 1 now plays FEEL_FX_B's Cue::App1 (ALT_BURST, 10-count)!
+    // Button 0 still plays pinned CONFIRM_FX (32-count), Button 1 now plays FEEL_FX_B's Cue::App1 (ALT_BURST, 10-count)!
     assert!(recs.iter().any(|r| r.count() == 32 && r.life_ms() == 600));
     assert!(recs.iter().any(|r| r.count() == 10 && r.life_ms() == 250));
     assert!(recs.iter().all(|r| r.start_time_ns() == ns0 + 920_000_000));
@@ -1288,7 +1287,7 @@ fn single_cue_on_button_visits_exact_0_0_0_0_1() {
         fn view(&self, ui: &mut Ui<'_>) {
             ui.add(
                 Button::new(())
-                    .fx(&BUY_FX)
+                    .fx(&CONFIRM_FX)
                     .cue_on(self.0, |s| &s.fills, Cue::App0),
             );
         }

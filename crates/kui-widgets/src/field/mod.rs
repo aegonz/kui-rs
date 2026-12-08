@@ -797,7 +797,7 @@ impl<S: CoreState> FieldSource for LensAtMut<S, FieldState> {
 /// let field_st = phases.lease().insert_state(FieldState::new);
 ///
 /// let field = TextField::new(field_st, style)
-///     .placeholder("Ticker")
+///     .placeholder("Name")
 ///     .width(180.0);
 /// assert!(field.enabled);
 /// assert_eq!(field.width, Some(180.0));
@@ -852,7 +852,7 @@ impl TextField<StateId<FieldState>, (), ()> {
 
     /// A single-line text field bound to a [`FieldState`] field inside an
     /// enclosing `state!` struct `S`, through the field's [`Lens`]
-    /// (`Form::symbol(st)`, which `state!` makes), or to one element of an
+    /// (`Form::name(st)`, which `state!` makes), or to one element of an
     /// array of them through its [`LensAtMut`].
     #[must_use]
     pub const fn of<Src: FieldSource>(field: Src, style: StyleId) -> TextField<Src, (), ()> {

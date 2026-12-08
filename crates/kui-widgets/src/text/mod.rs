@@ -35,15 +35,15 @@ use kui_core::cells::ByPtr;
 /// use kui_core::cells::ByPtr;
 /// use kui_widgets::Text;
 ///
-/// let title: Text = "Order Book".into();
-/// assert_eq!(title.as_str(), "Order Book");
-/// assert_eq!(title, Text::from("Order Book"));
+/// let title: Text = "Activity Log".into();
+/// assert_eq!(title.as_str(), "Activity Log");
+/// assert_eq!(title, Text::from("Activity Log"));
 ///
-/// let shared = ByPtr::new(Arc::<str>::from("AAPL"));
+/// let shared = ByPtr::new(Arc::<str>::from("draft"));
 /// let a = Text::from(shared.share());
 /// let b = a.share();
 /// assert_eq!(a, b);
-/// assert_ne!(a, Text::from("AAPL"));
+/// assert_ne!(a, Text::from("draft"));
 /// ```
 #[derive(Debug)]
 pub enum Text {

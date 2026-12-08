@@ -367,9 +367,9 @@ static PRESS_INK_FEEL: Feel = FADE_FEEL
     .part(Part::Key, &PRESS_INK_KEY);
 const _: () = assert!(PRESS_INK_FEEL.fits());
 
-/// A tinted key as Soft Rubber draws Buy and Sell (F-579): hover and press
-/// change the ink, hover and press-in are instant, the release eases the
-/// scale back and the ink.
+/// A tinted key as Soft Rubber draws its positive and negative keys
+/// (F-579): hover and press change the ink, hover and press-in are
+/// instant, the release eases the scale back and the ink.
 static TINT_KEY: Recipe = Recipe {
     states: {
         let mut states = PRESS_INK_KEY.states;
@@ -1690,9 +1690,10 @@ fn split_row1(delta: &FrameDelta, node: NodeId, row1: u32) -> (Vec<GlyphRec>, Ve
 }
 
 /// F-579 (owner, 2026-12-01): a tinted key's ink takes the motion of its
-/// cause, as Soft Rubber's Buy and Sell keys need. A hover or a release eases
-/// it as a cross-fade (the label it leaves stays under the fading-in one, so
-/// the label never thins); a press-in flips it in its own frame.
+/// cause, as Soft Rubber's positive and negative keys need. A hover or a
+/// release eases it as a cross-fade (the label it leaves stays under the
+/// fading-in one, so the label never thins); a press-in flips it in its
+/// own frame.
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -1973,7 +1974,7 @@ fn a_hover_that_reverses_mid_ease_turns_the_cross_fade_back_without_a_jump() {
 #[test]
 fn a_long_tinted_label_cross_fades_within_its_reserve() {
     let t0 = Instant::now();
-    let (mut phases, mut mirror, _st, btn) = mount_ink_screen(t0, &TINT5_FEEL, "Sell");
+    let (mut phases, mut mirror, _st, btn) = mount_ink_screen(t0, &TINT5_FEEL, "Drop");
     let mut delta = FrameDelta::with_capacity(DELTA);
     let mut pending = Pending::new();
     let btn_row1 = row1_index(&phases, btn);
@@ -2146,7 +2147,7 @@ fn a_hover_sweep_ink_never_arms_an_ink_fade() {
 #[test]
 fn a_rebind_mid_ease_draws_the_live_ink_at_once() {
     let t0 = Instant::now();
-    let (mut phases, mut mirror, st, btn) = mount_ink_screen(t0, &TINT5_FEEL, "Sell");
+    let (mut phases, mut mirror, st, btn) = mount_ink_screen(t0, &TINT5_FEEL, "Drop");
     let mut delta = FrameDelta::with_capacity(DELTA);
     let mut pending = Pending::new();
     let btn_row1 = row1_index(&phases, btn);
@@ -2275,7 +2276,7 @@ fn a_third_ink_early_in_a_cross_fade_starts_from_the_ink_that_shows_most() {
 fn a_change_after_a_rebind_mid_ease_starts_from_the_live_ink() {
     for feel in [&REBIND_SAME_IDLE_FEEL, &REBIND_NEW_IDLE_FEEL] {
         let t0 = Instant::now();
-        let (mut phases, mut mirror, st, btn) = mount_ink_screen(t0, feel, "Sell");
+        let (mut phases, mut mirror, st, btn) = mount_ink_screen(t0, feel, "Drop");
         let mut delta = FrameDelta::with_capacity(DELTA);
         let mut pending = Pending::new();
         let btn_row1 = row1_index(&phases, btn);

@@ -808,7 +808,7 @@ fn lay_duplicate_explicit_key_stops_debug_build() {
 fn field_state_read_ui_tracks_field_edits_in_build() {
     kui_core::state! {
         struct FieldReadState {
-            symbol: kui_widgets::FieldState,
+            name: kui_widgets::FieldState,
         }
     }
     #[derive(PartialEq)]
@@ -820,7 +820,7 @@ fn field_state_read_ui_tracks_field_edits_in_build() {
     impl Component for FieldReader {
         fn view(&self, ui: &mut Ui<'_>) {
             self.builds.fetch_add(1, Ordering::Relaxed);
-            let value = ui.state(self.st).symbol.read_ui(ui);
+            let value = ui.state(self.st).name.read_ui(ui);
             self.last_len
                 .store(value.text().len() as u64, Ordering::Relaxed);
             ui.add(BoxLeaf(value.text().len() as u64));
@@ -829,7 +829,7 @@ fn field_state_read_ui_tracks_field_edits_in_build() {
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     let st = unrooted.lease().insert_state(|cx| FieldReadState {
-        symbol: kui_widgets::FieldState::new(cx),
+        name: kui_widgets::FieldState::new(cx),
     });
     let builds = Arc::new(AtomicU64::new(0));
     let last_len = Arc::new(AtomicU64::new(u64::MAX));
@@ -850,9 +850,9 @@ fn field_state_read_ui_tracks_field_edits_in_build() {
     delta.reset();
     assert_eq!(builds.load(Ordering::Relaxed), 1);
 
-    // Editing `symbol` invalidates the tracked `read_ui` Build dependency.
+    // Editing `name` invalidates the tracked `read_ui` Build dependency.
     phases.lease().update(st, |s, marks| {
-        let _ = s.symbol.set_text(marks, "NVDA");
+        let _ = s.name.set_text(marks, "RATE");
     });
     phases.frame(false, &mut delta);
     delta.reset();

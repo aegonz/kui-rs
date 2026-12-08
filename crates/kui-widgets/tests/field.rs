@@ -677,10 +677,10 @@ impl Component for FormScreen {
         ui.padding(EdgeInsets::all(16.0)).show(|ui| {
             ui.column().gap(12.0).show(|ui| {
                 ui.row().cross(Cross::Baseline).gap(8.0).show(|ui| {
-                    ui.add(Label::text("Symbol", self.style));
+                    ui.add(Label::text("Name", self.style));
                     ui.add(
                         TextField::of(FormState::primary(st), self.style)
-                            .placeholder("Enter ticker")
+                            .placeholder("Enter a name")
                             .width(field_w)
                             .enabled(enabled_a)
                             .max_bytes(max_a)
@@ -1382,14 +1382,14 @@ fn primary_marked(phases: &mut Phases, st: StateId<FormState>) -> bool {
 fn a_cut_then_a_paste_read_before_it_puts_the_cut_back() {
     let (mut phases, st, mut pending, mut delta) = bounded_form(DEFAULT_FIELD_MAX_BYTES);
     let (p, d) = (&mut pending, &mut delta);
-    set_primary(&mut phases, st, "Order-0123");
+    set_primary(&mut phases, st, "Entry-0123");
     let before = changes_a(&mut phases, st);
     let stale = paste_with(p, "stale", phases.clipboard_writes(), false);
     let (all, cut) = (command(Command::SelectAll), command(Command::Cut));
     send_inputs(&mut phases, p, d, &[all, cut, stale]);
-    assert_eq!(primary_text(&mut phases, st), "Order-0123", "put back");
+    assert_eq!(primary_text(&mut phases, st), "Entry-0123", "put back");
     assert_eq!(changes_a(&mut phases, st) - before, 2, "the cut, the paste");
-    assert_eq!(phases.take_clipboard(), Some((1, Arc::from("Order-0123"))));
+    assert_eq!(phases.take_clipboard(), Some((1, Arc::from("Entry-0123"))));
     let other = paste(&phases, p, "other");
     send_inputs(&mut phases, p, d, &[all, other]);
     assert_eq!(
@@ -2310,7 +2310,7 @@ fn build_scale_field(scale: f32) -> (Phases, NodeId, OracleMirror, FrameDelta) {
         let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
         let st =
-            lease.insert_state(|cx| FieldState::with_text(cx, "Order-1234567890-café-long-symbol"));
+            lease.insert_state(|cx| FieldState::with_text(cx, "Entry-1234567890-café-long-string"));
         (themes, st)
     };
     let mut phases = unrooted.root(themes.root(PixelFieldScreen {
@@ -2711,7 +2711,7 @@ fn incremental_equals_fresh_across_typing_selection_scroll_focus_disable_clear_a
         &mut inc,
         &mut pending,
         &mut delta,
-        "Order-café-0123456789-ABCDEFGHIJKLMN",
+        "Entry-café-0123456789-ABCDEFGHIJKLMN",
     );
     mirror.apply(&delta);
     verify("typed scrolled", &mut inc, &mut mirror, &mut snap);
@@ -3014,7 +3014,7 @@ fn degenerate_zero_inner_box_emits_no_inner_records_and_recovers_to_fresh() {
         &mut inc,
         &mut pending,
         &mut delta,
-        "Order-0123456789-ABCDEFGHIJKLMNOPQRSTUV",
+        "Entry-0123456789-ABCDEFGHIJKLMNOPQRSTUV",
     );
     let scrolled_before = {
         let lease = inc.lease();
@@ -3311,7 +3311,7 @@ fn degenerate_zero_inner_height_emits_no_inner_records_and_recovers_to_fresh() {
         &mut inc,
         &mut pending,
         &mut delta,
-        "Order-0123456789-ABCDEFGHIJKLMNOPQRSTUV",
+        "Entry-0123456789-ABCDEFGHIJKLMNOPQRSTUV",
     );
     let scrolled_before = {
         let lease = inc.lease();

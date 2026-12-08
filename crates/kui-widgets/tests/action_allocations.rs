@@ -1,4 +1,4 @@
-//! Zero-allocation steady-frame proofs for `MT-21` ([`ExecBay`], [`ExecPad`],
+//! Zero-allocation steady-frame proofs for `MT-21` ([`ActionBay`], [`ActionPad`],
 //! [`Hold`], [`Holds`], [`Button::staged`]/[`Button::blocked`], and
 //! [`Toggle::blocked`]), counted by `kui-counters`' global allocator on this
 //! thread.
@@ -20,8 +20,8 @@ use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::{
-    Button, Component, ExecBay, ExecBayState, ExecPad, Hold, Holds, InlineText, Theme, Toggle, Ui,
-    refuse,
+    ActionBay, ActionBayState, ActionPad, Button, Component, Hold, Holds, InlineText, Theme,
+    Toggle, Ui, refuse,
 };
 
 #[global_allocator]
@@ -63,11 +63,11 @@ fn inline12(s: &str) -> InlineText<12> {
 }
 
 kui_core::state! {
-    struct AllocTicket {
-        bay: ExecBayState,
+    struct AllocForm {
+        bay: ActionBayState,
         holds: Holds,
-        buy_price: Local<InlineText<12>>,
-        sell_price: Local<InlineText<12>>,
+        plus_value: Local<InlineText<12>>,
+        minus_value: Local<InlineText<12>>,
         staged: Local<bool>,
         blocked: Local<bool>,
         refused: Local<Option<FrameInstant>>,
@@ -75,66 +75,66 @@ kui_core::state! {
     }
 }
 
-fn on_fire(cx: &mut ActionCx<'_>, st: StateId<AllocTicket>, (): (), _at: FrameInstant) {
+fn on_fire(cx: &mut ActionCx<'_>, st: StateId<AllocForm>, (): (), _at: FrameInstant) {
     cx.update(st, |t, m| t.fires.edit(m, |n| *n += 1));
 }
 
-fn on_btn(t: &mut AllocTicket, m: &mut kui_core::phase::Marks) {
+fn on_btn(t: &mut AllocForm, m: &mut kui_core::phase::Marks) {
     t.fires.edit(m, |n| *n += 1);
 }
 
 #[inline(never)]
-fn hold_at(t: &AllocTicket, slot: u32) -> &Local<Hold> {
+fn hold_at(t: &AllocForm, slot: u32) -> &Local<Hold> {
     t.holds.at(slot)
 }
 
 #[derive(PartialEq)]
 struct AllocView {
-    st: StateId<AllocTicket>,
+    st: StateId<AllocForm>,
     l1: StyleId,
     l2: StyleId,
 }
 
 impl Component for AllocView {
     fn view(&self, ui: &mut Ui<'_>) {
-        let buy_hold = kui_core::phase::LensAt::new(self.st, hold_at, 0);
-        let buy = ExecPad::positive()
-            .line1("BUY", self.l1)
+        let plus_hold = kui_core::phase::LensAt::new(self.st, hold_at, 0);
+        let plus = ActionPad::positive()
+            .line1("ADD", self.l1)
             .short("B")
-            .line2_of(AllocTicket::buy_price(self.st), self.l2)
+            .line2_of(AllocForm::plus_value(self.st), self.l2)
             .fixed_chars(8)
-            .staged(AllocTicket::staged(self.st))
-            .hold(buy_hold)
+            .staged(AllocForm::staged(self.st))
+            .hold(plus_hold)
             .on_press(Action::new(self.st, (), on_fire));
-        let sell_pad = ExecPad::negative()
-            .line1("SELL", self.l1)
+        let minus_pad = ActionPad::negative()
+            .line1("DROP", self.l1)
             .short("S")
-            .line2_of(AllocTicket::sell_price(self.st), self.l2)
+            .line2_of(AllocForm::minus_value(self.st), self.l2)
             .fixed_chars(8)
-            .blocked(AllocTicket::blocked(self.st))
-            .refused(AllocTicket::refused(self.st), FLASH)
+            .blocked(AllocForm::blocked(self.st))
+            .refused(AllocForm::refused(self.st), FLASH)
             .on_press(Action::new(self.st, (), on_fire));
         ui.column().gap(8.0).show(|ui| {
             ui.add(
-                ExecBay::new(AllocTicket::bay(self.st))
-                    .pad(buy)
-                    .pad(sell_pad),
+                ActionBay::new(AllocForm::bay(self.st))
+                    .pad(plus)
+                    .pad(minus_pad),
             );
             ui.add(
                 Button::labeled("SEND", self.l1, Action::on(self.st, on_btn))
-                    .staged(AllocTicket::staged(self.st))
-                    .blocked(AllocTicket::blocked(self.st)),
+                    .staged(AllocForm::staged(self.st))
+                    .blocked(AllocForm::blocked(self.st)),
             );
             ui.add(
                 Toggle::labeled(false, "LATCH", self.l1, Action::on(self.st, on_btn))
-                    .blocked(AllocTicket::blocked(self.st)),
+                    .blocked(AllocForm::blocked(self.st)),
             );
         });
     }
 }
 
 #[test]
-fn steady_price_stage_blocked_refused_and_hold_frames_allocate_zero() {
+fn steady_value_stage_blocked_refused_and_hold_frames_allocate_zero() {
     // Positive control 1: Box counts 1 allocation.
     let (box_allocs, boxed) = allocations(|| Box::new(7_u64));
     assert_eq!(
@@ -153,11 +153,11 @@ fn steady_price_stage_blocked_refused_and_hold_frames_allocate_zero() {
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(300, 200, 1.0);
     let themes = THEME.install(&mut unrooted.lease());
-    let st = unrooted.lease().insert_state(|cx| AllocTicket {
-        bay: ExecBayState::new(cx),
+    let st = unrooted.lease().insert_state(|cx| AllocForm {
+        bay: ActionBayState::new(cx),
         holds: Holds::new(cx, 2),
-        buy_price: cx.local(inline12("101.25")),
-        sell_price: cx.local(inline12("101.20")),
+        plus_value: cx.local(inline12("101.25")),
+        minus_value: cx.local(inline12("101.20")),
         staged: cx.local(false),
         blocked: cx.local(false),
         refused: cx.local(None),
@@ -176,25 +176,25 @@ fn steady_price_stage_blocked_refused_and_hold_frames_allocate_zero() {
     for s in ["101.30", "101.35", "101.40"] {
         let _ = phases
             .lease()
-            .update(st, |t, m| t.buy_price.set(m, inline12(s)));
+            .update(st, |t, m| t.plus_value.set(m, inline12(s)));
         delta.reset();
         phases.frame_sampled(false, t0 + 16 * MS, &mut delta);
     }
 
-    // 1. Warm price tick -> 0 allocs, 0 B/M/P/Props, 1 Paint, 0 over_reserve/chunk_moves.
-    let (price_allocs, v_price) = allocations(|| {
+    // 1. Warm value tick -> 0 allocs, 0 B/M/P/Props, 1 Paint, 0 over_reserve/chunk_moves.
+    let (value_allocs, v_value) = allocations(|| {
         let _ = phases
             .lease()
-            .update(st, |t, m| t.buy_price.set(m, inline12("101.35")));
+            .update(st, |t, m| t.plus_value.set(m, inline12("101.35")));
         delta.reset();
         step_frame(&mut phases, false, t0 + 32 * MS, &mut delta)
     });
-    assert_eq!(price_allocs, 0, "warm price tick must allocate 0");
-    assert_eq!(v_price.lane(BUILD), 0);
-    assert_eq!(v_price.lane(MEASURE), 0);
-    assert_eq!(v_price.lane(PLACE), 0);
-    assert_eq!(v_price.lane(PROPS), 0);
-    assert_eq!(v_price.lane(PAINT), 1);
+    assert_eq!(value_allocs, 0, "warm value tick must allocate 0");
+    assert_eq!(v_value.lane(BUILD), 0);
+    assert_eq!(v_value.lane(MEASURE), 0);
+    assert_eq!(v_value.lane(PLACE), 0);
+    assert_eq!(v_value.lane(PROPS), 0);
+    assert_eq!(v_value.lane(PAINT), 1);
     assert_eq!(phases.paint_stats().over_reserve, 0);
     assert_eq!(phases.paint_stats().chunk_moves, 0);
 

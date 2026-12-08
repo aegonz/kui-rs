@@ -202,7 +202,7 @@ const fn part_state_layers(
             },
             pad,
         ],
-        Part::ExecPad => [
+        Part::ActionPad => [
             Layer::Outer(shade(seed, st_f, token(tok_base, 0))),
             Layer::Face(if state % 2 == 1 {
                 Fill::Flat(token(tok_base, 1))
@@ -1501,7 +1501,7 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
 /// MT-D6 §11 test 1: `Feel::fits` enforces caps for all 26 `Part::ALL` entries,
 /// `SegmentRing` flush & ring-only rules, positive ring widths, finite geometry,
 /// seam placement / `seam_w` rules, and the `Refused` distinctness rule on
-/// `ExecPad` and `Readout`.
+/// `ActionPad` and `Readout`.
 #[allow(clippy::too_many_lines)]
 #[test]
 fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
@@ -1679,17 +1679,17 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
             .fits()
     );
 
-    // 1d. Refusal rules on ExecPad and Readout.
-    // (i) ExecPad whose Refused copies Blocked in Finish::Warning only.
+    // 1d. Refusal rules on ActionPad and Readout.
+    // (i) ActionPad whose Refused copies Blocked in Finish::Warning only.
     static PAD_WARN_SAME: Recipe = {
-        let mut r = *kui_widgets::probe::FEEL.recipe(Part::ExecPad, Finish::Neutral);
+        let mut r = *kui_widgets::probe::FEEL.recipe(Part::ActionPad, Finish::Neutral);
         r.states[State::Refused as usize] = r.states[State::Blocked as usize];
         r
     };
     assert!(
         !kui_widgets::probe::FEEL
             .derive("pad-warn-same")
-            .with(Part::ExecPad, Finish::Warning, &PAD_WARN_SAME)
+            .with(Part::ActionPad, Finish::Warning, &PAD_WARN_SAME)
             .fits()
     );
 
@@ -1747,7 +1747,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
             .fits()
     );
 
-    // (v) ExecPad whose Refused equals Blocked except for one more Seam layer.
+    // (v) ActionPad whose Refused equals Blocked except for one more Seam layer.
     static PAD_EXTRA_SEAM_LAYERS: [Layer; 4] = [
         Layer::Face(Fill::Flat(Token::RaiseHi)),
         Layer::Inner(Shade::new(2.0, 3.0, 3.0, Token::ShadowInsetDark)),
@@ -1759,7 +1759,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         },
     ];
     static PAD_EXTRA_SEAM: Recipe = {
-        let mut r = *kui_widgets::probe::FEEL.recipe(Part::ExecPad, Finish::Neutral);
+        let mut r = *kui_widgets::probe::FEEL.recipe(Part::ActionPad, Finish::Neutral);
         r.states[State::Refused as usize] = StateLook {
             layers: &PAD_EXTRA_SEAM_LAYERS,
             ..r.states[State::Blocked as usize]
@@ -1769,7 +1769,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
     assert!(
         !kui_widgets::probe::FEEL
             .derive("pad-extra-seam")
-            .part(Part::ExecPad, &PAD_EXTRA_SEAM)
+            .part(Part::ActionPad, &PAD_EXTRA_SEAM)
             .fits()
     );
 
@@ -2147,7 +2147,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
                     ui.look(look, |ui| {
                         ui.sized(fixed).key(999).show(|ui| {
                             ui.add(PartTile {
-                                part: Part::ExecPad,
+                                part: Part::ActionPad,
                                 pos_state: Some(self.0),
                             });
                         });

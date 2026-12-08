@@ -31,16 +31,16 @@ const CAP: DeltaCapacity = DeltaCapacity {
     ids: 64,
 };
 
-/// A quote that fits every width [`FITS`] gives it.
-const QUOTE: &str = "AAPL 187.42";
-/// Widths, in points, that [`QUOTE`] fits at 14 pt.
+/// A reading that fits every width [`FITS`] gives it.
+const READING: &str = "TEMP 187.42";
+/// Widths, in points, that [`READING`] fits at 14 pt.
 const FITS: [f32; 5] = [290.0, 250.0, 200.0, 160.0, 300.0];
 /// A headline wider than every width [`CUTS`] gives it.
-const HEADLINE: &str = "Apple shares close higher after the earnings call";
+const HEADLINE: &str = "River levels climb higher after the autumn storms";
 /// Widths, in points, that [`HEADLINE`] and [`MIDDLE`] do not fit at 14 pt.
 const CUTS: [f32; 2] = [60.0, 72.0];
 /// A text [`CUTS`] cut and [`WIDE`] holds whole.
-const MIDDLE: &str = "Apple shares close";
+const MIDDLE: &str = "River levels climb";
 /// A width, in points, that [`MIDDLE`] fits at 14 pt.
 const WIDE: f32 = 300.0;
 
@@ -251,9 +251,9 @@ fn fitting_script(rig: &mut Rig) -> Vec<Cost> {
         for width in FITS {
             costs.push(rig.resize(width));
         }
-        costs.push(rig.show("AAPL 187.43"));
+        costs.push(rig.show("TEMP 187.43"));
         costs.push(rig.resize(FITS[2]));
-        costs.push(rig.show(QUOTE));
+        costs.push(rig.show(READING));
         costs.push(rig.resize(FITS[4]));
     }
     costs
@@ -275,7 +275,7 @@ fn a_label_that_fits_costs_what_a_label_that_is_never_cut_does() {
         (true, [label_style(), visible]),
         (false, [visible, label_style()]),
     ] {
-        let mut rigs = styles.map(|style| Rig::new(&style, QUOTE, FITS[4]));
+        let mut rigs = styles.map(|style| Rig::new(&style, READING, FITS[4]));
         let mut costs = rigs.each_mut().map(fitting_script);
         if !default_first {
             rigs.reverse();
@@ -331,7 +331,7 @@ fn a_label_that_overflows_shapes_its_cut_once_and_reuses_it() {
         cut.len(),
         whole.glyphs().len()
     );
-    let other = "Microsoft shares slip before the open";
+    let other = "Mountain roads close before the snow";
     // New widths and texts shape once each.
     assert_eq!(label.resize(CUTS[1]).shapes, 1, "a new width");
     assert_eq!(label.show(other).shapes, 1, "a new text");
@@ -460,7 +460,7 @@ static KEY_HALF: Recipe = Recipe {
 };
 
 /// The controls' label: a glyph a character, its spaces too.
-const ORDER: &str = "Buy 100 AAPL";
+const COMMAND: &str = "Run 100 JOBS";
 
 /// Which control the guard holds.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -499,9 +499,9 @@ impl Controls {
     fn add(&self, ui: &mut Ui<'_>) -> Option<NodeId> {
         match self.control {
             Control::Button(recipe) => {
-                ui.add(Button::labeled(ORDER, self.style, ()).recipe(recipe))
+                ui.add(Button::labeled(COMMAND, self.style, ()).recipe(recipe))
             }
-            Control::Toggle => ui.add(Toggle::labeled(true, ORDER, self.style, ())),
+            Control::Toggle => ui.add(Toggle::labeled(true, COMMAND, self.style, ())),
         }
     }
 
@@ -527,10 +527,10 @@ impl Component for Controls {
             ui.row().show(|ui| nodes[0] = self.add(ui));
             ui.sized(SizedBox::width(width))
                 .show(|ui| nodes[1] = self.add(ui));
-            nodes[2] = ui.add(Label::text(ORDER, self.style));
+            nodes[2] = ui.add(Label::text(COMMAND, self.style));
             ui.row().show(|ui| {
                 nodes[3] = ui.padding(self.insets()).show(|ui| {
-                    ui.add(Label::text(ORDER, self.style));
+                    ui.add(Label::text(COMMAND, self.style));
                 });
             });
         });
@@ -657,7 +657,7 @@ fn held_at_its_own_width(control: Control, scale: f32) {
     let whole = glyphs_of(&phases, loose);
     assert_eq!(
         whole.len(),
-        ORDER.len(),
+        COMMAND.len(),
         "anchor: the loose {control:?}'s whole label at {scale}"
     );
     if matches!(control, Control::Toggle) {

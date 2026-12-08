@@ -1,5 +1,5 @@
 //! Sealed reactive source, refusal, staging, store, and action traits for
-//! [`super::ExecBay`], [`super::ExecPad`], and [`crate::Button`].
+//! [`super::ActionBay`], [`super::ActionPad`], and [`crate::Button`].
 //!
 //! Every source reads exclusively in `Paint` (never Build, Measure, or Place),
 //! and accepts `Local` and `Shared` cells through [`Lens`] and [`LensAt`] so
@@ -17,7 +17,7 @@ use kui_core::time::FrameInstant;
 use crate::label::LabelSource;
 use crate::segmented::{BoolSource, CopyCell, Hint, InlineList};
 
-use super::{ExecBayState, MAX_EXEC_PADS, PadSlot};
+use super::{ActionBayState, MAX_ACTION_PADS, PadSlot};
 
 mod sealed {
     pub trait Sealed {}
@@ -125,10 +125,10 @@ impl<S: CoreState, C: InstantCell> InstantSource for LensAt<S, C> {
 }
 
 /// A timestamp cell paired with an app-configured duration (used for timed
-/// staging expiry and refusal flashes).
+/// staging that ends and for refusal flashes).
 ///
 /// Active in `Paint` while `cx.sample_time() < at + duration`, requesting
-/// `cx.repaint_at(at + duration)` so expiry clears in one Paint with `0`
+/// `cx.repaint_at(at + duration)` so the timed look clears in one Paint with `0`
 /// Build/Measure/Place and no timer writing state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timed<Src> {
@@ -180,7 +180,7 @@ fn timed_active_at(now: FrameInstant, at: Option<FrameInstant>, duration: Durati
 ///
 /// Accepts `()` (`false`), static `bool`, a `bool` cell lens (`Local`,
 /// `Latest`, `Shared`), or a [`Timed`] `Option<FrameInstant>` cell lens with
-/// expiry wake. Sealed.
+/// a wake at its end. Sealed.
 pub trait StagedSource: sealed::Sealed + Copy + PartialEq + Send + 'static {
     /// Whether this source schedules a Paint wake via `cx.repaint_at`.
     #[doc(hidden)]
@@ -268,7 +268,7 @@ impl<Src: InstantSource> StagedSource for Timed<Src> {
     }
 }
 
-/// A source for [`super::ExecPad::refused`]: `()` (none) or [`Timed<Src>`]
+/// A source for [`super::ActionPad::refused`]: `()` (none) or [`Timed<Src>`]
 /// reading `Option<FrameInstant>` and active for the app's `flash` duration.
 /// Sealed.
 pub trait RefusedSource: sealed::Sealed + Copy + PartialEq + Send + 'static {
@@ -305,7 +305,7 @@ impl<Src: InstantSource> RefusedSource for Timed<Src> {
     }
 }
 
-/// What an [`super::ExecPad`] runs when activated.
+/// What an [`super::ActionPad`] runs when activated.
 ///
 /// Invoked on pointer click, hold completion, or key activation when
 /// `.keys(true)`. Accepts `()` (no-op), [`Action<S, M, ()>`], or
@@ -337,10 +337,10 @@ impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static> OnPress
     }
 }
 
-/// Handle to an [`ExecBayState`]: top-level [`StateId<ExecBayState>`], embedded
-/// [`Lens<S, ExecBayState>`], or indexed [`LensAtMut<S, ExecBayState>`].
+/// Handle to an [`ActionBayState`]: top-level [`StateId<ActionBayState>`], embedded
+/// [`Lens<S, ActionBayState>`], or indexed [`LensAtMut<S, ActionBayState>`].
 /// Sealed.
-pub trait ExecBayStore: sealed::Sealed + Copy + PartialEq + Send + 'static {
+pub trait ActionBayStore: sealed::Sealed + Copy + PartialEq + Send + 'static {
     /// Read pad `index`'s committed [`PadSlot`] in `Paint`.
     #[doc(hidden)]
     fn read_slot(self, rd: &Rd<'_, lane::Paint>, index: usize) -> PadSlot;
@@ -348,18 +348,18 @@ pub trait ExecBayStore: sealed::Sealed + Copy + PartialEq + Send + 'static {
     /// Queue a `Place`-lane update of pad slots `0..count` via [`PlaceCx::update`],
     /// marking `Paint` only on pads whose [`PadSlot`] changed.
     #[doc(hidden)]
-    fn write_slots(self, cx: &mut PlaceCx<'_>, slots: [PadSlot; MAX_EXEC_PADS], count: usize);
+    fn write_slots(self, cx: &mut PlaceCx<'_>, slots: [PadSlot; MAX_ACTION_PADS], count: usize);
 }
 
-impl sealed::Sealed for StateId<ExecBayState> {}
-impl ExecBayStore for StateId<ExecBayState> {
+impl sealed::Sealed for StateId<ActionBayState> {}
+impl ActionBayStore for StateId<ActionBayState> {
     #[inline]
     fn read_slot(self, rd: &Rd<'_, lane::Paint>, index: usize) -> PadSlot {
         *rd.local(&rd.state(self).slots[index])
     }
 
     #[inline]
-    fn write_slots(self, cx: &mut PlaceCx<'_>, slots: [PadSlot; MAX_EXEC_PADS], count: usize) {
+    fn write_slots(self, cx: &mut PlaceCx<'_>, slots: [PadSlot; MAX_ACTION_PADS], count: usize) {
         cx.update(self, move |st, marks| {
             for (dst, &src) in st.slots.iter_mut().zip(slots.iter()).take(count) {
                 dst.set(marks, src);
@@ -368,14 +368,14 @@ impl ExecBayStore for StateId<ExecBayState> {
     }
 }
 
-impl<S: CoreState> ExecBayStore for Lens<S, ExecBayState> {
+impl<S: CoreState> ActionBayStore for Lens<S, ActionBayState> {
     #[inline]
     fn read_slot(self, rd: &Rd<'_, lane::Paint>, index: usize) -> PadSlot {
         *rd.local(&rd.field(self).slots[index])
     }
 
     #[inline]
-    fn write_slots(self, cx: &mut PlaceCx<'_>, slots: [PadSlot; MAX_EXEC_PADS], count: usize) {
+    fn write_slots(self, cx: &mut PlaceCx<'_>, slots: [PadSlot; MAX_ACTION_PADS], count: usize) {
         cx.update(self.state(), move |s, marks| {
             let st = self.get_mut(s);
             for (dst, &src) in st.slots.iter_mut().zip(slots.iter()).take(count) {
@@ -386,14 +386,14 @@ impl<S: CoreState> ExecBayStore for Lens<S, ExecBayState> {
 }
 
 impl<S, C> sealed::Sealed for LensAtMut<S, C> {}
-impl<S: CoreState> ExecBayStore for LensAtMut<S, ExecBayState> {
+impl<S: CoreState> ActionBayStore for LensAtMut<S, ActionBayState> {
     #[inline]
     fn read_slot(self, rd: &Rd<'_, lane::Paint>, index: usize) -> PadSlot {
         *rd.local(&rd.field_at(self.read()).slots[index])
     }
 
     #[inline]
-    fn write_slots(self, cx: &mut PlaceCx<'_>, slots: [PadSlot; MAX_EXEC_PADS], count: usize) {
+    fn write_slots(self, cx: &mut PlaceCx<'_>, slots: [PadSlot; MAX_ACTION_PADS], count: usize) {
         cx.update(self.state(), move |s, marks| {
             let st = self.get_mut(s);
             for (dst, &src) in st.slots.iter_mut().zip(slots.iter()).take(count) {
@@ -403,7 +403,7 @@ impl<S: CoreState> ExecBayStore for LensAtMut<S, ExecBayState> {
     }
 }
 
-/// Optional list of line-2 [`Hint`] keycaps carried by [`super::ExecPad`].
+/// Optional list of line-2 [`Hint`] keycaps carried by [`super::ActionPad`].
 /// Sealed.
 pub trait PadHints: sealed::Sealed + Clone + PartialEq + Send + 'static {
     /// Hint label source type.
@@ -453,7 +453,7 @@ impl PadHints for () {
     }
 }
 
-/// Stored line-2 keycap hints on an [`super::ExecPad`].
+/// Stored line-2 keycap hints on an [`super::ActionPad`].
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HintRow<Source, Dis> {

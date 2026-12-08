@@ -227,23 +227,23 @@ fn text_static_and_shared_equality_share_and_hash() {
     assert!(Text::EMPTY.is_empty());
     assert_eq!(Text::EMPTY.len(), 0);
 
-    let a = Text::from("Order Book");
-    let b = Text::Static("Order Book");
+    let a = Text::from("Event Feed");
+    let b = Text::Static("Event Feed");
     let c = Text::from("Blotter");
     assert_eq!(a, b);
     assert_eq!(hash_of(&a), hash_of(&b));
     assert_ne!(a, c);
-    assert_eq!(a.as_str(), "Order Book");
-    assert_eq!(&*a, "Order Book");
-    assert_eq!(format!("{a}"), "Order Book");
+    assert_eq!(a.as_str(), "Event Feed");
+    assert_eq!(&*a, "Event Feed");
+    assert_eq!(format!("{a}"), "Event Feed");
     assert_eq!(a.share(), a);
     assert_eq!(a.clone(), a);
 
-    let ptr = ByPtr::new(Arc::<str>::from("AAPL"));
+    let ptr = ByPtr::new(Arc::<str>::from("TEMP"));
     let s1 = Text::from(ptr.share());
     let s2 = s1.share();
     let s3 = s1.clone();
-    let twin = Text::shared(Arc::from("AAPL"));
+    let twin = Text::shared(Arc::from("TEMP"));
     assert_eq!(s1, s2);
     assert_eq!(s1, s3);
     assert_eq!(hash_of(&s1), hash_of(&s2));
@@ -251,7 +251,7 @@ fn text_static_and_shared_equality_share_and_hash() {
     assert_ne!(s1, twin, "distinct Arc allocations compare unequal by ptr");
     assert_ne!(
         s1,
-        Text::from("AAPL"),
+        Text::from("TEMP"),
         "Static and Shared never compare equal (Eq transitivity)"
     );
     assert_eq!(s1.len(), 4);
@@ -349,7 +349,7 @@ fn label_text_renders_glyphs_tokens_clear_and_rebind_reserve() {
         let themes = THEME.install(&mut lease);
         let st = lease.insert_state(|cx| PropScreenState {
             text: cx.local(Text::from("Hi")),
-            shared: cx.local(ByPtr::new(Arc::<str>::from("AAPL"))),
+            shared: cx.local(ByPtr::new(Arc::<str>::from("TEMP"))),
             ink: cx.local(Token::Accent),
         });
         (themes, st)
@@ -372,10 +372,10 @@ fn label_text_renders_glyphs_tokens_clear_and_rebind_reserve() {
         g.color() == look.paint(Token::Text).word() && (g.flags() & flags::SNAP) != 0
     }));
 
-    let (_, g_aapl) = segment_glyphs(&delta, labels[1]).expect("AAPL glyphs");
-    assert_eq!(g_aapl.len(), 4);
+    let (_, g_temp) = segment_glyphs(&delta, labels[1]).expect("TEMP glyphs");
+    assert_eq!(g_temp.len(), 4);
     assert!(
-        g_aapl
+        g_temp
             .iter()
             .all(|g| g.color() == look.paint(Token::Accent).word())
     );
@@ -432,7 +432,7 @@ impl Component for AlignScreen {
         ui.column().show(|ui| {
             for (i, &align) in ALL_ALIGNS.iter().enumerate() {
                 ui.sized(fixed).key(i as u64).show(|ui| {
-                    ui.add(Label::text("Bid", self.style).align(align));
+                    ui.add(Label::text("Box", self.style).align(align));
                 });
             }
         });
@@ -460,7 +460,7 @@ fn label_align_positions_glyphs_inside_box_for_all_nine_anchors() {
         let shaped = phases
             .text_mut()
             .unwrap()
-            .shape("Bid", styles.single, Some((120.0 * scale) as u32), scale)
+            .shape("Box", styles.single, Some((120.0 * scale) as u32), scale)
             .unwrap()
             .clone();
         let tw = shaped.size().width;
@@ -756,7 +756,7 @@ fn make_leaf_window() -> (
         let (latest_price, latest_tx) = Latest::new(lease.changes(), 42_u64);
         let (shared_sym, shared_tx) = Shared::new(
             lease.changes(),
-            InlineText::<16>::from_str_truncating("AAPL"),
+            InlineText::<16>::from_str_truncating("TEMP"),
         );
         let themes = THEME.install(&mut lease);
         let st = lease.insert_state(|cx| LeafState {
@@ -820,7 +820,7 @@ fn label_of_reads_leaf_cells_with_zero_enclosing_build_and_fn_addr_eq() {
     assert_eq!(lane_counts(v), [0, 1, 0, 1]);
 
     // 5. Tick Shared<InlineText<16>> (off-thread shared cell, 0 Build, 1 Paint).
-    shared_tx.publish(InlineText::from_str_truncating("MSFT"));
+    shared_tx.publish(InlineText::from_str_truncating("LOAD"));
     let (v, shown) = step_frame(&mut phases, &mut delta, false);
     assert!(shown);
     assert_eq!(builds.load(Ordering::Relaxed), 1);
@@ -1198,7 +1198,7 @@ fn numeric_label_takes_numeric_table_not_general_shaper() {
 #[test]
 fn wrapping_body_label_grows_height_keeps_first_baseline_and_aligns() {
     let (cfg, styles) = text_config(false);
-    let text = "Execution routing venue depth";
+    let text = "Calendar sharing access level";
     let mut probe = Phases::new(cfg, || {}, ());
     let one_line = probe
         .text_mut()
@@ -1335,7 +1335,7 @@ fn assert_wrapped_first_baseline(style: StyleId, text: &'static str, half_w: f32
 fn shared_text_rebind_with_equal_bytes_reruns_lanes_with_zero_shapes_and_empty_delta() {
     kui_core::state! {
         struct SharedSwap {
-            sym: Local<ByPtr<Arc<str>>>,
+            tag: Local<ByPtr<Arc<str>>>,
         }
     }
     #[derive(PartialEq)]
@@ -1345,8 +1345,8 @@ fn shared_text_rebind_with_equal_bytes_reruns_lanes_with_zero_shapes_and_empty_d
     }
     impl Component for SwapScreen {
         fn view(&self, ui: &mut Ui<'_>) {
-            let sym = ui.read(&ui.state(self.st.expect("attached")).sym).share();
-            ui.add(Label::text(sym, self.style));
+            let tag = ui.read(&ui.state(self.st.expect("attached")).tag).share();
+            ui.add(Label::text(tag, self.style));
         }
     }
     let (cfg, styles) = text_config(false);
@@ -1356,7 +1356,7 @@ fn shared_text_rebind_with_equal_bytes_reruns_lanes_with_zero_shapes_and_empty_d
         let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
         let st = lease.insert_state(|cx| SharedSwap {
-            sym: cx.local(ByPtr::new(Arc::<str>::from("AAPL"))),
+            tag: cx.local(ByPtr::new(Arc::<str>::from("TEMP"))),
         });
         (themes, st)
     };
@@ -1370,12 +1370,12 @@ fn shared_text_rebind_with_equal_bytes_reruns_lanes_with_zero_shapes_and_empty_d
     let lbl = nodes_of::<LabelBody<Text>>(&phases)[0];
     let shapes_before = phases.text().unwrap().shape_invocations();
 
-    // Swap to a distinct Arc allocation with identical bytes ("AAPL"):
+    // Swap to a distinct Arc allocation with identical bytes ("TEMP"):
     // pointer equality triggers parent Build + Label Measure + Label Paint,
     // with 0 new shapes (cache keyed by content) and an empty delta for that
     // segment (paint cut-off compares records equal).
     phases.lease().update(st, |m, marks| {
-        m.sym.set(marks, ByPtr::new(Arc::<str>::from("AAPL")));
+        m.tag.set(marks, ByPtr::new(Arc::<str>::from("TEMP")));
     });
     let (v, shown) = step_frame(&mut phases, &mut delta, false);
     assert_eq!(
@@ -1423,7 +1423,7 @@ impl Component for ScaleScreen {
         ui.sized(SizedBox::width(150.0)).show(|ui| {
             ui.column().gap(4.0).show(|ui| {
                 ui.add(Label::text(
-                    "Fills arrive in bursts at the open and the spread widens across levels",
+                    "Birds gather in groups at the dawn and the breeze stalls across lakes",
                     self.styles.body,
                 ));
                 ui.add(Label::of(ScaleState::num(st), self.styles.numeric));
@@ -1456,7 +1456,7 @@ fn build_scale_window(scale: f32) -> (Phases, Vec<NodeId>) {
         let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
         let st = lease.insert_state(|cx| ScaleState {
-            num: cx.local(InlineText::from_str_truncating("AAPL 184.25")),
+            num: cx.local(InlineText::from_str_truncating("TEMP 184.25")),
             raw: cx.local(184.25),
             memo_long: cx.memo(fmt_scale_memo),
         });
@@ -1989,7 +1989,7 @@ fn build_oracle_window(
 fn incremental_equals_fresh_oracle_across_label_edits_and_switches() {
     let mut snap = OracleSnap {
         prop_text: Text::from("Hi"),
-        shared_text: ByPtr::new(Arc::<str>::from("AAPL")),
+        shared_text: ByPtr::new(Arc::<str>::from("TEMP")),
         prop_ink: Token::Text,
         clear_ink: Token::Clear,
         align: Align2::LEFT_TOP,

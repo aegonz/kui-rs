@@ -99,7 +99,6 @@ mod clip;
 mod container;
 mod control;
 mod divider;
-mod exec;
 pub mod feel;
 mod field;
 pub mod fx;
@@ -110,6 +109,7 @@ mod look;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 mod numfield;
+mod pad;
 // Neutral probe theme for `kui-widgets`'s own tests, doctests, and `ab` loads.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -148,9 +148,9 @@ pub(crate) mod kinds {
     pub(crate) const SEGMENTED_ITEM: NodeKind = NodeKind::new(14);
     pub(crate) const HINT: NodeKind = NodeKind::new(15);
     pub(crate) const STRIP_KEY: NodeKind = NodeKind::new(16);
-    pub(crate) const EXEC_BAY: NodeKind = NodeKind::new(17);
-    pub(crate) const EXEC_PAD: NodeKind = NodeKind::new(18);
-    pub(crate) const EXEC_PAD_HINT: NodeKind = NodeKind::new(19);
+    pub(crate) const ACTION_BAY: NodeKind = NodeKind::new(17);
+    pub(crate) const ACTION_PAD: NodeKind = NodeKind::new(18);
+    pub(crate) const ACTION_PAD_HINT: NodeKind = NodeKind::new(19);
     pub(crate) const LED: NodeKind = NodeKind::new(20);
     pub(crate) const CHIP: NodeKind = NodeKind::new(21);
     pub(crate) const READOUT: NodeKind = NodeKind::new(22);
@@ -187,12 +187,6 @@ pub use chip::{
 pub use clip::{Clip, ClipBody};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
-pub use exec::{
-    ExecBay, ExecBayBody, ExecBayState, ExecBayStore, ExecPad, ExecPadBody, Hold, HoldBind,
-    HoldCell, HoldOrigin, HoldOutcome, HoldRecognizer, HoldSource, HoldSpec, HoldStep, Holds,
-    InstantCell, InstantSource, Line2Spec, MAX_EXEC_PADS, OnPress, PadHints, PadList,
-    RefusedSource, StagedSource, Timed, exec_pad_state, refuse,
-};
 pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Position, Recipe, State, paint_part};
 pub use field::{
     DEFAULT_FIELD_MAX_BYTES, DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldSource,
@@ -219,6 +213,12 @@ pub use numfield::{
     DEFAULT_NUM_FIELD_CHARS, NUM_TEXT_CAP, NumCommit, NumError, NumField, NumFieldBody,
     NumFieldSource, NumFieldState, NumFieldValue, NumSelection, NumText, STEPPER_HOLD_DELAY,
     STEPPER_REPEAT_INTERVAL, StepsSource,
+};
+pub use pad::{
+    ActionBay, ActionBayBody, ActionBayState, ActionBayStore, ActionPad, ActionPadBody, Hold,
+    HoldBind, HoldCell, HoldOrigin, HoldOutcome, HoldRecognizer, HoldSource, HoldSpec, HoldStep,
+    Holds, InstantCell, InstantSource, Line2Spec, MAX_ACTION_PADS, OnPress, PadHints, PadList,
+    RefusedSource, StagedSource, Timed, action_pad_state, refuse,
 };
 pub use readout::{
     BlockerCell, BlockerSource, BlockerValue, FinishCell, FinishSource, MAX_READOUT_ROWS, Readout,

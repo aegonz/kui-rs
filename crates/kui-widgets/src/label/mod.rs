@@ -918,10 +918,10 @@ impl<T: LabelValue> LabelSource for Memo<T> {
 /// let mut styles = DeclaredStyles::new();
 /// let body = styles.declare(&TextStyle::default().font_size(14.0));
 ///
-/// let lbl = Label::text("Spread", body)
+/// let lbl = Label::text("Status", body)
 ///     .ink(Token::Muted)
 ///     .align(Align2::RIGHT_CENTER);
-/// assert_eq!(lbl.source.as_str(), "Spread");
+/// assert_eq!(lbl.source.as_str(), "Status");
 /// assert_eq!(lbl.ink, Token::Muted);
 /// assert_eq!(lbl.align, Align2::RIGHT_CENTER);
 /// assert_eq!(lbl.reserve_glyphs, 6);

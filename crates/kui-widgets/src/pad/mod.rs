@@ -1,17 +1,17 @@
-//! Execution bay ([`ExecBay`]), execution pads ([`ExecPad`]), press-and-hold
+//! Action bay ([`ActionBay`]), action pads ([`ActionPad`]), press-and-hold
 //! state ([`Hold`], [`Holds`], [`HoldRecognizer`]), and refusal/staging helpers.
 //!
-//! [`ExecBay`] renders a raised bay cushion ([`Part::ExecBay`]) holding one or
-//! more equal-width [`ExecPad`] controls ([`Part::ExecPad`], positioned with
+//! [`ActionBay`] renders a raised bay cushion ([`Part::ActionBay`]) holding one or
+//! more equal-width [`ActionPad`] controls ([`Part::ActionPad`], positioned with
 //! [`Corners::run`](crate::feel::Corners::run) and trailing [`Layer::Seam`](crate::feel::Layer::Seam),
 //! and flush [`Part::SegmentRing`] focus rings):
 //!
-//! - **Live updates in Paint only:** price (`line2_of` + `fixed_chars`),
+//! - **Live updates in Paint only:** the live value (`line2_of` + `fixed_chars`),
 //!   staged (`State::Selected`), blocked (`State::Blocked`), refused
 //!   (`State::Refused`), and hold progress (`Hold { since, ms }`) cells are
 //!   read exclusively in `Paint`, so live ticks and state flips run `0` Build,
 //!   `0` Measure, `0` Place, and `0` allocations.
-//! - **Keys off by default:** [`ExecPad`] defaults to `.keys(false)` so a
+//! - **Keys off by default:** [`ActionPad`] defaults to `.keys(false)` so a
 //!   focused pad ignores `Enter` and `Space` while remaining focusable (drawing
 //!   flush [`Part::SegmentRing`]) and responsive to pointer/accessible presses.
 //! - **Blocked presses reach handlers:** `.blocked(...)` draws
@@ -30,7 +30,7 @@
 //!   [`PaintCx::repaint_at`] for `refused_at + flash`, working under every feel
 //!   and under `MotionMode::Off`.
 //! - **Narrow-tier stacking:** when the bay narrows below its horizontal fit
-//!   (or [`ExecBay::stack_below`]), pads stack vertically into [`Axis::Column`]
+//!   (or [`ActionBay::stack_below`]), pads stack vertically into [`Axis::Column`]
 //!   and re-mask their corners and seams via [`PlaceCx::update`] with `0`
 //!   deferred writes and `incremental == fresh` parity.
 
@@ -75,24 +75,24 @@ pub use hold::{
 };
 pub(crate) use hold::{drive_hold_event, paint_hold_fill, sample_hold_progress};
 pub use sources::{
-    ExecBayStore, HintRow, InstantCell, InstantSource, OnPress, PadHints, RefusedSource,
+    ActionBayStore, HintRow, InstantCell, InstantSource, OnPress, PadHints, RefusedSource,
     StagedSource, Timed, refuse,
 };
 
-/// Maximum number of pads supported in a single [`ExecBay`].
-pub const MAX_EXEC_PADS: usize = 8;
+/// Maximum number of pads supported in a single [`ActionBay`].
+pub const MAX_ACTION_PADS: usize = 8;
 
 /// Vertical spacing in logical points between line 1 and line 2 inside an
-/// [`ExecPad`].
+/// [`ActionPad`].
 const LINE_GAP: f32 = 2.0;
 
-/// Base child key for [`ExecPad`] children inside [`ExecBayBody`].
+/// Base child key for [`ActionPad`] children inside [`ActionBayBody`].
 const PAD_KEY_BASE: u64 = 1;
 
-/// Base child key for line-2 [`Hint`] children inside [`ExecPadBody`].
+/// Base child key for line-2 [`Hint`] children inside [`ActionPadBody`].
 const HINT_KEY_BASE: u64 = 100;
 
-/// Per-pad layout facts written by [`ExecBayBody`]'s `Place` and read by that
+/// Per-pad layout facts written by [`ActionBayBody`]'s `Place` and read by that
 /// pad's `Paint`.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,19 +113,19 @@ impl Default for PadSlot {
 }
 
 kui_core::state! {
-    /// Window-scoped per-pad layout cells for one [`ExecBay`].
+    /// Window-scoped per-pad layout cells for one [`ActionBay`].
     ///
-    /// Written by [`ExecBayBody`]'s `Place` via [`PlaceCx::update`] and read by
+    /// Written by [`ActionBayBody`]'s `Place` via [`PlaceCx::update`] and read by
     /// each pad's `Paint` in the same frame (`0` deferred writes), so a
     /// narrow-tier `Row <-> Column` flip re-masks both pads' corners and seams
     /// with `incremental == fresh` parity.
-    pub struct ExecBayState {
-        pub(crate) slots: [Local<PadSlot>; MAX_EXEC_PADS],
+    pub struct ActionBayState {
+        pub(crate) slots: [Local<PadSlot>; MAX_ACTION_PADS],
     }
 }
 
-impl ExecBayState {
-    /// Create a fresh [`ExecBayState`] inside any [`StateCx`].
+impl ActionBayState {
+    /// Create a fresh [`ActionBayState`] inside any [`StateCx`].
     #[must_use]
     pub fn new<S: Send + 'static>(cx: &mut StateCx<'_, S>) -> Self {
         Self {
@@ -134,7 +134,7 @@ impl ExecBayState {
     }
 }
 
-/// Visual recipe [`State`] resolved for an [`ExecPad`].
+/// Visual recipe [`State`] resolved for an [`ActionPad`].
 ///
 /// Precedence: `Disabled > Refused > Blocked > Selected (staged) > interaction`.
 /// Because `Refused` outranks `Blocked`, a refused press on a blocked pad
@@ -146,7 +146,7 @@ impl ExecBayState {
     clippy::fn_params_excessive_bools,
     reason = "matches the four orthogonal control facts (enabled, refused, blocked, staged) evaluated in priority order"
 )]
-pub const fn exec_pad_state(
+pub const fn action_pad_state(
     interaction: Interaction,
     enabled: bool,
     refused: bool,
@@ -170,7 +170,7 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Optional line-2 text source for [`ExecPad`] (`()` for none, or
+/// Optional line-2 text source for [`ActionPad`] (`()` for none, or
 /// `PadLine2<Src>` carrying a [`LabelSource`] and [`StyleId`]). Sealed.
 pub trait Line2Spec: sealed::Sealed + Clone + PartialEq + Send + 'static {
     /// Whether line 2 carries a label source.
@@ -182,7 +182,7 @@ pub trait Line2Spec: sealed::Sealed + Clone + PartialEq + Send + 'static {
     fn default_reserve(&self) -> u32;
 
     /// Measure line 2's natural size (using `zeros_num(fixed_chars)` when
-    /// `fixed_chars > 0` so live price cells are never read in `Measure`).
+    /// `fixed_chars > 0` so live value cells are never read in `Measure`).
     #[doc(hidden)]
     fn measure_line2(
         &self,
@@ -232,7 +232,7 @@ impl Line2Spec for () {
     }
 }
 
-/// Line-2 text source and style bound to an [`ExecPad`].
+/// Line-2 text source and style bound to an [`ActionPad`].
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PadLine2<Src> {
@@ -282,7 +282,7 @@ impl<Src: LabelSource + Clone> Line2Spec for PadLine2<Src> {
     }
 }
 
-/// Measured natural extents of one [`ExecPad`] inside an [`ExecBay`].
+/// Measured natural extents of one [`ActionPad`] inside an [`ActionBay`].
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PadExtents {
@@ -291,13 +291,13 @@ pub struct PadExtents {
     pub(crate) height: f32,
 }
 
-/// Execution pad descriptor added to an [`ExecBay`] via [`ExecBay::pad`].
+/// Action pad descriptor added to an [`ActionBay`] via [`ActionBay::pad`].
 ///
 /// Defaults to `.keys(false)` (`Enter` and `Space` ignored when focused, while
 /// staying focusable so Tab draws flush [`Part::SegmentRing`] and pointer or
 /// accessible presses fire `on_press`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct ExecPad<L2 = (), Stg = (), Blk = (), Hld = (), Ref = (), Act = (), Hnt = ()> {
+pub struct ActionPad<L2 = (), Stg = (), Blk = (), Hld = (), Ref = (), Act = (), Hnt = ()> {
     /// Pad finish (`Positive`, `Negative`, `Warning`, or `Neutral`).
     pub finish: Finish,
     /// Optional primary label drawn on line 1 (never ellipsized).
@@ -325,8 +325,8 @@ pub struct ExecPad<L2 = (), Stg = (), Blk = (), Hld = (), Ref = (), Act = (), Hn
     fx: FxOverride,
 }
 
-impl ExecPad {
-    /// A neutral, enabled execution pad with `.keys(false)`.
+impl ActionPad {
+    /// A neutral, enabled action pad with `.keys(false)`.
     #[must_use]
     pub const fn new(finish: Finish) -> Self {
         Self {
@@ -348,26 +348,26 @@ impl ExecPad {
         }
     }
 
-    /// An execution pad in [`Finish::Positive`] with `.keys(false)`.
+    /// An action pad in [`Finish::Positive`] with `.keys(false)`.
     #[must_use]
     pub const fn positive() -> Self {
         Self::new(Finish::Positive)
     }
 
-    /// An execution pad in [`Finish::Negative`] with `.keys(false)`.
+    /// An action pad in [`Finish::Negative`] with `.keys(false)`.
     #[must_use]
     pub const fn negative() -> Self {
         Self::new(Finish::Negative)
     }
 
-    /// An execution pad in [`Finish::Warning`] with `.keys(false)`.
+    /// An action pad in [`Finish::Warning`] with `.keys(false)`.
     #[must_use]
     pub const fn warning() -> Self {
         Self::new(Finish::Warning)
     }
 }
 
-impl<L2, Stg, Blk, Hld, Ref, Act, Hnt> ExecPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>
+impl<L2, Stg, Blk, Hld, Ref, Act, Hnt> ActionPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>
 where
     L2: Line2Spec,
     Stg: StagedSource,
@@ -405,10 +405,10 @@ where
         self,
         text: impl Into<Text>,
         style: StyleId,
-    ) -> ExecPad<PadLine2<Text>, Stg, Blk, Hld, Ref, Act, Hnt> {
+    ) -> ActionPad<PadLine2<Text>, Stg, Blk, Hld, Ref, Act, Hnt> {
         let source = text.into();
         let default_reserve = u32::try_from(source.len()).unwrap_or(u32::MAX);
-        ExecPad {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -433,14 +433,14 @@ where
 
     /// Bind line 2 to a reactive cell (`Lens` or `LensAt` over `Local`,
     /// `Latest`, `Shared`, or `Memo`). Combine with [`Self::fixed_chars`] so
-    /// live price ticks run `0` Measure and repaint only this pad.
+    /// live value updates run `0` Measure and repaint only this pad.
     #[must_use]
     pub fn line2_of<L: LabelLens + Clone>(
         self,
         cell: L,
         style: StyleId,
-    ) -> ExecPad<PadLine2<L>, Stg, Blk, Hld, Ref, Act, Hnt> {
-        ExecPad {
+    ) -> ActionPad<PadLine2<L>, Stg, Blk, Hld, Ref, Act, Hnt> {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -469,8 +469,8 @@ where
         self,
         memo: Memo<T>,
         style: StyleId,
-    ) -> ExecPad<PadLine2<Memo<T>>, Stg, Blk, Hld, Ref, Act, Hnt> {
-        ExecPad {
+    ) -> ActionPad<PadLine2<Memo<T>>, Stg, Blk, Hld, Ref, Act, Hnt> {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -521,8 +521,8 @@ where
     pub fn hints<Source: LabelSource + Clone, Dis: BoolSource>(
         self,
         hints: &[Hint<Source, Dis>],
-    ) -> ExecPad<L2, Stg, Blk, Hld, Ref, Act, HintRow<Source, Dis>> {
-        ExecPad {
+    ) -> ActionPad<L2, Stg, Blk, Hld, Ref, Act, HintRow<Source, Dis>> {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -535,7 +535,7 @@ where
             refused: self.refused,
             on_press: self.on_press,
             hints: HintRow {
-                list: InlineList::from_slice(hints, MAX_EXEC_PADS),
+                list: InlineList::from_slice(hints, MAX_ACTION_PADS),
                 staged_only: false,
             },
             enabled: self.enabled,
@@ -545,13 +545,13 @@ where
     }
 
     /// Attach line-2 [`Hint`] keycap badges shown only while this pad is staged
-    /// (replacing line-2 price text in `Paint` with `0` Build/Measure/Place).
+    /// (replacing line-2 value text in `Paint` with `0` Build/Measure/Place).
     #[must_use]
     pub fn staged_hints<Source: LabelSource + Clone, Dis: BoolSource>(
         self,
         hints: &[Hint<Source, Dis>],
-    ) -> ExecPad<L2, Stg, Blk, Hld, Ref, Act, HintRow<Source, Dis>> {
-        ExecPad {
+    ) -> ActionPad<L2, Stg, Blk, Hld, Ref, Act, HintRow<Source, Dis>> {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -564,7 +564,7 @@ where
             refused: self.refused,
             on_press: self.on_press,
             hints: HintRow {
-                list: InlineList::from_slice(hints, MAX_EXEC_PADS),
+                list: InlineList::from_slice(hints, MAX_ACTION_PADS),
                 staged_only: true,
             },
             enabled: self.enabled,
@@ -577,8 +577,8 @@ where
     /// cell lens, or a [`Timed`] timestamp lens), read in `Paint` only (`0`
     /// Build/Measure/Place).
     #[must_use]
-    pub fn staged<S: StagedSource>(self, staged: S) -> ExecPad<L2, S, Blk, Hld, Ref, Act, Hnt> {
-        ExecPad {
+    pub fn staged<S: StagedSource>(self, staged: S) -> ActionPad<L2, S, Blk, Hld, Ref, Act, Hnt> {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -604,7 +604,7 @@ where
         self,
         staged_at: Src,
         ttl: Duration,
-    ) -> ExecPad<L2, Timed<Src>, Blk, Hld, Ref, Act, Hnt> {
+    ) -> ActionPad<L2, Timed<Src>, Blk, Hld, Ref, Act, Hnt> {
         self.staged(Timed::new(staged_at, ttl))
     }
 
@@ -615,8 +615,8 @@ where
     /// `on_press`. A click raises [`crate::Cue::Blocked`]; a hold built with
     /// [`Self::hold_ms`] raises no cue when it completes.
     #[must_use]
-    pub fn blocked<B: BoolSource>(self, blocked: B) -> ExecPad<L2, Stg, B, Hld, Ref, Act, Hnt> {
-        ExecPad {
+    pub fn blocked<B: BoolSource>(self, blocked: B) -> ActionPad<L2, Stg, B, Hld, Ref, Act, Hnt> {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -643,9 +643,9 @@ where
     pub fn hold<Src: HoldSource>(
         self,
         source: Src,
-    ) -> ExecPad<L2, Stg, Blk, HoldBind<Src>, Ref, Act, Hnt> {
+    ) -> ActionPad<L2, Stg, Blk, HoldBind<Src>, Ref, Act, Hnt> {
         let ms = self.hold.duration_ms();
-        ExecPad {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -675,9 +675,9 @@ where
     /// that time. A still pointer with `ms` other than 500 therefore fires at
     /// 500 ms or on release, not when the fill completes.
     #[must_use]
-    pub fn hold_ms(self, ms: u16) -> ExecPad<L2, Stg, Blk, HoldBind<Hld::Source>, Ref, Act, Hnt> {
+    pub fn hold_ms(self, ms: u16) -> ActionPad<L2, Stg, Blk, HoldBind<Hld::Source>, Ref, Act, Hnt> {
         let source = self.hold.source();
-        ExecPad {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -704,8 +704,8 @@ where
         self,
         refused_at: Src,
         flash: Duration,
-    ) -> ExecPad<L2, Stg, Blk, Hld, Timed<Src>, Act, Hnt> {
-        ExecPad {
+    ) -> ActionPad<L2, Stg, Blk, Hld, Timed<Src>, Act, Hnt> {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -727,8 +727,8 @@ where
     /// Action fired when this pad is activated (`()`, `Action<S, M, ()>`, or
     /// `Action<S, M, FrameInstant>`).
     #[must_use]
-    pub fn on_press<A: OnPress>(self, on_press: A) -> ExecPad<L2, Stg, Blk, Hld, Ref, A, Hnt> {
-        ExecPad {
+    pub fn on_press<A: OnPress>(self, on_press: A) -> ActionPad<L2, Stg, Blk, Hld, Ref, A, Hnt> {
+        ActionPad {
             finish: self.finish,
             line1: self.line1,
             short: self.short,
@@ -767,12 +767,12 @@ where
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::ExecPad`].
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::ActionPad`].
     #[must_use]
     pub const fn fx(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(Part::ExecPad),
-            "a per-instance ExecPad EffectSet violates the WFX1 budgets"
+            set.fits_part(Part::ActionPad),
+            "a per-instance ActionPad EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Replace(set);
         self
@@ -783,18 +783,18 @@ where
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::ExecPad`].
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::ActionPad`].
     #[must_use]
     pub const fn fx_also(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(Part::ExecPad),
-            "a per-instance ExecPad EffectSet violates the WFX1 budgets"
+            set.fits_part(Part::ActionPad),
+            "a per-instance ActionPad EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Overlay(set);
         self
     }
 
-    /// Measure this pad's natural full/short width and height for `ExecBay`.
+    /// Measure this pad's natural full/short width and height for `ActionBay`.
     fn measure_extents(
         &self,
         rd: &Rd<'_, lane::Measure>,
@@ -815,7 +815,7 @@ where
             None => (0.0, 0.0, 0.0),
         };
 
-        let price_size = if L2::HAS_LINE2 {
+        let value_size = if L2::HAS_LINE2 {
             self.line2.measure_line2(rd, cx, self.fixed_chars)
         } else {
             Size::ZERO
@@ -826,17 +826,17 @@ where
         let (l2_w, l2_h) = if self.hints.len() > 0 && L2::HAS_LINE2 {
             if self.hints.staged_only() {
                 (
-                    price_size.width.max(hints_size.width),
-                    price_size.height.max(hints_size.height),
+                    value_size.width.max(hints_size.width),
+                    value_size.height.max(hints_size.height),
                 )
             } else {
                 (
-                    price_size.width + HINT_GAP + hints_size.width,
-                    price_size.height.max(hints_size.height),
+                    value_size.width + HINT_GAP + hints_size.width,
+                    value_size.height.max(hints_size.height),
                 )
             }
         } else if L2::HAS_LINE2 {
-            (price_size.width, price_size.height)
+            (value_size.width, value_size.height)
         } else {
             (hints_size.width, hints_size.height)
         };
@@ -906,7 +906,7 @@ fn measure_hint_row<Hnt: PadHints>(
     Size::new(total_w, max_h)
 }
 
-/// Type-level heterogeneous list of [`ExecPad`] items inside an [`ExecBay`]
+/// Type-level heterogeneous list of [`ActionPad`] items inside an [`ActionBay`]
 /// (zero heap allocations on Build). Sealed.
 pub trait PadList: sealed::Sealed + Clone + PartialEq + Send + 'static {
     /// Number of pads in this list.
@@ -915,11 +915,11 @@ pub trait PadList: sealed::Sealed + Clone + PartialEq + Send + 'static {
 
     /// Reconcile every pad child into `ui` and store its `NodeId` in `nodes`.
     #[doc(hidden)]
-    fn reconcile_pads<St: ExecBayStore>(
+    fn reconcile_pads<St: ActionBayStore>(
         &self,
         ui: &mut Ui<'_>,
         store: St,
-        nodes: &mut [Option<NodeId>; MAX_EXEC_PADS],
+        nodes: &mut [Option<NodeId>; MAX_ACTION_PADS],
     );
 
     /// Measure natural extents of every pad into `out[..Self::COUNT]`.
@@ -930,7 +930,7 @@ pub trait PadList: sealed::Sealed + Clone + PartialEq + Send + 'static {
         cx: &mut MeasureCx<'_>,
         look: Look,
         pad_layout: &Layout,
-        out: &mut [PadExtents; MAX_EXEC_PADS],
+        out: &mut [PadExtents; MAX_ACTION_PADS],
     );
 }
 
@@ -938,11 +938,11 @@ impl PadList for () {
     const COUNT: usize = 0;
 
     #[inline]
-    fn reconcile_pads<St: ExecBayStore>(
+    fn reconcile_pads<St: ActionBayStore>(
         &self,
         _ui: &mut Ui<'_>,
         _store: St,
-        _nodes: &mut [Option<NodeId>; MAX_EXEC_PADS],
+        _nodes: &mut [Option<NodeId>; MAX_ACTION_PADS],
     ) {
     }
 
@@ -953,7 +953,7 @@ impl PadList for () {
         _cx: &mut MeasureCx<'_>,
         _look: Look,
         _pad_layout: &Layout,
-        _out: &mut [PadExtents; MAX_EXEC_PADS],
+        _out: &mut [PadExtents; MAX_ACTION_PADS],
     ) {
     }
 }
@@ -969,7 +969,7 @@ pub struct PadCons<Rest, Tail> {
 impl<Rest, Tail> sealed::Sealed for PadCons<Rest, Tail> {}
 
 impl<Rest, L2, Stg, Blk, Hld, Ref, Act, Hnt> PadList
-    for PadCons<Rest, ExecPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>>
+    for PadCons<Rest, ActionPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>>
 where
     Rest: PadList,
     L2: Line2Spec,
@@ -982,17 +982,17 @@ where
 {
     const COUNT: usize = Rest::COUNT + 1;
 
-    fn reconcile_pads<St: ExecBayStore>(
+    fn reconcile_pads<St: ActionBayStore>(
         &self,
         ui: &mut Ui<'_>,
         store: St,
-        nodes: &mut [Option<NodeId>; MAX_EXEC_PADS],
+        nodes: &mut [Option<NodeId>; MAX_ACTION_PADS],
     ) {
         self.rest.reconcile_pads(ui, store, nodes);
         let idx = Rest::COUNT;
-        if idx < MAX_EXEC_PADS {
+        if idx < MAX_ACTION_PADS {
             nodes[idx] = ui.add(
-                ExecPadNode {
+                ActionPadNode {
                     store,
                     index: idx,
                     pad: self.tail.clone(),
@@ -1008,23 +1008,23 @@ where
         cx: &mut MeasureCx<'_>,
         look: Look,
         pad_layout: &Layout,
-        out: &mut [PadExtents; MAX_EXEC_PADS],
+        out: &mut [PadExtents; MAX_ACTION_PADS],
     ) {
         self.rest.measure_pads(rd, cx, look, pad_layout, out);
         let idx = Rest::COUNT;
-        if idx < MAX_EXEC_PADS {
+        if idx < MAX_ACTION_PADS {
             out[idx] = self.tail.measure_extents(rd, cx, look, pad_layout);
         }
     }
 }
 
-/// Execution bay container ([`Part::ExecBay`]) arranging equal-width [`ExecPad`]s.
+/// Action bay container ([`Part::ActionBay`]) arranging equal-width [`ActionPad`]s.
 ///
 /// Lays out pads in a contiguous horizontal row at normal widths, stacking
 /// vertically into [`Axis::Column`] at narrow widths and re-masking every pad's
-/// corners and seam via [`ExecBayState`].
+/// corners and seam via [`ActionBayState`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct ExecBay<St = StateId<ExecBayState>, Pads = ()> {
+pub struct ActionBay<St = StateId<ActionBayState>, Pads = ()> {
     store: St,
     pads: Pads,
     /// Optional explicit width threshold below which pads stack vertically
@@ -1032,9 +1032,9 @@ pub struct ExecBay<St = StateId<ExecBayState>, Pads = ()> {
     pub stack_below: f32,
 }
 
-impl<St: ExecBayStore> ExecBay<St, ()> {
-    /// An empty execution bay backed by `state` (`StateId<ExecBayState>`,
-    /// `Lens<S, ExecBayState>`, or `LensAtMut<S, ExecBayState>`).
+impl<St: ActionBayStore> ActionBay<St, ()> {
+    /// An empty action bay backed by `state` (`StateId<ActionBayState>`,
+    /// `Lens<S, ActionBayState>`, or `LensAtMut<S, ActionBayState>`).
     #[must_use]
     pub const fn new(state: St) -> Self {
         Self {
@@ -1045,8 +1045,8 @@ impl<St: ExecBayStore> ExecBay<St, ()> {
     }
 }
 
-impl<St: ExecBayStore, Pads: PadList> ExecBay<St, Pads> {
-    /// Append an [`ExecPad`] to this bay (up to [`MAX_EXEC_PADS`]).
+impl<St: ActionBayStore, Pads: PadList> ActionBay<St, Pads> {
+    /// Append an [`ActionPad`] to this bay (up to [`MAX_ACTION_PADS`]).
     #[must_use]
     #[expect(
         clippy::type_complexity,
@@ -1054,8 +1054,8 @@ impl<St: ExecBayStore, Pads: PadList> ExecBay<St, Pads> {
     )]
     pub fn pad<L2, Stg, Blk, Hld, Ref, Act, Hnt>(
         self,
-        pad: ExecPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>,
-    ) -> ExecBay<St, PadCons<Pads, ExecPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>>>
+        pad: ActionPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>,
+    ) -> ActionBay<St, PadCons<Pads, ActionPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>>>
     where
         L2: Line2Spec,
         Stg: StagedSource,
@@ -1065,7 +1065,7 @@ impl<St: ExecBayStore, Pads: PadList> ExecBay<St, Pads> {
         Act: OnPress,
         Hnt: PadHints,
     {
-        ExecBay {
+        ActionBay {
             store: self.store,
             pads: PadCons {
                 rest: self.pads,
@@ -1085,22 +1085,22 @@ impl<St: ExecBayStore, Pads: PadList> ExecBay<St, Pads> {
     }
 }
 
-impl<St: ExecBayStore, Pads: PadList> Widget for ExecBay<St, Pads> {
-    type Body = ExecBayBody<St, Pads>;
+impl<St: ActionBayStore, Pads: PadList> Widget for ActionBay<St, Pads> {
+    type Body = ActionBayBody<St, Pads>;
 
     fn spec(&self) -> MountSpec {
-        let ch = Part::ExecBay.chassis();
+        let ch = Part::ActionBay.chassis();
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: ch.reserve,
             rows: ch.rows,
-            ..MountSpec::new(kinds::EXEC_BAY).segment(ch.segment)
+            ..MountSpec::new(kinds::ACTION_BAY).segment(ch.segment)
         }
     }
 
-    fn make() -> ExecBayBody<St, Pads> {
-        ExecBayBody {
-            pad_nodes: [None; MAX_EXEC_PADS],
+    fn make() -> ActionBayBody<St, Pads> {
+        ActionBayBody {
+            pad_nodes: [None; MAX_ACTION_PADS],
             pad_count: 0,
             last_axis: Cell::new(Axis::Row),
             max_full_pad_w: Cell::new(0.0),
@@ -1109,18 +1109,18 @@ impl<St: ExecBayStore, Pads: PadList> Widget for ExecBay<St, Pads> {
     }
 }
 
-/// [`ExecBay`]'s body: builds pad children, lays out equal-width horizontal
+/// [`ActionBay`]'s body: builds pad children, lays out equal-width horizontal
 /// rows or narrow-tier vertical columns, and writes `PadSlot` cells in
 /// `Place`.
-pub struct ExecBayBody<St, Pads> {
-    pad_nodes: [Option<NodeId>; MAX_EXEC_PADS],
+pub struct ActionBayBody<St, Pads> {
+    pad_nodes: [Option<NodeId>; MAX_ACTION_PADS],
     pad_count: usize,
     last_axis: Cell<Axis>,
     max_full_pad_w: Cell<f32>,
     marker: PhantomData<fn() -> (St, Pads)>,
 }
 
-impl<St, Pads> ExecBayBody<St, Pads> {
+impl<St, Pads> ActionBayBody<St, Pads> {
     /// Mounted child `NodeId` for pad `index`, if present.
     #[must_use]
     pub const fn pad_node(&self, index: usize) -> Option<NodeId> {
@@ -1132,21 +1132,21 @@ impl<St, Pads> ExecBayBody<St, Pads> {
     }
 }
 
-impl<St: ExecBayStore, Pads: PadList> Body for ExecBayBody<St, Pads> {
+impl<St: ActionBayStore, Pads: PadList> Body for ActionBayBody<St, Pads> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let bay = rd.widget::<ExecBay<St, Pads>>();
+        let bay = rd.widget::<ActionBay<St, Pads>>();
         let mut ui = Ui::new(cx.kids(), rd, bay.look);
-        self.pad_nodes = [None; MAX_EXEC_PADS];
-        self.pad_count = Pads::COUNT.min(MAX_EXEC_PADS);
+        self.pad_nodes = [None; MAX_ACTION_PADS];
+        self.pad_count = Pads::COUNT.min(MAX_ACTION_PADS);
         bay.pads
             .reconcile_pads(&mut ui, bay.store, &mut self.pad_nodes);
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let bay = rd.widget::<ExecBay<St, Pads>>();
+        let bay = rd.widget::<ActionBay<St, Pads>>();
         let look = bay.look;
-        let bay_layout = look.layout(rd, Part::ExecBay);
-        let pad_layout = look.layout(rd, Part::ExecPad);
+        let bay_layout = look.layout(rd, Part::ActionBay);
+        let pad_layout = look.layout(rd, Part::ActionPad);
         let n = self.pad_count;
         let c = cx.constraints();
         let scale = cx.scale();
@@ -1160,7 +1160,7 @@ impl<St: ExecBayStore, Pads: PadList> Body for ExecBayBody<St, Pads> {
             ));
         }
 
-        let mut extents = [PadExtents::default(); MAX_EXEC_PADS];
+        let mut extents = [PadExtents::default(); MAX_ACTION_PADS];
         bay.pads
             .measure_pads(rd, cx, look, pad_layout, &mut extents);
 
@@ -1228,12 +1228,12 @@ impl<St: ExecBayStore, Pads: PadList> Body for ExecBayBody<St, Pads> {
     }
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
-        let bay = rd.widget::<ExecBay<St, Pads>>();
+        let bay = rd.widget::<ActionBay<St, Pads>>();
         let n = self.pad_count;
         if n == 0 {
             return;
         }
-        let bay_layout = bay.look.layout(rd, Part::ExecBay);
+        let bay_layout = bay.look.layout(rd, Part::ActionBay);
         let insets = bay_layout.insets;
         let scale = cx.scale();
         let bay_size = cx.size();
@@ -1252,7 +1252,7 @@ impl<St: ExecBayStore, Pads: PadList> Body for ExecBayBody<St, Pads> {
         let axis = if stacked { Axis::Column } else { Axis::Row };
 
         let max_full_w = self.max_full_pad_w.get();
-        let mut slots = [PadSlot::default(); MAX_EXEC_PADS];
+        let mut slots = [PadSlot::default(); MAX_ACTION_PADS];
         let mut cursor_x = snap(insets.left, scale);
         let mut cursor_y = snap(insets.top, scale);
 
@@ -1291,9 +1291,9 @@ impl<St: ExecBayStore, Pads: PadList> Body for ExecBayBody<St, Pads> {
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
         }
-        let bay = rd.widget::<ExecBay<St, Pads>>();
+        let bay = rd.widget::<ActionBay<St, Pads>>();
         let look = bay.look;
-        let recipe = look.recipe(rd, Part::ExecBay, Finish::Neutral);
+        let recipe = look.recipe(rd, Part::ActionBay, Finish::Neutral);
         let _ = paint_part(
             cx,
             look,
@@ -1302,18 +1302,18 @@ impl<St: ExecBayStore, Pads: PadList> Body for ExecBayBody<St, Pads> {
     }
 }
 
-/// Internal child widget props for one [`ExecPad`] mounted inside [`ExecBay`].
+/// Internal child widget props for one [`ActionPad`] mounted inside [`ActionBay`].
 #[derive(Debug, Clone, PartialEq)]
-struct ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt> {
+struct ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt> {
     store: St,
     index: usize,
-    pad: ExecPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>,
+    pad: ActionPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>,
 }
 
 impl<St, L2, Stg, Blk, Hld, Ref, Act, Hnt> Widget
-    for ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>
+    for ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>
 where
-    St: ExecBayStore,
+    St: ActionBayStore,
     L2: Line2Spec,
     Stg: StagedSource,
     Blk: BoolSource,
@@ -1322,13 +1322,13 @@ where
     Act: OnPress,
     Hnt: PadHints,
 {
-    type Body = ExecPadBody<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>;
+    type Body = ActionPadBody<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>;
 
     fn spec(&self) -> MountSpec {
-        let ch = Part::ExecPad.chassis();
+        let ch = Part::ActionPad.chassis();
         // Reserve +1 extra quad unconditionally for hold progress fill so a
         // hold on a blocked or refused pad stays strictly inside reserve
-        // (`Part::ExecPad.cap() + SegmentRing + 1`, MT-D6 §5).
+        // (`Part::ActionPad.cap() + SegmentRing + 1`, MT-D6 §5).
         let mut reserve = ch.with_extra_quads(1);
         if let Some((ref text, _)) = self.pad.line1 {
             let max_len = match self.pad.short {
@@ -1359,41 +1359,41 @@ where
             flags,
             reserve,
             rows: ch.rows,
-            ..MountSpec::new(kinds::EXEC_PAD).segment(ch.segment)
+            ..MountSpec::new(kinds::ACTION_PAD).segment(ch.segment)
         }
     }
 
     fn make() -> Self::Body {
-        ExecPadBody::new()
+        ActionPadBody::new()
     }
 }
 
-type ExecPadMarker<St, L2, Stg, Blk, Ref, Act, Hnt> =
+type ActionPadMarker<St, L2, Stg, Blk, Ref, Act, Hnt> =
     PhantomData<fn() -> (St, L2, Stg, Blk, Ref, Act, Hnt)>;
 
-/// Body of a mounted [`ExecPad`] child inside [`ExecBay`].
-pub struct ExecPadBody<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt> {
+/// Body of a mounted [`ActionPad`] child inside [`ActionBay`].
+pub struct ActionPadBody<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt> {
     interaction: Interaction,
     motion: ChassisMotion,
     hold: Hld::BodyState,
-    hint_nodes: [Option<NodeId>; MAX_EXEC_PADS],
+    hint_nodes: [Option<NodeId>; MAX_ACTION_PADS],
     hint_count: usize,
     line1_h: Cell<f32>,
     line2_h: Cell<f32>,
     line2_text_w: Cell<f32>,
     line2_hints_w: Cell<f32>,
-    marker: ExecPadMarker<St, L2, Stg, Blk, Ref, Act, Hnt>,
+    marker: ActionPadMarker<St, L2, Stg, Blk, Ref, Act, Hnt>,
 }
 
 impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
-    ExecPadBody<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>
+    ActionPadBody<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>
 {
     fn new() -> Self {
         Self {
             interaction: Interaction::default(),
             motion: ChassisMotion::new(),
             hold: Hld::BodyState::default(),
-            hint_nodes: [None; MAX_EXEC_PADS],
+            hint_nodes: [None; MAX_ACTION_PADS],
             hint_count: 0,
             line1_h: Cell::new(0.0),
             line2_h: Cell::new(0.0),
@@ -1423,13 +1423,13 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "cold paint path outlined from ExecPadBody::paint"
+        reason = "cold paint path outlined from ActionPadBody::paint"
     )]
     fn paint_cold(
         &mut self,
         rd: &Rd<'_, lane::Paint>,
         cx: &mut PaintCx<'_>,
-        node: &ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>,
+        node: &ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>,
         look: Look,
         recipe: &Recipe,
         state: State,
@@ -1547,7 +1547,7 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
         &self,
         rd: &Rd<'_, lane::Paint>,
         cx: &mut PaintCx<'_>,
-        pad: &ExecPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>,
+        pad: &ActionPad<L2, Stg, Blk, Hld, Ref, Act, Hnt>,
         look: Look,
         recipe: &Recipe,
         state: State,
@@ -1568,7 +1568,7 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
 
         let has_l1 = pad.line1.is_some();
         let has_l2_row = L2::HAS_LINE2 || pad.hints.len() > 0;
-        let show_price =
+        let show_value =
             L2::HAS_LINE2 && !(staged && pad.hints.len() > 0 && pad.hints.staged_only());
         let l1_h = self.line1_h.get();
         let l2_h = self.line2_h.get();
@@ -1595,21 +1595,21 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
             cx.text_str_unbounded([center_x, l1_cy], text, style, Align2::CENTER_CENTER, paint);
         }
 
-        if show_price {
-            let price_cx = if pad.hints.len() > 0 && !pad.hints.staged_only() {
-                let price_w = self.line2_text_w.get();
+        if show_value {
+            let value_cx = if pad.hints.len() > 0 && !pad.hints.staged_only() {
+                let value_w = self.line2_text_w.get();
                 let hints_w = self.line2_hints_w.get();
-                if price_w > 0.0 && hints_w > 0.0 {
-                    let row_w = price_w + HINT_GAP + hints_w;
+                if value_w > 0.0 && hints_w > 0.0 {
+                    let row_w = value_w + HINT_GAP + hints_w;
                     let start_x = insets.left + 0.5 * (inner_w - row_w).max(0.0);
-                    start_x + 0.5 * price_w
+                    start_x + 0.5 * value_w
                 } else {
                     center_x
                 }
             } else {
                 center_x
             };
-            pad.line2.paint_line2(rd, cx, [price_cx, l2_cy], paint);
+            pad.line2.paint_line2(rd, cx, [value_cx, l2_cy], paint);
         }
     }
 
@@ -1617,19 +1617,20 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
     #[inline(never)]
     #[expect(
         clippy::type_complexity,
-        reason = "cold ambient sync path matches ExecPadNode's generic parameters"
+        reason = "cold ambient sync path matches ActionPadNode's generic parameters"
     )]
     fn props_ambient_cold(
         &mut self,
         rd: &Rd<'_, lane::Props>,
         cx: &mut PropsCx<'_>,
-        node: &Themed<ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>,
+        node: &Themed<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>,
     ) {
         let look = node.look;
         let pad = &node.pad;
         let feel = look.props_feel(rd, cx);
         if self.motion.note_feel(look, feel) || pad.fx.is_override() {
-            let target = chassis::ControlTarget::new(look, Part::ExecPad, pad.finish, pad.enabled);
+            let target =
+                chassis::ControlTarget::new(look, Part::ActionPad, pad.finish, pad.enabled);
             let state = self.interaction.state(pad.enabled);
             let focused = self.interaction.ring(pad.enabled);
             self.motion
@@ -1641,9 +1642,9 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
 }
 
 impl<St, L2, Stg, Blk, Hld, Ref, Act, Hnt> Body
-    for ExecPadBody<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>
+    for ActionPadBody<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>
 where
-    St: ExecBayStore,
+    St: ActionBayStore,
     L2: Line2Spec,
     Stg: StagedSource,
     Blk: BoolSource,
@@ -1653,12 +1654,12 @@ where
     Hnt: PadHints,
 {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let node = rd.widget::<ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
+        let node = rd.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
         let mut ui = Ui::new(cx.kids(), rd, node.look);
         let staged = node.pad.staged;
         let staged_only = node.pad.hints.staged_only();
-        let count = node.pad.hints.len().min(MAX_EXEC_PADS);
-        self.hint_nodes = [None; MAX_EXEC_PADS];
+        let count = node.pad.hints.len().min(MAX_ACTION_PADS);
+        self.hint_nodes = [None; MAX_ACTION_PADS];
         self.hint_count = count;
         for i in 0..count {
             if let Some(hint) = node.pad.hints.get(i) {
@@ -1675,10 +1676,10 @@ where
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let node = rd.widget::<ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
+        let node = rd.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
         let look = node.look;
         self.motion.note_look(look);
-        let layout = look.layout(rd, Part::ExecPad);
+        let layout = look.layout(rd, Part::ActionPad);
         let size = cx.constraints().constrain(layout.min);
 
         let l1_h = match node.pad.line1 {
@@ -1689,7 +1690,7 @@ where
             }
             None => 0.0,
         };
-        let price_size = if L2::HAS_LINE2 {
+        let value_size = if L2::HAS_LINE2 {
             node.pad.line2.measure_line2(rd, cx, node.pad.fixed_chars)
         } else {
             Size::ZERO
@@ -1707,8 +1708,8 @@ where
             }
         }
         self.line1_h.set(l1_h);
-        self.line2_h.set(price_size.height.max(hints_max_h));
-        self.line2_text_w.set(price_size.width);
+        self.line2_h.set(value_size.height.max(hints_max_h));
+        self.line2_text_w.set(value_size.width);
         size
     }
 
@@ -1716,8 +1717,8 @@ where
         if self.hint_count == 0 {
             return;
         }
-        let node = rd.widget::<ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
-        let layout = node.look.layout(rd, Part::ExecPad);
+        let node = rd.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
+        let layout = node.look.layout(rd, Part::ActionPad);
         let insets = layout.insets;
         let size = cx.size();
         let scale = cx.scale();
@@ -1745,10 +1746,10 @@ where
         }
         self.line2_hints_w.set(hints_w);
         let start_x = if L2::HAS_LINE2 && !node.pad.hints.staged_only() {
-            let price_w = self.line2_text_w.get();
-            if price_w > 0.0 && hints_w > 0.0 {
-                let row_w = price_w + HINT_GAP + hints_w;
-                insets.left + 0.5 * (inner_w - row_w).max(0.0) + price_w + HINT_GAP
+            let value_w = self.line2_text_w.get();
+            if value_w > 0.0 && hints_w > 0.0 {
+                let row_w = value_w + HINT_GAP + hints_w;
+                insets.left + 0.5 * (inner_w - row_w).max(0.0) + value_w + HINT_GAP
             } else {
                 insets.left + 0.5 * (inner_w - hints_w).max(0.0)
             }
@@ -1771,13 +1772,15 @@ where
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
         }
-        let node = rd.widget::<ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
+        let node = rd.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
         let look = node.look;
         let pad = &node.pad;
         let slot = node.store.read_slot(rd, node.index);
-        let recipe = look.recipe(rd, Part::ExecPad, pad.finish);
+        let recipe = look.recipe(rd, Part::ActionPad, pad.finish);
         let ring = if self.interaction.ring(pad.enabled) {
-            Part::ExecPad.ring().map(|r| look.recipe(rd, r, pad.finish))
+            Part::ActionPad
+                .ring()
+                .map(|r| look.recipe(rd, r, pad.finish))
         } else {
             None
         };
@@ -1799,7 +1802,7 @@ where
         } else {
             0.0
         };
-        let state = exec_pad_state(self.interaction, pad.enabled, refused, blocked, staged);
+        let state = action_pad_state(self.interaction, pad.enabled, refused, blocked, staged);
 
         if ring.is_none() && !self.motion.is_active() {
             let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height])
@@ -1829,7 +1832,7 @@ where
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        let node = rd.widget::<ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
+        let node = rd.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
         if cx.whole_pass() || self.motion.needs_ambient_sync() || node.pad.fx.is_override() {
             self.props_ambient_cold(rd, cx, node);
             return;
@@ -1838,7 +1841,7 @@ where
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(node) = cx.widget::<ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>() else {
+        let Some(node) = cx.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>() else {
             return Handled::No;
         };
         let (look, finish, enabled, keys, on_press, fx, staged_src, blocked_src, refused_src, hold) = (
@@ -1874,7 +1877,7 @@ where
                 enabled,
                 keys,
                 hold_ms,
-                |i| exec_pad_state(i, enabled, refused, blocked, staged),
+                |i| action_pad_state(i, enabled, refused, blocked, staged),
             );
             if fired {
                 on_press.press(cx.lease(), ev_at);
@@ -1887,12 +1890,12 @@ where
             &mut self.motion,
             event,
             chassis::ReactSpec {
-                target: chassis::ControlTarget::new(look, Part::ExecPad, finish, enabled),
+                target: chassis::ControlTarget::new(look, Part::ActionPad, finish, enabled),
                 pinned: None,
                 checked: None,
                 fx,
             },
-            |i| exec_pad_state(i, enabled, refused, blocked, staged),
+            |i| action_pad_state(i, enabled, refused, blocked, staged),
         );
         if out.activate {
             on_press.press(cx.lease(), at);
@@ -1901,12 +1904,12 @@ where
     }
 
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
-        let node = cx.widget::<ExecPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>()?;
+        let node = cx.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>()?;
         Some(control_cursor(node.pad.enabled))
     }
 }
 
-/// Embedded line-2 [`Hint`] child inside [`ExecPad`], optionally gated in
+/// Embedded line-2 [`Hint`] child inside [`ActionPad`], optionally gated in
 /// `Paint` by the pad's staged state (`0` Build/Measure/Place on stage flip).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PadHintNode<Source, Dis, Stg> {
@@ -1931,7 +1934,7 @@ impl<Source: LabelSource, Dis: BoolSource, Stg: StagedSource> Widget
             flags,
             reserve: ch.reserve.glyph_run(self.hint.reserve_glyphs),
             rows: ch.rows,
-            ..MountSpec::new(kinds::EXEC_PAD_HINT).segment(ch.segment)
+            ..MountSpec::new(kinds::ACTION_PAD_HINT).segment(ch.segment)
         }
     }
 
@@ -1942,7 +1945,7 @@ impl<Source: LabelSource, Dis: BoolSource, Stg: StagedSource> Widget
 
 type PadHintMarker<Source, Dis, Stg> = PhantomData<fn() -> (Source, Dis, Stg)>;
 
-/// Body for embedded line-2 [`Hint`] children inside [`ExecPad`].
+/// Body for embedded line-2 [`Hint`] children inside [`ActionPad`].
 struct PadHintBody<Source, Dis, Stg>(PadHintMarker<Source, Dis, Stg>);
 
 impl<Source: LabelSource, Dis: BoolSource, Stg: StagedSource> Body

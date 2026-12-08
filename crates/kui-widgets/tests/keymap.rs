@@ -1,8 +1,7 @@
 //! Integration tests for `MT-31`: [`Keymap`], [`Legend`], [`KeymapRow`],
 //! [`KeymapState`], [`ModText`], and sealed cell/modifier sources.
 //!
-//! Covers every `app-readiness.md §1.2.6`, `RD:1036`, `MT-D2 §3.9b`,
-//! and `MT-D2 §6.11` contract:
+//! Covers the keymap and legend contract (`MT-D2 §3.9b`, `MT-D2 §6.11`):
 //! - Per-row repaint on action state change (`1` Paint, `0` B/M/P, `0` deferred).
 //! - Per-segment repaint on live label cell update with `label_chars` (`1` Paint,
 //!   `0` B/M/P).
@@ -277,8 +276,8 @@ fn keymap_state_change_repaints_only_that_row() {
     unrooted.set_viewport(480, 320, 1.0);
     let st = unrooted.lease().insert_state(|cx| SheetModel {
         labels: [
-            cx.local(inline32("Buy @ Bid")),
-            cx.local(inline32("Sell @ Ask")),
+            cx.local(inline32("Save Draft")),
+            cx.local(inline32("Send Now")),
             cx.local(inline32("Cancel All")),
             cx.local(inline32("Flatten")),
             cx.local(inline32("Size 1")),
@@ -519,14 +518,14 @@ fn legend_shift_switches_text_in_paint_with_zero_build_and_selective_repaint() {
     let st = unrooted.lease().insert_state(|cx| LegendModel {
         mods: cx.local(Modifiers::NONE),
         labels: [
-            cx.local(inline32("Buy @ Bid")),
-            cx.local(inline32("Sell @ Ask")),
+            cx.local(inline32("Save Draft")),
+            cx.local(inline32("Send Now")),
             cx.local(inline32("Cancel")),
             cx.local(inline32("Help")),
         ],
         alt_labels: [
-            cx.local(inline32("Buy @ Ask")),
-            cx.local(inline32("Sell @ Bid")),
+            cx.local(inline32("Save Copy")),
+            cx.local(inline32("Send Later")),
             cx.local(inline32("")),
             cx.local(inline32("")),
         ],
@@ -608,14 +607,14 @@ fn legend_shift_switches_text_in_paint_with_zero_build_and_selective_repaint() {
     let st_f = unrooted_f.lease().insert_state(|cx| LegendModel {
         mods: cx.local(Modifiers::SHIFT),
         labels: [
-            cx.local(inline32("Buy @ Bid")),
-            cx.local(inline32("Sell @ Ask")),
+            cx.local(inline32("Save Draft")),
+            cx.local(inline32("Send Now")),
             cx.local(inline32("Cancel")),
             cx.local(inline32("Help")),
         ],
         alt_labels: [
-            cx.local(inline32("Buy @ Ask")),
-            cx.local(inline32("Sell @ Bid")),
+            cx.local(inline32("Save Copy")),
+            cx.local(inline32("Send Later")),
             cx.local(inline32("")),
             cx.local(inline32("")),
         ],
@@ -649,7 +648,7 @@ fn legend_shift_switches_text_in_paint_with_zero_build_and_selective_repaint() {
     assert_eq!(lanes(v_rel), [0, 0, 0, 2]);
     assert_eq!(snapshot_scene(&phases), snap_base);
 
-    // Quote tick updating segment 2's label cell repaints ONLY segment 2.
+    // Value tick updating segment 2's label cell repaints ONLY segment 2.
     phases.lease().update(st, |m, marks| {
         m.labels[2].set(marks, inline32("Cancel (3)"));
     });
@@ -675,8 +674,8 @@ kui_core::state! {
     struct OverlayModel {
         open: Local<bool>,
         mods: Local<Modifiers>,
-        #[cells(price_at)]
-        prices: [Local<u32>; 3],
+        #[cells(value_at)]
+        values: [Local<u32>; 3],
         #[cells(enabled_at)]
         enabled: [Local<bool>; 3],
         #[cells(label_memo_at)]
@@ -692,11 +691,11 @@ fn compute_label_memo<const I: usize>(
 ) -> ModText<32> {
     OVERLAY_LABEL_COMPUTES.with(|c| c.set(c.get() + 1));
     let st = rd.state(id);
-    let px = *rd.local(&st.prices[I]);
+    let px = *rd.local(&st.values[I]);
     let mut base = InlineText::<32>::new();
     let _ = std::fmt::Write::write_fmt(&mut base, format_args!("Act{I} @ {px}"));
     let mut sh = InlineText::<32>::new();
-    let _ = std::fmt::Write::write_fmt(&mut sh, format_args!("Act{I} Mkt {px}"));
+    let _ = std::fmt::Write::write_fmt(&mut sh, format_args!("Act{I} Val {px}"));
     ModText::<32> {
         base,
         shift: sh,
@@ -719,7 +718,7 @@ fn build_overlay_model(cx: &mut kui_core::phase::StateCx<'_, OverlayModel>) -> O
     OverlayModel {
         open: cx.local(false),
         mods: cx.local(Modifiers::NONE),
-        prices: [cx.local(100), cx.local(200), cx.local(300)],
+        values: [cx.local(100), cx.local(200), cx.local(300)],
         enabled: [cx.local(true), cx.local(true), cx.local(false)],
         label_memos: [
             cx.memo(compute_label_memo::<0>),
@@ -808,8 +807,8 @@ fn closed_clip_overlay_reads_zero_row_memos() {
 
     for step in 1_u32..=5 {
         phases.lease().update(st, |m, marks| {
-            m.prices[0].set(marks, 100 + step);
-            m.prices[1].set(marks, 200 + step);
+            m.values[0].set(marks, 100 + step);
+            m.values[1].set(marks, 200 + step);
             m.enabled[2].set(marks, step % 2 == 0);
             m.mods.set(
                 marks,
@@ -857,7 +856,7 @@ fn closed_clip_overlay_reads_zero_row_memos() {
     );
     assert_zero_color_literals(&snapshot_scene(&phases));
 
-    // While open, mutate row 1's price -> ONLY row 1's label memo recomputes and ONLY row 1 paints!
+    // While open, mutate row 1's value -> ONLY row 1's label memo recomputes and ONLY row 1 paints!
     let km_node = *nodes_of::<
         KeymapBody<
             kui_core::phase::LensAt<OverlayModel, Memo<ModText<32>>>,
@@ -869,7 +868,7 @@ fn closed_clip_overlay_reads_zero_row_memos() {
     .expect("Keymap mounted when open");
     let row_nodes = children_of(&phases, km_node);
     phases.lease().update(st, |m, marks| {
-        m.prices[1].set(marks, 999);
+        m.values[1].set(marks, 999);
     });
     let (v_row1, def_row1) = step_frame(&mut phases, &mut delta, false);
     assert_eq!(def_row1, 0);
@@ -908,9 +907,9 @@ fn closed_clip_overlay_reads_zero_row_memos() {
     let sc_closed = state_computes();
     for step in 10_u32..15 {
         phases.lease().update(st, |m, marks| {
-            m.prices[0].set(marks, step);
-            m.prices[1].set(marks, step);
-            m.prices[2].set(marks, step);
+            m.values[0].set(marks, step);
+            m.values[1].set(marks, step);
+            m.values[2].set(marks, step);
             m.enabled[0].set(marks, step % 2 == 0);
             m.mods.set(marks, Modifiers::NONE);
         });
@@ -1000,7 +999,7 @@ fn sealed_latest_and_shared_sources_work_and_state_word_round_trips() {
     let (ss, mut ss_tx) = Shared::new(unrooted.lease().changes(), KeymapState::READY);
     let (sl, mut sl_tx) = Shared::new(
         unrooted.lease().changes(),
-        ModText::<32>::new("Buy @ Bid").shift("Buy @ Ask"),
+        ModText::<32>::new("Save Draft").shift("Save Copy"),
     );
     let (lq, mut lq_tx) = Latest::new(unrooted.lease().changes(), 10_u32);
 
@@ -1069,7 +1068,7 @@ fn sealed_latest_and_shared_sources_work_and_state_word_round_trips() {
 
     // Shared<KeymapState> + Shared<ModText> updates -> 0 Build/Measure/Place, 1 Paint.
     assert!(ss_tx.store(KeymapState::ACTIVE));
-    assert!(sl_tx.store(ModText::<32>::new("Buy @ Mid").shift("Buy @ Mkt")));
+    assert!(sl_tx.store(ModText::<32>::new("Save Note").shift("Save Page")));
     let (visits_shared_row, _) = step_frame(&mut phases, &mut delta, false);
     assert_eq!(lanes(visits_shared_row), [0, 0, 0, 1]);
     assert_ne!(snapshot_scene(&phases).glyphs, snap_shared_mods.glyphs);
@@ -1115,11 +1114,11 @@ impl Component for EdgeScreen {
         let rows = [
             KeymapRow::of(
                 "B",
-                ModText::<32>::new("Buy")
-                    .shift("Buy Shift")
-                    .alt("Buy Alt")
-                    .ctrl("Buy Ctrl")
-                    .super_key("Buy Cmd"),
+                ModText::<32>::new("Save")
+                    .shift("Save Shift")
+                    .alt("Save Alt")
+                    .ctrl("Save Ctrl")
+                    .super_key("Save Cmd"),
                 KeymapState::READY,
             ),
             KeymapRow::of(
@@ -1271,7 +1270,7 @@ impl Component for SlotScreen {
         // A modifier-aware `ModText` label takes the same slot rule.
         let sheet = [KeymapRow::of(
             "M",
-            ModText::<32>::new("Modify order"),
+            ModText::<32>::new("Rename entry"),
             KeymapState::READY,
         )];
         ui.column().show(|ui| {
@@ -1319,7 +1318,7 @@ fn label_glyphs(delta: &FrameDelta, item: NodeId) -> Vec<GlyphRec> {
 
 #[test]
 fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
-    let (mut phases, st, warning) = slot_phases("BUY");
+    let (mut phases, st, warning) = slot_phases("ADD");
     let mut delta = FrameDelta::with_capacity(CAP);
     let (_, def) = step_frame(&mut phases, &mut delta, true);
     assert_eq!(def, 0);
@@ -1333,7 +1332,7 @@ fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
 
     // A value that fits by count draws whole, in the label ink.
     let fits = label_glyphs(&delta, items[0]);
-    assert_eq!(fits.len(), 3, "'BUY' draws its 3 letters");
+    assert_eq!(fits.len(), 3, "'ADD' draws its 3 letters");
     let text_ink = fits[0].color();
 
     // A `ModText` row wider than its slot draws the mark too.
@@ -1345,14 +1344,14 @@ fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
     assert_eq!(
         modtext.len(),
         4,
-        "'Modify order' in a 4-character slot draws '####'"
+        "'Rename entry' in a 4-character slot draws '####'"
     );
     assert!(modtext.iter().all(|g| g.color() == warning));
 
     // A wider value draws the 4-character mark in the warning ink, inside the
     // item's own box, with 0 Build, Measure and Place.
     phases.lease().update(st, |m, marks| {
-        m.labels[0].set(marks, inline32("Sell @ Ask"));
+        m.labels[0].set(marks, inline32("Send Now"));
     });
     let (v, def) = step_frame(&mut phases, &mut delta, false);
     assert_eq!(def, 0);
@@ -1376,18 +1375,18 @@ fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
     );
 
     // Incremental equals fresh for the overflowing value.
-    let (mut fresh, _, _) = slot_phases("Sell @ Ask");
+    let (mut fresh, _, _) = slot_phases("Send Now");
     let mut delta_f = FrameDelta::with_capacity(CAP);
     let _ = step_frame(&mut fresh, &mut delta_f, true);
     assert_eq!(snapshot_scene(&phases), snapshot_scene(&fresh));
 
     // A fitting value draws whole again.
     phases.lease().update(st, |m, marks| {
-        m.labels[0].set(marks, inline32("SELL"));
+        m.labels[0].set(marks, inline32("DROP"));
     });
     let _ = step_frame(&mut phases, &mut delta, false);
     let back = label_glyphs(&delta, items[0]);
-    assert_eq!(back.len(), 4, "'SELL' fits its 4-character slot");
+    assert_eq!(back.len(), 4, "'DROP' fits its 4-character slot");
     assert!(back.iter().all(|g| g.color() == text_ink));
 }
 
@@ -1410,7 +1409,7 @@ struct RoomScreen {
 impl Component for RoomScreen {
     fn view(&self, ui: &mut Ui<'_>) {
         let (key, label) = (self.key_style, self.label_style);
-        let slotted = [KeymapRow::text("S", "BUY"), KeymapRow::text("S", "%%%%")];
+        let slotted = [KeymapRow::text("S", "ADD"), KeymapRow::text("S", "%%%%")];
         let plain = [
             KeymapRow::text("S", "####"),
             KeymapRow::text("S", "0000"),

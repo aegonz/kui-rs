@@ -48,7 +48,7 @@ const KIND_READOUT: u16 = 22;
 const KIND_READOUT_ROW: u16 = 24;
 
 const LINK_WORDS: &[&str] = &["OK", "STALE", "RECONNECTING", "DOWN"];
-const ORDER_WORDS: &[&str] = &["SENDING", "ACCEPTED", "REJECTED"];
+const STATUS_WORDS: &[&str] = &["SENDING", "ACCEPTED", "REJECTED"];
 
 // ---------------------------------------------------------------------------
 // Two distinct probe feels with per-finish Chip/Led/Readout recipes
@@ -1096,11 +1096,11 @@ fn chip_narrow_tier_shows_led_only_with_zero_glyphs() {
 // ---------------------------------------------------------------------------
 
 kui_core::state! {
-    struct TicketReadoutState {
+    struct ReviewReadoutState {
         head: Local<InlineText<32>>,
         finish: Local<Finish>,
         blocker: Local<Option<InlineText<32>>>,
-        contract: Local<InlineText<32>>,
+        subject: Local<InlineText<32>>,
         cost: Local<InlineText<32>>,
         delta: Local<InlineText<32>>,
         fig_tone: Local<Tone>,
@@ -1111,8 +1111,8 @@ kui_core::state! {
 }
 
 #[derive(PartialEq)]
-struct TicketReadoutView {
-    st: StateId<TicketReadoutState>,
+struct ReviewReadoutView {
+    st: StateId<ReviewReadoutState>,
     head_style: StyleId,
     body_style: StyleId,
     chip_style: StyleId,
@@ -1120,49 +1120,49 @@ struct TicketReadoutView {
     populate_all: bool,
 }
 
-impl Component for TicketReadoutView {
+impl Component for ReviewReadoutView {
     fn view(&self, ui: &mut Ui<'_>) {
         let base = Readout::new(self.fixed_rows, self.body_style)
-            .head_of(TicketReadoutState::head(self.st), self.head_style)
-            .finish_of(TicketReadoutState::finish(self.st))
-            .blocker_of(TicketReadoutState::blocker(self.st))
-            .refused(TicketReadoutState::refused(self.st), FLASH)
+            .head_of(ReviewReadoutState::head(self.st), self.head_style)
+            .finish_of(ReviewReadoutState::finish(self.st))
+            .blocker_of(ReviewReadoutState::blocker(self.st))
+            .refused(ReviewReadoutState::refused(self.st), FLASH)
             .row(ReadoutRow::pair(
-                "Contract",
-                TicketReadoutState::contract(self.st),
+                "Subject",
+                ReviewReadoutState::subject(self.st),
             ))
             .row(
                 ReadoutRow::values(
                     "Est. Cost",
-                    TicketReadoutState::cost(self.st),
-                    TicketReadoutState::delta(self.st),
+                    ReviewReadoutState::cost(self.st),
+                    ReviewReadoutState::delta(self.st),
                 )
-                .figure_tone(TicketReadoutState::fig_tone(self.st))
-                .change_tone(TicketReadoutState::chg_tone(self.st)),
+                .figure_tone(ReviewReadoutState::fig_tone(self.st))
+                .change_tone(ReviewReadoutState::chg_tone(self.st)),
             )
             .row(ReadoutRow::chip(
                 "Status",
                 Chip::of(
-                    TicketReadoutState::status(self.st),
-                    ORDER_WORDS,
+                    ReviewReadoutState::status(self.st),
+                    STATUS_WORDS,
                     self.chip_style,
                 )
                 .led(true),
             ));
         if self.populate_all {
-            ui.add(base.row(ReadoutRow::pair("Venue", Text::from("SIM"))));
+            ui.add(base.row(ReadoutRow::pair("Source", Text::from("SIM"))));
         } else {
             ui.add(base);
         }
     }
 }
 
-fn make_readout_state(lease: &mut kui_core::phase::Lease<'_>) -> StateId<TicketReadoutState> {
-    lease.insert_state(|cx| TicketReadoutState {
-        head: cx.local(inline32("ORDER REVIEW")),
+fn make_readout_state(lease: &mut kui_core::phase::Lease<'_>) -> StateId<ReviewReadoutState> {
+    lease.insert_state(|cx| ReviewReadoutState {
+        head: cx.local(inline32("FINAL REVIEW")),
         finish: cx.local(Finish::Positive),
         blocker: cx.local(None),
-        contract: cx.local(inline32("AAPL 250C")),
+        subject: cx.local(inline32("TEMP 250C")),
         cost: cx.local(inline32("$4,520.00")),
         delta: cx.local(inline32("+1.25%")),
         fig_tone: cx.local(Tone::Plain),
@@ -1178,7 +1178,7 @@ fn check_readout_reserved_row_counts(t0: Instant, init_h: f32, delta: &mut Frame
         let mut u2 = make_unrooted(340, 400, s2);
         let t2 = THEME_A.install(&mut u2.lease());
         let st2 = make_readout_state(&mut u2.lease());
-        let mut p2 = u2.root(t2.root(TicketReadoutView {
+        let mut p2 = u2.root(t2.root(ReviewReadoutView {
             st: st2,
             head_style: h2,
             body_style: b2,
@@ -1210,7 +1210,7 @@ fn readout_reserves_fixed_height_and_updates_rows_paint_only() {
     let themes = THEME_A.install(&mut unrooted.lease());
     let look = themes.look();
     let st = make_readout_state(&mut unrooted.lease());
-    let mut phases = unrooted.root(themes.root(TicketReadoutView {
+    let mut phases = unrooted.root(themes.root(ReviewReadoutView {
         st,
         head_style,
         body_style,
@@ -1287,7 +1287,7 @@ fn readout_reserves_fixed_height_and_updates_rows_paint_only() {
 
     phases
         .lease()
-        .update(st, |s, m| s.head.set(m, inline32("CONFIRM SELL")));
+        .update(st, |s, m| s.head.set(m, inline32("CONFIRM SEND")));
     assert_paint_only(&mut phases, &mut delta, &mut step_n, "new head");
 
     phases.lease().update(st, |s, m| {
@@ -1306,7 +1306,7 @@ fn readout_reserves_fixed_height_and_updates_rows_paint_only() {
     assert!(!row0_normal_glyphs.is_empty());
 
     phases.lease().update(st, |s, m| {
-        s.blocker.set(m, Some(inline32("BUYING POWER EXCEEDED")));
+        s.blocker.set(m, Some(inline32("STORAGE QUOTA REACHED")));
     });
     assert_paint_only(&mut phases, &mut delta, &mut step_n, "blocker activate");
     let row0_blocker_glyphs = glyphs_for(&delta, row_nodes[0]);
@@ -1359,7 +1359,7 @@ impl Component for ChipRowBlockerView {
                     "Status",
                     Chip::of(
                         ChipRowBlockerState::status(self.st),
-                        ORDER_WORDS,
+                        STATUS_WORDS,
                         self.chip_style,
                     )
                     .led(true),
@@ -1424,7 +1424,7 @@ fn check_readout_refusal(label: &str, theme: &Theme, finish: Finish, motion: Mot
     let themes = theme.install(&mut unrooted.lease());
     let st = make_readout_state(&mut unrooted.lease());
     unrooted.lease().update(st, |s, m| s.finish.set(m, finish));
-    let mut phases = unrooted.root(themes.root(TicketReadoutView {
+    let mut phases = unrooted.root(themes.root(ReviewReadoutView {
         st,
         head_style,
         body_style,
@@ -1594,7 +1594,7 @@ fn chip_led_and_readout_incremental_equals_fresh_across_feel_and_state_changes()
         chip: cx.local(ChipValue::new(0, Tone::Positive)),
         led: cx.local(Tone::Positive),
         narrow: cx.local(false),
-        head: cx.local(inline32("TICKET")),
+        head: cx.local(inline32("REVIEW")),
         finish: cx.local(Finish::Neutral),
         blocker: cx.local(None),
         cost: cx.local(inline32("$100.00")),
@@ -1634,7 +1634,7 @@ fn chip_led_and_readout_incremental_equals_fresh_across_feel_and_state_changes()
         chip: cx.local(ChipValue::new(3, Tone::Negative)),
         led: cx.local(Tone::Warning),
         narrow: cx.local(true),
-        head: cx.local(inline32("TICKET")),
+        head: cx.local(inline32("REVIEW")),
         finish: cx.local(Finish::Negative),
         blocker: cx.local(Some(inline32("MARGIN LOCK"))),
         cost: cx.local(inline32("$100.00")),

@@ -158,12 +158,12 @@ const fn fx(raw: i64, scale: u8) -> Fixed {
 }
 
 kui_core::state! {
-    struct Quote {
+    struct Readings {
         /// Drawn in a slot of 8 figures.
         slotted: Local<Fixed>,
         /// Drawn as measured: the control.
         measured: Local<Fixed>,
-        /// One price per row.
+        /// One value per row.
         #[cells(rows_at)]
         rows: [Local<Fixed>; 3],
         /// Which row the bound label shows.
@@ -176,12 +176,12 @@ kui_core::state! {
 }
 
 #[derive(PartialEq)]
-struct QuoteView {
-    st: StateId<Quote>,
+struct ReadingsView {
+    st: StateId<Readings>,
     numeric: StyleId,
 }
 
-impl Component for QuoteView {
+impl Component for ReadingsView {
     fn view(&self, ui: &mut Ui<'_>) {
         let st = self.st;
         let q = ui.state(st);
@@ -189,16 +189,16 @@ impl Component for QuoteView {
         let chars = *ui.read(&q.slot);
         let _ = ui.read(&q.epoch);
         ui.column().gap(4.0).show(|ui| {
-            ui.add(Label::of(Quote::slotted(st), self.numeric).fixed_chars(chars));
-            ui.add(Label::of(Quote::measured(st), self.numeric));
+            ui.add(Label::of(Readings::slotted(st), self.numeric).fixed_chars(chars));
+            ui.add(Label::of(Readings::measured(st), self.numeric));
             for i in 0..3 {
                 ui.add(
-                    Label::of(Quote::rows_at(st, i), self.numeric)
+                    Label::of(Readings::rows_at(st, i), self.numeric)
                         .fixed_chars(chars)
                         .key(u64::from(i)),
                 );
             }
-            ui.add(Label::of(Quote::rows_at(st, pick), self.numeric).fixed_chars(chars));
+            ui.add(Label::of(Readings::rows_at(st, pick), self.numeric).fixed_chars(chars));
             // The mark as a plain label draws it: the reference.
             ui.add(Label::text(Text::from("####"), self.numeric).ink(Token::Warning));
         });
@@ -207,7 +207,7 @@ impl Component for QuoteView {
 
 struct Window {
     phases: Phases,
-    st: StateId<Quote>,
+    st: StateId<Readings>,
     delta: FrameDelta,
     /// The slotted label, the measured one, the three row labels, the
     /// picked row's label.
@@ -218,8 +218,8 @@ struct Window {
     mark: NodeId,
 }
 
-type FixedLabel = LabelBody<Lens<Quote, Local<Fixed>>>;
-type RowLabel = LabelBody<LensAt<Quote, Local<Fixed>>>;
+type FixedLabel = LabelBody<Lens<Readings, Local<Fixed>>>;
+type RowLabel = LabelBody<LensAt<Readings, Local<Fixed>>>;
 
 fn window(chars: u8) -> Window {
     window_from(chars, fx(12_345, 2), [fx(100, 2), fx(200, 2), fx(300, 2)])
@@ -238,7 +238,7 @@ fn window_in(width: u32, chars: u8, slotted: Fixed, rows: [Fixed; 3]) -> Window 
     let (themes, st) = {
         let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
-        let st = lease.insert_state(|cx| Quote {
+        let st = lease.insert_state(|cx| Readings {
             slotted: cx.local(slotted),
             measured: cx.local(fx(12_345, 2)),
             rows: rows.map(|row| cx.local(row)),
@@ -248,7 +248,7 @@ fn window_in(width: u32, chars: u8, slotted: Fixed, rows: [Fixed; 3]) -> Window 
         });
         (themes, st)
     };
-    let mut phases = unrooted.root(themes.root(QuoteView { st, numeric }));
+    let mut phases = unrooted.root(themes.root(ReadingsView { st, numeric }));
     wait_for_numeric(&mut phases, numeric);
     let mut delta = FrameDelta::with_capacity(CAP);
     delta.reset();
@@ -269,13 +269,13 @@ fn window_in(width: u32, chars: u8, slotted: Fixed, rows: [Fixed; 3]) -> Window 
 }
 
 impl Window {
-    fn write(&mut self, write: impl FnOnce(&mut Quote, &mut Marks)) -> Visits {
+    fn write(&mut self, write: impl FnOnce(&mut Readings, &mut Marks)) -> Visits {
         self.phases.lease().update(self.st, write);
         step(&mut self.phases, &mut self.delta)
     }
 
     /// The source ids of the cells `pick` names.
-    fn src(&mut self, pick: impl FnOnce(&Quote) -> u32) -> u32 {
+    fn src(&mut self, pick: impl FnOnce(&Readings) -> u32) -> u32 {
         let lease = self.phases.lease();
         pick(lease.state(self.st).expect("inserted"))
     }
@@ -1499,7 +1499,7 @@ fn a_text_field_writes_through_a_lens_at_mut() {
 
     let second = lens.with_at(1);
     let applied = second
-        .update(&mut phases.lease(), |f, marks| f.set_text(marks, "AAPL"))
+        .update(&mut phases.lease(), |f, marks| f.set_text(marks, "TEMP"))
         .expect("the state");
     assert!(applied.text);
     let v = step(&mut phases, &mut delta);
@@ -1509,7 +1509,7 @@ fn a_text_field_writes_through_a_lens_at_mut() {
         FieldSource::get(&second, &lease)
             .expect("the state")
             .text(&lease),
-        "AAPL"
+        "TEMP"
     );
     assert_eq!(
         FieldSource::get(&lens, &lease)
@@ -1518,7 +1518,7 @@ fn a_text_field_writes_through_a_lens_at_mut() {
         ""
     );
     let form = lease.state(st).expect("inserted");
-    assert_eq!(form.fields[1].text(&lease), "AAPL");
+    assert_eq!(form.fields[1].text(&lease), "TEMP");
     assert_eq!(form.fields[0].text(&lease), "");
 }
 

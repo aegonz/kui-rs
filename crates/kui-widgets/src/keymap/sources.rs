@@ -63,9 +63,9 @@ impl IntoKeycap for &str {
 /// use kui_core::input::Modifiers;
 /// use kui_widgets::ModText;
 ///
-/// let label = ModText::<32>::new("Buy @ Bid").shift("Buy @ Ask");
-/// assert_eq!(label.select(Modifiers::NONE), "Buy @ Bid");
-/// assert_eq!(label.select(Modifiers::SHIFT), "Buy @ Ask");
+/// let label = ModText::<32>::new("Save").shift("Save As");
+/// assert_eq!(label.select(Modifiers::NONE), "Save");
+/// assert_eq!(label.select(Modifiers::SHIFT), "Save As");
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ModText<const N: usize = 32> {

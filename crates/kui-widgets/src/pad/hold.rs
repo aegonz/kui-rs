@@ -337,7 +337,7 @@ impl<S: CoreState> HoldSource for LensAtMut<S, Local<Hold>> {
     }
 }
 
-/// Bound hold configuration carried by [`crate::Button`] and [`super::ExecPad`]:
+/// Bound hold configuration carried by [`crate::Button`] and [`super::ActionPad`]:
 /// an optional external [`HoldSource`] cell plus an optional built-in hold
 /// duration in milliseconds (`0` = cell-driven only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,7 +486,7 @@ impl HoldOutcome {
 }
 
 /// Shared pointer-hold and key-hold recognizer used by [`crate::Button`] and
-/// [`super::ExecPad`].
+/// [`super::ActionPad`].
 ///
 /// Pure and clock-free: callers pass the event stamp converted via
 /// [`FrameInstant::from_input`] (or the current frame time in [`Self::poll`]).
@@ -953,7 +953,7 @@ pub(crate) fn sample_hold_progress(cx: &mut PaintCx<'_>, hold: Hold) -> f32 {
 }
 
 /// Shared `Event`-lane hold driver used by [`crate::Button`] and
-/// [`super::ExecPad`] when built with a positive hold duration (`ms > 0`).
+/// [`super::ActionPad`] when built with a positive hold duration (`ms > 0`).
 ///
 /// Updates transient hover/focus-ring state, drives `recognizer` for both
 /// pointer-hold and key-hold (respecting `keys` and cancelling on blur), writes

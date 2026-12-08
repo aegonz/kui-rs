@@ -1,8 +1,7 @@
 //! Integration tests for `MT-19`: [`Segmented`] (`Variant::Group`), [`Seg`],
 //! [`SegmentedState`], and [`Hint`] keycap widgets.
 //!
-//! Covers every `app-readiness.md` §1.4 / `RD:1019` and `MT-D6 §5`
-//! contract:
+//! Covers the segmented group contract (`MT-D6 §5`):
 //! - One Tab stop, arrows (`←`/`→`) and `Home`/`End`, flush `Part::SegmentRing`
 //!   on the focused segment (no outer ring on `SegmentGroup`), 0 animations.
 //! - Pointer click selects without stealing keyboard focus.
@@ -450,7 +449,7 @@ struct DeskScreen {
 
 impl Component for DeskScreen {
     fn view(&self, ui: &mut Ui<'_>) {
-        let segs_3 = [Seg::new("BID"), Seg::new("MID"), Seg::new("ASK")];
+        let segs_3 = [Seg::new("LOW"), Seg::new("MID"), Seg::new("TOP")];
         let segs = &segs_3[..self.count];
         ui.column().gap(12.0).show(|ui| {
             ui.add(Button::labeled(
@@ -684,7 +683,7 @@ fn click_selects_without_stealing_focus() {
 
 #[test]
 fn blocked_and_disabled_segments_and_zero_measure_on_mask_flip() {
-    // Segment 1 (MID) is blocked (bit 1); segment 2 (ASK) is disabled (bit 2).
+    // Segment 1 (MID) is blocked (bit 1); segment 2 (TOP) is disabled (bit 2).
     let (mut phases, st, mut delta) = mount_desk(3, 0b010, 0b100);
     let mut pending = Pending::new();
 
@@ -949,7 +948,7 @@ impl Component for HintScreen {
                 Segmented::of(
                     HintModel::seg_state(self.st),
                     HintModel::sel(self.st),
-                    &[Seg::new("BUY"), Seg::new("SELL")],
+                    &[Seg::new("ADD"), Seg::new("DROP")],
                     self.seg_style,
                 )
                 .hints(&[h0, h1]),
@@ -1340,8 +1339,8 @@ impl Component for NarrowScreen {
     fn view(&self, ui: &mut Ui<'_>) {
         let max_w = *ui.read(&ui.state(self.st).max_w);
         let segs = [
-            Seg::new("CALLS").short("C").finish(Finish::Positive),
-            Seg::new("PUTS").short("P").finish(Finish::Negative),
+            Seg::new("CLEAR").short("C").finish(Finish::Positive),
+            Seg::new("POST").short("P").finish(Finish::Negative),
             Seg::new("WARN").short("W").finish(Finish::Warning),
         ];
         let hints = [
@@ -1443,7 +1442,7 @@ fn narrow_tier_hides_hints_first_then_shortens_labels_and_matches_fresh() {
     let short_snap = snapshot_scene(&phases);
     assert!(
         short_snap.glyphs.len() < no_hints_snap.glyphs.len(),
-        "short tier draws abbreviated 1-char labels (fewer glyphs than CALLS/PUTS/WARN)"
+        "short tier draws abbreviated 1-char labels (fewer glyphs than CLEAR/POST/WARN)"
     );
     let (fresh_short, _, _) = mount_narrow(short_w);
     assert_eq!(
@@ -1806,7 +1805,7 @@ impl Component for ToggleEnabledScreen {
                 Segmented::of(
                     ToggleEnabledModel::seg_state(self.st),
                     ToggleEnabledModel::sel(self.st),
-                    &[Seg::new("BID"), Seg::new("ASK")],
+                    &[Seg::new("LOW"), Seg::new("TOP")],
                     self.style,
                 )
                 .enabled(enabled),

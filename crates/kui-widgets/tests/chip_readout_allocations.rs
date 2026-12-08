@@ -31,7 +31,7 @@ const MS: Duration = Duration::from_millis(1);
 const FLASH: Duration = Duration::from_millis(240);
 
 const LINK_WORDS: &[&str] = &["LIVE", "STALE", "RECONNECTING", "DOWN"];
-const ORDER_WORDS: &[&str] = &["SENDING", "ACCEPTED", "REJECTED"];
+const STATUS_WORDS: &[&str] = &["SENDING", "ACCEPTED", "REJECTED"];
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 128 << 10,
@@ -74,7 +74,7 @@ kui_core::state! {
         cost: Local<Fixed>,
         change: Local<Fixed>,
         change_tone: Local<Tone>,
-        order: Local<ChipValue>,
+        progress: Local<ChipValue>,
         refused: Local<Option<FrameInstant>>,
     }
 }
@@ -98,7 +98,7 @@ impl Component for AllocStatusView {
             });
             ui.add(
                 Readout::new(3, self.num_style)
-                    .head("ORDER REVIEW", self.head_style)
+                    .head("FINAL REVIEW", self.head_style)
                     .finish_of(AllocStatusDesk::finish(self.st))
                     .blocker_of(AllocStatusDesk::blocker(self.st))
                     .refused(AllocStatusDesk::refused(self.st), FLASH)
@@ -115,8 +115,8 @@ impl Component for AllocStatusView {
                     .row(ReadoutRow::chip(
                         "Status",
                         Chip::of(
-                            AllocStatusDesk::order(self.st),
-                            ORDER_WORDS,
+                            AllocStatusDesk::progress(self.st),
+                            STATUS_WORDS,
                             self.chip_style,
                         )
                         .led(true),
@@ -202,7 +202,7 @@ fn verify_readout_zero_allocs(
         assert_eq!(v.lane(PAINT), 1);
     }
 
-    for next in [Some(inline24("BUYING POWER")), None] {
+    for next in [Some(inline24("STORAGE FULL")), None] {
         *now += MS;
         let (allocs, v) = allocations(|| {
             phases.lease().update(st, |s, m| s.blocker.set(m, next));
@@ -278,7 +278,7 @@ fn chip_led_and_readout_steady_updates_allocate_zero() {
         cost: cx.local(Fixed::new(452_050, 2)),
         change: cx.local(Fixed::new(125, 2)),
         change_tone: cx.local(Tone::Positive),
-        order: cx.local(ChipValue::new(0, Tone::Warning)),
+        progress: cx.local(ChipValue::new(0, Tone::Warning)),
         refused: cx.local(None),
     });
     let mut phases = unrooted.root(themes.root(AllocStatusView {
@@ -298,13 +298,13 @@ fn chip_led_and_readout_steady_updates_allocate_zero() {
 
     // Warm the blocker text shape + FrameDelta buffers once before steady check.
     phases.lease().update(st, |s, m| {
-        s.blocker.set(m, Some(inline24("BUYING POWER")));
-        s.order.set(m, ChipValue::new(1, Tone::Positive));
+        s.blocker.set(m, Some(inline24("STORAGE FULL")));
+        s.progress.set(m, ChipValue::new(1, Tone::Positive));
     });
     let _ = step_frame(&mut phases, false, t0 + MS, &mut delta);
     phases.lease().update(st, |s, m| {
         s.blocker.set(m, None);
-        s.order.set(m, ChipValue::new(0, Tone::Warning));
+        s.progress.set(m, ChipValue::new(0, Tone::Warning));
     });
     let _ = step_frame(&mut phases, false, t0 + MS * 2, &mut delta);
 

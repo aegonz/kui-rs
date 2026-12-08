@@ -75,10 +75,10 @@ const fn dark_titanium_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::ScrollThumbHover as usize] = Srgb::hex(0x36_3e_4d);
     c[T::ChartGrid as usize] = Srgb::white(0.05);
     c[T::ChartText as usize] = Srgb::hex(0x8b_94_a4);
-    c[T::ChartVwap as usize] = Srgb::hex(0x38_bd_f8);
+    c[T::ChartMean as usize] = Srgb::hex(0x38_bd_f8);
     c[T::RowBg as usize] = Srgb::hex(0x0c_0e_11);
     c[T::RowAlt as usize] = Srgb::hex(0x10_13_18);
-    c[T::RowItm as usize] = Srgb::hex(0x12_16_1e);
+    c[T::RowTint as usize] = Srgb::hex(0x12_16_1e);
     c[T::RowHover as usize] = Srgb::hex(0x19_1d_26);
     c[T::StickyBg as usize] = Srgb::hex(0x11_14_19);
     c[T::PinShadow as usize] = Srgb::black(0.68);
@@ -682,7 +682,7 @@ static RUBBER_FLOAT: Recipe = Recipe::uniform(
 // ---------------------------------------------------------------------------
 // Soft Rubber × Smoked recipes for the 19 MT-11b parts (MT-11c, RD:1012).
 //
-// Source of values: design prototype `design-prototype.html`
+// Source of values: the design prototype
 // (sha256 `f765fbe4735e00882c305cf4d208fbd9e19b06601d56b34515205285d246bd45`,
 // 2026-11-23 01:29 EST) as translated in
 // `docs/v2/plan/designs/2026-11-23-soft-rubber-translation.md` (§2–§5) and
@@ -706,7 +706,7 @@ static RUBBER_FLOAT: Recipe = Recipe::uniform(
 // - `Readout` toned top edge uses `PositiveInk`/`NegativeInk` directly rather
 //   than an unlisted 70% alpha token (MT-D6 §8, Q3).
 // - `StripKey` hover/pressed/disabled, `Chip`/`Led` five-finish rows,
-//   `Warning` segment/pad columns, and `ExecPad`/`Readout` `Refused` (2 pt
+//   `Warning` segment/pad columns, and `ActionPad`/`Readout` `Refused` (2 pt
 //   flush `Danger` ring clearing MT-D6 §11 test 4b) fill the §8 addendum items
 //   on existing tokens.
 // ---------------------------------------------------------------------------
@@ -894,7 +894,7 @@ static RUBBER_ROW: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-/// Option-chain half-row channel (`Part::HalfRow`, prototype `:1997-2021`,
+/// Two-sided table half-row channel (`Part::HalfRow`, prototype `:1997-2021`,
 /// soft-rubber §5): radius 6; hover gradient with top `KeyLift` / bottom
 /// `Hairline` lines; pressed sunken `(0, 2, σ3)` + bottom `KeyLift`; selected
 /// sunken channel ending in `AccentPressLo` with side `(2, 0, σ2.5)` and 3 pt
@@ -955,23 +955,23 @@ static RUBBER_HALF_ROW: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-const STRIKE_IDLE: StateLook = StateLook {
+const CENTER_IDLE: StateLook = StateLook {
     border: Token::Clear,
     ink: Token::TextStrong,
     layers: &[Layer::Face(Fill::Flat(Token::RowAlt))],
 };
 
-/// Selected chain-rung strike cell (`Part::StrikeCell`, prototype `:2032-2037`,
+/// Selected centre cell of a two-sided row (`Part::CenterCell`, prototype `:2032-2037`,
 /// soft-rubber §5): sunken 180° `PressHi -> PressLo` with `(0, 2, σ3)` inset
 /// and bottom `KeyLift` line, Persimmon `Accent` numeral.
-static RUBBER_STRIKE_CELL: Recipe = Recipe {
+static RUBBER_CENTER_CELL: Recipe = Recipe {
     radius: Corners::ZERO,
     border_w: 0.0,
     seam_w: 0.0,
     states: [
-        STRIKE_IDLE,
-        STRIKE_IDLE,
-        STRIKE_IDLE,
+        CENTER_IDLE,
+        CENTER_IDLE,
+        CENTER_IDLE,
         StateLook {
             border: Token::Clear,
             ink: Token::Accent,
@@ -985,9 +985,9 @@ static RUBBER_STRIKE_CELL: Recipe = Recipe {
                 Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::KeyLift)),
             ],
         },
-        STRIKE_IDLE,
-        STRIKE_IDLE,
-        STRIKE_IDLE,
+        CENTER_IDLE,
+        CENTER_IDLE,
+        CENTER_IDLE,
     ],
     layout: &Layout::NONE,
     press: Press::NONE,
@@ -1104,7 +1104,7 @@ static RUBBER_MICRO_KEY: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-// Cushion shells (in-row group, standalone group, expiry strip, exec bay)
+// Cushion shells (in-row group, standalone group, windowed strip, action bay)
 
 /// In-row segmented group cushion (`Part::SegmentGroupInRow`, prototype `:1874`,
 /// soft-rubber §2 :67, MT-D6 §5/§8): keeps standalone group radius 13 with
@@ -1150,7 +1150,7 @@ static RUBBER_SEG_GROUP: Recipe = plain_part(
     &Layout::NONE,
 );
 
-/// Expiry strip cushion (`Part::Strip`, prototype `:1929-1933`, soft-rubber
+/// Windowed strip cushion (`Part::Strip`, prototype `:1929-1933`, soft-rubber
 /// §2 :66): radius 11, drop `(3, 4, σ4.5)`, lift `(-2, -2, σ3)`, mirrored
 /// inners `(±1.5, ±1.5, σ1.5)` with `KeyShadeStrip`.
 static RUBBER_STRIP: Recipe = plain_part(
@@ -1182,7 +1182,7 @@ const STRIP_KEY_PRESSED: &[Layer] = &[
     Layer::Inner(Shade::new(-2.0, -2.0, 2.5, Token::ShadowInsetLight)),
 ];
 
-/// Expiry strip page key (`Part::StripKey`, prototype `:1954-1963`,
+/// Windowed strip page key (`Part::StripKey`, prototype `:1954-1963`,
 /// soft-rubber §2 :66, MT-D6 §8, Q1): `Strip` cushion without under-shade at
 /// idle (radius 11), `Press::NONE` (0 Props on press/release per Test 9b),
 /// outside `FocusRing`.
@@ -1250,10 +1250,10 @@ static RUBBER_STRIP_KEY: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-/// Execution bay cushion (`Part::ExecBay`, prototype `:1523-1528`, soft-rubber
+/// Action bay cushion (`Part::ActionBay`, prototype `:1523-1528`, soft-rubber
 /// §2 :68): radius 14, drop `(5, 6, σ7)`, lift `(-3.5, -3.5, σ4.5)`, inner
 /// `(1.5, 1.5, σ1.5, KeyLift)`.
-static RUBBER_EXEC_BAY: Recipe = plain_part(
+static RUBBER_ACTION_BAY: Recipe = plain_part(
     14.0,
     1.0,
     Token::Clear,
@@ -1271,7 +1271,7 @@ static RUBBER_EXEC_BAY: Recipe = plain_part(
     &Layout::NONE,
 );
 
-/// Flush inside focus ring for segments and exec pads (`Part::SegmentRing`,
+/// Flush inside focus ring for segments and action pads (`Part::SegmentRing`,
 /// prototype `:1862-1864`, soft-rubber §3 :115): `grow: 0.0`, 2 pt `Accent`,
 /// instant motion.
 static RUBBER_SEGMENT_RING: Recipe = Recipe::ring(&[Layer::Ring {
@@ -1321,7 +1321,7 @@ static RUBBER_HINT: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-// Positioned segments and execution pads (`seam_w: 1.0`, `KeySeam`)
+// Positioned segments and action pads (`seam_w: 1.0`, `KeySeam`)
 
 const SEG_INTERLOCK: &[Layer] = &[
     Layer::Face(Fill::Gradient {
@@ -1534,7 +1534,7 @@ const STRIP_SEG_NEUTRAL_PRESSED: &[Layer] = &[
     },
 ];
 
-/// Neutral expiry strip segment (`Part::StripSegment`, prototype `:1934-1952`,
+/// Neutral windowed strip segment (`Part::StripSegment`, prototype `:1934-1952`,
 /// soft-rubber §2 :75): radius 11, `KeyLiftStrip` catch-line, and
 /// `(3, 4, σ4.5)` / `(-2, -2, σ2.5)` pressed/selected inners.
 static RUBBER_STRIP_SEG: Recipe = Recipe {
@@ -1643,7 +1643,7 @@ const fn pad_recipe(p: SmokedPalette, layers: &'static SmokedSegLayers) -> Recip
                 ink: p.ink,
                 layers: &layers.idle,
             },
-            // Soft Rubber exec-pad hover changes face only: no ink change, no glow (soft-rubber §2 :78).
+            // Soft Rubber action-pad hover changes face only: no ink change, no glow (soft-rubber §2 :78).
             StateLook {
                 border: Token::Clear,
                 ink: p.ink,
@@ -1690,15 +1690,15 @@ static PAD_WARN_LAYERS: SmokedSegLayers = smoked_seg_layers(
     Shade::new(-3.0, -3.0, 4.0, Token::WarningSheen),
 );
 
-/// Execution pads (`Part::ExecPad`, prototype `:1529-1552`, `:2150-2161`,
+/// Action pads (`Part::ActionPad`, prototype `:1529-1552`, `:2150-2161`,
 /// soft-rubber §2 :77-80, MT-D6 §4, §8): radius 13, `seam_w: 1.0`, face-only
 /// hover, key-depth pressed/staged `(5, 6, σ6.5)` + `(-3, -3, σ4)`, solid
 /// recessed interlock when blocked, and interlock + 2 pt flush `Danger` ring
 /// when refused.
-static RUBBER_EXEC_PAD: Recipe = pad_recipe(PAD_PAL_NEUTRAL, &PAD_NEUTRAL_LAYERS);
-static RUBBER_EXEC_PAD_POS: Recipe = pad_recipe(SMOKED_POS, &PAD_POS_LAYERS);
-static RUBBER_EXEC_PAD_NEG: Recipe = pad_recipe(SMOKED_NEG, &PAD_NEG_LAYERS);
-static RUBBER_EXEC_PAD_WARN: Recipe = pad_recipe(SMOKED_WARN, &PAD_WARN_LAYERS);
+static RUBBER_ACTION_PAD: Recipe = pad_recipe(PAD_PAL_NEUTRAL, &PAD_NEUTRAL_LAYERS);
+static RUBBER_ACTION_PAD_POS: Recipe = pad_recipe(SMOKED_POS, &PAD_POS_LAYERS);
+static RUBBER_ACTION_PAD_NEG: Recipe = pad_recipe(SMOKED_NEG, &PAD_NEG_LAYERS);
+static RUBBER_ACTION_PAD_WARN: Recipe = pad_recipe(SMOKED_WARN, &PAD_WARN_LAYERS);
 
 // Status chips & LEDs (all five finishes toned; §8 addendum on existing tokens)
 
@@ -1835,7 +1835,7 @@ static RUBBER_LED_WARN: Recipe = plain_part(
     &LED_LAYOUT,
 );
 
-// Outcome / risk readout wells (prototype `:2092-2097`, `:2164-2167`,
+// Outcome readout wells (prototype `:2092-2097`, `:2164-2167`,
 // soft-rubber §2 :100, MT-D6 §4, §8, Q3)
 
 const fn readout_recipe(ink: Token, idle: &'static [Layer], refused: &'static [Layer]) -> Recipe {
@@ -1948,7 +1948,7 @@ pub static RUBBER: Feel = Feel::new(
         [&RUBBER_FLOAT; FINISHES],
         [&RUBBER_ROW; FINISHES],
         [&RUBBER_HALF_ROW; FINISHES],
-        [&RUBBER_STRIKE_CELL; FINISHES],
+        [&RUBBER_CENTER_CELL; FINISHES],
         [
             &RUBBER_MARK_TINT,
             &RUBBER_MARK_PIVOT,
@@ -1978,13 +1978,13 @@ pub static RUBBER: Feel = Feel::new(
             &RUBBER_STRIP_SEG_WARN,
         ],
         [&RUBBER_STRIP_KEY; FINISHES],
-        [&RUBBER_EXEC_BAY; FINISHES],
+        [&RUBBER_ACTION_BAY; FINISHES],
         [
-            &RUBBER_EXEC_PAD,
-            &RUBBER_EXEC_PAD,
-            &RUBBER_EXEC_PAD_POS,
-            &RUBBER_EXEC_PAD_NEG,
-            &RUBBER_EXEC_PAD_WARN,
+            &RUBBER_ACTION_PAD,
+            &RUBBER_ACTION_PAD,
+            &RUBBER_ACTION_PAD_POS,
+            &RUBBER_ACTION_PAD_NEG,
+            &RUBBER_ACTION_PAD_WARN,
         ],
         [
             &RUBBER_CHIP,

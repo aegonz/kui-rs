@@ -64,10 +64,12 @@ pub enum Part {
     Float,
     /// Generic table row hover/pressed/selected look (table-owned node).
     Row,
-    /// Ladder half-row hover/pressed/selected look (table-owned node).
+    /// One half of a two-sided table row: hover/pressed/selected look
+    /// (table-owned node).
     HalfRow,
-    /// Ladder strike cell selected look (table-owned node).
-    StrikeCell,
+    /// The centre column's cell in a two-sided table row: a flat face,
+    /// sunken with accent ink when selected (table-owned node).
+    CenterCell,
     /// Table row edge mark whose finishes are roles: `Neutral` is the tint
     /// mark, `Primary` is the pivot edge, and `Warning` is the stale edge.
     RowMark,
@@ -86,21 +88,22 @@ pub enum Part {
     SegmentRing,
     /// Compact keycap hint badge (`Idle`, `Disabled`).
     Hint,
-    /// Expiry strip cushion.
+    /// Windowed segment strip cushion ([`Variant::Strip`](crate::Variant::Strip)).
     Strip,
-    /// Segment inside an expiry strip (positioned, flush `SegmentRing`).
+    /// Segment inside a windowed strip (positioned, flush `SegmentRing`).
     StripSegment,
-    /// Expiry strip page key (`‹` / `›`, standalone cushion with `FocusRing`).
+    /// A windowed strip's page key (`‹` / `›`, standalone cushion with `FocusRing`).
     StripKey,
-    /// Execution pad bay cushion.
-    ExecBay,
-    /// Execution pad (positioned, refusable, flush `SegmentRing`).
-    ExecPad,
+    /// Action pad bay cushion.
+    ActionBay,
+    /// Action pad (positioned, refusable, flush `SegmentRing`).
+    ActionPad,
     /// Status chip pill (toned in all five finishes).
     Chip,
     /// Status LED indicator (pip + glow, toned in all five finishes).
     Led,
-    /// Outcome/risk readout well (refusable; `Positive`/`Negative` tone its side edge).
+    /// Outcome readout well: what a confirm will do (refusable;
+    /// `Positive`/`Negative` tone one edge).
     Readout,
 }
 
@@ -119,7 +122,7 @@ impl Part {
         Self::Float,
         Self::Row,
         Self::HalfRow,
-        Self::StrikeCell,
+        Self::CenterCell,
         Self::RowMark,
         Self::TableHead,
         Self::MicroKey,
@@ -131,8 +134,8 @@ impl Part {
         Self::Strip,
         Self::StripSegment,
         Self::StripKey,
-        Self::ExecBay,
-        Self::ExecPad,
+        Self::ActionBay,
+        Self::ActionPad,
         Self::Chip,
         Self::Led,
         Self::Readout,
@@ -151,7 +154,7 @@ impl Part {
             | Self::SegmentGroupInRow
             | Self::SegmentGroup
             | Self::Strip
-            | Self::ExecPad
+            | Self::ActionPad
             | Self::Readout => 5,
             // Rings, flat deck, row edge mark, table head shadow strip.
             Self::FocusRing
@@ -162,16 +165,16 @@ impl Part {
             | Self::TableHead => 1,
             // Status LED: pip + glow.
             Self::Led => 2,
-            // Bay, strike cell, keycap hint.
-            Self::Bay | Self::StrikeCell | Self::Hint => 3,
-            // Slabs, micro key, segments, strip page key, exec bay, chip.
+            // Bay, centre cell, keycap hint.
+            Self::Bay | Self::CenterCell | Self::Hint => 3,
+            // Slabs, micro key, segments, strip page key, action bay, chip.
             Self::Raised
             | Self::Float
             | Self::MicroKey
             | Self::GroupSegment
             | Self::StripSegment
             | Self::StripKey
-            | Self::ExecBay
+            | Self::ActionBay
             | Self::Chip => 4,
         }
     }
@@ -181,12 +184,12 @@ impl Part {
     ///
     /// Every place that resolves a focus ring asks `part.ring()`: `Key`,
     /// `MicroKey` and `StripKey` take [`Self::FocusRing`], while
-    /// `GroupSegment`, `StripSegment` and `ExecPad` take [`Self::SegmentRing`].
+    /// `GroupSegment`, `StripSegment` and `ActionPad` take [`Self::SegmentRing`].
     #[must_use]
     pub const fn ring(self) -> Option<Self> {
         match self {
             Self::Key | Self::MicroKey | Self::StripKey => Some(Self::FocusRing),
-            Self::GroupSegment | Self::StripSegment | Self::ExecPad => Some(Self::SegmentRing),
+            Self::GroupSegment | Self::StripSegment | Self::ActionPad => Some(Self::SegmentRing),
             _ => None,
         }
     }
@@ -197,7 +200,7 @@ impl Part {
     pub const fn positioned(self) -> bool {
         matches!(
             self,
-            Self::GroupSegment | Self::StripSegment | Self::ExecPad
+            Self::GroupSegment | Self::StripSegment | Self::ActionPad
         )
     }
 
@@ -205,7 +208,7 @@ impl Part {
     /// every other state in drawn layers or border in every finish.
     #[must_use]
     pub const fn refusable(self) -> bool {
-        matches!(self, Self::ExecPad | Self::Readout)
+        matches!(self, Self::ActionPad | Self::Readout)
     }
 
     /// Whether `finish` is a toned (non-neutral) column with its own recipe
@@ -220,7 +223,7 @@ impl Part {
                 Finish::Primary | Finish::Positive | Finish::Negative
             ) | (Self::RowMark, Finish::Primary | Finish::Warning)
                 | (
-                    Self::GroupSegment | Self::StripSegment | Self::ExecPad,
+                    Self::GroupSegment | Self::StripSegment | Self::ActionPad,
                     Finish::Positive | Finish::Negative | Finish::Warning,
                 )
                 | (
@@ -297,9 +300,9 @@ pub enum Finish {
     /// Role finish: the solid accent dome on a [`Part::Key`] (a form's submit),
     /// or the pivot edge on [`Part::RowMark`].
     Primary,
-    /// The tinted positive finish (buy, accept, confirm).
+    /// The tinted positive finish (accept, confirm, add).
     Positive,
-    /// The tinted negative finish (sell, deny, guarded destructive).
+    /// The tinted negative finish (deny, remove, guarded destructive).
     Negative,
     /// The tinted warning finish (caution chips, pads, segments, or a stale
     /// row's leading edge on [`Part::RowMark`]).
@@ -340,10 +343,10 @@ pub enum State {
     Selected,
     /// Not enabled: a recessed interlock.
     Disabled,
-    /// The disabled look on a control that still takes the click (an exec
-    /// pad that flashes the risk readout).
+    /// The disabled look on a control that still takes the click (an action
+    /// pad that flashes its readout).
     Blocked,
-    /// A refusal state on refusable parts ([`Part::ExecPad`], [`Part::Readout`]):
+    /// A refusal state on refusable parts ([`Part::ActionPad`], [`Part::Readout`]):
     /// guaranteed distinct from every other state in drawn layers or border in
     /// every finish ([`Feel::fits`]).
     Refused,
@@ -1066,7 +1069,7 @@ impl Feel {
     /// `width > 0`, all ring, seam and shade geometry is finite, seams and
     /// positive `seam_w` appear only on positioned parts (with `seam_w > 0`
     /// whenever a [`Layer::Seam`] is present), every refusable part
-    /// ([`Part::ExecPad`], [`Part::Readout`]) has a [`State::Refused`] look
+    /// ([`Part::ActionPad`], [`Part::Readout`]) has a [`State::Refused`] look
     /// distinct from every other state in drawn layers or border in every
     /// finish, every transition stays within [`MOTION_MS`], press parameters
     /// are finite and positive, every cue effect stays within the `WFX1`

@@ -94,10 +94,10 @@ const fn ceramic_field_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::ScrollThumbHover as usize] = Srgb::hex(0xae_aa_9e);
     c[T::ChartGrid as usize] = Srgb::rgba(21, 23, 28, 0.075);
     c[T::ChartText as usize] = Srgb::hex(0x5d_64_70);
-    c[T::ChartVwap as usize] = Srgb::hex(0x02_84_c7);
+    c[T::ChartMean as usize] = Srgb::hex(0x02_84_c7);
     c[T::RowBg as usize] = Srgb::hex(0xf7_f6_f2);
     c[T::RowAlt as usize] = Srgb::hex(0xf0_ed_e6);
-    c[T::RowItm as usize] = Srgb::hex(0xea_e6_dc);
+    c[T::RowTint as usize] = Srgb::hex(0xea_e6_dc);
     c[T::RowHover as usize] = Srgb::hex(0xe5_e1_d6);
     c[T::StickyBg as usize] = bg;
     c[T::PinShadow as usize] = Srgb::rgba(84, 78, 68, 0.22);
@@ -215,10 +215,10 @@ const fn machined_dark_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::ScrollThumbHover as usize] = Srgb::hex(0x36_3e_4d);
     c[T::ChartGrid as usize] = Srgb::white(0.05);
     c[T::ChartText as usize] = Srgb::hex(0x8b_94_a4);
-    c[T::ChartVwap as usize] = Srgb::hex(0x38_bd_f8);
+    c[T::ChartMean as usize] = Srgb::hex(0x38_bd_f8);
     c[T::RowBg as usize] = Srgb::hex(0x0c_0e_11);
     c[T::RowAlt as usize] = Srgb::hex(0x10_13_18);
-    c[T::RowItm as usize] = Srgb::hex(0x12_16_1e);
+    c[T::RowTint as usize] = Srgb::hex(0x12_16_1e);
     c[T::RowHover as usize] = Srgb::hex(0x19_1d_26);
     c[T::StickyBg as usize] = Srgb::hex(0x11_14_19);
     c[T::PinShadow as usize] = Srgb::black(0.68);
@@ -1394,20 +1394,20 @@ static TROUGH_HALF_ROW: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-const STRIKE_IDLE: StateLook = StateLook {
+const CENTER_IDLE: StateLook = StateLook {
     border: Token::Hairline,
     ink: Token::Text,
     layers: &[Layer::Face(Fill::Flat(Token::Bay))],
 };
 
-static TROUGH_STRIKE_CELL: Recipe = Recipe {
+static TROUGH_CENTER_CELL: Recipe = Recipe {
     radius: Corners::all(4.0),
     border_w: 1.0,
     seam_w: 0.0,
     states: [
-        STRIKE_IDLE,
-        STRIKE_IDLE,
-        STRIKE_IDLE,
+        CENTER_IDLE,
+        CENTER_IDLE,
+        CENTER_IDLE,
         StateLook {
             border: Token::AccentRing,
             ink: Token::Accent,
@@ -1417,9 +1417,9 @@ static TROUGH_STRIKE_CELL: Recipe = Recipe {
                 Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::Accent)),
             ],
         },
-        STRIKE_IDLE,
-        STRIKE_IDLE,
-        STRIKE_IDLE,
+        CENTER_IDLE,
+        CENTER_IDLE,
+        CENTER_IDLE,
     ],
     layout: &Layout::NONE,
     press: Press::NONE,
@@ -1542,7 +1542,7 @@ static TROUGH_STRIP_KEY: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-// Cushion bays (in-row group, standalone group, strip, exec bay)
+// Cushion bays (in-row group, standalone group, strip, action bay)
 static TROUGH_SEG_GROUP_IN_ROW: Recipe = plain_part(
     9.0,
     1.0,
@@ -1581,7 +1581,7 @@ static TROUGH_STRIP: Recipe = plain_part(
     ],
     &CUSHION_LAYOUT,
 );
-static TROUGH_EXEC_BAY: Recipe = plain_part(
+static TROUGH_ACTION_BAY: Recipe = plain_part(
     12.0,
     1.0,
     Token::BezelRim,
@@ -1633,7 +1633,7 @@ static TROUGH_HINT: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-// Positioned segments & execution pads
+// Positioned segments & action pads
 static SEG_LAYERS_N: SegLayers = seg_layers(SEG_PAL_NEUTRAL);
 static SEG_LAYERS_P: SegLayers = seg_layers(SEG_PAL_POSITIVE);
 static SEG_LAYERS_X: SegLayers = seg_layers(SEG_PAL_NEGATIVE);
@@ -1661,10 +1661,10 @@ static PAD_LAYERS_P: PadLayers = pad_layers(SEG_PAL_POSITIVE);
 static PAD_LAYERS_X: PadLayers = pad_layers(SEG_PAL_NEGATIVE);
 static PAD_LAYERS_W: PadLayers = pad_layers(SEG_PAL_WARNING);
 
-static TROUGH_EXEC_PAD: Recipe = pad_recipe(SEG_PAL_NEUTRAL, &PAD_LAYERS_N);
-static TROUGH_EXEC_PAD_POS: Recipe = pad_recipe(SEG_PAL_POSITIVE, &PAD_LAYERS_P);
-static TROUGH_EXEC_PAD_NEG: Recipe = pad_recipe(SEG_PAL_NEGATIVE, &PAD_LAYERS_X);
-static TROUGH_EXEC_PAD_WARN: Recipe = pad_recipe(SEG_PAL_WARNING, &PAD_LAYERS_W);
+static TROUGH_ACTION_PAD: Recipe = pad_recipe(SEG_PAL_NEUTRAL, &PAD_LAYERS_N);
+static TROUGH_ACTION_PAD_POS: Recipe = pad_recipe(SEG_PAL_POSITIVE, &PAD_LAYERS_P);
+static TROUGH_ACTION_PAD_NEG: Recipe = pad_recipe(SEG_PAL_NEGATIVE, &PAD_LAYERS_X);
+static TROUGH_ACTION_PAD_WARN: Recipe = pad_recipe(SEG_PAL_WARNING, &PAD_LAYERS_W);
 
 // Status chips (all five finishes toned; each toned ink differs from Neutral's TextStrong)
 static TROUGH_CHIP: Recipe = plain_part(
@@ -1800,7 +1800,7 @@ static TROUGH_LED_WARN: Recipe = plain_part(
     &LED_LAYOUT,
 );
 
-// Outcome / risk readout wells (refusable; Positive/Negative tone the 3 pt side edge)
+// Outcome readout wells (refusable; Positive/Negative tone the 3 pt side edge)
 static TROUGH_READOUT: Recipe = readout_recipe(
     Token::Text,
     &[
@@ -1890,7 +1890,7 @@ pub static TROUGH: Feel = Feel::new(
         [&TROUGH_FLOAT; FINISHES],
         [&TROUGH_ROW; FINISHES],
         [&TROUGH_HALF_ROW; FINISHES],
-        [&TROUGH_STRIKE_CELL; FINISHES],
+        [&TROUGH_CENTER_CELL; FINISHES],
         [
             &TROUGH_MARK_TINT,
             &TROUGH_MARK_PIVOT,
@@ -1920,13 +1920,13 @@ pub static TROUGH: Feel = Feel::new(
             &TROUGH_STRIP_SEG_WARN,
         ],
         [&TROUGH_STRIP_KEY; FINISHES],
-        [&TROUGH_EXEC_BAY; FINISHES],
+        [&TROUGH_ACTION_BAY; FINISHES],
         [
-            &TROUGH_EXEC_PAD,
-            &TROUGH_EXEC_PAD,
-            &TROUGH_EXEC_PAD_POS,
-            &TROUGH_EXEC_PAD_NEG,
-            &TROUGH_EXEC_PAD_WARN,
+            &TROUGH_ACTION_PAD,
+            &TROUGH_ACTION_PAD,
+            &TROUGH_ACTION_PAD_POS,
+            &TROUGH_ACTION_PAD_NEG,
+            &TROUGH_ACTION_PAD_WARN,
         ],
         [
             &TROUGH_CHIP,
