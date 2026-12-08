@@ -88,11 +88,10 @@ impl std::error::Error for SlotAssignError {}
 /// What a slot's content is, in [`SlotEntry`]'s `info` bits 8-15. Both
 /// formats live in the glyph heap at [`crate::bindings::GLYPH_HEAP`].
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SlotFormat {
     /// One byte of coverage per pixel, four pixels to a heap word, low
     /// byte first.
-    #[default]
     Coverage = 0,
     /// Four bytes per pixel, one heap word each: red, green, blue and
     /// alpha from the low byte. The alpha is straight (the colour is not
@@ -270,7 +269,6 @@ mod tests {
     fn a_coverage_texel_is_one_byte_and_an_rgba_texel_one_word() {
         assert_eq!(SlotFormat::Coverage.bytes_per_texel(), 1);
         assert_eq!(SlotFormat::Rgba8.bytes_per_texel(), 4);
-        assert_eq!(SlotFormat::default(), SlotFormat::Coverage);
     }
 
     #[test]

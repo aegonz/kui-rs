@@ -6,10 +6,10 @@
 //! terminal failures draw nothing and are counted by reason, and the
 //! worker outlives a source that panics; every raster gains an empty texel
 //! on each side, four bytes wide for an RGBA raster, which is placed and
-//! shown but draws nothing yet; a stop ends a window's wait, a stopped worker returns and
-//! no window waits for it, nor for a worker dropped unstopped, and a
-//! worker's stopper stops no later worker. Needs the Metal adapter; never
-//! skipped.
+//! shown but draws nothing yet; a stop ends a window's wait, a stopped
+//! worker returns and no window waits for it, nor for a worker dropped
+//! unstopped, and a worker's stopper stops no later worker. Needs the
+//! Metal adapter; never skipped.
 
 mod common;
 
