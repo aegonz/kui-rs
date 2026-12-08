@@ -46,7 +46,11 @@ so the native 2x picture is the 1x geometry times two.
     levels off, about 0.003 of the row's ink.
 
   So:
-  - `second-dark-2x.png` is that PDF raster;
+  - `second-dark-2x.png` is that PDF raster, native for decorations
+    only: its emoji and text rows are the PDF's raster, not validated in
+    a window. Every emoji reading is drawn by the bitmap
+    (`"drawn_by": "bitmap"`), so at 2x the readings do not describe this
+    picture. Which side is native for emoji is F-706's to settle;
   - the first drawing's eight 2x pictures stay offscreen bitmaps, and
     their `readings.decorations` entries say `"native": false`;
   - `validate` now compares a window against the native picture.

@@ -863,6 +863,12 @@ func crossing(full: Pixels, plain: Pixels, strokeRows: [(Int, Double)], row: Row
 let nonNative2x = "not native: this bitmap snaps strokes to its device pixels, a window draws them on the "
     + "point grid; use readings.decoration_geometry times the scale"
 
+/// The second drawing's 2x picture is the PDF's raster. Only its
+/// decorations are known to be native: no window run has read its emoji
+/// or text rows, and the emoji readings are drawn by the bitmap.
+let pdfRasterNote = "native for decorations only; emoji and text rows are the PDF's raster, "
+    + "not validated in a window"
+
 /// A row's underline pieces and strikethrough among `all` (the view's
 /// strokes): those inside its box, below and above its baseline.
 func rowStrokes(_ row: Row, _ all: [Stroke]) -> (under: [Stroke], strike: [Stroke]) {
@@ -952,6 +958,9 @@ func emojiReadings(_ view: MatrixView, _ rows: [Row], scale: Int, pol: Polarity)
             view.variant = .glyph(row: row.id, index: index)
             let alone = render(view, scale: scale)
             var reading = emojiReading(alone, row: row, scale: scale, pol: pol, glyph: g)
+            // The glyph alone in the bitmap: at 2x not the second drawing's
+            // picture, which is the PDF's raster.
+            reading["drawn_by"] = "bitmap"
             reading["pen_after_px"] = round4(Double(next) * Double(scale))
             reading["advance_px"] = round4(Double(next - g.pen) * Double(scale))
             out.append(reading)
@@ -1057,9 +1066,13 @@ func runRender(out: URL, windowValidation: String) {
         let picture = native(view2, scale: scale)
         let file = "second-\(pol.id)-\(scale)x.png"
         writePNG(picture.image, out.appendingPathComponent(file))
-        pictures2.append(["file": file, "scale": scale, "width_px": picture.width, "height_px": picture.height,
-                          "drawn_by": scale == 1 ? "NSView.displayIgnoringOpacity(_:in:) into the bitmap"
-                              : "the view's PDF, rasterized (decorations on the point grid, as a window draws them)"])
+        var entry: [String: Any] = [
+            "file": file, "scale": scale, "width_px": picture.width, "height_px": picture.height,
+            "drawn_by": scale == 1 ? "NSView.displayIgnoringOpacity(_:in:) into the bitmap"
+                : "the view's PDF, rasterized (decorations on the point grid, as a window draws them)",
+        ]
+        if scale != 1 { entry["native_note"] = pdfRasterNote }
+        pictures2.append(entry)
         emoji += emojiReadings(view2, rows2, scale: scale, pol: pol)
     }
     view2.variant = .plain
