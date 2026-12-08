@@ -242,11 +242,11 @@ impl NodeFlags {
     /// publish of the text client's snapshot, whose owner it changes
     /// ([`kui_types::ImeSnapshot::mode`]).
     pub const TEXT_INPUT: Self = Self(1 << 10);
-    /// The node accepts typed text entry (such as a text or numeric field
-    /// while enabled and editable). Dynamic (not in [`Self::AT_MOUNT`]):
-    /// widgets set it while editable and clear it when disabled so key
-    /// routers can tell whether the focused node types plain keys without
-    /// enabling the host's IME text system ([`Self::TEXT_INPUT`]).
+    /// The node types plain keys (text and numeric fields): a field sets it
+    /// while it is enabled and clears it when disabled, so key routing can
+    /// tell that the focused node takes the plain keys a hotkey would
+    /// otherwise match. Separate from [`Self::TEXT_INPUT`], which turns on
+    /// the host's text system. Dynamic (not in [`Self::AT_MOUNT`]).
     pub const TEXT_ENTRY: Self = Self(1 << 11);
     /// The node may ask, from its Paint, to paint again at a later frame
     /// time ([`crate::phase::PaintCx::repaint_at`]): its wake entry is
