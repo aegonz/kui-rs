@@ -8,12 +8,16 @@
 //!   ends it with `SIGINT`;
 //! - a `SIGTERM` calls back the same way; a `SIGINT` after it ends the
 //!   process;
-//! - two signals that arrive before the first is handled end the process,
-//!   with no call back;
+//! - two signals that arrive before the first is handled end the process
+//!   (with no call back, or one when the first is handled before the
+//!   second comes, as under load);
 //! - a second signal ends the process while its main thread is blocked
 //!   (an exit hook that hangs);
-//! - once armed (the exit under way), the first signal ends it, with no
-//!   call back;
+//! - once armed (the exit under way), the first `SIGINT` ends it, with no
+//!   call back; a first `SIGTERM` is absorbed, with no call back, and a
+//!   second ends it;
+//! - a signal the app takes back during the watch (its own handler, or
+//!   `SIG_IGN`) is not counted: the process lives through two of each;
 //! - a process the app starts gets the default action back: `SIGINT` ends
 //!   it;
 //! - a signal the process already handles is not watched, and a handler
@@ -49,6 +53,8 @@ mod mac {
     const SIGTERM: c_int = 15;
     /// `SIG_DFL`, as `signal` takes it.
     const SIG_DFL: usize = 0;
+    /// `SIG_IGN`, as `signal` takes it.
+    const SIG_IGN: usize = 1;
     /// The environment variable that makes the binary a child running one
     /// case.
     const CASE: &str = "KUI_SIGNALS_CASE";
@@ -220,6 +226,42 @@ mod mac {
                 std::thread::sleep(Duration::from_secs(2));
                 say("survived unwatched");
             }
+            other => more(other),
+        }
+    }
+
+    /// The cases past the armed `SIGINT` (an absorbed `SIGTERM`, a signal
+    /// taken back), in the child.
+    fn more(case: &str) {
+        match case {
+            "armed-term" => {
+                let (quit, calls) = watch();
+                quit.arm();
+                say("armed");
+                send(SIGTERM);
+                wait_until(|| false);
+                assert_eq!(calls.load(Ordering::Relaxed), 0, "absorbed, no call back");
+                say("alive after a term");
+                send(SIGTERM);
+                std::thread::sleep(Duration::from_secs(2));
+                say("survived two terms");
+            }
+            "taken-back" => {
+                let (_quit, calls) = watch();
+                handle_custom(SIGINT);
+                // SAFETY: `signal` with a valid signal number and `SIG_IGN`.
+                unsafe {
+                    signal(SIGTERM, SIG_IGN);
+                }
+                for _ in 0..2 {
+                    send(SIGINT);
+                    send(SIGTERM);
+                }
+                wait_until(|| false);
+                assert!(CUSTOM.load(Ordering::Relaxed), "the app's handler ran");
+                assert_eq!(calls.load(Ordering::Relaxed), 0, "neither was counted");
+                say("taken back");
+            }
             other => panic!("no case {other}"),
         }
     }
@@ -243,9 +285,14 @@ mod mac {
 
     /// Run `case` and check its stdout and the signal that ended it.
     fn check(name: &str, case: &str, out: &str, ended_by: Option<i32>, why: &str) {
+        check_any(name, case, &[out], ended_by, why);
+    }
+
+    /// [`check`], with any of `outs` as its stdout.
+    fn check_any(name: &str, case: &str, outs: &[&str], ended_by: Option<i32>, why: &str) {
         let started = Instant::now();
         let (got, signal) = run_case(case);
-        assert_eq!(got, out, "{name}: {why}");
+        assert!(outs.contains(&got.as_str()), "{name}: {why}: {got:?}");
         assert_eq!(signal, ended_by, "{name}: {why}");
         println!("test signals::{name} ... ok ({:?})", started.elapsed());
     }
@@ -270,12 +317,15 @@ mod mac {
             Some(SIGINT),
             "a SIGINT after a SIGTERM ended it",
         );
-        check(
+        // Two at once: usually coalesced into one event (no call back);
+        // under load the first can be handled before the second comes
+        // (one call back). Either way the second ends it.
+        check_any(
             "two_coalesced_signals_end_the_process",
             "coalesced",
-            "",
+            &["", "called back\n"],
             Some(SIGINT),
-            "two before the first was handled: no call back",
+            "two at once ended it",
         );
         check(
             "a_second_signal_ends_a_blocked_main_thread",
@@ -290,6 +340,20 @@ mod mac {
             "armed\n",
             Some(SIGINT),
             "armed, the first signal ended it with no call back",
+        );
+        check(
+            "an_armed_sigterm_is_absorbed_and_a_second_ends_it",
+            "armed-term",
+            "armed\nalive after a term\n",
+            Some(SIGTERM),
+            "armed, a first SIGTERM was absorbed and a second ended it",
+        );
+        check(
+            "a_signal_the_app_takes_back_is_not_counted",
+            "taken-back",
+            "taken back\n",
+            None,
+            "two SIGINTs to the app's handler and two ignored SIGTERMs",
         );
         check(
             "a_started_process_gets_the_default_action",
@@ -326,6 +390,6 @@ mod mac {
             Some(SIGINT),
             "an unwatched SIGINT ends the process",
         );
-        println!("test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+        println!("test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
     }
 }

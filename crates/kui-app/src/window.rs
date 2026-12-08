@@ -870,7 +870,9 @@ impl<'w> SetupCx<'w> {
     /// Run `handler` once on the UI thread as the window's loop ends (its
     /// close or the app's quit, by any route KUI sees), with the window's
     /// lease, before the window's last hand-off. Handlers run in
-    /// registration order. A UI thread that died (a panic) runs none.
+    /// registration order. A UI thread that died (a panic) runs none, and
+    /// a handler that panics ends the thread: the handlers after it and
+    /// the last hand-off do not run (the exit hook reads `Died`).
     ///
     /// **Hand data over, nothing more:** a snapshot into the app scope (a
     /// lock), no I/O and no wait. The main thread waits for the whole UI

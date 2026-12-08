@@ -22,8 +22,13 @@
 //! threads panics, and the hook gets only an `Arc`).
 //!
 //! **What the exit hook cannot cover:** `SIGKILL`, a force quit, a crash,
-//! and a UI-thread panic in a `panic = "abort"` build (KUI's release
-//! profile) end the process where it is.
+//! a UI-thread panic in a `panic = "abort"` build (KUI's release profile),
+//! and a main-thread panic inside the event loop's handlers (the window's
+//! root included, which runs as the window opens) end the process, or
+//! unwind out of the run, without the hook. `SIGHUP` (the terminal closed)
+//! and `SIGQUIT` keep their default actions. A child process forked
+//! without `exec` keeps the do-nothing `SIGINT` and `SIGTERM` handler and
+//! no watch: the two do nothing to it.
 
 use std::future::Future;
 use std::pin::pin;
@@ -75,13 +80,20 @@ pub enum ExitReason {
     /// A logout, a restart or a shutdown. The OS waits for the exit, but
     /// not for ever: a hook may save less.
     System,
-    /// `SIGINT` (Ctrl-C in a terminal) or `SIGTERM` (`kill`). A second one,
-    /// or any once the exit is under way, ends the process at once, so a
-    /// hung hook still dies.
+    /// `SIGINT` (Ctrl-C in a terminal) or `SIGTERM` (`kill`). A second
+    /// one, of either kind, ends the process at once, and so does a first
+    /// `SIGINT` once the hook's phase has begun, so a hung hook still dies;
+    /// a first `SIGTERM` then is absorbed (a supervisor's grace period).
+    ///
+    /// The run then returns `Ok`, and the process exits 0 unless `main`
+    /// says otherwise: by the shell's convention a program that cleans up
+    /// after a signal exits by it, or with 128 plus its number (130 for
+    /// `SIGINT`, 143 for `SIGTERM`).
     Signal,
     /// The window's UI thread panicked (only in a build that unwinds:
     /// KUI's release profile aborts on a panic). Its close handlers did
-    /// not run.
+    /// not all run: a handler that panics ends the thread, and the ones
+    /// after it and the last hand-off do not run.
     Died,
     /// Code outside KUI called AppKit's `terminate:`: the process ends as
     /// the hook returns.

@@ -479,7 +479,8 @@ where
 ///   `Send + Sync` (the host handle, a store, a tokio runtime's `Handle`),
 ///   never app logic and never a tokio `Runtime` itself: the app's
 ///   `main` owns that, and shuts it down with a bound after the run
-///   returns.
+///   returns. It is on the first frame's path (the window opens after it
+///   returns): keep it short.
 /// - **`root`** builds the window's root, as [`run`]'s does, with the scope
 ///   too.
 /// - **`exit`** runs once on the main thread as the run ends, on every quit
@@ -498,17 +499,25 @@ where
 /// host worker stops (after its current job, detached past the bound).
 ///
 /// While it runs, `SIGINT` and `SIGTERM` (each still at its default
-/// action: one the process handles or ignores is left alone) take the quit
-/// route ([`ExitReason::Signal`]), and a second one ends the process at
-/// once, even with the main thread blocked; once the exit is under way,
-/// the first one does (kui-host's [`SignalQuit`]). A process the app
-/// starts gets their default actions back. Their earlier actions come back
-/// as it returns. A caught signal can cut short, once, a call another
-/// thread is blocked in (`EINTR`); the standard library and tokio retry.
+/// action: one the process handles or ignores is left alone, and one the
+/// app takes back during the run is its own from then on) take the quit
+/// route ([`ExitReason::Signal`]), and a second one, of either kind, ends
+/// the process at once, even with the main thread blocked. Once the exit
+/// hook's phase has begun, a first `SIGINT` does too, while a first
+/// `SIGTERM` is absorbed: a supervisor's polite request keeps its grace
+/// period (kui-host's [`SignalQuit`]). A process the app starts gets their
+/// default actions back. Their earlier actions come back as it returns. A
+/// caught signal can cut short, once, a call another thread is blocked in
+/// (`EINTR`); the standard library and tokio retry.
 ///
-/// What no hook covers: `SIGKILL`, a force quit, a crash, and a UI-thread
-/// panic in a `panic = "abort"` build (KUI's release profile) end the
-/// process where it is.
+/// What no hook covers: `SIGKILL`, a force quit, a crash, a UI-thread
+/// panic in a `panic = "abort"` build (KUI's release profile), and a
+/// main-thread panic inside the event loop's handlers (the window's root
+/// included, which runs as the window opens) end the process, or unwind
+/// out of `run_scoped`, without the hook. `SIGHUP` (the terminal closed)
+/// and `SIGQUIT` keep their default actions. A child process forked
+/// without `exec` keeps the do-nothing handler and no watch, so `SIGINT`
+/// and `SIGTERM` do nothing to it.
 ///
 /// # Errors
 ///
@@ -745,8 +754,8 @@ struct App {
     exit: Option<ExitHook>,
     /// Why the run ends, and whether its window closed cleanly.
     ending: Ending,
-    /// The quit signals' watch: armed as the exit begins, so one more
-    /// signal ends an exit that hangs; dropped once the loop has run.
+    /// The quit signals' watch: armed as the exit begins, so one Ctrl-C
+    /// ends an exit that hangs; dropped once the loop has run.
     signals: Option<SignalQuit>,
     open: Option<Open>,
     result: Result<(), RunError>,
@@ -759,8 +768,8 @@ type ExitHook = Box<dyn FnOnce(&mut ExitCx<'_>)>;
 /// ended before the exit hook ([`ExitCx::closed_cleanly`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ending {
-    /// The first route recorded, except that a death overrides any;
-    /// `None` until one is.
+    /// The route recorded ([`Self::record`]'s precedence); `None` until
+    /// one is.
     reason: Option<ExitReason>,
     /// No window's UI thread was detached at the bound or panicked.
     clean: bool,
@@ -776,13 +785,28 @@ impl Default for Ending {
 }
 
 impl Ending {
-    /// The run ends by `route`: the first route wins (a quit after the
-    /// close button is still a closed window), except that a death
-    /// overrides any, since the window's close handlers did not all run.
+    /// The run ends by `route`. Precedence: a death (the window's close
+    /// handlers did not all run), then AppKit's `terminate:` (the process
+    /// ends as the hook returns), then the system's quit (the OS waits,
+    /// not for ever), then the first of the rest (a quit after the close
+    /// button is still a closed window).
     fn record(&mut self, route: ExitReason) {
-        if self.reason.is_none() || route == ExitReason::Died {
+        if self.reason.is_none_or(|now| rank(route) > rank(now)) {
             self.reason = Some(route);
         }
+    }
+
+    /// The event loop is ending, and `by_kui` says whether KUI ended it
+    /// (winit's exit flag, which every end KUI starts sets: a close, a
+    /// quit with no window, a window that did not open). When not, code
+    /// outside KUI called AppKit's `terminate:`: AppKit closed the window
+    /// first (read as a close), and ends the process as the exit hook
+    /// returns. Returns whether it was AppKit's.
+    fn loop_ends(&mut self, by_kui: bool) -> bool {
+        if !by_kui {
+            self.record(ExitReason::Terminated);
+        }
+        !by_kui
     }
 
     /// A window's UI thread ended as `exit` says: one detached at the
@@ -813,6 +837,16 @@ impl Ending {
     }
 }
 
+/// A route's rank in [`Ending::record`]'s precedence: higher wins.
+const fn rank(route: ExitReason) -> u8 {
+    match route {
+        ExitReason::Died => 3,
+        ExitReason::Terminated => 2,
+        ExitReason::System => 1,
+        _ => 0,
+    }
+}
+
 /// Why a quit request ends the run: a logout, a restart or a shutdown is
 /// the system's; anything else the user asked for.
 const fn quit_reason(kind: QuitKind) -> ExitReason {
@@ -829,8 +863,17 @@ const fn quit_reason(kind: QuitKind) -> ExitReason {
 /// work; then the worker stops, after its current job, within `within`
 /// (detached past it), and what it still has queued answers `Lost`.
 ///
-/// A panic in the hook still stops the worker, then goes on unwinding.
-fn end_run(host: &ProcessExecutor, hook: Option<ExitHook>, ending: Ending, within: Duration) {
+/// A panic in the hook still stops the worker, then goes on unwinding;
+/// inside AppKit's `terminate:` (`terminating`) it is logged instead, as
+/// unwinding out of AppKit's call is not defined and the process ends as
+/// this returns.
+fn end_run(
+    host: &ProcessExecutor,
+    hook: Option<ExitHook>,
+    ending: Ending,
+    within: Duration,
+    terminating: bool,
+) {
     host.stop_main();
     let hooked = hook.map(|hook| {
         let handle = host.handle();
@@ -840,7 +883,12 @@ fn end_run(host: &ProcessExecutor, hook: Option<ExitHook>, ending: Ending, withi
     });
     let _ = host.stop_worker(within);
     if let Some(Err(panic)) = hooked {
-        std::panic::resume_unwind(panic);
+        if !terminating {
+            std::panic::resume_unwind(panic);
+        }
+        tracing::error!("the exit hook panicked inside AppKit's terminate:; the process ends");
+        // Its drop could panic too, and the process ends next.
+        std::mem::forget(panic);
     }
 }
 
@@ -1907,8 +1955,12 @@ impl ApplicationHandler<Notice> for App {
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
-        // A quit can no longer be asked for: from here one signal ends the
-        // process, so a single Ctrl-C ends an exit that hangs.
+        // Read before `close`, which sets the flag: a loop KUI did not end
+        // is AppKit's `terminate:`, which closed the window first.
+        let terminating = self.ending.loop_ends(event_loop.exiting());
+        // A quit can no longer be asked for: from here one Ctrl-C ends the
+        // process, so a single Ctrl-C ends an exit that hangs; a first
+        // SIGTERM is absorbed (a supervisor's grace period).
         if let Some(signals) = &self.signals {
             signals.arm();
         }
@@ -1924,6 +1976,7 @@ impl ApplicationHandler<Notice> for App {
             self.exit.take(),
             self.ending,
             UI_THREAD_EXIT_TIMEOUT,
+            terminating,
         );
     }
 }
@@ -3189,6 +3242,68 @@ mod tests {
         assert_eq!(panicked.reason(), ExitReason::Died);
     }
 
+    /// The precedence: a death, then AppKit's `terminate:`, then the
+    /// system's quit, then the first of the rest, whatever their order.
+    #[test]
+    fn a_death_then_a_terminate_then_the_system_override_the_first_route() {
+        let ranked = [ExitReason::Died, ExitReason::Terminated, ExitReason::System];
+        for (i, &high) in ranked.iter().enumerate() {
+            for low in ranked[i + 1..]
+                .iter()
+                .copied()
+                .chain([ExitReason::WindowClosed, ExitReason::Quit])
+            {
+                for order in [[high, low], [low, high]] {
+                    let mut ending = Ending::default();
+                    ending.record(order[0]);
+                    ending.record(order[1]);
+                    assert_eq!(ending.reason(), high, "{order:?}");
+                }
+            }
+        }
+        let mut ending = Ending::default();
+        ending.record(ExitReason::System);
+        ending.record(ExitReason::System);
+        assert_eq!(ending.reason(), ExitReason::System);
+    }
+
+    /// A foreign `terminate:` with the window open: AppKit closed the
+    /// window first (a close recorded), and the loop's exit flag is not
+    /// set, so the hook reads `Terminated`, and a panic in it is logged.
+    /// The control: a loop KUI ended keeps the close and unwinds the
+    /// panic.
+    #[test]
+    fn a_terminate_with_the_window_open_reads_terminated() {
+        let mut ending = Ending::default();
+        ending.record(ExitReason::WindowClosed);
+        assert!(ending.loop_ends(false), "AppKit's terminate:");
+        assert_eq!(ending.reason(), ExitReason::Terminated);
+        let mut died = Ending::default();
+        died.record(ExitReason::Died);
+        assert!(died.loop_ends(false));
+        assert_eq!(died.reason(), ExitReason::Died, "a death still wins");
+        let mut control = Ending::default();
+        control.record(ExitReason::WindowClosed);
+        assert!(!control.loop_ends(true), "KUI ended it");
+        assert_eq!(control.reason(), ExitReason::WindowClosed);
+
+        let executor = exit_executor();
+        let hook: ExitHook = Box::new(|_: &mut ExitCx<'_>| panic!("a planted hook panic"));
+        end_run(&executor, Some(hook), ending, Duration::from_secs(2), true);
+        let executor = exit_executor();
+        let hook: ExitHook = Box::new(|_: &mut ExitCx<'_>| panic!("a planted hook panic"));
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            end_run(
+                &executor,
+                Some(hook),
+                control,
+                Duration::from_secs(2),
+                false,
+            );
+        }));
+        assert!(ran.is_err(), "the control: the panic went on");
+    }
+
     /// A window that could not open leaves an unclean close: its root may
     /// have registered close handlers that never run.
     #[test]
@@ -3213,6 +3328,7 @@ mod tests {
                 Some(hook),
                 Ending::default(),
                 Duration::from_secs(2),
+                false,
             );
         }));
         assert!(ran.is_err(), "the panic went on");
@@ -3276,7 +3392,7 @@ mod tests {
             reason: Some(ExitReason::Signal),
             clean: false,
         };
-        end_run(&executor, Some(hook), ending, Duration::from_secs(2));
+        end_run(&executor, Some(hook), ending, Duration::from_secs(2), false);
         assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 1);
         let (after, after_rx) = mpsc::channel();
         JobRoute::worker(&**executor.seam(), worker_job(&after));
@@ -3348,7 +3464,7 @@ mod tests {
                 *seen.lock().expect("not poisoned") =
                     Some((cx.closed_cleanly(), done.load(Ordering::SeqCst)));
             });
-            end_run(&exit_executor(), Some(hook), ending, Duration::ZERO);
+            end_run(&exit_executor(), Some(hook), ending, Duration::ZERO, false);
             let saw = saw.lock().expect("not poisoned").take();
             if slow {
                 assert_eq!(exit, UiThreadExit::Detached);

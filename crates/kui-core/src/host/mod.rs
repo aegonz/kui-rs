@@ -221,6 +221,13 @@ impl<T: FromReply> HostCall<T> {
         marks: &mut Marks,
         request: HostRequest,
     ) -> Result<ReqId, HostRefused> {
+        // A request lives as long as its state (B2a): with the call's inbox
+        // gone (`let (call, _) = lease.host_call()`), every request it
+        // starts would be dropped unrun.
+        debug_assert!(
+            !self.replies.is_closed(),
+            "this call's inbox was dropped: its requests would never run; keep the inbox in the call's state"
+        );
         let req = ReqId::new(self.stamped + 1);
         let on = request.executor();
         let ticket = Ticket::next();
@@ -656,6 +663,26 @@ mod tests {
                 last: None
             },
             "the waiting job answered Closed, and no refused start answered"
+        );
+    }
+
+    /// A call whose inbox was dropped (`let (call, _) = host_call()`) would
+    /// start requests nobody wants, which its executor drops unrun: a
+    /// debug build says so at the start.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "this call's inbox was dropped")]
+    fn a_start_with_its_inbox_dropped_panics_in_a_debug_build() {
+        let changes = Changes::new(64, || {});
+        let outbox = Arc::new(HostOutbox::new());
+        let (inbox, replies) = Inbox::new(&changes, 1, Newer);
+        let mut call = HostCall::<()>::new(Arc::clone(&outbox), replies);
+        drop(inbox);
+        let mut remote: Local<Opened> = Local::tracked(Remote::Idle, 7);
+        let _ = call.start(
+            &mut remote,
+            &mut Marks::new(),
+            OpenUrl::web("https://a.example"),
         );
     }
 
