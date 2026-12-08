@@ -1558,10 +1558,12 @@ where
             FrameOutcome::SkippedTransient
         };
         self.core.skipped(frame_id, outcome);
-        // Before the first present, wgpu refuses a drawable until the
-        // system reports the window visible; the loop produces the first
-        // frame only after the host relayed that report, but the acquire
-        // can still race it, and nothing else would re-produce the frame.
+        // Before the first present, an acquire can still find the window
+        // occluded: the loop produces the first frame only after the host
+        // relayed the window's visible report, but the window can be
+        // covered again before the acquire (wgpu-hal 31 refuses a drawable
+        // only once the window has been visible; wgpu-hal 30 refused one
+        // until then too), and nothing else would re-produce the frame.
         let retry =
             outcome.is_transient() || (outcome == SlotOutcome::Occluded && !self.presented_any);
         // A window known to be covered owes no re-produce: its un-occlusion
