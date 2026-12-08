@@ -75,8 +75,9 @@ pub enum ExitReason {
     /// A logout, a restart or a shutdown. The OS waits for the exit, but
     /// not for ever: a hook may save less.
     System,
-    /// `SIGINT` (Ctrl-C in a terminal) or `SIGTERM` (`kill`). A second one
-    /// ends the process at once, so a hung hook still dies.
+    /// `SIGINT` (Ctrl-C in a terminal) or `SIGTERM` (`kill`). A second one,
+    /// or any once the exit is under way, ends the process at once, so a
+    /// hung hook still dies.
     Signal,
     /// The window's UI thread panicked (only in a build that unwinds:
     /// KUI's release profile aborts on a panic). Its close handlers did
@@ -119,8 +120,10 @@ impl<'a> ExitCx<'a> {
         self.reason
     }
 
-    /// The host handle: worker requests still run ([`Self::wait`]); main-
-    /// thread ones answer `Closed`.
+    /// The host handle: worker requests still run, main-thread ones answer
+    /// `Closed`. Only a request the hook waits for ([`Self::wait`]) is sure
+    /// to finish: the worker stops as the hook returns, and a request it
+    /// has not started by then answers `Lost`.
     #[must_use]
     pub const fn host(&self) -> &HostHandle {
         self.host

@@ -216,11 +216,15 @@ fn serve(shared: &Shared) {
 /// `Lost` (the job drops as it unwinds) and is logged; the thread goes on.
 /// A job nobody wants any more drops unrun (`host_seam::wanted`).
 fn run_one(shared: &Shared, job: HostJob) {
-    let Some(job) = crate::app::host_seam::wanted(job) else {
-        return;
-    };
     let ticket = job.ticket;
-    let ran = pool(|| catch_unwind(AssertUnwindSafe(|| (shared.run)(job))));
+    // The check is inside the catch too: a sink's `wanted` is app code.
+    let ran = pool(|| {
+        catch_unwind(AssertUnwindSafe(|| {
+            if let Some(job) = crate::app::host_seam::wanted(job) {
+                (shared.run)(job);
+            }
+        }))
+    });
     if ran.is_err() {
         tracing::error!(?ticket, "a host worker job panicked; it answered Lost");
     }

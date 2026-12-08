@@ -68,10 +68,11 @@
 //!   overrides). The UI thread runs the window's close handlers
 //!   ([`SetupCx::on_close`]) as its loop ends. The main thread waits for
 //!   the UI thread to end, for at most [`UI_THREAD_EXIT_TIMEOUT`] after
-//!   the close, then drops the window and exits the event loop. The UI thread's surface holds the window too, so
-//!   the main thread's reference is the last only once that thread has
-//!   ended: winit closes a window on the main thread and waits for it there
-//!   (D4, [`kui_host::app::ui_thread`]). A UI thread still running at the
+//!   the close, then drops the window and exits the event loop. The UI
+//!   thread's surface holds the window too, so the main thread's reference
+//!   is the last only once that thread has ended: winit closes a window on
+//!   the main thread and waits for it there (D4,
+//!   [`kui_host::app::ui_thread`]). A UI thread still running at the
 //!   timeout is detached, and the main thread keeps its reference for good,
 //!   so the window is never dropped elsewhere. As the event loop exits
 //!   (and inside AppKit's `terminate:`, which code outside KUI may call),
@@ -496,11 +497,13 @@ where
 /// thread's requests still queued answer `Lost`; the exit hook runs; the
 /// host worker stops (after its current job, detached past the bound).
 ///
-/// While it runs, `SIGINT` and `SIGTERM` take the quit route
-/// ([`ExitReason::Signal`]) and a second one ends the process at once
-/// (kui-host's [`SignalQuit`]); their earlier actions come back as it
-/// returns. A process that already watches them (a second run) keeps its
-/// own, with a warning.
+/// While it runs, `SIGINT` and `SIGTERM` (each still at its default
+/// action: one the process handles or ignores is left alone) take the quit
+/// route ([`ExitReason::Signal`]), and a second one ends the process at
+/// once, even with the main thread blocked; once the exit is under way,
+/// the first one does (kui-host's [`SignalQuit`]). A process the app
+/// starts gets their default actions back. Their earlier actions come back
+/// as it returns.
 ///
 /// What no hook covers: `SIGKILL`, a force quit, a crash, and a UI-thread
 /// panic in a `panic = "abort"` build (KUI's release profile) end the
@@ -581,7 +584,7 @@ where
         .build()
         .map_err(|error| RunError::EventLoop(Box::new(error)))?;
     // The host's executor first, so the scope can ask; then the signals,
-    // which send a quit through the loop's proxy from the main queue.
+    // which send a quit through the loop's proxy from a dispatch thread.
     #[cfg(target_os = "macos")]
     let host = ProcessExecutor::system();
     #[cfg(not(target_os = "macos"))]
@@ -593,8 +596,8 @@ where
     });
     if signals.is_none() && cfg!(target_os = "macos") {
         tracing::warn!(
-            "quit signals not watched (another run watches them): SIGINT and SIGTERM end the \
-             process where it is"
+            "quit signals not watched (another run watches them, or the process handles or \
+             ignores both): SIGINT and SIGTERM act as they did"
         );
     }
     let handle = host.handle();
@@ -625,6 +628,7 @@ where
         host,
         exit: Some(Box::new(move |cx: &mut ExitCx<'_>| exit(scope, cx))),
         ending: Ending::default(),
+        signals,
         open: None,
         result: Ok(()),
     };
@@ -632,7 +636,7 @@ where
         .run_app(&mut app)
         .map_err(|error| RunError::EventLoop(Box::new(error)));
     // The signals' earlier actions come back once the loop has run.
-    drop(signals);
+    drop(app.signals.take());
     ran?;
     app.result
 }
@@ -740,6 +744,9 @@ struct App {
     exit: Option<ExitHook>,
     /// Why the run ends, and whether its window closed cleanly.
     ending: Ending,
+    /// The quit signals' watch: armed as the exit begins, so one more
+    /// signal ends an exit that hangs; dropped once the loop has run.
+    signals: Option<SignalQuit>,
     open: Option<Open>,
     result: Result<(), RunError>,
 }
@@ -791,6 +798,13 @@ impl Ending {
         }
     }
 
+    /// The window could not be opened: its root may have run and
+    /// registered close handlers that never will.
+    fn not_opened(&mut self) {
+        self.record(ExitReason::NotOpened);
+        self.clean = false;
+    }
+
     /// Why the run ends: an exit no route recorded is AppKit's
     /// `terminate:`, called by code outside KUI.
     fn reason(self) -> ExitReason {
@@ -813,13 +827,20 @@ const fn quit_reason(kind: QuitKind) -> ExitReason {
 /// runs, with the host worker still running, so it can wait for worker
 /// work; then the worker stops, after its current job, within `within`
 /// (detached past it), and what it still has queued answers `Lost`.
+///
+/// A panic in the hook still stops the worker, then goes on unwinding.
 fn end_run(host: &ProcessExecutor, hook: Option<ExitHook>, ending: Ending, within: Duration) {
     host.stop_main();
-    if let Some(hook) = hook {
+    let hooked = hook.map(|hook| {
         let handle = host.handle();
-        hook(&mut ExitCx::new(ending.reason(), &handle, ending.clean));
-    }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook(&mut ExitCx::new(ending.reason(), &handle, ending.clean));
+        }))
+    });
     let _ = host.stop_worker(within);
+    if let Some(Err(panic)) = hooked {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// A window as the process executor serves it: its cell, and the host calls
@@ -1502,7 +1523,7 @@ impl App {
                 calls,
                 ..
             } = open;
-            let exit = end(thread, window, wait, |window: &Window| {
+            let exit = close_window(thread, window, wait, &mut self.ending, |window: &Window| {
                 window.set_visible(false);
             });
             // After the UI thread's last hand-off: its job field closes (a
@@ -1517,13 +1538,26 @@ impl App {
             self.host.remove(calls.id());
             #[cfg(not(target_os = "macos"))]
             let _ = calls;
-            self.ending.closed(exit);
             if exit == UiThreadExit::Panicked && self.result.is_ok() {
                 self.result = Err(RunError::Died);
             }
         }
         event_loop.exit();
     }
+}
+
+/// [`end`] a window's UI thread, and record in `ending` how it ended
+/// ([`Ending::closed`]). Returns how the thread ended.
+fn close_window<W>(
+    thread: UiThreadHandle,
+    window: Arc<W>,
+    wait: Duration,
+    ending: &mut Ending,
+    hide: impl FnOnce(&W),
+) -> UiThreadExit {
+    let exit = end(thread, window, wait, hide);
+    ending.closed(exit);
+    exit
 }
 
 /// Ask a window's UI thread to end and wait up to `wait` for it, then let
@@ -1772,7 +1806,7 @@ impl ApplicationHandler<Notice> for App {
             Ok(open) => self.open = Some(open),
             Err(error) => {
                 self.result = Err(RunError::Open(error));
-                self.ending.record(ExitReason::NotOpened);
+                self.ending.not_opened();
                 event_loop.exit();
             }
         }
@@ -1872,6 +1906,11 @@ impl ApplicationHandler<Notice> for App {
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        // A quit can no longer be asked for: from here one signal ends the
+        // process, so a single Ctrl-C ends an exit that hangs.
+        if let Some(signals) = &self.signals {
+            signals.arm();
+        }
         // The loop ends after a close (nothing is left to do), or because
         // code outside KUI called AppKit's `terminate:`, which ends the
         // process after this: end the window first (its close handlers
@@ -3149,6 +3188,42 @@ mod tests {
         assert_eq!(panicked.reason(), ExitReason::Died);
     }
 
+    /// A window that could not open leaves an unclean close: its root may
+    /// have registered close handlers that never run.
+    #[test]
+    fn a_window_that_did_not_open_is_not_a_clean_close() {
+        let mut ending = Ending::default();
+        ending.not_opened();
+        assert_eq!(ending.reason(), ExitReason::NotOpened);
+        assert!(!ending.clean);
+    }
+
+    /// A panic in the exit hook still stops the worker (a worker request
+    /// after it answers `Closed`), then goes on unwinding.
+    #[test]
+    fn a_panicking_hook_still_stops_the_worker() {
+        use kui_types::host::HostError;
+
+        let executor = exit_executor();
+        let hook: ExitHook = Box::new(|_: &mut ExitCx<'_>| panic!("a planted hook panic"));
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            end_run(
+                &executor,
+                Some(hook),
+                Ending::default(),
+                Duration::from_secs(2),
+            );
+        }));
+        assert!(ran.is_err(), "the panic went on");
+        let (after, after_rx) = mpsc::channel();
+        JobRoute::worker(&**executor.seam(), worker_job(&after));
+        assert_eq!(
+            after_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Err(HostError::Closed)),
+            "the worker stopped"
+        );
+    }
+
     /// A logout, a restart or a shutdown ends the run as the system's;
     /// the menu's Quit and a plain quit event as the user's.
     #[test]
@@ -3257,10 +3332,15 @@ mod tests {
             entered
                 .recv_timeout(Duration::from_secs(2))
                 .expect("the handler started");
-            let exit = end(handle, Arc::new(()), UI_THREAD_EXIT_TIMEOUT, |_: &()| {});
             let mut ending = Ending::default();
             ending.record(ExitReason::Quit);
-            ending.closed(exit);
+            let exit = close_window(
+                handle,
+                Arc::new(()),
+                UI_THREAD_EXIT_TIMEOUT,
+                &mut ending,
+                |_: &()| {},
+            );
             let saw = Arc::new(std::sync::Mutex::new(None));
             let seen = Arc::clone(&saw);
             let hook: ExitHook = Box::new(move |cx: &mut ExitCx<'_>| {
