@@ -211,7 +211,7 @@ const fn mark_text(chars: u8) -> &'static str {
 /// [`mark_text`] as a [`Num`], for Measure's unbounded verb
 /// ([`MeasureCx::numeric`]), which shapes the shape Paint's
 /// [`LabelSlot::paint_mark`] draws.
-fn mark_num(chars: u8) -> Num {
+pub(crate) fn mark_num(chars: u8) -> Num {
     let mark = NumBuf::from_ascii(mark_text(chars).as_bytes()).expect("ASCII within MAX_NUM_BYTES");
     Num::from_buf(mark)
 }
@@ -298,7 +298,7 @@ pub trait LabelValue: 'static {
 }
 
 /// Paint `value`, in `slot` when it has one.
-fn paint_value_in<T: LabelValue + ?Sized>(
+pub(crate) fn paint_value_in<T: LabelValue + ?Sized>(
     value: &T,
     cx: &mut PaintCx<'_>,
     at: [f32; 2],

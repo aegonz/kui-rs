@@ -1233,3 +1233,158 @@ fn edge_cases_and_feel_switch_incremental_equals_fresh() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 8. A `label_chars` slot: a wider value draws the overflow mark in its slot
+// ---------------------------------------------------------------------------
+
+kui_core::state! {
+    struct SlotModel {
+        #[cells(slot_label_at)]
+        labels: [Local<InlineText<32>>; 2],
+        #[cells(slot_state_at)]
+        states: [Local<KeymapState>; 2],
+    }
+}
+
+#[derive(PartialEq)]
+struct SlotScreen {
+    st: StateId<SlotModel>,
+    key_style: StyleId,
+    label_style: StyleId,
+}
+
+impl Component for SlotScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let items = [
+            KeymapRow::of(
+                "S",
+                SlotModel::slot_label_at(self.st, 0),
+                SlotModel::slot_state_at(self.st, 0),
+            ),
+            KeymapRow::of(
+                "?",
+                SlotModel::slot_label_at(self.st, 1),
+                SlotModel::slot_state_at(self.st, 1),
+            ),
+        ];
+        // A modifier-aware `ModText` label takes the same slot rule.
+        let sheet = [KeymapRow::of(
+            "M",
+            ModText::<32>::new("Modify order"),
+            KeymapState::READY,
+        )];
+        ui.column().show(|ui| {
+            ui.add(
+                Legend::new(&items, self.key_style, self.label_style)
+                    .label_chars(4)
+                    .gap(12.0),
+            );
+            ui.add(Keymap::new(&sheet, self.key_style, self.label_style).label_chars(4));
+        });
+    }
+}
+
+type SlotLegendBody = LegendBody<
+    kui_core::phase::LensAt<SlotModel, Local<InlineText<32>>>,
+    kui_core::phase::LensAt<SlotModel, Local<KeymapState>>,
+>;
+
+fn slot_phases(first: &str) -> (Phases, StateId<SlotModel>) {
+    let (cfg, key_style, label_style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(800, 80, 1.0);
+    let st = unrooted.lease().insert_state(|cx| SlotModel {
+        labels: [cx.local(inline32(first)), cx.local(inline32("Help"))],
+        states: [cx.local(KeymapState::READY), cx.local(KeymapState::READY)],
+    });
+    let mut phases = unrooted.root(Root::new(SlotScreen {
+        st,
+        key_style,
+        label_style,
+    }));
+    let _themes = install_theme::<SlotScreen>(&mut phases);
+    (phases, st)
+}
+
+/// The label glyphs of a legend item: every glyph right of its keycap quad.
+fn label_glyphs(delta: &FrameDelta, item: NodeId) -> Vec<GlyphRec> {
+    let (qs, gs) = node_quads_and_glyphs(delta, item);
+    let key_x1 = qs.iter().map(|q| q.rect[2]).fold(0.0_f32, f32::max);
+    gs.into_iter().filter(|g| g.origin[0] > key_x1).collect()
+}
+
+#[test]
+fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
+    let (mut phases, st) = slot_phases("BUY");
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let (_, def) = step_frame(&mut phases, &mut delta, true);
+    assert_eq!(def, 0);
+    let leg = *nodes_of::<SlotLegendBody>(&phases)
+        .first()
+        .expect("Legend mounted");
+    let items = children_of(&phases, leg);
+    assert_eq!(items.len(), 2);
+    let [_, _, item_w, _] = phases.rect(items[0]).expect("item 0 placed");
+    let [next_x, ..] = phases.rect(items[1]).expect("item 1 placed");
+
+    // A value that fits by count draws whole, in the label ink.
+    let fits = label_glyphs(&delta, items[0]);
+    assert_eq!(fits.len(), 3, "'BUY' draws its 3 letters");
+    let text_ink = fits[0].color();
+
+    // A `ModText` row wider than its slot draws the mark too.
+    let sheet = *nodes_of::<KeymapBody<ModText<32>, KeymapState>>(&phases)
+        .first()
+        .expect("Keymap mounted");
+    let sheet_rows = children_of(&phases, sheet);
+    let modtext = label_glyphs(&delta, sheet_rows[0]);
+    assert_eq!(
+        modtext.len(),
+        4,
+        "'Modify order' in a 4-character slot draws '####'"
+    );
+    assert!(modtext.iter().all(|g| g.color() != text_ink));
+
+    // A wider value draws the 4-character mark in the warning ink, inside the
+    // item's own box, with 0 Build, Measure and Place.
+    phases.lease().update(st, |m, marks| {
+        m.labels[0].set(marks, inline32("Sell @ Ask"));
+    });
+    let (v, def) = step_frame(&mut phases, &mut delta, false);
+    assert_eq!(def, 0);
+    assert_eq!(lanes(v), [0, 0, 0, 1], "a label tick repaints one item");
+    assert_eq!(painted_nodes(&delta), BTreeSet::from([items[0].index()]));
+    assert_eq!(phases.paint_stats().over_reserve, 0);
+    let mark = label_glyphs(&delta, items[0]);
+    assert_eq!(
+        mark.len(),
+        4,
+        "a 10-character value in a 4-character slot draws '####'"
+    );
+    assert!(
+        mark.iter()
+            .all(|g| g.color() == mark[0].color() && g.color() != text_ink),
+        "the mark draws in the warning ink, not the label's"
+    );
+    let right = mark.iter().map(|g| g.origin[0]).fold(0.0_f32, f32::max);
+    assert!(
+        right < item_w && right < next_x,
+        "the mark stays inside its item ({right} vs width {item_w}, next item at {next_x})"
+    );
+
+    // Incremental equals fresh for the overflowing value.
+    let (mut fresh, _) = slot_phases("Sell @ Ask");
+    let mut delta_f = FrameDelta::with_capacity(CAP);
+    let _ = step_frame(&mut fresh, &mut delta_f, true);
+    assert_eq!(snapshot_scene(&phases), snapshot_scene(&fresh));
+
+    // A fitting value draws whole again.
+    phases.lease().update(st, |m, marks| {
+        m.labels[0].set(marks, inline32("SELL"));
+    });
+    let _ = step_frame(&mut phases, &mut delta, false);
+    let back = label_glyphs(&delta, items[0]);
+    assert_eq!(back.len(), 4, "'SELL' fits its 4-character slot");
+    assert!(back.iter().all(|g| g.color() == text_ink));
+}

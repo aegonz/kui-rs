@@ -16,7 +16,7 @@ use kui_core::phase::{Lens, LensAt, MeasureCx, Memo, PaintCx, Rd, State, TextSiz
 use kui_records::Paint;
 use kui_text::StyleId;
 
-use crate::label::LabelValue;
+use crate::label::{LabelSlot, LabelValue, paint_value_in};
 use crate::segmented::CopyCell;
 use crate::text::{InlineText, Text};
 
@@ -180,7 +180,14 @@ pub trait KeymapLabelValue: 'static {
     /// Measure the label's bounding text size in `style`.
     fn measure_keymap(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize;
 
-    /// Paint the label at `at` for held `mods`, aligned by `align` with `paint`.
+    /// Paint the label at `at` for held `mods`, aligned by `align` with
+    /// `paint`: in `slot` when it has one (a row's `label_chars`), as a
+    /// [`crate::Label::fixed_chars`] value draws, so a value that does not
+    /// fit draws the slot's overflow mark instead of spilling past it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the paint call's own arguments plus modifiers and the slot"
+    )]
     fn paint_keymap(
         &self,
         mods: Modifiers,
@@ -189,6 +196,7 @@ pub trait KeymapLabelValue: 'static {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     );
 }
 
@@ -210,8 +218,9 @@ impl<T: LabelValue> KeymapLabelValue for T {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
-        self.paint_value(cx, at, style, align, paint);
+        paint_value_in(self, cx, at, style, align, paint, slot);
     }
 }
 
@@ -256,10 +265,15 @@ impl<const N: usize> KeymapLabelValue for ModText<N> {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
         let s = self.select(mods);
         if !s.is_empty() {
-            cx.text_str(at, s, style, align, paint);
+            if slot.chars == 0 {
+                cx.text_str(at, s, style, align, paint);
+            } else {
+                slot.paint_text(cx, at, s, style, align, paint);
+            }
         }
     }
 }
@@ -281,7 +295,7 @@ pub trait KeymapLabelCell: sealed::Sealed + 'static {
         style: StyleId,
     ) -> TextSize;
 
-    /// Paint the cell's value in `Paint`.
+    /// Paint the cell's value in `Paint`, in `slot` when it has one.
     #[doc(hidden)]
     #[expect(
         clippy::too_many_arguments,
@@ -296,6 +310,7 @@ pub trait KeymapLabelCell: sealed::Sealed + 'static {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     );
 }
 
@@ -324,9 +339,10 @@ impl<T: KeymapLabelValue> KeymapLabelCell for Local<T> {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
         rd.local(self)
-            .paint_keymap(mods, cx, at, style, align, paint);
+            .paint_keymap(mods, cx, at, style, align, paint, slot);
     }
 }
 
@@ -355,9 +371,10 @@ impl<T: KeymapLabelValue + Words> KeymapLabelCell for Latest<T> {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
         rd.latest(self)
-            .paint_keymap(mods, cx, at, style, align, paint);
+            .paint_keymap(mods, cx, at, style, align, paint, slot);
     }
 }
 
@@ -386,9 +403,10 @@ impl<T: KeymapLabelValue + Send + Sync> KeymapLabelCell for Shared<T> {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
         rd.shared(self)
-            .paint_keymap(mods, cx, at, style, align, paint);
+            .paint_keymap(mods, cx, at, style, align, paint, slot);
     }
 }
 
@@ -417,9 +435,10 @@ impl<T: KeymapLabelValue> KeymapLabelCell for Memo<T> {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
         rd.memo(self)
-            .paint_keymap(mods, cx, at, style, align, paint);
+            .paint_keymap(mods, cx, at, style, align, paint, slot);
     }
 }
 
@@ -444,7 +463,8 @@ pub trait KeymapLabelSource: sealed::Sealed + Clone + PartialEq + Send + Sync + 
         style: StyleId,
     ) -> TextSize;
 
-    /// Paint the source's text in `style` for held `mods`.
+    /// Paint the source's text in `style` for held `mods`, in `slot` when it
+    /// has one.
     #[doc(hidden)]
     #[expect(
         clippy::too_many_arguments,
@@ -459,6 +479,7 @@ pub trait KeymapLabelSource: sealed::Sealed + Clone + PartialEq + Send + Sync + 
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     );
 }
 
@@ -491,8 +512,9 @@ impl KeymapLabelSource for Text {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
-        self.paint_keymap(mods, cx, at, style, align, paint);
+        self.paint_keymap(mods, cx, at, style, align, paint, slot);
     }
 }
 
@@ -525,8 +547,9 @@ impl<const N: usize> KeymapLabelSource for ModText<N> {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
-        self.paint_keymap(mods, cx, at, style, align, paint);
+        self.paint_keymap(mods, cx, at, style, align, paint, slot);
     }
 }
 
@@ -561,9 +584,10 @@ impl<S: State, C: KeymapLabelCell> KeymapLabelSource for Lens<S, C> {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
         rd.field(*self)
-            .paint_cell(mods, rd, cx, at, style, align, paint);
+            .paint_cell(mods, rd, cx, at, style, align, paint, slot);
     }
 }
 
@@ -595,9 +619,10 @@ impl<S: State, C: KeymapLabelCell> KeymapLabelSource for LensAt<S, C> {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
         rd.field_at(*self)
-            .paint_cell(mods, rd, cx, at, style, align, paint);
+            .paint_cell(mods, rd, cx, at, style, align, paint, slot);
     }
 }
 
@@ -629,8 +654,9 @@ impl<T: KeymapLabelValue> KeymapLabelSource for Memo<T> {
         style: StyleId,
         align: Align2,
         paint: Paint,
+        slot: LabelSlot,
     ) {
-        self.paint_cell(mods, rd, cx, at, style, align, paint);
+        self.paint_cell(mods, rd, cx, at, style, align, paint, slot);
     }
 }
 
