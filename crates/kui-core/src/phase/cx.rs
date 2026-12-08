@@ -2515,18 +2515,17 @@ impl PaintCx<'_> {
                     ];
                     GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
                 });
-        // The underline goes before the glyphs and the strike after them,
-        // as a shaped run's do, so stacked decorated figures keep to the
-        // layers their glyphs take.
+        // The lines go before the glyphs, as a shaped run's do, so stacked
+        // decorated figures keep to the layers their glyphs take.
         let line_y = positions[0][1];
         if DECORATED && decoration.underline {
             self.decorate_numeric(style, false, origin_px, info.width_px, line_y, paint);
         }
-        self.scratch
-            .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
         if DECORATED && decoration.strikethrough {
             self.decorate_numeric(style, true, origin_px, info.width_px, line_y, paint);
         }
+        self.scratch
+            .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
         text::NumericOutcome::Handled(true)
     }
 
@@ -2649,13 +2648,16 @@ impl PaintCx<'_> {
     }
 
     /// [`Self::text_str_with_width`]'s shaped text in a decorated style:
-    /// its underline's pieces first, then its glyph run, then its
-    /// strikethrough, per displayed line, in `paint` and the text's row.
-    /// The underline goes under the glyphs: its cuts keep it off their ink,
-    /// and drawn first it takes no layer after them, so stacked rows do not
-    /// chain their layers (design note 1.13b §3.2 item 6's check). The
-    /// strikethrough crosses the ink and draws over it; it sits inside its
-    /// own line, so it cannot chain.
+    /// its underline's pieces and its strikethrough, per displayed line,
+    /// then its glyph run, all in `paint` and the text's row. Both lines go
+    /// under the glyphs: one paint composites to the same picture in either
+    /// order, and drawn first they take no layer after the glyphs, so
+    /// stacked rows do not chain their layers (design note 1.13b §3.2 item
+    /// 6's check). Pushed after the glyphs, a strike and the next text's
+    /// underline in one node are adjacent line records of one row, which
+    /// the recorder joins into one run spanning both rows, so the rows
+    /// chained. Over a colour glyph a line drawn under it is hidden, where
+    /// native strokes over it (F-729).
     #[cold]
     #[inline(never)]
     fn text_decorated(
@@ -2758,7 +2760,6 @@ impl PaintCx<'_> {
                 }
             }
         }
-        place.push(self.scratch, slots, lines.shaped);
         if lines.decoration.strikethrough {
             for (run, extent) in runs {
                 let Some([x0, x1]) = *extent else {
@@ -2773,6 +2774,7 @@ impl PaintCx<'_> {
                 );
             }
         }
+        place.push(self.scratch, slots, lines.shaped);
     }
 
     /// Draw a numeric figure's underline, or its strike when `strike`,
