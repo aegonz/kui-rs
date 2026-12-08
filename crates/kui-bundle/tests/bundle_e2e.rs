@@ -3,9 +3,10 @@
 //! app outside KUI takes) and checks the bundle with macOS's own tools.
 //!
 //! - `a_headless_crate_bundles_signs_and_checks` runs by default on macOS:
-//!   one small cargo build, `codesign` and `plutil`, a few seconds.
-//! - `the_launch_proof_passes_for_a_headless_probe` is ignored: it launches
-//!   a process through LaunchServices (no window: the probe never starts
+//!   one small cargo build, `codesign` and `plutil`, a few seconds; and one
+//!   `--run` of the probe in the test's own process tree (no LaunchServices).
+//! - `the_launch_modes_work_for_a_headless_probe` is ignored: it launches a
+//!   process through LaunchServices (no window: the probe never starts
 //!   AppKit) and holds a display assertion with `caffeinate -d`, which no
 //!   floor or timing run may do. Run it alone with
 //!   `cargo test -p kui-bundle --test bundle_e2e -- --ignored`.
@@ -20,8 +21,10 @@ const NAME: &str = "Bundle Probe & <Co>";
 const ID: &str = "dev.kui.bundle-probe";
 
 /// Writes the probe crate into a fresh `dir`: a binary that sleeps for the
-/// milliseconds its first argument names and prints a line, an example, an
-/// icon, a URL scheme and a document type.
+/// milliseconds its first argument names, prints a line with its other
+/// arguments and `PROBE_ENV`, and exits with the code `PROBE_EXIT` names;
+/// an example, an icon, a URL scheme, a document type, the Local Network
+/// text and two pass-through keys.
 fn probe_crate(dir: &Path) {
     if dir.exists() {
         fs::remove_dir_all(dir).expect("remove the old probe");
@@ -36,27 +39,22 @@ fn probe_crate(dir: &Path) {
              publish = false\n\n\
              [package.metadata.kui.bundle]\nid = \"{ID}\"\nname = \"{NAME}\"\nicon = \"icon.png\"\n\
              url_schemes = [\"kui-bundle-probe\"]\n\
-             document_types = [{{ name = \"Probe file\", content_types = [\"public.plain-text\"] }}]\n"
+             document_types = [{{ name = \"Probe file\", content_types = [\"public.plain-text\"] }}]\n\
+             local_network_usage = \"The probe & <LAN>.\"\n\n\
+             [package.metadata.kui.bundle.plist]\nLSRequiresNativeExecution = true\nNSProbeLevel = 7\n"
         ),
     )
     .expect("probe manifest");
-    fs::write(
-        dir.join("src/main.rs"),
-        "fn main() {\n    let ms = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(0);\n    \
-         std::thread::sleep(std::time::Duration::from_millis(ms));\n    println!(\"probe ran\");\n}\n",
-    )
-    .expect("probe main");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    fs::copy(fixtures.join("probe_main.rs"), dir.join("src/main.rs")).expect("probe main");
     fs::write(dir.join("examples/side.rs"), "fn main() {}\n").expect("probe example");
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/icon.png"),
-        dir.join("icon.png"),
-    )
-    .expect("probe icon");
+    fs::copy(fixtures.join("icon.png"), dir.join("icon.png")).expect("probe icon");
 }
 
-/// Runs the tool on the probe crate in `dir` with `args`.
+/// Runs the tool on the probe crate in `dir` with `args`, as the workspace's
+/// alias does (no leading `kui-bundle`).
 fn kui_bundle(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_kui-bundle"))
+    Command::new(env!("CARGO_BIN_EXE_cargo-kui-bundle"))
         .arg("--manifest-path")
         .arg(dir.join("Cargo.toml"))
         .args(args)
@@ -66,7 +64,8 @@ fn kui_bundle(dir: &Path, args: &[&str]) -> Output {
         .expect("run kui-bundle")
 }
 
-/// The bundle's path: the last line the tool prints on stdout.
+/// The bundle's path: the first line the tool prints on stdout (a `--run`
+/// app's own output follows it).
 fn bundle_path(output: &Output) -> PathBuf {
     assert!(
         output.status.success(),
@@ -74,7 +73,7 @@ fn bundle_path(output: &Output) -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    PathBuf::from(stdout.lines().last().expect("a path on stdout"))
+    PathBuf::from(stdout.lines().next().expect("a path on stdout"))
 }
 
 fn tool(program: &str, args: &[&str], path: &Path) -> Output {
@@ -131,6 +130,12 @@ fn a_headless_crate_bundles_signs_and_checks() {
         plist_value(&plist, "CFBundleDocumentTypes.0.LSHandlerRank"),
         "Alternate"
     );
+    assert_eq!(
+        plist_value(&plist, "NSLocalNetworkUsageDescription"),
+        "The probe & <LAN>."
+    );
+    assert_eq!(plist_value(&plist, "LSRequiresNativeExecution"), "true");
+    assert_eq!(plist_value(&plist, "NSProbeLevel"), "7");
     let converted = tool("/usr/bin/plutil", &["-convert", "xml1", "-o", "-"], &plist);
     assert_eq!(
         String::from_utf8_lossy(&converted.stdout),
@@ -167,20 +172,75 @@ fn a_headless_crate_bundles_signs_and_checks() {
         "codesign accepted a changed Info.plist"
     );
 
-    // A given `.icns` is copied as it is (the one iconutil just made serves).
-    let icns_path = dir.join("icon.icns");
-    fs::write(&icns_path, &icns).unwrap();
+    // A given `.icns` is copied as it is: bytes iconutil never writes (the
+    // copy does not parse the file), with the `.png` gone, so only the copy
+    // can put them in the bundle.
+    let mut given = icns.clone();
+    given.extend_from_slice(b"kui-bundle copy marker");
+    fs::write(dir.join("icon.icns"), &given).unwrap();
+    fs::remove_file(dir.join("icon.png")).unwrap();
     let manifest = dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, text.replace("icon.png", "icon.icns")).unwrap();
     let app = bundle_path(&kui_bundle(&dir, &[]));
     assert_eq!(
         fs::read(app.join("Contents/Resources/AppIcon.icns")).unwrap(),
-        icns
+        given
     );
 
-    // The release profile: the bundle goes under its own folder.
-    let release = bundle_path(&kui_bundle(&dir, &["--release"]));
+    run_and_sign(&dir, &app);
+    release_and_example(&dir);
+
+    // A metadata mistake stops the tool before it builds, naming the key.
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, text.replace("url_schemes", "url_schemez")).unwrap();
+    let error = kui_bundle(&dir, &[]);
+    assert!(!error.status.success());
+    let stderr = String::from_utf8_lossy(&error.stderr);
+    assert!(
+        stderr
+            .contains("kui-bundle-probe: [package.metadata.kui.bundle]: unknown key `url_schemez`"),
+        "{stderr}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--run` runs the inner executable here, its output on the tool's stdout
+/// after the bundle's path, with the arguments and variables given; its
+/// exit with an error is the tool's error. `--sign` reaches codesign, and
+/// codesign's failure is the tool's, named.
+fn run_and_sign(dir: &Path, app: &Path) {
+    let ran = kui_bundle(
+        dir,
+        &["--run", "--env", "PROBE_ENV=x y", "--", "0", "a b", "c"],
+    );
+    assert_eq!(bundle_path(&ran), app);
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).lines().nth(1),
+        Some("probe ran [\"a b\", \"c\"] env=x y")
+    );
+    let failed = kui_bundle(dir, &["--run", "--env", "PROBE_EXIT=3"]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("exited with an error (exit status: 3)"),
+        "{stderr}"
+    );
+
+    let unsigned = kui_bundle(dir, &["--sign", "kui no such identity"]);
+    assert!(!unsigned.status.success(), "signed with no identity");
+    let stderr = String::from_utf8_lossy(&unsigned.stderr);
+    assert!(
+        stderr.contains("codesign --sign \"kui no such identity\" failed"),
+        "{stderr}"
+    );
+}
+
+/// The release profile's bundle goes under its own folder; an example gets
+/// its own folder name and derived id, beside the binary's, and none of the
+/// app's URL schemes.
+fn release_and_example(dir: &Path) {
+    let release = bundle_path(&kui_bundle(dir, &["--release"]));
     assert_eq!(
         release,
         dir.join("target/release/bundle")
@@ -192,8 +252,7 @@ fn a_headless_crate_bundles_signs_and_checks() {
             .success()
     );
 
-    // An example: its own folder name and derived id, beside the binary's.
-    let side = bundle_path(&kui_bundle(&dir, &["--example", "side"]));
+    let side = bundle_path(&kui_bundle(dir, &["--example", "side"]));
     assert_eq!(side, dir.join("target/debug/bundle/side.app"));
     let side_plist = side.join("Contents/Info.plist");
     assert_eq!(
@@ -210,34 +269,62 @@ fn a_headless_crate_bundles_signs_and_checks() {
             .success(),
         "an example claims none of the app's URL schemes"
     );
-
-    // A metadata mistake stops the tool before it builds, naming the key.
-    let text = fs::read_to_string(&manifest).unwrap();
-    fs::write(&manifest, text.replace("url_schemes", "url_schemez")).unwrap();
-    let error = kui_bundle(&dir, &[]);
-    assert!(!error.status.success());
-    let stderr = String::from_utf8_lossy(&error.stderr);
-    assert!(
-        stderr
-            .contains("kui-bundle-probe: [package.metadata.kui.bundle]: unknown key `url_schemez`"),
-        "{stderr}"
-    );
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
-#[ignore = "launches a process through LaunchServices and holds a display assertion; run alone"]
-fn the_launch_proof_passes_for_a_headless_probe() {
+#[ignore = "launches processes through LaunchServices and holds a display assertion; run alone"]
+fn the_launch_modes_work_for_a_headless_probe() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-launch");
     probe_crate(&dir);
+
+    // A plain `--open --wait`: through LaunchServices, the output in the
+    // given files (relative to the tool's folder), the variable and the
+    // arguments passed.
+    let opened = kui_bundle(
+        &dir,
+        &[
+            "--open",
+            "--wait",
+            "--stdout",
+            "open-out.txt",
+            "--stderr",
+            "open-err.txt",
+            "--env",
+            "PROBE_ENV=opened",
+            "--",
+            "200",
+            "x",
+        ],
+    );
+    bundle_path(&opened);
+    assert_eq!(
+        fs::read_to_string(dir.join("open-out.txt")).expect("the app's stdout"),
+        "probe ran [\"x\"] env=opened\n"
+    );
+
+    // The proof launch, spelled out; `--launch` is the same three flags.
     // The probe runs 3 s; a reading every second sees it several times.
-    let output = kui_bundle(&dir, &["--launch", "--launch-every", "1", "--", "3000"]);
+    let output = kui_bundle(
+        &dir,
+        &[
+            "--open",
+            "--wait",
+            "--record-assertions",
+            "--record-every",
+            "1",
+            "--env",
+            "PROBE_ENV=secret",
+            "--",
+            "3000",
+        ],
+    );
     let app = bundle_path(&output);
     let root = app.parent().unwrap();
     let record = fs::read_to_string(root.join(format!("{NAME}.launch.txt"))).expect("the record");
     for line in [
         "no role pin",
         "caffeinate -d -w",
+        "app environment set: [\"PROBE_ENV\"] (values not recorded)",
         "control (PreventUserIdleDisplaySleep owned by caffeinate's pid) seen; assertions owned \
          by or made for the app's pid: none; app still running after it: yes",
         "verdict: PASS",
@@ -247,6 +334,10 @@ fn the_launch_proof_passes_for_a_headless_probe() {
             "the record lacks `{line}`:\n{record}"
         );
     }
+    assert!(
+        !record.contains("secret"),
+        "a variable's value was recorded"
+    );
     let readings = record
         .lines()
         .find_map(|l| l.strip_prefix("readings: "))
@@ -262,9 +353,16 @@ fn the_launch_proof_passes_for_a_headless_probe() {
         "every reading saw the control:\n{record}"
     );
     let stdout = fs::read_to_string(root.join(format!("{NAME}.stdout.txt"))).expect("stdout");
-    assert_eq!(stdout, "probe ran\n");
+    assert_eq!(stdout, "probe ran [] env=secret\n");
     // Kept for the evidence folder; the next run replaces it.
     let evidence = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-launch-record.txt");
-    fs::write(evidence, record).unwrap();
+    fs::write(evidence, &record).unwrap();
+
+    // `--launch` alone: one reading (`--record-every 0`), still a pass.
+    let once = kui_bundle(&dir, &["--launch", "--record-every", "0", "--", "1500"]);
+    bundle_path(&once);
+    let record = fs::read_to_string(root.join(format!("{NAME}.launch.txt"))).expect("the record");
+    assert!(record.contains("readings: 1 (the first only)"), "{record}");
+    assert!(record.contains("verdict: PASS"), "{record}");
     fs::remove_dir_all(&dir).unwrap();
 }

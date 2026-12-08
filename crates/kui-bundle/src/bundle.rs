@@ -423,7 +423,7 @@ fn write_icon(icon: &Path, icns: &Path, app: &Path) -> Result<(), Error> {
 /// Signs the bundle: ad hoc with `-`, or with a named identity.
 fn sign(app: &Path, identity: &str) -> Result<(), Error> {
     run(
-        "codesign",
+        &format!("codesign --sign {identity:?}"),
         Command::new(CODESIGN)
             .args(["--force", "--sign", identity])
             .arg(app),

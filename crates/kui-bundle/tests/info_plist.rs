@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use kui_bundle::meta::{DocumentType, Facts, Rank, Role};
-use kui_bundle::template::{MINIMUM_MACOS, info_plist};
+use kui_bundle::plist::{Value, entry};
+use kui_bundle::template::{MINIMUM_MACOS, TEMPLATE_KEYS, info_plist};
 
 fn minimal() -> Facts {
     Facts {
@@ -18,6 +19,8 @@ fn minimal() -> Facts {
         category: None,
         url_schemes: Vec::new(),
         document_types: Vec::new(),
+        local_network_usage: None,
+        plist: Vec::new(),
     }
 }
 
@@ -86,6 +89,8 @@ fn full() -> Facts {
                 content_types: vec!["com.example.ofx".to_owned(), "com.example.qfx".to_owned()],
             },
         ],
+        local_network_usage: None,
+        plist: Vec::new(),
     }
 }
 
@@ -172,6 +177,65 @@ const FULL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 #[test]
 fn every_key_with_the_url_and_document_type_arrays() {
     assert_eq!(info_plist(&full()), FULL);
+}
+
+/// The Local Network text has its key; the pass-through keys are written as
+/// given, each in its plist kind, sorted in among the template's.
+#[test]
+fn the_local_network_text_and_pass_through_keys() {
+    let mut facts = minimal();
+    facts.local_network_usage =
+        Some("Prices come from a server on your network & <LAN>.".to_owned());
+    facts.plist = vec![
+        entry("LSUIElement", Value::Bool(true)),
+        entry("ATSApplicationFontsPath", Value::string("Fonts & <more>")),
+        entry("NSFooLevel", Value::Integer(-3)),
+        entry(
+            "LSArchitecturePriority",
+            Value::Array(vec![Value::string("arm64"), Value::string("x86_64")]),
+        ),
+    ];
+    let expected = MINIMAL
+        .replace(
+            "<dict>\n",
+            "<dict>\n\t<key>ATSApplicationFontsPath</key>\n\t<string>Fonts &amp; &lt;more&gt;</string>\n",
+        )
+        .replace(
+            "\t<key>LSMinimumSystemVersion</key>",
+            "\t<key>LSArchitecturePriority</key>\n\t<array>\n\t\t<string>arm64</string>\n\t\t\
+             <string>x86_64</string>\n\t</array>\n\t<key>LSMinimumSystemVersion</key>",
+        )
+        .replace(
+            "\t<key>NSHighResolutionCapable</key>",
+            "\t<key>LSUIElement</key>\n\t<true/>\n\t<key>NSFooLevel</key>\n\t<integer>-3</integer>\n\t\
+             <key>NSHighResolutionCapable</key>",
+        )
+        .replace(
+            "\t<key>NSPrincipalClass</key>",
+            "\t<key>NSLocalNetworkUsageDescription</key>\n\t<string>Prices come from a server on \
+             your network &amp; &lt;LAN&gt;.</string>\n\t<key>NSPrincipalClass</key>",
+        );
+    assert_eq!(info_plist(&facts), expected);
+}
+
+/// `TEMPLATE_KEYS`, the list the metadata reader refuses pass-through keys
+/// by, is exactly the set of keys the template writes when every optional
+/// value is set: a key added to one and not the other fails here.
+#[test]
+fn the_template_key_list_is_every_key_the_template_writes() {
+    let mut facts = full();
+    facts.local_network_usage = Some("LAN".to_owned());
+    let xml = info_plist(&facts);
+    let mut written: Vec<&str> = xml
+        .lines()
+        .filter_map(|line| line.strip_prefix("\t<key>"))
+        .filter_map(|line| line.strip_suffix("</key>"))
+        .collect();
+    written.sort_unstable();
+    let mut listed: Vec<&str> = TEMPLATE_KEYS.iter().map(|(key, _)| *key).collect();
+    listed.sort_unstable();
+    assert_eq!(written, listed);
+    assert_eq!(written.len(), 19);
 }
 
 /// The markup characters reach the file escaped wherever they appear, and

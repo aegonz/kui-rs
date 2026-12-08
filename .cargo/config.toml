@@ -4,6 +4,9 @@ perfcheck = "run --locked -p kui-perfcheck --release --"
 # a program and packages it as an ad hoc signed .app (crates/kui-bundle, its
 # README). The tool itself builds in debug: it only runs cargo and macOS's
 # own tools. Not `bundle`: that would shadow the third-party `cargo bundle`.
+# Outside this workspace, `cargo install --path crates/kui-bundle` installs
+# the same tool as the `cargo-kui-bundle` binary, the `kui-bundle`
+# subcommand; here this alias runs the checkout's own copy.
 kui-bundle = "run --locked -p kui-bundle --"
 
 # KUI's macOS floor: NSView.displayLink, its only display link, needs macOS

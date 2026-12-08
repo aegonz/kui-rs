@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::Error;
+use crate::plist;
+use crate::template::template_key;
 
 /// The keys of the package's table.
 pub const PACKAGE_KEYS: &[&str] = &[
@@ -18,7 +20,9 @@ pub const PACKAGE_KEYS: &[&str] = &[
     "examples",
     "icon",
     "id",
+    "local_network_usage",
     "name",
+    "plist",
     "url_schemes",
 ];
 
@@ -29,7 +33,9 @@ pub const EXAMPLE_KEYS: &[&str] = &[
     "document_types",
     "icon",
     "id",
+    "local_network_usage",
     "name",
+    "plist",
     "url_schemes",
 ];
 
@@ -154,6 +160,12 @@ pub struct Facts {
     pub url_schemes: Vec<String>,
     /// `CFBundleDocumentTypes`.
     pub document_types: Vec<DocumentType>,
+    /// `NSLocalNetworkUsageDescription`: the text of the Local Network
+    /// prompt, for an app that talks to a host on the LAN.
+    pub local_network_usage: Option<String>,
+    /// The pass-through keys (`[package.metadata.kui.bundle.plist]`), as
+    /// given; none is one of the template's.
+    pub plist: Vec<plist::Entry>,
 }
 
 /// What one table says; every key is optional at this level.
@@ -166,6 +178,8 @@ struct Table {
     category: Option<String>,
     url_schemes: Option<Vec<String>>,
     document_types: Option<Vec<DocumentType>>,
+    local_network_usage: Option<String>,
+    plist: Option<Vec<plist::Entry>>,
 }
 
 /// The facts for the target `target` of kind `kind` in `package`.
@@ -214,6 +228,8 @@ pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts,
             category: base.category,
             url_schemes: base.url_schemes.unwrap_or_default(),
             document_types: base.document_types.unwrap_or_default(),
+            local_network_usage: base.local_network_usage,
+            plist: base.plist.unwrap_or_default(),
         },
         TargetKind::Example => {
             let own = examples.remove(target).unwrap_or_default();
@@ -243,6 +259,10 @@ pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts,
                 // it would take the app's links.
                 url_schemes: own.url_schemes.unwrap_or_default(),
                 document_types: own.document_types.unwrap_or_default(),
+                // These describe what the program does, as the icon and the
+                // category do: an example's own table replaces them whole.
+                local_network_usage: own.local_network_usage.or(base.local_network_usage),
+                plist: own.plist.or(base.plist).unwrap_or_default(),
             }
         }
     };
@@ -383,6 +403,28 @@ impl Table {
                 });
             }
         };
+        let local_network_usage = string(label, map, "local_network_usage")?;
+        if let Some(text) = &local_network_usage
+            && text.trim().is_empty()
+        {
+            return Err(bad(
+                label,
+                "local_network_usage",
+                text,
+                "the Local Network prompt's text must say why the app talks to the LAN",
+            ));
+        }
+        let plist = match map.get("plist") {
+            None => None,
+            Some(Value::Object(keys)) => Some(parse_pass_through(label, keys)?),
+            Some(_) => {
+                return Err(Error::WrongType {
+                    table: label.to_owned(),
+                    key: "plist".to_owned(),
+                    expected: "a table of Info.plist keys",
+                });
+            }
+        };
         Ok(Self {
             id,
             name,
@@ -391,8 +433,64 @@ impl Table {
             category,
             url_schemes,
             document_types,
+            local_network_usage,
+            plist,
         })
     }
+}
+
+/// The pass-through keys of a `plist` table: strings, booleans, integers and
+/// arrays of strings, written as given. A key must be printable ASCII (every
+/// Info.plist key is; it also keeps the writer's sort order `plutil`'s), and
+/// may not be one the template writes.
+fn parse_pass_through(label: &str, keys: &Map<String, Value>) -> Result<Vec<plist::Entry>, Error> {
+    let table = format!("{}.plist]", label.strip_suffix(']').unwrap_or(label));
+    let mut out = Vec::with_capacity(keys.len());
+    for (key, value) in keys {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(bad(
+                &table,
+                key,
+                key,
+                "an Info.plist key is printable ASCII with no space",
+            ));
+        }
+        if let Some(set_by) = template_key(key) {
+            return Err(Error::TemplateKey {
+                table,
+                key: key.clone(),
+                set_by,
+            });
+        }
+        let wrong = || Error::WrongType {
+            table: table.clone(),
+            key: key.clone(),
+            expected: "a string, a boolean, an integer or an array of strings",
+        };
+        let value = match value {
+            Value::String(text) => {
+                check_text(&table, key, text)?;
+                plist::Value::String(text.clone())
+            }
+            Value::Bool(flag) => plist::Value::Bool(*flag),
+            Value::Number(number) => plist::Value::Integer(number.as_i64().ok_or_else(wrong)?),
+            Value::Array(items) => plist::Value::Array(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(text) => {
+                            check_text(&table, key, text)?;
+                            Ok(plist::Value::String(text.clone()))
+                        }
+                        _ => Err(wrong()),
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+            Value::Null | Value::Object(_) => return Err(wrong()),
+        };
+        out.push((key.clone(), value));
+    }
+    Ok(out)
 }
 
 fn parse_document_type(label: &str, index: usize, value: &Value) -> Result<DocumentType, Error> {

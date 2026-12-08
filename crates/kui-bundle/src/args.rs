@@ -1,17 +1,18 @@
-//! The command line, parsed by hand: a dozen flags, named like cargo's.
+//! The command line, parsed by hand: a few dozen flags, named like cargo's
+//! and `open`'s.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::Error;
-use crate::launch::DEFAULT_EVERY;
+use crate::launch::{DEFAULT_EVERY, MAX_EVERY};
 use crate::meta::TargetKind;
 
 /// The help text.
 pub const USAGE: &str = "\
-kui-bundle: build a KUI program and package it as an ad hoc signed macOS .app
+cargo kui-bundle: build a KUI program and package it as an ad hoc signed macOS .app
 
-Usage: cargo kui-bundle [options] [-- <args for --launch>]
+Usage: cargo kui-bundle [options] [--open [open options] | --run] [-- <args for the app>]
 
 Options:
   -p, --package <name>       the package (default: the one holding the target)
@@ -23,15 +24,34 @@ Options:
       --locked               pass --locked to cargo
       --manifest-path <path> the Cargo.toml to read (an app outside this workspace)
       --sign <identity>      codesign identity (default: -, ad hoc)
-      --launch               launch the bundle as a proof run (F-559): open -n -W,
-                             a separate caffeinate -d, and a pmset -g assertions record
-      --launch-every <s>     seconds between assertion readings (default 5; 0: read
-                             once, when the app appears)
   -h, --help                 print this text
+
+Launching (optional, after the bundle is signed and checked):
+      --open                 launch through LaunchServices, as a user would: open -n
+      --stdout <file>        with --open: the app's stdout goes to this file
+      --stderr <file>        with --open: the app's stderr goes to this file
+      --env <K=V>            set an environment variable for the app (repeatable)
+      --wait                 with --open: wait until the app exits (open -W)
+      --record-assertions    with --open --wait: F-559's proof record. A separate
+                             caffeinate -d keeps the display awake and pmset -g
+                             assertions is read while the app runs; it must show no
+                             assertion owned by or made for the app's pid
+      --record-every <s>     seconds between readings (default 5; 0: one reading,
+                             when the app appears; at most 86400)
+      --launch               the proof launch: --open --wait --record-assertions
+      --run                  run Contents/MacOS/<exe> in this terminal, with its
+                             stdout and stderr in view (the bundle's id, the
+                             terminal's privacy grants)
 
 The bundle facts come from [package.metadata.kui.bundle] in the package's
 Cargo.toml (see crates/kui-bundle/README.md). The bundle is written to
-<target-dir>/<profile>/bundle/<Name>.app; its path is the last line printed.";
+<target-dir>/<profile>/bundle/<Name>.app; its path is printed on stdout once
+the bundle is signed and checked, before any launch.";
+
+/// The argument cargo puts first when it runs this binary as the
+/// `kui-bundle` subcommand (`cargo kui-bundle ...` runs
+/// `cargo-kui-bundle kui-bundle ...`).
+pub const SUBCOMMAND: &str = "kui-bundle";
 
 /// The cargo profile to build with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +72,31 @@ impl Profile {
     }
 }
 
+/// What happens after the bundle is signed and checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    /// Nothing: the bundle is made.
+    None,
+    /// `--open`: through LaunchServices.
+    Open(Open),
+    /// `--run`: the inner executable, in the terminal.
+    Run,
+}
+
+/// How `--open` launches.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Open {
+    /// `--stdout`: the file the app's stdout goes to.
+    pub stdout: Option<PathBuf>,
+    /// `--stderr`: the file the app's stderr goes to.
+    pub stderr: Option<PathBuf>,
+    /// `--wait`: wait for the app to exit (`open -W`).
+    pub wait: bool,
+    /// `--record-assertions`: F-559's proof record, with the time between
+    /// two readings (`--record-every`; zero: one reading).
+    pub record: Option<Duration>,
+}
+
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -69,13 +114,12 @@ pub struct Options {
     pub manifest_path: Option<PathBuf>,
     /// `--sign`: the codesign identity, `-` (ad hoc) by default.
     pub sign: String,
-    /// `--launch`.
-    pub launch: bool,
-    /// `--launch-every`: the time between two assertion readings; `None`
-    /// reads once, when the app appears.
-    pub launch_every: Option<Duration>,
+    /// `--open`, `--run` or neither.
+    pub launch: Launch,
+    /// `--env`: the variables set for the launched app, in order.
+    pub env: Vec<(String, String)>,
     /// The arguments after `--`, passed to the launched app.
-    pub launch_args: Vec<String>,
+    pub app_args: Vec<String>,
     /// `-h`/`--help`.
     pub help: bool,
 }
@@ -90,23 +134,44 @@ impl Default for Options {
             locked: false,
             manifest_path: None,
             sign: "-".to_owned(),
-            launch: false,
-            launch_every: Some(DEFAULT_EVERY),
-            launch_args: Vec::new(),
+            launch: Launch::None,
+            env: Vec::new(),
+            app_args: Vec::new(),
             help: false,
         }
     }
 }
 
+/// The launch flags as given, checked against each other once all are read.
+#[derive(Default)]
+struct Given {
+    open: bool,
+    run: bool,
+    wait: bool,
+    record: bool,
+    every: Option<Duration>,
+    stdout: Option<PathBuf>,
+    stderr: Option<PathBuf>,
+}
+
 /// Parses the arguments after the program's name.
+///
+/// A first argument `kui-bundle` is dropped: cargo passes it when it runs
+/// the installed binary as its subcommand, while the workspace's alias
+/// (`cargo run -p kui-bundle --`) does not. No option can be that word, so
+/// both shapes parse alike.
 pub fn parse(args: &[String]) -> Result<Options, Error> {
+    let args = match args.split_first() {
+        Some((first, rest)) if first == SUBCOMMAND => rest,
+        _ => args,
+    };
     let mut options = Options::default();
+    let mut given = Given::default();
     let mut profile_given = false;
-    let mut every_given = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         if arg == "--" {
-            options.launch_args = rest.by_ref().cloned().collect();
+            options.app_args = rest.by_ref().cloned().collect();
             break;
         }
         let (flag, inline) = match arg.split_once('=') {
@@ -124,7 +189,17 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             }
         };
         match flag {
-            "--locked" | "--launch" | "--release" | "-h" | "--help" if inline.is_some() => {
+            "--locked"
+            | "--release"
+            | "--open"
+            | "--run"
+            | "--wait"
+            | "--record-assertions"
+            | "--launch"
+            | "-h"
+            | "--help"
+                if inline.is_some() =>
+            {
                 return Err(Error::Usage(format!("`{flag}` takes no value")));
             }
             "-p" | "--package" => options.package = Some(value(flag)?),
@@ -161,15 +236,20 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             "--features" => options.features = Some(value(flag)?),
             "--manifest-path" => options.manifest_path = Some(PathBuf::from(value(flag)?)),
             "--sign" => options.sign = value(flag)?,
-            "--launch-every" => {
-                let seconds: u64 = value(flag)?.parse().map_err(|_| {
-                    Error::Usage("`--launch-every` takes whole seconds (0: one reading)".to_owned())
-                })?;
-                every_given = true;
-                options.launch_every = (seconds > 0).then(|| Duration::from_secs(seconds));
-            }
+            "--stdout" => given.stdout = Some(PathBuf::from(value(flag)?)),
+            "--stderr" => given.stderr = Some(PathBuf::from(value(flag)?)),
+            "--env" => options.env.push(env_pair(&value(flag)?)?),
+            "--record-every" => given.every = Some(interval(&value(flag)?)?),
             "--locked" => options.locked = true,
-            "--launch" => options.launch = true,
+            "--open" => given.open = true,
+            "--run" => given.run = true,
+            "--wait" => given.wait = true,
+            "--record-assertions" => given.record = true,
+            "--launch" => {
+                given.open = true;
+                given.wait = true;
+                given.record = true;
+            }
             "-h" | "--help" => options.help = true,
             other if other.starts_with('-') => {
                 return Err(Error::Usage(format!(
@@ -183,22 +263,99 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             }
         }
     }
-    if !options.launch_args.is_empty() && !options.launch {
-        return Err(Error::Usage(
-            "arguments after `--` go to the launched app: add `--launch`".to_owned(),
-        ));
-    }
-    if every_given && !options.launch {
-        return Err(Error::Usage(
-            "`--launch-every` paces the launch proof: add `--launch`".to_owned(),
-        ));
+    options.launch = launch(given)?;
+    if options.launch == Launch::None {
+        if !options.app_args.is_empty() {
+            return Err(Error::Usage(
+                "arguments after `--` go to the launched app: add `--open` or `--run`".to_owned(),
+            ));
+        }
+        if !options.env.is_empty() {
+            return Err(Error::Usage(
+                "`--env` sets a variable for the launched app: add `--open` or `--run`".to_owned(),
+            ));
+        }
     }
     Ok(options)
 }
 
+/// `--env`'s `NAME=VALUE`, split at the first `=`.
+fn env_pair(pair: &str) -> Result<(String, String), Error> {
+    match pair.split_once('=') {
+        Some((name, text)) if !name.is_empty() => Ok((name.to_owned(), text.to_owned())),
+        _ => Err(Error::Usage(format!(
+            "`--env` takes NAME=VALUE, not `{pair}`"
+        ))),
+    }
+}
+
+/// `--record-every`'s whole seconds, at most [`MAX_EVERY`]; zero is one
+/// reading.
+fn interval(text: &str) -> Result<Duration, Error> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|seconds| *seconds <= MAX_EVERY.as_secs())
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            Error::Usage(format!(
+                "`--record-every` takes whole seconds from 0 (one reading) to {}, not `{text}`",
+                MAX_EVERY.as_secs()
+            ))
+        })
+}
+
+/// The launch the flags ask for, or the rule two of them break.
+fn launch(given: Given) -> Result<Launch, Error> {
+    let usage = |text: &str| Err(Error::Usage(text.to_owned()));
+    if given.open && given.run {
+        return usage(
+            "`--open` (LaunchServices) and `--run` (this terminal) are two ways to launch: \
+             pick one",
+        );
+    }
+    let open_only = [
+        (given.stdout.is_some(), "--stdout"),
+        (given.stderr.is_some(), "--stderr"),
+        (given.wait, "--wait"),
+        (given.record, "--record-assertions"),
+    ];
+    if !given.open
+        && let Some((_, flag)) = open_only.iter().find(|(set, _)| *set)
+    {
+        return Err(Error::Usage(if given.run {
+            format!("`{flag}` is an `--open` option; `--run` keeps the app in this terminal")
+        } else {
+            format!("`{flag}` is an `--open` option: add `--open`")
+        }));
+    }
+    if given.every.is_some() && !given.record {
+        return usage("`--record-every` paces the proof record: add `--record-assertions`");
+    }
+    if given.record && !given.wait {
+        return usage(
+            "`--record-assertions` reads while the app runs: add `--wait` (or use `--launch`)",
+        );
+    }
+    Ok(if given.open {
+        Launch::Open(Open {
+            stdout: given.stdout,
+            stderr: given.stderr,
+            wait: given.wait,
+            record: given.record.then(|| given.every.unwrap_or(DEFAULT_EVERY)),
+        })
+    } else if given.run {
+        Launch::Run
+    } else {
+        Launch::None
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Options, Profile, parse};
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::{Launch, Open, Options, Profile, parse};
     use crate::meta::TargetKind;
 
     fn args(line: &str) -> Vec<String> {
@@ -211,13 +368,45 @@ mod tests {
         assert_eq!(options, Options::default());
         assert_eq!(options.sign, "-");
         assert_eq!(options.profile, Profile::Dev);
+        assert_eq!(options.launch, Launch::None);
+    }
+
+    /// Cargo runs an installed `cargo-kui-bundle` with `kui-bundle` first;
+    /// the workspace's alias runs it without. Both parse alike, and only a
+    /// first `kui-bundle` is dropped.
+    #[test]
+    fn the_subcommand_and_the_alias_shapes_parse_alike() {
+        for line in [
+            "-p app --example probe --open --wait -- one",
+            "--help",
+            "",
+            "--run --env A=1",
+        ] {
+            let alias = parse(&args(line)).expect(line);
+            let subcommand = parse(&args(&format!("kui-bundle {line}"))).expect(line);
+            assert_eq!(alias, subcommand, "`{line}`");
+        }
+        let error = parse(&args("-p app kui-bundle")).expect_err("not first");
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected argument `kui-bundle`")
+        );
+        let error = parse(&args("kui-bundle kui-bundle")).expect_err("only one is dropped");
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected argument `kui-bundle`")
+        );
     }
 
     #[test]
     fn reads_every_flag_in_both_spellings() {
         let options = parse(&args(
             "-p app --example menu_edit --profile=profiling --features a,b --locked \
-             --manifest-path=../x/Cargo.toml --sign Dev --launch --launch-every 2 -- one two",
+             --manifest-path=../x/Cargo.toml --sign Dev --open --stdout out.txt \
+             --stderr=err.txt --env A=1 --env=B=x=y --wait --record-assertions \
+             --record-every 2 -- one two",
         ))
         .expect("parses");
         assert_eq!(options.package.as_deref(), Some("app"));
@@ -227,19 +416,29 @@ mod tests {
         );
         assert_eq!(options.profile, Profile::Named("profiling".to_owned()));
         assert_eq!(options.features.as_deref(), Some("a,b"));
-        assert!(options.locked && options.launch);
+        assert!(options.locked);
         assert_eq!(
             options.manifest_path.as_deref(),
-            Some(std::path::Path::new("../x/Cargo.toml"))
+            Some(Path::new("../x/Cargo.toml"))
         );
         assert_eq!(options.sign, "Dev");
-        assert_eq!(options.launch_args, ["one", "two"]);
         assert_eq!(
-            options.launch_every,
-            Some(std::time::Duration::from_secs(2))
+            options.launch,
+            Launch::Open(Open {
+                stdout: Some("out.txt".into()),
+                stderr: Some("err.txt".into()),
+                wait: true,
+                record: Some(Duration::from_secs(2)),
+            })
         );
-        let once = parse(&args("--launch --launch-every=0")).expect("parses");
-        assert_eq!(once.launch_every, None);
+        assert_eq!(
+            options.env,
+            [
+                ("A".to_owned(), "1".to_owned()),
+                ("B".to_owned(), "x=y".to_owned())
+            ]
+        );
+        assert_eq!(options.app_args, ["one", "two"]);
         assert_eq!(
             parse(&args("--sign -")).expect("parses").sign,
             "-",
@@ -254,6 +453,46 @@ mod tests {
         );
     }
 
+    /// `--launch` is the three proof flags; `--record-every 0` is one
+    /// reading; a plain `--open` neither waits nor records; `--run` takes
+    /// arguments and variables.
+    #[test]
+    fn reads_the_launch_modes() {
+        let proof = Launch::Open(Open {
+            wait: true,
+            record: Some(super::DEFAULT_EVERY),
+            ..Open::default()
+        });
+        assert_eq!(parse(&args("--launch")).expect("parses").launch, proof);
+        assert_eq!(
+            parse(&args("--open --wait --record-assertions"))
+                .expect("parses")
+                .launch,
+            proof
+        );
+        let once = parse(&args("--launch --record-every=0")).expect("parses");
+        assert_eq!(
+            once.launch,
+            Launch::Open(Open {
+                wait: true,
+                record: Some(Duration::ZERO),
+                ..Open::default()
+            })
+        );
+        let day = parse(&args("--launch --record-every 86400")).expect("the bound itself");
+        assert!(
+            matches!(day.launch, Launch::Open(Open { record: Some(d), .. }) if d.as_secs() == 86_400)
+        );
+        assert_eq!(
+            parse(&args("--open -- x")).expect("parses").launch,
+            Launch::Open(Open::default())
+        );
+        let run = parse(&args("--run --env K=V -- a b")).expect("parses");
+        assert_eq!(run.launch, Launch::Run);
+        assert_eq!(run.app_args, ["a", "b"]);
+        assert_eq!(run.env, [("K".to_owned(), "V".to_owned())]);
+    }
+
     #[test]
     fn names_each_mistake() {
         let cases = [
@@ -265,9 +504,39 @@ mod tests {
             ("stray", "unexpected argument `stray`"),
             ("--launch=yes", "`--launch` takes no value"),
             ("--release=bogus", "`--release` takes no value"),
-            ("--launch --launch-every 1.5", "takes whole seconds"),
-            ("--launch-every 2", "add `--launch`"),
-            ("--bin a -- x", "add `--launch`"),
+            ("--open=x", "`--open` takes no value"),
+            ("--run=x", "`--run` takes no value"),
+            ("--wait=x", "`--wait` takes no value"),
+            (
+                "--record-assertions=x",
+                "`--record-assertions` takes no value",
+            ),
+            ("--launch --record-every 1.5", "takes whole seconds"),
+            (
+                "--launch --record-every -1",
+                "`--record-every` needs a value",
+            ),
+            ("--launch --record-every 86401", "to 86400, not `86401`"),
+            (
+                "--launch --record-every 18446744073709551615",
+                "to 86400, not",
+            ),
+            ("--record-every 2", "add `--record-assertions`"),
+            (
+                "--open --wait --record-every 2",
+                "add `--record-assertions`",
+            ),
+            ("--open --record-assertions", "add `--wait`"),
+            ("--record-assertions --wait", "add `--open`"),
+            ("--wait", "`--wait` is an `--open` option: add `--open`"),
+            ("--stdout f", "`--stdout` is an `--open` option"),
+            ("--run --stderr f", "`--run` keeps the app in this terminal"),
+            ("--open --run", "pick one"),
+            ("--launch --run", "pick one"),
+            ("--env A=1", "add `--open` or `--run`"),
+            ("--open --env A", "`--env` takes NAME=VALUE, not `A`"),
+            ("--open --env =1", "`--env` takes NAME=VALUE, not `=1`"),
+            ("--bin a -- x", "add `--open` or `--run`"),
         ];
         for (line, expected) in cases {
             let error = parse(&args(line)).expect_err(line).to_string();

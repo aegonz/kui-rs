@@ -8,21 +8,33 @@ this tool gives a program one.
 ```sh
 cargo kui-bundle -p kui-reference                 # the package's binary
 cargo kui-bundle -p kui-reference --example dashboard --release
-cargo kui-bundle --bin my-app --launch -- --flag  # bundle, then the proof launch
+cargo kui-bundle --bin my-app --open --stderr err.txt -- --flag  # bundle, then launch as a user would
+cargo kui-bundle --bin my-app --run -- --flag     # bundle, then run it in this terminal
+cargo kui-bundle --bin my-app --launch            # bundle, then F-559's proof launch
 ```
 
 The bundle is written to `<target-dir>/<profile>/bundle/<Name>.app` (`debug`
-for the dev profile) and its path is the last line on stdout. Each run builds
-it from nothing, signs it, and checks it with `codesign --verify --strict` and
-`plutil -lint`; either check failing fails the run. `--help` lists the flags.
+for the dev profile) and its path is the first line on stdout, printed once
+the bundle is checked and before any launch. Each run builds it from nothing,
+signs it, and checks it with `codesign --verify --strict` and `plutil -lint`;
+either check failing fails the run. `--help` lists the flags.
 
-An app outside KUI's workspace runs the tool through its manifest, or
-installs it:
+Inside KUI's workspace `cargo kui-bundle` is an alias for `cargo run --locked
+-p kui-bundle --` (`.cargo/config.toml`), so it always runs the checkout's own
+tool. Anywhere else, install the binary once; it is named `cargo-kui-bundle`,
+so cargo runs it as its `kui-bundle` subcommand:
 
 ```sh
-cargo run --manifest-path ../kui/crates/kui-bundle/Cargo.toml -- --manifest-path Cargo.toml
-cargo install --path ../kui/crates/kui-bundle && kui-bundle --manifest-path Cargo.toml
+cargo install --path ../kui/crates/kui-bundle    # then, in the app's repository:
+cargo kui-bundle -p my-app
+cargo run --manifest-path ../kui/crates/kui-bundle/Cargo.toml -- --manifest-path Cargo.toml  # without installing
 ```
+
+With the binary installed, `cargo kui-bundle` inside KUI's workspace still
+runs the alias, and cargo warns that the alias shadows the installed
+subcommand (cargo issue 10049, which plans to make that an error). Either
+ignore the warning there, or uninstall (`cargo uninstall kui-bundle`) on a
+machine that works inside KUI.
 
 ## The bundle facts
 
@@ -39,6 +51,12 @@ url_schemes = ["ledger"]                    # CFBundleURLTypes
 document_types = [
     { name = "CSV file", content_types = ["public.comma-separated-values-text"], role = "Editor" },
 ]
+local_network_usage = "Ledger reads prices from a server on your network."  # NSLocalNetworkUsageDescription
+
+[package.metadata.kui.bundle.plist]         # any other Info.plist key, as written
+NSAppleEventsUsageDescription = "Ledger scripts Numbers."
+LSRequiresNativeExecution = true
+LSArchitecturePriority = ["arm64"]
 
 [package.metadata.kui.bundle.examples.oauth_probe]
 url_schemes = ["ledger-probe"]              # an example's own keys
@@ -58,12 +76,22 @@ url_schemes = ["ledger-probe"]              # an example's own keys
   are required. `role` is `Editor`, `Viewer` (the default), `Shell` or `None`.
   `rank` is `Owner`, `Default`, `Alternate` (the default) or `None`: with
   `Alternate` a dev bundle never becomes the default app for a file type.
+- **`local_network_usage`**: the text of macOS's Local Network prompt, for an
+  app that talks to a host on the LAN (not blank). Without it macOS shows its
+  own text.
+- **`plist`**: a table of other Info.plist keys, written as given: a string, a
+  boolean, an integer or an array of strings (no nested tables, no
+  fractions). A key is printable ASCII. A key the template writes (the table
+  below, `NSLocalNetworkUsageDescription` included) is refused by name, with
+  the metadata key that sets it: `CFBundleURLTypes` comes from `url_schemes`,
+  where the scheme rules apply, never from a pass-through value.
 - **Examples**: an example bundles with the id `<id>.<example>` (`_` becomes
-  `-`) and the example's name. It keeps the package's `icon`, `build` and
-  `category`, and claims none of its URL schemes or document types (it would
-  take the app's links). Its own table,
+  `-`) and the example's name. It keeps the package's `icon`, `build`,
+  `category`, `local_network_usage` and `plist`, and claims none of its URL
+  schemes or document types (it would take the app's links). Its own table,
   `[package.metadata.kui.bundle.examples.<name>]`, may set any key but
-  `examples`.
+  `examples`; a key it sets replaces the package's whole (its own `plist`
+  table is the example's only pass-through keys).
 
 An unknown key, a value of the wrong type or a value that breaks a rule stops
 the tool before it builds, with a message naming the package, the table, the
@@ -88,39 +116,70 @@ Written by the tool's own XML writer in `plutil`'s exact form (keys sorted,
 | `NSSupportsAutomaticTermination`, `NSSupportsSuddenTermination` | false (the macOS defaults, written down: the OS never ends the app silently, so its exit hook runs on every quit) |
 
 and, when the facts give them, `CFBundleIconFile`, `LSApplicationCategoryType`,
-`CFBundleURLTypes` and `CFBundleDocumentTypes`.
+`NSLocalNetworkUsageDescription`, `CFBundleURLTypes` and
+`CFBundleDocumentTypes`; then the `plist` table's keys.
 
-## The proof launch (`--launch`, F-559)
+## Launching
 
-After the bundle is checked, `--launch` runs it the way a user's app runs:
+After the bundle is checked, the tool can launch it three ways. Arguments
+after `--` go to the app; `--env NAME=VALUE` (repeatable) sets a variable for
+it.
 
-- `open -n -W` through LaunchServices, with no role pin (no `taskpolicy`, no
-  `at-owner-priority`): the app runs at the role LaunchServices gives it.
-- A separate `caffeinate -d` keeps the display awake, so the app never needs
-  to.
-- `pmset -g assertions` is read when the app's pid appears, then every 5 s
-  while it runs (`--launch-every <s>`; 0 reads once). Every reading is judged:
-  no assertion owned by, or made for, the app's pid. The control: caffeinate's
-  own `PreventUserIdleDisplaySleep` must be in each reading. caffeinate
-  watches the tool's pid (`-w`), so it ends with the tool even when the tool
-  is killed.
-- `<Name>.launch.txt` beside the bundle holds a line per reading, the verdict,
-  and the first, the last and any failing reading whole.
-
-The app's output goes to `<Name>.stdout.txt` and `<Name>.stderr.txt`; the
-three files are removed before each launch. A failing verdict, an app gone
-before a reading saw it running, or a failed `open` fails the run.
+- **`--open`**: through LaunchServices, as a user's click would (`open -n`).
+  The app has no terminal, `/` as its folder and its own environment, so its
+  output is lost unless `--stdout <file>` and `--stderr <file>` name files
+  (relative paths are the tool's folder's). `--wait` waits for it to exit
+  (`open -W`). The app is the process macOS asks about for privacy grants
+  (Local Network): an ad hoc rebuild may be asked again.
+- **`--run`**: runs `Contents/MacOS/<exe>` in this terminal, stdout and stderr
+  in view, and fails if it exits with an error. It has the bundle's id, but
+  the terminal is the process macOS asks about for privacy grants, so a LAN
+  request uses the terminal's grant.
+- **The proof launch** (F-559): `--open --wait --record-assertions`, or
+  `--launch` for the three.
+  - `open -n -W`, with no role pin (no `taskpolicy`, no `at-owner-priority`):
+    the app runs at the role LaunchServices gives it.
+  - A separate `caffeinate -d` keeps the display awake, so the app never needs
+    to. It watches the tool's pid (`-w`), so it ends with the tool even when
+    the tool is killed.
+  - `pmset -g assertions` is read when the app's pid appears, then every 5 s
+    while it runs (`--record-every <s>`, at most 86400; 0 reads once). Every
+    reading is judged: no assertion owned by, or made for, the app's pid. The
+    control: caffeinate's own `PreventUserIdleDisplaySleep` must be in each
+    reading. A timed run that wants few readings is better served by a long
+    interval (one reading after warm-up, the next after the timed window)
+    than by 0, which reads once, about 90 ms after the launch.
+  - `<Name>.launch.txt` beside the bundle holds a line per reading, the
+    verdict, and the first, the last and any failing reading whole. It is
+    written after every reading with a provisional verdict (`RUNNING`, or the
+    `FAIL` at once), so a tool that is killed part way leaves what it read; a
+    failing reading is also printed on stderr. A reading that cannot be taken
+    (`ps` or `pmset` failing) stops the readings and makes the run
+    INCONCLUSIVE; the app is still waited for.
+  - The app's output goes to the `--stdout`/`--stderr` files, or to
+    `<Name>.stdout.txt` and `<Name>.stderr.txt` beside the record; the
+    record and those two are removed before each launch. The record lists the
+    `--env` names, never their values. A failing verdict, an app gone before
+    a reading saw it running, a reading that could not be taken, or an `open`
+    that failed or ended early fails the run.
 
 ## Signing recipe
 
 **Now: development, ad hoc.** `codesign --force --sign -` signs with no
 identity. The bundle runs on the machine that built it; Gatekeeper refuses it
-elsewhere. An ad hoc signature changes on every build, so the Keychain asks
-again for each rebuild's access to an item. To keep Keychain grants across
-rebuilds, sign with an Apple Development identity:
+elsewhere. An ad hoc signature names the code by its hash, which changes on
+every build that changes the binary, so the Keychain is expected to ask again
+for each rebuild's access to an item it made, and a privacy grant (Local
+Network) may be asked again too (B3's probe, `kui-host`'s `bundle_probe`
+example, reads both). To keep those grants across rebuilds, sign with a
+stable identity: an Apple Development one if you have it, or a self-signed
+code-signing certificate made once in Keychain Access (Certificate Assistant,
+Create a Certificate: identity type Self Signed Root, certificate type Code
+Signing):
 
 ```sh
 security find-identity -v -p codesigning           # the identities you have
+cargo kui-bundle -p my-app --sign "KUI Dev"        # the certificate's name
 cargo kui-bundle -p my-app --sign "Apple Development: <name> (<team>)"
 ```
 

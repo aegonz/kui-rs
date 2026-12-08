@@ -1,19 +1,34 @@
-//! The proof launch (F-559): the bundle runs as a user's app would, and a
-//! record shows that the app itself holds no power assertion.
+//! Launching the bundle, three ways (`--open`, `--run` and the proof record).
 //!
-//! - `open -n -W`: a new instance through LaunchServices, waited for. No
-//!   role pin (no `taskpolicy`, no `at-owner-priority` wrapper): the app runs
-//!   at the role LaunchServices gives it.
-//! - A separate `caffeinate -d` keeps the display awake for the run, so the
-//!   app never needs to. It watches the tool's own pid (`-w`), so it ends
-//!   with the tool even when a signal kills the tool.
-//! - `pmset -g assertions` is read when the app's pid first appears and
-//!   then every few seconds while it runs (`--launch-every`). Every reading
-//!   is judged: no assertion owned by, or made for, the app's pid. Its
-//!   control: each reading must show caffeinate's own
-//!   `PreventUserIdleDisplaySleep`, so a reading or a parse that saw nothing
-//!   fails instead of passing. The record keeps a line per reading and the
-//!   first, the last and any failing reading whole.
+//! - **`--open`**: through LaunchServices, as a user's click would: `open -n`,
+//!   with `open`'s own `--stdout`, `--stderr`, `--env` and `-W` (`--wait`).
+//!   An app started this way has no terminal, `/` as its folder, its own
+//!   environment and the role LaunchServices gives it; it is also the
+//!   process macOS asks about for privacy grants (Local Network).
+//! - **`--run`**: `Contents/MacOS/<exe>` run in the terminal, its stdout and
+//!   stderr in view. It has the bundle's id, but the terminal is the
+//!   process macOS asks about for privacy grants.
+//! - **The proof record** (F-559; `--open --wait --record-assertions`, or
+//!   `--launch` for the three): the bundle runs as a user's app would, and a
+//!   record shows that the app itself holds no power assertion.
+//!   - `open -n -W`. No role pin (no `taskpolicy`, no `at-owner-priority`
+//!     wrapper): the app runs at the role LaunchServices gives it.
+//!   - A separate `caffeinate -d` keeps the display awake for the run, so
+//!     the app never needs to. It watches the tool's own pid (`-w`), so it
+//!     ends with the tool even when a signal kills the tool.
+//!   - `pmset -g assertions` is read when the app's pid first appears and
+//!     then every few seconds while it runs (`--record-every`). Every
+//!     reading is judged: no assertion owned by, or made for, the app's pid.
+//!     Its control: each reading must show caffeinate's own
+//!     `PreventUserIdleDisplaySleep`, so a reading or a parse that saw
+//!     nothing fails instead of passing.
+//!   - The record is written after every reading, with a provisional
+//!     verdict, and once more with the final one when the app has exited:
+//!     a tool that is killed part way leaves the readings it took. It keeps
+//!     a line per reading and the first, the last and any failing reading
+//!     whole. Once the app is launched no error ends the tool early: a
+//!     reading that cannot be taken stops the readings, and the record says
+//!     why (INCONCLUSIVE).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -24,6 +39,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::Error;
+use crate::args::Open;
 use crate::bundle::Built;
 
 const OPEN: &str = "/usr/bin/open";
@@ -37,8 +53,12 @@ const APPEAR_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(25);
 /// How often the tool looks whether `open` has returned between readings.
 const WAIT_POLL: Duration = Duration::from_millis(100);
-/// The default time between two readings (`--launch-every`).
+/// The default time between two readings (`--record-every`).
 pub const DEFAULT_EVERY: Duration = Duration::from_secs(5);
+/// The longest time between two readings: one day.
+///
+/// A larger one could overflow the next reading's `Instant`.
+pub const MAX_EVERY: Duration = Duration::from_hours(24);
 /// The assertion `caffeinate -d` holds: the reading's control.
 pub const CONTROL_KIND: &str = "PreventUserIdleDisplaySleep";
 
@@ -164,6 +184,97 @@ impl Drop for Reaped {
     }
 }
 
+/// `path` made absolute against the tool's folder: `open` hands the app
+/// `/` as its folder, so a relative output file would not land where the
+/// command line meant.
+fn absolute(path: &Path) -> Result<PathBuf, Error> {
+    std::path::absolute(path).map_err(|e| Error::io(format!("resolving {}", path.display()), e))
+}
+
+/// The `open` command that launches `app`: a new instance (`-n`), the output
+/// files, `-W` when waited for, the variables, and the app's arguments.
+fn open_command(
+    app: &Path,
+    (stdout, stderr): (Option<&Path>, Option<&Path>),
+    wait: bool,
+    env: &[(String, String)],
+    args: &[String],
+) -> Command {
+    let mut command = Command::new(OPEN);
+    command.arg("-n");
+    if wait {
+        command.arg("-W");
+    }
+    if let Some(stdout) = stdout {
+        command.arg("--stdout").arg(stdout);
+    }
+    if let Some(stderr) = stderr {
+        command.arg("--stderr").arg(stderr);
+    }
+    for (name, value) in env {
+        command.arg("--env").arg(format!("{name}={value}"));
+    }
+    command.arg(app);
+    if !args.is_empty() {
+        command.arg("--args").args(args);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// `--open` without the proof record: launches `built` through
+/// LaunchServices and, with `--wait`, waits for it to exit.
+pub fn open(
+    built: &Built,
+    how: &Open,
+    env: &[(String, String)],
+    args: &[String],
+) -> Result<(), Error> {
+    let stdout = how.stdout.as_deref().map(absolute).transpose()?;
+    let stderr = how.stderr.as_deref().map(absolute).transpose()?;
+    let output = open_command(
+        &built.app,
+        (stdout.as_deref(), stderr.as_deref()),
+        how.wait,
+        env,
+        args,
+    )
+    .output()
+    .map_err(|e| Error::io("running open", e))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(Error::Launch(format!(
+            "open failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+/// `--run`: runs the bundle's executable in this terminal, with its stdout
+/// and stderr in view, and waits for it. An exit with an error is the
+/// tool's error.
+pub fn run(built: &Built, env: &[(String, String)], args: &[String]) -> Result<(), Error> {
+    let executable = built.executable();
+    let status = Command::new(&executable)
+        .args(args)
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .status()
+        .map_err(|e| Error::io(format!("running {}", executable.display()), e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::Launch(format!(
+            "{} exited with an error ({status})",
+            executable.display()
+        )))
+    }
+}
+
 /// The pids in `ps -o pid=,comm=` output whose command is `executable`.
 fn pids_in(listing: &str, executable: &Path) -> Vec<u32> {
     listing
@@ -177,7 +288,8 @@ fn pids_in(listing: &str, executable: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// The pids of the processes running `executable`, read from `ps`.
+/// The pids of the processes running `executable`, read from `ps`'s whole
+/// process list: before the launch and while the app is looked for.
 fn pids_of(executable: &Path) -> Result<Vec<u32>, Error> {
     // `ps` prints whole paths when its output is not a terminal; `-ww`
     // makes sure.
@@ -192,6 +304,20 @@ fn pids_of(executable: &Path) -> Result<Vec<u32>, Error> {
     ))
 }
 
+/// Whether `pid` still runs `executable`: one process asked about, not the
+/// whole list (about 2 ms against 22 ms for `ps -ax`).
+fn still_running(pid: u32, executable: &Path) -> Result<bool, Error> {
+    let output = Command::new(PS)
+        .args(["-ww", "-o", "comm=", "-p"])
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| Error::io("running ps -p", e))?;
+    // A pid that is gone prints nothing (and exits 1); a reused one prints
+    // another path.
+    Ok(Path::new(String::from_utf8_lossy(&output.stdout).trim()) == executable)
+}
+
 fn pmset_reading() -> Result<String, Error> {
     let output = Command::new(PMSET)
         .args(["-g", "assertions"])
@@ -204,46 +330,75 @@ fn pmset_reading() -> Result<String, Error> {
 /// One `pmset -g assertions` reading taken during the run.
 #[derive(Debug)]
 struct Reading {
-    /// When it was taken, from the start of `open`.
+    /// When it was started, from the start of `open`.
     at: Duration,
     text: String,
     /// Whether the app's pid was still running once the reading was taken.
     app_alive_after: bool,
 }
 
-/// What the run saw.
+/// How `open` ended.
 #[derive(Debug)]
+struct OpenEnd {
+    ok: bool,
+    status: String,
+    stderr: String,
+}
+
+/// What the run saw; filled in as it goes.
+#[derive(Debug, Default)]
 struct Run {
     app_pid: Option<u32>,
     appeared_after: Option<Duration>,
     readings: Vec<Reading>,
-    open_ok: bool,
-    open_status: String,
-    open_stderr: String,
+    /// Why the search or the readings stopped early, if one did.
+    failure: Option<String>,
+    /// `None` while `open` still waits.
+    open: Option<OpenEnd>,
 }
 
-/// The run's verdict. Every reading is judged, so an assertion the app takes
-/// at any time it is read fails the run; at least one reading must have been
-/// taken with the app still running after it.
+/// The first reading that fails, with its number and time.
+fn failing_reading(run: &Run, pid: u32, control: u32) -> Option<String> {
+    run.readings.iter().find_map(|reading| {
+        match judge(&parse_assertions(&reading.text), pid, control) {
+            Verdict::Fail(why) => Some(format!("{why} (reading at {} ms)", reading.at.as_millis())),
+            _ => None,
+        }
+    })
+}
+
+/// The run's verdict, once `open` has returned. Every reading is judged, so
+/// an assertion the app takes at any time it is read fails the run. A pass
+/// also needs one reading taken with the app still running after it, no
+/// reading that could not be taken, and `open` ending without an error
+/// (one that ended early, killed say, stopped the readings part way).
 fn verdict(run: &Run, control: u32) -> Verdict {
     let Some(pid) = run.app_pid else {
-        return Verdict::Inconclusive(if run.open_ok {
-            format!(
+        return Verdict::Inconclusive(match (&run.failure, &run.open) {
+            (Some(failure), _) => failure.clone(),
+            (None, Some(end)) if !end.ok => {
+                format!("open failed ({}): {}", end.status, end.stderr.trim())
+            }
+            _ => format!(
                 "the app's pid was not seen within {} s of the launch (it may have exited first)",
                 APPEAR_TIMEOUT.as_secs()
-            )
-        } else {
-            format!(
-                "open failed ({}): {}",
-                run.open_status,
-                run.open_stderr.trim()
-            )
+            ),
         });
     };
-    for reading in &run.readings {
-        if let Verdict::Fail(why) = judge(&parse_assertions(&reading.text), pid, control) {
-            return Verdict::Fail(format!("{why} (reading at {} ms)", reading.at.as_millis()));
-        }
+    if let Some(why) = failing_reading(run, pid, control) {
+        return Verdict::Fail(why);
+    }
+    if let Some(failure) = &run.failure {
+        return Verdict::Inconclusive(failure.clone());
+    }
+    if let Some(end) = &run.open
+        && !end.ok
+    {
+        return Verdict::Inconclusive(format!(
+            "open ended with an error ({}) while the app ran, so the readings stopped: {}",
+            end.status,
+            end.stderr.trim()
+        ));
     }
     if run.readings.iter().any(|r| r.app_alive_after) {
         Verdict::Pass
@@ -254,11 +409,50 @@ fn verdict(run: &Run, control: u32) -> Verdict {
     }
 }
 
-/// Launches `built` as F-559's proof run and writes the record beside it.
+/// The verdict line of a record written while the app still runs.
+fn provisional(run: &Run, control: u32) -> String {
+    let failed = run
+        .app_pid
+        .and_then(|pid| failing_reading(run, pid, control));
+    failed.map_or_else(
+        || {
+            format!(
+                "RUNNING: {} reading(s), none failing; the app has not exited yet (the final \
+                 verdict replaces this line)",
+                run.readings.len()
+            )
+        },
+        |why| format!("FAIL: {why}; the app has not exited yet"),
+    )
+}
+
+/// The proof record's fixed facts.
+struct Header<'a> {
+    app: &'a Path,
+    started: u64,
+    control: u32,
+    every: Option<Duration>,
+    stdout: &'a Path,
+    stderr: &'a Path,
+    env: &'a [(String, String)],
+    args: &'a [String],
+}
+
+/// `--open --wait --record-assertions` (`--launch`): launches `built` as
+/// F-559's proof run and writes the record beside it.
 ///
-/// `every` is the time between readings; `None` takes the first reading
-/// only. Returns the record's path when the verdict is a pass.
-pub fn launch(built: &Built, args: &[String], every: Option<Duration>) -> Result<PathBuf, Error> {
+/// `every` is the time between readings; zero takes the first reading
+/// only. The app's output goes to the `--stdout` and `--stderr` files, or to
+/// `<Name>.stdout.txt` and `<Name>.stderr.txt` beside the record. Returns
+/// the record's path when the verdict is a pass.
+pub fn prove(
+    built: &Built,
+    how: &Open,
+    every: Duration,
+    env: &[(String, String)],
+    args: &[String],
+) -> Result<PathBuf, Error> {
+    let every = (!every.is_zero()).then_some(every);
     let app = fs::canonicalize(&built.app)
         .map_err(|e| Error::io(format!("resolving {}", built.app.display()), e))?;
     let executable = fs::canonicalize(built.executable())
@@ -266,10 +460,24 @@ pub fn launch(built: &Built, args: &[String], every: Option<Duration>) -> Result
     let root = app.parent().unwrap_or_else(|| Path::new("."));
     let name = &built.facts.name;
     let record_path = root.join(format!("{name}.launch.txt"));
-    let stdout_path = root.join(format!("{name}.stdout.txt"));
-    let stderr_path = root.join(format!("{name}.stderr.txt"));
-    // A run that fails part way must not leave an earlier run's record.
-    for old in [&record_path, &stdout_path, &stderr_path] {
+    let stdout_path = match &how.stdout {
+        Some(path) => absolute(path)?,
+        None => root.join(format!("{name}.stdout.txt")),
+    };
+    let stderr_path = match &how.stderr {
+        Some(path) => absolute(path)?,
+        None => root.join(format!("{name}.stderr.txt")),
+    };
+    // A run that fails part way must not leave an earlier run's record or
+    // output. (Files the command line named are the app's to write.)
+    let mut stale = vec![&record_path];
+    if how.stdout.is_none() {
+        stale.push(&stdout_path);
+    }
+    if how.stderr.is_none() {
+        stale.push(&stderr_path);
+    }
+    for old in stale {
         match fs::remove_file(old) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(Error::io(format!("removing {}", old.display()), e));
@@ -293,13 +501,49 @@ pub fn launch(built: &Built, args: &[String], every: Option<Duration>) -> Result
             .map_err(|e| Error::io("starting caffeinate -d", e))?,
     );
     let control = caffeinate.0.id();
-    let paths = (stdout_path.as_path(), stderr_path.as_path());
-    let run = run_app(&app, &executable, &before, args, paths, every)?;
+    let header = Header {
+        app: &app,
+        started,
+        control,
+        every,
+        stdout: &stdout_path,
+        stderr: &stderr_path,
+        env,
+        args,
+    };
+    let command = open_command(
+        &app,
+        (Some(&stdout_path), Some(&stderr_path)),
+        true,
+        env,
+        args,
+    );
+    let mut on_reading = |run: &Run| {
+        let line = provisional(run, control);
+        if let (Some(pid), Some(reading)) = (run.app_pid, run.readings.last())
+            && let Verdict::Fail(why) = judge(&parse_assertions(&reading.text), pid, control)
+        {
+            eprintln!(
+                "kui-bundle: reading {} at {} ms FAILED: {why} (the app still runs; record: {})",
+                run.readings.len(),
+                reading.at.as_millis(),
+                record_path.display()
+            );
+        }
+        // The final write below reports an error; a provisional one that
+        // fails leaves the previous one.
+        let _ = fs::write(&record_path, record_text(&header, run, &line));
+    };
+    let run = watch(command, &executable, &before, every, &mut on_reading)?;
     drop(caffeinate);
 
     let verdict = verdict(&run, control);
-    let record = record_text(&app, started, control, every, &run, &verdict, paths);
-    fs::write(&record_path, record)
+    let line = match &verdict {
+        Verdict::Pass => "PASS".to_owned(),
+        Verdict::Fail(why) => format!("FAIL: {why}"),
+        Verdict::Inconclusive(why) => format!("INCONCLUSIVE: {why}"),
+    };
+    fs::write(&record_path, record_text(&header, &run, &line))
         .map_err(|e| Error::io(format!("writing {}", record_path.display()), e))?;
     match verdict {
         Verdict::Pass => Ok(record_path),
@@ -314,114 +558,130 @@ pub fn launch(built: &Built, args: &[String], every: Option<Duration>) -> Result
     }
 }
 
-fn run_app(
-    app: &Path,
+/// Starts `command` (`open -n -W ...`), finds the app's new pid, reads the
+/// assertions at first sight and then every `every` while the app runs,
+/// calling `on_reading` after each, and waits for `open` to return.
+///
+/// Only starting `open` can fail; after it, an error stops the search or
+/// the readings and is kept in the run, so the caller always gets a run to
+/// record.
+fn watch(
+    mut command: Command,
     executable: &Path,
     before: &[u32],
-    args: &[String],
-    (stdout, stderr): (&Path, &Path),
     every: Option<Duration>,
+    on_reading: &mut dyn FnMut(&Run),
 ) -> Result<Run, Error> {
-    let mut command = Command::new(OPEN);
-    command
-        .args(["-n", "-W", "--stdout"])
-        .arg(stdout)
-        .arg("--stderr")
-        .arg(stderr)
-        .arg(app);
-    if !args.is_empty() {
-        command.arg("--args").args(args);
-    }
-    let mut open = Reaped(
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Error::io("starting open", e))?,
-    );
+    let mut open = Reaped(command.spawn().map_err(|e| Error::io("starting open", e))?);
     let start = Instant::now();
-    let mut app_pid = None;
-    let mut appeared_after = None;
+    let mut run = Run::default();
+    let open_returned = |open: &mut Reaped| open.0.try_wait().map(|status| status.is_some());
     loop {
-        let now = pids_of(executable)?;
-        if let Some(pid) = now.into_iter().find(|pid| !before.contains(pid)) {
-            app_pid = Some(pid);
-            appeared_after = Some(start.elapsed());
-            break;
+        match pids_of(executable) {
+            Ok(now) => {
+                if let Some(pid) = now.into_iter().find(|pid| !before.contains(pid)) {
+                    run.app_pid = Some(pid);
+                    run.appeared_after = Some(start.elapsed());
+                    break;
+                }
+            }
+            Err(e) => {
+                run.failure = Some(format!("looking for the app's pid failed: {e}"));
+                break;
+            }
         }
-        let gone = open
-            .0
-            .try_wait()
-            .map_err(|e| Error::io("waiting for open", e))?
-            .is_some();
-        if gone || start.elapsed() > APPEAR_TIMEOUT {
+        match open_returned(&mut open) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => {
+                run.failure = Some(format!("waiting for open failed: {e}"));
+                break;
+            }
+        }
+        if start.elapsed() > APPEAR_TIMEOUT {
+            eprintln!(
+                "kui-bundle: the app's pid was not seen within {} s; waiting for open to return \
+                 (the record will say INCONCLUSIVE)",
+                APPEAR_TIMEOUT.as_secs()
+            );
             break;
         }
         thread::sleep(POLL);
     }
-    let mut readings = Vec::new();
-    if let Some(pid) = app_pid {
+    if let (Some(pid), None) = (run.app_pid, &run.failure) {
         'readings: loop {
-            let text = pmset_reading()?;
-            let app_alive_after = pids_of(executable)?.contains(&pid);
-            readings.push(Reading {
-                at: start.elapsed(),
-                text,
-                app_alive_after,
+            let at = start.elapsed();
+            let reading = pmset_reading().and_then(|text| {
+                still_running(pid, executable).map(|app_alive_after| Reading {
+                    at,
+                    text,
+                    app_alive_after,
+                })
             });
-            let Some(every) = every.filter(|_| app_alive_after) else {
+            let reading = match reading {
+                Ok(reading) => reading,
+                Err(e) => {
+                    run.failure = Some(format!(
+                        "reading {} failed, so the readings stopped: {e}",
+                        run.readings.len() + 1
+                    ));
+                    break;
+                }
+            };
+            let alive = reading.app_alive_after;
+            run.readings.push(reading);
+            on_reading(&run);
+            let Some(every) = every.filter(|_| alive) else {
                 break;
             };
+            // `every` is at most a day (the command line refuses more), so
+            // this cannot overflow.
             let next = Instant::now() + every;
             while Instant::now() < next {
-                let returned = open
-                    .0
-                    .try_wait()
-                    .map_err(|e| Error::io("waiting for open", e))?
-                    .is_some();
-                if returned {
-                    break 'readings;
+                match open_returned(&mut open) {
+                    Ok(true) => break 'readings,
+                    Ok(false) => {}
+                    Err(e) => {
+                        run.failure = Some(format!("waiting for open failed: {e}"));
+                        break 'readings;
+                    }
                 }
                 thread::sleep(WAIT_POLL);
             }
         }
     }
-    let status = open
-        .0
-        .wait()
-        .map_err(|e| Error::io("waiting for open", e))?;
-    let mut open_stderr = String::new();
-    if let Some(mut pipe) = open.0.stderr.take() {
-        let _ = pipe.read_to_string(&mut open_stderr);
-    }
-    Ok(Run {
-        app_pid,
-        appeared_after,
-        readings,
-        open_ok: status.success(),
-        open_status: status.to_string(),
-        open_stderr,
-    })
+    let end = match open.0.wait() {
+        Ok(status) => {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = open.0.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            OpenEnd {
+                ok: status.success(),
+                status: status.to_string(),
+                stderr,
+            }
+        }
+        Err(e) => OpenEnd {
+            ok: false,
+            status: format!("unknown: waiting for open failed: {e}"),
+            stderr: String::new(),
+        },
+    };
+    run.open = Some(end);
+    Ok(run)
 }
 
 fn yes_no(flag: bool) -> &'static str {
     if flag { "yes" } else { "no" }
 }
 
-fn record_text(
-    app: &Path,
-    started: u64,
-    control: u32,
-    every: Option<Duration>,
-    run: &Run,
-    verdict: &Verdict,
-    (stdout, stderr): (&Path, &Path),
-) -> String {
+fn record_text(header: &Header<'_>, run: &Run, verdict_line: &str) -> String {
+    let control = header.control;
     let mut out = String::new();
     let _ = writeln!(out, "kui-bundle launch record (F-559 proof launch)");
-    let _ = writeln!(out, "app: {}", app.display());
-    let _ = writeln!(out, "started (unix seconds): {started}");
+    let _ = writeln!(out, "app: {}", header.app.display());
+    let _ = writeln!(out, "started (unix seconds): {}", header.started);
     let _ = writeln!(
         out,
         "launch: {OPEN} -n -W (LaunchServices; no role pin: no taskpolicy, no at-owner-priority)"
@@ -430,6 +690,10 @@ fn record_text(
         out,
         "display kept awake by: {CAFFEINATE} -d -w <the tool's pid>, pid {control}"
     );
+    let _ = writeln!(out, "app arguments: {:?}", header.args);
+    // Names only: a value may be a secret.
+    let names: Vec<&str> = header.env.iter().map(|(name, _)| name.as_str()).collect();
+    let _ = writeln!(out, "app environment set: {names:?} (values not recorded)");
     match (run.app_pid, run.appeared_after) {
         (Some(pid), Some(after)) => {
             let _ = writeln!(
@@ -442,17 +706,24 @@ fn record_text(
             let _ = writeln!(out, "app pid: not seen");
         }
     }
-    let _ = writeln!(out, "open exit: {}", run.open_status);
-    if !run.open_stderr.trim().is_empty() {
-        let _ = writeln!(out, "open stderr: {}", run.open_stderr.trim());
+    match &run.open {
+        Some(end) => {
+            let _ = writeln!(out, "open exit: {}", end.status);
+            if !end.stderr.trim().is_empty() {
+                let _ = writeln!(out, "open stderr: {}", end.stderr.trim());
+            }
+        }
+        None => {
+            let _ = writeln!(out, "open exit: still waiting for the app");
+        }
     }
-    let _ = writeln!(out, "app stdout: {}", stdout.display());
-    let _ = writeln!(out, "app stderr: {}", stderr.display());
+    let _ = writeln!(out, "app stdout: {}", header.stdout.display());
+    let _ = writeln!(out, "app stderr: {}", header.stderr.display());
     let _ = writeln!(
         out,
         "readings: {} ({})",
         run.readings.len(),
-        every.map_or_else(
+        header.every.map_or_else(
             || "the first only".to_owned(),
             |every| format!(
                 "at first sight, then every {} ms while the app ran",
@@ -460,6 +731,9 @@ fn record_text(
             )
         )
     );
+    if let Some(failure) = &run.failure {
+        let _ = writeln!(out, "stopped early: {failure}");
+    }
     let mut whole = Vec::new();
     for (index, reading) in run.readings.iter().enumerate() {
         let assertions = parse_assertions(&reading.text);
@@ -494,11 +768,6 @@ fn record_text(
             whole.push((index, reading));
         }
     }
-    let verdict_line = match verdict {
-        Verdict::Pass => "PASS".to_owned(),
-        Verdict::Fail(why) => format!("FAIL: {why}"),
-        Verdict::Inconclusive(why) => format!("INCONCLUSIVE: {why}"),
-    };
     let _ = writeln!(out, "verdict: {verdict_line}");
     for (index, reading) in whole {
         let _ = writeln!(
@@ -517,7 +786,24 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use super::{CONTROL_KIND, Reading, Run, Verdict, judge, parse_assertions, pids_in, verdict};
+    use super::{
+        CONTROL_KIND, OpenEnd, Reading, Run, Verdict, judge, parse_assertions, pids_in,
+        provisional, verdict,
+    };
+
+    /// The liveness check asks `ps` about one pid and compares its whole
+    /// executable path: this test's own process is running; under another
+    /// path it is not; a pid nothing runs is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_liveness_check_asks_about_one_pid_by_its_whole_path() {
+        let me = std::fs::canonicalize(std::env::current_exe().expect("this test's path"))
+            .expect("canonical");
+        let pid = std::process::id();
+        assert!(super::still_running(pid, &me).expect("ps runs"));
+        assert!(!super::still_running(pid, Path::new("/bin/sh")).expect("ps runs"));
+        assert!(!super::still_running(i32::MAX as u32, &me).expect("ps runs"));
+    }
 
     /// The shape of a real reading (pids changed): system-wide counts, the
     /// owners' list with detail lines, and kernel assertions after it.
@@ -604,19 +890,22 @@ Kernel Assertions: 0x100=MAGICWAKE
             app_pid,
             appeared_after: app_pid.map(|_| Duration::from_millis(80)),
             readings,
-            open_ok,
-            open_status: if open_ok {
-                "exit status: 0"
-            } else {
-                "exit status: 1"
-            }
-            .to_owned(),
-            open_stderr: if open_ok {
-                ""
-            } else {
-                "LSOpenURLsWithRole() failed"
-            }
-            .to_owned(),
+            failure: None,
+            open: Some(OpenEnd {
+                ok: open_ok,
+                status: if open_ok {
+                    "exit status: 0"
+                } else {
+                    "exit status: 1"
+                }
+                .to_owned(),
+                stderr: if open_ok {
+                    ""
+                } else {
+                    "LSOpenURLsWithRole() failed"
+                }
+                .to_owned(),
+            }),
         }
     }
 
@@ -628,9 +917,9 @@ Kernel Assertions: 0x100=MAGICWAKE
         let clean = |at, alive| reading(at, READING, alive);
         // An assertion made for the app (pid 777) from the first reading:
         // the failure names that reading.
-        let late = run(Some(777), vec![clean(90, true), clean(5090, true)], true);
+        let held_from_first = run(Some(777), vec![clean(90, true), clean(5090, true)], true);
         assert!(
-            matches!(verdict(&late, 2301), Verdict::Fail(ref why) if why.contains("reading at 90 ms"))
+            matches!(verdict(&held_from_first, 2301), Verdict::Fail(ref why) if why.contains("reading at 90 ms"))
         );
         let pass = run(Some(1234), vec![clean(90, true), clean(5090, false)], true);
         assert_eq!(verdict(&pass, 2301), Verdict::Pass);
@@ -661,6 +950,52 @@ Kernel Assertions: 0x100=MAGICWAKE
         let open_failed = run(None, Vec::new(), false);
         assert!(
             matches!(verdict(&open_failed, 2301), Verdict::Inconclusive(ref why) if why.contains("open failed (exit status: 1): LSOpenURLsWithRole"))
+        );
+        // `open` ended with an error while the app ran (killed, say): the
+        // readings stopped part way, so clean ones do not pass.
+        let open_died = run(Some(1234), vec![clean(90, true)], false);
+        assert!(
+            matches!(verdict(&open_died, 2301), Verdict::Inconclusive(ref why) if why.contains("open ended with an error"))
+        );
+    }
+
+    /// A reading that could not be taken stops the readings: the run is
+    /// inconclusive with the reason, never a pass, unless an earlier reading
+    /// already failed, which stays a failure.
+    #[test]
+    fn a_reading_that_could_not_be_taken_is_inconclusive() {
+        let clean = |at, alive| reading(at, READING, alive);
+        let mut stopped = run(Some(1234), vec![clean(90, true)], true);
+        stopped.failure =
+            Some("reading 2 failed, so the readings stopped: running pmset".to_owned());
+        assert!(
+            matches!(verdict(&stopped, 2301), Verdict::Inconclusive(ref why) if why.contains("reading 2 failed"))
+        );
+        let mut failed_first = run(Some(777), vec![clean(90, true)], true);
+        failed_first.failure = stopped.failure.clone();
+        assert!(matches!(verdict(&failed_first, 2301), Verdict::Fail(_)));
+        // No pid: the search's own failure is the reason.
+        let mut no_pid = run(None, Vec::new(), true);
+        no_pid.failure = Some("looking for the app's pid failed: running ps".to_owned());
+        assert!(
+            matches!(verdict(&no_pid, 2301), Verdict::Inconclusive(ref why) if why.contains("looking for the app's pid"))
+        );
+    }
+
+    /// The record written while the app runs says so, and shows a failing
+    /// reading at once.
+    #[test]
+    fn the_provisional_verdict_says_running_or_names_the_failure() {
+        let clean = |at, alive| reading(at, READING, alive);
+        let mut running = run(Some(1234), vec![clean(90, true), clean(5090, true)], true);
+        running.open = None;
+        assert!(provisional(&running, 2301).starts_with("RUNNING: 2 reading(s), none failing"));
+        let mut failing = run(Some(777), vec![clean(90, true)], true);
+        failing.open = None;
+        let line = provisional(&failing, 2301);
+        assert!(
+            line.starts_with("FAIL: ") && line.contains("reading at 90 ms"),
+            "{line}"
         );
     }
 }
