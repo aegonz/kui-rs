@@ -46,8 +46,11 @@
 //! other rules (a hidden item it still matches, a key equivalent it may
 //! localize or mirror), and one whose item validates off: AppKit
 //! goes on past that item to a later one on the same chord, and its search
-//! runs inside the view's offer, so a chord it takes is told. The menu's
-//! own search also fires the prime (the first chord a new bar or an
+//! runs inside the view's offer, so a chord it takes is told. KUI's items
+//! keep AppKit's default (localized), so a digit or punctuation chord
+//! (Cmd-comma, Cmd-1) goes by the menu's search: the route's gain is on
+//! letters and the layout-free keys. The menu's own search also fires the
+//! prime (the first chord a new bar or an
 //! activation offers, whose search fills the menus AppKit fills lazily
 //! before the walk) and every chord while a menu fills itself (the chord
 //! table is open): the find reads the bar as the walk saw it.
@@ -402,7 +405,9 @@ mod mac {
             if takes(held, key) {
                 let other = hidden
                     || (localizes(held.unit) && item.allowsAutomaticKeyEquivalentLocalization())
-                    || (mirrors(held.unit) && item.allowsAutomaticKeyEquivalentMirroring());
+                    || (mirrors(held.unit)
+                        && item.allowsAutomaticKeyEquivalentMirroring()
+                        && right_to_left(menu));
                 return ControlFlow::Break((!other).then(|| Found {
                     menu: menu.retain(),
                     index,
@@ -411,6 +416,16 @@ mod mac {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    /// Whether `menu` lays out right to left (its
+    /// `userInterfaceLayoutDirection`, the application's unless set), where
+    /// AppKit mirrors a key equivalent that allows it.
+    fn right_to_left(menu: &NSMenu) -> bool {
+        // SAFETY: NSMenu's property (macOS 10.11 and later): an `NSInteger`
+        // out, `NSUserInterfaceLayoutDirectionRightToLeft` being 1.
+        let direction: isize = unsafe { msg_send![menu, userInterfaceLayoutDirection] };
+        direction == 1
     }
 
     /// Fire `found` by `fire`, a no-flash arm; whether it was taken: false

@@ -2711,6 +2711,8 @@ fn search_menu(
     // search fires the prime (it fills the menus AppKit fills lazily, at
     // the first search, before the walk that follows it) and any chord
     // while the table is open (a menu that fills itself inside a search).
+    // With the dev switch's prefilter `off` nothing is walked, so neither
+    // applies: the arm in force fires every chord.
     let fire = if prime || menu_chords::is_open() {
         Fire::Menu
     } else {
