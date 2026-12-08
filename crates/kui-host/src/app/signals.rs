@@ -8,10 +8,12 @@
 //! catches it with a handler that does nothing, so it no longer ends the
 //! process: the first signal calls the callback on a dispatch thread,
 //! which starts the normal quit. A second signal (of either kind, or two
-//! that arrive before the first is handled, or the first once the exit is
-//! under way: [`SignalQuit::arm`]) restores the default action and raises
-//! it again, so an exit that hangs still dies at once, even with the main
-//! thread blocked.
+//! that arrive before the first is handled, or a first `SIGINT` once the
+//! exit is under way: [`SignalQuit::arm`]) restores the default action and
+//! raises it again, so an exit that hangs still dies at once, even with
+//! the main thread blocked. A first `SIGTERM` during the exit is absorbed:
+//! it is a polite request, and a supervisor that sends it waits a grace
+//! period before it kills.
 //!
 //! - **Caught, not ignored.** A child process the app starts resets a
 //!   caught signal to its default action as it executes; an ignored one it
@@ -19,6 +21,9 @@
 //! - **Only signals at their default.** A signal the process already
 //!   handles (another library's handler) or ignores (`nohup`, a background
 //!   job) is left alone and not watched.
+//! - **Taken back.** A signal whose handler the app replaced during the
+//!   watch (its own handler, or `SIG_IGN`) is the app's from then on: the
+//!   watch no longer counts it or calls back.
 //! - **The drop** puts each action back, whole (handler, mask and flags),
 //!   unless something replaced the handler since, then stops the sources.
 //! - The sources see the signals sent to the process (Ctrl-C, `kill`); one
@@ -29,8 +34,9 @@
 //! holds them, so no package and no framework is added.
 //!
 //! **Cost.** Nothing while no signal comes: a dispatch source is a kernel
-//! event its queue receives only when it fires. Per signal, one callback
-//! on a dispatch thread. None on the frame path or the main thread.
+//! event its queue receives only when it fires. Per signal, one action
+//! read and one callback on a dispatch thread. None on the frame path or
+//! the main thread.
 //!
 //! **Interrupted calls.** A caught signal, unlike an ignored one, runs the
 //! handler on whichever thread the kernel picks, and a call there that
@@ -58,7 +64,9 @@ impl SignalQuit {
     /// and call `on_signal` on a dispatch thread for the first one that
     /// comes; a second restores the signal's default action and raises
     /// it, ending the process. A panic in `on_signal` aborts the process:
-    /// it runs inside a dispatch callback.
+    /// it runs inside a dispatch callback. A signal the app takes back
+    /// while it lives (a handler of its own, or `SIG_IGN`) is no longer
+    /// counted.
     ///
     /// `None` off macOS, while another is installed (a signal's action is
     /// the process's, so one `SignalQuit` holds both at a time), and when
@@ -76,8 +84,10 @@ impl SignalQuit {
     }
 
     /// The exit is under way and a quit can no longer be asked for: from
-    /// now on the first signal ends the process at once, with no call back,
-    /// so one Ctrl-C ends an exit that hangs.
+    /// now on a first `SIGINT` ends the process at once, so one Ctrl-C
+    /// ends an exit that hangs. A first `SIGTERM` is absorbed, with no
+    /// call back (a supervisor's polite request keeps its grace period); a
+    /// second signal of either kind ends the process.
     pub fn arm(&self) {
         #[cfg(target_os = "macos")]
         self.mac.arm();
@@ -156,9 +166,11 @@ mod mac {
     /// One `SignalQuit` at a time.
     static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-    /// What the sources share: the signals seen and the callback.
+    /// What the sources share: the signals seen, whether the exit is under
+    /// way, and the callback.
     struct Shared {
         seen: AtomicUsize,
+        armed: AtomicBool,
         on_signal: Box<dyn Fn() + Send + Sync>,
     }
 
@@ -214,6 +226,7 @@ mod mac {
             }
             let shared = Arc::new(Shared {
                 seen: AtomicUsize::new(0),
+                armed: AtomicBool::new(false),
                 on_signal,
             });
             let mut watches = Vec::with_capacity(SIGNALS.len());
@@ -261,7 +274,7 @@ mod mac {
         }
 
         pub(super) fn arm(&self) {
-            self.shared.seen.fetch_max(1, Ordering::Relaxed);
+            self.shared.armed.store(true, Ordering::Relaxed);
         }
     }
 
@@ -325,18 +338,28 @@ mod mac {
     }
 
     /// A source's event: the first signal calls back; any after it (two
-    /// coalesced into this event count as two), or any once armed, ends
-    /// the process with the signal's default action.
+    /// coalesced into this event count as two), or a `SIGINT` once armed,
+    /// ends the process with the signal's default action. Once armed a
+    /// first `SIGTERM` only counts. A signal the app took back (its own
+    /// handler or `SIG_IGN`, installed since the watch) is the app's: not
+    /// counted.
     unsafe extern "C" fn on_event(context: *mut c_void) {
         // SAFETY: the context `watch` set, alive until the cancel handler.
         let context = unsafe { &*context.cast::<Context>() };
+        if action(context.signal).is_some_and(|now| now.handler != caught_handler()) {
+            return;
+        }
         // SAFETY: the source whose handler this is.
         let count = unsafe { dispatch_source_get_data(context.source) }.max(1);
-        let before = context.shared.seen.fetch_add(count, Ordering::Relaxed);
-        if before + count > 1 {
+        let shared = &context.shared;
+        let before = shared.seen.fetch_add(count, Ordering::Relaxed);
+        let armed = shared.armed.load(Ordering::Relaxed);
+        if before + count > 1 || (armed && context.signal == SIGINT) {
             die(context.signal);
         }
-        let shared = &context.shared;
+        if armed {
+            return;
+        }
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| (shared.on_signal)())) {
             std::mem::forget(payload);
             std::process::abort();
