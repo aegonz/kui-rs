@@ -255,8 +255,8 @@ impl NodeFlags {
     /// programmatic focus still reach them. Dynamic (not in
     /// [`Self::AT_MOUNT`]).
     pub const CLICK_FOCUS: Self = Self(1 << 16);
-    /// While this node has the focus, a pointer down outside its subtree
-    /// that focuses no other node clears the focus
+    /// While this node has the focus, a primary pointer down outside its
+    /// subtree that focuses no other node clears the focus
     /// ([`crate::input::FocusCause::Pointer`]) before the down is
     /// delivered. Entry fields set it so clicking empty space or a
     /// non-`CLICK_FOCUS` control blurs them while clicking a descendant

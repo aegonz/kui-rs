@@ -1059,8 +1059,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
         // for now: it does not take text from the host's text system yet.
         // Both set `TEXT_ENTRY` while enabled so key routers know plain keys
         // type into the field, and `CLICK_FOCUS` so a click focuses it. An
-        // entry field also sets `BLUR_OUTSIDE`: a press outside it that
-        // focuses nothing leaves it, and its focus loss restores the text.
+        // entry field also sets `BLUR_OUTSIDE`: a primary press outside it
+        // that focuses nothing leaves it, and its focus loss restores the
+        // text.
         let mut flags = match (self.enabled, self.secure) {
             (true, true) => {
                 NodeFlags::POINTER
