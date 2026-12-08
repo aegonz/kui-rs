@@ -67,11 +67,11 @@
 //!   presented `R` refreshes apart.
 //!
 //!   For F-446, run with `--ambients` (or click `Run ambients`) and leave
-//!   the window alone: the only no-visit frames are then the drift's
-//!   steps. The drift changes perceptibly every 2.6 ms, under any display's period, so it steps
-//!   every refresh: every gap should be 1, and a gap of 2 or more is a step
-//!   that landed a refresh late, even when the pacer moved its target
-//!   before the build, which `late` cannot see.
+//!   the window alone: the only no-visit frames are then the drift's steps.
+//!   The drift changes perceptibly every 2.6 ms, under any display's
+//!   period, so it steps every refresh: every gap should be 1, and a gap of
+//!   2 or more is a step that landed a refresh late, even when the pacer
+//!   moved its target before the build, which `late` cannot see.
 //! - `allocs`: the UI thread's allocations since the last line, as of its
 //!   last frame hook: `untagged` in no region (`AllocRegion::None`): the
 //!   app, core and widgets, and wgpu's calls on kui-host's present path,
@@ -1346,6 +1346,13 @@ mod tests {
             .count();
         assert_eq!(loops, 1, "the drift loops from the first frame");
         rig.frames(30);
+        let now = rig.now();
+        assert!(
+            rig.phases
+                .next_anim_deadline(now)
+                .is_some_and(|due| due <= now),
+            "the drift asks for this frame"
+        );
         let before = rig.phases.visits();
         rig.frame();
         assert_eq!(rig.phases.band_stats().live_emitters, 1, "a drift step");
