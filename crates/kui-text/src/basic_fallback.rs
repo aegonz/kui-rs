@@ -37,9 +37,9 @@ fn plex_default() -> &'static FontLibrary {
 }
 
 /// A ligature-free Plex label draws `⌘`, which Plex lacks, from `.SF NS`
-/// at the asked weight, at 400 and at 700, named or as the default family;
-/// the rest of the label draws in Plex Regular. Without the patch `⌘` is a
-/// missing glyph in Plex.
+/// (a variable face) at the asked weight, at 400 and at 700, named or as
+/// the default family; the rest of the label draws in Plex Regular. Without
+/// the patch `⌘` is a missing glyph in Plex.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_ligature_free_plex_label_draws_command_from_a_fallback_face() {
@@ -61,11 +61,10 @@ fn a_ligature_free_plex_label_draws_command_from_a_fallback_face() {
                 [plex, plex, plex, plex, plex, sf_ns, plex],
                 "{style:?}"
             );
-            let at = weight.to_numeric();
             for (_, key) in &glyphs {
                 assert_ne!(key.glyph_id(), 0, "{style:?}: {key:?}");
-                assert_eq!(key.weight(), at, "{style:?}: {key:?}");
             }
+            assert_eq!(glyphs[5].1.weight(), weight.to_numeric(), "{style:?}");
         }
     }
 }
