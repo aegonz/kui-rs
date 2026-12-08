@@ -19,23 +19,22 @@
 //! and its ellipsis shaping query that key again (`shape.rs:982`,
 //! `:1426-1434`). The ledger notes the key once per buffer.
 //!
-//! The count is exact while two things hold. First, cosmic's cache stays
-//! below its 256-entry cap. A buffer of non-empty text looks its key up at
-//! least twice (its run, `shape.rs:304` or `:486`, then its ellipsis), so
-//! when that buffer's first lookup brings the cache to 256 entries, the
-//! next one finds it full, clears it and scans the key again: a second
-//! scan this ledger does not count. From then on the two clear at
-//! different points and can differ by one scan per clear. Reaching the cap
-//! takes 256 keys; 14 families at all 9 weights in both styles make 252
-//! (computed). Second, cosmic's one query of its
-//! own does not run: under `TextShaping::Basic`, a named family that lacks
-//! a glyph falls back to `Family::Monospace` or `Family::SansSerif` at the
-//! same weight and style (`shape.rs:503-522`). That entry can hide a scan,
-//! fill cosmic's cache before this ledger fills, or match a sans-serif
-//! style this ledger later counts as a scan. A cosmic-text fork that counts
-//! inside `get_font_matches` replaces this file. No font is loaded into an
-//! engine's font system: an engine keeps the one it was built with, over
-//! a copy of the library's database, and a built library loads no font.
+//! The count is exact while cosmic's cache stays below its 256-entry cap.
+//! A buffer of non-empty text looks its key up at least twice (its run,
+//! `shape_run` or `shape_skip`, then its ellipsis), so when that buffer's
+//! first lookup brings the cache to 256 entries, the next one finds it
+//! full, clears it and scans the key again: a second scan this ledger does
+//! not count. From then on the two clear at different points and can
+//! differ by one scan per clear. Reaching the cap takes 256 keys; 14
+//! families at all 9 weights in both styles make 252 (computed). Basic
+//! shaping queries no key of its own: upstream's fell back to
+//! `Family::Monospace` or `Family::SansSerif` for a named family that
+//! lacked a glyph, and KUI's copy walks the run's own list instead
+//! (`vendor/cosmic-text/KUI-PATCH.md`, F-713). A cosmic-text fork that
+//! counts inside `get_font_matches` replaces this file. No font is loaded
+//! into an engine's font system: an engine keeps the one it was built
+//! with, over a copy of the library's database, and a built library loads
+//! no font.
 
 use std::hash::BuildHasher;
 
