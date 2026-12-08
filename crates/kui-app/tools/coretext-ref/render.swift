@@ -105,8 +105,10 @@ struct Face {
     var postscript: String? = nil
 }
 
+/// Recorded in the `~/` form, never expanded: the reference is exported,
+/// so no recorded path names the user (`path` expands it from `HOME`).
 let jetbrainsCandidates = [
-    NSString(string: "~/Library/Fonts/JetBrainsMono-Regular.ttf").expandingTildeInPath,
+    "~/Library/Fonts/JetBrainsMono-Regular.ttf",
     "/Library/Fonts/JetBrainsMono-Regular.ttf",
 ]
 
@@ -124,7 +126,7 @@ func faces() -> (available: [Face], missing: [String]) {
     } else {
         missing.append("sfns")
     }
-    if let path = jetbrainsCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+    if let path = jetbrainsCandidates.first(where: { FileManager.default.fileExists(atPath: path($0).path) }) {
         available.append(Face(id: "jbmono", gated: false, source: .file(path), kuiFile: path))
     } else {
         missing.append("jbmono")
@@ -270,13 +272,19 @@ func secondRows(_ faces: [Face], _ supplemental: [Face]) -> (rows: [Row], width:
 
 var repoRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 
+/// The home directory a recorded `~/` path is under: `HOME`, as the Rust
+/// side expands it.
+let home = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory())
+
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write("render.swift: \(message)\n".data(using: .utf8)!)
     exit(1)
 }
 
+/// A face file's URL: repository-relative, absolute, or `~/` under `home`.
 func path(_ file: String) -> URL {
-    file.hasPrefix("/") ? URL(fileURLWithPath: file) : repoRoot.appendingPathComponent(file)
+    if file.hasPrefix("~/") { return home.appendingPathComponent(String(file.dropFirst(2))) }
+    return file.hasPrefix("/") ? URL(fileURLWithPath: file) : repoRoot.appendingPathComponent(file)
 }
 
 func font(_ face: Face, _ size: CGFloat) -> NSFont {
@@ -309,20 +317,26 @@ func i16(_ data: Data?, _ at: Int) -> Int? {
     return Int(Int16(bitPattern: UInt16(bytes[0]) << 8 | UInt16(bytes[1])))
 }
 
-/// `url`'s path relative to the repository root when it lies under it.
-func repoRelative(_ url: URL) -> String {
-    let root = repoRoot.resolvingSymlinksInPath().path + "/"
+/// `url`'s path as recorded: relative to the repository root when it lies
+/// under it, else in the `~/` form when it lies under `home` (no recorded
+/// path names the user), else as it is.
+func recordedPath(_ url: URL) -> String {
     let full = url.resolvingSymlinksInPath().path
-    return full.hasPrefix(root) ? String(full.dropFirst(root.count)) : full
+    for (dir, prefix) in [(repoRoot, ""), (home, "~/")] {
+        let root = dir.resolvingSymlinksInPath().path + "/"
+        if full.hasPrefix(root) { return prefix + full.dropFirst(root.count) }
+    }
+    return full
 }
 
 /// What a face's tables say about its decorations, in font units, and the
 /// file CoreText drew it from (repository-relative for a bundled face, so
-/// the reference does not change with the checkout's path).
+/// the reference does not change with the checkout's path; `~/` for one
+/// under the home directory).
 func faceFacts(_ face: Face) -> [String: Any] {
     let f = font(face, 13)
     let ct = ctFont(f)
-    let url = (CTFontCopyAttribute(ct, kCTFontURLAttribute) as? URL).map(repoRelative) ?? "unknown"
+    let url = (CTFontCopyAttribute(ct, kCTFontURLAttribute) as? URL).map(recordedPath) ?? "unknown"
     if face.gated && url != face.kuiFile {
         fail("gated face \(face.id) loaded from \(url), not \(face.kuiFile)")
     }
