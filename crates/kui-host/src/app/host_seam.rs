@@ -164,8 +164,9 @@ pub type RunWorker = Box<dyn Fn(HostJob) + Send + Sync>;
 /// nested loop and hold the main thread busy). The outer pass runs again
 /// while `again` is set.
 ///
-/// **No request hangs.** A job that panics answers `Lost` (its drop) and
-/// is logged; the pass goes on. At exit ([`Self::stop`]) every queue
+/// **No request hangs.** A job that panics, or whose window's owed calls
+/// panic before it runs, answers `Lost` (its drop) and is logged; the pass
+/// goes on. At exit ([`Self::stop`]) every queue
 /// closes: the jobs still queued answer `Lost`, a request made later
 /// answers `Closed`, and the worker stops.
 pub struct ProcessExecutor {
@@ -272,9 +273,16 @@ impl ProcessExecutor {
         }
     }
 
-    /// Serve `window` from now on (at its open).
+    /// Serve `window` from now on (at its open, before its UI thread
+    /// starts). A window whose jobs already wait (its UI thread handed off
+    /// first, and a pass skipped the window it did not know) is signalled
+    /// for: its latch is set, so no later hand-off would wake the executor.
     pub fn add(&self, window: Rc<dyn MainWindow>) {
+        let waiting = window.cell().jobs_queued();
         self.windows.borrow_mut().push(window);
+        if waiting {
+            self.seam.main.wake();
+        }
     }
 
     /// Stop serving window `id` (at its close, after its UI thread ended):
@@ -359,26 +367,48 @@ impl ProcessExecutor {
     /// Pop and run one queue's jobs, each after `before`, up to
     /// [`PASS_LIMIT`]. Returns whether the limit stopped it (jobs may be
     /// left, its latch set).
+    ///
+    /// The pop, `before` (the window's owed calls) and the job run inside
+    /// one `catch_unwind`: a panic in any of them must not unwind into the
+    /// run loop, which aborts. A panic after the pop answers the job
+    /// `Lost` (it drops as it unwinds), is logged, and the visit goes on; a
+    /// pop that panicked took no job, so the visit ends there rather than
+    /// spin on it (the queue's next push, or the next pass, comes back).
     fn visit(&self, mut pop: impl FnMut() -> Option<HostJob>, mut before: impl FnMut()) -> bool {
         for _ in 0..PASS_LIMIT {
-            let Some(job) = pop() else {
-                return false;
-            };
-            before();
-            self.run_one(job);
+            let mut ticket = None;
+            let step = catch_unwind(AssertUnwindSafe(|| {
+                let Some(job) = pop() else {
+                    return false;
+                };
+                ticket = Some(job.ticket);
+                before();
+                self.run_one(job);
+                true
+            }));
+            match step {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(_) => match ticket {
+                    Some(ticket) => tracing::error!(
+                        ?ticket,
+                        "a main host job, or the calls made before it, panicked; it answered Lost"
+                    ),
+                    None => {
+                        tracing::error!("a main host queue's pop panicked; the visit ends");
+                        return false;
+                    }
+                },
+            }
         }
         true
     }
 
-    /// Run one job, timed at debug level. A panic answers `Lost` (the job
-    /// drops as it unwinds) and is logged: it must not unwind into the
-    /// run loop, which aborts.
+    /// Run one job, timed at debug level.
     fn run_one(&self, job: HostJob) {
         let ticket = job.ticket;
         let timed = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
-        if catch_unwind(AssertUnwindSafe(|| (self.run)(job))).is_err() {
-            tracing::error!(?ticket, "a main host job panicked; it answered Lost");
-        }
+        (self.run)(job);
         if let Some(start) = timed {
             tracing::debug!(
                 ?ticket,
@@ -495,19 +525,40 @@ impl<T> Default for Slot<T> {
 
 /// The sink a [`HostFuture`] answers through: converts the reply on the
 /// answering thread, stores it, then wakes the future's waker past the
-/// lock.
+/// lock. A conversion that panics answers `Lost` as it unwinds, so the
+/// future never waits for ever.
 struct FutureSink<T>(Arc<Mutex<Slot<T>>>);
 
 impl<T: FromReply> ReplySink for FutureSink<T> {
     fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+        let mut guard = LostOnUnwind(Some(self.0));
         let answer = result.and_then(T::from_reply);
-        let waker = {
-            let mut slot = self.0.lock();
-            slot.answer = Some(answer);
-            slot.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
+        if let Some(slot) = guard.0.take() {
+            fill(&slot, answer);
+        }
+    }
+}
+
+/// Store `answer` in `slot`, then wake its waker past the lock.
+fn fill<T>(slot: &Mutex<Slot<T>>, answer: Result<T, HostError>) {
+    let waker = {
+        let mut slot = slot.lock();
+        slot.answer = Some(answer);
+        slot.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+/// A [`FutureSink`]'s slot while its conversion runs: answered `Lost` if
+/// it drops still holding it (the conversion unwound).
+struct LostOnUnwind<T>(Option<Arc<Mutex<Slot<T>>>>);
+
+impl<T> Drop for LostOnUnwind<T> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            fill(&slot, Err(HostError::Lost));
         }
     }
 }
@@ -645,8 +696,11 @@ mod fake {
     /// test to answer ([`Self::answer`]), fail ([`Self::fail`]), drop
     /// ([`Self::drop_job`], which answers `Lost`) or take
     /// ([`Self::take`]). A cancel takes the job it names out unanswered. A
-    /// request its own check refuses ([`HostRequest::check`]) is answered
-    /// that error at once, as the system host answers it.
+    /// cancel whose request had left the window owes no wake, as on the
+    /// system host (`JobQueue`), so as a route it reaches the fake with the
+    /// window's next request. A request its own check refuses
+    /// ([`HostRequest::check`]) is answered that error at once, as the
+    /// system host answers it.
     ///
     /// **Run in order** ([`Self::running`]): it runs each request as it
     /// arrives instead, as an executor runs a batch, keeps it
@@ -1241,18 +1295,87 @@ mod seam_tests {
         let cancel_c = cancel(&c);
         cell.hand_off(&mut vec![c]);
         executor.drain();
-        cell.hand_off(&mut vec![cancel_c]);
+        cell.hand_off(&mut vec![cancel_c, open("https://d.example")]);
         executor.drain();
-        assert_eq!(log_of(&log).len(), 2);
+        assert_eq!(log_of(&log).len(), 3);
         assert_eq!(log_of(&log)[0], "open https://c.example");
         assert!(
             log_of(&log)[1].starts_with("Cancel"),
             "it follows its request"
         );
+        assert_eq!(log_of(&log)[2], "open https://d.example");
     }
 
-    /// A worker job goes from the hand-off to the worker, waking no main
-    /// thread.
+    /// A cancel whose request has already run (or runs now) owes no wake:
+    /// no B1b service can end work handed to the OS. It is queued, inert,
+    /// without the latch, and leaves with the next pass a request wakes.
+    /// Start, let the job run, then start again: the second start's
+    /// cancel signals nothing (its request does). A lone cancel (a dropped
+    /// call, a dropped future) signals nothing at all.
+    #[test]
+    fn a_cancel_for_work_already_running_wakes_nothing() {
+        let log = Log::default();
+        let held = Rc::new(RefCell::new(Vec::new()));
+        let wakes = Arc::new(Wakes::default());
+        let executor = {
+            let (log, held) = (Rc::clone(&log), Rc::clone(&held));
+            ProcessExecutor::with_wake(
+                Arc::clone(&wakes) as Arc<dyn ImeWake>,
+                // The work is handed to the OS and not yet answered.
+                Box::new(move |job: HostJob| {
+                    log.borrow_mut().push(name(&job));
+                    held.borrow_mut().push(job);
+                }),
+                Box::new(drop),
+            )
+        };
+        let cell = window(&executor, &log);
+        let a = open("https://a.example");
+        let cancel_a = cancel(&a);
+        cell.hand_off(&mut vec![a]);
+        executor.drain();
+        assert_eq!(wakes.count(), 1);
+        let b = open("https://b.example");
+        let cancel_b = cancel(&b);
+        cell.hand_off(&mut vec![cancel_a]);
+        assert_eq!(wakes.count(), 1, "the cancel signalled nothing");
+        assert!(!cell.jobs_queued(), "nor set the latch");
+        executor.drain();
+        assert_eq!(log_of(&log).len(), 1, "a pass skips the inert cancel");
+        cell.hand_off(&mut vec![b]);
+        assert_eq!(wakes.count(), 2, "the request's wake");
+        executor.drain();
+        let ran = log_of(&log);
+        assert!(ran[1].starts_with("Cancel"), "{ran:?}");
+        assert_eq!(ran[2], "open https://b.example");
+        cell.hand_off(&mut vec![cancel_b]);
+        assert_eq!(wakes.count(), 2, "a lone cancel signals nothing");
+        assert!(!cell.jobs_queued());
+        let future = executor.handle().request(Activate);
+        assert_eq!(wakes.count(), 3);
+        executor.drain();
+        assert!(
+            matches!(
+                held.borrow().last().map(|job| &job.request),
+                Some(HostRequest::Activate(_))
+            ),
+            "the activate runs, unanswered"
+        );
+        assert!(!cell.jobs_queued(), "b's cancel still waits, inert");
+        drop(future);
+        assert_eq!(
+            wakes.count(),
+            3,
+            "a dropped future's cancel signals nothing"
+        );
+        assert!(!executor.seam().process.is_queued());
+    }
+
+    /// A worker job goes from the hand-off to the worker's queue, waking no
+    /// main thread. B1b has no worker service, so its only worker job is a
+    /// cancel, which owes no wake: it makes no thread and waits, inert,
+    /// until the stop closes the queue (this test's sink then answers
+    /// `Lost`).
     #[test]
     fn a_worker_job_wakes_no_main_thread() {
         let log = Log::default();
@@ -1274,13 +1397,21 @@ mod seam_tests {
         );
         cell.hand_off(&mut vec![job]);
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)),
-            Ok(Err(HostError::Unsupported)),
-            "the worker ran it"
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "nothing ran it"
         );
         assert_eq!(wakes.count(), 0);
         assert!(!cell.jobs_queued());
-        assert!(executor.stop(Duration::from_secs(1)));
+        assert!(
+            executor.stop(Duration::from_secs(1)),
+            "no thread to wait for"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(Err(HostError::Lost)),
+            "the stop's close answered it"
+        );
     }
 
     /// Where the host has no services, the [`NoServices`] route answers
@@ -1519,6 +1650,136 @@ mod seam_tests {
         assert_eq!(poll(&mut after, Waker::noop()), Poll::Ready(Ok(())));
         assert_eq!(log_of(&log), ["open https://a.example"]);
         assert!(!executor.draining.get());
+    }
+
+    /// A sink that records its answer.
+    struct Recorded(Arc<std::sync::Mutex<Vec<Result<HostReply, HostError>>>>);
+
+    impl ReplySink for Recorded {
+        fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+            self.0.lock().unwrap().push(result);
+        }
+    }
+
+    /// A window whose owed calls panic the first time they are made.
+    struct PanickyWindow {
+        cell: Arc<HostCallCell>,
+        armed: Cell<bool>,
+    }
+
+    impl MainWindow for PanickyWindow {
+        fn cell(&self) -> &HostCallCell {
+            &self.cell
+        }
+
+        fn make_calls(&self) {
+            assert!(!self.armed.replace(false), "a planted panic in the calls");
+        }
+    }
+
+    /// The calls made before a job panic (a service in
+    /// `make_owed_host_calls`): the panic stays inside the pass, the job
+    /// it was made for answers `Lost`, the pass goes on to the next, and
+    /// the executor is ready for the next pass.
+    #[test]
+    fn a_panicking_call_before_a_job_answers_lost_and_the_pass_goes_on() {
+        let log = Log::default();
+        let (executor, _) = executor(&log);
+        let cell = Arc::new(
+            HostCallCell::new(WindowId::next(), Arc::new(Quiet))
+                .with_route(Arc::clone(executor.seam()) as Arc<dyn JobRoute>),
+        );
+        executor.add(Rc::new(PanickyWindow {
+            cell: Arc::clone(&cell),
+            armed: Cell::new(true),
+        }));
+        let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let job = |url| {
+            HostJob::new(
+                OpenUrl::web(url).into(),
+                Some(Box::new(Recorded(Arc::clone(&answers)))),
+            )
+        };
+        cell.hand_off(&mut vec![
+            job("https://a.example"),
+            job("https://b.example"),
+        ]);
+        executor.drain();
+        assert_eq!(
+            *answers.lock().unwrap(),
+            [Err(HostError::Lost), Ok(HostReply::Done)]
+        );
+        assert_eq!(log_of(&log), ["open https://b.example"]);
+        assert!(!executor.draining.get());
+        cell.hand_off(&mut vec![job("https://c.example")]);
+        executor.drain();
+        assert_eq!(log_of(&log).len(), 2, "the next pass runs");
+    }
+
+    /// An answer type whose conversion panics.
+    struct Boom;
+
+    impl FromReply for Boom {
+        fn from_reply(_: HostReply) -> Result<Self, HostError> {
+            panic!("a planted conversion panic");
+        }
+    }
+
+    /// A future whose answer's conversion panics is answered `Lost` as the
+    /// conversion unwinds, and woken: it never waits for ever.
+    #[test]
+    fn a_panicking_conversion_answers_the_future_lost() {
+        let slot = Arc::new(Mutex::new(Slot::<Boom>::default()));
+        let woken = Arc::new(Woken::default());
+        let task = Waker::from(Arc::clone(&woken));
+        let mut future = HostFuture {
+            slot: Arc::clone(&slot),
+            ticket: Ticket::next(),
+            on: Executor::Main,
+            seam: None,
+        };
+        assert!(poll(&mut future, &task).is_pending());
+        let sink: Box<dyn ReplySink> = Box::new(FutureSink::<Boom>(slot));
+        let unwound = catch_unwind(AssertUnwindSafe(|| sink.reply(Ok(HostReply::Done))));
+        assert!(unwound.is_err(), "the conversion panicked");
+        assert_eq!(woken.0.load(Ordering::Relaxed), 1, "woken");
+        assert!(matches!(
+            poll(&mut future, &task),
+            Poll::Ready(Err(HostError::Lost))
+        ));
+    }
+
+    /// A window added after its UI thread handed off (a pass ran
+    /// meanwhile and skipped the window it did not know, leaving the
+    /// latch set, so no later hand-off wakes the executor): the add
+    /// signals, and the next pass runs its jobs.
+    #[test]
+    fn a_window_added_after_its_first_hand_off_is_served() {
+        let log = Log::default();
+        let (executor, wakes) = executor(&log);
+        let cell = Arc::new(
+            HostCallCell::new(WindowId::next(), Arc::new(Quiet))
+                .with_route(Arc::clone(executor.seam()) as Arc<dyn JobRoute>),
+        );
+        cell.hand_off(&mut vec![open("https://a.example")]);
+        assert_eq!(wakes.count(), 1);
+        executor.drain();
+        assert!(log_of(&log).is_empty(), "an unknown window is skipped");
+        cell.hand_off(&mut vec![open("https://b.example")]);
+        assert_eq!(wakes.count(), 1, "the latch is still set");
+        executor.add(Rc::new(TestWindow {
+            cell: Arc::clone(&cell),
+            log: Rc::clone(&log),
+        }));
+        assert_eq!(wakes.count(), 2, "the add signalled");
+        executor.drain();
+        assert_eq!(
+            log_of(&log),
+            ["open https://a.example", "open https://b.example"]
+        );
+        let other = window(&executor, &log);
+        assert_eq!(wakes.count(), 2, "a window with nothing waiting: no signal");
+        drop(other);
     }
 
     /// A window removed during a pass (a job's nested loop closed it):
