@@ -8,8 +8,8 @@
 //!
 //! Where `kui-core`'s `LatestMap` has one consumer (a window's drain under a
 //! mutex), [`LatestTable`] serves any number of independent readers (for
-//! example, an order task reading a live quote book written by a stream link
-//! task). Each key owns its own [`WordGroup`] seqlock reused directly from
+//! example, a checkout task reading a live price table written by a stream
+//! link task). Each key owns its own [`WordGroup`] seqlock reused directly from
 //! `kui-core`, padded to a 128-byte Apple Silicon cache line so writes to one
 //! key do not invalidate neighbouring keys' cache lines on reader cores.
 //!

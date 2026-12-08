@@ -79,12 +79,12 @@ fn painting(kind: u16) -> MountSpec {
 /// A settled harness whose root holds `nodes` children, the first
 /// `readers` of them `Reader`s of one counter, after their first frame;
 /// with the counter and its writer.
-fn ticker(readers: usize, nodes: usize) -> (Harness, Latest<u64>, LatestTx<u64>) {
-    ticker_with(readers, nodes, Config::default())
+fn counting(readers: usize, nodes: usize) -> (Harness, Latest<u64>, LatestTx<u64>) {
+    counting_with(readers, nodes, Config::default())
 }
 
-/// [`ticker`] on a window with `config`, sized for the nodes.
-fn ticker_with(
+/// [`counting`] on a window with `config`, sized for the nodes.
+fn counting_with(
     readers: usize,
     nodes: usize,
     config: Config,
@@ -131,7 +131,7 @@ fn ticks(mut tx: LatestTx<u64>) -> impl FnMut(&mut Harness) {
 
 #[test]
 fn idle_floor() {
-    let (mut harness, _count, _tx) = ticker(1, 1);
+    let (mut harness, _count, _tx) = counting(1, 1);
     harness.assert_idle(60);
 }
 
@@ -139,7 +139,7 @@ fn idle_floor() {
 #[test]
 #[should_panic(expected = "idle floor")]
 fn idle_floor_control() {
-    let (mut harness, count, tx) = ticker(0, 0);
+    let (mut harness, count, tx) = counting(0, 0);
     let mut reader = Reader::new(count);
     reader.feedback = Some(tx);
     mount(&mut harness, reader);
@@ -148,7 +148,7 @@ fn idle_floor_control() {
 
 #[test]
 fn clean_floor() {
-    let (mut harness, _count, _tx) = ticker(1, 1);
+    let (mut harness, _count, _tx) = counting(1, 1);
     harness.assert_clean(60, |harness| harness.pointer_move(5.0, 5.0));
     // A cell no node reads: a build and nothing new.
     let (_unread, unread_tx) = harness.latest(0_u64);
@@ -320,7 +320,7 @@ fn wide() -> (Harness, Latest<u64>, impl FnMut(&mut Harness)) {
         strict_phase_writes: false,
         ..Config::default()
     };
-    let (mut harness, count, tx) = ticker_with(4, 4, config);
+    let (mut harness, count, tx) = counting_with(4, 4, config);
     let (inbox, feed) = Inbox::new(harness.core().changes(), 8, Never);
     let root = harness.root();
     harness.edit(|lease| {
@@ -485,7 +485,7 @@ fn paint_floor_control() {
 /// A steady tick writes no edge: 31 readers re-run, their reads unchanged.
 #[test]
 fn edge_floor() {
-    let (mut harness, _count, tx) = ticker(31, 31);
+    let (mut harness, _count, tx) = counting(31, 31);
     harness.assert_no_edge_writes(120, ticks(tx));
 }
 
@@ -493,7 +493,7 @@ fn edge_floor() {
 #[test]
 #[should_panic(expected = "edge floor")]
 fn edge_floor_control() {
-    let (mut harness, count, tx) = ticker(31, 31);
+    let (mut harness, count, tx) = counting(31, 31);
     let (other, _other_tx) = harness.latest(0_u64);
     let mut reader = Reader::new(count);
     reader.alternate = Some((other, true));
@@ -505,7 +505,7 @@ fn edge_floor_control() {
 /// 31 Paint visits and one ingest a tick, at the bound of 32.
 #[test]
 fn visit_floor() {
-    let (mut harness, _count, tx) = ticker(31, 31);
+    let (mut harness, _count, tx) = counting(31, 31);
     harness.assert_visits(120, 32, ticks(tx));
 }
 
@@ -513,7 +513,7 @@ fn visit_floor() {
 #[test]
 #[should_panic(expected = "visit floor")]
 fn visit_floor_control() {
-    let (mut harness, _count, tx) = ticker(32, 32);
+    let (mut harness, _count, tx) = counting(32, 32);
     harness.assert_visits(120, 32, ticks(tx));
 }
 
@@ -522,7 +522,7 @@ fn visit_floor_control() {
 #[test]
 fn visits_do_not_grow_with_the_tree() {
     for nodes in [1_000, 10_000, 100_000] {
-        let (mut harness, _count, tx) = ticker(31, nodes);
+        let (mut harness, _count, tx) = counting(31, nodes);
         assert_eq!(harness.core().nodes().len(), nodes + 1);
         let mut tick = ticks(tx);
         harness.assert_visits(120, 32, &mut tick);
@@ -584,7 +584,7 @@ impl Body for MemoReader {
 /// A settled harness whose root holds `readers` Paint readers of one memo
 /// of `f` over a counter, after their first frame; with the readers and
 /// the counter's writer.
-fn memo_ticker(readers: usize, f: MemoFn) -> (Harness, Vec<NodeId>, LatestTx<u64>) {
+fn memo_counting(readers: usize, f: MemoFn) -> (Harness, Vec<NodeId>, LatestTx<u64>) {
     let config = Config {
         nodes: readers + 1,
         ..Config::default()
@@ -616,7 +616,7 @@ fn memo_ticker(readers: usize, f: MemoFn) -> (Harness, Vec<NodeId>, LatestTx<u64
 /// and the ingest a tick (the bound of 2).
 #[test]
 fn memo_visit_floor() {
-    let (mut harness, _readers, tx) = memo_ticker(31, at_end);
+    let (mut harness, _readers, tx) = memo_counting(31, at_end);
     let mut tick = ticks(tx);
     harness.assert_visits(120, 2, &mut tick);
     // The readers were check-dirty, and each pop skipped them.
@@ -628,7 +628,7 @@ fn memo_visit_floor() {
 #[test]
 #[should_panic(expected = "visit floor")]
 fn memo_visit_floor_control() {
-    let (mut harness, _readers, tx) = memo_ticker(31, count_parity);
+    let (mut harness, _readers, tx) = memo_counting(31, count_parity);
     harness.assert_visits(120, 2, ticks(tx));
 }
 
@@ -636,7 +636,7 @@ fn memo_visit_floor_control() {
 /// readers run each tick, and its reads and theirs are unchanged.
 #[test]
 fn memo_edge_floor() {
-    let (mut harness, _readers, tx) = memo_ticker(31, count_parity);
+    let (mut harness, _readers, tx) = memo_counting(31, count_parity);
     harness.assert_no_edge_writes(120, ticks(tx));
 }
 
@@ -644,7 +644,7 @@ fn memo_edge_floor() {
 #[test]
 #[should_panic(expected = "edge floor")]
 fn memo_edge_floor_control() {
-    let (mut harness, _readers, tx) = memo_ticker(31, alternating);
+    let (mut harness, _readers, tx) = memo_counting(31, alternating);
     harness.assert_no_edge_writes(120, ticks(tx));
 }
 
@@ -672,7 +672,7 @@ fn assert_memo_readers(harness: &mut Harness, readers: &[NodeId], tx: LatestTx<u
 
 #[test]
 fn memo_reader_floor() {
-    let (mut harness, readers, tx) = memo_ticker(2, count_parity);
+    let (mut harness, readers, tx) = memo_counting(2, count_parity);
     assert_memo_readers(&mut harness, &readers, tx);
 }
 
@@ -681,7 +681,7 @@ fn memo_reader_floor() {
 #[test]
 #[should_panic(expected = "memo reader floor")]
 fn memo_reader_floor_control() {
-    let (mut harness, readers, tx) = memo_ticker(2, count_parity);
+    let (mut harness, readers, tx) = memo_counting(2, count_parity);
     harness
         .core_mut()
         .phases_mut()

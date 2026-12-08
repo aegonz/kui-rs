@@ -69,8 +69,8 @@
 //!   hold. A push that was already past the closed check may still mark
 //!   the freed id: one spurious change, which a [`CellId`] allows.
 //!
-//! Keys that interleave (an order book's levels, an option chain's
-//! strikes) never meet at the tail, so a tail merge never catches them:
+//! Keys that interleave (a table's rows, a chart's series, written
+//! in turn) never meet at the tail, so a tail merge never catches them:
 //! those go through a [`crate::latest_map::LatestMap`].
 
 use std::task::{Context, Poll, Waker};

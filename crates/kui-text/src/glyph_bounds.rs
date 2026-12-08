@@ -218,7 +218,7 @@ mod tests {
     fn inky() -> Vec<String> {
         vec![
             "ÅÉÎõü gjpqy |}{ Ǻ".to_owned(),
-            "AAPL 123.45 Wg@&%".to_owned(),
+            "TEMP 123.45 Wg@&%".to_owned(),
             (0x21u8..0x7f).map(char::from).collect(),
         ]
     }
@@ -595,7 +595,7 @@ mod tests {
         let mut engine = TextEngine::new(&library);
         let style = TextStyle::default().font_size(13.0);
         let shaped = engine
-            .shape_style("AAPL 123.45 Wg@&% ÅÉÎõü", &style, None, 1.0)
+            .shape_style("TEMP 123.45 Wg@&% ÅÉÎõü", &style, None, 1.0)
             .clone();
         let fonts = Fonts::of(&engine);
         // The control: the counter sees this thread's allocations, and the

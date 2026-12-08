@@ -417,7 +417,7 @@ mod tests {
     /// px, every subpixel bin, synthesized italic (Tuffy has no italic
     /// face) and unhinted glyphs.
     fn cache_keys(engine: &mut TextEngine, wanted: usize) -> Vec<CacheKey> {
-        let text = "AAPL 123.45 Wg@&%";
+        let text = "TEMP 123.45 Wg@&%";
         let mut keys = Vec::new();
         for size in 9..32 {
             let base = TextStyle::default().font_size(size as f32);
@@ -572,7 +572,7 @@ mod tests {
                 ] {
                     let shaped = engine
                         .shape_style(
-                            "AAPL 123.45 Wg@&% one two",
+                            "TEMP 123.45 Wg@&% one two",
                             &style,
                             Some((90.0 * scale) as u32),
                             scale,

@@ -27,7 +27,7 @@ A configurable limit fixes the rotation case. Least-recently-used order would so
 
 ## Measured
 
-Each frame shapes one new line of letters and figures (`AAPL 180.00 +1.0%`) per style, after a sample was shaped in each. The table counts instructions retired by the shaping thread per frame: the fewest of seven rounds of 2,000 frames, release build, macOS on Apple Silicon.
+Each frame shapes one new line of capitals and figures (of the form `ABCD 180.00 +1.0%`) per style, after a sample was shaped in each. The table counts instructions retired by the shaping thread per frame: the fewest of seven rounds of 2,000 frames, release build, macOS on Apple Silicon.
 
 | scene | plans | limit 6 | limit 64 |
 |---|---|---|---|

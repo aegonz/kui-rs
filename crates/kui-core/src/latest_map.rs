@@ -1,7 +1,7 @@
 //! The latest map: keyed latest-wins values, for keys that interleave
 //! (ADR-054 D6).
 //!
-//! An order book's levels or an option chain's strikes update in turn, so
+//! A table's rows or a chart's series update in turn, so
 //! two updates of one key rarely meet at an inbox's tail and a tail merge
 //! never catches them. A [`LatestMap`] keeps one value per key instead:
 //!

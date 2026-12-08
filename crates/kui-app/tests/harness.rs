@@ -12,24 +12,24 @@ use kui_frame::SlotOutcome;
 use kui_host::app::window_loop::UiCore;
 use kui_host::event::{WindowEvent, WindowGeometry};
 
-/// A root that reads a price and a book in Paint and draws them: a bar as
-/// wide as the price, in the slot of the book's first entry. Its cells
+/// A root that reads a level and a list in Paint and draws them: a bar as
+/// wide as the level, in the slot of the list's first entry. Its cells
 /// are made through the harness, after it.
 #[derive(Default)]
-struct Quote {
-    price: Option<Latest<f64>>,
-    book: Option<Shared<Vec<u32>>>,
+struct Gauge {
+    level: Option<Latest<f64>>,
+    list: Option<Shared<Vec<u32>>>,
     shown: (f64, u32),
 }
 
-impl Body for Quote {
+impl Body for Gauge {
     fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
-        let (Some(price), Some(book)) = (&self.price, &self.book) else {
+        let (Some(level), Some(list)) = (&self.level, &self.list) else {
             return;
         };
-        let now = (rd.latest(price), rd.shared(book)[0]);
+        let now = (rd.latest(level), rd.shared(list)[0]);
         // Read twice in one frame: the same pinned value.
-        assert_eq!(rd.latest(price), now.0);
+        assert_eq!(rd.latest(level), now.0);
         self.shown = now;
         cx.fill_rect(
             [0.0, 0.0, now.0 as f32, 8.0],
@@ -40,31 +40,31 @@ impl Body for Quote {
 
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 
-/// A settled harness on a `Quote` reading `price` and `book`, with their
+/// A settled harness on a `Gauge` reading `level` and `list`, with their
 /// writers.
-fn quote(
-    price: f64,
-    book: Vec<u32>,
+fn gauge(
+    level: f64,
+    list: Vec<u32>,
 ) -> (
     Harness,
     kui_core::cells::LatestTx<f64>,
     kui_core::cells::SharedTx<Vec<u32>>,
 ) {
-    let mut harness = Harness::new(Env::PANEL, Quote::default());
-    let (price, price_tx) = harness.latest(price);
-    let (book, book_tx) = harness.shared(book);
+    let mut harness = Harness::new(Env::PANEL, Gauge::default());
+    let (level, level_tx) = harness.latest(level);
+    let (list, list_tx) = harness.shared(list);
     let root = harness.root();
-    harness.edit_body::<Quote, _>(root, PAINT_LANE, |quote| {
-        quote.price = Some(price);
-        quote.book = Some(book);
+    harness.edit_body::<Gauge, _>(root, PAINT_LANE, |gauge| {
+        gauge.level = Some(level);
+        gauge.list = Some(list);
     });
-    (harness, price_tx, book_tx)
+    (harness, level_tx, list_tx)
 }
 
 fn shown(harness: &Harness) -> (f64, u32) {
     harness
-        .body::<Quote>(harness.root())
-        .expect("the quote")
+        .body::<Gauge>(harness.root())
+        .expect("the gauge")
         .shown
 }
 
@@ -98,20 +98,20 @@ fn an_edit_is_one_frame_in_the_next_refresh() {
 
 #[test]
 fn a_cell_write_wakes_the_window_and_its_frame_reads_the_new_value() {
-    let (mut harness, mut price_tx, mut book_tx) = quote(100.0, vec![7_u32; 64]);
-    assert!(price_tx.store(101.5));
+    let (mut harness, mut level_tx, mut list_tx) = gauge(100.0, vec![7_u32; 64]);
+    assert!(level_tx.store(101.5));
     let step = harness.step();
     assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
     assert_eq!(step.visits.lane(PAINT), 1);
     assert_eq!(step.visits.ingests(), 1, "one changed cell");
     assert_eq!(shown(&harness), (101.5, 7));
-    book_tx.store(vec![9; 64]);
-    assert!(price_tx.store(102.0));
+    list_tx.store(vec![9; 64]);
+    assert!(level_tx.store(102.0));
     let step = harness.step();
     assert_eq!((step.builds, step.frames, step.visits.ingests()), (1, 1, 2));
     assert_eq!(shown(&harness), (102.0, 9));
-    // The same price again: no store, no frame.
-    assert!(!price_tx.store(102.0));
+    // The same level again: no store, no frame.
+    assert!(!level_tx.store(102.0));
     assert_eq!(harness.step().builds, 0);
 }
 
@@ -257,15 +257,15 @@ fn the_first_frame_is_full_and_shown() {
 
 /// One script: edits, cell writes and pointer moves over 120 refreshes.
 fn script() -> Vec<Step> {
-    let (mut harness, mut price_tx, mut book_tx) = quote(0.0, vec![0_u32; 16]);
+    let (mut harness, mut level_tx, mut list_tx) = gauge(0.0, vec![0_u32; 16]);
     (0..120_u32)
         .map(|refresh| {
             match refresh % 4 {
                 0 => {
-                    price_tx.store(f64::from(refresh) + 0.5);
+                    level_tx.store(f64::from(refresh) + 0.5);
                 }
                 1 => {
-                    book_tx.store(vec![refresh; 16]);
+                    list_tx.store(vec![refresh; 16]);
                 }
                 2 => harness.pointer_move(f32::from(refresh as u16), 10.0),
                 _ => {

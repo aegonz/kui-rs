@@ -53,7 +53,7 @@ const KEYS: usize = 8;
 
 /// One key's value, with what it was read as.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Quote {
+struct Sample {
     generation: Gen,
     sym: Sym,
     price: u32,
@@ -91,9 +91,9 @@ fn keys_of(generation: Gen) -> Keys {
     }
 }
 
-fn quote(generation: u32, key: usize, price: u32) -> Quote {
+fn sample(generation: u32, key: usize, price: u32) -> Sample {
     let generation = Gen(generation);
-    Quote {
+    Sample {
         generation,
         sym: keys_of(generation).map[key],
         price,
@@ -109,7 +109,7 @@ enum Ordered {
     Keys(Keys),
     Seed {
         key: u16,
-        quote: Quote,
+        sample: Sample,
     },
 }
 
@@ -130,7 +130,7 @@ enum Rules {
 #[derive(Clone, Copy, Debug, Default)]
 struct Row {
     generation: Gen,
-    quote: Option<Quote>,
+    sample: Option<Sample>,
 }
 
 /// A selection names a key under one key map, and its symbol.
@@ -191,20 +191,20 @@ impl Desk {
                     self.install(keys);
                 }
             }
-            Ordered::Seed { key, quote } => {
-                if !self.admit(quote.generation) {
+            Ordered::Seed { key, sample } => {
+                if !self.admit(sample.generation) {
                     return;
                 }
                 let row = &mut self.rows[usize::from(key)];
                 let admit = if self.rules == Rules::SeedAdmitsEqual {
-                    quote.generation >= row.generation
+                    sample.generation >= row.generation
                 } else {
-                    quote.generation > row.generation
+                    sample.generation > row.generation
                 };
                 if admit {
                     *row = Row {
-                        generation: quote.generation,
-                        quote: Some(quote),
+                        generation: sample.generation,
+                        sample: Some(sample),
                     };
                 }
             }
@@ -231,39 +231,39 @@ impl Desk {
     }
 
     /// R3: a keyed value.
-    fn keyed(&mut self, key: usize, quote: Quote) {
+    fn keyed(&mut self, key: usize, sample: Sample) {
         let row = &mut self.rows[key];
         let admit = match self.rules {
-            Rules::ApplyAtDeskGen => quote.generation == self.generation,
-            _ => quote.generation >= row.generation,
+            Rules::ApplyAtDeskGen => sample.generation == self.generation,
+            _ => sample.generation >= row.generation,
         };
         if admit {
             *row = Row {
-                generation: quote.generation,
-                quote: Some(quote),
+                generation: sample.generation,
+                sample: Some(sample),
             };
         }
     }
 
     /// R5: what row `key` shows. A row one generation behind under a map
-    /// declared unchanged shows in stale ink (its quote's generation is
+    /// declared unchanged shows in stale ink (its sample's generation is
     /// older than the desk's).
-    fn shown(&self, key: usize) -> Option<Quote> {
+    fn shown(&self, key: usize) -> Option<Sample> {
         let row = self.rows[key];
         let show = match self.rules {
             Rules::AcceptAll => true,
             Rules::NoKeysGen => row.generation == self.generation,
             _ => self.generation == self.keys.generation && self.keys.holds(row.generation),
         };
-        if show { row.quote } else { None }
+        if show { row.sample } else { None }
     }
 
     /// (iv): every value shown is under its own generation's key map, or
     /// one declared unchanged from it.
     fn shows_only_its_own_keys(&self) -> bool {
         (0..KEYS).all(|key| {
-            self.shown(key).is_none_or(|quote| {
-                self.keys.holds(quote.generation) && quote.sym == self.keys.map[key]
+            self.shown(key).is_none_or(|sample| {
+                self.keys.holds(sample.generation) && sample.sym == self.keys.map[key]
             })
         })
     }
@@ -273,7 +273,7 @@ impl Desk {
 /// then, on the ordered sink, `Live{2}`, generation 2's remapped key map
 /// and a seed of key 0; on the map, generation 2's values for keys 0-3,
 /// generation 1's leftovers for keys 4-7, and a later value for key 0.
-fn script(rules: Rules) -> (Desk, Vec<Ordered>, Vec<(usize, Quote)>) {
+fn script(rules: Rules) -> (Desk, Vec<Ordered>, Vec<(usize, Sample)>) {
     let mut desk = Desk::new(rules);
     desk.ordered(Ordered::State(State::new(
         Phase::Live,
@@ -283,7 +283,7 @@ fn script(rules: Rules) -> (Desk, Vec<Ordered>, Vec<(usize, Quote)>) {
     )));
     desk.ordered(Ordered::Keys(keys_of(Gen(1))));
     for key in 0..KEYS {
-        desk.keyed(key, quote(1, key, 10));
+        desk.keyed(key, sample(1, key, 10));
     }
     let ordered = vec![
         Ordered::State(State::new(
@@ -295,19 +295,19 @@ fn script(rules: Rules) -> (Desk, Vec<Ordered>, Vec<(usize, Quote)>) {
         Ordered::Keys(keys_of(Gen(2))),
         Ordered::Seed {
             key: 0,
-            quote: quote(2, 0, 500),
+            sample: sample(2, 0, 500),
         },
     ];
     let keyed = vec![
-        (0, quote(2, 0, 200)),
-        (4, quote(1, 4, 11)),
-        (1, quote(2, 1, 210)),
-        (5, quote(1, 5, 11)),
-        (2, quote(2, 2, 220)),
-        (6, quote(1, 6, 11)),
-        (3, quote(2, 3, 230)),
-        (7, quote(1, 7, 11)),
-        (0, quote(2, 0, 600)),
+        (0, sample(2, 0, 200)),
+        (4, sample(1, 4, 11)),
+        (1, sample(2, 1, 210)),
+        (5, sample(1, 5, 11)),
+        (2, sample(2, 2, 220)),
+        (6, sample(1, 6, 11)),
+        (3, sample(2, 3, 230)),
+        (7, sample(1, 7, 11)),
+        (0, sample(2, 0, 600)),
     ];
     (desk, ordered, keyed)
 }
@@ -368,7 +368,7 @@ fn failed_checks(rules: Rules) -> BTreeSet<&'static str> {
                 failed.insert("iv");
             }
             // (v) the seed never overwrites a newer map value.
-            if o >= 3 && map_before_seed && desk.rows[0].quote.is_some_and(|q| q.price == 500) {
+            if o >= 3 && map_before_seed && desk.rows[0].sample.is_some_and(|q| q.price == 500) {
                 failed.insert("v");
             }
         }
@@ -399,7 +399,7 @@ fn the_order_free_rule_holds_in_every_interleaving() {
 
 /// The chain's protocol: every state into the ordered inbox; each
 /// generation's first item installs that generation's key map there; an
-/// item `Data(k * 1000 + price)` is key k's quote, into the latest map.
+/// item `Data(k * 1000 + price)` is key k's sample, into the latest map.
 /// With `declare`, a generation opened for the same want as the one
 /// before declares its key map unchanged (G5's renewal); `lie` is the
 /// control that declares it and remaps anyway. An error `EXPIRED` is
@@ -421,7 +421,7 @@ struct Chain {
 enum Out {
     Sinks {
         ordered: Sender<Ordered>,
-        quotes: LatestMapTx<u16, Quote>,
+        samples: LatestMapTx<u16, Sample>,
     },
     Tape(Arc<Mutex<Vec<Put>>>),
 }
@@ -430,7 +430,7 @@ enum Out {
 #[derive(Clone, Copy, Debug)]
 enum Put {
     Ordered(Ordered),
-    Keyed(usize, Quote),
+    Keyed(usize, Sample),
 }
 
 /// A `token_expired`-style error: classified `Now`.
@@ -454,8 +454,8 @@ impl Chain {
                 ordered.try_send_with(|slot| *slot = ev).is_ok(),
                 "the test's inbox is large enough"
             ),
-            (Out::Sinks { quotes, .. }, Put::Keyed(key, quote)) => {
-                let _ = quotes.set(key as u16, quote);
+            (Out::Sinks { samples, .. }, Put::Keyed(key, sample)) => {
+                let _ = samples.set(key as u16, sample);
             }
             (Out::Tape(tape), put) => tape.lock().expect("the tape").push(put),
         }
@@ -495,12 +495,12 @@ impl Protocol<Wire> for Chain {
             self.put(Put::Ordered(Ordered::Keys(self.keys)));
         }
         let key = (v / 1000) as usize;
-        let quote = Quote {
+        let sample = Sample {
             generation: rx.generation,
             sym: self.keys.map[key],
             price: (v % 1000) as u32,
         };
-        self.put(Put::Keyed(key, quote));
+        self.put(Put::Keyed(key, sample));
         Delivery::Delivered
     }
 
@@ -545,7 +545,7 @@ fn generation_of(ev: Ordered) -> Gen {
         Ordered::None => Gen(0),
         Ordered::State(state) => state.generation(),
         Ordered::Keys(keys) => keys.generation,
-        Ordered::Seed { quote, .. } => quote.generation,
+        Ordered::Seed { sample, .. } => sample.generation,
     }
 }
 
@@ -554,9 +554,9 @@ fn apply_ordered(board: &mut Board, _marks: &mut Marks, ev: &mut Ordered) {
     board.desk.ordered(*ev);
 }
 
-fn apply_quote(board: &mut Board, _marks: &mut Marks, key: u16, quote: Quote) {
-    board.applies.push((Sink::Map, quote.generation));
-    board.desk.keyed(usize::from(key), quote);
+fn apply_sample(board: &mut Board, _marks: &mut Marks, key: u16, sample: Sample) {
+    board.applies.push((Sink::Map, sample.generation));
+    board.desk.keyed(usize::from(key), sample);
 }
 
 /// Test 10: a link into a window's ordered inbox and latest map, both
@@ -576,7 +576,7 @@ fn the_order_free_rule_holds_through_a_window() {
     let mut harness = Harness::with_config(Env::PANEL, config, ());
     let changes = harness.core().changes().clone();
     let (inbox, ordered_tx) = Inbox::new(&changes, 64, Never);
-    let (map, quotes) = LatestMap::new(&changes, KEYS, Quote::default());
+    let (map, samples) = LatestMap::new(&changes, KEYS, Sample::default());
     let (latest, latest_tx) = harness.latest(State::START);
     let board = harness.edit(|lease| {
         let st = lease.insert_state(|_| Board {
@@ -584,7 +584,7 @@ fn the_order_free_rule_holds_through_a_window() {
             applies: Vec::new(),
         });
         lease.own_inbox(inbox, st, apply_ordered);
-        lease.own_latest_map(map, st, apply_quote);
+        lease.own_latest_map(map, st, apply_sample);
         st
     });
     let rt = paused_runtime();
@@ -594,7 +594,7 @@ fn the_order_free_rule_holds_through_a_window() {
     let second = wire.open();
     let chain = Chain::new(Out::Sinks {
         ordered: Sender::new(ordered_tx),
-        quotes,
+        samples,
     });
     let _link = Link::open(&scope, wire.clone(), chain, 1, spec().publish(latest_tx))
         .expect("an open scope");
@@ -713,7 +713,7 @@ impl Watch {
                 let row = desk.rows[key];
                 published.is_live()
                     && row.generation == published.generation()
-                    && row.quote.is_some_and(|q| {
+                    && row.sample.is_some_and(|q| {
                         q.generation != desk.keys.generation || q.sym != desk.keys.map[key]
                     })
             });
@@ -974,14 +974,14 @@ fn blink(case: Blink) -> Blinked {
     let changes = harness.core().changes().clone();
     let (inbox, ordered_tx) = Inbox::new(&changes, 64, Never);
     let filler = ordered_tx.clone();
-    let (map, quotes) = LatestMap::new(&changes, KEYS, Quote::default());
+    let (map, samples) = LatestMap::new(&changes, KEYS, Sample::default());
     let board = harness.edit(|lease| {
         let st = lease.insert_state(|_| Board {
             desk: Desk::new(Rules::Sound),
             applies: Vec::new(),
         });
         lease.own_inbox(inbox, st, apply_ordered);
-        lease.own_latest_map(map, st, apply_quote);
+        lease.own_latest_map(map, st, apply_sample);
         st
     });
     let rt = paused_runtime();
@@ -991,7 +991,7 @@ fn blink(case: Blink) -> Blinked {
     let new = wire.open();
     let mut chain = Chain::new(Out::Sinks {
         ordered: Sender::new(ordered_tx),
-        quotes,
+        samples,
     });
     chain.declare = true;
     let spec = spec()
@@ -1167,7 +1167,7 @@ impl Taped {
 
 /// A tape's two sinks, leaving out the states that change only the
 /// desk's phase (no check reads it), so the interleavings stay few.
-fn sinks(tape: &[Put]) -> (Vec<Ordered>, Vec<(usize, Quote)>) {
+fn sinks(tape: &[Put]) -> (Vec<Ordered>, Vec<(usize, Sample)>) {
     let (mut ordered, mut keyed) = (Vec::new(), Vec::new());
     let mut generation = Gen(0);
     for &put in tape {
@@ -1178,7 +1178,7 @@ fn sinks(tape: &[Put]) -> (Vec<Ordered>, Vec<(usize, Quote)>) {
                 generation = generation.max(generation_of(ev));
                 ordered.push(ev);
             }
-            Put::Keyed(key, quote) => keyed.push((key, quote)),
+            Put::Keyed(key, sample) => keyed.push((key, sample)),
         }
     }
     (ordered, keyed)
@@ -1191,7 +1191,7 @@ fn in_writer_order(tape: &[Put]) -> bool {
         let (last, generation) = match put {
             Put::Ordered(Ordered::None) => return true,
             Put::Ordered(ev) => (&mut ordered, generation_of(ev)),
-            Put::Keyed(_, quote) => (&mut keyed, quote.generation),
+            Put::Keyed(_, sample) => (&mut keyed, sample.generation),
         };
         let kept = generation >= *last;
         *last = generation.max(*last);
@@ -1201,7 +1201,7 @@ fn in_writer_order(tape: &[Put]) -> bool {
 
 /// What each row shows once a whole tape is applied: its newest
 /// generation's last value, when the final key map holds that generation.
-fn final_rows(ordered: &[Ordered], keyed: &[(usize, Quote)]) -> [Option<Quote>; KEYS] {
+fn final_rows(ordered: &[Ordered], keyed: &[(usize, Sample)]) -> [Option<Sample>; KEYS] {
     let keys = ordered
         .iter()
         .rev()
@@ -1210,10 +1210,10 @@ fn final_rows(ordered: &[Ordered], keyed: &[(usize, Quote)]) -> [Option<Quote>; 
             _ => None,
         })
         .expect("a key map");
-    let mut rows = [None::<Quote>; KEYS];
-    for &(key, quote) in keyed {
-        if rows[key].is_none_or(|row| quote.generation >= row.generation) {
-            rows[key] = Some(quote);
+    let mut rows = [None::<Sample>; KEYS];
+    for &(key, sample) in keyed {
+        if rows[key].is_none_or(|row| sample.generation >= row.generation) {
+            rows[key] = Some(sample);
         }
     }
     rows.map(|row| row.filter(|q| keys.holds(q.generation)))
@@ -1265,18 +1265,18 @@ fn replay(tape: &[Put], rules: Rules, coalesce: bool) -> (u64, BTreeSet<&'static
             at = end;
             if coalesce {
                 let mut last = [None; KEYS];
-                for &(key, quote) in values {
-                    last[key] = Some(quote);
+                for &(key, sample) in values {
+                    last[key] = Some(sample);
                 }
-                for (key, quote) in last.into_iter().enumerate() {
-                    if let Some(quote) = quote {
-                        desk.keyed(key, quote);
+                for (key, sample) in last.into_iter().enumerate() {
+                    if let Some(sample) = sample {
+                        desk.keyed(key, sample);
                         check(&desk);
                     }
                 }
             } else {
-                for &(key, quote) in values {
-                    desk.keyed(key, quote);
+                for &(key, sample) in values {
+                    desk.keyed(key, sample);
                     check(&desk);
                 }
             }
@@ -1360,7 +1360,7 @@ fn the_fence_holds_across_a_remapping_switch() {
     let Put::Keyed(key, _) = planted[at] else {
         unreachable!()
     };
-    planted.insert(at + 1, Put::Keyed(key, quote(1, key, 99)));
+    planted.insert(at + 1, Put::Keyed(key, sample(1, key, 99)));
     assert!(!in_writer_order(&planted), "control: R1");
     let (_, failed) = replay(&planted, Rules::Sound, true);
     assert!(failed.contains("last"), "control: {failed:?}");

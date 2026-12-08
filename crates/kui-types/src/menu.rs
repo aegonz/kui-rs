@@ -298,7 +298,7 @@ impl Item {
         self
     }
 
-    /// With `text` shown after its title in parentheses, "Buy (B)": the
+    /// With `text` shown after its title in parentheses, "Bold (B)": the
     /// key a hotkey outside the menu answers, for display only. It is never
     /// the item's key equivalent, so it holds no chord and no rule compares
     /// it with another item's; a hotkey the app remaps later leaves it as
@@ -1206,15 +1206,15 @@ mod tests {
     /// is.
     #[test]
     fn a_hint_is_for_display_only() {
-        let buy = Item::new("Buy", CommandId(10)).hint("B");
-        assert_eq!(buy.hint_text(), Some("B"));
-        assert_eq!(buy.title(), "Buy", "the title stays its own");
-        assert_eq!(buy.shortcut(), None, "a hint is no shortcut");
-        assert_eq!(Item::new("Sell", CommandId(11)).hint_text(), None);
+        let bold = Item::new("Bold", CommandId(10)).hint("B");
+        assert_eq!(bold.hint_text(), Some("B"));
+        assert_eq!(bold.title(), "Bold", "the title stays its own");
+        assert_eq!(bold.shortcut(), None, "a hint is no shortcut");
+        assert_eq!(Item::new("Blur", CommandId(11)).hint_text(), None);
         let shown: &'static [Item] = const {
             &[
-                Item::new("Buy", CommandId(10)).hint("B"),
-                Item::new("Buy More", CommandId(11))
+                Item::new("Bold", CommandId(10)).hint("B"),
+                Item::new("Bold More", CommandId(11))
                     .hint("B")
                     .key('b', PRIMARY),
             ]
@@ -1230,7 +1230,7 @@ mod tests {
             MenuRule::SeparatorHolds,
         );
         for blank in ["", " \u{3000}"] {
-            let items: &'static [Item] = Box::leak(Box::new([buy.hint(blank)]));
+            let items: &'static [Item] = Box::leak(Box::new([bold.hint(blank)]));
             refused(&[Menu::app(items)], 0, Some(0), MenuRule::Untitled);
         }
     }
@@ -1638,24 +1638,24 @@ mod tests {
     fn no_two_items_share_a_shortcut_or_an_id() {
         let mine: &'static [Item] = const {
             &[
-                Item::new("Buy", CommandId(10)).key('b', PRIMARY),
-                Item::new("Sell", CommandId(11)).key('b', PRIMARY),
+                Item::new("Bold", CommandId(10)).key('b', PRIMARY),
+                Item::new("Blur", CommandId(11)).key('b', PRIMARY),
             ]
         };
         refused(
-            &[Menu::app(&[]), Menu::new("Trade", mine)],
+            &[Menu::app(&[]), Menu::new("Format", mine)],
             1,
             Some(1),
             MenuRule::SameChord,
         );
         let ids: &'static [Item] = const {
             &[
-                Item::new("Buy", CommandId(10)),
-                Item::new("Sell", CommandId(10)),
+                Item::new("Bold", CommandId(10)),
+                Item::new("Blur", CommandId(10)),
             ]
         };
         refused(
-            &[Menu::app(&[]), Menu::new("Trade", ids)],
+            &[Menu::app(&[]), Menu::new("Format", ids)],
             1,
             Some(1),
             MenuRule::SameId,
@@ -1664,7 +1664,7 @@ mod tests {
         refused(
             &[
                 Menu::app(const { &[Item::new("Settings…", SETTINGS)] }),
-                Menu::new("Trade", const { &[Item::new("Buy", SETTINGS)] }),
+                Menu::new("Format", const { &[Item::new("Bold", SETTINGS)] }),
             ],
             1,
             Some(0),
@@ -1673,10 +1673,10 @@ mod tests {
         // A chord across menus.
         refused(
             &[
-                Menu::app(const { &[Item::new("Buy", CommandId(10)).key('b', PRIMARY)] }),
+                Menu::app(const { &[Item::new("Bold", CommandId(10)).key('b', PRIMARY)] }),
                 Menu::new(
-                    "Trade",
-                    const { &[Item::new("Sell", CommandId(11)).key('b', PRIMARY)] },
+                    "Format",
+                    const { &[Item::new("Blur", CommandId(11)).key('b', PRIMARY)] },
                 ),
             ],
             1,
@@ -1708,13 +1708,13 @@ mod tests {
         // The controls: Shift, Option and Control each make another chord.
         let held: &'static [Item] = const {
             &[
-                Item::new("Buy", CommandId(10)).key('b', PRIMARY),
-                Item::new("Sell", CommandId(11)).key('b', PRIMARY.with(Modifiers::SHIFT)),
-                Item::new("Bid", CommandId(12)).key('b', PRIMARY.with(Modifiers::ALT)),
-                Item::new("Ask", CommandId(13)).key('b', PRIMARY.with(Modifiers::META)),
+                Item::new("Bold", CommandId(10)).key('b', PRIMARY),
+                Item::new("Blur", CommandId(11)).key('b', PRIMARY.with(Modifiers::SHIFT)),
+                Item::new("Border", CommandId(12)).key('b', PRIMARY.with(Modifiers::ALT)),
+                Item::new("Bullets", CommandId(13)).key('b', PRIMARY.with(Modifiers::META)),
             ]
         };
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("Trade", held)]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::new("Format", held)]).is_ok());
     }
 
     /// Every built-in item's chord, by its menu.
@@ -1792,12 +1792,12 @@ mod tests {
         // Within an item, the id is checked before the shortcut.
         let both: &'static [Item] = const {
             &[
-                Item::new("Buy", CommandId(10)),
-                Item::new("Sell", CommandId(10)).key('s', Modifiers::NONE),
+                Item::new("Bold", CommandId(10)),
+                Item::new("Blur", CommandId(10)).key('s', Modifiers::NONE),
             ]
         };
         refused(
-            &[Menu::app(&[]), Menu::new("Trade", both)],
+            &[Menu::app(&[]), Menu::new("Format", both)],
             1,
             Some(1),
             MenuRule::SameId,
@@ -1813,7 +1813,7 @@ mod tests {
         };
         #[cfg(target_os = "macos")]
         refused(
-            &[Menu::app(&[]), Menu::new("Trade", reserved)],
+            &[Menu::app(&[]), Menu::new("Format", reserved)],
             1,
             Some(0),
             MenuRule::Reserved,

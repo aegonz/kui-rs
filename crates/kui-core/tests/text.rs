@@ -118,7 +118,7 @@ fn a_window_built_on_one_thread_shapes_on_the_thread_of_its_frames() {
     let shaped = phases
         .text_mut()
         .unwrap()
-        .shape("AAPL 187.42", ids[0], None, 2.0)
+        .shape("TEMP 187.42", ids[0], None, 2.0)
         .expect("a declared style");
     assert!(!shaped.displayed_runs().is_empty());
     // A scale change's prewarm on the frames' thread.
@@ -141,7 +141,7 @@ fn an_unreleased_window_engine_stays_with_the_thread_that_built_it() {
     .join()
     .expect("the window builds");
     let used = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = phases.text_mut().unwrap().shape("AAPL", ids[0], None, 2.0);
+        let _ = phases.text_mut().unwrap().shape("TEMP", ids[0], None, 2.0);
     }));
     assert!(used.is_err(), "the building thread still owns it");
 }

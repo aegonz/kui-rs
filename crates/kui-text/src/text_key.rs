@@ -440,17 +440,17 @@ mod tests {
     #[test]
     fn a_key_hashes_as_one_word_made_once() {
         let style = TextStyle::default();
-        let bounded = key("AAPL 187.42", &style, Some(120));
+        let bounded = key("TEMP 187.42", &style, Some(120));
         assert_eq!(bounded.width(), WidthKey::Px(120));
-        assert_eq!(word(bounded), word(key("AAPL 187.42", &style, Some(120))));
+        assert_eq!(word(bounded), word(key("TEMP 187.42", &style, Some(120))));
         // Another lane is another word, and the same word as a key made in
         // that lane: equal keys hash alike.
         let unbounded = bounded.with_width(WidthKey::Unbounded);
-        assert_eq!(unbounded, key("AAPL 187.42", &style, None));
-        assert_eq!(word(unbounded), word(key("AAPL 187.42", &style, None)));
+        assert_eq!(unbounded, key("TEMP 187.42", &style, None));
+        assert_eq!(word(unbounded), word(key("TEMP 187.42", &style, None)));
         assert_ne!(word(unbounded), word(bounded));
         assert_ne!(
-            word(key("AAPL 187.42", &style.bold(), None)),
+            word(key("TEMP 187.42", &style.bold(), None)),
             word(unbounded)
         );
         // Spread well enough for a table that takes the word as the hash:
@@ -475,13 +475,13 @@ mod tests {
     #[test]
     fn scale_reaches_the_size_fields_and_not_the_width() {
         let style = TextStyle::default().letter_spacing(0.5);
-        let at = |scale: f32, width: Option<u32>| TextKey::scaled_px("AAPL", &style, width, scale);
+        let at = |scale: f32, width: Option<u32>| TextKey::scaled_px("TEMP", &style, width, scale);
         assert_ne!(at(2.0, None), at(1.0, None));
         let double = TextStyle {
             font_size: style.font_size * 2.0,
             ..style.letter_spacing(1.0)
         };
-        assert_eq!(at(2.0, None), key("AAPL", &double, None));
+        assert_eq!(at(2.0, None), key("TEMP", &double, None));
         assert_eq!(at(2.0, Some(120)).width(), WidthKey::Px(120));
     }
 
@@ -580,13 +580,13 @@ mod tests {
         assert_eq!(p1.scale_bits(), 1.0_f32.to_bits());
         assert_eq!(p2.scale_bits(), 2.0_f32.to_bits());
 
-        let k1 = TextKey::scaled_px("AAPL 187.42", &base, Some(120), 1.0);
-        let k2 = TextKey::scaled_px("AAPL 187.42", &base, Some(120), 2.0);
-        assert!(k1.matches_prefix(&p1, "AAPL 187.42".len() as u32));
-        assert!(!k1.matches_prefix(&p2, "AAPL 187.42".len() as u32));
-        assert!(!k1.matches_prefix(&p1, "AAPL".len() as u32));
-        assert!(k2.matches_prefix(&p2, "AAPL 187.42".len() as u32));
-        assert!(!k2.matches_prefix(&p1, "AAPL 187.42".len() as u32));
+        let k1 = TextKey::scaled_px("TEMP 187.42", &base, Some(120), 1.0);
+        let k2 = TextKey::scaled_px("TEMP 187.42", &base, Some(120), 2.0);
+        assert!(k1.matches_prefix(&p1, "TEMP 187.42".len() as u32));
+        assert!(!k1.matches_prefix(&p2, "TEMP 187.42".len() as u32));
+        assert!(!k1.matches_prefix(&p1, "TEMP".len() as u32));
+        assert!(k2.matches_prefix(&p2, "TEMP 187.42".len() as u32));
+        assert!(!k2.matches_prefix(&p1, "TEMP 187.42".len() as u32));
     }
 
     #[test]

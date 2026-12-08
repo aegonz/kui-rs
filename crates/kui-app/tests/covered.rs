@@ -2,10 +2,10 @@
 //! occluded-feed bar replayed on a scripted clock, through kui-host's window
 //! loop and a kui-core window.
 //!
-//! The feed is P2's (`proto-p2`, `a2::feed_script`): trades at 20 a second
+//! The feed is P2's (`proto-p2`, `a2::feed_script`): samples at 20 a second
 //! across two charts, bursts of 400 a second for 1 s every 10 s and a spike
 //! of 2,000 a second for 100 ms at 35 s, into one inbox of 128 whose merge
-//! folds a trade into the waiting trade of its bar; and a snapshot of each
+//! folds a sample into the waiting sample of its bar; and a snapshot of each
 //! chart at 4 Hz into a latest map. The UI thread never stalls here (P2
 //! stalled it for 200 ms around the spike): the clock is the test's, and the
 //! loop runs whenever its thread would wake.
@@ -43,41 +43,41 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 
-/// One trade, or the trades of one bar merged at the inbox's tail.
+/// One sample, or the samples of one bar merged at the inbox's tail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Trade {
+struct Sample {
     chart: u8,
-    /// The bar: the trade's second.
+    /// The bar: the sample's second.
     bar: u32,
-    /// The last trade's price, in cents.
-    close: u32,
+    /// The last sample's level, in hundredths.
+    level: u32,
     volume: u64,
-    trades: u64,
+    samples: u64,
 }
 
-/// The merge: a trade folds into the waiting trade of its chart's bar
-/// (latest price wins, volumes and counts add); any other is refused.
-fn merge_trade(tail: &mut Trade, new: &mut Trade) -> bool {
+/// The merge: a sample folds into the waiting sample of its chart's bar
+/// (latest level wins, volumes and counts add); any other is refused.
+fn merge_sample(tail: &mut Sample, new: &mut Sample) -> bool {
     if tail.chart != new.chart || tail.bar != new.bar {
         return false;
     }
-    tail.close = new.close;
+    tail.level = new.level;
     tail.volume += new.volume;
-    tail.trades += new.trades;
+    tail.samples += new.samples;
     true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Bar {
-    close: u32,
+    level: u32,
     volume: u64,
-    trades: u64,
+    samples: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Snapshot {
     seq: u32,
-    price: u32,
+    level: u32,
 }
 
 /// Both charts: their bars and their latest snapshots.
@@ -96,29 +96,29 @@ impl Charts {
         for bars in &self.bars {
             mix(bars.len() as u64);
             for bar in bars {
-                mix(u64::from(bar.close));
+                mix(u64::from(bar.level));
                 mix(bar.volume);
-                mix(bar.trades);
+                mix(bar.samples);
             }
         }
         for snapshot in &self.snapshots {
             mix(u64::from(snapshot.seq));
-            mix(u64::from(snapshot.price));
+            mix(u64::from(snapshot.level));
         }
         let [r, g, b, ..] = hash.to_le_bytes();
         Color::rgb(r, g, b)
     }
 
-    fn trade(&mut self, trade: &Trade) {
-        let bars = &mut self.bars[usize::from(trade.chart)];
-        let at = trade.bar as usize;
+    fn sample(&mut self, sample: &Sample) {
+        let bars = &mut self.bars[usize::from(sample.chart)];
+        let at = sample.bar as usize;
         if bars.len() <= at {
             bars.resize(at + 1, Bar::default());
         }
         let bar = &mut bars[at];
-        bar.close = trade.close;
-        bar.volume += trade.volume;
-        bar.trades += trade.trades;
+        bar.level = sample.level;
+        bar.volume += sample.volume;
+        bar.samples += sample.samples;
     }
 }
 
@@ -146,7 +146,7 @@ impl Body for View {
 /// What the feed sends, at its offset from the cover.
 #[derive(Clone, Copy, Debug)]
 enum Event {
-    Trade(Trade),
+    Sample(Sample),
     Snapshot(u8, Snapshot),
 }
 
@@ -173,7 +173,7 @@ impl Rng {
     }
 }
 
-/// P2's feed over `length`: Poisson trades whose rate is piecewise constant
+/// P2's feed over `length`: Poisson samples whose rate is piecewise constant
 /// (each piece restarts the draw at its boundary), and both charts'
 /// snapshots at 4 Hz, the second chart's half a period after the first's.
 fn feed_script(length: Duration, seed: u64) -> Vec<(Duration, Event)> {
@@ -194,7 +194,7 @@ fn feed_script(length: Duration, seed: u64) -> Vec<(Duration, Event)> {
         (rate, to)
     };
     let mut rng = Rng(seed | 1);
-    let mut price = [10_000_u32, 25_000];
+    let mut level = [10_000_u32, 25_000];
     let mut out = Vec::new();
     let mut t = Duration::ZERO;
     while t < length {
@@ -209,18 +209,18 @@ fn feed_script(length: Duration, seed: u64) -> Vec<(Duration, Event)> {
             break;
         }
         let chart = (rng.next() % 2) as u8;
-        let cents = &mut price[usize::from(chart)];
-        *cents = (*cents + (rng.next() % 21) as u32)
+        let units = &mut level[usize::from(chart)];
+        *units = (*units + (rng.next() % 21) as u32)
             .saturating_sub(10)
             .max(1);
         out.push((
             t,
-            Event::Trade(Trade {
+            Event::Sample(Sample {
                 chart,
                 bar: t.as_secs() as u32,
-                close: *cents,
+                level: *units,
                 volume: 1 + rng.next() % 100,
-                trades: 1,
+                samples: 1,
             }),
         ));
     }
@@ -236,7 +236,7 @@ fn feed_script(length: Duration, seed: u64) -> Vec<(Duration, Event)> {
                     chart,
                     Snapshot {
                         seq,
-                        price: price[usize::from(chart)],
+                        level: level[usize::from(chart)],
                     },
                 ),
             ));
@@ -260,28 +260,28 @@ fn painting(kind: u16) -> MountSpec {
     }
 }
 
-/// A window whose state owns the trade inbox and the snapshot map, and a
+/// A window whose state owns the sample inbox and the snapshot map, and a
 /// view of it, settled; its feed's producer ends.
 struct Window {
     harness: Harness,
     st: StateId<Feed>,
     view: NodeId,
-    trades: InboxTx<Trade, Tail<Trade>>,
+    samples: InboxTx<Sample, Tail<Sample>>,
     snapshots: LatestMapTx<u8, Snapshot>,
 }
 
 impl Window {
     fn new() -> Self {
         let mut harness = Harness::new(Env::PANEL, ());
-        let (inbox, trades) = Inbox::new(harness.core().changes(), CAPACITY, Tail(merge_trade));
+        let (inbox, samples) = Inbox::new(harness.core().changes(), CAPACITY, Tail(merge_sample));
         let (map, snapshots) = LatestMap::new(harness.core().changes(), 2, Snapshot::default());
         let root = harness.root();
         let (st, view) = harness.edit(|lease| {
             let st = lease.insert_state(|cx| Feed {
                 charts: cx.local(Charts::default()),
             });
-            lease.own_inbox(inbox, st, |feed: &mut Feed, marks, trade: &mut Trade| {
-                feed.charts.edit(marks, |charts| charts.trade(trade));
+            lease.own_inbox(inbox, st, |feed: &mut Feed, marks, sample: &mut Sample| {
+                feed.charts.edit(marks, |charts| charts.sample(sample));
             });
             lease.own_latest_map(map, st, |feed: &mut Feed, marks, chart: u8, snapshot| {
                 feed.charts.edit(marks, |charts| {
@@ -304,7 +304,7 @@ impl Window {
             harness,
             st,
             view,
-            trades,
+            samples,
             snapshots,
         }
     }
@@ -401,8 +401,8 @@ fn a_covered_window_ingests_its_feed_and_shows_it_in_one_frame_on_exposure() {
     let mut pushed = 0_u64;
     for &(offset, event) in &script {
         drive(&mut window.harness, covered + offset, &mut steps);
-        while let Some(&trade) = backlog.front() {
-            match window.trades.try_push(trade) {
+        while let Some(&sample) = backlog.front() {
+            match window.samples.try_push(sample) {
                 Ok(()) => drop(backlog.pop_front()),
                 Err(TryPushError::Full(_)) => {
                     refused += 1;
@@ -412,18 +412,18 @@ fn a_covered_window_ingests_its_feed_and_shows_it_in_one_frame_on_exposure() {
             }
         }
         match event {
-            Event::Trade(trade) => {
-                truth.trade(&trade);
+            Event::Sample(sample) => {
+                truth.sample(&sample);
                 pushed += 1;
                 if !backlog.is_empty() {
-                    backlog.push_back(trade);
+                    backlog.push_back(sample);
                     continue;
                 }
-                match window.trades.try_push(trade) {
+                match window.samples.try_push(sample) {
                     Ok(()) => {}
-                    Err(TryPushError::Full(trade)) => {
+                    Err(TryPushError::Full(sample)) => {
                         refused += 1;
-                        backlog.push_back(trade);
+                        backlog.push_back(sample);
                     }
                     Err(TryPushError::Closed(_)) => panic!("the inbox closed"),
                 }
@@ -442,11 +442,11 @@ fn a_covered_window_ingests_its_feed_and_shows_it_in_one_frame_on_exposure() {
     let tail = drive(&mut window.harness, quiet, &mut steps);
     assert!(tail <= 1, "{tail} wakes after the feed stopped");
     assert_eq!(window.harness.armed(), None, "the timer ran on");
-    while let Some(trade) = backlog.pop_front() {
-        window.trades.try_push(trade).expect("drained by now");
+    while let Some(sample) = backlog.pop_front() {
+        window.samples.try_push(sample).expect("drained by now");
     }
     println!(
-        "{pushed} trades and {} snapshots in 60 s covered: ingest steps {} at half capacity, \
+        "{pushed} samples and {} snapshots in 60 s covered: ingest steps {} at half capacity, \
          {} on the timer, {} at once on feed data, {} wakes that armed the timer; {refused} \
          refused pushes; {} events and keys ingested",
         script.len() as u64 - pushed,
@@ -672,23 +672,23 @@ fn a_covered_window_wakes_for_each_feeds_first_write() {
     window.cover();
     let covered = window.harness.now();
     let ingests = window.harness.core().ingests();
-    let trade = Trade {
+    let sample = Sample {
         chart: 1,
         bar: 3,
-        close: 10_050,
+        level: 10_050,
         volume: 7,
-        trades: 1,
+        samples: 1,
     };
     window.harness.run_until(covered + S);
-    window.trades.try_push(trade).expect("room");
+    window.samples.try_push(sample).expect("room");
     assert_eq!(window.harness.run_until(covered + S), 1, "the inbox's");
     assert_eq!(window.harness.core().ingests(), ingests + 1);
     let mut truth = Charts::default();
-    truth.trade(&trade);
+    truth.sample(&sample);
     assert_eq!(window.charts(), truth, "ingested while covered");
     let snapshot = Snapshot {
         seq: 1,
-        price: 10_100,
+        level: 10_100,
     };
     window.harness.run_until(covered + 2 * S);
     window.snapshots.set(0, snapshot).expect("open");
@@ -706,19 +706,19 @@ fn a_covered_window_wakes_for_each_feeds_first_write() {
     // and arms its timer. Exposed before the timer, the window shows it;
     // covered again, it ingests once and the next feed data wakes it as
     // before.
-    let late = Trade { bar: 4, ..trade };
-    window.trades.try_push(late).expect("room");
+    let late = Sample { bar: 4, ..sample };
+    window.samples.try_push(late).expect("room");
     assert_eq!(window.harness.run_until(covered + 12 * S), 1, "at once");
-    let early = Trade { bar: 5, ..trade };
+    let early = Sample { bar: 5, ..sample };
     window
         .harness
         .run_until(covered + 12 * S + COVERED_INGEST_PERIOD / 2);
-    window.trades.try_push(early).expect("room");
+    window.samples.try_push(early).expect("room");
     let at = window.harness.now();
     assert_eq!(window.harness.run_until(at), 1, "the timer armed");
     assert!(window.harness.armed().is_some());
-    truth.trade(&late);
-    truth.trade(&early);
+    truth.sample(&late);
+    truth.sample(&early);
     window
         .harness
         .send(WindowEvent::Occluded { occluded: false });
@@ -729,11 +729,11 @@ fn a_covered_window_wakes_for_each_feeds_first_write() {
     assert_eq!(window.harness.core().ingests(), ingests + 1, "the cover's");
     let again = window.harness.now() + S;
     window.harness.run_until(again);
-    let next = Trade { bar: 6, ..trade };
-    window.trades.try_push(next).expect("room");
+    let next = Sample { bar: 6, ..sample };
+    window.samples.try_push(next).expect("room");
     assert_eq!(window.harness.run_until(again), 1, "the next feed data");
     assert_eq!(window.harness.core().ingests(), ingests + 2);
-    truth.trade(&next);
+    truth.sample(&next);
     assert_eq!(window.charts(), truth, "ingested while covered");
 }
 
@@ -786,14 +786,14 @@ fn visible_feeds(cycled: bool) {
         assert_eq!(window.harness.steps(16).frames, 1, "the exposure frame");
     }
     for bar in 0..CAPACITY as u32 / 2 {
-        let trade = Trade {
+        let sample = Sample {
             chart: 0,
             bar,
-            close: 10_000,
+            level: 10_000,
             volume: 1,
-            trades: 1,
+            samples: 1,
         };
-        window.trades.try_push(trade).expect("room");
+        window.samples.try_push(sample).expect("room");
     }
     window.snapshots.set(1, Snapshot::default()).expect("open");
     let presents = window.harness.presents();
@@ -844,8 +844,8 @@ fn a_window_made_covered_wakes_for_its_feeds_only() {
         let (_cell, mut timer) = Latest::new(window.changes(), 0_u64);
         assert!(timer.store(1));
         let written = wake.take();
-        let (_inbox, trades) = Inbox::new(window.changes(), CAPACITY, Tail(merge_trade));
-        trades.try_push(Trade::default()).expect("room");
+        let (_inbox, samples) = Inbox::new(window.changes(), CAPACITY, Tail(merge_sample));
+        samples.try_push(Sample::default()).expect("room");
         let pushed = wake.take();
         if occluded {
             assert!(
@@ -881,14 +881,14 @@ fn the_window_counts_follow_its_builds_frames_and_ingests() {
     check(&window, "settled");
     window.cover();
     for bar in 0..3 {
-        let trade = Trade {
+        let sample = Sample {
             chart: 0,
             bar,
-            close: 1,
+            level: 1,
             volume: 1,
-            trades: 1,
+            samples: 1,
         };
-        window.trades.try_push(trade).expect("room");
+        window.samples.try_push(sample).expect("room");
         let at = window.harness.now() + 2 * COVERED_INGEST_PERIOD;
         window.harness.run_until(at);
     }

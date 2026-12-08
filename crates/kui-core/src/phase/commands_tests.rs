@@ -7,7 +7,7 @@ use super::*;
 use crate::inbox::{Inbox, Never};
 
 /// Gated: bit 0 of the enabled word.
-const BUY: CommandId = CommandId(1);
+const BOLD: CommandId = CommandId(1);
 /// Checkable: bit 0 of the checked word.
 const GRID: CommandId = CommandId(2);
 /// Gated and checkable: bit 1 of each word.
@@ -16,11 +16,11 @@ const LIVE: CommandId = CommandId(3);
 const ABOUT: CommandId = CommandId(4);
 
 const BAR: CheckedBar = assert_bar(&[
-    Menu::app(&[Item::new("About Trades", ABOUT)]),
+    Menu::app(&[Item::new("About Notes", ABOUT)]),
     Menu::new(
-        "Trade",
+        "Format",
         &[
-            Item::new("Buy", BUY).gated(),
+            Item::new("Bold", BOLD).gated(),
             Item::new("Show Grid", GRID).checkable(),
             Item::new("Live", LIVE).gated().checkable(),
         ],
@@ -40,16 +40,16 @@ fn config() -> Config {
     }
 }
 
-/// A root whose `Props` writes Buy's and Grid's bits from its fields, as a
+/// A root whose `Props` writes Bold's and Grid's bits from its fields, as a
 /// menu bridge does.
 struct Bridge {
-    buy: bool,
+    bold: bool,
     grid: bool,
 }
 
 impl Body for Bridge {
     fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        cx.set_command_enabled(BUY, self.buy);
+        cx.set_command_enabled(BOLD, self.bold);
         cx.set_command_checked(GRID, self.grid);
     }
 }
@@ -67,7 +67,7 @@ fn a_change_is_taken_once() {
     assert_eq!(phases.take_command_words(), Some(FIRST), "the first take");
     assert_eq!(phases.take_command_words(), None, "nothing written");
     let mut lease = phases.lease();
-    lease.set_command_enabled(BUY, true);
+    lease.set_command_enabled(BOLD, true);
     lease.set_command_checked(GRID, false);
     assert_eq!(phases.take_command_words(), None, "no bit changed");
     let mut lease = phases.lease();
@@ -89,7 +89,7 @@ fn a_change_is_taken_once() {
         Some((u64::MAX, 0b1)),
         "a check alone"
     );
-    phases.lease().set_command_enabled(BUY, false);
+    phases.lease().set_command_enabled(BOLD, false);
     assert_eq!(
         phases.take_command_words(),
         Some((!0b1, 0b1)),
@@ -123,7 +123,7 @@ fn props_and_an_ingest_write_the_words() {
         config(),
         || {},
         Bridge {
-            buy: false,
+            bold: false,
             grid: true,
         },
     );
@@ -136,7 +136,7 @@ fn props_and_an_ingest_write_the_words() {
     );
     let mut lease = phases.lease();
     let root = lease.root();
-    lease.body_mut::<Bridge>(root).expect("the bridge").buy = true;
+    lease.body_mut::<Bridge>(root).expect("the bridge").bold = true;
     lease.dirty(root, LaneBits::from_bits(1 << PROPS));
     frame(&mut phases);
     assert_eq!(phases.take_command_words(), Some((u64::MAX, 0b1)));

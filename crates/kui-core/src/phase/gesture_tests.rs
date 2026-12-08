@@ -1366,7 +1366,7 @@ fn a_wheel_across_passes_a_list_that_scrolls_down() {
 
 /// The first moving wheel is cut to its dominant axis, the vertical on a
 /// tie; the node that takes it so keeps the sequence and hears the rest
-/// whole. Over a strip that scrolls only across (an expiry bar), a mostly
+/// whole. Over a strip that scrolls only across (a tab bar), a mostly
 /// vertical gesture goes to the page, and a mostly horizontal one stays on
 /// the strip.
 #[test]

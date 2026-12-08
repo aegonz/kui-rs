@@ -1462,7 +1462,7 @@ mod tests {
     fn a_fitting_ellipsis_label_keeps_its_probe() {
         use crate::TextCounters;
         let mut fonts = tuffy().font_system();
-        let text = "AAPL 187.42 +1.3%";
+        let text = "TEMP 187.42 +1.3%";
         let wrapping = TextStyle::default()
             .max_lines(2)
             .overflow(TextOverflow::Ellipsis);
@@ -1582,8 +1582,8 @@ mod tests {
     /// The texts of the cut corpus: whether the search finds the text's
     /// cuts, and the text.
     const CUT_CORPUS: [(bool, &str); 17] = [
-        (false, "AAPL 187.42 +1.3%"),
-        (false, "MSFT  411.20"),
+        (false, "TEMP 187.42 +1.3%"),
+        (false, "LOAD  411.20"),
         (false, "Avoid To Wave, AV AT LT Ty"),
         (false, "office affluent fjord"),
         (false, "na\u{ef}ve caf\u{e9}"),
@@ -1591,7 +1591,7 @@ mod tests {
         (false, "WWWWWWWWWWWW"),
         (false, "iiiiiiiiiiiiiiiiiiii"),
         (false, "1,234,567.89"),
-        (false, "x\u{2014}y\u{2026}z (bid/ask)"),
+        (false, "x\u{2014}y\u{2026}z (min/max)"),
         (false, "tab\there"),
         (false, "trailing spaces   "),
         (false, "a"),
@@ -1975,12 +1975,12 @@ mod tests {
             ("first line\nsecond line\nthird line", plain, None),
             ("one", plain, None),
             ("a label that wraps at sixty pixels", plain, Some(60.0)),
-            ("AAPL 187.42 +1.3%", label, Some(60.0)),
-            ("AAPL 187.42 +1.3%", label, Some(400.0)),
+            ("TEMP 187.42 +1.3%", label, Some(60.0)),
+            ("TEMP 187.42 +1.3%", label, Some(400.0)),
             ("\u{5e9}\u{5dc}\u{5d5}\u{5dd} 42", plain, Some(80.0)),
             ("tracked", large, None),
             (
-                "AAPL 187.42 +1.3% and a few more words",
+                "TEMP 187.42 +1.3% and a few more words",
                 wrapping,
                 Some(120.0),
             ),
@@ -2165,7 +2165,7 @@ mod tests {
 
     #[test]
     fn sub_pixel_letter_spacing_accumulates_across_clusters() {
-        // client-app tracks 9px labels at 0.27px. Sub-pixel spacing must
+        // An app may track 9px labels at 0.27px. Sub-pixel spacing must
         // accumulate in f32 across clusters — 10 gaps x 0.27px = +2.7px —
         // not vanish to zero (or blow up to 1px) via per-glyph rounding.
         let mut fonts = CosmicFontSystem::new();
@@ -2219,7 +2219,7 @@ mod tests {
     #[test]
     fn a_cut_label_measures_as_its_shape_with_either_hinting() {
         let mut fonts = tuffy().font_system();
-        let text = "AAPL 187.42 +1.3%";
+        let text = "TEMP 187.42 +1.3%";
         let hintings = [CacheKeyFlags::empty(), CacheKeyFlags::DISABLE_HINTING];
         let mut cuts = 0;
         for size in [9.0, 14.0, 23.0, 31.0] {
@@ -2259,7 +2259,7 @@ mod tests {
     /// lines exactly like its untracked twin, and the measured (and
     /// painted) line width includes the tracking and may exceed
     /// `max_width` by up to `letter_spacing x (clusters_per_line - 1)`.
-    /// Single-line and ellipsized text (every client-app call site) is
+    /// Single-line and ellipsized text (the common case) is
     /// exact. This test pins the behavior so a change to it is a
     /// conscious decision, not drift.
     #[test]

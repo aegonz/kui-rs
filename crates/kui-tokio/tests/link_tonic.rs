@@ -68,7 +68,7 @@ enum Item {
     /// The stream's first item: it opens the stream, for this want.
     Open(u64),
     /// A key's newest value.
-    Quote(u16, u64),
+    Value(u16, u64),
     /// A message of this many bytes of padding (the decode limit).
     Blob(usize),
 }
@@ -103,7 +103,7 @@ impl Wire for Item {
                 dst.put_u8(1);
                 dst.put_u64(want);
             }
-            Self::Quote(key, value) => {
+            Self::Value(key, value) => {
                 dst.put_u8(2);
                 dst.put_u16(key);
                 dst.put_u64(value);
@@ -118,7 +118,7 @@ impl Wire for Item {
     fn get(src: &mut DecodeBuf<'_>) -> Result<Self, Status> {
         let item = match src.get_u8() {
             1 => Self::Open(src.get_u64()),
-            2 => Self::Quote(src.get_u16(), src.get_u64()),
+            2 => Self::Value(src.get_u16(), src.get_u64()),
             3 => {
                 let len = src.remaining();
                 src.advance(len);
@@ -334,7 +334,7 @@ type Ends = Arc<Mutex<Vec<(&'static str, Code)>>>;
 
 struct Desk {
     ordered: Sender<Ev>,
-    quotes: LatestMapTx<u16, u64>,
+    values: LatestMapTx<u16, u64>,
     /// The bytes of padding delivered.
     padding: Arc<AtomicUsize>,
     ends: Ends,
@@ -373,8 +373,8 @@ where
     fn received(&mut self, rx: Rx, item: &mut Item) -> Delivery {
         match *item {
             Item::Open(want) => self.push(Ev::Opened(want, rx.generation)),
-            Item::Quote(key, value) => {
-                let _ = self.quotes.set(key, value);
+            Item::Value(key, value) => {
+                let _ = self.values.set(key, value);
                 Delivery::Delivered
             }
             Item::Blob(len) => {
@@ -417,7 +417,7 @@ where
 struct App {
     link: Link<u64>,
     inbox: Inbox<Ev>,
-    quotes: LatestMap<u16, u64>,
+    values: LatestMap<u16, u64>,
     seen: Vec<Ev>,
     /// Each key's newest value drained.
     rows: [u64; 16],
@@ -430,12 +430,12 @@ impl App {
     fn open(rt: &Runtime, addr: SocketAddr, profile: Profile) -> Self {
         let changes = Changes::new(64, || {});
         let (inbox, ordered) = Inbox::new(&changes, 1_024, Never);
-        let (quotes, quotes_tx) = LatestMap::new(&changes, 16, 0);
+        let (values, values_tx) = LatestMap::new(&changes, 16, 0);
         let padding = Arc::default();
         let ends = Ends::default();
         let desk = Desk {
             ordered: Sender::new(ordered),
-            quotes: quotes_tx,
+            values: values_tx,
             padding: Arc::clone(&padding),
             ends: Arc::clone(&ends),
         };
@@ -467,7 +467,7 @@ impl App {
         Self {
             link,
             inbox,
-            quotes,
+            values,
             seen: Vec::new(),
             rows: [0; 16],
             padding,
@@ -480,13 +480,13 @@ impl App {
     fn drain(&mut self) {
         let Self {
             inbox,
-            quotes,
+            values,
             seen,
             rows,
             ..
         } = self;
         inbox.drain(Budget::UNLIMITED, |ev| seen.push(*ev));
-        quotes.drain(Budget::UNLIMITED, |key, value| {
+        values.drain(Budget::UNLIMITED, |key, value| {
             rows[usize::from(key)] = value;
         });
     }
@@ -563,14 +563,14 @@ fn a_fake_server_streams_through_the_link_into_an_inbox_and_a_latest_map() {
     let mut app = App::open(&rt, server.addr, Profile::default());
     assert!(wait(&rt, || fake.calls() == 1), "the first call");
     let first = fake.call(0).expect("the first call");
-    send(&first, &[Item::Quote(3, 5), Item::Open(1)]);
+    send(&first, &[Item::Value(3, 5), Item::Open(1)]);
     send(
         &first,
         &(0..8)
-            .map(|key| Item::Quote(key, 100 + u64::from(key)))
+            .map(|key| Item::Value(key, 100 + u64::from(key)))
             .collect::<Vec<_>>(),
     );
-    send(&first, &[Item::Quote(3, 999)]);
+    send(&first, &[Item::Value(3, 999)]);
     assert!(app.until(&rt, |app| app.rows[3] == 999 && app.rows[7] == 107));
     assert_eq!(app.seen, [Ev::State(live(1)), Ev::Opened(1, Gen(1))]);
     assert_eq!(app.rows[..8], [100, 101, 102, 999, 104, 105, 106, 107]);
@@ -578,13 +578,13 @@ fn a_fake_server_streams_through_the_link_into_an_inbox_and_a_latest_map() {
     // The switch: the old stream is read until the new one opens.
     app.link.set_want(2).expect("the link runs");
     assert!(wait(&rt, || fake.calls() == 2), "the switch's call");
-    send(&first, &[Item::Quote(3, 1_000)]);
+    send(&first, &[Item::Value(3, 1_000)]);
     assert!(
         app.until(&rt, |app| app.rows[3] == 1_000),
         "the old stream is still read"
     );
     let second = fake.call(1).expect("the second call");
-    send(&second, &[Item::Open(2), Item::Quote(3, 2_000)]);
+    send(&second, &[Item::Open(2), Item::Value(3, 2_000)]);
     assert!(app.until(&rt, |app| app.rows[3] == 2_000));
     assert_eq!(
         app.seen,
@@ -954,7 +954,7 @@ fn f598_reading() {
     let tx = server.fake.call(0).expect("the call");
     server_rt.spawn(async move {
         for i in 0..ITEMS {
-            let item = Item::Quote((i % 16) as u16, i as u64);
+            let item = Item::Value((i % 16) as u16, i as u64);
             if tx.send(Ok(item)).await.is_err() {
                 return;
             }

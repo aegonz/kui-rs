@@ -38,7 +38,7 @@ pub struct TimeFmt {
 }
 
 impl TimeFmt {
-    /// `HH:MM:SS.mmm`: an order's or a fill's time column.
+    /// `HH:MM:SS.mmm`: a log's or an event's time column.
     pub const COLUMN: Self = Self {
         hour12: false,
         seconds: true,

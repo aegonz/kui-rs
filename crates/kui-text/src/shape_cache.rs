@@ -3387,7 +3387,7 @@ mod tests {
         let library = tuffy();
         let style = TextStyle::default();
         let prefix = StyleKeyPrefix::for_style(&style, 1.0);
-        let dummy = Arc::new(fresh(&library, "AAPL", &style, 1.0, None));
+        let dummy = Arc::new(fresh(&library, "TEMP", &style, 1.0, None));
         let key_of = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
 
         let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));

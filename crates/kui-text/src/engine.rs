@@ -1402,7 +1402,7 @@ pub(crate) mod tests {
     fn a_served_shape_equals_a_fresh_shape_at_the_requested_width() {
         let library = tuffy();
         let mut engine = TextEngine::new(&library);
-        let text = "AAPL 187.42 and a tail that wraps";
+        let text = "TEMP 187.42 and a tail that wraps";
         for style in [
             TextStyle::default(),
             TextStyle::default().letter_spacing(0.75),
@@ -1550,16 +1550,16 @@ pub(crate) mod tests {
         assert_eq!((id.index(), red.index()), (0, 1), "dense");
         let by_id = Arc::clone(
             engine
-                .shape("AAPL", id, None, 1.0)
+                .shape("TEMP", id, None, 1.0)
                 .expect("a registered id"),
         );
         assert!(Arc::ptr_eq(
-            engine.shape_style("AAPL", &base, None, 1.0),
+            engine.shape_style("TEMP", &base, None, 1.0),
             &by_id
         ));
         assert!(
             Arc::ptr_eq(
-                engine.shape("AAPL", red, None, 1.0).expect("registered"),
+                engine.shape("TEMP", red, None, 1.0).expect("registered"),
                 &by_id
             ),
             "colour does not change a shape"
@@ -1583,7 +1583,7 @@ pub(crate) mod tests {
                 ]
                 .iter()
                 .flat_map(|style| {
-                    let shaped = engine.shape_style("AAPL 123.45", style, None, 1.0);
+                    let shaped = engine.shape_style("TEMP 123.45", style, None, 1.0);
                     physical_glyphs(shaped)
                         .into_iter()
                         .map(|glyph| glyph.cache_key.font_id)
@@ -1644,12 +1644,12 @@ pub(crate) mod tests {
 
         let _ = engine.shape("", id, None, 1.0);
         for index in 0..10 {
-            let text = format!("AAPL {index}.45");
+            let text = format!("TEMP {index}.45");
             let served = Arc::clone(engine.shape(&text, id, None, 1.0).expect("registered"));
             let reference = fresh(&library, &text, &TextStyle::default(), 1.0, None);
             assert_same_layout(&served, &reference, "the shape is the fallback's");
         }
-        let _ = engine.shape("AAPL 1", installed, None, 1.0);
+        let _ = engine.shape("TEMP 1", installed, None, 1.0);
         let state = &engine.families[0];
         assert_eq!(state.reports, 1, "one report per engine");
         assert_eq!(engine.fallback_face(missing[0]), Some("Tuffy"));
@@ -1731,12 +1731,12 @@ pub(crate) mod tests {
         let mut engine = TextEngine::new(&library);
         assert!(engine.faces.is_empty());
         let plex = TextStyle::default().font_family("IBM Plex Sans");
-        let _ = engine.shape_style("AAPL", &plex, None, 1.0);
-        let _ = engine.shape_style("MSFT", &plex, None, 1.0);
+        let _ = engine.shape_style("TEMP", &plex, None, 1.0);
+        let _ = engine.shape_style("LOAD", &plex, None, 1.0);
         assert_eq!(engine.faces.len(), 1, "one face");
-        let mut shapes = vec![Arc::clone(engine.shape_style("MSFT", &plex, None, 1.0))];
+        let mut shapes = vec![Arc::clone(engine.shape_style("LOAD", &plex, None, 1.0))];
         shapes.push(Arc::clone(engine.shape_style(
-            "AAPL",
+            "TEMP",
             &TextStyle::default(),
             None,
             1.0,
@@ -1967,7 +1967,7 @@ pub(crate) mod tests {
         let library = tuffy();
         let mut engine = TextEngine::new(&library);
         let label = TextStyle::default().single_line();
-        let text = "AAPL 187.42 and a tail";
+        let text = "TEMP 187.42 and a tail";
         let natural = engine.shape_style(text, &label, None, 1.5).size.width as u32;
         let limit = natural / 2;
         let before = shapes(&engine);
@@ -2073,7 +2073,7 @@ pub(crate) mod tests {
         let past = wide.style(&TextStyle::default().bold());
         let mut engine = TextEngine::new(&library);
         let _ = engine.style(&TextStyle::default());
-        assert!(engine.shape("AAPL", past, Some(40), 1.0).is_none());
+        assert!(engine.shape("TEMP", past, Some(40), 1.0).is_none());
         assert!(engine.text_style(past).is_none());
         assert!(engine.family_status(past).is_none());
         assert!(engine.numeric(past).is_none());
@@ -2094,7 +2094,7 @@ pub(crate) mod tests {
             let id = engine.style(&style);
             for scale in [1.0, 1.5, 1.75, 2.0] {
                 let line = engine.line_box(id, scale).expect("registered");
-                let shaped = engine.shape_style("AAPL 187.42", &style, None, scale);
+                let shaped = engine.shape_style("TEMP 187.42", &style, None, scale);
                 assert_eq!(line.height, shaped.size.height, "{style:?} x{scale}");
                 assert_eq!(
                     Some(line.baseline),
@@ -2171,7 +2171,7 @@ pub(crate) mod tests {
         assert_eq!(key(&style, None), WidthKey::Unbounded);
         let library = tuffy();
         let mut engine = TextEngine::new(&library);
-        let text = "AAPL 187.42";
+        let text = "TEMP 187.42";
         for style in [style, label] {
             let unbounded = Arc::clone(engine.shape_style(text, &style, None, 1.0));
             let before = shapes(&engine);
@@ -2220,7 +2220,7 @@ pub(crate) mod tests {
     fn scene_frame(engine: &mut TextEngine, specs: &[FontSpec], frame: usize) -> u64 {
         let before = engine.shape_plans_built();
         for (index, spec) in specs.iter().enumerate() {
-            let line = format!("AAPL {}.{index:02} +1.{}%", 180 + frame, frame % 10);
+            let line = format!("TEMP {}.{index:02} +1.{}%", 180 + frame, frame % 10);
             let _ = engine.shape_style(&line, &spec.text_style(), None, 2.0);
         }
         engine.shape_plans_built() - before
@@ -2426,7 +2426,7 @@ pub(crate) mod tests {
                 "IBM Plex Sans"
             };
             assert_eq!(
-                shape_raw(engine, family, Some(features), "AAPL 187.42"),
+                shape_raw(engine, family, Some(features), "TEMP 187.42"),
                 2,
                 "two plans a line"
             );
@@ -2528,7 +2528,7 @@ pub(crate) mod tests {
 
             for scale in [1.0_f32, 1.5, 2.0] {
                 let expected_unhinted = !crate::raster::hinting(scale, size * scale).is_empty();
-                let sample = "AAPL 187.42 +1.3% extended quote";
+                let sample = "TEMP 187.42 +1.3% extended value";
                 let natural = fresh_in(&mut fonts, sample, &label, scale, None).size.width;
                 let cut_widths = [
                     1_u32,
@@ -2537,7 +2537,7 @@ pub(crate) mod tests {
                     (natural * 0.75).floor().max(4.0) as u32,
                 ];
                 for (idx, &width) in cut_widths.iter().enumerate() {
-                    let text_id = format!("AAPL {size:.0}.{idx}0 +1.3% extended quote");
+                    let text_id = format!("TEMP {size:.0}.{idx}0 +1.3% extended value");
                     let before = TextCounters::this_thread();
                     let served_id = Arc::clone(
                         engine
@@ -2577,7 +2577,7 @@ pub(crate) mod tests {
                     assert_eq!(engine.shape_invocations(), hit_shapes);
 
                     // Distinct text via `shape_style` directly (exercises `style_ellipsis` cache).
-                    let text_style = format!("MSFT {size:.0}.{idx}5 +2.4% extended quote");
+                    let text_style = format!("LOAD {size:.0}.{idx}5 +2.4% extended value");
                     let before_s = TextCounters::this_thread();
                     let served_s =
                         Arc::clone(engine.shape_style(&text_style, &label, Some(width), scale));
@@ -2719,7 +2719,7 @@ pub(crate) mod tests {
         let mut fonts = library.font_system();
         let scale_style = TextStyle::default().font_size(14.0).single_line();
         let scale_id = engine.style(&scale_style);
-        let _ = engine.shape("AAPL 187.42 +1.3% long", scale_id, Some(60), 2.0);
+        let _ = engine.shape("TEMP 187.42 +1.3% long", scale_id, Some(60), 2.0);
         let w2 = engine.styles[scale_id.index()]
             .ellipsis
             .expect("2x ellipsis cached")
@@ -2731,12 +2731,12 @@ pub(crate) mod tests {
         let mid_w = ((w1 + w2) * 0.5).ceil() as u32;
         let down = Arc::clone(
             engine
-                .shape("AAPL 187.42 +1.3% long", scale_id, Some(mid_w), 1.0)
+                .shape("TEMP 187.42 +1.3% long", scale_id, Some(mid_w), 1.0)
                 .expect("id"),
         );
         let down_ref = fresh_in(
             &mut fonts,
-            "AAPL 187.42 +1.3% long",
+            "TEMP 187.42 +1.3% long",
             &scale_style,
             1.0,
             Some(mid_w as f32),
@@ -2765,7 +2765,7 @@ pub(crate) mod tests {
         assert_eq!(engine.ellipsis_scratch.capacities(), (0, 0, 0));
 
         // Label-sized single-line cut populates `boundaries` and `cut`.
-        let _ = engine.shape("AAPL 187.42 +1.3% long label", label, Some(60), 1.0);
+        let _ = engine.shape("TEMP 187.42 +1.3% long label", label, Some(60), 1.0);
         let (b1, e1, c1) = engine.ellipsis_scratch.capacities();
         assert!(
             b1 > 0 && c1 > 0 && e1 == 0,
@@ -2774,7 +2774,7 @@ pub(crate) mod tests {
         );
 
         // Second same-sized cut reuses the exact same capacities.
-        let _ = engine.shape("MSFT 411.20 -0.4% long label", label, Some(60), 1.0);
+        let _ = engine.shape("LOAD 411.20 -0.4% long label", label, Some(60), 1.0);
         assert_eq!(
             engine.ellipsis_scratch.capacities(),
             (b1, e1, c1),
@@ -2820,7 +2820,7 @@ pub(crate) mod tests {
         );
 
         // Normal label cut afterwards re-populates and keeps small scratch again.
-        let _ = engine.shape("NVDA 912.30 +4.1% long label", label, Some(60), 1.0);
+        let _ = engine.shape("RATE 912.30 +4.1% long label", label, Some(60), 1.0);
         let (b_after, _, c_after) = engine.ellipsis_scratch.capacities();
         assert!(b_after > 0 && c_after > 0);
     }
@@ -2863,7 +2863,7 @@ pub(crate) mod tests {
         ];
         let scales = [1.0_f32, 2.0, 1.25, 0.5, 2.0, 1.0];
         let widths = [None, Some(40), Some(200), Some(crate::MAX_EXACT_PX + 1)];
-        let texts = ["", "AAPL 187.42", "longer headline with ellipsis"];
+        let texts = ["", "TEMP 187.42", "longer headline with ellipsis"];
         let dummy_ellipsis = EllipsisMetrics {
             width: 12.0,
             reach: 11.5,
@@ -2926,7 +2926,7 @@ pub(crate) mod tests {
         let red_id = engine.style(&plain_red);
         let label_id = engine.style(&label);
 
-        let text = "AAPL 187.42 +1.3% extended";
+        let text = "TEMP 187.42 +1.3% extended";
 
         // 1. Initial `None` handle -> shapes once, returns `(handle, &Arc<ShapedText>)`;
         //    steady & fitting resizes reuse the exact handle and Arc.
@@ -3141,10 +3141,10 @@ pub(crate) mod tests {
 
         // 1. Text mutation while holding an old handle (same length AND different length).
         let (h_a, _) = engine
-            .shape_with_handle("AAPL 187.42", id, None, 1.0, None)
+            .shape_with_handle("TEMP 187.42", id, None, 1.0, None)
             .expect("known");
         let (h_same_len, s_same_len) = engine
-            .shape_with_handle("AAPL 187.43", id, None, 1.0, Some(h_a))
+            .shape_with_handle("TEMP 187.43", id, None, 1.0, Some(h_a))
             .expect("known");
         assert_ne!(
             h_same_len, h_a,
@@ -3152,11 +3152,11 @@ pub(crate) mod tests {
         );
         assert_same_layout(
             s_same_len,
-            &fresh_in(&mut fonts, "AAPL 187.43", &style, 1.0, None),
+            &fresh_in(&mut fonts, "TEMP 187.43", &style, 1.0, None),
             "same-length mutation",
         );
         let (h_diff_len, s_diff_len) = engine
-            .shape_with_handle("MSFT 411.20 +1%", id, None, 1.0, Some(h_a))
+            .shape_with_handle("LOAD 411.20 +1%", id, None, 1.0, Some(h_a))
             .expect("known");
         assert_ne!(
             h_diff_len, h_a,
@@ -3164,7 +3164,7 @@ pub(crate) mod tests {
         );
         assert_same_layout(
             s_diff_len,
-            &fresh_in(&mut fonts, "MSFT 411.20 +1%", &style, 1.0, None),
+            &fresh_in(&mut fonts, "LOAD 411.20 +1%", &style, 1.0, None),
             "different-length mutation",
         );
 

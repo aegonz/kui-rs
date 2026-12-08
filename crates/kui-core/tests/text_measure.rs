@@ -835,13 +835,13 @@ fn shown(rd: &Rd<'_, lane::Memo>, price: StateId<Price>) -> u64 {
 }
 
 /// A label of a price's shown tens, read in Measure and Paint.
-struct Quote {
+struct PriceTag {
     price: StateId<Price>,
     style: StyleId,
     seen: Arc<Mutex<Seen>>,
 }
 
-impl Body for Quote {
+impl Body for PriceTag {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let shown = *rd.memo(&rd.state(self.price).shown);
         let size = cx.text_args(format_args!("{shown}0 or so"), self.style);
@@ -868,7 +868,7 @@ fn a_backdated_memo_runs_neither_measure_nor_paint() {
         shown: cx.memo(shown),
     });
     let root = lease.root();
-    let body = Quote {
+    let body = PriceTag {
         price,
         style: declared().1[LINE],
         seen: Arc::clone(&seen),

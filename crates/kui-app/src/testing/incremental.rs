@@ -445,7 +445,7 @@ struct Words {
 impl fmt::Display for Words {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const WORDS: [&str; 8] = [
-            "fill", "spread", "ladder", "bid", "resting", "depth", "queue", "touch",
+            "till", "sprout", "folder", "bit", "testing", "depot", "queen", "torch",
         ];
         let seed = self.sum.wrapping_add(u64::from(self.kind));
         let count = match seed % 8 {

@@ -27,8 +27,7 @@ use crate::handle::{Handle, Slab};
 ///
 /// Phase code reads one through [`super::Rd::state`]. Declare one with
 /// [`crate::state!`]; a generic struct is refused. A hand-written impl
-/// must name a hidden token, which the gates (`scripts/v2-gates.sh`)
-/// report.
+/// must name a hidden token, which the repository's gates report.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not declared with `state!`, so phase code cannot read it",
     note = "declare it with `kui_core::state!`: its fields must be cells, whose reads record their edges"
@@ -138,11 +137,11 @@ tracked! {
 /// use kui_core::phase::Untracked;
 ///
 /// kui_core::state! {
-///     /// A quote and what its view keeps.
-///     pub struct Quote {
+///     /// A sensor and what its view keeps.
+///     pub struct Sensor {
 ///         pub last: Latest<f64>,
 ///         pub pinned: Local<bool>,
-///         pub legs: [Local<u32>; 2],
+///         pub probes: [Local<u32>; 2],
 ///         /// The feed's handle: no phase reads it.
 ///         pub feed: Untracked<String>,
 ///     }
@@ -153,7 +152,7 @@ tracked! {
 ///
 /// ```compile_fail,E0277
 /// kui_core::state! {
-///     struct Quote { last: f64 }
+///     struct Sensor { last: f64 }
 /// }
 /// ```
 ///
@@ -181,23 +180,23 @@ tracked! {
 /// use kui_core::phase::{Config, Phases};
 ///
 /// kui_core::state! {
-///     pub struct Quote { pub bid: Local<f64>, pub ask: Local<f64> }
+///     pub struct Range { pub low: Local<f64>, pub high: Local<f64> }
 /// }
 ///
 /// let mut phases = Phases::new(Config::default(), || {}, ());
 /// let mut lease = phases.lease();
-/// let st = lease.insert_state(|cx| Quote { bid: cx.local(1.5), ask: cx.local(1.75) });
-/// let bid = Quote::bid(st);
-/// assert_eq!(bid.state(), st);
-/// let quote = lease.state(st).expect("inserted");
-/// assert_eq!(*bid.get(quote).get(&lease), 1.5);
-/// lease.update(st, |quote, marks| bid.get_mut(quote).set(marks, 1.25));
-/// assert_eq!(*lease.state(st).expect("inserted").bid.get(&lease), 1.25);
-/// assert_eq!(*lease.state(st).expect("inserted").ask.get(&lease), 1.75);
-/// assert_eq!(bid, Quote::bid(st), "two calls are equal");
-/// assert_ne!(bid, Quote::ask(st), "two fields differ");
-/// let other = lease.insert_state(|cx| Quote { bid: cx.local(0.0), ask: cx.local(0.0) });
-/// assert_ne!(bid, Quote::bid(other), "two states differ");
+/// let st = lease.insert_state(|cx| Range { low: cx.local(1.5), high: cx.local(1.75) });
+/// let low = Range::low(st);
+/// assert_eq!(low.state(), st);
+/// let range = lease.state(st).expect("inserted");
+/// assert_eq!(*low.get(range).get(&lease), 1.5);
+/// lease.update(st, |range, marks| low.get_mut(range).set(marks, 1.25));
+/// assert_eq!(*lease.state(st).expect("inserted").low.get(&lease), 1.25);
+/// assert_eq!(*lease.state(st).expect("inserted").high.get(&lease), 1.75);
+/// assert_eq!(low, Range::low(st), "two calls are equal");
+/// assert_ne!(low, Range::high(st), "two fields differ");
+/// let other = lease.insert_state(|cx| Range { low: cx.local(0.0), high: cx.local(0.0) });
+/// assert_ne!(low, Range::low(other), "two states differ");
 /// ```
 ///
 /// A lens is as visible as its field: from outside the state's module a
@@ -452,7 +451,7 @@ macro_rules! __state_at {
 /// the field.
 ///
 /// [`crate::state!`] makes one per field, named as the field
-/// (`Quote::bid(st)`), so a view holds a field in its props the way it
+/// (`Range::low(st)`), so a view holds a field in its props the way it
 /// holds an [`super::Action`]: `Copy`, and equal when the handle and both
 /// `fn`s' addresses are.
 ///

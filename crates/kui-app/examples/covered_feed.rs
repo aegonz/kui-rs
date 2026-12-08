@@ -8,10 +8,10 @@
 //! 60 s while the feed runs, restores it, then closes it and exits. The
 //! whole run takes about 70 s.
 //!
-//! The feed is P2's, as `tests/covered.rs` replays it headless: trades at
+//! The feed is P2's, as `tests/covered.rs` replays it headless: samples at
 //! 20 a second across two charts, bursts of 400 a second for 1 s every
 //! 10 s from 10 s and a spike of 2,000 a second for 100 ms at 35 s, into
-//! one inbox of 128 whose merge folds a trade into the waiting trade of its
+//! one inbox of 128 whose merge folds a sample into the waiting sample of its
 //! bar; and a snapshot of each chart at 4 Hz into a latest map. Before the
 //! minimize, 3 s of the steady rate run with the window visible.
 //!
@@ -32,7 +32,7 @@
 //!   a wake per push (hundreds a second in a burst) breaks. The cover's
 //!   own second is printed and not judged.
 //! - **Restore: one frame.** Exactly one frame is presented in the 3 s
-//!   after the restore, and it paints every trade and the last
+//!   after the restore, and it paints every sample and the last
 //!   snapshot of each chart that the feed sent. Builds that present
 //!   nothing (the focus the restore gives the window asks for one) are
 //!   printed and not judged.
@@ -111,35 +111,35 @@ mod proof {
     /// Bars drawn per chart.
     const DRAWN: usize = 32;
 
-    /// One trade, or the trades of one bar merged at the inbox's tail.
+    /// One sample, or the samples of one bar merged at the inbox's tail.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    struct Trade {
+    struct Sample {
         chart: u8,
         /// The bar: the second of the run it was sent in.
         bar: u32,
-        /// The last trade's price, in cents.
-        close: u32,
+        /// The last sample's level, in hundredths.
+        level: u32,
         volume: u64,
-        trades: u64,
+        samples: u64,
     }
 
-    /// The merge, as a type of its own (F-295): a trade folds into the
-    /// waiting trade of its chart's bar (latest price wins, volumes and
+    /// The merge, as a type of its own (F-295): a sample folds into the
+    /// waiting sample of its chart's bar (latest level wins, volumes and
     /// counts add); any other is refused. The compiler inlines it into the
     /// push.
     #[derive(Clone, Copy)]
     struct SameBar;
 
-    impl Merge<Trade> for SameBar {
+    impl Merge<Sample> for SameBar {
         const FOLDS: bool = true;
 
-        fn fold(self, tail: &mut Trade, new: &mut Trade) -> bool {
+        fn fold(self, tail: &mut Sample, new: &mut Sample) -> bool {
             if tail.chart != new.chart || tail.bar != new.bar {
                 return false;
             }
-            tail.close = new.close;
+            tail.level = new.level;
             tail.volume += new.volume;
-            tail.trades += new.trades;
+            tail.samples += new.samples;
             true
         }
     }
@@ -147,13 +147,13 @@ mod proof {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     struct Bar {
         volume: u64,
-        trades: u64,
+        samples: u64,
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     struct Snapshot {
         seq: u32,
-        price: u32,
+        level: u32,
     }
 
     /// Both charts: their bars and their latest snapshots.
@@ -164,20 +164,20 @@ mod proof {
     }
 
     impl Charts {
-        fn trade(&mut self, trade: &Trade) {
-            let bars = &mut self.bars[usize::from(trade.chart)];
-            let at = trade.bar as usize;
+        fn sample(&mut self, sample: &Sample) {
+            let bars = &mut self.bars[usize::from(sample.chart)];
+            let at = sample.bar as usize;
             if bars.len() <= at {
                 bars.resize(at + 1, Bar::default());
             }
             let bar = &mut bars[at];
-            bar.volume += trade.volume;
-            bar.trades += trade.trades;
+            bar.volume += sample.volume;
+            bar.samples += sample.samples;
         }
 
-        /// The trades applied, over every bar of both charts.
-        fn trades(&self) -> u64 {
-            self.bars.iter().flatten().map(|bar| bar.trades).sum()
+        /// The samples applied, over every bar of both charts.
+        fn samples(&self) -> u64 {
+            self.bars.iter().flatten().map(|bar| bar.samples).sum()
         }
     }
 
@@ -191,8 +191,8 @@ mod proof {
     #[derive(Debug, Default)]
     struct Shown {
         paints: AtomicU64,
-        /// The trades the last paint showed.
-        trades: AtomicU64,
+        /// The samples the last paint showed.
+        samples: AtomicU64,
         /// The last paint's snapshot seqs, chart 0's in the high half.
         seqs: AtomicU64,
     }
@@ -226,12 +226,14 @@ mod proof {
                     cx.fill_rect([left, base - height, left + 14.0, base], color);
                 }
                 // The latest snapshot: a line whose length follows its
-                // price.
-                let price = charts.snapshots[chart].price % 560;
+                // level.
+                let level = charts.snapshots[chart].level % 560;
                 let top = base - 230.0;
-                cx.fill_rect([20.0, top, 40.0 + price as f32, top + 4.0], color);
+                cx.fill_rect([20.0, top, 40.0 + level as f32, top + 4.0], color);
             }
-            self.shown.trades.store(charts.trades(), Ordering::Relaxed);
+            self.shown
+                .samples
+                .store(charts.samples(), Ordering::Relaxed);
             self.shown
                 .seqs
                 .store(seqs(&charts.snapshots), Ordering::Relaxed);
@@ -266,11 +268,11 @@ mod proof {
     /// What the feed sends at a moment of its schedule.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Event {
-        Trade,
+        Sample,
         Snapshot(u8),
     }
 
-    /// P2's trade rate at `t` from the cover, and where that rate ends: 20
+    /// P2's sample rate at `t` from the cover, and where that rate ends: 20
     /// a second, 400 in [10k, 10k + 1) s for k ≥ 1, 2,000 in
     /// [35, 35.1) s.
     fn p2_rate(t: Duration) -> (f64, Duration) {
@@ -295,7 +297,7 @@ mod proof {
         (20.0, t + 10 * S)
     }
 
-    /// Poisson trades over `length` at `rate` (piecewise constant: each
+    /// Poisson samples over `length` at `rate` (piecewise constant: each
     /// piece restarts the draw at its boundary), and both charts'
     /// snapshots at 4 Hz, the second chart's half a period after the
     /// first's.
@@ -315,7 +317,7 @@ mod proof {
             }
             t = next;
             if t < length {
-                out.push((t, Event::Trade));
+                out.push((t, Event::Sample));
             }
         }
         let period = COVERED_INGEST_PERIOD;
@@ -410,7 +412,7 @@ mod proof {
         restored: Reading,
         /// Paints in those 3 s, and what the last one showed.
         painted: u64,
-        trades: u64,
+        samples: u64,
         seqs: u64,
     }
 
@@ -420,17 +422,17 @@ mod proof {
         shown: Arc<Shown>,
         /// Where the exit status goes, before the window closes.
         status: Arc<AtomicU8>,
-        trades: InboxTx<Trade, SameBar>,
+        samples: InboxTx<Sample, SameBar>,
         snapshots: LatestMapTx<u8, Snapshot>,
         rng: Rng,
-        price: [u32; 2],
+        level: [u32; 2],
         seq: u32,
-        /// The run's start: a trade's bar is its second from it.
+        /// The run's start: a sample's bar is its second from it.
         start: Instant,
-        /// Trades the inbox refused (full), waiting to be pushed again.
-        backlog: VecDeque<Trade>,
+        /// Samples the inbox refused (full), waiting to be pushed again.
+        backlog: VecDeque<Sample>,
         refused: u64,
-        /// What the feed sent: its trades and the last snapshots.
+        /// What the feed sent: its samples and the last snapshots.
         sent: u64,
         last: [Snapshot; 2],
         /// The most a send or a second's sample ran behind its schedule.
@@ -441,27 +443,27 @@ mod proof {
         /// Send one event of the schedule.
         fn send(&mut self, event: Event) {
             match event {
-                Event::Trade => {
+                Event::Sample => {
                     let chart = (self.rng.next() % 2) as u8;
-                    let cents = &mut self.price[usize::from(chart)];
-                    *cents = (*cents + (self.rng.next() % 21) as u32)
+                    let units = &mut self.level[usize::from(chart)];
+                    *units = (*units + (self.rng.next() % 21) as u32)
                         .saturating_sub(10)
                         .max(1);
-                    let trade = Trade {
+                    let sample = Sample {
                         chart,
                         bar: self.start.elapsed().as_secs() as u32,
-                        close: *cents,
+                        level: *units,
                         volume: 1 + self.rng.next() % 100,
-                        trades: 1,
+                        samples: 1,
                     };
                     self.sent += 1;
-                    self.backlog.push_back(trade);
+                    self.backlog.push_back(sample);
                 }
                 Event::Snapshot(chart) => {
                     self.seq += 1;
                     let snapshot = Snapshot {
                         seq: self.seq,
-                        price: self.price[usize::from(chart)],
+                        level: self.level[usize::from(chart)],
                     };
                     self.last[usize::from(chart)] = snapshot;
                     self.snapshots
@@ -474,8 +476,8 @@ mod proof {
 
         /// Push what waits, in order, until the inbox refuses one.
         fn flush(&mut self) {
-            while let Some(&trade) = self.backlog.front() {
-                match self.trades.try_push(trade) {
+            while let Some(&sample) = self.backlog.front() {
+                match self.samples.try_push(sample) {
                     Ok(()) => drop(self.backlog.pop_front()),
                     Err(TryPushError::Full(_)) => {
                         self.refused += 1;
@@ -651,15 +653,15 @@ mod proof {
             thread::sleep(RESTORED);
             outcome.restored = Reading::of(&self.counts).since(restoring);
             outcome.painted = self.shown.paints.load(Ordering::Acquire) - paints;
-            outcome.trades = self.shown.trades.load(Ordering::Relaxed);
+            outcome.samples = self.shown.samples.load(Ordering::Relaxed);
             outcome.seqs = self.shown.seqs.load(Ordering::Relaxed);
             println!(
-                "restored: {} built, {} presented, {} painted; the paint shows {} of {} trades, \
+                "restored: {} built, {} presented, {} painted; the paint shows {} of {} samples, \
                  snapshots {:#x} (sent {:#x})",
                 outcome.restored.builds,
                 outcome.restored.frames,
                 outcome.painted,
-                outcome.trades,
+                outcome.samples,
                 self.sent,
                 outcome.seqs,
                 seqs(&self.last)
@@ -716,7 +718,7 @@ mod proof {
                  {busy_max}/s (at most {BUSY_SECOND_WAKES}): {}",
                 verdict(wakes_pass)
             );
-            let everything = outcome.trades == self.sent && outcome.seqs == seqs(&self.last);
+            let everything = outcome.samples == self.sent && outcome.seqs == seqs(&self.last);
             let restore_pass = outcome.restored.frames == 1 && outcome.painted == 1 && everything;
             println!(
                 "bar restore: {} presented ({} built), {} painted, shows everything sent {}: {}",
@@ -766,14 +768,14 @@ mod proof {
         let view_shown = Arc::clone(&shown);
         let driver_status = Arc::clone(&status);
         let opened = run(options, move |cx: &mut SetupCx<'_>| {
-            let (inbox, trades) = Inbox::new(cx.changes(), CAPACITY, SameBar);
+            let (inbox, samples) = Inbox::new(cx.changes(), CAPACITY, SameBar);
             let (map, snapshots) = LatestMap::new(cx.changes(), 2, Snapshot::default());
             let counts = cx.counts();
             let st = cx.insert_state(|cx| Feed {
                 charts: cx.local(Charts::default()),
             });
-            cx.own_inbox(inbox, st, |feed: &mut Feed, marks, trade: &mut Trade| {
-                feed.charts.edit(marks, |charts| charts.trade(trade));
+            cx.own_inbox(inbox, st, |feed: &mut Feed, marks, sample: &mut Sample| {
+                feed.charts.edit(marks, |charts| charts.sample(sample));
             });
             cx.own_latest_map(map, st, |feed: &mut Feed, marks, chart: u8, snapshot| {
                 feed.charts.edit(marks, |charts| {
@@ -784,10 +786,10 @@ mod proof {
                 counts,
                 shown,
                 status: driver_status,
-                trades,
+                samples,
                 snapshots,
                 rng: Rng(0x00A2_FEED | 1),
-                price: [10_000, 25_000],
+                level: [10_000, 25_000],
                 seq: 0,
                 start: Instant::now(),
                 backlog: VecDeque::new(),

@@ -5,7 +5,7 @@
 //!   Apple Silicon cache line). Each read's returned value selects the next
 //!   key, preventing out-of-order overlap from masking load-to-use latency.
 //! - `latest_table/read_4w`: true data-dependent single-read latency of a
-//!   four-word `[u64; 4]` (max `Words` width, quote-book row shape) across
+//!   four-word `[u64; 4]` (max `Words` width, price-table row shape) across
 //!   a 64-key table; all four words feed the next key.
 //! - `latest_table/write_4w`: steady-state single-writer store of a four-word
 //!   `[u64; 4]` across a 64-key table.

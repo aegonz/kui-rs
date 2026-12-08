@@ -93,8 +93,8 @@ fn an_engine_hit_allocates_nothing() {
     let plain = TextStyle::default();
     let label = engine.style(&TextStyle::default().single_line());
     let texts = [
-        "AAPL 187.42",
-        "MSFT 411.20",
+        "TEMP 187.42",
+        "LOAD 411.20",
         "a label that wraps at sixty pixels",
     ];
     let frame = |engine: &mut TextEngine| {
@@ -144,8 +144,8 @@ fn a_handle_hit_allocates_nothing() {
     let plain = engine.style(&TextStyle::default());
     let label = engine.style(&TextStyle::default().single_line());
     let texts = [
-        "AAPL 187.42",
-        "MSFT 411.20",
+        "TEMP 187.42",
+        "LOAD 411.20",
         "a label that wraps at sixty pixels",
     ];
     let mut handles = [[None; 4]; 3];
@@ -307,7 +307,7 @@ fn miss_costs() {
         .max_lines(2)
         .overflow(TextOverflow::Ellipsis);
     // Name, style, width, whether the ellipsis cuts, lines laid out, and
-    // whether the texts are headlines (52 bytes) rather than quotes (17).
+    // whether the texts are headlines (52 bytes) rather than readings (17).
     let kinds = [
         ("plain, no width", plain, None, false, 1, false),
         (
@@ -341,7 +341,7 @@ fn miss_costs() {
                     if headline {
                         format!("Apple shares close at {price} after the earnings call")
                     } else {
-                        format!("AAPL {price} +1.3%")
+                        format!("TEMP {price} +1.3%")
                     }
                 })
                 .collect();
@@ -349,7 +349,7 @@ fn miss_costs() {
             let id = engine.style(&style);
             // Builds the shape plans and the style's match outside the
             // rounds.
-            black_box(engine.shape("AAPL 99.99 +1.3%", id, width, 1.0));
+            black_box(engine.shape("TEMP 99.99 +1.3%", id, width, 1.0));
             let shapes = engine.shape_invocations();
             let before = allocations();
             let started = Instant::now();
@@ -414,10 +414,10 @@ fn a_miss_reuses_the_engines_buffer() {
     // engine after one warm miss.
     let misses_style = |round: u64, style: &TextStyle, width: Option<u32>| {
         let texts: Vec<String> = (0..MISSES)
-            .map(|tick| format!("AAPL {round}{tick:03}.42 +1.3%"))
+            .map(|tick| format!("TEMP {round}{tick:03}.42 +1.3%"))
             .collect();
         let mut engine = TextEngine::new(&library);
-        black_box(engine.shape_style("AAPL 9999.42 +1.3%", style, width, 1.0));
+        black_box(engine.shape_style("TEMP 9999.42 +1.3%", style, width, 1.0));
         let shapes = engine.shape_invocations();
         let before = allocations();
         for text in &texts {
@@ -433,11 +433,11 @@ fn a_miss_reuses_the_engines_buffer() {
     };
     let misses_id = |round: u64, style: &TextStyle, width: Option<u32>| {
         let texts: Vec<String> = (0..MISSES)
-            .map(|tick| format!("AAPL {round}{tick:03}.42 +1.3%"))
+            .map(|tick| format!("TEMP {round}{tick:03}.42 +1.3%"))
             .collect();
         let mut engine = TextEngine::new(&library);
         let id = engine.style(style);
-        black_box(engine.shape("AAPL 9999.42 +1.3%", id, width, 1.0));
+        black_box(engine.shape("TEMP 9999.42 +1.3%", id, width, 1.0));
         let shapes = engine.shape_invocations();
         let before = allocations();
         for text in &texts {
@@ -792,7 +792,7 @@ fn full_cache_miss_costs() {
     let mut next = |text: &mut String| {
         tick += 1;
         text.clear();
-        write!(text, "AAPL {}.{:02} +1.3%", 100 + tick / 100, tick % 100).expect("a String");
+        write!(text, "TEMP {}.{:02} +1.3%", 100 + tick / 100, tick % 100).expect("a String");
     };
     // Fill the cache: misses until the first eviction.
     while engine.evictions() == 0 {
@@ -857,7 +857,7 @@ fn full_cache_miss_costs_multi_frame() {
     let mut next = |text: &mut String| {
         tick += 1;
         text.clear();
-        write!(text, "AAPL {}.{:02} +1.3%", 100 + tick / 100, tick % 100).expect("a String");
+        write!(text, "TEMP {}.{:02} +1.3%", 100 + tick / 100, tick % 100).expect("a String");
     };
     for idx in 0_usize..10_000 {
         if idx.is_multiple_of(FRAME_EVERY) {
