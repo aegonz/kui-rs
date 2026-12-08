@@ -99,11 +99,18 @@ ignored it. Two files differ for this change:
 What does not change:
 
 - The face is opened at the asked weight, as before: a static face ignores
-  it, a variable face is instanced at it, clamped to its axis. Characters the
-  family lacks fall back as before, at the asked weight: a bold Plex label's
-  `⌘` draws in `.SF NS` instanced at 700.
+  it, a variable face is instanced at it, clamped to its axis. Under
+  cosmic-text's Advanced shaping (every `TextShaping` but `Basic`),
+  characters the family lacks fall back as before, at the asked weight: a
+  bold Plex label's `⌘` draws in `.SF NS` instanced at 700.
 - A face at the asked weight, or a variable face whose axis covers it, wins
-  first, as before.
+  first, as before. The patch's CSS order applies only when the family has
+  no such face. The first pass ranks weight above style and stretch, where
+  CSS checks stretch, then style, then weight: in a family of Regular,
+  Italic and Bold (macOS's Didot), bold italic draws Bold with a synthetic
+  slant, where CSS picks Italic; a condensed face at the asked weight also
+  beats a normal-width face of the family. This predates the patch and stays
+  until KUI synthesizes bold (F-306); F-714 holds the order question.
 - A family no face names has no query face, so it falls back exactly as
   before.
 - No scan is added. The query ran already, once per match list (cosmic-text
@@ -115,16 +122,30 @@ What does not change:
 - Not covered by a test, read only: that monospace path; a nearest face that
   is variable with an axis that misses the asked weight (instanced at the
   axis end); a family of two or more static weights, neither asked (fontdb's
-  CSS order picks among them).
+  CSS order picks among them); Basic shaping (below).
+
+What does change under Basic shaping (`TextShaping::Basic`, which
+`TextStyle::disable_ligatures()` sets): cosmic-text's `shape_skip`
+(`src/shape.rs`) takes one font for the run and tries one more only for a
+named family with a glyph missing: the generic sans-serif (or monospace)
+family's face. A bold run in a family that lacks bold now draws in that
+family's nearest face, where the whole run drew in `.SF NS` before. A
+character that face lacks is then a missing glyph (tofu) unless the one
+extra font has it; it never does when the family is the app's default
+family (the generic family's face is that same face), and an unnamed family
+gets no extra font. The same already happened at an exact weight. F-713
+gives Basic shaping the full fallback walk.
 
 What KUI sees: `.bold()` on a family with no bold face and no covering axis
 draws the family's nearest face, not `.SF NS` Bold, until KUI synthesizes
 bold (F-306). Prewarm resolves a style's face the same way, so a numeric
 table and decoration metrics are read from the family's face. Styles on the
-curated host fonts with no app family are unaffected: the generic
-sans-serif family (cosmic-text's "Open Sans") names no kept face, so they
-fall back to `.SF NS` as before. kui-text's `src/nearest_weight.rs` tests
-the change (the cases with `.SF NS` run on macOS).
+curated host fonts with no app family are unaffected unless the host has
+Open Sans installed: the generic sans-serif family (cosmic-text's "Open
+Sans") names no kept face, so they fall back to `.SF NS` as before. With
+Open Sans installed, they drew Open Sans at the weights it ships and now
+draw its nearest face at the others. kui-text's `src/nearest_weight.rs` tests
+the change (the cases with `.SF NS` or Didot run on macOS).
 
 ## Checking the copy
 
