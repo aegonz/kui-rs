@@ -63,7 +63,8 @@ pub enum Executor {
 ///
 /// [`Self::web`] takes an http or https link with a host (a sign-in page,
 /// a bank link); [`Self::any`] any URL with a scheme. Its `Debug` prints
-/// the scheme and the length only: a link can carry a token.
+/// the scheme (when the URL has a valid one) and the length only: a link
+/// can carry a token, and a malformed one can start with it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OpenUrl {
     /// The URL, as given.
@@ -106,15 +107,9 @@ impl OpenUrl {
     /// [`HostError::Invalid`], naming the rule the URL breaks.
     pub fn check(&self) -> Result<(), HostError> {
         let url = self.url.as_str();
-        let Some((scheme, rest)) = url.split_once(':') else {
+        let Some((scheme, rest)) = split_scheme(url) else {
             return Err(HostError::Invalid("the URL has no scheme"));
         };
-        let mut chars = scheme.bytes();
-        let scheme_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'));
-        if !scheme_ok {
-            return Err(HostError::Invalid("the URL has no scheme"));
-        }
         if !url_chars_ok(url.as_bytes()) {
             return Err(HostError::Invalid(
                 "the URL has a character it must percent-encode",
@@ -134,13 +129,25 @@ impl OpenUrl {
 
 impl fmt::Debug for OpenUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let scheme = self.url.split_once(':').map_or("", |(scheme, _)| scheme);
+        // Only a valid scheme: what precedes the first colon of a
+        // malformed URL may be a user name or a token.
+        let scheme = split_scheme(&self.url).map_or("", |(scheme, _)| scheme);
         f.debug_struct("OpenUrl")
             .field("scheme", &scheme)
             .field("len", &self.url.len())
             .field("only_web", &self.only_web)
             .finish()
     }
+}
+
+/// `url`'s scheme and the rest past its `:`, when it starts with a valid
+/// scheme: a letter, then letters, digits, `+`, `-` or `.`.
+fn split_scheme(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once(':')?;
+    let mut chars = scheme.bytes();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'));
+    valid.then_some((scheme, rest))
 }
 
 /// Whether every byte of `url` is one RFC 3986 allows unencoded
@@ -564,6 +571,18 @@ mod tests {
             HostJob::new(OpenUrl::web("https://a.example/?t=s3cret").into(), None)
         );
         assert!(!job.contains("s3cret"), "{job}");
+        // A malformed URL shows no scheme: what precedes its colon may be
+        // a credential. (A user name before a password parses as a scheme,
+        // and only the scheme shows.)
+        for malformed in [
+            "user:s3cret@a.example/x",
+            "Bearer s3cret: x",
+            "token=s3cret:x",
+            "9s3cret:x",
+        ] {
+            let shown = format!("{:?}", OpenUrl::any(malformed));
+            assert!(!shown.contains("s3cret"), "{shown}");
+        }
     }
 
     #[test]
