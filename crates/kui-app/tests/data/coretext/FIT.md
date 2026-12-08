@@ -1,0 +1,166 @@
+# How macOS places underlines and strikethroughs (the native rule)
+
+What TextKit 1 draws for `NSUnderlineStyle.single` and
+`NSStrikethroughStyle.single`, measured on macOS 27.2 (build 26B123) with
+`tools/coretext-ref/render.swift` in this crate. The rule below is in
+points. A window draws decorations on the point grid at any backing scale,
+so the native 2x picture is the 1x geometry times two.
+
+## Where the numbers come from
+
+- `fit.json`, from `render fit`: the line `Ag gy fjord quay 1,234.56`
+  underlined and struck in IBM Plex Sans, Tuffy, the system UI font
+  (`sfns`), Verdana and Futura Medium, at every whole size from 5 to 48
+  pt. It also has Tuffy from 13.1 to 15.9 pt in tenths, and the baseline
+  moved off the point grid in eighths of a point at 9, 13, 16, 20, 32 and
+  48 pt. That makes 457 rows, one per line of the file.
+- `reference.json`, from `render render`. The decorated rows of both
+  drawings are under `readings.decoration_geometry`, with every underline
+  piece's start and end. The second drawing adds Plex and Tuffy at 20, 32
+  and 48 pt, Verdana and Futura at 13, 20 and 32 pt, an underlined
+  `a😀gy`, and a marked-text row.
+- How the geometry is read: the tool draws the view into a PDF, where
+  TextKit strokes each underline piece and each strikethrough as one
+  horizontal line, and reads the strokes from the page. These are exact
+  numbers in points. Every row's strokes are then checked against the 1x
+  bitmap: the predicted ink of each pixel row is within 0.0071 of the
+  measured ink on all 952 strokes (the tool fails above 0.03).
+- Why the PDF is native: TextKit snaps a stroke to the device pixels of the
+  context it draws into. An offscreen 2x bitmap snaps to half points,
+  which no window does. A PDF snaps to points, as a window does.
+  Rasterized at 2x, the PDF reproduced C1's window captures (taken at 1x
+  and 2x on 2026-12-07) pixel for pixel, except two small differences:
+  - 80 pixels of one glyph in the Tuffy 13 pt row, about 0.01 of a row's
+    ink;
+  - about 0.003 of a row's ink on the light translucent row.
+
+  So:
+  - `second-dark-2x.png` is that PDF raster;
+  - C1's eight 2x pictures stay offscreen bitmaps, and their
+    `readings.decorations` entries say `"native": false`;
+  - `validate` now compares a window against the native picture.
+- A 1/64-pt phase sweep at 13, 16, 20 and 32 pt (1,280 rows, not committed)
+  agreed with the rule and with its listed misses. It also located the one
+  half-point step (Futura 13 pt).
+
+## The rule
+
+The inputs:
+- `b` is the baseline's y in points, with down positive.
+- `B = ceil(b)` is the first point-grid line at or below the baseline.
+- `S` is the font size.
+- From CoreText: `T` = `CTFontGetUnderlineThickness`, `D` =
+  `CTFontGetDescent`, `xh` = `CTFontGetXHeight`.
+- `d` is TextKit's line descent: the line fragment's height minus the
+  baseline offset. It equals `round(D)`, plus the line gap for a face that
+  has one (Futura does).
+
+**Underline.**
+
+1. **Hairline.** If `T < 0.35 pt` or `d < 2 pt`, the underline is not
+   snapped. It is `T` thick, with its centre at `b + 0.4723 × floor(D)`,
+   and it moves with the baseline.
+   - The threshold lies between 0.3491 pt (Tuffy 14.3 pt, a hairline) and
+     0.3516 pt (Tuffy 14.4 pt, snapped).
+   - Between 9 and 48 pt, only Tuffy below 14.4 pt is a hairline.
+   - Below 9 pt, the `d < 2` arm adds the system font and Verdana at 6
+     and 7 pt and Futura at 5 pt, whose `T` is 0.35 pt or more.
+2. **Snapped.** Otherwise, the thickness is `t = ceil(T)` and the top is
+   `B + max(1, floor(D/2 − t/2 + e))`, with `e = 0`.
+   - Futura needs `e = 0.5`. It is the only face here with a line gap; we
+     did not find why it needs the half point.
+   - The design note's `max(1, round(T))` gets the thickness of 296 of the
+     413 snapped rows in `fit.json`; `ceil` gets all 413. For example,
+     Plex at 17 pt has `T` = 1.02 pt, and the native underline is 2 pt
+     thick.
+
+**Strikethrough.**
+
+1. **Position.** The top is `B − round(xh/2 + t/2)`: the stroke is centred
+   on half the x-height and rounded to the point grid. This is exact on
+   every snapped strikethrough (449 of 449 rows from 5 to 48 pt).
+2. **Thickness.** `t ≈ ceil(0.054 × S)`, close to one point per 18.5 pt in
+   every face. It does not follow the font's underline or OS/2 strikeout
+   thickness: the system font and Verdana share both, and still step at
+   different sizes. No exact rule was found; the misses are listed below.
+3. **Hairline strikethroughs** happen only below 7 pt:
+   - at 5 pt in every face, 0.2642 pt thick;
+   - at 6 pt in Tuffy, the system font and Verdana, 0.3082 pt thick.
+
+   The thickness is the same in every face. No rule was found for when a
+   strikethrough is a hairline.
+
+**Phase.** A snapped stroke hangs off `B`. When the baseline moves 1/64 pt
+down from the grid, every snapped stroke moves down a whole point. The
+exceptions are listed below.
+
+## Rows the rule misses
+
+Of the 437 rows from 9 to 48 pt, the underline rule gets the hairline
+decision and the thickness of all 437, and the whole geometry of 431. The
+misses:
+
+| Row | Native | Rule |
+|---|---|---|
+| tuffy 20 pt, baseline on the grid (the second drawing's `tuffy-20-decorated`) | top 2 | top 1 |
+| tuffy 19 pt, baseline on the grid | top 2 | top 1 |
+| futura 13 pt, baseline 1/8 to 1/2 pt off the grid | top `B` | top `B + 1` |
+
+Notes on the misses:
+- Tuffy 20 pt off the grid follows the rule. Its native top stays at the
+  same absolute place for every phase from 0 to 63/64. This looks like
+  rounding noise in TextKit's own arithmetic: a value a hair above a whole
+  point.
+- Futura 13 pt steps at a phase of 33/64, not 1/64: its stroke hangs off
+  the baseline plus half a point.
+
+The strikethrough position given its thickness is exact. The
+`ceil(0.054 × S)` thickness misses 11 of 437 rows, each by one point at a
+step: Plex 18 and 35 to 37 pt, Futura 18 and 35 to 37 pt, the system font
+19 and 38 pt, and Tuffy 38 pt.
+
+The candidates named in the brief, scored on the snapped rows from 9 to
+48 pt (whole sizes with the baseline on the grid, then all 405):
+
+| Top of the underline | Whole sizes (194) | All (405) |
+|---|---|---|
+| `round(post position)` | 67 | 176 |
+| `max(1, floor(post position))` | 104 | 248 |
+| `round(post position − t/2)` | 61 | 149 |
+| `max(1, floor(D/2 − t/2 + e))` (the rule) | 192 | 399 |
+
+- Plex 16 pt shows why the post position fails. Its post position is
+  1.52 pt below the baseline, which rounds to 2; the native top is 1.
+- The system font and Verdana land on the same pixels at every size even
+  though their post positions differ (0.151 em and 0.088 em). Their
+  descents are the same (0.211 em and 0.210 em), and their underline
+  thicknesses are the same.
+
+## Colour glyphs and marked text
+
+**Underlined colour glyph** (`a😀gy`, Plex at 16 and 32 pt).
+- The emoji does not cut the underline. The pieces meet at the emoji's
+  pen: at 16 pt, 0 to 8.544 pt and 8.544 to 29.544 pt.
+- The emoji changes the whole line's underline:
+
+  | Size | Plex alone | With the emoji |
+  |---|---|---|
+  | 16 pt | centre 1.5 pt, 1 pt thick | centre 3 pt, 2 pt thick |
+  | 32 pt | centre 4 pt, 2 pt thick | centre 4.5 pt, 3 pt thick |
+
+- The `gy` that follows is skipped as ink, against that lower underline:
+  - at 16 pt, no underline is left under `gy`;
+  - at 32 pt, a 3.6 pt piece is left between the `g` and the `y`.
+
+**Marked text** (Plex 20 pt).
+- An offscreen `NSTextView` draws no marked-text decorations, with either
+  text system. So the row draws the clause attributes through the layout
+  manager:
+  - a thick underline (`NSUnderlineStyle.thick`) on the selected clause,
+    its first five characters;
+  - a single underline on the rest.
+- The thick clause underline is centred 2.5 pt below the baseline and is
+  3 pt thick; the single one is centred at 2 pt and is 2 pt thick.
+- Both skip descender ink: the thick piece ends at 10.68 pt, and the next
+  piece starts at the clause boundary, 48.74 pt.
+- What a real input method draws in a window is still to be checked.
