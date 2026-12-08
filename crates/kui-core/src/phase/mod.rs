@@ -1430,15 +1430,16 @@ impl Tree {
             (0, false) => BoxProps::NONE,
             (0, true) => {
                 let bounds_changed = boxp.has_bounds();
-                // Box added: preserve last commit's outer constraints as the
-                // initial inner so `BuildCx::constraints()` sees what the last
-                // commit actually ran under; set `BOX_REBOX` when bounds apply.
+                // Box added. With no rebox pending, the last commit ran
+                // unboxed, under its outer constraints: they seed the slot's
+                // inner, so `BuildCx::constraints()` sees what that commit ran
+                // under and the next commit run compares against them
+                // exactly (a box that does not bind asks no second round). A
+                // rebox pending from a box removed since the last commit is
+                // kept: the slot's inner is then not what that commit ran
+                // under, so the next run must fire both compares.
                 let slot = self.boxes.alloc(boxp, self.entries[i].committed);
-                self.boxes.index[i] = if bounds_changed {
-                    slot | measure::BOX_REBOX
-                } else {
-                    slot
-                };
+                self.boxes.index[i] = slot | (old_raw & measure::BOX_REBOX);
                 if old_raw == 0 {
                     self.boxes.active_or_rebox += 1;
                 }
@@ -1456,14 +1457,21 @@ impl Tree {
                 BoxProps::NONE
             }
             (slot, false) => {
-                // Box removed: recycle the slab slot. Leave `BOX_REBOX` set
-                // when bounds existed on a committed node so `reads_constraints`
-                // and text repaint both fire once; otherwise clear `index[i]`
-                // immediately so `boxes.is_empty()` stays exact.
-                let old = self.boxes.slots[(slot - 1) as usize].props;
+                // Box removed: recycle the slab slot. The next commit runs
+                // unboxed and compares against the outer constraints, so on a
+                // committed node whose last commit ran under other inner
+                // constraints (the box bound it, or a rebox is pending) leave
+                // `BOX_REBOX` set: `reads_constraints` and text repaint both
+                // fire once. Otherwise clear `index[i]` now, so
+                // `boxes.is_empty()` stays exact.
+                let removed = self.boxes.slots[(slot - 1) as usize];
+                let old = removed.props;
                 let bounds_changed = old.has_bounds();
+                let committed = self.entries[i].committed;
+                let rebox = committed.is_some()
+                    && ((old_raw & measure::BOX_REBOX) != 0 || removed.inner != committed);
                 self.boxes.free.push(slot);
-                if bounds_changed && self.entries[i].committed.is_some() {
+                if rebox {
                     self.boxes.index[i] = measure::BOX_REBOX;
                 } else {
                     self.boxes.index[i] = 0;
@@ -1471,7 +1479,7 @@ impl Tree {
                     self.boxes.active_or_rebox -= 1;
                 }
                 if !skip_mark {
-                    if bounds_changed {
+                    if bounds_changed || rebox {
                         dirty(&mut self.table, &mut self.work, node, MEASURE);
                     }
                     if old.set != 0

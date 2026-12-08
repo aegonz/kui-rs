@@ -2644,3 +2644,246 @@ fn stack_mixed_single_axis_stretch_and_unmeasured_box_remove_polish() {
     assert_eq!(lay.rect(leaf), [0.0, 0.0, 50.0, 20.0]);
     assert_eq!(lay.phases.box_slab_counts(), (1, 1));
 }
+
+/// A row of more shrinkable children than the shrink pass holds inline (40
+/// past 32) spills into a kept buffer: each child still gives up room in
+/// proportion to `shrink * natural`, and a second overflow, reusing the
+/// buffer, is exact too.
+#[test]
+fn flex_shrink_past_the_inline_capacity_is_exact_at_three_scales() {
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let px = |v: f32| (v * scale).round() as i64;
+        let mut lay = Lay::new((600.0 * scale) as u32, (40.0 * scale) as u32, scale);
+        let row = lay.mount(None, Flex::row());
+        let kids: Vec<NodeId> = (0..40)
+            .map(|n| lay.flexed(row, n % 2, ParentData::shrink(1)))
+            .collect();
+        // Naturals 20 and 40 over 20 children each: 1,200 in 600, so every
+        // child gives up half its natural width.
+        lay.want(0, 20.0, 20.0);
+        lay.want(1, 40.0, 20.0);
+        lay.frame();
+        let widths = |lay: &Lay| -> Vec<i64> { kids.iter().map(|&k| px(lay.rect(k)[2])).collect() };
+        let want: Vec<i64> = (0..40).map(|n| px([10.0, 20.0][n % 2])).collect();
+        assert_eq!(widths(&lay), want, "first overflow at {scale}");
+        // Naturals 20 and 80: 2,000 in 600, a cut of 70 % each.
+        lay.want(1, 80.0, 20.0);
+        lay.frame();
+        let want: Vec<i64> = (0..40).map(|n| px([6.0, 24.0][n % 2])).collect();
+        assert_eq!(widths(&lay), want, "second overflow at {scale}");
+        let right = lay.rect(kids[39]);
+        assert_eq!(
+            px(right[0] + right[2]),
+            px(600.0),
+            "the row fits at {scale}"
+        );
+    }
+}
+
+/// `BoxStore`'s rebox bit across two box writes before one frame: the node
+/// below reads its constraints in Build, so a commit under new inner
+/// constraints must give it a second-round Build, and the Build must see
+/// them.
+mod rebox {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::phase::{BUILD, BuildCx};
+
+    type Seen = Arc<Mutex<Vec<Option<Constraints>>>>;
+
+    struct Adaptive {
+        seen: Seen,
+    }
+
+    impl Body for Adaptive {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            self.seen.lock().unwrap().push(cx.constraints());
+        }
+
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(50.0, 20.0))
+        }
+    }
+
+    /// The loose parent's constraints.
+    fn outer() -> Constraints {
+        Constraints::loose(Size::new(400.0, 300.0))
+    }
+
+    /// An `Adaptive` node under a loose `AlignBox`, committed once unboxed and
+    /// then (with `width_200`) under `BoxProps::width(200)`, with the Builds'
+    /// views cleared.
+    fn committed(width_200: bool) -> (Phases, NodeId, Seen, FrameDelta) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(400, 300, 1.0);
+        let root = phases.root();
+        let spec = MountSpec::new(NodeKind::new(1));
+        let align = phases
+            .lease()
+            .mount(Some(root), At::End, spec, AlignBox::default())
+            .expect("align");
+        let node = phases
+            .lease()
+            .mount(
+                Some(align),
+                At::End,
+                spec,
+                Adaptive {
+                    seen: Arc::clone(&seen),
+                },
+            )
+            .expect("adaptive");
+        let mut delta = FrameDelta::new();
+        phases.frame(false, &mut delta);
+        delta.reset();
+        if width_200 {
+            phases
+                .lease()
+                .set_box_props(node, BoxProps::width(200.0))
+                .expect("mounted");
+            phases.frame(false, &mut delta);
+            delta.reset();
+            assert_eq!(phases.rect(node).map(|r| r[2]), Some(200.0));
+        }
+        seen.lock().unwrap().clear();
+        (phases, node, seen, delta)
+    }
+
+    /// Runs one frame: its Builds and what they saw.
+    fn frame(
+        phases: &mut Phases,
+        delta: &mut FrameDelta,
+        seen: &Seen,
+    ) -> (u64, Vec<Option<Constraints>>) {
+        let before = phases.visits();
+        phases.frame(false, delta);
+        delta.reset();
+        let builds = phases.visits().since(before).lane(BUILD);
+        (builds, std::mem::take(&mut *seen.lock().unwrap()))
+    }
+
+    /// Control: one removal of the box that bound the node.
+    #[test]
+    fn removing_a_binding_box_gives_a_second_round() {
+        let (mut phases, node, seen, mut delta) = committed(true);
+        phases
+            .lease()
+            .set_box_props(node, BoxProps::NONE)
+            .expect("mounted");
+        let step = frame(&mut phases, &mut delta, &seen);
+        assert_eq!(step, (1, vec![Some(outer())]));
+        assert_eq!(phases.rect(node).map(|r| r[2]), Some(50.0));
+    }
+
+    /// The removal leaves a rebox pending; the inset-only box added after
+    /// it must keep it, since its slot's inner is not what the last commit
+    /// ran under.
+    #[test]
+    fn an_inset_only_box_added_after_a_removal_keeps_the_rebox() {
+        let (mut phases, node, seen, mut delta) = committed(true);
+        let mut lease = phases.lease();
+        lease.set_box_props(node, BoxProps::NONE).expect("mounted");
+        lease
+            .set_box_props(node, BoxProps::NONE.with_left(10.0))
+            .expect("mounted");
+        drop(lease);
+        let step = frame(&mut phases, &mut delta, &seen);
+        assert_eq!(step, (1, vec![Some(outer())]));
+        assert_eq!(phases.inner_constraints(node), Some(outer()));
+    }
+
+    /// Removed, given an inset-only box, and removed again: the pending
+    /// rebox survives both writes.
+    #[test]
+    fn a_rebox_survives_an_inset_only_box_added_and_removed() {
+        let (mut phases, node, seen, mut delta) = committed(true);
+        let mut lease = phases.lease();
+        lease.set_box_props(node, BoxProps::NONE).expect("mounted");
+        lease
+            .set_box_props(node, BoxProps::NONE.with_left(10.0))
+            .expect("mounted");
+        lease.set_box_props(node, BoxProps::NONE).expect("mounted");
+        drop(lease);
+        let step = frame(&mut phases, &mut delta, &seen);
+        assert_eq!(step, (1, vec![Some(outer())]));
+        assert_eq!(phases.rect(node).map(|r| r[2]), Some(50.0));
+    }
+
+    /// The binding box replaced by an inset-only one (no rebox: the slot
+    /// keeps the last commit's inner), then removed: the slot's inner was
+    /// not the outer constraints, so the removal reboxes.
+    #[test]
+    fn removing_a_box_whose_last_commit_was_bound_reboxes() {
+        let (mut phases, node, seen, mut delta) = committed(true);
+        let mut lease = phases.lease();
+        lease
+            .set_box_props(node, BoxProps::NONE.with_left(10.0))
+            .expect("mounted");
+        lease.set_box_props(node, BoxProps::NONE).expect("mounted");
+        drop(lease);
+        let step = frame(&mut phases, &mut delta, &seen);
+        assert_eq!(step, (1, vec![Some(outer())]));
+        assert_eq!(phases.inner_constraints(node), Some(outer()));
+    }
+
+    /// A box that does not bind (a maximum past the parent's) leaves the
+    /// inner constraints as they were: no second round, adding it or
+    /// removing it. A binding one still asks one (positive control).
+    #[test]
+    fn a_box_that_does_not_bind_asks_no_second_round() {
+        let (mut phases, node, seen, mut delta) = committed(false);
+        let wide = BoxProps::max_size(Size::new(1_000.0, 1_000.0));
+        phases.lease().set_box_props(node, wide).expect("mounted");
+        assert_eq!(frame(&mut phases, &mut delta, &seen), (0, vec![]));
+        assert_eq!(phases.inner_constraints(node), Some(outer()));
+        phases
+            .lease()
+            .set_box_props(node, BoxProps::NONE)
+            .expect("mounted");
+        assert_eq!(frame(&mut phases, &mut delta, &seen), (0, vec![]));
+        phases
+            .lease()
+            .set_box_props(node, BoxProps::width(200.0))
+            .expect("mounted");
+        let bound = Constraints {
+            min: Size::new(200.0, 0.0),
+            max: Size::new(200.0, 300.0),
+        };
+        assert_eq!(
+            frame(&mut phases, &mut delta, &seen),
+            (1, vec![Some(bound)])
+        );
+    }
+}
+
+/// An infinite minimum fills a finite parent maximum, as `SizedBox` does,
+/// and is no minimum under an unbounded parent: never a zero-wide node and
+/// never an infinite minimum.
+#[test]
+fn an_infinite_box_minimum_fills_the_parent() {
+    let fill = BoxProps::width(f32::INFINITY);
+    let loose = Constraints::loose(Size::new(400.0, 300.0));
+    let tight_400 = Constraints {
+        min: Size::new(400.0, 0.0),
+        max: Size::new(400.0, 300.0),
+    };
+    assert_eq!(fill.within(loose), tight_400);
+    assert_eq!(
+        fill.within(loose),
+        SizedBox::width(f32::INFINITY).within(loose)
+    );
+    assert_eq!(
+        BoxProps::min_size(Size::new(f32::INFINITY, 0.0)).within(loose),
+        tight_400
+    );
+    let unbounded = Constraints::loose(Size::new(f32::INFINITY, 300.0));
+    let inner = fill.within(unbounded);
+    assert_eq!(inner.min.width, 0.0);
+    assert_eq!(inner.max.width, f32::INFINITY);
+    assert!(inner.is_valid(), "{inner:?}");
+    // NaN and negative minimums are still none.
+    assert_eq!(BoxProps::width(f32::NAN).min.width, 0.0);
+    assert_eq!(BoxProps::width(-5.0).min.width, 0.0);
+}

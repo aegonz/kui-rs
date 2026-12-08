@@ -1,4 +1,4 @@
-//! [`Wrap`]: children laid out in greedy wrapping lines (ADR-056 §6.4).
+//! [`Wrap`]: children laid out in greedy wrapping lines.
 //!
 //! Kept separate from [`super::Flex`] so non-wrapping rows and columns pay
 //! nothing. Every child is committed strictly once under loose constraints up
@@ -43,6 +43,8 @@ pub struct Wrap {
     /// How children are distributed along each line's main axis.
     pub main: Main,
     /// Default alignment of children across each line's thickness.
+    /// `Cross::Stretch` places a child as `Cross::Start`: each child is
+    /// committed once, before its line's thickness is known.
     pub cross: Cross,
     /// How lines are distributed across the container's cross axis (CSS `align-content`).
     pub align_content: Main,

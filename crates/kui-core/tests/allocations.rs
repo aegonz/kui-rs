@@ -1216,3 +1216,58 @@ fn wrap_shrink_and_positioned_relayout_allocate_nothing() {
         "warm Wrap, Flex shrink, and Stack POSITIONED relayout must allocate nothing"
     );
 }
+
+/// A `Flex` row of 40 shrinkable children, more than the shrink pass holds
+/// inline (32), resized every frame: once its spill buffer is kept, the
+/// overflowing row allocates nothing. Before the buffer was kept, the
+/// same row allocated on every Measure run of the row.
+#[test]
+fn shrink_row_past_its_inline_capacity_allocates_nothing_once_warm() {
+    struct Leaf(f32, f32);
+    impl Body for Leaf {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(self.0, self.1))
+        }
+    }
+
+    let mut phases = Phases::new(Config::default(), || {}, Flex::column());
+    phases.set_viewport(400, 200, 1.0);
+    let spec = MountSpec::new(NodeKind::new(1));
+    let first = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let row = lease
+            .mount(Some(root), At::End, spec, Flex::row())
+            .expect("row");
+        let mut first = None;
+        for _ in 0..40 {
+            let child = lease
+                .mount(Some(row), At::End, spec, Leaf(30.0, 20.0))
+                .expect("child");
+            lease
+                .set_parent_data(child, ParentData::shrink(1))
+                .expect("shrink");
+            first.get_or_insert(child);
+        }
+        first.expect("children")
+    };
+    // Warm with the very frames measured below: besides the spill buffer,
+    // the hit index grows its kept buffers once along the way.
+    let mut delta = FrameDelta::new();
+    let mut resizes = || {
+        for k in 0..100_u32 {
+            phases.set_viewport(300 + k % 50, 200, 1.0);
+            phases.frame(false, &mut delta);
+            delta.reset();
+        }
+    };
+    resizes();
+    let measured = allocations(resizes);
+    // The row overflowed: 40 naturals of 30 in at most 349.
+    let width = phases.rect(first).expect("laid out")[2];
+    assert!(width < 30.0, "the row shrank its children: {width}");
+    assert_eq!(
+        measured, 0,
+        "a warm overflowing row of 40 shrinkable children must allocate nothing"
+    );
+}

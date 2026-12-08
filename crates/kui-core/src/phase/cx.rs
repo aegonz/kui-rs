@@ -24,7 +24,7 @@ use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
 use crate::anim::{AnimState, AnimTable, MotionMode};
 use crate::band::{BandPlay, BandStats};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
-use crate::layout::{BoxProps, Constraints, ParentData, Size, snap, text_px};
+use crate::layout::{BoxProps, Constraints, ParentData, ShrinkItem, Size, snap, text_px};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeRows, NodeTable, RecordReserve,
     Unmounted,
@@ -666,8 +666,9 @@ impl BuildCx<'_> {
 
     /// The constraints of the node's last commit (`None` before its first
     /// and once unmeasured), for a build that depends on its layout (a
-    /// virtual list, F-132). For a boxed node, returns the stored inner
-    /// constraints it was last measured under (§3.3). Measure committing it
+    /// virtual list, F-132). For a node with [`BoxProps`], these are the
+    /// inner constraints its body was last measured under, not its
+    /// parent's. Measure committing it
     /// under new ones builds it again in the same frame, in a layout round:
     /// at most once a round and twice a frame, in up to
     /// [`MAX_ROUNDS`](super::MAX_ROUNDS) rounds; a Build past that waits for
@@ -1036,6 +1037,20 @@ impl MeasureCx<'_> {
             .map_or(BoxProps::NONE, |b| b.props(child.index() as usize))
     }
 
+    /// An empty spill buffer for `Flex`'s shrink pass, taken from the
+    /// window's kept ones: a new one only the first time a row spills at
+    /// this nesting depth. Give it back with [`Self::keep_shrink_spill`].
+    pub(crate) fn take_shrink_spill(&mut self) -> Vec<ShrinkItem> {
+        self.nest.layout.scratch.shrink.pop().unwrap_or_default()
+    }
+
+    /// Give back a buffer from [`Self::take_shrink_spill`], cleared and with
+    /// its capacity kept for the next pass.
+    pub(crate) fn keep_shrink_spill(&mut self, mut spill: Vec<ShrinkItem>) {
+        spill.clear();
+        self.nest.layout.scratch.shrink.push(spill);
+    }
+
     /// The constraints of `child`'s last commit: `None` before its first
     /// and once unmeasured.
     ///
@@ -1294,7 +1309,7 @@ impl MeasureCx<'_> {
     pub fn text_args(&mut self, args: fmt::Arguments<'_>, style: StyleId) -> TextSize {
         let literal = args.as_str();
         if literal.is_none() {
-            let scratch: &mut String = &mut self.nest.layout.scratch;
+            let scratch: &mut String = &mut self.nest.layout.scratch.text;
             scratch.clear();
             fmt::Write::write_fmt(scratch, args)
                 .expect("a Display implementation returned an error");
@@ -1308,7 +1323,7 @@ impl MeasureCx<'_> {
         let Some(wt) = self.nest.text.as_deref_mut() else {
             return self.textless_measure();
         };
-        let text = literal.unwrap_or(self.nest.layout.scratch.as_str());
+        let text = literal.unwrap_or(self.nest.layout.scratch.text.as_str());
         let size = Self::finish_text_measure(
             self.node,
             text::measure(
