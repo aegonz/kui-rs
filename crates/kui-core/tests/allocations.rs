@@ -174,10 +174,17 @@ fn the_layout_frames_allocate_nothing() {
 /// The timing check's `core/paint_*` frames, after the floor's 16-frame
 /// warm-up: a tick (the live chunks re-record, the crosshair moves, the
 /// grid and the strip grow within their reserves), a pulse (every chunk
-/// re-paints, the cutoff writes nothing) and a FULL replay.
+/// re-paints, the cutoff writes nothing), a FULL replay, and a tick that
+/// is FULL (the live chunks' footprints worked out again in the
+/// footprint chunks they had).
 #[test]
 fn the_paint_frames_allocate_nothing() {
-    for kind in [PaintKind::Tick, PaintKind::Equal, PaintKind::Full] {
+    for kind in [
+        PaintKind::Tick,
+        PaintKind::Equal,
+        PaintKind::Full,
+        PaintKind::TickFull,
+    ] {
         let mut load = PaintLoad::new(kind);
         for k in 0..16 {
             load.frame(k);

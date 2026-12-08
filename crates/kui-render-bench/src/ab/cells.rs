@@ -88,6 +88,15 @@
 //!   crosshair moves by its origin row), `equal` re-paints every chunk to
 //!   the records it holds (the cutoff writes nothing), and `full` replays
 //!   every segment, origin row and the palette.
+//! - `core/paint_tick_full`: the same desk, each frame a tick and FULL, as
+//!   a live resize's frames are: each FULL replays the live chunks the tick
+//!   wrote since the last, and the rest from the store.
+//! - `core/paint_first_full` and `core/paint_second_full`: a fresh desk
+//!   window's first frame, FULL (every Paint runs, every chunk is written
+//!   and replayed, and the delta, scratch and store grow), or its second,
+//!   FULL with nothing written since the first. Each measured frame is its
+//!   own interval, after its window is made (and, for the second, its
+//!   first frame run) outside it; 240 frames after 60.
 //! - `core/paint_wake_{frame,128}`: a window's phases whose frames are
 //!   sampled a refresh apart, with one node, or 128, whose Paint asks for
 //!   the next frame and draws the same rect. Per frame each wake fires,
@@ -146,9 +155,9 @@ use std::sync::Arc;
 
 use kui_core::ab::{
     BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, FocusLoad,
-    FocusTabsLoad, GridLoad, HiddenOneshotLoad, HitLoad, LayoutLoad, LayoutStep, LoopOutsideKind,
-    LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad,
-    PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
+    FocusTabsLoad, FreshKind, FreshPaintLoad, GridLoad, HiddenOneshotLoad, HitLoad, LayoutLoad,
+    LayoutStep, LoopOutsideKind, LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad,
+    PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -230,7 +239,17 @@ const PAINTS: &[(&str, PaintKind)] = &[
     ("core/paint_tick", PaintKind::Tick),
     ("core/paint_equal", PaintKind::Equal),
     ("core/paint_full", PaintKind::Full),
+    ("core/paint_tick_full", PaintKind::TickFull),
 ];
+
+/// The fresh window's FULL frames: name and which frame.
+const FRESH: &[(&str, FreshKind)] = &[
+    ("core/paint_first_full", FreshKind::First),
+    ("core/paint_second_full", FreshKind::Second),
+];
+/// [`FRESH`]'s unmeasured and measured frames: each makes a window.
+const FRESH_WARMUP: u64 = 60;
+const FRESH_FRAMES: u64 = 240;
 
 /// The Paint wake workloads: name and what the window holds.
 const WAKES: &[(&str, PaintWakeKind)] = &[
@@ -313,6 +332,9 @@ pub const NAMES: &[&str] = &[
     PAINTS[0].0,
     PAINTS[1].0,
     PAINTS[2].0,
+    PAINTS[3].0,
+    FRESH[0].0,
+    FRESH[1].0,
     WAKES[0].0,
     WAKES[1].0,
     WAKES[2].0,
@@ -403,6 +425,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, kind)) = PAINTS.iter().find(|workload| workload.0 == name) {
         return paint(name, advisory, kind);
+    }
+    if let Some(&(_, kind)) = FRESH.iter().find(|workload| workload.0 == name) {
+        return fresh(name, advisory, kind);
     }
     if let Some(&(_, kind)) = WAKES.iter().find(|workload| workload.0 == name) {
         let mut load = PaintWakeLoad::new(kind);
@@ -538,6 +563,27 @@ fn paint(name: &str, advisory: bool, kind: PaintKind) -> WorkloadRun {
     })
 }
 
+/// A [`FRESH`] workload: each frame a fresh window's FULL frame of
+/// `kind`, measured alone. The window is made (and its first frame run,
+/// for the second) before its interval opens, and dropped by the next
+/// one's making, so neither is measured.
+fn fresh(name: &str, advisory: bool, kind: FreshKind) -> WorkloadRun {
+    let mut load = FreshPaintLoad::new(kind);
+    for _ in 0..FRESH_WARMUP {
+        load.prepare();
+        black_box(load.frame());
+    }
+    let mut tally = Tally::default();
+    for _ in 0..FRESH_FRAMES {
+        load.prepare();
+        let before = Mark::start();
+        black_box(load.frame());
+        let after = Mark::end();
+        tally.add(before, after, 1, 1);
+    }
+    tally.into_run(name.to_owned(), advisory)
+}
+
 /// A `core/` hit-test workload (one of [`HITS`]).
 fn hits(name: &str, advisory: bool) -> WorkloadRun {
     let mut load = match name {
@@ -588,8 +634,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CHAINS, HITS, LAYOUT, LOOPS, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_CUT, TEXT_CUT_JUMP,
-        TEXT_CUTS, WAKES,
+        CHAINS, FRESH, HITS, LAYOUT, LOOPS, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_CUT,
+        TEXT_CUT_JUMP, TEXT_CUTS, WAKES,
     };
 
     /// Every row of every workload table is listed in [`NAMES`] exactly
@@ -603,6 +649,7 @@ mod tests {
             .chain(HITS.iter().copied())
             .chain(RECONCILE.iter().copied())
             .chain(PAINTS.iter().map(|row| row.0))
+            .chain(FRESH.iter().map(|row| row.0))
             .chain(WAKES.iter().map(|row| row.0))
             .chain(CHAINS.iter().map(|row| row.0))
             .chain(LOOPS.iter().map(|row| row.0));

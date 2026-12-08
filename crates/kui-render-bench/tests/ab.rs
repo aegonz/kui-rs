@@ -137,6 +137,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
          core/reconcile_10k_move_down\n\
          core/paint_tick\ncore/paint_equal\ncore/paint_full\n\
+         core/paint_tick_full\ncore/paint_first_full\ncore/paint_second_full\n\
          core/paint_wake_frame\ncore/paint_wake_128\ncore/paint_wake_sparse\n\
          core/paint_wake_scroll\ncore/paint_wake_scroll_pending\ncore/paint_scroll\n\
          core/paint_wake_scroll_outside\n\
