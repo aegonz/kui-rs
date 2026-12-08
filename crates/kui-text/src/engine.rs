@@ -39,7 +39,7 @@ use crate::match_ledger::FontMatchLedger;
 use crate::numeric::table::NumericTables;
 use crate::numeric::{NumericFace, NumericKey};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
-use crate::raster::{FaceKey, RasterFont};
+use crate::raster::{DrawnWeight, FaceKey, RasterFont};
 use crate::shape_cache::{CutsFor, ShapeCache, ShapeHandle, Slot};
 use crate::style::{TextDecoration, TextShaping, TextStyle};
 use crate::text_buffer::{
@@ -1038,10 +1038,7 @@ impl TextEngine {
             attrs.weight,
         )
         .next()
-        .map(|font| FaceKey {
-            id: font.id(),
-            weight: attrs.weight,
-        });
+        .map(|font| FaceKey::drawn(&font, self.fonts.db(), attrs.weight));
         // A numeric style's face is proved off this thread; its styles
         // take the table once it lands.
         if spec.shaping == TextShaping::Numeric
@@ -1257,7 +1254,7 @@ impl TextEngine {
 
     /// What `style`'s ASCII template keys share at `scale`
     /// ([`Self::prewarm_glyphs`]): the face its prewarm resolved, the
-    /// weight it asked for, the size a shape at `scale` gives (the same
+    /// weight that face draws, the size a shape at `scale` gives (the same
     /// product [`Self::scaled`] takes), cosmic-text's synthesized italic
     /// rule and the hinting flag of the scale and that size
     /// ([`crate::raster::hinting`]). `None` when prewarm resolved no face
@@ -1338,33 +1335,47 @@ impl TextEngine {
 
     /// Name each of `shaped`'s glyphs' faces by its index in the face
     /// table, and its runs by the table's tag, so its keys need no lookup
-    /// when it is painted; and open the faces it drew with that the engine
+    /// when it is painted; key each glyph at the weight its face draws
+    /// ([`DrawnWeight`]), so a static face asked for two weights keys its
+    /// glyphs once (F-712); and open the faces it drew with that the engine
     /// had not seen, for ink boxes. A shape's work, once: one table lookup
-    /// per change of face along the glyphs.
+    /// and one weight rule per change of face along the glyphs.
     fn note_faces(&mut self, shaped: &mut ShapedText) {
-        let mut last: Option<(fontdb::ID, u16)> = None;
+        // The face last seen: its id, its index, and the weight it draws
+        // when the engine holds it (else its glyphs keep the asked weight).
+        let mut last: Option<(fontdb::ID, u16, Option<DrawnWeight>)> = None;
         for run in &mut shaped.glyph_runs {
             run.tag = self.tag;
             for glyph in &mut run.glyphs {
                 let (id, weight) = (glyph.layout().font_id, glyph.layout().font_weight);
-                let index = match last {
-                    Some((seen, index)) if seen == id => index,
+                let (index, drawn) = match last {
+                    Some((seen, index, drawn)) if seen == id => (index, drawn),
                     _ => {
                         let index = self.table.index_of(id);
                         debug_assert!(index.is_some(), "a face the library's table holds");
                         let index = index.unwrap_or(NO_FACE);
-                        if index != NO_FACE
-                            && let Err(at) =
-                                self.faces.binary_search_by_key(&index, |(held, _)| *held)
-                            && let Some(font) = self.fonts.get_font(id, weight)
-                        {
-                            self.faces.insert(at, (index, RasterFont(font)));
-                        }
-                        last = Some((id, index));
-                        index
+                        let at = if index == NO_FACE {
+                            None
+                        } else {
+                            match self.faces.binary_search_by_key(&index, |(held, _)| *held) {
+                                Ok(at) => Some(at),
+                                Err(at) => self.fonts.get_font(id, weight).map(|font| {
+                                    self.faces.insert(at, (index, RasterFont(font)));
+                                    at
+                                }),
+                            }
+                        };
+                        let drawn = at.map(|at| {
+                            DrawnWeight::of(self.faces[at].1.as_swash(), id, self.fonts.db())
+                        });
+                        last = Some((id, index, drawn));
+                        (index, drawn)
                     }
                 };
                 glyph.set_face(index);
+                if let Some(drawn) = drawn {
+                    glyph.set_weight(drawn.at(weight));
+                }
             }
         }
     }
@@ -1443,7 +1454,8 @@ pub(crate) mod tests {
     }
 
     /// [`fresh`] in `fonts`, shaped as the engine shapes it: its glyphs
-    /// carry the hinting flag of the scale and the size (F-305).
+    /// carry the hinting flag of the scale and the size (F-305), and the
+    /// weight their face draws (F-712).
     fn fresh_in(
         fonts: &mut cosmic_text::FontSystem,
         text: &str,
@@ -1453,9 +1465,15 @@ pub(crate) mod tests {
     ) -> ShapedText {
         let scaled = at_scale(style, scale);
         let hinting = crate::raster::hinting(scale, scaled.font_size);
-        ShapedText::from_buffer(&TextBuffer::with_flags(
+        let mut shaped = ShapedText::from_buffer(&TextBuffer::with_flags(
             fonts, text, &scaled, width, hinting,
-        ))
+        ));
+        for glyph in shaped.glyph_runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+            let (id, weight) = (glyph.layout().font_id, glyph.layout().font_weight);
+            let font = fonts.get_font(id, weight).expect("a face of the library");
+            glyph.set_weight(DrawnWeight::of(font.as_swash(), id, fonts.db()).at(weight));
+        }
+        shaped
     }
 
     fn physical_glyphs(shaped: &ShapedText) -> Vec<PhysicalPositionedGlyph> {

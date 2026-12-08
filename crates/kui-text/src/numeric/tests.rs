@@ -102,10 +102,7 @@ fn prove_face(library: &FontLibrary, style: &TextStyle) -> NumericFace {
         attrs.weight,
     )
     .next()
-    .map(|font| FaceKey {
-        id: font.id(),
-        weight: attrs.weight,
-    })
+    .map(|font| FaceKey::drawn(&font, fonts.db(), attrs.weight))
     .expect("style resolves to a face");
     let key = NumericKey::of(&fonts, face, spec.style);
     let raw = prove_with(&mut fonts, face, spec, false, &|_| false);
@@ -276,6 +273,42 @@ fn a_price_s_keys_agree_across_shape_table_and_prewarm() {
             assert!(prewarmed.contains(key), "{case}: {key:?}");
             assert_eq!(key.flags(), flags, "{case}: {key:?}");
         }
+    }
+}
+
+/// A static face asked at two weights proves one table (F-712): a bold and
+/// a regular numeric style both key on the face's own weight, so they share
+/// its proof and its table, and the table places the bold style's price at
+/// the keys a shape and the glyph prewarm give it. The bold style is
+/// declared first, so the proof shapes its probe at 700 in a face keyed at
+/// its own weight.
+#[test]
+fn a_static_face_proves_one_table_for_two_weights() {
+    let library = library_of(Face::A);
+    let regular = numeric_style(Face::A.family());
+    let mut declared = crate::DeclaredStyles::new();
+    let ids = [regular.bold(), regular].map(|style| declared.declare(&style));
+    let (mut engine, _) = TextEngine::prepared(&library, &declared);
+    let tables = ids.map(|id| wait_for_table(&library, &mut engine, id));
+    assert_eq!(tables[0], tables[1], "one table for both weights");
+    assert_eq!(library.numeric_store().proofs(), 1, "one proof for both");
+    let price = "187.42 -0.05%";
+    let mut prewarmed = Vec::new();
+    engine.prewarm_glyphs(1.0, &mut prewarmed);
+    let mut placed = [GlyphPlace::default(); 16];
+    tables[0]
+        .place(price.as_bytes(), 13.0, &mut placed)
+        .expect("every byte accepted");
+    let shaped = engine.shape(price, ids[0], None, 1.0).expect("declared");
+    let run = shaped.displayed_runs().first().expect("one line");
+    let theirs: Vec<_> = run.located().collect();
+    let ours: Vec<_> = placed[..price.len()]
+        .iter()
+        .map(|glyph| tables[0].locate(glyph, 13.0, 1.0, run.line_y()))
+        .collect();
+    assert_eq!(ours, theirs);
+    for (key, _) in &ours {
+        assert!(prewarmed.contains(key), "{key:?}");
     }
 }
 
