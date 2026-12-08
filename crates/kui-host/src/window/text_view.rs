@@ -1487,7 +1487,10 @@ impl TextView {
                     self.validate(MenuAction::App, Some(tag), text_chord, false)
                 })
             } else {
-                Gated::unread(Gate::Search, Chord::of(event))
+                Gated {
+                    open: menu_chords::is_open(),
+                    ..Gated::unread(Gate::Search, Chord::of(event))
+                }
             };
             how.set(match gated.gate {
                 Gate::Pass(why) => How::Passed(why),
@@ -2689,9 +2692,9 @@ struct Searched<'a> {
 /// item by the route ([`menu_fire::ROUTE`], [`fire_chord`]), or the menu's
 /// own (`performKeyEquivalent:`) when the route finds no item, declines
 /// the one it finds, or a dev build's switch picks it; always the menu's
-/// own for the prime, while the chord table is open
-/// ([`menu_chords::is_open`]), and for a chord the current table holds no
-/// item on by its key alone ([`Gated::held`]): the find would miss.
+/// own for the prime, while the chord table is open ([`Gated::open`]), and
+/// for a chord the current table holds no item on by its key alone
+/// ([`Gated::held`]): the find would miss.
 ///
 /// With debug events on, one debug line per search, as the beep's
 /// ([`crate::app::host_calls::system_beep`]): the search's time (`micros`),
@@ -2711,11 +2714,13 @@ struct Searched<'a> {
 /// around an action that does no work. The line also names the arm that
 /// fired the chord (`fire`, [`menu_fire::fire`]), whether an arm that
 /// finds the item found none and fell back to the menu's search
-/// (`fell_back`), the time such an arm's find took, hit or miss
-/// (`find_micros`, inside `search_to_action` when an action ran), and the
-/// key-down's own time (`key_at`, microseconds since boot), so a run's
-/// lines can be paired press by press (F-563's no-flash arm). A build that
-/// compiles debug events out (release) reads no clock and stamps nothing.
+/// (`fell_back`), whether the table held the chord by its key (`held`;
+/// false: the menu's own search, with no find), the time such an arm's
+/// find took, hit or miss (`find_micros`, inside `search_to_action` when
+/// an action ran), and the key-down's own time (`key_at`, microseconds
+/// since boot), so a run's lines can be paired press by press (F-563's
+/// no-flash arm). A build that compiles debug events out (release) reads
+/// no clock and stamps nothing.
 fn search_menu(
     menu: Searched<'_>,
     event: &NSEvent,
@@ -2734,7 +2739,7 @@ fn search_menu(
     // table holds no item on, by its key alone, is one the find would miss
     // (a wild bar searches every character chord): the menu's own search,
     // with no walk before it.
-    let fire = if prime || menu_chords::is_open() || !menu.gated.held {
+    let fire = if prime || menu.gated.open || !menu.gated.held {
         Fire::Menu
     } else {
         menu_fire::fire()
@@ -2775,6 +2780,7 @@ fn search_menu(
         prime,
         fire = fire.name(),
         fell_back,
+        held = menu.gated.held,
         find_micros = found_at.map(|at| micros(start, at)),
         key_at = micros(0.0, event.timestamp()),
         search_to_action = action.as_ref().map(|action| micros(start, action.at)),
