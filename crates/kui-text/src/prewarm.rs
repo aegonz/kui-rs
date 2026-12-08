@@ -370,7 +370,7 @@ impl TextEngine {
     /// order and their specs prewarmed ([`DeclaredStyles::specs`],
     /// [`Self::prewarm`]), the decoration geometry of each that draws one
     /// worked out ([`Self::decoration_geometry`]), and what the prewarm
-    /// cost.
+    /// cost (the report leaves the geometry's work out).
     ///
     /// The engine belongs to the thread that prepares it until
     /// [`Self::release`] hands it on. So the thread that builds a window

@@ -2822,11 +2822,14 @@ impl PaintCx<'_> {
     /// ([`DecorationGeometry`](kui_text::DecorationGeometry)): a snapped
     /// stroke on whole points below the baseline, or a hairline at its
     /// exact width and distance. `x` and `baseline` snap to whole device
-    /// pixels as a text verb's run origin does (the node's offset and the
-    /// point each rounded, then added), so a `baseline` of a text's `at`
+    /// pixels by the rule a text verb's run origin takes at the top left
+    /// (the node's offset and the point each rounded, then added; a point
+    /// that is not finite counts as 0), so a `baseline` of a text's `at`
     /// plus its first line's whole-pixel baseline lands on its glyphs'
-    /// row. A window with no text engine, or an unknown style, draws
-    /// nothing (a debug build stops at it).
+    /// row. At a scale that is not whole, float error can put that sum a
+    /// device pixel off the row when the text's `at` sits exactly on a half
+    /// device pixel. A window with no text engine, or an unknown style,
+    /// draws nothing (a debug build stops at it).
     pub fn decoration(
         &mut self,
         x: [f32; 2],
@@ -2847,23 +2850,23 @@ impl PaintCx<'_> {
             );
             return;
         };
-        let [bx, by] = self.base;
         // The built-in dash ids (`DashEntry::BUILT_IN`).
         let dash = match line.dash {
             kui_text::DecorationDash::Solid => 0,
             kui_text::DecorationDash::Dashed => 1,
             kui_text::DecorationDash::Dotted => 2,
         };
-        // On whole device pixels as a text verb's run origin
-        // (`anchor_origin_px`): the base and the point each rounded, then
-        // added, so the baseline lands on the glyphs' row.
-        let scale = self.scale;
-        let snap =
-            |base: f32, at: f32| ((base * scale).round() + (at * scale + 0.5).floor()) / scale;
+        // On whole device pixels by a text verb's own rule
+        // (`anchor_origin_px`, top left): the base and the point each
+        // rounded, then added, so the baseline lands on the glyphs' row.
+        let (scale, base) = (self.scale, self.base);
+        let left = anchor_origin_px(base, [x[0], baseline], [0.0; 2], Align2::LEFT_TOP, scale);
+        let right = anchor_origin_px(base, [x[1], baseline], [0.0; 2], Align2::LEFT_TOP, scale);
+        let point = |px: i32| px as f32 / scale;
         *self.scratch.slot() = decoration_record(
             line.stroke(&geometry),
-            [snap(bx, x[0]), snap(bx, x[1])],
-            snap(by, baseline),
+            [point(left[0]), point(right[0])],
+            point(left[1]),
             paint,
             self.row,
         )

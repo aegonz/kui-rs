@@ -257,7 +257,7 @@ impl DecorationLine {
     /// thick from the same top, a hairline twice as wide
     /// ([`DecorationWeight::Thick`]).
     #[must_use]
-    pub fn stroke(self, geometry: &DecorationGeometry) -> Stroke {
+    pub const fn stroke(self, geometry: &DecorationGeometry) -> Stroke {
         let mut stroke = geometry.stroke(self.kind);
         if matches!(self.weight, DecorationWeight::Thick) {
             stroke.thickness = if stroke.hairline {
@@ -624,7 +624,8 @@ mod tests {
 
     /// Thick: a snapped stroke `ceil(2T)` points from the regular top (`T`
     /// = 1.2 draws 3, where twice the whole points would draw 4; a whole
-    /// `T` doubles), a hairline twice as wide; regular is the style's.
+    /// `T` doubles), a hairline twice as wide; regular is the style's. A
+    /// thick strike takes `ceil(2r)` from its own top.
     #[test]
     fn a_thick_line_is_ceil_2t_from_the_same_top() {
         let thick = |t: f64| {
@@ -649,6 +650,19 @@ mod tests {
         let (regular, wide, _) = thick(0.3);
         assert!(regular.hairline && wide.hairline);
         assert!((wide.thickness - 2.0 * regular.thickness).abs() < 1e-6);
+        // A thick strike the same way, from its own `r` (F-706 measures
+        // where native places one).
+        let geometry = DecorationGeometry::from_metrics(&metrics(20.5, 5.5, 0.0, 1.2, 10.32));
+        let regular = geometry.strike;
+        let wide = DecorationLine::new(DecorationKind::Strikethrough)
+            .thick()
+            .stroke(&geometry);
+        assert!(!regular.hairline && !wide.hairline);
+        assert_eq!(
+            (wide.offset, wide.thickness),
+            (regular.offset, (2.0 * regular.raw).ceil())
+        );
+        assert!(wide.thickness > regular.thickness);
     }
 }
 
@@ -764,6 +778,7 @@ mod engine_tests {
         let struck = declared.declare(&plex(16.0).strikethrough());
         let plain = declared.declare(&plex(20.0));
         let (mut engine, _) = TextEngine::prepared(&library, &declared);
+        assert_eq!(engine.undeclared_scans(), 0, "the geometry scans nothing");
         for (id, scale) in [(underlined, 1.0), (struck, 2.0)] {
             let lines = engine.decorated("a quiet gully", id, None, scale, None);
             let geometry = lines.expect("decorated").geometry;
@@ -944,7 +959,7 @@ mod engine_tests {
 
     /// A slot drops its cuts with its shape. The room for the kept cuts
     /// grows with the slots that have had them: nothing before the first
-    /// underline, and none of it reserved ahead.
+    /// underline, none of it reserved ahead, and never past the slots.
     #[test]
     fn a_slot_drops_its_cuts_with_its_shape() {
         let mut engine = TextEngine::new(&library());
@@ -964,10 +979,7 @@ mod engine_tests {
         }
         assert!(engine.evictions() > 0, "anchor: the cache turned over");
         let room = engine.cuts_room();
-        assert!(
-            (slots..2 * slots).contains(&room),
-            "every slot cut: room for {room}"
-        );
+        assert_eq!(room, slots, "every slot cut, room for no more");
         let passes = engine.cut_passes();
         engine.decorated("gully", underlined, None, 1.0, None);
         assert!(engine.shape_invocations() > shapes);
