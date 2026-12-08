@@ -230,8 +230,8 @@ impl Watch {
 
 /// The readout's window field, appended to a line:
 /// ` | window 120 Hz adaptive windowed visible changed 0`, then
-/// ` | tour B hold` in a tour. `changed` is the times the state changed in
-/// the line's second. Before the first read the state reads `?`; off
+/// ` | tour B hold` in a tour. `changed` is the times the state changed
+/// since the line before. Before the first read the state reads `?`; off
 /// every screen (or on one whose refresh is unknown), `no display`.
 pub fn field(out: &mut String, state: Option<WindowState>, changed: u64, tour: Option<TourStatus>) {
     out.push_str(" | window ");
@@ -667,9 +667,9 @@ mod appkit {
     fn read(window: &NSWindow, mtm: MainThreadMarker) -> WindowState {
         let screens = NSScreen::screens(mtm);
         let screen = window.screen().and_then(|screen| {
-            let index = screens
-                .iter()
-                .position(|listed| std::ptr::eq(&raw const *listed, &raw const *screen))?;
+            // `==` is `isEqual:`: AppKit does not promise the same object
+            // for the same screen.
+            let index = screens.iter().position(|listed| *listed == *screen)?;
             let display = display_of(&screen)?;
             Some(Place {
                 index: u8::try_from(index).ok()?,
@@ -686,9 +686,11 @@ mod appkit {
         }
     }
 
-    /// Carry out `command` on the main thread. A toggle is sent only when
-    /// the window is not already where it leads.
-    fn act(title: &'static str, command: Command) {
+    /// Carry out `command` on the main thread. A move centres a window of
+    /// `size` (the window's first, so every arm shows the same window) on
+    /// its screen; a toggle is sent only when the window is not already
+    /// where it leads.
+    fn act(title: &'static str, command: Command, size: (f64, f64)) {
         on_main(title, move |window, mtm| {
             let full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
             match command {
@@ -697,9 +699,8 @@ mod appkit {
                         return;
                     };
                     let area = screen.visibleFrame();
-                    let frame = window.frame();
                     let (x, y, width, height) = centred(
-                        (frame.size.width, frame.size.height),
+                        size,
                         (
                             area.origin.x,
                             area.origin.y,
@@ -763,22 +764,37 @@ mod appkit {
                         return;
                     }
                     if looking.elapsed() >= SEEK_TIMEOUT {
-                        say("tour: the window was not seen visible in 10 s; no tour");
+                        say("tour: the window was not seen visible in 10 s; no tour, closing");
+                        act(title, Command::Close, (0.0, 0.0));
                         return;
                     }
                     thread::park_timeout(TOUR_EVERY);
                 }
                 let (screens_tx, screens_rx) = mpsc::channel();
-                on_main(title, move |_window, mtm| {
+                on_main(title, move |window, mtm| {
                     let screens = NSScreen::screens(mtm)
                         .iter()
                         .map(|screen| display_of(&screen))
                         .collect::<Vec<_>>();
-                    let _ = screens_tx.send(screens);
+                    let size = window.frame().size;
+                    let _ = screens_tx.send((screens, (size.width, size.height)));
                 });
-                let Ok(screens) = screens_rx.recv_timeout(SEEK_TIMEOUT) else {
-                    say("tour: no screen list in 10 s; no tour");
-                    return;
+                // Polled, so a window that closes meanwhile ends the thread
+                // within a tick.
+                let asked = Instant::now();
+                let (screens, size) = loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match screens_rx.recv_timeout(TOUR_EVERY) {
+                        Ok(found) => break found,
+                        Err(mpsc::RecvTimeoutError::Timeout) if asked.elapsed() < SEEK_TIMEOUT => {}
+                        Err(_) => {
+                            say("tour: no screen list; no tour, closing");
+                            act(title, Command::Close, (0.0, 0.0));
+                            return;
+                        }
+                    }
                 };
                 let arms = plan(&screens);
                 say(&describe(&arms));
@@ -790,7 +806,7 @@ mod appkit {
                         say(&note);
                     }
                     if let Some(command) = next.command {
-                        act(title, command);
+                        act(title, command, size);
                     }
                     thread::park_timeout(TOUR_EVERY);
                 }
@@ -871,7 +887,7 @@ mod tests {
         );
     }
 
-    /// The owner's rig, in every order the OS may list it: home is the
+    /// A three-display rig, in every order the OS may list it: home is the
     /// adaptive panel, then 165 Hz, then 75 Hz, home, home full screen,
     /// home again for the shorter last hold.
     #[test]
@@ -1179,8 +1195,8 @@ mod tests {
             .0
     }
 
-    /// The window opens on the 75 Hz display (as three of four did in the
-    /// owner's run): the tour moves it home first, holds each arm its full
+    /// The window opens on the 75 Hz display (a run that opened on the
+    /// slowest display): the tour moves it home first, holds each arm its full
     /// time from arrival, sends each command once, and closes the window.
     #[test]
     fn the_tour_takes_the_window_through_every_arm_and_closes_it() {

@@ -88,9 +88,12 @@
 //!   display, named by refresh as the pacer reads it (`120 Hz adaptive`,
 //!   `165 Hz fixed`; `no display` off every screen, `?` before the first
 //!   read), `windowed` or `full-screen`, `visible` or `occluded` (no part
-//!   of it visible), and `changed N`, the times that state changed in the
-//!   line's second. The window is read on the main thread four times a
-//!   second, so a change shows on the line it happened in or the next.
+//!   of it visible), and `changed N`, the times that state changed since
+//!   the line before. The window is read on the main thread four times a
+//!   second, so a change shows on the line it happened in or the next. A
+//!   hidden window builds no frame and prints no line, so its seconds are
+//!   missing from the readout, not marked: the `idle` line carries the
+//!   window field too, and the next line that prints counts the changes.
 //! - `tour`: with `--tour`, the arm the tour is on as the line prints,
 //!   `seek` while it moves the window there and `hold` once it is there,
 //!   or `done`. The tour also prints a `tour` line at each step on the
@@ -715,7 +718,8 @@ fn clock_line(opened: Instant) -> String {
 }
 
 /// `line` with the window field appended: the watch's state and the tour's
-/// as they are now, and `changed`, the state's changes in the line's second.
+/// as they are now, and `changed`, the state's changes since the line
+/// before.
 fn with_window(mut line: String, watch: &Watch, changed: u64) -> String {
     tour::field(&mut line, watch.state(), changed, watch.tour());
     line
@@ -754,24 +758,24 @@ impl Readout {
             allocs = now_allocs;
             // A tick after the frames stop still folds the records the last
             // busy tick held back, and the last frame's allocations.
+            // A second that prints nothing (a hidden window builds no
+            // frame) keeps its changes for the next line that prints.
             let now_changes = self.watch.changes();
-            let changed = now_changes.saturating_sub(seen_changes);
-            seen_changes = now_changes;
-            let printed = if busy {
-                Some(line(opened.elapsed(), moved, &second, allocated))
-            } else if folded > 0 || allocated != Allocs::default() {
-                Some(tail_line(opened.elapsed(), moved, &second, allocated))
-            } else {
-                None
+            let mut show = |text: String| {
+                let changed = now_changes.saturating_sub(seen_changes);
+                seen_changes = now_changes;
+                println!("{}", with_window(text, &self.watch, changed));
             };
-            if let Some(printed) = printed {
-                println!("{}", with_window(printed, &self.watch, changed));
+            if busy {
+                show(line(opened.elapsed(), moved, &second, allocated));
+            } else if folded > 0 || allocated != Allocs::default() {
+                show(tail_line(opened.elapsed(), moved, &second, allocated));
             }
             if busy {
                 idle = false;
             } else if !idle {
                 idle = true;
-                println!("{}", idle_line(opened.elapsed()));
+                show(idle_line(opened.elapsed()));
             }
             if stopping {
                 break;
