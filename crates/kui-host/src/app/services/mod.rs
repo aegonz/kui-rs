@@ -7,6 +7,8 @@
 //! alike.
 
 #[cfg(target_os = "macos")]
+mod keychain;
+#[cfg(target_os = "macos")]
 mod open_url;
 
 use kui_types::host::{HostError, HostJob, HostReply, HostRequest};
@@ -41,11 +43,21 @@ pub(crate) fn run_main(job: HostJob) {
     answer(job, Err(HostError::Unsupported));
 }
 
-/// The worker's services: none yet (the Keychain's land with its PR), so
-/// every request answers `Unsupported`. A cancel that reaches the worker
-/// names a request already run or running.
+/// The worker's services: the Keychain (`keychain`), on the host worker's
+/// thread. A cancel that reaches the worker names a request already run or
+/// running: a Keychain call cannot be taken back, and its effect may have
+/// happened. Any other request answers `Unsupported`.
 pub(crate) fn run_worker(job: HostJob) {
     if matches!(job.request, HostRequest::Cancel { .. }) {
+        return;
+    }
+    if let Err(error) = job.request.check() {
+        answer(job, Err(error));
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(job.request, HostRequest::Keychain(_)) {
+        keychain::run(job);
         return;
     }
     answer(job, Err(HostError::Unsupported));
@@ -55,7 +67,9 @@ pub(crate) fn run_worker(job: HostJob) {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use kui_types::host::{Activate, Executor, HostReply, OpenUrl, ReplySink, Reveal};
+    use kui_types::host::{
+        Activate, Executor, HostReply, OpenUrl, ReadSecret, ReplySink, Reveal, StoreSecret,
+    };
 
     use super::*;
 
@@ -81,20 +95,27 @@ mod tests {
         run_main(job(&log, OpenUrl::web("javascript:alert(1)").into()));
         run_main(job(&log, OpenUrl::any("no scheme").into()));
         run_main(job(&log, Reveal::new(Vec::<String>::new()).into()));
+        run_worker(job(&log, ReadSecret::new("").into()));
+        run_worker(job(
+            &log,
+            StoreSecret::new("user", "pw").in_service("").into(),
+        ));
         assert_eq!(
             *log.lock().unwrap(),
             [
                 Err(HostError::Invalid("only an http or https URL opens here")),
                 Err(HostError::Invalid("the URL has no scheme")),
                 Err(HostError::Invalid("no file to reveal")),
+                Err(HostError::Invalid("the Keychain account is empty")),
+                Err(HostError::Invalid("the Keychain service is empty")),
             ]
         );
     }
 
     /// A cancel that reaches an executor answers nothing and calls
-    /// nothing; the worker has no service yet.
+    /// nothing; the worker serves the Keychain only.
     #[test]
-    fn a_cancel_does_nothing_and_the_worker_has_no_service() {
+    fn a_cancel_does_nothing_and_the_worker_serves_the_keychain_only() {
         let log = Log::default();
         let cancel = |on| HostRequest::Cancel {
             ticket: kui_types::host::Ticket::next(),

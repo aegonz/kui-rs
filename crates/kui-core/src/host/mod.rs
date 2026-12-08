@@ -170,7 +170,10 @@ impl<T: FromReply> HostCall<T> {
 
     /// Start `request` unless a request is pending ([`HostRefused::Busy`],
     /// and nothing changed): for a panel, a Keychain write, anything that
-    /// must not run twice at once.
+    /// must not run twice at once. Like every request a view starts, it
+    /// lives as long as the view's state: one still queued when the state
+    /// goes is dropped unrun. A write that must land even then is sent for
+    /// its effect instead (`Lease::host_send`).
     ///
     /// # Errors
     ///

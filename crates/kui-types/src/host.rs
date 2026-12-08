@@ -4,8 +4,9 @@
 //! ([`HostReply`] or [`HostError`]), and the job that carries a request
 //! from the window that asked to the thread that runs it ([`HostJob`]).
 //! App code names a request by its own type ([`OpenUrl`], [`Reveal`],
-//! [`Activate`]), each an [`Ask`] that names its answer's type; a cancel is
-//! the seam's own and no `Ask`, so app code never starts one.
+//! [`Activate`], the Keychain's [`StoreSecret`], [`ReadSecret`] and
+//! [`DeleteSecret`]), each an [`Ask`] that names its answer's type; a
+//! cancel is the seam's own and no `Ask`, so app code never starts one.
 //! kui-core builds requests (`kui_core::host::HostCall`,
 //! `Lease::host_send`) and kui-host runs them. Each can name this crate and
 //! neither can name the other (kui-core's `tests/dependency_gate.rs`), so
@@ -13,8 +14,8 @@
 //!
 //! - **A request is plain data,** so a test's fake host can match on it.
 //!   The enums are `#[non_exhaustive]`: each service adds its request and
-//!   its reply (the open and save panels, the Keychain) in its own PR, with
-//!   its executor and its fake.
+//!   its reply (the open and save panels next) in its own PR, with its
+//!   executor and its fake.
 //! - **Each request runs on one executor** ([`Executor`]): the main thread
 //!   (AppKit) or the host worker (calls that may block).
 //! - **A job answers once.** [`HostJob::answer`] gives its reply sink the
@@ -272,14 +273,325 @@ impl Reveal {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Activate;
 
+/// A secret's bytes: a password, a token (host-seam note §4 (f)). What the
+/// Keychain stores ([`StoreSecret`]) and reads back ([`ReadSecret`]).
+///
+/// - **It zeroes its bytes as it drops,** with volatile writes the compiler
+///   keeps.
+/// - **Its `Debug` prints neither its bytes nor its length.**
+/// - **Two secrets compare in constant time** for a given length: the
+///   compare reads every byte, whatever differs first.
+/// - **It has no `Clone`:** each copy is one more buffer to zero.
+///   [`Self::expose`] lends the bytes.
+///
+/// What it cannot zero: a copy made before it took the bytes (a `String`
+/// the app built, a network buffer), and the OS's copies (the Keychain's
+/// own buffers, freed by the OS unzeroed).
+pub struct Secret {
+    bytes: Box<[u8]>,
+}
+
+impl Secret {
+    /// A secret holding `bytes`. A `Vec` or a `String` moves in; a `&[u8]`
+    /// or a `&str` is copied (the caller's copy stays the caller's). A
+    /// moved buffer with spare capacity is copied to an exact one, and the
+    /// old buffer, spare capacity included, is zeroed before it is freed.
+    #[must_use]
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        let mut bytes = bytes.into();
+        if bytes.len() == bytes.capacity() {
+            // No reallocation: the box takes this very buffer.
+            return Self {
+                bytes: bytes.into_boxed_slice(),
+            };
+        }
+        let exact = Self {
+            bytes: Box::from(bytes.as_slice()),
+        };
+        // The spare capacity may hold bytes a truncation left; fill it, so
+        // the wipe reaches it, at the capacity it has (no reallocation).
+        let capacity = bytes.capacity();
+        bytes.resize(capacity, 0);
+        wipe(&mut bytes);
+        exact
+    }
+
+    /// The bytes, lent.
+    #[must_use]
+    pub fn expose(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The number of bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether it holds no byte.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+/// Zero `bytes` with volatile writes, which the compiler may not drop as
+/// dead stores before a free.
+fn wipe(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe(&mut self.bytes);
+        #[cfg(test)]
+        tests::wiped::seen(&self.bytes);
+    }
+}
+
+impl From<Vec<u8>> for Secret {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl From<String> for Secret {
+    fn from(text: String) -> Self {
+        Self::new(text)
+    }
+}
+
+impl From<&[u8]> for Secret {
+    fn from(bytes: &[u8]) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(text: &str) -> Self {
+        Self::new(text)
+    }
+}
+
+impl PartialEq for Secret {
+    /// Equal lengths and equal bytes. For one length it reads every byte
+    /// and folds the differences, with no early return; the lengths
+    /// themselves are compared first, and may show in its time.
+    fn eq(&self, other: &Self) -> bool {
+        if self.bytes.len() != other.bytes.len() {
+            return false;
+        }
+        let differs = self
+            .bytes
+            .iter()
+            .zip(other.bytes.iter())
+            .fold(0_u8, |acc, (a, b)| std::hint::black_box(acc | (a ^ b)));
+        differs == 0
+    }
+}
+
+impl Eq for Secret {}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// A Keychain item: a generic password, named by its service and its
+/// account (host-seam note §4 (f)).
+///
+/// Its `Debug` shows the service and the account's length only: an
+/// account name may be a person's address.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeychainItem {
+    /// The item's service; `None` is the app's own: its bundle id, or
+    /// `dev.kui.<binary name>` in a run with no bundle.
+    pub service: Option<String>,
+    /// The name the app keeps the item under (a user, a server).
+    pub account: String,
+}
+
+impl KeychainItem {
+    /// The app's item `account`, in the app's own service.
+    #[must_use]
+    pub fn new(account: impl Into<String>) -> Self {
+        Self {
+            service: None,
+            account: account.into(),
+        }
+    }
+
+    /// The same item, in `service` instead of the app's own.
+    #[must_use]
+    pub fn in_service(mut self, service: impl Into<String>) -> Self {
+        self.service = Some(service.into());
+        self
+    }
+
+    /// Whether it names an item: an account that is not empty, and a
+    /// service, when given, that is not empty either. Every executor, the
+    /// fake's included, checks it first.
+    ///
+    /// # Errors
+    ///
+    /// `Invalid`, saying which rule failed.
+    pub fn check(&self) -> Result<(), HostError> {
+        if self.account.is_empty() {
+            return Err(HostError::Invalid("the Keychain account is empty"));
+        }
+        if self.service.as_deref() == Some("") {
+            return Err(HostError::Invalid("the Keychain service is empty"));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for KeychainItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeychainItem")
+            .field("service", &self.service)
+            .field("account_len", &self.account.len())
+            .finish()
+    }
+}
+
+/// Store a secret in the Keychain (host-seam note §4 (f)): the item's
+/// secret is replaced, or the item is added when there is none. Answers
+/// `()`.
+///
+/// It runs on the host worker, as every Keychain call does: a call can wait
+/// on a system prompt (the user asked whether this app may use the item),
+/// and the requests behind it wait too. An ad hoc signed build is a new
+/// code identity at every rebuild, so macOS asks again for the items an
+/// earlier build stored: sign Keychain work with a stable identity (the
+/// bundle tool's `--sign`).
+///
+/// **A write from a view lives as long as the view's state.** One started
+/// through kui-core's `HostCall` and still queued when the state goes (the
+/// state removed, its window closed) is dropped unrun, as every view's
+/// request is (host-seam note §3.2). A write that must land is sent for its
+/// effect: kui-core's `Lease::host_send`, or the app scope's `HostHandle`.
+/// Those run even after the window closes: at quit the worker serves what
+/// is queued before it stops, within the exit's budget.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoreSecret {
+    /// The item.
+    pub item: KeychainItem,
+    /// Its new secret.
+    pub secret: Secret,
+}
+
+impl StoreSecret {
+    /// Store `secret` as the app's item `account`.
+    #[must_use]
+    pub fn new(account: impl Into<String>, secret: impl Into<Secret>) -> Self {
+        Self {
+            item: KeychainItem::new(account),
+            secret: secret.into(),
+        }
+    }
+
+    /// The same store, in `service` instead of the app's own.
+    #[must_use]
+    pub fn in_service(mut self, service: impl Into<String>) -> Self {
+        self.item = self.item.in_service(service);
+        self
+    }
+}
+
+/// Read a secret from the Keychain (host-seam note §4 (f)). Answers
+/// `Option<Secret>`: `None` when there is no such item.
+///
+/// Read secrets from a task, through the scope's `HostHandle` and its
+/// future, and keep in a view only what it shows ("signed in"), never the
+/// secret: a view's `Remote` keeps its last value, and its reply inbox keeps
+/// the value it replaced until the next reply.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReadSecret {
+    /// The item.
+    pub item: KeychainItem,
+}
+
+impl ReadSecret {
+    /// Read the app's item `account`.
+    #[must_use]
+    pub fn new(account: impl Into<String>) -> Self {
+        Self {
+            item: KeychainItem::new(account),
+        }
+    }
+
+    /// The same read, in `service` instead of the app's own.
+    #[must_use]
+    pub fn in_service(mut self, service: impl Into<String>) -> Self {
+        self.item = self.item.in_service(service);
+        self
+    }
+}
+
+/// Delete an item from the Keychain (host-seam note §4 (f)). Answers
+/// `bool`: whether there was one. A delete from a view lives as long as
+/// the view's state, as [`StoreSecret`] says.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeleteSecret {
+    /// The item.
+    pub item: KeychainItem,
+}
+
+impl DeleteSecret {
+    /// Delete the app's item `account`.
+    #[must_use]
+    pub fn new(account: impl Into<String>) -> Self {
+        Self {
+            item: KeychainItem::new(account),
+        }
+    }
+
+    /// The same delete, in `service` instead of the app's own.
+    #[must_use]
+    pub fn in_service(mut self, service: impl Into<String>) -> Self {
+        self.item = self.item.in_service(service);
+        self
+    }
+}
+
+/// A Keychain request ([`HostRequest::Keychain`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeychainOp {
+    /// [`StoreSecret`].
+    Store(StoreSecret),
+    /// [`ReadSecret`].
+    Read(ReadSecret),
+    /// [`DeleteSecret`].
+    Delete(DeleteSecret),
+}
+
+impl KeychainOp {
+    /// The item it names.
+    #[must_use]
+    pub const fn item(&self) -> &KeychainItem {
+        match self {
+            Self::Store(store) => &store.item,
+            Self::Read(read) => &read.item,
+            Self::Delete(delete) => &delete.item,
+        }
+    }
+}
+
 /// A request app code may start, naming the type of its answer.
 ///
 /// kui-core's `HostCall<Self::Answer>`, `Lease::host_send` and kui-host's
 /// `HostHandle` take only these. **Sealed:** only this crate's request
-/// kinds ([`OpenUrl`], [`Reveal`], [`Activate`]) implement it, each with
-/// the answer its request gives, so a request can be paired with no other
-/// answer type, and no `Ask` is a [`HostRequest::Cancel`]: only the seam
-/// ends a request, for the requester that started it.
+/// kinds ([`OpenUrl`], [`Reveal`], [`Activate`], and the Keychain's
+/// [`StoreSecret`], [`ReadSecret`] and [`DeleteSecret`]) implement it,
+/// each with the answer its request gives, so a request can be paired with
+/// no other answer type, and no `Ask` is a [`HostRequest::Cancel`]: only
+/// the seam ends a request, for the requester that started it.
 ///
 /// ```compile_fail
 /// // Outside this crate the seal cannot be named, so no other type is an
@@ -360,6 +672,36 @@ impl Ask for Activate {
     type Answer = ();
 }
 
+impl sealed::Request for StoreSecret {
+    fn into_request(self) -> HostRequest {
+        HostRequest::Keychain(KeychainOp::Store(self))
+    }
+}
+
+impl sealed::Request for ReadSecret {
+    fn into_request(self) -> HostRequest {
+        HostRequest::Keychain(KeychainOp::Read(self))
+    }
+}
+
+impl sealed::Request for DeleteSecret {
+    fn into_request(self) -> HostRequest {
+        HostRequest::Keychain(KeychainOp::Delete(self))
+    }
+}
+
+impl Ask for StoreSecret {
+    type Answer = ();
+}
+
+impl Ask for ReadSecret {
+    type Answer = Option<Secret>;
+}
+
+impl Ask for DeleteSecret {
+    type Answer = bool;
+}
+
 /// A queue a job enters through [`HostJob::queue_into`]: a `Vec` (a
 /// window's outbox) or a `VecDeque` (kui-host's job queues, popped at the
 /// front). Sealed: only these two.
@@ -409,6 +751,10 @@ pub enum HostRequest {
     Reveal(Reveal),
     /// Bring the app forward (§4 (c)). Answers [`HostReply::Done`].
     Activate(Activate),
+    /// Store, read or delete a Keychain item (§4 (f)), on the worker.
+    /// Answers [`HostReply::Done`], [`HostReply::Secret`] or
+    /// [`HostReply::Deleted`].
+    Keychain(KeychainOp),
     /// End request `ticket`'s work, on `on`, the executor that runs it. A
     /// cancel whose request still waits in a queue removes it there
     /// ([`HostJob::queue_into`]); one that reaches the executor ends what it
@@ -435,13 +781,14 @@ impl HostRequest {
     pub const fn executor(&self) -> Executor {
         match self {
             Self::OpenUrl(_) | Self::Reveal(_) | Self::Activate(_) => Executor::Main,
+            Self::Keychain(_) => Executor::Worker,
             Self::Cancel { on, .. } => *on,
         }
     }
 
-    /// The request's own check ([`OpenUrl::check`], [`Reveal::check`]),
-    /// which every executor makes before it runs anything, so the fake host
-    /// and the system host refuse alike.
+    /// The request's own check ([`OpenUrl::check`], [`Reveal::check`],
+    /// [`KeychainItem::check`]), which every executor makes before it runs
+    /// anything, so the fake host and the system host refuse alike.
     ///
     /// # Errors
     ///
@@ -450,8 +797,27 @@ impl HostRequest {
         match self {
             Self::OpenUrl(open) => open.check(),
             Self::Reveal(reveal) => reveal.check(),
+            Self::Keychain(op) => op.item().check(),
             Self::Activate(_) | Self::Cancel { .. } => Ok(()),
         }
+    }
+}
+
+impl From<StoreSecret> for HostRequest {
+    fn from(store: StoreSecret) -> Self {
+        Self::Keychain(KeychainOp::Store(store))
+    }
+}
+
+impl From<ReadSecret> for HostRequest {
+    fn from(read: ReadSecret) -> Self {
+        Self::Keychain(KeychainOp::Read(read))
+    }
+}
+
+impl From<DeleteSecret> for HostRequest {
+    fn from(delete: DeleteSecret) -> Self {
+        Self::Keychain(KeychainOp::Delete(delete))
     }
 }
 
@@ -478,8 +844,12 @@ impl From<Activate> for HostRequest {
 #[non_exhaustive]
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostReply {
-    /// The work is done (open URL, reveal, activate).
+    /// The work is done (open URL, reveal, activate, a Keychain store).
     Done,
+    /// A Keychain read's secret; `None` when there is no such item.
+    Secret(Option<Secret>),
+    /// Whether a Keychain delete found an item to delete.
+    Deleted(bool),
 }
 
 /// Why a request gave no answer.
@@ -538,10 +908,32 @@ pub trait FromReply: Sized + Send + 'static {
     fn from_reply(reply: HostReply) -> Result<Self, HostError>;
 }
 
+/// A reply of another kind than the answer's type: a host bug.
+const OTHER_KIND: HostError = HostError::Invalid("the host answered with another kind of reply");
+
 impl FromReply for () {
     fn from_reply(reply: HostReply) -> Result<Self, HostError> {
         match reply {
             HostReply::Done => Ok(()),
+            HostReply::Secret(_) | HostReply::Deleted(_) => Err(OTHER_KIND),
+        }
+    }
+}
+
+impl FromReply for Option<Secret> {
+    fn from_reply(reply: HostReply) -> Result<Self, HostError> {
+        match reply {
+            HostReply::Secret(secret) => Ok(secret),
+            HostReply::Done | HostReply::Deleted(_) => Err(OTHER_KIND),
+        }
+    }
+}
+
+impl FromReply for bool {
+    fn from_reply(reply: HostReply) -> Result<Self, HostError> {
+        match reply {
+            HostReply::Deleted(found) => Ok(found),
+            HostReply::Done | HostReply::Secret(_) => Err(OTHER_KIND),
         }
     }
 }
@@ -694,6 +1086,137 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    /// The drop observer: what each `Secret` held as its drop ended, just
+    /// before its buffer is freed, on this thread.
+    pub(super) mod wiped {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static SEEN: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+        }
+
+        /// Called by `Secret`'s drop, after its wipe.
+        pub(in super::super) fn seen(bytes: &[u8]) {
+            SEEN.with(|seen| seen.borrow_mut().push(bytes.to_vec()));
+        }
+
+        /// What the drops on this thread saw since the last take.
+        pub(in super::super) fn take() -> Vec<Vec<u8>> {
+            SEEN.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+        }
+    }
+
+    /// A secret's drop zeroes every byte before its buffer is freed: the
+    /// drop observer reads the buffer after the wipe, still allocated.
+    #[test]
+    fn a_secret_zeroes_its_bytes_as_it_drops() {
+        let _ = wiped::take();
+        drop(Secret::new(b"s3cret token".to_vec()));
+        drop(Secret::from("another"));
+        assert_eq!(wiped::take(), [vec![0_u8; 12], vec![0_u8; 7]]);
+    }
+
+    /// A `Vec` with no spare capacity moves in, buffer and all; one with
+    /// spare capacity is copied to an exact buffer, and the old one is
+    /// zeroed whole, the spare bytes a truncation left included.
+    #[test]
+    fn a_secret_takes_an_exact_buffer_and_zeroes_a_loose_one() {
+        let exact = b"exact".to_vec();
+        let (at, len) = (exact.as_ptr(), exact.len());
+        assert_eq!(exact.capacity(), len, "the test's premise");
+        let secret = Secret::new(exact);
+        assert_eq!(secret.expose().as_ptr(), at, "moved, not copied");
+        assert_eq!(secret.len(), len);
+
+        let mut loose = Vec::with_capacity(32);
+        loose.extend_from_slice(b"a longer secret");
+        loose.truncate(4);
+        let secret = Secret::new(loose);
+        assert_eq!(secret.expose(), b"a lo");
+        assert!(!secret.is_empty());
+        assert!(Secret::new(Vec::new()).is_empty());
+    }
+
+    /// Its `Debug` prints no byte and no length, nor does a request or a
+    /// reply that holds it, nor a job carrying the request; an item shows
+    /// its service but only the account's length.
+    #[test]
+    fn a_secrets_debug_prints_no_bytes() {
+        let shown = format!("{:?}", Secret::from("s3cret"));
+        assert_eq!(shown, "Secret(..)");
+        let store = StoreSecret::new("someone@a.example", "s3cret").in_service("org.a.example");
+        let job = format!("{:?}", HostJob::new(store.into(), None));
+        assert!(!job.contains("s3cret"), "{job}");
+        assert!(!job.contains("someone"), "{job}");
+        assert!(job.contains("org.a.example"), "{job}");
+        let reply = format!("{:?}", HostReply::Secret(Some(Secret::from("s3cret"))));
+        assert!(!reply.contains("s3cret"), "{reply}");
+    }
+
+    /// Two secrets are equal when their bytes are; any difference, any
+    /// length, makes them unequal.
+    #[test]
+    fn secrets_compare_by_their_bytes() {
+        assert_eq!(Secret::from("abc"), Secret::from(b"abc".to_vec()));
+        assert_ne!(Secret::from("abc"), Secret::from("abd"));
+        assert_ne!(Secret::from("xbc"), Secret::from("abc"));
+        assert_ne!(Secret::from("abc"), Secret::from("abcd"));
+        assert_eq!(Secret::from(""), Secret::new(Vec::new()));
+    }
+
+    /// The Keychain's requests run on the worker, are checked for an
+    /// account and a service that are not empty, and name their answers.
+    #[test]
+    fn keychain_requests_run_on_the_worker_and_name_their_answers() {
+        fn answer<A: Ask<Answer = T>, T>(_: &A) {}
+        let store = StoreSecret::new("user", "pw");
+        let read = ReadSecret::new("user").in_service("org.a.example");
+        let delete = DeleteSecret::new("user");
+        answer::<_, ()>(&store);
+        answer::<_, Option<Secret>>(&read);
+        answer::<_, bool>(&delete);
+        assert_eq!(read.item.service.as_deref(), Some("org.a.example"));
+        assert_eq!(delete.item.service, None, "the app's own");
+        for request in [
+            HostRequest::from_ask(store),
+            HostRequest::from(read),
+            HostRequest::from(delete),
+        ] {
+            assert_eq!(request.executor(), Executor::Worker);
+            assert_eq!(request.check(), Ok(()));
+        }
+        assert_eq!(
+            HostRequest::from(ReadSecret::new("")).check(),
+            Err(HostError::Invalid("the Keychain account is empty"))
+        );
+        assert_eq!(
+            HostRequest::from(DeleteSecret::new("user").in_service("")).check(),
+            Err(HostError::Invalid("the Keychain service is empty"))
+        );
+    }
+
+    /// Each answer type takes its own reply kind, and refuses another as a
+    /// host bug.
+    #[test]
+    fn each_answer_takes_its_own_reply_kind() {
+        assert_eq!(<()>::from_reply(HostReply::Done), Ok(()));
+        assert_eq!(
+            <Option<Secret>>::from_reply(HostReply::Secret(Some(Secret::from("pw")))),
+            Ok(Some(Secret::from("pw")))
+        );
+        assert_eq!(
+            <Option<Secret>>::from_reply(HostReply::Secret(None)),
+            Ok(None)
+        );
+        assert_eq!(bool::from_reply(HostReply::Deleted(true)), Ok(true));
+        assert_eq!(<()>::from_reply(HostReply::Deleted(false)), Err(OTHER_KIND));
+        assert_eq!(
+            <Option<Secret>>::from_reply(HostReply::Done),
+            Err(OTHER_KIND)
+        );
+        assert_eq!(bool::from_reply(HostReply::Secret(None)), Err(OTHER_KIND));
+    }
 
     /// What a recording sink was given.
     type Log = Arc<Mutex<Vec<Result<HostReply, HostError>>>>;

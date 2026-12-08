@@ -187,6 +187,14 @@ objc2-core-foundation-03 = { package = "objc2-core-foundation", version = "0.3.2
     "CFRunLoop",
     # `CFRunLoopRunInMode` takes a `CFTimeInterval` (the wake's tests).
     "CFDate",
+    # The host seam's Keychain (kui-host `app/services/keychain.rs`): the
+    # query dictionaries Security's item calls take, their strings, the
+    # secret's data and a true flag. Features only: no new package and no
+    # new edge (bitflags is already on, for `CFRunLoop`).
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
 ] }
 # K7a (S-05): `CGDisplayIsBuiltin`, a safe binding in this version. The
 # package is already in Cargo.lock (wgpu-hal, arboard); the `libc` feature

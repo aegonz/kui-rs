@@ -18,7 +18,8 @@
 //!   not a view: a task awaits the answer, runtime-free.
 //!
 //! With `testing`, this module also holds the `FakeHost`, which takes the
-//! place of both executors in tests.
+//! place of both executors in tests, and the Keychain's fake
+//! (`MemoryKeychain`).
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -42,6 +43,8 @@ use crate::app::ime_slot::ImeWake;
 use crate::app::job_queue::JobQueue;
 use crate::window::WindowId;
 
+#[cfg(any(test, feature = "testing"))]
+pub use crate::app::memory_keychain::MemoryKeychain;
 #[cfg(any(test, feature = "testing"))]
 pub use fake::{FakeHost, Seen};
 
@@ -741,6 +744,7 @@ mod fake {
     use parking_lot::Mutex;
 
     use crate::app::host_calls::{HostCallCell, JobRoute};
+    use crate::app::memory_keychain::MemoryKeychain;
 
     /// What the fake host saw, in arrival order ([`FakeHost::seen`]).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -786,8 +790,9 @@ mod fake {
     ///
     /// **Run in order** ([`Self::running`]): it runs each request as it
     /// arrives instead, as an executor runs a batch, keeps it
-    /// ([`Self::with_ran`]) and answers `Done`: the open URL, reveal and
-    /// activate services' fake (a recording opener). A request a cancel
+    /// ([`Self::with_ran`]) and answers it: `Done` for an open URL, a
+    /// reveal and an activate (a recording opener), and a Keychain request
+    /// from its memory keychain ([`Self::keychain`]). A request a cancel
     /// removed before it left its window never reaches it, so a test reads
     /// what the OS would have been asked to do.
     ///
@@ -799,8 +804,8 @@ mod fake {
     /// hand-off passes its worker jobs on before it wakes the main
     /// executor).
     ///
-    /// Each later service's own fake (scripted panels, a memory keychain)
-    /// joins it with that service's PR.
+    /// Each later service's own fake (scripted panels) joins it with that
+    /// service's PR.
     #[derive(Debug, Default)]
     pub struct FakeHost {
         inner: Mutex<Inner>,
@@ -808,6 +813,8 @@ mod fake {
         runs: AtomicBool,
         /// The main executor's wakes, as a route.
         main_wakes: AtomicU32,
+        /// The Keychain the running mode answers from.
+        keychain: MemoryKeychain,
     }
 
     #[derive(Debug, Default)]
@@ -845,6 +852,12 @@ mod fake {
         /// call it.
         pub fn with_ran<R>(&self, f: impl FnOnce(&[HostJob]) -> R) -> R {
             f(&self.inner.lock().ran)
+        }
+
+        /// The memory keychain its running mode answers Keychain requests
+        /// from: a test seeds items in it, or reads what was stored.
+        pub fn keychain(&self) -> &MemoryKeychain {
+            &self.keychain
         }
 
         /// The main executor's wakes it received as a window's route: one
@@ -890,7 +903,11 @@ mod fake {
                         });
                         if self.runs.load(Ordering::Relaxed) {
                             let mut job = job;
-                            answered.extend(job.reply.take());
+                            let reply = match &job.request {
+                                HostRequest::Keychain(op) => self.keychain.run(op),
+                                _ => Ok(HostReply::Done),
+                            };
+                            answered.extend(job.reply.take().map(|sink| (sink, reply)));
                             inner.ran.push(job);
                         } else {
                             inner.held.push(job);
@@ -904,8 +921,8 @@ mod fake {
             for (job, error) in refused {
                 job.answer(Err(error));
             }
-            for sink in answered {
-                sink.reply(Ok(HostReply::Done));
+            for (sink, reply) in answered {
+                sink.reply(reply);
             }
         }
 
@@ -2198,6 +2215,39 @@ mod seam_tests {
             1,
             "the dropped job answered nothing"
         );
+    }
+
+    /// Keychain requests through a handle, on the worker's own thread, in
+    /// arrival order and each with its typed answer: a read asked right
+    /// after a store, before either is awaited, reads the stored secret; a
+    /// delete answers whether there was an item; a read then answers
+    /// `None`. (The memory keychain stands in for the login keychain.)
+    #[test]
+    fn keychain_requests_run_in_order_with_their_answers() {
+        use kui_types::host::{DeleteSecret, ReadSecret, Secret, StoreSecret};
+
+        let keychain = Arc::new(MemoryKeychain::new());
+        let serving = Arc::clone(&keychain);
+        let executor = ProcessExecutor::with_wake(
+            Arc::new(NoWake),
+            Box::new(drop),
+            Box::new(move |job: HostJob| serving.answer(job)),
+        );
+        let handle = executor.handle();
+        let stored = handle.request(StoreSecret::new("user", "s3cret"));
+        let read = handle.request(ReadSecret::new("user"));
+        assert_eq!(pollster::block_on(read), Ok(Some(Secret::from("s3cret"))));
+        assert_eq!(pollster::block_on(stored), Ok(()));
+        assert_eq!(
+            pollster::block_on(handle.request(DeleteSecret::new("user"))),
+            Ok(true)
+        );
+        assert_eq!(
+            pollster::block_on(handle.request(ReadSecret::new("user"))),
+            Ok(None)
+        );
+        assert!(keychain.is_empty());
+        assert!(executor.stop(Duration::from_secs(1)));
     }
 
     /// An executor with no services (off macOS) answers a handle's
