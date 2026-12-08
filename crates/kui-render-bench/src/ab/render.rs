@@ -656,7 +656,11 @@ mod tests {
                 "fx/burst_64"
             ]
         );
-        // The shaping resizes alone are advisory, and they are workloads.
+    }
+
+    /// The shaping resizes alone are advisory, and they are workloads.
+    #[test]
+    fn the_shaping_resizes_alone_are_advisory() {
         let advisory = [
             "core/layout_text_resize_1k",
             "core/layout_text_resize_cut_1k",
