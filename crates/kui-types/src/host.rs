@@ -295,6 +295,14 @@ pub struct Activate;
 ///     type Answer = ();
 /// }
 /// ```
+///
+/// ```compile_fail
+/// // Nor can it implement `Ask` alone: the seal is a bound of `Ask`.
+/// struct Mine;
+/// impl kui_types::host::Ask for Mine {
+///     type Answer = ();
+/// }
+/// ```
 pub trait Ask: sealed::Request + Send + 'static {
     /// The answer's type, converted from the [`HostReply`] on the
     /// answering thread.

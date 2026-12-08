@@ -319,7 +319,12 @@ fn a_stopped_worker_ends_and_every_job_answers_once() {
 /// runs the shipped loop (`JobQueue::serve`). However they interleave, the
 /// thread ends, since it learns of the close from its own pop, under the
 /// queue's lock (a close it missed leaves it parked for ever, a deadlock
-/// to loom), and the job answers exactly once.
+/// to loom), and the job answers exactly once. Left out: `wake_defer`,
+/// which only delays the pusher's wake to its iteration's end, and the
+/// stop's wait for the thread (a stop that finds no thread made waits for
+/// none; B6 makes the thread on the main executor's pass, where the stop
+/// runs). The old protocol (a stop flag stored after the close) fails
+/// this model only through a stale load of that flag, which loom explores.
 #[test]
 fn a_worker_made_by_a_push_racing_the_stop_ends() {
     loom::model(|| {
