@@ -11,7 +11,9 @@ third-party crates under `vendor/`:
 - **`vendor/cosmic-text` (`0.19.0`)** — configurable shape-plan cache size and
   build counter (`F-321`, `pop-os/cosmic-text#556`), and a family asked at a
   weight it lacks drawn in its nearest face instead of a fallback family
-  (`F-688`, `pop-os/cosmic-text#241`). See
+  (`F-688`, `pop-os/cosmic-text#241`), and Basic shaping's missing
+  characters looked up down Advanced shaping's fallback list (`F-713`, KUI's
+  own). See
   [`vendor/cosmic-text/KUI-PATCH.md`](../../vendor/cosmic-text/KUI-PATCH.md).
 
 Cargo reads `[patch.crates-io]` **and `[profile.*]` only from the root manifest
@@ -164,5 +166,6 @@ KUI's integration tests cover these invariants as follows:
   (`vendor/wgpu-core/KUI-PATCH.md`).
 - **`cosmic-text`:** remove when KUI upgrades to a `cosmic-text` release
   shipping configurable shape-plan cache sizing (`pop-os/cosmic-text#556`)
-  and the nearest-weight match (`pop-os/cosmic-text#241`)
-  (`vendor/cosmic-text/KUI-PATCH.md`).
+  and the nearest-weight match (`pop-os/cosmic-text#241`), and walking
+  the fallback list under Basic shaping, or when KUI stops using Basic
+  shaping (`vendor/cosmic-text/KUI-PATCH.md`).

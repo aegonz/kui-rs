@@ -5,8 +5,8 @@
 use crate::fallback::FontFallbackIter;
 use crate::{
     math, Align, Attrs, AttrsList, CacheKeyFlags, Color, DecorationMetrics, DecorationSpan,
-    Ellipsize, EllipsizeHeightLimit, Family, Font, FontSystem, GlyphDecorationData, Hinting,
-    LayoutGlyph, LayoutLine, Metrics, Wrap,
+    Ellipsize, EllipsizeHeightLimit, Font, FontSystem, GlyphDecorationData, Hinting, LayoutGlyph,
+    LayoutLine, Metrics, Wrap,
 };
 #[cfg(not(feature = "std"))]
 use alloc::{format, vec, vec::Vec};
@@ -26,10 +26,14 @@ use unicode_segmentation::UnicodeSegmentation;
 /// The shaping strategy of some text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shaping {
-    /// Basic shaping with no font fallback.
+    /// Basic shaping: one glyph per character, no ligatures or kerning.
     ///
     /// This shaping strategy is very cheap, but it will not display complex
-    /// scripts properly nor try to find missing glyphs in your system fonts.
+    /// scripts properly. KUI patch (`vendor/cosmic-text/KUI-PATCH.md`, F-713):
+    /// a character the run's face lacks is looked up down the same fallback
+    /// list [`Shaping::Advanced`] walks. A cluster of several characters (an
+    /// emoji sequence, a skin tone, a flag, a keycap, a variation selector)
+    /// still draws one glyph per character.
     ///
     /// You should use this strategy when you have complete control of the text
     /// and the font you are displaying in your application.
@@ -506,6 +510,30 @@ fn shape_skip(
     start_run: usize,
     end_run: usize,
 ) {
+    // KUI patch (`vendor/cosmic-text/KUI-PATCH.md`, F-713): a character the run's face lacks walks
+    // the fallback list `shape_run` walks for Advanced shaping (the family, the run's scripts'
+    // families, the common families, then every face), each next face tried for the characters
+    // still missing. Upstream tried one more face only, the generic sans-serif or monospace
+    // family's, and only for a named family. The scripts are found as `shape_run` finds them.
+    // A tab and a hidden character start no walk, as under Advanced shaping: a tab is mapped as a
+    // space (`shape_skip_glyphs`), and one of harfrust's default-ignorables (a subset of Unicode's)
+    // the face lacks is hidden.
+    let mut scripts = {
+        let mut scripts = mem::take(&mut font_system.shape_buffer.scripts);
+        scripts.clear();
+        scripts
+    };
+    for c in line[start_run..end_run].chars() {
+        match c.script() {
+            Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
+            script => {
+                if !scripts.contains(&script) {
+                    scripts.push(script);
+                }
+            }
+        }
+    }
+
     let attrs = attrs_list.get_span(start_run);
     let fonts = font_system.get_font_matches(&attrs);
 
@@ -514,8 +542,8 @@ fn shape_skip(
         font_system,
         &fonts,
         &default_families,
-        &[],
-        "",
+        &scripts,
+        &line[start_run..end_run],
         attrs.weight,
     );
 
@@ -524,63 +552,87 @@ fn shape_skip(
 
     shape_skip_glyphs(glyphs, &font, line, attrs_list, start_run, end_run);
 
-    // If any glyphs are missing and the user has specified a font,
-    // fall back to a default font (SansSerif or Monospace)
-    if matches!(attrs.family, Family::Name(_))
-        && glyphs[glyph_start..].iter().any(|g| g.glyph_id == 0)
-    {
-        let is_mono = font_system
-            .db()
-            .face(font.id())
-            .is_some_and(|face| face.monospaced);
-        let fb_family = if is_mono {
-            Family::Monospace
-        } else {
-            Family::SansSerif
+    // As harfrust hides it under Advanced shaping: the face's space glyph, no advance of its own.
+    let mut space = None;
+    for glyph in glyphs[glyph_start..].iter_mut() {
+        if glyph.glyph_id != 0
+            || !line[glyph.start..glyph.end]
+                .chars()
+                .next()
+                .is_some_and(is_default_ignorable)
+        {
+            continue;
+        }
+        let space = *space.get_or_insert_with(|| font.as_swash().charmap().map(' '));
+        if space != 0 {
+            glyph.glyph_id = space;
+            glyph.x_advance = attrs_list
+                .get_span(glyph.start)
+                .letter_spacing_opt
+                .map_or(0.0, |spacing| spacing.0);
+        }
+    }
+
+    while glyphs[glyph_start..].iter().any(|g| g.glyph_id == 0) {
+        let Some(fb_font) = font_iter.next() else {
+            break;
         };
-        let fb_attrs = Attrs::new()
-            .family(fb_family)
-            .weight(attrs.weight)
-            .style(attrs.style)
-            .stretch(attrs.stretch);
-        let fb_fonts = font_system.get_font_matches(&fb_attrs);
-        let fb_families = [&fb_family];
-        let mut fb_iter =
-            FontFallbackIter::new(font_system, &fb_fonts, &fb_families, &[], "", attrs.weight);
+        let fb_swash = fb_font.as_swash();
+        let fb_charmap = fb_swash.charmap();
+        let fb_metrics = fb_swash.metrics(&[]);
+        let fb_glyph_metrics = fb_swash.glyph_metrics(&[]).scale(1.0);
+        let fb_scale = f32::from(fb_metrics.units_per_em);
 
-        if let Some(fb_font) = fb_iter.next() {
-            let fb_swash = fb_font.as_swash();
-            let fb_charmap = fb_swash.charmap();
-            let fb_metrics = fb_swash.metrics(&[]);
-            let fb_glyph_metrics = fb_swash.glyph_metrics(&[]).scale(1.0);
-            let fb_scale = f32::from(fb_metrics.units_per_em);
-
-            for glyph in glyphs[glyph_start..].iter_mut() {
-                if glyph.glyph_id != 0 {
-                    continue;
-                }
-                let codepoint = line[glyph.start..glyph.end].chars().next().unwrap_or('\0');
-                let glyph_id = fb_charmap.map(codepoint);
-                if glyph_id != 0 {
-                    let span_attrs = attrs_list.get_span(glyph.start);
-                    glyph.glyph_id = glyph_id;
-                    glyph.font_id = fb_font.id();
-                    glyph.font_monospace_em_width = fb_font.monospace_em_width();
-                    glyph.ascent = fb_metrics.ascent / fb_scale;
-                    glyph.descent = fb_metrics.descent / fb_scale;
-                    glyph.x_advance = fb_glyph_metrics.advance_width(glyph_id)
-                        + span_attrs
-                            .letter_spacing_opt
-                            .map_or(0.0, |spacing| spacing.0);
-                    glyph.cache_key_flags = override_fake_italic(
-                        span_attrs.cache_key_flags,
-                        fb_font.as_ref(),
-                        &span_attrs,
-                    );
-                }
+        for glyph in glyphs[glyph_start..].iter_mut() {
+            if glyph.glyph_id != 0 {
+                continue;
+            }
+            let codepoint = line[glyph.start..glyph.end].chars().next().unwrap_or('\0');
+            let glyph_id = fb_charmap.map(codepoint);
+            if glyph_id != 0 {
+                let span_attrs = attrs_list.get_span(glyph.start);
+                glyph.glyph_id = glyph_id;
+                glyph.font_id = fb_font.id();
+                glyph.font_monospace_em_width = fb_font.monospace_em_width();
+                glyph.ascent = fb_metrics.ascent / fb_scale;
+                glyph.descent = fb_metrics.descent / fb_scale;
+                glyph.x_advance = fb_glyph_metrics.advance_width(glyph_id)
+                    + span_attrs
+                        .letter_spacing_opt
+                        .map_or(0.0, |spacing| spacing.0);
+                glyph.cache_key_flags =
+                    override_fake_italic(span_attrs.cache_key_flags, fb_font.as_ref(), &span_attrs);
             }
         }
     }
+
+    font_iter.check_missing(&line[start_run..end_run]);
+
+    // Restore the scripts buffer.
+    font_system.shape_buffer.scripts = scripts;
+}
+
+/// KUI patch (`vendor/cosmic-text/KUI-PATCH.md`, F-713): whether `c` is one of harfrust's
+/// default-ignorables (a subset of Unicode's `Default_Ignorable_Code_Point`: like HarfBuzz it keeps
+/// the Hangul fillers, U+180F and U+1BCA0-1BCA3 as glyphs), which harfrust hides.
+#[cfg(feature = "swash")]
+fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFF0..=0xFFF8
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE0FFF
+    )
 }
 
 #[cfg(feature = "swash")]
@@ -607,7 +659,9 @@ fn shape_skip_glyphs(
         line[start_run..end_run]
             .char_indices()
             .map(|(chr_idx, codepoint)| {
-                let glyph_id = charmap.map(codepoint);
+                // KUI patch (F-713): a tab is a space, as Advanced shaping shapes it
+                // (`shape_fallback`) and the tab stops in `ShapeLine::build` assume.
+                let glyph_id = charmap.map(if codepoint == '\t' { ' ' } else { codepoint });
                 let x_advance = glyph_metrics.advance_width(glyph_id)
                     + attrs_list
                         .get_span(start_run + chr_idx)
