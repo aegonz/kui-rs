@@ -27,11 +27,13 @@ so the native 2x picture is the 1x geometry times two.
   horizontal line, and reads the strokes from the page. These are
   numbers in points, to about 0.0005 pt (the PDF keeps four decimals).
   Every row's strokes are then checked against the 1x bitmap, and the tool
-  fails above 0.03 of a pixel's ink. Over all 952 strokes:
+  fails above 0.03 of a pixel's ink. Over all 953 strokes:
   - each pixel row of the stroke is within 0.0071 of the ink the geometry
-    predicts;
-  - the end column of each piece, and its inner neighbour, are within
-    0.0111.
+    predicts (952 strokes: the marked row's two weights are not one
+    stroke);
+  - at each piece's ends, the end column and its neighbours on both sides
+    are within 0.0111. A pixel where the undecorated picture has glyph
+    ink is skipped.
 - Why the PDF is native: TextKit snaps a stroke to the device pixels of the
   context it draws into. An offscreen 2x bitmap snaps to half points,
   which no window does. A PDF snaps to points, as a window does.
@@ -149,9 +151,9 @@ then all 405):
 
 ## What this changes in the design note's rulings
 
-The note's decoration rulings (decisions 11 and 13, and the council's
+The note's decoration rulings (decisions 11 and 13, and the
 strikethrough ruling of 2026-12-07) were fitted on 13 and 16 pt only.
-Against these 437 rows:
+Against `fit.json`:
 
 - **Snapping grid.** The note snaps decorations to device pixels at the
   window's scale. Natively they snap to points at any scale, so at 2x
@@ -160,14 +162,17 @@ Against these 437 rows:
 - **Underline thickness.** `t_u = max(1, round(T))` gets 296 of the 413
   snapped rows in `fit.json`; `ceil(T)` gets all 413.
 - **Underline top.** The note puts it at the post position, rounded.
-  Natively it follows the descent: `round(post position)` gets 67 of 194,
-  and the rule above gets 192.
+  Natively it follows the descent: of the 194 whole sizes from 9 to 48 pt
+  with the baseline on the grid, `round(post position)` gets 67, and the
+  rule above gets 192.
 - **Strikethrough thickness.** The note makes it the underline's snapped
   thickness with a one-point floor. Natively the strike is as thick as
-  the underline on 290 of 405 rows, and `ceil(0.054 × S)` gets 426 of
-  437.
-- **Strikethrough position.** The note centres it on half the x-height.
-  That holds: 449 of 449 rows.
+  the underline on 290 of the 405 rows from 9 to 48 pt where both snap;
+  `ceil(0.054 × S)` gets 426 of 437.
+- **Strikethrough position.** The note centres it on half the x-height,
+  and that holds. Its rounding does not: `round(b − xh/2 − t/2)` gets 361
+  of 449 snapped rows, and 122 of the 210 with the baseline off the grid.
+  Natively the stroke hangs from `B`, as above (449 of 449).
 - **Tuffy at 19 and 20 pt** with the baseline on the grid miss the rule.
   Tuffy is a bundled face, so what KUI draws there needs a decision.
 
