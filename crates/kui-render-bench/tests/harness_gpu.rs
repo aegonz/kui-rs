@@ -626,6 +626,7 @@ fn mapped_and_map_async_reads_agree() {
             format: FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&wgpu::TextureViewDescriptor::default());
     // Frames 0..20 write their pass's timestamps; frame 20 claims to but
@@ -652,7 +653,9 @@ fn mapped_and_map_async_reads_agree() {
             occlusion_query_set: None,
             multiview_mask: None,
         }));
-        let index = queue.submit([encoder.finish()]);
+        let index = queue
+            .submit([encoder.finish()])
+            .expect("a live device submits");
         mapped.submitted(index.clone());
         copied.submitted(index);
         let (mut a, mut b) = (None::<FrameGpu>, None::<FrameGpu>);

@@ -33,10 +33,10 @@ const _: fn() = || {
 // `[patch.crates-io]` only from the root workspace manifest, so a workspace
 // outside KUI's repo must carry `[patch.crates-io]` entries for both
 // `vendor/wgpu-core` and `vendor/cosmic-text` pinned to the same KUI revision
-// until upstream releases ship PR 9958 / F-249 / PR 11101 and cosmic-text#556 (see
+// until upstream releases ship F-249's accessors / PR 11101 and cosmic-text#556 (see
 // `docs/v2/outside-workspace.md`). Checked here so non-Metal targets and
 // builds with `kui-host/wgpu-frame-end` disabled are guarded unconditionally.
-const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 3);
+const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 4);
 
 /// How long one window waited for a lock the device's windows share: the
 /// maintain lock, or the glyph atlas's ([`crate::GlyphStats::lock`]).
@@ -358,7 +358,10 @@ fn newest_finished<T>(
 /// a panic, not an error. Without the lock, two windows on two threads
 /// panicked in 7 of 10 runs of `poll_zero_never_loses_device`; with it, 20
 /// of 20 passed. This amends the renderer plan's ruling 5, which called the
-/// zero-timeout poll free of races and of any lock of ours.
+/// zero-timeout poll free of races and of any lock of ours. wgpu-core 31
+/// carries upstream's fix (gfx-rs/wgpu PR 9958), so the race is gone there;
+/// the lock stays because it also keeps this ring and the epochs in step
+/// with the queue, and taking it out is a separate, measured change.
 ///
 /// Cost: with one window the lock is never contended, so a submit or poll
 /// pays one uncontended `try_lock` and unlock. With several windows on their own
@@ -474,6 +477,8 @@ impl DeviceShared {
             label: Some("kui render"),
             required_features: adapter.features() & wanted,
             required_limits: adapter.limits(),
+            // wgpu 31: the queue's own descriptor; unlabelled, as in 30.
+            default_queue: wgpu::QueueDescriptor::default(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::default(),
@@ -535,23 +540,34 @@ impl DeviceShared {
     }
 
     /// Submit `commands` to the queue, under the device's maintain lock.
-    pub fn submit(&self, commands: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
+    ///
+    /// `None` when nothing was submitted: wgpu 31's `Queue::submit` returns
+    /// no index when the submission failed before it reached the GPU. KUI
+    /// installs no uncaptured-error handler and no error scope around a
+    /// submit, so a validation or out-of-memory error panics inside wgpu
+    /// (its default handler) and never returns here; what does return
+    /// `None` is a lost device (wgpu reports that error only through the
+    /// device-lost callback, which sets [`Self::is_lost`]). Nothing will
+    /// complete for it, so there is nothing to wait for.
+    pub fn submit(&self, commands: wgpu::CommandBuffer) -> Option<wgpu::SubmissionIndex> {
         self.submit_counted(commands, &mut LockWaits::default())
     }
 
     /// As [`Self::submit`], counting a wait for the lock in `waits`, keeping
     /// the submission in the device's ring (`Recent`), and advancing the
-    /// device-wide submitted submission epoch.
+    /// device-wide submitted submission epoch. A submit that returns `None`
+    /// is not kept and advances no epoch: the GPU reads nothing for it, so
+    /// the glyph atlas's in-flight tags stay at the last real submission.
     pub fn submit_counted(
         &self,
         commands: wgpu::CommandBuffer,
         waits: &mut LockWaits,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         let mut recent = self.maintain(waits);
-        let index = self.queue.submit(std::iter::once(commands));
+        let index = self.queue.submit(std::iter::once(commands))?;
         let epoch = recent.note(&index);
         self.epochs.note_submitted(epoch);
-        index
+        Some(index)
     }
 
     /// `device.poll`, under the device's maintain lock. Keep any timeout
@@ -641,12 +657,14 @@ impl DeviceShared {
     }
 
     /// Configure `surface` with `config` on the device, under the device's
-    /// maintain lock. A configure waits for the device to go idle, and
-    /// wgpu-core 30.0.2 fails it (`GpuWaitTimeout`, a wgpu error, which
-    /// panics unless the device has an error handler) when another thread
-    /// submits while it waits (`device/resource.rs`, the surface configure's
-    /// `WaitSucceeded` arm). Under the lock no window submits or polls until
-    /// it returns.
+    /// maintain lock, so no window submits or polls until it returns. A
+    /// reconfigure waits for the work already submitted; wgpu-core 30.0.2
+    /// failed it (`GpuWaitTimeout`, a wgpu error, which panics unless the
+    /// device has an error handler) when another thread submitted while it
+    /// waited. wgpu-core 31 waits with no timeout and holds the queue's
+    /// submit lock across the swapchain's remaking (`Surface::configure`),
+    /// so that failure is gone; the lock keeps the configure in step with
+    /// this device's ring.
     pub fn configure(&self, surface: &wgpu::Surface<'_>, config: &wgpu::SurfaceConfiguration) {
         self.configure_counted(surface, config, &mut LockWaits::default());
     }
@@ -827,7 +845,8 @@ mod tests {
             let encoder = shared
                 .device()
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            last = Some(shared.submit(encoder.finish()));
+            last = shared.submit(encoder.finish());
+            assert!(last.is_some(), "a live device submits");
         }
         shared
             .wait(&last.expect("a submission"), Duration::from_secs(10))

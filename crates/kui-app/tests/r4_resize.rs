@@ -205,7 +205,9 @@ fn read_texture(texture: &wgpu::Texture) -> Vec<u8> {
         },
         texture.size(),
     );
-    let index = shared.submit(encoder.finish());
+    let index = shared
+        .submit(encoder.finish())
+        .expect("a live device submits");
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     shared
@@ -360,6 +362,7 @@ fn assert_composite_edges(
         format: RetainedTarget::FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut encoder = shared
         .device()

@@ -199,7 +199,7 @@ fn open_grid(
     phase: Phase,
 ) -> Result<Box<dyn Scene>, OpenError> {
     let retained = cx.retained;
-    if (retained.width, retained.height) != quads::TARGET || !retained.format.is_srgb() {
+    if (retained.width, retained.height) != quads::TARGET || !retained.format.has_srgb_suffix() {
         return Err(OpenError::Other(format!(
             "the grid scenes draw only into kui-render's sRGB retained target at {} x {}",
             quads::TARGET.0,

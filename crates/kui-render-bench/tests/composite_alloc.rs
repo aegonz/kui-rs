@@ -34,6 +34,7 @@ fn a_composite_allocates_nothing_of_its_own() {
         format: RetainedTarget::FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let frame = |counted: &mut Snapshot| {
         let mut encoder = shared
@@ -42,7 +43,9 @@ fn a_composite_allocates_nothing_of_its_own() {
         let before = Snapshot::now();
         window.composite(&mut encoder, &target, &drawable);
         counted.add(Snapshot::now().since(before));
-        let index = shared.submit(encoder.finish());
+        let index = shared
+            .submit(encoder.finish())
+            .expect("a live device submits");
         gpu_wait::submission(&shared, &index, "the composite completes");
     };
     let mut warm = Snapshot::default();

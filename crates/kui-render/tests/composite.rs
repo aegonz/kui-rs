@@ -36,6 +36,7 @@ fn drawable(
         format: RetainedTarget::FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | extra,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -82,7 +83,7 @@ fn read(shared: &DeviceShared, texture: &wgpu::Texture) -> Vec<u8> {
         },
         texture.size(),
     );
-    let index = shared.submit(copy.finish());
+    let index = shared.submit(copy.finish()).expect("a live device submits");
     mapped(shared, &buffer, &index)
         .chunks(row as usize)
         .take(height as usize)

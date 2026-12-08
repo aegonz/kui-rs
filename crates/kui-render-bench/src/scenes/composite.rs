@@ -309,6 +309,7 @@ fn drawable_texture(
         format: RetainedTarget::FORMAT,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -371,7 +372,11 @@ impl CompositeOnly {
             .composite(&mut encoder, &self.target, &self.drawable);
         let _wgpu = Region::Wgpu.enter();
         let commands = encoder.finish();
-        self.last = Some(self.shared.submit(commands));
+        self.last = Some(
+            self.shared
+                .submit(commands)
+                .expect("a bench frame is submitted (wgpu submits nothing on a lost device)"),
+        );
     }
 
     /// Blocks until the last frame is done ([`DeviceShared::wait`], up to
@@ -520,7 +525,9 @@ impl BandTick {
         let index = {
             let _wgpu = Region::Wgpu.enter();
             let commands = encoder.finish();
-            self.shared.submit(commands)
+            self.shared
+                .submit(commands)
+                .expect("a bench frame is submitted (wgpu submits nothing on a lost device)")
         };
         assert!(self.window.note_band_submission(index.clone()));
         self.last = Some(index);
@@ -674,7 +681,9 @@ impl BurstTick {
         }
         let index = {
             let _wgpu = Region::Wgpu.enter();
-            self.shared.submit(commands)
+            self.shared
+                .submit(commands)
+                .expect("a bench frame is submitted (wgpu submits nothing on a lost device)")
         };
         if let Some(cx) = cx {
             cx.after_submit(index.clone());

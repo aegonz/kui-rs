@@ -77,9 +77,9 @@
 //! `device_lock`: its waits for the device's maintain lock from its first
 //! frame, the renderer's submits and polls and the drawable copy's submit,
 //! and its surface configures' over its whole life. A configure runs under
-//! the lock (it waits for the device to go idle, and wgpu-core 30 fails it
-//! if another thread submits meanwhile), so the other window's submits
-//! wait out its GPU drain. The windows also share the Metal queue, the GPU,
+//! the lock (it waits for the work already submitted; wgpu-core 30 failed
+//! it if another thread submitted meanwhile), so the other window's
+//! submits wait out its GPU drain. The windows also share the Metal queue, the GPU,
 //! the link thread and the window server, which `device_lock` does not see.
 //! Both windows, their surfaces and loops are made before either draws, so
 //! the measured window's opening configures fall before the load's first
@@ -316,11 +316,12 @@ impl CopyWaits {
 
 /// Submit the copy onto the drawable as the scene's draw is submitted,
 /// under the device's maintain lock, counting its waits in `waits`.
+/// `None` on a lost device, as the window's own submit.
 fn submit_copy(
     shared: &DeviceShared,
     waits: &CopyWaits,
     commands: wgpu::CommandBuffer,
-) -> wgpu::SubmissionIndex {
+) -> Option<wgpu::SubmissionIndex> {
     let mut one = LockWaits::default();
     let index = shared.submit_counted(commands, &mut one);
     waits.add(&one);
@@ -2713,6 +2714,7 @@ mod tests {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mut frame = SurfaceFrame {
             texture,
@@ -2773,7 +2775,9 @@ mod tests {
             },
             DRAWABLE,
         );
-        let index = shared.submit(frame.encoder.finish());
+        let index = shared
+            .submit(frame.encoder.finish())
+            .expect("a live device submits");
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         crate::gpu_wait::submission(shared, &index, "the copy completes");

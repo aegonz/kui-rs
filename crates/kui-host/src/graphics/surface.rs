@@ -103,17 +103,22 @@ pub struct DrawablePresented {
 ///
 /// Installed on [`DeviceAccess`] (F-89) so the window loop delivers
 /// the index to [`UiCore::submitted`] before [`UiCore::presented_call`].
+/// `None` is wgpu 31's answer for a submit it did not make: with no error
+/// scope or uncaptured-error handler installed, a validation or
+/// out-of-memory error panics inside wgpu, so in KUI it means the device
+/// was lost. The frame then has no index, and the core is not told of one.
 ///
 /// [`UiCore::submitted`]: crate::app::window_loop::UiCore::submitted
 /// [`UiCore::presented_call`]: crate::app::window_loop::UiCore::presented_call
-pub type Submit = Box<dyn Fn(wgpu::CommandBuffer) -> wgpu::SubmissionIndex + Send>;
+pub type Submit = Box<dyn Fn(wgpu::CommandBuffer) -> Option<wgpu::SubmissionIndex> + Send>;
 
 /// Configures the swapchain ([`DeviceAccess`]).
 ///
-/// It calls `surface.configure(device, config)`. A configure waits for the
-/// device to go idle, and wgpu-core 30 fails it (`GpuWaitTimeout`, a wgpu
-/// error, which panics by default) when another thread submits to the
-/// device while it waits.
+/// It calls `surface.configure(device, config)`. A reconfigure first waits
+/// for the work already submitted to the device; wgpu-core 31 waits with no
+/// timeout and then holds the queue's submit lock across the swapchain's
+/// remaking, so another thread's submit meanwhile waits rather than failing
+/// the configure (wgpu-core 30 failed it with `GpuWaitTimeout`).
 pub type Configure = Box<dyn Fn(&Surface<'_>, &SurfaceConfiguration) + Send>;
 
 /// How the surface reaches the device: its frames' submits and its
@@ -342,7 +347,7 @@ impl WindowSurface {
                 .formats
                 .iter()
                 .copied()
-                .find(TextureFormat::is_srgb)
+                .find(TextureFormat::has_srgb_suffix)
                 .or_else(|| caps.formats.first().copied())
                 .ok_or_else(|| SurfaceError::NoSurface("no format".to_owned()))?,
         };
@@ -705,7 +710,8 @@ impl WindowSurface {
         let commands = target.encoder.finish();
         let encoded_at = Instant::now();
         self.gpu_completion.before_submit();
-        self.last_submission = Some((self.access.submit)(commands));
+        // `None`: the device is lost and wgpu submitted nothing ([`Submit`]).
+        self.last_submission = (self.access.submit)(commands);
         let submitted_at = Instant::now();
         let submitted_ns = GpuCompletion::submit_returned();
         let (ready, present_called_at) = match call_at {
@@ -1175,6 +1181,7 @@ mod tests {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let heavy_view = heavy.create_view(&wgpu::TextureViewDescriptor::default());
             let value = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1389,6 +1396,7 @@ mod tests {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let heavy_view = heavy.create_view(&wgpu::TextureViewDescriptor::default());
             let value = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1844,7 +1852,11 @@ mod tests {
             &read[..4],
             &texels[..4]
         );
-        let next = submission_number(&queue.submit(std::iter::empty::<wgpu::CommandBuffer>()));
+        let next = submission_number(
+            &queue
+                .submit(std::iter::empty::<wgpu::CommandBuffer>())
+                .expect("a live device submits"),
+        );
         assert_eq!(
             next,
             rendered[rendered.len() - 1] + 2,
@@ -1875,7 +1887,11 @@ mod tests {
             "the undrawn present cleared the drawable: texel 0 reads {:?}",
             &read[..4]
         );
-        let last = submission_number(&queue.submit(std::iter::empty::<wgpu::CommandBuffer>()));
+        let last = submission_number(
+            &queue
+                .submit(std::iter::empty::<wgpu::CommandBuffer>())
+                .expect("a live device submits"),
+        );
         assert_eq!(
             last,
             next + 2,

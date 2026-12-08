@@ -152,6 +152,11 @@ impl<'a> FrameCx<'a> {
     }
 
     /// Submit the frame, bracketed.
+    ///
+    /// # Panics
+    ///
+    /// When the device was lost: wgpu submits nothing, and a bench frame
+    /// has nothing to measure.
     pub fn submit<I>(&mut self, commands: I) -> wgpu::SubmissionIndex
     where
         I: IntoIterator<Item = wgpu::CommandBuffer>,
@@ -170,7 +175,9 @@ impl<'a> FrameCx<'a> {
         let start = Instant::now();
         let index = {
             let _wgpu = Region::Wgpu.enter();
-            self.queue.submit(commands.into_iter().chain(resolve))
+            self.queue
+                .submit(commands.into_iter().chain(resolve))
+                .expect("a bench frame is submitted (wgpu submits nothing on a lost device)")
         };
         self.submit_us = Some(us(start.elapsed()));
         self.after_submit(index.clone());

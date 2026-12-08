@@ -1,8 +1,8 @@
 //! wgpu-core's poll race, with no lock of ours: two threads submit to and
 //! poll one device with zero-timeout waits. Published wgpu-core 30.0.2
-//! panics here, on the `QueueEmpty` assert in `Device::maintain`
-//! (`device/resource.rs:948`); the copy in `vendor/wgpu-core` carries
-//! upstream's fix (gfx-rs/wgpu PR 9958; `vendor/wgpu-core/KUI-PATCH.md`).
+//! panicked here, on the `QueueEmpty` assert in `Device::maintain`
+//! (`device/resource.rs:948`); wgpu-core 31 carries upstream's fix
+//! (gfx-rs/wgpu PR 9958), and this test keeps it in place.
 //!
 //! Ignored by default: it is 200,000 submits and polls on the GPU and takes
 //! seconds. Needs the Metal adapter. Run it with
@@ -44,7 +44,9 @@ fn two_threads_zero_timeout_wait_without_a_lock() {
                     for _ in 0..ITERATIONS {
                         let encoder = device
                             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-                        let index = queue.submit([encoder.finish()]);
+                        let index = queue
+                            .submit([encoder.finish()])
+                            .expect("a live device submits");
                         match device.poll(wgpu::PollType::Wait {
                             submission_index: Some(index),
                             timeout: Some(Duration::ZERO),

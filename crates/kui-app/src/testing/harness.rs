@@ -1449,6 +1449,7 @@ fn offscreen_drawable(shared: &DeviceShared, width: u32, height: u32) -> wgpu::T
         format: RetainedTarget::FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -1561,7 +1562,10 @@ impl OffscreenSurface {
             },
             self.drawable.size(),
         );
-        let index = self.shared.submit(encoder.finish());
+        let index = self
+            .shared
+            .submit(encoder.finish())
+            .expect("the readback copy is submitted (wgpu submits nothing on a lost device)");
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         self.shared
@@ -1613,7 +1617,8 @@ impl Present for OffscreenSurface {
             let _wgpu = AllocRegion::Wgpu.enter();
             self.shared.submit(frame.encoder.finish())
         };
-        self.last_submission = Some(index);
+        // `None` on a lost device, as the window's own submit (`Submit`).
+        self.last_submission = index;
         let submitted = self.clock.now();
         if let Some(call) = call_at.filter(|_| self.paced.is_some()) {
             self.clock.set(call.max(submitted));

@@ -673,6 +673,7 @@ impl WgpuFrame {
                 format: wgpu::TextureFormat::Bgra8Unorm,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let heavy = texture(

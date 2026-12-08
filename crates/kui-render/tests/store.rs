@@ -445,7 +445,9 @@ fn read_texture(shared: &DeviceShared, texture: &wgpu::Texture) -> Vec<u8> {
         },
         texture.size(),
     );
-    let index = shared.submit(encoder.finish());
+    let index = shared
+        .submit(encoder.finish())
+        .expect("a live device submits");
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     shared
@@ -582,6 +584,7 @@ fn texture_descriptor() -> wgpu::TextureDescriptor<'static> {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     }
 }
 

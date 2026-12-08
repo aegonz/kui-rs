@@ -89,7 +89,11 @@ impl GpuTimer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         encoder.resolve_query_set(&self.set, 0..self.capacity * 2, &self.resolved, 0);
         encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, self.resolved.size());
-        let index = shared.submit(encoder.finish());
+        // Measurement only, as the wait below: a copy wgpu did not submit
+        // (`None`, a lost device) cannot be read.
+        let index = shared
+            .submit(encoder.finish())
+            .expect("the timestamp copy is submitted (wgpu submits nothing on a lost device)");
         let slice = self.readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         shared

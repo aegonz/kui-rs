@@ -47,7 +47,7 @@ mod metal {
             // SAFETY: `as_hal` asks that the raw queue is not destroyed. The
             // bracket only retains it and creates and commits empty command
             // buffers on it, as wgpu-hal commits its own
-            // (`wgpu-hal-30.0.2/src/metal/mod.rs`); the guard is dropped here.
+            // (`wgpu-hal-31.0.1/src/metal/mod.rs`); the guard is dropped here.
             let queue =
                 unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }.map(|hal| hal.as_raw().retain());
             Self {

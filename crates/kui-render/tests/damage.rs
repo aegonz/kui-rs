@@ -2366,6 +2366,7 @@ fn unsampled_texture(shared: &DeviceShared) -> wgpu::Texture {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -2579,7 +2580,9 @@ fn list_staged_then_patched(drawn: bool) -> bool {
         if busy_pass {
             common::busy_pass(&mut encoder, &busy, &busy_target);
         }
-        shared.submit(encoder.finish())
+        shared
+            .submit(encoder.finish())
+            .expect("a live device submits")
     };
     // A run of `count` quads from `x`, each its own colour, `set` the
     // write's: a count's change readdresses only the run's records, and a

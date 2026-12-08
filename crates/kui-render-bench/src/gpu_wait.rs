@@ -178,7 +178,9 @@ mod tests {
         let encoder = shared
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let index = shared.submit(encoder.finish());
+        let index = shared
+            .submit(encoder.finish())
+            .expect("a live device submits");
         let start = Instant::now();
         submission(&shared, &index, "an empty submission");
         assert!(start.elapsed() < WAIT);
