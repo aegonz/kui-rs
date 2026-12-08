@@ -244,7 +244,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0.0014,
+          "underline" : 0,
+          "underline_ends" : 0.0071
         },
         "row" : "plex-13-decorated",
         "size_pt" : 13,
@@ -320,7 +322,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0.0019
+          "strikethrough_ends" : 0,
+          "underline" : 0.0019,
+          "underline_ends" : 0.0057
         },
         "row" : "tuffy-13-decorated",
         "size_pt" : 13,
@@ -396,7 +400,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0,
+          "underline" : 0,
+          "underline_ends" : 0.0048
         },
         "row" : "plex-16-decorated",
         "size_pt" : 16,
@@ -478,7 +484,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0,
+          "underline" : 0,
+          "underline_ends" : 0.0063
         },
         "row" : "tuffy-16-decorated",
         "size_pt" : 16,
@@ -554,7 +562,9 @@
         "kind" : "translucent",
         "raster_1x_max_delta" : {
           "strikethrough" : 0.0023,
-          "underline" : 0.0023
+          "strikethrough_ends" : 0.0027,
+          "underline" : 0.0023,
+          "underline_ends" : 0.0039
         },
         "row" : "plex-13-translucent",
         "size_pt" : 13,
@@ -630,7 +640,9 @@
         "kind" : "deco_accent",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0.0098,
+          "underline" : 0,
+          "underline_ends" : 0.0111
         },
         "row" : "plex-13-deco-accent",
         "size_pt" : 13,
@@ -706,7 +718,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0.0007,
+          "underline" : 0,
+          "underline_ends" : 0.0043
         },
         "row" : "plex-20-decorated",
         "size_pt" : 20,
@@ -782,7 +796,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0,
+          "underline" : 0,
+          "underline_ends" : 0.0054
         },
         "row" : "tuffy-20-decorated",
         "size_pt" : 20,
@@ -858,7 +874,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0.005,
+          "underline" : 0,
+          "underline_ends" : 0.005
         },
         "row" : "plex-32-decorated",
         "size_pt" : 32,
@@ -934,7 +952,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0.0054,
+          "underline" : 0,
+          "underline_ends" : 0.0054
         },
         "row" : "tuffy-32-decorated",
         "size_pt" : 32,
@@ -1010,7 +1030,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0,
+          "underline" : 0,
+          "underline_ends" : 0.0047
         },
         "row" : "plex-48-decorated",
         "size_pt" : 48,
@@ -1086,7 +1108,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0.0038,
+          "underline" : 0,
+          "underline_ends" : 0.0064
         },
         "row" : "tuffy-48-decorated",
         "size_pt" : 48,
@@ -1162,7 +1186,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0,
+          "underline" : 0,
+          "underline_ends" : 0.0058
         },
         "row" : "verdana-13-decorated",
         "size_pt" : 13,
@@ -1244,7 +1270,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0,
+          "underline" : 0,
+          "underline_ends" : 0.0067
         },
         "row" : "verdana-20-decorated",
         "size_pt" : 20,
@@ -1326,7 +1354,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0.0057,
+          "underline" : 0,
+          "underline_ends" : 0.0058
         },
         "row" : "verdana-32-decorated",
         "size_pt" : 32,
@@ -1408,7 +1438,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0,
+          "underline" : 0,
+          "underline_ends" : 0.0049
         },
         "row" : "futura-13-decorated",
         "size_pt" : 13,
@@ -1484,7 +1516,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0.0023,
+          "underline" : 0,
+          "underline_ends" : 0.0069
         },
         "row" : "futura-20-decorated",
         "size_pt" : 20,
@@ -1560,7 +1594,9 @@
         "kind" : "decorated",
         "raster_1x_max_delta" : {
           "strikethrough" : 0,
-          "underline" : 0
+          "strikethrough_ends" : 0.0041,
+          "underline" : 0,
+          "underline_ends" : 0.0041
         },
         "row" : "futura-32-decorated",
         "size_pt" : 32,
@@ -1643,7 +1679,8 @@
         "face" : "plex",
         "kind" : "underline_emoji",
         "raster_1x_max_delta" : {
-          "underline" : 0
+          "underline" : 0,
+          "underline_ends" : 0.0024
         },
         "row" : "plex-16-underline-emoji",
         "size_pt" : 16,
@@ -1682,7 +1719,8 @@
         "face" : "plex",
         "kind" : "underline_emoji",
         "raster_1x_max_delta" : {
-          "underline" : 0
+          "underline" : 0,
+          "underline_ends" : 0.0052
         },
         "row" : "plex-32-underline-emoji",
         "size_pt" : 32,
@@ -1729,7 +1767,7 @@
         "face" : "plex",
         "kind" : "marked",
         "raster_1x_max_delta" : {
-
+          "underline_ends" : 0.0043
         },
         "row" : "plex-20-marked",
         "size_pt" : 20,

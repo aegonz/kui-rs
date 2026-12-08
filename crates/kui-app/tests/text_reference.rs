@@ -19,6 +19,13 @@
 //! gated. A reference that does not record the conditions it was drawn
 //! under is refused.
 //!
+//! The reference also carries the readings the decoration and colour-emoji
+//! PRs fit to: the native decoration geometry of every decorated row (read
+//! from a PDF of the view, which puts strokes on the point grid as a window
+//! does), a second drawing at more sizes and faces, and `fit.json`, the
+//! sweep behind `FIT.md`'s decoration rule. The tests below check that
+//! they are there and recompute the rule on the sweep.
+//!
 //! Needs a Metal adapter: no adapter is a failure.
 
 use std::path::{Path, PathBuf};
@@ -690,49 +697,105 @@ fn the_reference_carries_the_decoration_and_emoji_readings() {
             );
         }
     }
-    // The second drawing: the grin at every size at both scales, with its
-    // advance and the pen after it.
-    let second = doc.get("second_drawing").expect("second_drawing");
-    let rows2 = (second.get("rows").and_then(Json::as_array)).expect("second rows");
-    let sizes: Vec<f64> = (rows2.iter())
-        .filter(|r| r.get("kind").and_then(Json::as_str) == Some("emoji"))
-        .filter_map(|r| r.get("size_pt").and_then(Json::as_f64))
+}
+
+fn reference_doc() -> Json {
+    let text = std::fs::read_to_string(data_dir().join("reference.json")).expect("reference.json");
+    serde_json::from_str(&text).expect("reference.json is JSON")
+}
+
+/// The number at `path` in `value`, NaN when it is missing.
+fn num(value: &Json, path: &[&str]) -> f64 {
+    let leaf = path.iter().fold(value, |v, key| &v[*key]);
+    leaf.as_f64().unwrap_or(f64::NAN)
+}
+
+/// The second drawing's colour emoji: the grin at every size at both
+/// scales, its advance scaling with the picture and holding the glyph's
+/// CoreText bounds; and both pictures at their recorded sizes.
+#[test]
+fn the_second_drawing_carries_every_emoji_size_and_its_pictures() {
+    let doc = reference_doc();
+    let second = &doc["second_drawing"];
+    let sizes: Vec<f64> = (second["rows"].as_array().expect("second rows").iter())
+        .filter(|r| r["kind"] == "emoji")
+        .map(|r| num(r, &["size_pt"]))
         .collect();
     assert_eq!(sizes, [9.0, 11.0, 16.0, 20.0, 24.0, 32.0, 48.0]);
+    let emoji = doc["readings"]["emoji"].as_array().expect("emoji");
     for size in sizes.iter().chain(&[13.0]) {
-        for scale in [1.0, 2.0] {
+        let at = |scale: f64| {
             let grin = emoji.iter().find(|e| {
-                e.get("text").and_then(Json::as_str) == Some("\u{1F600}")
-                    && e.get("font_size_pt").and_then(Json::as_f64) == Some(*size)
-                    && e.get("scale").and_then(Json::as_f64) == Some(scale)
+                e["text"] == "\u{1F600}"
+                    && num(e, &["font_size_pt"]) == *size
+                    && num(e, &["scale"]) == scale
             });
-            let grin = grin.unwrap_or_else(|| panic!("the grin at {size} pt, {scale}x"));
-            let n = |k: &str| grin.get(k).and_then(Json::as_f64).unwrap_or(f64::NAN);
-            assert!(n("advance_px") > 0.0, "{grin:?}");
-            assert!(
-                (n("pen_after_px") - n("pen_px") - n("advance_px")).abs() < 1.0,
-                "{grin:?}"
-            );
+            grin.unwrap_or_else(|| panic!("the grin at {size} pt, {scale}x"))
+        };
+        let (one, two) = (at(1.0), at(2.0));
+        assert!(
+            (num(two, &["advance_px"]) - 2.0 * num(one, &["advance_px"])).abs() < 0.01,
+            "{size} pt: {one:?} {two:?}"
+        );
+        for grin in [one, two] {
+            let bounds = grin["coretext_bounds_px"].as_array().expect("bounds");
+            let width = bounds[2].as_f64().unwrap_or(f64::NAN) - bounds[0].as_f64().unwrap_or(0.0);
+            assert!(num(grin, &["advance_px"]) >= width - 0.01, "{grin:?}");
         }
     }
-    // The native geometry: every decorated row of both drawings, each
-    // stroke piece's ends, and each uniform stroke checked against the 1x
-    // bitmap (the marked row's two underline weights are not one stroke).
-    let geometry = (readings.get("decoration_geometry").and_then(Json::as_array))
+    let canvas = (second["canvas_pt"].as_array())
+        .filter(|c| c.len() == 2)
+        .map(|c| [0, 1].map(|i| c[i].as_f64().unwrap_or(f64::NAN)))
+        .expect("the second canvas is [width, height]");
+    let pictures = second["pictures"].as_array().expect("pictures");
+    assert_eq!(pictures.len(), 2);
+    for picture in pictures {
+        let file = picture["file"].as_str().expect("file");
+        let image = image::open(data_dir().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let scale = num(picture, &["scale"]);
+        assert_eq!(
+            [f64::from(image.width()), f64::from(image.height())],
+            canvas.map(|c| c * scale),
+            "{file}"
+        );
+        assert_eq!(
+            f64::from(image.width()),
+            num(picture, &["width_px"]),
+            "{file}"
+        );
+    }
+}
+
+/// Every decorated row of both drawings carries its native geometry: each
+/// stroke's pieces as [start, end, centre, width] in points from the pen,
+/// and the tool's check of the 1x bitmap against them, in the stroke's
+/// rows and at its pieces' ends. The tool exits above 0.03, so the bound
+/// here only guards a hand-edited file.
+#[test]
+fn the_native_decoration_geometry_is_recorded_and_checked() {
+    let doc = reference_doc();
+    let geometry = doc["readings"]["decoration_geometry"]
+        .as_array()
         .expect("decoration_geometry");
-    let decorated2 = (rows2.iter())
-        .filter(|r| r.get("kind").and_then(Json::as_str) != Some("emoji"))
-        .count();
-    assert_eq!(geometry.len(), decorated + decorated2);
+    let decorated = |rows: &Json| {
+        (rows.as_array().expect("rows").iter())
+            .filter(|r| r["kind"] != "text" && r["kind"] != "emoji")
+            .count()
+    };
+    assert_eq!(
+        geometry.len(),
+        decorated(&doc["rows"]) + decorated(&doc["second_drawing"]["rows"])
+    );
     for g in geometry {
-        let kind = g.get("kind").and_then(Json::as_str).unwrap_or_default();
-        let strikes = !matches!(kind, "underline_emoji" | "marked");
-        for stroke in ["underline", "strikethrough"]
-            .into_iter()
-            .take(1 + usize::from(strikes))
-        {
-            let s = g.get(stroke).unwrap_or_else(|| panic!("{stroke} in {g:?}"));
-            let pieces = (s.get("pieces_pt_from_pen").and_then(Json::as_array))
+        // The underlined colour glyph and the marked row are underlined only.
+        let strokes: &[&str] = if g["kind"] == "underline_emoji" || g["kind"] == "marked" {
+            &["underline"]
+        } else {
+            &["underline", "strikethrough"]
+        };
+        for stroke in strokes {
+            let s = &g[*stroke];
+            let pieces = (s["pieces_pt_from_pen"].as_array())
                 .unwrap_or_else(|| panic!("{stroke} pieces in {g:?}"));
             assert!(!pieces.is_empty(), "{stroke} in {g:?}");
             for piece in pieces {
@@ -743,25 +806,118 @@ fn the_reference_carries_the_decoration_and_emoji_readings() {
                     "{piece:?} in {g:?}"
                 );
             }
-            let delta =
-                (g.get("raster_1x_max_delta").and_then(|d| d.get(stroke))).and_then(Json::as_f64);
-            if s.get("uniform") == Some(&Json::Bool(true)) {
-                assert!(delta.is_some_and(|d| d <= 0.03), "{stroke} delta in {g:?}");
+            let check = &g["raster_1x_max_delta"];
+            let ends = num(check, &[&format!("{stroke}_ends")]);
+            assert!(ends <= 0.03, "{stroke} ends in {g:?}");
+            if s["uniform"] == true {
+                assert!(num(check, &[stroke]) <= 0.03, "{stroke} rows in {g:?}");
             }
         }
     }
-    // FIT.md's sweep: one row per line, every fit face.
-    let fit: Json = serde_json::from_str(
-        &std::fs::read_to_string(data_dir().join("fit.json")).expect("fit.json"),
-    )
-    .expect("fit.json is JSON");
-    let fit = fit.as_array().expect("fit rows");
-    for face in ["plex", "tuffy", "sfns", "verdana", "futura"] {
-        assert!(
-            (fit.iter()).any(|r| r.get("face").and_then(Json::as_str) == Some(face)),
-            "{face} in fit.json"
-        );
+}
+
+/// FIT.md's underline for one `fit.json` row: whether it snaps, its centre
+/// below the baseline and its thickness, in points.
+fn native_underline(row: &Json) -> (bool, f64, f64) {
+    let thickness = num(row, &["metrics_pt", "underline_thickness"]);
+    let descent = num(row, &["metrics_pt", "descent"]);
+    let line_descent = num(row, &["textkit_line_pt", "height"])
+        - num(row, &["textkit_line_pt", "baseline_offset"]);
+    let phase = num(row, &["baseline_phase_pt"]);
+    if thickness < 0.35 || line_descent < 2.0 {
+        return (false, 0.4723 * descent.floor(), thickness);
     }
+    let t = (thickness - 1e-9).ceil();
+    let e = if row["face"] == "futura" { 0.5 } else { 0.0 };
+    let top = phase.ceil() + (descent / 2.0 - t / 2.0 + e).floor().max(1.0);
+    (true, top + t / 2.0 - phase, t)
+}
+
+/// FIT.md's strikethrough centre below the baseline for a stroke `t` points
+/// thick: its top on the grid at half the x-height plus half `t`, rounded.
+fn native_strike_centre(row: &Json, t: f64) -> f64 {
+    let phase = num(row, &["baseline_phase_pt"]);
+    let top_above = (num(row, &["metrics_pt", "x_height"]) / 2.0 + t / 2.0 + 0.5).floor();
+    phase.ceil() - top_above + t / 2.0 - phase
+}
+
+/// FIT.md's rule, recomputed on `fit.json`: it holds on every row but the
+/// ones FIT.md lists. A re-drawn `fit.json` that moves any row fails here,
+/// so FIT.md cannot go stale on its own.
+#[test]
+fn fit_md_rule_holds_on_fit_json() {
+    let text = std::fs::read_to_string(data_dir().join("fit.json")).expect("fit.json");
+    let fit: Json = serde_json::from_str(&text).expect("fit.json is JSON");
+    let rows = fit.as_array().expect("fit rows");
+    assert_eq!(rows.len(), 457);
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    let (mut underline_misses, mut strike_thickness_misses) = (Vec::new(), Vec::new());
+    for row in rows {
+        let id = format!(
+            "{} {} {}",
+            row["face"].as_str().unwrap_or("?"),
+            num(row, &["size_pt"]),
+            num(row, &["baseline_phase_pt"])
+        );
+        let (u, s) = (&row["underline"], &row["strikethrough"]);
+        let (snaps, centre, t) = native_underline(row);
+        // The hairline decision and the thickness hold on every row.
+        assert_eq!(snapped(u), snaps, "{id}: hairline decision");
+        assert!(
+            close(num(u, &["thickness_pt"]), t),
+            "{id}: underline thickness"
+        );
+        if !close(num(u, &["centre_pt_below_baseline"]), centre) {
+            underline_misses.push(id.clone());
+        }
+        if snapped(s) {
+            // The strike's position, given its thickness, holds on every row.
+            let ts = num(s, &["thickness_pt"]);
+            let at = native_strike_centre(row, ts);
+            assert!(
+                close(num(s, &["centre_pt_below_baseline"]), at),
+                "{id}: strike position"
+            );
+            let size = num(row, &["size_pt"]);
+            if size >= 9.0 && !close(ts, (0.054 * size - 1e-9).ceil()) {
+                strike_thickness_misses
+                    .push(id.rsplit_once(' ').map_or(id.clone(), |(a, _)| a.into()));
+            }
+        }
+    }
+    let expected = [
+        "tuffy 19 0",
+        "tuffy 20 0",
+        "futura 13 0.125",
+        "futura 13 0.25",
+        "futura 13 0.375",
+        "futura 13 0.5",
+    ];
+    assert_eq!(underline_misses, expected, "FIT.md's underline misses");
+    strike_thickness_misses.sort();
+    strike_thickness_misses.dedup();
+    let expected = [
+        "futura 18",
+        "futura 35",
+        "futura 36",
+        "futura 37",
+        "plex 18",
+        "plex 35",
+        "plex 36",
+        "plex 37",
+        "sfns 19",
+        "sfns 38",
+        "tuffy 38",
+    ];
+    assert_eq!(
+        strike_thickness_misses, expected,
+        "FIT.md's strike thickness misses"
+    );
+}
+
+/// Whether a `fit.json` stroke is on the point grid (snapped).
+fn snapped(stroke: &Json) -> bool {
+    stroke["on_point_grid"] == true
 }
 
 /// One CoreText picture against KUI's picture of the same polarity and

@@ -37,7 +37,8 @@
 //     crates/kui-app/tools/coretext-ref/render.swift
 //   target/coretext-ref/render render --repo . --out crates/kui-app/tests/data/coretext \
 //     [--window-validation "<the validation's result>"]   # recorded; default "not run"
-//   target/coretext-ref/render fit --repo . --out crates/kui-app/tests/data/coretext
+//   target/coretext-ref/render fit --repo . --out crates/kui-app/tests/data/coretext \
+//     [--phase-sweep]   # 13-32 pt in 64ths of a point, into fit-phases.json (not kept)
 //   target/coretext-ref/render preflight   # may this process capture its window?
 //
 // The one-time validation (design note 1.13b §4.4) opens one opaque,
@@ -131,8 +132,8 @@ func faces() -> (available: [Face], missing: [String]) {
     return (available, missing)
 }
 
-/// The second drawing's and the fit's advisory faces: other x-heights and
-/// strikeout metrics than the bundled faces' (C1 rulings §7 row 3).
+/// The second drawing's and the fit's advisory faces: x-heights and
+/// strikeout metrics other than the bundled faces'.
 func supplementalFaces() -> (available: [Face], missing: [String]) {
     var available: [Face] = []
     var missing: [String] = []
@@ -231,11 +232,12 @@ func layoutRows(_ faces: [Face]) -> (rows: [Row], height: CGFloat) {
     return (stack.rows, stack.y)
 }
 
-/// The second drawing (C1 rulings §7): Apple Color Emoji after Plex text at
-/// the other sizes B4 fits (13 pt is the first drawing's; its trak changes
-/// at 16, 22 and 29 pt), decorated rows at larger sizes in the bundled
-/// faces and in two advisory faces, an underlined colour glyph, and an
-/// input method's marked text. The canvas is as wide as its widest line.
+/// The second drawing: Apple Color Emoji after Plex text at the sizes the
+/// emoji's native size is fitted at besides the first drawing's 13 pt (the
+/// emoji font's tracking changes at 16, 22 and 29 pt), decorated rows at
+/// larger sizes in the bundled faces and in two advisory faces, an
+/// underlined colour glyph, and an input method's marked text. The canvas
+/// is as wide as its widest line.
 func secondRows(_ faces: [Face], _ supplemental: [Face]) -> (rows: [Row], width: CGFloat, height: CGFloat) {
     let plex = faces[0]
     let tuffy = faces[1]
@@ -538,8 +540,9 @@ func pdf(_ view: NSView) -> CGPDFPage {
 
 /// The native picture at `scale`: the bitmap at 1x; above it the view's PDF
 /// rasterized, whose decorations sit on the point grid as a window's do
-/// (it matched the C1 window validation's 2x captures pixel for pixel but
-/// for 80 px of one glyph and 0.003 of a translucent row's ink). At 1x the
+/// (against the 2x window captures of 2026-12-07: 80 px of one glyph
+/// differ; on the light side also the translucent row, by one or two
+/// levels, 0.003 of its ink). At 1x the
 /// PDF's glyphs land off the window's, so 1x keeps the bitmap, which
 /// matches the window exactly.
 func native(_ view: MatrixView, scale: Int) -> Pixels {
@@ -733,16 +736,18 @@ func round4(_ v: Double) -> Double { (v * 10_000).rounded() / 10_000 }
 
 /// `JSONSerialization` writes 17 significant digits (13.2 comes out as
 /// 13.199999999999999); rewrite each such number in its shortest form, which
-/// parses back to the same double.
+/// parses back to the same double. Strings are matched first and copied
+/// through, so a number inside one is left alone.
 func shortestNumbers(_ data: Data) -> String {
     let text = String(data: data, encoding: .utf8)!
-    let pattern = try! NSRegularExpression(pattern: #"(?<=[:\[,\s])-?\d+\.\d{6,}(?:[eE][-+]?\d+)?(?=[,\]\}\s])"#)
+    let pattern = try! NSRegularExpression(
+        pattern: #""(?:[^"\\]|\\.)*"|(?<=[:\[,\s])-?\d+\.\d{6,}(?:[eE][-+]?\d+)?(?=[,\]\}\s])"#)
     var result = ""
     var last = text.startIndex
     for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
         let range = Range(match.range, in: text)!
         result += text[last ..< range.lowerBound]
-        result += Double(text[range])!.description
+        result += text[range].hasPrefix("\"") ? String(text[range]) : Double(text[range])!.description
         last = range.upperBound
     }
     return result + text[last...]
@@ -866,8 +871,41 @@ func rowStrokes(_ row: Row, _ all: [Stroke]) -> (under: [Stroke], strike: [Strok
     return (mine.filter { $0.y > Double(row.baseline) }, mine.filter { $0.y <= Double(row.baseline) })
 }
 
-/// Each decorated row's 1x stroke rows against its geometry, across the
-/// 1x renders seen so far: the largest difference per row and stroke.
+/// How far the 1x ink at each piece's ends is from what `pieces` predict
+/// (scale 1): on each piece's most covered device row, the end column and
+/// its inner neighbour, skipping pixels where the undecorated picture has
+/// glyph ink. This pins the pieces' x, which the stroke rows do not see.
+func endDelta(_ render: Pixels, plain: Pixels, _ pieces: [Stroke], inkRGB: UInt32, bg: UInt32,
+              alpha: Double) -> Double
+{
+    func cover(_ p: Stroke, _ y: Int) -> Double {
+        max(0, min(p.y + p.width / 2, Double(y + 1)) - max(p.y - p.width / 2, Double(y)))
+    }
+    let bgp = bgPixel(bg)
+    var worst = 0.0
+    for piece in pieces {
+        let rows = Int(floor(piece.y - piece.width / 2)) ..< Int(ceil(piece.y + piece.width / 2))
+        guard let y = rows.max(by: { cover(piece, $0) < cover(piece, $1) }) else { continue }
+        let (first, last) = (Int(floor(piece.x0)), Int(ceil(piece.x1)) - 1)
+        for x in [first, first + 1, last - 1, last] where x >= 0 && x < render.width && y >= 0 && y < render.height {
+            guard same(plain.rgb(x, y), bgp) else { continue }
+            // Each piece is stroked on its own, so two pieces sharing a
+            // pixel composite over each other (0.544 and 0.456 read 0.75).
+            let predicted = 1 - pieces.reduce(1.0) {
+                $0 * (1 - max(0, min($1.x1, Double(x + 1)) - max($1.x0, Double(x))) * cover($1, y) * alpha)
+            }
+            worst = max(worst, abs(predicted - ink(render.rgb(x, y), ink: inkRGB, bg: bg)))
+        }
+    }
+    return worst
+}
+
+/// Each decorated row's 1x picture against its geometry, across the 1x
+/// renders seen so far: per row and stroke, the largest difference in the
+/// stroke's rows (y and thickness) and at its pieces' ends (x). Limits: a
+/// stroke whose pieces differ (the marked row's two weights) gets the end
+/// check only, and a hairline inside one pixel row has its thickness
+/// checked, not its centre.
 struct RasterCheck {
     var worst: [String: Double] = [:]
 
@@ -881,13 +919,15 @@ struct RasterCheck {
             if let d = rasterDelta(read, pieces, row: row, scale: 1, alpha: alpha) {
                 worst["\(row.id) \(name)", default: 0] = max(worst["\(row.id) \(name)", default: 0], d)
             }
+            let ends = endDelta(render, plain: plain, pieces, inkRGB: inkRGB, bg: bg, alpha: alpha)
+            worst["\(row.id) \(name)_ends", default: 0] = max(worst["\(row.id) \(name)_ends", default: 0], ends)
         }
     }
 
     /// The row's entry, or a failure when its bitmap and geometry differ.
     func entry(_ row: Row) -> [String: Any] {
         var out: [String: Any] = [:]
-        for name in ["underline", "strikethrough"] {
+        for name in ["underline", "strikethrough", "underline_ends", "strikethrough_ends"] {
             guard let d = worst["\(row.id) \(name)"] else { continue }
             if d > rasterSlack { fail("\(row.id): the 1x \(name) differs from the PDF's geometry by \(round4(d))") }
             out[name] = round4(d)
@@ -968,7 +1008,8 @@ func runRender(out: URL, windowValidation: String) {
                         "strikethrough": strokeSummary(s.rows, alpha: alpha),
                         "underline_span_px": [u.span.0, u.span.1], "underline_skip_ink_gap_columns": u.gaps,
                         // The 1x bitmap is the window's picture; the 2x
-                        // bitmap is not (the C1 window validation).
+                        // bitmap is not (the window validation of
+                        // 2026-12-07).
                         "native": scale == 1,
                     ]
                     if scale != 1 { reading["native_note"] = nonNative2x }
@@ -1097,6 +1138,7 @@ func metrics(_ face: Face, _ size: CGFloat) -> [String: Any] {
         "cap_height": round4(Double(CTFontGetCapHeight(ct))),
         "ascent": round4(Double(CTFontGetAscent(ct))),
         "descent": round4(Double(CTFontGetDescent(ct))),
+        "leading": round4(Double(CTFontGetLeading(ct))),
         "os2_strikeout_position": scaled(i16(os2, 28)),
         "os2_strikeout_size": scaled(i16(os2, 26)),
     ]
@@ -1107,8 +1149,10 @@ func metrics(_ face: Face, _ size: CGFloat) -> [String: Any] {
 /// underline crosses the hairline threshold there), and at six sizes with
 /// the baseline moved off the point grid in eighths. Geometry comes from
 /// the PDF and is checked against the 1x bitmap row by row. One row per
-/// line of `fit.json`.
-func runFit(out: URL) {
+/// line of `fit.json`. With `phaseSweep`, instead: 13, 16, 20 and 32 pt
+/// with the baseline moved in 64ths of a point, into `fit-phases.json`
+/// (1,280 rows, not kept in the repository; FIT.md cites it).
+func runFit(out: URL, phaseSweep: Bool) {
     let (base, _) = faces()
     let (supplemental, missing) = supplementalFaces()
     if !missing.isEmpty { fail("the fit needs \(missing.joined(separator: ", "))") }
@@ -1118,6 +1162,9 @@ func runFit(out: URL) {
         var plan: [(CGFloat, CGFloat)] = (5 ... 48).map { (CGFloat($0), 0) }
         if face.id == "tuffy" { plan += (131 ... 159).filter { $0 % 10 != 0 }.map { (CGFloat($0) / 10, 0) } }
         for size: CGFloat in [9, 13, 16, 20, 32, 48] { plan += (1 ... 7).map { (size, CGFloat($0) / 8) } }
+        if phaseSweep {
+            plan = [13, 16, 20, 32].flatMap { size in (0 ..< 64).map { (CGFloat(size), CGFloat($0) / 64) } }
+        }
         var stack = Stack(width: 1000)
         for (size, phase) in plan {
             stack.add("\(face.id)-\(size)-\(phase)", face, .decorated, size, decoLine, phase: phase)
@@ -1156,9 +1203,9 @@ func runFit(out: URL) {
         }
     }
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-    try! ("[\n" + lines.joined(separator: ",\n") + "\n]\n").write(to: out.appendingPathComponent("fit.json"),
-                                                                    atomically: true, encoding: .utf8)
-    print("wrote \(lines.count) fit rows to \(out.appendingPathComponent("fit.json").path)")
+    let file = out.appendingPathComponent(phaseSweep ? "fit-phases.json" : "fit.json")
+    try! ("[\n" + lines.joined(separator: ",\n") + "\n]\n").write(to: file, atomically: true, encoding: .utf8)
+    print("wrote \(lines.count) fit rows to \(file.path)")
 }
 
 func renderExplicitSmoothing(_ view: MatrixView, scale: Int) -> Pixels {
@@ -1258,7 +1305,7 @@ func conditions(missing: [String], windowValidation: String) -> [String: Any] {
         // Recorded, not used: the pictures do not depend on it. Offscreen,
         // TextKit snaps its strokes to the bitmap's own device pixels (1x
         // or 2x, whatever the main screen's scale); a window snaps them to
-        // the point grid at any scale (the C1 window validation, 2026-12-07,
+        // the point grid at any scale (the window validation of 2026-12-07,
         // with the main screen at 1x and at 2x).
         "main_screen_backing_scale": Double(NSScreen.main?.backingScaleFactor ?? 0),
         "decoration_grid": "bitmap pictures: device pixels (native at 1x only); "
@@ -1399,7 +1446,7 @@ case "render":
     runRender(out: URL(fileURLWithPath: out), windowValidation: option("--window-validation") ?? "not run")
 case "fit":
     guard let out = option("--out") else { fail("fit needs --out <dir>") }
-    runFit(out: URL(fileURLWithPath: out))
+    runFit(out: URL(fileURLWithPath: out), phaseSweep: CommandLine.arguments.contains("--phase-sweep"))
 case "preflight":
     let granted = CGPreflightScreenCaptureAccess()
     print("screen capture access: \(granted ? "granted" : "not granted (validate needs Screen Recording for the launching app)")")
@@ -1423,7 +1470,7 @@ case "validate":
     Task { @MainActor in await runValidation(out: URL(fileURLWithPath: out)) }
     app.run()
 default:
-    print("usage: render (render --out <dir> [--window-validation <result>] | fit --out <dir> | preflight | "
-        + "validate --out <dir> [--request-access]) [--repo <root>]")
+    print("usage: render (render --out <dir> [--window-validation <result>] | fit --out <dir> [--phase-sweep] | "
+        + "preflight | validate --out <dir> [--request-access]) [--repo <root>]")
     exit(command == "help" ? 0 : 1)
 }
