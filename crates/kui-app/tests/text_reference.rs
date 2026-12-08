@@ -120,15 +120,18 @@ struct Picture {
     smoothing: String,
 }
 
-/// A face: its id, the file KUI loads it from, and whether it is gated.
-/// KUI's style asks each face's family at the default weight, as CoreText
-/// drew it: a family asked at a weight it lacks draws its nearest face
-/// (Tuffy's one face is 500; F-688).
+/// A face: its id, the file KUI loads it from, whether it is gated, and its
+/// weight class (OS/2 `usWeightClass`, as recorded). KUI's style asks each
+/// face's family at the default weight, as CoreText drew it: a family asked
+/// at a weight it lacks draws its nearest face (Tuffy's one face is 500;
+/// F-688). `Reference::load` checks that a drawn face is static or of
+/// weight 400.
 #[derive(Debug)]
 struct FaceRef {
     id: String,
     file: String,
     gated: bool,
+    weight: u16,
 }
 
 #[derive(Debug)]
@@ -230,7 +233,13 @@ impl Reference {
             if gated && !text_of(f, "loaded_from", &id)?.ends_with(&file) {
                 return Err(format!("gated face {id} was not drawn from {file}"));
             }
-            faces.push(FaceRef { id, file, gated });
+            let weight = num_of(f, "os2_weight_class", &id)? as u16;
+            faces.push(FaceRef {
+                id,
+                file,
+                gated,
+                weight,
+            });
         }
         let mut rows = Vec::new();
         for r in field(&doc, "rows", "the reference")?
@@ -265,8 +274,58 @@ impl Reference {
     fn load() -> Self {
         let text =
             std::fs::read_to_string(data_dir().join("reference.json")).expect("reference.json");
-        Self::parse(&text).unwrap_or_else(|e| panic!("reference.json: {e}"))
+        let reference = Self::parse(&text).unwrap_or_else(|e| panic!("reference.json: {e}"));
+        reference.assert_drawn_faces_static_or_400();
+        reference
     }
+
+    /// Panics unless each face KUI draws text in (a `text` row's) is static
+    /// or of weight 400. KUI asks every family at the default weight, 400
+    /// (`style`): a static face ignores it, but a variable face is instanced
+    /// at 400 while CoreText draws its default instance. A face whose file
+    /// is missing is not drawn (`fonts`), so it is skipped.
+    fn assert_drawn_faces_static_or_400(&self) {
+        for face in &self.faces {
+            let drawn = (self.rows.iter()).any(|row| row.face == face.id && row.kind == "text");
+            if !drawn || face.weight == 400 {
+                continue;
+            }
+            let path = match face.file.strip_prefix("~/") {
+                Some(rest) => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)),
+                None if face.file.starts_with('/') => Some(PathBuf::from(&face.file)),
+                None => Some(workspace_root().join(&face.file)),
+            };
+            let Some(bytes) = path.and_then(|path| std::fs::read(path).ok()) else {
+                continue;
+            };
+            assert!(
+                !has_fvar(&bytes),
+                "face {} ({}) is variable and of weight {}: KUI draws it at 400, CoreText at its \
+                 default instance",
+                face.id,
+                face.file,
+                face.weight
+            );
+        }
+    }
+}
+
+/// Whether the font file `bytes` holds a variable face: an `fvar` table in
+/// its table directory, or in any of a collection's.
+fn has_fvar(bytes: &[u8]) -> bool {
+    // The big-endian number of `len` bytes at `at`; 0 past the end.
+    let be = |at: usize, len: usize| {
+        (bytes.get(at..at + len)).map_or(0, |b| (b.iter()).fold(0, |v, &x| v << 8 | usize::from(x)))
+    };
+    let directories: Vec<usize> = if bytes.starts_with(b"ttcf") {
+        (0..be(8, 4)).map(|i| be(12 + 4 * i, 4)).collect()
+    } else {
+        vec![0]
+    };
+    directories.into_iter().any(|at| {
+        (0..be(at + 4, 2))
+            .any(|i| bytes.get(at + 12 + 16 * i..at + 16 + 16 * i) == Some(b"fvar".as_slice()))
+    })
 }
 
 // ---------------------------------------------------------------------------
