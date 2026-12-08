@@ -44,6 +44,13 @@
 //!   pixels a frame, to a width far from the last and not seen before
 //!   (`_cut_jump_`: every frame cuts every note; 240 frames after 60;
 //!   advisory); then Build to Props.
+//! - `core/layout_text_decorated_1k`: the tick window with its hundred
+//!   prices struck through and a hundred names underlined (with
+//!   descenders, so the underline is cut), those 200 labels drawing their
+//!   text. Per frame the prices tick a cent (Measure and Paint; each is
+//!   written, its glyph run and one line record) and the names paint again
+//!   at the same text (their underline pieces from their shape's cached
+//!   cuts; nothing written); then Build to Props.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
 //!   frame, one pointer move into another tile, its dispatch (the hit
@@ -155,10 +162,11 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_core::ab::{
-    BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, FocusLoad,
-    FocusTabsLoad, FreshKind, FreshPaintLoad, GridLoad, HiddenOneshotLoad, HitLoad, LayoutLoad,
-    LayoutStep, LoopOutsideKind, LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad,
-    PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
+    BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
+    DecoratedTextLoad, FocusLoad, FocusTabsLoad, FreshKind, FreshPaintLoad, GridLoad,
+    HiddenOneshotLoad, HitLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
+    NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad,
+    RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -211,6 +219,9 @@ const TEXT_CUTS: &[(&str, MakeText)] = &[
     (TEXT_CUT, TextLoad::resize_cut),
     (TEXT_CUT_JUMP, TextLoad::resize_cut_jump),
 ];
+/// The tick with its prices struck through and a hundred names
+/// underlined.
+const TEXT_DECORATED: &str = "core/layout_text_decorated_1k";
 
 /// The hit-test workloads.
 const HITS: &[&str] = &[
@@ -320,6 +331,7 @@ pub const NAMES: &[&str] = &[
     TEXT[2].0,
     TEXT_CUTS[0].0,
     TEXT_CUTS[1].0,
+    TEXT_DECORATED,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -384,6 +396,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, make)) = TEXT_CUTS.iter().find(|workload| workload.0 == name) {
         return text_cut(name, advisory, make);
+    }
+    if name == TEXT_DECORATED {
+        let mut load = DecoratedTextLoad::new(Arc::new(kui_text::testing::plex_sans()));
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
@@ -636,7 +654,7 @@ mod tests {
 
     use super::{
         CHAINS, FRESH, HITS, LAYOUT, LOOPS, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_CUT,
-        TEXT_CUT_JUMP, TEXT_CUTS, WAKES,
+        TEXT_CUT_JUMP, TEXT_CUTS, TEXT_DECORATED, WAKES,
     };
 
     /// Every row of every workload table is listed in [`NAMES`] exactly
@@ -647,6 +665,7 @@ mod tests {
             .chain(LAYOUT.iter().map(|row| row.0))
             .chain(TEXT.iter().map(|row| row.0))
             .chain(TEXT_CUTS.iter().map(|row| row.0))
+            .chain([TEXT_DECORATED])
             .chain(HITS.iter().copied())
             .chain(RECONCILE.iter().copied())
             .chain(PAINTS.iter().map(|row| row.0))

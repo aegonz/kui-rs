@@ -345,11 +345,11 @@ impl GlyphRasterizer {
 
     /// The x-extent of the glyph `key` names, in pixels from its
     /// whole-pixel position, within the rows `[lo, hi]` pixels up from its
-    /// baseline: the outline [`Self::ink_box`] measures (scaled, hinted
-    /// unless its flag says not, slanted and offset as it rasters), its
-    /// edges flattened and each clipped to the rows. `None` when no edge
-    /// enters them, and for a face with colour glyphs, which cut no
-    /// underline.
+    /// baseline: its outline scaled unhinted (as CoreText draws it, so a
+    /// hinted size cuts where native does; the pad covers the under-a-pixel
+    /// a hinted edge moves), slanted and offset as it rasters, its edges
+    /// flattened and each clipped to the rows. `None` when no edge enters
+    /// them, and for a face with colour glyphs, which cut no underline.
     ///
     /// `font` must be the face `key` names.
     pub(crate) fn band_extent(
@@ -362,7 +362,8 @@ impl GlyphRasterizer {
         // Each curve is flattened into this many lines: at text sizes the
         // chord strays a few hundredths of a pixel from the curve.
         const STEPS: u16 = 16;
-        let key = key.cache_key(font.0.id());
+        let mut key = key.cache_key(font.0.id());
+        key.flags.insert(CacheKeyFlags::DISABLE_HINTING);
         let mut scaler = scaler_for(&mut self.context, font, &key);
         if scaler.has_color_outlines()
             || scaler.has_color_bitmaps()
@@ -377,19 +378,20 @@ impl GlyphRasterizer {
         let offset = offset_of(&key);
         let (lo, hi) = (lo - offset.y, hi - offset.y);
         let mut span = [f32::INFINITY, f32::NEG_INFINITY];
-        let mut take = |p: Vector, q: Vector| {
-            if (p.y < lo && q.y < lo) || (p.y > hi && q.y > hi) {
+        let mut take = |from: Vector, to: Vector| {
+            if (from.y < lo && to.y < lo) || (from.y > hi && to.y > hi) {
                 return;
             }
-            let (t0, t1) = if p.y == q.y {
+            let (enter, leave) = if from.y == to.y {
                 (0.0, 1.0)
             } else {
-                let (a, b) = ((lo - p.y) / (q.y - p.y), (hi - p.y) / (q.y - p.y));
-                (a.min(b).max(0.0), a.max(b).min(1.0))
+                let rise = to.y - from.y;
+                let (at_lo, at_hi) = ((lo - from.y) / rise, (hi - from.y) / rise);
+                (at_lo.min(at_hi).max(0.0), at_lo.max(at_hi).min(1.0))
             };
-            if t0 <= t1 {
-                for t in [t0, t1] {
-                    let x = p.x + (q.x - p.x) * t;
+            if enter <= leave {
+                for along in [enter, leave] {
+                    let x = from.x + (to.x - from.x) * along;
                     span = [span[0].min(x), span[1].max(x)];
                 }
             }
@@ -397,35 +399,37 @@ impl GlyphRasterizer {
         let (mut start, mut at) = (Vector::ZERO, Vector::ZERO);
         for command in self.outline.path().commands() {
             match command {
-                Command::MoveTo(p) => (start, at) = (p, p),
-                Command::LineTo(p) => {
-                    take(at, p);
-                    at = p;
+                Command::MoveTo(point) => (start, at) = (point, point),
+                Command::LineTo(point) => {
+                    take(at, point);
+                    at = point;
                 }
-                Command::QuadTo(c, p) => {
+                Command::QuadTo(control, end) => {
                     let mut last = at;
                     for step in 1..=STEPS {
-                        let t = f32::from(step) / f32::from(STEPS);
-                        let u = 1.0 - t;
-                        let q = at * (u * u) + c * (2.0 * u * t) + p * (t * t);
-                        take(last, q);
-                        last = q;
+                        let along = f32::from(step) / f32::from(STEPS);
+                        let rest = 1.0 - along;
+                        let point = at * (rest * rest)
+                            + control * (2.0 * rest * along)
+                            + end * (along * along);
+                        take(last, point);
+                        last = point;
                     }
-                    at = p;
+                    at = end;
                 }
-                Command::CurveTo(c1, c2, p) => {
+                Command::CurveTo(first, second, end) => {
                     let mut last = at;
                     for step in 1..=STEPS {
-                        let t = f32::from(step) / f32::from(STEPS);
-                        let u = 1.0 - t;
-                        let q = at * (u * u * u)
-                            + c1 * (3.0 * u * u * t)
-                            + c2 * (3.0 * u * t * t)
-                            + p * (t * t * t);
-                        take(last, q);
-                        last = q;
+                        let along = f32::from(step) / f32::from(STEPS);
+                        let rest = 1.0 - along;
+                        let point = at * (rest * rest * rest)
+                            + first * (3.0 * rest * rest * along)
+                            + second * (3.0 * rest * along * along)
+                            + end * (along * along * along);
+                        take(last, point);
+                        last = point;
                     }
-                    at = p;
+                    at = end;
                 }
                 Command::Close => {
                     take(at, start);

@@ -242,7 +242,7 @@ impl DecorationLine {
     #[must_use]
     pub const fn stroke(self, geometry: &DecorationGeometry) -> Stroke {
         let mut stroke = geometry.stroke(self.kind);
-        if let DecorationWeight::Thick = self.weight {
+        if matches!(self.weight, DecorationWeight::Thick) {
             stroke.thickness *= 2.0;
         }
         stroke
@@ -363,9 +363,11 @@ fn x_outline_top(face: swash::FontRef<'_>, size: f64) -> Option<f64> {
 /// The end of a displayed run's cuts in a cut list.
 const RUN_END: [f32; 2] = [f32::INFINITY; 2];
 
-/// A shape's underline cuts: per displayed run, in order, the x spans
-/// (device pixels from the text's left, sorted, merged) the underline
-/// skips. Borrowed from the shape's cache slot ([`crate::TextEngine::underline_cuts`]).
+/// A shape's underline cuts, borrowed from its cache slot
+/// ([`crate::TextEngine::decorated`]).
+///
+/// Per displayed run, in order, the x spans (device pixels from the text's
+/// left, sorted, merged) the underline skips.
 #[derive(Clone, Copy, Debug)]
 pub struct UnderlineCuts<'a> {
     list: &'a [[f32; 2]],
@@ -378,7 +380,7 @@ impl<'a> UnderlineCuts<'a> {
     }
 
     /// Each displayed run's cuts, in the order of
-    /// [`ShapedText::displayed_runs`].
+    /// [`crate::ShapedText::displayed_runs`].
     pub fn runs(self) -> impl Iterator<Item = &'a [[f32; 2]]> {
         self.list
             .split_inclusive(|cut| *cut == RUN_END)
@@ -684,6 +686,30 @@ mod engine_tests {
         assert_eq!(engine.decoration_geometry(crate::StyleId::at(999)), None);
     }
 
+    /// The geometry is in points, worked out once per style: a display
+    /// move (the same style drawn at 2x, then at 1.5x) reads the same
+    /// strokes and works nothing out again.
+    #[test]
+    fn a_display_move_works_out_no_geometry() {
+        let mut engine = TextEngine::new(&library());
+        let id = engine.style(&plex(13.0).underline().strikethrough());
+        let text = "a quiet gully";
+        let first = engine
+            .decorated(text, id, None, 1.0, None)
+            .unwrap()
+            .geometry;
+        assert_eq!(engine.geometry_misses, 1);
+        for scale in [2.0, 1.5, 1.0] {
+            let lines = engine.decorated(text, id, None, scale, None).unwrap();
+            assert_eq!(lines.geometry, first, "{scale}x");
+            assert_eq!(engine.decoration_geometry(id), Some(first));
+        }
+        assert_eq!(
+            engine.geometry_misses, 1,
+            "a display move works nothing out"
+        );
+    }
+
     #[test]
     fn descenders_cut_the_underline_and_other_glyphs_do_not() {
         let mut engine = TextEngine::new(&library());
@@ -776,6 +802,11 @@ mod engine_tests {
         );
         assert_eq!(engine.cut_passes(), 0);
         let lines = engine
+            .decorated(text, struck, None, 1.0, Some(handle))
+            .unwrap();
+        assert!(lines.cuts.is_none() && lines.decoration.strikethrough);
+        assert_eq!(engine.cut_passes(), 0, "a strikethrough alone cuts nothing");
+        let lines = engine
             .decorated(text, underlined, None, 1.0, Some(handle))
             .unwrap();
         assert!(lines.decoration.underline && !lines.cuts.unwrap().list.is_empty());
@@ -798,6 +829,41 @@ mod engine_tests {
     }
 
     /// A shape's slot keeps its cuts until it takes another shape.
+    /// Plex 16 pt at 2x and Plex 32 pt at 1x are one shape (its key is in
+    /// device pixels) whose underlines sit at other rows: each gets the
+    /// cuts of its own rows, and asking again for the first makes them
+    /// again.
+    #[test]
+    fn a_shared_shape_cuts_at_each_style_s_rows() {
+        let mut engine = TextEngine::new(&library());
+        let text = "Ag gy fjord quay 1,234.56";
+        let small = engine.style(&plex(16.0).underline());
+        let large = engine.style(&plex(32.0).underline());
+        let fresh = |size: f32, scale: f32| {
+            cuts(
+                &mut TextEngine::new(&library()),
+                text,
+                &plex(size).underline(),
+                scale,
+            )
+        };
+        let (own_small, own_large) = (fresh(16.0, 2.0), fresh(32.0, 1.0));
+        assert_ne!(own_small, own_large, "anchor: the rows cut other x-extents");
+        let read = |engine: &mut TextEngine, id, scale| {
+            let lines = engine
+                .decorated(text, id, None, scale, None)
+                .expect("underlined");
+            let runs = lines.cuts.expect("cuts").runs();
+            runs.map(<[[f32; 2]]>::to_vec).collect::<Vec<_>>()
+        };
+        assert_eq!(read(&mut engine, small, 2.0), own_small);
+        let shapes = engine.shape_invocations();
+        assert_eq!(read(&mut engine, large, 1.0), own_large);
+        assert_eq!(engine.shape_invocations(), shapes, "anchor: one shape");
+        assert_eq!(read(&mut engine, small, 2.0), own_small);
+        assert_eq!(engine.cut_passes(), 3);
+    }
+
     #[test]
     fn a_slot_drops_its_cuts_with_its_shape() {
         let mut engine = TextEngine::new(&library());

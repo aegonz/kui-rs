@@ -40,7 +40,7 @@ use crate::numeric::table::NumericTables;
 use crate::numeric::{NumericFace, NumericKey};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{FaceKey, RasterFont};
-use crate::shape_cache::{ShapeCache, ShapeHandle, Slot};
+use crate::shape_cache::{CutsFor, ShapeCache, ShapeHandle, Slot};
 use crate::style::{TextDecoration, TextShaping, TextStyle};
 use crate::text_buffer::{
     EllipsisContext, EllipsisMetrics, EllipsisScratch, PLACEHOLDER_METRICS, text_style_to_attrs,
@@ -307,6 +307,8 @@ pub struct TextEngine {
     /// Each style's underline and strikethrough, by style index, from the
     /// first call that asked for them ([`Self::decoration_geometry`]).
     geometry: Vec<Option<DecorationGeometry>>,
+    /// Geometries worked out: one per style, whatever its scales.
+    pub(crate) geometry_misses: u64,
     /// Underline cut lists made ([`Self::cut_passes`]).
     cut_passes: u64,
     owner: DebugOwner,
@@ -345,6 +347,7 @@ impl TextEngine {
             numeric_declared_gen: 0,
             bounds: GlyphBounds::new(),
             geometry: Vec::new(),
+            geometry_misses: 0,
             cut_passes: 0,
             owner: DebugOwner::default(),
             not_sync: PhantomData,
@@ -725,8 +728,29 @@ impl TextEngine {
         Some(self.geometry_miss(id, &style))
     }
 
+    /// The metrics the style registered as `id` takes its
+    /// [`DecorationGeometry`] from ([`Self::decoration_geometry`]): its
+    /// primary face's tables at its size, with the fallbacks. `None` for an
+    /// id past the table (counted). Read again on every call, not kept.
+    pub fn decoration_metrics(&mut self, id: StyleId) -> Option<DecorationMetrics> {
+        self.owner.check();
+        let style = self.resolved(id)?.style;
+        Some(self.metrics_of(&style))
+    }
+
     #[cold]
     fn geometry_miss(&mut self, id: StyleId, style: &TextStyle) -> DecorationGeometry {
+        let geometry = DecorationGeometry::from_metrics(&self.metrics_of(style));
+        self.geometry_misses += 1;
+        if self.geometry.len() <= id.index() {
+            self.geometry.resize(id.index() + 1, None);
+        }
+        self.geometry[id.index()] = Some(geometry);
+        geometry
+    }
+
+    /// `style`'s decoration metrics from the face prewarm finds for it.
+    fn metrics_of(&mut self, style: &TextStyle) -> DecorationMetrics {
         let attrs = text_style_to_attrs(style);
         self.note_match(style);
         let matches = self.fonts.get_font_matches(&attrs);
@@ -739,16 +763,10 @@ impl TextEngine {
             attrs.weight,
         )
         .next();
-        let metrics = face.map_or_else(
+        face.map_or_else(
             || DecorationMetrics::without_face(style.font_size),
             |font| DecorationMetrics::of_face(font.as_swash(), style.font_size),
-        );
-        let geometry = DecorationGeometry::from_metrics(&metrics);
-        if self.geometry.len() <= id.index() {
-            self.geometry.resize(id.index() + 1, None);
-        }
-        self.geometry[id.index()] = Some(geometry);
-        geometry
+        )
     }
 
     /// The decoration lines of `text` in the style registered as `id`, as
@@ -760,8 +778,10 @@ impl TextEngine {
     /// The cuts are made on the shape's first underlined call
     /// ([`Self::cut_passes`]) and kept in its cache slot until the slot
     /// takes another shape: later calls read them. They are the same for
-    /// every style that shares the shape's key, so its decoration is not in
-    /// the key.
+    /// every style that shares the shape's key and its underline's device
+    /// rows, so its decoration is not in the key; a style of another size
+    /// at another scale can share the key, and its underline makes them
+    /// again.
     pub fn decorated(
         &mut self,
         text: &str,
@@ -793,16 +813,18 @@ impl TextEngine {
             }
             _ => self.lookup_slot(text, id, max_width_px, scale),
         };
-        if decoration.underline && self.cache.cuts(slot).is_none() {
-            let underline = geometry.underline;
-            let band = underline.band(scale);
+        let made = CutsFor {
+            band: geometry.underline.band(scale),
+            pad: geometry.underline.thickness * scale,
+        };
+        if decoration.underline && self.cache.cuts(slot, made).is_none() {
             let list = self.bounds.underline_cuts(
                 self.cache.shaped(slot),
-                band,
-                underline.thickness * scale,
+                made.band,
+                made.pad,
                 &self.faces,
             );
-            self.cache.set_cuts(slot, list);
+            self.cache.set_cuts(slot, made, list);
             self.cut_passes += 1;
         }
         Some(Decorated {
@@ -811,7 +833,7 @@ impl TextEngine {
             decoration,
             cuts: decoration
                 .underline
-                .then(|| UnderlineCuts::new(self.cache.cuts(slot).unwrap_or_default())),
+                .then(|| UnderlineCuts::new(self.cache.cuts(slot, made).unwrap_or_default())),
         })
     }
 

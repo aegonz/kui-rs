@@ -30,6 +30,7 @@ use crate::node::{
     Unmounted,
 };
 use crate::numeric::{MAX_NUM_BYTES, Num};
+use crate::paint::slots::LocalSlots;
 use crate::paint::{Border, Scratch, Shadow};
 use crate::slots::At;
 use crate::time::FrameInstant;
@@ -2158,13 +2159,15 @@ impl PaintCx<'_> {
     /// one snapped glyph run with [`ShapedText::ink`](kui_text::ShapedText::ink)
     /// bounds padded by [`AA_PAD_PX`] + [`SNAP_PAD_PX`].
     ///
-    /// A style's `decoration` is drawn after its glyphs, in `paint` and the
-    /// text's row: per displayed line one line record for a strikethrough,
-    /// and for an underline one per piece between the ink cuts of
-    /// descenders ([`TextEngine::decorated`](kui_text::TextEngine::decorated)),
-    /// where the style's [`DecorationGeometry`](kui_text::DecorationGeometry)
-    /// puts them below the line's whole-pixel baseline. A figure drawn from
-    /// its numeric table draws its decoration solid.
+    /// A style's `decoration` is drawn in `paint` and the text's row: per
+    /// displayed line, for an underline one line record per piece between
+    /// the ink cuts of descenders
+    /// ([`TextEngine::decorated`](kui_text::TextEngine::decorated)), pushed
+    /// before the glyphs (its cuts keep it off their ink), and one for a
+    /// strikethrough, pushed after them, so it draws over them. The style's
+    /// [`DecorationGeometry`](kui_text::DecorationGeometry) places both from
+    /// the line's whole-pixel baseline. A figure drawn from its numeric
+    /// table draws its decoration solid, after its glyphs.
     ///
     /// Unmeasured nodes, empty strings, and blank text with no inked glyphs
     /// draw nothing, decorations included. `TextStyle::color` and `align` are
@@ -2543,8 +2546,8 @@ impl PaintCx<'_> {
 
     /// [`Self::text_str_with_width`] for a style the window's pre-filter
     /// marks (`WindowText::maybe_numeric`): numeric, decorated, or not yet
-    /// known. Its figures from the numeric table, else its shape, then its
-    /// decoration.
+    /// known. Its figures from the numeric table, else its shape, with its
+    /// decoration around it ([`Self::text_decorated`]).
     #[inline(never)]
     fn text_special(
         &mut self,
@@ -2567,15 +2570,18 @@ impl PaintCx<'_> {
             }
             text::NumericOutcome::Fallback => {}
         }
-        let ordinal = self.text_call;
-        if let Some(origin_px) = self.text_shaped(at, text, style, bound, align, paint) {
-            self.decorate_shaped(text, style, bound, origin_px, ordinal, paint);
+        let decorated = (self.text.as_deref())
+            .and_then(|wt| wt.engine.text_style(style))
+            .is_some_and(|s| s.decoration != TextDecoration::NONE);
+        if decorated {
+            self.text_decorated(at, text, style, bound, align, paint);
+        } else {
+            self.text_shaped(at, text, style, bound, align, paint);
         }
         true
     }
 
-    /// Shape `text` and push its glyph run; the text's whole-pixel origin
-    /// when it drew, `None` when it drew nothing.
+    /// Shape `text` and push its glyph run.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn text_shaped(
@@ -2586,7 +2592,7 @@ impl PaintCx<'_> {
         bound: Bound,
         align: Align2,
         paint: Paint,
-    ) -> Option<[i32; 2]> {
+    ) {
         let max_px = match bound {
             Bound::Width(max_px) => max_px,
             Bound::Slot(_) => None,
@@ -2598,7 +2604,7 @@ impl PaintCx<'_> {
         let node = self.node;
         let Some(wt) = self.text.as_deref_mut() else {
             self.note_textless();
-            return None;
+            return;
         };
         let WindowText {
             engine,
@@ -2626,105 +2632,138 @@ impl PaintCx<'_> {
                 false,
                 "{node:?} drew text in {style:?}, which the window's engine does not know"
             );
-            return None;
+            return;
         };
-        let Some([left, top, right, bottom]) = shaped.ink() else {
-            return None;
+        let Some(ink) = shaped.ink() else {
+            return;
         };
         let size = shaped.size();
         let origin_px = anchor_origin_px(base, at, [size.width, size.height], align, scale);
-        let bounds = [
-            (origin_px[0] + left) as f32 / scale,
-            (origin_px[1] + top) as f32 / scale,
-            (origin_px[0] + right) as f32 / scale,
-            (origin_px[1] + bottom) as f32 / scale,
-        ];
-        let displayed = shaped.displayed_runs();
-        let count: usize = displayed.iter().map(|run| run.located().len()).sum();
-        let glyphs = displayed
-            .iter()
-            .flat_map(|run| run.located())
-            .map(|(key, [gx, gy])| {
-                let slot = if recheck {
-                    slots.lookup_readonly(key)
-                } else {
-                    slots.slot(key)
-                };
-                let origin = [
-                    (origin_px[0] + gx) as f32 / scale,
-                    (origin_px[1] + gy) as f32 / scale,
-                ];
-                GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
-            });
-        self.scratch
-            .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, count, glyphs);
-        Some(origin_px)
+        let place = GlyphPush {
+            origin_px,
+            ink,
+            scale,
+            paint,
+            row,
+            recheck,
+        };
+        place.push(self.scratch, slots, shaped);
     }
 
-    /// Draw the decoration of `text`, just drawn in `style` at `origin_px`
-    /// (whole device pixels) as the node's text call `ordinal`: per
-    /// displayed line, a strikethrough and the underline's pieces between
-    /// its ink cuts, after the glyphs, in `paint` and the text's row.
+    /// [`Self::text_shaped`] for a decorated style: its underline's pieces
+    /// first, then its glyph run, then its strikethrough, per displayed
+    /// line, in `paint` and the text's row. The underline goes under the
+    /// glyphs: its cuts keep it off their ink, and drawn first it takes no
+    /// layer after them, so stacked rows do not chain their layers (design
+    /// note 1.13b §3.2 item 6's check). The strikethrough crosses the ink
+    /// and draws over it; it sits inside its own line, so it cannot chain.
     #[cold]
     #[inline(never)]
-    fn decorate_shaped(
+    fn text_decorated(
         &mut self,
+        at: [f32; 2],
         text: &str,
         style: StyleId,
         bound: Bound,
-        origin_px: [i32; 2],
-        ordinal: u8,
+        align: Align2,
         paint: Paint,
     ) {
         let max_px = match bound {
             Bound::Width(max_px) => max_px,
             Bound::Slot(_) => None,
         };
-        let (scale, row, node) = (self.scale, self.row, self.node);
+        let (scale, base, row, recheck, node) =
+            (self.scale, self.base, self.row, self.recheck, self.node);
         let Some(wt) = self.text.as_deref_mut() else {
+            self.note_textless();
             return;
         };
-        // The handle the node's call just used, when it keeps one: the
+        let WindowText {
+            engine,
+            slots,
+            node_shapes,
+            ..
+        } = wt;
+        let policy = if recheck {
+            text::HandlePolicy::ReadOnly
+        } else {
+            text::HandlePolicy::Commit
+        };
+        let ordinal = self.text_call;
+        let Some(shaped) = text::shape_for_node(
+            engine,
+            node_shapes,
+            node.index() as usize,
+            &mut self.text_call,
+            policy,
+            text,
+            style,
+            max_px,
+            scale,
+        ) else {
+            debug_assert!(
+                false,
+                "{node:?} drew text in {style:?}, which the window's engine does not know"
+            );
+            return;
+        };
+        let Some(ink) = shaped.ink() else {
+            return;
+        };
+        let size = shaped.size();
+        let origin_px = anchor_origin_px(base, at, [size.width, size.height], align, scale);
+        // The handle the call just used, when the node keeps one: the
         // engine checks it and looks the shape up again when it does not
         // serve.
-        let handle = wt
-            .node_shapes
+        let handle = node_shapes
             .get(node.index() as usize)
             .and_then(|entry| entry.handles.get(usize::from(ordinal)))
             .copied()
             .flatten();
-        let Some(lines) = wt.engine.decorated(text, style, max_px, scale, handle) else {
+        let Some(lines) = engine.decorated(text, style, max_px, scale, handle) else {
             return;
         };
         let local = |px: f32| px / scale;
-        let mut cut_runs = lines.cuts.map(kui_text::UnderlineCuts::runs);
-        for run in lines.shaped.displayed_runs() {
-            let cuts = cut_runs.as_mut().and_then(Iterator::next);
-            let Some(extent) = run.extent() else {
-                continue;
-            };
-            // The glyphs' own baseline, in the units their origins take.
-            let baseline = local((origin_px[1] + run.baseline()) as f32);
-            let x = |px: f32| local(origin_px[0] as f32 + px);
-            if lines.decoration.strikethrough {
-                *self.scratch.slot() = decoration_record(
-                    lines.geometry.strike,
-                    [x(extent[0]), x(extent[1])],
-                    baseline,
-                    paint,
-                    row,
-                );
-            }
-            if let Some(cuts) = cuts {
+        let x = |px: f32| local(origin_px[0] as f32 + px);
+        // The glyphs' own baseline, in the units their origins take.
+        let baseline = |run: &kui_text::GlyphRun| local((origin_px[1] + run.baseline()) as f32);
+        if let Some(cuts) = lines.cuts {
+            for (run, cuts) in lines.shaped.displayed_runs().iter().zip(cuts.runs()) {
+                let Some(extent) = run.extent() else {
+                    continue;
+                };
                 for [x0, x1] in kui_text::underline_pieces(extent, cuts) {
                     *self.scratch.slot() = decoration_record(
                         lines.geometry.underline,
                         [x(x0), x(x1)],
-                        baseline,
+                        baseline(run),
                         paint,
                         row,
                     );
                 }
+            }
+        }
+        let place = GlyphPush {
+            origin_px,
+            ink,
+            scale,
+            paint,
+            row,
+            recheck,
+        };
+        place.push(self.scratch, slots, lines.shaped);
+        if lines.decoration.strikethrough {
+            for run in lines.shaped.displayed_runs() {
+                let Some(extent) = run.extent() else {
+                    continue;
+                };
+                *self.scratch.slot() = decoration_record(
+                    lines.geometry.strike,
+                    [x(extent[0]), x(extent[1])],
+                    baseline(run),
+                    paint,
+                    row,
+                );
             }
         }
     }
@@ -3196,9 +3235,59 @@ impl SemanticsCx {
     }
 }
 
-/// Whole-device-pixel run origin for `at` (local points) anchored by `align`
-/// against `extent_px` (device pixels), offset by `base` (segment-root points).
-#[inline]
+/// Where a shaped text's glyph run goes: its whole-pixel origin and ink
+/// box (device pixels), the window's scale, its paint and row, and
+/// whether the call re-checks the store (slots looked up, not taken).
+#[derive(Clone, Copy)]
+struct GlyphPush {
+    origin_px: [i32; 2],
+    ink: [i32; 4],
+    scale: f32,
+    paint: Paint,
+    row: RowIndex,
+    recheck: bool,
+}
+
+impl GlyphPush {
+    /// Push `shaped`'s displayed glyphs as one run into `scratch`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn push(self, scratch: &mut Scratch, slots: &mut LocalSlots, shaped: &kui_text::ShapedText) {
+        let Self {
+            origin_px,
+            ink: [left, top, right, bottom],
+            scale,
+            paint,
+            row,
+            recheck,
+        } = self;
+        let bounds = [
+            (origin_px[0] + left) as f32 / scale,
+            (origin_px[1] + top) as f32 / scale,
+            (origin_px[0] + right) as f32 / scale,
+            (origin_px[1] + bottom) as f32 / scale,
+        ];
+        let displayed = shaped.displayed_runs();
+        let count: usize = displayed.iter().map(|run| run.located().len()).sum();
+        let glyphs = displayed
+            .iter()
+            .flat_map(|run| run.located())
+            .map(|(key, [gx, gy])| {
+                let slot = if recheck {
+                    slots.lookup_readonly(key)
+                } else {
+                    slots.slot(key)
+                };
+                let origin = [
+                    (origin_px[0] + gx) as f32 / scale,
+                    (origin_px[1] + gy) as f32 / scale,
+                ];
+                GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
+            });
+        scratch.push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, count, glyphs);
+    }
+}
+
 /// The line record of decoration `stroke` (points) across `x`, hung from
 /// `baseline` (both in the text's local units, points): butt-capped, in
 /// `paint` and `row`, snapping only where its glyphs snap
@@ -3232,6 +3321,9 @@ fn decoration_record(
     }
 }
 
+/// Whole-device-pixel run origin for `at` (local points) anchored by `align`
+/// against `extent_px` (device pixels), offset by `base` (segment-root points).
+#[inline]
 fn anchor_origin_px(
     base: [f32; 2],
     at: [f32; 2],

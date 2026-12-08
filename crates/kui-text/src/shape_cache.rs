@@ -562,6 +562,24 @@ impl ShapeTable {
 /// 65,535 limit.
 const TABLE_ROOM: usize = 4;
 
+/// The underline a cut list was made for: its band of device rows below
+/// the baseline row and its pad, in device pixels. A shape's key is in
+/// device pixels, so styles of other sizes at other scales can share a
+/// shape, and their strokes cut it at other rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CutsFor {
+    pub(crate) band: [f32; 2],
+    pub(crate) pad: f32,
+}
+
+/// A slot's kept underline cuts: the generation of the shape and the
+/// stroke they were made for, and the list.
+type KeptCuts = (NonZeroU32, CutsFor, Box<[[f32; 2]]>);
+const _: () = assert!(
+    size_of::<Option<KeptCuts>>() == 32,
+    "a slot's kept cuts are 32 bytes"
+);
+
 /// The engine's shaped-text cache, under [`TextKey`]s, with no lock and no
 /// atomic, since only its engine reaches it.
 ///
@@ -646,11 +664,11 @@ pub(crate) struct ShapeCache {
     prev_hit: u32,
     stale_ins: u32,
     stale_hit: u32,
-    /// Each slot's underline cuts ([`crate::UnderlineCuts`]) and the
-    /// generation of the shape they were made for, from the slot's first
-    /// underlined paint: empty until one, grown to the slots that have had
-    /// one, and cleared with the slot's shape.
-    cuts: Vec<Option<(NonZeroU32, Box<[[f32; 2]]>)>>,
+    /// Each slot's underline cuts ([`crate::UnderlineCuts`]), with the
+    /// generation of the shape and the stroke ([`CutsFor`]) they were made
+    /// for, from the slot's first underlined paint: empty until one, grown
+    /// to the slots that have had one, and cleared with the slot's shape.
+    cuts: Vec<Option<KeptCuts>>,
     /// Shapes the cache dropped to make room ([`crate::TextEngine::evictions`]).
     evictions: u64,
     /// Frames whose texts outnumbered the cache ([`Self::crowded_frames`]).
@@ -916,26 +934,30 @@ impl ShapeCache {
         Slot(u32::from(handle.slot))
     }
 
-    /// The underline cuts kept for the shape in `slot`, `None` before its
-    /// first underlined paint.
-    pub(crate) fn cuts(&self, slot: Slot) -> Option<&[[f32; 2]]> {
+    /// The underline cuts kept for the shape in `slot` and the stroke
+    /// `made`: `None` before its first underlined paint, and when the cuts
+    /// kept were made for another stroke.
+    pub(crate) fn cuts(&self, slot: Slot, made: CutsFor) -> Option<&[[f32; 2]]> {
         let at = slot.0 as usize;
         match self.cuts.get(at) {
-            Some(Some((generation, list))) if *generation == self.entries[at].generation => {
+            Some(Some((generation, kept, list)))
+                if *generation == self.entries[at].generation && *kept == made =>
+            {
                 Some(list)
             }
             _ => None,
         }
     }
 
-    /// Keep `list` as the underline cuts of the shape in `slot`, until the
-    /// slot takes another shape.
-    pub(crate) fn set_cuts(&mut self, slot: Slot, list: Box<[[f32; 2]]>) {
+    /// Keep `list` as the underline cuts of the shape in `slot` for the
+    /// stroke `made`, until the slot takes another shape or another stroke
+    /// asks.
+    pub(crate) fn set_cuts(&mut self, slot: Slot, made: CutsFor, list: Box<[[f32; 2]]>) {
         let at = slot.0 as usize;
         if self.cuts.len() <= at {
             self.cuts.resize_with(at + 1, || None);
         }
-        self.cuts[at] = Some((self.entries[at].generation, list));
+        self.cuts[at] = Some((self.entries[at].generation, made, list));
     }
 
     /// Drop the cuts of the shape `slot` held, which another replaces.

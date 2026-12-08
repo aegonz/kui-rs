@@ -16,7 +16,7 @@ use kui_core::phase::{
     PaintCx, PlaceCx, Rd, StateId, TextConfig,
 };
 use kui_core::slots::At;
-use kui_counters::alloc::Counting;
+use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::KindId;
 use kui_text::{DeclaredStyles, StyleId, TextShaping, TextStyle};
 
@@ -395,6 +395,47 @@ fn allocation_floor_control() {
     reader.allocates = true;
     mount(&mut harness, reader);
     harness.assert_no_allocs(120, tick);
+}
+
+/// The allocations of `frames` frames of `core/layout_text_decorated_1k`'s
+/// window (`kui_core::ab::DecoratedTextLoad`) after its warm-up: each frame
+/// from `frame`.
+fn decorated_text(frames: u64, frame: fn(&mut ab::DecoratedTextLoad, u64) -> u64) -> u64 {
+    let mut load = ab::DecoratedTextLoad::new(Arc::new(kui_text::testing::plex_sans()));
+    // Every price's shape and every name's cuts made.
+    for k in 1..=u64::from(ALLOC_WARM_UP).max(64) {
+        load.frame(k);
+    }
+    let before = Snapshot::now();
+    drop(std::hint::black_box(Box::new(0_u64)));
+    assert_eq!(
+        Snapshot::now().since(before).allocs(),
+        1,
+        "the counter counts"
+    );
+    let before = Snapshot::now();
+    for k in 1..=frames {
+        std::hint::black_box(frame(&mut load, k));
+    }
+    Snapshot::now().since(before).allocs()
+}
+
+/// Struck prices ticking and underlined names painting again, their
+/// underline pieces from their shape's cached cuts: nothing allocates (no
+/// list, no buffer a call).
+#[test]
+fn decorated_text_floor() {
+    let allocs = decorated_text(120, ab::DecoratedTextLoad::frame);
+    assert_eq!(allocs, 0, "allocation floor: {allocs} allocations");
+}
+
+/// Planted: prices no frame showed before, each shaped: the floor sees the
+/// shapes' allocations.
+#[test]
+#[should_panic(expected = "allocation floor")]
+fn decorated_text_floor_control() {
+    let allocs = decorated_text(120, ab::DecoratedTextLoad::frame_unseen);
+    assert_eq!(allocs, 0, "allocation floor: {allocs} allocations");
 }
 
 /// The paint floor's window: a chart-shaped desk of quads and lines
