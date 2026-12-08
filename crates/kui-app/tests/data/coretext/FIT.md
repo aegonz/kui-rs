@@ -13,7 +13,10 @@ so the native 2x picture is the 1x geometry times two.
   (`sfns`), Verdana and Futura Medium, at every whole size from 5 to 48
   pt. It also has Tuffy from 13.1 to 15.9 pt in tenths, and the baseline
   moved off the point grid in eighths of a point at 9, 13, 16, 20, 32 and
-  48 pt. That makes 457 rows, one per line of the file.
+  48 pt. That makes 457 rows, one per line of the file. Each row carries
+  CoreText's metrics (`metrics_pt`) and TextKit's line (`textkit_line_pt`).
+  The test `fit_md_rule_holds_on_fit_json` recomputes the rule below on
+  it and expects exactly the misses listed here.
 - `reference.json`, from `render render`. The decorated rows of both
   drawings are under `readings.decoration_geometry`, with every underline
   piece's start and end. The second drawing adds Plex and Tuffy at 20, 32
@@ -21,27 +24,33 @@ so the native 2x picture is the 1x geometry times two.
   `a😀gy`, and a marked-text row.
 - How the geometry is read: the tool draws the view into a PDF, where
   TextKit strokes each underline piece and each strikethrough as one
-  horizontal line, and reads the strokes from the page. These are exact
-  numbers in points. Every row's strokes are then checked against the 1x
-  bitmap: the predicted ink of each pixel row is within 0.0071 of the
-  measured ink on all 952 strokes (the tool fails above 0.03).
+  horizontal line, and reads the strokes from the page. These are
+  numbers in points, to about 0.0005 pt (the PDF keeps four decimals).
+  Every row's strokes are then checked against the 1x bitmap, and the tool
+  fails above 0.03 of a pixel's ink. Over all 952 strokes:
+  - each pixel row of the stroke is within 0.0071 of the ink the geometry
+    predicts;
+  - the end column of each piece, and its inner neighbour, are within
+    0.0111.
 - Why the PDF is native: TextKit snaps a stroke to the device pixels of the
   context it draws into. An offscreen 2x bitmap snaps to half points,
   which no window does. A PDF snaps to points, as a window does.
-  Rasterized at 2x, the PDF reproduced C1's window captures (taken at 1x
-  and 2x on 2026-12-07) pixel for pixel, except two small differences:
-  - 80 pixels of one glyph in the Tuffy 13 pt row, about 0.01 of a row's
-    ink;
-  - about 0.003 of a row's ink on the light translucent row.
+  Rasterized at 2x, the PDF reproduced the window captures of 2026-12-07
+  (taken at 1x and 2x) except:
+  - 80 pixels of one glyph in the Tuffy 13 pt row (61 on the light side),
+    about 0.01 of the row's ink;
+  - on the light side, the translucent row: 2,598 pixels, each one or two
+    levels off, about 0.003 of the row's ink.
 
   So:
   - `second-dark-2x.png` is that PDF raster;
-  - C1's eight 2x pictures stay offscreen bitmaps, and their
-    `readings.decorations` entries say `"native": false`;
+  - the first drawing's eight 2x pictures stay offscreen bitmaps, and
+    their `readings.decorations` entries say `"native": false`;
   - `validate` now compares a window against the native picture.
-- A 1/64-pt phase sweep at 13, 16, 20 and 32 pt (1,280 rows, not committed)
-  agreed with the rule and with its listed misses. It also located the one
-  half-point step (Futura 13 pt).
+- A phase sweep in 64ths of a point at 13, 16, 20 and 32 pt
+  (`render fit --phase-sweep`, 1,280 rows, not kept in the repository)
+  agreed with the rule and its listed misses: 1,247 of 1,280 underlines.
+  It also located the one half-point step (Futura 13 pt).
 
 ## The rule
 
@@ -52,8 +61,9 @@ The inputs:
 - From CoreText: `T` = `CTFontGetUnderlineThickness`, `D` =
   `CTFontGetDescent`, `xh` = `CTFontGetXHeight`.
 - `d` is TextKit's line descent: the line fragment's height minus the
-  baseline offset. It equals `round(D)`, plus the line gap for a face that
-  has one (Futura does).
+  baseline offset. On all 457 rows it equals `round(D)` plus CoreText's
+  leading (`CTFontGetLeading`, the line gap). Only Futura has a line gap.
+  The baseline offset equals `round(A)`, with `A` the ascent.
 
 **Underline.**
 
@@ -119,8 +129,9 @@ The strikethrough position given its thickness is exact. The
 step: Plex 18 and 35 to 37 pt, Futura 18 and 35 to 37 pt, the system font
 19 and 38 pt, and Tuffy 38 pt.
 
-The candidates named in the brief, scored on the snapped rows from 9 to
-48 pt (whole sizes with the baseline on the grid, then all 405):
+The candidates first proposed for the underline's top, scored on the
+snapped rows from 9 to 48 pt (whole sizes with the baseline on the grid,
+then all 405):
 
 | Top of the underline | Whole sizes (194) | All (405) |
 |---|---|---|
@@ -136,11 +147,38 @@ The candidates named in the brief, scored on the snapped rows from 9 to
   descents are the same (0.211 em and 0.210 em), and their underline
   thicknesses are the same.
 
+## What this changes in the design note's rulings
+
+The note's decoration rulings (decisions 11 and 13, and the council's
+strikethrough ruling of 2026-12-07) were fitted on 13 and 16 pt only.
+Against these 437 rows:
+
+- **Snapping grid.** The note snaps decorations to device pixels at the
+  window's scale. Natively they snap to points at any scale, so at 2x
+  every snapped edge is on an even device row and every snapped thickness
+  is even.
+- **Underline thickness.** `t_u = max(1, round(T))` gets 296 of the 413
+  snapped rows in `fit.json`; `ceil(T)` gets all 413.
+- **Underline top.** The note puts it at the post position, rounded.
+  Natively it follows the descent: `round(post position)` gets 67 of 194,
+  and the rule above gets 192.
+- **Strikethrough thickness.** The note makes it the underline's snapped
+  thickness with a one-point floor. Natively the strike is as thick as
+  the underline on 290 of 405 rows, and `ceil(0.054 × S)` gets 426 of
+  437.
+- **Strikethrough position.** The note centres it on half the x-height.
+  That holds: 449 of 449 rows.
+- **Tuffy at 19 and 20 pt** with the baseline on the grid miss the rule.
+  Tuffy is a bundled face, so what KUI draws there needs a decision.
+
 ## Colour glyphs and marked text
 
 **Underlined colour glyph** (`a😀gy`, Plex at 16 and 32 pt).
 - The emoji does not cut the underline. The pieces meet at the emoji's
   pen: at 16 pt, 0 to 8.544 pt and 8.544 to 29.544 pt.
+- Each piece is stroked on its own. The pixel where two pieces meet
+  composites one over the other: 0.544 and 0.456 of a pixel read 0.75,
+  a faint seam.
 - The emoji changes the whole line's underline:
 
   | Size | Plex alone | With the emoji |
