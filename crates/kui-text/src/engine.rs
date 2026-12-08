@@ -62,6 +62,11 @@ const SCRATCH_MAX_LINES: usize = 8;
 /// (roughly 180 bytes a glyph).
 const SCRATCH_MAX_TEXT: usize = 512;
 
+/// Lines whose run extents a window with a declared decorated style has
+/// room for from the start ([`TextEngine::prewarm_decorations`]): 8, as
+/// a kept scratch buffer's, 12 bytes a line.
+const PREWARMED_EXTENTS: usize = SCRATCH_MAX_LINES;
+
 /// A decorated text's lines ([`TextEngine::decorated`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Decorated<'a> {
@@ -316,8 +321,9 @@ pub struct TextEngine {
     /// whatever its scales.
     pub(crate) geometry_misses: u64,
     /// The extents of the last decorated text's runs
-    /// ([`Decorated::extents`]), kept for the next: it grows only for a
-    /// text with more lines than any before it.
+    /// ([`Decorated::extents`]), kept for the next: room for 8 lines from
+    /// the start when a declared style is decorated, and it grows only for
+    /// a text with more lines than any before it.
     extents: Vec<Option<[f32; 2]>>,
     /// Underline cut lists made ([`Self::cut_passes`]).
     cut_passes: u64,
@@ -744,8 +750,9 @@ impl TextEngine {
     /// Work out the geometry of every declared style that draws a
     /// decoration, the table sized to the declared styles
     /// ([`Self::prepared`]): start-up work, so their first decorated paint
-    /// reads a table (design note 1.13b §3.2 item 2). Not counted as
-    /// misses.
+    /// reads a table (design note 1.13b §3.2 item 2), and room for the
+    /// extents of a text of up to [`PREWARMED_EXTENTS`] lines. Not counted
+    /// as misses.
     pub(crate) fn prewarm_decorations(&mut self) {
         let declared = self.declared as usize;
         if self.geometry.len() < declared {
@@ -756,6 +763,7 @@ impl TextEngine {
             if style.decoration != TextDecoration::NONE && self.geometry[index].is_none() {
                 self.geometry[index] =
                     Some(DecorationGeometry::from_metrics(&self.metrics_of(&style)));
+                self.extents.reserve(PREWARMED_EXTENTS);
             }
         }
     }

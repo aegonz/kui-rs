@@ -493,13 +493,18 @@ fn the_decoration_verb_draws_one_line() {
 }
 
 /// `PaintCx::decoration` snaps as the text verbs do: with the node's offset
-/// on a half point (2x) and the text's `at` on a half device pixel, each
-/// rounded on its own, the verb's underline, given `at` plus the text's
-/// whole-pixel baseline, hangs from the glyphs' own baseline row and its
-/// ends sit whole device pixels from their pen.
+/// on a half point (2x) and the text's `at` on a half device pixel (0.3
+/// of one at 1.5x, where a half sits on float error), the verb's
+/// underline, given `at` plus the text's whole-pixel baseline, hangs from
+/// the glyphs' own baseline row and its ends sit whole device pixels from
+/// their pen. A node's offset is a whole number of device pixels (each
+/// offset rounded on the way up to its segment root), so rounding the
+/// offset and the point apart or rounding their sum agree on every offset
+/// a layout makes; the verb takes the text verbs' own rounding, which is
+/// what keeps the two together.
 #[test]
 fn the_decoration_verb_snaps_as_the_text_verbs_do() {
-    for scale in [1.0_f32, 2.0] {
+    for scale in [1.0_f32, 1.5, 2.0] {
         let (mut phases, ids) = window(&[plex(14.0)], scale);
         let baseline_px = phases
             .text_mut()
@@ -509,11 +514,14 @@ fn the_decoration_verb_snaps_as_the_text_verbs_do() {
             .displayed_runs()[0]
             .baseline();
         mount(&mut phases, Spacer(10.5));
-        let half = 0.5 / scale;
+        let nudge = if scale == 1.5 { 0.3 } else { 0.5 } / scale;
         let mut label = Label::new("x", ids[0]);
-        label.at = [half, half];
+        label.at = [nudge, nudge];
         label.verb = Some(DecorationLine::new(DecorationKind::Underline));
-        label.verb_at = ([half + 2.0, half + 40.0], half + baseline_px as f32 / scale);
+        label.verb_at = (
+            [nudge + 2.0, nudge + 40.0],
+            nudge + baseline_px as f32 / scale,
+        );
         let node = mount(&mut phases, label);
         let mut delta = FrameDelta::with_capacity(CAP);
         phases.frame(true, &mut delta);
@@ -523,8 +531,8 @@ fn the_decoration_verb_snaps_as_the_text_verbs_do() {
         }
         // The run's origin, as the text verbs place it.
         let origin = [
-            (rect[0] * scale).round() + (half * scale + 0.5).floor(),
-            (rect[1] * scale).round() + (half * scale + 0.5).floor(),
+            (rect[0] * scale).round() + (nudge * scale + 0.5).floor(),
+            (rect[1] * scale).round() + (nudge * scale + 0.5).floor(),
         ];
         let geometry = phases
             .text_mut()
@@ -533,8 +541,8 @@ fn the_decoration_verb_snaps_as_the_text_verbs_do() {
             .unwrap();
         let (_, glyphs, lines) = records(&delta, node);
         assert_eq!(
-            glyphs[0].origin[1] * scale,
-            origin[1] + baseline_px as f32,
+            glyphs[0].origin[1],
+            (origin[1] + baseline_px as f32) / scale,
             "anchor: the glyphs' baseline row at {scale}x"
         );
         let stroke = geometry.underline;

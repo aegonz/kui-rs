@@ -669,9 +669,10 @@ pub(crate) struct ShapeCache {
     /// for, from the slot's first underlined paint, and cleared with the
     /// slot's shape. Empty until the cache's first underlined paint, then
     /// filled up to the last slot that has had one (32 bytes a slot, at
-    /// most 320 KB at the engine's 10,000). It grows as a `Vec` does, and
-    /// only in a call that is making a cut list, which allocates anyway:
-    /// a warm frame, which makes none, never grows it.
+    /// most 320 KB at the engine's 10,000). Its room doubles as a `Vec`'s
+    /// does but never past the cache's slots, and grows only in a call that
+    /// is making a cut list, which allocates anyway: a warm frame, which
+    /// makes none, never grows it.
     cuts: Vec<Option<KeptCuts>>,
     /// Shapes the cache dropped to make room ([`crate::TextEngine::evictions`]).
     evictions: u64,
@@ -958,7 +959,11 @@ impl ShapeCache {
     /// asks.
     pub(crate) fn set_cuts(&mut self, slot: Slot, made: CutsFor, list: Box<[[f32; 2]]>) {
         let at = slot.0 as usize;
-        if self.cuts.len() <= at {
+        let len = self.cuts.len();
+        if len <= at {
+            // Doubling as a `Vec` does, but never past the cache's slots.
+            let room = (2 * len).min(self.capacity).max(at + 1);
+            self.cuts.reserve_exact(room - len);
             self.cuts.resize_with(at + 1, || None);
         }
         self.cuts[at] = Some((self.entries[at].generation, made, list));
