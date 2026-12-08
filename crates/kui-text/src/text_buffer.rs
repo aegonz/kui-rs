@@ -1836,7 +1836,7 @@ mod tests {
             (single, "mixed \u{5e9}\u{5dc}\u{5d5}\u{5dd} text"),
             (
                 wrapping,
-                "U.S. International Trade in Goods and Services balance report",
+                "City Environmental Study in Parks and Wetlands summary report",
             ),
         ] {
             let visible = style.overflow(TextOverflow::Visible);
@@ -2066,7 +2066,7 @@ mod tests {
         let style = TextStyle::default()
             .max_lines(2)
             .overflow(TextOverflow::Ellipsis);
-        let text = "U.S. International Trade in Goods and Services balance report";
+        let text = "City Environmental Study in Parks and Wetlands summary report";
 
         let constrained = TextBuffer::new(&mut fonts, text, &style, Some(90.0));
 
@@ -2093,7 +2093,7 @@ mod tests {
         let ellipsized = TextStyle::default().max_lines(2);
         assert_ne!(plain, ellipsized, "the control: two overflows");
         assert_eq!(ellipsized.shape.overflow, TextOverflow::Ellipsis);
-        let text = "Goods and Services";
+        let text = "Parks and Wetlands";
 
         let baseline = TextBuffer::new(&mut fonts, text, &plain, Some(120.0));
         let constrained = TextBuffer::new(&mut fonts, text, &ellipsized, Some(120.0));
@@ -2107,7 +2107,7 @@ mod tests {
         );
         // The control: text that needs more lines is cut by the default
         // and not by `Visible`.
-        let long = "U.S. International Trade in Goods and Services balance report";
+        let long = "City Environmental Study in Parks and Wetlands summary report";
         assert!(TextBuffer::new(&mut fonts, long, &ellipsized, Some(90.0)).truncated());
         assert!(!TextBuffer::new(&mut fonts, long, &plain, Some(90.0)).truncated());
     }

@@ -68,12 +68,12 @@ fn a_minimal_bundle_writes_the_template_and_nothing_else() {
 fn full() -> Facts {
     Facts {
         id: "dev.kui.ledger".to_owned(),
-        name: "Ledger & <Debts>".to_owned(),
+        name: "Notes & <Drafts>".to_owned(),
         executable: "ledger".to_owned(),
         version: "1.2.3".to_owned(),
         build: "42".to_owned(),
         icon: Some(PathBuf::from("/icon.png")),
-        category: Some("public.app-category.finance".to_owned()),
+        category: Some("public.app-category.productivity".to_owned()),
         url_schemes: vec!["ledger".to_owned(), "ledger-dev".to_owned()],
         document_types: vec![
             DocumentType {
@@ -101,7 +101,7 @@ const FULL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 \t<key>CFBundleDevelopmentRegion</key>
 \t<string>en</string>
 \t<key>CFBundleDisplayName</key>
-\t<string>Ledger &amp; &lt;Debts&gt;</string>
+\t<string>Notes &amp; &lt;Drafts&gt;</string>
 \t<key>CFBundleDocumentTypes</key>
 \t<array>
 \t\t<dict>
@@ -139,7 +139,7 @@ const FULL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 \t<key>CFBundleInfoDictionaryVersion</key>
 \t<string>6.0</string>
 \t<key>CFBundleName</key>
-\t<string>Ledger &amp; &lt;Debts&gt;</string>
+\t<string>Notes &amp; &lt;Drafts&gt;</string>
 \t<key>CFBundlePackageType</key>
 \t<string>APPL</string>
 \t<key>CFBundleShortVersionString</key>
@@ -159,7 +159,7 @@ const FULL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 \t<key>CFBundleVersion</key>
 \t<string>42</string>
 \t<key>LSApplicationCategoryType</key>
-\t<string>public.app-category.finance</string>
+\t<string>public.app-category.productivity</string>
 \t<key>LSMinimumSystemVersion</key>
 \t<string>14.0</string>
 \t<key>NSHighResolutionCapable</key>

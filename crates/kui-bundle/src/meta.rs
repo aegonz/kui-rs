@@ -694,7 +694,7 @@ fn check_category(label: &str, category: &str) -> Result<(), Error> {
             label,
             "category",
             category,
-            "a category is `public.app-category.<name>`, e.g. `public.app-category.finance`",
+            "a category is `public.app-category.<name>`, e.g. `public.app-category.productivity`",
         ))
     }
 }

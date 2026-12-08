@@ -46,7 +46,7 @@ id = "com.example.ledger"                   # required: CFBundleIdentifier
 name = "Ledger"                             # default: the target's name
 icon = "assets/icon.png"                    # a .png (converted) or .icns (copied)
 build = "42"                                # CFBundleVersion; default: the version
-category = "public.app-category.finance"    # LSApplicationCategoryType
+category = "public.app-category.productivity"  # LSApplicationCategoryType
 url_schemes = ["ledger"]                    # CFBundleURLTypes
 document_types = [
     { name = "CSV file", content_types = ["public.comma-separated-values-text"], role = "Editor" },

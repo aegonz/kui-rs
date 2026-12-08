@@ -39,7 +39,7 @@ fn a_binary_takes_every_key_of_the_package_table() {
             "name": "Ledger",
             "icon": "tests/fixtures/icon.png",
             "build": "42",
-            "category": "public.app-category.finance",
+            "category": "public.app-category.productivity",
             "url_schemes": ["ledger"],
             "document_types": [
                 { "name": "CSV file", "content_types": ["public.comma-separated-values-text"],
@@ -60,7 +60,7 @@ fn a_binary_takes_every_key_of_the_package_table() {
             version: "1.2.3".to_owned(),
             build: "42".to_owned(),
             icon: Some(icon()),
-            category: Some("public.app-category.finance".to_owned()),
+            category: Some("public.app-category.productivity".to_owned()),
             url_schemes: vec!["ledger".to_owned()],
             document_types: vec![
                 DocumentType {
@@ -259,7 +259,7 @@ fn an_example_derives_its_id_and_claims_nothing_of_the_apps() {
             "name": "Ledger",
             "icon": "tests/fixtures/icon.png",
             "build": "42",
-            "category": "public.app-category.finance",
+            "category": "public.app-category.productivity",
             "url_schemes": ["ledger"],
             "document_types": [{ "name": "CSV", "content_types": ["public.data"] }],
         })),
@@ -274,7 +274,7 @@ fn an_example_derives_its_id_and_claims_nothing_of_the_apps() {
     assert_eq!(facts.icon, Some(icon()));
     assert_eq!(
         facts.category.as_deref(),
-        Some("public.app-category.finance")
+        Some("public.app-category.productivity")
     );
     assert!(facts.url_schemes.is_empty() && facts.document_types.is_empty());
 }
@@ -406,7 +406,7 @@ fn values_that_break_a_rule_are_named_with_the_rule() {
             "`build` = \"\": must not be empty",
         ),
         (
-            json!({ "id": "a.b", "category": "finance" }),
+            json!({ "id": "a.b", "category": "productivity" }),
             "a category is `public.app-category.",
         ),
         (
