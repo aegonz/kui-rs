@@ -1,6 +1,6 @@
 //! [`NumField`]: exact fixed-point numeric input field with inline `−`/`+`
 //! stepper micro keys, data-driven [`Steps`] tick schedules, and entry mode
-//! (`MT-23`, `RD §1.3`).
+//! (`MT-23`).
 //!
 //! # Architecture
 //!
@@ -21,15 +21,18 @@
 //!   [`NumFieldState::set`] mark `Paint` only (`0` Build/Measure/Place).
 //! - **Entry mode & dirty-field app-write rule:** clean fields apply app writes
 //!   immediately; dirty fields preserve user edits while updating
-//!   [`NumFieldValue::live`]. Entry mode selects all on focus, commits and
+//!   [`NumFieldValue::live`]. Entry mode selects all on focus (an app write
+//!   keeps the whole text selected), treats a step as a draft, commits and
 //!   clears focus on Enter (`Lease::focus(None)`), and reverts and clears focus
-//!   on Escape or uncommitted `FocusLost`.
+//!   on Escape or uncommitted `FocusLost`: a value nobody confirmed is never
+//!   committed. Outside entry mode a step commits at once, and only when it
+//!   moves the value or commits a draft (F-645).
 //! - **Zero literal colours:** every quad and glyph resolves through
 //!   [`crate::Look`] palette [`Token`]s, `Part::Bay`, `Part::FieldRing`
 //!   (`Finish::Neutral` for focus, `Finish::Negative` for error), and
 //!   `Part::MicroKey`.
 
-pub mod parse;
+mod parse;
 
 use std::cmp::Ordering;
 use std::marker::PhantomData;
@@ -64,10 +67,8 @@ use crate::segmented::BoolSource;
 use crate::theme::Token;
 use crate::widget::Widget;
 
-pub use parse::{
-    DEFAULT_NUM_FIELD_CHARS, NUM_TEXT_CAP, NumError, NumSelection, NumText, cmp_fixed,
-    is_numeric_key_text, parse_fixed, step_value, validate_draft,
-};
+pub use parse::{DEFAULT_NUM_FIELD_CHARS, NUM_TEXT_CAP, NumError, NumSelection, NumText};
+use parse::{cmp_fixed, is_numeric_key_text, parse_fixed, step_value, validate_draft};
 
 /// Paint's lane bit, marked on transient hover/focus/stepper-press changes.
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
@@ -93,7 +94,8 @@ pub const STEPPER_HOLD_DELAY: Duration = Duration::from_millis(400);
 /// time: a pointer move over the key, or the press's one long press
 /// (kui-core fires it once, 500 ms in). A hold that does not move steps once
 /// at the press and once at that long press, and no more, until kui-core
-/// can wake a handler at a deadline (F-645 b).
+/// can wake a handler at a deadline.
+// F-645 (b) tracks the deadline wake.
 pub const STEPPER_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Scale threshold below which numeric glyphs snap to whole-pixel pitch
@@ -209,10 +211,28 @@ impl NumFieldValue {
         self.scroll_x = canonical_scroll(scroll_x);
     }
 
-    /// Apply a clean committed value (`dirty = false`, `error = None`).
+    /// Apply a clean committed value (`dirty = false`, `error = None`), the
+    /// caret at the end.
     fn commit_clean(&mut self, next: Fixed) -> bool {
+        self.set_clean(next, false)
+    }
+
+    /// Whether the selection covers the whole, non-empty text (so typing
+    /// replaces it).
+    fn selects_all(&self) -> bool {
+        let range = self.selection.clamp_to(&self.draft).range();
+        !self.draft.is_empty() && range == (0..self.draft.len())
+    }
+
+    /// Show `next` clean (`dirty = false`, `error = None`), the whole text
+    /// selected when `select_all`, else the caret at the end.
+    fn set_clean(&mut self, next: Fixed, select_all: bool) -> bool {
         let draft = NumText::from_fixed(next);
-        let selection = NumSelection::caret(draft.len_u8());
+        let selection = if select_all {
+            NumSelection::all(draft.len_u8())
+        } else {
+            NumSelection::caret(draft.len_u8())
+        };
         let changed = self.value != next
             || self.live != next
             || self.draft != draft
@@ -238,6 +258,9 @@ impl NumFieldValue {
 
     /// Apply an app write (`NumFieldState::set`) following the dirty-field rule:
     /// applies immediately when clean, updates [`Self::live`] only when dirty.
+    /// A clean field whose whole text is selected (entry mode's select on
+    /// focus, or Select All) keeps it selected, so the digits typed next
+    /// still replace the value instead of appending to the app's.
     fn apply_app_write(&mut self, next: Fixed) -> bool {
         if self.dirty {
             if self.live == next {
@@ -246,8 +269,30 @@ impl NumFieldValue {
             self.live = next;
             true
         } else {
-            self.commit_clean(next)
+            let select_all = self.selects_all();
+            self.set_clean(next, select_all)
         }
+    }
+
+    /// Entry mode's step: `next` becomes the draft, all of it selected, as
+    /// if typed, so Enter commits it and Escape or a blur reverts it. A step
+    /// back onto [`Self::live`] leaves the field clean again.
+    fn step_draft(
+        &mut self,
+        next: Fixed,
+        steps: Option<Steps>,
+        clamp: Option<(Fixed, Fixed)>,
+    ) -> bool {
+        if next == self.live {
+            return self.set_clean(next, true);
+        }
+        let before = *self;
+        self.draft = NumText::from_fixed(next);
+        self.selection = NumSelection::all(self.draft.len_u8());
+        self.scroll_x = 0.0;
+        self.dirty = true;
+        self.error = validate_draft(self.draft.as_str(), steps, clamp).err();
+        *self != before
     }
 }
 
@@ -799,8 +844,9 @@ pub struct NumField<
     pub on_commit: OnCom,
     /// Select the whole text when the field gains focus so typing replaces it.
     pub select_on_focus: bool,
-    /// Entry-mode focus lifecycle: Enter commits and clears focus, Escape and
-    /// uncommitted `FocusLost` revert and clear focus.
+    /// Entry-mode focus lifecycle: `↑`/`↓` and the stepper edit the draft
+    /// (they commit nothing), Enter commits and clears focus, Escape and an
+    /// uncommitted `FocusLost` revert. Without it every step commits at once.
     pub leave_on_commit: bool,
     /// Visual-only blocked look (`State::Blocked` + muted ink) while staying
     /// interactive.
@@ -909,20 +955,24 @@ impl<Src, Stp, OnCom, Blk, Stl> NumField<Src, Stp, OnCom, Blk, Stl> {
     /// Also derives the field's fixed sizing width from the wider of `min` and
     /// `max` unless [`Self::fixed_chars`] or [`Self::width`] is set.
     ///
-    /// # Panics
-    ///
-    /// Panics if either endpoint has `scale > MAX_SCALE` or `min > max`.
+    /// Bounds are often run-time data (a risk limit, buying power), so a bad
+    /// pair does not stop a release build: a bound that is no number
+    /// (`scale > MAX_SCALE`) drops the clamp, and `min > max` keeps `max`
+    /// alone (`(max, max)`, the stricter cap). A debug build stops on either.
     #[must_use]
     pub const fn clamp(mut self, min: Fixed, max: Fixed) -> Self {
-        assert!(
-            min.scale <= MAX_SCALE && max.scale <= MAX_SCALE,
+        let numbers = min.scale <= MAX_SCALE && max.scale <= MAX_SCALE;
+        debug_assert!(
+            numbers,
             "NumField clamp bounds must have scale <= MAX_SCALE"
         );
-        assert!(
-            !matches!(cmp_fixed(min, max), Some(Ordering::Greater)),
-            "NumField clamp requires min <= max"
-        );
-        self.clamp = Some((min, max));
+        if !numbers {
+            self.clamp = None;
+            return self;
+        }
+        let ordered = !matches!(cmp_fixed(min, max), Some(Ordering::Greater));
+        debug_assert!(ordered, "NumField clamp requires min <= max");
+        self.clamp = Some(if ordered { (min, max) } else { (max, max) });
         self
     }
 
@@ -963,7 +1013,10 @@ impl<Src, Stp, OnCom, Blk, Stl> NumField<Src, Stp, OnCom, Blk, Stl> {
     }
 
     /// Clear focus (`Lease::focus(None)`) on Enter commit, and revert dirty
-    /// edits on Escape (clearing focus) or uncommitted `FocusLost`.
+    /// edits on Escape (clearing focus) or uncommitted `FocusLost`. With it,
+    /// `↑`/`↓` and the stepper edit the draft like typing (Enter commits the
+    /// stepped value once; Escape or a blur reverts it); without it each
+    /// step commits at once through `on_commit`.
     #[must_use]
     pub const fn leave_on_commit(mut self, leave: bool) -> Self {
         self.leave_on_commit = leave;
@@ -1064,7 +1117,8 @@ where
                 flags |= NodeFlags::GESTURES;
             }
         }
-        // Reserve order matches `NumFieldBody::paint` exactly:
+        // The reserve covers what `NumFieldBody::paint` draws, in order (the
+        // allocation test holds `over_reserve` at 0):
         // 1. origin_row quads: Bay + FieldRing + optional 2 * MicroKey
         // 2. origin_row glyphs (when stepper): "-" run (1) + "+" run (1)
         // 3. inner_row: selection quad (1) + text glyph run (NUM_TEXT_CAP) + caret quad (1)
@@ -1106,7 +1160,7 @@ where
             dragging: false,
             focused: false,
             taken: false,
-            just_focused_by_pointer: false,
+            focus_press: None,
             first_click_hold: false,
             entry_committed: false,
             hover_stepper: None,
@@ -1394,12 +1448,18 @@ pub struct NumFieldBody<Src, Stp = Option<Steps>, OnCom = (), Blk = bool, Stl = 
     dragging: bool,
     focused: bool,
     taken: bool,
-    just_focused_by_pointer: bool,
+    /// The stamp of the pointer press that gave the focus in entry mode: that
+    /// press's own `Down` keeps the select-all instead of placing the caret.
+    /// Any other press (another button, or a later one) clears it.
+    focus_press: Option<Instant>,
     first_click_hold: bool,
     entry_committed: bool,
     hover_stepper: Option<StepDir>,
     stepper_hold: Option<StepperHold>,
-    last_shown_scroll: Option<f32>,
+    /// The scroll offset Paint last wrote, and the source it wrote it to: a
+    /// node bound to another state writes again (its state holds another
+    /// offset).
+    last_shown_scroll: Option<(Src, f32)>,
     stops: NumStopCache,
     #[cfg(debug_assertions)]
     mount_guard: Option<MountGuard>,
@@ -1407,6 +1467,16 @@ pub struct NumFieldBody<Src, Stp = Option<Steps>, OnCom = (), Blk = bool, Stl = 
 }
 
 impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
+    /// Whether Paint last wrote `scroll_x` (bit for bit) to `source`'s state.
+    fn shown_scroll_is(&self, source: Src, scroll_x: f32) -> bool
+    where
+        Src: PartialEq,
+    {
+        self.last_shown_scroll
+            .as_ref()
+            .is_some_and(|(at, prev)| *at == source && prev.to_bits() == scroll_x.to_bits())
+    }
+
     /// Whether this numeric field currently has keyboard focus.
     #[must_use]
     pub const fn is_focused(&self) -> bool {
@@ -1559,24 +1629,29 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         on_commit: OnCom,
         dir: StepDir,
         shift: bool,
+        entry: bool,
     ) where
         Src: NumFieldSource,
         Stp: StepsSource,
         OnCom: NumCommit,
     {
         let steps = steps_src.get(cx.lease());
-        let base = {
+        // A step starts from the draft when it parses, else from the app's
+        // value, `live` (a dirty field's `value` can be older than an app
+        // write).
+        let start = {
             let lease = cx.lease();
             source.get(lease).map(|state| {
                 let v = state.get(lease);
-                if v.dirty {
-                    parse_fixed(v.draft.as_str()).unwrap_or(v.value)
+                let parsed = if v.dirty {
+                    parse_fixed(v.draft.as_str())
                 } else {
-                    v.value
-                }
+                    None
+                };
+                (parsed.unwrap_or(v.live), parsed.is_some())
             })
         };
-        let Some(base) = base else {
+        let Some((base, parsed)) = start else {
             return;
         };
         let delta = match (dir, shift) {
@@ -1587,14 +1662,28 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         };
         let next = step_value(base, delta, steps, clamp);
         let scale = cx.lease().scale();
-        // F-645 (a): a step commits only when it moves the value or turns a
-        // draft into a commit. A press at a clamp wall on a clean field
-        // leaves `next` equal to the value, so it fires nothing (a clean
-        // field's `live` equals its `value`).
+        if entry {
+            // Entry mode: a step edits the draft as typing does; only Enter
+            // commits, and Escape or a blur reverts it.
+            let _ = source.update(cx.lease(), |field, marks| {
+                field
+                    .value
+                    .edit_if(marks, |v| ((), v.step_draft(next, steps, clamp)));
+            });
+            self.sync_scroll_after_event(cx.lease(), source, style, layout, scale);
+            return;
+        }
+        // F-645 (a): a step commits only when it moves the app's value or
+        // commits a draft that parsed. A press at a clamp wall on a clean
+        // field leaves `next` equal to `live`, so it fires nothing.
         let commits = source
             .update(cx.lease(), |field, marks| {
                 field.value.edit_if(marks, |v| {
-                    let commits = v.dirty || v.value != next || v.live != next;
+                    debug_assert!(
+                        v.dirty || v.live == v.value,
+                        "a clean field's live value is its committed value"
+                    );
+                    let commits = (v.dirty && parsed) || v.live != next;
                     let changed = v.commit_clean(next);
                     (commits, changed)
                 })
@@ -1718,7 +1807,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         Stp: StepsSource,
         OnCom: NumCommit,
     {
-        self.just_focused_by_pointer = false;
+        self.focus_press = None;
 
         // 1. Up/Down (and Shift+Up/Down) step the value by 1 or 5 ticks.
         if (key == Key::Named(NamedKey::ArrowUp) || key == Key::Named(NamedKey::ArrowDown))
@@ -1739,6 +1828,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                 on_commit,
                 dir,
                 modifiers.contains(Modifiers::SHIFT),
+                leave_on_commit,
             );
             return Handled::Yes;
         }
@@ -1823,7 +1913,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         }
 
         // 5. Numeric characters only; letters and other characters return
-        //    Handled::No so key routers observe focus_takes_text() (MT-D2:215).
+        //    Handled::No so key routers observe focus_takes_text().
         if !text.is_empty()
             && !modifiers.contains(Modifiers::SUPER)
             && !modifiers.contains(Modifiers::CONTROL)
@@ -1995,8 +2085,8 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         let inner_w = (right - left).max(0.0);
         let inner_h = (bottom - top).max(0.0);
         if inner_w <= 0.0 || inner_h <= 0.0 {
-            if !cx.is_recheck() && self.last_shown_scroll != Some(0.0) {
-                self.last_shown_scroll = Some(0.0);
+            if !cx.is_recheck() && !self.shown_scroll_is(source, 0.0) {
+                self.last_shown_scroll = Some((source, 0.0));
                 source.set_shown_scroll(cx, 0.0);
             }
             return;
@@ -2015,12 +2105,8 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         let caret_dev = self.stops.stop_px_for_byte(selection.head as usize);
         let caret_pt = caret_dev / scale;
         let eff_scroll_x = keep_caret_visible(value.scroll_x(), caret_pt, text_w, inner_w);
-        if !cx.is_recheck()
-            && self
-                .last_shown_scroll
-                .is_none_or(|prev| prev.to_bits() != eff_scroll_x.to_bits())
-        {
-            self.last_shown_scroll = Some(eff_scroll_x);
+        if !cx.is_recheck() && !self.shown_scroll_is(source, eff_scroll_x) {
+            self.last_shown_scroll = Some((source, eff_scroll_x));
             source.set_shown_scroll(cx, eff_scroll_x);
         }
 
@@ -2445,7 +2531,7 @@ where
         if !enabled {
             self.dragging = false;
             self.first_click_hold = false;
-            self.just_focused_by_pointer = false;
+            self.focus_press = None;
             self.stepper_hold = None;
         }
 
@@ -2473,9 +2559,9 @@ where
                         });
                     });
                     self.sync_scroll_after_event(cx.lease(), source, style, layout, scale);
-                    self.just_focused_by_pointer = by == FocusCause::Pointer;
+                    self.focus_press = (by == FocusCause::Pointer).then(|| cx.stamp().os);
                 } else {
-                    self.just_focused_by_pointer = false;
+                    self.focus_press = None;
                 }
                 Handled::No
             }
@@ -2483,7 +2569,7 @@ where
                 self.focused = false;
                 self.dragging = false;
                 self.first_click_hold = false;
-                self.just_focused_by_pointer = false;
+                self.focus_press = None;
                 self.stepper_hold = None;
                 if leave_on_commit && !self.entry_committed {
                     let _ = source.update(cx.lease(), |field, marks| {
@@ -2503,7 +2589,7 @@ where
                 self.dragging = false;
                 self.taken = false;
                 self.first_click_hold = false;
-                self.just_focused_by_pointer = false;
+                self.focus_press = None;
                 self.stepper_hold = None;
                 Handled::No
             }
@@ -2520,13 +2606,22 @@ where
                     self.first_click_hold = false;
                     self.stepper_hold = None;
                 } else if let Some(dir) = layout.hit_stepper(at) {
-                    self.just_focused_by_pointer = false;
+                    self.focus_press = None;
                     self.dragging = false;
                     self.first_click_hold = false;
                     cx.capture();
                     let shift = modifiers.contains(Modifiers::SHIFT);
                     self.apply_step(
-                        cx, source, steps_src, clamp, style, layout, on_commit, dir, shift,
+                        cx,
+                        source,
+                        steps_src,
+                        clamp,
+                        style,
+                        layout,
+                        on_commit,
+                        dir,
+                        shift,
+                        leave_on_commit,
                     );
                     self.stepper_hold = Some(StepperHold {
                         dir,
@@ -2534,8 +2629,7 @@ where
                         next_repeat: cx.stamp().os + STEPPER_HOLD_DELAY,
                         over: true,
                     });
-                } else if self.just_focused_by_pointer {
-                    self.just_focused_by_pointer = false;
+                } else if self.focus_press.take() == Some(cx.stamp().os) {
                     cx.capture();
                     self.dragging = false;
                     self.first_click_hold = true;
@@ -2555,6 +2649,9 @@ where
                 Handled::Yes
             }
             Event::Down { at, .. } => {
+                // Another button's press (a right click focuses too) is not
+                // the primary press entry mode keeps the select-all for.
+                self.focus_press = None;
                 self.over = inside(at, size);
                 self.hover_stepper = layout.hit_stepper(at);
                 Handled::No
@@ -2570,8 +2667,16 @@ where
                         hold.next_repeat = cx.stamp().os + STEPPER_REPEAT_INTERVAL;
                         self.stepper_hold = Some(hold);
                         self.apply_step(
-                            cx, source, steps_src, clamp, style, layout, on_commit, hold.dir,
+                            cx,
+                            source,
+                            steps_src,
+                            clamp,
+                            style,
+                            layout,
+                            on_commit,
+                            hold.dir,
                             hold.shift,
+                            leave_on_commit,
                         );
                     } else {
                         self.stepper_hold = Some(hold);
@@ -2596,7 +2701,7 @@ where
                     self.dragging = false;
                     self.taken = false;
                     self.first_click_hold = false;
-                    self.just_focused_by_pointer = false;
+                    self.focus_press = None;
                     self.stepper_hold = None;
                     Handled::Yes
                 } else {
@@ -2615,8 +2720,16 @@ where
                     hold.next_repeat = cx.stamp().os + STEPPER_REPEAT_INTERVAL;
                     self.stepper_hold = Some(hold);
                     self.apply_step(
-                        cx, source, steps_src, clamp, style, layout, on_commit, hold.dir,
+                        cx,
+                        source,
+                        steps_src,
+                        clamp,
+                        style,
+                        layout,
+                        on_commit,
+                        hold.dir,
                         hold.shift,
+                        leave_on_commit,
                     );
                 }
                 Handled::Yes

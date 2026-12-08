@@ -54,6 +54,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{
@@ -1110,7 +1111,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             focused: false,
             taken: false,
             secure: false,
-            just_focused_by_pointer: false,
+            focus_press: None,
             first_click_hold: false,
             has_entry_snapshot: false,
             entry_committed: false,
@@ -1525,9 +1526,10 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
     taken: bool,
     /// The props' [`TextField::secure`], as the handler in progress read it.
     secure: bool,
-    /// Entry-mode focus gained via pointer down: the immediately following
-    /// `Event::Down` preserves select-all instead of collapsing the caret.
-    just_focused_by_pointer: bool,
+    /// The stamp of the pointer press that gave the focus in entry mode: that
+    /// press's own `Down` keeps the select-all instead of placing the caret.
+    /// Any other press (another button, or a later one) clears it.
+    focus_press: Option<Instant>,
     /// Holding the pointer down from the click that gained focus in entry mode,
     /// so its matching `Up` is consumed cleanly without dragging.
     first_click_hold: bool,
@@ -1885,7 +1887,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         OnChg: FieldAction,
         OnSub: FieldAction,
     {
-        self.just_focused_by_pointer = false;
+        self.focus_press = None;
         if entry && key == Key::Named(NamedKey::Escape) && modifiers.is_empty() {
             if !repeat {
                 self.entry_committed = false;
@@ -2475,7 +2477,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         if !enabled {
             self.dragging = false;
             self.first_click_hold = false;
-            self.just_focused_by_pointer = false;
+            self.focus_press = None;
         }
 
         let handled = match *event {
@@ -2508,10 +2510,10 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                         Edit::SelectAll,
                         false,
                     );
-                    self.just_focused_by_pointer = by == FocusCause::Pointer;
+                    self.focus_press = (by == FocusCause::Pointer).then(|| cx.stamp().os);
                 } else {
                     self.has_entry_snapshot = false;
-                    self.just_focused_by_pointer = false;
+                    self.focus_press = None;
                 }
                 Handled::No
             }
@@ -2519,7 +2521,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 self.focused = false;
                 self.dragging = false;
                 self.first_click_hold = false;
-                self.just_focused_by_pointer = false;
+                self.focus_press = None;
                 if entry && self.has_entry_snapshot && !self.entry_committed {
                     self.restore_entry_snapshot(cx, source, style, insets, on_change);
                 } else {
@@ -2537,7 +2539,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 self.dragging = false;
                 self.taken = false;
                 self.first_click_hold = false;
-                self.just_focused_by_pointer = false;
+                self.focus_press = None;
                 Handled::No
             }
             Event::Down {
@@ -2550,8 +2552,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                     self.taken = true;
                     self.dragging = false;
                     self.first_click_hold = false;
-                } else if self.just_focused_by_pointer {
-                    self.just_focused_by_pointer = false;
+                } else if self.focus_press.take() == Some(cx.stamp().os) {
                     cx.capture();
                     self.dragging = false;
                     self.first_click_hold = true;
@@ -2572,6 +2573,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 Handled::Yes
             }
             Event::Down { at, .. } => {
+                // Another button's press (a right click focuses too) is not
+                // the primary press entry mode keeps the select-all for.
+                self.focus_press = None;
                 self.over = inside(at, size);
                 Handled::No
             }
@@ -2592,7 +2596,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                     self.dragging = false;
                     self.taken = false;
                     self.first_click_hold = false;
-                    self.just_focused_by_pointer = false;
+                    self.focus_press = None;
                     Handled::Yes
                 } else {
                     Handled::No
@@ -2624,7 +2628,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 cx, source, style, insets, on_change, command, text, repeat, max_bytes,
             ),
             Event::Text(input) if enabled => {
-                self.just_focused_by_pointer = false;
+                self.focus_press = None;
                 self.handle_text(cx, source, style, insets, on_change, input)
             }
             _ => Handled::No,

@@ -17,7 +17,8 @@ use kui_core::input::{
 use kui_core::node::NodeId;
 use kui_core::numeric::{Fixed, Step, Steps};
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, Lens, MEASURE, PAINT, PLACE, Phases, StateId, TextConfig,
+    Action, ActionCx, BUILD, Body, Config, Lens, MEASURE, PAINT, PLACE, PROPS, Phases, StateId,
+    TextConfig,
 };
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextShaping, TextStyle};
@@ -277,9 +278,12 @@ fn numfield_zero_allocations_per_step_and_app_write() {
         assert_eq!(visits.lane(MEASURE), 0);
         assert_eq!(visits.lane(PLACE), 0);
         assert_eq!(visits.lane(PAINT), 1);
+        assert_eq!(visits.lane(PROPS), 0);
     }
 
-    // 2. Stepper `+` and `-` pointer clicks: EXACT 0 allocs!
+    // 2. Stepper `+` and `-` pointer clicks: EXACT 0 allocs! Each click
+    // steps (one commit, the value alternates), so a click that misses the
+    // keys fails here rather than passing as a caret click.
     let b = bounds_of(&phases, field);
     let mid_y = 0.5 * (b[1] + b[3]);
     let plus_pt = Point::new(b[2] - 14.0, mid_y);
@@ -291,6 +295,12 @@ fn numfield_zero_allocations_per_step_and_app_write() {
             minus_pt
         };
         t += Duration::from_millis(16);
+        let (commits_before, value_before) = {
+            let lease = phases.lease();
+            let state = lease.state(st).unwrap();
+            (*state.commits.get(&lease), state.limit.committed(&lease))
+        };
+        let before_visits = phases.visits();
         let (allocs, frame) = allocations(|| {
             pending.push(Input::Down {
                 button: Pointer::Primary,
@@ -308,6 +318,7 @@ fn numfield_zero_allocations_per_step_and_app_write() {
             delta.reset();
             phases.frame(false, &mut delta)
         });
+        let visits = phases.visits().since(before_visits);
         assert_eq!(
             allocs, 0,
             "stepper click {click_idx} allocated {allocs} times (expected exact 0)"
@@ -315,6 +326,23 @@ fn numfield_zero_allocations_per_step_and_app_write() {
         assert_eq!(frame.deferred, 0);
         assert_eq!(phases.paint_stats().over_reserve, 0);
         assert_eq!(phases.paint_stats().chunk_moves, 0);
+        assert_eq!(visits.lane(PAINT), 1, "stepper click {click_idx} repaints");
+        let (commits_after, value_after, last) = {
+            let lease = phases.lease();
+            let state = lease.state(st).unwrap();
+            (
+                *state.commits.get(&lease),
+                state.limit.committed(&lease),
+                *state.last.get(&lease),
+            )
+        };
+        assert_eq!(
+            commits_after,
+            commits_before + 1,
+            "stepper click {click_idx} commits once"
+        );
+        assert_ne!(value_after, value_before, "stepper click {click_idx} steps");
+        assert_eq!(last, value_after, "the commit carries the stepped value");
     }
 
     // 3. Live app writes via NumFieldState::set: EXACT 0 allocs, Paint-only!
@@ -340,5 +368,6 @@ fn numfield_zero_allocations_per_step_and_app_write() {
         assert_eq!(visits.lane(MEASURE), 0);
         assert_eq!(visits.lane(PLACE), 0);
         assert_eq!(visits.lane(PAINT), 1);
+        assert_eq!(visits.lane(PROPS), 0);
     }
 }
