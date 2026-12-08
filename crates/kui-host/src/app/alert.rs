@@ -1,5 +1,5 @@
 //! The user's alert sound, played off the main thread (macOS; F-565 in
-//! `docs/v2/plan/followups.md`).
+//! the follow-up list).
 //!
 //! AppKit's `NSBeep` cost 97-180 us of the main thread per call in a window
 //! (w-1, w-2), 1.6-4 ms for the first. With its default alert type it does

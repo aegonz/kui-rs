@@ -18,7 +18,7 @@
 //!   absolute number.
 //!
 //! The renderer's rows (`render/`, [`judged_by_floor`]) are read two more
-//! ways (F-192 Parts B and C; docs/perf/v2-ab-check.md, "The floor"):
+//! ways (F-192 Parts B and C; the A/B check notes, "The floor"):
 //! - their instruction rule also reads the floor: each side's lowest
 //!   frame-thread instructions per frame over the rounds. Noise on a loaded
 //!   machine mostly adds instructions, so the lowest reading is the one
@@ -1337,7 +1337,7 @@ pub mod tests {
         );
     }
 
-    /// The rule's limit (docs/perf/v2-ab-check.md, "The floor"): a low level
+    /// The rule's limit (the A/B check notes, "The floor"): a low level
     /// that holds a quarter or more of one side's rounds and fewer of the
     /// other's still reads as the whole gap between the levels.
     #[test]

@@ -1,8 +1,7 @@
 /target
 
-# Agent-local state: per-machine Claude Code settings + worktree
-# scratch dirs. Plans under `.claude/plans/` are committed (they
-# document active workstreams), but machine-local state is not.
+# Agent-local state: per-machine Claude Code settings and worktree
+# scratch dirs stay on the machine.
 /.claude/settings.local.json
 /.claude/worktrees/
 
@@ -15,5 +14,5 @@ Icon?
 Thumbs.db
 Desktop.ini
 
-# Python bytecode (the codemod test in scripts/codemod/ writes it)
+# Python bytecode (a codemod test writes it)
 __pycache__/

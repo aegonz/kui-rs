@@ -3,7 +3,7 @@
 # Run: cargo deny --locked --workspace check -D advisory-not-detected advisories
 # CI runs the same command in the `advisories` job of .github/workflows/ci.yml
 # and daily in .github/workflows/advisories.yml. Locally, the `advisories`
-# step of scripts/v2-floor-check.sh fetches the database and runs it offline.
+# step of the floor check script fetches the database and runs it offline.
 #
 # Every vulnerability, unsound and unmaintained advisory fails the gate. An
 # exception needs an applicability reason, a named owner and a review date,

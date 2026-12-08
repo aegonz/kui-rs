@@ -13,9 +13,8 @@
 //! with q the 0.9 quantile ([`GPU_QUANTILE_PERMILLE`]), once at least
 //! [`GPU_KNOWN_MIN`] times are known; before that there is none, and the
 //! pacer plans the frame at its key's start (a cold frame).
-//! The evidence is PACE-4's window runs (in the orchestrator's audits,
-//! `first-light/pace4`: plan 2's `runs-arms` and `runs-arms-2`, plan 3's
-//! `runs-plan3`), read offline by `f165-proof.md`.
+//! The evidence is PACE-4's window runs (plan 2's `runs-arms` and
+//! `runs-arms-2`, plan 3's `runs-plan3`), read offline in the F-165 proof.
 //! - **The quantile** is the base the offline proof read (f165-proof.md
 //!   section 2): its error, the frame's G-time less the prediction, had a
 //!   p99 of 172, 94 and 116 us on plan 2's panel, DELL and LG frames.

@@ -1,5 +1,5 @@
 //! A planted regression in the render workloads, for the gate's own
-//! validation (F-192 validation 3; docs/perf/v2-ab-check.md, "The floor").
+//! validation (F-192 validation 3; the A/B check notes, "The floor").
 //!
 //! It is compiled in only with the `ab-plant` feature, so no gate build
 //! carries it (the gate builds without features; without it every type here
