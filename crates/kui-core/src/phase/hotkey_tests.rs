@@ -1040,6 +1040,100 @@ fn key_code_pairing_once_per_pass_and_focus_takes_text_both_flags() {
     assert!(!h_preempt.focus_takes_text);
 }
 
+/// F-646: a focus move refreshes `focus_takes_text()` before the focus
+/// events run, so `FocusLost` (to the old focus) and `FocusGained` (to the
+/// new one) both read the new focus's text flags, as they read the new
+/// focus. Each move below changes the answer, so a refresh left until
+/// after the events reads the old focus's in both.
+#[test]
+fn focus_events_read_the_new_focus_takes_text() {
+    let mut r = Rig::new();
+    let root = r.root();
+    let plain = r.mount_child(
+        root,
+        [0.0, 0.0, 50.0, 20.0],
+        spec_with(FOCUSABLE),
+        Probe::container("plain", Size::new(50.0, 20.0), Arc::clone(&r.log)),
+    );
+    let entry = r.mount_child(
+        root,
+        [60.0, 0.0, 50.0, 20.0],
+        spec_with(FOCUSABLE | TEXT_ENTRY),
+        Probe::container("entry", Size::new(50.0, 20.0), Arc::clone(&r.log)),
+    );
+    let ime = r.mount_child(
+        root,
+        [120.0, 0.0, 50.0, 20.0],
+        spec_with(FOCUSABLE | TEXT_INPUT),
+        Probe::container("ime", Size::new(50.0, 20.0), Arc::clone(&r.log)),
+    );
+    r.frame();
+    // (to, the old focus's name, the new focus's name, the new focus's
+    // answer): every step flips the answer.
+    let steps = [
+        (Some(entry), None, Some("entry"), true),
+        (Some(plain), Some("entry"), Some("plain"), false),
+        (Some(ime), Some("plain"), Some("ime"), true),
+        (Some(plain), Some("ime"), Some("plain"), false),
+        (Some(entry), Some("plain"), Some("entry"), true),
+        (None, Some("entry"), None, false),
+    ];
+    for (k, (to, lost, gained, takes)) in steps.into_iter().enumerate() {
+        r.phases.lease().focus(to);
+        let ms = 10 * (k as u64 + 1);
+        let log = r.dispatch(&[], ms);
+        let focus: Vec<_> = log
+            .iter()
+            .filter(|rec| rec.kind.starts_with("focus_"))
+            .map(|rec| (rec.node, rec.kind.as_str(), rec.focus_takes_text))
+            .collect();
+        let mut expected = Vec::new();
+        if let Some(node) = lost {
+            expected.push((node, "focus_lost", takes));
+        }
+        if let Some(node) = gained {
+            expected.push((node, "focus_gained:Program", takes));
+        }
+        assert_eq!(focus, expected, "step {k}: focus {to:?}");
+        assert_eq!(r.phases.focused(), to, "step {k}");
+    }
+    // Keyboard moves read the same: Tab from no focus to `plain`, Tab on to
+    // `entry`, Shift-Tab back to `plain`.
+    let tab_steps = [
+        (Modifiers::NONE, None, "plain", false),
+        (Modifiers::NONE, Some("plain"), "entry", true),
+        (Modifiers::SHIFT, Some("entry"), "plain", false),
+    ];
+    for (k, (modifiers, lost, gained, takes)) in tab_steps.into_iter().enumerate() {
+        let ms = 100 + 10 * k as u64;
+        let tab = |pressed, at| {
+            key_input(
+                Key::Named(NamedKey::Tab),
+                Some(KeyCode::TAB),
+                pressed,
+                false,
+                modifiers,
+                at,
+            )
+        };
+        let log = r.dispatch(
+            &[tab(true, r.stamp(ms)), tab(false, r.stamp(ms + 1))],
+            ms + 1,
+        );
+        let focus: Vec<_> = log
+            .iter()
+            .filter(|rec| rec.kind.starts_with("focus_"))
+            .map(|rec| (rec.node, rec.kind.as_str(), rec.focus_takes_text))
+            .collect();
+        let mut expected = Vec::new();
+        if let Some(node) = lost {
+            expected.push((node, "focus_lost", takes));
+        }
+        expected.push((gained, "focus_gained:Keyboard", takes));
+        assert_eq!(focus, expected, "Tab step {k}");
+    }
+}
+
 /// MT-D2 §6.4:
 /// - `keys_down()` lists an unhandled held key and never a modifier.
 /// - Blur with an unhandled key down empties `keys_down()`.

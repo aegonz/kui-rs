@@ -2972,6 +2972,9 @@ impl Phases {
         // A focus event's handler cannot ask, through its lease either.
         let asked = self.input.asked;
         self.input.focus = to;
+        // The focus events below read the new focus's text flags
+        // (`EventCx::focus_takes_text`), as they read the new focus (F-646).
+        self.sync_focus_takes_text();
         // A focus with no layout (it awaits its first, or it is hidden on
         // trust) is checked at each re-test until it has one.
         if to.is_some_and(|node| self.tree.entries[node.index() as usize].committed.is_none()) {
@@ -2997,6 +3000,7 @@ impl Phases {
             }
         }
         self.input.asked = asked;
+        // Again after the handlers, which may have unmounted `to`.
         self.sync_focus_takes_text();
         self.follow_owner();
     }
