@@ -119,16 +119,21 @@ fn window() -> (Harness, Instant) {
     );
     // Parked, it works on nothing: two more refreshes, each a stray tick
     // of the stopped link into the parked loop, present no frame, build
-    // nothing and arm no deadline; the link stays stopped and the one
-    // deadline stays where it was.
-    let arms = harness.arms();
+    // nothing and make no call on the link (no start, stop, arm or
+    // disarm); the link stays stopped and the one deadline stays where it
+    // was.
+    let calls = harness.link_calls();
     let more = harness.steps(2);
     assert_eq!(
         (more.frames, more.builds),
         (0, 0),
         "parked, the loop presents and builds nothing"
     );
-    assert_eq!(harness.arms(), arms, "parked, the loop arms no deadline");
+    assert_eq!(
+        harness.link_calls(),
+        calls,
+        "parked, the loop makes no call on its link"
+    );
     assert!(
         !harness.link_running() && harness.armed() == armed,
         "parked, the loop keeps its link stopped and its deadline: armed {:?}",
