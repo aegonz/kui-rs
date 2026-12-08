@@ -40,7 +40,8 @@ use kui_core::layout::Align2;
 use kui_core::phase::{Body, Config, MeasureCx, PaintCx, Rd, TextConfig, lane};
 use kui_records::Paint;
 use kui_text::{
-    DeclaredStyles, FamilyStatus, FontLibrary, StyleId, SystemFonts, TextEngine, TextStyle,
+    DeclaredStyles, DecorationGeometry, DecorationMetrics, FamilyStatus, FontLibrary, Stroke,
+    StyleId, SystemFonts, TextEngine, TextStyle, underline_pieces,
 };
 use kui_types::{Color, Size};
 use serde_json::Value as Json;
@@ -522,6 +523,15 @@ fn style(row: &Row) -> TextStyle {
     TextStyle::default()
         .font_family(family(&row.face))
         .font_size(row.size_pt)
+}
+
+/// The face `face` at `size` points, asked at the default weight as every
+/// reference row's face is (F-688: a static face of another weight draws
+/// as the family's nearest).
+fn face_style(face: &str, size: f32) -> TextStyle {
+    TextStyle::default()
+        .font_family(family(face))
+        .font_size(size)
 }
 
 /// KUI's picture of `rows` at `scale` on `bg` in `fg`, glyphs landed.
@@ -1034,35 +1044,17 @@ fn the_second_drawing_agrees_with_fit_json() {
     assert_eq!(matched, 12, "the second drawing's decorated rows");
 }
 
-/// FIT.md's underline for one `fit.json` row: whether it snaps, its centre
-/// below the baseline and its thickness, in points.
-fn native_underline(row: &Json) -> (bool, f64, f64) {
-    let thickness = num(row, &["metrics_pt", "underline_thickness"]);
-    let descent = num(row, &["metrics_pt", "descent"]);
-    let line_descent = num(row, &["textkit_line_pt", "height"])
-        - num(row, &["textkit_line_pt", "baseline_offset"]);
-    let phase = num(row, &["baseline_phase_pt"]);
-    if thickness < 0.35 || line_descent < 2.0 {
-        return (false, 0.4723 * descent.floor(), thickness);
+/// CoreText's metrics for one `fit.json` row, as kui-text's rule takes
+/// them.
+fn coretext_metrics(row: &Json) -> DecorationMetrics {
+    let metric = |key: &str| num(row, &["metrics_pt", key]);
+    DecorationMetrics {
+        ascent: metric("ascent"),
+        descent: metric("descent"),
+        line_gap: metric("leading"),
+        underline_thickness: metric("underline_thickness"),
+        x_height: metric("x_height"),
     }
-    let t = (thickness - 1e-9).ceil();
-    // A face with a line gap hangs it half a point lower (fitted on one
-    // face, Futura; provisional until F-704 measures a second).
-    let e = if num(row, &["metrics_pt", "leading"]) > 0.0 {
-        0.5
-    } else {
-        0.0
-    };
-    let top = phase.ceil() + (descent / 2.0 - t / 2.0 + e).floor().max(1.0);
-    (true, top + t / 2.0 - phase, t)
-}
-
-/// FIT.md's strikethrough centre below the baseline for a stroke `t` points
-/// thick: its top on the grid at half the x-height plus half `t`, rounded.
-fn native_strike_centre(row: &Json, t: f64) -> f64 {
-    let phase = num(row, &["baseline_phase_pt"]);
-    let top_above = (num(row, &["metrics_pt", "x_height"]) / 2.0 + t / 2.0 + 0.5).floor();
-    phase.ceil() - top_above + t / 2.0 - phase
 }
 
 /// TextKit's line height for one `fit.json` row from CoreText's metrics:
@@ -1073,22 +1065,25 @@ fn line_height(row: &Json) -> f64 {
     round(metric("ascent")) + round(metric("descent")) + metric("leading")
 }
 
-/// FIT.md's strikethrough for one `fit.json` row: whether it snaps, its
-/// centre below the baseline and its thickness, in points. It is
-/// `r = 0.04403 × floor(h)` thick, a hairline centred on half the x-height
-/// below 0.35 pt, else `ceil(r)` on the grid.
-fn native_strike(row: &Json) -> (bool, f64, f64) {
-    let r = 0.04403 * line_height(row).floor();
-    if r < 0.35 {
-        return (false, -num(row, &["metrics_pt", "x_height"]) / 2.0, r);
+/// One stroke of kui-text's rule placed as FIT.md reads a `fit.json` row:
+/// whether it snaps, its centre below the baseline and its thickness, in
+/// points. The rule's offsets are from the baseline; a snapped stroke's
+/// top goes on the point grid below a baseline at `phase` (`ceil(phase)`
+/// plus the offset), a hairline hangs from the baseline itself.
+fn placed(stroke: Stroke, phase: f64) -> (bool, f64, f64) {
+    let (offset, t) = (f64::from(stroke.offset), f64::from(stroke.thickness));
+    if stroke.hairline {
+        (false, offset, t)
+    } else {
+        (true, phase.ceil() + offset + t / 2.0 - phase, t)
     }
-    let t = (r - 1e-9).ceil();
-    (true, native_strike_centre(row, t), t)
 }
 
-/// FIT.md's rule, recomputed on `fit.json`: it holds on every row but the
-/// ones FIT.md lists. A re-drawn `fit.json` that moves any row fails here,
-/// so FIT.md cannot go stale on its own.
+/// FIT.md's rule, kui-text's `DecorationGeometry::from_metrics` on
+/// CoreText's metrics, recomputed on `fit.json`: it holds on every row but
+/// the ones FIT.md lists. A re-drawn `fit.json` that moves any row fails
+/// here, so FIT.md cannot go stale on its own; a change to the shared rule
+/// that moves a row fails here too.
 #[test]
 fn fit_md_rule_holds_on_fit_json() {
     let rows = fit_rows();
@@ -1103,7 +1098,9 @@ fn fit_md_rule_holds_on_fit_json() {
             num(row, &["baseline_phase_pt"])
         );
         let (u, s) = (&row["underline"], &row["strikethrough"]);
-        let (snaps, centre, t) = native_underline(row);
+        let phase = num(row, &["baseline_phase_pt"]);
+        let geometry = DecorationGeometry::from_metrics(&coretext_metrics(row));
+        let (snaps, centre, t) = placed(geometry.underline, phase);
         // The hairline decision and the thickness hold on every row.
         assert_eq!(snapped(u), snaps, "{id}: hairline decision");
         assert!(
@@ -1119,7 +1116,7 @@ fn fit_md_rule_holds_on_fit_json() {
             close(line_height(row), num(row, &["textkit_line_pt", "height"])),
             "{id}: line height"
         );
-        let (snaps, centre, t) = native_strike(row);
+        let (snaps, centre, t) = placed(geometry.strike, phase);
         let right = snapped(s) == snaps
             && close(num(s, &["thickness_pt"]), t)
             && close(num(s, &["centre_pt_below_baseline"]), centre);
@@ -1142,6 +1139,152 @@ fn fit_md_rule_holds_on_fit_json() {
         Vec::<String>::new(),
         "FIT.md's strike misses"
     );
+}
+
+/// kui-text reads the bundled faces as CoreText does: every metric the
+/// rule takes within 1e-3 pt of `fit.json`'s at every size and phase. And
+/// the geometry from them equals the native geometry on every on-grid Plex
+/// and Tuffy row (both strokes' snapping, thickness and centre), but
+/// FIT.md's two pinned rows: at Tuffy 19 and 20 pt the rule's underline
+/// top is 1 pt below the baseline and the native one exactly 1 pt lower.
+#[test]
+fn the_bundled_faces_give_the_native_geometry() {
+    let reference = Reference::load();
+    let mut engine = TextEngine::new(&fonts(&reference).0);
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    let (mut on_grid, mut pinned) = (0, Vec::new());
+    let rows = fit_rows();
+    for row in rows
+        .iter()
+        .filter(|r| r["face"] == "plex" || r["face"] == "tuffy")
+    {
+        let face = row["face"].as_str().expect("a face id");
+        let (size, phase) = (num(row, &["size_pt"]), num(row, &["baseline_phase_pt"]));
+        let what = format!("{face} {size} {phase}");
+        let id = engine.style(&face_style(face, size as f32));
+        let read = engine.decoration_metrics(id).expect("a registered style");
+        let coretext = coretext_metrics(row);
+        let pairs = [
+            ("ascent", read.ascent, coretext.ascent),
+            ("descent", read.descent, coretext.descent),
+            ("line gap", read.line_gap, coretext.line_gap),
+            (
+                "thickness",
+                read.underline_thickness,
+                coretext.underline_thickness,
+            ),
+            ("x-height", read.x_height, coretext.x_height),
+        ];
+        for (name, ours, theirs) in pairs {
+            assert!(
+                close(ours, theirs),
+                "{what}: {name} {ours} against {theirs}"
+            );
+        }
+        if phase != 0.0 {
+            continue;
+        }
+        on_grid += 1;
+        let geometry = engine.decoration_geometry(id).expect("a registered style");
+        for (name, stroke) in [
+            ("underline", geometry.underline),
+            ("strikethrough", geometry.strike),
+        ] {
+            let native = &row[name];
+            let (snaps, centre, t) = placed(stroke, 0.0);
+            let native_centre = num(native, &["centre_pt_below_baseline"]);
+            assert_eq!(snapped(native), snaps, "{what} {name}: hairline decision");
+            assert!(
+                close(num(native, &["thickness_pt"]), t),
+                "{what} {name}: thickness {t} against {native:?}"
+            );
+            if name == "underline" && face == "tuffy" && (size == 19.0 || size == 20.0) {
+                assert_eq!(
+                    (centre - t / 2.0, native_centre - t / 2.0),
+                    (1.0, 2.0),
+                    "{what}: the pinned underline tops"
+                );
+                pinned.push(size);
+            } else {
+                assert!(
+                    close(centre, native_centre),
+                    "{what} {name}: centre {centre} against {native_centre}"
+                );
+            }
+        }
+    }
+    assert_eq!(on_grid, 115, "the on-grid Plex and Tuffy rows");
+    assert_eq!(pinned, [19.0, 20.0], "FIT.md's pinned rows");
+}
+
+/// KUI's underline pieces and strikethrough end where the native ones do,
+/// within a device pixel, on the first drawing's decorated Plex and Tuffy
+/// rows at 13 and 16 pt, at 1x and 2x: as many pieces, each one's ends in
+/// points from the pen. All but the last: KUI's strokes end at the last
+/// glyph's advance (design note 1.13b §3.2), native ones 1 pt before it
+/// on every recorded row, face and size, so the test pins that point.
+#[test]
+fn the_pieces_end_where_the_native_ones_do() {
+    let reference = Reference::load();
+    let doc = reference_doc();
+    let geometry = doc["readings"]["decoration_geometry"]
+        .as_array()
+        .expect("decoration_geometry");
+    let mut engine = TextEngine::new(&fonts(&reference).0);
+    let mut checked = 0;
+    for g in geometry.iter().filter(|g| {
+        g["drawing"] == 1
+            && g["kind"] == "decorated"
+            && (g["face"] == "plex" || g["face"] == "tuffy")
+            && [13.0, 16.0].contains(&num(g, &["size_pt"]))
+    }) {
+        let row = (reference.rows.iter())
+            .find(|r| g["row"] == r.id.as_str())
+            .unwrap_or_else(|| panic!("the row of {}", g["row"]));
+        let id = engine.style(&style(row).underline().strikethrough());
+        for scale in [1.0_f32, 2.0] {
+            let lines =
+                (engine.decorated(&row.text, id, None, scale, None)).expect("a decorated style");
+            let [run] = lines.shaped.displayed_runs() else {
+                panic!("{}: one line", row.id);
+            };
+            let extent = run.extent().expect("a run with glyphs");
+            let cuts = (lines.cuts.and_then(|c| c.runs().next())).expect("the run's cuts");
+            let pt = |[a, b]: [f32; 2]| [f64::from(a / scale), f64::from(b / scale)];
+            let ours = [
+                (
+                    "underline",
+                    underline_pieces(extent, cuts).map(pt).collect(),
+                ),
+                ("strikethrough", vec![pt(extent)]),
+            ];
+            for (stroke, kui) in ours {
+                let native: Vec<[f64; 2]> = (g[stroke]["pieces_pt_from_pen"].as_array())
+                    .expect("pieces")
+                    .iter()
+                    .map(|p| [0, 1].map(|i| p[i].as_f64().unwrap_or(f64::NAN)))
+                    .collect();
+                let what = format!(
+                    "{} {stroke} at {scale}x: {kui:?} against {native:?}",
+                    row.id
+                );
+                assert_eq!(kui.len(), native.len(), "{what}");
+                let ends = |pieces: &[[f64; 2]]| pieces.concat();
+                let (ours, theirs) = (ends(&kui), ends(&native));
+                let (last, before) = ours.split_last().expect("a piece");
+                for (k, n) in before.iter().zip(&theirs) {
+                    assert!((k - n).abs() * f64::from(scale) <= 1.0, "{what}");
+                }
+                let past = last - theirs[theirs.len() - 1];
+                assert!(
+                    (past - 1.0).abs() < 0.02,
+                    "{what}: the last end {past} pt past"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 8, "two faces, two sizes, two scales");
 }
 
 /// Whether a `fit.json` stroke is on the point grid (snapped).

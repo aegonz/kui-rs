@@ -1,7 +1,8 @@
 //! Text decorations drawn by the paint verbs: the line records a decorated
-//! style's text adds after its glyph run (count, row, paint, cap, flags and
-//! where they hang), the numeric path's solid lines, the recheck pass, one
-//! cut list for labels on even and odd rows, and `PaintCx::decoration`.
+//! style's text adds around its glyph run (the underline before it, the
+//! strike after; count, row, paint, cap, flags and where they hang), the
+//! numeric path's solid lines, the recheck pass, one cut list for labels on
+//! even and odd rows, and `PaintCx::decoration`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -159,10 +160,12 @@ fn assert_decoration_line(line: &LineRec, glyph: &GlyphRec, paint: Paint) {
 }
 
 /// Plex 14 pt at 1x: a 1 pt underline whose top is 1 pt below the
-/// baseline, broken by the descenders, and a 1 pt strike whose top is 4 pt
-/// above it, unbroken, each after the glyph run, in its row and paint.
+/// baseline, broken by the descenders, in a line run before the glyph run
+/// (under the glyphs, so stacked rows do not chain their layers), and a
+/// 1 pt strike whose top is 4 pt above it, unbroken, in one after it (over
+/// the glyphs), each in the text's row and paint.
 #[test]
-fn a_decorated_label_draws_its_lines_after_its_glyphs() {
+fn a_decorated_label_draws_its_underline_before_its_glyphs_and_its_strike_after() {
     let base = plex(14.0);
     let (mut phases, ids) = window(
         &[
@@ -200,7 +203,20 @@ fn a_decorated_label_draws_its_lines_after_its_glyphs() {
     for (node, (strikes, underlines)) in nodes[1..].iter().zip([(0, pieces), (1, 0), (1, pieces)]) {
         let (runs, glyphs, lines) = records(&delta, *node);
         let kinds: Vec<KindId> = runs.iter().map(|run| run.kind).collect();
-        assert_eq!(kinds, [KindId::Glyph, KindId::Line], "lines after glyphs");
+        let order: &[KindId] = match (strikes, underlines) {
+            (0, _) => &[KindId::Line, KindId::Glyph],
+            (_, 0) => &[KindId::Glyph, KindId::Line],
+            _ => &[KindId::Line, KindId::Glyph, KindId::Line],
+        };
+        assert_eq!(
+            kinds, order,
+            "the underline before the glyphs, the strike after"
+        );
+        if underlines > 0 && strikes > 0 {
+            // Each line run holds one stroke's records.
+            let first = delta.run_records::<LineRec>(&runs[0]).unwrap();
+            assert_eq!(first.len(), underlines, "the underline's pieces first");
+        }
         assert_eq!(lines.len(), strikes + underlines);
         let baseline = glyphs[0].origin[1];
         let left = glyphs[0].origin[0];

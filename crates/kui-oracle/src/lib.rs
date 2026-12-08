@@ -120,9 +120,11 @@ impl OracleFrame {
     }
 }
 
-/// Draw `items` in order over `scene`'s clear colour; glyphs draw nothing
-/// (they have no slots: [`render_with_glyphs`]), and with no window scale
-/// no row is on scale, so a line snapping only on scale does not snap.
+/// Draw `items` in order over `scene`'s clear colour.
+///
+/// Glyphs draw nothing (they have no slots: [`render_with_glyphs`]), and
+/// with no window scale no row is on scale, so a line snapping only on
+/// scale does not snap.
 pub fn render(scene: &Scene<'_>, items: &[Item]) -> OracleFrame {
     render_with_glyphs(scene, &Glyphs::default(), items)
 }

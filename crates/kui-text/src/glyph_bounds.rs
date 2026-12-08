@@ -21,6 +21,17 @@
 //! it rasters to. The engine's shapes are unhinted from 1.5x or past
 //! 24 px (F-305): their outlines set no hinting up, so the slow case above
 //! is a hinted key's, below 1.5x up to 24 device px.
+//!
+//! An underline's cuts ([`GlyphBounds::underline_cuts`]) take each
+//! glyph's x-extent within the underline's rows from its outline, scaled
+//! again: 1 to 2 µs a glyph that reaches them
+//! (`tests::what_the_cut_pass_costs`). Scaled on every cut pass, that was
+//! 141 µs, 31 % of the first paint's text work, for 100 underlined labels
+//! (their shape misses and their cuts): past the 10 % that asks for a map
+//! of extents by glyph key and rows. With the map a held extent is a hash
+//! lookup (60 to 110 ns a reaching glyph, the box lookups included), and
+//! the same first paint cuts in about 45 µs, about 5 % (on a busy
+//! machine, whose shape misses read 315 to 1,000 µs).
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -33,6 +44,17 @@ use crate::{GlyphKey, ShapedText};
 /// allocated with the engine.
 pub(crate) const GLYPH_BOUNDS_CAPACITY: usize = 7_168;
 
+/// The (glyph key, rows) extents an engine's [`GlyphBounds`] holds before
+/// it starts them again: the full load of 2,048 buckets of 37 bytes,
+/// about 76 KB, allocated with the engine. Only glyphs whose box reaches
+/// an underline's rows are held: a face's descenders, at each size,
+/// subpixel bin and underline in use.
+pub(crate) const BAND_EXTENTS_CAPACITY: usize = 1_792;
+
+/// A glyph key and the rows `[lo, hi]` up from its baseline, their bits:
+/// the key of a held extent ([`GlyphRasterizer::band_extent`]).
+type BandKey = (GlyphKey, u32, u32);
+
 /// An engine's raster boxes by glyph key ([`GlyphRasterizer::ink_box`]).
 ///
 /// It lives as long as its engine, which keeps one font library that never
@@ -40,6 +62,9 @@ pub(crate) const GLYPH_BOUNDS_CAPACITY: usize = 7_168;
 /// most its capacity of keys: the miss that would pass it clears the map
 /// first, and later shapes measure their keys again. A shape keeps the ink
 /// box it was given, so a clear changes no shape already made.
+///
+/// It holds the extents of glyphs within an underline's rows the same
+/// way, in a map of its own ([`BAND_EXTENTS_CAPACITY`]).
 pub(crate) struct GlyphBounds {
     rasterizer: GlyphRasterizer,
     boxes: FxHashMap<GlyphKey, Option<[i32; 4]>>,
@@ -48,24 +73,41 @@ pub(crate) struct GlyphBounds {
     pub(crate) measured: u64,
     /// Times the map was full and started again.
     pub(crate) clears: u64,
+    bands: FxHashMap<BandKey, Option<[f32; 2]>>,
+    band_capacity: usize,
+    /// Extents scaled from an outline: one per miss.
+    pub(crate) bands_measured: u64,
+    /// Times the extents' map was full and started again.
+    pub(crate) band_clears: u64,
 }
 
 impl GlyphBounds {
     /// An empty map of [`GLYPH_BOUNDS_CAPACITY`] keys at most.
     pub(crate) fn new() -> Self {
-        Self::with_capacity(GLYPH_BOUNDS_CAPACITY)
+        Self::with_capacities(GLYPH_BOUNDS_CAPACITY, BAND_EXTENTS_CAPACITY)
     }
 
     /// An empty map of `capacity` keys at most, allocated whole now so
     /// that no miss pays for its growth.
+    #[cfg(test)]
     pub(crate) fn with_capacity(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
+        Self::with_capacities(capacity, BAND_EXTENTS_CAPACITY)
+    }
+
+    /// Empty maps of `capacity` keys and `band_capacity` extents at most,
+    /// each allocated whole now so that no miss pays for its growth.
+    pub(crate) fn with_capacities(capacity: usize, band_capacity: usize) -> Self {
+        let (capacity, band_capacity) = (capacity.max(1), band_capacity.max(1));
         Self {
             rasterizer: GlyphRasterizer::new(),
             boxes: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
             capacity,
             measured: 0,
             clears: 0,
+            bands: FxHashMap::with_capacity_and_hasher(band_capacity, FxBuildHasher),
+            band_capacity,
+            bands_measured: 0,
+            band_clears: 0,
         }
     }
 
@@ -104,11 +146,15 @@ impl GlyphBounds {
     }
 
     /// The underline's cuts for `shaped` ([`crate::UnderlineCuts`]): per
-    /// displayed run, each glyph whose box reaches the rows `band` (from
-    /// the run's baseline row, down, `[top, bottom)`) cuts the x-extent of
-    /// its outline within them ([`GlyphRasterizer::band_extent`]), widened
-    /// by `pad` on each side. A glyph's box is measured as [`Self::ink_of`]
-    /// measures it; its outline is scaled again, unkept.
+    /// displayed run, each glyph whose box, grown by a pixel up and down,
+    /// reaches the rows `band` (from the run's baseline row, down,
+    /// `[top, bottom)`) cuts the x-extent of its unhinted outline within
+    /// them ([`GlyphRasterizer::band_extent`]), widened by `pad` on each
+    /// side. The pixel keeps a glyph whose hinted box stops short of the
+    /// band but whose outline reaches it. A glyph's box is measured as
+    /// [`Self::ink_of`] measures it, and its extent within the rows is
+    /// held by its key and rows the same way, scaled from its outline on a
+    /// miss. Only the cut list allocates.
     pub(crate) fn underline_cuts(
         &mut self,
         shaped: &ShapedText,
@@ -129,20 +175,18 @@ impl GlyphBounds {
                 let Some([_, ink_top, _, ink_bottom]) = held else {
                     continue;
                 };
-                if (y + ink_bottom) as f32 <= top || (y + ink_top) as f32 >= bottom {
+                if (y + ink_bottom + 1) as f32 <= top || (y + ink_top - 1) as f32 >= bottom {
                     continue;
                 }
-                let Ok(at) = faces.binary_search_by_key(&key.face_index(), |(face, _)| *face)
-                else {
-                    continue;
-                };
                 // The rows in the outline's frame: up from the glyph's own
                 // baseline row.
                 let (x, y) = (x as f32, y as f32);
-                if let Some([x0, x1]) =
-                    self.rasterizer
-                        .band_extent(&faces[at].1, key, y - bottom, y - top)
-                {
+                let band = (key, (y - bottom).to_bits(), (y - top).to_bits());
+                let held = match self.bands.get(&band) {
+                    Some(held) => *held,
+                    None => self.measure_band(band, faces),
+                };
+                if let Some([x0, x1]) = held {
                     list.push([x + x0 - pad, x + x1 + pad]);
                 }
             }
@@ -165,6 +209,32 @@ impl GlyphBounds {
         }
         self.boxes.insert(key, measured);
         self.measured += 1;
+        measured
+    }
+
+    /// Scale the extent `band` names from its glyph's outline and keep it,
+    /// clearing the extents first when they are full. A glyph whose face
+    /// is not in `faces` has none.
+    #[cold]
+    fn measure_band(&mut self, band: BandKey, faces: &[(u16, RasterFont)]) -> Option<[f32; 2]> {
+        let (key, lo, hi) = band;
+        let measured = faces
+            .binary_search_by_key(&key.face_index(), |(face, _)| *face)
+            .ok()
+            .and_then(|at| {
+                (self.rasterizer).band_extent(
+                    &faces[at].1,
+                    key,
+                    f32::from_bits(lo),
+                    f32::from_bits(hi),
+                )
+            });
+        if self.bands.len() >= self.band_capacity {
+            self.bands.clear();
+            self.band_clears += 1;
+        }
+        self.bands.insert(band, measured);
+        self.bands_measured += 1;
         measured
     }
 
@@ -838,5 +908,224 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The extents' map's bucket: 36 bytes and a control byte, as
+    /// [`BAND_EXTENTS_CAPACITY`]'s size says.
+    #[test]
+    fn a_held_extent_is_a_box_s_size() {
+        assert_eq!(size_of::<(BandKey, Option<[f32; 2]>)>(), 36);
+        assert_eq!(size_of::<(GlyphKey, Option<[i32; 4]>)>(), 36);
+    }
+
+    /// A glyph's extent within an underline's rows is scaled from its
+    /// outline once: cutting the shape again finds every extent held and
+    /// makes the same cuts, and the extents' map keeps its buckets.
+    #[test]
+    fn a_held_extent_is_not_scaled_again() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let style = TextStyle::default()
+            .font_family("IBM Plex Sans")
+            .font_size(13.0)
+            .underline();
+        for scale in [1.0, 2.0] {
+            let (band, pad) = underline_band(&mut engine, &style, scale);
+            let shaped = engine
+                .shape_style("gjpqy, gjpqy", &style, None, scale)
+                .clone();
+            let fonts = Fonts::of(&engine);
+            let mut bounds = GlyphBounds::new();
+            let buckets = bounds.bands.capacity();
+            let first = bounds.underline_cuts(&shaped, band, pad, &fonts.0);
+            let measured = bounds.bands_measured;
+            assert!(measured >= 5, "anchor: {measured} extents scaled");
+            assert!(!first.is_empty(), "anchor: the descenders cut");
+            let again = bounds.underline_cuts(&shaped, band, pad, &fonts.0);
+            assert_eq!(bounds.bands_measured, measured, "held: x {scale}");
+            assert_eq!(again, first);
+            assert_eq!(bounds.bands.capacity(), buckets, "no growth");
+            assert_eq!(bounds.band_clears, 0);
+        }
+    }
+
+    /// A full extents' map starts again, and the cuts stay right.
+    #[test]
+    fn a_full_extents_map_starts_again_and_keeps_the_cuts_right() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let style = TextStyle::default()
+            .font_family("IBM Plex Sans")
+            .font_size(13.0)
+            .underline();
+        let (band, pad) = underline_band(&mut engine, &style, 1.0);
+        let texts = ["gjpqy", "Ag gy fjord quay 1,234.56", "gjpqy"];
+        let shapes: Vec<std::sync::Arc<ShapedText>> = texts
+            .iter()
+            .map(|text| engine.shape_style(text, &style, None, 1.0).clone())
+            .collect();
+        let fonts = Fonts::of(&engine);
+        let mut small = GlyphBounds::with_capacities(GLYPH_BOUNDS_CAPACITY, 2);
+        for (k, shaped) in shapes.iter().enumerate() {
+            let mut full = GlyphBounds::new();
+            assert_eq!(
+                small.underline_cuts(shaped, band, pad, &fonts.0),
+                full.underline_cuts(shaped, band, pad, &fonts.0),
+                "{}",
+                texts[k]
+            );
+            assert!(small.bands.len() <= 2);
+        }
+        assert!(
+            small.band_clears >= 3,
+            "anchor: {} clears",
+            small.band_clears
+        );
+    }
+
+    /// The rows `[top, bottom)` and pad of `style`'s underline at `scale`,
+    /// as the engine cuts it.
+    fn underline_band(engine: &mut TextEngine, style: &TextStyle, scale: f32) -> ([f32; 2], f32) {
+        let id = engine.style(style);
+        let stroke = engine.decoration_geometry(id).expect("a style").underline;
+        (stroke.band(scale), stroke.thickness * scale)
+    }
+
+    /// The glyphs of `shaped` whose outline reaches its underline's rows
+    /// `band`.
+    fn reaching(shaped: &ShapedText, band: [f32; 2], fonts: &Fonts) -> usize {
+        let mut rasterizer = GlyphRasterizer::new();
+        let mut count = 0;
+        for run in shaped.displayed_runs() {
+            let baseline = run.baseline() as f32;
+            let (top, bottom) = (baseline + band[0], baseline + band[1]);
+            for (key, [_, y]) in run.located() {
+                let font = fonts.for_key(key).unwrap();
+                let y = y as f32;
+                count += usize::from(
+                    rasterizer
+                        .band_extent(font, key, y - bottom, y - top)
+                        .is_some(),
+                );
+            }
+        }
+        count
+    }
+
+    /// Nanoseconds a pass of `shaped`'s underline cuts, the median of nine
+    /// passes: cold, each with a fresh map holding the shape's boxes (as a
+    /// shape miss leaves them) and so a fresh rasterizer, whose outlines
+    /// are set up for no face or size; or warm, on one map that has cut
+    /// the shape before.
+    fn cut_ns(shaped: &ShapedText, band: [f32; 2], pad: f32, fonts: &Fonts, cold: bool) -> f64 {
+        use std::time::Instant;
+        let mut warm = GlyphBounds::new();
+        std::hint::black_box(warm.underline_cuts(shaped, band, pad, &fonts.0));
+        median(
+            (0..9)
+                .map(|_| {
+                    let mut fresh = GlyphBounds::new();
+                    let bounds = if cold {
+                        fresh.ink_of(shaped, &fonts.0);
+                        &mut fresh
+                    } else {
+                        &mut warm
+                    };
+                    let start = Instant::now();
+                    std::hint::black_box(bounds.underline_cuts(shaped, band, pad, &fonts.0));
+                    start.elapsed().as_nanos() as f64
+                })
+                .collect(),
+        )
+    }
+
+    /// What the underline's cut pass costs a first paint: per glyph that
+    /// reaches the band, cold (a face and size no outline was set up for)
+    /// and warm; C1's 25-character reference row; and the first paint of
+    /// `core/layout_text_decorated_1k`'s 100 underlined names (IBM Plex Sans
+    /// 13 at 1x, each "Display" and its number) against their shape misses.
+    /// The pre-registered bar: a cut pass of 10 % or more of that first
+    /// paint's text work (the shape misses and the cuts) asks for a (glyph
+    /// key, band) interval map. Timed, so ignored by default; run in
+    /// release:
+    /// `cargo test --release -p kui-text --lib what_the_cut_pass_costs -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timed"]
+    fn what_the_cut_pass_costs() {
+        use std::time::Instant;
+        let library = three_faces();
+        let plex = |size: f32| {
+            TextStyle::default()
+                .font_family("IBM Plex Sans")
+                .font_size(size)
+                .underline()
+        };
+        for (text, size, scale) in [
+            ("gjpqy gjpqy gjpqy gjpqy", 13.0, 1.0),
+            ("gjpqy gjpqy gjpqy gjpqy", 13.0, 2.0),
+            ("Ag gy fjord quay 1,234.56", 13.0, 1.0),
+            ("Ag gy fjord quay 1,234.56", 13.0, 2.0),
+            ("Ag gy fjord quay 1,234.56", 32.0, 2.0),
+        ] {
+            let mut engine = TextEngine::new(&library);
+            let style = plex(size);
+            let (band, pad) = underline_band(&mut engine, &style, scale);
+            let shaped = engine.shape_style(text, &style, None, scale).clone();
+            let fonts = Fonts::of(&engine);
+            let reach = reaching(&shaped, band, &fonts);
+            assert!(reach > 0, "anchor: {text:?} reaches the band");
+            let (cold, warm) = (
+                cut_ns(&shaped, band, pad, &fonts, true),
+                cut_ns(&shaped, band, pad, &fonts, false),
+            );
+            eprintln!(
+                "{text:?} at {size} px x {scale}: {reach} glyphs reach the band; a pass {:.1} µs \
+                 cold ({:.0} ns a reaching glyph), {:.1} µs warm ({:.0} ns)",
+                cold / 1_000.0,
+                cold / reach as f64,
+                warm / 1_000.0,
+                warm / reach as f64,
+            );
+        }
+        let names: Vec<String> = (0..1_000)
+            .filter(|index| index % 10 == 3)
+            .map(|index| format!("Display {index}"))
+            .collect();
+        let mut passes: Vec<(f64, f64, u64)> = (0..9)
+            .map(|_| {
+                let mut engine = TextEngine::new(&library);
+                let id = engine.style(&plex(13.0));
+                let start = Instant::now();
+                let handles: Vec<_> = (names.iter())
+                    .map(|name| {
+                        engine
+                            .shape_with_handle(name, id, None, 1.0, None)
+                            .unwrap()
+                            .0
+                    })
+                    .collect();
+                let shaped = start.elapsed().as_nanos() as f64;
+                let start = Instant::now();
+                for (name, &handle) in names.iter().zip(&handles) {
+                    std::hint::black_box(engine.decorated(name, id, None, 1.0, Some(handle)));
+                }
+                let cut = start.elapsed().as_nanos() as f64;
+                (shaped, cut, engine.cut_passes())
+            })
+            .collect();
+        assert!(
+            passes.iter().all(|pass| pass.2 == names.len() as u64),
+            "one pass a name"
+        );
+        passes.sort_by(|a, b| (a.1 / (a.0 + a.1)).total_cmp(&(b.1 / (b.0 + b.1))));
+        let (shaped, cut, _) = passes[passes.len() / 2];
+        eprintln!(
+            "the decorated row's 100 underlined names, first paint: shape misses {:.0} µs, cut \
+             passes {:.0} µs: the cuts are {:.1} % of the text work (the interval map's bar is \
+             10 %)",
+            shaped / 1_000.0,
+            cut / 1_000.0,
+            cut / (shaped + cut) * 100.0
+        );
     }
 }

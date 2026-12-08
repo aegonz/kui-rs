@@ -73,11 +73,12 @@ pub const LINE_CAP_MASK: u32 = 0b11 << LINE_CAP_SHIFT;
 /// the scale times the identity within a relative 1e-5, as a glyph run
 /// snaps: a text decoration's line follows its glyphs.
 pub const LINE_SNAP_ON_SCALE: u32 = 1 << 10;
-/// Line: a text decoration hung from its text's baseline: `a` is its left
-/// end on the baseline, `b` its right end at the line's centre, and it is
-/// drawn horizontal at `b`'s height. Snapped, the baseline snaps as a glyph
-/// origin does and the centre keeps its device distance from it; its width
-/// is exact, never rounded (a hairline).
+/// Line: a text decoration hung from its text's baseline (a hairline).
+///
+/// `a` is its left end on the baseline, `b` its right end at the line's
+/// centre, and it is drawn horizontal at `b`'s height. Snapped, the
+/// baseline snaps as a glyph origin does and the centre keeps its device
+/// distance from it; its width is exact, never rounded.
 pub const LINE_BASELINE: u32 = 1 << 11;
 /// Line: the dash id, bits 16-23; 0 is a solid line.
 pub const LINE_DASH_SHIFT: u32 = 16;

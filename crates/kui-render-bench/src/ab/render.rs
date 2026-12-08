@@ -586,6 +586,7 @@ mod tests {
                 "core/layout_text_resize_seen_1k",
                 "core/layout_text_resize_cut_1k",
                 "core/layout_text_resize_cut_jump_1k",
+                "core/layout_text_decorated_1k",
                 "core/pointer_1k",
                 "core/hit_100k",
                 "core/hit_100k_append",
