@@ -1,4 +1,4 @@
-// CoreText reference pictures for KUI's text (roadmap 1.13b, PR C1).
+// CoreText reference pictures for KUI's text (design note 1.13b §4.4).
 //
 // A dev tool outside the cargo graph. It draws a fixed matrix of text lines
 // through an opaque, layer-backed AppKit view (TextKit 1: NSLayoutManager,
@@ -20,17 +20,22 @@
 //   mkdir -p target/coretext-ref
 //   swiftc -O -swift-version 5 -o target/coretext-ref/render \
 //     crates/kui-app/tools/coretext-ref/render.swift
-//   target/coretext-ref/render render --repo . --out crates/kui-app/tests/data/coretext
+//   target/coretext-ref/render render --repo . --out crates/kui-app/tests/data/coretext \
+//     [--window-validation "<the validation's result>"]   # recorded; default "not run"
 //   target/coretext-ref/render preflight   # may this process capture its window?
 //
 // The one-time validation (design note 1.13b §4.4) opens one opaque,
 // borderless sRGB window per screen and polarity, captures it with
 // ScreenCaptureKit and compares the optical weight of each gated text row
 // and each row decorated in the ink with the offscreen picture at that
-// screen's scale (pass: every row within 1 %). A 1x reading needs a 1x
-// screen connected.
+// screen's scale. It passes when every row is within 1 %, both scales were
+// read (a 1x reading needs a 1x screen connected) and no capture's
+// background moved; then re-draw the reference with its result in
+// `--window-validation`.
 // It refuses to open a window when the launching app lacks Screen Recording,
 // unless `--request-access` is given, which shows the system prompt once.
+// ScreenCaptureKit may still show its own confirmation with access granted,
+// so run it with someone at the screen.
 //   target/coretext-ref/render validate --repo . --out <dir> [--request-access]
 
 import AppKit
@@ -144,8 +149,12 @@ func layoutRows(_ faces: [Face]) -> (rows: [Row], height: CGFloat) {
     }
     let plex = faces[0]
     let tuffy = faces[1]
+    // Two sizes per face, so a stroke rule (the font's tables, or a share of
+    // the x-height) can be told apart from the rows it lands on.
     add("plex-13-decorated", plex, .decorated, 13, decoLine)
     add("tuffy-13-decorated", tuffy, .decorated, 13, decoLine)
+    add("plex-16-decorated", plex, .decorated, 16, decoLine)
+    add("tuffy-16-decorated", tuffy, .decorated, 16, decoLine)
     add("plex-13-translucent", plex, .translucent, 13, decoLine)
     add("plex-13-deco-accent", plex, .decoAccent, 13, decoLine)
     add("plex-13-emoji", plex, .emoji, 13, emojiLine)
@@ -192,12 +201,23 @@ func i16(_ data: Data?, _ at: Int) -> Int? {
     return Int(Int16(bitPattern: UInt16(bytes[0]) << 8 | UInt16(bytes[1])))
 }
 
+/// `url`'s path relative to the repository root when it lies under it.
+func repoRelative(_ url: URL) -> String {
+    let root = repoRoot.resolvingSymlinksInPath().path + "/"
+    let full = url.resolvingSymlinksInPath().path
+    return full.hasPrefix(root) ? String(full.dropFirst(root.count)) : full
+}
+
 /// What a face's tables say about its decorations, in font units, and the
-/// file CoreText drew it from.
+/// file CoreText drew it from (repository-relative for a bundled face, so
+/// the reference does not change with the checkout's path).
 func faceFacts(_ face: Face) -> [String: Any] {
     let f = font(face, 13)
     let ct = ctFont(f)
-    let url = (CTFontCopyAttribute(ct, kCTFontURLAttribute) as? URL)?.path ?? "unknown"
+    let url = (CTFontCopyAttribute(ct, kCTFontURLAttribute) as? URL).map(repoRelative) ?? "unknown"
+    if face.gated && url != face.kuiFile {
+        fail("gated face \(face.id) loaded from \(url), not \(face.kuiFile)")
+    }
     let post = table(f, kCTFontTablePost)
     let os2 = table(f, kCTFontTableOS2)
     var facts: [String: Any] = [
@@ -269,15 +289,24 @@ final class Line {
         manager.drawGlyphs(forGlyphRange: range ?? NSRange(location: 0, length: glyphCount), at: origin)
     }
 
-    /// Glyph `index`'s pen x, its characters and the font they draw in.
-    func glyph(_ index: Int) -> (pen: CGFloat, text: String, font: NSFont) {
+    /// Glyph `index`'s pen x, its characters, the font they draw in and
+    /// the glyph's id in that font.
+    func glyph(_ index: Int) -> Glyph {
         let chars = manager.characterRange(forGlyphRange: NSRange(location: index, length: 1),
                                            actualGlyphRange: nil)
         let font = storage.attribute(.font, at: chars.location, effectiveRange: nil) as! NSFont
         let text = (storage.string as NSString).substring(with: chars)
         let fragment = manager.lineFragmentRect(forGlyphAt: index, effectiveRange: nil)
-        return (origin.x + fragment.minX + manager.location(forGlyphAt: index).x, text, font)
+        return Glyph(pen: origin.x + fragment.minX + manager.location(forGlyphAt: index).x, text: text,
+                     font: font, id: manager.cgGlyph(at: index))
     }
+}
+
+struct Glyph {
+    let pen: CGFloat
+    let text: String
+    let font: NSFont
+    let id: CGGlyph
 }
 
 final class MatrixView: NSView {
@@ -423,10 +452,11 @@ func bgPixel(_ rgb: UInt32) -> (UInt8, UInt8, UInt8) {
     (UInt8((rgb >> 16) & 0xFF), UInt8((rgb >> 8) & 0xFF), UInt8(rgb & 0xFF))
 }
 
-/// A stroke's per-row coverage in `stroke` (a render with only that
-/// stroke) against `plain` (no stroke), over the columns the stroke spans
-/// where `plain` has no ink at that row; rows are offsets from the
-/// baseline in device px (0 = the first row below it).
+/// A stroke's per-row ink in `stroke` (a render with only that stroke)
+/// against `plain` (no stroke): the median over the columns the stroke
+/// spans where `plain` has no ink at that row, so skipped columns do not
+/// thin it. Rows are offsets from the baseline in device px (0 = the first
+/// row below it).
 func profile(stroke: Pixels, plain: Pixels, row: Row, scale: Int, inkRGB: UInt32, bg: UInt32)
     -> (rows: [(Int, Double)], span: (Int, Int), gaps: Int)
 {
@@ -443,12 +473,12 @@ func profile(stroke: Pixels, plain: Pixels, row: Row, scale: Int, inkRGB: UInt32
     if lo > hi { return ([], (0, 0), 0) }
     var rows: [(Int, Double)] = []
     for y in b[1] ..< b[3] {
-        var sum = 0.0, n = 0
-        for x in lo ... hi where same(plain.rgb(x, y), bgp) {
-            sum += ink(stroke.rgb(x, y), ink: inkRGB, bg: bg)
-            n += 1
+        let column = (lo ... hi).filter { same(plain.rgb($0, y), bgp) }
+            .map { ink(stroke.rgb($0, y), ink: inkRGB, bg: bg) }
+            .sorted()
+        if column.count >= 8, column[column.count / 2] >= 0.02 {
+            rows.append((y - base, round4(column[column.count / 2])))
         }
-        if n >= 8, sum / Double(n) >= 0.02 { rows.append((y - base, round4(sum / Double(n)))) }
     }
     // Skip-ink: columns inside the span (ends trimmed) where a full stroke
     // row has no ink in either render.
@@ -463,12 +493,16 @@ func profile(stroke: Pixels, plain: Pixels, row: Row, scale: Int, inkRGB: UInt32
     return (rows, (lo, hi), gaps)
 }
 
-func strokeSummary(_ rows: [(Int, Double)]) -> [String: Any] {
+/// A stroke's rows (offset, ink), its thickness (the rows' ink over the
+/// paint's alpha: a half-transparent stroke one row thick reads 1) and the
+/// ink-weighted centre below the baseline.
+func strokeSummary(_ rows: [(Int, Double)], alpha: Double) -> [String: Any] {
     let total = rows.reduce(0) { $0 + $1.1 }
     let centre = total > 0 ? rows.reduce(0) { $0 + (Double($1.0) + 0.5) * $1.1 } / total : 0
     return [
         "rows": rows.map { [$0.0, $0.1] as [Any] },
-        "thickness_px": round4(total),
+        "paint_alpha": alpha,
+        "thickness_px": round4(total / alpha),
         "centre_px_below_baseline": round4(centre),
     ]
 }
@@ -511,7 +545,7 @@ func crossing(full: Pixels, plain: Pixels, strokeRows: [(Int, Double)], row: Row
 
 // MARK: render
 
-func runRender(out: URL) {
+func runRender(out: URL, windowValidation: String) {
     let (available, missing) = faces()
     let (rows, height) = layoutRows(available)
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -550,9 +584,11 @@ func runRender(out: URL) {
                     let strokeRGB = row.kind == .decoAccent ? accent : pol.fg
                     let u = profile(stroke: under, plain: plain, row: row, scale: scale, inkRGB: strokeRGB, bg: pol.bg)
                     let s = profile(stroke: strike, plain: plain, row: row, scale: scale, inkRGB: strokeRGB, bg: pol.bg)
+                    let alpha = row.kind == .translucent ? 0.5 : 1
                     var reading: [String: Any] = [
                         "row": row.id, "picture": file, "baseline_px": Int(row.baseline) * scale,
-                        "underline": strokeSummary(u.rows), "strikethrough": strokeSummary(s.rows),
+                        "underline": strokeSummary(u.rows, alpha: alpha),
+                        "strikethrough": strokeSummary(s.rows, alpha: alpha),
                         "underline_span_px": [u.span.0, u.span.1], "underline_skip_ink_gap_columns": u.gaps,
                     ]
                     if row.kind != .decorated {
@@ -587,7 +623,7 @@ func runRender(out: URL) {
     let doc: [String: Any] = [
         "schema": 1,
         "tool": "crates/kui-app/tools/coretext-ref/render.swift",
-        "conditions": conditions(missing: missing),
+        "conditions": conditions(missing: missing, windowValidation: windowValidation),
         "canvas_pt": [Int(canvasWidth), Int(height)],
         "pen_x_pt": Int(penX),
         "faces": available.map(faceFacts),
@@ -615,9 +651,11 @@ func renderExplicitSmoothing(_ view: MatrixView, scale: Int) -> Pixels {
     return Pixels(context)
 }
 
-func emojiReading(_ p: Pixels, row: Row, scale: Int, pol: Polarity,
-                  glyph: (pen: CGFloat, text: String, font: NSFont)) -> [String: Any]
-{
+/// One emoji glyph drawn alone: its ink (the pixels that differ from the
+/// background, so a white pixel on the light pair is not ink) and
+/// CoreText's bounds for the glyph with the mean over them, which counts
+/// every pixel and compares like with like across polarities.
+func emojiReading(_ p: Pixels, row: Row, scale: Int, pol: Polarity, glyph: Glyph) -> [String: Any] {
     let b = pxBox(row, scale)
     let bgp = bgPixel(pol.bg)
     var x0 = Int.max, y0 = Int.max, x1 = Int.min, y1 = Int.min
@@ -631,18 +669,37 @@ func emojiReading(_ p: Pixels, row: Row, scale: Int, pol: Polarity,
             sum = (sum.0 + Double(c.0), sum.1 + Double(c.1), sum.2 + Double(c.2))
         }
     }
-    let pen = Double(glyph.pen) * Double(scale)
+    let s = Double(scale)
+    let pen = Double(glyph.pen) * s
     let base = Int(row.baseline) * scale
     var reading: [String: Any] = [
         "row": row.id, "polarity": pol.id, "scale": scale, "text": glyph.text,
         "font": glyph.font.fontName, "font_size_pt": Double(glyph.font.pointSize),
-        "pen_px": round4(pen), "baseline_px": base, "pixels": n,
+        "pen_px": round4(pen), "baseline_px": base, "ink_pixels": n,
     ]
     if n > 0 {
-        // Ink box relative to the pen and the baseline (y down), device px.
-        reading["box_px"] = [round4(Double(x0) - pen), y0 - base, round4(Double(x1) - pen), y1 - base]
-        reading["drop_below_baseline_px"] = y1 - base
-        reading["mean_srgb_of_non_background"] = [round4(sum.0 / Double(n)), round4(sum.1 / Double(n)), round4(sum.2 / Double(n))]
+        // Relative to the pen and the baseline (y down), device px.
+        reading["ink_box_px"] = [round4(Double(x0) - pen), y0 - base, round4(Double(x1) - pen), y1 - base]
+        reading["ink_bottom_below_baseline_px"] = y1 - base
+        reading["mean_srgb_of_ink"] = [round4(sum.0 / Double(n)), round4(sum.1 / Double(n)), round4(sum.2 / Double(n))]
+    }
+    var id = glyph.id
+    var rect = CGRect.zero
+    CTFontGetBoundingRectsForGlyphs(ctFont(glyph.font), .horizontal, &id, &rect, 1)
+    if !rect.isEmpty {
+        // CoreText's bounds (y up from the baseline), as device px relative
+        // to the pen and the baseline (y down), and the mean over every
+        // pixel of those bounds rounded out to whole pixels.
+        let bounds = [rect.minX * s, -rect.maxY * s, rect.maxX * s, -rect.minY * s].map { round4(Double($0)) }
+        reading["coretext_bounds_px"] = bounds
+        let xs = max(b[0], Int((pen + bounds[0]).rounded(.down))) ..< min(b[2], Int((pen + bounds[2]).rounded(.up)))
+        let ys = max(b[1], base + Int(bounds[1].rounded(.down))) ..< min(b[3], base + Int(bounds[3].rounded(.up)))
+        var all = (0.0, 0.0, 0.0)
+        for y in ys { for x in xs { let c = p.rgb(x, y); all = (all.0 + Double(c.0), all.1 + Double(c.1), all.2 + Double(c.2)) } }
+        let count = Double(xs.count * ys.count)
+        if count > 0 {
+            reading["mean_srgb_over_bounds"] = [round4(all.0 / count), round4(all.1 / count), round4(all.2 / count)]
+        }
     }
     return reading
 }
@@ -655,15 +712,25 @@ func sysctl(_ name: String) -> String {
     return String(cString: buffer)
 }
 
-func conditions(missing: [String]) -> [String: Any] {
+/// The `AppleFontSmoothing` value as recorded: null when absent, a number
+/// when it is one (or a string holding one), else the string as found, which
+/// the test refuses as an unknown condition.
+func smoothingValue() -> Any {
+    let value = CFPreferencesCopyAppValue("AppleFontSmoothing" as CFString, kCFPreferencesAnyApplication)
+    if value == nil { return NSNull() }
+    if let number = value as? NSNumber { return number }
+    if let text = value as? String { return Int(text).map { NSNumber(value: $0) } ?? text }
+    return String(describing: value!)
+}
+
+func conditions(missing: [String], windowValidation: String) -> [String: Any] {
     let v = ProcessInfo.processInfo.operatingSystemVersion
-    let smoothing = CFPreferencesCopyAppValue("AppleFontSmoothing" as CFString, kCFPreferencesAnyApplication)
     return [
         "macos_version": "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)",
         "macos_build": sysctl("kern.osversion"),
         // Absent (null) means smoothing on; 0 means off (System Settings'
         // "Use font smoothing when available" unchecked).
-        "apple_font_smoothing": (smoothing as? NSNumber) ?? NSNull(),
+        "apple_font_smoothing": smoothingValue(),
         "text_system": "TextKit 1 (NSLayoutManager), lineFragmentPadding 0",
         "smoothing_arms": "on: the context as AppKit leaves it; off: setShouldSmoothFonts(false) in draw(_:)",
         "advisory_missing": missing,
@@ -672,6 +739,9 @@ func conditions(missing: [String]) -> [String: Any] {
         // (TextKit's strokes) follows the main screen's scale. The window
         // validation compares the decorated rows too.
         "main_screen_backing_scale": Double(NSScreen.main?.backingScaleFactor ?? 0),
+        // Whether these offscreen pictures were checked against a real
+        // window (`render validate`), and its result.
+        "window_validation": windowValidation,
     ]
 }
 
@@ -714,13 +784,20 @@ func runValidation(out: URL) async {
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
     var results: [[String: Any]] = []
     var worst = 0.0
+    var scalesRead = Set<Int>()
+    var shifted: [String] = []
+    func number(_ screen: NSScreen?) -> UInt32? {
+        (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
     for (index, screen) in NSScreen.screens.enumerated() {
         for pol in polarities {
             let view = MatrixView(rows: rows, polarity: pol, height: y)
+            // Global coordinates: without `screen:`, AppKit does not offset
+            // the rect by the screen's origin a second time.
             let frame = NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.maxY - 40 - y,
                                width: canvasWidth, height: y)
             let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered,
-                                  defer: false, screen: screen)
+                                  defer: false)
             window.colorSpace = .sRGB
             window.isOpaque = true
             window.backgroundColor = color(pol.bg)
@@ -728,6 +805,10 @@ func runValidation(out: URL) async {
             window.orderFrontRegardless()
             view.display()
             try? await Task.sleep(nanoseconds: 700_000_000)
+            guard number(window.screen) == number(screen) else {
+                window.orderOut(nil)
+                fail("the window for screen \(index) landed on another screen")
+            }
             let scale = Int(window.backingScaleFactor)
             let shot: CGImage
             do {
@@ -739,6 +820,14 @@ func runValidation(out: URL) async {
             let captured = pixels(of: shot)
             let file = "window-screen\(index)-\(pol.id)-\(scale)x.png"
             writePNG(captured.image, out.appendingPathComponent(file))
+            scalesRead.insert(scale)
+            // The weight is summed against the polarity's background: a
+            // capture whose background moved would fail the bar for the
+            // wrong reason.
+            let corner = captured.rgb(0, 0)
+            if !same(corner, bgPixel(pol.bg)) {
+                shifted.append("\(file): corner \(corner), background \(bgPixel(pol.bg))")
+            }
             view.smoothing = "on"
             let offscreen = render(view, scale: scale)
             writePNG(offscreen.image, out.appendingPathComponent("offscreen-screen\(index)-\(pol.id)-\(scale)x.png"))
@@ -753,13 +842,23 @@ func runValidation(out: URL) async {
             }
         }
     }
-    let pass = worst <= 0.01
-    let doc: [String: Any] = ["conditions": conditions(missing: []), "rows": results,
-                              "worst_abs_ratio_minus_one": round4(worst), "pass": pass]
+    // Exit 0: pass; 2: a row past the bar; 4: a scale not read (connect a
+    // 1x or 2x screen); 5: a capture's background moved.
+    let missingScales = Set(scales).subtracting(scalesRead).sorted()
+    let verdict: (String, Int32) = !shifted.isEmpty ? ("CAPTURE COLOUR-SHIFTED", 5)
+        : worst > 0.01 ? ("FAIL", 2)
+        : !missingScales.isEmpty ? ("INCOMPLETE (no \(missingScales.map { "\($0)x" }.joined(separator: ", ")) screen)", 4)
+        : ("PASS", 0)
+    let doc: [String: Any] = ["conditions": conditions(missing: [], windowValidation: "this run"),
+                              "rows": results, "scales_read": scalesRead.sorted(),
+                              "colour_shifted_captures": shifted,
+                              "worst_abs_ratio_minus_one": round4(worst), "verdict": verdict.0]
     let json = try! JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys])
     try! json.write(to: out.appendingPathComponent("validation.json"))
-    print("validation: worst |window/offscreen - 1| = \(round4(worst)); \(pass ? "PASS" : "FAIL") (bar 0.01)")
-    exit(pass ? 0 : 2)
+    shifted.forEach { print("colour-shifted capture: \($0)") }
+    print("validation: worst |window/offscreen - 1| = \(round4(worst)) (bar 0.01), scales read "
+        + "\(scalesRead.sorted()): \(verdict.0)")
+    exit(verdict.1)
 }
 
 // MARK: main
@@ -774,7 +873,7 @@ let command = args.first ?? "help"
 switch command {
 case "render":
     guard let out = option("--out") else { fail("render needs --out <dir>") }
-    runRender(out: URL(fileURLWithPath: out))
+    runRender(out: URL(fileURLWithPath: out), windowValidation: option("--window-validation") ?? "not run")
 case "preflight":
     let granted = CGPreflightScreenCaptureAccess()
     print("screen capture access: \(granted ? "granted" : "not granted (validate needs Screen Recording for the launching app)")")
@@ -798,6 +897,7 @@ case "validate":
     Task { @MainActor in await runValidation(out: URL(fileURLWithPath: out)) }
     app.run()
 default:
-    print("usage: render (render --out <dir> | preflight | validate --out <dir> [--request-access]) [--repo <root>]")
+    print("usage: render (render --out <dir> [--window-validation <result>] | preflight | "
+        + "validate --out <dir> [--request-access]) [--repo <root>]")
     exit(command == "help" ? 0 : 1)
 }
