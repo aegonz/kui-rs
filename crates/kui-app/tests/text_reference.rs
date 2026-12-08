@@ -1,4 +1,4 @@
-//! KUI's text against CoreText's, by optical weight (roadmap 1.13b, C1).
+//! KUI's text against CoreText's, by optical weight (design note 1.13b §4.4).
 //!
 //! `tests/data/coretext/` holds pictures CoreText drew through an opaque,
 //! layer-backed AppKit view into sRGB bitmaps (`tools/coretext-ref/render.swift`
@@ -46,7 +46,8 @@ const ROW_BAND: (f64, f64) = (1.0 / 3.0, 3.0);
 /// reference was drawn (macOS 27.2, build 26B123, `AppleFontSmoothing`
 /// absent, 2026-12-07): polarity, scale, smoothing arm, mean. A mean may
 /// move by [`MEAN_SLACK`] (a re-drawn reference, a raster change) before
-/// this fails; C2's fit moves them on purpose and rewrites them.
+/// this fails; the contrast curve's fit (design note 1.13b §4.2) moves them
+/// on purpose and rewrites them.
 const TODAY: [(&str, u32, &str, f64); 8] = [
     ("dark", 1, "on", 0.951),
     ("dark", 1, "off", 1.335),
@@ -58,8 +59,16 @@ const TODAY: [(&str, u32, &str, f64); 8] = [
     ("light", 2, "off", 0.808),
 ];
 
-/// How far a picture's mean ratio may move from [`TODAY`]'s, relative.
-const MEAN_SLACK: f64 = 0.15;
+/// How far a picture's mean ratio may move from [`TODAY`]'s, relative:
+/// both sides are deterministic (three runs agreed to three decimals, and
+/// the tool re-draws byte-identical pictures), so 5 % catches a real weight
+/// change.
+const MEAN_SLACK: f64 = 0.05;
+
+/// How far, in device px, a gated row's ink-weighted centre row may sit
+/// from CoreText's: KUI's baseline lands on CoreText's (measured within
+/// 0.40 px on every gated row).
+const CENTRE_SLACK_PX: f64 = 1.0;
 
 /// How far, in device px, a gated row's ink may start or end from where
 /// CoreText's does: the same face, size and line (hinting and x bins move
@@ -116,6 +125,9 @@ struct FaceRef {
 
 #[derive(Debug)]
 struct Reference {
+    /// Whether the offscreen pictures were checked against a real window,
+    /// as the tool recorded it ("not run" until the window run).
+    window_validation: String,
     canvas_pt: [u32; 2],
     pen_x_pt: u32,
     faces: Vec<FaceRef>,
@@ -152,7 +164,10 @@ impl Reference {
     fn parse(text: &str) -> Result<Self, String> {
         let doc: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let conditions = field(&doc, "conditions", "the reference")?;
-        text_of(conditions, "macos_build", "the conditions")?;
+        if text_of(conditions, "macos_build", "the conditions")?.is_empty() {
+            return Err("`macos_build` is empty".into());
+        }
+        let window_validation = text_of(conditions, "window_validation", "the conditions")?;
         match field(conditions, "apple_font_smoothing", "the conditions")? {
             Json::Null | Json::Number(_) => {}
             other => {
@@ -176,7 +191,7 @@ impl Reference {
             if field(p, "view_opaque", &what)? != &Json::Bool(true) {
                 return Err(format!("{what} was not drawn through an opaque view"));
             }
-            if !text_of(p, "colorspace", &what)?.contains("SRGB") {
+            if text_of(p, "colorspace", &what)? != "kCGColorSpaceSRGB" {
                 return Err(format!("{what} is not an sRGB bitmap"));
             }
             let size = [
@@ -236,6 +251,7 @@ impl Reference {
             });
         }
         Ok(Self {
+            window_validation,
             canvas_pt,
             pen_x_pt: num_of(&doc, "pen_x_pt", "the reference")? as u32,
             faces,
@@ -331,6 +347,22 @@ fn ink_extent(image: &Image, bx: [u32; 4], fg: [u8; 3], bg: [u8; 3]) -> (u32, u3
         }
     }
     (left, right, most)
+}
+
+/// The ink-weighted mean row of `bx`, in device px from the picture's top
+/// (a pixel's row counts at its centre; lighter-than-background pixels
+/// count as no ink).
+fn ink_centre_row(image: &Image, bx: [u32; 4], fg: [u8; 3], bg: [u8; 3]) -> f64 {
+    let (background, full) = (luma(bg), luma(fg));
+    let (mut total, mut moment) = (0.0, 0.0);
+    for y in bx[1]..bx[3] {
+        for x in bx[0]..bx[2] {
+            let ink = ((background - luma(image.at(x, y))) / (background - full)).max(0.0);
+            total += ink;
+            moment += ink * (f64::from(y) + 0.5);
+        }
+    }
+    moment / total
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +539,7 @@ fn a_reference_without_its_conditions_is_refused() {
     for (key, broken) in [
         ("macos_build", "\"macos_build\" :"),
         ("apple_font_smoothing", "\"apple_font_smoothing\" :"),
+        ("window_validation", "\"window_validation\" :"),
         ("view_opaque", "\"view_opaque\" :"),
         ("colorspace", "\"colorspace\" :"),
         ("scale", "\"scale\" :"),
@@ -535,6 +568,27 @@ fn a_reference_without_its_conditions_is_refused() {
         Reference::parse(&named).is_err(),
         "a value that is not a number or null"
     );
+    // A condition present with a value the comparison cannot stand on.
+    for (from, to) in [
+        ("\"view_opaque\" : true", "\"view_opaque\" : false"),
+        (
+            "\"colorspace\" : \"kCGColorSpaceSRGB\"",
+            "\"colorspace\" : \"kCGColorSpaceLinearSRGB\"",
+        ),
+        ("\"width_px\" : 460\n", "\"width_px\" : 461\n"),
+        (
+            "\"loaded_from\" : \"crates/kui-text/fonts/Tuffy.ttf\"",
+            "\"loaded_from\" : \"/Library/Fonts/Tuffy.ttf\"",
+        ),
+        (
+            "\"macos_build\" : \"",
+            "\"macos_build\" : \"\", \"was\" : \"",
+        ),
+    ] {
+        let changed = good.replacen(from, to, 1);
+        assert_ne!(changed, good, "the reference holds `{from}`");
+        assert!(Reference::parse(&changed).is_err(), "{to} is accepted");
+    }
 }
 
 #[test]
@@ -564,9 +618,10 @@ fn optical_weight_counts_ink_in_encoded_luma_in_either_polarity() {
     assert!((moved - 1.0).abs() < 1e-9, "{moved}");
 }
 
-/// The readings A and B3 test against are in the reference: each
-/// decorated row's strokes in every picture, and the emoji line's boxes
-/// at both scales in both polarities.
+/// The readings the decoration and colour-emoji tests check against are in
+/// the reference: each decorated row's strokes in every picture, and the
+/// emoji line's ink boxes and CoreText bounds at both scales in both
+/// polarities.
 #[test]
 fn the_reference_carries_the_decoration_and_emoji_readings() {
     let text = std::fs::read_to_string(data_dir().join("reference.json")).expect("reference.json");
@@ -607,11 +662,14 @@ fn the_reference_carries_the_decoration_and_emoji_readings() {
                     && e.get("polarity").and_then(Json::as_str) == Some(polarity)
             });
             let grin = grin.unwrap_or_else(|| panic!("the grin at {scale}x on {polarity}"));
-            assert!(
-                grin.get("box_px")
-                    .and_then(Json::as_array)
-                    .is_some_and(|b| b.len() == 4)
-            );
+            for key in ["ink_box_px", "coretext_bounds_px"] {
+                assert!(
+                    grin.get(key)
+                        .and_then(Json::as_array)
+                        .is_some_and(|b| b.len() == 4),
+                    "{key} in {grin:?}"
+                );
+            }
             assert_eq!(
                 grin.get("font").and_then(Json::as_str),
                 Some("AppleColorEmoji")
@@ -632,6 +690,7 @@ fn compare(drawn: &[&Row], picture: &Picture, kui: &Image, failures: &mut Vec<St
         "{}: the reference's background",
         picture.file
     );
+    assert_eq!(kui_bg, picture.bg, "{}: KUI's background", picture.file);
     let (mut sum, mut gated, mut peak) = (0.0, 0, 0.0_f64);
     let mut weights: Vec<(&str, f64, f64)> = Vec::new();
     for row in drawn {
@@ -653,8 +712,9 @@ fn compare(drawn: &[&Row], picture: &Picture, kui: &Image, failures: &mut Vec<St
         let (cl, cr, _) = ink_extent(&ct, bx, fg, ct_bg);
         let (kl, kr, most) = ink_extent(kui, bx, fg, kui_bg);
         let ends = [i64::from(kl) - i64::from(cl), i64::from(kr) - i64::from(cr)];
+        let centre = ink_centre_row(kui, bx, fg, kui_bg) - ink_centre_row(&ct, bx, fg, ct_bg);
         println!(
-            "{:<20}{:<9}{scale:>4}x {:<9}{c:>10.1}{k:>10.1}{ratio:>8.3}  {ends:?}{}",
+            "{:<20}{:<9}{scale:>4}x {:<9}{c:>10.1}{k:>10.1}{ratio:>8.3}  {ends:?} {centre:+.2}{}",
             row.id,
             picture.polarity,
             picture.smoothing,
@@ -670,9 +730,15 @@ fn compare(drawn: &[&Row], picture: &Picture, kui: &Image, failures: &mut Vec<St
             failures.push(format!("{what}: ratio {ratio:.3} outside {ROW_BAND:?}"));
         }
         // The same line in the same face at the same size: its ink starts
-        // and ends where CoreText's does.
+        // and ends where CoreText's does, and sits on the same baseline
+        // (the weight alone does not see a shift).
         if ends.iter().any(|e| e.abs() > END_SLACK_PX) {
             failures.push(format!("{what}: ink ends {ends:?} px from CoreText's"));
+        }
+        if centre.abs() > CENTRE_SLACK_PX {
+            failures.push(format!(
+                "{what}: ink centre {centre:+.2} px from CoreText's"
+            ));
         }
     }
     // KUI's ink reaches full somewhere: drawn in the ink, not a tint.
@@ -714,6 +780,7 @@ fn kui_text_weighs_within_the_band_of_coretexts() {
             );
         }
     }
+    println!("window validation: {}", reference.window_validation);
     let gated_rows = drawn.iter().filter(|r| r.gated).count();
     assert_eq!(
         gated_rows,
@@ -721,7 +788,7 @@ fn kui_text_weighs_within_the_band_of_coretexts() {
         "two gated faces at five sizes, in their own faces"
     );
     println!(
-        "row                 polarity scale smoothing  coretext       kui   ratio  ink ends (px)"
+        "row                 polarity scale smoothing  coretext       kui   ratio  ink ends, centre (px)"
     );
     let mut failures = Vec::new();
     for (polarity, scale) in [("dark", 1), ("dark", 2), ("light", 1), ("light", 2)] {

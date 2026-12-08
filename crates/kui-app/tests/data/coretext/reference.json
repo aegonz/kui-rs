@@ -1,7 +1,7 @@
 {
   "canvas_pt" : [
     460,
-    590
+    658
   ],
   "conditions" : {
     "advisory_missing" : [
@@ -13,7 +13,8 @@
     "macos_version" : "27.2.0",
     "main_screen_backing_scale" : 2,
     "smoothing_arms" : "on: the context as AppKit leaves it; off: setShouldSmoothFonts(false) in draw(_:)",
-    "text_system" : "TextKit 1 (NSLayoutManager), lineFragmentPadding 0"
+    "text_system" : "TextKit 1 (NSLayoutManager), lineFragmentPadding 0",
+    "window_validation" : "not run"
   },
   "faces" : [
     {
@@ -23,7 +24,7 @@
       "gated" : true,
       "id" : "plex",
       "kui_file" : "crates/kui-text/fonts/IBMPlexSans-Regular.ttf",
-      "loaded_from" : "/Users/dev/projects/personal/kui/.claude/worktrees/v2-1-13b-c1/crates/kui-text/fonts/IBMPlexSans-Regular.ttf",
+      "loaded_from" : "crates/kui-text/fonts/IBMPlexSans-Regular.ttf",
       "os2_strikeout_position" : 309,
       "os2_strikeout_size" : 60,
       "os2_weight_class" : 400,
@@ -40,7 +41,7 @@
       "gated" : true,
       "id" : "tuffy",
       "kui_file" : "crates/kui-text/fonts/Tuffy.ttf",
-      "loaded_from" : "/Users/dev/projects/personal/kui/.claude/worktrees/v2-1-13b-c1/crates/kui-text/fonts/Tuffy.ttf",
+      "loaded_from" : "crates/kui-text/fonts/Tuffy.ttf",
       "os2_strikeout_position" : 530,
       "os2_strikeout_size" : 102,
       "os2_weight_class" : 500,
@@ -77,7 +78,7 @@
       "drawn_by" : "NSView.displayIgnoringOpacity(_:in:), NSLayoutManager.drawGlyphs",
       "fg" : "#E6E8EC",
       "file" : "dark-1x-smoothing-on.png",
-      "height_px" : 590,
+      "height_px" : 658,
       "layer_opaque" : true,
       "polarity" : "dark",
       "scale" : 1,
@@ -93,7 +94,7 @@
       "drawn_by" : "NSView.displayIgnoringOpacity(_:in:), NSLayoutManager.drawGlyphs",
       "fg" : "#E6E8EC",
       "file" : "dark-1x-smoothing-off.png",
-      "height_px" : 590,
+      "height_px" : 658,
       "layer_opaque" : true,
       "polarity" : "dark",
       "scale" : 1,
@@ -109,7 +110,7 @@
       "drawn_by" : "NSView.displayIgnoringOpacity(_:in:), NSLayoutManager.drawGlyphs",
       "fg" : "#E6E8EC",
       "file" : "dark-2x-smoothing-on.png",
-      "height_px" : 1180,
+      "height_px" : 1316,
       "layer_opaque" : true,
       "polarity" : "dark",
       "scale" : 2,
@@ -125,7 +126,7 @@
       "drawn_by" : "NSView.displayIgnoringOpacity(_:in:), NSLayoutManager.drawGlyphs",
       "fg" : "#E6E8EC",
       "file" : "dark-2x-smoothing-off.png",
-      "height_px" : 1180,
+      "height_px" : 1316,
       "layer_opaque" : true,
       "polarity" : "dark",
       "scale" : 2,
@@ -141,7 +142,7 @@
       "drawn_by" : "NSView.displayIgnoringOpacity(_:in:), NSLayoutManager.drawGlyphs",
       "fg" : "#111318",
       "file" : "light-1x-smoothing-on.png",
-      "height_px" : 590,
+      "height_px" : 658,
       "layer_opaque" : true,
       "polarity" : "light",
       "scale" : 1,
@@ -157,7 +158,7 @@
       "drawn_by" : "NSView.displayIgnoringOpacity(_:in:), NSLayoutManager.drawGlyphs",
       "fg" : "#111318",
       "file" : "light-1x-smoothing-off.png",
-      "height_px" : 590,
+      "height_px" : 658,
       "layer_opaque" : true,
       "polarity" : "light",
       "scale" : 1,
@@ -173,7 +174,7 @@
       "drawn_by" : "NSView.displayIgnoringOpacity(_:in:), NSLayoutManager.drawGlyphs",
       "fg" : "#111318",
       "file" : "light-2x-smoothing-on.png",
-      "height_px" : 1180,
+      "height_px" : 1316,
       "layer_opaque" : true,
       "polarity" : "light",
       "scale" : 2,
@@ -189,7 +190,7 @@
       "drawn_by" : "NSView.displayIgnoringOpacity(_:in:), NSLayoutManager.drawGlyphs",
       "fg" : "#111318",
       "file" : "light-2x-smoothing-off.png",
-      "height_px" : 1180,
+      "height_px" : 1316,
       "layer_opaque" : true,
       "polarity" : "light",
       "scale" : 2,
@@ -207,6 +208,7 @@
         "row" : "plex-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
@@ -217,13 +219,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.94179999999999997
+              1
             ]
           ],
-          "thickness_px" : 0.94179999999999997
+          "thickness_px" : 1
         },
         "underline_skip_ink_gap_columns" : 3,
         "underline_span_px" : [
@@ -237,6 +240,7 @@
         "row" : "tuffy-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
@@ -247,13 +251,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.31290000000000001
+              0.3155
             ]
           ],
-          "thickness_px" : 0.31290000000000001
+          "thickness_px" : 0.3155
         },
         "underline_skip_ink_gap_columns" : 0,
         "underline_span_px" : [
@@ -262,18 +267,83 @@
         ]
       },
       {
-        "baseline_px" : 513,
+        "baseline_px" : 516,
+        "picture" : "dark-1x-smoothing-on.png",
+        "row" : "plex-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -4.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -5,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              1,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 0,
+        "underline_span_px" : [
+          12,
+          195
+        ]
+      },
+      {
+        "baseline_px" : 550,
+        "picture" : "dark-1x-smoothing-on.png",
+        "row" : "tuffy-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -4.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -5,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              1,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 1,
+        "underline_span_px" : [
+          12,
+          187
+        ]
+      },
+      {
+        "baseline_px" : 581,
         "picture" : "dark-1x-smoothing-on.png",
         "row" : "plex-13-translucent",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               -4,
               0.49769999999999998
             ]
           ],
-          "thickness_px" : 0.49769999999999998
+          "thickness_px" : 0.99539999999999995
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 26,
@@ -282,13 +352,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               1,
-              0.46889999999999998
+              0.49769999999999998
             ]
           ],
-          "thickness_px" : 0.46889999999999998
+          "thickness_px" : 0.99539999999999995
         },
         "underline_crossing" : {
           "glyph_pixels" : 6,
@@ -302,11 +373,12 @@
         ]
       },
       {
-        "baseline_px" : 543,
+        "baseline_px" : 611,
         "picture" : "dark-1x-smoothing-on.png",
         "row" : "plex-13-deco-accent",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
@@ -321,13 +393,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.94159999999999999
+              1
             ]
           ],
-          "thickness_px" : 0.94159999999999999
+          "thickness_px" : 1
         },
         "underline_crossing" : {
           "glyph_pixels" : 5,
@@ -345,23 +418,25 @@
         "row" : "plex-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
-              0.9869
+              1
             ]
           ],
-          "thickness_px" : 0.9869
+          "thickness_px" : 1
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.92830000000000001
+              1
             ]
           ],
-          "thickness_px" : 0.92830000000000001
+          "thickness_px" : 1
         },
         "underline_skip_ink_gap_columns" : 3,
         "underline_span_px" : [
@@ -375,6 +450,7 @@
         "row" : "tuffy-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
@@ -385,13 +461,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.31290000000000001
+              0.3155
             ]
           ],
-          "thickness_px" : 0.31290000000000001
+          "thickness_px" : 0.3155
         },
         "underline_skip_ink_gap_columns" : 0,
         "underline_span_px" : [
@@ -400,18 +477,83 @@
         ]
       },
       {
-        "baseline_px" : 513,
+        "baseline_px" : 516,
+        "picture" : "dark-1x-smoothing-off.png",
+        "row" : "plex-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -4.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -5,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              1,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 6,
+        "underline_span_px" : [
+          12,
+          195
+        ]
+      },
+      {
+        "baseline_px" : 550,
+        "picture" : "dark-1x-smoothing-off.png",
+        "row" : "tuffy-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -4.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -5,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              1,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 15,
+        "underline_span_px" : [
+          12,
+          187
+        ]
+      },
+      {
+        "baseline_px" : 581,
         "picture" : "dark-1x-smoothing-off.png",
         "row" : "plex-13-translucent",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               -4,
-              0.49120000000000003
+              0.49769999999999998
             ]
           ],
-          "thickness_px" : 0.49120000000000003
+          "thickness_px" : 0.99539999999999995
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 9,
@@ -420,13 +562,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               1,
-              0.4622
+              0.49769999999999998
             ]
           ],
-          "thickness_px" : 0.4622
+          "thickness_px" : 0.99539999999999995
         },
         "underline_crossing" : {
           "glyph_pixels" : 1,
@@ -440,18 +583,19 @@
         ]
       },
       {
-        "baseline_px" : 543,
+        "baseline_px" : 611,
         "picture" : "dark-1x-smoothing-off.png",
         "row" : "plex-13-deco-accent",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
-              0.98680000000000001
+              1
             ]
           ],
-          "thickness_px" : 0.98680000000000001
+          "thickness_px" : 1
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 3,
@@ -459,13 +603,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.92800000000000005
+              1
             ]
           ],
-          "thickness_px" : 0.92800000000000005
+          "thickness_px" : 1
         },
         "underline_crossing" : {
           "glyph_pixels" : 0
@@ -481,32 +626,34 @@
         "picture" : "dark-2x-smoothing-on.png",
         "row" : "plex-13-decorated",
         "strikethrough" : {
-          "centre_px_below_baseline" : -6.9984999999999999,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
-              0.99409999999999998
+              1
             ],
             [
               -7,
               1
             ]
           ],
-          "thickness_px" : 1.9941
+          "thickness_px" : 2
         },
         "underline" : {
           "centre_px_below_baseline" : 3,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.90990000000000004
+              1
             ],
             [
               3,
-              0.90990000000000004
+              1
             ]
           ],
-          "thickness_px" : 1.8198000000000001
+          "thickness_px" : 2
         },
         "underline_skip_ink_gap_columns" : 23,
         "underline_span_px" : [
@@ -520,6 +667,7 @@
         "row" : "tuffy-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
@@ -534,13 +682,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 2.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.94969999999999999
+              1
             ]
           ],
-          "thickness_px" : 0.94969999999999999
+          "thickness_px" : 1
         },
         "underline_skip_ink_gap_columns" : 9,
         "underline_span_px" : [
@@ -549,22 +698,99 @@
         ]
       },
       {
-        "baseline_px" : 1026,
+        "baseline_px" : 1032,
+        "picture" : "dark-2x-smoothing-on.png",
+        "row" : "plex-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -8,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -9,
+              1
+            ],
+            [
+              -8,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 4,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              3,
+              1
+            ],
+            [
+              4,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline_skip_ink_gap_columns" : 20,
+        "underline_span_px" : [
+          24,
+          391
+        ]
+      },
+      {
+        "baseline_px" : 1100,
+        "picture" : "dark-2x-smoothing-on.png",
+        "row" : "tuffy-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -8,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -9,
+              1
+            ],
+            [
+              -8,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 2.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              2,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 21,
+        "underline_span_px" : [
+          24,
+          375
+        ]
+      },
+      {
+        "baseline_px" : 1162,
         "picture" : "dark-2x-smoothing-on.png",
         "row" : "plex-13-translucent",
         "strikethrough" : {
-          "centre_px_below_baseline" : -6.9984999999999999,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               -8,
-              0.49469999999999997
+              0.49769999999999998
             ],
             [
               -7,
               0.49769999999999998
             ]
           ],
-          "thickness_px" : 0.99239999999999995
+          "thickness_px" : 1.9907999999999999
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 151,
@@ -573,17 +799,18 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 3,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               2,
-              0.45300000000000001
+              0.49769999999999998
             ],
             [
               3,
-              0.45300000000000001
+              0.49769999999999998
             ]
           ],
-          "thickness_px" : 0.90600000000000003
+          "thickness_px" : 1.9907999999999999
         },
         "underline_crossing" : {
           "glyph_pixels" : 45,
@@ -597,22 +824,23 @@
         ]
       },
       {
-        "baseline_px" : 1086,
+        "baseline_px" : 1222,
         "picture" : "dark-2x-smoothing-on.png",
         "row" : "plex-13-deco-accent",
         "strikethrough" : {
-          "centre_px_below_baseline" : -6.9984999999999999,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
-              0.99399999999999999
+              1
             ],
             [
               -7,
               1
             ]
           ],
-          "thickness_px" : 1.994
+          "thickness_px" : 2
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 139,
@@ -620,17 +848,18 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 3,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.90980000000000005
+              1
             ],
             [
               3,
-              0.90980000000000005
+              1
             ]
           ],
-          "thickness_px" : 1.8196000000000001
+          "thickness_px" : 2
         },
         "underline_crossing" : {
           "glyph_pixels" : 42,
@@ -647,32 +876,34 @@
         "picture" : "dark-2x-smoothing-off.png",
         "row" : "plex-13-decorated",
         "strikethrough" : {
-          "centre_px_below_baseline" : -7.0000999999999998,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
-              0.99470000000000003
+              1
             ],
             [
               -7,
-              0.99450000000000005
+              1
             ]
           ],
-          "thickness_px" : 1.9892000000000001
+          "thickness_px" : 2
         },
         "underline" : {
-          "centre_px_below_baseline" : 3.0163000000000002,
+          "centre_px_below_baseline" : 3,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.84909999999999997
+              1
             ],
             [
               3,
-              0.90629999999999999
+              1
             ]
           ],
-          "thickness_px" : 1.7554000000000001
+          "thickness_px" : 2
         },
         "underline_skip_ink_gap_columns" : 36,
         "underline_span_px" : [
@@ -686,6 +917,7 @@
         "row" : "tuffy-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
@@ -700,13 +932,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 2.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.88819999999999999
+              1
             ]
           ],
-          "thickness_px" : 0.88819999999999999
+          "thickness_px" : 1
         },
         "underline_skip_ink_gap_columns" : 21,
         "underline_span_px" : [
@@ -715,22 +948,99 @@
         ]
       },
       {
-        "baseline_px" : 1026,
+        "baseline_px" : 1032,
+        "picture" : "dark-2x-smoothing-off.png",
+        "row" : "plex-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -8,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -9,
+              1
+            ],
+            [
+              -8,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 4,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              3,
+              1
+            ],
+            [
+              4,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline_skip_ink_gap_columns" : 43,
+        "underline_span_px" : [
+          24,
+          391
+        ]
+      },
+      {
+        "baseline_px" : 1100,
+        "picture" : "dark-2x-smoothing-off.png",
+        "row" : "tuffy-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -8,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -9,
+              1
+            ],
+            [
+              -8,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 2.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              2,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 33,
+        "underline_span_px" : [
+          24,
+          375
+        ]
+      },
+      {
+        "baseline_px" : 1162,
         "picture" : "dark-2x-smoothing-off.png",
         "row" : "plex-13-translucent",
         "strikethrough" : {
-          "centre_px_below_baseline" : -7.0000999999999998,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               -8,
-              0.49509999999999998
+              0.49769999999999998
             ],
             [
               -7,
-              0.495
+              0.49769999999999998
             ]
           ],
-          "thickness_px" : 0.99009999999999998
+          "thickness_px" : 1.9907999999999999
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 93,
@@ -738,18 +1048,19 @@
           "ink_without_stroke" : 0.49380000000000002
         },
         "underline" : {
-          "centre_px_below_baseline" : 3.0163000000000002,
+          "centre_px_below_baseline" : 3,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               2,
-              0.42270000000000002
+              0.49769999999999998
             ],
             [
               3,
-              0.45119999999999999
+              0.49769999999999998
             ]
           ],
-          "thickness_px" : 0.87390000000000001
+          "thickness_px" : 1.9907999999999999
         },
         "underline_crossing" : {
           "glyph_pixels" : 23,
@@ -763,40 +1074,42 @@
         ]
       },
       {
-        "baseline_px" : 1086,
+        "baseline_px" : 1222,
         "picture" : "dark-2x-smoothing-off.png",
         "row" : "plex-13-deco-accent",
         "strikethrough" : {
-          "centre_px_below_baseline" : -7.0000999999999998,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
-              0.99470000000000003
+              1
             ],
             [
               -7,
-              0.99450000000000005
+              1
             ]
           ],
-          "thickness_px" : 1.9892000000000001
+          "thickness_px" : 2
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 85,
           "share_in_stroke_colour" : 1
         },
         "underline" : {
-          "centre_px_below_baseline" : 3.0163000000000002,
+          "centre_px_below_baseline" : 3,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.84889999999999999
+              1
             ],
             [
               3,
-              0.90620000000000001
+              1
             ]
           ],
-          "thickness_px" : 1.7551000000000001
+          "thickness_px" : 2
         },
         "underline_crossing" : {
           "glyph_pixels" : 16,
@@ -814,23 +1127,25 @@
         "row" : "plex-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
-              0.98619999999999997
+              1
             ]
           ],
-          "thickness_px" : 0.98619999999999997
+          "thickness_px" : 1
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.94220000000000004
+              1
             ]
           ],
-          "thickness_px" : 0.94220000000000004
+          "thickness_px" : 1
         },
         "underline_skip_ink_gap_columns" : 3,
         "underline_span_px" : [
@@ -844,6 +1159,7 @@
         "row" : "tuffy-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
@@ -854,13 +1170,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.31580000000000003
+              0.31830000000000003
             ]
           ],
-          "thickness_px" : 0.31580000000000003
+          "thickness_px" : 0.31830000000000003
         },
         "underline_skip_ink_gap_columns" : 0,
         "underline_span_px" : [
@@ -869,18 +1186,83 @@
         ]
       },
       {
-        "baseline_px" : 513,
+        "baseline_px" : 516,
+        "picture" : "light-1x-smoothing-on.png",
+        "row" : "plex-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -4.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -5,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              1,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 3,
+        "underline_span_px" : [
+          12,
+          195
+        ]
+      },
+      {
+        "baseline_px" : 550,
+        "picture" : "light-1x-smoothing-on.png",
+        "row" : "tuffy-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -4.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -5,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              1,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 4,
+        "underline_span_px" : [
+          12,
+          187
+        ]
+      },
+      {
+        "baseline_px" : 581,
         "picture" : "light-1x-smoothing-on.png",
         "row" : "plex-13-translucent",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               -4,
-              0.49330000000000002
+              0.50019999999999998
             ]
           ],
-          "thickness_px" : 0.49330000000000002
+          "thickness_px" : 1.0004
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 15,
@@ -889,13 +1271,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               1,
-              0.47110000000000002
+              0.50019999999999998
             ]
           ],
-          "thickness_px" : 0.47110000000000002
+          "thickness_px" : 1.0004
         },
         "underline_crossing" : {
           "glyph_pixels" : 4,
@@ -909,18 +1292,19 @@
         ]
       },
       {
-        "baseline_px" : 543,
+        "baseline_px" : 611,
         "picture" : "light-1x-smoothing-on.png",
         "row" : "plex-13-deco-accent",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
-              0.98619999999999997
+              1
             ]
           ],
-          "thickness_px" : 0.98619999999999997
+          "thickness_px" : 1
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 11,
@@ -928,13 +1312,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.94230000000000003
+              1
             ]
           ],
-          "thickness_px" : 0.94230000000000003
+          "thickness_px" : 1
         },
         "underline_crossing" : {
           "glyph_pixels" : 1,
@@ -952,23 +1337,25 @@
         "row" : "plex-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
-              0.9869
+              1
             ]
           ],
-          "thickness_px" : 0.9869
+          "thickness_px" : 1
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.92879999999999996
+              1
             ]
           ],
-          "thickness_px" : 0.92879999999999996
+          "thickness_px" : 1
         },
         "underline_skip_ink_gap_columns" : 3,
         "underline_span_px" : [
@@ -982,6 +1369,7 @@
         "row" : "tuffy-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
@@ -992,13 +1380,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.31580000000000003
+              0.31830000000000003
             ]
           ],
-          "thickness_px" : 0.31580000000000003
+          "thickness_px" : 0.31830000000000003
         },
         "underline_skip_ink_gap_columns" : 0,
         "underline_span_px" : [
@@ -1007,18 +1396,83 @@
         ]
       },
       {
-        "baseline_px" : 513,
+        "baseline_px" : 516,
+        "picture" : "light-1x-smoothing-off.png",
+        "row" : "plex-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -4.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -5,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              1,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 6,
+        "underline_span_px" : [
+          12,
+          195
+        ]
+      },
+      {
+        "baseline_px" : 550,
+        "picture" : "light-1x-smoothing-off.png",
+        "row" : "tuffy-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -4.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -5,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              1,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 15,
+        "underline_span_px" : [
+          12,
+          187
+        ]
+      },
+      {
+        "baseline_px" : 581,
         "picture" : "light-1x-smoothing-off.png",
         "row" : "plex-13-translucent",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               -4,
-              0.49370000000000003
+              0.50019999999999998
             ]
           ],
-          "thickness_px" : 0.49370000000000003
+          "thickness_px" : 1.0004
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 7,
@@ -1027,13 +1481,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               1,
-              0.46439999999999998
+              0.50019999999999998
             ]
           ],
-          "thickness_px" : 0.46439999999999998
+          "thickness_px" : 1.0004
         },
         "underline_crossing" : {
           "glyph_pixels" : 1,
@@ -1047,18 +1502,19 @@
         ]
       },
       {
-        "baseline_px" : 543,
+        "baseline_px" : 611,
         "picture" : "light-1x-smoothing-off.png",
         "row" : "plex-13-deco-accent",
         "strikethrough" : {
           "centre_px_below_baseline" : -3.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -4,
-              0.9869
+              1
             ]
           ],
-          "thickness_px" : 0.9869
+          "thickness_px" : 1
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 3,
@@ -1066,13 +1522,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 1.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               1,
-              0.92889999999999995
+              1
             ]
           ],
-          "thickness_px" : 0.92889999999999995
+          "thickness_px" : 1
         },
         "underline_crossing" : {
           "glyph_pixels" : 0
@@ -1088,32 +1545,34 @@
         "picture" : "light-2x-smoothing-on.png",
         "row" : "plex-13-decorated",
         "strikethrough" : {
-          "centre_px_below_baseline" : -7.0000999999999998,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
-              0.99450000000000005
+              1
             ],
             [
               -7,
-              0.99429999999999996
+              1
             ]
           ],
-          "thickness_px" : 1.9887999999999999
+          "thickness_px" : 2
         },
         "underline" : {
-          "centre_px_below_baseline" : 3.0125999999999999,
+          "centre_px_below_baseline" : 3,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.86209999999999998
+              1
             ],
             [
               3,
-              0.90659999999999996
+              1
             ]
           ],
-          "thickness_px" : 1.7686999999999999
+          "thickness_px" : 2
         },
         "underline_skip_ink_gap_columns" : 36,
         "underline_span_px" : [
@@ -1127,6 +1586,7 @@
         "row" : "tuffy-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
@@ -1141,13 +1601,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 2.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.91590000000000005
+              1
             ]
           ],
-          "thickness_px" : 0.91590000000000005
+          "thickness_px" : 1
         },
         "underline_skip_ink_gap_columns" : 14,
         "underline_span_px" : [
@@ -1156,22 +1617,99 @@
         ]
       },
       {
-        "baseline_px" : 1026,
+        "baseline_px" : 1032,
+        "picture" : "light-2x-smoothing-on.png",
+        "row" : "plex-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -8,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -9,
+              1
+            ],
+            [
+              -8,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 4,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              3,
+              1
+            ],
+            [
+              4,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline_skip_ink_gap_columns" : 27,
+        "underline_span_px" : [
+          24,
+          391
+        ]
+      },
+      {
+        "baseline_px" : 1100,
+        "picture" : "light-2x-smoothing-on.png",
+        "row" : "tuffy-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -8,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -9,
+              1
+            ],
+            [
+              -8,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 2.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              2,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 27,
+        "underline_span_px" : [
+          24,
+          375
+        ]
+      },
+      {
+        "baseline_px" : 1162,
         "picture" : "light-2x-smoothing-on.png",
         "row" : "plex-13-translucent",
         "strikethrough" : {
-          "centre_px_below_baseline" : -7.0000999999999998,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               -8,
-              0.49740000000000001
+              0.50019999999999998
             ],
             [
               -7,
-              0.49730000000000002
+              0.50019999999999998
             ]
           ],
-          "thickness_px" : 0.99470000000000003
+          "thickness_px" : 2.0007999999999999
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 120,
@@ -1179,18 +1717,19 @@
           "ink_without_stroke" : 0.496
         },
         "underline" : {
-          "centre_px_below_baseline" : 3.0125999999999999,
+          "centre_px_below_baseline" : 3,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               2,
-              0.43109999999999998
+              0.50019999999999998
             ],
             [
               3,
-              0.45340000000000003
+              0.50019999999999998
             ]
           ],
-          "thickness_px" : 0.88449999999999995
+          "thickness_px" : 2.0007999999999999
         },
         "underline_crossing" : {
           "glyph_pixels" : 36,
@@ -1204,40 +1743,42 @@
         ]
       },
       {
-        "baseline_px" : 1086,
+        "baseline_px" : 1222,
         "picture" : "light-2x-smoothing-on.png",
         "row" : "plex-13-deco-accent",
         "strikethrough" : {
-          "centre_px_below_baseline" : -7.0000999999999998,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
-              0.99450000000000005
+              1
             ],
             [
               -7,
-              0.99429999999999996
+              1
             ]
           ],
-          "thickness_px" : 1.9887999999999999
+          "thickness_px" : 2
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 111,
           "share_in_stroke_colour" : 1
         },
         "underline" : {
-          "centre_px_below_baseline" : 3.0125999999999999,
+          "centre_px_below_baseline" : 3,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.86209999999999998
+              1
             ],
             [
               3,
-              0.90649999999999997
+              1
             ]
           ],
-          "thickness_px" : 1.7685999999999999
+          "thickness_px" : 2
         },
         "underline_crossing" : {
           "glyph_pixels" : 28,
@@ -1255,31 +1796,33 @@
         "row" : "plex-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
-              0.99470000000000003
+              1
             ],
             [
               -7,
-              0.99460000000000004
+              1
             ]
           ],
-          "thickness_px" : 1.9893000000000001
+          "thickness_px" : 2
         },
         "underline" : {
-          "centre_px_below_baseline" : 3.0163000000000002,
+          "centre_px_below_baseline" : 3,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.84930000000000005
+              1
             ],
             [
               3,
-              0.90659999999999996
+              1
             ]
           ],
-          "thickness_px" : 1.7559
+          "thickness_px" : 2
         },
         "underline_skip_ink_gap_columns" : 36,
         "underline_span_px" : [
@@ -1293,6 +1836,7 @@
         "row" : "tuffy-13-decorated",
         "strikethrough" : {
           "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
@@ -1307,13 +1851,14 @@
         },
         "underline" : {
           "centre_px_below_baseline" : 2.5,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.89190000000000003
+              1
             ]
           ],
-          "thickness_px" : 0.89190000000000003
+          "thickness_px" : 1
         },
         "underline_skip_ink_gap_columns" : 20,
         "underline_span_px" : [
@@ -1322,22 +1867,99 @@
         ]
       },
       {
-        "baseline_px" : 1026,
+        "baseline_px" : 1032,
+        "picture" : "light-2x-smoothing-off.png",
+        "row" : "plex-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -8,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -9,
+              1
+            ],
+            [
+              -8,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 4,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              3,
+              1
+            ],
+            [
+              4,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline_skip_ink_gap_columns" : 42,
+        "underline_span_px" : [
+          24,
+          391
+        ]
+      },
+      {
+        "baseline_px" : 1100,
+        "picture" : "light-2x-smoothing-off.png",
+        "row" : "tuffy-16-decorated",
+        "strikethrough" : {
+          "centre_px_below_baseline" : -8,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              -9,
+              1
+            ],
+            [
+              -8,
+              1
+            ]
+          ],
+          "thickness_px" : 2
+        },
+        "underline" : {
+          "centre_px_below_baseline" : 2.5,
+          "paint_alpha" : 1,
+          "rows" : [
+            [
+              2,
+              1
+            ]
+          ],
+          "thickness_px" : 1
+        },
+        "underline_skip_ink_gap_columns" : 33,
+        "underline_span_px" : [
+          24,
+          375
+        ]
+      },
+      {
+        "baseline_px" : 1162,
         "picture" : "light-2x-smoothing-off.png",
         "row" : "plex-13-translucent",
         "strikethrough" : {
-          "centre_px_below_baseline" : -7.0000999999999998,
+          "centre_px_below_baseline" : -7,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               -8,
-              0.4975
+              0.50019999999999998
             ],
             [
               -7,
-              0.49740000000000001
+              0.50019999999999998
             ]
           ],
-          "thickness_px" : 0.99490000000000001
+          "thickness_px" : 2.0007999999999999
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 92,
@@ -1345,18 +1967,19 @@
           "ink_without_stroke" : 0.49609999999999999
         },
         "underline" : {
-          "centre_px_below_baseline" : 3.0163000000000002,
+          "centre_px_below_baseline" : 3,
+          "paint_alpha" : 0.5,
           "rows" : [
             [
               2,
-              0.42470000000000002
+              0.50019999999999998
             ],
             [
               3,
-              0.45340000000000003
+              0.50019999999999998
             ]
           ],
-          "thickness_px" : 0.87809999999999999
+          "thickness_px" : 2.0007999999999999
         },
         "underline_crossing" : {
           "glyph_pixels" : 21,
@@ -1370,40 +1993,42 @@
         ]
       },
       {
-        "baseline_px" : 1086,
+        "baseline_px" : 1222,
         "picture" : "light-2x-smoothing-off.png",
         "row" : "plex-13-deco-accent",
         "strikethrough" : {
           "centre_px_below_baseline" : -7,
+          "paint_alpha" : 1,
           "rows" : [
             [
               -8,
-              0.99470000000000003
+              1
             ],
             [
               -7,
-              0.99460000000000004
+              1
             ]
           ],
-          "thickness_px" : 1.9893000000000001
+          "thickness_px" : 2
         },
         "strikethrough_crossing" : {
           "glyph_pixels" : 85,
           "share_in_stroke_colour" : 1
         },
         "underline" : {
-          "centre_px_below_baseline" : 3.0163000000000002,
+          "centre_px_below_baseline" : 3,
+          "paint_alpha" : 1,
           "rows" : [
             [
               2,
-              0.84930000000000005
+              1
             ],
             [
               3,
-              0.90649999999999997
+              1
             ]
           ],
-          "thickness_px" : 1.7558
+          "thickness_px" : 2
         },
         "underline_crossing" : {
           "glyph_pixels" : 16,
@@ -1418,460 +2043,680 @@
     ],
     "emoji" : [
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 3,
+        "ink_box_px" : [
           0.058000000000000003,
           -13,
           16.058,
           3
         ],
-        "drop_below_baseline_px" : 3,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 210,
+        "mean_srgb_of_ink" : [
           179.09520000000001,
           144.97139999999999,
           56.933300000000003
         ],
+        "mean_srgb_over_bounds" : [
+          133.69200000000001,
+          109.9896,
+          47.657400000000003
+        ],
         "pen_px" : 18.942,
-        "pixels" : 210,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "😀"
       },
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 3,
+        "ink_box_px" : [
           0.45000000000000001,
           -13,
           16.449999999999999,
           3
         ],
-        "drop_below_baseline_px" : 3,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 170,
+        "mean_srgb_of_ink" : [
           138.28819999999999,
           101.8824,
           78.435299999999998
         ],
+        "mean_srgb_over_bounds" : [
+          82.604600000000005,
+          64.156899999999993,
+          53.797400000000003
+        ],
         "pen_px" : 46.549999999999997,
-        "pixels" : 170,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "👍🏽"
       },
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 0,
+        "ink_box_px" : [
           0.38200000000000001,
           -11,
           16.382000000000001,
           0
         ],
-        "drop_below_baseline_px" : 0,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 162,
+        "mean_srgb_of_ink" : [
           137.0247,
           98.018500000000003,
           114.679
         ],
+        "mean_srgb_over_bounds" : [
+          78.6601,
+          59.892200000000003,
+          71.535899999999998
+        ],
         "pen_px" : 66.617999999999995,
-        "pixels" : 162,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "🇺🇸"
       },
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 3,
+        "ink_box_px" : [
           0.314,
           -13,
           16.314,
           3
         ],
-        "drop_below_baseline_px" : 3,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 252,
+        "mean_srgb_of_ink" : [
           162.85319999999999,
           178.7937,
           192.2698
         ],
+        "mean_srgb_over_bounds" : [
+          143.6678,
+          158.0796,
+          170.5986
+        ],
         "pen_px" : 86.686000000000007,
-        "pixels" : 252,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "👨‍👩‍👧"
       },
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 3,
+        "ink_box_px" : [
           0.246,
           -13,
           16.245999999999999,
           3
         ],
-        "drop_below_baseline_px" : 3,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 189,
+        "mean_srgb_of_ink" : [
           191.81479999999999,
           58.381,
           50.952399999999997
         ],
+        "mean_srgb_over_bounds" : [
+          129.94120000000001,
+          44.0623,
+          41.280299999999997
+        ],
         "pen_px" : 106.754,
-        "pixels" : 189,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "❤️"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 6,
+        "ink_box_px" : [
           1.1160000000000001,
           -27,
           34.116,
           6
         ],
-        "drop_below_baseline_px" : 6,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 811,
+        "mean_srgb_of_ink" : [
           198.37729999999999,
           158.9408,
           59.895200000000003
         ],
+        "mean_srgb_over_bounds" : [
+          146.99199999999999,
+          119.5971,
+          49.6631
+        ],
         "pen_px" : 37.884,
-        "pixels" : 811,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 2,
         "text" : "😀"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 6,
+        "ink_box_px" : [
           1.8999999999999999,
           -27,
           32.899999999999999,
           6
         ],
-        "drop_below_baseline_px" : 6,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 625,
+        "mean_srgb_of_ink" : [
           156.23840000000001,
           114.06399999999999,
           85.892799999999994
         ],
+        "mean_srgb_over_bounds" : [
+          92.756699999999995,
+          71.045500000000004,
+          58.019599999999997
+        ],
         "pen_px" : 93.099999999999994,
-        "pixels" : 625,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 2,
         "text" : "👍🏽"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 1,
+        "ink_box_px" : [
           1.764,
           -22,
           32.764000000000003,
           1
         ],
-        "drop_below_baseline_px" : 1,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 634,
+        "mean_srgb_of_ink" : [
           149.72239999999999,
           104.7256,
           121.4054
         ],
+        "mean_srgb_over_bounds" : [
+          90.256699999999995,
+          66.570400000000006,
+          78.605199999999996
+        ],
         "pen_px" : 133.23599999999999,
-        "pixels" : 634,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 2,
         "text" : "🇺🇸"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 6,
+        "ink_box_px" : [
           0.628,
           -27,
           33.628,
           6
         ],
-        "drop_below_baseline_px" : 6,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 1061,
+        "mean_srgb_of_ink" : [
           172.1206,
           186.8124,
           199.15459999999999
         ],
+        "mean_srgb_over_bounds" : [
+          166.7842,
+          180.798,
+          192.67769999999999
+        ],
         "pen_px" : 173.37200000000001,
-        "pixels" : 1061,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 2,
         "text" : "👨‍👩‍👧"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 6,
+        "ink_box_px" : [
           0.49199999999999999,
           -26,
           33.491999999999997,
           6
         ],
-        "drop_below_baseline_px" : 6,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 724,
+        "mean_srgb_of_ink" : [
           213.76660000000001,
           61.653300000000002,
           52.566299999999998
         ],
+        "mean_srgb_over_bounds" : [
+          146.47569999999999,
+          46.686900000000001,
+          42.656599999999997
+        ],
         "pen_px" : 213.50800000000001,
-        "pixels" : 724,
         "polarity" : "dark",
         "row" : "plex-13-emoji",
         "scale" : 2,
         "text" : "❤️"
       },
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 3,
+        "ink_box_px" : [
           0.058000000000000003,
           -13,
           16.058,
           3
         ],
-        "drop_below_baseline_px" : 3,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 210,
+        "mean_srgb_of_ink" : [
           233.3905,
           198.40000000000001,
           109.0476
         ],
+        "mean_srgb_over_bounds" : [
+          239.29759999999999,
+          213.87200000000001,
+          148.94460000000001
+        ],
         "pen_px" : 18.942,
-        "pixels" : 210,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "😀"
       },
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 3,
+        "ink_box_px" : [
           0.45000000000000001,
           -13,
           16.449999999999999,
           3
         ],
-        "drop_below_baseline_px" : 3,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 170,
+        "mean_srgb_of_ink" : [
           204.89410000000001,
           167.35290000000001,
           142.2647
         ],
+        "mean_srgb_over_bounds" : [
+          227.1634,
+          206.30719999999999,
+          192.36930000000001
+        ],
         "pen_px" : 46.549999999999997,
-        "pixels" : 170,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "👍🏽"
       },
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 0,
+        "ink_box_px" : [
           0.38200000000000001,
           -11,
           16.382000000000001,
           0
         ],
-        "drop_below_baseline_px" : 0,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 166,
+        "mean_srgb_of_ink" : [
           195.5241,
           156.5181,
           171.43979999999999
         ],
+        "mean_srgb_over_bounds" : [
+          222.7353,
+          201.5752,
+          209.66990000000001
+        ],
         "pen_px" : 66.617999999999995,
-        "pixels" : 166,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "🇺🇸"
       },
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 3,
+        "ink_box_px" : [
           0.314,
           -13,
           16.314,
           3
         ],
-        "drop_below_baseline_px" : 3,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 218,
+        "mean_srgb_of_ink" : [
           158.3716,
           176.6514,
           191.99080000000001
         ],
+        "mean_srgb_over_bounds" : [
+          182.11070000000001,
+          195.8997,
+          207.47059999999999
+        ],
         "pen_px" : 86.686000000000007,
-        "pixels" : 218,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "👨‍👩‍👧"
       },
       {
-        "baseline_px" : 576,
-        "box_px" : [
+        "baseline_px" : 644,
+        "coretext_bounds_px" : [
+          0.37380000000000002,
+          -13,
+          16.623799999999999,
+          3.25
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 3,
+        "ink_box_px" : [
           0.246,
           -13,
           16.245999999999999,
           3
         ],
-        "drop_below_baseline_px" : 3,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 191,
+        "mean_srgb_of_ink" : [
           243.3141,
           110.44499999999999,
           101.8325
         ],
+        "mean_srgb_over_bounds" : [
+          247.27680000000001,
+          159.46369999999999,
+          153.77160000000001
+        ],
         "pen_px" : 106.754,
-        "pixels" : 191,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 1,
         "text" : "❤️"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 6,
+        "ink_box_px" : [
           1.1160000000000001,
           -27,
           34.116,
           6
         ],
-        "drop_below_baseline_px" : 6,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 811,
+        "mean_srgb_of_ink" : [
           231.6301,
           191.64359999999999,
           91.770700000000005
         ],
+        "mean_srgb_over_bounds" : [
+          238.11320000000001,
+          209.21209999999999,
+          137.01689999999999
+        ],
         "pen_px" : 37.884,
-        "pixels" : 811,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 2,
         "text" : "😀"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 6,
+        "ink_box_px" : [
           1.8999999999999999,
           -27,
           32.899999999999999,
           6
         ],
-        "drop_below_baseline_px" : 6,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 623,
+        "mean_srgb_of_ink" : [
           193.68700000000001,
           150.7705,
           121.5634
         ],
+        "mean_srgb_over_bounds" : [
+          220.96879999999999,
+          197.14879999999999,
+          180.9385
+        ],
         "pen_px" : 93.099999999999994,
-        "pixels" : 623,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 2,
         "text" : "👍🏽"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 1,
+        "ink_box_px" : [
           1.764,
           -22,
           32.764000000000003,
           1
         ],
-        "drop_below_baseline_px" : 1,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 626,
+        "mean_srgb_of_ink" : [
           187.10380000000001,
           140.87700000000001,
           156.81950000000001
         ],
+        "mean_srgb_over_bounds" : [
+          217.11850000000001,
+          191.3271,
+          200.22190000000001
+        ],
         "pen_px" : 133.23599999999999,
-        "pixels" : 626,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 2,
         "text" : "🇺🇸"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 6,
+        "ink_box_px" : [
           0.628,
           -27,
           33.628,
           6
         ],
-        "drop_below_baseline_px" : 6,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 765,
+        "mean_srgb_of_ink" : [
           149.3699,
           169.59999999999999,
           186.44579999999999
         ],
+        "mean_srgb_over_bounds" : [
+          184.28559999999999,
+          198.0129,
+          209.43799999999999
+        ],
         "pen_px" : 173.37200000000001,
-        "pixels" : 765,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 2,
         "text" : "👨‍👩‍👧"
       },
       {
-        "baseline_px" : 1152,
-        "box_px" : [
+        "baseline_px" : 1288,
+        "coretext_bounds_px" : [
+          0.74750000000000005,
+          -26,
+          33.247500000000002,
+          6.5
+        ],
+        "font" : "AppleColorEmoji",
+        "font_size_pt" : 13,
+        "ink_bottom_below_baseline_px" : 6,
+        "ink_box_px" : [
           0.49199999999999999,
           -26,
           33.491999999999997,
           6
         ],
-        "drop_below_baseline_px" : 6,
-        "font" : "AppleColorEmoji",
-        "font_size_pt" : 13,
-        "mean_srgb_of_non_background" : [
+        "ink_pixels" : 725,
+        "mean_srgb_of_ink" : [
           241.3476,
           88.979299999999995,
           79.223399999999998
         ],
+        "mean_srgb_over_bounds" : [
+          245.9109,
+          144.47200000000001,
+          137.977
+        ],
         "pen_px" : 213.50800000000001,
-        "pixels" : 725,
         "polarity" : "light",
         "row" : "plex-13-emoji",
         "scale" : 2,
@@ -2158,12 +3003,42 @@
       "text" : "Ag gy fjord quay 1,234.56"
     },
     {
-      "baseline_pt" : 513,
+      "baseline_pt" : 516,
       "box_pt" : [
         4,
         496,
         456,
-        522
+        526
+      ],
+      "face" : "plex",
+      "gated" : true,
+      "id" : "plex-16-decorated",
+      "kind" : "decorated",
+      "size_pt" : 16,
+      "text" : "Ag gy fjord quay 1,234.56"
+    },
+    {
+      "baseline_pt" : 550,
+      "box_pt" : [
+        4,
+        530,
+        456,
+        560
+      ],
+      "face" : "tuffy",
+      "gated" : true,
+      "id" : "tuffy-16-decorated",
+      "kind" : "decorated",
+      "size_pt" : 16,
+      "text" : "Ag gy fjord quay 1,234.56"
+    },
+    {
+      "baseline_pt" : 581,
+      "box_pt" : [
+        4,
+        564,
+        456,
+        590
       ],
       "face" : "plex",
       "gated" : true,
@@ -2173,12 +3048,12 @@
       "text" : "Ag gy fjord quay 1,234.56"
     },
     {
-      "baseline_pt" : 543,
+      "baseline_pt" : 611,
       "box_pt" : [
         4,
-        526,
+        594,
         456,
-        552
+        620
       ],
       "face" : "plex",
       "gated" : true,
@@ -2188,12 +3063,12 @@
       "text" : "Ag gy fjord quay 1,234.56"
     },
     {
-      "baseline_pt" : 576,
+      "baseline_pt" : 644,
       "box_pt" : [
         4,
-        556,
+        624,
         456,
-        586
+        654
       ],
       "face" : "plex",
       "gated" : true,
