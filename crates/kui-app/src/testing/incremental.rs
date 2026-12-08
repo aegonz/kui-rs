@@ -4177,7 +4177,17 @@ impl Verbs for Reference {
 
     fn palette(&mut self, first: u16, entries: &[PaletteEntry]) {
         let (start, end) = (usize::from(first), usize::from(first) + entries.len());
-        if self.palette.len() < end {
+        let grew = self.palette.len() < end;
+        let bits = |e: &PaletteEntry| e.rgba.map(f32::to_bits);
+        if !grew
+            && self.palette[start..end]
+                .iter()
+                .zip(entries)
+                .all(|(a, b)| bits(a) == bits(b))
+        {
+            return;
+        }
+        if grew {
             self.palette.resize(end, PaletteEntry::default());
         }
         self.palette[start..end].copy_from_slice(entries);
