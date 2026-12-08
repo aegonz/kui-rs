@@ -4,8 +4,7 @@ Until KUI publishes `1.0` crates on crates.io, all workspace crates in this
 repository are `publish = false` at `0.32.1`, and KUI carries two patched
 third-party crates under `vendor/`:
 
-- **`vendor/wgpu-core` (`30.0.2`)** — upstream `Device::maintain` poll-race fix
-  (`gfx-rs/wgpu` PR 9958), KUI's Metal frame-end capture (`F-249`,
+- **`vendor/wgpu-core` (`31.0.1`)** — KUI's Metal frame-end capture (`F-249`,
   `wgpu::wgc::kui`) and the present's skipped submit (`gfx-rs/wgpu` PR 11101,
   `F-448`). See [`vendor/wgpu-core/KUI-PATCH.md`](../../vendor/wgpu-core/KUI-PATCH.md).
 - **`vendor/cosmic-text` (`0.19.0`)** — configurable shape-plan cache size and
@@ -104,7 +103,8 @@ git-fetch-with-cli = true
 
 **Moving to a newer KUI revision.** Change all three `rev`s together, in one
 commit. A change under `vendor/wgpu-core` bumps `KUI_WGPU_CORE_PATCH`. For
-example, F-448's present fix took it from 2 to 3. If the `wgpu-core` patch
+example, F-448's present fix took it from 2 to 3, and the move to
+`wgpu-core` 31.0.1 took it to 4. If the `wgpu-core` patch
 entry stays at the older revision while `kui` moves, the compile-time guard
 below fails the build. Bumping the three together keeps them in step.
 
@@ -116,7 +116,7 @@ time instead of silently linking an unpatched or stale crate:
 
 - **Missing or stale `wgpu-core` patch:** `kui-render`
   (`crates/kui-render/src/device.rs`) checks
-  `const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 3);` unconditionally
+  `const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 4);` unconditionally
   on every platform and feature combination, even off macOS or when
   `kui-host/wgpu-frame-end` is disabled. `KUI_WGPU_CORE_PATCH` in
   `vendor/wgpu-core/src/lib.rs` is bumped on every change under
@@ -133,7 +133,7 @@ KUI's integration tests cover these invariants as follows:
   `wgpu-core` `Cargo.lock` entry (and `KUI-PATCH.md` marker revision), AND
   builds an outside workspace offline with sibling-path `[patch.crates-io]`
   entries (positive check) plus negative offline checks for missing
-  `KUI_WGPU_CORE_PATCH`, wrong `KUI_WGPU_CORE_PATCH` revision (`2 != 3`), and
+  `KUI_WGPU_CORE_PATCH`, wrong `KUI_WGPU_CORE_PATCH` revision (`3 != 4`), and
   unpatched `cosmic-text` (missing `set_shape_plan_limit`).
 - `crates/kui-text/tests/vendored_cosmic_text.rs`: enforces KUI's in-repo
   `cosmic-text` `Cargo.lock` entry and `vendor/cosmic-text/KUI-PATCH.md`
@@ -161,7 +161,7 @@ KUI's integration tests cover these invariants as follows:
 ## When the `[patch.crates-io]` Entries Go Away
 
 - **`wgpu-core`:** remove when KUI upgrades to a `wgpu` release shipping
-  `gfx-rs/wgpu` PR 9958, PR 11101 (or another fix for issue 9937) and
+  `gfx-rs/wgpu` PR 11101 (or another fix for issue 9937) and
   upstream raw Metal command-buffer accessors for frame-end timing
   (`vendor/wgpu-core/KUI-PATCH.md`).
 - **`cosmic-text`:** remove when KUI upgrades to a `cosmic-text` release
