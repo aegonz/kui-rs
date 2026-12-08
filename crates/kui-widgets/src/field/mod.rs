@@ -991,7 +991,7 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
         self
     }
 
-    /// Entry mode (for single-value fields such as a symbol box):
+    /// Entry mode (for single-value fields such as a search or code box):
     ///
     /// - Gaining focus snapshots the field's text and selects all so typing
     ///   replaces it (a first click that focuses the field keeps that
