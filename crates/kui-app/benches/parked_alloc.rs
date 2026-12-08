@@ -1,4 +1,4 @@
-//! The paced window's parked loop row for `cargo perfcheck` (F-711):
+//! The paced window's parked loop row for `cargo perfcheck`:
 //!
 //! - `app/parked_iteration_paced`: whole iterations of a paced window's
 //!   loop while it is parked on its one wake, on the built-in panel
@@ -12,7 +12,9 @@
 //!   `PresentAt(wake)`, F-446), solves that frame's start twice (the
 //!   park's and the link's) and parks on the same deadline. kui-host's
 //!   window loop doc claims those solves take no lock, no allocation and
-//!   no clock read; before this row nothing gated it.
+//!   no clock read. The row gates the allocations and the reads of the
+//!   loop's own clock; locks it does not count (it sees no link call: no
+//!   deadline is armed).
 //!
 //! The row prints one `[alloc-totals]` record over a fixed sample of
 //! iterations after a warm-up, so its counts are exact: perfcheck gates
@@ -24,10 +26,12 @@
 //! loop must park on that frame's start, so no other path is timed. The
 //! harness counts clock reads only with `metrics`, so the row needs it
 //! (perfcheck turns it on). Criterion then times one iteration with its
-//! driving; wall time is advisory (ADR-001).
+//! driving, and after each timed batch the setup checks the loop is still
+//! parked on the same deadline (a timed run that reached the wake would
+//! time another path); wall time is advisory (ADR-001).
 
 use std::hint::black_box;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use kui_app::testing::{Env, Harness, Step};
@@ -158,12 +162,13 @@ fn parked(harness: &mut Harness, iterations: u32) -> Snapshot {
 fn parked_alloc(c: &mut Criterion) {
     let mut group = c.benchmark_group("app");
     // Made on the first call: listing the row builds nothing.
-    let mut idle: Option<Harness> = None;
+    let mut idle: Option<(Harness, Option<Instant>)> = None;
     group.bench_function("parked_iteration_paced", move |b| {
-        let harness = match &mut idle {
-            Some(harness) => harness,
+        let (harness, armed) = match &mut idle {
+            Some(idle) => idle,
             empty => {
                 let mut harness = window();
+                let armed = harness.armed();
                 parked(&mut harness, WARMUP);
                 let counts = parked(&mut harness, SAMPLE).region(0);
                 let totals = AllocTotals {
@@ -180,10 +185,15 @@ fn parked_alloc(c: &mut Criterion) {
                         &totals
                     )
                 );
-                empty.insert(harness)
+                empty.insert((harness, armed))
             }
         };
         b.iter(|| black_box(harness.step()));
+        assert!(
+            !harness.link_running() && harness.armed() == *armed,
+            "the timed run stays parked on its deadline {armed:?}: armed {:?}",
+            harness.armed()
+        );
     });
     group.finish();
 }

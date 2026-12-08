@@ -20,10 +20,9 @@
 //! The setup also checks that the loop parks on it: its link stopped and
 //! its one deadline the start of the slot that shows the wake, not the
 //! slot before or after; and that it stays parked doing nothing: two more
-//! refreshes present no frame, build nothing and arm no new deadline
-//! (F-711). The row builds kui-core with `mutants` (this
-//! crate's dev-dependency turns it on for the oracle's tests); no mutant
-//! hook is on `next_wake`'s path.
+//! refreshes present no frame, build nothing and arm no new deadline. The
+//! row builds kui-core with `mutants` (this crate's dev-dependency turns
+//! it on for the oracle's tests); no mutant hook is on `next_wake`'s path.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -118,10 +117,10 @@ fn window() -> (Harness, Instant) {
         !harness.link_running() && armed.is_some_and(|at| at + period > wake && at < wake),
         "the loop parks until the wake at {wake:?}: armed {armed:?}"
     );
-    // Parked, it works on nothing (F-711): two more refreshes, each a
-    // stray tick of the stopped link into the parked loop, present no
-    // frame, build nothing and arm no deadline; the link stays stopped and
-    // the one deadline stays where it was.
+    // Parked, it works on nothing: two more refreshes, each a stray tick
+    // of the stopped link into the parked loop, present no frame, build
+    // nothing and arm no deadline; the link stays stopped and the one
+    // deadline stays where it was.
     let arms = harness.arms();
     let more = harness.steps(2);
     assert_eq!(
