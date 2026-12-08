@@ -115,6 +115,10 @@ objc2-core-graphics-03 = { workspace = true, features = [
 # compiles. The version kui-core's and kui-frame's models use.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
+# wgpu 31 depends on concurrent-queue, whose `cfg(loom)` code needs its
+# optional `loom` dependency: without this, a `--cfg loom` build of the
+# models above fails in concurrent-queue. The models touch no wgpu queue.
+concurrent-queue = { version = "2.5", default-features = false, features = ["loom"] }
 
 # The OS's quit requests and the menu bar need AppKit's main thread: each
 # test's own `main` runs on it.
