@@ -439,9 +439,6 @@ fn line_snapped_caps_under_a_one_axis_stretch() {
     );
 }
 
-/// A loss of the slabs' contents takes the dash table with them: the FULL
-/// delta that rebuilds the window writes it again, so dashed lines draw as
-/// they did before the loss.
 /// `LINE_SNAP_ON_SCALE` (a text decoration's lines): in a 2x window, a
 /// snapped line snaps under a row on the window's scale, translated by any
 /// fraction, and draws as an unsnapped line under a row off it (a 1.1x
@@ -530,6 +527,9 @@ fn a_hairline_hangs_from_its_snapped_baseline() {
     }
 }
 
+/// A loss of the slabs' contents takes the dash table with them: the FULL
+/// delta that rebuilds the window writes it again, so dashed lines draw as
+/// they did before the loss.
 #[test]
 fn a_content_loss_rewrites_the_dash_table() {
     let mut scene = scene(180, 60, 1.0);

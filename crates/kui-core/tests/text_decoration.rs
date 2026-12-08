@@ -65,13 +65,15 @@ fn seg_spec() -> MountSpec {
     })
 }
 
-/// One label; with `verb`, a `PaintCx::decoration` call after it.
+/// One label; with `verb`, a `PaintCx::decoration` call after it across
+/// `verb_at`'s x range from its baseline.
 struct Label {
     text: String,
     style: StyleId,
     at: [f32; 2],
     paint: Paint,
     verb: Option<DecorationLine>,
+    verb_at: ([f32; 2], f32),
 }
 
 impl Label {
@@ -82,7 +84,17 @@ impl Label {
             at: [0.0, 0.0],
             paint: Paint::slot(3),
             verb: None,
+            verb_at: ([2.0, 40.0], 12.0),
         }
+    }
+}
+
+/// A node `height` points tall that draws nothing.
+struct Spacer(f32);
+
+impl Body for Spacer {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(10.0, self.0)
     }
 }
 
@@ -101,7 +113,8 @@ impl Body for Label {
             self.paint,
         );
         if let Some(line) = self.verb {
-            cx.decoration([2.0, 40.0], 12.0, self.style, line, self.paint);
+            let (x, baseline) = self.verb_at;
+            cx.decoration(x, baseline, self.style, line, self.paint);
         }
     }
 }
@@ -120,7 +133,7 @@ fn window(styles: &[TextStyle], scale: f32) -> (Phases, Vec<StyleId>) {
     (phases, ids)
 }
 
-fn mount(phases: &mut Phases, label: Label) -> NodeId {
+fn mount(phases: &mut Phases, label: impl Body) -> NodeId {
     let root = phases.root();
     phases
         .lease()
@@ -435,8 +448,8 @@ fn a_numeric_figure_draws_its_decoration_solid() {
 }
 
 /// `PaintCx::decoration`: one line each, solid, dashed or dotted (the
-/// built-in dash ids), thick at twice the stroke, hung from the given
-/// baseline in the node's units.
+/// built-in dash ids), thick at `ceil(2T)` points from the regular top,
+/// hung from the given baseline in the node's units.
 #[test]
 fn the_decoration_verb_draws_one_line() {
     let (mut phases, ids) = window(&[plex(14.0)], 1.0);
@@ -485,5 +498,61 @@ fn the_decoration_verb_draws_one_line() {
         assert_eq!(record.flags() & flags::LINE_BASELINE, 0);
     }
     let width = |index: usize| records(&delta, nodes[index]).2[0].width;
-    assert_eq!(width(1), 2.0 * width(0), "thick is twice the stroke");
+    let raw = geometry.underline.raw;
+    assert_eq!(width(1), (2.0 * raw).ceil(), "thick is ceil(2T): T = {raw}");
+}
+
+/// `PaintCx::decoration` snaps as the text verbs do: with the node's offset
+/// on a half point (2x) and the text's `at` on a half device pixel, each
+/// rounded on its own, the verb's underline, given `at` plus the text's
+/// whole-pixel baseline, hangs from the glyphs' own baseline row and its
+/// ends sit whole device pixels from their pen.
+#[test]
+fn the_decoration_verb_snaps_as_the_text_verbs_do() {
+    for scale in [1.0_f32, 2.0] {
+        let (mut phases, ids) = window(&[plex(14.0)], scale);
+        let baseline_px = phases
+            .text_mut()
+            .unwrap()
+            .shape("x", ids[0], None, scale)
+            .unwrap()
+            .displayed_runs()[0]
+            .baseline();
+        mount(&mut phases, Spacer(10.5));
+        let half = 0.5 / scale;
+        let mut label = Label::new("x", ids[0]);
+        label.at = [half, half];
+        label.verb = Some(DecorationLine::new(DecorationKind::Underline));
+        label.verb_at = ([half + 2.0, half + 40.0], half + baseline_px as f32 / scale);
+        let node = mount(&mut phases, label);
+        let mut delta = FrameDelta::with_capacity(CAP);
+        phases.frame(true, &mut delta);
+        let rect = phases.abs_rect(node).unwrap();
+        if scale == 2.0 {
+            assert_eq!(rect[1].fract(), 0.5, "anchor: the offset on a half point");
+        }
+        // The run's origin, as the text verbs place it.
+        let origin = [
+            (rect[0] * scale).round() + (half * scale + 0.5).floor(),
+            (rect[1] * scale).round() + (half * scale + 0.5).floor(),
+        ];
+        let geometry = phases
+            .text_mut()
+            .unwrap()
+            .decoration_geometry(ids[0])
+            .unwrap();
+        let (_, glyphs, lines) = records(&delta, node);
+        assert_eq!(
+            glyphs[0].origin[1] * scale,
+            origin[1] + baseline_px as f32,
+            "anchor: the glyphs' baseline row at {scale}x"
+        );
+        let stroke = geometry.underline;
+        assert!(!stroke.hairline);
+        let centre = glyphs[0].origin[1] + stroke.offset + stroke.thickness / 2.0;
+        let line = lines[0];
+        assert_eq!([line.ab[1], line.ab[3]], [centre, centre], "{scale}x");
+        let x = |points: f32| (origin[0] + points * scale) / scale;
+        assert_eq!([line.ab[0], line.ab[2]], [x(2.0), x(40.0)], "{scale}x");
+    }
 }

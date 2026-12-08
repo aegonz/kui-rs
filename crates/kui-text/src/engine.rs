@@ -46,7 +46,7 @@ use crate::text_buffer::{
     EllipsisContext, EllipsisMetrics, EllipsisScratch, PLACEHOLDER_METRICS, text_style_to_attrs,
 };
 use crate::text_key::{EllipsisStyleKey, StyleKeyPrefix, WidthKey, bounds_width};
-use crate::{ShapedText, TextBuffer, TextKey};
+use crate::{GlyphRun, ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
 pub(crate) const SHAPE_CACHE_CAPACITY: NonZeroU16 =
@@ -73,6 +73,10 @@ pub struct Decorated<'a> {
     pub decoration: TextDecoration,
     /// The underline's ink cuts, for an underlined style.
     pub cuts: Option<UnderlineCuts<'a>>,
+    /// Each displayed run's extent ([`crate::GlyphRun::extent`]), in the
+    /// order of [`ShapedText::displayed_runs`]: walked once for both
+    /// lines.
+    pub extents: &'a [Option<[f32; 2]>],
 }
 
 /// A style registered with one engine ([`TextEngine::style`]): a dense
@@ -304,11 +308,17 @@ pub struct TextEngine {
     numeric_declared_gen: u64,
     /// Each glyph key's raster box, for the ink box of a shape.
     bounds: GlyphBounds,
-    /// Each style's underline and strikethrough, by style index, from the
-    /// first call that asked for them ([`Self::decoration_geometry`]).
+    /// Each style's underline and strikethrough, by style index: a
+    /// declared decorated style's from [`Self::prepared`], any other's from
+    /// the first call that asked for them ([`Self::decoration_geometry`]).
     geometry: Vec<Option<DecorationGeometry>>,
-    /// Geometries worked out: one per style, whatever its scales.
+    /// Geometries worked out on a call, not before: one per style,
+    /// whatever its scales.
     pub(crate) geometry_misses: u64,
+    /// The extents of the last decorated text's runs
+    /// ([`Decorated::extents`]), kept for the next: it grows only for a
+    /// text with more lines than any before it.
+    extents: Vec<Option<[f32; 2]>>,
     /// Underline cut lists made ([`Self::cut_passes`]).
     cut_passes: u64,
     owner: DebugOwner,
@@ -348,6 +358,7 @@ impl TextEngine {
             bounds: GlyphBounds::new(),
             geometry: Vec::new(),
             geometry_misses: 0,
+            extents: Vec::new(),
             cut_passes: 0,
             owner: DebugOwner::default(),
             not_sync: PhantomData,
@@ -715,17 +726,38 @@ impl TextEngine {
     /// from its primary face, the face prewarm finds for it, at its size.
     /// `None` for an id past the table (counted).
     ///
-    /// Worked out on the first call for a style and kept with it, so later
-    /// calls read a table. The first finds the face as a shape does, which
-    /// a style no prewarm declared pays as a font-match scan (counted, as a
-    /// shape's is) unless a shape in it came first.
+    /// A declared style that draws a decoration has it from
+    /// [`Self::prepared`]; any other style works it out on its first call
+    /// and keeps it, so later calls read a table. That first call finds
+    /// the face as a shape does, which a style no prewarm declared pays as
+    /// a font-match scan (counted, as a shape's is) unless a shape in it
+    /// came first.
     pub fn decoration_geometry(&mut self, id: StyleId) -> Option<DecorationGeometry> {
         self.owner.check();
-        let style = self.resolved(id)?.style;
         if let Some(Some(geometry)) = self.geometry.get(id.index()) {
             return Some(*geometry);
         }
+        let style = self.resolved(id)?.style;
         Some(self.geometry_miss(id, &style))
+    }
+
+    /// Work out the geometry of every declared style that draws a
+    /// decoration, the table sized to the declared styles
+    /// ([`Self::prepared`]): start-up work, so their first decorated paint
+    /// reads a table (design note 1.13b §3.2 item 2). Not counted as
+    /// misses.
+    pub(crate) fn prewarm_decorations(&mut self) {
+        let declared = self.declared as usize;
+        if self.geometry.len() < declared {
+            self.geometry.resize(declared, None);
+        }
+        for index in 0..declared {
+            let style = self.styles[index].style;
+            if style.decoration != TextDecoration::NONE && self.geometry[index].is_none() {
+                self.geometry[index] =
+                    Some(DecorationGeometry::from_metrics(&self.metrics_of(&style)));
+            }
+        }
     }
 
     /// The metrics the style registered as `id` takes its
@@ -814,13 +846,17 @@ impl TextEngine {
             self.cache.set_cuts(slot, made, list);
             self.cut_passes += 1;
         }
+        let shaped = self.cache.shaped(slot);
+        self.extents.clear();
+        (self.extents).extend(shaped.displayed_runs().iter().map(GlyphRun::extent));
         Some(Decorated {
-            shaped: self.cache.shaped(slot),
+            shaped,
             geometry,
             decoration,
             cuts: decoration
                 .underline
                 .then(|| UnderlineCuts::new(self.cache.cuts(slot, made).unwrap_or_default())),
+            extents: &self.extents,
         })
     }
 

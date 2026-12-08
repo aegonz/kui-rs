@@ -349,7 +349,9 @@ impl GlyphRasterizer {
     /// hinted size cuts where native does; the pad covers the under-a-pixel
     /// a hinted edge moves), slanted and offset as it rasters, its edges
     /// flattened and each clipped to the rows. `None` when no edge enters
-    /// them, and for a face with colour glyphs, which cut no underline.
+    /// them, and for every glyph of a face with any colour glyphs (colour
+    /// outlines or bitmaps), its outline glyphs too: a face's colour cuts
+    /// no underline, decided per face, not per glyph.
     ///
     /// `font` must be the face `key` names.
     pub(crate) fn band_extent(

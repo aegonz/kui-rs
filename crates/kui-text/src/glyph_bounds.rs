@@ -46,9 +46,10 @@ pub(crate) const GLYPH_BOUNDS_CAPACITY: usize = 7_168;
 
 /// The (glyph key, rows) extents an engine's [`GlyphBounds`] holds before
 /// it starts them again: the full load of 2,048 buckets of 37 bytes,
-/// about 76 KB, allocated with the engine. Only glyphs whose box reaches
-/// an underline's rows are held: a face's descenders, at each size,
-/// subpixel bin and underline in use.
+/// about 76 KB, allocated whole at the engine's first cut pass, so an
+/// engine that never underlines pays nothing. Only glyphs whose box
+/// reaches an underline's rows are held: a face's descenders, at each
+/// size, subpixel bin and underline in use.
 pub(crate) const BAND_EXTENTS_CAPACITY: usize = 1_792;
 
 /// A glyph key and the rows `[lo, hi]` up from its baseline, their bits:
@@ -98,7 +99,8 @@ impl GlyphBounds {
     }
 
     /// Empty maps of `capacity` keys and `band_capacity` extents at most,
-    /// each allocated whole now so that no miss pays for its growth.
+    /// so that no miss pays for their growth: the keys' allocated whole
+    /// now, the extents' at the first cut pass ([`Self::underline_cuts`]).
     pub(crate) fn with_capacities(capacity: usize, band_capacity: usize) -> Self {
         let (capacity, band_capacity) = (capacity.max(1), band_capacity.max(1));
         Self {
@@ -107,7 +109,7 @@ impl GlyphBounds {
             capacity,
             measured: 0,
             clears: 0,
-            bands: FxHashMap::with_capacity_and_hasher(band_capacity, FxBuildHasher),
+            bands: FxHashMap::with_hasher(FxBuildHasher),
             band_capacity,
             bands_measured: 0,
             band_clears: 0,
@@ -158,7 +160,8 @@ impl GlyphBounds {
     /// band but whose outline reaches it. A glyph's box is measured as
     /// [`Self::ink_of`] measures it, and its extent within the rows is
     /// held by its key and rows the same way, scaled from its outline on a
-    /// miss. Only the boxed cut list allocates, once, at its length.
+    /// miss. Only the boxed cut list allocates, once, at its length, past
+    /// the first pass, which allocates the extents' map whole.
     pub(crate) fn underline_cuts(
         &mut self,
         shaped: &ShapedText,
@@ -166,6 +169,9 @@ impl GlyphBounds {
         pad: f32,
         faces: &[(u16, RasterFont)],
     ) -> Box<[[f32; 2]]> {
+        if self.bands.capacity() == 0 {
+            self.bands.reserve(self.band_capacity);
+        }
         let mut list = std::mem::take(&mut self.cuts);
         list.clear();
         for run in shaped.displayed_runs() {
@@ -928,7 +934,8 @@ mod tests {
     /// A glyph's extent within an underline's rows is scaled from its
     /// outline once: cutting the shape again finds every extent held and
     /// makes the same cuts in one allocation (the boxed list, built in the
-    /// kept scratch list), and the extents' map keeps its buckets.
+    /// kept scratch list). The extents' map is empty until the first cut,
+    /// which allocates it whole, and it keeps its buckets.
     #[test]
     fn a_held_extent_is_not_scaled_again() {
         let library = three_faces();
@@ -944,8 +951,10 @@ mod tests {
                 .clone();
             let fonts = Fonts::of(&engine);
             let mut bounds = GlyphBounds::new();
-            let buckets = bounds.bands.capacity();
+            assert_eq!(bounds.bands.capacity(), 0, "no extents before a cut");
             let first = bounds.underline_cuts(&shaped, band, pad, &fonts.0);
+            let buckets = bounds.bands.capacity();
+            assert!(buckets >= BAND_EXTENTS_CAPACITY, "whole: {buckets}");
             let measured = bounds.bands_measured;
             assert!(measured >= 5, "anchor: {measured} extents scaled");
             assert!(!first.is_empty(), "anchor: the descenders cut");
