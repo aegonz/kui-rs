@@ -116,7 +116,7 @@ impl fmt::Debug for Sound {
 pub enum Source {
     /// UI feel feedback (clicks, ticks, transitions).
     Feel = 0,
-    /// Application alert (order fills, alarms, notifications).
+    /// Application alert (a finished task, alarms, notifications).
     App = 1,
 }
 

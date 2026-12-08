@@ -2659,8 +2659,8 @@ pub(crate) mod tests {
             .overflow(TextOverflow::Ellipsis);
         let multi_id = engine.style(&multi);
         let multi_texts = [
-            "U.S. International Trade in Goods and Services balance report",
-            "Federal Reserve Monetary Policy Committee quarterly summary report",
+            "City Environmental Study in Parks and Wetlands summary report",
+            "Central Library Seasonal Garden Committee quarterly summary report",
         ];
         let mut multi_shapes = Vec::new();
         for text in multi_texts {
@@ -2789,7 +2789,7 @@ pub(crate) mod tests {
 
         // Label-sized multi-line cut populates `ends` and `cut`, reused on next cut.
         let _ = engine.shape(
-            "U.S. International Trade in Goods and Services balance report",
+            "City Environmental Study in Parks and Wetlands summary report",
             multi,
             Some(90),
             1.0,
@@ -2797,7 +2797,7 @@ pub(crate) mod tests {
         let (_, e_m1, c_m1) = engine.ellipsis_scratch.capacities();
         assert!(e_m1 > 0 && c_m1 > 0, "multi-line cut populates ends & cut");
         let _ = engine.shape(
-            "Federal Reserve Policy Committee quarterly balance sheet note",
+            "Central Library Garden Committee quarterly meeting brief note",
             multi,
             Some(90),
             1.0,

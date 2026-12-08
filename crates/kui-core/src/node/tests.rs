@@ -283,20 +283,20 @@ fn keys_bubble_along_the_ancestors_to_key_handlers() {
         flags: NodeFlags::FOCUSABLE | NodeFlags::KEYS,
         ..spec()
     };
-    let qty = t.mount(Some(row), At::End, field).unwrap();
-    let price = t.mount(Some(row), At::End, field).unwrap();
+    let name = t.mount(Some(row), At::End, field).unwrap();
+    let note = t.mount(Some(row), At::End, field).unwrap();
     let route: Vec<_> = t
-        .ancestors(qty)
+        .ancestors(name)
         .filter(|&id| t.node(id).unwrap().flags().contains(NodeFlags::KEYS))
         .collect();
-    assert_eq!(route, [qty, form]);
+    assert_eq!(route, [name, form]);
     let focus_order: Vec<_> = t
         .preorder(form)
         .unwrap()
         .filter(|&id| t.node(id).unwrap().flags().contains(NodeFlags::FOCUSABLE))
         .collect();
-    assert_eq!(focus_order, [qty, price]);
-    assert_eq!(t.set_flags(price, NodeFlags::KEYS), Ok(field.flags));
+    assert_eq!(focus_order, [name, note]);
+    assert_eq!(t.set_flags(note, NodeFlags::KEYS), Ok(field.flags));
     let focusable = |t: &NodeTable| {
         t.preorder(form)
             .unwrap()

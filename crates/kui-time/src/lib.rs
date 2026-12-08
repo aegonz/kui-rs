@@ -48,7 +48,7 @@ pub(crate) const NS_PER_S: i64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Zone {
-    /// `America/New_York`, from the bundled tzdb: the US exchanges' hours.
+    /// `America/New_York`, from the bundled tzdb: a clock pinned to New York time.
     NewYork,
     /// The system's zone, as [`prewarm`] or the last [`refresh_local`]
     /// resolved it (or as [`OffsetCache::new`] resolves it, when neither

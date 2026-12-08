@@ -784,7 +784,7 @@ fn text_str_unbounded_draws_whole_past_a_narrow_box() {
     let mut phases = Phases::new(cfg, || {}, FixedWidthColumn { width: 40.0 });
     phases.set_viewport(400, 300, 1.0);
     let root = phases.root();
-    let text = "Orderbookdepth";
+    let text = "Diskqueuedepth";
     let mut mount = |leaf: TextLeaf| {
         phases
             .lease()
