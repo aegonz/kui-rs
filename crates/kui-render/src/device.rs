@@ -811,12 +811,13 @@ impl DeviceShared {
     }
 
     /// Put `raster`, the texels of the glyph `key` names (coverage or
-    /// RGBA, as its format says), in the glyph heap, from any thread: a test's and the bench's stand-in for the
-    /// raster worker, written as the worker writes (with no texel border
-    /// added). A key that is resident or unplaced already is not written
-    /// again (`Ok`, or the entry's error); a queued key (a window's first
-    /// use, or prewarm) is the one written; a second thread filling the
-    /// same key waits for the first. On a lost device nothing is written
+    /// RGBA, as its format says), in the glyph heap, from any thread: a
+    /// test's and the bench's stand-in for the raster worker, written as
+    /// the worker writes (with no texel border added). A key that is
+    /// resident or unplaced already is not written again (`Ok`, or the
+    /// entry's error); a queued key (a window's first use, or prewarm) is
+    /// the one written; a second thread filling the same key waits for the
+    /// first. On a lost device nothing is written
     /// ([`atlas::GlyphUnplaced::Lost`]). When this returns `Ok` the raster
     /// is resident: a slot assigned to `key` from then on shows it, and a
     /// slot that waited for it lands at its window's next apply (the

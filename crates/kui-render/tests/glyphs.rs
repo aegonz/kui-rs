@@ -733,6 +733,11 @@ fn an_rgba_slot_is_shown_as_rgba_and_draws_nothing_yet() {
             (2, 1, 144, 192),
             "6 × 6 texels: 36 coverage bytes (a 48-byte block) and 144 RGBA bytes"
         );
+        assert_eq!(
+            (stats.heap_bytes, stats.rgba_budget),
+            (4 << 20, 1 << 20),
+            "the default budget: a quarter of the heap"
+        );
         let draw = |window: &mut WindowRenderer| {
             let target = RetainedTarget::new(&shared, scene.width, scene.height);
             window.apply(&scene.full());

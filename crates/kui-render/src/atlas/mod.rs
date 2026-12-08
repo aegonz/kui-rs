@@ -483,9 +483,9 @@ pub(crate) struct AtlasState {
     /// Dense bitset: bit `id` is set iff `entries[id].refs > 0`.
     pinned_bits: BitSet,
     /// Dense bitset: bit `id` is set iff entry `id` is in `resident_bits`
-    /// and its block is RGBA. Grown only as a bit is set (by a writer), so
-    /// a frame's new entries touch it not at all: a word past its end
-    /// reads 0.
+    /// and its block is RGBA. Its room is kept as the others' is, but its
+    /// length grows only as a bit is set (by a writer), so a frame's new
+    /// entries touch it not at all: a word past its end reads 0.
     color_bits: BitSet,
     /// The RGBA budget in bytes ([`AtlasStats::rgba_budget`]).
     rgba_budget: u64,
@@ -568,7 +568,7 @@ impl AtlasState {
             resident_bits: BitSet::with_bit_capacity(cap),
             referenced_bits: BitSet::with_bit_capacity(cap),
             pinned_bits: BitSet::with_bit_capacity(cap),
-            color_bits: BitSet::default(),
+            color_bits: BitSet::with_bit_capacity(cap),
             rgba_budget,
             gpu_visible_bits: BitSet::with_bit_capacity(cap),
             release_submission: Vec::with_capacity(cap),
@@ -1493,6 +1493,7 @@ impl AtlasState {
         self.referenced_bits.reserve_bits(bits);
         self.pinned_bits.reserve_bits(bits);
         self.gpu_visible_bits.reserve_bits(bits);
+        self.color_bits.reserve_bits(bits);
         self.first_use.reserve(ROOM);
         // Room for abandoned first uses bounded by `ABANDONED_PREWARM_CAP`.
         self.prewarm
@@ -2903,6 +2904,69 @@ mod tests {
         assert_eq!(at, 0);
         assert!(!resident(&state, plain));
         assert_eq!(state.stats.atlas_full, 0);
+    }
+
+    #[test]
+    fn the_default_rgba_budget_is_a_quarter_of_the_heap() {
+        assert_eq!(state(256).stats.rgba_budget, 64);
+        assert_eq!(default_rgba_budget(DEFAULT_HEAP_BYTES), 1 << 20);
+    }
+
+    #[test]
+    fn the_rgba_sweep_gives_a_second_chance_to_rgba_entries_only() {
+        // Coverage and RGBA shown once (referenced), then a cold RGBA
+        // entry and a cold coverage one; a budget of 0.
+        let mut state = budgeted(256, 0);
+        let [plain, warm, cold, last] = [1, 2, 3, 4].map(|n| key([304, n, 0, 0]));
+        let plain_id = place_raster(&mut state, plain, &raster([8, 8])).0;
+        let warm_id = place_raster(&mut state, warm, &rgba([4, 4])).0;
+        place_raster(&mut state, cold, &rgba([4, 4]));
+        place_raster(&mut state, last, &raster([8, 8]));
+        for id in [plain_id, warm_id] {
+            state.retain(id);
+            state.release(id);
+        }
+        // The cold RGBA entry goes; the warm one keeps its second chance.
+        place_raster(&mut state, key([304, 9, 0, 0]), &raster([8, 8]));
+        assert!(!resident(&state, cold) && resident(&state, warm));
+        // Next, the warm one spends it and goes. The RGBA sweep passed
+        // the coverage entry without taking its second chance.
+        place_raster(&mut state, key([304, 10, 0, 0]), &raster([8, 8]));
+        assert!(!resident(&state, warm));
+        assert!(resident(&state, plain) && resident(&state, last));
+        assert!(state.referenced_bits.get(plain_id), "its second chance");
+        assert_eq!(state.stats.color_bytes, 0);
+    }
+
+    #[test]
+    fn the_rgba_sweep_keeps_its_own_cursor_across_words() {
+        // Coverage ids 0 to 63 (bit set word 0), RGBA ids 64 and 65 (word
+        // 1), coverage ids 66 to 129 (words 1 and 2): 16 bytes each, the
+        // heap full, a budget of 0.
+        let mut state = budgeted(130 * 16, 0);
+        let keys: Vec<_> = (0..130).map(|n| key([305, n, 0, 0])).collect();
+        for (n, &k) in keys.iter().enumerate() {
+            let raster = if n == 64 || n == 65 {
+                rgba([2, 2])
+            } else {
+                raster([4, 4])
+            };
+            assert_eq!(place_raster(&mut state, k, &raster).0, n as u32);
+        }
+        // Two coverage rasters take the RGBA entries' room: the RGBA
+        // sweep's cursor moves past word 1, the plain sweep's stays.
+        let new = [200, 201].map(|n| key([305, n, 0, 0]));
+        place_raster(&mut state, new[0], &raster([4, 4]));
+        assert_eq!((state.color_clock_word, state.clock_word), (1, 0));
+        place_raster(&mut state, new[1], &raster([4, 4]));
+        assert_eq!((state.color_clock_word, state.clock_word), (2, 0));
+        assert!(!resident(&state, keys[64]) && !resident(&state, keys[65]));
+        // Within the budget, the plain sweep starts at its own cursor and
+        // takes the oldest cold entry, not one in word 2.
+        place_raster(&mut state, key([305, 202, 0, 0]), &raster([4, 4]));
+        assert!(!resident(&state, keys[0]));
+        assert!(resident(&state, keys[128]) && resident(&state, keys[129]));
+        assert!(new.iter().all(|&k| resident(&state, k)));
     }
 
     #[test]
