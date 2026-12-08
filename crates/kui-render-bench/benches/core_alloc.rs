@@ -23,7 +23,9 @@
 //!   host fonts, each wrapping note holding characters the fonts lack, so
 //!   each note's shape walks the fallback faces, under Advanced or Basic
 //!   shaping. What the walk allocates on each step of a live resize; it
-//!   depends on the machine's fonts.
+//!   depends on the machine's fonts. Exact in perfcheck on this machine's
+//!   fonts: an OS update that changes the curated faces changes its
+//!   counts; re-seed through the tool and name the update.
 //! - `core/paint_wake_frame`, `core/paint_wake_128` and
 //!   `core/paint_wake_scroll`, the timing check's rows of those names
 //!   (`kui_core::ab::PaintWakeLoad`): one node, or 128, whose Paint asks
