@@ -712,7 +712,7 @@ fn assert_toggle_keyboard_and_disable(
     // Unequal label rebind on Toggle updates reserve via set_reserve.
     phases.lease().update(st, |m, marks| {
         m.enabled_a.set(marks, true);
-        m.label_a.set(marks, Text::from("Automatic Smart Routing"));
+        m.label_a.set(marks, Text::from("Automatic Smart Backups"));
     });
     step_frame(phases, delta, false);
     assert_eq!(phases.paint_stats().over_reserve, 0);

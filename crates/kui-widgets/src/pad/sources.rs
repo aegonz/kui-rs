@@ -124,8 +124,8 @@ impl<S: CoreState, C: InstantCell> InstantSource for LensAt<S, C> {
     }
 }
 
-/// A timestamp cell paired with an app-configured duration (used for timed
-/// staging that ends and for refusal flashes).
+/// A timestamp cell paired with an app-configured duration (used for staging
+/// that times out and for refusal flashes).
 ///
 /// Active in `Paint` while `cx.sample_time() < at + duration`, requesting
 /// `cx.repaint_at(at + duration)` so the timed look clears in one Paint with `0`

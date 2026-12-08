@@ -10,7 +10,7 @@
 //!
 //! [`Fixed`] is the one exact decimal for every price in KUI: an `i64` and a
 //! count of decimals, formatted by [`Num::scaled`] with no `f64` on the way.
-//! [`Steps`] is a tick schedule over it (a price moves by 0.05 below 3.00 and
+//! [`Steps`] is a tick schedule over it (a value moves by 0.05 below 3.00 and
 //! by 0.10 from 3.00), snapped and stepped in integer arithmetic.
 
 use std::cmp::Ordering;

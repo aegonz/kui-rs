@@ -229,7 +229,7 @@ fn text_static_and_shared_equality_share_and_hash() {
 
     let a = Text::from("Event Feed");
     let b = Text::Static("Event Feed");
-    let c = Text::from("Blotter");
+    let c = Text::from("Journal");
     assert_eq!(a, b);
     assert_eq!(hash_of(&a), hash_of(&b));
     assert_ne!(a, c);

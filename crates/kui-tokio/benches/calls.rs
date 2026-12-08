@@ -16,7 +16,7 @@
 //!   its cancel. Key 0's start, the server's answer pushed, a cancel in a
 //!   frame before that answer is applied (the row kept for it), and the
 //!   frame that applies it stale (the stamp cleared, the row free again)
-//!   and reads it through `Ack::late`, as an order desk reads a late 201's
+//!   and reads it through `Ack::late`, as a job board reads a late 201's
 //!   id. Timed from the start to the end of that frame.
 //! - `calls/cancel_running` (F-617): a cancel that meets a running call.
 //!   Key 0's start, taken by the server and left running (its handler's
@@ -61,8 +61,8 @@ const WARMUP: u64 = 512;
 const SAMPLE: u64 = 4_096;
 
 kui_core::state! {
-    /// An order table of plain data.
-    struct Desk {
+    /// A job table of plain data.
+    struct Board {
         rows: Local<Rows<u32, u64, ()>>,
         calls: Untracked<Calls<u32, u64, u64, ()>>,
         scope: Untracked<Scope>,
@@ -103,7 +103,7 @@ impl Drop for Answer {
 /// The window, its table and the runtime that serves it.
 struct Row {
     harness: Harness,
-    st: StateId<Desk>,
+    st: StateId<Board>,
     /// Calls the server has taken; each answers in the poll that takes it,
     /// unless the row's calls never answer.
     answered: Arc<AtomicU64>,
@@ -139,14 +139,14 @@ impl Row {
             scope
                 .spawn(move |cancel| server.serve(cancel, Serve::default(), handler))
                 .expect("an open scope");
-            let st = lease.insert_state(|cx| Desk {
+            let st = lease.insert_state(|cx| Board {
                 rows: cx.local(rows),
                 calls: Untracked::new(calls),
                 scope: Untracked::new(scope),
                 late: Untracked::new(0),
             });
-            lease.own_inbox(acks, st, |s: &mut Desk, marks, ack| {
-                // A late answer is read in place, as a desk reads a late
+            lease.own_inbox(acks, st, |s: &mut Board, marks, ack| {
+                // A late answer is read in place, as a board reads a late
                 // 201's id (or learns its create's outcome is unknown).
                 if let Applied::Stale { .. } | Applied::Gone(None) = ack.apply(&mut s.rows, marks)
                     && let Some((_, answer)) = ack.late()
@@ -191,7 +191,7 @@ impl Row {
         let spent = self
             .harness
             .edit(|lease| {
-                lease.update(st, |s: &mut Desk, marks| {
+                lease.update(st, |s: &mut Board, marks| {
                     let start = Instant::now();
                     for key in 0..n {
                         let started = s.calls.get_mut().try_start(
@@ -238,7 +238,7 @@ impl Row {
             let started = self
                 .harness
                 .edit(|lease| {
-                    lease.update(st, |s: &mut Desk, marks| {
+                    lease.update(st, |s: &mut Board, marks| {
                         s.calls.get_mut().try_start(&mut s.rows, marks, 0, n)
                     })
                 })
@@ -266,7 +266,7 @@ impl Row {
             let started = self
                 .harness
                 .edit(|lease| {
-                    lease.update(st, |s: &mut Desk, marks| {
+                    lease.update(st, |s: &mut Board, marks| {
                         s.calls.get_mut().try_start(&mut s.rows, marks, 0, n)
                     })
                 })
@@ -278,7 +278,7 @@ impl Row {
             let cancelled = self
                 .harness
                 .edit(|lease| {
-                    lease.update(st, |s: &mut Desk, marks| {
+                    lease.update(st, |s: &mut Board, marks| {
                         s.calls.get_mut().cancel(&mut s.rows, marks, 0)
                     })
                 })
@@ -309,7 +309,7 @@ impl Row {
             let started = self
                 .harness
                 .edit(|lease| {
-                    lease.update(st, |s: &mut Desk, marks| {
+                    lease.update(st, |s: &mut Board, marks| {
                         s.calls.get_mut().try_start(&mut s.rows, marks, 0, n)
                     })
                 })
@@ -321,7 +321,7 @@ impl Row {
             let cancelled = self
                 .harness
                 .edit(|lease| {
-                    lease.update(st, |s: &mut Desk, marks| {
+                    lease.update(st, |s: &mut Board, marks| {
                         s.calls.get_mut().cancel(&mut s.rows, marks, 0)
                     })
                 })
@@ -332,7 +332,7 @@ impl Row {
             let forgot = self
                 .harness
                 .edit(|lease| {
-                    lease.update(st, |s: &mut Desk, marks| {
+                    lease.update(st, |s: &mut Board, marks| {
                         s.rows.edit_if(marks, |rows| {
                             let forgot = rows.forget(0);
                             (forgot, forgot)
@@ -357,12 +357,12 @@ impl Row {
         run(self, SAMPLE);
         let counts = Snapshot::now().since(start).region(0);
         let lease = self.harness.core_mut().lease();
-        let desk = lease.state(self.st).expect("the state");
-        let rows = desk.rows.get(&lease);
+        let board = lease.state(self.st).expect("the state");
+        let rows = board.rows.get(&lease);
         assert_eq!(rows.pending(), 0, "every call settled");
         assert!(rows.iter().all(|row| !row.is_kept()), "no row kept");
         let want = if late { WARMUP + SAMPLE } else { 0 };
-        assert_eq!(*desk.late.get(&lease), want, "late answers read");
+        assert_eq!(*board.late.get(&lease), want, "late answers read");
         AllocTotals {
             iters: SAMPLE,
             allocs: counts.allocs,

@@ -4,8 +4,8 @@
 //!
 //! - The exit: an entry, a cancel and a re-arm on three contracts in
 //!   flight, none waiting on another; per-key order over 30 rounds of three
-//!   keys with cancels; a stream event that arrives before its order's 201
-//!   is held, then adopted once the row learns the order's id.
+//!   keys with cancels; a stream event that arrives before its job's 201
+//!   is held, then adopted once the row learns the job's id.
 //! - A duplicate key is refused `Busy`, a full table `Full` (nothing
 //!   changed); a start takes the settled row started longest ago; `forget`
 //!   and `learn`'s refusals.
@@ -26,7 +26,7 @@
 //! - F-497: a start inside a frame holds its parked server's wake, unless
 //!   the calls are made with `direct_wake`.
 //! - F-603: a create cancelled after its call answered still names its
-//!   order (its late answer read, its id learnt, its stream event matched),
+//!   job (its late answer read, its id learnt, its stream event matched),
 //!   also when that answer waited in the server for a full inbox (two such
 //!   on one row, both kept) or the server's last ack folded into it; a
 //!   settled ack hands out no late answer; a row whose outcome is unknown
@@ -64,32 +64,32 @@ use kui_types::FramePath;
 
 const SOON: Duration = Duration::from_secs(2);
 
-/// A press's key (its idempotency key), or an order's id from the server.
+/// A press's key (its idempotency key), or a job's id from the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Key {
     Press(u32),
-    Order(u32),
+    Job(u32),
 }
 
-use Key::{Order, Press};
+use Key::{Job, Press};
 
 type Found = Remote<String, String>;
 
 kui_core::state! {
-    /// An order desk: the rows a view reads, the calls, the scope that
+    /// A job board: the rows a view reads, the calls, the scope that
     /// serves them, and the app's own join of stream events to rows.
-    struct Desk {
+    struct Board {
         rows: Local<Rows<Key, String, String>>,
         /// `None` once a test drops the calls.
         calls: Untracked<Option<Calls<Key, String, String, String>>>,
         tasks: Untracked<Scope>,
         /// Every apply's result, in order.
         applied: Untracked<Vec<Applied<Key>>>,
-        /// Stream events no row claims yet: (order id, event).
+        /// Stream events no row claims yet: (job id, event).
         held: Untracked<Vec<(u32, String)>>,
         /// Stream events joined to their row: (press key, event).
         updates: Untracked<Vec<(Key, String)>>,
-        /// The desk's own record of its starts: (request, key, body).
+        /// The board's own record of its starts: (request, key, body).
         sent: Untracked<Vec<(ReqId, Key, String)>>,
         /// Each row a settling ack left, in order.
         outcomes: Untracked<Vec<Found>>,
@@ -98,17 +98,17 @@ kui_core::state! {
     }
 }
 
-/// The order id an answer names (`job-<id>`).
-fn order_id(value: &str) -> Option<u32> {
+/// The job id an answer names (`job-<id>`).
+fn job_id(value: &str) -> Option<u32> {
     value.strip_prefix("job-")?.parse().ok()
 }
 
-/// The ack inbox's apply: settle, then learn the order id an answer names
+/// The ack inbox's apply: settle, then learn the job id an answer names
 /// (`job-<id>`), a settled row's or a late one's (a create cancelled after
-/// its call answered, found by the desk's record of its request), and adopt
+/// its call answered, found by the board's record of its request), and adopt
 /// the events held for it. It asks every ack for a late answer, so one
 /// handed out with a settle would show in `late`.
-fn on_ack(s: &mut Desk, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String, String>) {
+fn on_ack(s: &mut Board, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String, String>) {
     let applied = ack.apply(&mut s.rows, marks);
     s.applied.get_mut().push(applied);
     let late = ack.late().map(|(req, late)| (req, late.clone()));
@@ -125,12 +125,12 @@ fn on_ack(s: &mut Desk, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String
             let id = found
                 .as_ref()
                 .and_then(Remote::value)
-                .and_then(|v| order_id(v));
+                .and_then(|v| job_id(v));
             s.outcomes.get_mut().extend(found);
             id.map(|id| (key, id))
         }
         Applied::Stale { .. } | Applied::Gone(None) => late.and_then(|(req, late)| {
-            let id = late.as_ref().ok().and_then(|v| order_id(v))?;
+            let id = late.as_ref().ok().and_then(|v| job_id(v))?;
             let key = s.sent.get_mut().iter().find(|(r, ..)| *r == req)?.1;
             Some((key, id))
         }),
@@ -139,14 +139,14 @@ fn on_ack(s: &mut Desk, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String
         return;
     };
     let learnt = s.rows.edit_if(marks, |rows| {
-        let learnt = rows.learn(key, Order(id));
+        let learnt = rows.learn(key, Job(id));
         (learnt, learnt)
     });
     if learnt {
         let held = s.held.get_mut();
         let updates = s.updates.get_mut();
-        held.retain(|(order, event)| {
-            let adopt = *order == id;
+        held.retain(|(job, event)| {
+            let adopt = *job == id;
             if adopt {
                 updates.push((key, event.clone()));
             }
@@ -155,13 +155,13 @@ fn on_ack(s: &mut Desk, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String
     }
 }
 
-/// The stream inbox's apply: join an event to the row that has its order
+/// The stream inbox's apply: join an event to the row that has its job
 /// id, or hold it until one does.
-fn on_event(s: &mut Desk, marks: &mut kui_core::phase::Marks, event: &mut (u32, String)) {
+fn on_event(s: &mut Board, marks: &mut kui_core::phase::Marks, event: &mut (u32, String)) {
     let (id, text) = std::mem::take(event);
     let row = s
         .rows
-        .edit_if(marks, |rows| (rows.row(Order(id)).map(Row::key), false));
+        .edit_if(marks, |rows| (rows.row(Job(id)).map(Row::key), false));
     match row {
         Some(key) => s.updates.get_mut().push((key, text)),
         None => s.held.get_mut().push((id, text)),
@@ -177,10 +177,10 @@ fn workers(n: usize) -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
-/// A window with one `Desk`, and the producer end of its stream inbox.
+/// A window with one `Board`, and the producer end of its stream inbox.
 struct Rig {
     harness: Harness,
-    st: StateId<Desk>,
+    st: StateId<Board>,
     events: InboxTx<(u32, String)>,
 }
 
@@ -216,7 +216,7 @@ impl Rig {
         Self::build(rows, opts, direct, tasks, handler)
     }
 
-    /// A window whose desk's `tasks` serves the table.
+    /// A window whose board's `tasks` serves the table.
     fn build<F, Fut>(rows: usize, opts: Serve, direct: bool, tasks: Scope, handler: F) -> Self
     where
         F: FnMut(Key, String) -> Fut + Send + 'static,
@@ -231,7 +231,7 @@ impl Rig {
             tasks
                 .spawn(move |cancel| server.serve(cancel, opts, handler))
                 .expect("an open scope");
-            let st = lease.insert_state(|cx| Desk {
+            let st = lease.insert_state(|cx| Board {
                 rows: cx.local(table),
                 calls: Untracked::new(Some(calls)),
                 tasks: Untracked::new(tasks),
@@ -289,16 +289,16 @@ impl Rig {
             .expect("the state")
     }
 
-    /// Runs `f` on the desk in an edit.
-    fn update<R>(&mut self, f: impl FnOnce(&mut Desk) -> R) -> R {
+    /// Runs `f` on the board in an edit.
+    fn update<R>(&mut self, f: impl FnOnce(&mut Board) -> R) -> R {
         let st = self.st;
         self.harness
-            .edit(|lease| lease.update(st, |s: &mut Desk, _| f(s)))
+            .edit(|lease| lease.update(st, |s: &mut Board, _| f(s)))
             .expect("the state")
     }
 
-    /// Reads the desk outside the phases.
-    fn read<R>(&mut self, f: impl FnOnce(&Desk, &kui_core::phase::Lease<'_>) -> R) -> R {
+    /// Reads the board outside the phases.
+    fn read<R>(&mut self, f: impl FnOnce(&Board, &kui_core::phase::Lease<'_>) -> R) -> R {
         let lease = self.harness.core_mut().lease();
         f(lease.state(self.st).expect("the state"), &lease)
     }
@@ -322,11 +322,11 @@ impl Rig {
     fn edit_rows<R>(&mut self, f: impl FnOnce(&mut Rows<Key, String, String>) -> R) -> R {
         let st = self.st;
         self.harness
-            .edit(|lease| lease.update(st, |s: &mut Desk, marks| s.rows.edit(marks, f)))
+            .edit(|lease| lease.update(st, |s: &mut Board, marks| s.rows.edit(marks, f)))
             .expect("the state")
     }
 
-    /// Steps the window until the desk has applied a stale ack of `req`.
+    /// Steps the window until the board has applied a stale ack of `req`.
     fn stale(&mut self, req: u64) {
         let until = Instant::now() + SOON;
         let want = Applied::Stale {
@@ -358,7 +358,7 @@ impl Rig {
         self.read(|s, lease| s.rows.revision(lease))
     }
 
-    /// Waits until the desk's scope has no task left: the server has
+    /// Waits until the board's scope has no task left: the server has
     /// dropped, its acks pushed but not applied.
     fn ended(&mut self) {
         let until = Instant::now() + SOON;
@@ -368,7 +368,7 @@ impl Rig {
         }
     }
 
-    /// The late answers the desk took.
+    /// The late answers the board took.
     fn late(&mut self) -> Vec<(ReqId, Result<String, Failure<String>>)> {
         self.read(|s, lease| s.late.get(lease).clone())
     }
@@ -673,10 +673,10 @@ fn each_keys_calls_reach_the_server_in_order_and_its_row_shows_the_last() {
     }
 }
 
-/// The two-key join: an update on the stream for order `job-7` arrives before
+/// The two-key join: an update on the stream for `job-7` arrives before
 /// the press's 201 names that id. The app holds it; when the answer lands,
-/// the row learns `Order(7)` and the held update is adopted, and the next
-// update finds the row by its order id at once.
+/// the row learns `Job(7)` and the held update is adopted, and the next
+// update finds the row by its job id at once.
 #[test]
 fn an_event_before_the_201_is_held_then_adopted() {
     let runtime = workers(2);
@@ -700,7 +700,7 @@ fn an_event_before_the_201_is_held_then_adopted() {
     assert_eq!(
         rig.read(|s, lease| s.held.get(lease).clone()),
         [(7, "update 1 @ 2.15".to_owned())],
-        "no row claims order 7 before its 201"
+        "no row claims job 7 before its 201"
     );
     open.add_permits(1);
     assert_eq!(rig.settled(Press(1)), ready(1, "job-7"));
@@ -709,7 +709,7 @@ fn an_event_before_the_201_is_held_then_adopted() {
         (
             s.held.get(lease).clone(),
             s.updates.get(lease).clone(),
-            rows.row(Order(7)).map(Row::key),
+            rows.row(Job(7)).map(Row::key),
         )
     });
     assert!(held.is_empty(), "held: {held:?}");
@@ -718,7 +718,7 @@ fn an_event_before_the_201_is_held_then_adopted() {
         [(Press(1), "update 1 @ 2.15".to_owned())],
         "adopted"
     );
-    assert_eq!(key, Some(Press(1)), "the row is found by its order id");
+    assert_eq!(key, Some(Press(1)), "the row is found by its job id");
     rig.event(7, "update 2 @ 2.16");
     assert_eq!(
         rig.read(|s, lease| s.updates.get(lease).clone()),
@@ -789,7 +789,7 @@ fn a_duplicate_is_busy_a_full_table_full_and_the_oldest_settled_row_is_taken() {
     let forget = |rig: &mut Rig, key| {
         rig.harness
             .edit(|lease| {
-                lease.update(st, |s: &mut Desk, marks| {
+                lease.update(st, |s: &mut Board, marks| {
                     s.rows.edit_if(marks, |rows| {
                         let forgot = rows.forget(key);
                         (forgot, forgot)
@@ -839,7 +839,7 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
     let learn = |rig: &mut Rig, key, second| {
         rig.harness
             .edit(|lease| {
-                lease.update(st, |s: &mut Desk, marks| {
+                lease.update(st, |s: &mut Board, marks| {
                     s.rows.edit_if(marks, |rows| {
                         let learnt = rows.learn(key, second);
                         (learnt, learnt)
@@ -848,27 +848,27 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
             })
             .expect("the state")
     };
-    assert!(learn(&mut rig, Press(1), Order(7)));
-    assert!(learn(&mut rig, Press(1), Order(7)), "the same again");
-    assert!(!learn(&mut rig, Press(1), Order(8)), "a second second key");
+    assert!(learn(&mut rig, Press(1), Job(7)));
+    assert!(learn(&mut rig, Press(1), Job(7)), "the same again");
+    assert!(!learn(&mut rig, Press(1), Job(8)), "a second second key");
     assert!(
-        !learn(&mut rig, Press(2), Order(7)),
+        !learn(&mut rig, Press(2), Job(7)),
         "another row's second key"
     );
     assert!(!learn(&mut rig, Press(2), Press(1)), "another row's key");
-    assert!(!learn(&mut rig, Press(9), Order(9)), "no row");
+    assert!(!learn(&mut rig, Press(9), Job(9)), "no row");
     assert_eq!(
-        rig.start(Order(7), "dup"),
+        rig.start(Job(7), "dup"),
         Err(Refused::Busy),
         "found by its second key"
     );
     assert_eq!(
-        rig.cancel(Order(7)),
+        rig.cancel(Job(7)),
         Ok(Some(ReqId::new(1))),
         "cancelled by its second key"
     );
     assert_eq!(rig.found(Press(1)), Some(Remote::Idle));
-    assert_eq!(rig.cancel(Order(7)), Ok(None), "nothing pending");
+    assert_eq!(rig.cancel(Job(7)), Ok(None), "nothing pending");
     // The server takes the cancel and drops `a`'s call before the gate
     // opens: a call woken before its cancel is taken answers on its own
     // (the round polls the calls in flight first), and would take the
@@ -880,7 +880,7 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
     );
     // A start by the second key runs the handler with the row's first key.
     gates.open(Press(1), 1);
-    assert_eq!(rig.start(Order(7), "again"), Ok(ReqId::new(3)));
+    assert_eq!(rig.start(Job(7), "again"), Ok(ReqId::new(3)));
     assert_eq!(rig.settled(Press(1)), ready(3, "again!"));
     assert_eq!(
         started.lock().expect("the log").last(),
@@ -1164,16 +1164,16 @@ fn dropping_the_calls_lets_the_call_in_flight_answer() {
         false,
         gated(&gates, &started, &dropped),
     );
-    assert_eq!(rig.start(Press(1), "order"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(1), "job"), Ok(ReqId::new(1)));
     logged(&started, 1);
     let calls = rig.update(|s| s.calls.get_mut().take());
     assert!(calls.is_some());
     drop(calls);
     std::thread::sleep(Duration::from_millis(20));
     gates.open(Press(1), 1);
-    assert_eq!(rig.settled(Press(1)), ready(1, "order!"));
+    assert_eq!(rig.settled(Press(1)), ready(1, "job!"));
     rig.gone();
-    assert_eq!(rig.found(Press(1)), Some(ready(1, "order!")));
+    assert_eq!(rig.found(Press(1)), Some(ready(1, "job!")));
     assert!(gone.try_recv().is_err(), "the call ran to its answer");
 }
 
@@ -1210,7 +1210,7 @@ fn a_soft_cancel_lets_the_call_in_flight_answer_and_a_later_start_fails_closed()
             })
         },
     );
-    assert_eq!(rig.start(Press(1), "order"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(1), "job"), Ok(ReqId::new(1)));
     // After the call's first poll nothing wakes the server but the cancel.
     let until = Instant::now() + SOON;
     while polls.load(Ordering::SeqCst) == 0 {
@@ -1238,12 +1238,12 @@ fn a_soft_cancel_lets_the_call_in_flight_answer_and_a_later_start_fails_closed()
         "nothing changed"
     );
     open.add_permits(1);
-    assert_eq!(rig.settled(Press(1)), ready(1, "order!"));
+    assert_eq!(rig.settled(Press(1)), ready(1, "job!"));
     rig.gone();
-    assert_eq!(rig.found(Press(1)), Some(ready(1, "order!")));
+    assert_eq!(rig.found(Press(1)), Some(ready(1, "job!")));
     assert_eq!(
         *started.lock().expect("the log"),
-        ["order"],
+        ["job"],
         "the late start never ran"
     );
 }
@@ -1306,7 +1306,7 @@ fn a_soft_cancel_applies_a_queued_cancel_and_never_runs_a_queued_start() {
 }
 
 kui_core::state! {
-    /// A desk whose server never runs.
+    /// A board whose server never runs.
     struct Wedged {
         rows: Local<Rows<Key, String, String>>,
         calls: Untracked<Calls<Key, String, String, String>>,
@@ -1347,7 +1347,7 @@ fn a_wedged_runtime_never_stalls_the_ui() {
             tasks: Untracked::new(tasks),
         });
         lease.own_inbox(acks, st, |s: &mut Wedged, marks, ack| {
-            // This desk reads no late answer.
+            // This board reads no late answer.
             let _ = ack.apply(&mut s.rows, marks);
         });
         st
@@ -1503,13 +1503,13 @@ fn hold(runtime: &tokio::runtime::Runtime) -> mpsc::Sender<()> {
 }
 
 /// F-603: a create cancelled after its call answered still names its
-/// order. Its 201 (`job-9`) waits in the ack inbox when the desk cancels the
-/// press, and an update for order 9 comes on the stream meanwhile. The frame
-/// applies the ack as stale with its request; the desk takes the late
-/// answer, learns order 9 on the press's row by its record of that request,
+/// job. Its 201 (`job-9`) waits in the ack inbox when the board cancels the
+/// press, and an update for job 9 comes on the stream meanwhile. The frame
+/// applies the ack as stale with its request; the board takes the late
+/// answer, learns job 9 on the press's row by its record of that request,
 /// and adopts the held update; the next update finds the row at once.
 #[test]
-fn a_create_cancelled_after_its_call_answered_still_names_its_order() {
+fn a_create_cancelled_after_its_call_answered_still_names_its_job() {
     let runtime = workers(2);
     let started = Arc::new(Mutex::new(Vec::new()));
     let mut rig = Rig::new(&runtime, 2, Serve::default(), false, echo(&started));
@@ -1532,7 +1532,7 @@ fn a_create_cancelled_after_its_call_answered_still_names_its_order() {
             s.late.get(lease).clone(),
             s.held.get(lease).clone(),
             s.updates.get(lease).clone(),
-            s.rows.get(lease).row(Order(9)).map(Row::key),
+            s.rows.get(lease).row(Job(9)).map(Row::key),
         )
     });
     assert_eq!(applied, [Applied::Stale { req: ReqId::new(1) }]);
@@ -1543,7 +1543,7 @@ fn a_create_cancelled_after_its_call_answered_still_names_its_order() {
         [(Press(1), "update 1 @ 2.15".to_owned())],
         "matched"
     );
-    assert_eq!(key, Some(Press(1)), "the row is found by its order id");
+    assert_eq!(key, Some(Press(1)), "the row is found by its job id");
     assert_eq!(
         rig.found(Press(1)),
         Some(Remote::Idle),
@@ -1561,7 +1561,7 @@ fn a_create_cancelled_after_its_call_answered_still_names_its_order() {
 
 /// F-603: the answers still in the server's hand. One row, an inbox of
 /// three acks: A1 to A3's answers fill it and A4's is refused (the sender
-/// keeps it); A5 then answers into its slot, and the desk cancels A5 while
+/// keeps it); A5 then answers into its slot, and the board cancels A5 while
 /// that answer waits, then A6 the same, with A5's still unpushed. The
 /// server keeps both, in order, so A7 runs at once; the frames apply A1 to
 /// A6 as stale, each read late, and A7 settles the row.
@@ -1593,11 +1593,11 @@ fn an_answer_waiting_for_a_full_inbox_when_its_cancel_is_taken_is_read_late() {
     assert_eq!(late, want, "every cancelled create's answer read late");
 }
 
-/// F-603: a late answer the server's last ack folded into. The desk cancels
+/// F-603: a late answer the server's last ack folded into. The board cancels
 /// a create whose 201 waits in the inbox, and the scope's hard cancel ends
 /// the server before a frame runs: its last ack folds into that 201. The
-/// frame applies it as `Gone(None)`; the desk reads the 201 late and
-/// learns order 9 on the press's row.
+/// frame applies it as `Gone(None)`; the board reads the 201 late and
+/// learns job 9 on the press's row.
 #[test]
 fn a_late_answer_the_last_ack_folded_into_is_read_late() {
     let runtime = workers(2);
@@ -1618,13 +1618,13 @@ fn a_late_answer_the_last_ack_folded_into_is_read_late() {
     assert_eq!(rig.late(), [(ReqId::new(1), Ok("job-9".to_owned()))]);
     assert_eq!(
         rig.table(),
-        [(Press(1), Some(Order(9)), ReqId::new(1), Remote::Idle)],
-        "order 9 learnt on the cancelled press's row"
+        [(Press(1), Some(Job(9)), ReqId::new(1), Remote::Idle)],
+        "job 9 learnt on the cancelled press's row"
     );
 }
 
 /// A settled ack never hands out a late answer: a re-arm that replaces a
-/// shown value settles with that value left in its ack, and the desk, which
+/// shown value settles with that value left in its ack, and the board, which
 /// asks every ack, reads none.
 #[test]
 fn a_settled_ack_hands_out_no_late_answer() {
@@ -1679,7 +1679,7 @@ fn a_full_table_after_the_server_has_gone_refuses_a_new_key_closed() {
 
 /// F-603: another key's start never takes a row whose outcome is
 /// unknown (`TimedOut` here) or that learnt the server's id: the table
-/// refuses `Full` and changes nothing. Once the desk forgets the timed-out
+/// refuses `Full` and changes nothing. Once the board forgets the timed-out
 /// row, the start takes it; a key's own row is still re-armed.
 #[test]
 fn a_row_whose_outcome_is_unknown_or_that_learnt_an_id_is_never_taken() {
@@ -1696,7 +1696,7 @@ fn a_row_whose_outcome_is_unknown_or_that_learnt_an_id_is_never_taken() {
     assert_eq!(rig.settled(Press(2)), ready(2, "job-5"));
     assert_eq!(rig.failed(Press(1)), Failure::TimedOut);
     let before = rig.table();
-    assert_eq!(before[1].1, Some(Order(5)), "2's row learnt order 5");
+    assert_eq!(before[1].1, Some(Job(5)), "2's row learnt job 5");
     assert_eq!(
         rig.read(|s, lease| s.rows.get(lease).evicts(Press(3))),
         None
@@ -1707,7 +1707,7 @@ fn a_row_whose_outcome_is_unknown_or_that_learnt_an_id_is_never_taken() {
     let forgot = rig
         .harness
         .edit(|lease| {
-            lease.update(st, |s: &mut Desk, marks| {
+            lease.update(st, |s: &mut Board, marks| {
                 s.rows.edit_if(marks, |rows| {
                     let forgot = rows.forget(Press(1));
                     (forgot, forgot)
@@ -1719,7 +1719,7 @@ fn a_row_whose_outcome_is_unknown_or_that_learnt_an_id_is_never_taken() {
     // `Full` stamped nothing: the next start is request 3.
     assert_eq!(rig.start(Press(3), "c"), Ok(ReqId::new(3)), "takes 1's row");
     assert_eq!(rig.settled(Press(3)), ready(3, "c"));
-    assert_eq!(rig.start(Order(5), "again"), Ok(ReqId::new(4)), "its own");
+    assert_eq!(rig.start(Job(5), "again"), Ok(ReqId::new(4)), "its own");
     assert_eq!(rig.settled(Press(2)), ready(4, "again"));
 }
 
@@ -1743,13 +1743,13 @@ fn echo_or_slow(
 }
 
 /// F-609: a create cancelled after it went out keeps its row until its
-/// answer comes. Its 201 (`job-9`) waits in the ack inbox when the desk
+/// answer comes. Its 201 (`job-9`) waits in the ack inbox when the board
 /// cancels the press; another key's start takes the free row, never the
 /// kept one, and a third key is refused `Full`, changing nothing. The
-/// frame applies the 201 stale: the desk learns order 9 on the press's
-/// row, still there, and the update for order 9 is matched. A call still
+/// frame applies the 201 stale: the board learns job 9 on the press's
+/// row, still there, and the update for job 9 is matched. A call still
 /// running at its cancel answers `Lost`, stale: that row stays kept until
-/// the desk forgets it, and then a start takes it.
+/// the board forgets it, and then a start takes it.
 #[test]
 fn a_cancelled_create_keeps_its_row_for_its_late_answer_and_a_lost_one_until_forgotten() {
     let runtime = workers(2);
@@ -1797,9 +1797,9 @@ fn a_cancelled_create_keeps_its_row_for_its_late_answer_and_a_lost_one_until_for
         "matched"
     );
     assert_eq!(
-        rig.read(|s, lease| s.rows.get(lease).row(Order(9)).map(Row::key)),
+        rig.read(|s, lease| s.rows.get(lease).row(Job(9)).map(Row::key)),
         Some(Press(1)),
-        "order 9 learnt on the press's row"
+        "job 9 learnt on the press's row"
     );
     // The slow call, cancelled while it runs: its one answer is `Lost`.
     logged(&started, 2);
@@ -1817,7 +1817,7 @@ fn a_cancelled_create_keeps_its_row_for_its_late_answer_and_a_lost_one_until_for
 }
 
 /// F-609: a cancelled call whose late answer is final (a value that names
-/// no order) frees its row once that answer is applied: until then another
+/// no job) frees its row once that answer is applied: until then another
 /// key's start is refused `Full`, changing nothing; after it, that start
 /// takes the row.
 #[test]
@@ -1863,7 +1863,7 @@ fn slow_or_app(
 /// A create that timed out may have gone out (F-609, the sticky unsure
 /// mark). Its key's retry, untaken when the scope's hard cancel ends the
 /// server, is answered `Closed`; the row reads `Closed` but stays unsure
-/// and kept, so another key's start is refused `Full`, until the desk
+/// and kept, so another key's start is refused `Full`, until the board
 /// forgets it.
 #[test]
 fn a_timed_out_row_retried_into_the_hard_cancel_stays_unsure() {
@@ -2061,8 +2061,8 @@ fn calls_made_release_cancelled_free_a_row_at_its_cancel() {
 }
 
 /// F-609: `Rows::keep` holds a row whose handler's own error means "sent,
-/// outcome unknown" until the desk forgets it: another key's start takes
-/// a row with an `App` error the desk did not keep, never the kept one,
+/// outcome unknown" until the board forgets it: another key's start takes
+/// a row with an `App` error the board did not keep, never the kept one,
 /// and once forgotten the kept row is free.
 #[test]
 fn rows_keep_holds_an_app_row_until_forgotten() {
@@ -2116,7 +2116,7 @@ fn rows_keep_holds_an_app_row_until_forgotten() {
 }
 
 kui_core::state! {
-    /// A plain-data desk for the race: its rows and calls only.
+    /// A plain-data board for the race: its rows and calls only.
     struct Racer {
         rows: Local<Rows<u32, u64, ()>>,
         calls: Untracked<Calls<u32, u64, u64, ()>>,
@@ -2129,7 +2129,7 @@ kui_core::state! {
 /// One snapshot of a row: its start's stamp and its state.
 type Snap = Option<(ReqId, Remote<u64, ()>)>;
 
-/// Each ack the race's desk applied, with the row it settled, if any, and
+/// Each ack the race's board applied, with the row it settled, if any, and
 /// its late answer ([`Ack::late`]).
 type RaceAcks = Vec<(Applied<u32>, Option<Remote<u64, ()>>, Option<Late>)>;
 
@@ -2508,7 +2508,7 @@ fn a_drained_closed_behind_a_full_inbox_cut_by_the_hard_cancel_ends_lost() {
 }
 
 /// F-603: a start refused `Backlog` never runs. The runtime's one
-/// worker is held while the desk fills the queue (a table of three rows,
+/// worker is held while the board fills the queue (a table of three rows,
 /// a queue of eight: two starts, then three start-and-cancel pairs) and one
 /// more start is refused `Backlog`, its row unchanged. Released, the server
 /// runs exactly the starts the queue took, and a later start (the positive

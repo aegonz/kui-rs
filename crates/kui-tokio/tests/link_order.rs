@@ -48,7 +48,7 @@ use kui_tokio::{Scope, Sender};
 /// A symbol: what a key means within one generation.
 type Sym = u8;
 
-/// Keys of the test's books.
+/// Keys of the test's table.
 const KEYS: usize = 8;
 
 /// One key's value, with what it was read as.
@@ -56,7 +56,7 @@ const KEYS: usize = 8;
 struct Sample {
     generation: Gen,
     sym: Sym,
-    price: u32,
+    level: u32,
 }
 
 /// A generation's key map.
@@ -91,12 +91,12 @@ fn keys_of(generation: Gen) -> Keys {
     }
 }
 
-fn sample(generation: u32, key: usize, price: u32) -> Sample {
+fn sample(generation: u32, key: usize, level: u32) -> Sample {
     let generation = Gen(generation);
     Sample {
         generation,
         sym: keys_of(generation).map[key],
-        price,
+        level,
     }
 }
 
@@ -368,7 +368,7 @@ fn failed_checks(rules: Rules) -> BTreeSet<&'static str> {
                 failed.insert("iv");
             }
             // (v) the seed never overwrites a newer map value.
-            if o >= 3 && map_before_seed && desk.rows[0].sample.is_some_and(|q| q.price == 500) {
+            if o >= 3 && map_before_seed && desk.rows[0].sample.is_some_and(|q| q.level == 500) {
                 failed.insert("v");
             }
         }
@@ -399,7 +399,7 @@ fn the_order_free_rule_holds_in_every_interleaving() {
 
 /// The chain's protocol: every state into the ordered inbox; each
 /// generation's first item installs that generation's key map there; an
-/// item `Data(k * 1000 + price)` is key k's sample, into the latest map.
+/// item `Data(k * 1000 + level)` is key k's sample, into the latest map.
 /// With `declare`, a generation opened for the same want as the one
 /// before declares its key map unchanged (G5's renewal); `lie` is the
 /// control that declares it and remaps anyway. An error `EXPIRED` is
@@ -498,7 +498,7 @@ impl Protocol<Wire> for Chain {
         let sample = Sample {
             generation: rx.generation,
             sym: self.keys.map[key],
-            price: (v % 1000) as u32,
+            level: (v % 1000) as u32,
         };
         self.put(Put::Keyed(key, sample));
         Delivery::Delivered
@@ -640,7 +640,7 @@ fn the_order_free_rule_holds_through_a_window() {
     for key in 0..KEYS {
         let shown = desk.shown(key);
         if matches!(key, 0 | 4 | 5) {
-            assert_eq!(shown.map(|q| q.price), Some(200 + key as u32), "key {key}");
+            assert_eq!(shown.map(|q| q.level), Some(200 + key as u32), "key {key}");
         } else {
             assert_eq!(shown, None, "key {key} is silent in generation 2");
         }

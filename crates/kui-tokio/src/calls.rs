@@ -490,7 +490,7 @@ impl<T, E> Ack<T, E> {
     /// inbox does). Own the inbox with `lease.own_inbox(acks, st, |s, marks,
     /// ack| { if let Applied::Stale { .. } | Applied::Gone(None) =
     /// ack.apply(&mut s.rows, marks) && let Some((req, answer)) = ack.late()
-    /// { /* learn the id it names */ } })`: a desk that ignores the result
+    /// { /* learn the id it names */ } })`: an app that ignores the result
     /// drops late answers, an order's 201 among them.
     #[must_use = "a stale apply may carry a late answer (`Ack::late`), such as the 201 of an order cancelled after it went out"]
     pub fn apply<K: Copy>(
@@ -527,7 +527,7 @@ impl<T, E> Ack<T, E> {
     /// drop on the UI thread (see [`Ack`]); [`Self::take_late`] takes it.
     ///
     /// Every request sent gets one final answer: its row's, or this. So
-    /// the desk drops its record of a cancelled request when that request's
+    /// the app drops its record of a cancelled request when that request's
     /// answer comes here, or at [`Applied::Gone`] for one whose answer the
     /// server's end lost (its row turns unsure). One row's answers come in
     /// request order, so a row settled by request N has had the answers of
@@ -771,7 +771,7 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
     /// answer sends a second request on the row: both may have had their
     /// effect. One row's answers come in request order, so the cancelled
     /// request's answer lands first (stale, read through [`Ack::late`]),
-    /// and the desk learns the id it names (a `Lost` or `Closed` names
+    /// and the app learns the id it names (a `Lost` or `Closed` names
     /// none). A `false` from [`Rows::learn`] on any later answer,
     /// the re-arm's `Settled` one included, names a second effect: keep the
     /// row ([`Rows::keep`]) and reconcile it.

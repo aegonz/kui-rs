@@ -42,7 +42,7 @@ const CAP: DeltaCapacity = DeltaCapacity {
     ids: 256,
 };
 
-const TEN_EXPIRIES: [&str; 10] = [
+const TEN_DATES: [&str; 10] = [
     "JAN 17", "JAN 24", "JAN 31", "FEB 07", "FEB 14", "FEB 21", "FEB 28", "MAR 07", "MAR 14",
     "MAR 21",
 ];
@@ -75,7 +75,7 @@ struct StripAllocScreen {
 
 impl Component for StripAllocScreen {
     fn view(&self, ui: &mut Ui<'_>) {
-        let segs: Vec<Seg> = TEN_EXPIRIES.iter().map(|&s| Seg::new(s)).collect();
+        let segs: Vec<Seg> = TEN_DATES.iter().map(|&s| Seg::new(s)).collect();
         ui.sized(SizedBox::new(
             Size::ZERO,
             Size::new(self.max_w, f32::INFINITY),

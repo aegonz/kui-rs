@@ -279,7 +279,7 @@ fn keymap_state_change_repaints_only_that_row() {
             cx.local(inline32("Save Draft")),
             cx.local(inline32("Send Now")),
             cx.local(inline32("Cancel All")),
-            cx.local(inline32("Flatten")),
+            cx.local(inline32("Refresh")),
             cx.local(inline32("Size 1")),
             cx.local(inline32("Toggle Keymap")),
         ],
@@ -1113,7 +1113,7 @@ impl Component for EdgeScreen {
         }
         let rows = [
             KeymapRow::of(
-                "B",
+                "S",
                 ModText::<32>::new("Save")
                     .shift("Save Shift")
                     .alt("Save Alt")

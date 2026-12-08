@@ -396,7 +396,7 @@ fn snapshot_scene(phases: &Phases) -> SceneSnapshot {
 // Shared Strip Fixture Model
 // ---------------------------------------------------------------------------
 
-const EXPIRIES: [&str; 8] = [
+const DATES: [&str; 8] = [
     "JAN 17", "JAN 24", "JAN 31", "FEB 07", "FEB 14", "FEB 21", "FEB 28", "MAR 07",
 ];
 
@@ -437,11 +437,8 @@ impl Component for StripScreen {
     fn view(&self, ui: &mut Ui<'_>) {
         let max_w = *ui.read(&ui.state(self.st).max_w);
         let start_idx = *ui.read(&ui.state(self.st).start_idx);
-        let end = (start_idx + self.total_slice).min(EXPIRIES.len());
-        let segs: Vec<Seg> = EXPIRIES[start_idx..end]
-            .iter()
-            .map(|&s| Seg::new(s))
-            .collect();
+        let end = (start_idx + self.total_slice).min(DATES.len());
+        let segs: Vec<Seg> = DATES[start_idx..end].iter().map(|&s| Seg::new(s)).collect();
         ui.column().gap(8.0).show(|ui| {
             if self.with_button {
                 ui.add(Button::labeled(
@@ -839,7 +836,7 @@ struct ScrollStripScreen {
 
 impl Component for ScrollStripScreen {
     fn view(&self, ui: &mut Ui<'_>) {
-        let segs: Vec<Seg> = EXPIRIES.iter().map(|&s| Seg::new(s)).collect();
+        let segs: Vec<Seg> = DATES.iter().map(|&s| Seg::new(s)).collect();
         ui.sized(SizedBox::new(
             Size::new(320.0, 160.0),
             Size::new(320.0, 160.0),

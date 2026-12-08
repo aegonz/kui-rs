@@ -1123,7 +1123,7 @@ mod tests {
     const PRIMARY: Modifiers = Modifiers::PRIMARY;
     const SETTINGS: CommandId = CommandId(1);
     const GRID: CommandId = CommandId(2);
-    const FLATTEN: CommandId = CommandId(3);
+    const REFRESH: CommandId = CommandId(3);
 
     /// A bar as an app declares it.
     const APP_BAR: &[Menu] = &[
@@ -1136,7 +1136,7 @@ mod tests {
                     .key('g', PRIMARY.with(Modifiers::SHIFT))
                     .checkable(),
                 Item::SEPARATOR,
-                Item::new("Flatten All", FLATTEN)
+                Item::new("Refresh All", REFRESH)
                     .function(6, PRIMARY)
                     .gated()
                     .checkable(),
@@ -1180,18 +1180,18 @@ mod tests {
     fn the_standard_bar_and_an_app_s_bar_pass() {
         assert_eq!(check_bar(STANDARD_BAR), Ok(CommandIndex::EMPTY));
         let index = check_bar(APP_BAR).expect("the app's bar keeps the rules");
-        assert_eq!(index.gated(), &[FLATTEN]);
-        assert_eq!(index.checkable(), &[GRID, FLATTEN]);
-        assert_eq!(index.gated_bit(FLATTEN), Some(0));
+        assert_eq!(index.gated(), &[REFRESH]);
+        assert_eq!(index.checkable(), &[GRID, REFRESH]);
+        assert_eq!(index.gated_bit(REFRESH), Some(0));
         assert_eq!(index.checkable_bit(GRID), Some(0));
-        assert_eq!(index.checkable_bit(FLATTEN), Some(1));
+        assert_eq!(index.checkable_bit(REFRESH), Some(1));
         assert_eq!(index.gated_bit(GRID), None, "not gated");
         assert_eq!(index.gated_bit(SETTINGS), None);
         assert_eq!(CommandIndex::default(), CommandIndex::EMPTY);
         // In a const: the bar checked, and its bits named, as it builds.
         const BAR: CheckedBar = assert_bar(APP_BAR);
-        const FLATTEN_BIT: Option<u32> = BAR.index().checkable_bit(FLATTEN);
-        assert_eq!(FLATTEN_BIT, Some(1));
+        const REFRESH_BIT: Option<u32> = BAR.index().checkable_bit(REFRESH);
+        assert_eq!(REFRESH_BIT, Some(1));
         assert_eq!(BAR.menus(), APP_BAR);
         assert_eq!(CheckedBar::new(APP_BAR), Ok(BAR));
         assert_eq!(*BAR.index(), index);
@@ -1469,7 +1469,7 @@ mod tests {
             Err(error) => Some(error),
         };
         assert_eq!(Ok(INDEX), check_bar(APP_BAR));
-        assert_eq!(INDEX.checkable(), &[GRID, FLATTEN]);
+        assert_eq!(INDEX.checkable(), &[GRID, REFRESH]);
         assert_eq!(BROKEN.map(|error| error.rule), Some(MenuRule::AppMenuFirst));
     }
 

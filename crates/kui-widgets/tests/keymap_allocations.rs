@@ -168,7 +168,7 @@ fn build_warm_rig() -> WarmRig {
             cx.local(ModText::<32>::new("Zoom @ 100.00").shift("Zoom @ 100.25")),
             cx.local(ModText::<32>::new("Scale @ 100.25").shift("Scale @ 100.00")),
             cx.local(ModText::<32>::new("Cancel All")),
-            cx.local(ModText::<32>::new("Flatten")),
+            cx.local(ModText::<32>::new("Refresh")),
         ],
         states: [
             cx.local(KeymapState::READY.with_tone(Tone::Positive)),
