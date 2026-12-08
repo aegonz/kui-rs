@@ -1,8 +1,8 @@
 //! How the view fires a chord the menu holds (F-563's no-flash arm).
 //!
 //! Through the menu's own key-equivalent search, which highlights the
-//! item's menu title in the bar, or straight at the item, which does not:
-//! a dev switch.
+//! item's menu title in the bar, or by the view's own find of the item,
+//! sent with the highlight or without it: a dev switch.
 //!
 //! F-563's window run (run-1, 2026-12-01) put a taken chord's 27-38 ms
 //! before its action, and only for a chord that follows another closely (a
@@ -13,37 +13,43 @@
 //! both ways, switched at run time, and the view's search line names the
 //! arm (`fire`).
 //!
-//! **The arms** ([`Fire`]):
+//! **The arms** ([`Fire`]) take the wait apart: the search and the
+//! highlight, the highlight alone, or neither.
 //! - `menu`: the main menu's `performKeyEquivalent:`, which finds the
 //!   item, validates it, highlights its menu's title and sends its action.
 //!   Release builds' only arm.
-//! - `item`: the view finds the item itself ([`find`]: the first item of
+//! - `item`: the view finds the item itself (`find`: the first item of
 //!   the main menu, depth first, whose key equivalent and modifiers
-//!   [`takes`] the key-down), validates it as AppKit does (its target
-//!   along the responder chain, then that target's `validateMenuItem:`),
-//!   and asks the item's menu to send its action
+//!   `takes` the key-down), validates it as AppKit does (its target along
+//!   the responder chain, then that target's `validateMenuItem:`), and
+//!   asks the item's menu to send its action
 //!   (`performActionForItemAtIndex:`). The menu sends it along the same
 //!   chain, with the item as sender, and posts its will-send and did-send
-//!   notices, with no highlight.
+//!   notices. No search, but the highlight: NSMenu.h says a direct call
+//!   "will also highlight the menu (if present in the main menu)".
 //! - `send`: as `item`, but the application sends the action
-//!   (`sendAction:to:from:`), with no notice. The control, should
-//!   `performActionForItemAtIndex:` highlight after all.
+//!   (`sendAction:to:from:`): no search, no highlight and no notice. The
+//!   no-flash arm.
 //!
-//! A chord the no-flash arms find no item for (a layout whose Command
-//! layer AppKit matches by another string) falls back to the menu's
-//! search, and the line says so (`fell_back`). An item found but validated
-//! off is declined, as AppKit declines it: the chord goes on, and AppKit's
-//! own search after the view declines it too.
+//! The view's arms fire a chord only when its key types one character
+//! with its modifiers and without them, up to a letter's case (so a
+//! layout whose Command layer types another character, and Option's and
+//! Control's characters, are left to AppKit), and an item takes it; any
+//! other chord falls back to the menu's search, and the line says so
+//! (`fell_back`). An item found but validated off is declined, as AppKit
+//! declines it: the chord goes on, and AppKit's own search after the view
+//! declines it too.
 //!
-//! **Why `performActionForItemAtIndex:` and not a detached menu.** A menu
-//! outside the bar would keep AppKit's key-equivalent machinery, the part
-//! under suspicion (the wait showed headless too, with no bar on screen),
-//! and would need a copy of every item, kept in step with the live bar
+//! **Why fire the live item, and not a detached menu.** A menu outside the
+//! bar would keep AppKit's key-equivalent machinery, the part under
+//! suspicion (the wait showed headless too, with no bar on screen), and
+//! would need a copy of every item, kept in step with the live bar
 //! (AppKit's Window and Services items, a user's App Shortcuts, the
 //! window's enabled and checked bits), with the copies as senders. Firing
-//! the live item takes away only the search and its highlight: the same
-//! item, sender, responder chain and validation run, and that is the route
-//! MT-24 would take (KUI matches the chord from its own table and fires).
+//! the live item takes away the search, and in `send` the highlight too:
+//! the same item, sender, responder chain and validation run, and `send`
+//! is the route MT-24 would take (KUI matches the chord from its own table
+//! and sends it).
 //!
 //! **The switch** ([`fire`]): `KUI_DEV_MENU_FIRE` ([`FIRE_VAR`]), `menu`
 //! (the default), `item` or `send`, read once as the bar is installed;
@@ -64,10 +70,10 @@ pub enum Fire {
     /// Release builds' only arm, and the default.
     Menu = 0,
     /// The item found by the view, its action sent by its menu
-    /// (`performActionForItemAtIndex:`): no highlight.
+    /// (`performActionForItemAtIndex:`): no search, but the highlight.
     Item = 1,
     /// The item found by the view, its action sent by the application
-    /// (`sendAction:to:from:`): no highlight, no menu notice.
+    /// (`sendAction:to:from:`): no search, no highlight, no menu notice.
     Send = 2,
 }
 
@@ -202,7 +208,7 @@ mod switch {
 /// A key equivalent, or a typed key-down, as the no-flash arms compare
 /// them: one UTF-16 unit, and the modifiers held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Keyed {
+pub(crate) struct Keyed {
     /// The item's key equivalent, or the key-down's characters with no
     /// modifiers but Shift.
     pub unit: u16,
@@ -225,7 +231,7 @@ pub struct Keyed {
 /// unit names itself.
 /// Unlike the chord table's fold ([`crate::app::menu_chords::fold`]), no
 /// letter case and no mirrored pair is folded: this one matches exactly.
-pub const fn item_unit(unit: u16) -> u16 {
+pub(crate) const fn item_unit(unit: u16) -> u16 {
     match unit {
         0x7F => 0x08,
         0xF728 => 0x7F,
@@ -239,12 +245,15 @@ pub const fn item_unit(unit: u16) -> u16 {
 ///
 /// As AppKit matches the chords a KUI bar holds: Command, Option and
 /// Control equal, and the unit equal ([`item_unit`]). A letter is matched
-/// by its case, which carries Shift (`Z` is Shift-Cmd-Z). Shift's own bit
-/// counts only for a function key (the arrows, F1 to F35, Home, End, Page
-/// Up and Down, Forward Delete) and for Delete, as AppKit reads it
-/// ([`crate::app::menu::key_equivalent`]): Shift-Cmd-Delete does not take
-/// Cmd-Delete's item, Shift-Cmd-Return does take Cmd-Return's.
-pub const fn takes(item: Keyed, key: Keyed) -> bool {
+/// by its case, which carries Shift (`Z` is Shift-Cmd-Z). Shift's own bit,
+/// the key's or the item's, counts only for a function key (the arrows,
+/// F1 to F35, Home, End, Page Up and Down, Forward Delete) and for Delete,
+/// as AppKit reads it ([`crate::app::menu::key_equivalent`]):
+/// Shift-Cmd-Delete does not take Cmd-Delete's item, Shift-Cmd-Return
+/// does take Cmd-Return's, and an item on `z` or `[` with the Shift mask
+/// takes Cmd-Z or Cmd-[ (kui-host's `tests/menu_bar.rs`,
+/// `appkit_reads_shift_from_the_character`).
+pub(crate) const fn takes(item: Keyed, key: Keyed) -> bool {
     let shift_counts = matches!(key.unit, 0x7F | 0x08 | 0xF700..=0xF8FF);
     item.command == key.command
         && item.option == key.option
@@ -253,8 +262,25 @@ pub const fn takes(item: Keyed, key: Keyed) -> bool {
         && (!shift_counts || item.shift == key.shift)
 }
 
+/// Whether a key-down's characters, `typed`, and its characters with no
+/// modifiers but Shift, `ignoring`, are one character, up to an ASCII
+/// letter's case (Command may type a shifted letter in lower case). The
+/// view's arms fire only such a key-down: on a layout whose Command layer
+/// types another character, AppKit may match the item by that one.
+pub(crate) const fn one_character(typed: u16, ignoring: u16) -> bool {
+    /// `unit` in lower case when an ASCII capital.
+    const fn lower(unit: u16) -> u16 {
+        if matches!(unit, 0x41..=0x5A) {
+            unit + 0x20
+        } else {
+            unit
+        }
+    }
+    lower(typed) == lower(ignoring)
+}
+
 #[cfg(target_os = "macos")]
-pub use mac::{Found, find, fire_item};
+pub(crate) use mac::{find, fire_item};
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -263,24 +289,17 @@ mod mac {
     use objc2_06::{Message, msg_send, sel};
     use objc2_app_kit_03::{NSApplication, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem};
 
-    use super::{Fire, Keyed, takes};
+    use super::{Fire, Keyed, one_character, takes};
 
     /// The item a chord fires, found in the main menu ([`find`]).
     #[derive(Debug)]
-    pub struct Found {
+    pub(crate) struct Found {
         /// The menu that holds it.
         menu: Retained<NSMenu>,
         /// Its index there.
         index: isize,
         /// The item.
         item: Retained<NSMenuItem>,
-    }
-
-    impl Found {
-        /// The item's title, for the tests.
-        pub fn title(&self) -> String {
-            self.item.title().to_string()
-        }
     }
 
     /// The deepest menu searched; deeper ones are not.
@@ -300,16 +319,22 @@ mod mac {
     /// The item of `main`, the main menu, that the key-down `event` fires.
     ///
     /// The first, depth first, that is not hidden and whose key equivalent
-    /// [`takes`] the key-down's characters with no modifiers but Shift
-    /// (one unit; `None` for a key-down with none or more). `None` when no
-    /// item does: the caller falls back to the menu's search.
-    pub fn find(main: &NSMenu, event: &NSEvent) -> Option<Found> {
-        let chars = event.charactersIgnoringModifiers()?;
-        if chars.length() != 1 {
+    /// [`takes`] the key-down's characters with no modifiers but Shift.
+    /// `None` when no item does, and for a key-down whose characters are
+    /// not one unit, or not the same character with its modifiers and
+    /// without them ([`one_character`]): the caller falls back to the
+    /// menu's search.
+    pub(crate) fn find(main: &NSMenu, event: &NSEvent) -> Option<Found> {
+        let ignoring = event.charactersIgnoringModifiers()?;
+        let typed = event.characters()?;
+        if ignoring.length() != 1 || typed.length() != 1 {
             return None;
         }
-        let key = keyed(chars.characterAtIndex(0), event.modifierFlags());
-        search(main, key, 0)
+        let unit = ignoring.characterAtIndex(0);
+        if !one_character(typed.characterAtIndex(0), unit) {
+            return None;
+        }
+        search(main, keyed(unit, event.modifierFlags()), 0)
     }
 
     /// [`find`]'s walk of `menu`, `depth` menus below the main menu.
@@ -363,7 +388,7 @@ mod mac {
     /// greyed sends nothing). A menu that does not enable its items reads
     /// the item's own enabled state. [`Fire::Menu`] fires nothing here:
     /// false.
-    pub fn fire_item(app: &NSApplication, found: &Found, fire: Fire) -> bool {
+    pub(crate) fn fire_item(app: &NSApplication, found: &Found, fire: Fire) -> bool {
         let Found { menu, index, item } = found;
         let Some(action) = item.action() else {
             return false;
@@ -424,7 +449,7 @@ mod mac {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fire, Keyed, item_unit, takes};
+    use super::{Fire, Keyed, item_unit, one_character, takes};
     use crate::app::menu_chords::fold;
 
     const fn key(unit: u16) -> Keyed {
@@ -466,6 +491,34 @@ mod tests {
         assert!(!takes(z, shifted(upper)), "Shift-Cmd-Z is not Undo");
         assert!(!takes(upper, z), "Cmd-Z is not Redo");
         assert!(takes(upper, upper), "Shift's bit ignored for a letter");
+    }
+
+    /// An item's Shift mask is left out for a character key, as AppKit
+    /// leaves it out (`tests/menu_bar.rs`, `z` with Shift takes Cmd-Z): an
+    /// item on `z` or `[` with Shift takes Cmd-Z or Cmd-[, and not
+    /// Shift-Cmd-Z or Shift-Cmd-[, which type `Z` and `{`.
+    #[test]
+    fn an_items_shift_is_left_out_for_a_character() {
+        let (z, open) = (key(u16::from(b'z')), key(u16::from(b'[')));
+        assert!(takes(shifted(z), z), "z with Shift takes Cmd-Z");
+        assert!(!takes(shifted(z), shifted(key(u16::from(b'Z')))));
+        assert!(takes(shifted(open), open), "[ with Shift takes Cmd-[");
+        assert!(!takes(shifted(open), shifted(key(u16::from(b'{')))));
+    }
+
+    /// A key-down is fired by the view only when it types one character
+    /// with its modifiers and without them, up to a letter's case.
+    #[test]
+    fn one_character_up_to_a_letters_case() {
+        let unit = |c: u8| u16::from(c);
+        assert!(one_character(unit(b'k'), unit(b'k')));
+        assert!(one_character(unit(b'z'), unit(b'Z')), "Shift-Cmd-Z");
+        assert!(one_character(0x7F, 0x7F), "Delete");
+        assert!(one_character(0xF702, 0xF702), "Left");
+        assert!(!one_character(unit(b'c'), unit(b'j')), "a Command layer");
+        assert!(!one_character(0x0B, unit(b'k')), "Control's character");
+        assert!(!one_character(unit(b'['), unit(b'{')), "not a letter");
+        assert!(!one_character(0x02DA, unit(b'k')), "Option's character");
     }
 
     /// Command, Option and Control must be equal.
