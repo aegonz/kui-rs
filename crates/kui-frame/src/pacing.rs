@@ -8,7 +8,7 @@
 //! host gives it the time (stamps on the [`crate::timings::stamp_ns`]
 //! clock) and the presented readings, and it reads no clock, takes no lock
 //! and allocates nothing after [`Pacer::new`]. It productises the V3' pacer that session 7
-//! measured (`leo/v2-f101-probe`, 35bc990d), without that probe's timer.
+//! measured in a probe branch, without that probe's timer.
 //!
 //! # The rules
 //! 1. **One pending.** Frame k+1 starts once frame k's present call is made

@@ -8,8 +8,7 @@
 //! the probe's word during a switch, and the side-read facts KUI promises
 //! (`Probe::received`).
 //!
-//! The broken copies each test catches are in the PR's evidence
-//! (`target/mt3/mutants.sh`).
+//! The broken copies each test catches come from the PR's mutation run.
 
 mod common;
 

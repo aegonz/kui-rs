@@ -5,7 +5,7 @@
 //! also gives the window its background, its clear colour and the deck under
 //! the view.
 //!
-//! Screen contents (`2026-11-21-plan-amendment.md` §5):
+//! Screen contents:
 //! - One resizable window on the Dark Titanium / Persimmon / Soft Rubber theme
 //!   with zero looping animations so idle draws zero frames;
 //! - A counter section (`Increment` button + fixed-width readout label);

@@ -41,7 +41,7 @@
 //! wakers already held, lap by lap, cold, and after a 3 ms settle; the null
 //! pairings (both arms capture, both held) for V-A; and, after the
 //! 0-producer A/B, the hold alone against an empty timed span (C5). Every
-//! `held-ab` line is one the judge (`target/f497/judge-bar1.py`) reads.
+//! `held-ab` line is one the run's judge script reads.
 //!
 //! ```text
 //! cargo test --release -p kui-tokio --features readings --test readings -- --ignored --nocapture --test-threads=1

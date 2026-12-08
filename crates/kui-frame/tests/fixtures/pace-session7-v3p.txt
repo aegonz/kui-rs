@@ -1,8 +1,8 @@
 # The pacer's replay fixture: session 7's V3' runs on the DELL (165 Hz, three
 # drawables), the LG (75 Hz) and the panel (120 Hz, both two drawables), from
-# first-light/session7/runs/<run>-frames.json (2026-11-19). One line a run: <run> <T ns>
+# session 7's window runs (2026-11-19). One line a run: <run> <T ns>
 # <lead us> <reading lag p50 us> <floor T> <pacer floor (end)> <skipped targets> (the
-# last three from analysis/runs.md; the skipped targets are V3''s own), then each
+# last three from session 7's window runs; the skipped targets are V3''s own), then each
 # frame's level, in frame order, run-length coded as level*count (- = no reading).
 # A level is glass - target in refreshes (refreshes_after_target), but a frame that
 # reached the glass one refresh after the frame before it may have ridden V3''s queue,

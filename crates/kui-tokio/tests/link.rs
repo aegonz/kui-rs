@@ -5,8 +5,7 @@
 //! shapes, the requests, break-before-make, the probe, a full and a
 //! closed sink, `NewGen`, the pending FIFO, fairness and the wake.
 //!
-//! The broken copies each test catches are in the PR's evidence
-//! (`target/mt2/mutants.sh`).
+//! The broken copies each test catches come from the PR's mutation run.
 
 mod common;
 
@@ -1009,7 +1008,7 @@ fn a_wake_while_closed_is_answered_and_a_restart_reaches_live() {
 /// item on a worker, never makes a reader see the generation fall. The
 /// control, a UI end that stores `Stale(Woke)` over the word, is seen
 /// falling thousands of times in 200,000 wakes (one reader saw 72 falls
-/// in 20,000, 6,760 in 200,000: `target/mt2/race-mutant.out`).
+/// in 20,000, 6,760 in 200,000, in a mutation run).
 #[test]
 fn a_wake_never_steps_the_generation_back() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1282,7 +1281,7 @@ fn an_item_before_the_open_can_end_the_stream() {
 /// link and reads its probe until the wake is answered, and a few times
 /// after, never reads a Live of the generation it woke, nor a `last_rx`
 /// with it. The control, the answer stored before the stream's drop, the
-/// word and `last_rx`'s clear, is caught (`target/mt2/mutants.sh`).
+/// word and `last_rx`'s clear, is caught (a mutation run).
 #[test]
 fn a_woken_probe_never_reads_the_woken_generation() {
     let rt = tokio::runtime::Builder::new_multi_thread()
