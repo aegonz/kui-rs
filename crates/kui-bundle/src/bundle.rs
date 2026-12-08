@@ -219,14 +219,20 @@ fn default_package<'a>(packages: &[&'a Value], options: &Options, cwd: &Path) ->
         }) {
             return Some(*found);
         }
-    } else if let Ok(cwd) = fs::canonicalize(cwd)
-        && let Some(found) = packages.iter().find(|p| {
-            manifest_dir(p)
-                .and_then(|d| fs::canonicalize(d).ok())
-                .is_some_and(|d| cwd.starts_with(d))
-        })
-    {
-        return Some(*found);
+    } else if let Ok(cwd) = fs::canonicalize(cwd) {
+        // The nearest package folder, as cargo picks the nearest manifest:
+        // a root package's folder also holds its members' folders.
+        let nearest = packages
+            .iter()
+            .filter_map(|p| {
+                let dir = fs::canonicalize(manifest_dir(p)?).ok()?;
+                cwd.starts_with(&dir)
+                    .then(|| (dir.components().count(), *p))
+            })
+            .max_by_key(|(depth, _)| *depth);
+        if let Some((_, found)) = nearest {
+            return Some(found);
+        }
     }
     match packages {
         [one] => Some(*one),
@@ -267,7 +273,14 @@ fn build(
     let mut executable = None;
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines() {
-            let line = line.map_err(|e| Error::io("reading cargo build's messages", e))?;
+            let line = match line {
+                Ok(line) => line,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::io("reading cargo build's messages", e));
+                }
+            };
             if let Ok(message) = serde_json::from_str::<Value>(&line)
                 && let Some(path) = artifact_executable(&message, kind, target)
             {

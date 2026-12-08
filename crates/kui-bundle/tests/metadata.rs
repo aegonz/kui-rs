@@ -235,6 +235,15 @@ fn values_that_break_a_rule_are_named_with_the_rule() {
             "`name` = \".hidden\"",
         ),
         (json!({ "id": "a.b", "name": "" }), "`name` = \"\""),
+        (json!({ "id": "a.b", "name": " " }), "`name` = \" \""),
+        (
+            json!({ "id": "a.b", "name": "Ledger " }),
+            "no space at either end",
+        ),
+        (
+            json!({ "id": "a.b", "url_schemes": ["ok", "a\u{7}"] }),
+            "`url_schemes` = \"a\\u{7}\": control characters",
+        ),
         (
             json!({ "id": "a.b", "name": "a\u{7}b" }),
             "control characters",

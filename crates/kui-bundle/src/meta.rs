@@ -568,12 +568,17 @@ fn check_id(label: &str, key: &str, id: &str) -> Result<(), Error> {
 }
 
 fn check_name(label: &str, name: &str) -> Result<(), Error> {
-    if name.is_empty() || name.starts_with('.') || name.contains(['/', ':']) {
+    if name.trim().is_empty()
+        || name.trim() != name
+        || name.starts_with('.')
+        || name.contains(['/', ':'])
+    {
         Err(bad(
             label,
             "name",
             name,
-            "the name is the `.app` folder's name: not empty, no `/` or `:`, not starting with `.`",
+            "the name is the `.app` folder's name: not blank, no `/` or `:`, not starting with \
+             `.`, no space at either end",
         ))
     } else {
         Ok(())

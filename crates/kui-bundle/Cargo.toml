@@ -13,9 +13,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# One dependency (target/devbundle/DESIGN.md "Dependencies"): `serde_json`
-# reads `cargo metadata` and cargo's build messages. Arguments are parsed by
-# hand and errors are a plain enum, so no `clap`, `anyhow` or `thiserror`.
+# One dependency: `serde_json` reads `cargo metadata` and cargo's build
+# messages. Arguments are parsed by hand and errors are a plain enum, so no
+# `clap`, `anyhow` or `thiserror`.
 # kui-core's `tests/dependency_gate.rs` holds this list exact and keeps every
 # KUI, GPU and window crate out.
 [dependencies]

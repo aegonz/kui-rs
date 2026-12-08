@@ -46,7 +46,7 @@ url_schemes = ["ledger-probe"]              # an example's own keys
 
 - **`id`**: letters, digits and `-`, in parts joined by `.`.
 - **`name`**: CFBundleName, CFBundleDisplayName and the `.app` folder's name;
-  no `/` or `:`, not starting with `.`.
+  not blank, no `/` or `:`, not starting with `.`, no space at either end.
 - **`icon`**: relative to the `Cargo.toml`. A `.png` (1024 by 1024 is best)
   becomes `AppIcon.icns` through the system's `sips` and `iconutil`. Without
   one the bundle has no icon.
@@ -98,13 +98,18 @@ After the bundle is checked, `--launch` runs it the way a user's app runs:
   `at-owner-priority`): the app runs at the role LaunchServices gives it.
 - A separate `caffeinate -d` keeps the display awake, so the app never needs
   to.
-- While the app runs, `pmset -g assertions` is read and kept whole in
-  `<Name>.launch.txt` beside the bundle, with a verdict: no assertion owned
-  by, or made for, the app's pid. The control: caffeinate's own
-  `PreventUserIdleDisplaySleep` must be in the same reading.
+- `pmset -g assertions` is read when the app's pid appears, then every 5 s
+  while it runs (`--launch-every <s>`; 0 reads once). Every reading is judged:
+  no assertion owned by, or made for, the app's pid. The control: caffeinate's
+  own `PreventUserIdleDisplaySleep` must be in each reading. caffeinate
+  watches the tool's pid (`-w`), so it ends with the tool even when the tool
+  is killed.
+- `<Name>.launch.txt` beside the bundle holds a line per reading, the verdict,
+  and the first, the last and any failing reading whole.
 
-The app's output goes to `<Name>.stdout.txt` and `<Name>.stderr.txt`. A
-failing verdict, or an app gone before its pid was read, fails the run.
+The app's output goes to `<Name>.stdout.txt` and `<Name>.stderr.txt`; the
+three files are removed before each launch. A failing verdict, an app gone
+before a reading saw it running, or a failed `open` fails the run.
 
 ## Signing recipe
 
@@ -124,7 +129,10 @@ template join the same signing step, as `codesign --options runtime
 --entitlements <file>`. The tool signs the bundle once, after the layout, so
 those flags are the only change.
 
-**Always app-side (ruling 4, 2026-12-07):** release signing with a Developer
-ID Application identity, notarization (`xcrun notarytool submit <app>.zip
---wait`, then `xcrun stapler staple <app>`), and updates. KUI ships no release
-pipeline: an app runs these on the `.app` this tool makes, or on its own.
+**Always app-side (ruling 4, 2026-12-07):** release signing, notarization and
+updates. KUI ships no release pipeline. An app that starts from this tool's
+`.app` re-signs it first; the ad hoc bundle is never submitted as it is:
+`codesign --force --options runtime --timestamp --entitlements <file> --sign
+"Developer ID Application: <name> (<team>)" <app>`, then a zip of it to
+`xcrun notarytool submit <app>.zip --wait`, then `xcrun stapler staple
+<app>`.
