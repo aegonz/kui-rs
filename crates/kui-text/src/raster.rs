@@ -10,7 +10,7 @@ use cosmic_text::{CacheKey, CacheKeyFlags, SwashImage};
 use swash::scale::image::Content;
 use swash::scale::outline::Outline;
 use swash::scale::{Render, ScaleContext, Scaler, Source, StrikeWith};
-use swash::zeno::{self, Angle, Fill, Format, Transform, Vector};
+use swash::zeno::{self, Angle, Command, Fill, Format, PathData, Transform, Vector};
 
 use crate::GlyphKey;
 
@@ -341,6 +341,99 @@ impl GlyphRasterizer {
             width,
             height,
         })
+    }
+
+    /// The x-extent of the glyph `key` names, in pixels from its
+    /// whole-pixel position, within the rows `[lo, hi]` pixels up from its
+    /// baseline: the outline [`Self::ink_box`] measures (scaled, hinted
+    /// unless its flag says not, slanted and offset as it rasters), its
+    /// edges flattened and each clipped to the rows. `None` when no edge
+    /// enters them, and for a face with colour glyphs, which cut no
+    /// underline.
+    ///
+    /// `font` must be the face `key` names.
+    pub(crate) fn band_extent(
+        &mut self,
+        font: &RasterFont,
+        key: GlyphKey,
+        lo: f32,
+        hi: f32,
+    ) -> Option<[f32; 2]> {
+        // Each curve is flattened into this many lines: at text sizes the
+        // chord strays a few hundredths of a pixel from the curve.
+        const STEPS: u16 = 16;
+        let key = key.cache_key(font.0.id());
+        let mut scaler = scaler_for(&mut self.context, font, &key);
+        if scaler.has_color_outlines()
+            || scaler.has_color_bitmaps()
+            || !scaler.has_outlines()
+            || !scaler.scale_outline_into(key.glyph_id, &mut self.outline)
+        {
+            return None;
+        }
+        if let Some(skew) = skew_of(&key) {
+            self.outline.transform(&skew);
+        }
+        let offset = offset_of(&key);
+        let (lo, hi) = (lo - offset.y, hi - offset.y);
+        let mut span = [f32::INFINITY, f32::NEG_INFINITY];
+        let mut take = |p: Vector, q: Vector| {
+            if (p.y < lo && q.y < lo) || (p.y > hi && q.y > hi) {
+                return;
+            }
+            let (t0, t1) = if p.y == q.y {
+                (0.0, 1.0)
+            } else {
+                let (a, b) = ((lo - p.y) / (q.y - p.y), (hi - p.y) / (q.y - p.y));
+                (a.min(b).max(0.0), a.max(b).min(1.0))
+            };
+            if t0 <= t1 {
+                for t in [t0, t1] {
+                    let x = p.x + (q.x - p.x) * t;
+                    span = [span[0].min(x), span[1].max(x)];
+                }
+            }
+        };
+        let (mut start, mut at) = (Vector::ZERO, Vector::ZERO);
+        for command in self.outline.path().commands() {
+            match command {
+                Command::MoveTo(p) => (start, at) = (p, p),
+                Command::LineTo(p) => {
+                    take(at, p);
+                    at = p;
+                }
+                Command::QuadTo(c, p) => {
+                    let mut last = at;
+                    for step in 1..=STEPS {
+                        let t = f32::from(step) / f32::from(STEPS);
+                        let u = 1.0 - t;
+                        let q = at * (u * u) + c * (2.0 * u * t) + p * (t * t);
+                        take(last, q);
+                        last = q;
+                    }
+                    at = p;
+                }
+                Command::CurveTo(c1, c2, p) => {
+                    let mut last = at;
+                    for step in 1..=STEPS {
+                        let t = f32::from(step) / f32::from(STEPS);
+                        let u = 1.0 - t;
+                        let q = at * (u * u * u)
+                            + c1 * (3.0 * u * u * t)
+                            + c2 * (3.0 * u * t * t)
+                            + p * (t * t * t);
+                        take(last, q);
+                        last = q;
+                    }
+                    at = p;
+                }
+                Command::Close => {
+                    take(at, start);
+                    at = start;
+                }
+            }
+        }
+        (span[0] <= span[1]).then(|| [span[0] + offset.x, span[1] + offset.x])
     }
 
     /// Rasterize the glyph `key` names from `font` into `out`, as

@@ -25,6 +25,7 @@ mod buffer_cache;
 mod builder;
 #[cfg(test)]
 mod counters;
+mod decoration;
 pub mod edit;
 mod engine;
 mod face_table;
@@ -56,7 +57,11 @@ pub use builder::{
 };
 #[cfg(test)]
 pub(crate) use counters::{TextCounters, note_cut_search, note_shape, note_text_shaped};
-pub use engine::{LineBox, NumericStatus, StyleId, TextEngine};
+pub use decoration::{
+    DecorationDash, DecorationGeometry, DecorationKind, DecorationLine, DecorationMetrics,
+    DecorationWeight, Stroke, UnderlineCuts, underline_pieces,
+};
+pub use engine::{Decorated, LineBox, NumericStatus, StyleId, TextEngine};
 pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;
 pub use glyph_key::GlyphKey;

@@ -19,7 +19,7 @@ use crate::handles::RowIndex;
 /// | 16 | `width` | local units, or device px under `PIXEL_FIXED` |
 /// | 20 | `color` | colour word 0 |
 /// | 24 | `row` | resolved-row index |
-/// | 28 | `flags` | common bits; bits 8-9 the [`LineCap`]; bits 16-23 the dash id (0 solid) |
+/// | 28 | `flags` | common bits; bits 8-9 the [`LineCap`]; bit 10 `LINE_SNAP_ON_SCALE`; bit 11 `LINE_BASELINE`; bits 16-23 the dash id (0 solid) |
 ///
 /// The colour word and the flags are private: they change only through
 /// the constructor and setters, which keep `LIT0` in step with the word.
@@ -38,6 +38,12 @@ use crate::handles::RowIndex;
 ///   clamped to what the footprint holds (the local cap as the row
 ///   stretches it along the line, plus one pixel), and a round cap is then
 ///   an ellipse. Dashes keep their lengths in snapped widths.
+/// - [`flags::LINE_SNAP_ON_SCALE`] snaps it only under a row on the
+///   window's scale, as glyphs snap. [`flags::LINE_BASELINE`] hangs it
+///   from a baseline at `a`'s height, horizontal at `b`'s: snapped, the
+///   baseline goes to a pixel edge as a glyph's origin does, the line
+///   keeps its device distance below it and its exact width. Text
+///   decorations use both.
 /// - A line with `a == b` draws its cap's shape: nothing for a butt cap, a
 ///   square or a disc otherwise.
 /// - Dash lengths are in line widths; the pattern starts at `a`, and a dash
@@ -98,6 +104,14 @@ impl LineRec {
     pub const fn with_dash(mut self, dash: u8) -> Self {
         self.flags =
             (self.flags & !flags::LINE_DASH_MASK) | (dash as u32) << flags::LINE_DASH_SHIFT;
+        self
+    }
+
+    /// The same line with the line `bits` added; only
+    /// [`flags::LINE_SNAP_ON_SCALE`] and [`flags::LINE_BASELINE`] are
+    /// taken.
+    pub const fn with_line_flags(mut self, bits: u32) -> Self {
+        self.flags |= bits & (flags::LINE_SNAP_ON_SCALE | flags::LINE_BASELINE);
         self
     }
 
@@ -173,6 +187,13 @@ mod tests {
         let line = line.with_cap(LineCap::Butt).with_dash(0);
         assert_eq!((line.cap(), line.dash()), (Some(LineCap::Butt), 0));
         assert_eq!(line.flags(), flags::PIXEL_FIXED);
+        let hung = line.with_line_flags(u32::MAX);
+        assert_eq!(
+            hung.flags(),
+            flags::PIXEL_FIXED | flags::LINE_SNAP_ON_SCALE | flags::LINE_BASELINE,
+            "only the line bits are taken"
+        );
+        assert_eq!((hung.cap(), hung.dash()), (Some(LineCap::Butt), 0));
         let lit = line.with_color(Paint::Literal(kui_types::Color::RED));
         assert_eq!(
             lit.color_paint(),

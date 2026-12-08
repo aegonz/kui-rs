@@ -22,6 +22,13 @@
 //!   ratio (a round cap becomes an ellipse), with its dashes kept at their
 //!   device lengths.
 //!
+//! - A line with `LINE_SNAP_ON_SCALE` snaps only under a row on the
+//!   window's scale, where glyphs snap.
+//! - A line hung from a baseline (`LINE_BASELINE`) is the stroke from `a`'s
+//!   x to `b`'s x at `b`'s height. Snapped, its baseline (`a`'s height)
+//!   goes to a pixel edge as a glyph origin does, and the stroke keeps its
+//!   device distance below it, its exact width and pixel-edge ends.
+//!
 //! Dash lengths are in widths of the stroked line; a squashed line's are
 //! taken before the squash.
 
@@ -72,9 +79,15 @@ fn cap_reach(cap: LineCap) -> f32 {
     }
 }
 
-/// The shape `line` draws under `row` with the dash `table`, or `None` for
-/// one that draws nothing (no width, a reserved cap, a collapsing row).
-pub(crate) fn shape(line: &LineRec, row: &RowResolved, table: &[DashEntry]) -> Option<LineShape> {
+/// The shape `line` draws under `row` with the dash `table` in a window of
+/// `scale`, or `None` for one that draws nothing (no width, a reserved cap,
+/// a collapsing row).
+pub(crate) fn shape(
+    line: &LineRec,
+    row: &RowResolved,
+    table: &[DashEntry],
+    scale: f32,
+) -> Option<LineShape> {
     let cap = line.cap()?;
     if !(line.width > 0.0 && line.width.is_finite()) {
         return None;
@@ -86,15 +99,36 @@ pub(crate) fn shape(line: &LineRec, row: &RowResolved, table: &[DashEntry]) -> O
             ex[1] * p[0] + ey[1] * p[1] + t[1],
         ]
     };
+    // A line hung from a baseline is stroked at b's height.
+    let hung = line.flags() & flags::LINE_BASELINE != 0;
     let [ax, ay, bx, by] = line.ab;
+    let ay = if hung { by } else { ay };
     let (mut a, mut b) = (device([ax, ay]), device([bx, by]));
     let fixed = line.flags() & flags::PIXEL_FIXED != 0;
     let horizontal = (a[1] - b[1]).abs() <= AXIS_EPSILON;
     let vertical = (a[0] - b[0]).abs() <= AXIS_EPSILON;
-    let snapped = line.flags() & flags::SNAP != 0 && horizontal != vertical;
+    let snaps = line.flags() & flags::SNAP != 0
+        && (line.flags() & flags::LINE_SNAP_ON_SCALE == 0 || crate::glyph::on_scale(ex, ey, scale));
+    let snapped = snaps && horizontal != vertical;
     // The squash along a snapped line's frame (1 for every other line).
     let mut squash = 1.0;
-    let (a, b, width, to_device) = if snapped {
+    let (a, b, width, to_device) = if snapped && hung {
+        // Its exact width; its baseline on the pixel edge a glyph's origin
+        // snaps to, the stroke as far below it as it was.
+        let width = if fixed {
+            line.width
+        } else {
+            line.width * (ex[0] * ey[1] - ex[1] * ey[0]).abs() / ex[0].hypot(ex[1])
+        };
+        let base = device([line.ab[0], line.ab[1]]);
+        let y = snap(base[1]) + (a[1] - base[1]);
+        (
+            [snap(a[0]), y],
+            [snap(b[0]), y],
+            width,
+            Transform::identity(),
+        )
+    } else if snapped {
         let width = if fixed {
             line.width
         } else {
@@ -237,7 +271,8 @@ mod tests {
     fn a_line_is_the_local_stroke_mapped_by_its_row_unless_pixel_fixed() {
         let stretch = row([[3.0, 0.0], [0.0, 2.0], [0.0, 0.0]]);
         let frame = PixelRect::frame(40, 40);
-        let flat = shape(&line([0.0, 5.0], [10.0, 5.0], 1.5), &stretch, &TABLE).expect("drawn");
+        let flat =
+            shape(&line([0.0, 5.0], [10.0, 5.0], 1.5), &stretch, &TABLE, 1.0).expect("drawn");
         let flat = flat.coverage(frame);
         // Rows 8.5..11.5 across, columns 0..30 along.
         assert_eq!(
@@ -249,39 +284,44 @@ mod tests {
             (0.0, 0.0, 0.0)
         );
         let square = line([0.0, 5.0], [10.0, 5.0], 1.5).with_cap(LineCap::Square);
-        let square = shape(&square, &stretch, &TABLE)
+        let square = shape(&square, &stretch, &TABLE, 1.0)
             .expect("drawn")
             .coverage(frame);
         // The cap is half the local width, stretched along: 2.25 px.
         assert_eq!((square.at(31, 10), square.at(33, 10)), (1.0, 0.0));
         let fixed = line([0.0, 5.0], [10.0, 5.0], 1.5).with_common_flags(flags::PIXEL_FIXED);
-        let fixed = shape(&fixed, &stretch, &TABLE).expect("drawn");
+        let fixed = shape(&fixed, &stretch, &TABLE, 1.0).expect("drawn");
         assert_eq!(
             (fixed.a, fixed.b, fixed.width),
             ([0.0, 10.0], [30.0, 10.0], 1.5)
         );
-        assert!(shape(&line([0.0, 0.0], [1.0, 0.0], 0.0), &stretch, &TABLE).is_none());
+        assert!(shape(&line([0.0, 0.0], [1.0, 0.0], 0.0), &stretch, &TABLE, 1.0).is_none());
         let collapsed = row([[1.0, 0.0], [0.0, 0.0], [0.0, 0.0]]);
-        assert!(shape(&line([0.0, 0.0], [1.0, 0.0], 1.0), &collapsed, &TABLE).is_none());
+        assert!(shape(&line([0.0, 0.0], [1.0, 0.0], 1.0), &collapsed, &TABLE, 1.0).is_none());
     }
 
     #[test]
     fn a_snapped_axis_line_gets_whole_pixels_and_a_diagonal_keeps_its_place() {
         let identity = RowResolved::IDENTITY;
         let odd = line([0.4, 3.2], [9.6, 3.2], 1.2).with_common_flags(flags::SNAP);
-        let odd = shape(&odd, &identity, &TABLE).expect("drawn");
+        let odd = shape(&odd, &identity, &TABLE, 1.0).expect("drawn");
         assert_eq!((odd.a, odd.b, odd.width), ([0.0, 3.5], [10.0, 3.5], 1.0));
         let even = line([2.6, 0.0], [2.6, 5.0], 2.4).with_common_flags(flags::SNAP);
-        let even = shape(&even, &identity, &TABLE).expect("drawn");
+        let even = shape(&even, &identity, &TABLE, 1.0).expect("drawn");
         assert_eq!((even.a, even.b, even.width), ([3.0, 0.0], [3.0, 5.0], 2.0));
         let up = line([2.6, 0.0], [2.6, 5.0], 2.5).with_common_flags(flags::SNAP);
-        let up = shape(&up, &identity, &TABLE).expect("drawn");
+        let up = shape(&up, &identity, &TABLE, 1.0).expect("drawn");
         assert_eq!((up.a, up.width), ([2.5, 0.0], 3.0), "halves round up");
         let scaled = line([0.0, 1.0], [4.0, 1.0], 1.0).with_common_flags(flags::SNAP);
-        let scaled = shape(&scaled, &row([[2.0, 0.0], [0.0, 2.0], [0.0, 0.0]]), &TABLE);
+        let scaled = shape(
+            &scaled,
+            &row([[2.0, 0.0], [0.0, 2.0], [0.0, 0.0]]),
+            &TABLE,
+            1.0,
+        );
         assert_eq!(scaled.expect("drawn").width, 2.0, "the stretch across");
         let diagonal = line([0.3, 0.3], [5.3, 4.3], 1.2).with_common_flags(flags::SNAP);
-        let diagonal = shape(&diagonal, &identity, &TABLE).expect("drawn");
+        let diagonal = shape(&diagonal, &identity, &TABLE, 1.0).expect("drawn");
         assert_eq!((diagonal.a, diagonal.width), ([0.3, 0.3], 1.2));
         assert_eq!(up.to_device, Transform::identity(), "a cap that fits");
     }
@@ -295,7 +335,7 @@ mod tests {
             .with_cap(LineCap::Round)
             .with_dash(1)
             .with_common_flags(flags::SNAP);
-        let round = shape(&round, &stretch, &TABLE).expect("drawn");
+        let round = shape(&round, &stretch, &TABLE, 1.0).expect("drawn");
         assert_eq!(round.width, 8.0);
         assert_eq!(round.to_device, Transform::from_scale(0.3125, 1.0));
         assert_eq!((round.a, round.b), ([0.0, 4.0], [32.0, 4.0]));
@@ -306,14 +346,14 @@ mod tests {
             .with_cap(LineCap::Square)
             .with_common_flags(flags::SNAP);
         let tall = row([[4.0, 0.0], [0.0, 0.25], [0.0, 0.0]]);
-        let square = shape(&square, &tall, &TABLE).expect("drawn");
+        let square = shape(&square, &tall, &TABLE, 1.0).expect("drawn");
         let squash = (std::f32::consts::SQRT_2 * 0.25 + 1.0) / 4.0;
         assert_eq!(square.to_device, Transform::from_scale(1.0, squash));
         // Vertical lines under the stretch row fit: nothing changes.
         let fits = line([1.0, 0.0], [1.0, 40.0], 2.0)
             .with_cap(LineCap::Round)
             .with_common_flags(flags::SNAP);
-        let fits = shape(&fits, &stretch, &TABLE).expect("drawn");
+        let fits = shape(&fits, &stretch, &TABLE, 1.0).expect("drawn");
         assert_eq!((fits.to_device, fits.width), (Transform::identity(), 1.0));
     }
 
@@ -321,7 +361,7 @@ mod tests {
     fn dashes_are_in_widths_and_each_dash_is_capped() {
         let identity = RowResolved::IDENTITY;
         let dashed = line([0.0, 5.0], [24.0, 5.0], 2.0).with_dash(1);
-        let dashed = shape(&dashed, &identity, &TABLE).expect("drawn");
+        let dashed = shape(&dashed, &identity, &TABLE, 1.0).expect("drawn");
         assert_eq!(dashed.dashes, vec![8.0, 4.0]);
         let coverage = dashed.coverage(PixelRect::frame(30, 10));
         // On 0-8, off 8-12, on 12-20, off 20-24.
@@ -361,5 +401,42 @@ mod tests {
         let disc = dot.coverage(frame);
         assert_eq!(disc.at(4, 4), 1.0);
         assert!(disc.at(3, 3) < 0.5, "the disc's corner pixel is mostly out");
+    }
+
+    /// `LINE_SNAP_ON_SCALE` snaps a line only under a row on the window's
+    /// scale; `LINE_BASELINE` strokes it at b's height, its baseline (a's
+    /// height) snapped and its width exact.
+    #[test]
+    fn decoration_flags_follow_the_glyph_rules() {
+        let on_scale = row([[2.0, 0.0], [0.0, 2.0], [0.3, 7.49]]);
+        let zoomed = row([[2.2, 0.0], [0.0, 2.2], [0.0, 0.0]]);
+        let snapping = line([1.0, 5.3], [9.0, 5.3], 1.0)
+            .with_common_flags(flags::SNAP)
+            .with_line_flags(flags::LINE_SNAP_ON_SCALE);
+        let snapped = shape(&snapping, &on_scale, &TABLE, 2.0).expect("drawn");
+        assert_eq!(snapped.width, 2.0, "snapped to whole pixels");
+        assert_eq!(snapped.to_device, Transform::identity());
+        let free = shape(&snapping, &zoomed, &TABLE, 2.0).expect("drawn");
+        assert_eq!(free.width, 1.0, "the local stroke");
+        assert_ne!(free.to_device, Transform::identity());
+        // With no window scale no row is on scale.
+        let unscaled = shape(&snapping, &on_scale, &TABLE, 0.0).expect("drawn");
+        assert_eq!(unscaled.width, 1.0);
+
+        let hung = line([1.0, 20.0], [9.0, 21.4169], 0.3174)
+            .with_common_flags(flags::SNAP)
+            .with_line_flags(flags::LINE_SNAP_ON_SCALE | flags::LINE_BASELINE);
+        let hairline = shape(&hung, &on_scale, &TABLE, 2.0).expect("drawn");
+        // The baseline 47.49 snaps to 47; the stroke stays 2.8338 below.
+        assert!(
+            (hairline.a[1] - (47.0 + 2.8338)).abs() < 1e-3,
+            "{hairline:?}"
+        );
+        assert_eq!(hairline.a[1], hairline.b[1]);
+        assert!((hairline.width - 0.6348).abs() < 1e-5, "{hairline:?}");
+        assert_eq!([hairline.a[0], hairline.b[0]], [2.0, 18.0]);
+        // Off scale it is the local stroke at b's height.
+        let free = shape(&hung, &zoomed, &TABLE, 2.0).expect("drawn");
+        assert_eq!((free.a, free.b), ([1.0, 21.4169], [9.0, 21.4169]));
     }
 }

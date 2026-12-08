@@ -646,6 +646,11 @@ pub(crate) struct ShapeCache {
     prev_hit: u32,
     stale_ins: u32,
     stale_hit: u32,
+    /// Each slot's underline cuts ([`crate::UnderlineCuts`]) and the
+    /// generation of the shape they were made for, from the slot's first
+    /// underlined paint: empty until one, grown to the slots that have had
+    /// one, and cleared with the slot's shape.
+    cuts: Vec<Option<(NonZeroU32, Box<[[f32; 2]]>)>>,
     /// Shapes the cache dropped to make room ([`crate::TextEngine::evictions`]).
     evictions: u64,
     /// Frames whose texts outnumbered the cache ([`Self::crowded_frames`]).
@@ -710,6 +715,7 @@ impl ShapeCache {
             prev_hit: 0,
             stale_ins: 0,
             stale_hit: 0,
+            cuts: Vec::new(),
             evictions: 0,
             crowded_frames: 0,
             #[cfg(any(test, feature = "counters"))]
@@ -903,6 +909,43 @@ impl ShapeCache {
         self.visit(slot.0);
     }
 
+    /// The slot a live `handle` (just validated by [`Self::matches_handle`])
+    /// names.
+    #[inline]
+    pub(crate) fn slot_of_handle(handle: ShapeHandle) -> Slot {
+        Slot(u32::from(handle.slot))
+    }
+
+    /// The underline cuts kept for the shape in `slot`, `None` before its
+    /// first underlined paint.
+    pub(crate) fn cuts(&self, slot: Slot) -> Option<&[[f32; 2]]> {
+        let at = slot.0 as usize;
+        match self.cuts.get(at) {
+            Some(Some((generation, list))) if *generation == self.entries[at].generation => {
+                Some(list)
+            }
+            _ => None,
+        }
+    }
+
+    /// Keep `list` as the underline cuts of the shape in `slot`, until the
+    /// slot takes another shape.
+    pub(crate) fn set_cuts(&mut self, slot: Slot, list: Box<[[f32; 2]]>) {
+        let at = slot.0 as usize;
+        if self.cuts.len() <= at {
+            self.cuts.resize_with(at + 1, || None);
+        }
+        self.cuts[at] = Some((self.entries[at].generation, list));
+    }
+
+    /// Drop the cuts of the shape `slot` held, which another replaces.
+    #[inline]
+    fn drop_cuts(&mut self, slot: u32) {
+        if let Some(held) = self.cuts.get_mut(slot as usize) {
+            *held = None;
+        }
+    }
+
     /// Build the [`ShapeHandle`] and borrow the [`Arc<ShapedText>`] for `slot`
     /// without altering its frame stamp.
     #[inline]
@@ -1089,6 +1132,7 @@ impl ShapeCache {
                 entry.shaped = shaped;
                 entry.generation = next_generation(entry.generation);
                 entry.fit = bucket.fit;
+                self.drop_cuts(slot);
                 self.visit(slot);
                 return Slot(slot);
             }
@@ -1125,6 +1169,7 @@ impl ShapeCache {
             entry.shaped = shaped;
             entry.generation = next_generation(entry.generation);
             entry.fit = bucket.fit;
+            self.drop_cuts(slot);
             self.evictions += 1;
             (slot, bucket, true)
         };

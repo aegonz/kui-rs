@@ -29,6 +29,7 @@ use std::sync::Arc;
 use cosmic_text::fallback::FontFallbackIter;
 use cosmic_text::{Buffer, CacheKeyFlags, FontSystem as CosmicFontSystem};
 
+use crate::decoration::{DecorationGeometry, DecorationMetrics, UnderlineCuts};
 use crate::face_table::FaceTable;
 use crate::family::FontFamily;
 use crate::glyph_bounds::GlyphBounds;
@@ -40,7 +41,7 @@ use crate::numeric::{NumericFace, NumericKey};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{FaceKey, RasterFont};
 use crate::shape_cache::{ShapeCache, ShapeHandle, Slot};
-use crate::style::{TextShaping, TextStyle};
+use crate::style::{TextDecoration, TextShaping, TextStyle};
 use crate::text_buffer::{
     EllipsisContext, EllipsisMetrics, EllipsisScratch, PLACEHOLDER_METRICS, text_style_to_attrs,
 };
@@ -60,6 +61,19 @@ const SCRATCH_MAX_LINES: usize = 8;
 /// way: about 512 glyphs, whose shape and layout a kept buffer holds
 /// (roughly 180 bytes a glyph).
 const SCRATCH_MAX_TEXT: usize = 512;
+
+/// A decorated text's lines ([`TextEngine::decorated`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Decorated<'a> {
+    /// The text's shape.
+    pub shaped: &'a ShapedText,
+    /// Where its style draws each line, in points.
+    pub geometry: DecorationGeometry,
+    /// The lines its style draws: never [`TextDecoration::NONE`].
+    pub decoration: TextDecoration,
+    /// The underline's ink cuts, for an underlined style.
+    pub cuts: Option<UnderlineCuts<'a>>,
+}
 
 /// A style registered with one engine ([`TextEngine::style`]): a dense
 /// index into that engine's style table.
@@ -290,6 +304,11 @@ pub struct TextEngine {
     numeric_declared_gen: u64,
     /// Each glyph key's raster box, for the ink box of a shape.
     bounds: GlyphBounds,
+    /// Each style's underline and strikethrough, by style index, from the
+    /// first call that asked for them ([`Self::decoration_geometry`]).
+    geometry: Vec<Option<DecorationGeometry>>,
+    /// Underline cut lists made ([`Self::cut_passes`]).
+    cut_passes: u64,
     owner: DebugOwner,
     /// Not `Sync`: shared references would let two threads in.
     not_sync: PhantomData<Cell<()>>,
@@ -325,6 +344,8 @@ impl TextEngine {
             numeric_landed_count: 0,
             numeric_declared_gen: 0,
             bounds: GlyphBounds::new(),
+            geometry: Vec::new(),
+            cut_passes: 0,
             owner: DebugOwner::default(),
             not_sync: PhantomData,
         }
@@ -686,6 +707,122 @@ impl TextEngine {
         line
     }
 
+    /// Where the style registered as `id` draws its underline and
+    /// strikethrough, in points ([`DecorationGeometry::from_metrics`]):
+    /// from its primary face, the face prewarm finds for it, at its size.
+    /// `None` for an id past the table (counted).
+    ///
+    /// Worked out on the first call for a style and kept with it, so later
+    /// calls read a table. The first finds the face as a shape does, which
+    /// a style no prewarm declared pays as a font-match scan (counted, as a
+    /// shape's is) unless a shape in it came first.
+    pub fn decoration_geometry(&mut self, id: StyleId) -> Option<DecorationGeometry> {
+        self.owner.check();
+        let style = self.resolved(id)?.style;
+        if let Some(Some(geometry)) = self.geometry.get(id.index()) {
+            return Some(*geometry);
+        }
+        Some(self.geometry_miss(id, &style))
+    }
+
+    #[cold]
+    fn geometry_miss(&mut self, id: StyleId, style: &TextStyle) -> DecorationGeometry {
+        let attrs = text_style_to_attrs(style);
+        self.note_match(style);
+        let matches = self.fonts.get_font_matches(&attrs);
+        let face = FontFallbackIter::new(
+            &mut self.fonts,
+            &matches,
+            &[&attrs.family],
+            &[],
+            PREWARM_SAMPLE,
+            attrs.weight,
+        )
+        .next();
+        let metrics = face.map_or_else(
+            || DecorationMetrics::without_face(style.font_size),
+            |font| DecorationMetrics::of_face(font.as_swash(), style.font_size),
+        );
+        let geometry = DecorationGeometry::from_metrics(&metrics);
+        if self.geometry.len() <= id.index() {
+            self.geometry.resize(id.index() + 1, None);
+        }
+        self.geometry[id.index()] = Some(geometry);
+        geometry
+    }
+
+    /// The decoration lines of `text` in the style registered as `id`, as
+    /// [`Self::shape_with_handle`] shapes it (`handle` one it returned, or
+    /// `None`): the shape, the style's [`DecorationGeometry`], and for an
+    /// underlined style the underline's ink cuts. `None` for a style with
+    /// no decoration, and for an id past the table (counted).
+    ///
+    /// The cuts are made on the shape's first underlined call
+    /// ([`Self::cut_passes`]) and kept in its cache slot until the slot
+    /// takes another shape: later calls read them. They are the same for
+    /// every style that shares the shape's key, so its decoration is not in
+    /// the key.
+    pub fn decorated(
+        &mut self,
+        text: &str,
+        id: StyleId,
+        max_width_px: Option<u32>,
+        scale: f32,
+        handle: Option<ShapeHandle>,
+    ) -> Option<Decorated<'_>> {
+        self.owner.check();
+        let decoration = self.resolved(id)?.style.decoration;
+        if decoration == TextDecoration::NONE {
+            return None;
+        }
+        let geometry = self.decoration_geometry(id)?;
+        let resolved = &mut self.styles[id.index()];
+        resolved.ensure_scale(scale);
+        let req_width = WidthKey::for_px_bounded(resolved.bounds_width, max_width_px);
+        let slot = match handle {
+            Some(handle)
+                if self.cache.matches_handle(
+                    handle,
+                    &resolved.key_prefix,
+                    req_width,
+                    text,
+                    &resolved.style,
+                ) =>
+            {
+                ShapeCache::slot_of_handle(handle)
+            }
+            _ => self.lookup_slot(text, id, max_width_px, scale),
+        };
+        if decoration.underline && self.cache.cuts(slot).is_none() {
+            let underline = geometry.underline;
+            let band = underline.band(scale);
+            let list = self.bounds.underline_cuts(
+                self.cache.shaped(slot),
+                band,
+                underline.thickness * scale,
+                &self.faces,
+            );
+            self.cache.set_cuts(slot, list);
+            self.cut_passes += 1;
+        }
+        Some(Decorated {
+            shaped: self.cache.shaped(slot),
+            geometry,
+            decoration,
+            cuts: decoration
+                .underline
+                .then(|| UnderlineCuts::new(self.cache.cuts(slot).unwrap_or_default())),
+        })
+    }
+
+    /// Underline cut lists made ([`Self::decorated`]): one per shape, on
+    /// its first underlined call, and again after its slot took another
+    /// shape.
+    #[must_use]
+    pub const fn cut_passes(&self) -> u64 {
+        self.cut_passes
+    }
+
     /// The scratch buffer, for a shape to make in and hand back
     /// ([`Self::keep_scratch`]); an empty placeholder takes its place until
     /// then.
@@ -711,7 +848,14 @@ impl TextEngine {
         let mut scaled = *style;
         scaled.font_size *= scale;
         scaled.shape.letter_spacing *= scale;
-        if self.ledger.observe(&scaled) && self.prewarmed {
+        self.note_match(&scaled);
+        scaled
+    }
+
+    /// Note a font-match lookup of `style`'s key in the ledger, counting
+    /// and warning once of a scan an undeclared style pays inside a frame.
+    fn note_match(&mut self, scaled: &TextStyle) {
+        if self.ledger.observe(scaled) && self.prewarmed {
             self.undeclared_scans += 1;
             if self.undeclared_scans == 1 {
                 tracing::warn!(
@@ -722,7 +866,6 @@ impl TextEngine {
                 );
             }
         }
-        scaled
     }
 
     #[cold]

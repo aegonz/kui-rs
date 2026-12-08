@@ -69,6 +69,16 @@ pub const QUAD_GRADIENT_ANGLE_MASK: u32 = 0x3FF << QUAD_GRADIENT_ANGLE_SHIFT;
 pub const LINE_CAP_SHIFT: u32 = 8;
 /// Line: the mask of the cap bits.
 pub const LINE_CAP_MASK: u32 = 0b11 << LINE_CAP_SHIFT;
+/// Line: snap (`SNAP`) only under a row on the window's scale, its affine
+/// the scale times the identity within a relative 1e-5, as a glyph run
+/// snaps: a text decoration's line follows its glyphs.
+pub const LINE_SNAP_ON_SCALE: u32 = 1 << 10;
+/// Line: a text decoration hung from its text's baseline: `a` is its left
+/// end on the baseline, `b` its right end at the line's centre, and it is
+/// drawn horizontal at `b`'s height. Snapped, the baseline snaps as a glyph
+/// origin does and the centre keeps its device distance from it; its width
+/// is exact, never rounded (a hairline).
+pub const LINE_BASELINE: u32 = 1 << 11;
 /// Line: the dash id, bits 16-23; 0 is a solid line.
 pub const LINE_DASH_SHIFT: u32 = 16;
 /// Line: the mask of the dash id bits.
@@ -127,7 +137,12 @@ mod tests {
                 QUAD_INSET_MIRROR,
                 QUAD_GRADIENT_ANGLE_MASK,
             ],
-            &[LINE_CAP_MASK, LINE_DASH_MASK],
+            &[
+                LINE_CAP_MASK,
+                LINE_SNAP_ON_SCALE,
+                LINE_BASELINE,
+                LINE_DASH_MASK,
+            ],
             &[SPRITE_RGBA, SPRITE_LINEAR],
             &[
                 EMITTER_KIND_MASK,
