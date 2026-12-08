@@ -80,17 +80,20 @@ fn faces_under(
 }
 
 /// Basic shaping draws each character in the face Advanced shaping draws
-/// it in: the family's, a script family's (Han), a common family's (`⌘`,
-/// `⌥`), an emoji's, and in a library with no face for a character, the
-/// missing glyph in the family's face under both. The strings have one
-/// glyph per character under either shaping.
+/// it in: the family's, a common family's (`⌘`, `⌥`), an emoji's, a script
+/// family's (kana, Hangul, Armenian: without the run's scripts the walk
+/// would take them from a common family, Arial Unicode MS), and in a
+/// library with no face for a character, the missing glyph in the family's
+/// face under both. The strings have one glyph per character under either
+/// shaping.
 #[test]
 fn basic_shaping_draws_each_character_in_advanced_shapings_face() {
     let texts = [
         "Save \u{2318}S",
         "Undo \u{2325}\u{2318}Z",
-        "Title \u{4E2D}\u{6587}",
         "Done \u{1F44D}",
+        "Title \u{3042}\u{3044}",
+        "\u{D55C}\u{AE00} \u{0531}\u{0532}",
     ];
     let bundled = bundled_only();
     #[cfg(not(target_os = "macos"))]
