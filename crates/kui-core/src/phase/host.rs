@@ -21,7 +21,9 @@ impl Lease<'_> {
     /// each step that ran app code.
     ///
     /// Keep both: an inbox dropped unowned leaves every start pending for
-    /// ever.
+    /// ever, and its executor drops each request unrun, since nobody can
+    /// see its answer ([`crate::host`]'s "a request lives as long as its
+    /// state").
     #[must_use = "the state owns the inbox; dropped, every start stays pending"]
     pub fn host_call<T: FromReply>(&mut self) -> (HostCall<T>, Inbox<Reply<T, HostError>>) {
         let (inbox, replies) = Inbox::new(self.changes(), 1, Newer);

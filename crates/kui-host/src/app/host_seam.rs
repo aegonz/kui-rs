@@ -49,6 +49,9 @@ pub use fake::{FakeHost, Seen};
 /// executor's wake, and the worker. Every [`HostHandle`] and every window
 /// cell's route ([`JobRoute`]) share it.
 pub struct HostSeam {
+    /// No services here ([`ProcessExecutor::unsupported`]): every request
+    /// answers `Unsupported` as it is submitted.
+    unsupported: bool,
     /// Main jobs from a [`HostHandle`] (no window).
     process: JobQueue,
     /// Signals the process executor's source; one signal however many come
@@ -69,6 +72,7 @@ impl std::fmt::Debug for HostSeam {
 impl HostSeam {
     fn new(main: Arc<dyn ImeWake>, worker: RunWorker) -> Self {
         Self {
+            unsupported: false,
             process: JobQueue::default(),
             main,
             worker: HostWorker::new(worker),
@@ -80,6 +84,10 @@ impl HostSeam {
     /// worker job wakes the worker through `wake_defer`. A cancel whose
     /// request has left the queue wakes neither (`JobQueue::push`).
     fn submit(&self, job: HostJob) {
+        if self.unsupported {
+            job.answer(Err(HostError::Unsupported));
+            return;
+        }
         match job.executor() {
             Executor::Main => {
                 if self.process.push(job) {
@@ -229,6 +237,25 @@ impl ProcessExecutor {
         })
     }
 
+    /// An executor with no services, for a host that has none (off macOS):
+    /// a [`HostHandle`]'s request answers `Unsupported` as it is asked, and
+    /// nothing ever runs or wakes. (A window's cell routes through
+    /// [`NoServices`] there.)
+    #[must_use]
+    pub fn unsupported() -> Rc<Self> {
+        let mut this = Self::make(
+            Arc::new(NoWake),
+            Box::new(|job: HostJob| drop(job)),
+            Box::new(|job: HostJob| drop(job)),
+            #[cfg(target_os = "macos")]
+            None,
+        );
+        Arc::get_mut(&mut this.seam)
+            .expect("the new seam's only holder")
+            .unsupported = true;
+        Rc::new(this)
+    }
+
     /// An executor woken through `wake`, whose passes the caller runs
     /// ([`Self::drain`]): for headless tests.
     #[must_use]
@@ -289,12 +316,15 @@ impl ProcessExecutor {
     /// Stop serving window `id` (at its close, after its UI thread ended):
     /// its job field closes, so a later hand-off's main jobs answer
     /// `Closed` (a UI thread detached past its bound), and the requests it
-    /// still holds move to the process queue, whose next pass runs them
-    /// (at exit, [`Self::stop`] answers them `Lost` if no pass came first).
-    /// The inert cancels it holds (for work already running, which no B1b
-    /// service can end) drop here, unanswered (they carry no sink): moved,
-    /// they would wait in the process queue for a request that may never
-    /// come.
+    /// still holds move to the process queue, whose next pass reaches them
+    /// (at exit, [`Self::stop_main`] answers them `Lost` if no pass came
+    /// first). A view's request among them whose state went with the
+    /// window is not wanted any more, and that pass drops it unrun
+    /// ([`HostJob::wanted`], B2a's ruling); a request sent for its effect
+    /// alone runs. The inert cancels it holds (for work already running,
+    /// which no B1b service can end) drop here, unanswered (they carry no
+    /// sink): moved, they would wait in the process queue for a request
+    /// that may never come.
     pub fn remove(&self, id: WindowId) {
         let removed = {
             let mut windows = self.windows.borrow_mut();
@@ -415,8 +445,12 @@ impl ProcessExecutor {
         true
     }
 
-    /// Run one job, timed at debug level.
+    /// Run one job, timed at debug level; a job nobody wants any more
+    /// drops unrun ([`wanted`]).
     fn run_one(&self, job: HostJob) {
+        let Some(job) = wanted(job) else {
+            return;
+        };
         let ticket = job.ticket;
         let timed = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
         (self.run)(job);
@@ -429,22 +463,36 @@ impl ProcessExecutor {
         }
     }
 
-    /// At exit, before the windows close: close the worker's queue and
-    /// ask its thread to end after its current job, waiting for nothing,
-    /// so an idle worker has ended by the time [`Self::stop`] waits. A
-    /// worker job handed off after this answers `Closed`.
+    /// Close the worker's queue and ask its thread to end after its
+    /// current job, waiting for nothing. A worker job handed off after
+    /// this answers `Closed`.
     pub fn begin_stop(&self) {
         self.seam.worker.begin_stop();
     }
 
-    /// At exit: close every queue, so a request made from now on answers
-    /// `Closed` (a [`HostHandle`]'s, a detached UI thread's hand-off) and
-    /// none waits for a pass that will not come; answer `Lost` to every
-    /// main job still queued (into closed inboxes, on this thread); then
-    /// stop the worker (within `within`, then detached). Returns whether
-    /// the worker ended in time.
+    /// At exit: [`Self::stop_main`], then [`Self::stop_worker`]. Returns
+    /// whether the worker ended in time.
     pub fn stop(&self, within: Duration) -> bool {
+        self.stop_main();
+        self.stop_worker(within)
+    }
+
+    /// At exit, once the windows have closed: close the process queue and
+    /// every window's field, so a main request made from now on answers
+    /// `Closed` (a [`HostHandle`]'s, an exit hook's, a detached UI
+    /// thread's hand-off) and none waits for a pass that will not come
+    /// (the main thread is the one exiting); answer `Lost` to every main
+    /// job still queued (into closed inboxes, on this thread). The worker
+    /// keeps serving, for an exit hook's worker requests.
+    pub fn stop_main(&self) {
         self.close_main();
+    }
+
+    /// At exit, after the exit hook: close the worker's queue (a request
+    /// made from now on answers `Closed`; the jobs still queued answer
+    /// `Lost`) and stop its thread after its current job, within `within`,
+    /// then detached. Returns whether it ended in time.
+    pub fn stop_worker(&self, within: Duration) -> bool {
         self.seam.worker.stop(within)
     }
 
@@ -469,6 +517,28 @@ impl Drop for ProcessExecutor {
         self.close_main();
         self.seam.worker.begin_stop();
     }
+}
+
+/// `job`, unless nobody wants it any more ([`HostJob::wanted`]): a view's
+/// request whose state has gone, its window closed or the state removed
+/// (B2a's ruling, host-seam note §3.2's cancellation table). That job
+/// drops here unrun and unanswered, as its cancel would have taken it out
+/// of its queue. Both executors ask just before they run a job: one check,
+/// under the requester's inbox lock, never on a frame path.
+pub(crate) fn wanted(mut job: HostJob) -> Option<HostJob> {
+    if job.wanted() {
+        return Some(job);
+    }
+    tracing::debug!(ticket = ?job.ticket, "a host request whose requester had gone dropped unrun");
+    job.forget();
+    None
+}
+
+/// The wake of an executor that never runs ([`ProcessExecutor::unsupported`]).
+struct NoWake;
+
+impl ImeWake for NoWake {
+    fn wake(&self) {}
 }
 
 /// Drop a caught panic's payload, catching a panic in its drop (whose own
@@ -2075,5 +2145,89 @@ mod seam_tests {
             turn();
         }
         assert_eq!(executor.callbacks.get(), 2, "idle again");
+    }
+
+    /// A sink that wants its answer while `wanted` holds, and counts the
+    /// answers it gets.
+    struct Wanting {
+        wanted: Arc<std::sync::atomic::AtomicBool>,
+        answers: Arc<AtomicU32>,
+    }
+
+    impl ReplySink for Wanting {
+        fn reply(self: Box<Self>, _result: Result<HostReply, HostError>) {
+            self.answers.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn wanted(&self) -> bool {
+            self.wanted.load(Ordering::Relaxed)
+        }
+    }
+
+    /// B2a's ruling (a request lives as long as its state): a pass drops a
+    /// job whose requester went after the hand-off, unrun and unanswered,
+    /// as it reaches it. A job still wanted runs, and so does one with no
+    /// sink, sent for its effect alone.
+    #[test]
+    fn a_pass_drops_a_job_nobody_wants_unrun() {
+        use std::sync::atomic::AtomicBool;
+
+        let log = Log::default();
+        let (executor, _) = executor(&log);
+        let cell = window(&executor, &log);
+        let answers = Arc::new(AtomicU32::new(0));
+        let asked = |url: &str, wanted: &Arc<AtomicBool>| {
+            HostJob::new(
+                OpenUrl::web(url).into(),
+                Some(Box::new(Wanting {
+                    wanted: Arc::clone(wanted),
+                    answers: Arc::clone(&answers),
+                })),
+            )
+        };
+        let (kept, gone) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        cell.hand_off(&mut vec![
+            asked("https://a.example", &kept),
+            asked("https://b.example", &gone),
+            open("https://c.example"),
+        ]);
+        gone.store(false, Ordering::Relaxed);
+        executor.drain();
+        assert_eq!(
+            log_of(&log),
+            ["open https://a.example", "open https://c.example"]
+        );
+        assert_eq!(
+            answers.load(Ordering::Relaxed),
+            1,
+            "the dropped job answered nothing"
+        );
+    }
+
+    /// An executor with no services (off macOS) answers a handle's
+    /// requests `Unsupported` as they are asked, makes no worker thread
+    /// and wakes nothing.
+    #[test]
+    fn an_unsupported_executor_answers_every_request_at_once() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let executor = ProcessExecutor::unsupported();
+        let handle = executor.handle();
+        for mut answer in [
+            handle.request(Activate),
+            handle.request(OpenUrl::web("https://a.example")),
+        ] {
+            let polled =
+                std::pin::Pin::new(&mut answer).poll(&mut Context::from_waker(Waker::noop()));
+            assert_eq!(polled, Poll::Ready(Err(HostError::Unsupported)));
+        }
+        handle.send(Activate);
+        assert!(!executor.seam().process.is_queued(), "nothing queued");
+        assert!(!executor.seam().worker.has_thread());
+        assert!(executor.stop(Duration::ZERO));
     }
 }

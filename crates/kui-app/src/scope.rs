@@ -1,0 +1,336 @@
+//! The app scope and the run's exit (host-seam note §3.3, B2a).
+//!
+//! [`crate::run_scoped`] builds the app's scope, a value of the app's own
+//! type `S`, on the main thread before the first window, gives each
+//! window's setup an `Arc<S>`, and hands the scope to the app's exit hook
+//! once the window has closed, on every quit route KUI sees.
+//!
+//! - **[`LaunchCx`]** is what the scope closure works with: the host
+//!   handle, for requests that belong to no window. Store it in the scope
+//!   to ask from a task later.
+//! - **[`ExitCx`]** is the exit hook's: why the run ends ([`ExitReason`]),
+//!   whether every window's close handlers finished first
+//!   ([`ExitCx::closed_cleanly`]), and a bounded wait for one worker
+//!   request ([`ExitCx::wait`]), such as storing a refreshed token in the
+//!   Keychain.
+//!
+//! **What the scope holds:** data and handles that are `Send + Sync` (the
+//! host handle, a store, a tokio runtime's `Handle`), never app logic,
+//! which runs in the owner window's handlers, and never the tokio
+//! `Runtime` itself: the app's `main` owns that and shuts it down with a
+//! bound after the run returns (a runtime that drops on one of its own
+//! threads panics, and the hook gets only an `Arc`).
+//!
+//! **What the exit hook cannot cover:** `SIGKILL`, a force quit, a crash,
+//! and a UI-thread panic in a `panic = "abort"` build (KUI's release
+//! profile) end the process where it is.
+
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
+
+use kui_host::app::host_seam::{HostFuture, HostHandle};
+use kui_types::host::HostError;
+
+/// What the app scope's closure works with, on the main thread before the
+/// first window ([`crate::run_scoped`]).
+pub struct LaunchCx<'a> {
+    host: &'a HostHandle,
+}
+
+impl<'a> LaunchCx<'a> {
+    pub(crate) const fn new(host: &'a HostHandle) -> Self {
+        Self { host }
+    }
+
+    /// The host handle, for requests that belong to no window: clone it
+    /// into the scope to ask from a task. A request asked here queues: a
+    /// worker request runs at once, a main-thread one once the event loop
+    /// runs.
+    #[must_use]
+    pub const fn host(&self) -> &HostHandle {
+        self.host
+    }
+}
+
+impl std::fmt::Debug for LaunchCx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchCx").finish_non_exhaustive()
+    }
+}
+
+/// Why the run ends ([`ExitCx::reason`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitReason {
+    /// The window's close button, or a close without asking (AppleScript,
+    /// accessibility).
+    WindowClosed,
+    /// The user asked to quit: the menu's Quit (⌘Q), the Dock's Quit, the
+    /// app switcher's ⌘Q.
+    Quit,
+    /// A logout, a restart or a shutdown. The OS waits for the exit, but
+    /// not for ever: a hook may save less.
+    System,
+    /// `SIGINT` (Ctrl-C in a terminal) or `SIGTERM` (`kill`). A second one
+    /// ends the process at once, so a hung hook still dies.
+    Signal,
+    /// The window's UI thread panicked (only in a build that unwinds:
+    /// KUI's release profile aborts on a panic). Its close handlers did
+    /// not run.
+    Died,
+    /// Code outside KUI called AppKit's `terminate:`: the process ends as
+    /// the hook returns.
+    Terminated,
+    /// The window could not be opened (`run_scoped` returns the error).
+    NotOpened,
+}
+
+/// What the app's exit hook works with, on the main thread, once
+/// ([`crate::run_scoped`]).
+///
+/// By the time it runs the window's UI thread has ended, or the main
+/// thread stopped waiting for it ([`Self::closed_cleanly`]); every main-
+/// thread request still queued has answered `Lost`, and a new one answers
+/// `Closed` (the main thread is the one exiting). The host worker still
+/// runs: a hook may ask it for work and wait ([`Self::wait`]). It stops
+/// after the hook.
+pub struct ExitCx<'a> {
+    reason: ExitReason,
+    host: &'a HostHandle,
+    clean: bool,
+}
+
+impl<'a> ExitCx<'a> {
+    pub(crate) const fn new(reason: ExitReason, host: &'a HostHandle, clean: bool) -> Self {
+        Self {
+            reason,
+            host,
+            clean,
+        }
+    }
+
+    /// Why the run ends.
+    #[must_use]
+    pub const fn reason(&self) -> ExitReason {
+        self.reason
+    }
+
+    /// The host handle: worker requests still run ([`Self::wait`]); main-
+    /// thread ones answer `Closed`.
+    #[must_use]
+    pub const fn host(&self) -> &HostHandle {
+        self.host
+    }
+
+    /// Whether every window's close handlers (`SetupCx::on_close`) had
+    /// finished before this hook ran. When not, its UI thread was detached
+    /// at the exit bound (or died), and a handler may still be running: save
+    /// the last snapshot the handlers completed, never one a handler may
+    /// be writing.
+    #[must_use]
+    pub const fn closed_cleanly(&self) -> bool {
+        self.clean
+    }
+
+    /// Wait on this thread for `request`'s answer, for at most `within`:
+    /// `None` if it had not come by then (the request is cancelled as its
+    /// future drops). For worker requests (a Keychain store); a main-thread
+    /// request answers `Closed` at once, since this thread is the one
+    /// waiting.
+    ///
+    /// It polls the future with no runtime, parking this thread between
+    /// polls, so it takes a [`HostFuture`] only: a tokio future needs
+    /// tokio's reactor or timer, which would panic here.
+    pub fn wait<T>(
+        &mut self,
+        request: HostFuture<T>,
+        within: Duration,
+    ) -> Option<Result<T, HostError>> {
+        wait_on(request, within)
+    }
+}
+
+impl std::fmt::Debug for ExitCx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExitCx")
+            .field("reason", &self.reason)
+            .field("closed_cleanly", &self.clean)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wakes the thread that waits ([`wait_on`]).
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Poll `future` on this thread until it is ready or `within` has passed,
+/// parking in between; its waker unparks this thread.
+fn wait_on<F: Future>(future: F, within: Duration) -> Option<F::Output> {
+    let deadline = Instant::now().checked_add(within);
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(answer) = future.as_mut().poll(&mut cx) {
+            return Some(answer);
+        }
+        match deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return None;
+                }
+                thread::park_timeout(left);
+            }
+            None => thread::park(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use kui_host::app::host_seam::ProcessExecutor;
+    use kui_host::app::ime_slot::ImeWake;
+    use kui_types::host::{Activate, HostError, HostJob, HostReply, OpenUrl};
+
+    use super::*;
+
+    /// Counts the process executor's wakes.
+    #[derive(Default)]
+    struct Wakes(AtomicU32);
+
+    impl ImeWake for Wakes {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// An answer another thread gives after a delay, waking the waiter the
+    /// way a host future's sink does (no worker request exists before the
+    /// Keychain's PR, and `Ask` is sealed).
+    #[derive(Default)]
+    struct Later {
+        answer: Option<u32>,
+        waker: Option<Waker>,
+    }
+
+    struct LaterFuture(Arc<Mutex<Later>>);
+
+    impl Future for LaterFuture {
+        type Output = u32;
+
+        fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+            let mut later = self.0.lock().unwrap();
+            match later.answer {
+                Some(answer) => Poll::Ready(answer),
+                None => {
+                    later.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    /// A future another thread answers `7` after `delay`.
+    fn answered_after(delay: Duration) -> LaterFuture {
+        let later = Arc::new(Mutex::new(Later::default()));
+        let giver = Arc::clone(&later);
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let waker = {
+                let mut later = giver.lock().unwrap();
+                later.answer = Some(7);
+                later.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+        LaterFuture(later)
+    }
+
+    /// The wait parks until the answer's waker unparks it: it returns the
+    /// answer well before its bound.
+    #[test]
+    fn a_wait_gets_an_answer_another_thread_gives() {
+        let started = Instant::now();
+        let answer = wait_on(
+            answered_after(Duration::from_millis(20)),
+            Duration::from_secs(10),
+        );
+        assert_eq!(answer, Some(7));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "woken by the answer, not by the bound"
+        );
+    }
+
+    /// An answer slower than the bound: `None` once the bound has passed.
+    #[test]
+    fn a_wait_past_its_bound_gives_none() {
+        let started = Instant::now();
+        let answer = wait_on(
+            answered_after(Duration::from_secs(2)),
+            Duration::from_millis(30),
+        );
+        assert_eq!(answer, None);
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(30), "{took:?}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    /// At exit the main side has stopped: a main-thread request answers
+    /// `Closed` at once and never runs, so the hook's wait does not hold
+    /// the main thread for its bound.
+    #[test]
+    fn a_main_request_at_exit_answers_closed_at_once() {
+        let ran = Rc::new(std::cell::Cell::new(0_u32));
+        let counted = Rc::clone(&ran);
+        let executor: Rc<ProcessExecutor> = ProcessExecutor::with_wake(
+            Arc::new(Wakes::default()),
+            Box::new(move |job: HostJob| {
+                counted.set(counted.get() + 1);
+                job.answer(Ok(HostReply::Done));
+            }),
+            Box::new(|job: HostJob| {
+                job.answer(Ok(HostReply::Done));
+            }),
+        );
+        executor.stop_main();
+        let handle = executor.handle();
+        let mut cx = ExitCx::new(ExitReason::Signal, &handle, false);
+        assert_eq!(
+            (cx.reason(), cx.closed_cleanly()),
+            (ExitReason::Signal, false)
+        );
+        let started = Instant::now();
+        let open = handle.request(OpenUrl::web("https://a.example"));
+        assert_eq!(
+            cx.wait(open, Duration::from_secs(5)),
+            Some(Err(HostError::Closed))
+        );
+        let activate = cx.wait(handle.request(Activate), Duration::from_secs(5));
+        assert_eq!(activate, Some(Err(HostError::Closed)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        executor.drain();
+        assert_eq!(ran.get(), 0, "nothing ran on the main side");
+        assert!(executor.stop_worker(Duration::from_secs(1)));
+    }
+}

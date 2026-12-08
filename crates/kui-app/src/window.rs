@@ -155,6 +155,9 @@ pub struct CoreWindow {
     /// The app's handlers for a change of [`Self::appearance`], composed in
     /// registration order ([`SetupCx::on_appearance`]).
     on_appearance: Option<AppearanceHandler>,
+    /// The app's close handlers, in registration order, run once as the
+    /// loop ends ([`SetupCx::on_close`]).
+    on_close: Vec<CloseHandler>,
     /// The window's background colour as the host shows it (`F-219`), kept
     /// so an unchanged one makes no call.
     background: Option<Color>,
@@ -683,6 +686,9 @@ const fn os_motion_cap(appearance: SystemAppearance) -> MotionMode {
 /// An app's handler for a change of the window's OS appearance (`F-219`).
 type AppearanceHandler = Box<dyn FnMut(&mut AppearanceCx<'_>) + Send>;
 
+/// An app's handler for the window's close ([`SetupCx::on_close`]).
+type CloseHandler = Box<dyn FnOnce(&mut Lease<'_>) + Send>;
+
 /// Add `handler` after those `slot` holds: every handler registered runs,
 /// in registration order, so a helper never replaces the app's own.
 fn compose_appearance(
@@ -782,6 +788,7 @@ pub struct SetupCx<'w> {
     viewport: Viewport,
     appearance: SystemAppearance,
     on_appearance: Option<AppearanceHandler>,
+    on_close: Vec<CloseHandler>,
     background: Option<Color>,
     #[cfg(feature = "metrics")]
     counts: Arc<WindowCounts>,
@@ -858,6 +865,25 @@ impl<'w> SetupCx<'w> {
                 handler(cx);
             }
         });
+    }
+
+    /// Run `handler` once on the UI thread as the window's loop ends (its
+    /// close or the app's quit, by any route KUI sees), with the window's
+    /// lease, before the window's last hand-off. Handlers run in
+    /// registration order. A UI thread that died (a panic) runs none.
+    ///
+    /// **Hand data over, nothing more:** a snapshot into the app scope (a
+    /// lock), no I/O and no wait. The main thread waits for the whole UI
+    /// thread at most the exit bound ([`crate::run_scoped`]: 250 ms), then
+    /// detaches it, and the exit hook may then run while a handler still
+    /// runs ([`crate::ExitCx::closed_cleanly`] says so). A request started
+    /// here leaves with the last hand-off, but a `HostCall`'s state drops
+    /// next, and its executor drops the request unrun if it reaches it
+    /// after that; at quit, a request still queued when its executor stops
+    /// answers `Lost`. Work that must finish belongs in the exit hook,
+    /// which can wait for it ([`crate::ExitCx::wait`]).
+    pub fn on_close(&mut self, handler: impl FnOnce(&mut Lease<'_>) + Send + 'static) {
+        self.on_close.push(Box::new(handler));
     }
 
     /// The window's counts, to read from another thread (`metrics`).
@@ -949,31 +975,40 @@ impl CoreWindow {
         unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
         unrooted.set_motion_cap(os_motion_cap(appearance));
         #[cfg(feature = "metrics")]
-        let (body, on_appearance, setup_background, timings, probe) = {
+        let (body, on_appearance, on_close, setup_background, timings, probe) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
                 on_appearance: None,
+                on_close: Vec::new(),
                 background: None,
                 counts: Arc::clone(&counts),
                 timings: None,
                 probe: None,
             };
             let body = root(&mut cx);
-            (body, cx.on_appearance, cx.background, cx.timings, cx.probe)
+            (
+                body,
+                cx.on_appearance,
+                cx.on_close,
+                cx.background,
+                cx.timings,
+                cx.probe,
+            )
         };
         #[cfg(not(feature = "metrics"))]
-        let (body, on_appearance, setup_background) = {
+        let (body, on_appearance, on_close, setup_background) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
                 on_appearance: None,
+                on_close: Vec::new(),
                 background: None,
             };
             let body = root(&mut cx);
-            (body, cx.on_appearance, cx.background)
+            (body, cx.on_appearance, cx.on_close, cx.background)
         };
         let mut phases = unrooted.root(body);
         phases.set_wall_source(Box::new(SystemWall::new(Arc::new(SystemClock))));
@@ -1005,6 +1040,7 @@ impl CoreWindow {
             host_jobs: Vec::new(),
             appearance,
             on_appearance,
+            on_close,
             background: None,
             pending_surface_background: None,
             clear_background: None,
@@ -1212,6 +1248,12 @@ impl CoreWindow {
     /// before ([`SetupCx::on_appearance`]).
     pub fn on_appearance(&mut self, handler: impl FnMut(&mut AppearanceCx<'_>) + Send + 'static) {
         compose_appearance(&mut self.on_appearance, handler);
+    }
+
+    /// Run `handler` once as the loop ends, after those registered before
+    /// ([`SetupCx::on_close`]).
+    pub fn on_close(&mut self, handler: impl FnOnce(&mut Lease<'_>) + Send + 'static) {
+        self.on_close.push(Box::new(handler));
     }
 
     /// Run `handler` on each colour-scheme change only
@@ -2136,11 +2178,15 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         self.send_host_calls();
     }
 
-    /// The loop ends: what app code started last leaves. The window's
-    /// outbox closes after this, as the phases drop
-    /// (`kui_core::host::HostOutbox::close`): a request started later is
-    /// refused (`HostRefused`).
+    /// The loop ends: the app's close handlers run with the lease
+    /// ([`SetupCx::on_close`]), then what app code started last leaves,
+    /// theirs included. The window's outbox closes after this, as the
+    /// phases drop (`kui_core::host::HostOutbox::close`): a request started
+    /// later is refused (`HostRefused`).
     fn finish(&mut self) {
+        for handler in std::mem::take(&mut self.on_close) {
+            handler(&mut self.phases.lease());
+        }
         self.send_host_calls();
     }
 

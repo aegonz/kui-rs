@@ -640,7 +640,7 @@ mod mac {
         fn install(&mut self, bar: &CheckedBar, aimed: usize) {
             let mtm = MainThreadMarker::new().expect("the main thread");
             drop(self.bar.take());
-            let quit = QuitRequests::install(|| {}).expect("the old bar's requests are gone");
+            let quit = QuitRequests::install(|_| {}).expect("the old bar's requests are gone");
             self.bar = Some(MenuBar::install(bar, quit));
             self.main = NSApplication::sharedApplication(mtm)
                 .mainMenu()
@@ -868,7 +868,7 @@ mod mac {
     pub(super) fn run() {
         let mtm = MainThreadMarker::new().expect("the test's main is the main thread");
         let app = NSApplication::sharedApplication(mtm);
-        let quit = QuitRequests::install(|| {}).expect("installed on the main thread");
+        let quit = QuitRequests::install(|_| {}).expect("installed on the main thread");
         let bar = MenuBar::install(&BAR, quit);
         // SAFETY: NSView's initializer on a fresh allocation.
         let root: Retained<Root> = unsafe { msg_send![Root::alloc(mtm), init] };

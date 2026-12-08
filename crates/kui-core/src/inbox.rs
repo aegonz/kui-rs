@@ -485,6 +485,14 @@ impl<T> Drop for Inbox<T> {
 }
 
 impl<T: Send, M: Merge<T>> InboxTx<T, M> {
+    /// Whether the inbox has closed (its owner dropped it): a push now
+    /// returns its event. One lock, never held long; it can turn true just
+    /// after a false read, never back.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.shared.lock().closed
+    }
+
     /// Push `event`, first offering it to the merge. The payload it
     /// displaces from its slot (an event the UI thread applied earlier, or
     /// what a merge left) is dropped here, on this thread. Waits while the

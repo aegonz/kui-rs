@@ -214,7 +214,11 @@ fn serve(shared: &Shared) {
 
 /// Run one job, in its own autorelease pool on macOS. A panic answers
 /// `Lost` (the job drops as it unwinds) and is logged; the thread goes on.
+/// A job nobody wants any more drops unrun (`host_seam::wanted`).
 fn run_one(shared: &Shared, job: HostJob) {
+    let Some(job) = crate::app::host_seam::wanted(job) else {
+        return;
+    };
     let ticket = job.ticket;
     let ran = pool(|| catch_unwind(AssertUnwindSafe(|| (shared.run)(job))));
     if ran.is_err() {
@@ -540,5 +544,39 @@ mod tests {
         worker.push(job(&log));
         assert_eq!(classes.recv_timeout(Duration::from_secs(2)), Ok(true));
         assert!(worker.stop(Duration::from_secs(1)));
+    }
+
+    /// A sink nobody wants any more: its requester has gone.
+    struct Gone(Ticket, Log);
+
+    impl ReplySink for Gone {
+        fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+            Box::new(Record(self.0, self.1)).reply(result);
+        }
+
+        fn wanted(&self) -> bool {
+            false
+        }
+    }
+
+    /// B2a's ruling (a request lives as long as its state): the worker
+    /// drops a job nobody wants any more, unrun and unanswered, at its
+    /// turn; the jobs around it run, in order.
+    #[test]
+    fn a_job_nobody_wants_drops_unrun() {
+        let log = Log::default();
+        let (worker, threads) = recording(None);
+        let (before, after) = (job(&log), job(&log));
+        let mut gone = HostJob::new(OpenUrl::web("https://b.example").into(), None);
+        gone.reply = Some(Box::new(Gone(gone.ticket, Arc::clone(&log))));
+        let expected = vec![before.ticket, after.ticket];
+        worker.push(before);
+        worker.push(gone);
+        worker.push(after);
+        assert!(wait_for(|| answers(&log).len() == 2));
+        assert!(worker.stop(Duration::from_secs(1)));
+        let tickets: Vec<Ticket> = answers(&log).iter().map(|(ticket, _)| *ticket).collect();
+        assert_eq!(tickets, expected);
+        assert_eq!(threads.lock().unwrap().len(), 2, "two jobs ran");
     }
 }

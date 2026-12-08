@@ -21,11 +21,17 @@
 //!   nothing.
 //! - Idle: no frame while a request waits, none after its answer, and
 //!   steady frames after a reply allocate nothing.
+//! - A request lives as long as its state (B2a's ruling): once its state
+//!   is removed or its window closes, its executor would drop it unrun; a
+//!   `host_send` still runs.
+//! - The window's close handlers run at the loop's end, in order, once,
+//!   and a request one starts leaves with the last hand-off.
 //!
 //! The hand-off at the window loop's step ends, the main-thread executor
 //! and its wakes are B1b's: here the harness hands its window's outbox to
 //! the fake host when the test asks (`Harness::host`).
 
+use kui_app::CoreWindow;
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::Local;
 use kui_core::host::{
@@ -40,6 +46,7 @@ use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_host::app::host_calls::{HostCallCell, JobRoute};
 use kui_host::app::host_seam::Seen;
+use kui_host::app::window_loop::UiCore;
 use kui_host::event::WindowEvent;
 use kui_records::KindId;
 use kui_types::Color;
@@ -816,4 +823,73 @@ fn a_copy_then_an_open_from_one_handler_reach_the_host_in_order() {
         lease.host_send(OpenUrl::web("https://a.example"));
     });
     assert_eq!(*order.0.lock().unwrap(), ["copy", "open"]);
+}
+
+/// B2a's ruling, a request lives as long as its state (host-seam note
+/// §3.2's cancellation table): once its state is removed, or its window
+/// closes, nobody can see its answer, and its executor, which asks just
+/// before it runs a job, drops it unrun. A request sent for its effect
+/// alone (`host_send`) is still wanted after its window has closed. The
+/// control: while its state lives, a request is wanted.
+#[test]
+fn a_request_is_wanted_while_its_state_lives() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    let taken = w.h.take_host_jobs();
+    assert_eq!(taken.len(), 1);
+    assert!(taken[0].wanted(), "the control: its state lives");
+    let st = w.st;
+    assert!(w.h.edit(|lease| lease.remove_state(st)));
+    assert!(!taken[0].wanted(), "its state was removed");
+
+    let mut w = Window::new();
+    w.start("https://b.example").unwrap();
+    w.h.edit(|lease| lease.host_send(Activate));
+    let taken = w.h.take_host_jobs();
+    assert_eq!(taken.len(), 2);
+    assert!(taken.iter().all(HostJob::wanted), "the control");
+    drop(w);
+    assert!(!taken[0].wanted(), "its window closed");
+    assert!(taken[1].wanted(), "a send nobody waits on still runs");
+}
+
+/// The window's close handlers (`SetupCx::on_close`) run as its loop ends
+/// (`UiCore::finish`), with the lease, in registration order, and once; a
+/// request one starts reaches the host with the last hand-off, after
+/// them. The control: before the end nothing runs and nothing reaches the
+/// host.
+#[test]
+fn close_handlers_run_at_the_end_before_the_last_hand_off() {
+    use std::sync::{Arc, Mutex};
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (first, second) = (Arc::clone(&order), Arc::clone(&order));
+    let mut h = Harness::with_root(Env::PANEL, kui_core::phase::Config::default(), move |cx| {
+        cx.on_close(move |lease| {
+            first.lock().unwrap().push("first");
+            lease.host_send(Activate);
+        });
+        cx.on_close(move |_| second.lock().unwrap().push("second"));
+    });
+    h.steps(4);
+    assert!(order.lock().unwrap().is_empty(), "the control");
+    assert!(h.host().seen().is_empty(), "the control");
+    <CoreWindow as UiCore<()>>::finish(h.core_mut());
+    assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+    assert!(
+        matches!(
+            h.host().seen()[..],
+            [Seen::Request {
+                on: Executor::Main,
+                ..
+            }]
+        ),
+        "{:?}",
+        h.host().seen()
+    );
+    h.host().with_jobs(|jobs| {
+        assert_eq!(jobs[0].request, HostRequest::Activate(Activate));
+    });
+    <CoreWindow as UiCore<()>>::finish(h.core_mut());
+    assert_eq!(order.lock().unwrap().len(), 2, "once");
 }
