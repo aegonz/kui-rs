@@ -1290,7 +1290,9 @@ type SlotLegendBody = LegendBody<
     kui_core::phase::LensAt<SlotModel, Local<KeymapState>>,
 >;
 
-fn slot_phases(first: &str) -> (Phases, StateId<SlotModel>) {
+/// The [`SlotScreen`] with `first` as the first item's label, its state and
+/// the look's warning ink.
+fn slot_phases(first: &str) -> (Phases, StateId<SlotModel>, Paint32) {
     let (cfg, key_style, label_style) = text_config();
     let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
     unrooted.set_viewport(800, 80, 1.0);
@@ -1303,8 +1305,9 @@ fn slot_phases(first: &str) -> (Phases, StateId<SlotModel>) {
         key_style,
         label_style,
     }));
-    let _themes = install_theme::<SlotScreen>(&mut phases);
-    (phases, st)
+    let themes = install_theme::<SlotScreen>(&mut phases);
+    let warning = themes.look().paint(Token::Warning).word();
+    (phases, st, warning)
 }
 
 /// The label glyphs of a legend item: every glyph right of its keycap quad.
@@ -1316,7 +1319,7 @@ fn label_glyphs(delta: &FrameDelta, item: NodeId) -> Vec<GlyphRec> {
 
 #[test]
 fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
-    let (mut phases, st) = slot_phases("BUY");
+    let (mut phases, st, warning) = slot_phases("BUY");
     let mut delta = FrameDelta::with_capacity(CAP);
     let (_, def) = step_frame(&mut phases, &mut delta, true);
     assert_eq!(def, 0);
@@ -1344,7 +1347,7 @@ fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
         4,
         "'Modify order' in a 4-character slot draws '####'"
     );
-    assert!(modtext.iter().all(|g| g.color() != text_ink));
+    assert!(modtext.iter().all(|g| g.color() == warning));
 
     // A wider value draws the 4-character mark in the warning ink, inside the
     // item's own box, with 0 Build, Measure and Place.
@@ -1363,8 +1366,7 @@ fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
         "a 10-character value in a 4-character slot draws '####'"
     );
     assert!(
-        mark.iter()
-            .all(|g| g.color() == mark[0].color() && g.color() != text_ink),
+        mark.iter().all(|g| g.color() == warning),
         "the mark draws in the warning ink, not the label's"
     );
     let right = mark.iter().map(|g| g.origin[0]).fold(0.0_f32, f32::max);
@@ -1374,7 +1376,7 @@ fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
     );
 
     // Incremental equals fresh for the overflowing value.
-    let (mut fresh, _) = slot_phases("Sell @ Ask");
+    let (mut fresh, _, _) = slot_phases("Sell @ Ask");
     let mut delta_f = FrameDelta::with_capacity(CAP);
     let _ = step_frame(&mut fresh, &mut delta_f, true);
     assert_eq!(snapshot_scene(&phases), snapshot_scene(&fresh));
@@ -1387,4 +1389,142 @@ fn legend_label_chars_slot_draws_the_overflow_mark_inside_its_slot() {
     let back = label_glyphs(&delta, items[0]);
     assert_eq!(back.len(), 4, "'SELL' fits its 4-character slot");
     assert!(back.iter().all(|g| g.color() == text_ink));
+}
+
+/// The keycap width and gap of every [`RoomScreen`] row: wider than an `S`
+/// keycap, so each label starts at `ROOM_KEY + ROOM_GAP`.
+const ROOM_KEY: f32 = 40.0;
+const ROOM_GAP: f32 = 8.0;
+
+/// Three keymaps of `S` rows with a numeric label style, so the numeric
+/// table places their figures: two rows in a 4-character slot, three
+/// reference rows with no slot, and one slot row in a keymap `squeeze`
+/// points wide.
+#[derive(PartialEq)]
+struct RoomScreen {
+    squeeze: f32,
+    key_style: StyleId,
+    label_style: StyleId,
+}
+
+impl Component for RoomScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let (key, label) = (self.key_style, self.label_style);
+        let slotted = [KeymapRow::text("S", "BUY"), KeymapRow::text("S", "%%%%")];
+        let plain = [
+            KeymapRow::text("S", "####"),
+            KeymapRow::text("S", "0000"),
+            KeymapRow::text("S", "%%%%"),
+        ];
+        let squeezed = [KeymapRow::text("S", "1234")];
+        let sheet = |rows| {
+            Keymap::new(rows, key, label)
+                .key_min_width(ROOM_KEY)
+                .key_gap(ROOM_GAP)
+        };
+        ui.column().show(|ui| {
+            ui.add(sheet(&slotted).label_chars(4));
+            ui.add(sheet(&plain));
+            ui.sized(SizedBox::width(self.squeeze)).show(|ui| {
+                ui.add(sheet(&squeezed).label_chars(4));
+            });
+        });
+    }
+}
+
+/// The [`RoomScreen`] rows after its numeric table landed and one full
+/// frame: `[slotted, plain, squeezed]` rows, the frame's records and the
+/// look's warning ink.
+fn room_frame(squeeze: f32) -> (Phases, [Vec<NodeId>; 3], FrameDelta, Paint32) {
+    let mut declared = DeclaredStyles::new();
+    let key_style = declared.declare(&TextStyle::default().font_size(11.0).single_line());
+    let label_style =
+        declared.declare(&TextStyle::default().font_size(13.0).numeric().single_line());
+    let cfg = Config {
+        nodes: 256,
+        rows: 64,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(library(), declared));
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(800, 200, 1.0);
+    let mut phases = unrooted.root(Root::new(RoomScreen {
+        squeeze,
+        key_style,
+        label_style,
+    }));
+    let themes = install_theme::<RoomScreen>(&mut phases);
+    let warning = themes.look().paint(Token::Warning).word();
+    let engine = phases.text_mut().expect("text engine");
+    kui_text::testing::wait_for_numeric_worker(
+        &library(),
+        || {
+            engine.drain_numeric();
+            engine.numeric(label_style).map(|_| ())
+        },
+        "numeric table did not land",
+    );
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let (_, def) = step_frame(&mut phases, &mut delta, true);
+    assert_eq!(def, 0);
+    let sheets = nodes_of::<KeymapBody<Text, KeymapState>>(&phases);
+    assert_eq!(sheets.len(), 3);
+    let rows = [0, 1, 2].map(|i| children_of(&phases, sheets[i]));
+    (phases, rows, delta, warning)
+}
+
+/// The slot's room, with the numeric table landed: Measure reserves the
+/// wider of `label_chars` zeros and the overflow mark, a value the table
+/// places wider than that room draws the mark (in the look's warning ink),
+/// and a row squeezed narrower than its Measure keeps the reservation, so a
+/// value within the slot still draws whole.
+#[test]
+fn keymap_label_chars_slot_reserves_the_mark_and_keeps_its_room_when_squeezed() {
+    let label_x = ROOM_KEY + ROOM_GAP;
+    let (phases, rows, delta, warning) = room_frame(400.0);
+    let label_w = |node: NodeId| phases.rect(node).expect("row placed")[2] - label_x;
+    let [slotted, plain, _] = &rows;
+    let (mark_w, zeros_w, pct_w) = (label_w(plain[0]), label_w(plain[1]), label_w(plain[2]));
+    assert!(
+        0.0 < zeros_w && zeros_w < mark_w && mark_w < pct_w,
+        "the control: in the test face `0000` < `####` < `%%%%` ({zeros_w}, {mark_w}, {pct_w})"
+    );
+    assert_eq!(
+        label_w(slotted[0]),
+        mark_w,
+        "a 4-character slot holds `####`, not just `0000`"
+    );
+
+    // By count `%%%%` fits; by width, placed from the numeric table, it does
+    // not: the mark, in the warning ink.
+    let text_ink = label_glyphs(&delta, slotted[0])[0].color();
+    assert_ne!(text_ink, warning);
+    let pct = label_glyphs(&delta, slotted[1]);
+    assert_eq!(pct.len(), 4);
+    assert!(
+        pct.iter().all(|g| g.color() == warning),
+        "`%%%%` wider than its slot draws the mark in the warning ink"
+    );
+    let plain_pct = label_glyphs(&delta, plain[2]);
+    assert!(
+        plain_pct.len() == 4 && plain_pct.iter().all(|g| g.color() == text_ink),
+        "the control: with no slot `%%%%` draws itself"
+    );
+
+    // A row whose box leaves 8 points for a slot of four figures: `1234`
+    // still draws whole in the label ink.
+    let squeeze = label_x + 8.0;
+    let (phases, rows, delta, _) = room_frame(squeeze);
+    let row = rows[2][0];
+    assert_eq!(
+        phases.rect(row).expect("row placed")[2],
+        squeeze,
+        "the row is narrower than its Measure"
+    );
+    let figures = label_glyphs(&delta, row);
+    assert_eq!(figures.len(), 4);
+    assert!(
+        figures.iter().all(|g| g.color() == text_ink),
+        "`1234` within its slot draws whole in a squeezed row, not the mark"
+    );
 }

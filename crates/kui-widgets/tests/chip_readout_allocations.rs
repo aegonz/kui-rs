@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
-
 use kui_core::numeric::Fixed;
 use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig};
 use kui_core::time::FrameInstant;

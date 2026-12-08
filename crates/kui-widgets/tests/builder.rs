@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::layout::{
-    Align2, Cross, EdgeInsets, Flex, Main, MainSize, ParentData, Size, SizedBox, Track,
+    Align2, AlignSelf, Cross, EdgeInsets, Flex, Main, MainSize, ParentData, Size, SizedBox, Track,
 };
 use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
@@ -419,6 +419,96 @@ fn lay_and_node_hints_chain_in_either_order_and_hints_are_not_props() {
     assert!(
         v.lane(PLACE) > 0 && v.lane(PAINT) > 0,
         "control: size change runs Place and Paint"
+    );
+}
+
+/// Rows of a 10x40 box and one hinted child aligned to the row's end, so the
+/// child's offset shows whether the alignment `data` set survived the flex
+/// hint after it.
+#[derive(PartialEq)]
+struct MergeScreen;
+
+impl Component for MergeScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let end = ParentData::align_self(AlignSelf::End);
+        let tall = SizedBox::fixed(Size::new(10.0, 40.0));
+        ui.column().show(|ui| {
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.row().show(|ui| {
+                    ui.sized(tall).show(|ui| {
+                        ui.add(BoxLeaf(1));
+                    });
+                    ui.add(BoxLeaf(2).data(end).flex(1));
+                });
+            });
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.row().show(|ui| {
+                    ui.sized(tall).show(|ui| {
+                        ui.add(BoxLeaf(3));
+                    });
+                    ui.add(BoxLeaf(4).data(end).loose(1));
+                });
+            });
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.row().show(|ui| {
+                    ui.sized(tall).show(|ui| {
+                        ui.add(BoxLeaf(5));
+                    });
+                    ui.column().data(end).flex(1).show(|ui| {
+                        ui.add(BoxLeaf(6));
+                    });
+                });
+            });
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.row().show(|ui| {
+                    ui.sized(tall).show(|ui| {
+                        ui.add(BoxLeaf(7));
+                    });
+                    ui.column().data(end).loose(1).show(|ui| {
+                        ui.add(BoxLeaf(8));
+                    });
+                });
+            });
+            // `data` after `flex` replaces it: aligned, with no flex share.
+            ui.sized(SizedBox::width(100.0)).show(|ui| {
+                ui.row().show(|ui| {
+                    ui.sized(tall).show(|ui| {
+                        ui.add(BoxLeaf(9));
+                    });
+                    ui.add(BoxLeaf(10).flex(1).data(end));
+                });
+            });
+        });
+    }
+}
+
+#[test]
+fn flex_and_loose_hints_keep_the_parent_data_set_before_them() {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(400, 400, 1.0);
+    let mut phases = unrooted.root(Root::new(MergeScreen));
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    phases.frame(true, &mut delta);
+
+    let col = children(&phases, phases.root())[0];
+    let hinted: Vec<[f32; 4]> = children(&phases, col)
+        .into_iter()
+        .map(|sized| {
+            let row = children(&phases, sized)[0];
+            rect(&phases, children(&phases, row)[1])
+        })
+        .collect();
+    assert_eq!(
+        hinted,
+        [
+            [10.0, 30.0, 90.0, 10.0],
+            [10.0, 30.0, 10.0, 10.0],
+            [10.0, 30.0, 90.0, 10.0],
+            [10.0, 30.0, 10.0, 10.0],
+            [10.0, 30.0, 10.0, 10.0],
+        ],
+        "Lay data().flex(), Lay data().loose(), Node data().flex(), Node data().loose() keep \
+         the end alignment and take their share; flex().data() keeps only data's fields"
     );
 }
 

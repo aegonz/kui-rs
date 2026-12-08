@@ -575,8 +575,8 @@ struct Site {
 
 /// Layout hints attached to a leaf ([`Hinted`]) or parent ([`Node`]).
 ///
-/// Hints carry an explicit reconcile key and parent flex data (`ParentData`);
-/// box-sizing and alignment hints join in follow-up layout PRs.
+/// Hints carry an explicit reconcile key and the parent data
+/// ([`ParentData`]) the parent reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Hints {
     key: Option<u64>,
@@ -629,23 +629,24 @@ impl<W> Hinted<W> {
         self
     }
 
-    /// With tight flex weight `weight` in its [`Flex`] parent
-    /// ([`ParentData::flex`]).
+    /// With tight flex weight `weight` in its [`Flex`] parent, keeping the
+    /// other parent-data fields ([`ParentData::with_flex`]).
     #[inline]
     pub const fn flex(mut self, weight: u16) -> Self {
-        self.hints.data = ParentData::flex(weight);
+        self.hints.data = self.hints.data.with_flex(weight);
         self
     }
 
-    /// With loose flex weight `weight` in its [`Flex`] parent
-    /// ([`ParentData::loose`]).
+    /// With loose flex weight `weight` in its [`Flex`] parent, keeping the
+    /// other parent-data fields ([`ParentData::with_loose`]).
     #[inline]
     pub const fn loose(mut self, weight: u16) -> Self {
-        self.hints.data = ParentData::loose(weight);
+        self.hints.data = self.hints.data.with_loose(weight);
         self
     }
 
-    /// With parent data `data`.
+    /// With parent data `data`, replacing every parent-data field an
+    /// earlier hint set (so `.data(..)` goes before `.flex(..)`).
     #[inline]
     pub const fn data(mut self, data: ParentData) -> Self {
         self.hints.data = data;
@@ -657,9 +658,12 @@ impl<W> Hinted<W> {
 /// through a blanket extension trait.
 ///
 /// Each method wraps the widget in [`Hinted`], whose methods chain further
-/// hints in any order before passing the result to [`Ui::add`]. A widget's own
-/// inherent method always wins over a trait method of the same name, and
-/// hints come last in a builder chain (see [`Hinted`]).
+/// hints before passing the result to [`Ui::add`]: `key`, `flex` and `loose`
+/// in any order, `data` first (it replaces every parent-data field). Hints
+/// come last in a builder chain (see [`Hinted`]). Do not name a widget's own
+/// method `key`, `flex`, `loose` or `data`: one that takes `self` by value
+/// hides the hint, and one that takes `&self` is hidden by it on an owned
+/// widget.
 pub trait Lay: Widget + Sized {
     /// Give this node explicit key `key`, mixed with the [`Ui::add`] call's
     /// site.
@@ -719,9 +723,10 @@ pub trait IntoNode: sealed::IntoNode {}
 impl<W: Widget> IntoNode for W {}
 impl<W: Widget> IntoNode for Hinted<W> {}
 
-/// What [`Node::show`] can mount as a parent node. Sealed: each built-in
-/// container, [`GridLayout`], [`Surface`], [`ClippedSurface`], [`Scroll`] and
-/// [`Clip`] implements it with zero runtime dispatch.
+/// What [`Node::show`] can mount as a parent node: any [`Container`] (the
+/// built-in ones and an app's own, through [`Ui::container`]), and
+/// [`GridLayout`], [`Surface`], [`ClippedSurface`], [`Scroll`] and [`Clip`],
+/// each with zero runtime dispatch. Sealed beyond those.
 pub trait ParentNode: sealed::ParentNode {}
 
 impl<C: Container> ParentNode for C {}
@@ -941,23 +946,24 @@ impl<'u, 'k, P> Node<'u, 'k, P> {
         self
     }
 
-    /// With tight flex weight `weight` in its [`Flex`] parent
-    /// ([`ParentData::flex`]).
+    /// With tight flex weight `weight` in its [`Flex`] parent, keeping the
+    /// other parent-data fields ([`ParentData::with_flex`]).
     #[inline]
     pub const fn flex(mut self, weight: u16) -> Self {
-        self.hints.data = ParentData::flex(weight);
+        self.hints.data = self.hints.data.with_flex(weight);
         self
     }
 
-    /// With loose flex weight `weight` in its [`Flex`] parent
-    /// ([`ParentData::loose`]).
+    /// With loose flex weight `weight` in its [`Flex`] parent, keeping the
+    /// other parent-data fields ([`ParentData::with_loose`]).
     #[inline]
     pub const fn loose(mut self, weight: u16) -> Self {
-        self.hints.data = ParentData::loose(weight);
+        self.hints.data = self.hints.data.with_loose(weight);
         self
     }
 
-    /// With parent data `data`.
+    /// With parent data `data`, replacing every parent-data field an
+    /// earlier hint set (so `.data(..)` goes before `.flex(..)`).
     #[inline]
     pub const fn data(mut self, data: ParentData) -> Self {
         self.hints.data = data;
