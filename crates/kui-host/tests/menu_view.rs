@@ -1542,8 +1542,8 @@ mod mac {
     /// chord by, so the view searches it. The table holds no item on
     /// Cmd-J by its key alone, so the view's find would miss: the view
     /// fires it by the menu's own search, once, with no walk of the bar,
-    /// under every arm. The control, Cmd-K (Keep), held: the route walks
-    /// the bar for it.
+    /// under every arm, and its line says so (`held=false`, `fire=menu`).
+    /// The control, Cmd-K (Keep), held: the route walks the bar for it.
     fn an_unheld_chord_in_a_wild_bar_is_searched_with_no_find(t: &mut Fixture) {
         let Keys { j, k, seven, .. } = t.keys;
         let cmd = CGEventFlags::MaskCommand;
@@ -1573,6 +1573,22 @@ mod mac {
             );
             assert_eq!(menu_fire::finds(), finds, "{what}: no find");
         }
+        // Dispatched whole, so the declined key-down reaches `keyDown:` and
+        // leaves no declined stamp behind for a later check.
+        let lines = captured(tracing::Level::DEBUG, || {
+            let (taken, view, _) = t.dispatch_counted(&typed(j, cmd));
+            assert_eq!((taken, view), (false, 1), "Cmd-J, logged");
+        });
+        let line = search_line(&lines);
+        for field in [
+            " taken=false",
+            " fire=menu",
+            " fell_back=false",
+            " held=false",
+        ] {
+            assert!(line.contains(field), "{field:?} in {line:?}");
+        }
+        assert!(!line.contains(" find_micros="), "no find: {line:?}");
         let finds = menu_fire::finds();
         assert!(t.offer(k), "Cmd-K taken");
         assert_eq!(sent(), [(Command::App(KEEP), true)]);
@@ -2935,6 +2951,7 @@ mod mac {
             " taken=true",
             " fire=item",
             " fell_back=false",
+            " held=true",
             " find_micros=",
             " key_at=",
             " validations=1",

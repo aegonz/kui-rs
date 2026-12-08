@@ -161,7 +161,9 @@
 //! **Cost, per Command key-down offered** (main thread): the main menu's
 //! read and the walked menu's weak load (two retains), the key-down's two
 //! strings and flags (six messages), two relaxed loads, a borrow and up to
-//! two binary searches of a few dozen chords; for a held app item, its
+//! three binary searches of a few dozen chords (each string's, and for a
+//! chord the gate searches, its `ignoring` unit's alone,
+//! [`ChordTable::holds`]); for a held app item, its
 //! validation (relaxed loads); for a passed fixed key, one retain (the
 //! mark). Per key-down, at the view's `keyDown:` entry, a thread-local
 //! take of the mark; at its `performKeyEquivalent:` entry and per
@@ -248,7 +250,9 @@ pub struct ChordTable {
     /// key) is held under Command: every typed character key is searched.
     wild: bool,
     /// An item opted out of localization on a key equivalent AppKit would
-    /// otherwise localize ([`Self::opted_out`]).
+    /// otherwise localize ([`Self::opted_out`]). An item the observer
+    /// merged from a menu outside the bar may set it too: that only keeps
+    /// the find's walk until the next walk.
     opt_out: bool,
     /// Every chord is searched.
     open: bool,
@@ -467,6 +471,12 @@ impl ChordTable {
     /// did, the first item that takes a localizable chord is one AppKit
     /// may localize, so the view's find leaves the chord to the menu's
     /// search without walking.
+    ///
+    /// Like the rest of the table, it knows an item only as walked or as a
+    /// menu notice merged it: an item switched to opt out after the walk
+    /// with no notice (`setAllowsAutomaticKeyEquivalentLocalization:`; KUI
+    /// never calls it) is fired by the menu's own search, which flashes its
+    /// title, until the next walk. No chord is lost.
     pub const fn opted_out(&self) -> bool {
         self.opt_out
     }
@@ -521,16 +531,22 @@ pub struct Gated {
     /// The current table holds the chord by its key alone
     /// ([`ChordTable::holds`]); true when the table cannot tell (stale,
     /// open, or the prefilter off). False: the view's find would miss, so
-    /// the view fires it by the menu's own search, with no find.
+    /// the view fires it by the menu's own search, with no find. Read only
+    /// for a chord the gate searches. False for a chord no item holds
+    /// ([`Found::None`]); a chord passed by as disabled may read true.
     pub held: bool,
     /// An item opted out of localization ([`ChordTable::opted_out`]); true
-    /// when the table cannot tell.
+    /// when the table cannot tell (stale, open, or the prefilter off).
     pub opt_out: bool,
+    /// The table is open ([`ChordTable::is_open`], [`is_open`]), read in the
+    /// gate's borrow: the view fires by the menu's own search.
+    pub open: bool,
 }
 
 impl Gated {
-    /// `gate` for `chord` with no table read (the prefilter off): the
-    /// view's find runs as it would with no table.
+    /// `gate` for `chord` with no table read (stale, or the prefilter off):
+    /// the view's find runs as it would with no table. `open` is false: the
+    /// prefilter-off caller reads it itself ([`is_open`]).
     pub const fn unread(gate: Gate, chord: Chord) -> Self {
         Self {
             gate,
@@ -538,6 +554,7 @@ impl Gated {
             chord,
             held: true,
             opt_out: true,
+            open: false,
         }
     }
 }
@@ -739,7 +756,8 @@ mod mac {
     };
 
     use super::{
-        Chord, ChordMods, ChordTable, Gate, Gated, Holder, ItemTag, Mode, decide, fixed_keys, mode,
+        Chord, ChordMods, ChordTable, Found, Gate, Gated, Holder, ItemTag, Mode, decide,
+        fixed_keys, mode,
     };
     use crate::ns_string::utf8_of;
     use crate::window::menu_actions::types_in_text;
@@ -818,10 +836,11 @@ mod mac {
     }
 
     /// What the view does with `event`, a key-down with Command it offers
-    /// to `menu`, the main menu ([`Gate`]), whether both its strings are
-    /// fixed keys ([`Gated::fixed`]), its chord, and what the table says
-    /// for the view's find ([`Gated::held`], [`Gated::opt_out`]).
+    /// to `menu`, the main menu ([`Gated`]).
     ///
+    /// The answer ([`Gate`]), whether both its strings are fixed keys
+    /// ([`Gated::fixed`]), its chord, and what the table says for the
+    /// view's find ([`Gated::held`], [`Gated::opt_out`], [`Gated::open`]).
     /// The chord is looked up by both its strings
     /// ([`ChordTable::find_typed`]), and by its `ignoring` unit alone
     /// ([`ChordTable::holds`]), in the same borrow. `on` validates an app
@@ -847,22 +866,25 @@ mod mac {
                 || live.walking.get();
             (!stale).then(|| {
                 live.table.try_borrow().map(|table| {
-                    (
-                        table.find_typed(ignoring, typed, mods),
-                        table.holds(ignoring, mods),
-                        table.opted_out(),
-                    )
+                    let found = table.find_typed(ignoring, typed, mods);
+                    // A chord no item holds (`Found::None`) is held by
+                    // neither string: no third search. A disabled one still
+                    // runs it; nothing reads `held` for a chord passed by.
+                    let held = found != Found::None && table.holds(ignoring, mods);
+                    let open = table.is_open();
+                    (found, held, table.opted_out() || open, open)
                 })
             })
         });
         let fixed = fixed_keys(ignoring, typed);
         match read {
-            Some(Ok((found, held, opt_out))) => Gated {
+            Some(Ok((found, held, opt_out, open))) => Gated {
                 gate: decide(found, on),
                 fixed,
                 chord,
                 held,
                 opt_out,
+                open,
             },
             _ => Gated {
                 fixed,
