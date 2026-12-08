@@ -87,6 +87,7 @@ const MIN_TEXT_ROOM: f32 = 28.0;
 /// Initial pointer-hold delay before inline stepper auto-repeat fires.
 pub const STEPPER_HOLD_DELAY: Duration = Duration::from_millis(400);
 
+// F-645 (b) tracks the deadline wake a still hold needs.
 /// Repeat interval while holding an inline stepper micro key past
 /// [`STEPPER_HOLD_DELAY`].
 ///
@@ -95,7 +96,6 @@ pub const STEPPER_HOLD_DELAY: Duration = Duration::from_millis(400);
 /// (kui-core fires it once, 500 ms in). A hold that does not move steps once
 /// at the press and once at that long press, and no more, until kui-core
 /// can wake a handler at a deadline.
-// F-645 (b) tracks the deadline wake.
 pub const STEPPER_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Scale threshold below which numeric glyphs snap to whole-pixel pitch
@@ -274,9 +274,9 @@ impl NumFieldValue {
         }
     }
 
-    /// Entry mode's step: `next` becomes the draft, all of it selected, as
-    /// if typed, so Enter commits it and Escape or a blur reverts it. A step
-    /// back onto [`Self::live`] leaves the field clean again.
+    /// Entry mode's step: `next` becomes the draft, all of it selected so the
+    /// next digit replaces it; Enter commits it and Escape or a blur reverts
+    /// it. A step back onto [`Self::live`] leaves the field clean again.
     fn step_draft(
         &mut self,
         next: Fixed,
@@ -956,9 +956,9 @@ impl<Src, Stp, OnCom, Blk, Stl> NumField<Src, Stp, OnCom, Blk, Stl> {
     /// `max` unless [`Self::fixed_chars`] or [`Self::width`] is set.
     ///
     /// Bounds are often run-time data (a risk limit, buying power), so a bad
-    /// pair does not stop a release build: a bound that is no number
-    /// (`scale > MAX_SCALE`) drops the clamp, and `min > max` keeps `max`
-    /// alone (`(max, max)`, the stricter cap). A debug build stops on either.
+    /// pair stops nothing: `min > max` keeps `max` alone (`(max, max)`, the
+    /// stricter cap). A bound that is no number (`scale > MAX_SCALE`) is a
+    /// bug: a debug build stops on it, a release build drops the clamp.
     #[must_use]
     pub const fn clamp(mut self, min: Fixed, max: Fixed) -> Self {
         let numbers = min.scale <= MAX_SCALE && max.scale <= MAX_SCALE;
@@ -971,7 +971,6 @@ impl<Src, Stp, OnCom, Blk, Stl> NumField<Src, Stp, OnCom, Blk, Stl> {
             return self;
         }
         let ordered = !matches!(cmp_fixed(min, max), Some(Ordering::Greater));
-        debug_assert!(ordered, "NumField clamp requires min <= max");
         self.clamp = Some(if ordered { (min, max) } else { (max, max) });
         self
     }
@@ -1449,8 +1448,9 @@ pub struct NumFieldBody<Src, Stp = Option<Steps>, OnCom = (), Blk = bool, Stl = 
     focused: bool,
     taken: bool,
     /// The stamp of the pointer press that gave the focus in entry mode: that
-    /// press's own `Down` keeps the select-all instead of placing the caret.
-    /// Any other press (another button, or a later one) clears it.
+    /// press's own primary `Down` (same stamp) keeps the select-all instead of
+    /// placing the caret. A right click's focus never matches a later left
+    /// click, and the next primary `Down` takes it either way.
     focus_press: Option<Instant>,
     first_click_hold: bool,
     entry_committed: bool,
@@ -1638,7 +1638,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         let steps = steps_src.get(cx.lease());
         // A step starts from the draft when it parses, else from the app's
         // value, `live` (a dirty field's `value` can be older than an app
-        // write).
+        // write). `valid`: the draft is one Enter would commit.
         let start = {
             let lease = cx.lease();
             source.get(lease).map(|state| {
@@ -1648,10 +1648,12 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                 } else {
                     None
                 };
-                (parsed.unwrap_or(v.live), parsed.is_some())
+                let valid =
+                    parsed.is_some() && validate_draft(v.draft.as_str(), steps, clamp).is_ok();
+                (parsed.unwrap_or(v.live), valid)
             })
         };
-        let Some((base, parsed)) = start else {
+        let Some((base, valid)) = start else {
             return;
         };
         let delta = match (dir, shift) {
@@ -1674,8 +1676,10 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
             return;
         }
         // F-645 (a): a step commits only when it moves the app's value or
-        // commits a draft that parsed. A press at a clamp wall on a clean
-        // field leaves `next` equal to `live`, so it fires nothing.
+        // commits a valid draft. A press at a clamp wall on a clean field
+        // leaves `next` equal to `live`, so it fires nothing; a draft the
+        // step throws away (no number, off the grid, out of range) fires
+        // only if the value moved.
         let commits = source
             .update(cx.lease(), |field, marks| {
                 field.value.edit_if(marks, |v| {
@@ -1683,7 +1687,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                         v.dirty || v.live == v.value,
                         "a clean field's live value is its committed value"
                     );
-                    let commits = (v.dirty && parsed) || v.live != next;
+                    let commits = valid || v.live != next;
                     let changed = v.commit_clean(next);
                     (commits, changed)
                 })
@@ -2649,9 +2653,6 @@ where
                 Handled::Yes
             }
             Event::Down { at, .. } => {
-                // Another button's press (a right click focuses too) is not
-                // the primary press entry mode keeps the select-all for.
-                self.focus_press = None;
                 self.over = inside(at, size);
                 self.hover_stepper = layout.hit_stepper(at);
                 Handled::No

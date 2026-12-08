@@ -1527,8 +1527,9 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
     /// The props' [`TextField::secure`], as the handler in progress read it.
     secure: bool,
     /// The stamp of the pointer press that gave the focus in entry mode: that
-    /// press's own `Down` keeps the select-all instead of placing the caret.
-    /// Any other press (another button, or a later one) clears it.
+    /// press's own primary `Down` (same stamp) keeps the select-all instead of
+    /// placing the caret. A right click's focus never matches a later left
+    /// click, and the next primary `Down` takes it either way.
     focus_press: Option<Instant>,
     /// Holding the pointer down from the click that gained focus in entry mode,
     /// so its matching `Up` is consumed cleanly without dragging.
@@ -2573,9 +2574,6 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 Handled::Yes
             }
             Event::Down { at, .. } => {
-                // Another button's press (a right click focuses too) is not
-                // the primary press entry mode keeps the select-all for.
-                self.focus_press = None;
                 self.over = inside(at, size);
                 Handled::No
             }
