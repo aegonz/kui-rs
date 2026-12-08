@@ -5,9 +5,10 @@
 //! A style asks its family at a weight no face of the family has and no
 //! `wght` axis of its faces covers: Tuffy, whose one face is 500, at 400;
 //! IBM Plex Sans, bundled as Regular and Italic (both 400), at bold. The
-//! family's nearest face draws the text, as CSS and AppKit do, and not the
-//! first family on the fallback list (`.SF NS` on macOS). A character the
-//! family lacks still falls back, at the weight the style asked for.
+//! family's nearest face draws the text, as CSS does (and, we infer,
+//! AppKit, which does not synthesize bold), and not the first family on the
+//! fallback list (`.SF NS` on macOS). A character the family lacks still
+//! falls back, at the weight the style asked for.
 //!
 //! Without the patch the macOS cases draw in `.SF NS`. A library with no
 //! fallback family on its list (the bundled-only arm) drew the family
@@ -195,16 +196,24 @@ fn tuffy_at_400_draws_tuffy_beside_sf_ns() {
 }
 
 /// IBM Plex Sans, bundled as Regular and Italic, asked at bold draws Plex
-/// Regular (Italic for bold italic, its own slant), not `.SF NS` at 700.
+/// Regular (Italic for bold italic, its own slant), not `.SF NS` at 700:
+/// named, and as the default family a style with no family resolves to
+/// (the generic sans-serif, which takes the same path).
 #[cfg(target_os = "macos")]
 #[test]
 fn plex_at_bold_draws_plex_regular_not_sf_ns_bold() {
     let files = bundled_and_sf_ns();
-    for library in [&files, curated()] {
+    let named = TextStyle::default().font_family(PLEX_FAMILY).bold();
+    // `bundled_and_sf_ns` makes Plex the default family; the curated
+    // library has none.
+    for (library, bold) in [
+        (&files, named),
+        (&files, TextStyle::default().bold()),
+        (curated(), named),
+    ] {
         let mut engine = TextEngine::new(library);
         let plex = face(library, PLEX_FAMILY, fontdb::Style::Normal);
         let plex_italic = face(library, PLEX_FAMILY, fontdb::Style::Italic);
-        let bold = TextStyle::default().font_family(PLEX_FAMILY).bold();
         assert_draws_in(library, &mut engine, SAMPLE, &bold, plex, 700);
         assert_draws_in(
             library,
