@@ -1811,7 +1811,9 @@ impl Painter {
     /// block), so no header is read. The kept runs cover the chunk's
     /// blocks ([`Self::keep_runs`] checks its walk). They are the runs the
     /// chunk's write pushed, so a planted `DropGivenBounds` (the `mutants`
-    /// feature) reaches them through that write. Inlined into both its
+    /// feature) reaches the kept runs of the chunks written after it is
+    /// planted; a chunk kept before replays its own bounds until it is
+    /// written again. Inlined into both its
     /// callers, [`Self::replay`] and [`Self::replay_keeping`]: out of line,
     /// the push of kept footprints it replaced cost a FULL publish a call a
     /// chunk (core/paint_full +0.08 %); not measured apart for this one.

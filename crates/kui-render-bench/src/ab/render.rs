@@ -554,6 +554,11 @@ mod tests {
         let lines = ["render/lines".to_owned()];
         assert!(selects(&lines, "render/lines_tick") && !selects(&lines, "render/rrect_tick"));
         assert!(selects(&["host/".to_owned()], "host/idle_tick"));
+    }
+
+    /// Every workload, in report order.
+    #[test]
+    fn the_workloads_are_named_in_report_order() {
         assert_eq!(
             names(),
             [
