@@ -19,10 +19,6 @@ use kui_text::StyleId;
 
 use crate::chassis::{self, ChassisMotion, Cue, Cues};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
-use crate::exec::{
-    HoldBind, HoldSource, HoldSpec, InstantSource, StagedSource, Timed, drive_hold_event,
-    paint_hold_fill, sample_hold_progress,
-};
 use crate::feel::{
     Finish, Part, PartDraw, Position, Recipe, State, paint_part, paint_part_styled,
     recipe_motion_fits,
@@ -30,6 +26,10 @@ use crate::feel::{
 use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
 use crate::look::{Look, Mute, RecipeRef, Themed, WidgetInput, WidgetProps};
+use crate::pad::{
+    HoldBind, HoldSource, HoldSpec, InstantSource, StagedSource, Timed, drive_hold_event,
+    paint_hold_fill, sample_hold_progress,
+};
 use crate::segmented::BoolSource;
 use crate::text::Text;
 use crate::theme::Token;

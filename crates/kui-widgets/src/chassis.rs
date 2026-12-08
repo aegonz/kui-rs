@@ -1596,11 +1596,11 @@ mod tests {
     #[test]
     fn nothing_animates_but_the_outside_focus_ring() {
         for feel in [&SCALED_FEEL, &UNSCALED_FEEL] {
-            // (a) Segments and ExecPad: 0 tracks, 0 frames, 0 Props, flush SegmentRing inside box.
+            // (a) Segments and ActionPad: 0 tracks, 0 frames, 0 Props, flush SegmentRing inside box.
             for (part, checked) in [
                 (Part::GroupSegment, Some(false)),
                 (Part::StripSegment, Some(false)),
-                (Part::ExecPad, Some(false)),
+                (Part::ActionPad, Some(false)),
             ] {
                 let (focus_anims, focus_wants, focus_props, press_props, rel_props, quads) =
                     drive_part(feel, part, checked);

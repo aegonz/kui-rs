@@ -1130,10 +1130,10 @@ fn full_fidelity_gradients_bevel_catchlights_and_inset_cushions() {
 }
 
 /// MT-D6 §11 test 8: `TROUGH`'s `Refused` drawn records differ from every
-/// other state's in every finish of `ExecPad` and `Readout`.
+/// other state's in every finish of `ActionPad` and `Readout`.
 #[test]
 fn trough_refused_records_differ_from_every_other_state() {
-    for part in [Part::ExecPad, Part::Readout] {
+    for part in [Part::ActionPad, Part::Readout] {
         for finish in Finish::ALL {
             let swatches: Vec<Swatch> = State::ALL
                 .into_iter()
@@ -1695,7 +1695,7 @@ fn assert_positioned_runs_render_distinct_pixels(theme: &Theme) {
         (Position::First, Axis::Column),
         (Position::Last, Axis::Column),
     ];
-    for part in [Part::GroupSegment, Part::StripSegment, Part::ExecPad] {
+    for part in [Part::GroupSegment, Part::StripSegment, Part::ActionPad] {
         let pos_swatches: Vec<RunSwatch> = pos_cases
             .iter()
             .map(|&(position, axis)| RunSwatch {
@@ -1726,7 +1726,7 @@ fn assert_positioned_runs_render_distinct_pixels(theme: &Theme) {
 
 /// MT-D6 §11 test 4b: `Refused` differs from every other state in every finish
 /// and scheme by at least 32 pixels at 1x (scaled by `scale^2`) by >= 8/255 in
-/// one channel, at `Only`/`First`/`Last` for `ExecPad` and `Only` for `Readout`,
+/// one channel, at `Only`/`First`/`Last` for `ActionPad` and `Only` for `Readout`,
 /// plus a planted negative control that passes `fits()` and fails 4b.
 #[test]
 fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
@@ -1750,10 +1750,10 @@ fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
                 (Position::First, Axis::Column),
                 (Position::Last, Axis::Column),
             ] {
-                let diff = min_refused_diff_pixels(theme, Part::ExecPad, pos, axis, scale);
+                let diff = min_refused_diff_pixels(theme, Part::ActionPad, pos, axis, scale);
                 assert!(
                     diff >= min_px,
-                    "{label} ExecPad {pos:?}/{axis:?} at {scale}x: min_diff={diff} < {min_px}"
+                    "{label} ActionPad {pos:?}/{axis:?} at {scale}x: min_diff={diff} < {min_px}"
                 );
             }
             let diff =

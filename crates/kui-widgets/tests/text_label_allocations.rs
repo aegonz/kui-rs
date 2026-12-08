@@ -118,7 +118,7 @@ fn the_counter_counts_a_planted_allocation() {
 
 #[test]
 fn inline_text_format_and_text_share_allocate_nothing() {
-    let shared = Text::from(ByPtr::new(Arc::<str>::from("AAPL")));
+    let shared = Text::from(ByPtr::new(Arc::<str>::from("TEMP")));
     let (allocs, (formatted, cloned)) = allocations(|| {
         let formatted: InlineText<32> =
             InlineText::format_truncating(format_args!("{:.2}", 100.123_456));
@@ -139,8 +139,8 @@ struct Rig {
     slate: SchemeId,
     teal: PaletteId,
     alt: FeelId,
-    sym_a: ByPtr<Arc<str>>,
-    sym_b: ByPtr<Arc<str>>,
+    tag_a: ByPtr<Arc<str>>,
+    tag_b: ByPtr<Arc<str>>,
 }
 
 impl Rig {
@@ -157,8 +157,8 @@ impl Rig {
         .with_text(TextConfig::new(library(), declared));
         let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
         unrooted.set_viewport(320, 240, 2.0);
-        let sym_a = ByPtr::new(Arc::<str>::from("AAPL"));
-        let sym_b = ByPtr::new(Arc::<str>::from("MSFT"));
+        let tag_a = ByPtr::new(Arc::<str>::from("TEMP"));
+        let tag_b = ByPtr::new(Arc::<str>::from("LOAD"));
         let (st, themes, slate, teal, alt) = {
             let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
@@ -167,7 +167,7 @@ impl Rig {
             let alt = themes.add_feel(&mut lease, &ALT_FEEL);
             let st = lease.insert_state(|cx| Model {
                 tick: cx.local(0),
-                shared: cx.local(sym_a.share()),
+                shared: cx.local(tag_a.share()),
                 single_text: cx.local(InlineText::from_str_truncating("WARM-0")),
                 cell_text: cx.local(InlineText::from_str_truncating("100.12")),
                 count: cx.local(10),
@@ -190,8 +190,8 @@ impl Rig {
             slate,
             teal,
             alt,
-            sym_a,
-            sym_b,
+            tag_a,
+            tag_b,
         }
     }
 
@@ -220,7 +220,7 @@ impl Rig {
         }
         // Warm both steady vocabularies into TextEngine's shape cache & LocalSlots.
         self.phases.lease().update(self.st, |m, marks| {
-            m.shared.set(marks, self.sym_b.share());
+            m.shared.set(marks, self.tag_b.share());
             m.single_text
                 .set(marks, InlineText::from_str_truncating("WARM-1"));
             m.cell_text
@@ -230,7 +230,7 @@ impl Rig {
         });
         self.frame(false);
         self.phases.lease().update(self.st, |m, marks| {
-            m.shared.set(marks, self.sym_a.share());
+            m.shared.set(marks, self.tag_a.share());
             m.single_text
                 .set(marks, InlineText::from_str_truncating("WARM-0"));
             m.cell_text
@@ -316,7 +316,7 @@ fn assert_zero_steady_checks(rig: &mut Rig) {
 
     // 6. Warm Label::text(Shared) prop switch between pre-allocated handles: 0 allocs.
     let (allocs, _) = allocations(|| {
-        let next = rig.sym_b.share();
+        let next = rig.tag_b.share();
         rig.phases
             .lease()
             .update(rig.st, |m, marks| m.shared.set(marks, next));

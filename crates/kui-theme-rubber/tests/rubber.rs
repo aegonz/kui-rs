@@ -429,7 +429,7 @@ fn rubber_tactile_release_motion_eases_within_160ms_and_settles() {
 
 /// MT-11c: verify all 19 new Soft Rubber × Smoked recipes match
 /// `docs/v2/plan/designs/2026-11-23-soft-rubber-translation.md` (§2–§5) and
-/// `design-prototype.html` (`f765fbe4735e0088…`), pass compile-time
+/// the design prototype (`f765fbe4735e0088…`), pass compile-time
 /// `RUBBER.fits()` and `RUBBER.idles()`, and emit zero literal colors across
 /// every part, finish, state, position, and axis.
 #[allow(clippy::too_many_lines)]
@@ -518,11 +518,11 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
         "StripKey idle is Strip cushion without its under-shade"
     );
 
-    let exec_bay = RUBBER.recipe(Part::ExecBay, Finish::Neutral);
-    assert_eq!(exec_bay.radius.radii().top_left, 14.0);
-    assert_eq!(exec_bay.look(State::Idle).layers.len(), 4);
+    let action_bay = RUBBER.recipe(Part::ActionBay, Finish::Neutral);
+    assert_eq!(action_bay.radius.radii().top_left, 14.0);
+    assert_eq!(action_bay.look(State::Idle).layers.len(), 4);
 
-    // Positioned segments & exec pads.
+    // Positioned segments & action pads.
     let grp_n = RUBBER.recipe(Part::GroupSegment, Finish::Neutral);
     assert_eq!((grp_n.radius.radii().top_left, grp_n.seam_w), (12.0, 1.0));
     assert!(
@@ -565,26 +565,26 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
             )))
     );
 
-    // ExecPad: radius 13, face-only hover (no ink change, no glow), key-depth press.
+    // ActionPad: radius 13, face-only hover (no ink change, no glow), key-depth press.
     for finish in [
         Finish::Neutral,
         Finish::Positive,
         Finish::Negative,
         Finish::Warning,
     ] {
-        let pad = RUBBER.recipe(Part::ExecPad, finish);
+        let pad = RUBBER.recipe(Part::ActionPad, finish);
         assert_eq!((pad.radius.radii().top_left, pad.seam_w), (13.0, 1.0));
         assert_eq!(
             pad.look(State::Hover).ink,
             pad.look(State::Idle).ink,
-            "ExecPad {finish:?} hover changes face only (no ink change)"
+            "ActionPad {finish:?} hover changes face only (no ink change)"
         );
         assert!(
             !pad.look(State::Hover)
                 .layers
                 .iter()
                 .any(|l| matches!(l, Layer::Outer(_))),
-            "ExecPad {finish:?} hover carries no outer glow"
+            "ActionPad {finish:?} hover carries no outer glow"
         );
         assert!(
             pad.look(State::Pressed)
@@ -595,7 +595,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
                     6.5,
                     Token::ShadowInsetDark
                 ))),
-            "ExecPad {finish:?} pressed uses key depth (5, 6, σ6.5)"
+            "ActionPad {finish:?} pressed uses key depth (5, 6, σ6.5)"
         );
         assert_eq!(pad.look(State::Blocked).ink, Token::MutedDim);
         assert_eq!(pad.look(State::Refused).layers.len(), 5);
@@ -655,7 +655,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
     );
     assert_eq!(
         RUBBER
-            .recipe(Part::StrikeCell, Finish::Neutral)
+            .recipe(Part::CenterCell, Finish::Neutral)
             .look(State::Selected)
             .layers
             .len(),
@@ -823,16 +823,16 @@ fn paint_rubber_swatches(swatches: &[RubberSwatch]) -> FrameDelta {
 }
 
 /// MT-D6 §11 (MT-11c gate): `RUBBER`'s `Refused` drawn records differ from
-/// every other state in every finish of `ExecPad` (across `Only`/`First`/`Last`
+/// every other state in every finish of `ActionPad` (across `Only`/`First`/`Last`
 /// in `Row` and `Column`) and `Readout` (`Only`).
 #[test]
 fn rubber_refused_records_differ_from_every_other_state_when_drawn() {
     let cases = [
-        (Part::ExecPad, Position::Only, Axis::Row),
-        (Part::ExecPad, Position::First, Axis::Row),
-        (Part::ExecPad, Position::Last, Axis::Row),
-        (Part::ExecPad, Position::First, Axis::Column),
-        (Part::ExecPad, Position::Last, Axis::Column),
+        (Part::ActionPad, Position::Only, Axis::Row),
+        (Part::ActionPad, Position::First, Axis::Row),
+        (Part::ActionPad, Position::Last, Axis::Row),
+        (Part::ActionPad, Position::First, Axis::Column),
+        (Part::ActionPad, Position::Last, Axis::Column),
         (Part::Readout, Position::Only, Axis::Row),
     ];
     for (part, position, axis) in cases {

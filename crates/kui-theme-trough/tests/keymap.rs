@@ -232,20 +232,20 @@ fn insert_desk_state(
     lease.insert_state(|cx| DeskModel {
         mods: cx.local(mods),
         sheet_labels: [
-            cx.local(ModText::<32>::new("Buy @ Bid").shift("Buy @ Ask")),
-            cx.local(ModText::<32>::new("Sell @ Ask").shift("Sell @ Bid")),
+            cx.local(ModText::<32>::new("Save Draft").shift("Save Copy")),
+            cx.local(ModText::<32>::new("Send Now").shift("Send Later")),
             cx.local(ModText::<32>::new("Cancel All")),
             cx.local(ModText::<32>::new("Close Sheet")),
         ],
         sheet_states: states.map(|s| cx.local(s)),
         leg_labels: [
-            cx.local(InlineText::<32>::from_str_truncating("Buy @ Bid")),
-            cx.local(InlineText::<32>::from_str_truncating("Sell @ Ask")),
+            cx.local(InlineText::<32>::from_str_truncating("Save Draft")),
+            cx.local(InlineText::<32>::from_str_truncating("Send Now")),
             cx.local(InlineText::<32>::from_str_truncating("Keymap")),
         ],
         leg_alts: [
-            cx.local(InlineText::<32>::from_str_truncating("Buy @ Ask")),
-            cx.local(InlineText::<32>::from_str_truncating("Sell @ Bid")),
+            cx.local(InlineText::<32>::from_str_truncating("Save Copy")),
+            cx.local(InlineText::<32>::from_str_truncating("Send Later")),
             cx.local(InlineText::<32>::from_str_truncating("")),
         ],
         leg_states: [

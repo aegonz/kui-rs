@@ -165,8 +165,8 @@ fn build_warm_rig() -> WarmRig {
         mods: cx.local(Modifiers::NONE),
         latest_mods: lm,
         labels: [
-            cx.local(ModText::<32>::new("Buy @ 100.00").shift("Buy @ 100.25")),
-            cx.local(ModText::<32>::new("Sell @ 100.25").shift("Sell @ 100.00")),
+            cx.local(ModText::<32>::new("Zoom @ 100.00").shift("Zoom @ 100.25")),
+            cx.local(ModText::<32>::new("Scale @ 100.25").shift("Scale @ 100.00")),
             cx.local(ModText::<32>::new("Cancel All")),
             cx.local(ModText::<32>::new("Flatten")),
         ],
@@ -177,13 +177,13 @@ fn build_warm_rig() -> WarmRig {
             cx.local(KeymapState::READY),
         ],
         leg_labels: [
-            cx.local(inline32("Buy @ Bid")),
-            cx.local(inline32("Sell @ Ask")),
+            cx.local(inline32("Save Draft")),
+            cx.local(inline32("Send Now")),
             cx.local(inline32("Help")),
         ],
         leg_alts: [
-            cx.local(inline32("Buy @ Ask")),
-            cx.local(inline32("Sell @ Bid")),
+            cx.local(inline32("Save Copy")),
+            cx.local(inline32("Send Later")),
             cx.local(inline32("")),
         ],
         leg_states: [
@@ -241,9 +241,9 @@ fn build_warm_rig() -> WarmRig {
         delta.reset();
         let _ = phases.frame(false, &mut delta);
     }
-    for label in ["Buy @ 100.50", "Buy @ 100.00"] {
+    for label in ["Zoom @ 100.50", "Zoom @ 100.00"] {
         phases.lease().update(st, |m, marks| {
-            m.labels[0].set(marks, ModText::<32>::new(label).shift("Buy @ 100.25"));
+            m.labels[0].set(marks, ModText::<32>::new(label).shift("Zoom @ 100.25"));
             m.leg_labels[0].set(marks, inline32(label));
         });
         delta.reset();
@@ -315,7 +315,7 @@ fn steady_keymap_and_legend_frames_allocate_zero() {
     }
 
     // 2. Per-row live label update on Legend: exact 0 allocs, [0, 0, 0, 1] lanes.
-    for text in ["Buy @ 100.50", "Buy @ 100.00"] {
+    for text in ["Zoom @ 100.50", "Zoom @ 100.00"] {
         let (allocs, (v, def)) = allocations(|| {
             rig.phases.lease().update(rig.st, |m, marks| {
                 m.leg_labels[0].set(marks, inline32(text));
@@ -338,7 +338,7 @@ fn steady_keymap_and_legend_frames_allocate_zero() {
     // 2b. Control: the 0 above holds for values already in the shape cache. A
     // value never drawn before is shaped in Paint, which allocates; drawn
     // again it allocates 0. One item repaints either way, with 0 B/M/P.
-    let fresh = "Buy @ 100.37";
+    let fresh = "Zoom @ 100.37";
     let (first, (v, def)) = allocations(|| tick_legend_label(&mut rig, fresh));
     eprintln!("never-seen legend label '{fresh}': {first} allocations");
     assert!(
@@ -347,7 +347,7 @@ fn steady_keymap_and_legend_frames_allocate_zero() {
          module doc's allocation claim"
     );
     assert_eq!((v, def), ([0, 0, 0, 1], 0));
-    let (warm, _) = allocations(|| tick_legend_label(&mut rig, "Buy @ 100.00"));
+    let (warm, _) = allocations(|| tick_legend_label(&mut rig, "Zoom @ 100.00"));
     assert_eq!(warm, 0);
     let (again, (v, def)) = allocations(|| tick_legend_label(&mut rig, fresh));
     assert_eq!(again, 0, "'{fresh}' drawn a second time must allocate 0");

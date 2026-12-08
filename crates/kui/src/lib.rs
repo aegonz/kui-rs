@@ -387,15 +387,15 @@ pub mod theme {
 /// ```
 /// use kui::menu::*;
 ///
-/// const BUY: CommandId = CommandId(1);
+/// const BOLD: CommandId = CommandId(1);
 /// const GRID: CommandId = CommandId(2);
 ///
 /// const BAR: CheckedBar = assert_bar(&[
 ///     Menu::app(&[]),
 ///     Menu::new(
-///         "Trade",
+///         "Format",
 ///         &[
-///             Item::new("Buy", BUY).hint("B").gated(),
+///             Item::new("Bold", BOLD).hint("B").gated(),
 ///             Item::new("Show Grid", GRID).key('g', Modifiers::PRIMARY).checkable(),
 ///         ],
 ///     ),

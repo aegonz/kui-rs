@@ -398,7 +398,7 @@ static PROBE_SEGMENT: Recipe = Recipe {
     press: Press::NONE,
     motion: [Transition::INSTANT; MOTIONS],
 };
-static PROBE_EXEC_PAD: Recipe = {
+static PROBE_ACTION_PAD: Recipe = {
     let normal = StateLook {
         border: Token::Clear,
         ink: Token::TextStrong,
@@ -531,7 +531,7 @@ pub static FEEL: Feel = Feel::new(
         [&PROBE_SEGMENT; FINISHES],
         [&PROBE_MICRO_KEY; FINISHES],
         [&PROBE_BAY; FINISHES],
-        [&PROBE_EXEC_PAD; FINISHES],
+        [&PROBE_ACTION_PAD; FINISHES],
         [&PROBE_CHIP; FINISHES],
         [&PROBE_LED; FINISHES],
         [&PROBE_READOUT; FINISHES],

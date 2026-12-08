@@ -541,15 +541,15 @@ fn labeled_button_measures_insets_baseline_paints_ink_press_shift_and_rebind_res
     let (_, g_dis) = segment_records(&delta, labeled);
     assert_eq!(g_dis[0].color(), look.paint(Token::MutedDim).word());
 
-    // Unequal rebind from 2 chars ("OK") to 23 chars ("Confirm Execution Order"):
+    // Unequal rebind from 2 chars ("OK") to 23 chars ("Confirm Calendar Update"):
     // set_reserve grows chunk before Paint => over_reserve == 0, chunk_moves == 0!
     phases.lease().update(st, |m, marks| {
         m.enabled.set(marks, true);
-        m.text.set(marks, Text::from("Confirm Execution Order"));
+        m.text.set(marks, Text::from("Confirm Calendar Update"));
     });
     step_frame(&mut phases, &mut delta, false);
     let (_, g_long) = segment_records(&delta, labeled);
-    // "Confirm Execution Order" shapes with an "fi" ligature in Inter (22 glyphs for 23 chars).
+    // "Confirm Calendar Update" shapes with an "fi" ligature in Inter (22 glyphs for 23 chars).
     assert!(
         g_long.len() >= 20,
         "expected >= 20 glyphs, got {}",
@@ -1352,7 +1352,7 @@ impl Component for SwitchScreen {
     fn view(&self, ui: &mut Ui<'_>) {
         ui.column().gap(8.0).show(|ui| {
             ui.add(Label::text("Static", self.0));
-            ui.add(Button::labeled("Trade", self.0, ()));
+            ui.add(Button::labeled("Share", self.0, ()));
             ui.add(Toggle::labeled(true, "Armed", self.0, ()));
         });
     }
@@ -1611,7 +1611,7 @@ fn incremental_equals_fresh_oracle_across_button_toggle_and_theme_switches() {
     };
     let (mut inc, st, themes, slate, teal, alt) = build_oracle(&snap);
     let mut delta = FrameDelta::with_capacity(CAP);
-    let shared_lbl = ByPtr::new(Arc::<str>::from("Execute Limit Order"));
+    let shared_lbl = ByPtr::new(Arc::<str>::from("Publish Draft Notes"));
 
     type EditStep = (&'static str, Box<dyn Fn(&mut OracleSnap)>);
     let steps: Vec<EditStep> = vec![
@@ -1631,7 +1631,7 @@ fn incremental_equals_fresh_oracle_across_button_toggle_and_theme_switches() {
         ("toggle checked", Box::new(|s| s.tog_checked = true)),
         (
             "toggle labeled",
-            Box::new(|s| s.tog_label = Some(Text::from("Auto-Route"))),
+            Box::new(|s| s.tog_label = Some(Text::from("Auto-Reply"))),
         ),
         (
             "toggle primary",
@@ -1729,7 +1729,7 @@ fn check_control_glyph_ink(
 }
 
 fn assert_narrow_controls_at_scale(scale: f32) {
-    const LONG: &str = "Automatic Smart Routing Venue";
+    const LONG: &str = "Automatic Smart Backup Window";
     const NARROW_W: f32 = 104.0;
     const WIDE_W: f32 = 340.0;
 

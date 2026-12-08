@@ -90,7 +90,7 @@ pub enum KeymapStatus {
     Ready = 0,
     /// Action is active, latched, or staged.
     Active = 1,
-    /// Action is blocked by an interlock or risk gate.
+    /// Action is blocked by an interlock or a guard.
     Blocked = 2,
     /// Action is disabled / unavailable.
     Disabled = 3,
@@ -227,11 +227,11 @@ impl Word for KeymapState {
 /// ```
 /// use kui_widgets::{KeymapRow, KeymapState};
 ///
-/// let row = KeymapRow::text("B", "Buy @ Bid")
-///     .on_shift("Buy @ Ask".into())
+/// let row = KeymapRow::text("S", "Save")
+///     .on_shift("Save As".into())
 ///     .state(KeymapState::READY);
-/// assert_eq!(row.key.as_str(), "B");
-/// assert_eq!(row.label.as_str(), "Buy @ Bid");
+/// assert_eq!(row.key.as_str(), "S");
+/// assert_eq!(row.label.as_str(), "Save");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeymapRow<L = Text, St = KeymapState> {
@@ -458,8 +458,8 @@ const fn clamp_chars(chars: u8) -> u8 {
 /// let label_style = styles.declare(&TextStyle::default().font_size(13.0));
 ///
 /// let rows = [
-///     KeymapRow::text("B", "Buy @ Bid"),
-///     KeymapRow::text("S", "Sell @ Ask"),
+///     KeymapRow::text("S", "Save"),
+///     KeymapRow::text("O", "Open"),
 /// ];
 /// let sheet = Keymap::new(&rows, key_style, label_style).gap(8.0);
 /// assert_eq!(sheet.row_count(), 2);
@@ -678,7 +678,7 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
 /// Horizontal inline legend strip widget (`HT §2.3`).
 ///
 /// Renders each [`KeymapRow`] as an independent keyed segment along a single
-/// horizontal line so an action state update or quote tick repaints solely the
+/// horizontal line so an action state update or a value update repaints solely the
 /// segment whose cell changed, and holding `Shift` (or another modifier)
 /// switches text in `Paint` with `0` Build.
 ///
@@ -691,8 +691,8 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
 /// let label_style = styles.declare(&TextStyle::default().font_size(12.0));
 ///
 /// let items = [
-///     KeymapRow::text("B", "Buy"),
-///     KeymapRow::text("S", "Sell"),
+///     KeymapRow::text("S", "Save"),
+///     KeymapRow::text("O", "Open"),
 /// ];
 /// let legend = Legend::new(&items, key_style, label_style).gap(14.0);
 /// assert_eq!(legend.item_count(), 2);

@@ -69,9 +69,9 @@ const NEXT_KEY: u64 = 301;
 /// ```
 /// use kui_widgets::{Finish, Seg};
 ///
-/// let seg = Seg::new("CALL").short("C").finish(Finish::Positive);
-/// assert_eq!(seg.label.as_str(), "CALL");
-/// assert_eq!(seg.short.as_ref().map(kui_widgets::Text::as_str), Some("C"));
+/// let seg = Seg::new("LIST").short("L").finish(Finish::Positive);
+/// assert_eq!(seg.label.as_str(), "LIST");
+/// assert_eq!(seg.short.as_ref().map(kui_widgets::Text::as_str), Some("L"));
 /// assert_eq!(seg.finish, Finish::Positive);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]

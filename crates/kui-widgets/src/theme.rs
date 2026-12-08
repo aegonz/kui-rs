@@ -99,10 +99,12 @@ pub enum Token {
     ScrollThumbHover,
     ChartGrid,
     ChartText,
-    ChartVwap,
+    /// A chart's average line.
+    ChartMean,
     RowBg,
     RowAlt,
-    RowItm,
+    /// A tinted row (a row set apart by a rule the table applies).
+    RowTint,
     RowHover,
     StickyBg,
     PinShadow,
@@ -154,7 +156,7 @@ pub enum Token {
     AccentGlow,
     AccentRing,
     AccentInk,
-    /// `Accent` 7 % over `PressLo`: the selected chain half's end (derived
+    /// `Accent` 7 % over `PressLo`: the selected half-row's end (derived
     /// from the active [`Scheme`]'s [`Token::PressLo`] when left [`Srgb::UNSET`]).
     AccentPressLo,
     /// The Primary control's hover and pressed face stops.
@@ -725,9 +727,9 @@ pub enum Tone {
     /// Default body ink (`Token::Text`), neutral face.
     #[default]
     Plain,
-    /// Positive / buy / filled ink (`Token::Success`), positive face.
+    /// Positive / success / done ink (`Token::Success`), positive face.
     Positive,
-    /// Negative / sell / refused ink (`Token::Danger`), negative face.
+    /// Negative / error / refused ink (`Token::Danger`), negative face.
     Negative,
     /// Warning / caution / stale ink (`Token::Warning`), warning face.
     Warning,
@@ -784,7 +786,7 @@ pub enum TextRole {
     Body,
     /// Code and identifiers: 12 pt monospace.
     Mono,
-    /// Prices and sizes: 12 pt monospace, tabular figures.
+    /// Figures and amounts: 12 pt monospace, tabular figures.
     Numeric,
     /// Captions and table heads: 11 pt.
     Caption,
@@ -908,10 +910,10 @@ pub const ALL: [Token; CHROME_TOKENS + ACCENT_TOKENS] = {
         T::ScrollThumbHover,
         T::ChartGrid,
         T::ChartText,
-        T::ChartVwap,
+        T::ChartMean,
         T::RowBg,
         T::RowAlt,
-        T::RowItm,
+        T::RowTint,
         T::RowHover,
         T::StickyBg,
         T::PinShadow,

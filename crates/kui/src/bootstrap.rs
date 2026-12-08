@@ -411,7 +411,7 @@ mod tests {
     fn the_menu_bar_and_the_activity_reach_the_options() {
         const BAR: CheckedBar = assert_bar(&[
             Menu::app(&[]),
-            Menu::new("Trade", &[Item::new("Buy", CommandId(1)).gated()]),
+            Menu::new("Format", &[Item::new("Bold", CommandId(1)).gated()]),
             Menu::Edit,
             Menu::Window,
         ]);

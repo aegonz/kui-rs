@@ -137,7 +137,7 @@ impl Component for RubberStatusView {
             });
             ui.add(
                 Readout::new(2, self.body_style)
-                    .head("CONFIRM ORDER", self.head_style)
+                    .head("CONFIRM PRINT", self.head_style)
                     .finish_of(RubberStatusState::finish(self.st))
                     .refused(RubberStatusState::refused(self.st), FLASH)
                     .row(ReadoutRow::pair(

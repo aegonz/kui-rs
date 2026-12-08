@@ -240,7 +240,7 @@ impl Rig {
             });
             lease.update(st, |m, marks| {
                 let _ =
-                    m.a.set_text(marks, "Order-0123456789-ABCDEFGHIJKLMN-OPQRSTUVWXYZ");
+                    m.a.set_text(marks, "Entry-0123456789-ABCDEFGHIJKLMN-OPQRSTUVWXYZ");
             });
             (st, themes, slate, teal, alt)
         };
@@ -655,7 +655,7 @@ fn taken(rig: &mut Rig) -> Option<Arc<str>> {
 
 #[test]
 fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
-    const PASTED: &str = "Order-0123456789";
+    const PASTED: &str = "Entry-0123456789";
     let mut rig = Rig::new();
     rig.frame(true);
     let fields = nodes_of::<TextFieldBody<Lens<FormAllocState, FieldState>>>(&rig.phases);
@@ -719,7 +719,7 @@ fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
         allocations(|| {
             let inputs = [
                 menu(rig, Command::SelectAll, ""),
-                menu(rig, Command::Paste, "Order-01\n2345\r\n6789"),
+                menu(rig, Command::Paste, "Entry-01\n2345\r\n6789"),
             ];
             rig.send(&inputs);
         })
@@ -734,7 +734,7 @@ fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
     let lease = rig.phases.lease();
     assert_eq!(
         lease.state(rig.st).unwrap().a.text(&lease),
-        "Order-01 2345 6789"
+        "Entry-01 2345 6789"
     );
 }
 
@@ -746,7 +746,7 @@ fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
 /// dispatch twice.
 #[test]
 fn the_clipboards_order_costs_only_its_writes() {
-    const PASTED: &str = "Order-0123456789";
+    const PASTED: &str = "Entry-0123456789";
     let (mut rig, _) = warm_rig();
     let inputs = [
         menu(&mut rig, Command::SelectAll, ""),
@@ -828,7 +828,7 @@ fn a_refused_paste_allocates_and_shapes_nothing() {
     rig.send(&[move_to(mid_b), down(mid_b), up(mid_b)]);
     let mut big = String::new();
     while big.len() < 64 << 10 {
-        big.push_str("Order-0123\r\nline two\nline three\u{2028}");
+        big.push_str("Entry-0123\r\nline two\nline three\u{2028}");
     }
     let held = {
         let lease = rig.phases.lease();
@@ -960,7 +960,7 @@ fn paste_steps(rig: &mut Rig, texts: &[String], select: bool) -> (Steps, u64) {
 #[allow(clippy::too_many_lines, reason = "one row per paste size")]
 fn a_paste_steps_against_the_frame_budget() {
     const BUDGET_US: f64 = 1e6 / 165.0 / 2.0;
-    const LATIN: &str = "Order-0123456789 ";
+    const LATIN: &str = "Entry-0123456789 ";
     const WIDE: &str = "注文番号 東京 😀🚀 ";
     let (mut rig, mid_b) = warm_rig();
     let field_a = |rig: &mut Rig| {
