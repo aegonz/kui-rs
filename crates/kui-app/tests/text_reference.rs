@@ -40,8 +40,7 @@ use kui_core::layout::Align2;
 use kui_core::phase::{Body, Config, MeasureCx, PaintCx, Rd, TextConfig, lane};
 use kui_records::Paint;
 use kui_text::{
-    DeclaredStyles, FamilyStatus, FontLibrary, FontWeight, StyleId, SystemFonts, TextEngine,
-    TextStyle,
+    DeclaredStyles, FamilyStatus, FontLibrary, StyleId, SystemFonts, TextEngine, TextStyle,
 };
 use kui_types::{Color, Size};
 use serde_json::Value as Json;
@@ -121,15 +120,15 @@ struct Picture {
     smoothing: String,
 }
 
-/// A face: its id, the file KUI loads it from, whether it is gated, and
-/// its own weight (OS/2 `usWeightClass`), which KUI's style asks for so
-/// it draws the face CoreText drew (Tuffy's one face is 500).
+/// A face: its id, the file KUI loads it from, and whether it is gated.
+/// KUI's style asks each face's family at the default weight, as CoreText
+/// drew it: a family asked at a weight it lacks draws its nearest face
+/// (Tuffy's one face is 500; F-688).
 #[derive(Debug)]
 struct FaceRef {
     id: String,
     file: String,
     gated: bool,
-    weight: u16,
 }
 
 #[derive(Debug)]
@@ -231,13 +230,7 @@ impl Reference {
             if gated && !text_of(f, "loaded_from", &id)?.ends_with(&file) {
                 return Err(format!("gated face {id} was not drawn from {file}"));
             }
-            let weight = num_of(f, "os2_weight_class", &id)? as u16;
-            faces.push(FaceRef {
-                id,
-                file,
-                gated,
-                weight,
-            });
+            faces.push(FaceRef { id, file, gated });
         }
         let mut rows = Vec::new();
         for r in field(&doc, "rows", "the reference")?
@@ -440,7 +433,7 @@ fn in_own_face(reference: &Reference, row: &Row) -> bool {
         return false;
     };
     let mut engine = TextEngine::new(library);
-    let shaped = engine.shape_style(&row.text, &style(reference, row), None, 1.0);
+    let shaped = engine.shape_style(&row.text, &style(row), None, 1.0);
     (shaped.glyph_runs().iter())
         .flat_map(|run| run.located())
         .all(|(key, _)| usize::from(key.face_index()) == index)
@@ -466,27 +459,10 @@ impl Body for Lines {
     }
 }
 
-fn style(reference: &Reference, row: &Row) -> TextStyle {
-    let face = reference
-        .faces
-        .iter()
-        .find(|f| f.id == row.face)
-        .expect("the row's face");
-    let weight = match face.weight {
-        ..=150 => FontWeight::Thin,
-        151..=250 => FontWeight::ExtraLight,
-        251..=350 => FontWeight::Light,
-        351..=450 => FontWeight::Normal,
-        451..=550 => FontWeight::Medium,
-        551..=650 => FontWeight::SemiBold,
-        651..=750 => FontWeight::Bold,
-        751..=850 => FontWeight::ExtraBold,
-        _ => FontWeight::Black,
-    };
+fn style(row: &Row) -> TextStyle {
     TextStyle::default()
         .font_family(family(&row.face))
         .font_size(row.size_pt)
-        .weight(weight)
 }
 
 /// KUI's picture of `rows` at `scale` on `bg` in `fg`, glyphs landed.
@@ -505,13 +481,13 @@ fn kui_picture(
         .iter()
         .map(|row| {
             // The text's top, so its whole-pixel baseline lands on the row's.
-            let shaped = engine.shape_style(&row.text, &style(reference, row), None, s);
+            let shaped = engine.shape_style(&row.text, &style(row), None, s);
             let run = shaped.glyph_runs().first().expect("one line");
             let (_, [_, baseline_px]) = run.located().next().expect("a glyph");
             let top = row.baseline_pt as f32 - baseline_px as f32 / s;
             (
                 row.text.clone(),
-                styles.declare(&style(reference, row)),
+                styles.declare(&style(row)),
                 [reference.pen_x_pt as f32, top],
             )
         })
