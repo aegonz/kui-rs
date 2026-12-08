@@ -70,7 +70,8 @@
 //!   ([`RENDERERS`]): `kui-render` only `kui-records` and `kui-types`; the
 //!   renderer bench also the crates the timing check steps (the core with
 //!   its text engine, the host and its frame crate, the widgets whose theme
-//!   switches it measures), the counters and the perf schema, and no other
+//!   switches it measures, the table whose tick it measures), the counters
+//!   and the perf schema, and no other
 //!   KUI crate, through any feature, but `kui-app` behind
 //!   `first-light-glyphs` alone (the glyph read's raster source), with
 //!   `kui-time` when kui-app's `clock` is on: the bench's
@@ -468,6 +469,9 @@ const RENDERERS: &[(&str, &[&str])] = &[
             // widgets and Soft Rubber look, which kui-render does not reach.
             "kui-theme-rubber",
             "kui-widgets",
+            // The `table/` workload's frames (`kui_table::ab`): the bench
+            // measures the table's tick, which kui-render does not reach.
+            "kui-table",
         ],
     ),
 ];

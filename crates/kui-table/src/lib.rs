@@ -13,6 +13,10 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::must_use_candidate)]
 
+// The table's tick, shared by the timing check's `table/` frames
+// (kui-render-bench) and the perfcheck bench. Not API.
+#[doc(hidden)]
+pub mod ab;
 mod state;
 mod table;
 mod tokens;

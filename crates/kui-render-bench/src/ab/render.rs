@@ -41,8 +41,8 @@
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
-//! model's workloads ([`cells`]) and the widgets' ([`widgets`]) run first,
-//! in a process that has not opened the GPU yet, so no Metal thread runs
+//! model's workloads ([`cells`]), the widgets' ([`widgets`]) and the
+//! table's ([`table`]) run first, in a process that has not opened the GPU yet, so no Metal thread runs
 //! beside them.
 
 use kui_counters::cpu::CpuReading;
@@ -50,7 +50,7 @@ use kui_render::{DeviceOptions, DeviceShared};
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
-use super::{Tool, cells, host, plant, widgets};
+use super::{Tool, cells, host, plant, table, widgets};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
 use crate::scenes::composite::{BandTick, BurstTick, CompositeOnly};
@@ -328,6 +328,7 @@ fn names() -> Vec<String> {
         .iter()
         .chain(cells::NAMES)
         .chain(widgets::NAMES)
+        .chain(table::NAMES)
         .copied()
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
         .chain([COMPOSITE_ONLY, BAND_TICK, BAND_TICK_BUSY, FX_BURST_64])
@@ -357,6 +358,11 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .copied()
         .filter(|name| selects(selectors, name))
         .map(|name| widgets::run_one(name, TOOL.is_advisory(name)));
+    let table = table::NAMES
+        .iter()
+        .copied()
+        .filter(|name| selects(selectors, name))
+        .map(|name| table::run_one(name, TOOL.is_advisory(name)));
     let render = RUNS
         .iter()
         .copied()
@@ -374,6 +380,7 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .map(run_burst_tick);
     host.chain(cells)
         .chain(widgets)
+        .chain(table)
         .chain(render)
         .chain(composite)
         .chain(band_tick)
@@ -692,6 +699,7 @@ mod tests {
         "widgets/declared_part_paint_1k",
         "widgets/declared_part_paint_1k_styled",
         "widgets/declared_part_paint_1k_lent",
+        "table/tick_256x50",
         "render/rrect_tick",
         "render/lines_tick",
         "render/quads_145k_churn",

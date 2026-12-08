@@ -169,6 +169,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/feel_switch_parts\n\
          widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
          widgets/declared_part_paint_1k_lent\n\
+         table/tick_256x50\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
@@ -319,6 +320,38 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
         assert_eq!((run.frames, run.published), (2_400, 2_400), "{run:?}");
         assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
         assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+    }
+}
+
+/// The table's tick, measured through the binary as the gate does: warm,
+/// 256 applies and a frame that repaints the 50 shown slots allocate
+/// nothing. Each frame asserts its own visits and segments, so a run that
+/// completes did each frame's work.
+#[test]
+fn the_table_workload_allocates_nothing_once_warm() {
+    let exe = env!("CARGO_BIN_EXE_kui-render-bench");
+    let output = Command::new(exe)
+        .args(["ab", "run", "--workload", "table/"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs: Vec<WorkloadRun> = serde_json::from_slice(&output.stdout).unwrap();
+    let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
+    assert_eq!(measured, ["table/tick_256x50"]);
+    for run in &runs {
+        assert_eq!((run.frames, run.published), (2_400, 2_400), "{run:?}");
+        assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
+        assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+        // Only a render run reads a span.
+        assert_eq!(
+            (run.span_process_instructions, run.span_thread_instructions),
+            (0, 0),
+            "{run:?}"
+        );
     }
 }
 
