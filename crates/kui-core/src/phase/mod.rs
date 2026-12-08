@@ -2309,7 +2309,7 @@ impl Phases {
                 by_id: vec![u32::MAX; capacity],
                 ..Inboxes::default()
             }),
-            queue: Queue::default(),
+            queue: Queue::with_capacity(crate::paint::props_asks(config.nodes)),
             marks: Marks::with_bar(config.menu_bar),
             levels: vec![Log::new()],
             // Painting moves, like the walk they start, are bounded by the

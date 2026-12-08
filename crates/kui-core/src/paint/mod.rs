@@ -378,9 +378,10 @@ pub(crate) struct Scratch {
     /// The nodes whose Paint asked for a `Props` run
     /// (`PaintCx::request_props`), until the pass's boundary lists them.
     /// Held here, behind the painter's box, so `Phases` does not grow.
-    /// Reserved for [`PROPS_ASKS`] at creation, so the first asks never
-    /// allocate inside Paint (fix-check N1); a Paint pass with more grows
-    /// it once.
+    /// Reserved at creation for one ask a node of the window, from
+    /// [`PROPS_ASKS_MIN`] up to [`PROPS_ASKS`] ([`props_asks`]), so the
+    /// first asks never allocate inside Paint (fix-check N1, F-519); a
+    /// Paint pass with more grows it once.
     pub(crate) props_asks: Vec<NodeId>,
     /// The frame's time, as Paint reads it (`PaintCx::sample_time`).
     pub(crate) time: PaintTime,
@@ -393,9 +394,26 @@ pub(crate) struct Scratch {
     pub(crate) dropped_asks: u64,
 }
 
-/// The `Props` asks one Paint pass holds without allocating: a drifting
-/// control's resize or a look swap it caught ([`Scratch::props_asks`]).
-const PROPS_ASKS: usize = 16;
+/// The most `Props` asks a window reserves room for: a drifting
+/// control's resize or a look swap it caught, or the first resize of a
+/// dashboard whose every tile asks ([`Scratch::props_asks`], F-519). A
+/// window reserves one a node up to this ([`props_asks`]); at the cap
+/// that is 8 KiB of node ids in the painter's scratch (12 KiB in a debug
+/// build, whose ids carry a tag) and 2 KiB of the phase queue's order,
+/// 10 KiB a window. A Paint pass that asks for more grows both, once.
+const PROPS_ASKS: usize = 1_024;
+
+/// The fewest `Props` asks a window reserves room for, whatever its node
+/// count: `Config::nodes` is room, not a limit.
+const PROPS_ASKS_MIN: usize = 16;
+
+/// The `Props` asks a window of `nodes` nodes reserves room for: one a
+/// node, at least [`PROPS_ASKS_MIN`] and up to [`PROPS_ASKS`]. The
+/// painter's scratch holds the asks' nodes, and the phase queue's order
+/// one entry an ask.
+pub(crate) fn props_asks(nodes: usize) -> usize {
+    nodes.clamp(PROPS_ASKS_MIN, PROPS_ASKS)
+}
 
 /// A record kind the scratch writes in place ([`Scratch::slot`]): its
 /// blocks, cast to it.
@@ -421,7 +439,8 @@ impl InPlace for LineRec {
 }
 
 impl Scratch {
-    fn new() -> Self {
+    /// A scratch for a window of `nodes` nodes ([`props_asks`]).
+    fn new(nodes: usize) -> Self {
         Self {
             blocks: Vec::new(),
             len: 0,
@@ -430,7 +449,7 @@ impl Scratch {
             grows: 0,
             bad_groups: 0,
             textless: 0,
-            props_asks: Vec::with_capacity(PROPS_ASKS),
+            props_asks: Vec::with_capacity(props_asks(nodes)),
             // The base the wakes count from: any instant serves (they are
             // signed), read once per window.
             time: PaintTime::new(Instant::now()),
@@ -905,7 +924,7 @@ impl Painter {
         Self {
             store: Store::new(),
             dir: Vec::with_capacity(nodes),
-            scratch: Scratch::new(),
+            scratch: Scratch::new(nodes),
             queue: Vec::with_capacity(nodes),
             removed: Vec::with_capacity(nodes),
             removed_rows: Vec::with_capacity(nodes),
