@@ -56,8 +56,10 @@ not workspace members.
 - **The display link** (`NSView.displayLink`, macOS 14) wakes the frame
   thread for the refresh a frame must land on. Every present waits for
   vsync. When nothing changes, no frame is built and the link stops.
-- **Helpers:** a glyph rasterization worker (`kui-raster`), the tokio
-  runtime behind `kui-tokio`, and CoreAudio's IO thread for `kui-audio`.
+- **Helpers:** a glyph rasterization worker (`kui-raster`), the host worker
+  (`kui-host-worker`) for OS requests that may block, started by the first
+  one, the tokio runtime behind `kui-tokio`, and CoreAudio's IO thread for
+  `kui-audio`.
 
 ## Where the design is written
 
