@@ -1506,9 +1506,9 @@ impl ReserveController {
     }
 
     /// Hold every step down (`true`), or let them go on. The pacer holds
-    /// them while its floor stands above the grid's lowest, until a probe
-    /// has run there (F-303): a held clean frame moves nothing and does not
-    /// count toward the next step down.
+    /// them while its floor stands above the lowest its path has read,
+    /// until a probe has run there (F-303): a held clean frame moves
+    /// nothing and does not count toward the next step down.
     pub const fn hold_descent(&mut self, held: bool) {
         self.descent_held = held;
     }

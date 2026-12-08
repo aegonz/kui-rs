@@ -1210,8 +1210,9 @@ where
                 if let Some(drawables) = self.rest.set_full_screen(full_screen) {
                     self.presenter.set_drawables(drawables);
                 }
-                // Full screen is another surface: the pacer's GPU-end plan
-                // keeps its margin per path (ADR-050).
+                // Full screen is another surface: the pacer keeps its
+                // GPU-end margin (ADR-050) and its lowest floor (F-708) per
+                // path.
                 self.pacer.set_path(PacePath {
                     full_screen,
                     ..PacePath::WINDOWED

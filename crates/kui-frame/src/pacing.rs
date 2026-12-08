@@ -28,7 +28,9 @@
 //!    change ([`Pacer::follow`]) resets all of it.
 //! 3. **Every unread frame** is tracked in a ring of [`UNREAD_SLOTS`]: each
 //!    reading, the older ones too, reaches the grid, the floor and the skip
-//!    judge, and the reserve unless it was queued behind a late frame.
+//!    judge, and the reserve unless it was queued behind a late frame. A
+//!    frame planned on a path the window has since left reaches the grid
+//!    only (rule 4).
 //! 4. **The floor and the skip.** The floor is the lowest glass − target,
 //!    in whole refreshes, over the last [`FLOOR_SPAN`] of readings. A reading
 //!    at floor + n skips n targets (at most the drawables: a queue is no
@@ -85,8 +87,8 @@
 //!    [`Pacer::follow`]). A measurement arm's fixed lead is not checked:
 //!    no step would move it.
 //!
-//!    While the floor stands above the lowest the grid has read, the
-//!    reserve does not step down until a probe has run at that floor
+//!    While the floor stands above the lowest the window's path has read,
+//!    the reserve does not step down until a probe has run at that floor
 //!    ([`ReserveController::hold_descent`]): the frames read against a
 //!    floor no probe has tested would teach it a lead the path may not
 //!    take. A probe due on a frame after idle counts as run: no queue
@@ -114,7 +116,7 @@
 //!    frames have run [`PROBE_FIRST_GAP`] without a pause (from the
 //!    startup's end, or from the latest frame after idle): one repeat a
 //!    grid where the floor is the path. While the floor
-//!    then stands above the lowest one the grid has read, a judged reading
+//!    then stands above the lowest one the path has read, a judged reading
 //!    at the floor skips one target [`PROBE_FIRST_GAP`] after the floor got
 //!    there, then at gaps that double up to [`PROBE_MAX_GAP`]. A path that
 //!    came back shows at once (the floor is the lowest reading); a path
@@ -124,13 +126,17 @@
 //!    another surface, often a refresh shallower than the desktop: with one
 //!    lowest floor a grid, a window back on the desktop stood above full
 //!    screen's floor and was probed about once a minute for as long as it
-//!    stayed (F-690's first window run). A path change
+//!    stayed (on the panel, a repeat 44, 46 and 50 s after leaving full
+//!    screen, then about every minute). A path change
 //!    ([`Pacer::set_path`]) starts the floor again: the frames in flight
 //!    were planned on the path left, and their readings move neither the
-//!    floor nor the lowest floor. The lowest floor the window read on the
-//!    new path when it was last there comes back with it, once that
-//!    path's startup probes and their confirmation had run; a path not yet
-//!    read on the grid starts with startup probes, as a new grid does.
+//!    floor nor the lowest floor (nor the reserve); the first reading of a
+//!    frame planned on the new path starts its floor. A probe due on the
+//!    path left is dropped: it tested that path. The lowest floor the
+//!    window read on the new path when it was last there comes back with
+//!    it, once that path's startup probes and their confirmation had run
+//!    and no skip was draining; a path not yet read on the grid starts
+//!    with startup probes, as a new grid does.
 //!
 //!    After idle. A frame planned more than (drawables + floor) refreshes
 //!    after the previous target has no queue in front of it: every frame
@@ -323,14 +329,14 @@ pub const FLOOR_SLOTS: usize = 256;
 pub const FLOOR_RISE_READINGS: u32 = 3;
 
 /// The wait, on the presented clock, before the first probe of a floor
-/// above the grid's lowest (rule 4 in the module docs): a quarter of
+/// above the path's lowest (rule 4 in the module docs): a quarter of
 /// [`FLOOR_SPAN`].
 pub const PROBE_FIRST_GAP: Duration = Duration::from_millis(250);
 
 /// The longest wait between probes.
 ///
 /// Each probe that finds the path still as deep doubles the wait up to
-/// this, so a floor that stays above the grid's lowest costs about one
+/// this, so a floor that stays above the path's lowest costs about one
 /// repeat a minute (eight in the first).
 pub const PROBE_MAX_GAP: Duration = Duration::from_secs(64);
 
@@ -548,11 +554,14 @@ pub enum PaceDecision {
 pub struct PaceReading {
     /// Refreshes after its target the frame reached the glass.
     pub late: i64,
-    /// The floor after it.
+    /// The floor after it; for a frame planned on a path the window has
+    /// since left, the floor as it was (the old path's until a frame planned
+    /// on the new one is read, or its own lateness with none).
     pub floor: i64,
-    /// How the reserve read it: [`Landing::Off`] for a frame queued behind
-    /// a late one (planned before the skip that drains it), which the
-    /// reserve does not read.
+    /// How the reserve read it: [`Landing::Off`] for a frame it does not
+    /// read: one queued behind a late one (planned before the skip that
+    /// drains it), one presented after idle once the reserve has a phase,
+    /// and one planned on a path the window has since left.
     pub landing: Landing,
     /// Its G-time ([`Pacer::on_gpu_time`]), when it was known at the
     /// reading.
@@ -573,7 +582,8 @@ pub struct PaceCounts {
     /// queue (rule 4), the one that confirms the startup's floor included.
     /// Repeats the pacer chose are `skipped_targets + probes`.
     pub probes: u64,
-    /// Of the probes, those of a new grid's startup queue (rule 4).
+    /// Of the probes, those of a new grid's or a new path's startup queue
+    /// (rule 4).
     pub startup_probes: u64,
     /// Changes of the floor (drops, rises and expiries).
     pub floor_changes: u64,
@@ -614,7 +624,8 @@ pub struct PaceCounts {
     /// Unread frames pushed out of the ring.
     pub given_up: u64,
     /// Skips and probes dropped because the frame they were due on came
-    /// after idle (rule 4): the repeats the pacer chose are
+    /// after idle, and probes dropped because the window's path changed
+    /// while one was due (rule 4): the repeats the pacer chose are
     /// `skipped_targets + probes` less these targets. A present deadline's
     /// frame that the skip itself moved past the after-idle edge counts
     /// here too (F-446): its start cannot tell that wait from a deadline
@@ -774,8 +785,8 @@ struct Lead {
     /// The floor-rise check's frame, called at the ceiling ([`RiseCheck`]):
     /// the pacer's measurement, which the reserve does not read.
     check: bool,
-    /// Planned on a path the window has since left ([`Pacer::set_path`]):
-    /// its landing is that path's, and no floor reads it.
+    /// Planned with the lead and floor of a path the window has since left
+    /// ([`Pacer::set_path`]): no floor reads it, nor the reserve.
     left_path: bool,
 }
 
@@ -1130,9 +1141,15 @@ pub struct Pacer {
     /// once that path's startup probes and their confirmation had run: the
     /// path's `base` when the window comes back to it. Slots taken in turn.
     path_bases: [Option<(PacePath, i8)>; PATH_BASES],
-    path_bases_next: usize,
+    path_bases_next: u8,
+    /// The path changed: the first reading of a frame planned on the new
+    /// one clears the floor window (the old path's readings) before it
+    /// reads. Till then the floor plans as the old path's, as the frames in
+    /// front were planned.
+    floor_left: bool,
     /// The lowest level a startup probe was taken at, and whether the
-    /// latest changed nothing; `None` on a new grid.
+    /// latest changed nothing; `None` on a new grid, and on a path with no
+    /// lowest floor kept.
     startup: Option<(i64, bool)>,
     /// The presented time from which a probe of a floor above `base` is
     /// due.
@@ -1148,6 +1165,9 @@ pub struct Pacer {
     /// The skip due is that probe: applied, it is done; dropped after idle,
     /// it is due again.
     confirm_due: bool,
+    /// The skip due is a startup probe: dropped at a path change, it tested
+    /// the path left.
+    startup_due: bool,
     /// A floor rise waiting on its check at the ceiling (rule 4).
     check: Option<RiseCheck>,
     /// A lead a kept check suspects, waiting for its confirmation (rule 4).
@@ -1222,12 +1242,14 @@ impl Pacer {
             base: None,
             path_bases: [None; PATH_BASES],
             path_bases_next: 0,
+            floor_left: false,
             startup: None,
             probe_at: None,
             probe_gap_ns: PROBE_FIRST_GAP_NS,
             probe_due: false,
             confirm_at: None,
             confirm_due: false,
+            startup_due: false,
             check: None,
             suspect: None,
             floor_probed: false,
@@ -1299,13 +1321,16 @@ impl Pacer {
 
     /// The floor's side of a move to `path` (rule 4). The path left keeps
     /// its lowest floor once its startup probes and their confirmation
-    /// have run. The frames in flight are marked as its own, so no floor
-    /// reads them; the floor and the probes start again, a probe due on
-    /// the path left is dropped (it tested that path), and `path` takes
-    /// back the lowest floor it kept, or with none starts with startup
-    /// probes.
+    /// have run and no skip is draining (a probe's reading still to come
+    /// could lower it). The frames in flight are marked as its own, so no
+    /// floor reads them; the floor starts again at the first frame planned
+    /// on `path`, and so do the probes. A probe due on the path left
+    /// (startup, ladder or confirming) is dropped, counted with those
+    /// dropped after idle: it tested that path. `path` takes back the
+    /// lowest floor it kept, or with none starts with startup probes.
     fn leave_path(&mut self, path: PacePath) {
-        if let Some(base) = self.base.filter(|_| self.confirm_at.is_none())
+        let settled = self.confirm_at.is_none() && self.judge_from.is_none() && self.skip_due == 0;
+        if let Some(base) = self.base.filter(|_| settled)
             && let Ok(base) = i8::try_from(base)
         {
             self.keep_path_base(self.path, base);
@@ -1313,10 +1338,14 @@ impl Pacer {
         for lead in self.in_flight_leads() {
             lead.left_path = true;
         }
-        self.window.clear();
+        self.floor_left = true;
         // With a probe due, the skip due is the probe's alone: the probe
         // rule runs only with no skip due.
-        if std::mem::take(&mut self.probe_due) | std::mem::take(&mut self.confirm_due) {
+        if std::mem::take(&mut self.probe_due)
+            | std::mem::take(&mut self.confirm_due)
+            | std::mem::take(&mut self.startup_due)
+        {
+            self.counts.dropped_after_idle += self.skip_due;
             self.skip_due = 0;
         }
         self.probe_at = None;
@@ -1329,7 +1358,7 @@ impl Pacer {
             .flatten()
             .find(|&&(kept, _)| kept == path)
             .map(|&(_, base)| i64::from(base));
-        self.startup = self.base.map(|base| (base, true));
+        self.startup = None;
     }
 
     /// Keep `base` as `path`'s lowest floor, in its own slot or the next.
@@ -1339,8 +1368,8 @@ impl Pacer {
             .iter()
             .position(|kept| kept.is_some_and(|(kept, _)| kept == path))
             .unwrap_or_else(|| {
-                let next = self.path_bases_next;
-                self.path_bases_next = (next + 1) % PATH_BASES;
+                let next = usize::from(self.path_bases_next);
+                self.path_bases_next = ((next + 1) % PATH_BASES) as u8;
                 next
             });
         self.path_bases[slot] = Some((path, base));
@@ -1478,12 +1507,14 @@ impl Pacer {
             self.base = None;
             self.path_bases = [None; PATH_BASES];
             self.path_bases_next = 0;
+            self.floor_left = false;
             self.startup = None;
             self.probe_at = None;
             self.probe_gap_ns = PROBE_FIRST_GAP_NS;
             self.probe_due = false;
             self.confirm_at = None;
             self.confirm_due = false;
+            self.startup_due = false;
             self.check = None;
             self.suspect = None;
             self.floor_probed = false;
@@ -1559,6 +1590,7 @@ impl Pacer {
             self.floor_probed |= self.probe_due;
             self.probe_due = false;
             self.confirm_due = false;
+            self.startup_due = false;
         }
         if plan.after_idle && self.check.is_some_and(|check| !check.planned) {
             // Nor does it say what the path is for a stream of frames: the
@@ -1573,6 +1605,7 @@ impl Pacer {
             if std::mem::take(&mut self.confirm_due) {
                 self.confirm_at = None;
             }
+            self.startup_due = false;
             // A reading above the floor, or a probe: this frame aims that
             // many refreshes later, so the queue drains; readings are
             // judged again from this frame on. A present deadline's solve
@@ -2161,6 +2194,7 @@ impl Pacer {
             if std::mem::take(&mut self.confirm_due) {
                 self.confirm_at = None;
             }
+            self.startup_due = false;
             self.skip_due = 0;
             self.judge_from = Some(pending.target_ns);
         }
@@ -2191,7 +2225,8 @@ impl Pacer {
         };
         if let Some(given_up) = self.unread[self.unread_next].replace(unread) {
             self.counts.given_up += 1;
-            if given_up.lead.check {
+            // A check planned on a path the window left went with that path.
+            if given_up.lead.check && !given_up.lead.left_path {
                 self.check.take_if(|check| check.planned);
             }
         }
@@ -2246,6 +2281,10 @@ impl Pacer {
                     .map(|gpu| frame.submitted_ns.saturating_add(gpu)),
             });
         }
+        if std::mem::take(&mut self.floor_left) {
+            // The first frame planned on the new path: its floor starts.
+            self.window.clear();
+        }
         let before = self.window.floor();
         self.window.push(presented, late);
         let floor = self.window.floor().unwrap_or(late);
@@ -2261,7 +2300,7 @@ impl Pacer {
                     > IDLE_GAP_PERIODS.saturating_mul(self.grid.period_ns())
             });
         self.counts.off_after_idle += u64::from(idle && !queued);
-        // No step down while the floor stands above the grid's lowest, until
+        // No step down while the floor stands above the path's lowest, until
         // a probe has run there (rule 4).
         self.reserve
             .hold_descent(self.base.is_some_and(|base| floor > base) && !self.floor_probed);
@@ -2528,6 +2567,7 @@ impl Pacer {
     const fn startup_probe(&mut self) {
         self.counts.startup_probes += 1;
         self.probe();
+        self.startup_due = true;
     }
 
     /// Skip one target to see whether the floor is a queue.
@@ -3705,16 +3745,50 @@ mod tests {
         let (id, start) = call_the_check(&mut sim);
         sim.pacer.set_path(path);
         assert!(sim.pacer.check.is_none(), "path, in flight");
+        // As if the new path planned a check of its own before the old
+        // check's reading came.
+        let planned = RiseCheck {
+            level: 2,
+            step_from_ns: None,
+            floor: 1,
+            planned: true,
+        };
+        sim.pacer.check = Some(planned);
         let (counts, entry) = (sim.pacer.counts(), dell_entry(&sim).counts());
         let reading = sim
             .pacer
             .on_reading(id, Some(start.target_ns + 2 * DELL.period_ns))
             .expect("a reading");
         assert_eq!(reading.landing, Landing::Off);
+        assert!(
+            sim.pacer.check.is_some_and(|check| check.planned),
+            "the new path's check stays"
+        );
         let after = sim.pacer.counts();
         assert_eq!(after.floor_rises, counts.floor_rises, "{after:?}");
         assert_eq!(after.rise_checks_deep, counts.rise_checks_deep);
         assert_eq!(dell_entry(&sim).counts(), entry, "the reserve read it");
+        // Nor does the old check's frame take it when the ring gives it up
+        // unread.
+        let mut sim = with_a_check();
+        let (id, _) = call_the_check(&mut sim);
+        sim.pacer.set_path(path);
+        sim.pacer.unread_next = sim
+            .pacer
+            .unread
+            .iter()
+            .position(|frame| frame.is_some_and(|frame| frame.id == id))
+            .expect("in the ring");
+        let start = start_by_hand(&mut sim);
+        sim.pacer.check = Some(planned);
+        let given_up = sim.pacer.counts().given_up;
+        sim.pacer
+            .on_present_called(id + 1, start.call_ns - 100 * US, start.call_ns + 20 * US);
+        assert_eq!(sim.pacer.counts().given_up, given_up + 1);
+        assert!(
+            sim.pacer.check.is_some(),
+            "given up, it leaves the new check"
+        );
         // A new display.
         let mut sim = with_a_check();
         sim.pacer.floor_probed = true;
@@ -4256,7 +4330,7 @@ mod tests {
         assert!(sim.pacer.reserve().reserve_ns().expect("m") < m);
     }
 
-    /// No step down while the floor stands above the grid's lowest, until a
+    /// No step down while the floor stands above the path's lowest, until a
     /// probe has run there: m does not descend on frames read against a
     /// floor no probe has tested.
     #[test]
@@ -5189,7 +5263,7 @@ mod tests {
         assert!(entry.counts().cost_misses >= 3, "{:?}", entry.counts());
     }
 
-    /// A floor above the grid's lowest is probed 0.25 s after it rose,
+    /// A floor above the path's lowest is probed 0.25 s after it rose,
     /// then at gaps that double up to [`PROBE_MAX_GAP`], and on at that
     /// gap while the path stays deep.
     #[test]
@@ -6251,120 +6325,269 @@ mod tests {
         );
     }
 
-    /// F-708: the lowest floor is the path's. The window opens in full
-    /// screen, where the DELL's path reads floor 1; on the desktop, a
-    /// refresh deeper, it reads 2. Back on the desktop the second time, the
-    /// window is not probed for a minute: the desktop's own lowest floor
-    /// came back with it, and the frames in flight at the change, planned
-    /// in full screen and landing at 1, moved no floor. The desktop, a path
-    /// not read on the grid yet, started with startup probes the first
-    /// time, and full screen took back its own floor 1 on its return: its
-    /// first frames, queued a refresh behind the desktop's last, read 2,
-    /// and one probe drained that queue, as on any path. The control: the
-    /// same depths with no path change probe the desktop's floor at
-    /// doubling gaps, up to every minute, as F-690's first window run
-    /// showed. A display move forgets every path's floor.
+    /// A tour of paths on the DELL's sim, the desktop a refresh deeper than
+    /// full screen. The window opens on `legs[0]`'s path and runs its
+    /// frames; each later leg moves it there (with `change`, the pacer is
+    /// told) and runs its frames. Each later leg's startup probes and its
+    /// other probes. With `change`, each leg ends at its path's floor.
+    fn path_tour(sim: &mut Sim, legs: &[(PacePath, u64)], change: bool) -> Vec<(u64, u64)> {
+        let deeper = |path: PacePath| u64::from(!path.full_screen);
+        let (first, frames) = legs[0];
+        if change {
+            sim.pacer.set_path(first);
+        }
+        sim.deadline += deeper(first) * DELL.period_ns;
+        sim.run(frames);
+        let mut read = Vec::new();
+        let mut was = first;
+        for &(path, frames) in &legs[1..] {
+            let counts = sim.pacer.counts();
+            if change {
+                sim.pacer.set_path(path);
+            }
+            sim.deadline =
+                sim.deadline + deeper(path) * DELL.period_ns - deeper(was) * DELL.period_ns;
+            was = path;
+            sim.run(frames);
+            if change {
+                assert_eq!(sim.pacer.floor(), Some(1 + deeper(path) as i64), "{path:?}");
+            }
+            let now = sim.pacer.counts();
+            let startup = now.startup_probes - counts.startup_probes;
+            read.push((startup, now.probes - counts.probes - startup));
+        }
+        read
+    }
+
+    /// F-708: the lowest floor is the path's. The DELL's path reads floor
+    /// 1 in full screen and 2 on the desktop, a refresh deeper. On both
+    /// plans: the window opens in full screen; on the desktop the first
+    /// time, a path not read on the grid yet, it runs startup probes and
+    /// their confirmation; back in full screen it takes back its own floor
+    /// 1 (its first frames, queued a refresh behind the desktop's last,
+    /// read 2, and one probe drains that queue, as on any path); back on
+    /// the desktop it takes back its 2 and is not probed for a minute.
+    /// Opening on the desktop, a first trip into full screen too short for
+    /// its startup probes' confirmation keeps nothing: the next trip
+    /// starts with startup probes again. Into full screen they are three
+    /// (the first drains the queue a refresh shallower path leaves, two
+    /// find nothing more), onto the desktop two. The control: the same depths
+    /// with no path change probe the desktop's floor at doubling gaps, up
+    /// to every minute. A display move forgets every path's floor.
     #[test]
     fn the_lowest_floor_is_the_paths() {
-        let full_screen = PacePath {
+        let full = PacePath {
             full_screen: true,
             ..PacePath::WINDOWED
         };
-        let tour = |change_path: bool| {
-            let mut sim = dell(600 * US);
-            if change_path {
-                sim.pacer.set_path(full_screen);
-            }
-            sim.run(400);
-            assert_eq!(sim.pacer.floor(), Some(1));
-            let mut startup = [0; 3];
-            let mut probes = [0; 3];
-            for (leg, path) in [PacePath::WINDOWED, full_screen, PacePath::WINDOWED]
-                .into_iter()
-                .enumerate()
-            {
-                let counts = sim.pacer.counts();
-                if change_path {
-                    sim.pacer.set_path(path);
-                }
-                let desktop = path == PacePath::WINDOWED;
-                if desktop {
-                    sim.deadline += DELL.period_ns;
-                } else {
-                    sim.deadline -= DELL.period_ns;
-                }
-                // A minute on each path at 165 Hz.
-                sim.run(10_000);
-                assert_eq!(sim.pacer.floor(), Some(if desktop { 2 } else { 1 }));
-                let now = sim.pacer.counts();
-                startup[leg] = now.startup_probes - counts.startup_probes;
-                probes[leg] = now.probes - counts.probes - startup[leg];
-            }
-            (startup, probes, sim)
-        };
-        let (startup, probes, mut sim) = tour(true);
-        assert!(startup[0] >= 1, "a new path's startup probes: {startup:?}");
-        assert!(probes[0] <= 1, "and their confirmation: {probes:?}");
-        assert_eq!(
-            startup[1..],
-            [0, 0],
-            "each path kept its floor: {startup:?}"
+        let desktop = PacePath::WINDOWED;
+        let legs = [
+            (full, 400),
+            (desktop, 10_000),
+            (full, 10_000),
+            (desktop, 10_000),
+        ];
+        for gpu_end in [false, true] {
+            let mut sim = if gpu_end {
+                Sim::gpu_end(DELL, 1, 250 * US as i64, 600 * US, 300 * US)
+            } else {
+                dell(600 * US)
+            };
+            let read = path_tour(&mut sim, &legs, true);
+            assert_eq!(read, [(2, 1), (0, 1), (0, 0)], "GPU-end plan: {gpu_end}");
+            assert_eq!(sim.pacer.path_bases.iter().flatten().count(), 2);
+            sim.pacer.follow(LG);
+            assert_eq!(sim.pacer.path_bases, [None; PATH_BASES]);
+        }
+        let mut sim = dell(600 * US);
+        let read = path_tour(
+            &mut sim,
+            &[
+                (desktop, 400),
+                (full, 20),
+                (desktop, 10_000),
+                (full, 10_000),
+                (desktop, 10_000),
+            ],
+            true,
         );
-        assert_eq!(
-            probes[1], 1,
-            "the queue the change left, drained: {probes:?}"
-        );
-        assert_eq!(probes[2], 0, "the desktop at its own floor: {probes:?}");
-        assert_eq!(sim.pacer.path_bases.iter().flatten().count(), 2);
-        sim.pacer.follow(LG);
-        assert_eq!(sim.pacer.path_bases, [None; PATH_BASES]);
-        let (_, control, _) = tour(false);
-        assert!(
-            control[0] >= 6,
-            "one path: the desktop is probed, {control:?}"
-        );
-        assert!(control[2] >= 6, "and again, {control:?}");
+        assert_eq!(read, [(3, 0), (0, 0), (3, 1), (0, 0)], "{read:?}");
+        let mut control = dell(600 * US);
+        let read = path_tour(&mut control, &legs, false);
+        assert!(read[0].1 >= 6 && read[2].1 >= 6, "one path: {read:?}");
     }
 
-    /// F-708: the frames in flight at a path change are the old path's.
-    /// Their readings move no floor and nothing in the reserve
-    /// ([`Landing::Off`]); the new path's floor starts with the first frame
-    /// planned on it.
+    /// F-708: the frames in flight at a path change (the waiting plan's
+    /// and those waiting for their readings) are the old path's. Their
+    /// readings move no floor and nothing in the reserve
+    /// ([`Landing::Off`]), and report the floor as it was; the first frame
+    /// planned on the new path starts its floor.
     #[test]
     fn a_path_change_reads_the_frames_in_flight_for_no_floor() {
         let mut sim = dell(600 * US);
         sim.run(400);
         assert_eq!(sim.pacer.floor(), Some(1));
-        let in_flight = sim.unread();
-        assert!(in_flight >= 1, "{in_flight}");
+        let unread = sim.unread();
+        assert!(unread >= 1, "{unread}");
+        assert!(matches!(
+            sim.pacer.decide(sim.now, WORK),
+            PaceDecision::WaitUntil(_)
+        ));
+        assert!(sim.pacer.plan.is_some(), "a plan waits");
         let late_before = sim.pacer.counts().late_readings;
         sim.pacer.set_path(PacePath {
             full_screen: true,
             ..PacePath::WINDOWED
         });
-        assert_eq!(sim.pacer.floor(), None);
-        // The new path is a refresh deeper; the frames in flight land at 1.
+        assert_eq!(sim.pacer.floor(), Some(1), "the old path's, till then");
+        // The new path is a refresh deeper; the frames called before the
+        // change land at 1, the waiting plan's frame, called after it, at 2.
         sim.deadline += DELL.period_ns;
         let from = sim.readings.len();
         sim.run(40);
         let read = &sim.readings[from..];
-        assert!(read.len() > in_flight, "{read:?}");
+        assert!(read.len() > unread + 1, "{read:?}");
+        let (old, new) = read.split_at(unread + 1);
         assert!(
-            read[..in_flight]
-                .iter()
-                .all(|reading| reading.landing == Landing::Off && reading.late == 1),
+            old.iter()
+                .all(|reading| reading.landing == Landing::Off && reading.floor == 1),
             "{read:?}"
         );
         assert!(
-            read[in_flight..].iter().all(|reading| reading.late == 2),
+            old[..unread].iter().all(|reading| reading.late == 1),
             "{read:?}"
         );
+        // The new path's first frame is read; the startup probes it starts
+        // leave frames queued behind them, read for nothing as on any path.
+        assert!(
+            new.iter()
+                .all(|reading| reading.late == 2 && reading.floor == 2),
+            "{read:?}"
+        );
+        assert_ne!(new[0].landing, Landing::Off, "{read:?}");
         assert_eq!(sim.pacer.floor(), Some(2));
         assert_eq!(
             sim.pacer.counts().late_readings,
             late_before,
             "none read late against the old path's floor"
         );
+    }
+
+    /// F-708: a probe due when the path changes tested the path left: it
+    /// is dropped (counted with the skips dropped after idle), and the next
+    /// frame aims at the next refresh. Startup, confirming and ladder
+    /// probes alike; the ladder's gap, its due time and the probed mark
+    /// start again. A skip a late reading asked for drains a queue in
+    /// front, whatever the path: it is kept.
+    #[test]
+    fn a_probe_due_at_a_path_change_is_dropped() {
+        let full = PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        };
+        let deeper = |sim: &mut Sim| {
+            sim.run(400);
+            sim.deadline += DELL.period_ns;
+        };
+        // Its name, the run before it, and when the run stops.
+        type Case = (&'static str, fn(&mut Sim), fn(&Pacer) -> bool);
+        let cases: [Case; 4] = [
+            ("startup", |_| {}, |pacer| pacer.startup_due),
+            ("confirming", |_| {}, |pacer| pacer.confirm_due),
+            ("ladder", deeper, |pacer| {
+                pacer.probe_due && pacer.probe_gap_ns > PROBE_FIRST_GAP_NS
+            }),
+            ("drain", deeper, |pacer| {
+                pacer.skip_due > 0 && !pacer.probe_due && !pacer.confirm_due && !pacer.startup_due
+            }),
+        ];
+        for (name, setup, due) in cases {
+            let mut sim = dell(600 * US);
+            setup(&mut sim);
+            sim.stop = Some(due);
+            sim.run(20_000);
+            assert!(sim.stopped, "{name}: due");
+            sim.stop = None;
+            sim.stopped = false;
+            let skip = sim.pacer.skip_due;
+            let dropped = sim.pacer.counts().dropped_after_idle;
+            sim.pacer.set_path(full);
+            let kept = name == "drain";
+            assert_eq!(
+                (sim.pacer.skip_due, sim.pacer.counts().dropped_after_idle),
+                if kept {
+                    (skip, dropped)
+                } else {
+                    (0, dropped + 1)
+                },
+                "{name}"
+            );
+            if !kept {
+                assert_eq!(skip, 1, "{name}");
+                assert!(
+                    !(sim.pacer.probe_due || sim.pacer.confirm_due || sim.pacer.startup_due),
+                    "{name}"
+                );
+                assert_eq!(
+                    (
+                        sim.pacer.probe_at,
+                        sim.pacer.probe_gap_ns,
+                        sim.pacer.floor_probed,
+                        sim.pacer.confirm_at
+                    ),
+                    (None, PROBE_FIRST_GAP_NS, false, None),
+                    "{name}"
+                );
+            }
+            let from = sim.starts.len();
+            sim.run(1);
+            let gap = sim.starts[from].target_ns - sim.starts[from - 1].target_ns;
+            let repeats = if kept { skip } else { 0 };
+            assert_eq!(gap, (1 + repeats) * DELL.period_ns, "{name}");
+        }
+    }
+
+    /// F-708: a path keeps its lowest floor only once its startup probes
+    /// and their confirmation have run and no skip is draining (the
+    /// confirmation's reading could still lower it). Left sooner, before
+    /// the confirmation or with its skip applied and its reading still
+    /// out, it keeps none: back on it, the window runs startup probes
+    /// again.
+    #[test]
+    fn a_path_left_unsettled_keeps_no_floor() {
+        let full = PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        };
+        let stops: [fn(&Pacer) -> bool; 2] = [
+            |pacer| pacer.confirm_at.is_some(),
+            |pacer| pacer.confirm_due,
+        ];
+        for (case, stop) in stops.into_iter().enumerate() {
+            let mut sim = dell(600 * US);
+            sim.stop = Some(stop);
+            sim.run(2_000);
+            assert!(sim.stopped, "case {case}");
+            sim.stop = None;
+            sim.stopped = false;
+            if case == 1 {
+                sim.run(1);
+                assert!(
+                    sim.pacer.confirm_at.is_none() && sim.pacer.judge_from.is_some(),
+                    "the confirmation's skip applied, its reading out"
+                );
+            }
+            sim.pacer.set_path(full);
+            assert_eq!(sim.pacer.path_bases, [None; PATH_BASES], "case {case}");
+            sim.run(400);
+            let startup = sim.pacer.counts().startup_probes;
+            sim.pacer.set_path(PacePath::WINDOWED);
+            sim.run(400);
+            assert!(
+                sim.pacer.counts().startup_probes > startup,
+                "case {case}: the desktop starts again"
+            );
+        }
     }
 
     /// A lead held at the call minimum carries its mark from the plan to
