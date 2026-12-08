@@ -27,7 +27,7 @@ use objc2_06::rc::Retained;
 use objc2_app_kit_03::{
     NSApplication, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
-use objc2_foundation_03::{NSArray, NSError, NSString, NSURL};
+use objc2_foundation_03::{NSArray, NSError, NSString, NSURL, ns_string};
 use parking_lot::Mutex;
 
 /// LaunchServices' `kLSApplicationNotFoundErr`: no app opens the URL.
@@ -36,8 +36,8 @@ const APPLICATION_NOT_FOUND: isize = -10814;
 /// `userCanceledErr`: the user declined (the prompt to open an app).
 const USER_CANCELED: isize = -128;
 
-/// The domain of an `OSStatus` error, LaunchServices' own.
-const OS_STATUS_DOMAIN: &str = "NSOSStatusErrorDomain";
+/// How deep an open's error is searched for a status it wraps.
+const UNDERLYING_DEPTH: usize = 4;
 
 /// Run one checked main job: an open URL, a reveal or an activate.
 pub(super) fn run(job: HostJob) {
@@ -110,26 +110,37 @@ fn open_url(url: &NSURL, job: HostJob) {
 }
 
 /// The host error an open's `NSError` stands for: a LaunchServices status
-/// KUI names (no app, the user declined), its own or one it wraps;
-/// otherwise its code, with its domain logged at debug.
+/// KUI names (no app, the user declined), its own or one it wraps (up to
+/// [`UNDERLYING_DEPTH`] deep); otherwise its code, with its domain logged
+/// at debug.
 fn failure(error: &NSError) -> HostError {
-    if let Some(named) = named_status(error) {
+    if let Some(named) = named_within(error, UNDERLYING_DEPTH) {
         return named;
-    }
-    for underlying in error.underlyingErrors().iter() {
-        if let Some(named) = named_status(&underlying) {
-            return named;
-        }
     }
     let code = error.code();
     tracing::debug!(domain = %error.domain(), code, "an open failed");
     HostError::Os(code as i64)
 }
 
+/// The status `error`, or an error it wraps `depth` levels down at most,
+/// names.
+fn named_within(error: &NSError, depth: usize) -> Option<HostError> {
+    named_status(error).or_else(|| {
+        let below = depth.checked_sub(1)?;
+        error
+            .underlyingErrors()
+            .iter()
+            .find_map(|underlying| named_within(&underlying, below))
+    })
+}
+
 /// The host error a LaunchServices status names; `None` for any other
 /// status or domain.
 fn named_status(error: &NSError) -> Option<HostError> {
-    if error.domain().to_string() != OS_STATUS_DOMAIN {
+    if !error
+        .domain()
+        .isEqualToString(ns_string!("NSOSStatusErrorDomain"))
+    {
         return None;
     }
     match error.code() {
@@ -193,7 +204,7 @@ mod tests {
     /// another domain, names nothing.
     #[test]
     fn an_open_error_maps_to_its_host_error() {
-        let status = NSString::from_str(OS_STATUS_DOMAIN);
+        let status = NSString::from_str("NSOSStatusErrorDomain");
         let cocoa = NSString::from_str("NSCocoaErrorDomain");
         let none = NSError::new(APPLICATION_NOT_FOUND, &status);
         assert_eq!(failure(&none), HostError::NoHandler);
@@ -216,5 +227,13 @@ mod tests {
         // `NSError` documents.
         let wrapped = unsafe { NSError::errorWithDomain_code_userInfo(&cocoa, 256, Some(&info)) };
         assert_eq!(failure(&wrapped), HostError::NoHandler);
+        // Wrapped twice.
+        let outer_info = objc2_foundation_03::NSDictionary::<NSString, objc2_06::runtime::AnyObject>::from_slices(
+            &[&*key],
+            &[AsRef::<objc2_06::runtime::AnyObject>::as_ref(&*wrapped)],
+        );
+        // SAFETY: as above.
+        let twice = unsafe { NSError::errorWithDomain_code_userInfo(&cocoa, 4, Some(&outer_info)) };
+        assert_eq!(failure(&twice), HostError::NoHandler);
     }
 }

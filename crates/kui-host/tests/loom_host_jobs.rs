@@ -190,6 +190,56 @@ fn a_parked_worker_wakes_for_a_push() {
     });
 }
 
+/// The new latch rule under a parked consumer: two producers each unpark
+/// the consumer only when their push owes the wake, and the consumer skips
+/// the queue while its latch reads clear (the process executor's
+/// lock-free check), else pops until a pop finds it empty, and parks. A
+/// push during the consumer's popping owes nothing; one after the pop
+/// that found the queue empty owes the wake. A lost wake leaves the
+/// consumer parked for ever, which loom reports as a deadlock.
+#[test]
+fn a_parked_consumer_gets_both_pushes() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let queue = Arc::new(JobQueue::default());
+        let consumer = {
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                loop {
+                    if queue.is_queued() {
+                        while let Some(job) = queue.pop() {
+                            got.push(job);
+                        }
+                    }
+                    if got.len() == 2 {
+                        return got;
+                    }
+                    thread::park();
+                }
+            })
+        };
+        let producers: Vec<_> = (0..2)
+            .map(|_| {
+                let (queue, unpark) = (Arc::clone(&queue), consumer.thread().clone());
+                let job = request(&answers);
+                thread::spawn(move || {
+                    if queue.push(job) {
+                        unpark.unpark();
+                    }
+                })
+            })
+            .collect();
+        for producer in producers {
+            producer.join().expect("producer");
+        }
+        for job in consumer.join().expect("consumer") {
+            job.answer(Ok(HostReply::Done));
+        }
+        assert_eq!(answers.lock().unwrap().len(), 2);
+    });
+}
+
 /// A push races the queue's close (the run's end). Either the push came
 /// first and the closer took the job (it answers `Lost` as it drops), or
 /// the close came first and the push answered `Closed`. Nothing is left

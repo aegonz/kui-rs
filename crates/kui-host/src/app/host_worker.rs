@@ -158,19 +158,28 @@ impl HostWorker {
         }
     }
 
-    /// At exit: close the queue (what waits answers `Lost` here, and a
-    /// later push `Closed`), ask the thread to end after its current job,
-    /// and wait for it up to `within`. Returns whether it ended (or was
-    /// never made); `false` leaves it detached.
-    pub(crate) fn stop(&self, within: Duration) -> bool {
+    /// At exit, the first step: close the queue (what waits answers `Lost`
+    /// here, and a later push `Closed`) and ask the thread to end after its
+    /// current job. Waits for nothing, so an idle thread ends while the
+    /// caller does other work ([`Self::stop`] then waits).
+    pub(crate) fn begin_stop(&self) {
         let mut queued = Vec::new();
         self.shared.queue.close(&mut queued);
         drop(queued);
         self.shared.stop.store(true, Ordering::Release);
+        if let Some(Some(running)) = self.thread.get() {
+            running.waker.wake_by_ref();
+        }
+    }
+
+    /// At exit: [`Self::begin_stop`] (again, at no cost, if it ran), then
+    /// wait for the thread up to `within`. Returns whether it ended (or was
+    /// never made); `false` leaves it detached.
+    pub(crate) fn stop(&self, within: Duration) -> bool {
+        self.begin_stop();
         let Some(Some(running)) = self.thread.get() else {
             return true;
         };
-        running.waker.wake_by_ref();
         let Some((handle, end)) = running.end.lock().take() else {
             return true;
         };
@@ -493,6 +502,24 @@ mod tests {
                 (tl, Err(HostError::Closed)),
             ]
         );
+    }
+
+    /// The first step of a stop waits for nothing: an idle thread ends by
+    /// itself meanwhile, so the wait that follows, even with no time left,
+    /// finds it ended; a push in between answers `Closed`.
+    #[test]
+    fn begin_stop_lets_an_idle_worker_end_before_the_wait() {
+        let log = Log::default();
+        let (worker, _threads) = recording(None);
+        worker.push(job(&log));
+        assert!(wait_for(|| answers(&log).len() == 1));
+        worker.begin_stop();
+        let late = job(&log);
+        let tl = late.ticket;
+        worker.push(late);
+        assert_eq!(answers(&log)[1], (tl, Err(HostError::Closed)));
+        thread::sleep(Duration::from_millis(200));
+        assert!(worker.stop(Duration::ZERO), "ended during the first step");
     }
 
     /// The worker runs at user-initiated QoS, below every frame thread,
