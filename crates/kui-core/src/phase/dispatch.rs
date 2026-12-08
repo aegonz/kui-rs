@@ -74,9 +74,10 @@
 //! [`NodeFlags::FOCUSABLE`] and [`NodeFlags::CLICK_FOCUS`] among its
 //! target's ancestors (the target first, `POINTER` or not), before the
 //! down is delivered. With none, if the currently focused node carries
-//! [`NodeFlags::BLUR_OUTSIDE`] and the down lies outside its subtree (or
-//! on empty space), the focus clears (`FocusCause::Pointer`) before the
-//! down is delivered; otherwise the focus stays, as `AppKit` does. [`Event::FocusLost`] goes to the node that had it, then
+//! [`NodeFlags::BLUR_OUTSIDE`] and a primary down lies outside its subtree
+//! (or on empty space), the focus clears (`FocusCause::Pointer`) before the
+//! down is delivered; otherwise the focus stays, as `AppKit` does (a
+//! secondary down, which opens a context menu, keeps it). [`Event::FocusLost`] goes to the node that had it, then
 //! [`Event::FocusGained`] to the new one, at the produce point. When the
 //! focused node unmounts, the focus falls to the deepest live `FOCUSABLE`
 //! node on its last path, or to none: at the next input, or at the hover
@@ -1751,7 +1752,7 @@ impl Phases {
     ) -> Outcome {
         if let Some(captor) = self.input.captor {
             if down {
-                self.focus_down(Some(captor), stamp, now);
+                self.focus_down(Some(captor), event, stamp, now);
             }
             let hop = Hop {
                 node: captor,
@@ -1768,7 +1769,7 @@ impl Phases {
         self.hover(at, stamp, now);
         let target = self.input.hover.last().map(|hop| hop.node);
         if down {
-            self.focus_down(target, stamp, now);
+            self.focus_down(target, event, stamp, now);
         }
         let mut out = Outcome {
             target,
@@ -2037,9 +2038,18 @@ impl Phases {
     /// A down on `target` (or empty space when `None`) focuses the deepest
     /// ancestor, itself first, carrying both `FOCUSABLE` and `CLICK_FOCUS`.
     /// When none matches and the current focus carries `BLUR_OUTSIDE`, a
-    /// down outside its subtree clears the focus (`FocusCause::Pointer`)
-    /// before the down is delivered; otherwise the focus stays.
-    fn focus_down(&mut self, target: Option<NodeId>, stamp: Stamp, now: Instant) {
+    /// primary down (`event`'s button) outside its subtree clears the focus
+    /// (`FocusCause::Pointer`) before the down is delivered; otherwise the
+    /// focus stays. Any other button keeps it: a secondary (two-finger)
+    /// down opens a context menu, and AppKit never moves the first
+    /// responder for it (MT-D2 §3.2).
+    fn focus_down(
+        &mut self,
+        target: Option<NodeId>,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+    ) {
         let table = &self.tree.table;
         let to = target.and_then(|node| {
             table
@@ -2050,6 +2060,13 @@ impl Phases {
             self.set_focus(to, FocusCause::Pointer, stamp, now);
         } else if let Some(focused) = self.input.focus
             && has(table, focused, NodeFlags::BLUR_OUTSIDE)
+            && matches!(
+                event,
+                Event::Down {
+                    button: Button::Primary,
+                    ..
+                }
+            )
         {
             self.blur_outside(target, focused, stamp, now);
         }

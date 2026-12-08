@@ -10,8 +10,8 @@ use kui_types::ImeMode;
 use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{
-    EditDirection, EditUnit, Input, Key, Modifiers, NamedKey, Point, ScanCode, Text, TextCommand,
-    TextEntry, TextInput, Utf16Range, WheelPhase,
+    Button, EditDirection, EditUnit, Input, Key, Modifiers, NamedKey, Point, ScanCode, Text,
+    TextCommand, TextEntry, TextInput, Utf16Range, WheelPhase,
 };
 
 const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
@@ -2353,6 +2353,78 @@ fn click_focus_and_blur_outside_and_dynamic_flags() {
         .unwrap();
     click(&mut w, 20.0, 120.0);
     assert_eq!(w.phases.focused(), Some(table));
+}
+
+/// Only a primary down outside a `BLUR_OUTSIDE` focus clears it (MT-D2
+/// §3.2): a secondary (two-finger) down opens a context menu, and AppKit
+/// never moves the first responder for it. So every other button keeps the
+/// entry field's focus, on empty space and on a control that takes no click
+/// focus, and the field gets no `FocusLost`. The control: a primary down on
+/// the same spots clears it.
+#[test]
+fn only_a_primary_down_outside_clears_an_entry_focus() {
+    let mut w = Win::new();
+    let root = w.root();
+    let entry = w.add(
+        root,
+        "entry",
+        [0.0, 0.0, 140.0, 30.0],
+        how(FOCUSABLE | CLICK_FOCUS | BLUR_OUTSIDE | POINTER, false),
+    );
+    let _btn = w.add(
+        root,
+        "btn",
+        [0.0, 50.0, 100.0, 30.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    w.frame();
+    let outside = [(600.0, 600.0), (10.0, 60.0)];
+    for button in [
+        Button::Secondary,
+        Button::Middle,
+        Button::Back,
+        Button::Forward,
+        Button::Other(7),
+    ] {
+        for (x, y) in outside {
+            click(&mut w, 10.0, 10.0);
+            assert_eq!(w.phases.focused(), Some(entry));
+            let at = Point::new(x, y);
+            let log = w.send(&[
+                Input::Down {
+                    button,
+                    at,
+                    modifiers: Modifiers::NONE,
+                    stamp: stamp(),
+                },
+                Input::Up {
+                    button,
+                    at,
+                    modifiers: Modifiers::NONE,
+                    stamp: stamp(),
+                },
+            ]);
+            assert_eq!(
+                w.phases.focused(),
+                Some(entry),
+                "{button:?} at ({x}, {y}): {log:?}"
+            );
+            assert!(
+                !log.iter().any(|line| line.starts_with("entry lost")),
+                "{button:?} at ({x}, {y}): {log:?}"
+            );
+        }
+    }
+    for (x, y) in outside {
+        click(&mut w, 10.0, 10.0);
+        assert_eq!(w.phases.focused(), Some(entry));
+        click(&mut w, x, y);
+        assert_eq!(
+            w.phases.focused(),
+            None,
+            "the primary control at ({x}, {y})"
+        );
+    }
 }
 
 /// Walking `focus_path` in place lazily refreshes cached hop origins after
