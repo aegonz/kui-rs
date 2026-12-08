@@ -2862,11 +2862,11 @@ impl PaintCx<'_> {
         let (scale, base) = (self.scale, self.base);
         let left = anchor_origin_px(base, [x[0], baseline], [0.0; 2], Align2::LEFT_TOP, scale);
         let right = anchor_origin_px(base, [x[1], baseline], [0.0; 2], Align2::LEFT_TOP, scale);
-        let point = |px: i32| px as f32 / scale;
+        let to_points = |px: i32| px as f32 / scale;
         *self.scratch.slot() = decoration_record(
             line.stroke(&geometry),
-            [point(left[0]), point(right[0])],
-            point(left[1]),
+            [to_points(left[0]), to_points(right[0])],
+            to_points(left[1]),
             paint,
             self.row,
         )
