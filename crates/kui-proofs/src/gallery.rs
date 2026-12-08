@@ -20,7 +20,8 @@
 //!   PressIn, Blocked and FocusIn, and one application cue (`Fire` and a
 //!   [`Cue::App0`] watcher).
 //! - **Ambients**: a drift and a pulse key, mounted only while `Run
-//!   ambients` is on, so the window opens idle.
+//!   ambients` is on, so the window opens idle (unless opened with
+//!   `--ambients`, [`opened`]).
 //! - **Theme**: the five palettes (a cross-fade) and a still feel; the
 //!   checked feel key is the feel the window holds.
 //! - **Motion mode**: `Full`, `Calm` and `Off` ([`Themes::set_motion`]).
@@ -765,17 +766,21 @@ pub fn options(fonts: Arc<FontLibrary>) -> WindowOptions {
 }
 
 /// The window's root: the catalog installed, the OS scheme followed, then
-/// the cross-fade set, so the window opens on its scheme without a fade.
-/// With `ambients`, `Run ambients` is on as it opens (`--ambients`), so a
-/// window check needs no click in the window (F-671).
+/// [`opened`].
 pub fn root(cx: &mut SetupCx<'_>, ambients: bool) -> Root<Gallery> {
     let catalog = Catalog::install(cx.lease());
     follow_system(cx, catalog.themes, catalog.dark, catalog.light);
-    catalog
-        .themes
-        .set_crossfade(cx.lease(), Themes::SCHEME_FADE);
+    opened(cx.lease(), catalog, ambients)
+}
+
+/// `catalog`'s root, once its scheme is set: the cross-fade set, so the
+/// window opens on its scheme without a fade, and with `ambients`, `Run
+/// ambients` on as it opens (`--ambients`), so a window check needs no
+/// click in the window (F-671).
+pub fn opened(lease: &mut Lease<'_>, catalog: Catalog, ambients: bool) -> Root<Gallery> {
+    catalog.themes.set_crossfade(lease, Themes::SCHEME_FADE);
     if ambients {
-        catalog.run_ambients(cx.lease(), true);
+        catalog.run_ambients(lease, true);
     }
     catalog.themes.root(Gallery { catalog })
 }

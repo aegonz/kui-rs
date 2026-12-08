@@ -489,10 +489,12 @@ pub struct FrameTimings {
     /// (FW1'). Accessibility, built after publish, is not counted here; the
     /// window's running total is `FrameStep::deferrals_total` in kui.
     pub deferred_items: u32,
-    /// What the frame was for and what its step did.
+    /// What the frame was for and what its step did. Nothing in v2 writes
+    /// it yet: it reads empty (F-683).
     pub class: FrameClass,
-    /// Why the scheduler asked for the frame (`FrameInfo::kind`). `None`
-    /// for a record no step wrote.
+    /// Why the scheduler asked for the frame (`FrameInfo::kind`), as
+    /// kui-host writes it for each frame it builds. `None` for a record no
+    /// step wrote.
     pub kind: Option<FrameKind>,
     /// The frame's render cost r, in ns, as the window's late latch takes
     /// it: the render thread's check plus the end of its selection to the
