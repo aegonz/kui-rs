@@ -2167,7 +2167,7 @@ impl PaintCx<'_> {
     /// strikethrough, pushed after them, so it draws over them. The style's
     /// [`DecorationGeometry`](kui_text::DecorationGeometry) places both from
     /// the line's whole-pixel baseline. A figure drawn from its numeric
-    /// table draws its decoration solid, after its glyphs.
+    /// table draws its decoration solid, in the same order.
     ///
     /// Unmeasured nodes, empty strings, and blank text with no inked glyphs
     /// draw nothing, decorations included. `TextStyle::color` and `align` are
@@ -2394,8 +2394,13 @@ impl PaintCx<'_> {
     /// than its room is `Handled(false)`, drawn nothing).
     /// Records `(self.node, style)` in `WindowText::numeric_waiters` (when
     /// not rechecking) if an eligible style's table has not yet landed.
+    ///
+    /// A decorated style's figures are drawn by the `DECORATED` copy,
+    /// reached through [`Self::try_emit_numeric_decorated`], with their
+    /// lines around their glyph run: the plain copy only tests the style's
+    /// decoration, so figures pay nothing for lines they do not draw.
     #[inline(never)]
-    fn try_emit_numeric(
+    fn try_emit_numeric<const DECORATED: bool>(
         &mut self,
         at: [f32; 2],
         bytes: &[u8],
@@ -2424,6 +2429,9 @@ impl PaintCx<'_> {
             }
             text::NumericStyle::Ready(text_style, table) => (text_style, table),
         };
+        if !DECORATED && text_style.decoration != TextDecoration::NONE {
+            return self.try_emit_numeric_decorated(at, bytes, style, bound, align, paint);
+        }
         if table.accepted == 0 || bytes.len() > MAX_NUM_BYTES {
             return text::NumericOutcome::Fallback;
         }
@@ -2510,17 +2518,31 @@ impl PaintCx<'_> {
         // The underline goes before the glyphs and the strike after them,
         // as a shaped run's do, so stacked decorated figures keep to the
         // layers their glyphs take.
-        let (left, line_y) = (origin_px[0] as f32, origin_px[1] + positions[0][1]);
-        let across = [left, left + info.width_px];
-        if decoration.underline {
-            self.decorate_numeric(style, false, across, line_y, paint);
+        let line_y = positions[0][1];
+        if DECORATED && decoration.underline {
+            self.decorate_numeric(style, false, origin_px, info.width_px, line_y, paint);
         }
         self.scratch
             .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
-        if decoration.strikethrough {
-            self.decorate_numeric(style, true, across, line_y, paint);
+        if DECORATED && decoration.strikethrough {
+            self.decorate_numeric(style, true, origin_px, info.width_px, line_y, paint);
         }
         text::NumericOutcome::Handled(true)
+    }
+
+    /// [`Self::try_emit_numeric`] for a decorated style.
+    #[cold]
+    #[inline(never)]
+    fn try_emit_numeric_decorated(
+        &mut self,
+        at: [f32; 2],
+        bytes: &[u8],
+        style: StyleId,
+        bound: Bound,
+        align: Align2,
+        paint: Paint,
+    ) -> text::NumericOutcome<bool> {
+        self.try_emit_numeric::<true>(at, bytes, style, bound, align, paint)
     }
 
     /// Draw `text` within `bound`: `false` only for a table figure too wide
@@ -2539,61 +2561,25 @@ impl PaintCx<'_> {
             .as_deref()
             .is_some_and(|wt| wt.maybe_numeric(style))
         {
-            return self.text_special(at, text, style, bound, align, paint);
-        }
-        self.text_shaped(at, text, style, bound, align, paint);
-        true
-    }
-
-    /// [`Self::text_str_with_width`] for a style the window's pre-filter
-    /// marks (`WindowText::maybe_numeric`): numeric, decorated, or not yet
-    /// known. Its figures from the numeric table, else its shape, with its
-    /// decoration around it ([`Self::text_decorated`]).
-    #[inline(never)]
-    fn text_special(
-        &mut self,
-        at: [f32; 2],
-        text: &str,
-        style: StyleId,
-        bound: Bound,
-        align: Align2,
-        paint: Paint,
-    ) -> bool {
-        match self.try_emit_numeric(at, text.as_bytes(), style, bound, align, paint) {
-            text::NumericOutcome::Handled(drawn) => return drawn,
-            text::NumericOutcome::UnknownStyle => {
-                debug_assert!(
-                    false,
-                    "{:?} drew text in {style:?}, which the window's engine does not know",
-                    self.node
-                );
+            match self.try_emit_numeric::<false>(at, text.as_bytes(), style, bound, align, paint) {
+                text::NumericOutcome::Handled(drawn) => return drawn,
+                text::NumericOutcome::UnknownStyle => {
+                    debug_assert!(
+                        false,
+                        "{:?} drew text in {style:?}, which the window's engine does not know",
+                        self.node
+                    );
+                    return true;
+                }
+                text::NumericOutcome::Fallback => {}
+            }
+            // The pre-filter passes decorated styles too: their lines go
+            // around their shape.
+            if self.decorated(style) {
+                self.text_decorated(at, text, style, bound, align, paint);
                 return true;
             }
-            text::NumericOutcome::Fallback => {}
         }
-        let decorated = (self.text.as_deref())
-            .and_then(|wt| wt.engine.text_style(style))
-            .is_some_and(|s| s.decoration != TextDecoration::NONE);
-        if decorated {
-            self.text_decorated(at, text, style, bound, align, paint);
-        } else {
-            self.text_shaped(at, text, style, bound, align, paint);
-        }
-        true
-    }
-
-    /// Shape `text` and push its glyph run.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    fn text_shaped(
-        &mut self,
-        at: [f32; 2],
-        text: &str,
-        style: StyleId,
-        bound: Bound,
-        align: Align2,
-        paint: Paint,
-    ) {
         let max_px = match bound {
             Bound::Width(max_px) => max_px,
             Bound::Slot(_) => None,
@@ -2605,7 +2591,7 @@ impl PaintCx<'_> {
         let node = self.node;
         let Some(wt) = self.text.as_deref_mut() else {
             self.note_textless();
-            return;
+            return true;
         };
         let WindowText {
             engine,
@@ -2633,10 +2619,10 @@ impl PaintCx<'_> {
                 false,
                 "{node:?} drew text in {style:?}, which the window's engine does not know"
             );
-            return;
+            return true;
         };
         let Some(ink) = shaped.ink() else {
-            return;
+            return true;
         };
         let size = shaped.size();
         let origin_px = anchor_origin_px(base, at, [size.width, size.height], align, scale);
@@ -2649,15 +2635,27 @@ impl PaintCx<'_> {
             recheck,
         };
         place.push(self.scratch, slots, shaped);
+        true
     }
 
-    /// [`Self::text_shaped`] for a decorated style: its underline's pieces
-    /// first, then its glyph run, then its strikethrough, per displayed
-    /// line, in `paint` and the text's row. The underline goes under the
-    /// glyphs: its cuts keep it off their ink, and drawn first it takes no
-    /// layer after them, so stacked rows do not chain their layers (design
-    /// note 1.13b §3.2 item 6's check). The strikethrough crosses the ink
-    /// and draws over it; it sits inside its own line, so it cannot chain.
+    /// Whether `style` draws a decoration: asked only when the pre-filter
+    /// passed a style the numeric table did not draw.
+    #[cold]
+    #[inline(never)]
+    fn decorated(&self, style: StyleId) -> bool {
+        (self.text.as_deref())
+            .and_then(|wt| wt.engine.text_style(style))
+            .is_some_and(|s| s.decoration != TextDecoration::NONE)
+    }
+
+    /// [`Self::text_str_with_width`]'s shaped text in a decorated style:
+    /// its underline's pieces first, then its glyph run, then its
+    /// strikethrough, per displayed line, in `paint` and the text's row.
+    /// The underline goes under the glyphs: its cuts keep it off their ink,
+    /// and drawn first it takes no layer after them, so stacked rows do not
+    /// chain their layers (design note 1.13b §3.2 item 6's check). The
+    /// strikethrough crosses the ink and draws over it; it sits inside its
+    /// own line, so it cannot chain.
     #[cold]
     #[inline(never)]
     fn text_decorated(
@@ -2778,10 +2776,14 @@ impl PaintCx<'_> {
         &mut self,
         style: StyleId,
         strike: bool,
-        x: [f32; 2],
-        baseline: i32,
+        origin: [i32; 2],
+        width: f32,
+        line_y: i32,
         paint: Paint,
     ) {
+        let left = origin[0] as f32;
+        let x = [left, left + width];
+        let baseline = origin[1] + line_y;
         let (scale, row) = (self.scale, self.row);
         let Some(geometry) = self
             .text

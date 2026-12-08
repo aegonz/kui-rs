@@ -796,23 +796,10 @@ impl TextEngine {
             return None;
         }
         let geometry = self.decoration_geometry(id)?;
-        let resolved = &mut self.styles[id.index()];
-        resolved.ensure_scale(scale);
-        let req_width = WidthKey::for_px_bounded(resolved.bounds_width, max_width_px);
-        let slot = match handle {
-            Some(handle)
-                if self.cache.matches_handle(
-                    handle,
-                    &resolved.key_prefix,
-                    req_width,
-                    text,
-                    &resolved.style,
-                ) =>
-            {
-                ShapeCache::slot_of_handle(handle)
-            }
-            _ => self.lookup_slot(text, id, max_width_px, scale),
-        };
+        // Through the shape path's own entry, so its lookups keep one
+        // caller each and stay inlined there.
+        let (handle, _) = self.shape_with_handle(text, id, max_width_px, scale, handle)?;
+        let slot = ShapeCache::slot_of_handle(handle);
         let made = CutsFor {
             band: geometry.underline.band(scale),
             pad: geometry.underline.thickness * scale,
