@@ -629,9 +629,28 @@ pub(crate) struct InnerCommandEncoder {
     pub(crate) api: EncodingApi,
 
     pub(crate) label: String,
+
+    /// KUI patch (KUI-PATCH.md): the Metal command buffers added to
+    /// [`Self::list`] (each pass's, each run of commands outside a pass,
+    /// each deferred query resolve; not a pass's "Pre Pass" transitions),
+    /// retained before their encoder closed (wgpu-hal 31 keeps a finished
+    /// buffer's handle private). `Queue::submit` takes them before its
+    /// transit buffer joins and leaves `None`, so the transit and finalize
+    /// buffers it adds are never noted. `None` from the start for
+    /// wgpu-core's own pending-writes encoder. Boxed, from the thread's
+    /// spares (`kui::notes_box`), so that this struct grows by a pointer.
+    #[cfg(all(metal, feature = "std"))]
+    pub(crate) kui_notes: Option<crate::kui::NotesBox>,
 }
 
 impl InnerCommandEncoder {
+    /// KUI patch: note the buffer being recorded; call it while the encoder
+    /// is still open, right before it closes into the list.
+    #[cfg(all(metal, feature = "std"))]
+    fn kui_note(&mut self) {
+        crate::kui::note(&mut self.kui_notes, &**self.raw);
+    }
+
     /// Finish the current command buffer and insert it just before
     /// the last element in [`self.list`][l].
     ///
@@ -664,7 +683,8 @@ impl InnerCommandEncoder {
     /// [`transition_textures`]: hal::CommandEncoder::transition_textures
     /// [`DeferredQuerySetResolve::insertion_point`]: query::DeferredQuerySetResolve::insertion_point
     fn close_and_swap(&mut self) -> Result<(), DeviceError> {
-        self.close_and_insert_at(self.list.len() - 1)
+        // KUI patch (KUI-PATCH.md): the transitions buffer is not noted.
+        self.close_and_insert_noted(self.list.len() - 1, false)
     }
 
     /// Finish the current command buffer and insert it at the beginning
@@ -704,8 +724,23 @@ impl InnerCommandEncoder {
     /// [l]: InnerCommandEncoder::list
     /// [`DeferredQuerySetResolve::insertion_point`]: query::DeferredQuerySetResolve::insertion_point
     pub(crate) fn close_and_insert_at(&mut self, index: usize) -> Result<(), DeviceError> {
+        self.close_and_insert_noted(index, true)
+    }
+
+    /// KUI patch: [`Self::close_and_insert_at`], noting the buffer when
+    /// `note` (on Metal). A pass's transitions buffer ("Pre Pass", from
+    /// [`Self::close_and_swap`]) holds only work its pass waits for, and,
+    /// when empty, Metal stamps it when it retires it, which can be well
+    /// after the frame's last pass; so it is not noted.
+    fn close_and_insert_noted(&mut self, index: usize, note: bool) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;
+        #[cfg(all(metal, feature = "std"))]
+        if note {
+            self.kui_note();
+        }
+        #[cfg(not(all(metal, feature = "std")))]
+        let _ = note;
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -727,6 +762,8 @@ impl InnerCommandEncoder {
     pub(crate) fn close(&mut self) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;
+        #[cfg(all(metal, feature = "std"))]
+        self.kui_note();
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -748,6 +785,8 @@ impl InnerCommandEncoder {
     fn close_if_open(&mut self) -> Result<(), DeviceError> {
         if self.is_open {
             self.is_open = false;
+            #[cfg(all(metal, feature = "std"))]
+            self.kui_note();
             let cmd_buf =
                 unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
             self.list.push(cmd_buf);
@@ -931,6 +970,8 @@ impl CommandEncoder {
                         is_open: false,
                         api: EncodingApi::Undecided,
                         label: label.to_string(),
+                        #[cfg(all(metal, feature = "std"))]
+                        kui_notes: Some(crate::kui::notes_box()),
                     },
                     trackers: Tracker::new(
                         device.ordered_buffer_usages,

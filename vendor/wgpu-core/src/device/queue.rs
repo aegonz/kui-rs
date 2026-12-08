@@ -643,6 +643,8 @@ impl PendingWrites {
                     is_open: false,
                     api: crate::command::EncodingApi::InternalUse,
                     label: "(wgpu internal) PendingWrites command encoder".into(),
+                    #[cfg(all(metal, feature = "std"))]
+                    kui_notes: None,
                 },
                 trackers: Tracker::new(device.ordered_buffer_usages, device.ordered_texture_usages),
                 temp_resources: mem::take(&mut self.temp_resources),
@@ -1663,6 +1665,12 @@ impl Queue {
             .map_err(|e| (None, e.into()))?;
         let submit_index = submission.index;
 
+        // KUI patch (KUI-PATCH.md): every Metal buffer the command buffers
+        // recorded, for the submitting thread: the first one's notes box,
+        // which the others' notes join.
+        #[cfg(all(metal, feature = "std"))]
+        let mut kui_notes: Option<crate::kui::NotesBox> = None;
+
         // If we encounter an error after we have started updating global state and before
         // successful submission, we must lose the device to avoid continuing with
         // potentially inaccurate resource state.
@@ -1780,6 +1788,21 @@ impl Queue {
                         break 'error Err(e.into());
                     }
 
+                    // KUI patch: the command buffer's own buffers,
+                    // taken after its deferred query resolves and before
+                    // the transit and finalize buffers join, which the
+                    // encoder then does not note.
+                    #[cfg(all(metal, feature = "std"))]
+                    if let Some(mut notes) = baked.encoder.kui_notes.take() {
+                        match &mut kui_notes {
+                            None => kui_notes = Some(notes),
+                            Some(all) => {
+                                all.extend(notes.drain(..));
+                                crate::kui::spare(notes);
+                            }
+                        }
+                    }
+
                     // execute resource transitions
                     if let Err(e) = baked.encoder.open_pass(hal_label(
                         Some("(wgpu internal) Transit"),
@@ -1876,6 +1899,11 @@ impl Queue {
                 Err(e) => break 'error Err(e.into()),
             };
             successfully_submitted = true;
+            #[cfg(all(metal, feature = "std"))]
+            if let Some(mut notes) = kui_notes.take() {
+                crate::kui::record(&mut notes);
+                crate::kui::spare(notes);
+            }
 
             profiling::scope!("cleanup");
 
