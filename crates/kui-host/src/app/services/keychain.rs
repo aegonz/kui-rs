@@ -89,6 +89,10 @@ struct AppNames {
 
 /// The app's names, read once: the bundle's id and name, or, with no
 /// bundle, `dev.kui.<binary name>` and the process's name.
+///
+/// F-717: the app's identity (1.12's `identity()`, host-seam note §5) must
+/// name the same service; once it lands, this reads it instead of keeping
+/// a second copy that could drift.
 fn app() -> &'static AppNames {
     static APP: OnceLock<AppNames> = OnceLock::new();
     APP.get_or_init(|| {
@@ -214,9 +218,12 @@ fn read_item(names: Names<'_>) -> Result<Option<Secret>, HostError> {
     match read {
         ITEM_NOT_FOUND => Ok(None),
         SUCCESS => {
+            // A success with no data cannot come with `kSecReturnData`
+            // alone; it answers the success's own status, not `Lost`
+            // (which says the work never answered).
             let data = result
                 .and_then(|found| found.downcast::<CFData>().ok())
-                .ok_or(HostError::Lost)?;
+                .ok_or(HostError::Os(i64::from(SUCCESS)))?;
             // SAFETY: `data` is not changed while its bytes are copied.
             Ok(Some(Secret::from(unsafe { data.as_bytes_unchecked() })))
         }

@@ -376,10 +376,11 @@ impl ProcessExecutor {
 
     /// One pass (the source's callback): the worker's thread, if a
     /// frame-path request owed it; then each window's jobs, each after the
-    /// calls the window owes, then the process queue's, in order; again
-    /// while a nested callback asked. A queue whose latch is clear costs
-    /// one load. Allocates nothing (but the one time it makes the worker's
-    /// thread).
+    /// calls the window owes, then the process queue's, in order; all of it
+    /// again while a nested callback asked (a frame-path worker request
+    /// whose signal a nested loop took gets its thread then). A queue whose
+    /// latch is clear costs one load. Allocates nothing (but the one time
+    /// it makes the worker's thread).
     ///
     /// A visit pops at most [`PASS_LIMIT`] jobs from one queue. A queue
     /// left holding jobs keeps its latch set, so no push will signal: the
@@ -395,11 +396,13 @@ impl ProcessExecutor {
             self.again.set(true);
             return;
         }
-        // A frame-path push's worker thread, made here, off every frame.
-        self.seam.worker.make_owed_thread();
         let mut left = false;
         loop {
             self.again.set(false);
+            // A frame-path push's worker thread, made here, off every
+            // frame; in each round, as a nested callback may have taken
+            // its signal.
+            self.seam.worker.make_owed_thread();
             let mut at = 0;
             while let Some(window) = self.window_at(at) {
                 at += 1;
@@ -2280,6 +2283,100 @@ mod seam_tests {
             names.recv_timeout(Duration::from_secs(2)),
             Ok(Some("kui-host-worker".to_owned()))
         );
+        assert!(executor.stop(Duration::from_secs(1)));
+    }
+
+    /// A frame-path worker request whose signal a nested loop took (the
+    /// nested callback only sets `again`) gets its thread from the outer
+    /// pass's next round: the latch it set owes no later push a signal, so
+    /// no other pass would come for it.
+    #[test]
+    fn a_nested_loop_leaves_the_owed_thread_to_the_outer_pass() {
+        use kui_types::FramePath;
+        use kui_types::host::ReadSecret;
+
+        let handle: Rc<OnceCell<HostHandle>> = Rc::default();
+        let this: Rc<OnceCell<Weak<ProcessExecutor>>> = Rc::default();
+        let wakes = Arc::new(Wakes::default());
+        let (ran, names) = std::sync::mpsc::channel();
+        let ran = std::sync::Mutex::new(ran);
+        let executor = {
+            let (handle, this) = (Rc::clone(&handle), Rc::clone(&this));
+            ProcessExecutor::with_wake(
+                Arc::clone(&wakes) as Arc<dyn ImeWake>,
+                Box::new(move |job: HostJob| {
+                    {
+                        // A UI thread's first worker request, made while
+                        // this job runs its nested loop.
+                        let _frame = FramePath::Ui.enter();
+                        handle.get().expect("set").send(ReadSecret::new("user"));
+                    }
+                    let executor = this.get().and_then(Weak::upgrade).expect("alive");
+                    executor.drain();
+                    job.answer(Ok(HostReply::Done));
+                }),
+                Box::new(move |job: HostJob| {
+                    let name = std::thread::current().name().map(str::to_owned);
+                    let _ = ran.lock().unwrap().send(name);
+                    drop(job);
+                }),
+            )
+        };
+        let _ = this.set(Rc::downgrade(&executor));
+        let _ = handle.set(executor.handle());
+        executor.handle().send(Activate);
+        assert_eq!(wakes.count(), 1);
+        executor.drain();
+        assert_eq!(wakes.count(), 2, "the worker request's one signal");
+        assert!(
+            executor.seam().worker.has_thread(),
+            "the outer pass made it"
+        );
+        assert_eq!(
+            names.recv_timeout(Duration::from_secs(2)),
+            Ok(Some("kui-host-worker".to_owned()))
+        );
+        assert!(executor.stop(Duration::from_secs(1)));
+    }
+
+    /// Once its request is answered, the worker stays parked: idle passes
+    /// neither signal nor wake it.
+    #[test]
+    fn an_idle_worker_stays_parked_through_idle_passes() {
+        use kui_types::host::StoreSecret;
+
+        let keychain = Arc::new(MemoryKeychain::new());
+        let serving = Arc::clone(&keychain);
+        let wakes = Arc::new(Wakes::default());
+        let executor = ProcessExecutor::with_wake(
+            Arc::clone(&wakes) as Arc<dyn ImeWake>,
+            Box::new(drop),
+            Box::new(move |job: HostJob| serving.answer(job)),
+        );
+        let handle = executor.handle();
+        assert_eq!(
+            pollster::block_on(handle.request(StoreSecret::new("user", "s3cret"))),
+            Ok(())
+        );
+        // The thread parks once the queue is empty (twice when the first
+        // wake came before its first park): wait until its count holds.
+        let worker = &executor.seam().worker;
+        let since = std::time::Instant::now();
+        let parks = loop {
+            let seen = worker.parks();
+            std::thread::sleep(Duration::from_millis(10));
+            if seen >= 1 && worker.parks() == seen {
+                break seen;
+            }
+            assert!(since.elapsed() < Duration::from_secs(2), "it parks");
+        };
+        let signals = wakes.count();
+        for _ in 0..100 {
+            executor.drain();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(worker.parks(), parks, "never woken");
+        assert_eq!(wakes.count(), signals, "no signal");
         assert!(executor.stop(Duration::from_secs(1)));
     }
 

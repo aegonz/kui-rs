@@ -421,7 +421,10 @@ fn a_sealed_worker_serves_what_waits_and_ends() {
 /// A cancel racing the seal (a requester giving up during the drain): its
 /// request either ran before the cancel came, or is taken out unanswered,
 /// sealed queue or not; it never answers `Closed` or `Lost`, and the worker
-/// ends.
+/// ends. This model checks the interleavings, not that a sealed queue
+/// applies a cancel: a copy whose sealed push ignores cancels still passes
+/// here (the request then runs, which it accepts); the unit test
+/// `a_sealed_queue_serves_what_waits_then_ends` catches that copy.
 #[test]
 fn a_cancel_racing_the_seal_removes_or_follows_its_request() {
     loom::model(|| {
