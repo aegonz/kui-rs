@@ -732,6 +732,12 @@ impl Catalog {
             state,
         }
     }
+
+    /// Turn `Run ambients` on or off, as its toggle does: the next frame
+    /// mounts the drift and pulse keys, or unmounts them.
+    pub fn run_ambients(&self, lease: &mut Lease<'_>, on: bool) {
+        let _ = lease.update(self.state, |state, marks| state.ambients.set(marks, on));
+    }
 }
 
 /// The phases' settings, room for the view, with `fonts`.
@@ -760,12 +766,17 @@ pub fn options(fonts: Arc<FontLibrary>) -> WindowOptions {
 
 /// The window's root: the catalog installed, the OS scheme followed, then
 /// the cross-fade set, so the window opens on its scheme without a fade.
-pub fn root(cx: &mut SetupCx<'_>) -> Root<Gallery> {
+/// With `ambients`, `Run ambients` is on as it opens (`--ambients`), so a
+/// window check needs no click in the window (F-671).
+pub fn root(cx: &mut SetupCx<'_>, ambients: bool) -> Root<Gallery> {
     let catalog = Catalog::install(cx.lease());
     follow_system(cx, catalog.themes, catalog.dark, catalog.light);
     catalog
         .themes
         .set_crossfade(cx.lease(), Themes::SCHEME_FADE);
+    if ambients {
+        catalog.run_ambients(cx.lease(), true);
+    }
     catalog.themes.root(Gallery { catalog })
 }
 

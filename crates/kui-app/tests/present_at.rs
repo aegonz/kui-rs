@@ -5,7 +5,8 @@
 //! shows nothing) or lands a refresh late. On the 120 Hz panel, the 165 Hz
 //! DELL and the 75 Hz LG, with the GPU time stepped mid-run so the lead
 //! moves. A frame the pacer moves after its build draws the overlay band
-//! at its moved time.
+//! at its moved time. A drift-only window's frame records read as the
+//! motion gallery's no-visit steps, one refresh apart (F-671).
 #![cfg(feature = "metrics")]
 
 use std::collections::BTreeMap;
@@ -21,10 +22,10 @@ use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{Body, Config, PropsCx, Rd, lane};
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
-use kui_frame::RefreshKind;
 use kui_frame::timings::{
     FrameStage, FrameTimings, PresentedSource, instant_from_stamp_ns, stamp_ns,
 };
+use kui_frame::{FrameKind, RefreshKind};
 use kui_records::{
     EmitterBlend, EmitterCurve, EmitterRec, PaletteEntry, RingSpec, RowIndex, RowKind, RowLocal,
 };
@@ -401,4 +402,117 @@ fn a_moved_frame_draws_the_band_at_its_moved_glass() {
         .counters()
         .upload;
     assert_eq!(upload.unnoted_band_waits, 0, "every composite was noted");
+}
+
+/// A paced window of `display` whose only motion is a looping overlay-band
+/// item (the motion gallery's drift: `Run ambients`), and the nodes each
+/// build visited, by frame. It draws, so the band's steps present.
+fn drift_window(
+    (_, period, kind, depth): (&str, u64, RefreshKind, u32),
+) -> (Harness, Arc<std::sync::Mutex<BTreeMap<u64, u64>>>) {
+    let env = Env::PANEL
+        .with_viewport(Viewport {
+            width: 64,
+            height: 64,
+            scale: 1.0,
+        })
+        .with_max_drawable_px(Some((64, 64)))
+        .with_period(Duration::from_nanos(period))
+        .with_background(Color::rgb(16, 20, 28))
+        .with_pixels()
+        .paced(kind, GPU[0], depth);
+    let visited = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let before = Arc::new(AtomicU64::new(0));
+    let (into, from) = (Arc::clone(&visited), Arc::clone(&before));
+    let harness = Harness::with_root(env, Config::default(), |cx| {
+        cx.set_palette(
+            FX_SLOT,
+            &[PaletteEntry::from_color(Color::rgb(255, 190, 40))],
+        )
+        .expect("the slot is in range");
+        cx.set_frame_probe(FrameProbe {
+            before: Box::new(move |_, _, _, _, visits| {
+                before.store(visits.nodes_visited(), Ordering::Relaxed);
+            }),
+            after: Box::new(move |frame_id, visits, _| {
+                let ran = visits.nodes_visited() - from.load(Ordering::Relaxed);
+                into.lock().expect("the map").insert(frame_id, ran);
+            }),
+            presented: None,
+            timings: None,
+        });
+        Root
+    });
+    (harness, visited)
+}
+
+/// A ring loop that changes perceptibly well inside the fastest display's
+/// refresh, so it steps every refresh, as the gallery's drift does.
+fn drift() -> EmitterRec {
+    EmitterRec::ring(RingSpec {
+        anchor: [32.0, 32.0],
+        from_r: 4.0,
+        to_r: 26.0,
+        width: [4.0, 4.0],
+        ease: EmitterCurve::Linear,
+        fade: EmitterCurve::Linear,
+        palette_slot: FX_SLOT,
+        blend: EmitterBlend::Over,
+        start_ns: 0,
+        life_ms: 0,
+        row: RowIndex::ZERO,
+    })
+    .looping()
+    .with_ambient_period_s(0.5)
+}
+
+/// The motion gallery's F-446 readout (`kui-proofs`, `motion_gallery`)
+/// tells an ambient's steps by their frame records: built for `Animation`
+/// (the scheduler's kind, which kui-host writes into each record, F-671),
+/// with no input, by a build that visited no node. On each display a
+/// drift-only paced window reads that way on every frame, and its steps
+/// reach the glass one refresh apart: every gap the readout counts is 1.
+/// Before F-671 no record carried a kind, so the readout counted none.
+#[test]
+fn a_drift_only_window_reads_as_no_visit_steps_one_refresh_apart() {
+    for display in DISPLAYS {
+        let (name, period, _, _) = display;
+        let step = drift().loop_step_ns(1.0);
+        assert!(step < period / 2, "{name}: the drift steps every refresh");
+        let (mut harness, visited) = drift_window(display);
+        let root = harness.root();
+        harness.edit(|lease| assert!(lease.band().play(root, 0, drift())));
+        // The floor read and the glass estimate settled.
+        let _ = harness.steps(60);
+        let settled = timed(&harness)
+            .keys()
+            .last()
+            .copied()
+            .expect("a presented frame");
+        let run = harness.steps(120);
+        assert_eq!(
+            (run.builds, run.frames),
+            (120, 120),
+            "{name}: a step every refresh"
+        );
+        let visited = visited.lock().expect("the map");
+        let mut steps = 0;
+        let mut last: Option<u64> = None;
+        for record in timed(&harness).into_values() {
+            if record.frame_id <= settled {
+                continue;
+            }
+            let id = record.frame_id;
+            assert_eq!(record.kind, Some(FrameKind::Animation), "{name}: {id}");
+            assert_eq!(record.input_count, 0, "{name}: {id}");
+            assert_eq!(visited.get(&id), Some(&0), "{name}: {id} visits nothing");
+            if let Some(last) = last {
+                let gap = (record.presented_ns - last + period / 2) / period;
+                assert_eq!(gap, 1, "{name}: {id} a refresh after the step before");
+            }
+            last = Some(record.presented_ns);
+            steps += 1;
+        }
+        assert!(steps >= 110, "{name}: {steps} steps read");
+    }
 }
