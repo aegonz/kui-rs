@@ -155,10 +155,13 @@ pub struct GlyphRun {
     /// The tag of the library whose face table the glyphs' face indices
     /// are in: 0 until the engine that shaped it sets it.
     pub(crate) tag: u32,
-    /// The span its glyphs' advances cover ([`Self::extent`]), made with
-    /// the run.
-    pub(crate) extent: Option<[f32; 2]>,
 }
+
+// A run is indexed on every measure: at a power of two, its offset is one
+// shift. A stored extent made it 48 bytes, and the paired timing check read
+// an instruction more a lookup (1.13b A), so the extent is worked out on
+// demand instead.
+const _: () = assert!(size_of::<GlyphRun>() == 32, "a glyph run is 32 bytes");
 
 impl GlyphRun {
     /// The run's glyphs, in emission order.
@@ -186,15 +189,11 @@ impl GlyphRun {
     /// device pixels: the leftmost glyph's pen position to the rightmost
     /// one's plus its advance, letter spacing included, by the least and
     /// greatest so right-to-left runs give it too. What a decoration line
-    /// spans. `None` for a run of no glyph. Made with the run: a read.
+    /// spans. `None` for a run of no glyph. Worked out from the glyphs on
+    /// each call: only a decorated paint asks.
     #[must_use]
-    pub const fn extent(&self) -> Option<[f32; 2]> {
-        self.extent
-    }
-
-    /// The span `glyphs`' advances cover ([`Self::extent`]).
-    fn extent_of(glyphs: &[PositionedGlyph]) -> Option<[f32; 2]> {
-        glyphs.iter().fold(None, |span, glyph| {
+    pub fn extent(&self) -> Option<[f32; 2]> {
+        self.glyphs.iter().fold(None, |span, glyph| {
             let glyph = glyph.layout();
             let (x0, x1) = (glyph.x, glyph.x + glyph.w);
             Some(span.map_or([x0, x1], |[a, b]: [f32; 2]| [a.min(x0), b.max(x1)]))
@@ -334,7 +333,6 @@ impl ShapedText {
                 .collect();
 
             glyph_runs.push(GlyphRun {
-                extent: GlyphRun::extent_of(&glyphs),
                 glyphs,
                 line_y: run.line_y,
                 tag: 0,
@@ -897,7 +895,6 @@ mod tests {
                 glyphs: vec![],
                 line_y: 14.0,
                 tag: 0,
-                extent: None,
             }],
             size: Size::new(0.0, 20.0),
             first_baseline: None,
@@ -923,7 +920,6 @@ mod tests {
                 glyphs: vec![PositionedGlyph::from_layout_glyph_tracked(glyph, 0.0)],
                 line_y: 14.0,
                 tag: 0,
-                extent: None,
             }],
             size: Size::new(10.0, 20.0),
             first_baseline: None,
