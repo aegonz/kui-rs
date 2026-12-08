@@ -1,0 +1,761 @@
+//! KUI's text against CoreText's, by optical weight (roadmap 1.13b, C1).
+//!
+//! `tests/data/coretext/` holds pictures CoreText drew through an opaque,
+//! layer-backed AppKit view into sRGB bitmaps (`tools/coretext-ref/render.swift`
+//! made them; its header says how), and `reference.json`: the rows, the
+//! pictures and the conditions they were drawn under. This test draws the
+//! same text rows through the harness on the Metal device and compares
+//! each row's **optical weight**: the sum over the row's box of
+//! `(E_bg - E) / (E_bg - E_fg)`, with `E` the encoded luma
+//! (`0.2126 R' + 0.7152 G' + 0.0722 B'`) of a stored sRGB pixel, so ink
+//! counts as the display shows it, in either polarity, and a pixel of
+//! offset between swash and CoreText does not change the sum.
+//!
+//! It prints today's ratios (KUI / CoreText) per polarity, face, size,
+//! scale and smoothing arm (`--nocapture`), and asserts bands on the gated
+//! faces (the bundled IBM Plex Sans and Tuffy), not today's exact ratios,
+//! so a re-drawn picture does not break it on its own. The advisory faces
+//! (the system UI font; JetBrains Mono when installed) are reported, never
+//! gated. A reference that does not record the conditions it was drawn
+//! under is refused.
+//!
+//! Needs a Metal adapter: no adapter is a failure.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use kui_app::Viewport;
+use kui_app::testing::{Env, Harness};
+use kui_core::layout::Align2;
+use kui_core::phase::{Body, Config, MeasureCx, PaintCx, Rd, TextConfig, lane};
+use kui_records::Paint;
+use kui_text::{
+    DeclaredStyles, FamilyStatus, FontLibrary, FontWeight, StyleId, SystemFonts, TextEngine,
+    TextStyle,
+};
+use kui_types::{Color, Size};
+use serde_json::Value as Json;
+
+/// Every gated row's KUI / CoreText weight lies in this band: wide on
+/// purpose, so a broken harness (nothing drawn, the wrong ink) fails and
+/// today's gap (0.46 to 1.50, 2026-12-07) does not.
+const ROW_BAND: (f64, f64) = (1.0 / 3.0, 3.0);
+
+/// Each picture's mean ratio over the gated rows, as measured when the
+/// reference was drawn (macOS 27.2, build 26B123, `AppleFontSmoothing`
+/// absent, 2026-12-07): polarity, scale, smoothing arm, mean. A mean may
+/// move by [`MEAN_SLACK`] (a re-drawn reference, a raster change) before
+/// this fails; C2's fit moves them on purpose and rewrites them.
+const TODAY: [(&str, u32, &str, f64); 8] = [
+    ("dark", 1, "on", 0.951),
+    ("dark", 1, "off", 1.335),
+    ("dark", 2, "on", 0.862),
+    ("dark", 2, "off", 1.212),
+    ("light", 1, "on", 0.556),
+    ("light", 1, "off", 0.655),
+    ("light", 2, "on", 0.675),
+    ("light", 2, "off", 0.808),
+];
+
+/// How far a picture's mean ratio may move from [`TODAY`]'s, relative.
+const MEAN_SLACK: f64 = 0.15;
+
+/// How far, in device px, a gated row's ink may start or end from where
+/// CoreText's does: the same face, size and line (hinting and x bins move
+/// an edge by a pixel; measured 0 or 1 on every gated row).
+const END_SLACK_PX: i64 = 2;
+
+/// What a picture's background may differ from the reference's in any
+/// stored channel at a row box's border: the box must hold its row's ink.
+const BORDER_SLACK: u8 = 0;
+
+fn data_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/coretext")
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+// ---------------------------------------------------------------------------
+// The reference.
+
+#[derive(Debug, Clone)]
+struct Row {
+    id: String,
+    face: String,
+    gated: bool,
+    kind: String,
+    size_pt: f32,
+    text: String,
+    baseline_pt: u32,
+    box_pt: [u32; 4],
+}
+
+#[derive(Debug, Clone)]
+struct Picture {
+    file: String,
+    polarity: String,
+    fg: [u8; 3],
+    bg: [u8; 3],
+    scale: u32,
+    smoothing: String,
+}
+
+/// A face: its id, the file KUI loads it from, whether it is gated, and
+/// its own weight (OS/2 `usWeightClass`), which KUI's style asks for so
+/// it draws the face CoreText drew (Tuffy's one face is 500).
+#[derive(Debug)]
+struct FaceRef {
+    id: String,
+    file: String,
+    gated: bool,
+    weight: u16,
+}
+
+#[derive(Debug)]
+struct Reference {
+    canvas_pt: [u32; 2],
+    pen_x_pt: u32,
+    faces: Vec<FaceRef>,
+    rows: Vec<Row>,
+    pictures: Vec<Picture>,
+}
+
+fn field<'a>(value: &'a Json, key: &str, what: &str) -> Result<&'a Json, String> {
+    value
+        .get(key)
+        .ok_or_else(|| format!("{what} records no `{key}`: refused"))
+}
+
+fn text_of(value: &Json, key: &str, what: &str) -> Result<String, String> {
+    (field(value, key, what)?.as_str().map(str::to_owned))
+        .ok_or_else(|| format!("{what}'s `{key}` is not a string"))
+}
+
+fn num_of(value: &Json, key: &str, what: &str) -> Result<f64, String> {
+    (field(value, key, what)?.as_f64()).ok_or_else(|| format!("{what}'s `{key}` is not a number"))
+}
+
+fn hex(value: &str) -> Result<[u8; 3], String> {
+    let v = u32::from_str_radix(value.trim_start_matches('#'), 16).map_err(|e| e.to_string())?;
+    Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+impl Reference {
+    /// The reference in `text`, refused when it does not record the
+    /// conditions its pictures were drawn under (design note 1.13b §4.4):
+    /// the macOS build, the `AppleFontSmoothing` value (a number, or
+    /// `null` for absent), and per picture its backing scale, the view's
+    /// opacity and the bitmap's colour space.
+    fn parse(text: &str) -> Result<Self, String> {
+        let doc: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let conditions = field(&doc, "conditions", "the reference")?;
+        text_of(conditions, "macos_build", "the conditions")?;
+        match field(conditions, "apple_font_smoothing", "the conditions")? {
+            Json::Null | Json::Number(_) => {}
+            other => {
+                return Err(format!(
+                    "`apple_font_smoothing` is {other:?}, not a number or null"
+                ));
+            }
+        }
+        let canvas = (field(&doc, "canvas_pt", "the reference")?.as_array())
+            .filter(|a| a.len() == 2)
+            .ok_or("`canvas_pt` is not [width, height]")?;
+        let canvas_pt = [0, 1].map(|i| canvas[i].as_f64().unwrap_or(0.0) as u32);
+        let mut pictures = Vec::new();
+        for p in field(&doc, "pictures", "the reference")?
+            .as_array()
+            .ok_or("`pictures` is no list")?
+        {
+            let file = text_of(p, "file", "a picture")?;
+            let what = format!("picture {file}");
+            let scale = num_of(p, "scale", &what)? as u32;
+            if field(p, "view_opaque", &what)? != &Json::Bool(true) {
+                return Err(format!("{what} was not drawn through an opaque view"));
+            }
+            if !text_of(p, "colorspace", &what)?.contains("SRGB") {
+                return Err(format!("{what} is not an sRGB bitmap"));
+            }
+            let size = [
+                num_of(p, "width_px", &what)?,
+                num_of(p, "height_px", &what)?,
+            ];
+            if size != canvas_pt.map(|c| f64::from(c * scale)) {
+                return Err(format!("{what} is {size:?} px, not the canvas at {scale}x"));
+            }
+            pictures.push(Picture {
+                polarity: text_of(p, "polarity", &what)?,
+                fg: hex(&text_of(p, "fg", &what)?)?,
+                bg: hex(&text_of(p, "bg", &what)?)?,
+                smoothing: text_of(p, "smoothing", &what)?,
+                scale,
+                file,
+            });
+        }
+        let mut faces = Vec::new();
+        for f in field(&doc, "faces", "the reference")?
+            .as_array()
+            .ok_or("`faces` is no list")?
+        {
+            let id = text_of(f, "id", "a face")?;
+            let file = text_of(f, "kui_file", &id)?;
+            let gated = field(f, "gated", &id)? == &Json::Bool(true);
+            // A gated face is drawn from the file KUI loads, never by name.
+            if gated && !text_of(f, "loaded_from", &id)?.ends_with(&file) {
+                return Err(format!("gated face {id} was not drawn from {file}"));
+            }
+            let weight = num_of(f, "os2_weight_class", &id)? as u16;
+            faces.push(FaceRef {
+                id,
+                file,
+                gated,
+                weight,
+            });
+        }
+        let mut rows = Vec::new();
+        for r in field(&doc, "rows", "the reference")?
+            .as_array()
+            .ok_or("`rows` is no list")?
+        {
+            let id = text_of(r, "id", "a row")?;
+            let b = (field(r, "box_pt", &id)?.as_array())
+                .filter(|b| b.len() == 4)
+                .ok_or_else(|| format!("{id}'s box is not four numbers"))?;
+            rows.push(Row {
+                face: text_of(r, "face", &id)?,
+                gated: field(r, "gated", &id)? == &Json::Bool(true),
+                kind: text_of(r, "kind", &id)?,
+                size_pt: num_of(r, "size_pt", &id)? as f32,
+                text: text_of(r, "text", &id)?,
+                baseline_pt: num_of(r, "baseline_pt", &id)? as u32,
+                box_pt: [0, 1, 2, 3].map(|i| b[i].as_f64().unwrap_or(0.0) as u32),
+                id,
+            });
+        }
+        Ok(Self {
+            canvas_pt,
+            pen_x_pt: num_of(&doc, "pen_x_pt", "the reference")? as u32,
+            faces,
+            rows,
+            pictures,
+        })
+    }
+
+    fn load() -> Self {
+        let text =
+            std::fs::read_to_string(data_dir().join("reference.json")).expect("reference.json");
+        Self::parse(&text).unwrap_or_else(|e| panic!("reference.json: {e}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optical weight.
+
+/// An sRGB-encoded picture: `width` × `height` RGB pixels, rows packed.
+struct Image {
+    width: u32,
+    rgb: Vec<u8>,
+}
+
+impl Image {
+    fn png(path: &Path) -> Self {
+        let image = image::open(path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .to_rgb8();
+        Self {
+            width: image.width(),
+            rgb: image.into_raw(),
+        }
+    }
+
+    /// The harness's read-back: B, G, R, A rows packed.
+    fn bgra(width: u32, bgra: &[u8]) -> Self {
+        let rgb = bgra
+            .chunks_exact(4)
+            .flat_map(|p| [p[2], p[1], p[0]])
+            .collect();
+        Self { width, rgb }
+    }
+
+    fn at(&self, x: u32, y: u32) -> [u8; 3] {
+        let i = ((y * self.width + x) * 3) as usize;
+        [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]]
+    }
+}
+
+/// Encoded luma: the stored bytes' Rec. 709 weights, without decoding.
+fn luma(p: [u8; 3]) -> f64 {
+    (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])) / 255.0
+}
+
+/// The summed ink over `bx` (device px, right and bottom exclusive): each
+/// pixel's share of the way from the background `bg` to the ink `fg`, in
+/// encoded luma.
+fn optical_weight(image: &Image, bx: [u32; 4], fg: [u8; 3], bg: [u8; 3]) -> f64 {
+    let (background, ink) = (luma(bg), luma(fg));
+    let mut sum = 0.0;
+    for y in bx[1]..bx[3] {
+        for x in bx[0]..bx[2] {
+            sum += (background - luma(image.at(x, y))) / (background - ink);
+        }
+    }
+    sum
+}
+
+/// The box's border pixels that differ from `bg`: ink the box cuts.
+fn border_ink(image: &Image, bx: [u32; 4], bg: [u8; 3]) -> usize {
+    let off = |p: [u8; 3]| p.iter().zip(bg).any(|(a, b)| a.abs_diff(b) > BORDER_SLACK);
+    let rows = (bx[0]..bx[2]).flat_map(|x| [(x, bx[1]), (x, bx[3] - 1)]);
+    let cols = (bx[1]..bx[3]).flat_map(|y| [(bx[0], y), (bx[2] - 1, y)]);
+    rows.chain(cols)
+        .filter(|&(x, y)| off(image.at(x, y)))
+        .count()
+}
+
+/// The columns holding ink past a quarter in `bx` (left inclusive, right
+/// exclusive), and the most ink any pixel there holds.
+fn ink_extent(image: &Image, bx: [u32; 4], fg: [u8; 3], bg: [u8; 3]) -> (u32, u32, f64) {
+    let (background, full) = (luma(bg), luma(fg));
+    let (mut left, mut right, mut most) = (u32::MAX, 0, 0.0_f64);
+    for y in bx[1]..bx[3] {
+        for x in bx[0]..bx[2] {
+            let ink = (background - luma(image.at(x, y))) / (background - full);
+            most = most.max(ink);
+            if ink > 0.25 {
+                left = left.min(x);
+                right = right.max(x + 1);
+            }
+        }
+    }
+    (left, right, most)
+}
+
+// ---------------------------------------------------------------------------
+// KUI's side.
+
+/// The family name KUI resolves each face id by.
+fn family(face: &str) -> &'static str {
+    match face {
+        "plex" => "IBM Plex Sans",
+        "tuffy" => "Tuffy",
+        "sfns" => ".SF NS",
+        "jbmono" => "JetBrains Mono",
+        other => panic!("a face id the test does not know: {other}"),
+    }
+}
+
+/// The reference's faces from the files it names, no host font, and the
+/// face ids in the library's face order. A face whose file is missing (an
+/// advisory face on another machine) is left out.
+fn fonts(reference: &Reference) -> &'static (Arc<FontLibrary>, Vec<String>) {
+    static LIBRARY: OnceLock<(Arc<FontLibrary>, Vec<String>)> = OnceLock::new();
+    LIBRARY.get_or_init(|| {
+        let mut builder = FontLibrary::builder().system_fonts(SystemFonts::None);
+        let mut order = Vec::new();
+        for face in &reference.faces {
+            let file = &face.file;
+            let path = if file.starts_with('/') {
+                PathBuf::from(file)
+            } else {
+                workspace_root().join(file)
+            };
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    builder = builder.font_data(bytes);
+                    order.push(face.id.clone());
+                }
+                Err(error) => assert!(
+                    !face.gated,
+                    "gated face {}: {}: {error}",
+                    face.id,
+                    path.display()
+                ),
+            }
+        }
+        let library = builder.default_family(family("plex")).build();
+        assert_eq!(library.face_count(), order.len(), "one face per file");
+        (Arc::new(library), order)
+    })
+}
+
+/// Whether KUI draws `row` in the row's own face: every shaped glyph's
+/// face is the one loaded from the row's file, not a fallback.
+fn in_own_face(reference: &Reference, row: &Row) -> bool {
+    let (library, order) = fonts(reference);
+    let Some(index) = order.iter().position(|id| *id == row.face) else {
+        return false;
+    };
+    let mut engine = TextEngine::new(library);
+    let shaped = engine.shape_style(&row.text, &style(reference, row), None, 1.0);
+    (shaped.glyph_runs().iter())
+        .flat_map(|run| run.located())
+        .all(|(key, _)| usize::from(key.face_index()) == index)
+}
+
+/// The reference's text rows in one window: each at the row's pen and
+/// baseline, in the picture's ink.
+struct Lines {
+    canvas: Size,
+    lines: Vec<(String, StyleId, [f32; 2])>,
+    ink: Paint,
+}
+
+impl Body for Lines {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(self.canvas)
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        for (text, style, at) in &self.lines {
+            cx.text_str_unbounded(*at, text, *style, Align2::LEFT_TOP, self.ink);
+        }
+    }
+}
+
+fn style(reference: &Reference, row: &Row) -> TextStyle {
+    let face = reference
+        .faces
+        .iter()
+        .find(|f| f.id == row.face)
+        .expect("the row's face");
+    let weight = match face.weight {
+        ..=150 => FontWeight::Thin,
+        151..=250 => FontWeight::ExtraLight,
+        251..=350 => FontWeight::Light,
+        351..=450 => FontWeight::Normal,
+        451..=550 => FontWeight::Medium,
+        551..=650 => FontWeight::SemiBold,
+        651..=750 => FontWeight::Bold,
+        751..=850 => FontWeight::ExtraBold,
+        _ => FontWeight::Black,
+    };
+    TextStyle::default()
+        .font_family(family(&row.face))
+        .font_size(row.size_pt)
+        .weight(weight)
+}
+
+/// KUI's picture of `rows` at `scale` on `bg` in `fg`, glyphs landed.
+fn kui_picture(
+    reference: &Reference,
+    rows: &[&Row],
+    scale: u32,
+    fg: [u8; 3],
+    bg: [u8; 3],
+) -> Image {
+    let fonts = &fonts(reference).0;
+    let mut engine = TextEngine::new(fonts);
+    let mut styles = DeclaredStyles::new();
+    let s = scale as f32;
+    let lines = rows
+        .iter()
+        .map(|row| {
+            // The text's top, so its whole-pixel baseline lands on the row's.
+            let shaped = engine.shape_style(&row.text, &style(reference, row), None, s);
+            let run = shaped.glyph_runs().first().expect("one line");
+            let (_, [_, baseline_px]) = run.located().next().expect("a glyph");
+            let top = row.baseline_pt as f32 - baseline_px as f32 / s;
+            (
+                row.text.clone(),
+                styles.declare(&style(reference, row)),
+                [reference.pen_x_pt as f32, top],
+            )
+        })
+        .collect();
+    let [w, h] = reference.canvas_pt;
+    let body = Lines {
+        canvas: Size::new(w as f32, h as f32),
+        lines,
+        ink: Paint::Literal(Color::rgb(fg[0], fg[1], fg[2])),
+    };
+    let config = Config::default().with_text(TextConfig::new(Arc::clone(fonts), styles));
+    let viewport = Viewport {
+        width: w * scale,
+        height: h * scale,
+        scale: s,
+    };
+    let env = Env::PANEL
+        .with_pixels()
+        .with_viewport(viewport)
+        .with_background(Color::rgb(bg[0], bg[1], bg[2]));
+    let mut harness = Harness::with_config(env, config, body);
+    assert!(harness.start_glyphs(fonts), "the device's raster worker");
+    assert!(
+        harness.wait_for_glyphs(Duration::from_secs(10)),
+        "every glyph landed"
+    );
+    Image::bgra(viewport.width, &harness.pixels())
+}
+
+fn px(bx: [u32; 4], scale: u32) -> [u32; 4] {
+    bx.map(|v| v * scale)
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+
+#[test]
+fn a_reference_without_its_conditions_is_refused() {
+    let good = std::fs::read_to_string(data_dir().join("reference.json")).expect("reference.json");
+    assert!(
+        Reference::parse(&good).is_ok(),
+        "the committed reference is accepted"
+    );
+    for (key, broken) in [
+        ("macos_build", "\"macos_build\" :"),
+        ("apple_font_smoothing", "\"apple_font_smoothing\" :"),
+        ("view_opaque", "\"view_opaque\" :"),
+        ("colorspace", "\"colorspace\" :"),
+        ("scale", "\"scale\" :"),
+    ] {
+        let renamed = good.replace(&format!("\"{key}\" :"), &format!("\"{key}_gone\" :"));
+        assert_ne!(renamed, good, "the reference names `{key}` as `{broken}`");
+        let error = Reference::parse(&renamed).expect_err(key);
+        assert!(
+            error.contains(key) && error.contains("refused"),
+            "{key}: {error}"
+        );
+    }
+    let unsmoothed = good.replace(
+        "\"apple_font_smoothing\" : null",
+        "\"apple_font_smoothing\" : 0",
+    );
+    assert!(
+        Reference::parse(&unsmoothed).is_ok(),
+        "a recorded 0 (smoothing off) is a condition"
+    );
+    let named = good.replace(
+        "\"apple_font_smoothing\" : null",
+        "\"apple_font_smoothing\" : \"on\"",
+    );
+    assert!(
+        Reference::parse(&named).is_err(),
+        "a value that is not a number or null"
+    );
+}
+
+#[test]
+fn optical_weight_counts_ink_in_encoded_luma_in_either_polarity() {
+    let (dark, light) = ([0x0d, 0x11, 0x17], [0xff; 3]);
+    let ink_on = |bg: [u8; 3], fg: [u8; 3], share: f64| {
+        // One full-ink pixel and one pixel `share` of the way in stored
+        // bytes, then background.
+        let mid = [0, 1, 2].map(|i| {
+            (f64::from(bg[i]) + share * (f64::from(fg[i]) - f64::from(bg[i]))).round() as u8
+        });
+        let mut rgb = [bg; 8].concat();
+        rgb[..3].copy_from_slice(&fg);
+        rgb[3..6].copy_from_slice(&mid);
+        optical_weight(&Image { width: 8, rgb }, [0, 0, 8, 1], fg, bg)
+    };
+    let dark_on_light = ink_on(light, dark, 0.5);
+    let light_on_dark = ink_on(dark, light, 0.5);
+    // A pixel half way in stored (encoded) bytes is half an ink pixel: in
+    // linear light it would count about 0.21 or 0.79.
+    assert!((dark_on_light - 1.5).abs() < 0.01, "{dark_on_light}");
+    assert!((light_on_dark - 1.5).abs() < 0.01, "{light_on_dark}");
+    // Moving the ink by a pixel inside the box changes nothing.
+    let mut rgb = [light; 8].concat();
+    rgb[9..12].copy_from_slice(&dark);
+    let moved = optical_weight(&Image { width: 8, rgb }, [0, 0, 8, 1], dark, light);
+    assert!((moved - 1.0).abs() < 1e-9, "{moved}");
+}
+
+/// The readings A and B3 test against are in the reference: each
+/// decorated row's strokes in every picture, and the emoji line's boxes
+/// at both scales in both polarities.
+#[test]
+fn the_reference_carries_the_decoration_and_emoji_readings() {
+    let text = std::fs::read_to_string(data_dir().join("reference.json")).expect("reference.json");
+    let doc: Json = serde_json::from_str(&text).expect("JSON");
+    let readings = doc.get("readings").expect("readings");
+    let decorations = readings
+        .get("decorations")
+        .and_then(Json::as_array)
+        .expect("decorations");
+    let reference = Reference::load();
+    let decorated = reference
+        .rows
+        .iter()
+        .filter(|r| r.kind != "text" && r.kind != "emoji")
+        .count();
+    assert_eq!(decorations.len(), decorated * reference.pictures.len());
+    for reading in decorations {
+        for stroke in ["underline", "strikethrough"] {
+            let thickness = reading
+                .get(stroke)
+                .and_then(|s| s.get("thickness_px"))
+                .and_then(Json::as_f64);
+            assert!(
+                thickness.is_some_and(|t| t > 0.2),
+                "{stroke} in {reading:?}"
+            );
+        }
+    }
+    let emoji = readings
+        .get("emoji")
+        .and_then(Json::as_array)
+        .expect("emoji");
+    for scale in [1.0, 2.0] {
+        for polarity in ["dark", "light"] {
+            let grin = emoji.iter().find(|e| {
+                e.get("text").and_then(Json::as_str) == Some("\u{1F600}")
+                    && e.get("scale").and_then(Json::as_f64) == Some(scale)
+                    && e.get("polarity").and_then(Json::as_str) == Some(polarity)
+            });
+            let grin = grin.unwrap_or_else(|| panic!("the grin at {scale}x on {polarity}"));
+            assert!(
+                grin.get("box_px")
+                    .and_then(Json::as_array)
+                    .is_some_and(|b| b.len() == 4)
+            );
+            assert_eq!(
+                grin.get("font").and_then(Json::as_str),
+                Some("AppleColorEmoji")
+            );
+        }
+    }
+}
+
+/// One CoreText picture against KUI's picture of the same polarity and
+/// scale: prints each row, pushes each gated row's failure, and returns
+/// the gated rows' mean ratio.
+fn compare(drawn: &[&Row], picture: &Picture, kui: &Image, failures: &mut Vec<String>) -> f64 {
+    let (fg, scale) = (picture.fg, picture.scale);
+    let ct = Image::png(&data_dir().join(&picture.file));
+    let (ct_bg, kui_bg) = (ct.at(0, 0), kui.at(0, 0));
+    assert_eq!(
+        ct_bg, picture.bg,
+        "{}: the reference's background",
+        picture.file
+    );
+    let (mut sum, mut gated, mut peak) = (0.0, 0, 0.0_f64);
+    let mut weights: Vec<(&str, f64, f64)> = Vec::new();
+    for row in drawn {
+        let bx = px(row.box_pt, scale);
+        let what = format!("{} in {}", row.id, picture.file);
+        assert_eq!(
+            border_ink(&ct, bx, ct_bg),
+            0,
+            "{what}: the box cuts CoreText's ink"
+        );
+        assert_eq!(
+            border_ink(kui, bx, kui_bg),
+            0,
+            "{what}: the box cuts KUI's ink"
+        );
+        let c = optical_weight(&ct, bx, fg, ct_bg);
+        let k = optical_weight(kui, bx, fg, kui_bg);
+        let ratio = k / c;
+        let (cl, cr, _) = ink_extent(&ct, bx, fg, ct_bg);
+        let (kl, kr, most) = ink_extent(kui, bx, fg, kui_bg);
+        let ends = [i64::from(kl) - i64::from(cl), i64::from(kr) - i64::from(cr)];
+        println!(
+            "{:<20}{:<9}{scale:>4}x {:<9}{c:>10.1}{k:>10.1}{ratio:>8.3}  {ends:?}{}",
+            row.id,
+            picture.polarity,
+            picture.smoothing,
+            if row.gated { "" } else { "  (advisory)" }
+        );
+        peak = peak.max(most);
+        weights.push((&row.face, c, k));
+        if !row.gated {
+            continue;
+        }
+        (sum, gated) = (sum + ratio, gated + 1);
+        if !(ROW_BAND.0..=ROW_BAND.1).contains(&ratio) {
+            failures.push(format!("{what}: ratio {ratio:.3} outside {ROW_BAND:?}"));
+        }
+        // The same line in the same face at the same size: its ink starts
+        // and ends where CoreText's does.
+        if ends.iter().any(|e| e.abs() > END_SLACK_PX) {
+            failures.push(format!("{what}: ink ends {ends:?} px from CoreText's"));
+        }
+    }
+    // KUI's ink reaches full somewhere: drawn in the ink, not a tint.
+    assert!(
+        peak > 0.97,
+        "{}: KUI's ink peaks at {peak:.3}",
+        picture.file
+    );
+    // A positive control: ink grows with the size on both sides.
+    for face in drawn.iter().map(|r| r.face.as_str()) {
+        let sizes: Vec<_> = weights.iter().filter(|w| w.0 == face).collect();
+        let (small, large) = (sizes[0], sizes[sizes.len() - 1]);
+        assert!(
+            large.1 > 1.5 * small.1 && large.2 > 1.5 * small.2,
+            "{face}: {sizes:?}"
+        );
+    }
+    sum / f64::from(gated)
+}
+
+#[test]
+fn kui_text_weighs_within_the_band_of_coretexts() {
+    let reference = Reference::load();
+    let library = &fonts(&reference).0;
+    let mut drawn = Vec::new();
+    for row in reference.rows.iter().filter(|r| r.kind == "text") {
+        let installed = library.status(family(&row.face).into()) == FamilyStatus::Installed;
+        if installed && in_own_face(&reference, row) {
+            drawn.push(row);
+        } else {
+            assert!(
+                !row.gated,
+                "gated row {} does not draw in its own face",
+                row.id
+            );
+            println!(
+                "{} (advisory): KUI draws it in a fallback face; not compared",
+                row.id
+            );
+        }
+    }
+    let gated_rows = drawn.iter().filter(|r| r.gated).count();
+    assert_eq!(
+        gated_rows,
+        2 * 5,
+        "two gated faces at five sizes, in their own faces"
+    );
+    println!(
+        "row                 polarity scale smoothing  coretext       kui   ratio  ink ends (px)"
+    );
+    let mut failures = Vec::new();
+    for (polarity, scale) in [("dark", 1), ("dark", 2), ("light", 1), ("light", 2)] {
+        let pictures: Vec<&Picture> = (reference.pictures.iter())
+            .filter(|p| p.polarity == polarity && p.scale == scale)
+            .collect();
+        assert_eq!(
+            pictures.len(),
+            2,
+            "{polarity} at {scale}x: smoothing on and off"
+        );
+        let (fg, bg) = (pictures[0].fg, pictures[0].bg);
+        let kui = kui_picture(&reference, &drawn, scale, fg, bg);
+        println!(
+            "KUI's background at {scale}x on {polarity}: {:02X?}",
+            kui.at(0, 0)
+        );
+        for picture in pictures {
+            let mean = compare(&drawn, picture, &kui, &mut failures);
+            let today = (TODAY.iter())
+                .find(|t| (t.0, t.1, t.2) == (polarity, scale, picture.smoothing.as_str()))
+                .unwrap_or_else(|| panic!("no recorded mean for {}", picture.file))
+                .3;
+            println!(
+                "mean ratio, gated faces: {mean:.3} ({}; recorded {today})",
+                picture.file
+            );
+            if (mean / today - 1.0).abs() > MEAN_SLACK {
+                failures.push(format!(
+                    "{}: mean ratio {mean:.3}, recorded {today}",
+                    picture.file
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

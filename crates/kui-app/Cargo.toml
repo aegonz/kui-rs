@@ -75,6 +75,9 @@ kui-render = { workspace = true, features = ["testing"] }
 kui-theme-rubber.workspace = true
 kui-widgets.workspace = true
 image.workspace = true
+# The CoreText reference's conditions and readings
+# (`tests/text_reference.rs`, `tests/data/coretext/reference.json`).
+serde_json.workspace = true
 # The idle window's wake row (`benches/wake_alloc.rs`).
 criterion.workspace = true
 kui-perf-schema.workspace = true
