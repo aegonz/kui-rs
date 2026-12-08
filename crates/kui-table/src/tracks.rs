@@ -102,16 +102,20 @@ fn slot_zeros(chars: u8) -> Num {
 /// Compute fixed column tracks in `Measure` and pre-shape each track's overflow
 /// mark.
 ///
+/// `line_h` is the height the caller draws one line of each style in: a row's
+/// `row_h` for the rows, the header's own height for the header. A zero
+/// height (a hidden header) draws no line, so it skips the check.
+///
 /// # Panics
 ///
-/// Panics if `cols.len() > MAX_COLS`, or in debug builds if either style's line
-/// height exceeds `row_h`.
+/// Panics if `cols.len() > MAX_COLS`, or in debug builds if `line_h` is not
+/// zero and either style's line height exceeds it.
 pub(crate) fn compute_tracks(
     cx: &mut MeasureCx<'_>,
     cols: &[Col],
     figures: StyleId,
     text: StyleId,
-    row_h: f32,
+    line_h: f32,
 ) -> TrackCache {
     assert!(
         cols.len() <= MAX_COLS,
@@ -122,8 +126,8 @@ pub(crate) fn compute_tracks(
     let fig_probe = cx.numeric(Num::uint(0), figures);
     let text_probe = cx.text_within(DASH, text, f32::INFINITY);
     debug_assert!(
-        fig_probe.size.height <= row_h && text_probe.size.height <= row_h,
-        "table style line height (figures={}, text={}) exceeds row_h ({row_h})",
+        line_h == 0.0 || (fig_probe.size.height <= line_h && text_probe.size.height <= line_h),
+        "table style line height (figures={}, text={}) exceeds its line height ({line_h})",
         fig_probe.size.height,
         text_probe.size.height
     );
