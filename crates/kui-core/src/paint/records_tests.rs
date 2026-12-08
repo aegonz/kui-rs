@@ -5,13 +5,14 @@
 //! before the paint path's speed-ups (the in-place quad, the FULL
 //! replay's kept footprints, then its kept runs), so the speed-ups record
 //! exactly what it recorded. Each scene's FULL frames keep the runs of the
-//! chunks they write (counted), and the desk's FULL frames and replays
-//! push the kept runs of the chunks not written since (counted); a debug
-//! build checks each against its records. Last, each scene replays before
-//! and after a FULL that keeps the runs of the chunks written since the
-//! last one: the two replays record alike, the second with kept runs (the
-//! verbs' node is written every tick, so only this replay pushes its kept
-//! ones). The desk records the same bytes with
+//! chunks they write (counted), and the desk's FULL frames push the kept
+//! runs of the chunks not written since (counted); every build checks each
+//! one's length, a debug build its records. The replays write every chunk
+//! from its records. Last, each scene runs two FULL frames with nothing
+//! written between: the first keeps the runs of the chunks written since
+//! the last FULL, the second pushes them kept (the verbs' node is written
+//! every tick, so only this frame pushes its kept ones); the two record
+//! alike, and their segments are the replay's. The desk records the same bytes with
 //! reserves and without (one pin): a reserve sizes a node's chunk, which
 //! no delta carries.
 //!
@@ -56,11 +57,25 @@ impl Hash {
         self.bytes(format!("{value:?}").as_bytes());
     }
 
-    fn run(&mut self, run: &Run) {
+    /// The segment writes, each with its runs and their records' bytes;
+    /// with the runs' arena offsets when `offsets`.
+    fn segments(&mut self, delta: &FrameDelta, offsets: bool) {
+        for write in delta.segments() {
+            self.debug(write);
+            for run in delta.runs_of(write) {
+                self.run(run, offsets);
+                self.bytes(delta.run_bytes(run));
+            }
+        }
+    }
+
+    fn run(&mut self, run: &Run, offset: bool) {
         for v in run.bounds {
             self.word(v.to_bits());
         }
-        self.word(run.offset);
+        if offset {
+            self.word(run.offset);
+        }
         self.word(run.count);
         self.word(run.row);
         self.word(run.pad.to_bits());
@@ -70,13 +85,7 @@ impl Hash {
 
     fn delta(&mut self, delta: &FrameDelta) {
         self.word(delta.flags.bits());
-        for write in delta.segments() {
-            self.debug(write);
-            for run in delta.runs_of(write) {
-                self.run(run);
-                self.bytes(delta.run_bytes(run));
-            }
-        }
+        self.segments(delta, true);
         self.debug(&delta.removed());
         self.debug(&delta.order_edits());
         self.debug(&delta.rekeys());
@@ -109,7 +118,7 @@ struct Outcome {
     hash: u64,
     frames: u32,
     runs: usize,
-    /// Runs pushed as they were kept.
+    /// Runs FULL frames pushed as they were kept.
     kept: u64,
     /// Runs FULL frames kept.
     kept_runs: u64,
@@ -159,27 +168,40 @@ impl Frames {
         outcome
     }
 
-    /// A replay, a FULL frame with nothing written (it keeps the runs of
-    /// the chunks written since the last FULL), and a replay again: the
-    /// two replays record alike, and the second pushes more kept runs.
+    /// Two FULL frames with nothing written between: the first keeps the
+    /// runs of the chunks written since the last FULL, the second pushes
+    /// them kept. The two record alike, the second pushes more kept runs,
+    /// and their segments are the ones the replay writes from the records.
     fn keeps_alike(&mut self) {
-        let replay = |phases: &Phases| {
-            let mut delta = FrameDelta::new();
-            let before = phases.paint_stats().kept_pushes;
-            phases.replay(&mut delta);
-            let mut hash = Hash::new();
-            hash.delta(&delta);
-            (hash.0, phases.paint_stats().kept_pushes - before)
-        };
-        let (first, first_kept) = replay(&self.phases);
-        self.delta.reset();
-        self.phases.frame(true, &mut self.delta);
-        let (second, second_kept) = replay(&self.phases);
+        let (first, _, first_kept) = self.full();
+        let (second, segments, second_kept) = self.full();
         assert_eq!(first, second, "a kept run records alike");
         assert!(
             second_kept > first_kept,
-            "the second keeps more ({first_kept} then {second_kept})"
+            "the second pushes more kept ({first_kept} then {second_kept})"
         );
+        let mut replay = FrameDelta::new();
+        self.phases.replay(&mut replay);
+        let mut written = Hash::new();
+        written.segments(&replay, false);
+        assert_eq!(
+            written.0, segments,
+            "the replay writes the segments the kept runs push"
+        );
+    }
+
+    /// A FULL frame: the hash of its delta, the hash of its segments (the
+    /// runs' offsets left out: a FULL frame's Props pass may write to the
+    /// arena before them) and the runs it pushed as kept.
+    fn full(&mut self) -> (u64, u64, u64) {
+        let before = self.phases.paint_stats().kept_pushes;
+        self.delta.reset();
+        self.phases.frame(true, &mut self.delta);
+        let (mut all, mut segments) = (Hash::new(), Hash::new());
+        all.delta(&self.delta);
+        segments.segments(&self.delta, false);
+        let kept = self.phases.paint_stats().kept_pushes - before;
+        (all.0, segments.0, kept)
     }
 }
 

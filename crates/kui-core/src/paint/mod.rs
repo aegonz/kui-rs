@@ -34,6 +34,9 @@
 //!   whole palette from what the painter holds, without running Paint.
 //!   The replay changes nothing, so a test can take it at any time
 //!   (`Phases::replay`) and compare it with what the drawing side holds.
+//!   It writes every segment from its records, where a FULL publish
+//!   pushes the runs it kept (`Painter::replay_keeping`), so the compare
+//!   checks those too.
 
 #![forbid(unsafe_code)]
 
@@ -83,6 +86,14 @@ pub enum PaintMutant {
     DropSlotAssign,
     /// Publish and replay replace a given-bounds run's bounds with zeros.
     DropGivenBounds,
+    /// A FULL publish spoils the kept runs of each chunk it pushes as
+    /// kept, just before the push: that push and every later one write
+    /// the chunk as an empty segment, until it is written. Kept runs gone
+    /// wrong inside a FULL, so the drawing side it builds holds them: of
+    /// two replays, only one written from the records differs from it (one
+    /// that pushed the kept runs would agree). The oracle's records and
+    /// store checks see the empty segment either way.
+    KeptRunsSpoil,
 }
 
 /// Whether `$mutant` is planted on `$painter`: never, in a build without
@@ -138,9 +149,9 @@ pub struct PaintStats {
     /// `paints` is.
     #[cfg(test)]
     pub kept: u64,
-    /// Runs a FULL replay pushed as they were kept
-    /// ([`Painter::write_runs`]). Counted only in this crate's tests, as
-    /// `paints` is.
+    /// Runs FULL publishes pushed as they were kept
+    /// ([`Painter::write_runs`]); a replay pushes none, as it writes every
+    /// chunk. Counted only in this crate's tests, as `paints` is.
     #[cfg(test)]
     pub kept_pushes: u64,
     /// Runs a FULL publish kept from its write of a chunk
@@ -311,6 +322,9 @@ impl Holds {
     /// `Painter::kept` holds the runs its records were pushed as (set at
     /// a FULL publish, [`Painter::keep_runs`]).
     const RUNS: u8 = 2;
+    /// The kept runs are spoiled: set only by a planted `KeptRunsSpoil`
+    /// (`mutants`), and forgotten with them at a write.
+    const SPOILED: u8 = 4;
 
     /// What a chunk just written holds: its glyph runs, and no kept runs.
     const fn written(glyphs: bool) -> Self {
@@ -871,13 +885,14 @@ pub(crate) struct Painter {
     /// Each entry's kept runs, by its index in `dir`: a chunk of two
     /// blocks for each run its records were last pushed as, in run order,
     /// while its `holds` says so ([`Painter::keep_runs`]). Beside `dir`,
-    /// not in it: only a FULL publish, a replay and an unmount read it,
-    /// and `Dir` stays 80 bytes for the loops that walk it every frame.
+    /// not in it: only a FULL publish and an unmount read it, and `Dir`
+    /// stays 80 bytes for the loops that walk it every frame.
     /// Grown by a FULL publish only.
     kept: Vec<Chunk>,
     stats: PaintStats,
-    /// Runs a replay pushed as they were kept. Counted only in
-    /// this crate's tests (an atomic, as the replay holds `&self`).
+    /// Runs a FULL publish pushed as they were kept. Counted only in
+    /// this crate's tests (an atomic, as [`Self::write_runs`] holds
+    /// `&self`).
     #[cfg(test)]
     kept_pushes: std::sync::atomic::AtomicU64,
     #[cfg(feature = "mutants")]
@@ -1610,7 +1625,7 @@ impl Painter {
     }
 
     /// [`Self::replay`] for a FULL publish, which also keeps the runs of
-    /// each recorded chunk whose runs are not kept, for the FULL replays
+    /// each recorded chunk whose runs are not kept, for the FULL publishes
     /// after it: a kept chunk is pushed as its records' bytes and its kept
     /// runs, with no walk of its run headers, no work over each record
     /// and no join test ([`Self::write_runs`],
@@ -1641,6 +1656,9 @@ impl Painter {
             slots.replay(delta, planted!(self, DropSlotAssign));
         }
         for index in 0..self.dir.len() {
+            if planted!(self, KeptRunsSpoil) && self.dir[index].holds.runs() {
+                self.dir[index].holds.0 |= Holds::SPOILED;
+            }
             let dir = &self.dir[index];
             if dir.generation == 0 {
                 continue;
@@ -1741,6 +1759,13 @@ impl Painter {
     /// now and the whole palette. It changes nothing. A FULL publish
     /// replays through [`Self::replay_keeping`], which writes the same and
     /// keeps runs.
+    ///
+    /// The reference a FULL publish is checked against (the incremental
+    /// oracle's replay check, the paint tests): every chunk is written from
+    /// its records ([`Self::write`]), never pushed as its kept runs, so a
+    /// kept run out of step with its chunk cannot look right on both
+    /// sides. In every build: only tests and the benches' first frames
+    /// replay, and no timing row runs it.
     pub(crate) fn replay(
         &self,
         delta: &mut FrameDelta,
@@ -1761,12 +1786,7 @@ impl Painter {
                 continue;
             };
             if dir.paints != Paints::No && dir.len > 0 {
-                if dir.holds.runs() {
-                    let kept = self.kept[index];
-                    self.write_runs(delta, id, dir, self.store.get(kept, kept.blocks()));
-                } else {
-                    self.write(delta, id, dir);
-                }
+                self.write(delta, id, dir);
             }
             if let Some((origin, row, _)) = self.origin_local(id, table, rects, scale) {
                 delta.write_row(origin, row);
@@ -1780,10 +1800,10 @@ impl Painter {
     }
 
     /// Replay `id`'s chunk as a segment write. Inlined into its callers,
-    /// the publish's queue and the writes of a chunk whose runs are not
-    /// kept ([`Self::replay_keeping`], [`Self::replay`]): with two callers
-    /// LLVM kept it out of line, and the publish paid a call a write
-    /// (core/paint_tick +0.46 %).
+    /// the publish's queue, the writes of a chunk whose runs are not kept
+    /// ([`Self::replay_keeping`]) and [`Self::replay`]'s every write: with
+    /// two callers LLVM kept it out of line, and the publish paid a call a
+    /// write (core/paint_tick +0.46 %).
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn write(&self, delta: &mut FrameDelta, id: NodeId, dir: &Dir) {
@@ -1809,14 +1829,16 @@ impl Painter {
     /// ([`SegmentRecorder::push_finished`]), walking the kept runs alone:
     /// each one's `skip` steps past the stored run's header (and bounds
     /// block), so no header is read. The kept runs cover the chunk's
-    /// blocks ([`Self::keep_runs`] checks its walk). They are the runs the
-    /// chunk's write pushed, so a planted `DropGivenBounds` (the `mutants`
-    /// feature) reaches the kept runs of the chunks written after it is
-    /// planted; a chunk kept before replays its own bounds until it is
-    /// written again. Inlined into both its
-    /// callers, [`Self::replay`] and [`Self::replay_keeping`]: out of line,
-    /// the push of kept footprints it replaced cost a FULL publish a call a
-    /// chunk (core/paint_full +0.08 %); not measured apart for this one.
+    /// blocks ([`Self::keep_runs`] checks its walk, and
+    /// [`SegmentRecorder::push_finished`] each run's length). They are the
+    /// runs the chunk's write pushed, so a planted `DropGivenBounds` (the
+    /// `mutants` feature) reaches the kept runs of the chunks written after
+    /// it is planted; a chunk kept before replays its own bounds until it
+    /// is written again. A planted `KeptRunsSpoil` reaches the kept runs
+    /// alone. Inlined into its caller, [`Self::replay_keeping`]: out
+    /// of line, the push of kept footprints it replaced cost a FULL publish
+    /// a call a chunk (core/paint_full +0.08 %); not measured apart for
+    /// this one.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn write_runs(&self, delta: &mut FrameDelta, id: NodeId, dir: &Dir, kept: &[Block]) {
@@ -1830,7 +1852,11 @@ impl Painter {
             clip_group: 0,
         });
         let mut kept = kept.chunks_exact(2);
-        let mut at = 0;
+        let mut at = if planted!(self, KeptRunsSpoil) && dir.holds.0 & Holds::SPOILED != 0 {
+            records.len()
+        } else {
+            0
+        };
         while at < records.len() {
             let (run, skip, blocks) = kept_of(kept.next().expect(COVER));
             at += skip;
