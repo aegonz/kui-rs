@@ -1,0 +1,518 @@
+//! How the view fires a chord the menu holds (F-563's no-flash arm).
+//!
+//! Through the menu's own key-equivalent search, which highlights the
+//! item's menu title in the bar, or straight at the item, which does not:
+//! a dev switch.
+//!
+//! F-563's window run (run-1, 2026-12-01) put a taken chord's 27-38 ms
+//! before its action, and only for a chord that follows another closely (a
+//! rapid pair, a held key's repeats): AppKit makes a key equivalent wait
+//! while the previous one's title highlight still runs. A lone press waits
+//! 0.5-4 ms. Before MT-24's key route fires the app's chords ahead of the
+//! menu, this switch sizes the saving: one dev build fires the same chords
+//! both ways, switched at run time, and the view's search line names the
+//! arm (`fire`).
+//!
+//! **The arms** ([`Fire`]):
+//! - `menu`: the main menu's `performKeyEquivalent:`, which finds the
+//!   item, validates it, highlights its menu's title and sends its action.
+//!   Release builds' only arm.
+//! - `item`: the view finds the item itself ([`find`]: the first item of
+//!   the main menu, depth first, whose key equivalent and modifiers
+//!   [`takes`] the key-down), validates it as AppKit does (its target
+//!   along the responder chain, then that target's `validateMenuItem:`),
+//!   and asks the item's menu to send its action
+//!   (`performActionForItemAtIndex:`). The menu sends it along the same
+//!   chain, with the item as sender, and posts its will-send and did-send
+//!   notices, with no highlight.
+//! - `send`: as `item`, but the application sends the action
+//!   (`sendAction:to:from:`), with no notice. The control, should
+//!   `performActionForItemAtIndex:` highlight after all.
+//!
+//! A chord the no-flash arms find no item for (a layout whose Command
+//! layer AppKit matches by another string) falls back to the menu's
+//! search, and the line says so (`fell_back`). An item found but validated
+//! off is declined, as AppKit declines it: the chord goes on, and AppKit's
+//! own search after the view declines it too.
+//!
+//! **Why `performActionForItemAtIndex:` and not a detached menu.** A menu
+//! outside the bar would keep AppKit's key-equivalent machinery, the part
+//! under suspicion (the wait showed headless too, with no bar on screen),
+//! and would need a copy of every item, kept in step with the live bar
+//! (AppKit's Window and Services items, a user's App Shortcuts, the
+//! window's enabled and checked bits), with the copies as senders. Firing
+//! the live item takes away only the search and its highlight: the same
+//! item, sender, responder chain and validation run, and that is the route
+//! MT-24 would take (KUI matches the chord from its own table and fires).
+//!
+//! **The switch** ([`fire`]): `KUI_DEV_MENU_FIRE` ([`FIRE_VAR`]), `menu`
+//! (the default), `item` or `send`, read once as the bar is installed;
+//! [`set_fire`] changes it at run time (menu_edit's digit keys). Dev builds
+//! and the `testing` feature only: a release build always fires through
+//! the menu, a constant, and [`set_fire`] does nothing there.
+//!
+//! **Cost.** Release builds: none, the arm is a constant. Dev builds, per
+//! search the view makes: one relaxed load; in the no-flash arms, a walk
+//! of the main menu's items (a few dozen; its time is the line's
+//! `find_micros`), one target lookup and one validation.
+
+/// How the view fires a chord it searches the menu for (module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Fire {
+    /// The main menu's `performKeyEquivalent:`, with the title highlight.
+    /// Release builds' only arm, and the default.
+    Menu = 0,
+    /// The item found by the view, its action sent by its menu
+    /// (`performActionForItemAtIndex:`): no highlight.
+    Item = 1,
+    /// The item found by the view, its action sent by the application
+    /// (`sendAction:to:from:`): no highlight, no menu notice.
+    Send = 2,
+}
+
+impl Fire {
+    /// Every arm, in the switch's order.
+    pub const ALL: [Self; 3] = [Self::Menu, Self::Item, Self::Send];
+
+    /// The arm a switch value names: `menu`, `item` or `send`.
+    pub fn named(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|fire| fire.name() == value)
+    }
+
+    /// The arm's switch value, as the search line names it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Menu => "menu",
+            Self::Item => "item",
+            Self::Send => "send",
+        }
+    }
+}
+
+/// The switch's environment variable: `menu` (the default), `item` or
+/// `send` ([`Fire`]). Read in dev builds only.
+pub const FIRE_VAR: &str = "KUI_DEV_MENU_FIRE";
+
+/// The arm in force. Release builds: [`Fire::Menu`], a constant. Dev
+/// builds: [`FIRE_VAR`] as read once ([`read_switch`]), or as
+/// [`set_fire`] last set it. One relaxed load once read.
+#[inline]
+pub fn fire() -> Fire {
+    #[cfg(not(any(debug_assertions, feature = "testing")))]
+    {
+        Fire::Menu
+    }
+    #[cfg(any(debug_assertions, feature = "testing"))]
+    {
+        switch::fire()
+    }
+}
+
+/// Read the switch now, unless it was read or set already: the bar reads
+/// it as it is installed, so no key-down pays the read. Release builds:
+/// nothing.
+#[inline]
+pub fn read_switch() {
+    #[cfg(any(debug_assertions, feature = "testing"))]
+    let _ = switch::fire();
+}
+
+/// Set the arm from now on, from any thread (menu_edit's digit keys, the
+/// tests); whether it took. Release builds keep [`Fire::Menu`]: false.
+pub fn set_fire(fire: Fire) -> bool {
+    #[cfg(any(debug_assertions, feature = "testing"))]
+    {
+        switch::set(fire);
+        true
+    }
+    #[cfg(not(any(debug_assertions, feature = "testing")))]
+    {
+        let _ = fire;
+        false
+    }
+}
+
+/// The switch's store: unread, or a [`Fire`] as its `u8`.
+#[cfg(any(debug_assertions, feature = "testing"))]
+mod switch {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::Fire;
+
+    static FIRE: AtomicU8 = AtomicU8::new(UNREAD);
+    const UNREAD: u8 = u8::MAX;
+
+    /// The arm, read on the first call.
+    pub fn fire() -> Fire {
+        match FIRE.load(Ordering::Relaxed) {
+            1 => Fire::Item,
+            2 => Fire::Send,
+            UNREAD => {
+                let read = read();
+                match FIRE.compare_exchange(
+                    UNREAD,
+                    read as u8,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => read,
+                    Err(_) => fire(),
+                }
+            }
+            _ => Fire::Menu,
+        }
+    }
+
+    /// The switch's value: [`super::FIRE_VAR`] in a dev build, `menu` when
+    /// unset or unknown (a warning names the values); `menu` in a release
+    /// build with the testing hooks.
+    fn read() -> Fire {
+        #[cfg(debug_assertions)]
+        {
+            let value = std::env::var(super::FIRE_VAR).ok();
+            let fire = value.as_deref().map_or(Some(Fire::Menu), Fire::named);
+            let Some(fire) = fire else {
+                tracing::warn!(
+                    value = value.as_deref().unwrap_or_default(),
+                    "{} takes menu, item or send: menu",
+                    super::FIRE_VAR
+                );
+                return Fire::Menu;
+            };
+            tracing::debug!(
+                fire = fire.name(),
+                "the menu fire switch ({})",
+                super::FIRE_VAR
+            );
+            fire
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Fire::Menu
+        }
+    }
+
+    /// Set the arm.
+    pub fn set(fire: Fire) {
+        FIRE.store(fire as u8, Ordering::Relaxed);
+    }
+}
+
+/// A key equivalent, or a typed key-down, as the no-flash arms compare
+/// them: one UTF-16 unit, and the modifiers held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keyed {
+    /// The item's key equivalent, or the key-down's characters with no
+    /// modifiers but Shift.
+    pub unit: u16,
+    /// Command.
+    pub command: bool,
+    /// Option.
+    pub option: bool,
+    /// Control.
+    pub control: bool,
+    /// Shift.
+    pub shift: bool,
+}
+
+/// The unit an item names for the typed `unit`.
+///
+/// AppKit matches some two apart: a typed Delete (U+007F) takes an item on
+/// Backspace (U+0008), a typed Forward Delete (U+F728) one on U+007F
+/// (Apple's spelling of it), the keypad's Enter one on Return, Shift-Tab's
+/// backtab one on Tab ([`crate::app::menu::key_equivalent`]). Any other
+/// unit names itself.
+/// Unlike the chord table's fold ([`crate::app::menu_chords::fold`]), no
+/// letter case and no mirrored pair is folded: this one matches exactly.
+pub const fn item_unit(unit: u16) -> u16 {
+    match unit {
+        0x7F => 0x08,
+        0xF728 => 0x7F,
+        0x03 => 0x0D,
+        0x19 => 0x09,
+        _ => unit,
+    }
+}
+
+/// Whether the item whose key equivalent is `item` takes the typed `key`.
+///
+/// As AppKit matches the chords a KUI bar holds: Command, Option and
+/// Control equal, and the unit equal ([`item_unit`]). A letter is matched
+/// by its case, which carries Shift (`Z` is Shift-Cmd-Z). Shift's own bit
+/// counts only for a function key (the arrows, F1 to F35, Home, End, Page
+/// Up and Down, Forward Delete) and for Delete, as AppKit reads it
+/// ([`crate::app::menu::key_equivalent`]): Shift-Cmd-Delete does not take
+/// Cmd-Delete's item, Shift-Cmd-Return does take Cmd-Return's.
+pub const fn takes(item: Keyed, key: Keyed) -> bool {
+    let shift_counts = matches!(key.unit, 0x7F | 0x08 | 0xF700..=0xF8FF);
+    item.command == key.command
+        && item.option == key.option
+        && item.control == key.control
+        && (item.unit == key.unit || item.unit == item_unit(key.unit))
+        && (!shift_counts || item.shift == key.shift)
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::{Found, find, fire_item};
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use objc2_06::rc::Retained;
+    use objc2_06::runtime::AnyObject;
+    use objc2_06::{Message, msg_send, sel};
+    use objc2_app_kit_03::{NSApplication, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem};
+
+    use super::{Fire, Keyed, takes};
+
+    /// The item a chord fires, found in the main menu ([`find`]).
+    #[derive(Debug)]
+    pub struct Found {
+        /// The menu that holds it.
+        menu: Retained<NSMenu>,
+        /// Its index there.
+        index: isize,
+        /// The item.
+        item: Retained<NSMenuItem>,
+    }
+
+    impl Found {
+        /// The item's title, for the tests.
+        pub fn title(&self) -> String {
+            self.item.title().to_string()
+        }
+    }
+
+    /// The deepest menu searched; deeper ones are not.
+    const DEPTH: u8 = 16;
+
+    /// `flags`' four modifiers and `unit` as [`Keyed`].
+    fn keyed(unit: u16, flags: NSEventModifierFlags) -> Keyed {
+        Keyed {
+            unit,
+            command: flags.contains(NSEventModifierFlags::Command),
+            option: flags.contains(NSEventModifierFlags::Option),
+            control: flags.contains(NSEventModifierFlags::Control),
+            shift: flags.contains(NSEventModifierFlags::Shift),
+        }
+    }
+
+    /// The item of `main`, the main menu, that the key-down `event` fires.
+    ///
+    /// The first, depth first, that is not hidden and whose key equivalent
+    /// [`takes`] the key-down's characters with no modifiers but Shift
+    /// (one unit; `None` for a key-down with none or more). `None` when no
+    /// item does: the caller falls back to the menu's search.
+    pub fn find(main: &NSMenu, event: &NSEvent) -> Option<Found> {
+        let chars = event.charactersIgnoringModifiers()?;
+        if chars.length() != 1 {
+            return None;
+        }
+        let key = keyed(chars.characterAtIndex(0), event.modifierFlags());
+        search(main, key, 0)
+    }
+
+    /// [`find`]'s walk of `menu`, `depth` menus below the main menu.
+    fn search(menu: &NSMenu, key: Keyed, depth: u8) -> Option<Found> {
+        if depth > DEPTH {
+            return None;
+        }
+        for index in 0..menu.numberOfItems() {
+            let Some(item) = menu.itemAtIndex(index) else {
+                continue;
+            };
+            if item.isHidden() {
+                continue;
+            }
+            if let Some(submenu) = item.submenu() {
+                if let Some(found) = search(&submenu, key, depth + 1) {
+                    return Some(found);
+                }
+                continue;
+            }
+            let equivalent = item.keyEquivalent();
+            if equivalent.length() != 1 {
+                continue;
+            }
+            let held = keyed(
+                equivalent.characterAtIndex(0),
+                item.keyEquivalentModifierMask(),
+            );
+            if takes(held, key) {
+                return Some(Found {
+                    menu: menu.retain(),
+                    index,
+                    item,
+                });
+            }
+        }
+        None
+    }
+
+    /// Fire `found` by `fire`, a no-flash arm; whether it was taken: false
+    /// when the item validates off (no action, no target along the chain,
+    /// or the target's validation says no), as AppKit declines it.
+    ///
+    /// The validation is AppKit's for a menu that enables its items: the
+    /// target the application would send the action to
+    /// (`targetForAction:to:from:`, the item's own or the responder
+    /// chain's), then its `validateMenuItem:`, else its
+    /// `validateUserInterfaceItem:`, else on; and, as AppKit's, it leaves
+    /// its answer in the item's enabled state, which
+    /// `performActionForItemAtIndex:` obeys (an item an earlier validation
+    /// greyed sends nothing). A menu that does not enable its items reads
+    /// the item's own enabled state. [`Fire::Menu`] fires nothing here:
+    /// false.
+    pub fn fire_item(app: &NSApplication, found: &Found, fire: Fire) -> bool {
+        let Found { menu, index, item } = found;
+        let Some(action) = item.action() else {
+            return false;
+        };
+        let target = item.target();
+        let sender: &AnyObject = item;
+        let on = if menu.autoenablesItems() {
+            // SAFETY: the item's own action selector, its own target (or
+            // nil) and the item as sender: the call AppKit makes to
+            // validate it.
+            let to =
+                unsafe { app.targetForAction_to_from(action, target.as_deref(), Some(sender)) };
+            let on = to.is_some_and(|to| validates(&to, item));
+            if item.isEnabled() != on {
+                item.setEnabled(on);
+            }
+            on
+        } else {
+            item.isEnabled()
+        };
+        if !on {
+            return false;
+        }
+        match fire {
+            Fire::Item => menu.performActionForItemAtIndex(*index),
+            Fire::Send => {
+                // SAFETY: the item's own action, target and the item as
+                // sender, as its menu sends them; the action is an action
+                // method (an object in, nothing out) of whoever answers it.
+                let _ = unsafe { app.sendAction_to_from(action, target.as_deref(), Some(sender)) };
+            }
+            Fire::Menu => return false,
+        }
+        true
+    }
+
+    /// Whether `target` validates `item` on, as AppKit asks it.
+    fn validates(target: &AnyObject, item: &NSMenuItem) -> bool {
+        let answers = |selector| {
+            // SAFETY: NSObject's method, which every object answers: a
+            // selector in, a `BOOL` out.
+            let answers: bool = unsafe { msg_send![target, respondsToSelector: selector] };
+            answers
+        };
+        if answers(sel!(validateMenuItem:)) {
+            // SAFETY: NSMenuItemValidation's method, which the target
+            // answers: an item in, a `BOOL` out.
+            return unsafe { msg_send![target, validateMenuItem: item] };
+        }
+        if answers(sel!(validateUserInterfaceItem:)) {
+            // SAFETY: NSUserInterfaceValidations' method, which the target
+            // answers: an item in, a `BOOL` out.
+            return unsafe { msg_send![target, validateUserInterfaceItem: item] };
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fire, Keyed, item_unit, takes};
+    use crate::app::menu_chords::fold;
+
+    const fn key(unit: u16) -> Keyed {
+        Keyed {
+            unit,
+            command: true,
+            option: false,
+            control: false,
+            shift: false,
+        }
+    }
+
+    const fn shifted(keyed: Keyed) -> Keyed {
+        Keyed {
+            shift: true,
+            ..keyed
+        }
+    }
+
+    /// The switch's values name the three arms, and only they.
+    #[test]
+    fn the_switch_names_three_arms() {
+        for fire in Fire::ALL {
+            assert_eq!(Fire::named(fire.name()), Some(fire));
+        }
+        for value in ["", "Menu", "flash", "noflash", "item ", "0"] {
+            assert_eq!(Fire::named(value), None, "{value:?}");
+        }
+    }
+
+    /// A letter is matched by its case, which carries Shift, whatever
+    /// Shift's bit says: `z` takes Cmd-Z, `Z` Shift-Cmd-Z, and neither the
+    /// other.
+    #[test]
+    fn a_letter_matches_by_its_case() {
+        let (z, upper) = (key(u16::from(b'z')), key(u16::from(b'Z')));
+        assert!(takes(z, z), "Cmd-Z takes Undo");
+        assert!(takes(upper, shifted(upper)), "Shift-Cmd-Z takes Redo");
+        assert!(!takes(z, shifted(upper)), "Shift-Cmd-Z is not Undo");
+        assert!(!takes(upper, z), "Cmd-Z is not Redo");
+        assert!(takes(upper, upper), "Shift's bit ignored for a letter");
+    }
+
+    /// Command, Option and Control must be equal.
+    #[test]
+    fn the_modifiers_must_be_equal() {
+        let k = key(u16::from(b'k'));
+        let (option, control) = (Keyed { option: true, ..k }, Keyed { control: true, ..k });
+        let bare = Keyed {
+            command: false,
+            ..k
+        };
+        assert!(!takes(k, option), "Option");
+        assert!(!takes(k, control), "Control");
+        assert!(!takes(bare, k), "an item without Command");
+        assert!(takes(control, control), "Control on both");
+    }
+
+    /// A typed Delete takes an item on Backspace, a typed Forward Delete
+    /// one on U+007F; Shift counts for both, and for the arrows; it does
+    /// not for Return.
+    #[test]
+    fn delete_and_function_keys_count_shift() {
+        let backspace = key(0x08);
+        assert!(takes(backspace, key(0x7F)), "Cmd-Delete");
+        assert!(!takes(backspace, shifted(key(0x7F))), "Shift-Cmd-Delete");
+        assert!(takes(key(0x7F), key(0xF728)), "Cmd-Forward Delete");
+        let left = key(0xF702);
+        assert!(takes(left, left));
+        assert!(!takes(left, shifted(left)), "Shift-Cmd-Left");
+        let enter = key(0x0D);
+        assert!(takes(enter, shifted(enter)), "Shift-Cmd-Return");
+        assert!(takes(enter, key(0x03)), "the keypad's Enter");
+        assert!(takes(key(0x09), key(0x19)), "backtab");
+    }
+
+    /// Unlike the chord table's fold, which leans to a search, the match is
+    /// exact: no mirrored pair and no letter case folds (the fold's control
+    /// folds both).
+    #[test]
+    fn no_mirrored_pair_matches() {
+        let (left, right) = (0xF702, 0xF703);
+        assert_eq!(fold(left), fold(right), "the table folds the pair");
+        assert!(!takes(key(left), key(right)), "Cmd-Right is not Cmd-Left");
+        let (open, close) = (u16::from(b'['), u16::from(b']'));
+        assert_eq!(fold(open), fold(close));
+        assert!(!takes(key(open), key(close)));
+        assert_eq!(fold(u16::from(b'A')), fold(u16::from(b'a')));
+        assert_eq!(item_unit(u16::from(b'A')), u16::from(b'A'));
+    }
+}

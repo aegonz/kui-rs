@@ -119,6 +119,14 @@
 //!   `itemAtIndex:`, and the main menu's own delegate: an unheld fixed
 //!   chord is then searched by the view and the main menu;
 //! - the app becoming active walks the menu again after the next search;
+//! - the fire switch's no-flash arms (F-563): `item` and `send` take the
+//!   bar's chords and send the same commands as the menu's own search,
+//!   with no search of the main menu, `item` with the menu's did-send
+//!   notice and `send` without it; an item the view validates off is
+//!   declined, and AppKit's search after it declines it too; the search
+//!   line names the arm, the find's time and the key-down's own time, a
+//!   repeat's too, and a chord the arm finds no item for falls back to the
+//!   menu's search;
 //! - a shut view greys every item it answers and sends nothing.
 
 #[cfg(target_os = "macos")]
@@ -142,6 +150,7 @@ mod mac {
     use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
     use kui_host::app::menu::{CommandWords, ItemTag, MenuBar};
     use kui_host::app::menu_chords::{self, Mode};
+    use kui_host::app::menu_fire::{self, Fire};
     use kui_host::app::quit::QuitRequests;
     use kui_host::input::{KeyNotes, KeyTime, TextFrom, TextInputEvent};
     use kui_host::window::text_view::{TextHost, TextView, TextViewRef, menu_searches};
@@ -156,12 +165,12 @@ mod mac {
     };
     use objc2_app_kit_03::{
         NSApplication, NSApplicationDidBecomeActiveNotification, NSControlStateValueOff,
-        NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSResponder,
-        NSView,
+        NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu,
+        NSMenuDidSendActionNotification, NSMenuItem, NSResponder, NSView,
     };
     use objc2_core_graphics_03::{CGEvent, CGEventField, CGEventFlags};
     use objc2_foundation_03::{
-        NSAttributedString, NSNotFound, NSNotificationCenter, NSRange, NSString,
+        NSAttributedString, NSNotFound, NSNotification, NSNotificationCenter, NSRange, NSString,
     };
 
     const PRIMARY: Modifiers = Modifiers::PRIMARY;
@@ -225,6 +234,8 @@ mod mac {
         /// A delay each line [`captured`] keeps waits, so a debug line's
         /// own time has a known length.
         static SLOW_LINE: Cell<Option<Duration>> = const { Cell::new(None) };
+        /// The menus' did-send notices heard ([`sends_noticed`]).
+        static NOTICES: Cell<u32> = const { Cell::new(0) };
     }
 
     define_class!(
@@ -745,7 +756,7 @@ mod mac {
 
     /// The checks, run in this order on one fixture: a constant, since as a
     /// function the list alone is longer than clippy's line cap.
-    const CHECKS: [Check; 37] = [
+    const CHECKS: [Check; 40] = [
         (
             "the_menu_passes_a_greyed_copys_typed_chord_by",
             the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -878,6 +889,15 @@ mod mac {
             activation_walks_the_menu_again,
         ),
         (
+            "the_no_flash_arms_fire_the_same_chords",
+            the_no_flash_arms_fire_the_same_chords,
+        ),
+        (
+            "a_no_flash_arm_declines_an_item_validated_off",
+            a_no_flash_arm_declines_an_item_validated_off,
+        ),
+        ("a_no_flash_arm_logs_its_line", a_no_flash_arm_logs_its_line),
+        (
             "a_click_obeys_the_words_not_the_open_menu",
             a_click_obeys_the_words_not_the_open_menu,
         ),
@@ -910,8 +930,9 @@ mod mac {
         // Arm, Remove, Keep, the six Edit items, Minimize and Close.
         assert_eq!(aim(&t.main, &t.view), 11, "the items the view answers");
         SYSTEM_TARGET.set(Retained::as_ptr(&t.system).cast_mut().cast());
-        // Release builds' mode, whatever the shell set.
+        // Release builds' mode and arm, whatever the shell set.
         menu_chords::set_mode(Mode::Skip);
+        assert!(menu_fire::set_fire(Fire::Menu), "a testing build's switch");
         for (name, check) in CHECKS {
             autoreleasepool(|_| check(&mut t));
             assert!(sent().is_empty(), "{name}: every command read");
@@ -923,6 +944,7 @@ mod mac {
                 Mode::Skip,
                 "{name}: the switch put back"
             );
+            assert_eq!(menu_fire::fire(), Fire::Menu, "{name}: the arm put back");
             println!("test menu_view::{name} ... ok");
         }
         drop(t);
@@ -2532,6 +2554,218 @@ mod mac {
         );
         assert!(!menu_chords::marked(), "a primed chord: no mark");
         assert_eq!(t.offer_counted(left, cmd), (false, 0), "passed by again");
+    }
+
+    /// The menus' did-send notices posted while `run` runs.
+    fn sends_noticed(run: impl FnOnce()) -> u32 {
+        let block = block2_06::RcBlock::new(|_: NonNull<NSNotification>| {
+            NOTICES.set(NOTICES.get() + 1);
+        });
+        let center = NSNotificationCenter::defaultCenter();
+        // SAFETY: AppKit's immutable notification name; with no queue the
+        // block runs where the notice posts (this thread), and captures
+        // nothing; the center copies it.
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSMenuDidSendActionNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        NOTICES.set(0);
+        run();
+        let token: &AnyObject = observer.as_ref();
+        // SAFETY: the token the center returned, removed once.
+        unsafe { center.removeObserver(token) };
+        NOTICES.replace(0)
+    }
+
+    /// The no-flash arms fire the bar's chords as the menu's own search
+    /// does, with no search of the main menu (F-563's arm): Keep (an app
+    /// item) and each Edit chord, Shift-Cmd-Z's Redo by its upper-case
+    /// letter among them, send their commands stamped by the key, and each
+    /// press is told. `item` asks the item's menu to send the action (one
+    /// did-send notice per chord), `send` the application (none). The
+    /// control, the menu's own search: the same Keep press searches the
+    /// main menu once.
+    fn the_no_flash_arms_fire_the_same_chords(t: &mut Fixture) {
+        let Keys {
+            a, c, k, v, x, z, ..
+        } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        let shift_cmd = cmd | CGEventFlags::MaskShift;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        for (fire, notices) in [(Fire::Item, 1), (Fire::Send, 0)] {
+            menu_fire::set_fire(fire);
+            t.focus(ImeMode::Disabled, false);
+            let mut counted = (false, 0, 0);
+            let heard = sends_noticed(|| counted = t.dispatch_counted(&typed(k, cmd)));
+            assert_eq!(counted, (true, 1, 0), "{fire:?}: Keep, no main-menu search");
+            assert_eq!(heard, notices, "{fire:?}: the did-send notices");
+            assert_eq!(sent(), [(Command::App(KEEP), true)], "{fire:?}");
+            assert_eq!(took().len(), 1, "{fire:?}: the press told");
+            t.focus(ImeMode::Text, true);
+            for (code, flags, command) in [
+                (z, cmd, Command::Undo),
+                (z, shift_cmd, Command::Redo),
+                (c, cmd, Command::Copy),
+                (x, cmd, Command::Cut),
+                (v, cmd, Command::Paste),
+                (a, cmd, Command::SelectAll),
+            ] {
+                let counted = t.dispatch_counted(&typed(code, flags));
+                assert_eq!(counted, (true, 1, 0), "{fire:?}: {command:?}");
+                assert_eq!(sent(), [(command, true)], "{fire:?}: {command:?} once");
+                assert_eq!(took().len(), 1, "{fire:?}: {command:?} told");
+                let pastes = u32::from(command == Command::Paste);
+                pasted_after_the_owed_calls(&format!("{fire:?}: {command:?}"), pastes);
+            }
+        }
+        menu_fire::set_fire(Fire::Menu);
+        t.focus(ImeMode::Disabled, false);
+        assert_eq!(
+            t.dispatch_counted(&typed(k, cmd)),
+            (true, 1, 1),
+            "the menu's own search"
+        );
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+    }
+
+    /// A no-flash arm declines an item the view validates off, as the
+    /// menu's search does: with the prefilter off (so the view searches a
+    /// chord the gate would pass by) and Keep disabled by the window's
+    /// words, the arm finds Keep, its validation says no, and the view
+    /// declines Cmd-K; AppKit's own search after it declines it too, and the
+    /// key reaches `keyDown:`. The control: Keep enabled, the arm takes it.
+    fn a_no_flash_arm_declines_an_item_validated_off(t: &mut Fixture) {
+        let k = t.keys.k;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        menu_chords::set_mode(Mode::Off);
+        for fire in [Fire::Item, Fire::Send] {
+            menu_fire::set_fire(fire);
+            WORDS.publish(!on(KEEP), 0);
+            let forwarded = FORWARDED.get();
+            assert_eq!(
+                t.dispatch_counted(&typed(k, cmd)),
+                (false, 1, 1),
+                "{fire:?}: declined by the view, then by AppKit's search"
+            );
+            assert_eq!(FORWARDED.get(), forwarded + 1, "{fire:?}: on to keyDown:");
+            assert!(sent().is_empty(), "{fire:?}: nothing sent");
+            assert!(took().is_empty(), "{fire:?}: nothing told");
+            WORDS.publish(u64::MAX, 0);
+            assert_eq!(
+                t.dispatch_counted(&typed(k, cmd)),
+                (true, 1, 0),
+                "{fire:?}: the control, enabled"
+            );
+            assert_eq!(sent(), [(Command::App(KEEP), true)], "{fire:?}");
+            assert_eq!(took().len(), 1, "{fire:?}");
+        }
+        menu_fire::set_fire(Fire::Menu);
+        menu_chords::set_mode(Mode::Skip);
+    }
+
+    /// With debug events on, a no-flash arm's search line names the arm
+    /// (`fire=item`), says it found its item (`fell_back=false`), gives the
+    /// find's time inside `search_to_action` and the key-down's own time
+    /// (`key_at`), and keeps the action's stamps, which add up (the host
+    /// holds the action 2 ms), Keep's validation and check mark; a held
+    /// repeat's line too, with the action that decided `Nothing`. A chord
+    /// whose characters with no modifiers no item holds (a layout that
+    /// types `c` under Command on the `j` key) falls back to the menu's
+    /// search (`fell_back=true`). The control, the menu's arm: `fire=menu`,
+    /// no find's time.
+    fn a_no_flash_arm_logs_its_line(t: &mut Fixture) {
+        let Keys { j, k, .. } = t.keys;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        menu_fire::set_fire(Fire::Item);
+        SLOW.set(Some(Duration::from_millis(2)));
+        let lines = captured(tracing::Level::DEBUG, || {
+            assert!(t.offer(k), "the arm takes Cmd-K");
+        });
+        SLOW.set(None);
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+        let line = search_line(&lines);
+        for field in [
+            " taken=true",
+            " fire=item",
+            " fell_back=false",
+            " find_micros=",
+            " key_at=",
+            " validations=1",
+            " action=kuiCommand:",
+            " act=Send { command: App(CommandId(2)), commit: false }",
+            " item=Keep",
+        ] {
+            assert!(line.contains(field), "{field:?} in {line:?}");
+        }
+        assert!(
+            field(line, "set_states") >= 1,
+            "Keep's check mark: {line:?}"
+        );
+        assert!(
+            field(line, "find_micros") <= field(line, "search_to_action"),
+            "the find inside the span before the action: {line:?}"
+        );
+        assert!(
+            field(line, "action_micros") >= 2000,
+            "the host's 2 ms inside the action: {line:?}"
+        );
+        spans_add_up("the arm's press", line);
+        let lines = captured(tracing::Level::DEBUG, || {
+            let repeat = repeated(k, CGEventFlags::MaskCommand);
+            assert!(t.view.offer_as_key(&repeat), "the arm takes the repeat");
+        });
+        assert_eq!(sent(), [], "a held app chord's repeat sends nothing");
+        assert_eq!(took().len(), 1, "the repeat told");
+        let line = search_line(&lines);
+        for field in [" fire=item", " repeat=true", " act=Nothing", " item=Keep"] {
+            assert!(line.contains(field), "{field:?} in {line:?}");
+        }
+        spans_add_up("the arm's repeat", line);
+        let cmd = NSEventModifierFlags::Command;
+        let lines = captured(tracing::Level::DEBUG, || {
+            let (_, searches) = t.offer_event(&strung("c", "j", j, cmd));
+            assert_eq!(searches, 1, "searched: the typed c is held");
+        });
+        // AppKit's matcher on this layout may or may not take it: read and
+        // drop what it did.
+        sent();
+        took();
+        let line = search_line(&lines);
+        for field in [" fire=item", " fell_back=true"] {
+            assert!(line.contains(field), "{field:?} in {line:?}");
+        }
+        assert!(!line.contains(" find_micros="), "no find: {line:?}");
+        menu_fire::set_fire(Fire::Menu);
+        let lines = captured(tracing::Level::DEBUG, || {
+            assert!(t.offer(k), "the menu's search takes Cmd-K");
+        });
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+        let line = search_line(&lines);
+        for field in [" fire=menu", " fell_back=false", " key_at="] {
+            assert!(line.contains(field), "{field:?} in {line:?}");
+        }
+        assert!(!line.contains(" find_micros="), "the menu's arm: {line:?}");
+        spans_add_up("the menu's press", line);
     }
 
     /// The one search line in `lines`.

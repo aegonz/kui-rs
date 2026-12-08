@@ -5,14 +5,14 @@
 //! call ([`pace_wait`]), the drawables after a rest ([`rest_drawables`]),
 //! host calls and the alert sound they ask for (`alert`, macOS, played off
 //! the main thread), the host seam's executors ([`host_seam`]; with
-//! `testing`, its fake host and the Keychain's fake), the clipboard, the menu bar ([`menu`]) and
-//! the chords its live menu holds ([`menu_chords`]), the OS's quit
-//! requests ([`quit`]) and the quit signals ([`signals`]), the app event
-//! route (links with the app's URL schemes and opened files:
-//! [`app_events`]), the event
-//! clock, the input translator ([`translate`]), the text client's
-//! snapshot slot ([`ime_slot`]) and its
-//! answers on the main thread ([`ime_overlay`]), and vsync-source
+//! `testing`, its fake host and the Keychain's fake), the clipboard, the
+//! menu bar ([`menu`]), the chords its live menu holds ([`menu_chords`])
+//! and how the view fires them ([`menu_fire`], a dev switch), the OS's
+//! quit requests ([`quit`]) and the quit signals ([`signals`]), the app
+//! event route (links with the app's URL schemes and opened files:
+//! [`app_events`]), the event clock, the input translator
+//! ([`translate`]), the text client's snapshot slot ([`ime_slot`]) and
+//! its answers on the main thread ([`ime_overlay`]), and vsync-source
 //! selection.
 //! With `testing`, the stub core and a driver that steps the loop with no
 //! window (`headless`).
@@ -37,6 +37,7 @@ pub mod locale_source;
 mod memory_keychain;
 pub mod menu;
 pub mod menu_chords;
+pub mod menu_fire;
 pub mod pace_wait;
 pub mod quit;
 pub mod rest_drawables;
