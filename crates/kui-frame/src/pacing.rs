@@ -120,6 +120,18 @@
 //!    came back shows at once (the floor is the lowest reading); a path
 //!    still deep costs a repeat a probe.
 //!
+//!    The lowest floor is the window's path's (F-708). Full screen is
+//!    another surface, often a refresh shallower than the desktop: with one
+//!    lowest floor a grid, a window back on the desktop stood above full
+//!    screen's floor and was probed about once a minute for as long as it
+//!    stayed (F-690's first window run). A path change
+//!    ([`Pacer::set_path`]) starts the floor again: the frames in flight
+//!    were planned on the path left, and their readings move neither the
+//!    floor nor the lowest floor. The lowest floor the window read on the
+//!    new path when it was last there comes back with it, once that
+//!    path's startup probes and their confirmation had run; a path not yet
+//!    read on the grid starts with startup probes, as a new grid does.
+//!
 //!    After idle. A frame planned more than (drawables + floor) refreshes
 //!    after the previous target has no queue in front of it: every frame
 //!    before it reached the glass long ago. A skip or probe still due then
@@ -292,6 +304,11 @@ const fn least_rank_period_ns(hz: u64) -> u64 {
 /// Presented frames tracked at once; a newer one gives up the oldest
 /// (counted in [`PaceCounts::given_up`]).
 pub const UNREAD_SLOTS: usize = 8;
+
+/// The paths whose lowest floor a pacer keeps on one grid (rule 4): full
+/// screen or not, on up to two work paths. A fifth path takes the oldest
+/// slot.
+const PATH_BASES: usize = 4;
 
 /// The span of readings the floor is taken over. A longer rest keeps the
 /// floor read before it (rule 4 in the module docs).
@@ -757,6 +774,9 @@ struct Lead {
     /// The floor-rise check's frame, called at the ceiling ([`RiseCheck`]):
     /// the pacer's measurement, which the reserve does not read.
     check: bool,
+    /// Planned on a path the window has since left ([`Pacer::set_path`]):
+    /// its landing is that path's, and no floor reads it.
+    left_path: bool,
 }
 
 /// The next frame's plan.
@@ -1103,9 +1123,14 @@ pub struct Pacer {
     /// and how many.
     rise: Option<(i64, u32)>,
     rise_readings: u32,
-    /// The lowest floor read since the grid's startup probes; `None` until
-    /// they end.
+    /// The lowest floor read on the window's path since that path's
+    /// startup probes; `None` until they end.
     base: Option<i64>,
+    /// The lowest floor of each path the window left on this grid, kept
+    /// once that path's startup probes and their confirmation had run: the
+    /// path's `base` when the window comes back to it. Slots taken in turn.
+    path_bases: [Option<(PacePath, i8)>; PATH_BASES],
+    path_bases_next: usize,
     /// The lowest level a startup probe was taken at, and whether the
     /// latest changed nothing; `None` on a new grid.
     startup: Option<(i64, bool)>,
@@ -1195,6 +1220,8 @@ impl Pacer {
             rise: None,
             rise_readings: FLOOR_RISE_READINGS,
             base: None,
+            path_bases: [None; PATH_BASES],
+            path_bases_next: 0,
             startup: None,
             probe_at: None,
             probe_gap_ns: PROBE_FIRST_GAP_NS,
@@ -1256,10 +1283,13 @@ impl Pacer {
 
     /// The window's frames now take `path` to the glass (full screen or on
     /// the desktop). Another path is another surface: the G-times start
-    /// again, and the GPU-end plan follows that path's key (its E is kept
-    /// per path).
+    /// again, the GPU-end plan follows that path's key (its E is kept per
+    /// path), and the floor is read again (rule 4): the frames in flight
+    /// are the old path's, and `path`'s own lowest floor comes back with
+    /// it.
     pub fn set_path(&mut self, path: PacePath) {
         if path != self.path {
+            self.leave_path(path);
             self.path = path;
             self.clear_gpu();
             self.hold_in_flight();
@@ -1267,20 +1297,74 @@ impl Pacer {
         }
     }
 
-    /// The frames planned on the key being left (the next plan, the started
-    /// frame and those waiting for their readings) are held: their landings
-    /// move nothing on an end-lead key followed next, not even a miss of a
-    /// lead held at the old key's call minimum. A call-lead key reads them
-    /// as its own.
-    fn hold_in_flight(&mut self) {
-        let leads = self
-            .unread
+    /// The floor's side of a move to `path` (rule 4). The path left keeps
+    /// its lowest floor once its startup probes and their confirmation
+    /// have run. The frames in flight are marked as its own, so no floor
+    /// reads them; the floor and the probes start again, a probe due on
+    /// the path left is dropped (it tested that path), and `path` takes
+    /// back the lowest floor it kept, or with none starts with startup
+    /// probes.
+    fn leave_path(&mut self, path: PacePath) {
+        if let Some(base) = self.base.filter(|_| self.confirm_at.is_none())
+            && let Ok(base) = i8::try_from(base)
+        {
+            self.keep_path_base(self.path, base);
+        }
+        for lead in self.in_flight_leads() {
+            lead.left_path = true;
+        }
+        self.window.clear();
+        // With a probe due, the skip due is the probe's alone: the probe
+        // rule runs only with no skip due.
+        if std::mem::take(&mut self.probe_due) | std::mem::take(&mut self.confirm_due) {
+            self.skip_due = 0;
+        }
+        self.probe_at = None;
+        self.probe_gap_ns = PROBE_FIRST_GAP_NS;
+        self.confirm_at = None;
+        self.floor_probed = false;
+        self.base = self
+            .path_bases
+            .iter()
+            .flatten()
+            .find(|&&(kept, _)| kept == path)
+            .map(|&(_, base)| i64::from(base));
+        self.startup = self.base.map(|base| (base, true));
+    }
+
+    /// Keep `base` as `path`'s lowest floor, in its own slot or the next.
+    fn keep_path_base(&mut self, path: PacePath, base: i8) {
+        let slot = self
+            .path_bases
+            .iter()
+            .position(|kept| kept.is_some_and(|(kept, _)| kept == path))
+            .unwrap_or_else(|| {
+                let next = self.path_bases_next;
+                self.path_bases_next = (next + 1) % PATH_BASES;
+                next
+            });
+        self.path_bases[slot] = Some((path, base));
+    }
+
+    /// The leads of the frames in flight: the next plan's, the started
+    /// frame's and those of the frames waiting for their readings.
+    fn in_flight_leads(&mut self) -> impl Iterator<Item = &mut Lead> {
+        self.unread
             .iter_mut()
             .flatten()
             .map(|frame| &mut frame.lead)
             .chain(self.pending.as_mut().map(|pending| &mut pending.lead))
-            .chain(self.plan.as_mut().map(|plan| &mut plan.lead));
-        for lead in leads {
+            .chain(self.plan.as_mut().map(|plan| &mut plan.lead))
+    }
+
+    /// The frames planned on the key being left (the next plan, the started
+    /// frame and those waiting for their readings) are held: their landings
+    /// move nothing on an end-lead key followed next, not even a miss of a
+    /// lead held at the old key's call minimum. A call-lead key reads them
+    /// as its own after a plan change; after a path change no key reads
+    /// them ([`Self::leave_path`]).
+    fn hold_in_flight(&mut self) {
+        for lead in self.in_flight_leads() {
             lead.held = true;
             lead.held_at_minimum = false;
         }
@@ -1392,6 +1476,8 @@ impl Pacer {
             self.window.clear();
             self.rise = None;
             self.base = None;
+            self.path_bases = [None; PATH_BASES];
+            self.path_bases_next = 0;
             self.startup = None;
             self.probe_at = None;
             self.probe_gap_ns = PROBE_FIRST_GAP_NS;
@@ -1984,6 +2070,7 @@ impl Pacer {
             held,
             held_at_minimum,
             check: false,
+            left_path: false,
         };
         if self.plan_kind != PacePlan::OneSided {
             return (lead_ns, lead);
@@ -2132,7 +2219,8 @@ impl Pacer {
             .position(|slot| slot.is_some_and(|unread| unread.id == frame_id))?;
         let frame = self.unread[slot].take()?;
         // The rise check's frame settles it, or, unread or queued, drops it.
-        let check = if frame.lead.check {
+        // A check planned on a path the window left went with that path.
+        let check = if frame.lead.check && !frame.lead.left_path {
             self.check.take_if(|check| check.planned)
         } else {
             None
@@ -2145,6 +2233,19 @@ impl Pacer {
             return None;
         }
         let late = refreshes_after_target(presented, frame.target_ns, self.grid.period_ns())?;
+        if frame.lead.left_path {
+            // Planned on the path the window left: its landing is that
+            // path's. No floor reads it, nor the reserve (rule 4).
+            return Some(PaceReading {
+                late,
+                floor: self.window.floor().unwrap_or(late),
+                landing: Landing::Off,
+                gpu_ns: frame.gpu_ns,
+                gpu_end_ns: frame
+                    .gpu_ns
+                    .map(|gpu| frame.submitted_ns.saturating_add(gpu)),
+            });
+        }
         let before = self.window.floor();
         self.window.push(presented, late);
         let floor = self.window.floor().unwrap_or(late);
@@ -3583,9 +3684,10 @@ mod tests {
 
     /// A new path or display drops the check, and the rise's count, with
     /// the frames in flight: a rise read on the key being left is not the
-    /// next key's to check. The check's frame keeps its mark, so its
-    /// reading settles nothing and the reserve does not read it. A new
-    /// display starts its floor, and the probe the floor had, over.
+    /// next key's to check. The check's frame, planned on the path left,
+    /// is read for nothing ([`Landing::Off`]): it settles nothing and the
+    /// reserve does not read it. A new display starts its floor, and the
+    /// probe the floor had, over.
     #[test]
     fn a_new_path_or_display_drops_the_rise_check() {
         let path = PacePath {
@@ -3608,7 +3710,7 @@ mod tests {
             .pacer
             .on_reading(id, Some(start.target_ns + 2 * DELL.period_ns))
             .expect("a reading");
-        assert_eq!(reading.landing, Landing::CompositorMiss);
+        assert_eq!(reading.landing, Landing::Off);
         let after = sim.pacer.counts();
         assert_eq!(after.floor_rises, counts.floor_rises, "{after:?}");
         assert_eq!(after.rise_checks_deep, counts.rise_checks_deep);
@@ -6146,6 +6248,122 @@ mod tests {
         assert!(
             !after.is_empty() && after.iter().all(|&(_, held)| held),
             "{after:?}"
+        );
+    }
+
+    /// F-708: the lowest floor is the path's. The window opens in full
+    /// screen, where the DELL's path reads floor 1; on the desktop, a
+    /// refresh deeper, it reads 2. Back on the desktop the second time, the
+    /// window is not probed for a minute: the desktop's own lowest floor
+    /// came back with it, and the frames in flight at the change, planned
+    /// in full screen and landing at 1, moved no floor. The desktop, a path
+    /// not read on the grid yet, started with startup probes the first
+    /// time, and full screen took back its own floor 1 on its return: its
+    /// first frames, queued a refresh behind the desktop's last, read 2,
+    /// and one probe drained that queue, as on any path. The control: the
+    /// same depths with no path change probe the desktop's floor at
+    /// doubling gaps, up to every minute, as F-690's first window run
+    /// showed. A display move forgets every path's floor.
+    #[test]
+    fn the_lowest_floor_is_the_paths() {
+        let full_screen = PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        };
+        let tour = |change_path: bool| {
+            let mut sim = dell(600 * US);
+            if change_path {
+                sim.pacer.set_path(full_screen);
+            }
+            sim.run(400);
+            assert_eq!(sim.pacer.floor(), Some(1));
+            let mut startup = [0; 3];
+            let mut probes = [0; 3];
+            for (leg, path) in [PacePath::WINDOWED, full_screen, PacePath::WINDOWED]
+                .into_iter()
+                .enumerate()
+            {
+                let counts = sim.pacer.counts();
+                if change_path {
+                    sim.pacer.set_path(path);
+                }
+                let desktop = path == PacePath::WINDOWED;
+                if desktop {
+                    sim.deadline += DELL.period_ns;
+                } else {
+                    sim.deadline -= DELL.period_ns;
+                }
+                // A minute on each path at 165 Hz.
+                sim.run(10_000);
+                assert_eq!(sim.pacer.floor(), Some(if desktop { 2 } else { 1 }));
+                let now = sim.pacer.counts();
+                startup[leg] = now.startup_probes - counts.startup_probes;
+                probes[leg] = now.probes - counts.probes - startup[leg];
+            }
+            (startup, probes, sim)
+        };
+        let (startup, probes, mut sim) = tour(true);
+        assert!(startup[0] >= 1, "a new path's startup probes: {startup:?}");
+        assert!(probes[0] <= 1, "and their confirmation: {probes:?}");
+        assert_eq!(
+            startup[1..],
+            [0, 0],
+            "each path kept its floor: {startup:?}"
+        );
+        assert_eq!(
+            probes[1], 1,
+            "the queue the change left, drained: {probes:?}"
+        );
+        assert_eq!(probes[2], 0, "the desktop at its own floor: {probes:?}");
+        assert_eq!(sim.pacer.path_bases.iter().flatten().count(), 2);
+        sim.pacer.follow(LG);
+        assert_eq!(sim.pacer.path_bases, [None; PATH_BASES]);
+        let (_, control, _) = tour(false);
+        assert!(
+            control[0] >= 6,
+            "one path: the desktop is probed, {control:?}"
+        );
+        assert!(control[2] >= 6, "and again, {control:?}");
+    }
+
+    /// F-708: the frames in flight at a path change are the old path's.
+    /// Their readings move no floor and nothing in the reserve
+    /// ([`Landing::Off`]); the new path's floor starts with the first frame
+    /// planned on it.
+    #[test]
+    fn a_path_change_reads_the_frames_in_flight_for_no_floor() {
+        let mut sim = dell(600 * US);
+        sim.run(400);
+        assert_eq!(sim.pacer.floor(), Some(1));
+        let in_flight = sim.unread();
+        assert!(in_flight >= 1, "{in_flight}");
+        let late_before = sim.pacer.counts().late_readings;
+        sim.pacer.set_path(PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        });
+        assert_eq!(sim.pacer.floor(), None);
+        // The new path is a refresh deeper; the frames in flight land at 1.
+        sim.deadline += DELL.period_ns;
+        let from = sim.readings.len();
+        sim.run(40);
+        let read = &sim.readings[from..];
+        assert!(read.len() > in_flight, "{read:?}");
+        assert!(
+            read[..in_flight]
+                .iter()
+                .all(|reading| reading.landing == Landing::Off && reading.late == 1),
+            "{read:?}"
+        );
+        assert!(
+            read[in_flight..].iter().all(|reading| reading.late == 2),
+            "{read:?}"
+        );
+        assert_eq!(sim.pacer.floor(), Some(2));
+        assert_eq!(
+            sim.pacer.counts().late_readings,
+            late_before,
+            "none read late against the old path's floor"
         );
     }
 
