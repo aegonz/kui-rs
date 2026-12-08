@@ -22,6 +22,12 @@
 //! dependencies to `bytemuck` and `kui-types`. Each GPU-visible struct's WGSL
 //! declaration is exported from [`wgsl`], and the `records_match_wgsl` test
 //! holds the Rust and WGSL layouts equal member by member.
+//!
+//! The crate denies `unsafe_code`: its only unsafe is the footprint
+//! fold's NEON intrinsics, in one module that allows it, so new unsafe
+//! needs an allow of its own.
+
+#![deny(unsafe_code)]
 
 mod arena;
 pub mod bindings;

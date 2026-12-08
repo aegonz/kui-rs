@@ -198,6 +198,7 @@ mod scalar {
 /// push of every kind against [`super::RunFootprint::of`] with signaling NaNs in
 /// its records (`delta::tests`).
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[allow(unsafe_code)] // NEON intrinsics; the crate root denies unsafe_code.
 mod neon {
     use core::arch::aarch64::{
         float32x2_t, vdup_n_f32, vget_lane_f32, vmaxnm_f32, vminnm_f32, vset_lane_f32,
