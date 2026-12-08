@@ -841,6 +841,27 @@ fn native_strike_centre(row: &Json, t: f64) -> f64 {
     phase.ceil() - top_above + t / 2.0 - phase
 }
 
+/// TextKit's line height for one `fit.json` row from CoreText's metrics:
+/// `round(A) + round(D) + L`.
+fn line_height(row: &Json) -> f64 {
+    let metric = |key: &str| num(row, &["metrics_pt", key]);
+    let round = |x: f64| (x + 0.5).floor();
+    round(metric("ascent")) + round(metric("descent")) + metric("leading")
+}
+
+/// FIT.md's strikethrough for one `fit.json` row: whether it snaps, its
+/// centre below the baseline and its thickness, in points. It is
+/// `r = 0.04403 × floor(h)` thick, a hairline centred on half the x-height
+/// below 0.35 pt, else `ceil(r)` on the grid.
+fn native_strike(row: &Json) -> (bool, f64, f64) {
+    let r = 0.04403 * line_height(row).floor();
+    if r < 0.35 {
+        return (false, -num(row, &["metrics_pt", "x_height"]) / 2.0, r);
+    }
+    let t = (r - 1e-9).ceil();
+    (true, native_strike_centre(row, t), t)
+}
+
 /// FIT.md's rule, recomputed on `fit.json`: it holds on every row but the
 /// ones FIT.md lists. A re-drawn `fit.json` that moves any row fails here,
 /// so FIT.md cannot go stale on its own.
@@ -851,7 +872,7 @@ fn fit_md_rule_holds_on_fit_json() {
     let rows = fit.as_array().expect("fit rows");
     assert_eq!(rows.len(), 457);
     let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
-    let (mut underline_misses, mut strike_thickness_misses) = (Vec::new(), Vec::new());
+    let (mut underline_misses, mut strike_misses) = (Vec::new(), Vec::new());
     for row in rows {
         let id = format!(
             "{} {} {}",
@@ -870,19 +891,18 @@ fn fit_md_rule_holds_on_fit_json() {
         if !close(num(u, &["centre_pt_below_baseline"]), centre) {
             underline_misses.push(id.clone());
         }
-        if snapped(s) {
-            // The strike's position, given its thickness, holds on every row.
-            let ts = num(s, &["thickness_pt"]);
-            let at = native_strike_centre(row, ts);
-            assert!(
-                close(num(s, &["centre_pt_below_baseline"]), at),
-                "{id}: strike position"
-            );
-            let size = num(row, &["size_pt"]);
-            if size >= 9.0 && !close(ts, (0.054 * size - 1e-9).ceil()) {
-                strike_thickness_misses
-                    .push(id.rsplit_once(' ').map_or(id.clone(), |(a, _)| a.into()));
-            }
+        // The strike follows TextKit's line height, which is
+        // round(A) + round(D) + L on every row.
+        assert!(
+            close(line_height(row), num(row, &["textkit_line_pt", "height"])),
+            "{id}: line height"
+        );
+        let (snaps, centre, t) = native_strike(row);
+        let right = snapped(s) == snaps
+            && close(num(s, &["thickness_pt"]), t)
+            && close(num(s, &["centre_pt_below_baseline"]), centre);
+        if !right {
+            strike_misses.push(id);
         }
     }
     let expected = [
@@ -894,24 +914,11 @@ fn fit_md_rule_holds_on_fit_json() {
         "futura 13 0.5",
     ];
     assert_eq!(underline_misses, expected, "FIT.md's underline misses");
-    strike_thickness_misses.sort();
-    strike_thickness_misses.dedup();
-    let expected = [
-        "futura 18",
-        "futura 35",
-        "futura 36",
-        "futura 37",
-        "plex 18",
-        "plex 35",
-        "plex 36",
-        "plex 37",
-        "sfns 19",
-        "sfns 38",
-        "tuffy 38",
-    ];
+    // The strike misses nothing: kind, thickness and centre, hairlines too.
     assert_eq!(
-        strike_thickness_misses, expected,
-        "FIT.md's strike thickness misses"
+        strike_misses,
+        Vec::<String>::new(),
+        "FIT.md's strike misses"
     );
 }
 
