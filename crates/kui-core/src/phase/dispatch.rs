@@ -2016,6 +2016,11 @@ impl Phases {
     /// Deliver a held key's repeat or release directly to its recorded
     /// `holder` (`Pass::Direct`), honouring own-capture release if `holder`
     /// holds capture.
+    ///
+    /// The focus, the usual holder (typing into a field), takes its origin
+    /// from the focus path's cache, refreshed if a frame moved anything
+    /// (`focus_path[0]`): no ancestor walk per repeat and release. Any
+    /// other holder walks its ancestors ([`Self::origin_of`]).
     pub(super) fn deliver_held(
         &mut self,
         holder: NodeId,
@@ -2024,10 +2029,20 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) {
-        let hop = Hop {
+        let cached = if self.input.focus == Some(holder) {
+            self.ensure_focus_origins();
+            self.input
+                .focus_path
+                .first()
+                .filter(|hop| hop.node == holder)
+                .copied()
+        } else {
+            None
+        };
+        let hop = cached.unwrap_or_else(|| Hop {
             node: holder,
             origin: self.origin_of(holder),
-        };
+        });
         let kp = KeyPass {
             pass: Pass::Direct,
             key_code: code,

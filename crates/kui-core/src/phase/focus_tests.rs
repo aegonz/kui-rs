@@ -2470,3 +2470,70 @@ fn in_place_focus_path_refreshes_origins_after_move() {
         "cached focus_path origins refreshed in place after Place move"
     );
 }
+
+/// A held key's repeat and release go straight to their holder: the focus
+/// takes its origin from the focus path's cache, refreshed after a frame
+/// that moved it, so its handler sees the window coordinates a fresh
+/// press would.
+#[test]
+fn a_held_keys_repeat_and_release_see_the_focus_moved() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let panel = w.add(root, "panel", [10.0, 20.0, 200.0, 100.0], how(KEYS, false));
+    let fd = w.add(
+        panel,
+        "field",
+        [5.0, 5.0, 100.0, 20.0],
+        how(FOCUSABLE | CLICK_FOCUS | POINTER, true),
+    );
+    w.frame();
+    click(&mut w, 20.0, 30.0);
+    assert_eq!(w.phases.focused(), Some(fd));
+    assert_eq!(
+        press(&mut w, Key::Character('x'), Modifiers::NONE),
+        [r#"field key Character('x') "x" @15 25"#],
+        "the field holds the press"
+    );
+    // Move `panel` from (10, 20) to (100, 200) and run a frame.
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Pad>(root).unwrap().kids[0] = [100.0, 200.0];
+        lease.dirty(root, LaneBits::from_bits(1 << PLACE));
+    }
+    w.frame();
+    let held = |w: &mut Win, pressed: bool| {
+        let text = if pressed {
+            w.pending.text("x")
+        } else {
+            Text::EMPTY
+        };
+        w.send(&[Input::Key {
+            key: Key::Character('x'),
+            code: None,
+            pressed,
+            repeat: pressed,
+            modifiers: Modifiers::NONE,
+            text,
+            command: None,
+            stamp: stamp(),
+        }])
+    };
+    assert_eq!(
+        held(&mut w, true),
+        [r#"field key Character('x') "x" @105 205"#],
+        "the repeat, at the moved origin"
+    );
+    // Moved back with no key in between: the release refreshes again.
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Pad>(root).unwrap().kids[0] = [10.0, 20.0];
+        lease.dirty(root, LaneBits::from_bits(1 << PLACE));
+    }
+    w.frame();
+    assert_eq!(
+        held(&mut w, false),
+        [r#"field key Character('x') "" @15 25"#],
+        "the release, at the origin moved back"
+    );
+}
