@@ -15,8 +15,8 @@
     "main_screen_backing_scale" : 2,
     "smoothing_arms" : "on: the context as AppKit leaves it; off: setShouldSmoothFonts(false) in draw(_:)",
     "text_system" : "TextKit 1 (NSLayoutManager), lineFragmentPadding 0",
-    "tool_commit" : "e8e6421de160c48d0e7df95356ecd2bacfeb6bfd+modified",
-    "window_validation" : "not run"
+    "tool_commit" : "ad4778bccfe5a3106042ef6223dab474d056bced",
+    "window_validation" : "2026-12-07, old comparison (2x against the offscreen bitmap; tool at C1 3f25e9ceb): 1x, all 30 rows exact on two displays, dark and light; 2x, plain rows exact, decorated rows 0.964-1.077 and repeatable, because the window draws decorations on the point grid (the 1x picture doubled). The comparison against the PDF raster has not run in a window."
   },
   "faces" : [
     {
