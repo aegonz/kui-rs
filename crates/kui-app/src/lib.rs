@@ -56,7 +56,7 @@ pub use scope::{ExitCx, ExitReason, LaunchCx};
 pub use wall::SystemWall;
 #[cfg(feature = "metrics")]
 pub use window::{
-    AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, FrameRecordFn, WindowCounts,
+    AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, FrameRecordFn, PacedFn, WindowCounts,
 };
 pub use window::{
     AppearanceCx, CoreWindow, RESYNC_ASKS, SetupCx, Viewport, delta_capacity, renderer_config,

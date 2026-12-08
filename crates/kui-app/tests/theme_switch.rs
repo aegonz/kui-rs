@@ -189,6 +189,7 @@ fn build_test_probe(
             present_c.last_replanned.store(replanned, Ordering::Relaxed);
         })),
         timings: None,
+        paced: None,
     }
 }
 

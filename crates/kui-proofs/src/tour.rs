@@ -4,20 +4,25 @@
 //!   thread every [`WATCH_EVERY`]: the display it is on, named by its
 //!   refresh as the pacer reads it (kui-frame's [`ScreenRates`]: the native
 //!   rate, and whether that rate varies), whether the window is full
-//!   screen, and whether any of it is visible (`NSWindow.occlusionState`).
+//!   screen, whether it is part off its screen (under [`ON_SCREEN_SHARE`]
+//!   of it on the screen's frame), and whether any of it is visible
+//!   (`NSWindow.occlusionState`).
 //!   The readout prints the state on each line ([`field`]), with the times
 //!   it changed in that second, so a window check's arms segment
 //!   themselves.
 //! - **The tour** (`--tour`) moves the window itself, so a window check
 //!   runs with nobody at the screen ([`plan`], [`Tour`]): on its home
 //!   display, then on each other display, back home, into full screen and
-//!   out, then it closes the window. It picks displays by their refresh
-//!   only, never by a system id: home is the display whose rate varies (the
-//!   pacer's adaptive kind), the fastest of them if several, else the
-//!   fastest display; the others follow, fastest first. Each arm holds
-//!   [`HOLD`] from the moment the window is where the arm puts it, the last
-//!   [`LAST_HOLD`]. An arm the window does not reach in [`SEEK_TIMEOUT`] is
-//!   skipped. The tour prints a line at each step, on the readout's clock.
+//!   out, then half off an edge of home that no other screen lies beyond
+//!   (when it has one), then it closes the window. It picks displays by
+//!   their refresh only, never by a system id: home is the display whose
+//!   rate varies (the pacer's adaptive kind), the fastest of them if
+//!   several, else the fastest display; the others follow, fastest first.
+//!   Each arm holds [`HOLD`] from the moment the window is where the arm
+//!   puts it; full screen [`FULL_HOLD`], the arm after it
+//!   [`AFTER_FULL_HOLD`], the part-off arm [`PART_OFF_HOLD`]. An arm the
+//!   window does not reach in [`SEEK_TIMEOUT`] is skipped. The tour prints
+//!   a line at each step, on the readout's clock.
 //!
 //! Costs: one main-thread operation every [`WATCH_EVERY`] (a few reads of
 //! the window and the screen list), and with `--tour` one every
@@ -34,8 +39,19 @@ use kui_frame::vsync::rate::ScreenRates;
 
 /// How long each arm holds once the window is where the arm puts it.
 pub const HOLD: Duration = Duration::from_secs(20);
-/// The last arm's hold: windowed on the home display after full screen.
-pub const LAST_HOLD: Duration = Duration::from_secs(15);
+/// The full-screen arm's hold: long enough to see an event some 16 s after
+/// the entry (F-691 c) and the floor settle after it (F-709).
+pub const FULL_HOLD: Duration = Duration::from_secs(40);
+/// The hold of the arm after full screen, windowed on the home display: long
+/// enough for the pacer's floor probes to show (F-708, F-709).
+pub const AFTER_FULL_HOLD: Duration = Duration::from_secs(35);
+/// The part-off arm's hold: half off an edge of the home display (F-709).
+pub const PART_OFF_HOLD: Duration = Duration::from_secs(15);
+/// The part-off arm's label, whatever the number of arms before it.
+pub const PART_OFF_LABEL: char = 'P';
+/// A window with less than this share of its area on its screen's frame is
+/// part off it.
+pub const ON_SCREEN_SHARE: f64 = 0.9;
 /// An arm the window has not reached this long after the arm began is
 /// skipped.
 pub const SEEK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -100,6 +116,8 @@ pub struct WindowState {
     pub screen: Option<Place>,
     /// Whether it is full screen (`NSWindowStyleMask::FullScreen`).
     pub full_screen: bool,
+    /// Whether under [`ON_SCREEN_SHARE`] of it is on its screen's frame.
+    pub part_off: bool,
     /// Whether any of it is visible (`NSWindowOcclusionState::Visible`).
     pub visible: bool,
 }
@@ -111,6 +129,7 @@ const ON_SCREEN: u64 = 1 << 1;
 const FULL_SCREEN: u64 = 1 << 2;
 const VISIBLE: u64 = 1 << 3;
 const ADAPTIVE: u64 = 1 << 4;
+const PART_OFF: u64 = 1 << 5;
 const INDEX_SHIFT: u32 = 8;
 const HZ_SHIFT: u32 = 16;
 
@@ -127,6 +146,9 @@ impl WindowState {
         }
         if self.full_screen {
             word |= FULL_SCREEN;
+        }
+        if self.part_off {
+            word |= PART_OFF;
         }
         if self.visible {
             word |= VISIBLE;
@@ -151,6 +173,7 @@ impl WindowState {
         Some(Self {
             screen,
             full_screen: word & FULL_SCREEN != 0,
+            part_off: word & PART_OFF != 0,
             visible: word & VISIBLE != 0,
         })
     }
@@ -230,9 +253,11 @@ impl Watch {
 
 /// The readout's window field, appended to a line:
 /// ` | window 120 Hz adaptive windowed visible changed 0`, then
-/// ` | tour B hold` in a tour. `changed` is the times the state changed
-/// since the line before. Before the first read the state reads `?`; off
-/// every screen (or on one whose refresh is unknown), `no display`.
+/// ` | tour B hold` in a tour. The mode is `windowed`, `full-screen` or
+/// `part-off` (windowed, part off its screen). `changed` is the times the
+/// state changed since the line before. Before the first read the state
+/// reads `?`; off every screen (or on one whose refresh is unknown),
+/// `no display`.
 pub fn field(out: &mut String, state: Option<WindowState>, changed: u64, tour: Option<TourStatus>) {
     out.push_str(" | window ");
     match state {
@@ -247,6 +272,8 @@ pub fn field(out: &mut String, state: Option<WindowState>, changed: u64, tour: O
             }
             out.push_str(if state.full_screen {
                 " full-screen"
+            } else if state.part_off {
+                " part-off"
             } else {
                 " windowed"
             });
@@ -270,31 +297,74 @@ pub fn field(out: &mut String, state: Option<WindowState>, changed: u64, tour: O
     }
 }
 
+/// An edge of a screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Right,
+    Bottom,
+}
+
+impl fmt::Display for Edge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        })
+    }
+}
+
+/// How an arm puts the window on its screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Windowed, centred, at its first size.
+    Windowed,
+    /// Full screen.
+    FullScreen,
+    /// Windowed at its first size, half off this edge, beyond which no
+    /// other screen lies.
+    PartOff(Edge),
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Windowed => "windowed",
+            Self::FullScreen => "full-screen",
+            Self::PartOff(_) => "part-off",
+        })
+    }
+}
+
 /// One arm of a tour: where the window goes, and how long it holds there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arm {
-    /// `A`, `B`, ... in order.
+    /// `A`, `B`, ... in order; [`PART_OFF_LABEL`] for the part-off arm.
     pub label: char,
     /// The screen's place in the list the plan was made from.
     pub screen: u8,
     /// That screen's display.
     pub display: Display,
-    /// Whether the window is full screen there.
-    pub full_screen: bool,
+    /// How the window is put there.
+    pub mode: Mode,
     /// How long it holds once there.
     pub hold: Duration,
 }
 
 /// The tour over `screens`: each screen's display, in `NSScreen.screens`'
 /// order, `None` where its refresh is unknown (the tour leaves it out).
+/// `free_edge` gives an edge of the screen at a place that no other screen
+/// lies beyond ([`free_edge`]), if it has one.
 ///
 /// Home is the fastest display whose rate varies, else the fastest display;
 /// the others follow fastest first. The order of the list only breaks ties
 /// between displays of one period. The arms: home windowed, each other
 /// display windowed, home windowed again (only after another display),
-/// home full screen, then home windowed for [`LAST_HOLD`]. Empty when no
-/// display's refresh is known.
-pub fn plan(screens: &[Option<Display>]) -> Vec<Arm> {
+/// home full screen for [`FULL_HOLD`], home windowed for
+/// [`AFTER_FULL_HOLD`], then, when home has a free edge, home half off it
+/// for [`PART_OFF_HOLD`]. Empty when no display's refresh is known.
+pub fn plan(screens: &[Option<Display>], free_edge: impl Fn(u8) -> Option<Edge>) -> Vec<Arm> {
     let known: Vec<(u8, Display)> = screens
         .iter()
         .enumerate()
@@ -313,27 +383,82 @@ pub fn plan(screens: &[Option<Display>]) -> Vec<Arm> {
         .filter(|&(index, _)| index != home.0)
         .collect();
     others.sort_by_key(|&(index, display)| (display.period_ns, index));
-    let mut arms = Vec::with_capacity(others.len() + 4);
-    let mut push = |(screen, display): (u8, Display), full_screen: bool, hold: Duration| {
-        let label = char::from(b'A' + arms.len() as u8);
+    let mut arms = Vec::with_capacity(others.len() + 5);
+    let mut push = |(screen, display): (u8, Display), mode: Mode, hold: Duration| {
+        let label = match mode {
+            Mode::PartOff(_) => PART_OFF_LABEL,
+            Mode::Windowed | Mode::FullScreen => char::from(b'A' + arms.len() as u8),
+        };
         arms.push(Arm {
             label,
             screen,
             display,
-            full_screen,
+            mode,
             hold,
         });
     };
-    push(home, false, HOLD);
+    push(home, Mode::Windowed, HOLD);
     for &other in &others {
-        push(other, false, HOLD);
+        push(other, Mode::Windowed, HOLD);
     }
     if !others.is_empty() {
-        push(home, false, HOLD);
+        push(home, Mode::Windowed, HOLD);
     }
-    push(home, true, HOLD);
-    push(home, false, LAST_HOLD);
+    push(home, Mode::FullScreen, FULL_HOLD);
+    push(home, Mode::Windowed, AFTER_FULL_HOLD);
+    if let Some(edge) = free_edge(home.0) {
+        push(home, Mode::PartOff(edge), PART_OFF_HOLD);
+    }
     arms
+}
+
+/// A rectangle in AppKit's global coordinates (origin bottom left): x, y,
+/// width, height.
+pub type Rect = (f64, f64, f64, f64);
+
+/// The area `a` and `b` share.
+fn shared(a: Rect, b: Rect) -> f64 {
+    let width = (a.0 + a.2).min(b.0 + b.2) - a.0.max(b.0);
+    let height = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
+    width.max(0.0) * height.max(0.0)
+}
+
+/// The share of `window`'s area on `screen`; 1 for an empty window.
+pub fn share_on(window: Rect, screen: Rect) -> f64 {
+    let area = window.2 * window.3;
+    if area <= 0.0 {
+        return 1.0;
+    }
+    shared(window, screen) / area
+}
+
+/// A window of `size` (width, height) half off `edge` of the screen whose
+/// frame is `frame` and visible frame `visible` (both AppKit's), shrunk to
+/// fit the visible frame and centred along the edge within it.
+pub fn part_off(size: (f64, f64), frame: Rect, visible: Rect, edge: Edge) -> Rect {
+    let (x, y, w, h) = centred(size, visible);
+    match edge {
+        Edge::Left => (frame.0 - w / 2.0, y, w, h),
+        Edge::Right => (frame.0 + frame.2 - w / 2.0, y, w, h),
+        Edge::Bottom => (x, frame.1 - h / 2.0, w, h),
+    }
+}
+
+/// The first of the left, right and bottom edges of `screens[home]` (each a
+/// frame and a visible frame) that a window of `size` can lie half off
+/// without touching another screen; `None` when every edge has a neighbour.
+/// The top edge is never used: AppKit keeps a title bar below the menu bar.
+pub fn free_edge(size: (f64, f64), screens: &[(Rect, Rect)], home: usize) -> Option<Edge> {
+    let &(frame, visible) = screens.get(home)?;
+    [Edge::Left, Edge::Right, Edge::Bottom]
+        .into_iter()
+        .find(|&edge| {
+            let window = part_off(size, frame, visible, edge);
+            screens
+                .iter()
+                .enumerate()
+                .all(|(at, &(other, _))| at == home || shared(window, other) <= 0.0)
+        })
 }
 
 /// The plan's line: `tour plan: A 120 Hz adaptive windowed 20 s, ..., then
@@ -350,11 +475,7 @@ pub fn describe(arms: &[Arm]) -> String {
             if at == 0 { "" } else { "," },
             arm.label,
             arm.display,
-            if arm.full_screen {
-                "full-screen"
-            } else {
-                "windowed"
-            },
+            arm.mode,
             arm.hold.as_secs()
         );
     }
@@ -367,6 +488,8 @@ pub fn describe(arms: &[Arm]) -> String {
 pub enum Command {
     /// Centre the window on the screen at this place in `NSScreen.screens`.
     Move(u8),
+    /// Put the window half off this edge of the screen at this place.
+    PartOff(u8, Edge),
     /// Toggle into full screen, if it is not full screen.
     EnterFullScreen,
     /// Toggle out of full screen, if it is full screen.
@@ -408,24 +531,28 @@ pub struct Tour {
     phase: Phase,
 }
 
-/// Whether `seen` is `arm`'s place.
+/// Whether `seen` is `arm`'s place (a part-off window on any edge).
 fn reached(arm: &Arm, seen: Option<WindowState>) -> bool {
-    seen.is_some_and(|seen| {
-        seen.screen.map(|place| place.index) == Some(arm.screen)
-            && seen.full_screen == arm.full_screen
-    })
+    need(arm, seen).is_none() && seen.is_some()
 }
 
 /// The command that brings the window from `seen` towards `arm`'s place:
-/// out of full screen first, then to the screen, then into full screen.
+/// out of full screen first, then to the screen (centred, or half off the
+/// arm's edge), then into full screen. `None` once there, or unread.
 fn need(arm: &Arm, seen: Option<WindowState>) -> Option<Command> {
     let seen = seen?;
     let here = seen.screen.map(|place| place.index) == Some(arm.screen);
-    match (seen.full_screen, here, arm.full_screen) {
-        (true, true, true) | (false, true, false) => None,
-        (true, _, _) => Some(Command::LeaveFullScreen),
-        (false, false, _) => Some(Command::Move(arm.screen)),
-        (false, true, true) => Some(Command::EnterFullScreen),
+    if seen.full_screen {
+        let there = here && arm.mode == Mode::FullScreen;
+        return (!there).then_some(Command::LeaveFullScreen);
+    }
+    let centred_here = here && !seen.part_off;
+    match arm.mode {
+        Mode::Windowed if centred_here => None,
+        Mode::FullScreen if centred_here => Some(Command::EnterFullScreen),
+        Mode::Windowed | Mode::FullScreen => Some(Command::Move(arm.screen)),
+        Mode::PartOff(_) if here && seen.part_off => None,
+        Mode::PartOff(edge) => Some(Command::PartOff(arm.screen, edge)),
     }
 }
 
@@ -514,11 +641,7 @@ impl Tour {
                             "tour {}: on the {} display, {}; holding {} s",
                             arm.label,
                             arm.display,
-                            if arm.full_screen {
-                                "full-screen"
-                            } else {
-                                "windowed"
-                            },
+                            arm.mode,
                             arm.hold.as_secs()
                         )),
                     };
@@ -541,7 +664,8 @@ impl Tour {
                 };
                 let send = sent.is_none_or(|(last, at)| {
                     now.saturating_sub(at) >= SETTLE
-                        && (last != command || matches!(command, Command::Move(_)))
+                        && (last != command
+                            || matches!(command, Command::Move(_) | Command::PartOff(..)))
                 });
                 if !send {
                     return Step::default();
@@ -552,6 +676,10 @@ impl Tour {
                 };
                 let what = match command {
                     Command::Move(_) => format!("moving the window to the {} display", arm.display),
+                    Command::PartOff(_, edge) => format!(
+                        "putting the window half off the {edge} edge of the {} display",
+                        arm.display
+                    ),
                     Command::EnterFullScreen => "entering full screen".to_owned(),
                     Command::LeaveFullScreen => "leaving full screen".to_owned(),
                     Command::Close => "closing".to_owned(),
@@ -575,7 +703,7 @@ fn seen_text(seen: Option<WindowState>) -> String {
 
 /// A frame of `size` (width, height) centred in `area` (x, y, width,
 /// height, AppKit's bottom-left global coordinates), shrunk to fit it.
-pub fn centred(size: (f64, f64), area: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+pub fn centred(size: (f64, f64), area: Rect) -> Rect {
     let (x, y, width, height) = area;
     let (w, h) = (size.0.min(width), size.1.min(height));
     (x + (width - w) / 2.0, y + (height - h) / 2.0, w, h)
@@ -629,9 +757,19 @@ mod appkit {
     use objc2_foundation_03::{NSOperationQueue, NSPoint, NSRect, NSSize};
 
     use super::{
-        Command, Display, Place, SEEK_TIMEOUT, TOUR_EVERY, Tour, WATCH_EVERY, Watch, WindowState,
-        centred, describe, plan,
+        Command, Display, ON_SCREEN_SHARE, Place, Rect, SEEK_TIMEOUT, TOUR_EVERY, Tour,
+        WATCH_EVERY, Watch, WindowState, centred, describe, free_edge, part_off, plan, share_on,
     };
+
+    /// `rect` as a [`Rect`].
+    const fn rect(rect: NSRect) -> Rect {
+        (
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.width,
+            rect.size.height,
+        )
+    }
 
     /// Run `work` on the window titled `title` on the AppKit main thread,
     /// when the main thread next turns.
@@ -666,6 +804,11 @@ mod appkit {
     /// The window's state, on the main thread.
     fn read(window: &NSWindow, mtm: MainThreadMarker) -> WindowState {
         let screens = NSScreen::screens(mtm);
+        let full_screen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+        let part_off = !full_screen
+            && window.screen().is_some_and(|screen| {
+                share_on(rect(window.frame()), rect(screen.frame())) < ON_SCREEN_SHARE
+            });
         let screen = window.screen().and_then(|screen| {
             // `==` is `isEqual:`: AppKit does not promise the same object
             // for the same screen.
@@ -679,7 +822,8 @@ mod appkit {
         });
         WindowState {
             screen,
-            full_screen: window.styleMask().contains(NSWindowStyleMask::FullScreen),
+            full_screen,
+            part_off,
             visible: window
                 .occlusionState()
                 .contains(NSWindowOcclusionState::Visible),
@@ -688,31 +832,33 @@ mod appkit {
 
     /// Carry out `command` on the main thread. A move centres a window of
     /// `size` (the window's first, so every arm shows the same window) on
-    /// its screen; a toggle is sent only when the window is not already
-    /// where it leads.
+    /// its screen, or puts it half off the screen's edge; a toggle is sent
+    /// only when the window is not already where it leads.
     fn act(title: &'static str, command: Command, size: (f64, f64)) {
         on_main(title, move |window, mtm| {
             let full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+            let put = |index: u8, place: &dyn Fn(&NSScreen) -> Rect| {
+                let Some(screen) = NSScreen::screens(mtm).iter().nth(usize::from(index)) else {
+                    return;
+                };
+                let (x, y, width, height) = place(&screen);
+                window.setFrame_display(
+                    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
+                    true,
+                );
+            };
             match command {
                 Command::Move(index) => {
-                    let Some(screen) = NSScreen::screens(mtm).iter().nth(usize::from(index)) else {
-                        return;
-                    };
-                    let area = screen.visibleFrame();
-                    let (x, y, width, height) = centred(
-                        size,
-                        (
-                            area.origin.x,
-                            area.origin.y,
-                            area.size.width,
-                            area.size.height,
-                        ),
-                    );
-                    window.setFrame_display(
-                        NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
-                        true,
-                    );
+                    put(index, &|screen| centred(size, rect(screen.visibleFrame())));
                 }
+                Command::PartOff(index, edge) => put(index, &|screen| {
+                    part_off(
+                        size,
+                        rect(screen.frame()),
+                        rect(screen.visibleFrame()),
+                        edge,
+                    )
+                }),
                 Command::EnterFullScreen if !full => window.toggleFullScreen(None),
                 Command::LeaveFullScreen if full => window.toggleFullScreen(None),
                 Command::EnterFullScreen | Command::LeaveFullScreen => {}
@@ -772,17 +918,22 @@ mod appkit {
                 }
                 let (screens_tx, screens_rx) = mpsc::channel();
                 on_main(title, move |window, mtm| {
-                    let screens = NSScreen::screens(mtm)
+                    let listed = NSScreen::screens(mtm);
+                    let screens = listed
                         .iter()
                         .map(|screen| display_of(&screen))
                         .collect::<Vec<_>>();
+                    let frames = listed
+                        .iter()
+                        .map(|screen| (rect(screen.frame()), rect(screen.visibleFrame())))
+                        .collect::<Vec<_>>();
                     let size = window.frame().size;
-                    let _ = screens_tx.send((screens, (size.width, size.height)));
+                    let _ = screens_tx.send((screens, frames, (size.width, size.height)));
                 });
                 // Polled, so a window that closes meanwhile ends the thread
                 // within a tick.
                 let asked = Instant::now();
-                let (screens, size) = loop {
+                let (screens, frames, size) = loop {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
@@ -796,7 +947,7 @@ mod appkit {
                         }
                     }
                 };
-                let arms = plan(&screens);
+                let arms = plan(&screens, |home| free_edge(size, &frames, usize::from(home)));
                 say(&describe(&arms));
                 let mut tour = Tour::new(arms, opened.elapsed());
                 while !tour.done() && !stop.load(Ordering::Acquire) {
@@ -821,8 +972,9 @@ mod tests {
     use kui_frame::vsync::rate::ScreenRates;
 
     use super::{
-        Arm, Command, Display, HOLD, LAST_HOLD, Place, SEEK_TIMEOUT, SETTLE, TOUR_EVERY, Tour,
-        TourStatus, Watch, WindowState, centred, describe, field, plan,
+        AFTER_FULL_HOLD, Arm, Command, Display, Edge, FULL_HOLD, HOLD, Mode, PART_OFF_HOLD, Place,
+        Rect, SEEK_TIMEOUT, SETTLE, TOUR_EVERY, Tour, TourStatus, Watch, WindowState, centred,
+        describe, field, free_edge, part_off, plan, share_on,
     };
 
     /// NSScreen's readings for a fixed display at `hz`.
@@ -861,8 +1013,19 @@ mod tests {
     /// The arms as (display Hz, full screen, hold s).
     fn shape(arms: &[Arm]) -> Vec<(u16, bool, u64)> {
         arms.iter()
-            .map(|arm| (arm.display.hz, arm.full_screen, arm.hold.as_secs()))
+            .map(|arm| {
+                (
+                    arm.display.hz,
+                    arm.mode == Mode::FullScreen,
+                    arm.hold.as_secs(),
+                )
+            })
             .collect()
+    }
+
+    /// No screen has a free edge.
+    const fn walled(_: u8) -> Option<Edge> {
+        None
     }
 
     #[test]
@@ -888,8 +1051,8 @@ mod tests {
     }
 
     /// A three-display rig, in every order the OS may list it: home is the
-    /// adaptive panel, then 165 Hz, then 75 Hz, home, home full screen,
-    /// home again for the shorter last hold.
+    /// adaptive panel, then 165 Hz, then 75 Hz, home, home full screen for
+    /// 40 s, home again for 35 s.
     #[test]
     fn the_tour_goes_home_then_fastest_first_then_home_into_full_screen_and_out() {
         let want = vec![
@@ -897,8 +1060,8 @@ mod tests {
             (165, false, 20),
             (75, false, 20),
             (120, false, 20),
-            (120, true, 20),
-            (120, false, 15),
+            (120, true, 40),
+            (120, false, 35),
         ];
         for order in [
             [0, 1, 2],
@@ -909,7 +1072,7 @@ mod tests {
             [2, 1, 0],
         ] {
             let screens = rig(order);
-            let arms = plan(&screens);
+            let arms = plan(&screens, walled);
             assert_eq!(shape(&arms), want, "listed as {order:?}");
             let labels: String = arms.iter().map(|arm| arm.label).collect();
             assert_eq!(labels, "ABCDEF");
@@ -919,11 +1082,106 @@ mod tests {
             }
         }
         assert_eq!(
-            describe(&plan(&rig([2, 1, 0]))),
+            describe(&plan(&rig([2, 1, 0]), walled)),
             "tour plan: A 120 Hz adaptive windowed 20 s, B 165 Hz fixed windowed 20 s, \
              C 75 Hz fixed windowed 20 s, D 120 Hz adaptive windowed 20 s, \
-             E 120 Hz adaptive full-screen 20 s, F 120 Hz adaptive windowed 15 s, then close"
+             E 120 Hz adaptive full-screen 40 s, F 120 Hz adaptive windowed 35 s, then close"
         );
+    }
+
+    /// F-709: when home has a free edge, a last arm `P` puts the window half
+    /// off it; the edge is asked of home's place only.
+    #[test]
+    fn a_free_edge_of_home_adds_the_part_off_arm_last() {
+        let screens = rig([1, 2, 0]); // 165 Hz, 75 Hz, the panel
+        let asked = std::cell::Cell::new(None);
+        let arms = plan(&screens, |home| {
+            asked.set(Some(home));
+            Some(Edge::Bottom)
+        });
+        assert_eq!(asked.get(), Some(2), "home is the panel, listed third");
+        let labels: String = arms.iter().map(|arm| arm.label).collect();
+        assert_eq!(labels, "ABCDEFP");
+        let last = arms[6];
+        assert_eq!(
+            (last.screen, last.mode, last.hold),
+            (2, Mode::PartOff(Edge::Bottom), PART_OFF_HOLD)
+        );
+        assert_eq!(
+            describe(&arms),
+            "tour plan: A 120 Hz adaptive windowed 20 s, B 165 Hz fixed windowed 20 s, \
+             C 75 Hz fixed windowed 20 s, D 120 Hz adaptive windowed 20 s, \
+             E 120 Hz adaptive full-screen 40 s, F 120 Hz adaptive windowed 35 s, \
+             P 120 Hz adaptive part-off 15 s, then close"
+        );
+        // One display: A, B full screen, C, then P.
+        let arms = plan(&[display(promotion())], |_| Some(Edge::Left));
+        let labels: String = arms.iter().map(|arm| arm.label).collect();
+        assert_eq!(labels, "ABCP");
+    }
+
+    /// A screen's frame and visible frame (a menu bar on top).
+    fn screen(x: f64, y: f64, width: f64, height: f64) -> (Rect, Rect) {
+        ((x, y, width, height), (x, y, width, height - 25.0))
+    }
+
+    /// F-709: the window lies half off the edge, centred along it; an edge
+    /// is free when that window touches no other screen, even one beside
+    /// the edge but past the window's span.
+    #[test]
+    fn a_free_edge_is_one_the_half_off_window_touches_no_other_screen_past() {
+        let size = (1_000.0, 600.0);
+        let (frame, visible) = screen(0.0, 0.0, 1_600.0, 1_000.0);
+        assert_eq!(
+            part_off(size, frame, visible, Edge::Left),
+            (-500.0, 187.5, 1_000.0, 600.0)
+        );
+        assert_eq!(
+            part_off(size, frame, visible, Edge::Right),
+            (1_100.0, 187.5, 1_000.0, 600.0)
+        );
+        assert_eq!(
+            part_off(size, frame, visible, Edge::Bottom),
+            (300.0, -300.0, 1_000.0, 600.0)
+        );
+        // Shrunk to the visible frame first.
+        assert_eq!(
+            part_off((2_000.0, 600.0), frame, visible, Edge::Bottom),
+            (0.0, -300.0, 1_600.0, 600.0)
+        );
+        let home = screen(0.0, 0.0, 1_600.0, 1_000.0);
+        // Alone: the left edge.
+        assert_eq!(free_edge(size, &[home], 0), Some(Edge::Left));
+        // A screen to the left: the right edge.
+        let left = screen(-1_920.0, 0.0, 1_920.0, 1_080.0);
+        assert_eq!(free_edge(size, &[left, home], 1), Some(Edge::Right));
+        // Screens left and right: the bottom.
+        let right = screen(1_600.0, -200.0, 2_560.0, 1_440.0);
+        assert_eq!(free_edge(size, &[home, left, right], 0), Some(Edge::Bottom));
+        // And one below: none.
+        let below = screen(0.0, -1_080.0, 1_920.0, 1_080.0);
+        assert_eq!(free_edge(size, &[home, left, right, below], 0), None);
+        // A screen to the left but above the window's span leaves the left
+        // edge free; one that only meets the edge's line does too.
+        let high = screen(-1_920.0, 800.0, 1_920.0, 1_080.0);
+        let touching = screen(-1_920.0, -1_080.0, 1_920.0, 1_267.5);
+        assert_eq!(
+            free_edge(size, &[high, touching, home], 2),
+            Some(Edge::Left)
+        );
+        assert_eq!(free_edge(size, &[home], 3), None, "no such screen");
+    }
+
+    /// F-709: a window is part off its screen under 90 % on it.
+    #[test]
+    fn a_window_under_nine_tenths_on_its_screen_is_part_off() {
+        let screen = (0.0, 0.0, 1_600.0, 1_000.0);
+        assert_eq!(share_on((300.0, 200.0, 1_000.0, 600.0), screen), 1.0);
+        assert_eq!(share_on((-500.0, 200.0, 1_000.0, 600.0), screen), 0.5);
+        assert!(share_on((-99.0, 0.0, 1_000.0, 600.0), screen) > super::ON_SCREEN_SHARE);
+        assert!(share_on((-101.0, 0.0, 1_000.0, 600.0), screen) < super::ON_SCREEN_SHARE);
+        assert_eq!(share_on((5_000.0, 0.0, 10.0, 10.0), screen), 0.0);
+        assert_eq!(share_on((0.0, 0.0, 0.0, 0.0), screen), 1.0);
     }
 
     #[test]
@@ -934,7 +1192,10 @@ mod tests {
             minimum_refresh_interval_s: 1.0 / 60.0,
             maximum_refresh_interval_s: 1.0 / 48.0,
         });
-        let arms = plan(&[slow_adaptive, display(fixed(144.0)), display(promotion())]);
+        let arms = plan(
+            &[slow_adaptive, display(fixed(144.0)), display(promotion())],
+            walled,
+        );
         assert_eq!(arms[0].display.hz, 120);
         assert_eq!(
             shape(&arms)[1..3],
@@ -942,32 +1203,32 @@ mod tests {
             "the others fastest first, adaptive or not"
         );
         // No adaptive display: the fastest is home.
-        let arms = plan(&[display(fixed(60.0)), display(fixed(144.0))]);
+        let arms = plan(&[display(fixed(60.0)), display(fixed(144.0))], walled);
         assert_eq!(
             shape(&arms),
             [
                 (144, false, 20),
                 (60, false, 20),
                 (144, false, 20),
-                (144, true, 20),
-                (144, false, 15)
+                (144, true, 40),
+                (144, false, 35)
             ]
         );
         // Two displays of one period: the one listed first is home.
-        let arms = plan(&[display(fixed(60.0)), display(fixed(60.0))]);
+        let arms = plan(&[display(fixed(60.0)), display(fixed(60.0))], walled);
         assert_eq!((arms[0].screen, arms[1].screen), (0, 1));
     }
 
     #[test]
     fn one_display_tours_full_screen_only_and_unknown_displays_are_left_out() {
-        let arms = plan(&[None, display(promotion()), None]);
+        let arms = plan(&[None, display(promotion()), None], walled);
         assert_eq!(
             shape(&arms),
-            [(120, false, 20), (120, true, 20), (120, false, 15)]
+            [(120, false, 20), (120, true, 40), (120, false, 35)]
         );
         assert!(arms.iter().all(|arm| arm.screen == 1));
-        assert!(plan(&[None, None]).is_empty());
-        assert!(plan(&[]).is_empty());
+        assert!(plan(&[None, None], |_| Some(Edge::Left)).is_empty());
+        assert!(plan(&[], |_| Some(Edge::Left)).is_empty());
         assert_eq!(
             describe(&[]),
             "tour plan: no display with a known refresh; closing"
@@ -984,6 +1245,7 @@ mod tests {
                     adaptive: false,
                 }),
                 full_screen: false,
+                part_off: false,
                 visible: true,
             },
             WindowState {
@@ -993,12 +1255,24 @@ mod tests {
                     adaptive: true,
                 }),
                 full_screen: true,
+                part_off: false,
                 visible: false,
             },
             WindowState {
                 screen: None,
                 full_screen: false,
+                part_off: false,
                 visible: false,
+            },
+            WindowState {
+                screen: Some(Place {
+                    index: 1,
+                    hz: 120,
+                    adaptive: true,
+                }),
+                full_screen: false,
+                part_off: true,
+                visible: true,
             },
         ];
         for state in states {
@@ -1022,6 +1296,7 @@ mod tests {
                 adaptive: true,
             }),
             full_screen: false,
+            part_off: false,
             visible: true,
         };
         watch.note(home);
@@ -1048,6 +1323,7 @@ mod tests {
                 adaptive: false,
             }),
             full_screen: false,
+            part_off: false,
             visible: true,
         };
         let text = |state, changed, tour| {
@@ -1068,6 +1344,7 @@ mod tests {
                         adaptive: true,
                     }),
                     full_screen: true,
+                    part_off: false,
                     visible: false,
                 }),
                 2,
@@ -1090,6 +1367,55 @@ mod tests {
             text(None, 0, Some(TourStatus::Done)),
             " | window ? changed 0 | tour done"
         );
+        assert_eq!(
+            text(
+                Some(WindowState {
+                    part_off: true,
+                    ..state
+                }),
+                0,
+                Some(TourStatus::Hold('P'))
+            ),
+            " | window 165 Hz fixed part-off visible changed 0 | tour P hold"
+        );
+    }
+
+    /// F-709: the part-off arm is reached only part off its screen, and a
+    /// windowed arm only centred: a part-off window is moved back, a
+    /// centred one put half off.
+    #[test]
+    fn a_part_off_arm_is_reached_only_part_off_and_a_windowed_one_only_centred() {
+        let screens = rig([0, 1, 2]);
+        let panel = plan(&screens, |_| Some(Edge::Left))[0];
+        let part = Arm {
+            label: 'P',
+            mode: Mode::PartOff(Edge::Left),
+            ..panel
+        };
+        let mut window = FakeWindow::new(screens, 0);
+        let centred_on_panel = Some(window.state);
+        window.state.part_off = true;
+        let half_off = Some(window.state);
+        assert!(super::reached(&panel, centred_on_panel) && !super::reached(&panel, half_off));
+        assert!(super::reached(&part, half_off) && !super::reached(&part, centred_on_panel));
+        assert_eq!(super::need(&panel, half_off), Some(Command::Move(0)));
+        assert_eq!(
+            super::need(&part, centred_on_panel),
+            Some(Command::PartOff(0, Edge::Left))
+        );
+        let full = Arm {
+            mode: Mode::FullScreen,
+            ..panel
+        };
+        assert_eq!(super::need(&full, half_off), Some(Command::Move(0)));
+        window.state.part_off = false;
+        window.state.full_screen = true;
+        assert_eq!(
+            super::need(&part, Some(window.state)),
+            Some(Command::LeaveFullScreen)
+        );
+        assert_eq!(super::need(&part, None), None);
+        assert!(!super::reached(&part, None));
     }
 
     /// A window that carries out the tour's commands a while after each
@@ -1113,6 +1439,7 @@ mod tests {
                 state: WindowState {
                     screen: None,
                     full_screen: false,
+                    part_off: false,
                     visible: true,
                 },
                 pending: None,
@@ -1131,12 +1458,13 @@ mod tests {
                 hz: display.hz,
                 adaptive: display.adaptive,
             });
+            self.state.part_off = false;
         }
 
         fn send(&mut self, now: Duration, command: Command) {
             self.log.push((now, command));
             let lands = match command {
-                Command::Move(_) => Duration::from_millis(300),
+                Command::Move(_) | Command::PartOff(..) => Duration::from_millis(300),
                 Command::EnterFullScreen | Command::LeaveFullScreen => Duration::from_secs(1),
                 Command::Close => Duration::ZERO,
             };
@@ -1153,6 +1481,10 @@ mod tests {
             self.pending = None;
             match command {
                 Command::Move(index) if !self.state.full_screen => self.put(index),
+                Command::PartOff(index, _) if !self.state.full_screen => {
+                    self.put(index);
+                    self.state.part_off = true;
+                }
                 Command::EnterFullScreen if self.full_screen_works => {
                     self.state.full_screen = true;
                 }
@@ -1201,7 +1533,7 @@ mod tests {
     #[test]
     fn the_tour_takes_the_window_through_every_arm_and_closes_it() {
         let screens = rig([2, 0, 1]); // 75 Hz, the panel, 165 Hz
-        let arms = plan(&screens);
+        let arms = plan(&screens, |_| Some(Edge::Right));
         let mut window = FakeWindow::new(screens, 0);
         let start = Duration::from_millis(400);
         let mut tour = Tour::new(arms, start);
@@ -1219,6 +1551,7 @@ mod tests {
                 Command::Move(1),
                 Command::EnterFullScreen,
                 Command::LeaveFullScreen,
+                Command::PartOff(1, Edge::Right),
                 Command::Close,
             ],
             "{notes:#?}"
@@ -1229,8 +1562,9 @@ mod tests {
             ("tour B: on", "tour C: moving", HOLD),
             ("tour C: on", "tour D: moving", HOLD),
             ("tour D: on", "tour E: entering", HOLD),
-            ("tour E: on", "tour F: leaving", HOLD),
-            ("tour F: on", "tour: done", LAST_HOLD),
+            ("tour E: on", "tour F: leaving", FULL_HOLD),
+            ("tour F: on", "tour P: putting", AFTER_FULL_HOLD),
+            ("tour P: on", "tour: done", PART_OFF_HOLD),
         ] {
             let held = at(&notes, next) - at(&notes, arm);
             assert!(
@@ -1242,10 +1576,24 @@ mod tests {
             at(&notes, "tour E: on") - at(&notes, "tour E: entering") >= Duration::from_secs(1)
         );
         assert!(notes.iter().all(|(_, note)| !note.contains("skipped")));
-        // About two minutes in all: five 20 s holds, one 15 s, the moves.
+        assert_eq!(
+            notes
+                .iter()
+                .find(|(_, note)| note.starts_with("tour P: "))
+                .map(|(_, note)| note.as_str()),
+            Some(
+                "tour P: putting the window half off the right edge of the 120 Hz adaptive display"
+            )
+        );
+        assert!(
+            notes.iter().any(|(_, note)| note
+                == "tour P: on the 120 Hz adaptive display, part-off; holding 15 s")
+        );
+        // About three minutes in all: four 20 s holds, 40 s, 35 s, 15 s, the
+        // moves.
         let total = at(&notes, "tour: done") - start;
         assert!(
-            total > Duration::from_secs(115) && total < Duration::from_secs(125),
+            total > Duration::from_secs(170) && total < Duration::from_mins(3),
             "{total:?}"
         );
     }
@@ -1256,7 +1604,7 @@ mod tests {
     #[test]
     fn an_arm_not_reached_is_skipped_and_a_toggle_is_never_sent_twice() {
         let screens = rig([0, 1, 2]);
-        let arms = plan(&screens);
+        let arms = plan(&screens, walled);
         let mut window = FakeWindow::new(screens, 0);
         window.full_screen_works = false;
         let mut tour = Tour::new(arms, Duration::ZERO);
@@ -1280,7 +1628,7 @@ mod tests {
         // the arm is skipped.
         let screens = rig([0, 1, 2]);
         let mut stuck = FakeWindow::new(screens.clone(), 0);
-        let mut tour = Tour::new(plan(&screens), Duration::ZERO);
+        let mut tour = Tour::new(plan(&screens, walled), Duration::ZERO);
         let mut now = Duration::ZERO;
         let mut moves = Vec::new();
         while now < Duration::from_secs(40) {
@@ -1306,7 +1654,7 @@ mod tests {
     #[test]
     fn a_window_that_leaves_its_place_is_noted_and_an_unread_one_gets_no_command() {
         let screens = rig([0, 1, 2]);
-        let mut tour = Tour::new(plan(&screens), Duration::ZERO);
+        let mut tour = Tour::new(plan(&screens, walled), Duration::ZERO);
         assert_eq!(tour.poll(Duration::ZERO, None), Default::default());
         let mut window = FakeWindow::new(screens, 0);
         let step = tour.poll(Duration::from_millis(100), Some(window.state));

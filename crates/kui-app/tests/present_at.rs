@@ -468,6 +468,7 @@ fn band_window() -> (CompositeHarness, Arc<AtomicU64>) {
             after: Box::new(|_, _, _| {}),
             presented: None,
             timings: None,
+            paced: None,
         });
         Root
     });
@@ -590,6 +591,7 @@ fn drift_window(
             }),
             presented: None,
             timings: None,
+            paced: None,
         });
         Root
     });

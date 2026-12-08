@@ -104,6 +104,7 @@ impl BuiltAt {
             after: Box::new(|_, _, _| {}),
             presented: None,
             timings: None,
+            paced: None,
         }
     }
 
