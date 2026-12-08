@@ -1142,20 +1142,20 @@
       }
     },
     "render/composite_only/metal/wgpu": {
-      "wall_ns_median": 86344,
+      "wall_ns_median": 146150,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2624,
-          "deallocs": 2624,
-          "alloc_bytes": 520064,
-          "dealloc_bytes": 520064
+          "allocs": 2432,
+          "deallocs": 2432,
+          "alloc_bytes": 421504,
+          "dealloc_bytes": 421504
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "c6f664c93acd4025f77e66b12916b8607b8c2ae3",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1167,9 +1167,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-g-f333-seed-2026-11-24"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795506200,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1212,21 +1212,21 @@
       }
     },
     "render/empty_full/metal/wgpu": {
-      "wall_ns_median": 237173,
+      "wall_ns_median": 79557,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2240,
-          "deallocs": 2240,
-          "alloc_bytes": 486144,
-          "dealloc_bytes": 486144
+          "allocs": 2112,
+          "deallocs": 2112,
+          "alloc_bytes": 388096,
+          "dealloc_bytes": 388096
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "d5279a0a9aa6b7f12fcff2dae3509fd3e413fc32",
-          "git_dirty": true,
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
+          "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
           "target_triple": "aarch64-apple-darwin",
@@ -1237,9 +1237,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-g-f320-seed-2026-11-23"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795484906,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1282,20 +1282,20 @@
       }
     },
     "render/fx/ambient_drift_4/metal/wgpu": {
-      "wall_ns_median": 12755,
+      "wall_ns_median": 154793,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 613632,
-          "dealloc_bytes": 613632
+          "allocs": 2560,
+          "deallocs": 2560,
+          "alloc_bytes": 506624,
+          "dealloc_bytes": 506624
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "2843d5b8246c6fafde01a2526873978aa2b0f37b",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1307,9 +1307,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "wfx2-2026-11-27"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795805916,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1352,20 +1352,20 @@
       }
     },
     "render/fx/budget_full/metal/wgpu": {
-      "wall_ns_median": 20042,
+      "wall_ns_median": 228492,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2944,
-          "deallocs": 2944,
-          "alloc_bytes": 1414912,
-          "dealloc_bytes": 1414912
+          "allocs": 2752,
+          "deallocs": 2752,
+          "alloc_bytes": 1309440,
+          "dealloc_bytes": 1309440
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "2843d5b8246c6fafde01a2526873978aa2b0f37b",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1377,9 +1377,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "wfx2-2026-11-27"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795805916,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1422,20 +1422,20 @@
       }
     },
     "render/fx/burst_1/metal/wgpu": {
-      "wall_ns_median": 13330,
+      "wall_ns_median": 159119,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2688,
-          "deallocs": 2688,
-          "alloc_bytes": 554752,
-          "dealloc_bytes": 554752
+          "allocs": 2496,
+          "deallocs": 2496,
+          "alloc_bytes": 449280,
+          "dealloc_bytes": 449280
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "2843d5b8246c6fafde01a2526873978aa2b0f37b",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1447,9 +1447,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "wfx2-2026-11-27"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795805916,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1492,20 +1492,20 @@
       }
     },
     "render/glyphs_static/metal/wgpu": {
-      "wall_ns_median": 121987,
+      "wall_ns_median": 196034,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 511488,
-          "dealloc_bytes": 511488
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "3a806845d752d017760858c29b6eca234c1544b0",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1517,9 +1517,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r7-1-glyphs-seed-2026-11-23"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795455785,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1562,20 +1562,20 @@
       }
     },
     "render/glyphs_tick/metal/wgpu": {
-      "wall_ns_median": 254162,
+      "wall_ns_median": 405213,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 511488,
-          "dealloc_bytes": 511488
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 406528,
+          "dealloc_bytes": 406528
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "3a806845d752d017760858c29b6eca234c1544b0",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1587,9 +1587,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r7-1-glyphs-seed-2026-11-23"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795455785,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1632,20 +1632,20 @@
       }
     },
     "render/lines_grid/metal/wgpu": {
-      "wall_ns_median": 22193,
+      "wall_ns_median": 223946,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 506880,
-          "dealloc_bytes": 506880
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "117ebd87f90797d9197ac7a4426957a30f2540be",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1657,9 +1657,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795084569,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1702,20 +1702,20 @@
       }
     },
     "render/lines_grid_damaged/metal/wgpu": {
-      "wall_ns_median": 106930,
+      "wall_ns_median": 85150,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 507648,
-          "dealloc_bytes": 507648
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "7e0ea9740645d1b39b90cc1fe39453a2157b58e8",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1727,9 +1727,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b5-agent-2026-11-22"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795415371,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1772,20 +1772,20 @@
       }
     },
     "render/list_2k_damaged_row/metal/wgpu": {
-      "wall_ns_median": 64245,
+      "wall_ns_median": 146520,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2734,
-          "deallocs": 2734,
-          "alloc_bytes": 708864,
-          "dealloc_bytes": 708864
+          "allocs": 2606,
+          "deallocs": 2606,
+          "alloc_bytes": 606208,
+          "dealloc_bytes": 606208
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "7e0ea9740645d1b39b90cc1fe39453a2157b58e8",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1797,9 +1797,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b5-agent-2026-11-22"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795415371,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1842,20 +1842,20 @@
       }
     },
     "render/list_2k_first/metal/wgpu": {
-      "wall_ns_median": 317108,
+      "wall_ns_median": 1245157,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "e672b9b3366e8e4df158dd562d779e977438b03c",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1867,9 +1867,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3a-list2k-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795215287,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1912,20 +1912,20 @@
       }
     },
     "render/list_2k_full_scroll/metal/wgpu": {
-      "wall_ns_median": 19276,
+      "wall_ns_median": 214166,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "e672b9b3366e8e4df158dd562d779e977438b03c",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1937,9 +1937,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3a-list2k-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795215287,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1982,20 +1982,20 @@
       }
     },
     "render/list_2k_full_theme/metal/wgpu": {
-      "wall_ns_median": 18428,
+      "wall_ns_median": 439156,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "e672b9b3366e8e4df158dd562d779e977438b03c",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2007,9 +2007,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3a-list2k-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795215287,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2052,20 +2052,20 @@
       }
     },
     "render/list_2k_move/metal/wgpu": {
-      "wall_ns_median": 19199,
+      "wall_ns_median": 194921,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "8c448a9d6588b1410870e790d960834570176b24",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2077,9 +2077,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b2-list2k-move-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795220397,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2122,20 +2122,20 @@
       }
     },
     "render/list_2k_move_flat/metal/wgpu": {
-      "wall_ns_median": 20764,
+      "wall_ns_median": 211058,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "8c448a9d6588b1410870e790d960834570176b24",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2147,9 +2147,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b2-list2k-move-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795220397,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2192,20 +2192,20 @@
       }
     },
     "render/list_2k_reshape/metal/wgpu": {
-      "wall_ns_median": 29445,
+      "wall_ns_median": 227856,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "8c448a9d6588b1410870e790d960834570176b24",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2217,9 +2217,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b2-list2k-move-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795220397,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2262,20 +2262,20 @@
       }
     },
     "render/list_2k_resize/metal/wgpu": {
-      "wall_ns_median": 197957,
+      "wall_ns_median": 744666,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "e672b9b3366e8e4df158dd562d779e977438b03c",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2287,9 +2287,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3a-list2k-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795215287,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2332,20 +2332,20 @@
       }
     },
     "render/list_2k_tick/metal/wgpu": {
-      "wall_ns_median": 18291,
+      "wall_ns_median": 198544,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "e672b9b3366e8e4df158dd562d779e977438b03c",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2357,9 +2357,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3a-list2k-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795215287,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2402,20 +2402,20 @@
       }
     },
     "render/list_flush_2k_first/metal/wgpu": {
-      "wall_ns_median": 618818,
+      "wall_ns_median": 1381292,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "7f34227c4a94c7f4d5b53b42b1ec3e7848911778",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2427,9 +2427,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b4-flush-seed-2026-11-21"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795243836,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2472,20 +2472,20 @@
       }
     },
     "render/list_flush_2k_reshape/metal/wgpu": {
-      "wall_ns_median": 42218,
+      "wall_ns_median": 223247,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "7f34227c4a94c7f4d5b53b42b1ec3e7848911778",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2497,9 +2497,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b4-flush-seed-2026-11-21"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795243836,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2542,20 +2542,20 @@
       }
     },
     "render/list_flush_2k_resize/metal/wgpu": {
-      "wall_ns_median": 458755,
+      "wall_ns_median": 1139708,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2752,
-          "deallocs": 2752,
-          "alloc_bytes": 720640,
-          "dealloc_bytes": 720640
+          "allocs": 2624,
+          "deallocs": 2624,
+          "alloc_bytes": 617984,
+          "dealloc_bytes": 617984
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "7f34227c4a94c7f4d5b53b42b1ec3e7848911778",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2567,9 +2567,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b4-flush-seed-2026-11-21"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795243836,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2612,20 +2612,20 @@
       }
     },
     "render/quads_churn/145k/metal/wgpu": {
-      "wall_ns_median": 318173,
+      "wall_ns_median": 426467,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 507648,
-          "dealloc_bytes": 507648
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "07498a26834de65a85364b83b9a8f1a9d13c860d",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2637,9 +2637,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b3-churn-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795228049,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2682,20 +2682,20 @@
       }
     },
     "render/quads_churn/1k/metal/wgpu": {
-      "wall_ns_median": 16636,
+      "wall_ns_median": 30712,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 507648,
-          "dealloc_bytes": 507648
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "07498a26834de65a85364b83b9a8f1a9d13c860d",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2707,9 +2707,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b3-churn-seed-2026-11-20"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795228049,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2752,20 +2752,20 @@
       }
     },
     "render/quads_churn_held/145k/metal/wgpu": {
-      "wall_ns_median": 406011,
+      "wall_ns_median": 1131955,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2496,
-          "deallocs": 2496,
-          "alloc_bytes": 541696,
-          "dealloc_bytes": 541696
+          "allocs": 2368,
+          "deallocs": 2368,
+          "alloc_bytes": 433664,
+          "dealloc_bytes": 433664
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "494c55a239e4275f1034b6820ddc259489481887",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2777,9 +2777,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "r2an-split-2026-11-27"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795795351,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2822,20 +2822,20 @@
       }
     },
     "render/quads_class_flip/145k/metal/wgpu": {
-      "wall_ns_median": 29125,
+      "wall_ns_median": 90963,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2496,
-          "deallocs": 2496,
-          "alloc_bytes": 541696,
-          "dealloc_bytes": 541696
+          "allocs": 2368,
+          "deallocs": 2368,
+          "alloc_bytes": 433664,
+          "dealloc_bytes": 433664
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "d7208888e877a264eb6b605b59df2bdcfd79f929",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2847,9 +2847,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "r2an-split-2026-11-27"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795795337,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2892,20 +2892,20 @@
       }
     },
     "render/quads_static/145k/metal/wgpu": {
-      "wall_ns_median": 35543,
+      "wall_ns_median": 20078,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 506880,
-          "dealloc_bytes": 506880
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "117ebd87f90797d9197ac7a4426957a30f2540be",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2917,9 +2917,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795084569,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -2962,20 +2962,20 @@
       }
     },
     "render/quads_static/1k/metal/wgpu": {
-      "wall_ns_median": 98428,
+      "wall_ns_median": 62304,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 506880,
-          "dealloc_bytes": 506880
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 399616,
+          "dealloc_bytes": 399616
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "117ebd87f90797d9197ac7a4426957a30f2540be",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -2987,9 +2987,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795084569,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -3032,20 +3032,20 @@
       }
     },
     "render/quads_tick/145k/metal/wgpu": {
-      "wall_ns_median": 45714,
+      "wall_ns_median": 24565,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 506880,
-          "dealloc_bytes": 506880
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "117ebd87f90797d9197ac7a4426957a30f2540be",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -3057,9 +3057,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795084569,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -3102,20 +3102,20 @@
       }
     },
     "render/quads_tick/1k/metal/wgpu": {
-      "wall_ns_median": 23214,
+      "wall_ns_median": 32457,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 506880,
-          "dealloc_bytes": 506880
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "117ebd87f90797d9197ac7a4426957a30f2540be",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -3127,9 +3127,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795084569,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -3172,20 +3172,20 @@
       }
     },
     "render/rrect_dense/metal/wgpu": {
-      "wall_ns_median": 34443,
+      "wall_ns_median": 271539,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 506880,
-          "dealloc_bytes": 506880
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "117ebd87f90797d9197ac7a4426957a30f2540be",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -3197,9 +3197,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795084569,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -3242,20 +3242,20 @@
       }
     },
     "render/rrect_dense_damaged/metal/wgpu": {
-      "wall_ns_median": 193436,
+      "wall_ns_median": 259532,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 2432,
-          "deallocs": 2432,
-          "alloc_bytes": 507648,
-          "dealloc_bytes": 507648
+          "allocs": 2304,
+          "deallocs": 2304,
+          "alloc_bytes": 404992,
+          "dealloc_bytes": 404992
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "7e0ea9740645d1b39b90cc1fe39453a2157b58e8",
+          "git_sha": "0ac88bb7c96d8845f6fedcddb3818394589c394d",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -3267,9 +3267,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-r3b5-agent-2026-11-22"
+            "measured": "lane-d-f698-2026-12-08"
           },
-          "captured_at_unix_s": 1795415371,
+          "captured_at_unix_s": 1796740519,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
