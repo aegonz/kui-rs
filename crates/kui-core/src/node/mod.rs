@@ -541,6 +541,11 @@ const MODAL_CLEAR_OWED: u8 = 1 << 1;
 const TEXT_FLAGS_CHANGED: u8 = 1 << 2;
 const INPUT_SYNC_PENDING: u8 = MODAL_CLEAR_OWED | TEXT_FLAGS_CHANGED;
 
+/// The flags a [`NodeFlags::HOTKEYS`] node never carries (debug
+/// assertions in [`NodeTable::mount`] and [`NodeTable::set_flags`]).
+const HOTKEYS_NEVER: NodeFlags =
+    NodeFlags::from_bits(NodeFlags::KEYS.bits() | NodeFlags::FOCUSABLE.bits());
+
 /// The node table: dense header columns by node index.
 pub struct NodeTable {
     ids: Ids<Node>,
@@ -739,6 +744,14 @@ impl NodeTable {
         };
         let mut register_hotkeys = false;
         if flags.contains(NodeFlags::HOTKEYS) {
+            // `H`'s shape (MT-D2 §3.1): a node below a root that neither
+            // takes keys on the route nor focus, so no key reaches it
+            // twice and Tab never stops on it.
+            debug_assert!(parent != NIL, "a NodeFlags::HOTKEYS node is never a root");
+            debug_assert!(
+                !flags.intersects(HOTKEYS_NEVER),
+                "a NodeFlags::HOTKEYS node never carries KEYS or FOCUSABLE"
+            );
             if self.hotkeys_slot == NIL {
                 register_hotkeys = true;
             } else {
@@ -993,6 +1006,10 @@ impl NodeTable {
         if old == flags {
             return Ok(old);
         }
+        debug_assert!(
+            !(flags.contains(NodeFlags::HOTKEYS) && flags.intersects(HOTKEYS_NEVER)),
+            "a NodeFlags::HOTKEYS node never carries KEYS or FOCUSABLE"
+        );
         if old.contains(NodeFlags::MODAL) && !flags.contains(NodeFlags::POINTER) {
             return Err(NodeError::ModalWithoutPointer);
         }

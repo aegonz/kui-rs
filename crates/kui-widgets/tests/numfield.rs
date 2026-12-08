@@ -2794,6 +2794,12 @@ struct PlainKeyHotkeys {
     fired: std::sync::Arc<std::sync::Mutex<Vec<char>>>,
 }
 
+/// A root that takes nothing, for the hotkey node to sit below: the node
+/// is a leaf, never a root (MT-D2 §3.1).
+struct BareRoot;
+
+impl Body for BareRoot {}
+
 impl Body for PlainKeyHotkeys {
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         let Event::Key {
@@ -2858,10 +2864,14 @@ fn a_letter_typed_into_a_focused_numfield_fires_no_plain_key_hotkey() {
     }));
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let fired = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bare = phases
+        .lease()
+        .mount(None, At::End, MountSpec::new(NodeKind::new(901)), BareRoot)
+        .unwrap();
     phases
         .lease()
         .mount(
-            None,
+            Some(bare),
             At::End,
             MountSpec {
                 flags: NodeFlags::HOTKEYS,

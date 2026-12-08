@@ -1384,6 +1384,65 @@ fn second_hotkeys_mount_panics_in_debug() {
     let _ = t.mount(Some(root), At::End, hspec);
 }
 
+/// `H`'s shape (MT-D2 §3.1): never a root.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a NodeFlags::HOTKEYS node is never a root")]
+fn a_hotkeys_root_panics_in_debug() {
+    let mut t = NodeTable::new();
+    let _ = t.mount(
+        None,
+        At::End,
+        MountSpec {
+            flags: NodeFlags::HOTKEYS,
+            ..spec()
+        },
+    );
+}
+
+/// `H`'s shape: never with `KEYS` or `FOCUSABLE`, at mount (each) or by a
+/// later `set_flags`; the plain `H` below a root mounts, and keeps its
+/// other flags free.
+#[cfg(debug_assertions)]
+#[test]
+fn a_hotkeys_node_never_takes_keys_or_focus_in_debug() {
+    for (with, mount) in [
+        (NodeFlags::KEYS, true),
+        (NodeFlags::FOCUSABLE, true),
+        (NodeFlags::KEYS, false),
+        (NodeFlags::FOCUSABLE, false),
+    ] {
+        let mut t = NodeTable::new();
+        let root = t.mount(None, At::End, spec()).unwrap();
+        let hspec = |flags| MountSpec {
+            flags: NodeFlags::HOTKEYS | flags,
+            ..spec()
+        };
+        let what = format!("{with:?} at {}", if mount { "mount" } else { "set_flags" });
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if mount {
+                let _ = t.mount(Some(root), At::End, hspec(with));
+            } else {
+                let h = t
+                    .mount(Some(root), At::End, hspec(NodeFlags::NONE))
+                    .unwrap();
+                t.set_flags(h, NodeFlags::POINTER).unwrap();
+                let _ = t.set_flags(h, with);
+            }
+        }));
+        let message = panicked.expect_err(&what);
+        let message = message
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| message.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
+        assert!(
+            message.contains("a NodeFlags::HOTKEYS node never carries KEYS or FOCUSABLE"),
+            "{what}: {message:?}"
+        );
+    }
+}
+
 #[cfg(not(debug_assertions))]
 #[test]
 fn second_hotkeys_mount_is_refused_and_counted_in_release() {
