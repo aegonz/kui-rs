@@ -32,30 +32,30 @@ static ALLOC: Counting = Counting::untagged();
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct QuoteRow {
-    bid: i64,
-    ask: i64,
-    last: i64,
+struct ProductRow {
+    low: i64,
+    high: i64,
+    mid: i64,
     change: i64,
-    vol: u64,
-    oi: u64,
+    units: u64,
+    on_hand: u64,
     iv: i64,
     delta: i64,
     word: u8,
     _pad: [u8; 63],
 }
 
-const _: () = assert!(size_of::<QuoteRow>() == 128);
+const _: () = assert!(size_of::<ProductRow>() == 128);
 
-impl QuoteRow {
+impl ProductRow {
     const fn new(seed: i64) -> Self {
         Self {
-            bid: 10_000 + seed * 5,
-            ask: 10_010 + seed * 5,
-            last: 10_005 + seed * 5,
+            low: 10_000 + seed * 5,
+            high: 10_010 + seed * 5,
+            mid: 10_005 + seed * 5,
             change: seed % 50,
-            vol: 500 + seed.unsigned_abs() * 3,
-            oi: 2_000 + seed.unsigned_abs() * 7,
+            units: 500 + seed.unsigned_abs() * 3,
+            on_hand: 2_000 + seed.unsigned_abs() * 7,
             iv: 2_200 + seed,
             delta: 4_500 - seed * 10,
             word: (seed.unsigned_abs() % 3) as u8,
@@ -65,32 +65,32 @@ impl QuoteRow {
 }
 
 kui_core::state! {
-    struct DeskState {
+    struct ShelfState {
         table: TableState,
-        rows: Box<[Local<QuoteRow>]>,
+        rows: Box<[Local<ProductRow>]>,
     }
 }
 
-static WORDS: [&str; 3] = ["LIVE", "WORK", "FILL"];
+static WORDS: [&str; 3] = ["LIVE", "WAIT", "DONE"];
 
 static COLS: [Col; 8] = [
     Col {
         id: 0,
-        title: "BID",
+        title: "LOW",
         chars: 8,
         align: Align::Max,
         priority: 0,
     },
     Col {
         id: 1,
-        title: "ASK",
+        title: "TOP",
         chars: 8,
         align: Align::Max,
         priority: 0,
     },
     Col {
         id: 2,
-        title: "LAST",
+        title: "MEAN",
         chars: 8,
         align: Align::Max,
         priority: 1,
@@ -104,21 +104,21 @@ static COLS: [Col; 8] = [
     },
     Col {
         id: 4,
-        title: "VOL",
+        title: "NUM",
         chars: 7,
         align: Align::Max,
         priority: 2,
     },
     Col {
         id: 5,
-        title: "OI",
+        title: "OH",
         chars: 7,
         align: Align::Max,
         priority: 2,
     },
     Col {
         id: 6,
-        title: "IV",
+        title: "RT",
         chars: 7,
         align: Align::Max,
         priority: 3,
@@ -133,23 +133,23 @@ static COLS: [Col; 8] = [
 ];
 
 #[inline(never)]
-fn row_at(state: &DeskState, key: RowKey) -> &Local<QuoteRow> {
+fn row_at(state: &ShelfState, key: RowKey) -> &Local<ProductRow> {
     let idx = (key as usize).min(state.rows.len() - 1);
     &state.rows[idx]
 }
 
 #[inline(never)]
-fn cell_fn(row: &QuoteRow, col: u8) -> Cell {
+fn cell_fn(row: &ProductRow, col: u8) -> Cell {
     match col {
-        0 => Cell::Num(Num::scaled(Fixed::new(row.bid, 2)), Tone::Plain),
-        1 => Cell::Num(Num::scaled(Fixed::new(row.ask, 2)), Tone::Plain),
-        2 => Cell::Num(Num::scaled(Fixed::new(row.last, 2)), Tone::Muted),
+        0 => Cell::Num(Num::scaled(Fixed::new(row.low, 2)), Tone::Plain),
+        1 => Cell::Num(Num::scaled(Fixed::new(row.high, 2)), Tone::Plain),
+        2 => Cell::Num(Num::scaled(Fixed::new(row.mid, 2)), Tone::Muted),
         3 => Cell::Num(
             Num::scaled(Fixed::new(row.change, 2)).with_sign(),
             Tone::Positive,
         ),
-        4 => Cell::Num(Num::uint(row.vol), Tone::Plain),
-        5 => Cell::Num(Num::uint(row.oi), Tone::Plain),
+        4 => Cell::Num(Num::uint(row.units), Tone::Plain),
+        5 => Cell::Num(Num::uint(row.on_hand), Tone::Plain),
         6 => Cell::Num(
             Num::scaled(Fixed::new(row.iv, 2)).with_percent(),
             Tone::Plain,
@@ -160,7 +160,7 @@ fn cell_fn(row: &QuoteRow, col: u8) -> Cell {
 }
 
 #[inline(never)]
-fn ink_fn(_rd: &Rd<'_, lane::Paint>, _state: &DeskState, _row: &QuoteRow) -> RowInk {
+fn ink_fn(_rd: &Rd<'_, lane::Paint>, _state: &ShelfState, _row: &ProductRow) -> RowInk {
     RowInk {
         level: Level::Live,
         alert_until: None,
@@ -169,7 +169,7 @@ fn ink_fn(_rd: &Rd<'_, lane::Paint>, _state: &DeskState, _row: &QuoteRow) -> Row
 
 #[derive(PartialEq)]
 struct Screen {
-    source: Source<DeskState, QuoteRow>,
+    source: Source<ShelfState, ProductRow>,
     figures: StyleId,
     text: StyleId,
 }
@@ -188,7 +188,7 @@ fn setup(
     total_keys: usize,
     slots: u16,
     initial: impl IntoIterator<Item = Slot>,
-) -> (Phases, StateId<DeskState>, FrameDelta) {
+) -> (Phases, StateId<ShelfState>, FrameDelta) {
     let fonts = Arc::new(kui_text::testing::plex_sans());
     let base = TextStyle::default().font_size(12.0).line_height(1.25);
     let mut declared = DeclaredStyles::new();
@@ -206,18 +206,18 @@ fn setup(
     let (themes, state) = {
         let mut lease = unrooted.lease();
         let themes = kui_widgets::probe::THEME.install(&mut lease);
-        let st = lease.insert_state(|cx| DeskState {
+        let st = lease.insert_state(|cx| ShelfState {
             table: TableState::new(cx, slots, 20.0),
             rows: (0..total_keys as i64)
-                .map(|i| cx.local(QuoteRow::new(i)))
+                .map(|i| cx.local(ProductRow::new(i)))
                 .collect(),
         });
-        lease.update(st, |s: &mut DeskState, marks: &mut Marks| {
+        lease.update(st, |s: &mut ShelfState, marks: &mut Marks| {
             s.table.set_rows(marks, initial, total_keys as u32);
         });
         (themes, st)
     };
-    let source = Source::new(DeskState::table(state), row_at);
+    let source = Source::new(ShelfState::table(state), row_at);
     let mut phases = unrooted.root(themes.root(Screen {
         source,
         figures,
@@ -261,7 +261,7 @@ fn tick_256x50_allocates_zero_with_positive_control() {
         lease.update(state, |s, marks| {
             for (k, cell) in s.rows.iter_mut().enumerate() {
                 cell.edit_if(marks, |r| {
-                    r.bid += 1 + (k as i64 & 1);
+                    r.low += 1 + (k as i64 & 1);
                     ((), true)
                 });
             }
@@ -278,11 +278,11 @@ fn tick_256x50_allocates_zero_with_positive_control() {
             lease.update(state, |s, marks| {
                 for (k, cell) in s.rows.iter_mut().enumerate() {
                     cell.edit_if(marks, |r| {
-                        r.bid = 10_000 + (k as i64) * 5 + tick;
-                        r.ask = r.bid + 10;
-                        r.last = r.bid + 5;
+                        r.low = 10_000 + (k as i64) * 5 + tick;
+                        r.high = r.low + 10;
+                        r.mid = r.low + 5;
                         r.change = (tick % 19) - 9;
-                        r.vol = r.vol.wrapping_add(1);
+                        r.units = r.units.wrapping_add(1);
                         r.word = ((tick as usize + k) % WORDS.len()) as u8;
                         ((), true)
                     });

@@ -32,21 +32,21 @@ use kui_widgets::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Quote {
-    bid: i64,
-    ask: i64,
-    last: i64,
+struct Product {
+    low: i64,
+    high: i64,
+    mid: i64,
     word: u8,
     text: InlineText<24>,
     level: Level,
 }
 
-impl Quote {
-    fn new(bid: i64, text: &str) -> Self {
+impl Product {
+    fn new(low: i64, text: &str) -> Self {
         Self {
-            bid,
-            ask: bid + 10,
-            last: bid + 5,
+            low,
+            high: low + 10,
+            mid: low + 5,
             word: 0,
             text: InlineText::from_str_truncating(text),
             level: Level::Live,
@@ -54,9 +54,9 @@ impl Quote {
     }
 }
 
-impl LabelValue for Quote {
+impl LabelValue for Product {
     fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> kui_core::phase::TextSize {
-        cx.numeric(Num::scaled(Fixed::new(self.bid, 2)), style)
+        cx.numeric(Num::scaled(Fixed::new(self.low, 2)), style)
     }
 
     fn paint_value(
@@ -69,7 +69,7 @@ impl LabelValue for Quote {
     ) {
         cx.numeric(
             at,
-            Num::scaled(Fixed::new(self.bid, 2)),
+            Num::scaled(Fixed::new(self.low, 2)),
             style,
             align,
             paint,
@@ -85,33 +85,33 @@ impl LabelValue for Quote {
         paint: Paint,
         slot: LabelSlot,
     ) {
-        let buf = Num::scaled(Fixed::new(self.bid, 2)).format();
+        let buf = Num::scaled(Fixed::new(self.low, 2)).format();
         slot.paint_text(cx, at, buf.as_str(), style, align, paint);
     }
 }
 
 kui_core::state! {
-    struct Desk {
+    struct Shelf {
         table: TableState,
-        rows: Box<[Local<Quote>]>,
+        rows: Box<[Local<Product>]>,
         link_live: Local<bool>,
         parent_bump: Local<u32>,
     }
 }
 
-static WORDS: [&str; 3] = ["LIVE", "WORK", "FILL"];
+static WORDS: [&str; 3] = ["LIVE", "WAIT", "DONE"];
 
 static COLS: [Col; 4] = [
     Col {
         id: 0,
-        title: "BID",
+        title: "LOW",
         chars: 6,
         align: Align::Max,
         priority: 0,
     },
     Col {
         id: 1,
-        title: "ASK",
+        title: "TOP",
         chars: 6,
         align: Align::Max,
         priority: 0,
@@ -133,16 +133,16 @@ static COLS: [Col; 4] = [
 ];
 
 #[inline(never)]
-fn desk_row(state: &Desk, key: RowKey) -> &Local<Quote> {
+fn shelf_row(state: &Shelf, key: RowKey) -> &Local<Product> {
     let idx = (key as usize).min(state.rows.len() - 1);
     &state.rows[idx]
 }
 
 #[inline(never)]
-fn desk_cell(row: &Quote, col: u8) -> Cell {
+fn shelf_cell(row: &Product, col: u8) -> Cell {
     match col {
-        0 => Cell::Num(Num::scaled(Fixed::new(row.bid, 2)), Tone::Plain),
-        1 => Cell::Num(Num::scaled(Fixed::new(row.ask, 2)), Tone::Positive),
+        0 => Cell::Num(Num::scaled(Fixed::new(row.low, 2)), Tone::Plain),
+        1 => Cell::Num(Num::scaled(Fixed::new(row.high, 2)), Tone::Positive),
         2 => Cell::Word(row.word, Tone::Warning),
         3 => Cell::Text(row.text, Tone::Muted),
         _ => Cell::Empty,
@@ -150,7 +150,7 @@ fn desk_cell(row: &Quote, col: u8) -> Cell {
 }
 
 #[inline(never)]
-fn desk_ink(rd: &Rd<'_, lane::Paint>, state: &Desk, row: &Quote) -> RowInk {
+fn shelf_ink(rd: &Rd<'_, lane::Paint>, state: &Shelf, row: &Product) -> RowInk {
     let live = *rd.local(&state.link_live);
     let level = if !live { Level::Stale } else { row.level };
     RowInk {
@@ -248,7 +248,7 @@ fn segment_glyphs(delta: &FrameDelta, node: NodeId) -> Vec<GlyphRec> {
 
 #[derive(PartialEq)]
 struct TableScreen {
-    source: Source<Desk, Quote>,
+    source: Source<Shelf, Product>,
     figures: StyleId,
     text: StyleId,
     cols: &'static [Col],
@@ -258,7 +258,7 @@ struct TableScreen {
 impl Component for TableScreen {
     fn view(&self, ui: &mut Ui<'_>) {
         ui.add(
-            Table::new(self.cols, self.source, desk_cell, desk_ink)
+            Table::new(self.cols, self.source, shelf_cell, shelf_ink)
                 .words(&WORDS)
                 .styles(self.figures, self.text)
                 .scrollbar(self.scrollbar),
@@ -266,14 +266,14 @@ impl Component for TableScreen {
     }
 }
 
-fn mount_desk(
+fn mount_shelf(
     total_keys: usize,
     slots: u16,
     row_h: f32,
     initial: impl IntoIterator<Item = Slot>,
     viewport: (u32, u32),
     theme: &Theme,
-) -> (Phases, StateId<Desk>, StyleId, StyleId, FrameDelta) {
+) -> (Phases, StateId<Shelf>, StyleId, StyleId, FrameDelta) {
     let styles = make_styles();
     let config = Config {
         nodes: 512,
@@ -286,20 +286,20 @@ fn mount_desk(
     let (themes, state) = {
         let mut lease = unrooted.lease();
         let themes = theme.install(&mut lease);
-        let st = lease.insert_state(|cx| Desk {
+        let st = lease.insert_state(|cx| Shelf {
             table: TableState::new(cx, slots, row_h),
             rows: (0..total_keys as i64)
-                .map(|i| cx.local(Quote::new(1000 + i * 5, "ORD")))
+                .map(|i| cx.local(Product::new(1000 + i * 5, "BOX")))
                 .collect(),
             link_live: cx.local(true),
             parent_bump: cx.local(0),
         });
-        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+        lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
             s.table.set_rows(marks, initial, total_keys as u32);
         });
         (themes, st)
     };
-    let source = Source::new(Desk::table(state), desk_row);
+    let source = Source::new(Shelf::table(state), shelf_row);
     let mut phases = unrooted.root(themes.root(TableScreen {
         source,
         figures: styles.figures,
@@ -319,7 +319,7 @@ fn mount_desk(
 /// B/M/P/Props and repaints strictly the shown slots whose row changed.
 #[test]
 fn tick_256_dirty_keys_repaints_only_shown_slots_with_zero_bmp() {
-    let (mut phases, state, _, _, mut delta) = mount_desk(
+    let (mut phases, state, _, _, mut delta) = mount_shelf(
         256,
         50,
         20.0,
@@ -328,15 +328,15 @@ fn tick_256_dirty_keys_repaints_only_shown_slots_with_zero_bmp() {
         &kui_widgets::probe::THEME,
     );
 
-    let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
-    let rows = nodes_of::<RowsBody<Desk, Quote>>(&phases)[0];
+    let head = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
+    let rows = nodes_of::<RowsBody<Shelf, Product>>(&phases)[0];
 
     // Full 256-key tick: 50 shown keys dirty, 206 unshown keys dirty.
     let before = phases.visits();
     phases.lease().update(state, |s, marks| {
         for (k, cell) in s.rows.iter_mut().enumerate() {
             cell.edit_if(marks, |r| {
-                r.bid += 1 + (k as i64 & 1);
+                r.low += 1 + (k as i64 & 1);
                 ((), true)
             });
         }
@@ -367,11 +367,11 @@ fn tick_256_dirty_keys_repaints_only_shown_slots_with_zero_bmp() {
     let before = phases.visits();
     phases.lease().update(state, |s, marks| {
         for i in 0..13_usize {
-            s.rows[i * 5].edit(marks, |r| r.ask += 1);
+            s.rows[i * 5].edit(marks, |r| r.high += 1);
         }
         for k in 100..200_usize {
             if k % 5 != 0 {
-                s.rows[k].edit(marks, |r| r.ask += 1);
+                s.rows[k].edit(marks, |r| r.high += 1);
             }
         }
     });
@@ -402,22 +402,22 @@ fn out_of_view_key_and_equal_write_visit_nothing_and_produce_zero_frames() {
         text: Some(TextConfig::new(styles.fonts, styles.declared)),
         ..Config::default()
     };
-    let mut st_holder: Option<StateId<Desk>> = None;
+    let mut st_holder: Option<StateId<Shelf>> = None;
     let mut harness = Harness::with_root(Env::PANEL, config, |cx| {
         let lease = cx.lease();
         let themes = kui_widgets::probe::THEME.install(lease);
-        let st = lease.insert_state(|cx| Desk {
+        let st = lease.insert_state(|cx| Shelf {
             table: TableState::new(cx, 16, 20.0),
             rows: (0..64_i64)
-                .map(|i| cx.local(Quote::new(1000 + i * 5, "SYM")))
+                .map(|i| cx.local(Product::new(1000 + i * 5, "TAG")))
                 .collect(),
             link_live: cx.local(true),
             parent_bump: cx.local(0),
         });
-        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+        lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
             s.table.set_rows(marks, (0..10_u32).map(Slot::row), 64);
         });
-        let source = Source::new(Desk::table(st), desk_row);
+        let source = Source::new(Shelf::table(st), shelf_row);
         st_holder = Some(st);
         themes.root(TableScreen {
             source,
@@ -427,7 +427,7 @@ fn out_of_view_key_and_equal_write_visit_nothing_and_produce_zero_frames() {
             scrollbar: true,
         })
     });
-    let st = st_holder.expect("desk state inserted");
+    let st = st_holder.expect("shelf state inserted");
     // Settle initial mount + NumericFace worker.
     let _ = harness.steps(8);
 
@@ -435,7 +435,7 @@ fn out_of_view_key_and_equal_write_visit_nothing_and_produce_zero_frames() {
     harness.edit(|lease| {
         lease.update(st, |s, marks| {
             for k in 10..64_usize {
-                s.rows[k].edit(marks, |r| r.bid += 25);
+                s.rows[k].edit(marks, |r| r.low += 25);
             }
         });
     });
@@ -465,7 +465,7 @@ fn out_of_view_key_and_equal_write_visit_nothing_and_produce_zero_frames() {
     harness.edit(|lease| {
         lease.update(st, |s, marks| {
             s.rows[3].edit_if(marks, |r| {
-                r.bid += 5;
+                r.low += 5;
                 ((), true)
             });
         });
@@ -498,7 +498,7 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
     #[derive(Clone, Copy, PartialEq)]
     struct ConstraintBox {
         constraints: Constraints,
-        source: Source<Desk, Quote>,
+        source: Source<Shelf, Product>,
         figures: StyleId,
         text: StyleId,
     }
@@ -510,7 +510,7 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
             let p = rd.widget::<ConstraintBox>();
             let mut ui = Ui::new(cx.kids(), rd, p.look);
             ui.add(
-                Table::new(&COLS, p.source, desk_cell, desk_ink)
+                Table::new(&COLS, p.source, shelf_cell, shelf_ink)
                     .words(&WORDS)
                     .styles(p.figures, p.text),
             );
@@ -586,20 +586,20 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
         let (themes, state) = {
             let mut lease = unrooted.lease();
             let themes = kui_widgets::probe::THEME.install(&mut lease);
-            let st = lease.insert_state(|cx| Desk {
+            let st = lease.insert_state(|cx| Shelf {
                 table: TableState::new(cx, 16, 20.0),
                 rows: (0..32_i64)
-                    .map(|i| cx.local(Quote::new(1000 + i * 5, "ROW")))
+                    .map(|i| cx.local(Product::new(1000 + i * 5, "ROW")))
                     .collect(),
                 link_live: cx.local(true),
                 parent_bump: cx.local(0),
             });
-            lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+            lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
                 s.table.set_rows(marks, (0..6_u32).map(Slot::row), 32);
             });
             (themes, st)
         };
-        let source = Source::new(Desk::table(state), desk_row);
+        let source = Source::new(Shelf::table(state), shelf_row);
         let mut phases = unrooted.root(themes.root(BoxScreen(ConstraintBox {
             constraints: c,
             source,
@@ -613,10 +613,10 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
         phases.frame(false, &mut delta);
 
         let wrapper = nodes_of::<ConstraintBoxBody>(&phases)[0];
-        let table_node = nodes_of::<TableBody<Desk, Quote>>(&phases)[0];
-        let head_node = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
-        let rows_node = nodes_of::<RowsBody<Desk, Quote>>(&phases)[0];
-        let slot_nodes = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
+        let table_node = nodes_of::<TableBody<Shelf, Product>>(&phases)[0];
+        let head_node = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
+        let rows_node = nodes_of::<RowsBody<Shelf, Product>>(&phases)[0];
+        let slot_nodes = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
         assert_eq!(slot_nodes.len(), 16);
 
         // Table size is constant (independent of count = 6).
@@ -731,7 +731,7 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
 /// MT-12 test 4: slots past `count` paint nothing and take no pointer hits.
 #[test]
 fn slots_past_count_paint_nothing_and_take_no_hits() {
-    let (mut phases, state, _, _, mut delta) = mount_desk(
+    let (mut phases, state, _, _, mut delta) = mount_shelf(
         32,
         12,
         20.0,
@@ -739,7 +739,7 @@ fn slots_past_count_paint_nothing_and_take_no_hits() {
         (500, 400),
         &kui_widgets::probe::THEME,
     );
-    let slots = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
     assert_eq!(slots.len(), 12);
 
     // Replay: only live slots 0..4 have painted segments; 4..12 have none.
@@ -803,7 +803,7 @@ fn figure_overflow_draws_mark_never_ellipsis_and_text_ellipsizes() {
     static NARROW_COLS: [Col; 2] = [
         Col {
             id: 0,
-            title: "PX",
+            title: "VA",
             chars: 4,
             align: Align::Max,
             priority: 0,
@@ -832,25 +832,25 @@ fn figure_overflow_draws_mark_never_ellipsis_and_text_ellipsizes() {
     let (themes, state) = {
         let mut lease = unrooted.lease();
         let themes = kui_widgets::probe::THEME.install(&mut lease);
-        let st = lease.insert_state(|cx| Desk {
+        let st = lease.insert_state(|cx| Shelf {
             table: TableState::new(cx, 2, 20.0),
             rows: Box::new([
                 // 123456.78 is 9 chars > 4 -> must draw "####" in Warning ink!
-                // Text "LONG_ORDER_DESCRIPTION" > 5 chars -> must ellipsize!
-                cx.local(Quote::new(12_345_678, "LONG_ORDER_DESCRIPTION")),
+                // Text "LONG_ITEMS_DESCRIPTION" > 5 chars -> must ellipsize!
+                cx.local(Product::new(12_345_678, "LONG_ITEMS_DESCRIPTION")),
                 // Control row: 1.23 fits 4 chars; short text "OK" does not ellipsize.
-                cx.local(Quote::new(123, "OK")),
+                cx.local(Product::new(123, "OK")),
             ]),
             link_live: cx.local(true),
             parent_bump: cx.local(0),
         });
-        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+        lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
             s.table.set_rows(marks, [Slot::row(0), Slot::row(1)], 2);
         });
         (themes, st)
     };
     let look = themes.look();
-    let source = Source::new(Desk::table(state), desk_row);
+    let source = Source::new(Shelf::table(state), shelf_row);
     let mut phases = unrooted.root(themes.root(TableScreen {
         source,
         figures: styles.figures,
@@ -866,7 +866,7 @@ fn figure_overflow_draws_mark_never_ellipsis_and_text_ellipsizes() {
     delta.reset();
     phases.replay(&mut delta);
 
-    let slots = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
     let overflow_glyphs = segment_glyphs(&delta, slots[0]);
     let fitting_glyphs = segment_glyphs(&delta, slots[1]);
 
@@ -906,7 +906,7 @@ fn figure_overflow_draws_mark_never_ellipsis_and_text_ellipsizes() {
         fn view(&self, ui: &mut Ui<'_>) {
             ui.column().show(|ui| {
                 ui.add(Label::text("####", self.0).ink(Token::Warning));
-                ui.add(Label::text("LONG_ORDER_DESCRIPTION", self.1).ink(Token::Muted));
+                ui.add(Label::text("LONG_ITEMS_DESCRIPTION", self.1).ink(Token::Muted));
             });
         }
     }
@@ -962,7 +962,7 @@ fn figure_overflow_draws_mark_never_ellipsis_and_text_ellipsizes() {
 /// shadow strictly once per crossing of scroll offset 0.
 #[test]
 fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
-    let (mut phases, state, _, _, mut delta) = mount_desk(
+    let (mut phases, state, _, _, mut delta) = mount_shelf(
         64,
         40,
         20.0,
@@ -970,7 +970,7 @@ fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
         (500, 200), // viewport 200: head 20 + scroll viewport 180 < content 800
         &kui_widgets::probe::THEME,
     );
-    let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
+    let head = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
 
     // At offset 0: Head draws only its flat HeadBg quad (1 quad, no TableHead shadow).
     delta.reset();
@@ -980,7 +980,7 @@ fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
     // Tick 10 rows: Head does not paint.
     phases.lease().update(state, |s, marks| {
         for i in 0..10_usize {
-            s.rows[i].edit(marks, |r| r.bid += 5);
+            s.rows[i].edit(marks, |r| r.low += 5);
         }
     });
     delta.reset();
@@ -1119,23 +1119,23 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
     static BLANK_CELL_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     #[inline(never)]
-    fn counting_cell(row: &Quote, col: u8) -> Cell {
+    fn counting_cell(row: &Product, col: u8) -> Cell {
         if row.level == Level::Blank {
             BLANK_CELL_CALLS.fetch_add(1, Ordering::Relaxed);
         }
-        desk_cell(row, col)
+        shelf_cell(row, col)
     }
 
     #[derive(PartialEq)]
     struct ProbeScreen {
-        source: Source<Desk, Quote>,
+        source: Source<Shelf, Product>,
         figures: StyleId,
         text: StyleId,
     }
     impl Component for ProbeScreen {
         fn view(&self, ui: &mut Ui<'_>) {
             ui.add(
-                Table::new(&COLS, self.source, counting_cell, desk_ink)
+                Table::new(&COLS, self.source, counting_cell, shelf_ink)
                     .words(&WORDS)
                     .styles(self.figures, self.text),
             );
@@ -1214,17 +1214,17 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
             let mut lease = unrooted.lease();
             let themes = theme.install(&mut lease);
             let st = lease.insert_state(|cx| {
-                let mut r0 = Quote::new(1000, "PLAIN");
+                let mut r0 = Product::new(1000, "PLAIN");
                 r0.level = Level::Live;
-                let mut r1 = Quote::new(1100, "ALT");
+                let mut r1 = Product::new(1100, "ALT");
                 r1.level = Level::Live;
-                let mut r2 = Quote::new(1200, "MUTED");
+                let mut r2 = Product::new(1200, "MUTED");
                 r2.level = Level::Muted;
-                let mut r3 = Quote::new(1300, "STALE");
+                let mut r3 = Product::new(1300, "STALE");
                 r3.level = Level::Stale;
-                let mut r4 = Quote::new(1400, "BLANK");
+                let mut r4 = Product::new(1400, "BLANK");
                 r4.level = Level::Blank;
-                Desk {
+                Shelf {
                     table: TableState::new(cx, 5, 20.0),
                     rows: Box::new([
                         cx.local(r0),
@@ -1237,7 +1237,7 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
                     parent_bump: cx.local(0),
                 }
             });
-            lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+            lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
                 s.table.set_rows(
                     marks,
                     [
@@ -1254,7 +1254,7 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
             (themes, st)
         };
         let look = themes.look();
-        let source = Source::new(Desk::table(state), desk_row);
+        let source = Source::new(Shelf::table(state), shelf_row);
         let mut phases = unrooted.root(themes.root(ProbeScreen {
             source,
             figures: styles.figures,
@@ -1275,9 +1275,9 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
 
         delta.reset();
         phases.replay(&mut delta);
-        let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
-        let rows = nodes_of::<RowsBody<Desk, Quote>>(&phases)[0];
-        let slots = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
+        let head = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
+        let rows = nodes_of::<RowsBody<Shelf, Product>>(&phases)[0];
+        let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
 
         // Plain/alt flat row fills from Rows.
         let rows_quads = segment_quads(&delta, rows);
@@ -1428,7 +1428,7 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
 /// 0 on Head, 0 on Rows, 0 on inactive slots).
 #[test]
 fn link_state_flip_repaints_each_live_slot_once() {
-    let (mut phases, state, _, _, mut delta) = mount_desk(
+    let (mut phases, state, _, _, mut delta) = mount_shelf(
         32,
         16,
         20.0,
@@ -1436,9 +1436,9 @@ fn link_state_flip_repaints_each_live_slot_once() {
         (500, 400),
         &kui_widgets::probe::THEME,
     );
-    let slots = nodes_of::<SlotRowBody<Desk, Quote>>(&phases);
-    let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
-    let rows = nodes_of::<RowsBody<Desk, Quote>>(&phases)[0];
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+    let head = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
+    let rows = nodes_of::<RowsBody<Shelf, Product>>(&phases)[0];
 
     let before = phases.visits();
     phases.lease().update(state, |s, marks| {
@@ -1466,7 +1466,7 @@ fn link_state_flip_repaints_each_live_slot_once() {
     );
     for (idx, &node) in slots.iter().enumerate() {
         let level = phases
-            .body::<SlotRowBody<Desk, Quote>>(node)
+            .body::<SlotRowBody<Shelf, Product>>(node)
             .expect("slot body")
             .last_level();
         if idx < 10 {
@@ -1482,7 +1482,7 @@ fn link_state_flip_repaints_each_live_slot_once() {
 /// to the key's new slot.
 #[test]
 fn selection_survives_row_write_and_reorder() {
-    let (mut phases, state, _, _, mut delta) = mount_desk(
+    let (mut phases, state, _, _, mut delta) = mount_shelf(
         16,
         8,
         20.0,
@@ -1490,7 +1490,7 @@ fn selection_survives_row_write_and_reorder() {
         (500, 300),
         &kui_widgets::probe::THEME,
     );
-    let source = Source::new(Desk::table(state), desk_row);
+    let source = Source::new(Shelf::table(state), shelf_row);
 
     // Select key 5 (currently at slot 5).
     assert_eq!(
@@ -1502,14 +1502,14 @@ fn selection_survives_row_write_and_reorder() {
 
     // Overwrite key 5's row completely.
     phases.lease().update(state, |s, marks| {
-        s.rows[5].set(marks, Quote::new(9_999, "UPDATED"));
+        s.rows[5].set(marks, Product::new(9_999, "UPDATED"));
     });
     delta.reset();
     phases.frame(false, &mut delta);
 
     {
         let lease = phases.lease();
-        let st = &lease.state(state).expect("desk").table;
+        let st = &lease.state(state).expect("shelf").table;
         assert_eq!(
             st.cursor(&lease),
             Cursor {
@@ -1536,7 +1536,7 @@ fn selection_survives_row_write_and_reorder() {
     phases.frame(false, &mut delta);
     {
         let lease = phases.lease();
-        let st = &lease.state(state).expect("desk").table;
+        let st = &lease.state(state).expect("shelf").table;
         assert_eq!(
             st.cursor(&lease),
             Cursor {
@@ -1567,37 +1567,37 @@ fn source_at_equality_and_fixed_chars_label_repaints_only_on_own_key() {
     let (themes, state) = {
         let mut lease = unrooted.lease();
         let themes = kui_widgets::probe::THEME.install(&mut lease);
-        let st = lease.insert_state(|cx| Desk {
+        let st = lease.insert_state(|cx| Shelf {
             table: TableState::new(cx, 6, 20.0),
             rows: (0..10_i64)
-                .map(|i| cx.local(Quote::new(1000 + i * 5, "SYM")))
+                .map(|i| cx.local(Product::new(1000 + i * 5, "TAG")))
                 .collect(),
             link_live: cx.local(true),
             parent_bump: cx.local(0),
         });
-        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+        lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
             s.table.set_rows(marks, (0..6_u32).map(Slot::row), 10);
         });
         (themes, st)
     };
-    let source = Source::new(Desk::table(state), desk_row);
+    let source = Source::new(Shelf::table(state), shelf_row);
     assert_eq!(source.at(3), source.at(3));
     assert_ne!(source.at(3), source.at(4));
 
     #[derive(PartialEq)]
-    struct TicketBesideTable {
-        source: Source<Desk, Quote>,
+    struct FormBesideTable {
+        source: Source<Shelf, Product>,
         figures: StyleId,
         text: StyleId,
     }
-    impl Component for TicketBesideTable {
+    impl Component for FormBesideTable {
         fn view(&self, ui: &mut Ui<'_>) {
             ui.column().show(|ui| {
                 ui.add(Label::of(self.source.at(3), self.figures).fixed_chars(8));
                 ui.sized(SizedBox::fixed(Size::new(500.0, 200.0)))
                     .show(|ui| {
                         ui.add(
-                            Table::new(&COLS, self.source, desk_cell, desk_ink)
+                            Table::new(&COLS, self.source, shelf_cell, shelf_ink)
                                 .words(&WORDS)
                                 .styles(self.figures, self.text),
                         );
@@ -1606,7 +1606,7 @@ fn source_at_equality_and_fixed_chars_label_repaints_only_on_own_key() {
         }
     }
 
-    let mut phases = unrooted.root(themes.root(TicketBesideTable {
+    let mut phases = unrooted.root(themes.root(FormBesideTable {
         source,
         figures: styles.figures,
         text: styles.text,
@@ -1617,12 +1617,12 @@ fn source_at_equality_and_fixed_chars_label_repaints_only_on_own_key() {
     delta.reset();
     phases.frame(false, &mut delta);
 
-    let label = nodes_of::<LabelBody<kui_core::phase::LensAt<Desk, Local<Quote>>>>(&phases)[0];
+    let label = nodes_of::<LabelBody<kui_core::phase::LensAt<Shelf, Local<Product>>>>(&phases)[0];
 
-    // Tick key 4 (not key 3): table slot 4 paints, ticket label does NOT paint.
+    // Tick key 4 (not key 3): table slot 4 paints, form label does NOT paint.
     let before = phases.visits();
     phases.lease().update(state, |s, marks| {
-        s.rows[4].edit(marks, |r| r.bid += 5);
+        s.rows[4].edit(marks, |r| r.low += 5);
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -1642,7 +1642,7 @@ fn source_at_equality_and_fixed_chars_label_repaints_only_on_own_key() {
     // Tick key 3: both table slot 3 and fixed_chars label paint with 0 B/M/P!
     let before = phases.visits();
     phases.lease().update(state, |s, marks| {
-        s.rows[3].edit(marks, |r| r.bid += 5);
+        s.rows[3].edit(marks, |r| r.low += 5);
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -1666,16 +1666,16 @@ fn source_at_equality_and_fixed_chars_label_repaints_only_on_own_key() {
 fn rebuilding_parent_with_equal_source_rebinds_nothing() {
     #[derive(PartialEq)]
     struct ParentWithTable {
-        state: StateId<Desk>,
+        state: StateId<Shelf>,
         figures: StyleId,
         text: StyleId,
     }
     impl Component for ParentWithTable {
         fn view(&self, ui: &mut Ui<'_>) {
             let _bump = *ui.read(&ui.state(self.state).parent_bump);
-            let source = Source::new(Desk::table(self.state), desk_row);
+            let source = Source::new(Shelf::table(self.state), shelf_row);
             ui.add(
-                Table::new(&COLS, source, desk_cell, desk_ink)
+                Table::new(&COLS, source, shelf_cell, shelf_ink)
                     .words(&WORDS)
                     .styles(self.figures, self.text),
             );
@@ -1694,15 +1694,15 @@ fn rebuilding_parent_with_equal_source_rebinds_nothing() {
     let (themes, state) = {
         let mut lease = unrooted.lease();
         let themes = kui_widgets::probe::THEME.install(&mut lease);
-        let st = lease.insert_state(|cx| Desk {
+        let st = lease.insert_state(|cx| Shelf {
             table: TableState::new(cx, 6, 20.0),
             rows: (0..8_i64)
-                .map(|i| cx.local(Quote::new(1000 + i * 5, "SYM")))
+                .map(|i| cx.local(Product::new(1000 + i * 5, "TAG")))
                 .collect(),
             link_live: cx.local(true),
             parent_bump: cx.local(0),
         });
-        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+        lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
             s.table.set_rows(marks, (0..6_u32).map(Slot::row), 8);
         });
         (themes, st)
@@ -1945,7 +1945,7 @@ fn slot_of_ignores_no_key_and_tracks_live_slots() {
 
 #[derive(PartialEq)]
 struct HeadScreen {
-    source: Source<Desk, Quote>,
+    source: Source<Shelf, Product>,
     figures: StyleId,
     text: StyleId,
     head_h: f32,
@@ -1954,7 +1954,7 @@ struct HeadScreen {
 impl Component for HeadScreen {
     fn view(&self, ui: &mut Ui<'_>) {
         ui.add(
-            Table::new(&COLS, self.source, desk_cell, desk_ink)
+            Table::new(&COLS, self.source, shelf_cell, shelf_ink)
                 .words(&WORDS)
                 .styles(self.figures, self.text)
                 .head_height(self.head_h),
@@ -1977,20 +1977,20 @@ fn mount_head(head_h: f32) -> (Phases, [f32; 4]) {
     let (themes, state) = {
         let mut lease = unrooted.lease();
         let themes = kui_widgets::probe::THEME.install(&mut lease);
-        let st = lease.insert_state(|cx| Desk {
+        let st = lease.insert_state(|cx| Shelf {
             table: TableState::new(cx, 8, 20.0),
             rows: (0..8_i64)
-                .map(|i| cx.local(Quote::new(1000 + i * 5, "ORD")))
+                .map(|i| cx.local(Product::new(1000 + i * 5, "BOX")))
                 .collect(),
             link_live: cx.local(true),
             parent_bump: cx.local(0),
         });
-        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+        lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
             s.table.set_rows(marks, (0..8_u32).map(Slot::row), 8);
         });
         (themes, st)
     };
-    let source = Source::new(Desk::table(state), desk_row);
+    let source = Source::new(Shelf::table(state), shelf_row);
     let mut phases = unrooted.root(themes.root(HeadScreen {
         source,
         figures: styles.figures,
@@ -1999,7 +1999,7 @@ fn mount_head(head_h: f32) -> (Phases, [f32; 4]) {
     }));
     let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     phases.frame(true, &mut delta);
-    let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
+    let head = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
     let rect = phases.rect(head).expect("header rect");
     (phases, rect)
 }
