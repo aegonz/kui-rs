@@ -2312,13 +2312,7 @@ impl Phases {
             queue: Queue::with_capacity(crate::paint::props_asks(config.nodes)),
             marks: Marks::with_bar(config.menu_bar),
             levels: vec![Log::new()],
-            // Painting moves, like the walk they start, are bounded by the
-            // nodes: reserved, so the first frames that move them do not
-            // grow it.
-            layout: Layout {
-                paint_moved: Vec::with_capacity(config.nodes),
-                ..Layout::new()
-            },
+            layout: Layout::new(config.nodes),
             prev: Vec::new(),
             gone: Vec::new(),
             walk: Vec::with_capacity(config.nodes),

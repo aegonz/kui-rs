@@ -11,8 +11,9 @@
 //! build time and by a move's shift. A parent drops its index below [`HitIndex::below`] children,
 //! so a parent at the edge does not build one every frame. The index costs
 //! 40 bytes a leaf of its capacity (the next power of two), so 40 to 80 a
-//! child, and once any index exists the node column costs about 20 bytes
-//! a node of the window: about 7 MB at 100k children. A dropped index
+//! child, plus 16 a leaf of its capacity in upkeep's refit list (two refits
+//! of 8 bytes), and once any index exists the node column costs about 20
+//! bytes a node of the window: about 9 MB at 100k children. A dropped index
 //! keeps its buffers on a free list for the next parent that indexes, so
 //! a window holds its largest indexes' memory for its life.
 //!
@@ -64,8 +65,12 @@
 //!
 //! **Cost.** Nothing here allocates once each index and list has held as
 //! many entries as it holds now. The exceptions are a new index and one
-//! that outgrows its capacity. Free placement out of sibling order costs
-//! O(s) at its level, and is still exact.
+//! that outgrows its capacity. The refit list is reserved by the upkeep
+//! that builds an index, for two refits a leaf of every index's capacity,
+//! so the first upkeep that refits them all (in an app, the hover re-test
+//! after a window's first resize) does not grow it, and an append that
+//! fits its index grows nothing (F-742). Free placement out of sibling
+//! order costs O(s) at its level, and is still exact.
 
 use super::Phases;
 use super::dispatch::inside;
@@ -287,13 +292,20 @@ pub(crate) struct Hits {
     config: HitIndex,
     indexes: Vec<Index>,
     free: Vec<u32>,
-    /// Indexes in use.
-    live: usize,
+    /// Indexes in use. (`u32`, as `capacity`: the two fit where one
+    /// `usize` did, so `Hits` keeps its size.)
+    live: u32,
+    /// The leaves' capacity of the indexes in use: what `refitted` has
+    /// room for, twice over (F-742).
+    capacity: u32,
     /// By node slot.
     slots: Vec<Slot>,
     /// Parents restructured since the last upkeep.
     queue: Vec<NodeId>,
-    /// This upkeep's refitted leaves.
+    /// This upkeep's refitted leaves: at most two a leaf (a leaf moved
+    /// and resized), and reserved for two a leaf of every index's
+    /// capacity when an upkeep builds one, so the first upkeep that refits
+    /// them all does not grow it (F-742).
     refitted: Vec<(u32, u32)>,
     /// The frame the last upkeep kept.
     kept: u32,
@@ -312,6 +324,7 @@ impl Hits {
             indexes: Vec::new(),
             free: Vec::new(),
             live: 0,
+            capacity: 0,
             slots: Vec::new(),
             queue: Vec::new(),
             refitted: Vec::new(),
@@ -695,6 +708,10 @@ impl Hits {
         }
         queue.clear();
         self.queue = queue;
+        // Room for every leaf of every index's capacity to refit twice: a
+        // no-op unless this upkeep built or regrew an index, which
+        // allocates anyway.
+        self.refitted.reserve(2 * self.capacity as usize);
     }
 
     /// `parent`, with `count` children: build, rebuild, extend or drop its
@@ -730,12 +747,19 @@ impl Hits {
 
     /// Index `own`'s leaves from its parent's children, in order.
     fn build(&mut self, own: u32, table: &NodeTable, rects: &[[f32; 4]], visits: &mut Visits) {
-        let Self { indexes, slots, .. } = self;
+        let Self {
+            indexes,
+            slots,
+            capacity,
+            ..
+        } = self;
         let index = &mut indexes[own as usize];
         let children = table
             .children(index.parent)
             .expect("a queued parent is mounted");
-        index.cap = children.len().next_power_of_two().max(2);
+        let cap = children.len().next_power_of_two().max(2);
+        *capacity = *capacity - index.cap as u32 + cap as u32;
+        index.cap = cap;
         index.ids.clear();
         index.shifted = 0;
         index.ids.reserve(index.cap);
@@ -809,6 +833,9 @@ impl Hits {
     fn drop_index(&mut self, parent: NodeId, own: u32) {
         self.slot_mut(parent).own = NONE;
         let index = &mut self.indexes[own as usize];
+        // A free index counts no capacity until its next build sets it.
+        self.capacity -= index.cap as u32;
+        index.cap = 0;
         index.ids.clear();
         index.state = State::Stale;
         self.free.push(own);
@@ -874,13 +901,20 @@ impl Phases {
 
     /// The parents with a hit index now.
     pub const fn hit_indexes(&self) -> usize {
-        self.tree.hits.live
+        self.tree.hits.live as usize
     }
 
     /// The indexes made so far, live or on the free list.
     #[cfg(test)]
     pub(super) const fn hit_index_slots(&self) -> usize {
         self.tree.hits.indexes.len()
+    }
+
+    /// The refit list's length and capacity (F-742's growth test).
+    #[cfg(test)]
+    pub(super) const fn refit_room(&self) -> (usize, usize) {
+        let refitted = &self.tree.hits.refitted;
+        (refitted.len(), refitted.capacity())
     }
 
     /// Plant `mutant` on the hit indexes (the oracle's and the floors'

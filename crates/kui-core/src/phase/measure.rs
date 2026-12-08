@@ -573,8 +573,9 @@ pub(crate) struct Layout {
     /// under new ones, and nodes whose Measure asked for their Build
     /// ([`MeasureCx::request_build`], once a round, its answer in
     /// [`Built::ask`]): the next round's Builds (F-132), but for the refused
-    /// asks, whose Measures run next frame. It grows on a frame's first
-    /// requests and keeps its capacity.
+    /// asks, whose Measures run next frame. Reserved with the window
+    /// ([`deferred`], F-742); a frame with more grows it until they fit,
+    /// and it keeps that room.
     pub(crate) requests: Vec<NodeId>,
     /// The frame's layout round, from 1 (F-132).
     pub(crate) round: u8,
@@ -610,8 +611,49 @@ pub(crate) struct Layout {
     pub(crate) mutant: Option<LayoutMutant>,
 }
 
+/// The most deferred read lists ([`Layout::commits`]) and Build requests
+/// ([`Layout::requests`]) a window reserves room for, whatever its node
+/// count. A resize fills the touched, resized and moved lists, but only a
+/// frame whose runs change many nodes' reads, or rebuild many nodes that
+/// read their constraints (a tier crossing), fills these, and a first
+/// layout, whose every reading node defers its first list (a frame that
+/// mounts, which allocates anyway). At the cap the deferred lists take
+/// 20 KiB (a [`Deferred`] is 20 bytes, 24 in a debug build, whose ids
+/// carry a tag) and the requests 8 KiB (12 KiB debug). A frame that lists
+/// more grows them until they fit, and they keep that room.
+const DEFERRED: usize = 1_024;
+
+/// The reads a deferred list's tail is reserved for: [`Layout::tails`]
+/// holds each list's reads back to back, so the node count does not bound
+/// it. At the cap that is 4,096 reads, 16 KiB.
+const DEFERRED_READS: usize = 4;
+
+/// The deferred lists and Build requests a window of `nodes` nodes
+/// reserves room for: one a node, up to [`DEFERRED`].
+pub(crate) fn deferred(nodes: usize) -> usize {
+    nodes.min(DEFERRED)
+}
+
+// The sizes the room's docs give: an id is 8 bytes, 12 in a debug build.
+const _: () = {
+    let id = if cfg!(debug_assertions) { 12 } else { 8 };
+    assert!(size_of::<Touched>() == id + 16);
+    assert!(size_of::<Deferred>() == id + 12);
+};
+
 impl Layout {
-    pub(crate) fn new() -> Self {
+    /// A window's layout state, its frame lists reserved for `nodes`
+    /// nodes, so a window whose first layouts were small does not grow
+    /// them on its first big resize or crossing (F-742). The touched,
+    /// resized and moved lists (and the moves Paint walks) hold each node
+    /// at most once a frame, so they get room for the window's declared
+    /// nodes (`Config::nodes`, room, not a limit), as the walk does: 48
+    /// bytes a node (a [`Touched`] is 24, each id 8; 64 in a debug build),
+    /// 192 KiB at `Config::default`'s 4,096 nodes. The deferred read lists
+    /// and their tails, and the Build requests, get [`deferred`]'s room.
+    /// Nothing is written until a frame lists it.
+    pub(crate) fn new(nodes: usize) -> Self {
+        let deferred = deferred(nodes);
         Self {
             root: Constraints::tight(Size::ZERO),
             scale: 1.0,
@@ -620,15 +662,15 @@ impl Layout {
             rescaled: false,
             run: 0,
             frame: 0,
-            touched: Vec::new(),
-            resized: Vec::new(),
+            touched: Vec::with_capacity(nodes),
+            resized: Vec::with_capacity(nodes),
             hides: false,
             shows: false,
-            moved: Vec::new(),
-            paint_moved: Vec::new(),
-            commits: Vec::new(),
-            tails: Vec::new(),
-            requests: Vec::new(),
+            moved: Vec::with_capacity(nodes),
+            paint_moved: Vec::with_capacity(nodes),
+            commits: Vec::with_capacity(deferred),
+            tails: Vec::with_capacity(deferred * DEFERRED_READS),
+            requests: Vec::with_capacity(deferred),
             round: 1,
             asked: 0,
             stale_sizes: false,
@@ -1324,6 +1366,158 @@ fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {
             }
             nest.rects[i][2] = 0.0;
             nest.rects[i][3] = 0.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod growth_tests {
+    //! The frame lists' room (F-742).
+
+    use std::time::Instant;
+
+    use kui_records::FrameDelta;
+
+    use crate::cells::Local;
+    use crate::layout::{Flex, Size};
+    use crate::node::{MountSpec, NodeKind, SegmentSpec};
+    use crate::phase::{Body, BuildCx, Config, MeasureCx, PaintCx, Phases, Rd, StateId, lane};
+    use crate::slots::At;
+
+    crate::state! {
+        /// What a [`Tile`]'s Measure reads.
+        struct Cells {
+            reads: [Local<u32>; 4],
+        }
+    }
+
+    /// A column's tile: as wide as the column and taller when narrow. Its
+    /// Build reads its constraints, so each resize requests it; its
+    /// Measure reads four cells, in the other order when narrow, so a
+    /// crossing defers its list with four reads; and its Paint asks for
+    /// its Props.
+    struct Tile(StateId<Cells>);
+
+    impl Body for Tile {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let _ = cx.constraints();
+        }
+
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let c = cx.constraints();
+            let reads = &rd.state(self.0).reads;
+            let wide = c.max.width >= 700.0;
+            let mut extra = 0;
+            for k in 0..4 {
+                let cell = &reads[if wide { k } else { 3 - k }];
+                extra = *rd.local(cell);
+            }
+            c.constrain(Size::new(c.max.width, 4.0 + extra as f32))
+        }
+
+        fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            cx.request_props();
+        }
+    }
+
+    /// The length and capacity of each list kui-core reserves for a
+    /// frame's growth (F-519's and F-742's), after a frame and its re-test.
+    fn lists(phases: &Phases) -> [(usize, usize); 9] {
+        let layout = &phases.layout;
+        let asks = &phases.tree.paint.scratch.props_asks;
+        [
+            (layout.touched.len(), layout.touched.capacity()),
+            (layout.resized.len(), layout.resized.capacity()),
+            (layout.moved.len(), layout.moved.capacity()),
+            (layout.paint_moved.len(), layout.paint_moved.capacity()),
+            (layout.commits.len(), layout.commits.capacity()),
+            (layout.tails.len(), layout.tails.capacity()),
+            (layout.requests.len(), layout.requests.capacity()),
+            phases.refit_room(),
+            (asks.len(), asks.capacity()),
+        ]
+    }
+
+    /// A window reserves its frame lists with it, and a window whose 64
+    /// tiles came one a frame, so no list held them all before, keeps each
+    /// list's capacity through its first resize and crossing and rounds
+    /// after, and each list's length the same every round: no list grows a
+    /// little every frame in room reserved ahead, which a warm round's
+    /// allocation count could not see. No pointer is in the window. Such a
+    /// window still grows two other things on its first resize and
+    /// crossing, outside these lists: the lanes' work lists, which keep
+    /// F-185's rule, and the edge arena, sized by reads, when a crossing
+    /// adds reads the window never had (a follow-up item).
+    #[test]
+    fn the_frame_lists_are_reserved_and_hold_steady() {
+        let config = Config {
+            nodes: 256,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, Flex::column());
+        let reserved = lists(&phases);
+        for (list, (_, capacity)) in reserved.iter().enumerate().take(7) {
+            let room = if list == 5 { 4 * 256 } else { 256 };
+            assert!(*capacity >= room, "list {list}: {capacity}");
+        }
+        phases.set_viewport(800, 600, 1.0);
+        let now = Instant::now();
+        let cells = phases.lease().insert_state(|cx| Cells {
+            reads: [cx.local(2), cx.local(0), cx.local(0), cx.local(0)],
+        });
+        let spec = MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        });
+        let mut delta = FrameDelta::new();
+        for _ in 0..64 {
+            {
+                let mut lease = phases.lease();
+                let root = lease.root();
+                lease
+                    .mount(Some(root), At::End, spec, Tile(cells))
+                    .expect("a tile");
+            }
+            phases.frame(false, &mut delta);
+            delta.reset();
+            phases.rehover(now);
+        }
+        assert_eq!(phases.hit_indexes(), 1, "the column indexes its tiles");
+        let grown = lists(&phases);
+        let rounds: Vec<Vec<_>> = (0..4)
+            .map(|_| {
+                [820, 600, 800]
+                    .into_iter()
+                    .map(|width| {
+                        phases.set_viewport(width, 600, 1.0);
+                        phases.frame(false, &mut delta);
+                        delta.reset();
+                        phases.rehover(now);
+                        lists(&phases)
+                    })
+                    .collect()
+            })
+            .collect();
+        for (round, steps) in rounds.iter().enumerate() {
+            for (step, lists) in steps.iter().enumerate() {
+                for (list, (&(len, capacity), &(_, held))) in lists.iter().zip(&grown).enumerate() {
+                    assert_eq!(capacity, held, "round {round}, step {step}, list {list}");
+                    assert!(len <= capacity);
+                }
+            }
+            assert_eq!(steps, &rounds[0], "round {round}'s lengths");
+        }
+        // The first resize listed every tile.
+        assert_eq!(rounds[0][0][0].0, 65, "touched: the tiles and the column");
+        // The adds' re-test reserved the refit list: two a leaf.
+        assert!(grown[7].1 >= 128, "refits: {:?}", grown[7]);
+        for (list, (&(_, capacity), &(_, held))) in reserved.iter().zip(&grown).enumerate() {
+            if list != 7 {
+                assert_eq!(
+                    capacity, held,
+                    "list {list}: the adds grew no reserved list"
+                );
+            }
         }
     }
 }

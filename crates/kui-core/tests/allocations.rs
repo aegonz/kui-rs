@@ -8,11 +8,13 @@
 //! sees it counted, so a zero is a reading, not a counter that never moves.
 //! The mount churn floor has its own control, a body whose box allocates.
 
+use std::time::Instant;
+
 use kui_core::ab::{
     BoxedLoad, CellStore, CellStoreEqual, LayoutLoad, LayoutStep, PaintKind, PaintLoad,
     PaintWakeKind, PaintWakeLoad,
 };
-use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
+use kui_core::cells::{Changes, Latest, Local, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Never, Tail, TryPushError};
 use kui_core::latest_map::LatestMap;
 use kui_core::layout::{
@@ -21,11 +23,12 @@ use kui_core::layout::{
 };
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, Phases, Rd, TextConfig, lane,
+    BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, PROPS, PaintCx, Phases, Rd, StateId,
+    TextConfig, lane,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_records::FrameDelta;
+use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, StyleId, TextStyle};
 
 #[global_allocator]
@@ -958,6 +961,136 @@ fn self_align_css_stretch_and_padding_relayout_allocate_nothing() {
         }
     });
     assert_eq!(measured, 0);
+}
+
+kui_core::state! {
+    /// What a [`Tile`]'s Measure reads.
+    struct TileCells {
+        wide: Local<u32>,
+        narrow: Local<u32>,
+    }
+}
+
+/// A column's tile: as wide as the column and taller when narrow. Its
+/// Measure reads both cells, its tier's first, so a crossing changes each
+/// tile's read list (its run defers it to the end of the outermost run)
+/// but not what the window depends on. Its Paint asks for its Props when
+/// its size changed since its last Paint, as a band anchored to its size
+/// would: its first Props runs with its mount.
+struct Tile {
+    cells: StateId<TileCells>,
+    painted: Option<Size>,
+}
+
+impl Body for Tile {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        let cells = rd.state(self.cells);
+        let (tier, other) = if c.max.width >= 700.0 {
+            (&cells.wide, &cells.narrow)
+        } else {
+            (&cells.narrow, &cells.wide)
+        };
+        let extra = *rd.local(tier);
+        let _ = rd.local(other);
+        c.constrain(Size::new(c.max.width, 4.0 + extra as f32))
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let size = cx.size();
+        if self.painted.is_some_and(|painted| painted != size) {
+            cx.request_props();
+        }
+        self.painted = Some(size);
+    }
+}
+
+/// The first resize of a column of 64 painting tiles, and the first
+/// crossing of their tier, allocate nothing, counted as kui-app runs a
+/// frame: the frame, then the hover re-test after its present, with
+/// kui-app's delta (F-742). On the resize every tile's Paint asks for its
+/// Props for the first time (F-519's room in the painter and the phase
+/// queue), and the re-test refits the column's hit index, built by the
+/// adds' re-test (`Hits::refitted`); the crossing's re-test refits the
+/// tiles' moves too. Warm rounds then read the same. No pointer is in the
+/// window, so the re-test runs no hit test.
+#[test]
+fn the_first_resize_and_crossing_of_64_painting_tiles_allocate_nothing() {
+    let config = Config::default();
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 64 << 10,
+        segments: config.nodes,
+        runs: 2 * config.nodes,
+        edits: config.nodes + config.rows,
+        ids: config.nodes + config.rows,
+    });
+    let mut phases = Phases::new(config, || {}, Flex::column());
+    phases.set_viewport(800, 600, 1.0);
+    let now = Instant::now();
+    let cells = phases.lease().insert_state(|cx| TileCells {
+        wide: cx.local(0),
+        narrow: cx.local(2),
+    });
+    let spec = MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+        overlay: false,
+        root: true,
+    });
+    {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        for _ in 0..64 {
+            lease
+                .mount(
+                    Some(root),
+                    At::End,
+                    spec,
+                    Tile {
+                        cells,
+                        painted: None,
+                    },
+                )
+                .expect("a tile");
+        }
+    }
+    phases.frame(false, &mut delta);
+    delta.reset();
+    phases.rehover(now);
+    assert_eq!(phases.hit_indexes(), 1, "the column indexes its tiles");
+    let mut resize = |width: u32, what: &str| {
+        phases.set_viewport(width, 600, 1.0);
+        let before = phases.visits();
+        let frame = allocations(|| {
+            phases.frame(false, &mut delta);
+        });
+        delta.reset();
+        let visits = phases.visits().since(before);
+        let rehover = allocations(|| phases.rehover(now));
+        assert!(
+            visits.lane(PROPS) >= 64,
+            "{what}: every tile's Props ran: {visits:?}"
+        );
+        (frame, rehover)
+    };
+    assert_eq!(resize(820, "the first resize"), (0, 0), "the first resize");
+    assert_eq!(
+        resize(600, "the first crossing"),
+        (0, 0),
+        "the first crossing"
+    );
+    assert_eq!(
+        resize(800, "the crossing back"),
+        (0, 0),
+        "the crossing back"
+    );
+    for round in 0..3 {
+        for (width, what) in [
+            (820, "a resize"),
+            (600, "a crossing"),
+            (800, "a crossing back"),
+        ] {
+            assert_eq!(resize(width, what), (0, 0), "warm round {round}: {what}");
+        }
+    }
 }
 
 /// `core/layout_resize_100k` (100,002 nodes, 4.8 MB `Entry` column) allocates
