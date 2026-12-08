@@ -2343,12 +2343,17 @@ mod tests {
                         );
                         cases += 1;
                     }
+                    let kept = RunFootprint {
+                        bounds: run.bounds,
+                        pad: run.pad,
+                        flags: run.flags,
+                    };
+                    assert_eq!(
+                        RunFootprint::of(window).map(RunFootprint::bits),
+                        Some(kept.bits()),
+                        "{window:?}: the run push finished has the footprint of its records"
+                    );
                     if let Some(planted) = RunFootprint::of(&window[1..]) {
-                        let kept = RunFootprint {
-                            bounds: run.bounds,
-                            pad: run.pad,
-                            flags: run.flags,
-                        };
                         planted_apart += usize::from(planted.bits() != kept.bits());
                     }
                 }
