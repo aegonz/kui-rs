@@ -99,6 +99,14 @@ objc2-foundation-03.workspace = true
 name = "wake_alloc"
 harness = false
 
+# The paced window's parked loop row for `cargo perfcheck`
+# (`app/parked_iteration_paced`, F-711): `metrics` counts the loop's clock
+# reads.
+[[bench]]
+name = "parked_alloc"
+harness = false
+required-features = ["metrics"]
+
 # A self-driving window proof: it reads the window's counts.
 [[example]]
 name = "covered_feed"
