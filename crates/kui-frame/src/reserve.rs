@@ -395,9 +395,9 @@ pub const PACED_MARGIN_STEP_UP: Duration = Duration::from_micros(100);
 ///
 /// About twice the prediction's p99.9 error on the frames of PACE-4's
 /// `runs-arms` window runs on every display (248, 141 and 188 us on the
-/// panel, the DELL and the LG; `first-light/pace4/f165-proof.md` section 2
-/// in the orchestrator's audits), and under the 9 ms frames of the GPU
-/// event in its `runs-plan3` full-screen run on the panel.
+/// panel, the DELL and the LG; section 2 of the F-165 proof), and under
+/// the 9 ms frames of the GPU event in its `runs-plan3` full-screen run on
+/// the panel.
 pub const GPU_MISS_EXCESS: Duration = Duration::from_micros(500);
 
 const fn nanos(duration: Duration) -> u64 {

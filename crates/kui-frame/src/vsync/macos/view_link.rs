@@ -50,7 +50,7 @@ pub enum Delivery {
 
 /// The delivery the owner-run spike selected.
 ///
-/// See docs/perf/v2-v1-display-link-spike.md.
+/// See the display-link spike notes.
 pub const DELIVERY: Delivery = Delivery::LinkThread;
 
 impl Delivery {
@@ -174,7 +174,7 @@ pub(crate) fn on_callback(
 /// on the new display, while the new range applies from the next callback,
 /// one frame time later (measured on the 120 Hz panel: a request of 75
 /// left from a 75 Hz display ticks at 60 Hz, a gap of 16.67 ms;
-/// docs/perf/v2-v1-display-link-spike.md, "Rate requests below the
+/// the display-link spike notes, "Rate requests below the
 /// display's maximum"). The gap would give the FrameScheduler a period
 /// twice the spacing of the two callbacks: the second would round to the
 /// first one's slot and be dropped, and one refresh would get no slot. So
@@ -499,7 +499,7 @@ mod tests {
     /// request's cadence, and the range it re-requests applies from the
     /// next callback. Measured on the 120 Hz panel: a (75, 75, 75) request
     /// (left from the 75 Hz display) ticks at 60 Hz, with a gap of 1/60 s,
-    /// and `duration` stays 1/120 s (docs/perf/v2-v1-display-link-spike.md,
+    /// and `duration` stays 1/120 s (the display-link spike notes,
     /// "Rate requests below the display's maximum").
     #[test]
     fn the_tick_that_re_requests_the_rate_reports_the_displays_frame_time() {

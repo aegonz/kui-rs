@@ -68,7 +68,7 @@ enum Command {
     },
     /// The timing check's renderer workloads: `ab list`, `ab run` and
     /// `ab compare --base <exe> --head <exe>` (the gate script's call;
-    /// docs/perf/v2-ab-check.md). Exit codes are the check's: 0 pass, 1 a
+    /// the A/B check notes). Exit codes are the check's: 0 pass, 1 a
     /// regression, 2 the measurement failed, 3 a person decides.
     Ab {
         /// Passed to the timing check.

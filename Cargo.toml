@@ -340,7 +340,7 @@ strip = false
 [profile.bench]
 inherits = "release"
 lto = "thin"
-# More than one: the floor's lens-at-bench step (scripts/v2-floor-check.sh)
+# More than one: the floor's lens-at-bench step (the floor check script)
 # needs kui-core's tests/lens_at.rs split over two codegen units, and fails
 # as INCONCLUSIVE when it is not.
 codegen-units = 16

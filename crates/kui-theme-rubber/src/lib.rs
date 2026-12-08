@@ -685,7 +685,7 @@ static RUBBER_FLOAT: Recipe = Recipe::uniform(
 // Source of values: the design prototype
 // (sha256 `f765fbe4735e00882c305cf4d208fbd9e19b06601d56b34515205285d246bd45`,
 // 2026-11-23 01:29 EST) as translated in
-// `docs/v2/plan/designs/2026-11-23-soft-rubber-translation.md` (§2–§5) and
+// the Soft Rubber translation design (§2–§5) and
 // constrained by `MT-D6` (§2, §4–§6, §8, Q1–Q5) and `MT-D3` (§3.11).
 //
 // Zero new tokens are added (MT-D6 Q3), every new recipe keeps instant motion

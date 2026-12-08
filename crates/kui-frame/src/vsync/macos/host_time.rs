@@ -16,7 +16,7 @@
 //! [`HostClock::MAX_BRACKET_NS`]) and converts in both directions via
 //! [`HostClock::to_instant`] and [`HostClock::to_host_ns`]. The pair is
 //! resampled every [`HostClock::RESAMPLE_AFTER`] to bound drift
-//! (docs/perf/2026-09-v0-presented-time-spike.md, "Clock domain"; MT-D5 §2.5).
+//! (the presented-time spike notes, "Clock domain"; MT-D5 §2.5).
 #![allow(unsafe_code)]
 
 use std::sync::OnceLock;

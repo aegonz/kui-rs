@@ -4,7 +4,7 @@
 //! [`LinkRunLoop::global`] is a dedicated `kui-link-rl` thread running a
 //! CFRunLoop at user-interactive QoS (ADR-047 rule 6).
 //! [`LinkRunLoop::main`] is the main run loop, the delivery the spike falls
-//! back to (docs/perf/v2-v1-display-link-spike.md). Both run jobs posted
+//! back to (the display-link spike notes). Both run jobs posted
 //! with [`LinkRunLoop::perform`] on their own thread, in posting order. A
 //! job that panics aborts the process: `run_jobs` is an `extern "C"`
 //! callout, which cannot unwind, and every window depends on these loops

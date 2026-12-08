@@ -3933,7 +3933,7 @@ mod tests {
 
     /// The resize variant's shapes and evictions over the timing check's
     /// frames (60 unmeasured, 240 measured), per step, and then over ten
-    /// times as many, for its row in `docs/perf/v2-ab-check.md`: run in
+    /// times as many, for its row in the A/B check notes: run in
     /// release with `--ignored --nocapture`.
     #[test]
     #[ignore = "a report: 3,000 frames of shaping"]

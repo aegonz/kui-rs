@@ -1,6 +1,6 @@
 ## Workspace-wide clippy configuration.
 ##
-## See the Phase 2 KUI audit (plans/i-need-you-to-functional-moon.md):
+## See the Phase 2 KUI audit:
 ## the function-size policy is an 80-LOC target with a 120-LOC hard cap.
 ## Clippy's default `too-many-lines` threshold is 100, which fires inside
 ## the 80–120 grey zone where the plan says splits aren't required. Lift

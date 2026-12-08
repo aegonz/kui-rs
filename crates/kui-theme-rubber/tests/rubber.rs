@@ -428,7 +428,7 @@ fn rubber_tactile_release_motion_eases_within_160ms_and_settles() {
 }
 
 /// MT-11c: verify all 19 new Soft Rubber × Smoked recipes match
-/// `docs/v2/plan/designs/2026-11-23-soft-rubber-translation.md` (§2–§5) and
+/// the Soft Rubber translation design (§2–§5) and
 /// the design prototype (`f765fbe4735e0088…`), pass compile-time
 /// `RUBBER.fits()` and `RUBBER.idles()`, and emit zero literal colors across
 /// every part, finish, state, position, and axis.

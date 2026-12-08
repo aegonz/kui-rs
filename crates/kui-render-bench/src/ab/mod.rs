@@ -58,17 +58,17 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use compare::{Limits, Round, Rule, Stage, WorkloadRun, describe, judged_by_floor, select};
 
 /// The instruction limit, in percent of base's frame-thread instructions per
-/// frame: above the A/A noise with a margin (docs/perf/v2-ab-check.md,
+/// frame: above the A/A noise with a margin (the A/B check notes,
 /// "Limits").
 const LIMIT_PCT: f64 = 1.0;
 /// Allocations per frame head may add: the counts repeat exactly, so any
 /// whole allocation per frame fails.
 const ALLOCS_PER_FRAME: f64 = 0.5;
-/// Bytes per frame head may add (docs/perf/v2-ab-check.md, "Limits").
+/// Bytes per frame head may add (the A/B check notes, "Limits").
 const BYTES_PER_FRAME: f64 = 64.0;
 /// The floor limit for the renderer's rows, in percent: a floor change above
 /// it flags a row in comparison 1 and fails it over the pooled rounds
-/// (docs/perf/v2-ab-check.md, "The floor").
+/// (the A/B check notes, "The floor").
 const FLOOR_PCT: f64 = 0.75;
 /// How close, in percent of the lower, each side's two lowest readings must
 /// be for its floor to be trusted (over the pooled rounds, its floor
@@ -86,7 +86,7 @@ const REPLICATE_PCT: f64 = 0.3;
 /// measure), and refused a planted +1 % on them in 70 to 98 gates of 100.
 /// A low level that holds a quarter or more of one side's rounds and fewer
 /// of the other's still reads as the whole gap; the recorded rounds never
-/// put it there (docs/perf/v2-ab-check.md, "The floor").
+/// put it there (the A/B check notes, "The floor").
 const POOLED_FLOOR_QUANTILE: f64 = 0.25;
 /// The level, in percent, of the sign test that judges a render row's
 /// off-thread work over the pooled rounds (F-445): a head whose growth is at
@@ -96,7 +96,7 @@ const POOLED_FLOOR_QUANTILE: f64 = 0.25;
 /// and comparison 2's 24 rounds it fails a row when 20 of the 30 read a
 /// growth above the limit. 5 % and not 1 %: at 1 % the count let through
 /// real costs of 1.5 to 3 % on quiet rows that the old median rule refused
-/// (docs/perf/v2-ab-check.md, "The floor").
+/// (the A/B check notes, "The floor").
 const OFF_THREAD_ALPHA_PCT: f64 = 5.0;
 
 /// The limits every comparison uses. They are fixed in the tool, not taken
@@ -132,7 +132,7 @@ struct Plan {
     /// rounds together, by the sign test (F-445). A count needs more rounds
     /// than a median for the same growth: resampled from the recorded
     /// rounds, 30 refuse a +3 % growth on `render/composite_only` 60 times in
-    /// 100 (docs/perf/v2-ab-check.md compares shorter pools).
+    /// 100 (the A/B check notes compare shorter pools).
     off_thread_second: usize,
     /// Rounds added at a time while a floor does not replicate.
     extend: usize,
@@ -1059,7 +1059,7 @@ fn run_child(exe: &Path, run_args: &[&str], workloads: &[String]) -> Result<Vec<
     let mut command = Process::new(exe);
     // The nano allocator keeps per-CPU state, so its instruction count per
     // allocation depends on which cores the scheduler used; the scalable
-    // zone's, with one magazine, does not (A/A: docs/perf/v2-ab-check.md).
+    // zone's, with one magazine, does not (A/A: the A/B check notes).
     // Both sides run the same allocator, so the comparison stays fair.
     command
         .env("MallocNanoZone", "0")
