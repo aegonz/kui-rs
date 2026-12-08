@@ -78,8 +78,9 @@ it. A family with neither is skipped: Tuffy, whose one face is 500, asked at
 then draws in the first fallback family the library holds (`.SF NS` on
 macOS), though the family is installed and kui-text reports it so. CSS
 Fonts 4 §5.2 (font-weight, step 4) draws the family's nearest face, and
-uses fallback families only for characters the family lacks. AppKit draws
-the nearest face too (it does not synthesize bold). A library with no
+uses fallback families only for characters the family lacks. AppKit is
+expected to draw the nearest face too, since it does not synthesize bold
+(inferred, not measured here). A library with no
 fallback family drew the family before, by the last pass over every face,
 whose first key is that face.
 
@@ -111,6 +112,10 @@ What does not change:
 - The generic monospace family takes the same key, so its nearest face is
   tried before another monospace family's face at the asked weight. KUI
   reaches that path only through cosmic-text's basic-shaping fallback.
+- Not covered by a test, read only: that monospace path; a nearest face that
+  is variable with an axis that misses the asked weight (instanced at the
+  axis end); a family of two or more static weights, neither asked (fontdb's
+  CSS order picks among them).
 
 What KUI sees: `.bold()` on a family with no bold face and no covering axis
 draws the family's nearest face, not `.SF NS` Bold, until KUI synthesizes
