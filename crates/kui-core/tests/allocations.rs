@@ -1271,3 +1271,69 @@ fn shrink_row_past_its_inline_capacity_allocates_nothing_once_warm() {
         "a warm overflowing row of 40 shrinkable children must allocate nothing"
     );
 }
+
+/// Two overflowing shrink rows of 40, the inner one the outer's last child
+/// and stretching on a loose cross axis: the inner row's dry query runs
+/// while the outer holds its spill buffer (a second kept buffer), and the
+/// outer commits through the deferred-stretch exit. Warm, neither
+/// allocates.
+#[test]
+fn nested_stretching_shrink_rows_allocate_nothing_once_warm() {
+    struct Leaf(f32, f32);
+    impl Body for Leaf {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(self.0, self.1))
+        }
+    }
+
+    let mut phases = Phases::new(Config::default(), || {}, Flex::column());
+    phases.set_viewport(400, 200, 1.0);
+    let spec = MountSpec::new(NodeKind::new(1));
+    let (outer_first, inner_first) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let mut row_of_40 = |parent| {
+            let row = lease
+                .mount(Some(parent), At::End, spec, Flex::row())
+                .expect("row");
+            let mut first = None;
+            for _ in 0..40 {
+                let child = lease
+                    .mount(Some(row), At::End, spec, Leaf(30.0, 20.0))
+                    .expect("child");
+                lease
+                    .set_parent_data(child, ParentData::shrink(1))
+                    .expect("shrink");
+                first.get_or_insert(child);
+            }
+            (row, first.expect("children"))
+        };
+        let (outer, outer_first) = row_of_40(root);
+        let (inner, inner_first) = row_of_40(outer);
+        lease
+            .set_parent_data(
+                inner,
+                ParentData::shrink(1).with_align_self(AlignSelf::Stretch),
+            )
+            .expect("stretch");
+        (outer_first, inner_first)
+    };
+    let mut delta = FrameDelta::new();
+    let mut resizes = || {
+        for k in 0..100_u32 {
+            phases.set_viewport(300 + k % 50, 200, 1.0);
+            phases.frame(false, &mut delta);
+            delta.reset();
+        }
+    };
+    resizes();
+    let measured = allocations(resizes);
+    let outer_width = phases.rect(outer_first).expect("laid out")[2];
+    let inner_width = phases.rect(inner_first).expect("laid out")[2];
+    assert!(outer_width < 30.0, "the outer row shrank: {outer_width}");
+    assert!(inner_width < 30.0, "the inner row shrank: {inner_width}");
+    assert_eq!(
+        measured, 0,
+        "warm nested overflowing shrink rows must allocate nothing"
+    );
+}

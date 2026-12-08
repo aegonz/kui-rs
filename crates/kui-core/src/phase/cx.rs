@@ -1039,7 +1039,8 @@ impl MeasureCx<'_> {
 
     /// An empty spill buffer for `Flex`'s shrink pass, taken from the
     /// window's kept ones: a new one only the first time a row spills at
-    /// this nesting depth. Give it back with [`Self::keep_shrink_spill`].
+    /// this nesting depth, and it grows only until it holds the widest row
+    /// that takes it. Give it back with [`Self::keep_shrink_spill`].
     pub(crate) fn take_shrink_spill(&mut self) -> Vec<ShrinkItem> {
         self.nest.layout.scratch.shrink.pop().unwrap_or_default()
     }

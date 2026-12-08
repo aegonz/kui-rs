@@ -2775,6 +2775,7 @@ mod rebox {
         let step = frame(&mut phases, &mut delta, &seen);
         assert_eq!(step, (1, vec![Some(outer())]));
         assert_eq!(phases.rect(node).map(|r| r[2]), Some(50.0));
+        assert_eq!(phases.box_slab_counts(), (1, 1));
     }
 
     /// The removal leaves a rebox pending; the inset-only box added after
@@ -2783,15 +2784,17 @@ mod rebox {
     #[test]
     fn an_inset_only_box_added_after_a_removal_keeps_the_rebox() {
         let (mut phases, node, seen, mut delta) = committed(true);
-        let mut lease = phases.lease();
-        lease.set_box_props(node, BoxProps::NONE).expect("mounted");
-        lease
-            .set_box_props(node, BoxProps::NONE.with_left(10.0))
-            .expect("mounted");
-        drop(lease);
+        {
+            let mut lease = phases.lease();
+            lease.set_box_props(node, BoxProps::NONE).expect("mounted");
+            lease
+                .set_box_props(node, BoxProps::NONE.with_left(10.0))
+                .expect("mounted");
+        }
         let step = frame(&mut phases, &mut delta, &seen);
         assert_eq!(step, (1, vec![Some(outer())]));
         assert_eq!(phases.inner_constraints(node), Some(outer()));
+        assert_eq!(phases.box_slab_counts(), (1, 0));
     }
 
     /// Removed, given an inset-only box, and removed again: the pending
@@ -2799,16 +2802,18 @@ mod rebox {
     #[test]
     fn a_rebox_survives_an_inset_only_box_added_and_removed() {
         let (mut phases, node, seen, mut delta) = committed(true);
-        let mut lease = phases.lease();
-        lease.set_box_props(node, BoxProps::NONE).expect("mounted");
-        lease
-            .set_box_props(node, BoxProps::NONE.with_left(10.0))
-            .expect("mounted");
-        lease.set_box_props(node, BoxProps::NONE).expect("mounted");
-        drop(lease);
+        {
+            let mut lease = phases.lease();
+            lease.set_box_props(node, BoxProps::NONE).expect("mounted");
+            lease
+                .set_box_props(node, BoxProps::NONE.with_left(10.0))
+                .expect("mounted");
+            lease.set_box_props(node, BoxProps::NONE).expect("mounted");
+        }
         let step = frame(&mut phases, &mut delta, &seen);
         assert_eq!(step, (1, vec![Some(outer())]));
         assert_eq!(phases.rect(node).map(|r| r[2]), Some(50.0));
+        assert_eq!(phases.box_slab_counts(), (1, 1));
     }
 
     /// The binding box replaced by an inset-only one (no rebox: the slot
@@ -2817,15 +2822,17 @@ mod rebox {
     #[test]
     fn removing_a_box_whose_last_commit_was_bound_reboxes() {
         let (mut phases, node, seen, mut delta) = committed(true);
-        let mut lease = phases.lease();
-        lease
-            .set_box_props(node, BoxProps::NONE.with_left(10.0))
-            .expect("mounted");
-        lease.set_box_props(node, BoxProps::NONE).expect("mounted");
-        drop(lease);
+        {
+            let mut lease = phases.lease();
+            lease
+                .set_box_props(node, BoxProps::NONE.with_left(10.0))
+                .expect("mounted");
+            lease.set_box_props(node, BoxProps::NONE).expect("mounted");
+        }
         let step = frame(&mut phases, &mut delta, &seen);
         assert_eq!(step, (1, vec![Some(outer())]));
         assert_eq!(phases.inner_constraints(node), Some(outer()));
+        assert_eq!(phases.box_slab_counts(), (1, 1));
     }
 
     /// A box that does not bind (a maximum past the parent's) leaves the
@@ -2838,11 +2845,13 @@ mod rebox {
         phases.lease().set_box_props(node, wide).expect("mounted");
         assert_eq!(frame(&mut phases, &mut delta, &seen), (0, vec![]));
         assert_eq!(phases.inner_constraints(node), Some(outer()));
+        assert_eq!(phases.box_slab_counts(), (1, 0));
         phases
             .lease()
             .set_box_props(node, BoxProps::NONE)
             .expect("mounted");
         assert_eq!(frame(&mut phases, &mut delta, &seen), (0, vec![]));
+        assert_eq!(phases.box_slab_counts(), (1, 1));
         phases
             .lease()
             .set_box_props(node, BoxProps::width(200.0))
@@ -2855,6 +2864,7 @@ mod rebox {
             frame(&mut phases, &mut delta, &seen),
             (1, vec![Some(bound)])
         );
+        assert_eq!(phases.box_slab_counts(), (1, 0));
     }
 }
 
@@ -2883,7 +2893,42 @@ fn an_infinite_box_minimum_fills_the_parent() {
     assert_eq!(inner.min.width, 0.0);
     assert_eq!(inner.max.width, f32::INFINITY);
     assert!(inner.is_valid(), "{inner:?}");
+    // The height axis does the same.
+    let fill_h = BoxProps::height(f32::INFINITY);
+    let tight_300 = Constraints {
+        min: Size::new(0.0, 300.0),
+        max: Size::new(400.0, 300.0),
+    };
+    assert_eq!(fill_h.within(loose), tight_300);
+    let unbounded_h = Constraints::loose(Size::new(400.0, f32::INFINITY));
+    let inner_h = fill_h.within(unbounded_h);
+    assert_eq!(inner_h.min.height, 0.0);
+    assert_eq!(inner_h.max.height, f32::INFINITY);
+    assert!(inner_h.is_valid(), "{inner_h:?}");
     // NaN and negative minimums are still none.
     assert_eq!(BoxProps::width(f32::NAN).min.width, 0.0);
     assert_eq!(BoxProps::width(-5.0).min.width, 0.0);
+}
+
+/// An infinite minimum is no shrink floor (it fills the target the row
+/// gives it), so a shrinkable child carrying one still shrinks.
+#[test]
+fn a_shrinkable_child_with_an_infinite_box_minimum_still_shrinks() {
+    for scale in [1.0_f32, 1.5] {
+        let px = |v: f32| (v * scale).round() as i64;
+        let mut lay = Lay::new((600.0 * scale) as u32, (40.0 * scale) as u32, scale);
+        let row = lay.mount(None, Flex::row());
+        let fill = lay.flexed(row, 0, ParentData::shrink(1));
+        let other = lay.flexed(row, 1, ParentData::shrink(1));
+        lay.phases
+            .lease()
+            .set_box_props(fill, BoxProps::width(f32::INFINITY))
+            .expect("mounted");
+        // Naturals 400 and 400: 800 in 600, so each gives up 100.
+        lay.want(0, 400.0, 20.0);
+        lay.want(1, 400.0, 20.0);
+        lay.frame();
+        assert_eq!(px(lay.rect(fill)[2]), px(300.0), "fill at {scale}");
+        assert_eq!(px(lay.rect(other)[2]), px(300.0), "other at {scale}");
+    }
 }

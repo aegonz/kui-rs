@@ -324,8 +324,8 @@ const SEEN_SHRINK_STRETCH: u8 = 1 << 5;
 
 /// Inline stack capacity for shrinkable children in one [`Flex`] run. Past
 /// it, the run spills into one of the window's kept buffers
-/// ([`MeasureCx::take_shrink_spill`]), so a wider row allocates only the
-/// first time.
+/// ([`MeasureCx::take_shrink_spill`]), so a wider row allocates only until
+/// each kept buffer has grown to the widest row.
 const INLINE_SHRINK: usize = 32;
 
 /// Cached natural, floor and target main sizes for one shrinkable child.
