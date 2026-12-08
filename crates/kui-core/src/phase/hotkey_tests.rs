@@ -2689,8 +2689,7 @@ fn a_sheet_records_the_focus_it_takes_over_and_none_without_one() {
             Stamp::at(base + Duration::from_millis(ms)),
         )
     };
-    let (down, up) = (q(true, 12), q(false, 13));
-    r.dispatch(&[down, up], 13);
+    r.dispatch(&[q(true, 12), q(false, 13)], 13);
     assert_eq!(r.phases.focused(), Some(inner));
     assert_eq!(r.phases.modal_opener(), Some(field), "kept by the check");
 
@@ -2698,16 +2697,14 @@ fn a_sheet_records_the_focus_it_takes_over_and_none_without_one() {
     // over no focus.
     r.phases.lease().unmount(sheet).unwrap();
     r.frame();
-    let (down, up) = (q(true, 20), q(false, 21));
-    r.dispatch(&[down, up], 21);
+    r.dispatch(&[q(true, 20), q(false, 21)], 21);
     assert_eq!(r.phases.focused(), None);
     let _second = r.mount_root(
         spec_with(MODAL | KEYS | POINTER),
         Probe::container("second", Size::new(300.0, 200.0), Arc::clone(&r.log)),
     );
     r.frame();
-    let (down, up) = (q(true, 30), q(false, 31));
-    r.dispatch(&[down, up], 31);
+    r.dispatch(&[q(true, 30), q(false, 31)], 31);
     assert_eq!(r.phases.focused(), None);
     assert_eq!(
         r.phases.modal_opener(),

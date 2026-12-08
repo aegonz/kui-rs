@@ -252,9 +252,11 @@ const fn class(unit: u16) -> Class {
     }
 }
 
-/// Whether AppKit may localize a key equivalent of `unit` to the layout
-/// (`allowsAutomaticKeyEquivalentLocalization`): a digit, a punctuation
-/// mark or a character outside ASCII; never a letter or a layout-free key.
+/// Whether AppKit may localize a key equivalent of `unit` to the layout.
+///
+/// That is `allowsAutomaticKeyEquivalentLocalization`'s reach: a digit, a
+/// punctuation mark or a character outside ASCII; never a letter or a
+/// layout-free key.
 pub const fn localizes(unit: u16) -> bool {
     matches!(class(unit), Class::Symbol | Class::Foreign)
 }
@@ -1133,11 +1135,13 @@ mod mac {
         });
     }
 
-    /// Whether the table is open: a menu fills itself inside a search, or
-    /// a key equivalent is more than one unit, so the walk does not vouch
-    /// for the items a search sees. The view then fires a chord by the
-    /// menu's own search ([`crate::app::menu_fire`]). One thread-local
-    /// read; open while a walk holds the table.
+    /// Whether the table is open, so the walk does not vouch for the items
+    /// a search sees.
+    ///
+    /// A menu fills itself inside a search, or a key equivalent is more
+    /// than one unit. The view then fires a chord by the menu's own search
+    /// ([`crate::app::menu_fire`]). One thread-local read; open while a
+    /// walk holds the table.
     pub fn is_open() -> bool {
         LIVE.with(|live| {
             live.table
