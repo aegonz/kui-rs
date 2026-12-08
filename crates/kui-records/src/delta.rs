@@ -8,6 +8,8 @@
 //! back. No `Arc` of records and no draw-order list crosses: order is a
 //! sparse `u64` key per segment, and only key edits travel.
 
+use bytemuck::Pod;
+
 use crate::arena::AlignedArena;
 use crate::color::PaletteEntry;
 use crate::footprint::{AA_PAD_PX, Fold, Footprint, GivenBounds, RunFootprint, union};
@@ -1366,6 +1368,60 @@ impl SegmentRecorder<'_> {
         });
     }
 
+    /// Append a run a recorder finished before, with its records' bytes
+    /// (`records`, which must be `run.count` records of `run.kind`): `run`
+    /// as it is, its kind, count, row, bounds, pad and flags, at the
+    /// offset the bytes land at. No work over each record, and no join
+    /// with the run before: for a caller that keeps the runs a recorder
+    /// finished and pushes them again in their order (a FULL replay of
+    /// stored records), whose runs next to each other never share a kind
+    /// and a row, as the recorder joins those. In debug builds the run
+    /// must not continue the run before it, the bytes must be its
+    /// records', and a run of a kind that carries its extent must have
+    /// their footprint, bit for bit.
+    ///
+    /// ```
+    /// # use kui_records::*;
+    /// let row = RowIndex::new(2).unwrap();
+    /// let header = SegmentHeader {
+    ///     id: SegmentId::new(0, 0).unwrap(),
+    ///     layer: Layer::Base,
+    ///     root_row: row,
+    ///     order_key: 0,
+    ///     clip_group: 0,
+    /// };
+    /// let quads = [QuadRec::new([0.0, 0.0, 10.0, 10.0], Paint::slot(1), row); 2];
+    /// let mut first = FrameDelta::new();
+    /// let mut segment = first.begin_segment(header);
+    /// segment.push(&quads);
+    /// segment.finish();
+    /// let run = first.runs()[0];
+    /// let mut again = FrameDelta::new();
+    /// let mut segment = again.begin_segment(header);
+    /// segment.push_finished(&quads, run);
+    /// segment.finish();
+    /// assert_eq!(again.runs(), first.runs());
+    /// assert_eq!(again.arena().as_bytes(), first.arena().as_bytes());
+    /// ```
+    #[inline]
+    pub fn push_finished<T: Pod>(&mut self, records: &[T], run: Run) {
+        debug_assert!(
+            finished_holds(records, &run),
+            "{run:?} is not the run of these records"
+        );
+        debug_assert!(
+            self.delta.runs.len() as u32 == self.run_start
+                || self
+                    .delta
+                    .runs
+                    .last()
+                    .is_none_or(|last| last.kind != run.kind || last.row != run.row),
+            "{run:?} continues the run before it"
+        );
+        let offset = self.delta.bytes.push(records);
+        self.delta.runs.push(Run { offset, ..run });
+    }
+
     /// Append `records` as one run whose footprint paint gives: local
     /// `bounds` in their row's units, grown by `pad` device pixels (at
     /// least the 1 px anti-aliasing fringe, [`crate::AA_PAD_PX`]). Only for
@@ -1476,6 +1532,35 @@ impl SegmentRecorder<'_> {
             run_count,
             layer: header.layer,
         });
+    }
+}
+
+/// Whether `records` are `run.count` records of `run.kind`, of `run`'s
+/// row, and, for a kind that carries its extent, give `run`'s footprint
+/// bit for bit ([`SegmentRecorder::push_finished`]'s debug check).
+fn finished_holds<T: Pod>(records: &[T], run: &Run) -> bool {
+    fn holds<R: Footprint>(bytes: &[u8], run: &Run) -> bool {
+        let Ok(records) = bytemuck::try_cast_slice::<u8, R>(bytes) else {
+            return false;
+        };
+        RunFootprint::of(records).is_some_and(|of| {
+            of.bits()
+                == RunFootprint {
+                    bounds: run.bounds,
+                    pad: run.pad,
+                    flags: run.flags,
+                }
+                .bits()
+        }) && records.first().is_some_and(|first| first.row() == run.row)
+    }
+    let bytes: &[u8] = bytemuck::cast_slice(records);
+    if bytes.len() != run.byte_len() || run.count == 0 {
+        return false;
+    }
+    match run.kind {
+        KindId::Quad => holds::<crate::QuadRec>(bytes, run),
+        KindId::Line => holds::<crate::LineRec>(bytes, run),
+        _ => true,
     }
 }
 
@@ -2425,6 +2510,83 @@ mod tests {
         assert_eq!(RunFootprint::of::<QuadRec>(&[]), None);
         assert_eq!(RunFootprint::of(&[quad(row), quad(row), quad(other)]), None);
         assert!(RunFootprint::of(&[quad(row), quad(row)]).is_some());
+    }
+
+    /// A segment of quads in two rows (split into a run a row), lines, a
+    /// glyph run with its given bounds and quads again, replayed run by
+    /// run as finished with each run's bytes: the same runs at the same
+    /// offsets, and the same arena bytes. A replay of the runs in another
+    /// order is told apart (the positive control).
+    #[test]
+    fn finished_runs_push_again_as_they_were() {
+        use crate::{GlyphRec, SlotRef};
+        let quad = |x: f32, row| QuadRec::new([x, 0.0, x + 2.0, 3.0], Paint::slot(1), row);
+        let (row, other) = (RowIndex::test(3), RowIndex::test(4));
+        let line = LineRec::new([0.0; 2], [5.0, 1.0], 1.5, Paint::slot(2), row);
+        let slot = SlotRef::new(1, 1).expect("fits");
+        let glyph = GlyphRec::new([0.0, 10.0], slot, Paint::slot(1), row);
+        let mut first = FrameDelta::new();
+        let mut segment = first.begin_segment(header(1, 1, 7));
+        segment.push(&[quad(0.0, row), quad(4.0, row), quad(-2.0, other)]);
+        segment.push(&[line; 3]);
+        segment
+            .push_with_bounds(&[glyph; 2], [0.0, 0.0, 16.0, 12.0], 0.5)
+            .expect("one row");
+        segment.push(&[quad(9.0, row)]);
+        segment.finish();
+        let runs = first.runs().to_vec();
+        assert_eq!(runs.len(), 5, "anchor: a run a row, lines, glyphs, quads");
+        let replay = |order: &[usize]| {
+            let mut again = FrameDelta::new();
+            let mut segment = again.begin_segment(header(1, 1, 7));
+            for &at in order {
+                let run = runs[at];
+                segment.push_finished(first.run_bytes(&run), run);
+            }
+            segment.finish();
+            again
+        };
+        let again = replay(&[0, 1, 2, 3, 4]);
+        assert_eq!(again.runs(), first.runs());
+        assert_eq!(again.segments(), first.segments());
+        assert_eq!(again.arena().as_bytes(), first.arena().as_bytes());
+        let swapped = replay(&[0, 1, 3, 2, 4]);
+        assert_ne!(swapped.arena().as_bytes(), first.arena().as_bytes());
+    }
+
+    /// A finished run that continues the run before it (one the recorder
+    /// would have joined) is caught in debug builds.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "continues the run before it")]
+    fn a_finished_run_that_continues_the_last_is_caught_in_debug_builds() {
+        let quads = [QuadRec::new([0.0, 0.0, 1.0, 1.0], Paint::slot(1), RowIndex::test(3)); 2];
+        let mut first = FrameDelta::new();
+        let mut segment = first.begin_segment(header(1, 1, 0));
+        segment.push(&quads);
+        segment.finish();
+        let run = first.runs()[0];
+        let mut again = FrameDelta::new();
+        let mut segment = again.begin_segment(header(1, 1, 0));
+        segment.push_finished(&quads, run);
+        segment.push_finished(&quads, run);
+    }
+
+    /// A finished run whose bytes are not its records (a stale or
+    /// misplaced copy) is caught in debug builds.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "is not the run of these records")]
+    fn a_finished_run_of_other_records_is_caught_in_debug_builds() {
+        let quad = |x1| QuadRec::new([0.0, 0.0, x1, 1.0], Paint::slot(1), RowIndex::test(3));
+        let mut first = FrameDelta::new();
+        let mut segment = first.begin_segment(header(1, 1, 0));
+        segment.push(&[quad(1.0)]);
+        segment.finish();
+        let run = first.runs()[0];
+        let mut again = FrameDelta::new();
+        let mut segment = again.begin_segment(header(1, 1, 0));
+        segment.push_finished(&[quad(2.0)], run);
     }
 
     /// A kept footprint that is not the records' (a stale copy) is caught

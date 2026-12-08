@@ -3,15 +3,15 @@
 //! verb, through tick, pulse and FULL frames, hashed delta by delta with
 //! the replay and the stored segments. The pins were taken on the code
 //! before the paint path's speed-ups (the in-place quad, the FULL
-//! replay's kept footprints), so the speed-ups record exactly what it
-//! recorded. Each scene's FULL frames keep the footprints of the chunks
-//! they write (counted), and the desk's FULL frames and replays push the
-//! kept ones of the chunks not written since (counted); a debug build
-//! checks each against its records. Last, each scene replays before and
-//! after a FULL that keeps the footprints of the chunks written since the
-//! last one: the two replays record alike, the second with kept
-//! footprints (the verbs' node is written every tick, so only this replay
-//! pushes its kept ones). The desk records the same bytes with
+//! replay's kept footprints, then its kept runs), so the speed-ups record
+//! exactly what it recorded. Each scene's FULL frames keep the runs of the
+//! chunks they write (counted), and the desk's FULL frames and replays
+//! push the kept runs of the chunks not written since (counted); a debug
+//! build checks each against its records. Last, each scene replays before
+//! and after a FULL that keeps the runs of the chunks written since the
+//! last one: the two replays record alike, the second with kept runs (the
+//! verbs' node is written every tick, so only this replay pushes its kept
+//! ones). The desk records the same bytes with
 //! reserves and without (one pin): a reserve sizes a node's chunk, which
 //! no delta carries.
 //!
@@ -109,10 +109,10 @@ struct Outcome {
     hash: u64,
     frames: u32,
     runs: usize,
-    /// Runs pushed with kept footprints.
+    /// Runs pushed as they were kept.
     kept: u64,
-    /// Run footprints FULL frames kept.
-    kept_feet: u64,
+    /// Runs FULL frames kept.
+    kept_runs: u64,
 }
 
 impl Frames {
@@ -153,16 +153,15 @@ impl Frames {
             frames: self.frames,
             runs: self.runs,
             kept: self.phases.paint_stats().kept_pushes,
-            kept_feet: self.phases.paint_stats().kept_feet,
+            kept_runs: self.phases.paint_stats().kept_runs,
         };
         self.keeps_alike();
         outcome
     }
 
-    /// A replay, a FULL frame with nothing written (it keeps the
-    /// footprints of the chunks written since the last FULL), and a replay
-    /// again: the two replays record alike, and the second pushes more
-    /// runs with kept footprints.
+    /// A replay, a FULL frame with nothing written (it keeps the runs of
+    /// the chunks written since the last FULL), and a replay again: the
+    /// two replays record alike, and the second pushes more kept runs.
     fn keeps_alike(&mut self) {
         let replay = |phases: &Phases| {
             let mut delta = FrameDelta::new();
@@ -176,7 +175,7 @@ impl Frames {
         self.delta.reset();
         self.phases.frame(true, &mut self.delta);
         let (second, second_kept) = replay(&self.phases);
-        assert_eq!(first, second, "a kept footprint records alike");
+        assert_eq!(first, second, "a kept run records alike");
         assert!(
             second_kept > first_kept,
             "the second keeps more ({first_kept} then {second_kept})"
@@ -387,11 +386,11 @@ fn verbs() -> Outcome {
 fn pinned(scene: &str, got: &Outcome, want: u64, frames: u32, pushes_kept: bool) {
     assert_eq!(got.frames, frames, "{scene}: the frames run");
     assert!(got.runs > 0, "{scene}: runs recorded");
-    assert!(got.kept_feet > 0, "{scene}: footprints kept");
+    assert!(got.kept_runs > 0, "{scene}: runs kept");
     assert_eq!(
         got.kept > 0,
         pushes_kept,
-        "{scene}: runs pushed with kept footprints ({})",
+        "{scene}: runs pushed as kept ({})",
         got.kept
     );
     assert_eq!(
