@@ -242,9 +242,11 @@ impl Reveal {
         }
     }
 
-    /// Whether it may be shown: at least one file, each path UTF-8 (the
-    /// Finder takes them as strings, and a lossy one could select another
-    /// file). Every executor, the fake host's included, checks it first.
+    /// Whether it may be shown: at least one file, each path absolute and
+    /// UTF-8. The Finder takes them as strings, so a lossy one could select
+    /// another file, and a relative one would resolve against the process's
+    /// working directory, not the app's idea of where it is. Every
+    /// executor, the fake host's included, checks it first.
     ///
     /// # Errors
     ///
@@ -255,6 +257,9 @@ impl Reveal {
         }
         if self.paths.iter().any(|path| path.to_str().is_none()) {
             return Err(HostError::Invalid("a path is not UTF-8"));
+        }
+        if self.paths.iter().any(|path| !path.is_absolute()) {
+            return Err(HostError::Invalid("a path is not absolute"));
         }
         Ok(())
     }
@@ -269,12 +274,40 @@ pub struct Activate;
 /// A request app code may start, naming the type of its answer.
 ///
 /// kui-core's `HostCall<Self::Answer>`, `Lease::host_send` and kui-host's
-/// `HostHandle` take only these. [`HostRequest::Cancel`] is none: only
-/// the seam ends a request, for the requester that started it.
-pub trait Ask: Into<HostRequest> + Send + 'static {
+/// `HostHandle` take only these. It converts into an [`Asked`], which only
+/// this crate makes, from a request kind app code may start: no `Ask` is a
+/// [`HostRequest::Cancel`], so only the seam ends a request, for the
+/// requester that started it.
+pub trait Ask: Into<Asked> + Send + 'static {
     /// The answer's type, converted from the [`HostReply`] on the
     /// answering thread.
     type Answer: FromReply;
+}
+
+/// The request an [`Ask`] converts into, never a cancel.
+///
+/// Its field is private and only this crate's conversions (from
+/// [`OpenUrl`], [`Reveal`] and [`Activate`]) make one, so it never holds a
+/// cancel, whatever type implements `Ask`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Asked(HostRequest);
+
+impl From<OpenUrl> for Asked {
+    fn from(open: OpenUrl) -> Self {
+        Self(open.into())
+    }
+}
+
+impl From<Reveal> for Asked {
+    fn from(reveal: Reveal) -> Self {
+        Self(reveal.into())
+    }
+}
+
+impl From<Activate> for Asked {
+    fn from(activate: Activate) -> Self {
+        Self(activate.into())
+    }
 }
 
 impl Ask for OpenUrl {
@@ -316,6 +349,13 @@ pub enum HostRequest {
 }
 
 impl HostRequest {
+    /// The request `ask` starts: never a cancel ([`Asked`]).
+    #[must_use]
+    pub fn from_ask(ask: impl Ask) -> Self {
+        let asked: Asked = ask.into();
+        asked.0
+    }
+
     /// The executor this request runs on.
     #[must_use]
     pub const fn executor(&self) -> Executor {
@@ -504,7 +544,9 @@ impl HostJob {
     /// Queue this job at the end of `jobs`, unless it is a cancel whose
     /// request still waits there: then that request is taken out, in
     /// place, its sink dropped unanswered ([`Self::forget`]), and returned
-    /// for the caller to drop past its lock; the cancel goes no further.
+    /// for the caller to drop past its lock; the cancel goes no further,
+    /// and answers nothing (the seam's cancels carry no sink, and no
+    /// [`Ask`] is a cancel).
     ///
     /// Every queue on a job's way takes jobs in through this, so a
     /// cancelled job still queued never runs, and an executor sees a
@@ -517,6 +559,8 @@ impl HostJob {
         {
             let mut removed = jobs.remove(at);
             removed.forget();
+            let mut cancel = self;
+            cancel.forget();
             return Some(removed);
         }
         jobs.push(self);
@@ -672,11 +716,37 @@ mod tests {
         assert_eq!(*seen_c.lock().unwrap(), [Err(HostError::Lost)]);
     }
 
-    /// A reveal needs a file, and each path in UTF-8; the request's check
-    /// is its own.
+    /// A cancel that removes its request answers nothing itself, even one
+    /// built with a sink: it drops with the caller's lock held, where no
+    /// sink may run.
     #[test]
-    fn a_reveal_needs_a_utf8_file() {
-        assert_eq!(Reveal::new(["/tmp/a", "b.txt"]).check(), Ok(()));
+    fn a_cancel_that_removes_its_request_answers_nothing() {
+        let (sink, seen) = recorded();
+        let a = HostJob::new(Activate.into(), None);
+        let ticket = a.ticket;
+        let mut jobs = Vec::new();
+        assert!(a.queue_into(&mut jobs).is_none());
+        let cancel = HostJob::new(
+            HostRequest::Cancel {
+                ticket,
+                on: Executor::Main,
+            },
+            Some(sink),
+        );
+        assert!(cancel.queue_into(&mut jobs).is_some());
+        assert!(jobs.is_empty());
+        assert!(seen.lock().unwrap().is_empty(), "the cancel was silent");
+    }
+
+    /// A reveal needs a file, and each path absolute and in UTF-8; the
+    /// request's check is its own.
+    #[test]
+    fn a_reveal_needs_absolute_utf8_files() {
+        assert_eq!(Reveal::new(["/tmp/a", "/tmp/b.txt"]).check(), Ok(()));
+        assert_eq!(
+            Reveal::new(["/tmp/a", "b.txt"]).check(),
+            Err(HostError::Invalid("a path is not absolute"))
+        );
         let none = Reveal::new(Vec::<PathBuf>::new());
         assert_eq!(none.check(), Err(HostError::Invalid("no file to reveal")));
         #[cfg(unix)]
@@ -706,6 +776,14 @@ mod tests {
         answer(OpenUrl::web("https://a.example"));
         answer(Reveal::new(["/tmp/a"]));
         answer(Activate);
+        assert_eq!(
+            HostRequest::from_ask(Reveal::new(["/tmp/a"])),
+            HostRequest::Reveal(Reveal::new(["/tmp/a"]))
+        );
+        assert_eq!(
+            HostRequest::from_ask(Activate),
+            HostRequest::Activate(Activate)
+        );
     }
 
     #[test]

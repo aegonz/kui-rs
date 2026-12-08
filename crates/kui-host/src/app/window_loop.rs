@@ -258,8 +258,10 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     /// wake check at least), inside the iteration's held-wake scope. A
     /// core hands off its window's outbox to its host here, so a request
     /// started where no frame follows (a covered window's ingest, a
-    /// non-input event's handler) leaves at once. With nothing started it
-    /// must cost one relaxed load. By default there is no outbox.
+    /// non-input event's handler) leaves at once, and host calls written
+    /// there with it. With nothing started or written it must allocate,
+    /// lock and read a clock never: a few flag loads. By default there is
+    /// no outbox.
     #[inline]
     fn hand_off(&mut self) {}
 

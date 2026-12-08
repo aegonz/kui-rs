@@ -4,9 +4,11 @@
 //! The pattern is the alert sound's (`alert`): the thread is made by the
 //! first job, parks with no timeout between jobs, and runs at
 //! user-initiated QoS, below the main and frame threads. Jobs run one at a
-//! time, in arrival order, each in its own autorelease pool, so what a
-//! system call autoreleases is freed after its job. A job that panics
-//! answers `Lost` (its drop), and the jobs after it still run.
+//! time, in arrival order, each popped from the queue just before it runs
+//! (so a cancel reaches every job behind a running one), each in its own
+//! autorelease pool on macOS, so what a system call autoreleases is freed
+//! after its job. A job that panics answers `Lost` (its drop), and the jobs
+//! after it still run.
 //!
 //! **Wakes.** A push wakes the thread only on its queue's clean-to-dirty
 //! edge ([`JobQueue`]), and through `kui_types::wake_defer`: a UI thread's
@@ -18,10 +20,11 @@
 //! **No thread.** When the OS refuses the thread, every job queued answers
 //! `Unsupported` on the caller: running it there would block a frame.
 //!
-//! **At exit** ([`HostWorker::stop`]): the thread stops after its current
-//! job, and the jobs still queued answer `Lost`. The caller waits for it
-//! within a bound and detaches it when it is still blocked (a prompt the
-//! user never answers).
+//! **At exit** ([`HostWorker::stop`]): the queue closes first, so the jobs
+//! still queued answer `Lost` and every later push answers `Closed`; the
+//! thread stops after its current job. The caller waits for it within a
+//! bound and detaches it when it is still blocked (a prompt the user never
+//! answers).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,14 +35,10 @@ use std::time::Duration;
 
 use kui_types::host::{HostError, HostJob};
 use kui_types::wake_defer;
-use objc2_06::rc::autoreleasepool;
 use parking_lot::Mutex;
 
+use crate::app::host_seam::RunWorker;
 use crate::app::job_queue::JobQueue;
-
-/// What runs one worker job: the worker's services in an app, a recorder
-/// in tests. It answers the job (or drops it, which answers `Lost`).
-pub(crate) type RunJob = Box<dyn Fn(HostJob) + Send + Sync>;
 
 /// The worker's queue and thread. Any thread pushes; one thread runs.
 pub(crate) struct HostWorker {
@@ -51,9 +50,10 @@ pub(crate) struct HostWorker {
 /// What the worker's thread shares with its pushers.
 struct Shared {
     queue: JobQueue,
-    /// Set by [`HostWorker::stop`]: the thread ends after its current job.
+    /// Set by [`HostWorker::stop`], after it closed the queue: the thread
+    /// ends when it finds the queue empty.
     stop: AtomicBool,
-    run: RunJob,
+    run: RunWorker,
 }
 
 /// The worker's thread, once made.
@@ -92,7 +92,7 @@ impl std::fmt::Debug for HostWorker {
 impl HostWorker {
     /// A worker that runs each job with `run`, on a thread made by the
     /// first job.
-    pub(crate) fn new(run: RunJob) -> Self {
+    pub(crate) fn new(run: RunWorker) -> Self {
         Self {
             shared: Arc::new(Shared {
                 queue: JobQueue::default(),
@@ -105,12 +105,9 @@ impl HostWorker {
 
     /// Any thread: queue `job` for the worker ([`JobQueue::push`]: a cancel
     /// whose request still waits removes it), and wake the thread when the
-    /// queue was clean. After [`Self::stop`] the job answers `Closed`.
+    /// queue was clean. After [`Self::stop`] the job answers `Closed` (the
+    /// queue is closed, under its lock, before the thread is told).
     pub(crate) fn push(&self, job: HostJob) {
-        if self.shared.stop.load(Ordering::Acquire) {
-            job.answer(Err(HostError::Closed));
-            return;
-        }
         if !self.shared.queue.push(job) {
             return;
         }
@@ -161,10 +158,14 @@ impl HostWorker {
         }
     }
 
-    /// At exit: ask the thread to end after its current job, and wait for
-    /// it up to `within`. Returns whether it ended (or was never made);
-    /// `false` leaves it detached. Jobs pushed after this answer `Closed`.
+    /// At exit: close the queue (what waits answers `Lost` here, and a
+    /// later push `Closed`), ask the thread to end after its current job,
+    /// and wait for it up to `within`. Returns whether it ended (or was
+    /// never made); `false` leaves it detached.
     pub(crate) fn stop(&self, within: Duration) -> bool {
+        let mut queued = Vec::new();
+        self.shared.queue.close(&mut queued);
+        drop(queued);
         self.shared.stop.store(true, Ordering::Release);
         let Some(Some(running)) = self.thread.get() else {
             return true;
@@ -186,43 +187,43 @@ impl HostWorker {
     }
 }
 
-/// The thread's loop: take every job queued, run each in order, park when
-/// none is. A spurious unpark finds nothing and parks again.
-#[allow(
-    clippy::iter_with_drain,
-    reason = "`drain(..)` keeps the batch's storage for the next take; \
-              `into_iter()` would free it and the next take would allocate"
-)]
+/// The thread's loop: pop the oldest job and run it; park when none
+/// waits, and end when none waits after a stop. A spurious unpark finds
+/// nothing and parks again.
 fn serve(shared: &Shared) {
     // User-initiated, as the alert's thread: below the main thread and the
     // frame threads. A failure leaves the default class; the jobs still run.
     let _ = kui_frame::qos::set_current_thread_user_initiated();
-    let mut batch = Vec::new();
-    while !shared.stop.load(Ordering::Acquire) {
-        if shared.queue.take(&mut batch) == 0 {
-            thread::park();
-            continue;
-        }
-        for job in batch.drain(..) {
-            if shared.stop.load(Ordering::Acquire) {
-                // The rest of the batch drops with the drain: `Lost`.
-                break;
-            }
-            run_one(shared, job);
+    loop {
+        match shared.queue.pop() {
+            Some(job) => run_one(shared, job),
+            // The stop closed the queue first, so nothing more comes.
+            None if shared.stop.load(Ordering::Acquire) => return,
+            None => thread::park(),
         }
     }
-    // Stopped: what is still queued answers `Lost` here.
-    batch.clear();
-    shared.queue.take(&mut batch);
 }
 
-/// Run one job in its own autorelease pool. A panic answers `Lost` (the
-/// job drops as it unwinds) and is logged; the thread goes on.
+/// Run one job, in its own autorelease pool on macOS. A panic answers
+/// `Lost` (the job drops as it unwinds) and is logged; the thread goes on.
 fn run_one(shared: &Shared, job: HostJob) {
     let ticket = job.ticket;
-    let ran = autoreleasepool(|_| catch_unwind(AssertUnwindSafe(|| (shared.run)(job))));
+    let ran = pool(|| catch_unwind(AssertUnwindSafe(|| (shared.run)(job))));
     if ran.is_err() {
         tracing::error!(?ticket, "a host worker job panicked; it answered Lost");
+    }
+}
+
+/// Run `work` in an autorelease pool, so what its system calls
+/// autorelease is freed as it returns. Off macOS there is none.
+fn pool<R>(work: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_06::rc::autoreleasepool(|_| work())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        work()
     }
 }
 
@@ -280,14 +281,23 @@ mod tests {
         done()
     }
 
-    /// A worker whose jobs record their thread's name and answer `Done`,
-    /// after the gate opens when one is given.
+    /// A worker whose jobs count their start (`started`), wait for the
+    /// gate when one is given, then record their thread's name and answer
+    /// `Done`.
     fn recording(
         gate: Option<Arc<(StdMutex<bool>, std::sync::Condvar)>>,
+    ) -> (HostWorker, Arc<StdMutex<Vec<String>>>) {
+        recording_counted(gate, Arc::new(std::sync::atomic::AtomicU32::new(0)))
+    }
+
+    fn recording_counted(
+        gate: Option<Arc<(StdMutex<bool>, std::sync::Condvar)>>,
+        started: Arc<std::sync::atomic::AtomicU32>,
     ) -> (HostWorker, Arc<StdMutex<Vec<String>>>) {
         let threads = Arc::new(StdMutex::new(Vec::new()));
         let seen = Arc::clone(&threads);
         let worker = HostWorker::new(Box::new(move |job: HostJob| {
+            started.fetch_add(1, Ordering::SeqCst);
             if let Some(gate) = &gate {
                 let (open, turn) = &**gate;
                 let mut open = open.lock().unwrap();
@@ -340,6 +350,46 @@ mod tests {
                 .all(|name| name == "kui-host-worker")
         );
         assert!(worker.stop(Duration::from_secs(1)));
+    }
+
+    /// A job queued with others while the thread was parked is still
+    /// queued while the one ahead of it runs: a cancel pushed then removes
+    /// it, and it never runs.
+    #[test]
+    fn a_cancel_reaches_a_job_behind_the_running_one() {
+        let log = Log::default();
+        let gate = gate();
+        let started = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (worker, threads) = recording_counted(Some(Arc::clone(&gate)), Arc::clone(&started));
+        // The thread is made, runs one job, and parks.
+        open(&gate);
+        worker.push(job(&log));
+        assert!(wait_for(|| answers(&log).len() == 1));
+        *gate.0.lock().unwrap() = false;
+        // Two jobs queue while the thread is parked (the unpark is held to
+        // the scope's end), so it finds both when it wakes.
+        let (first, second) = (job(&log), job(&log));
+        let (t1, t2) = (first.ticket, second.ticket);
+        {
+            let _scope = wake_defer::scope();
+            worker.push(first);
+            worker.push(second);
+        }
+        assert!(
+            wait_for(|| started.load(Ordering::SeqCst) == 2),
+            "the first runs"
+        );
+        worker.push(cancel(t2));
+        open(&gate);
+        assert!(wait_for(|| answers(&log).len() == 2));
+        assert!(worker.stop(Duration::from_secs(1)));
+        assert_eq!(answers(&log)[1], (t1, Ok(())));
+        assert_eq!(answers(&log).len(), 2, "the second answered nothing");
+        assert!(
+            !answers(&log).iter().any(|(ticket, _)| *ticket == t2),
+            "the second never ran"
+        );
+        assert_eq!(threads.lock().unwrap().len(), 2);
     }
 
     /// A cancel whose job still waits takes it out unanswered and is not
@@ -419,13 +469,13 @@ mod tests {
     fn stop_ends_after_the_current_job() {
         let log = Log::default();
         let gate = gate();
-        let (worker, _threads) = recording(Some(Arc::clone(&gate)));
+        let started = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (worker, _threads) = recording_counted(Some(Arc::clone(&gate)), Arc::clone(&started));
         let (running, queued) = (job(&log), job(&log));
         let (tr, tq) = (running.ticket, queued.ticket);
         worker.push(running);
-        // The thread took the first job (its take cleared the latch) and is
-        // held at the gate.
-        assert!(wait_for(|| !worker.shared.queue.is_queued()));
+        // The thread popped the first job and is held at the gate.
+        assert!(wait_for(|| started.load(Ordering::SeqCst) == 1));
         worker.push(queued);
         assert!(!worker.stop(Duration::from_millis(20)), "still blocked");
         let late = job(&log);

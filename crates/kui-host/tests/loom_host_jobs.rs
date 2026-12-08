@@ -2,12 +2,11 @@
 //! one shape behind a window cell's job field, the process queue and the
 //! worker's queue. Producers push (a window's hand-off, a handle's
 //! request) while the consumer (the process executor's pass, the worker)
-//! takes. loom runs each model under every interleaving up to the
+//! pops one job at a time, and a closer (the run's end, a window's)
+//! closes it. loom runs each model under every interleaving up to the
 //! preemption bound. Its limits (loom's README): `SeqCst` is treated as
-//! `AcqRel`, and load buffering is not explored. The queue's latch needs
-//! no more than its lock's order: a take that missed a push released the
-//! lock before the push took it, so the take's clear happens before the
-//! push's swap.
+//! `AcqRel`, and load buffering is not explored. The queue's latch changes
+//! only under its lock, so it needs no more than the lock's order.
 //!
 //! The crate compiles only under `cfg(loom)`. It includes the shipped
 //! source by path, so `cfg(all(test, loom))` holds in it and it takes
@@ -30,7 +29,7 @@ use kui_types::host::{
     Activate, Executor, HostError, HostJob, HostReply, HostRequest, ReplySink, Ticket,
 };
 use loom::sync::Arc;
-use loom::sync::atomic::{AtomicU32, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use loom::thread;
 
 /// Answers, by ticket, recorded outside loom's model of memory.
@@ -60,13 +59,21 @@ fn cancel(ticket: Ticket) -> HostJob {
     )
 }
 
+/// The consumer's pass: pop and run until a pop finds the queue empty.
+fn pass(queue: &JobQueue) -> Vec<HostJob> {
+    let mut ran = Vec::new();
+    while let Some(job) = queue.pop() {
+        ran.push(job);
+    }
+    ran
+}
+
 /// Two producers each push a request, owing a wake on the latch's edge,
-/// while the consumer takes once. However they interleave, no request is
-/// left queued with the latch clear (a lost wake: nothing would take it),
-/// every request is taken exactly once, and a wake is owed after every
-/// take that missed one.
+/// while the consumer runs one pass. However they interleave, no request is
+/// left queued with the latch clear (a lost wake: nothing would pop it),
+/// and every request is popped exactly once.
 #[test]
-fn a_push_racing_a_take_never_loses_its_wake() {
+fn a_push_racing_a_pass_never_loses_its_wake() {
     loom::model(|| {
         let answers = Answers::default();
         let queue = Arc::new(JobQueue::default());
@@ -82,35 +89,34 @@ fn a_push_racing_a_take_never_loses_its_wake() {
                 })
             })
             .collect();
-        let mut taken = Vec::new();
-        queue.take(&mut taken);
+        let ran = pass(&queue);
         for producer in producers {
             producer.join().expect("producer");
         }
         let owed = queue.is_queued();
-        let mut rest = Vec::new();
-        queue.take(&mut rest);
+        let rest = pass(&queue);
         assert!(
             rest.is_empty() || owed,
             "{} left with no wake owed",
             rest.len()
         );
-        assert_eq!(taken.len() + rest.len(), 2, "each taken once");
+        assert_eq!(ran.len() + rest.len(), 2, "each popped once");
         let woken = wakes.load(Ordering::Relaxed);
         assert!((1..=2).contains(&woken), "{woken} wakes");
-        for job in taken.into_iter().chain(rest) {
+        for job in ran.into_iter().chain(rest) {
             job.answer(Ok(HostReply::Done));
         }
         assert_eq!(answers.lock().unwrap().len(), 2);
+        assert!(!queue.is_queued(), "the last pop cleared the latch");
     });
 }
 
-/// A request waits; a cancel for it races the consumer's take. Either the
-/// take got the request (it runs) and the cancel is queued behind it, or
+/// A request waits; a cancel for it races the consumer's pop. Either the
+/// pop got the request (it runs) and the cancel is queued behind it, or
 /// the cancel removed it (it never runs, answers nothing) and is not
 /// queued. Never both, never neither.
 #[test]
-fn a_cancel_racing_a_take_removes_or_follows_its_request() {
+fn a_cancel_racing_a_pop_removes_or_follows_its_request() {
     loom::model(|| {
         let answers = Answers::default();
         let queue = Arc::new(JobQueue::default());
@@ -121,13 +127,11 @@ fn a_cancel_racing_a_take_removes_or_follows_its_request() {
             let queue = Arc::clone(&queue);
             thread::spawn(move || queue.push(cancel(ticket)))
         };
-        let mut taken = Vec::new();
-        queue.take(&mut taken);
+        let first = queue.pop();
         let cancel_owed = canceller.join().expect("canceller");
-        let mut rest = Vec::new();
-        queue.take(&mut rest);
-        let ran = taken.iter().chain(&rest).any(|job| job.ticket == ticket);
-        let cancels = taken
+        let rest = pass(&queue);
+        let ran = first.iter().chain(&rest).any(|job| job.ticket == ticket);
+        let cancels = first
             .iter()
             .chain(&rest)
             .filter(|job| matches!(job.request, HostRequest::Cancel { .. }))
@@ -135,7 +139,7 @@ fn a_cancel_racing_a_take_removes_or_follows_its_request() {
         if ran {
             assert_eq!(cancels, 1, "the cancel follows the request it missed");
             assert!(
-                taken.first().is_some_and(|job| job.ticket == ticket),
+                first.as_ref().is_some_and(|job| job.ticket == ticket),
                 "the request ahead of its cancel"
             );
         } else {
@@ -145,7 +149,7 @@ fn a_cancel_racing_a_take_removes_or_follows_its_request() {
             );
             assert!(!cancel_owed, "nor owes a wake");
         }
-        for job in taken.into_iter().chain(rest) {
+        for job in first.into_iter().chain(rest) {
             job.answer(Ok(HostReply::Done));
         }
         let answered = answers.lock().unwrap().clone();
@@ -158,9 +162,9 @@ fn a_cancel_racing_a_take_removes_or_follows_its_request() {
 }
 
 /// The worker's park protocol (`src/app/host_worker.rs`'s `serve`): the
-/// worker takes, and parks when it took nothing; a push unparks it only on
-/// the latch's edge. However the push falls around the worker's take and
-/// park, the worker wakes and takes the job: a lost wake would leave it
+/// worker pops, and parks when it found nothing; a push unparks it only on
+/// the latch's edge. However the push falls around the worker's pop and
+/// park, the worker wakes and pops the job: a lost wake would leave it
 /// parked for ever, which loom reports as a deadlock.
 #[test]
 fn a_parked_worker_wakes_for_a_push() {
@@ -170,10 +174,9 @@ fn a_parked_worker_wakes_for_a_push() {
         let worker = {
             let queue = Arc::clone(&queue);
             thread::spawn(move || {
-                let mut batch = Vec::new();
                 loop {
-                    if queue.take(&mut batch) > 0 {
-                        return batch.len();
+                    if let Some(job) = queue.pop() {
+                        return job;
                     }
                     thread::park();
                 }
@@ -182,6 +185,88 @@ fn a_parked_worker_wakes_for_a_push() {
         if queue.push(request(&answers)) {
             worker.thread().unpark();
         }
-        assert_eq!(worker.join().expect("worker"), 1);
+        worker.join().expect("worker").answer(Ok(HostReply::Done));
+        assert_eq!(answers.lock().unwrap().len(), 1);
+    });
+}
+
+/// A push races the queue's close (the run's end). Either the push came
+/// first and the closer took the job (it answers `Lost` as it drops), or
+/// the close came first and the push answered `Closed`. Nothing is left
+/// in a queue nobody reads, and the job answers exactly once.
+#[test]
+fn a_push_racing_a_close_answers_once_and_strands_nothing() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let queue = Arc::new(JobQueue::default());
+        let job = request(&answers);
+        let ticket = job.ticket;
+        let producer = {
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || queue.push(job))
+        };
+        let mut taken = Vec::new();
+        queue.close(&mut taken);
+        drop(taken);
+        let _owed = producer.join().expect("producer");
+        assert!(queue.pop().is_none(), "nothing stranded");
+        let answered = answers.lock().unwrap().clone();
+        assert!(
+            answered == [(ticket, Err(HostError::Lost))]
+                || answered == [(ticket, Err(HostError::Closed))],
+            "{answered:?}"
+        );
+    });
+}
+
+/// The worker's stop (`HostWorker::stop`): close the queue, set the stop
+/// flag, unpark. Against a push and the worker's loop, the worker always
+/// ends (a lost wake or a stranded job would leave it parked, a deadlock
+/// to loom), and the job answers exactly once: run (`Done`), taken by the
+/// close (`Lost`), or refused (`Closed`).
+#[test]
+fn a_stopped_worker_ends_and_every_job_answers_once() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let queue = Arc::new(JobQueue::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (queue, stop) = (Arc::clone(&queue), Arc::clone(&stop));
+            thread::spawn(move || {
+                loop {
+                    match queue.pop() {
+                        Some(job) => {
+                            job.answer(Ok(HostReply::Done));
+                        }
+                        None if stop.load(Ordering::Acquire) => return,
+                        None => thread::park(),
+                    }
+                }
+            })
+        };
+        let job = request(&answers);
+        let ticket = job.ticket;
+        let producer = {
+            let (queue, unpark) = (Arc::clone(&queue), worker.thread().clone());
+            thread::spawn(move || {
+                if queue.push(job) {
+                    unpark.unpark();
+                }
+            })
+        };
+        let mut taken = Vec::new();
+        queue.close(&mut taken);
+        drop(taken);
+        stop.store(true, Ordering::Release);
+        worker.thread().unpark();
+        producer.join().expect("producer");
+        worker.join().expect("worker");
+        let answered = answers.lock().unwrap().clone();
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        assert_eq!(answered[0].0, ticket);
+        assert!(matches!(
+            answered[0].1,
+            Ok(()) | Err(HostError::Lost | HostError::Closed)
+        ));
     });
 }

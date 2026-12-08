@@ -35,7 +35,7 @@ use kui_types::host::{
 use parking_lot::Mutex;
 
 use crate::app::host_calls::{HostCallCell, JobRoute};
-use crate::app::host_worker::{HostWorker, RunJob};
+use crate::app::host_worker::HostWorker;
 use crate::app::ime_slot::ImeWake;
 use crate::app::job_queue::JobQueue;
 use crate::window::WindowId;
@@ -65,7 +65,7 @@ impl std::fmt::Debug for HostSeam {
 }
 
 impl HostSeam {
-    fn new(main: Arc<dyn ImeWake>, worker: RunJob) -> Self {
+    fn new(main: Arc<dyn ImeWake>, worker: RunWorker) -> Self {
         Self {
             process: JobQueue::default(),
             main,
@@ -102,9 +102,9 @@ impl JobRoute for HostSeam {
 /// The route where the host has no services (off macOS): every job a
 /// window hands off answers `Unsupported` there, at once.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Unsupported;
+pub struct NoServices;
 
-impl JobRoute for Unsupported {
+impl JobRoute for NoServices {
     fn main_jobs(&self, cell: &HostCallCell) {
         let mut jobs = Vec::new();
         cell.take_jobs(&mut jobs);
@@ -132,16 +132,24 @@ pub trait MainWindow {
 /// tests. On the main thread; it answers the job, or drops it (`Lost`).
 pub type RunMain = Box<dyn Fn(HostJob)>;
 
+/// What runs one worker job: the worker's services in an app, a recorder
+/// in tests. On the worker's thread; it answers the job, or drops it
+/// (`Lost`).
+pub type RunWorker = Box<dyn Fn(HostJob) + Send + Sync>;
+
 /// The process executor (host-seam note §3.2, "The main executor"): runs
 /// every main job, on the main thread, in its own source's callback.
 ///
 /// **One pass** ([`Self::drain`]): for each window whose job latch is set,
-/// take its jobs, make the host calls it owes, then run its jobs in order;
-/// then the process queue. The jobs are taken before the calls are made:
-/// a window writes its calls before it hands off the jobs after them, so
-/// every call a taken job followed is in the cell by then, and a Copy and
-/// then an Open URL from one handler reach the OS in that order. No borrow
-/// of the executor's state is held while a job runs.
+/// pop its jobs one at a time, and for each make the host calls the window
+/// owes, then run the job; then the process queue's jobs. A job is popped
+/// before the calls are made: a window writes its calls before it hands
+/// off the jobs after them, so every call a popped job followed is in the
+/// cell by then, and a Copy and then an Open URL from one handler reach
+/// the OS in that order. A job leaves its queue only to run, so a cancel
+/// handed off while another job runs (a nested loop's, or from the UI
+/// thread meanwhile) still removes the jobs behind it. No borrow of the
+/// executor's state is held while a job runs.
 ///
 /// **Re-entry.** A job may run a nested AppKit loop, in which the source's
 /// callback can run again. That nested pass only sets `again` and
@@ -150,8 +158,9 @@ pub type RunMain = Box<dyn Fn(HostJob)>;
 /// while `again` is set.
 ///
 /// **No request hangs.** A job that panics answers `Lost` (its drop) and
-/// is logged; the pass goes on. At exit ([`Self::stop`]) every job still
-/// queued answers `Lost`, and the worker stops.
+/// is logged; the pass goes on. At exit ([`Self::stop`]) every queue
+/// closes: the jobs still queued answer `Lost`, a request made later
+/// answers `Closed`, and the worker stops.
 pub struct ProcessExecutor {
     seam: Arc<HostSeam>,
     windows: RefCell<Vec<Rc<dyn MainWindow>>>,
@@ -160,8 +169,6 @@ pub struct ProcessExecutor {
     draining: Cell<bool>,
     /// A callback ran during the pass: run the pass again.
     again: Cell<bool>,
-    /// The pass's batch, its capacity kept between passes.
-    spare: Cell<Vec<HostJob>>,
     /// The passes run, nested callbacks included (tests).
     #[cfg(test)]
     callbacks: Cell<u32>,
@@ -198,7 +205,7 @@ impl ProcessExecutor {
     /// with `run`, worker jobs with `worker`.
     #[cfg(target_os = "macos")]
     #[must_use]
-    pub fn on_this_thread(run: RunMain, worker: RunJob) -> Rc<Self> {
+    pub fn on_this_thread(run: RunMain, worker: RunWorker) -> Rc<Self> {
         Rc::new_cyclic(|this: &Weak<Self>| {
             let this = this.clone();
             // The callback holds the executor weakly: the executor owns the
@@ -216,7 +223,7 @@ impl ProcessExecutor {
     /// An executor woken through `wake`, whose passes the caller runs
     /// ([`Self::drain`]): for headless tests.
     #[must_use]
-    pub fn with_wake(wake: Arc<dyn ImeWake>, run: RunMain, worker: RunJob) -> Rc<Self> {
+    pub fn with_wake(wake: Arc<dyn ImeWake>, run: RunMain, worker: RunWorker) -> Rc<Self> {
         Rc::new(Self::make(
             wake,
             run,
@@ -229,7 +236,7 @@ impl ProcessExecutor {
     fn make(
         wake: Arc<dyn ImeWake>,
         run: RunMain,
-        worker: RunJob,
+        worker: RunWorker,
         #[cfg(target_os = "macos")] source: Option<crate::window::main_wake::MainWakeSource>,
     ) -> Self {
         Self {
@@ -238,7 +245,6 @@ impl ProcessExecutor {
             run,
             draining: Cell::new(false),
             again: Cell::new(false),
-            spare: Cell::new(Vec::new()),
             #[cfg(test)]
             callbacks: Cell::new(0),
             #[cfg(target_os = "macos")]
@@ -265,8 +271,10 @@ impl ProcessExecutor {
     }
 
     /// Stop serving window `id` (at its close, after its UI thread ended):
-    /// the jobs it still holds move to the process queue, which runs them
-    /// if the run goes on and answers them `Lost` at exit.
+    /// its job field closes, so a later hand-off's main jobs answer
+    /// `Closed` (a UI thread detached past its bound), and the jobs it
+    /// still holds move to the process queue, whose next pass runs them
+    /// (at exit, [`Self::stop`] answers them `Lost` if no pass came first).
     pub fn remove(&self, id: WindowId) {
         let removed = {
             let mut windows = self.windows.borrow_mut();
@@ -282,7 +290,7 @@ impl ProcessExecutor {
             self.again.set(true);
         }
         let mut jobs = Vec::new();
-        window.cell().take_jobs(&mut jobs);
+        window.cell().close_jobs(&mut jobs);
         let mut wake = false;
         for job in jobs {
             wake |= self.seam.process.push(job);
@@ -297,10 +305,10 @@ impl ProcessExecutor {
         self.windows.borrow().get(at).map(Rc::clone)
     }
 
-    /// One pass (the source's callback): each window's jobs, after the
-    /// calls it owes, then the process queue's, each batch in order; again
-    /// while a nested callback asked. Allocates nothing once its batch has
-    /// grown.
+    /// One pass (the source's callback): each window's jobs, each after
+    /// the calls the window owes, then the process queue's, in order; again
+    /// while a nested callback asked. A queue whose latch is clear costs
+    /// one load. Allocates nothing.
     pub fn drain(&self) {
         #[cfg(test)]
         self.callbacks.set(self.callbacks.get() + 1);
@@ -310,34 +318,30 @@ impl ProcessExecutor {
             self.again.set(true);
             return;
         }
-        let mut batch = self.spare.take();
         loop {
             self.again.set(false);
             let mut at = 0;
             while let Some(window) = self.window_at(at) {
                 at += 1;
                 let cell = window.cell();
-                if cell.jobs_queued() && cell.take_jobs(&mut batch) > 0 {
+                if !cell.jobs_queued() {
+                    continue;
+                }
+                while let Some(job) = cell.pop_job() {
                     window.make_calls();
-                    self.run_batch(&mut batch);
+                    self.run_one(job);
                 }
             }
-            if self.seam.process.is_queued() && self.seam.process.take(&mut batch) > 0 {
-                self.run_batch(&mut batch);
+            if self.seam.process.is_queued() {
+                while let Some(job) = self.seam.process.pop() {
+                    self.run_one(job);
+                }
             }
             if !self.again.get() {
                 break;
             }
         }
-        self.spare.set(batch);
         self.draining.set(false);
-    }
-
-    /// Run `batch`'s jobs in order, leaving it empty with its capacity.
-    fn run_batch(&self, batch: &mut Vec<HostJob>) {
-        for job in batch.drain(..) {
-            self.run_one(job);
-        }
     }
 
     /// Run one job, timed at debug level. A panic answers `Lost` (the job
@@ -358,18 +362,20 @@ impl ProcessExecutor {
         }
     }
 
-    /// At exit: stop the worker (within `within`, then detached), and
-    /// answer `Lost` to every main job still queued (into closed inboxes,
-    /// on this thread). Returns whether the worker ended in time.
+    /// At exit: close every queue, so a request made from now on answers
+    /// `Closed` (a [`HostHandle`]'s, a detached UI thread's hand-off) and
+    /// none waits for a pass that will not come; answer `Lost` to every
+    /// main job still queued (into closed inboxes, on this thread); then
+    /// stop the worker (within `within`, then detached). Returns whether
+    /// the worker ended in time.
     pub fn stop(&self, within: Duration) -> bool {
-        let ended = self.seam.worker.stop(within);
         let mut jobs = Vec::new();
+        self.seam.process.close(&mut jobs);
         for window in self.windows.borrow().iter() {
-            window.cell().take_jobs(&mut jobs);
+            window.cell().close_jobs(&mut jobs);
         }
-        self.seam.process.take(&mut jobs);
         drop(jobs);
-        ended
+        self.seam.worker.stop(within)
     }
 }
 
@@ -389,7 +395,7 @@ impl HostHandle {
     pub fn request<A: Ask>(&self, request: A) -> HostFuture<A::Answer> {
         let slot = Arc::new(Mutex::new(Slot::default()));
         let sink: Box<dyn ReplySink> = Box::new(FutureSink::<A::Answer>(Arc::clone(&slot)));
-        let job = HostJob::new(request.into(), Some(sink));
+        let job = HostJob::new(HostRequest::from_ask(request), Some(sink));
         let (ticket, on) = (job.ticket, job.executor());
         self.seam.submit(job);
         HostFuture {
@@ -403,8 +409,10 @@ impl HostHandle {
     /// Ask for `request` when nobody needs the answer: nothing is woken
     /// when it ends, and an error is logged at debug level.
     pub fn send<A: Ask>(&self, request: A) {
-        self.seam
-            .submit(HostJob::new(request.into(), Some(Box::new(LogSink))));
+        self.seam.submit(HostJob::new(
+            HostRequest::from_ask(request),
+            Some(Box::new(LogSink)),
+        ));
     }
 }
 
@@ -598,7 +606,11 @@ mod fake {
     ///
     /// As a window's job route ([`JobRoute`]) it takes the window's jobs
     /// from its cell as they are handed off, main and worker alike, and
-    /// counts the main executor's wakes ([`Self::main_wakes`]).
+    /// counts the main executor's wakes ([`Self::main_wakes`]). Its order
+    /// ([`Self::seen`]) is start order for each executor; across the two it
+    /// is not, as on the system host, where they are separate threads (a
+    /// hand-off passes its worker jobs on before it wakes the main
+    /// executor).
     ///
     /// Each later service's own fake (scripted panels, a memory keychain)
     /// joins it with that service's PR.
@@ -1219,11 +1231,11 @@ mod seam_tests {
         assert!(executor.stop(Duration::from_secs(1)));
     }
 
-    /// Where the host has no services, the `Unsupported` route answers
-    /// every handed-off job at once, main or worker, and leaves nothing in
-    /// the window's field.
+    /// Where the host has no services, the [`NoServices`] route answers
+    /// every handed-off job `Unsupported` at once, main or worker, and
+    /// leaves nothing in the window's field.
     #[test]
-    fn the_unsupported_route_answers_every_job_at_once() {
+    fn a_route_with_no_services_answers_every_job_at_once() {
         let (tx, rx) = std::sync::mpsc::channel();
         struct Answer(std::sync::mpsc::Sender<Result<HostReply, HostError>>);
         impl ReplySink for Answer {
@@ -1232,7 +1244,7 @@ mod seam_tests {
             }
         }
         let cell = HostCallCell::new(WindowId::next(), Arc::new(Quiet))
-            .with_route(Arc::new(Unsupported) as Arc<dyn JobRoute>);
+            .with_route(Arc::new(NoServices) as Arc<dyn JobRoute>);
         let main = HostJob::new(
             OpenUrl::web("https://a.example").into(),
             Some(Box::new(Answer(tx.clone()))),
@@ -1314,26 +1326,39 @@ mod seam_tests {
     /// A job that runs a nested loop, in which the source's callback runs
     /// again, gets one nested callback per signal: it only sets `again`,
     /// never signals; the outer pass then runs what the nested callback
-    /// was for, after the job, in order.
+    /// was for, after the job, in order. A request queued behind the
+    /// running job (the process queue, still being popped) owes no wake at
+    /// all: the outer pass reaches it.
     #[test]
     fn a_nested_callback_sets_again_and_never_signals() {
         let log = Log::default();
         let handle: Rc<OnceCell<HostHandle>> = Rc::default();
+        let cell: Rc<OnceCell<Arc<HostCallCell>>> = Rc::default();
         let this: Rc<OnceCell<Weak<ProcessExecutor>>> = Rc::default();
         let wakes = Arc::new(Wakes::default());
         let executor = {
-            let (log, handle, this) = (Rc::clone(&log), Rc::clone(&handle), Rc::clone(&this));
+            let (log, handle, cell, this) = (
+                Rc::clone(&log),
+                Rc::clone(&handle),
+                Rc::clone(&cell),
+                Rc::clone(&this),
+            );
             ProcessExecutor::with_wake(
                 Arc::clone(&wakes) as Arc<dyn ImeWake>,
                 Box::new(move |job: HostJob| {
                     log.borrow_mut().push(name(&job));
                     if matches!(job.request, HostRequest::Activate(_)) {
-                        // The nested loop: a request arrives and its signal
-                        // runs the callback inside this job, many turns.
+                        // The nested loop: a window hands off a request
+                        // (its edge signals the source, whose callback runs
+                        // inside this job, many turns), and a task queues
+                        // one behind this job.
+                        cell.get()
+                            .expect("set")
+                            .hand_off(&mut vec![open("https://nested.example")]);
                         handle
                             .get()
                             .expect("set")
-                            .send(OpenUrl::web("https://nested.example"));
+                            .send(OpenUrl::web("https://queued.example"));
                         let executor = this.get().and_then(Weak::upgrade).expect("alive");
                         for _ in 0..10 {
                             executor.drain();
@@ -1346,14 +1371,22 @@ mod seam_tests {
         };
         let _ = this.set(Rc::downgrade(&executor));
         let _ = handle.set(executor.handle());
+        let _ = cell.set(window(&executor, &log));
         executor.handle().send(Activate);
         assert_eq!(wakes.count(), 1);
         executor.drain();
-        assert_eq!(log_of(&log), ["activate", "open https://nested.example"]);
+        assert_eq!(
+            log_of(&log),
+            [
+                "activate",
+                "open https://queued.example",
+                "open https://nested.example"
+            ]
+        );
         assert_eq!(
             wakes.count(),
             2,
-            "the nested request's own edge, no re-signal"
+            "the window's edge only: no re-signal, and none for the queued request"
         );
         assert_eq!(
             executor.callbacks.get(),
@@ -1361,6 +1394,171 @@ mod seam_tests {
             "each nested call returned at once"
         );
         assert!(!executor.draining.get() && !executor.again.get());
+    }
+
+    /// A cancel handed off while a job runs reaches a job queued behind
+    /// it: jobs leave their queue one at a time, each as it is about to
+    /// run.
+    #[test]
+    fn a_cancel_reaches_the_job_behind_the_running_one() {
+        let log = Log::default();
+        /// The cancel to hand off while the first job runs, and its cell.
+        type Plant = Rc<RefCell<Option<(Arc<HostCallCell>, HostJob)>>>;
+        let plant = Plant::default();
+        let executor = {
+            let (log, plant) = (Rc::clone(&log), Rc::clone(&plant));
+            ProcessExecutor::with_wake(
+                Arc::new(Wakes::default()) as Arc<dyn ImeWake>,
+                Box::new(move |job: HostJob| {
+                    log.borrow_mut().push(name(&job));
+                    // The UI thread hands off a cancel while this job runs.
+                    if let Some((cell, cancel)) = plant.borrow_mut().take() {
+                        cell.hand_off(&mut vec![cancel]);
+                    }
+                    job.answer(Ok(HostReply::Done));
+                }),
+                Box::new(drop),
+            )
+        };
+        let cell = window(&executor, &log);
+        let (a, b, c) = (
+            open("https://a.example"),
+            open("https://b.example"),
+            open("https://c.example"),
+        );
+        *plant.borrow_mut() = Some((Arc::clone(&cell), cancel(&b)));
+        cell.hand_off(&mut vec![a, b, c]);
+        executor.drain();
+        assert_eq!(
+            log_of(&log),
+            ["open https://a.example", "open https://c.example"],
+            "b was removed while a ran"
+        );
+        assert!(!cell.jobs_queued());
+    }
+
+    /// A main job that panics answers `Lost`, and the pass goes on.
+    #[test]
+    fn a_panicking_main_job_answers_lost_and_the_pass_goes_on() {
+        let log = Log::default();
+        let executor = {
+            let log = Rc::clone(&log);
+            ProcessExecutor::with_wake(
+                Arc::new(Wakes::default()) as Arc<dyn ImeWake>,
+                Box::new(move |job: HostJob| {
+                    assert!(
+                        !matches!(job.request, HostRequest::Activate(_)),
+                        "a planted panic"
+                    );
+                    log.borrow_mut().push(name(&job));
+                    job.answer(Ok(HostReply::Done));
+                }),
+                Box::new(drop),
+            )
+        };
+        let handle = executor.handle();
+        let mut boom = handle.request(Activate);
+        let mut after = handle.request(OpenUrl::web("https://a.example"));
+        executor.drain();
+        assert_eq!(
+            poll(&mut boom, Waker::noop()),
+            Poll::Ready(Err(HostError::Lost))
+        );
+        assert_eq!(poll(&mut after, Waker::noop()), Poll::Ready(Ok(())));
+        assert_eq!(log_of(&log), ["open https://a.example"]);
+        assert!(!executor.draining.get());
+    }
+
+    /// A window removed during a pass (a job's nested loop closed it):
+    /// its field closes, its waiting jobs move to the process queue and
+    /// run later in the same pass, and a later hand-off from its UI thread
+    /// answers `Closed`.
+    #[test]
+    fn a_window_removed_during_a_pass_runs_its_jobs_and_refuses_more() {
+        let log = Log::default();
+        let this: Rc<OnceCell<Weak<ProcessExecutor>>> = Rc::default();
+        let other: Rc<OnceCell<WindowId>> = Rc::default();
+        let executor = {
+            let (log, this, other) = (Rc::clone(&log), Rc::clone(&this), Rc::clone(&other));
+            ProcessExecutor::with_wake(
+                Arc::new(Wakes::default()) as Arc<dyn ImeWake>,
+                Box::new(move |job: HostJob| {
+                    log.borrow_mut().push(name(&job));
+                    if matches!(job.request, HostRequest::Activate(_)) {
+                        let executor = this.get().and_then(Weak::upgrade).expect("alive");
+                        executor.remove(*other.get().expect("set"));
+                        assert!(executor.again.get(), "the pass runs again");
+                    }
+                    job.answer(Ok(HostReply::Done));
+                }),
+                Box::new(drop),
+            )
+        };
+        let _ = this.set(Rc::downgrade(&executor));
+        let first = window(&executor, &log);
+        let second = window(&executor, &log);
+        let _ = other.set(second.id());
+        first.hand_off(&mut vec![HostJob::new(Activate.into(), None)]);
+        second.hand_off(&mut vec![open("https://b.example")]);
+        executor.drain();
+        assert_eq!(log_of(&log), ["activate", "open https://b.example"]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        struct Answer(std::sync::mpsc::Sender<Result<HostReply, HostError>>);
+        impl ReplySink for Answer {
+            fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+                let _ = self.0.send(result);
+            }
+        }
+        second.hand_off(&mut vec![HostJob::new(
+            OpenUrl::web("https://late.example").into(),
+            Some(Box::new(Answer(tx))),
+        )]);
+        assert_eq!(rx.try_recv(), Ok(Err(HostError::Closed)));
+        assert!(!second.jobs_queued());
+    }
+
+    /// After the executor stops, every request answers `Closed` at once:
+    /// a handle's, main or worker, and a window's hand-off; none waits for
+    /// a pass that will not come, and nothing is woken.
+    #[test]
+    fn a_request_after_stop_answers_closed() {
+        let log = Log::default();
+        let (executor, wakes) = executor(&log);
+        let cell = window(&executor, &log);
+        let handle = executor.handle();
+        assert!(executor.stop(Duration::from_secs(1)));
+        let mut main = handle.request(OpenUrl::web("https://a.example"));
+        assert_eq!(
+            poll(&mut main, Waker::noop()),
+            Poll::Ready(Err(HostError::Closed))
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        struct Answer(std::sync::mpsc::Sender<Result<HostReply, HostError>>);
+        impl ReplySink for Answer {
+            fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+                let _ = self.0.send(result);
+            }
+        }
+        cell.hand_off(&mut vec![
+            HostJob::new(
+                OpenUrl::web("https://b.example").into(),
+                Some(Box::new(Answer(tx.clone()))),
+            ),
+            HostJob::new(
+                HostRequest::Cancel {
+                    ticket: Ticket::next(),
+                    on: Executor::Worker,
+                },
+                Some(Box::new(Answer(tx))),
+            ),
+        ]);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Err(HostError::Closed), Err(HostError::Closed)]
+        );
+        assert_eq!(wakes.count(), 0);
+        executor.drain();
+        assert!(log_of(&log).is_empty(), "nothing ran");
     }
 
     /// A window removed while it holds jobs: they move to the process
@@ -1424,5 +1622,61 @@ mod seam_tests {
             turn();
         }
         assert_eq!(executor.callbacks.get(), 1, "idle: nothing runs");
+    }
+
+    /// A job that runs a nested run loop (a modal panel's) on the real
+    /// source: a window's request handed off inside it signals once, the
+    /// nested turn runs the callback once (it only sets `again`), the
+    /// nested turns after it run nothing (no signal, so no busy loop), and
+    /// the outer pass runs the request after the job.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_nested_run_loop_on_the_real_source_never_spins() {
+        use objc2_core_foundation_03::{CFRunLoop, kCFRunLoopDefaultMode};
+        let turn = || {
+            // SAFETY: CoreFoundation's constant, set before any code runs.
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.0, true);
+        };
+        let log = Log::default();
+        let cell: Rc<OnceCell<Arc<HostCallCell>>> = Rc::default();
+        let executor = {
+            let (ran, cell) = (Rc::clone(&log), Rc::clone(&cell));
+            ProcessExecutor::on_this_thread(
+                Box::new(move |job: HostJob| {
+                    ran.borrow_mut().push(name(&job));
+                    if matches!(job.request, HostRequest::Activate(_)) {
+                        cell.get()
+                            .expect("set")
+                            .hand_off(&mut vec![open("https://nested.example")]);
+                        for _ in 0..10 {
+                            turn();
+                        }
+                        ran.borrow_mut().push("nested loop ended".to_owned());
+                    }
+                    job.answer(Ok(HostReply::Done));
+                }),
+                Box::new(drop),
+            )
+        };
+        let _ = cell.set(window(&executor, &log));
+        executor.handle().send(Activate);
+        turn();
+        assert_eq!(
+            log_of(&log),
+            [
+                "activate",
+                "nested loop ended",
+                "open https://nested.example"
+            ]
+        );
+        assert_eq!(
+            executor.callbacks.get(),
+            2,
+            "the outer pass and one nested callback"
+        );
+        for _ in 0..5 {
+            turn();
+        }
+        assert_eq!(executor.callbacks.get(), 2, "idle again");
     }
 }

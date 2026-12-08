@@ -46,14 +46,16 @@
 //! ([`HostCallCell::hand_off`]) stamps each job its app code started with
 //! the window's host id and routes it by executor. A main job goes into
 //! the cell's job field, which has a latch of its own: its clean-to-dirty
-//! edge wakes the process executor ([`JobRoute::main_jobs`]), which takes
-//! the jobs, makes the window's owed calls, then runs the jobs, in order
-//! ([`HostCallCell::take_jobs`] swaps in the executor's spare buffer). A
-//! worker job goes straight to the worker's queue ([`JobRoute::worker`]),
-//! waking no main thread. Jobs are not calls: they are taken only by the
-//! process executor, never by the text view's calls-only take before a
-//! Paste. A cancel whose request still waits in the field removes it there
-//! ([`HostJob::queue_into`]).
+//! edge wakes the process executor ([`JobRoute::main_jobs`]), which pops
+//! the jobs one at a time, each just before it runs, making the window's
+//! owed calls first ([`HostCallCell::pop_job`]). A worker job goes
+//! straight to the worker's queue ([`JobRoute::worker`]), waking no main
+//! thread. Jobs are not calls: they are taken only by the process
+//! executor, never by the text view's calls-only take before a Paste. A
+//! cancel whose request still waits in the field removes it there
+//! ([`HostJob::queue_into`]). Once the window is removed from the
+//! executor the field is closed ([`HostCallCell::close_jobs`]): a later
+//! hand-off's main jobs answer `Closed`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -215,8 +217,9 @@ fn runaway(count: usize) {
 /// tests the fake host, which takes the jobs at once.
 pub trait JobRoute: Send + Sync + 'static {
     /// `cell` gained main jobs and its job latch was clean: wake their
-    /// executor, which takes them ([`HostCallCell::take_jobs`]). Called on
-    /// the UI thread at the hand-off, with no lock held. Must not block.
+    /// executor, which pops them ([`HostCallCell::pop_job`]) or takes them
+    /// ([`HostCallCell::take_jobs`]). Called on the UI thread at the
+    /// hand-off, with no lock held. Must not block.
     fn main_jobs(&self, cell: &HostCallCell);
     /// Queue `job` on the worker (in arrival order). Must not block or run
     /// the job here.
@@ -300,8 +303,9 @@ impl HostCallCell {
     /// UI thread: the hand-off. Drain `jobs` (the window's outbox's take),
     /// in order: stamp each with the window's host id; a main job goes
     /// into the job field ([`HostJob::queue_into`]: a cancel whose request
-    /// still waits there removes it), a worker job to the worker. When the
-    /// field gained a job and was clean, wake the process executor once.
+    /// still waits there removes it; once the field is closed, the job
+    /// answers `Closed`), a worker job to the worker. When the field gained
+    /// a job and was clean, wake the process executor once.
     /// `jobs` keeps its capacity. Never waits for the host: each lock is
     /// held for one push.
     pub fn hand_off(&self, jobs: &mut Vec<HostJob>) {
@@ -327,17 +331,32 @@ impl HostCallCell {
         }
     }
 
-    /// Host (the process executor): re-arm, then move every main job
-    /// handed off so far, in order, to the end of `into`. Into an empty
-    /// `into` it swaps the two buffers, so an executor that passes back
-    /// its last take's buffer, emptied, keeps both capacities. Returns how
-    /// many it moved.
+    /// Host (the process executor): the oldest main job, out of the field
+    /// as it is about to run, so a cancel handed off meanwhile still
+    /// reaches the jobs behind it. `None` when none waits, which re-arms
+    /// the latch: the next hand-off wakes the executor.
+    pub fn pop_job(&self) -> Option<HostJob> {
+        self.jobs.pop()
+    }
+
+    /// Host (a consumer that answers them all at once: the fake host, a
+    /// route with no services): re-arm, then move every main job handed
+    /// off so far, in order, to the end of `into`. Returns how many it
+    /// moved.
     pub fn take_jobs(&self, into: &mut Vec<HostJob>) -> usize {
         self.jobs.take(into)
     }
 
-    /// Host: whether the executor's wake for jobs is owed and not yet
-    /// answered (the latch [`Self::take_jobs`] re-arms). One load.
+    /// Host, as the window leaves the executor: close the job field, so a
+    /// later hand-off's main jobs answer `Closed` (a UI thread detached
+    /// past its bound), and move what waits, in order, to the end of
+    /// `into`. Returns how many moved.
+    pub fn close_jobs(&self, into: &mut Vec<HostJob>) -> usize {
+        self.jobs.close(into)
+    }
+
+    /// Host: whether the executor's wake for jobs is owed and no pop has
+    /// found the field empty since. One load.
     pub fn jobs_queued(&self) -> bool {
         self.jobs.is_queued()
     }

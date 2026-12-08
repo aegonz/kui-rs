@@ -10,10 +10,12 @@
 //!   host checks run again on the parsed URL. Then `NSWorkspace`'s
 //!   asynchronous `openURL:configuration:completionHandler:`, with an open
 //!   configuration that activates the browser: its completion runs on a
-//!   private queue and answers there (`Done`, `NoHandler` or `Os`), never
-//!   through the main thread.
+//!   private queue and answers there (`Done`, `NoHandler`, `Denied` or
+//!   `Os`), never through the main thread.
 //! - **Reveal.** `activateFileViewerSelectingURLs:` with a file URL for
-//!   each path. Answers `Done`.
+//!   each path (absolute, by the request's check). Each URL is made with
+//!   `fileURLWithPath:isDirectory:`, a trailing `/` saying which, so no
+//!   path costs the main thread a file-system check. Answers `Done`.
 //! - **Activate.** `NSApplication`'s `activate` (macOS 14): cooperative, so
 //!   the OS may decline; it answers `Done` either way.
 //!
@@ -30,6 +32,12 @@ use parking_lot::Mutex;
 
 /// LaunchServices' `kLSApplicationNotFoundErr`: no app opens the URL.
 const APPLICATION_NOT_FOUND: isize = -10814;
+
+/// `userCanceledErr`: the user declined (the prompt to open an app).
+const USER_CANCELED: isize = -128;
+
+/// The domain of an `OSStatus` error, LaunchServices' own.
+const OS_STATUS_DOMAIN: &str = "NSOSStatusErrorDomain";
 
 /// Run one checked main job: an open URL, a reveal or an activate.
 pub(super) fn run(job: HostJob) {
@@ -101,20 +109,42 @@ fn open_url(url: &NSURL, job: HostJob) {
     );
 }
 
-/// The host error an open's `NSError` stands for.
+/// The host error an open's `NSError` stands for: a LaunchServices status
+/// KUI names (no app, the user declined), its own or one it wraps;
+/// otherwise its code, with its domain logged at debug.
 fn failure(error: &NSError) -> HostError {
+    if let Some(named) = named_status(error) {
+        return named;
+    }
+    for underlying in error.underlyingErrors().iter() {
+        if let Some(named) = named_status(&underlying) {
+            return named;
+        }
+    }
     let code = error.code();
-    if code == APPLICATION_NOT_FOUND {
-        HostError::NoHandler
-    } else {
-        HostError::Os(code as i64)
+    tracing::debug!(domain = %error.domain(), code, "an open failed");
+    HostError::Os(code as i64)
+}
+
+/// The host error a LaunchServices status names; `None` for any other
+/// status or domain.
+fn named_status(error: &NSError) -> Option<HostError> {
+    if error.domain().to_string() != OS_STATUS_DOMAIN {
+        return None;
+    }
+    match error.code() {
+        APPLICATION_NOT_FOUND => Some(HostError::NoHandler),
+        USER_CANCELED => Some(HostError::Denied),
+        _ => None,
     }
 }
 
 /// Show `paths` selected in the Finder.
 fn reveal_paths<'a>(paths: impl Iterator<Item = &'a str>) {
     let urls: Vec<Retained<NSURL>> = paths
-        .map(|path| NSURL::fileURLWithPath(&NSString::from_str(path)))
+        .map(|path| {
+            NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), path.ends_with('/'))
+        })
         .collect();
     let urls = NSArray::from_retained_slice(&urls);
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
@@ -157,14 +187,34 @@ mod tests {
         );
     }
 
-    /// LaunchServices' "no application" error is `NoHandler`; any other is
-    /// its status.
+    /// LaunchServices' "no application" status is `NoHandler` and its
+    /// "user cancelled" is `Denied`, in the status domain or wrapped as an
+    /// underlying error; any other error is its code. A code alone, in
+    /// another domain, names nothing.
     #[test]
     fn an_open_error_maps_to_its_host_error() {
-        let domain = NSString::from_str("NSOSStatusErrorDomain");
-        let none = NSError::new(APPLICATION_NOT_FOUND, &domain);
+        let status = NSString::from_str(OS_STATUS_DOMAIN);
+        let cocoa = NSString::from_str("NSCocoaErrorDomain");
+        let none = NSError::new(APPLICATION_NOT_FOUND, &status);
         assert_eq!(failure(&none), HostError::NoHandler);
-        let other = NSError::new(-50, &domain);
-        assert_eq!(failure(&other), HostError::Os(-50));
+        assert_eq!(
+            failure(&NSError::new(USER_CANCELED, &status)),
+            HostError::Denied
+        );
+        assert_eq!(failure(&NSError::new(-50, &status)), HostError::Os(-50));
+        assert_eq!(
+            failure(&NSError::new(APPLICATION_NOT_FOUND, &cocoa)),
+            HostError::Os(APPLICATION_NOT_FOUND as i64),
+            "the code of another domain is not a status"
+        );
+        let key = NSString::from_str("NSUnderlyingError");
+        let info = objc2_foundation_03::NSDictionary::<NSString, objc2_06::runtime::AnyObject>::from_slices(
+            &[&*key],
+            &[AsRef::<objc2_06::runtime::AnyObject>::as_ref(&*none)],
+        );
+        // SAFETY: the user info maps a string key to an object, as
+        // `NSError` documents.
+        let wrapped = unsafe { NSError::errorWithDomain_code_userInfo(&cocoa, 256, Some(&info)) };
+        assert_eq!(failure(&wrapped), HostError::NoHandler);
     }
 }
