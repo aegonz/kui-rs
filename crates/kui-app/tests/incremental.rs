@@ -804,6 +804,16 @@ fn dropped_given_bounds_are_caught() {
     );
 }
 
+/// Kept runs gone wrong inside a FULL frame (it spoils the kept runs it is
+/// about to push, so the chunk is written empty) are caught by the replay
+/// check: the replay writes every chunk from its records (F-682). While it
+/// pushed the kept runs, it pushed the spoiled ones too and agreed with the
+/// drawing side the FULL built; only the records and store checks saw them.
+#[test]
+fn kept_runs_spoiled_in_a_full_frame_are_caught_by_the_replay() {
+    hunt_paint(PaintMutant::KeptRunsSpoil, &[Check::Replay]);
+}
+
 /// Every check but the recheck off: a dropped Paint edge leaves a painting
 /// node that should have re-painted with its old records, and re-running
 /// its Paint shows it. (The edge is a Paint one so layout stays right: a

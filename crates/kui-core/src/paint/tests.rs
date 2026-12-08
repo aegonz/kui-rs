@@ -7,7 +7,10 @@
 //! until a write, through a chunk move, grown with the runs, freed with
 //! the node and not handed to the next node at its index, a run a row for
 //! a quad or line run of two rows, and glyph runs of rows in turn; each
-//! pushed again bit for bit as its write pushed it.
+//! pushed again bit for bit as its write pushed it, and as the replay
+//! (which writes every chunk from its records, never pushing kept runs)
+//! writes it. With `mutants`, a planted wrong kept run shows against
+//! the replay.
 
 use kui_records::{
     AA_PAD_PX, DeltaCapacity, FrameDelta, GlyphRec, KindId, Paint, RowIndex, Run, SNAP_PAD_PX,
@@ -857,7 +860,8 @@ fn quads_run(x: f32) -> [(KindId, u32, [f32; 4], f32); 1] {
     )]
 }
 
-/// Runs replays and FULL frames pushed as they were kept so far.
+/// Runs FULL frames pushed as they were kept so far (a replay pushes
+/// none).
 fn kept_pushes(w: &Window) -> u64 {
     w.phases.paint_stats().kept_pushes
 }
@@ -911,22 +915,29 @@ fn a_full_publish_keeps_runs_until_the_chunk_is_written() {
     assert_eq!(kept_runs(&w), kept + 1, "the FULL frame kept the run");
     assert_eq!(kept_pushes(&w), pushes, "from the write");
     assert_eq!(strip(&replayed(&mut w, node)), quads_run(0.0));
-    assert_eq!(kept_pushes(&w), pushes + 1, "a replay after it pushes it");
+    assert_eq!(
+        kept_pushes(&w),
+        pushes,
+        "a replay writes it from its records"
+    );
     w.frame(true);
     assert_eq!(strip(&w.runs(node)), quads_run(0.0));
-    assert_eq!(kept_pushes(&w), pushes + 2, "and so does the next FULL");
-    assert_eq!(kept_runs(&w), kept + 1, "which keeps nothing anew");
-    // A write forgets them: the replay works the new records out.
+    assert_eq!(kept_pushes(&w), pushes + 1, "the next FULL pushes it");
+    assert_eq!(kept_runs(&w), kept + 1, "and keeps nothing anew");
+    // A write forgets them: the next FULL works the new records out.
     w.edit(node, quads(20.0));
     w.frame(false);
     assert_eq!(strip(&w.runs(node)), quads_run(20.0));
     assert_eq!(strip(&replayed(&mut w, node)), quads_run(20.0));
-    assert_eq!(kept_pushes(&w), pushes + 2, "the written chunk keeps none");
     w.frame(true);
     assert_eq!(strip(&w.runs(node)), quads_run(20.0));
-    assert_eq!(kept_runs(&w), kept + 2, "until the next FULL");
+    assert_eq!(kept_pushes(&w), pushes + 1, "the written chunk keeps none");
+    assert_eq!(kept_runs(&w), kept + 2, "until this FULL");
+    w.frame(true);
+    assert_eq!(strip(&w.runs(node)), quads_run(20.0));
+    assert_eq!(kept_pushes(&w), pushes + 2, "which keeps the new run");
     assert_eq!(strip(&replayed(&mut w, node)), quads_run(20.0));
-    assert_eq!(kept_pushes(&w), pushes + 3, "which keeps the new run");
+    assert_eq!(kept_pushes(&w), pushes + 2, "a replay pushes none");
 }
 
 #[test]
@@ -943,6 +954,8 @@ fn a_chunk_moved_by_a_new_reserve_keeps_its_runs() {
         "anchor: the move writes nothing"
     );
     assert_eq!(strip(&replayed(&mut w, node)), quads_run(0.0));
+    w.frame(true);
+    assert_eq!(strip(&w.runs(node)), quads_run(0.0));
     assert_eq!(kept_pushes(&w), kept + 1, "the moved records keep theirs");
 }
 
@@ -969,12 +982,14 @@ fn kept_runs_grow_with_the_runs_and_an_unmount_frees_them() {
     let kinds: Vec<_> = w.runs(node).iter().map(|run| run.kind).collect();
     assert_eq!(kinds, [KindId::Quad, KindId::Glyph].repeat(3));
     assert_eq!(kept_runs(&w), kept + 6, "each run kept, the glyph runs too");
+    w.frame(true);
     assert_eq!(
-        replayed_exact(&mut w, node),
+        exact(&w.delta, &w.runs(node)),
         written,
-        "replayed bit for bit"
+        "pushed again bit for bit"
     );
-    assert_eq!(kept_pushes(&w), pushes + 6, "and pushed as kept");
+    assert_eq!(kept_pushes(&w), pushes + 6, "as kept");
+    assert_eq!(replayed_exact(&mut w, node), written, "the replay too");
     assert_eq!(
         chunks(&w),
         empty + 2,
@@ -1006,9 +1021,10 @@ fn a_reused_index_keeps_the_runs_of_its_own_records() {
     assert_eq!(strip(&w.runs(node)), quads_run(30.0));
     assert_eq!(strip(&w.runs(other)), quads_run(60.0));
     assert_eq!(kept_runs(&w), kept + 2, "each node's own run kept");
-    assert_eq!(strip(&replayed(&mut w, node)), quads_run(30.0));
-    assert_eq!(strip(&replayed(&mut w, other)), quads_run(60.0));
-    assert_eq!(kept_pushes(&w), pushes + 4, "two replays of both");
+    w.frame(true);
+    assert_eq!(strip(&w.runs(node)), quads_run(30.0));
+    assert_eq!(strip(&w.runs(other)), quads_run(60.0));
+    assert_eq!(kept_pushes(&w), pushes + 2, "both pushed as kept");
     assert_eq!(chunks(&w), empty + 4);
     for id in [node, other] {
         w.phases.lease().unmount(id).expect("an unmount");
@@ -1018,7 +1034,8 @@ fn a_reused_index_keeps_the_runs_of_its_own_records() {
 }
 
 /// A stored quad run of two rows is pushed as a run a row: the FULL keeps
-/// both, and the next FULL and a replay push both as kept, bit for bit.
+/// both, and the next FULL pushes both as kept, bit for bit, as the
+/// replay writes them.
 #[test]
 fn a_quad_run_of_two_rows_keeps_a_run_a_row() {
     let mut w = Window::new();
@@ -1041,13 +1058,13 @@ fn a_quad_run_of_two_rows_keeps_a_run_a_row() {
     );
     assert_eq!(kept_pushes(&w), pushes + 2, "both as kept");
     assert_eq!(replayed_exact(&mut w, node), runs);
-    assert_eq!(kept_pushes(&w), pushes + 4);
+    assert_eq!(kept_pushes(&w), pushes + 2, "a replay pushes none");
 }
 
 /// A stored line run of two rows (two blocks a record, the tightest fit
 /// of kept runs in a chunk's blocks) is pushed as a run a row: the FULL
-/// keeps both, and the next FULL and a replay push both as kept, bit for
-/// bit.
+/// keeps both, and the next FULL pushes both as kept, bit for bit, as
+/// the replay writes them.
 #[test]
 fn a_line_run_of_two_rows_keeps_a_run_a_row() {
     let mut w = Window::new();
@@ -1076,13 +1093,14 @@ fn a_line_run_of_two_rows_keeps_a_run_a_row() {
     );
     assert_eq!(kept_pushes(&w), pushes + 3, "each as kept");
     assert_eq!(replayed_exact(&mut w, node), runs);
-    assert_eq!(kept_pushes(&w), pushes + 6);
+    assert_eq!(kept_pushes(&w), pushes + 3, "a replay pushes none");
 }
 
 /// Glyph runs of the node's row, a group's row and its row again: three
 /// stored runs of one kind next to each other (each opens on a row
 /// change), each with its header and bounds block. The FULL keeps three
-/// runs, and the next FULL and a replay push them as kept, bit for bit.
+/// runs, and the next FULL pushes them as kept, bit for bit, as the
+/// replay writes them.
 #[test]
 fn glyph_runs_of_rows_in_turn_keep_a_run_each() {
     let mut w = Window::new();
@@ -1124,13 +1142,14 @@ fn glyph_runs_of_rows_in_turn_keep_a_run_each() {
     );
     assert_eq!(kept_pushes(&w), pushes + 3, "each as kept");
     assert_eq!(replayed_exact(&mut w, node), runs);
-    assert_eq!(kept_pushes(&w), pushes + 6);
+    assert_eq!(kept_pushes(&w), pushes + 3, "a replay pushes none");
 }
 
 /// A run of two rows pushed as a run a row, then a glyph run and a quad
 /// run of one row: the FULL frame keeps all four, read in step with the
 /// stored runs (each kept run's skip steps past a header, and the glyph
-/// run's bounds block), and a replay and the next FULL push the same.
+/// run's bounds block); the replay writes the same, and the next FULL
+/// pushes the same as kept.
 #[test]
 fn a_run_of_two_rows_before_others_keeps_every_run() {
     let mut w = Window::new();
@@ -1153,12 +1172,44 @@ fn a_run_of_two_rows_before_others_keeps_every_run() {
     );
     assert_eq!(kept_runs(&w), kept + 4, "every run kept");
     assert_eq!(replayed_exact(&mut w, node), runs);
-    assert_eq!(kept_pushes(&w), pushes + 4, "and pushed as kept");
+    assert_eq!(kept_pushes(&w), pushes, "a replay pushes none");
     w.frame(true);
     assert_eq!(
         exact(&w.delta, &w.runs(node)),
         runs,
         "a FULL after it pushes the same"
     );
-    assert_eq!(kept_pushes(&w), pushes + 8);
+    assert_eq!(kept_pushes(&w), pushes + 4, "as kept");
+}
+
+/// A planted `KeptRunsSpoil` (a FULL publish spoils the kept runs it is
+/// about to push, so the chunk is written empty) reaches the FULL frames
+/// that push kept runs alone: the FULL that writes the chunk and keeps its
+/// runs is right, the next one pushes the spoiled runs, and the replay,
+/// written from the records, shows it. A replay that pushed the kept runs
+/// would push the spoiled ones too, and agree with the FULL.
+#[cfg(feature = "mutants")]
+#[test]
+fn a_wrong_kept_run_shows_against_the_replay() {
+    let mut w = Window::new();
+    let node = w.mount(
+        RecordReserve::NONE.records(KindId::Quad, 2).glyph_run(1),
+        vec![Item::Quad([0.0, 0.0, 4.0, 4.0]), glyph(8.0, 1, LEFT, 0.0)],
+    );
+    w.phases.plant_paint(super::PaintMutant::KeptRunsSpoil);
+    w.frame(true);
+    let written = exact(&w.delta, &w.runs(node));
+    assert_eq!(written.len(), 2, "anchor: a quad run and a glyph run");
+    assert_eq!(
+        replayed_exact(&mut w, node),
+        written,
+        "the FULL that writes the chunk is right"
+    );
+    w.frame(true);
+    assert!(w.runs(node).is_empty(), "anchor: the spoiled runs pushed");
+    assert_eq!(
+        replayed_exact(&mut w, node),
+        written,
+        "the replay writes the chunk from its records"
+    );
 }
