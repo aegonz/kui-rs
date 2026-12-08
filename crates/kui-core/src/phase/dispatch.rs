@@ -77,7 +77,8 @@
 //! [`NodeFlags::BLUR_OUTSIDE`] and a primary down lies outside its subtree
 //! (or on empty space), the focus clears (`FocusCause::Pointer`) before the
 //! down is delivered; otherwise the focus stays, as `AppKit` does (a
-//! secondary down, which opens a context menu, keeps it). [`Event::FocusLost`] goes to the node that had it, then
+//! secondary down outside, which opens a context menu, keeps it).
+//! [`Event::FocusLost`] goes to the node that had it, then
 //! [`Event::FocusGained`] to the new one, at the produce point. When the
 //! focused node unmounts, the focus falls to the deepest live `FOCUSABLE`
 //! node on its last path, or to none: at the next input, or at the hover
@@ -2035,14 +2036,16 @@ impl Phases {
         self.set_focus(to, FocusCause::Program, stamp, now);
     }
 
-    /// A down on `target` (or empty space when `None`) focuses the deepest
-    /// ancestor, itself first, carrying both `FOCUSABLE` and `CLICK_FOCUS`.
-    /// When none matches and the current focus carries `BLUR_OUTSIDE`, a
-    /// primary down (`event`'s button) outside its subtree clears the focus
-    /// (`FocusCause::Pointer`) before the down is delivered; otherwise the
-    /// focus stays. Any other button keeps it: a secondary (two-finger)
-    /// down opens a context menu, and AppKit never moves the first
-    /// responder for it (MT-D2 §3.2).
+    /// A down of any button on `target` (or empty space when `None`)
+    /// focuses the deepest ancestor, itself first, carrying both
+    /// `FOCUSABLE` and `CLICK_FOCUS`. When none matches and the current
+    /// focus carries `BLUR_OUTSIDE`, a primary down (`event`'s button)
+    /// outside its subtree clears the focus (`FocusCause::Pointer`) before
+    /// the down is delivered; otherwise the focus stays. Only that outside
+    /// test looks at the button (MT-D2 §3.2): a secondary (two-finger) down
+    /// outside opens a context menu and keeps the focus, so an entry
+    /// field's draft survives it. A Control-click (primary with Control,
+    /// macOS's other context-menu click) still clears it: a residual.
     fn focus_down(
         &mut self,
         target: Option<NodeId>,
