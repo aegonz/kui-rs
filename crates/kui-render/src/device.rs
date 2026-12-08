@@ -754,6 +754,11 @@ impl DeviceShared {
     /// ([`Self::submit`]); with a handler, a validation error on a healthy
     /// device returns none too, and every window on the device would then
     /// draw nothing and report the device lost.
+    ///
+    /// A host that writes through the device's queue (`queue.write_buffer`
+    /// or `queue.write_texture`) adds work to the next submit: on wgpu 31 a
+    /// submit that follows a queue write commits one more Metal command
+    /// buffer, which holds the writes' barriers.
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }

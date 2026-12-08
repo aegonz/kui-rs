@@ -18,7 +18,9 @@
 //! - **QueueWrite** (degraded, reported): no mappable buffers, a device
 //!   that is not Metal (the noop backend in tests), or forced. One
 //!   `queue.write_buffer` or `queue.write_texture` per write; each
-//!   allocates inside wgpu.
+//!   allocates inside wgpu. On wgpu 31 a submit that follows a queue write
+//!   also commits one more Metal command buffer, which holds the writes'
+//!   barriers.
 
 pub(crate) mod completion;
 pub(crate) mod mapped;
