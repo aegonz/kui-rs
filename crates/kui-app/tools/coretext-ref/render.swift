@@ -29,7 +29,9 @@
 // fails otherwise); the 2x readings in `readings.decorations` are marked
 // non-native. The second drawing (`second_drawing`) holds the rows the
 // decoration and emoji PRs fit to; `render fit` sweeps sizes, faces and
-// baseline phases for the decoration rule (`fit.json`, `FIT.md`).
+// baseline phases for the decoration rule (`fit.json`, `FIT.md`). Both files
+// record the same conditions, the tool's last commit among them; draw them
+// together, from a committed tool.
 //
 // From the repository root (no window opens, nothing prompts):
 //   mkdir -p target/coretext-ref
@@ -38,6 +40,7 @@
 //   target/coretext-ref/render render --repo . --out crates/kui-app/tests/data/coretext \
 //     [--window-validation "<the validation's result>"]   # recorded; default "not run"
 //   target/coretext-ref/render fit --repo . --out crates/kui-app/tests/data/coretext \
+//     [--window-validation "<the validation's result>"] \
 //     [--phase-sweep]   # 13-32 pt in 64ths of a point, into fit-phases.json (not kept)
 //   target/coretext-ref/render preflight   # may this process capture its window?
 //
@@ -1141,7 +1144,7 @@ func runRender(out: URL, windowValidation: String) {
     }
     let doc: [String: Any] = [
         "schema": 1,
-        "tool": "crates/kui-app/tools/coretext-ref/render.swift",
+        "tool": toolFile,
         "conditions": conditions(missing: missing + missingSupplemental, windowValidation: windowValidation),
         "canvas_pt": [Int(canvasWidth), Int(height)],
         "pen_x_pt": Int(penX),
@@ -1187,12 +1190,13 @@ func metrics(_ face: Face, _ size: CGFloat) -> [String: Any] {
 /// size from 5 to 48 pt, Tuffy from 13.1 to 15.9 pt in tenths (its
 /// underline crosses the hairline threshold there), and at six sizes with
 /// the baseline moved off the point grid in eighths. Geometry comes from
-/// the PDF and is checked against the 1x bitmap row by row. One row per
-/// line of `fit.json`. With `phaseSweep`, instead: 13, 16, 20 and 32 pt
-/// with the baseline moved in 64ths of a point, into `fit-phases.json`
-/// (1,280 rows, not kept in the repository; FIT.md cites it).
-func runFit(out: URL, phaseSweep: Bool) {
-    let (base, _) = faces()
+/// the PDF and is checked against the 1x bitmap row by row. `fit.json` is
+/// `{conditions, rows}`: the conditions `reference.json` records, then one
+/// row per line. With `phaseSweep`, instead: 13, 16, 20 and 32 pt with the
+/// baseline moved in 64ths of a point, into `fit-phases.json` (1,280 rows,
+/// not kept in the repository; FIT.md cites it).
+func runFit(out: URL, phaseSweep: Bool, windowValidation: String) {
+    let (base, missingBase) = faces()
     let (supplemental, missing) = supplementalFaces()
     if !missing.isEmpty { fail("the fit needs \(missing.joined(separator: ", "))") }
     let pol = polarities[0]
@@ -1243,7 +1247,11 @@ func runFit(out: URL, phaseSweep: Bool) {
     }
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
     let file = out.appendingPathComponent(phaseSweep ? "fit-phases.json" : "fit.json")
-    try! ("[\n" + lines.joined(separator: ",\n") + "\n]\n").write(to: file, atomically: true, encoding: .utf8)
+    let recorded = conditions(missing: missingBase, windowValidation: windowValidation)
+    let head = shortestNumbers(try! JSONSerialization.data(withJSONObject: recorded,
+                                                           options: [.sortedKeys, .withoutEscapingSlashes]))
+    try! ("{\"conditions\":" + head + ",\n\"rows\":[\n" + lines.joined(separator: ",\n") + "\n]}\n")
+        .write(to: file, atomically: true, encoding: .utf8)
     print("wrote \(lines.count) fit rows to \(file.path)")
 }
 
@@ -1329,9 +1337,39 @@ func smoothingValue() -> Any {
     return String(describing: value!)
 }
 
+let toolFile = "crates/kui-app/tools/coretext-ref/render.swift"
+
+/// `git` in the repository: its output, trimmed; nil when it fails.
+func git(_ arguments: [String]) -> String? {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    process.arguments = ["-C", repoRoot.path] + arguments
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    guard (try? process.run()) != nil else { return nil }
+    let output = pipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { return nil }
+    return String(data: output, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// The last commit that changed this tool, which the files were drawn by;
+/// "+modified" when the working copy differs from it (a broken copy, or
+/// work in progress), "unknown" outside a git checkout.
+func toolCommit() -> String {
+    guard let commit = git(["log", "-1", "--format=%H", "--", toolFile]), !commit.isEmpty else {
+        return "unknown"
+    }
+    return git(["diff", "--quiet", "HEAD", "--", toolFile]) != nil ? commit : commit + "+modified"
+}
+
+/// What both `reference.json` and `fit.json` record about how they were
+/// drawn; the test refuses either without it.
 func conditions(missing: [String], windowValidation: String) -> [String: Any] {
     let v = ProcessInfo.processInfo.operatingSystemVersion
     return [
+        "tool_commit": toolCommit(),
         "macos_version": "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)",
         "macos_build": sysctl("kern.osversion"),
         // Absent (null) means smoothing on; 0 means off (System Settings'
@@ -1485,7 +1523,8 @@ case "render":
     runRender(out: URL(fileURLWithPath: out), windowValidation: option("--window-validation") ?? "not run")
 case "fit":
     guard let out = option("--out") else { fail("fit needs --out <dir>") }
-    runFit(out: URL(fileURLWithPath: out), phaseSweep: CommandLine.arguments.contains("--phase-sweep"))
+    runFit(out: URL(fileURLWithPath: out), phaseSweep: CommandLine.arguments.contains("--phase-sweep"),
+           windowValidation: option("--window-validation") ?? "not run")
 case "preflight":
     let granted = CGPreflightScreenCaptureAccess()
     print("screen capture access: \(granted ? "granted" : "not granted (validate needs Screen Recording for the launching app)")")
@@ -1509,7 +1548,8 @@ case "validate":
     Task { @MainActor in await runValidation(out: URL(fileURLWithPath: out)) }
     app.run()
 default:
-    print("usage: render (render --out <dir> [--window-validation <result>] | fit --out <dir> [--phase-sweep] | "
+    print("usage: render (render --out <dir> [--window-validation <result>] | "
+        + "fit --out <dir> [--window-validation <result>] [--phase-sweep] | "
         + "preflight | validate --out <dir> [--request-access]) [--repo <root>]")
     exit(command == "help" ? 0 : 1)
 }
