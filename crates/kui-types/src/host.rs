@@ -330,9 +330,11 @@ impl FromReply for () {
     }
 }
 
-/// Where a reply goes: a window's reply inbox (kui-core's `HostCall`), a
-/// future (kui-host's `HostFuture`). It runs on the answering thread, so
-/// it must not block.
+/// Where a reply goes: a window's reply inbox (kui-core's `HostCall`), or
+/// any other waiter. It runs on the answering thread, so it must not block.
+///
+/// The reply ends the request: its requester sends no cancel after it, so
+/// an executor delivers it only once the request's work has ended.
 pub trait ReplySink: Send + 'static {
     /// Deliver `result`.
     fn reply(self: Box<Self>, result: Result<HostReply, HostError>);
@@ -377,6 +379,9 @@ impl HostJob {
 
     /// Answer `result`. Returns whether a sink took it (false when nobody
     /// waits, or it was answered or forgotten before).
+    ///
+    /// The answer ends the ticket: no cancel follows it, so answer only once
+    /// the request's work has ended.
     pub fn answer(mut self, result: Result<HostReply, HostError>) -> bool {
         self.reply.take().is_some_and(|sink| {
             sink.reply(result);
