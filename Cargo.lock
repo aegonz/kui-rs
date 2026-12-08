@@ -1414,6 +1414,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "pollster",
+ "serde_json",
  "tracing",
  "wgpu",
  "winit",
