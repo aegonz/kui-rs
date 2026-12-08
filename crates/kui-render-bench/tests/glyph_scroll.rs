@@ -87,7 +87,7 @@ impl RasterSource for Gated {
         }
         *left -= 1;
         drop(left);
-        out.coverage.resize(80, 255);
+        out.pixels.resize(80, 255);
         Raster::Coverage {
             size: [8, 10],
             bearing: [0, -10],

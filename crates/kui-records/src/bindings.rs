@@ -60,11 +60,12 @@ pub const ORDER: u32 = 15;
 pub const IMAGES: u32 = 16;
 /// Reserved for the shadow slab (kind 7). Nothing declares it yet.
 pub const SHADOWS: u32 = 17;
-/// The device's glyph coverage heap (`u32` words), in [`SLOTTED_GROUP`].
+/// The device's glyph heap (`u32` words), in [`SLOTTED_GROUP`].
 ///
-/// Each word holds four bytes of one-byte coverage, low byte first. A
-/// [`crate::SlotEntry`] of format [`crate::SlotFormat::Coverage`] gives a
-/// raster's byte offset in it.
+/// A [`crate::SlotEntry`] gives a raster's byte offset in it and its
+/// format: a [`crate::SlotFormat::Coverage`] raster packs four one-byte
+/// texels to a word, low byte first; a [`crate::SlotFormat::Rgba8`]
+/// raster takes one word a texel.
 pub const GLYPH_HEAP: u32 = 18;
 /// The first texture or sampler binding (RGBA array, images, a sampler).
 pub const FIRST_TEXTURE: u32 = 19;

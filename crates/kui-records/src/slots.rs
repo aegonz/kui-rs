@@ -85,15 +85,20 @@ impl std::fmt::Display for SlotAssignError {
 
 impl std::error::Error for SlotAssignError {}
 
-/// What a slot's content is, in [`SlotEntry`]'s `info` bits 8-15.
+/// What a slot's content is, in [`SlotEntry`]'s `info` bits 8-15. Both
+/// formats live in the glyph heap at [`crate::bindings::GLYPH_HEAP`].
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SlotFormat {
-    /// One byte of coverage per pixel, in the glyph heap at
-    /// [`crate::bindings::GLYPH_HEAP`].
+    /// One byte of coverage per pixel, four pixels to a heap word, low
+    /// byte first.
+    #[default]
     Coverage = 0,
-    /// Four bytes per pixel, premultiplied RGBA. Reserved: colour glyphs
-    /// and sprites name it when they are built.
+    /// Four bytes per pixel, one heap word each: red, green, blue and
+    /// alpha from the low byte. The alpha is straight (the colour is not
+    /// multiplied by it) and the colour is sRGB-encoded, so a texel decodes
+    /// as a literal paint does. Colour glyphs name it; sprites and images
+    /// are to share it.
     Rgba8 = 1,
 }
 
@@ -106,6 +111,15 @@ impl SlotFormat {
             _ => None,
         }
     }
+
+    /// The bytes one pixel of a raster in this format takes: 1 for
+    /// coverage, 4 for RGBA.
+    pub const fn bytes_per_texel(self) -> u32 {
+        match self {
+            Self::Coverage => 1,
+            Self::Rgba8 => 4,
+        }
+    }
 }
 
 /// One entry of a window's slot table, 16 bytes, alignment 16: where a
@@ -113,7 +127,7 @@ impl SlotFormat {
 ///
 /// | Offset | Field | Meaning |
 /// |---|---|---|
-/// | 0 | `location` | [`SlotFormat::Coverage`]: the byte offset in the glyph heap of a w × h block, rows top to bottom, w bytes each |
+/// | 0 | `location` | the byte offset in the glyph heap of a w × h block, rows top to bottom, w × [`SlotFormat::bytes_per_texel`] bytes each |
 /// | 4 | `size` | w (low 16 bits) and h (high 16), device px |
 /// | 8 | `aux` | the bearing: x (low) and y (high) as i16 device px, y down, from the glyph's whole device pixel to the raster's top-left (the rasterizer's placement, `[left, -top]`) |
 /// | 12 | `info` | the generation (bits 0-7) and the [`SlotFormat`] (bits 8-15); bits 16-31 are 0 |
@@ -250,6 +264,13 @@ mod tests {
             assert!(!empty.draws_for(slot), "an empty raster draws nothing");
         }
         assert_eq!(SlotEntry::EMPTY, SlotEntry::zeroed());
+    }
+
+    #[test]
+    fn a_coverage_texel_is_one_byte_and_an_rgba_texel_one_word() {
+        assert_eq!(SlotFormat::Coverage.bytes_per_texel(), 1);
+        assert_eq!(SlotFormat::Rgba8.bytes_per_texel(), 4);
+        assert_eq!(SlotFormat::default(), SlotFormat::Coverage);
     }
 
     #[test]

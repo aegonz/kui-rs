@@ -11,7 +11,7 @@
 //! table holds.
 //!
 //! - **An assignment** to a resident raster writes its location, size,
-//!   bearing and the slot's generation. One to a raster not in the heap
+//!   bearing, format and the slot's generation. One to a raster not in the heap
 //!   yet writes [`SlotEntry::EMPTY`] (generation 0: its records draw
 //!   nothing) and waits for it: a key with no entry is queued for the
 //!   raster worker as a first use, and the worker is notified after the
@@ -53,7 +53,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use kui_records::{FrameDelta, GLYPH_SLOTS, SlotEntry, SlotFormat};
+use kui_records::{FrameDelta, GLYPH_SLOTS, SlotEntry};
 
 use super::{AtlasState, GlyphWaiter, Lookup};
 use crate::device::{LockWaits, lock_counted};
@@ -355,12 +355,12 @@ impl SlotTable {
                     location,
                     size,
                     bearing,
+                    format,
                 } => {
                     state.retain(id);
                     state.mark_shown(id);
                     self.stats.resident += 1;
-                    let gpu =
-                        SlotEntry::new(location, size, bearing, generation, SlotFormat::Coverage);
+                    let gpu = SlotEntry::new(location, size, bearing, generation, format);
                     (Shown::Resident, id, gpu)
                 }
                 Lookup::Pending { id } => {
@@ -479,6 +479,7 @@ impl SlotTable {
                     location,
                     size,
                     bearing,
+                    format,
                     ..
                 } => {
                     state.mark_shown(slot.entry);
@@ -492,13 +493,7 @@ impl SlotTable {
                     }
                     self.stats.landed += 1;
                     self.stats.pending -= 1;
-                    let gpu = SlotEntry::new(
-                        location,
-                        size,
-                        bearing,
-                        slot.generation,
-                        SlotFormat::Coverage,
-                    );
+                    let gpu = SlotEntry::new(location, size, bearing, slot.generation, format);
                     self.shadow[index] = Shadow {
                         gpu,
                         shown: Shown::Resident,
@@ -630,7 +625,7 @@ fn on_scale(affine: [[f32; 2]; 3], scale: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use kui_records::{DeltaFlags, GlyphKeyBits, SlotRef};
+    use kui_records::{DeltaFlags, GlyphKeyBits, SlotFormat, SlotRef};
 
     use super::super::GlyphRaster;
     use super::super::tests::state;
@@ -654,7 +649,8 @@ mod tests {
         GlyphRaster {
             size,
             bearing: [0, -4],
-            coverage: &[],
+            format: SlotFormat::Coverage,
+            pixels: &[],
         }
     }
 
@@ -763,6 +759,54 @@ mod tests {
         table.write(&mut writes);
         let offsets: Vec<u64> = writes.0.iter().map(|(at, _)| *at).collect();
         assert_eq!(offsets, [64, 160, 192]);
+    }
+
+    #[test]
+    fn an_rgba_raster_s_entry_names_its_format_on_assignment_and_on_landing() {
+        let atlas = Mutex::new(state(1024));
+        let rgba = |size| GlyphRaster {
+            format: SlotFormat::Rgba8,
+            ..raster(size)
+        };
+        // Key 1 is a resident coverage raster, key 2 a resident RGBA one
+        // after it: 4 × 4 texels, 16 and 64 heap bytes.
+        fill(&atlas, 1);
+        let mut state = atlas.lock().unwrap();
+        let (id, location) = state.begin(key(2), &rgba([4, 4]), false).unwrap().unwrap();
+        assert_eq!(location, 16);
+        state.finish(id, 64, true).unwrap();
+        drop(state);
+        let mut table = SlotTable::new(&atlas);
+        table.set_waker(Box::new(|| {}));
+        let shown = delta(&[(0, 1, 1), (1, 1, 2), (2, 1, 3)], DeltaFlags::default());
+        step(&mut table, &shown, &atlas);
+        let mut writes = Writes::default();
+        table.write(&mut writes);
+        let formats: Vec<_> = writes.0.iter().map(|(_, entry)| entry.format()).collect();
+        assert_eq!(
+            formats,
+            [Some(SlotFormat::Coverage), Some(SlotFormat::Rgba8)],
+            "slot 2's key 3 is pending: not written"
+        );
+        assert_eq!(
+            (writes.0[1].1.location(), writes.0[1].1.size()),
+            (16, [4, 4])
+        );
+        // Key 3 lands as RGBA after its apply: the landing names it too.
+        let mut state = atlas.lock().unwrap();
+        let (id, location) = state.begin(key(3), &rgba([2, 2]), false).unwrap().unwrap();
+        assert_eq!(location, 80);
+        state.finish(id, 16, true).unwrap();
+        drop(state);
+        assert_eq!(table.collect(&atlas, Duration::ZERO), 1);
+        let mut writes = Writes::default();
+        table.write(&mut writes);
+        assert_eq!(writes.0.len(), 1);
+        let (at, entry) = writes.0[0];
+        assert_eq!(
+            (at, entry.location(), entry.format(), entry.generation()),
+            (32, 80, Some(SlotFormat::Rgba8), 1)
+        );
     }
 
     #[test]

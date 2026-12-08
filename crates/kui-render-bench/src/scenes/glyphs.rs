@@ -141,7 +141,7 @@ impl Raster {
         Self {
             size: raster.size,
             bearing: raster.bearing,
-            coverage: raster.coverage.to_vec(),
+            coverage: raster.pixels.to_vec(),
         }
     }
 
@@ -149,7 +149,8 @@ impl Raster {
         GlyphRaster {
             size: self.size,
             bearing: self.bearing,
-            coverage: &self.coverage,
+            format: kui_records::SlotFormat::Coverage,
+            pixels: &self.coverage,
         }
     }
 
@@ -193,7 +194,7 @@ impl RasterSource for LabelRasters {
         let [tag, n, ..] = key.words();
         match self.0.get(n as usize) {
             Some(raster) if tag == KEY_TAG => {
-                out.coverage.extend_from_slice(&raster.coverage);
+                out.pixels.extend_from_slice(&raster.coverage);
                 kui_render::Raster::Coverage {
                     size: raster.size,
                     bearing: raster.bearing,

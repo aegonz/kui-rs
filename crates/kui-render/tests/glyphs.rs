@@ -1,12 +1,13 @@
 //! The glyph kind: coverage rasters from the device's glyph heap, placed
 //! by each window's slot table, judged against the oracle at 1x and 2x and
-//! on transformed rows; generations, a full heap, the SKIP contract, two
-//! windows on one atlas, clips, opacity, damage (a slot overwrite, a new
-//! glyph, a late landing, a run's stored bounds, a zoomed move), the device
-//! grid, an unsnapped glyph's whole pixel, idle frames, a lost slot table,
-//! a slots reset, a scale change, a lost device, and a raster written on
-//! another thread while a window draws. Needs the Metal adapter; never
-//! skipped.
+//! on transformed rows; RGBA rasters placed and shown as RGBA but drawn as
+//! nothing yet, and the RGBA budget's eviction order; generations, a full
+//! heap, the SKIP contract, two windows on one atlas, clips, opacity,
+//! damage (a slot overwrite, a new glyph, a late landing, a run's stored
+//! bounds, a zoomed move), the device grid, an unsnapped glyph's whole
+//! pixel, idle frames, a lost slot table, a slots reset, a scale change, a
+//! lost device, and a raster written on another thread while a window
+//! draws. Needs the Metal adapter; never skipped.
 
 mod common;
 
@@ -20,7 +21,7 @@ use kui_oracle::{GlyphSlot, Glyphs, Item, OracleTolerance, Scene};
 use kui_records::{
     DashEntry, DeltaFlags, EffectRec, FrameDelta, GLYPH_SLOTS, GlyphKeyBits, GlyphRec, Layer,
     Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId,
-    SlotRef, flags,
+    SlotFormat, SlotRef, flags,
 };
 use kui_render::{
     DeviceOptions, DeviceShared, EncodeMode, GlyphRaster, GlyphUnplaced, Outcome, RetainedTarget,
@@ -39,12 +40,13 @@ fn key(tag: u32, n: u32) -> GlyphKeyBits {
     GlyphKeyBits::from_words([n, tag, 0x6c79_7067, 0])
 }
 
-/// A raster: its size, bearing and coverage bytes.
+/// A raster: its size, bearing, format and texels.
 #[derive(Clone)]
 struct Raster {
     size: [u16; 2],
     bearing: [i16; 2],
-    coverage: Vec<u8>,
+    format: SlotFormat,
+    pixels: Vec<u8>,
 }
 
 impl Raster {
@@ -60,7 +62,8 @@ impl Raster {
         Self {
             size: [w, h],
             bearing,
-            coverage,
+            format: SlotFormat::Coverage,
+            pixels: coverage,
         }
     }
 
@@ -69,7 +72,18 @@ impl Raster {
         Self {
             size: [w, h],
             bearing,
-            coverage: vec![value; usize::from(w) * usize::from(h)],
+            format: SlotFormat::Coverage,
+            pixels: vec![value; usize::from(w) * usize::from(h)],
+        }
+    }
+
+    /// `w` × `h` RGBA texels of `texel` (straight alpha, sRGB-encoded).
+    fn rgba(w: u16, h: u16, bearing: [i16; 2], texel: [u8; 4]) -> Self {
+        Self {
+            size: [w, h],
+            bearing,
+            format: SlotFormat::Rgba8,
+            pixels: texel.repeat(usize::from(w) * usize::from(h)),
         }
     }
 
@@ -77,7 +91,8 @@ impl Raster {
         GlyphRaster {
             size: self.size,
             bearing: self.bearing,
-            coverage: &self.coverage,
+            format: self.format,
+            pixels: &self.pixels,
         }
     }
 }
@@ -247,7 +262,8 @@ impl GlyphScene {
                     generation,
                     size: raster.size,
                     bearing: raster.bearing,
-                    coverage: &raster.coverage,
+                    format: raster.format,
+                    pixels: &raster.pixels,
                 }
             })
             .collect();
@@ -533,7 +549,8 @@ fn a_full_heap_draws_nothing_for_what_did_not_fit_and_counts_it() {
     let malformed = GlyphRaster {
         size: [4, 4],
         bearing: [0, 0],
-        coverage: &[0; 15],
+        format: SlotFormat::Coverage,
+        pixels: &[0; 15],
     };
     assert_eq!(
         shared.fill_glyph(key(scene.tag, 99), &malformed),
@@ -687,6 +704,137 @@ fn two_windows_draw_one_atlas_entry() {
         0,
         "no window shows it"
     );
+}
+
+#[test]
+fn an_rgba_slot_is_shown_as_rgba_and_draws_nothing_yet() {
+    // Nothing changes on screen: the glyph kind refuses an RGBA entry, as
+    // the oracle does. Its raster is resident and both windows' slots show
+    // it, so the RGBA format reached each slot table: read as coverage,
+    // its bytes (none zero) would light every pixel of its box.
+    for scale in [1.0, 2.0] {
+        let shared = common::device(&DeviceOptions::default());
+        let mut scene = GlyphScene::new(64, 48, scale, common::root_row(scale, 0.0, 0.0));
+        let plain = scene.add(Raster::solid(6, 6, [0, -6], 255), 1);
+        let color = scene.add(Raster::rgba(6, 6, [0, -6], [230, 40, 20, 255]), 1);
+        scene.segments.push(Run::Glyphs(vec![
+            GlyphRec::new([4.0, 20.0], plain, Paint::slot(1), row(0)),
+            GlyphRec::new([20.0, 20.0], color, Paint::slot(1), row(0)),
+        ]));
+        scene.fill(&shared);
+        let stats = shared.glyph_atlas_stats();
+        assert_eq!(
+            (
+                stats.resident,
+                stats.color_resident,
+                stats.color_bytes,
+                stats.heap_used
+            ),
+            (2, 1, 144, 192),
+            "6 × 6 texels: 36 coverage bytes (a 48-byte block) and 144 RGBA bytes"
+        );
+        let draw = |window: &mut WindowRenderer| {
+            let target = RetainedTarget::new(&shared, scene.width, scene.height);
+            window.apply(&scene.full());
+            window.render_full(&target);
+            read_image(&shared, &target)
+        };
+        let mut first = WindowRenderer::new(&shared, scene.config());
+        let mut second = WindowRenderer::new(&shared, scene.config());
+        let (image, again) = (draw(&mut first), draw(&mut second));
+        for window in [&first, &second] {
+            let glyphs = window.counters().glyphs;
+            assert_eq!(
+                (glyphs.resident, glyphs.pending, glyphs.unplaced),
+                (2, 0, 0),
+                "{scale}x: both slots show their rasters: {glyphs:?}"
+            );
+        }
+        let report = scene.oracle().compare(&image, OracleTolerance::EXACT);
+        assert!(report.passed, "{scale}x: {report}");
+        assert_eq!(differing(image.as_raw(), again.as_raw()), 0);
+        let lit = |x: f32| {
+            let [left, bottom] = [x * scale, 20.0 * scale].map(|v| v as u32);
+            (left..left + 6)
+                .flat_map(|x| (bottom - 6..bottom).map(move |y| (x, y)))
+                .filter(|&(x, y)| image.get_pixel(x, y).0[3] > 0)
+                .count()
+        };
+        assert_eq!(lit(4.0), 36, "{scale}x: the coverage glyph fills its box");
+        assert_eq!(lit(20.0), 0, "{scale}x: the RGBA glyph draws nothing");
+        let stats = shared.glyph_atlas_stats();
+        assert_eq!((stats.entries, stats.referenced), (2, 2), "one entry each");
+    }
+}
+
+#[test]
+fn the_device_s_rgba_budget_orders_evictions_and_never_refuses() {
+    // A 512-byte heap: three RGBA rasters a window shows (192 bytes), then
+    // five more 64-byte blocks no window shows, in this order: coverage,
+    // RGBA, coverage, coverage, coverage. The heap is full; a new coverage
+    // raster evicts one block.
+    let plain = Raster::solid(8, 8, [0, -8], 255);
+    let color = Raster::rgba(4, 4, [0, -4], [20, 200, 90, 255]);
+    let run = |budget: u64| {
+        let shared = common::device(&DeviceOptions {
+            glyph_heap_bytes: 512,
+            rgba_budget_bytes: Some(budget),
+            ..DeviceOptions::default()
+        });
+        let mut scene = GlyphScene::new(64, 32, 1.0, common::root_row(1.0, 0.0, 0.0));
+        let shown: Vec<GlyphRec> = (0..3)
+            .map(|n| {
+                let slot = scene.add(color.clone(), 1);
+                GlyphRec::new([4.0 + 8.0 * n as f32, 20.0], slot, Paint::slot(1), row(0))
+            })
+            .collect();
+        scene.segments.push(Run::Glyphs(shown));
+        scene.fill(&shared);
+        let mut window = WindowRenderer::new(&shared, scene.config());
+        window.apply(&scene.full());
+        for (n, raster) in [&plain, &color, &plain, &plain, &plain]
+            .into_iter()
+            .enumerate()
+        {
+            let placed = shared.fill_glyph(key(scene.tag, 100 + n as u32), &raster.raster());
+            assert_eq!(placed, Ok(()), "{n}");
+        }
+        let stats = shared.glyph_atlas_stats();
+        assert_eq!(
+            (stats.heap_used, stats.color_resident, stats.rgba_budget),
+            (512, 4, budget)
+        );
+        assert_eq!(
+            shared.fill_glyph(key(scene.tag, 200), &plain.raster()),
+            Ok(())
+        );
+        let glyphs = window.counters().glyphs;
+        assert_eq!((glyphs.resident, glyphs.unplaced), (3, 0), "{glyphs:?}");
+        (shared, scene.tag, window)
+    };
+    // Within a budget of 512 bytes, CLOCK takes the coldest block: the
+    // first coverage one.
+    let (shared, ..) = run(512);
+    let stats = shared.glyph_atlas_stats();
+    assert_eq!((stats.evicted, stats.color_resident), (1, 4), "{stats:?}");
+    // Past a budget of 64 bytes, the RGBA block no window shows goes first.
+    let (shared, tag, window) = run(64);
+    let stats = shared.glyph_atlas_stats();
+    assert_eq!(
+        (stats.evicted, stats.color_resident, stats.color_bytes),
+        (1, 3, 192),
+        "{stats:?}"
+    );
+    // Every RGBA block left is shown: an RGBA raster past the budget takes
+    // a coverage block's room, and nothing is refused.
+    assert_eq!(shared.fill_glyph(key(tag, 201), &color.raster()), Ok(()));
+    let stats = shared.glyph_atlas_stats();
+    assert_eq!(
+        (stats.evicted, stats.color_resident, stats.atlas_full),
+        (2, 4, 0),
+        "{stats:?}"
+    );
+    assert_eq!(window.counters().glyphs.resident, 3);
 }
 
 #[test]
@@ -1810,7 +1958,7 @@ fn a_fractional_row_offset_keeps_glyphs_on_the_device_grid() {
             let mut glyphs = Vec::new();
             for k in 0..6 {
                 let mut raster = Raster::random(&mut rng, 7, 9, [0, -9]);
-                for byte in &mut raster.coverage {
+                for byte in &mut raster.pixels {
                     *byte = if *byte > 127 { 255 } else { 0 };
                 }
                 let slot = scene.add(raster, 1);
@@ -2037,7 +2185,8 @@ fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
                 let raster = GlyphRaster {
                     size: [W, H],
                     bearing: [0, 0],
-                    coverage,
+                    format: SlotFormat::Coverage,
+                    pixels: coverage,
                 };
                 shared.fill_glyph(key(tag, i), &raster).expect("room");
             }

@@ -1,6 +1,6 @@
 //! The raster worker: the one thread per device that turns glyph keys into
-//! coverage rasters and puts them in the glyph atlas's heap
-//! (`crate::atlas`).
+//! rasters (coverage, or RGBA texels) and puts them in the glyph atlas's
+//! heap (`crate::atlas`).
 //!
 //! kui-render reaches no text crate, so the worker rasters through a
 //! [`RasterSource`] its caller builds over the fonts (kui-app's, over
@@ -18,9 +18,10 @@
 //!   first use no slot wants any more by the time the worker reaches it
 //!   goes behind prewarm, and no window waits on it.
 //! - **A raster** goes from the source into the worker's own scratch,
-//!   gains one empty texel on every side (so a turned or zoomed glyph's
-//!   filtered edge falls to 0 inside its box), then into a fresh heap
-//!   block under the atlas's writer lock, fenced, and is marked resident.
+//!   gains one empty (transparent) texel on every side, at its format's
+//!   bytes per texel (so a turned or zoomed glyph's filtered edge falls to
+//!   0 inside its box), then into a fresh heap block under the atlas's
+//!   writer lock, fenced, and is marked resident.
 //!   An empty raster (a space) is resident at once. A colour glyph, an
 //!   unknown face, malformed coverage or a source that panics (where
 //!   panics unwind: the workspace's release profile aborts) leave the key
@@ -41,7 +42,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Instant;
 
-use kui_records::GlyphKeyBits;
+use kui_records::{GlyphKeyBits, SlotFormat};
 
 use crate::DeviceShared;
 use crate::atlas::{GlyphRaster, GlyphUnplaced, GlyphWaiter};
@@ -53,10 +54,20 @@ pub const CHUNK: usize = 32;
 /// What a [`RasterSource`] made of a glyph key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Raster {
-    /// w × h coverage bytes in [`RasterOut::coverage`], rows top to
-    /// bottom, whose top-left is `bearing` from the glyph's whole device
-    /// pixel (y down), as [`GlyphRaster`]'s.
+    /// w × h coverage bytes in [`RasterOut::pixels`], rows top to bottom,
+    /// whose top-left is `bearing` from the glyph's whole device pixel (y
+    /// down), as [`GlyphRaster`]'s.
     Coverage {
+        /// w and h, device pixels.
+        size: [u16; 2],
+        /// The offset from the glyph's whole device pixel to the raster's
+        /// top-left, x and y, y down.
+        bearing: [i16; 2],
+    },
+    /// w × h RGBA texels in [`RasterOut::pixels`], four bytes each as
+    /// [`SlotFormat::Rgba8`] stores them (straight alpha, sRGB-encoded),
+    /// rows top to bottom, placed as [`Raster::Coverage`]'s.
+    Rgba {
         /// w and h, device pixels.
         size: [u16; 2],
         /// The offset from the glyph's whole device pixel to the raster's
@@ -75,18 +86,19 @@ pub enum Raster {
     TooLarge,
 }
 
-/// The worker's scratch for one raster: the source writes the coverage
+/// The worker's scratch for one raster: the source writes its texels
 /// here. It keeps its capacity from glyph to glyph.
 #[derive(Debug, Default)]
 pub struct RasterOut {
-    /// Coverage bytes, as [`Raster::Coverage`] describes them.
-    pub coverage: Vec<u8>,
+    /// The texels, as [`Raster::Coverage`] or [`Raster::Rgba`] describes
+    /// them.
+    pub pixels: Vec<u8>,
 }
 
-/// Turns a glyph key back into its coverage: the fonts, on the worker's
+/// Turns a glyph key back into its raster: the fonts, on the worker's
 /// thread. kui-app's is kui-text's raster faces and rasterizer.
 pub trait RasterSource: Send {
-    /// Raster the glyph `key` names into `out.coverage` (empty when it is
+    /// Raster the glyph `key` names into `out.pixels` (empty when it is
     /// called).
     fn rasterize(&mut self, key: GlyphKeyBits, out: &mut RasterOut) -> Raster;
 }
@@ -195,7 +207,7 @@ impl RasterWorker {
         out: &mut RasterOut,
         padded: &mut Vec<u8>,
     ) {
-        out.coverage.clear();
+        out.pixels.clear();
         let Ok(raster) = catch_unwind(AssertUnwindSafe(|| source.rasterize(key, out))) else {
             self.shared.atlas.fail(key, GlyphUnplaced::RasterFailed);
             return;
@@ -206,14 +218,26 @@ impl RasterWorker {
                 &GlyphRaster {
                     size: [0, 0],
                     bearing: [0, 0],
-                    coverage: &[],
+                    format: SlotFormat::Coverage,
+                    pixels: &[],
                 },
             ),
             Raster::Color => Err(GlyphUnplaced::Color),
             Raster::UnknownFace => Err(GlyphUnplaced::UnknownFace),
             Raster::TooLarge => Err(GlyphUnplaced::TooLarge),
-            Raster::Coverage { size, bearing } => {
-                pad(size, bearing, &out.coverage, padded).and_then(|raster| self.fill(key, &raster))
+            Raster::Coverage { size, bearing } | Raster::Rgba { size, bearing } => {
+                let format = if matches!(raster, Raster::Rgba { .. }) {
+                    SlotFormat::Rgba8
+                } else {
+                    SlotFormat::Coverage
+                };
+                let raster = GlyphRaster {
+                    size,
+                    bearing,
+                    format,
+                    pixels: &out.pixels,
+                };
+                pad(&raster, padded).and_then(|raster| self.fill(key, &raster))
             }
         };
         // `fill` counts its own refusals; a refusal before it is counted
@@ -239,27 +263,34 @@ pub fn pad_raster<'a>(
     raster: &GlyphRaster<'_>,
     padded: &'a mut Vec<u8>,
 ) -> Result<GlyphRaster<'a>, GlyphUnplaced> {
-    pad(raster.size, raster.bearing, raster.coverage, padded)
+    pad(raster, padded)
 }
 
-/// `coverage`, w × h bytes at `bearing`, with one empty texel on every
-/// side, in `padded`: (w + 2) × (h + 2) bytes at `bearing` less one each
-/// way. An empty raster (w or h 0) stays as it is, with no bytes.
+/// `raster`, w × h texels at `bearing`, with one empty (all-zero) texel on
+/// every side, in `padded`: (w + 2) × (h + 2) texels at `bearing` less one
+/// each way, at the format's bytes per texel. An empty raster (w or h 0)
+/// stays as it is, with no bytes.
 fn pad<'a>(
-    size: [u16; 2],
-    bearing: [i16; 2],
-    coverage: &[u8],
+    raster: &GlyphRaster<'_>,
     padded: &'a mut Vec<u8>,
 ) -> Result<GlyphRaster<'a>, GlyphUnplaced> {
+    let GlyphRaster {
+        size,
+        bearing,
+        format,
+        pixels,
+    } = *raster;
+    let texel = format.bytes_per_texel() as usize;
     let [w, h] = size.map(usize::from);
-    if coverage.len() != w * h {
+    if pixels.len() != w * h * texel {
         return Err(GlyphUnplaced::Malformed);
     }
     if w == 0 || h == 0 {
         return Ok(GlyphRaster {
             size,
             bearing,
-            coverage: &[],
+            format,
+            pixels: &[],
         });
     }
     let (Some(width), Some(height), Some(left), Some(top)) = (
@@ -270,17 +301,18 @@ fn pad<'a>(
     ) else {
         return Err(GlyphUnplaced::TooLarge);
     };
-    let stride = w + 2;
+    let (line, stride) = (w * texel, (w + 2) * texel);
     padded.clear();
     padded.resize(stride * (h + 2), 0);
-    for (row, line) in coverage.chunks_exact(w).enumerate() {
-        let at = (row + 1) * stride + 1;
-        padded[at..at + w].copy_from_slice(line);
+    for (row, bytes) in pixels.chunks_exact(line).enumerate() {
+        let at = (row + 1) * stride + texel;
+        padded[at..at + line].copy_from_slice(bytes);
     }
     Ok(GlyphRaster {
         size: [width, height],
         bearing: [left, top],
-        coverage: padded,
+        format,
+        pixels: padded,
     })
 }
 
@@ -288,12 +320,30 @@ fn pad<'a>(
 mod tests {
     use super::*;
 
+    fn pad_of<'a>(
+        size: [u16; 2],
+        bearing: [i16; 2],
+        format: SlotFormat,
+        pixels: &[u8],
+        padded: &'a mut Vec<u8>,
+    ) -> Result<GlyphRaster<'a>, GlyphUnplaced> {
+        let raster = GlyphRaster {
+            size,
+            bearing,
+            format,
+            pixels,
+        };
+        pad(&raster, padded)
+    }
+
     #[test]
     fn a_raster_gains_one_empty_texel_on_every_side() {
         let mut padded = Vec::new();
-        let raster = pad([3, 2], [4, -9], &[1, 2, 3, 4, 5, 6], &mut padded).unwrap();
+        let coverage = SlotFormat::Coverage;
+        let raster = pad_of([3, 2], [4, -9], coverage, &[1, 2, 3, 4, 5, 6], &mut padded).unwrap();
         assert_eq!(raster.size, [5, 4]);
         assert_eq!(raster.bearing, [3, -10], "its texels keep their pixels");
+        assert_eq!(raster.format, coverage);
         #[rustfmt::skip]
         let expected = [
             0, 0, 0, 0, 0,
@@ -301,32 +351,62 @@ mod tests {
             0, 4, 5, 6, 0,
             0, 0, 0, 0, 0,
         ];
-        assert_eq!(raster.coverage, expected);
+        assert_eq!(raster.pixels, expected);
+    }
+
+    #[test]
+    fn an_rgba_raster_gains_one_transparent_texel_of_four_bytes_on_every_side() {
+        let mut padded = Vec::new();
+        // 2 × 1 texels: opaque red, half-transparent blue.
+        let texels = [255, 0, 0, 255, 0, 0, 255, 128];
+        let rgba = SlotFormat::Rgba8;
+        let raster = pad_of([2, 1], [-1, -3], rgba, &texels, &mut padded).unwrap();
+        assert_eq!((raster.size, raster.bearing), ([4, 3], [-2, -4]));
+        assert_eq!(raster.format, rgba);
+        #[rustfmt::skip]
+        let expected = [
+            0, 0, 0, 0,   0, 0, 0, 0,     0, 0, 0, 0,     0, 0, 0, 0,
+            0, 0, 0, 0,   255, 0, 0, 255, 0, 0, 255, 128, 0, 0, 0, 0,
+            0, 0, 0, 0,   0, 0, 0, 0,     0, 0, 0, 0,     0, 0, 0, 0,
+        ];
+        assert_eq!(raster.pixels, expected, "whole texels, rows of 4 × 4 bytes");
+        // The same bytes as coverage are 8 × 1 texels: another raster.
+        let coverage = pad_of([8, 1], [-1, -3], SlotFormat::Coverage, &texels, &mut padded);
+        assert_eq!(coverage.map(|r| r.size), Ok([10, 3]));
     }
 
     #[test]
     fn an_empty_or_malformed_or_huge_raster_gains_nothing() {
         let mut padded = vec![9; 4];
-        let empty = pad([0, 12], [1, 2], &[], &mut padded).unwrap();
+        let coverage = SlotFormat::Coverage;
+        let empty = pad_of([0, 12], [1, 2], coverage, &[], &mut padded).unwrap();
         assert_eq!(
-            (empty.size, empty.bearing, empty.coverage),
+            (empty.size, empty.bearing, empty.pixels),
             ([0, 12], [1, 2], &[][..])
         );
+        let rgba = pad_of([3, 0], [1, 2], SlotFormat::Rgba8, &[], &mut padded).unwrap();
+        assert_eq!((rgba.size, rgba.format), ([3, 0], SlotFormat::Rgba8));
         assert_eq!(
-            pad([2, 2], [0, 0], &[1, 2, 3], &mut padded),
+            pad_of([2, 2], [0, 0], coverage, &[1, 2, 3], &mut padded),
             Err(GlyphUnplaced::Malformed)
         );
         assert_eq!(
-            pad(
+            pad_of([2, 2], [0, 0], SlotFormat::Rgba8, &[7; 4], &mut padded),
+            Err(GlyphUnplaced::Malformed),
+            "an RGBA raster of one byte a texel"
+        );
+        assert_eq!(
+            pad_of(
                 [u16::MAX, 1],
                 [0, 0],
+                coverage,
                 &vec![0; usize::from(u16::MAX)],
                 &mut padded
             ),
             Err(GlyphUnplaced::TooLarge)
         );
         assert_eq!(
-            pad([1, 1], [i16::MIN, 0], &[7], &mut padded),
+            pad_of([1, 1], [i16::MIN, 0], coverage, &[7], &mut padded),
             Err(GlyphUnplaced::TooLarge),
             "a bearing past i16"
         );

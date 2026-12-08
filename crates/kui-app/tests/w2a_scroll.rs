@@ -292,7 +292,8 @@ impl OracleMirror {
                             &GlyphRaster {
                                 size,
                                 bearing,
-                                coverage: &coverage,
+                                format: kui_records::SlotFormat::Coverage,
+                                pixels: &coverage,
                             },
                         )
                         .expect("glyph heap room");
@@ -475,7 +476,8 @@ impl OracleMirror {
                 generation: s.generation,
                 size: s.size,
                 bearing: s.bearing,
-                coverage: &s.coverage,
+                format: kui_records::SlotFormat::Coverage,
+                pixels: &s.coverage,
             })
             .collect();
         let dashes = DashEntry::default_table();

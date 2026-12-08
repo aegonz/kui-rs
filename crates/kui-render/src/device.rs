@@ -160,6 +160,11 @@ pub struct DeviceOptions {
     /// ([`crate::DEFAULT_GLYPH_HEAP_BYTES`] by default): rounded down to
     /// 16-byte units, at most the device's largest storage binding.
     pub glyph_heap_bytes: u64,
+    /// The RGBA budget: the heap bytes RGBA rasters (colour glyphs) hold
+    /// before evictions take them ahead of coverage rasters; `None` is a
+    /// quarter of the heap. It orders evictions only: an RGBA raster takes
+    /// free heap space whatever the budget says.
+    pub rgba_budget_bytes: Option<u64>,
 }
 
 impl Default for DeviceOptions {
@@ -169,6 +174,7 @@ impl Default for DeviceOptions {
             upload: None,
             force_no_adapter: false,
             glyph_heap_bytes: atlas::DEFAULT_HEAP_BYTES,
+            rgba_budget_bytes: None,
         }
     }
 }
@@ -516,6 +522,7 @@ impl DeviceShared {
             &device,
             route,
             options.glyph_heap_bytes,
+            options.rgba_budget_bytes,
             Arc::clone(&epochs),
         );
         let shared = Self {
@@ -803,8 +810,8 @@ impl DeviceShared {
         self.atlas.stats()
     }
 
-    /// Put `raster`, the coverage of the glyph `key` names, in the glyph
-    /// heap, from any thread: a test's and the bench's stand-in for the
+    /// Put `raster`, the texels of the glyph `key` names (coverage or
+    /// RGBA, as its format says), in the glyph heap, from any thread: a test's and the bench's stand-in for the
     /// raster worker, written as the worker writes (with no texel border
     /// added). A key that is resident or unplaced already is not written
     /// again (`Ok`, or the entry's error); a queued key (a window's first

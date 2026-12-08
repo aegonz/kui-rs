@@ -169,7 +169,7 @@ struct Blocks;
 
 impl RasterSource for Blocks {
     fn rasterize(&mut self, _key: GlyphKeyBits, out: &mut RasterOut) -> Raster {
-        out.coverage.resize(80, 255);
+        out.pixels.resize(80, 255);
         Raster::Coverage {
             size: [8, 10],
             bearing: [0, -10],
