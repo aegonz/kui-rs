@@ -186,6 +186,30 @@ impl ChordMods {
     pub const fn command(self) -> bool {
         self.0 & 1 == 1
     }
+
+    /// Option is held.
+    pub const fn option(self) -> bool {
+        self.0 & 2 == 2
+    }
+
+    /// Control is held.
+    pub const fn control(self) -> bool {
+        self.0 & 4 == 4
+    }
+}
+
+/// An offered key-down's chord, read once ([`gate`]) for the gate and for
+/// the view's find of its item ([`crate::app::menu_fire`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chord {
+    /// Its characters with no modifiers but Shift, when one unit.
+    pub ignoring: Option<u16>,
+    /// The characters its modifiers type, when one unit.
+    pub typed: Option<u16>,
+    /// Command, Option and Control.
+    pub mods: ChordMods,
+    /// Shift.
+    pub shift: bool,
 }
 
 /// What holds a chord.
@@ -223,6 +247,9 @@ pub struct ChordTable {
     /// A key equivalent AppKit may localize (not a letter, not a fixed
     /// key) is held under Command: every typed character key is searched.
     wild: bool,
+    /// An item opted out of localization on a key equivalent AppKit would
+    /// otherwise localize ([`Self::opted_out`]).
+    opt_out: bool,
     /// Every chord is searched.
     open: bool,
 }
@@ -337,6 +364,7 @@ impl ChordTable {
         Self {
             entries: Vec::new(),
             wild: false,
+            opt_out: false,
             open: false,
         }
     }
@@ -354,6 +382,7 @@ impl ChordTable {
             return;
         };
         self.wild |= localizable && localizes(unit);
+        self.opt_out |= !localizable && localizes(unit);
         let key = chord_key(unit, mods);
         match self.entries.binary_search_by_key(&key, |&(key, _)| key) {
             Ok(at) => {
@@ -415,6 +444,33 @@ impl ChordTable {
         }
     }
 
+    /// Whether an item holds `unit` (a key-down's characters with no
+    /// modifiers but Shift, when one unit) under `mods`, by its key alone:
+    /// one binary search, with no class or wild shortcut ([`Self::find`]'s).
+    /// True while the table is open: it cannot tell.
+    ///
+    /// The table holds every Command item the walk saw, hidden ones and
+    /// ones removed since included, and the view's find
+    /// ([`crate::app::menu_fire`]) takes only an item whose unit folds to
+    /// the same key ([`fold`]): a miss here is a find that misses.
+    pub fn holds(&self, unit: Option<u16>, mods: ChordMods) -> bool {
+        self.open
+            || unit.is_some_and(|unit| {
+                self.entries
+                    .binary_search_by_key(&chord_key(unit, mods), |&(key, _)| key)
+                    .is_ok()
+            })
+    }
+
+    /// Whether an item opted out of AppKit's localization on a key
+    /// equivalent it would otherwise localize ([`localizes`]). While none
+    /// did, the first item that takes a localizable chord is one AppKit
+    /// may localize, so the view's find leaves the chord to the menu's
+    /// search without walking.
+    pub const fn opted_out(&self) -> bool {
+        self.opt_out
+    }
+
     /// Whether every typed character key is searched ([`Self::add`]).
     pub const fn is_wild(&self) -> bool {
         self.wild
@@ -460,6 +516,30 @@ pub struct Gated {
     /// Both of its strings are fixed keys ([`fixed_keys`]): passed by, the
     /// view marks it for the main menu to skip ([`pass`]).
     pub fixed: bool,
+    /// The key-down's chord, as read for the gate.
+    pub chord: Chord,
+    /// The current table holds the chord by its key alone
+    /// ([`ChordTable::holds`]); true when the table cannot tell (stale,
+    /// open, or the prefilter off). False: the view's find would miss, so
+    /// the view fires it by the menu's own search, with no find.
+    pub held: bool,
+    /// An item opted out of localization ([`ChordTable::opted_out`]); true
+    /// when the table cannot tell.
+    pub opt_out: bool,
+}
+
+impl Gated {
+    /// `gate` for `chord` with no table read (the prefilter off): the
+    /// view's find runs as it would with no table.
+    pub const fn unread(gate: Gate, chord: Chord) -> Self {
+        Self {
+            gate,
+            fixed: false,
+            chord,
+            held: true,
+            opt_out: true,
+        }
+    }
 }
 
 /// The gate's answer for `found`: `on` says whether the view would
@@ -638,7 +718,7 @@ mod switch {
 #[cfg(target_os = "macos")]
 pub use mac::{clear, clear_stale, gate, is_open, main_menu_search, pass, skipped, skips, walked};
 #[cfg(all(target_os = "macos", feature = "testing"))]
-pub use mac::{main_searches, marked, state};
+pub use mac::{main_searches, marked, state, wild};
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -659,7 +739,7 @@ mod mac {
     };
 
     use super::{
-        ChordMods, ChordTable, Gate, Gated, Holder, ItemTag, Mode, decide, fixed_keys, mode,
+        Chord, ChordMods, ChordTable, Gate, Gated, Holder, ItemTag, Mode, decide, fixed_keys, mode,
     };
     use crate::ns_string::utf8_of;
     use crate::window::menu_actions::types_in_text;
@@ -714,28 +794,47 @@ mod mac {
     /// not the table's to trust): walk again.
     static CHANGED_OFF_MAIN: AtomicBool = AtomicBool::new(false);
 
+    impl Chord {
+        /// `event`'s chord: its two strings, each when one unit, and its
+        /// modifiers, read once.
+        pub fn of(event: &NSEvent) -> Self {
+            let flags = event.modifierFlags();
+            let one = |chars: Option<Retained<NSString>>| {
+                chars
+                    .filter(|chars| chars.length() == 1)
+                    .map(|chars| chars.characterAtIndex(0))
+            };
+            Self {
+                ignoring: one(event.charactersIgnoringModifiers()),
+                typed: one(event.characters()),
+                mods: ChordMods::new(
+                    flags.contains(NSEventModifierFlags::Command),
+                    flags.contains(NSEventModifierFlags::Option),
+                    flags.contains(NSEventModifierFlags::Control),
+                ),
+                shift: flags.contains(NSEventModifierFlags::Shift),
+            }
+        }
+    }
+
     /// What the view does with `event`, a key-down with Command it offers
-    /// to `menu`, the main menu ([`Gate`]), and whether both its strings
-    /// are fixed keys ([`Gated::fixed`]).
+    /// to `menu`, the main menu ([`Gate`]), whether both its strings are
+    /// fixed keys ([`Gated::fixed`]), its chord, and what the table says
+    /// for the view's find ([`Gated::held`], [`Gated::opt_out`]).
     ///
     /// The chord is looked up by both its strings
-    /// ([`ChordTable::find_typed`]). `on` validates an app item as the view
-    /// would.
+    /// ([`ChordTable::find_typed`]), and by its `ignoring` unit alone
+    /// ([`ChordTable::holds`]), in the same borrow. `on` validates an app
+    /// item as the view would.
     pub fn gate(menu: &NSMenu, event: &NSEvent, on: impl FnOnce(ItemTag, bool) -> bool) -> Gated {
-        let flags = event.modifierFlags();
-        let mods = ChordMods::new(
-            flags.contains(NSEventModifierFlags::Command),
-            flags.contains(NSEventModifierFlags::Option),
-            flags.contains(NSEventModifierFlags::Control),
-        );
-        let one = |chars: Option<Retained<NSString>>| {
-            chars
-                .filter(|chars| chars.length() == 1)
-                .map(|chars| chars.characterAtIndex(0))
-        };
-        let ignoring = one(event.charactersIgnoringModifiers());
-        let typed = one(event.characters());
-        let found = LIVE.with(|live| {
+        let chord = Chord::of(event);
+        let Chord {
+            ignoring,
+            typed,
+            mods,
+            ..
+        } = chord;
+        let read = LIVE.with(|live| {
             let current = live
                 .walked
                 .borrow()
@@ -747,17 +846,28 @@ mod mac {
                 || CHANGED_OFF_MAIN.load(Ordering::Relaxed)
                 || live.walking.get();
             (!stale).then(|| {
-                live.table
-                    .try_borrow()
-                    .map(|table| table.find_typed(ignoring, typed, mods))
+                live.table.try_borrow().map(|table| {
+                    (
+                        table.find_typed(ignoring, typed, mods),
+                        table.holds(ignoring, mods),
+                        table.opted_out(),
+                    )
+                })
             })
         });
-        Gated {
-            gate: match found {
-                Some(Ok(found)) => decide(found, on),
-                _ => Gate::Prime,
+        let fixed = fixed_keys(ignoring, typed);
+        match read {
+            Some(Ok((found, held, opt_out))) => Gated {
+                gate: decide(found, on),
+                fixed,
+                chord,
+                held,
+                opt_out,
             },
-            fixed: fixed_keys(ignoring, typed),
+            _ => Gated {
+                fixed,
+                ..Gated::unread(Gate::Prime, chord)
+            },
         }
     }
 
@@ -1160,6 +1270,12 @@ mod mac {
                 .map_or((0, true), |table| (table.len(), table.is_open()))
         })
     }
+
+    /// Whether the table is wild ([`ChordTable::is_wild`]), for tests.
+    #[cfg(feature = "testing")]
+    pub fn wild() -> bool {
+        LIVE.with(|live| live.table.try_borrow().is_ok_and(|table| table.is_wild()))
+    }
 }
 
 #[cfg(test)]
@@ -1355,6 +1471,55 @@ mod tests {
         let mut foreign = ChordTable::new();
         foreign.add(&['ö' as u16], CMD, Holder::Other, true);
         assert_eq!(foreign.find(unit('j'), CMD), Found::Unknown, "ö too");
+    }
+
+    /// A wild table cannot pass an unheld character chord by, but it can
+    /// say it holds no item on it, by its key alone: Cmd-J is not held,
+    /// Cmd-, and Cmd-K are, up to a letter's case and a mirrored pair
+    /// (the find's own matches fold to one key); the modifiers count. An
+    /// open table holds every chord: it cannot tell.
+    #[test]
+    fn a_wild_table_still_tells_a_chord_it_holds_by_its_key() {
+        let mut table = ChordTable::new();
+        table.add(&[',' as u16], CMD, Holder::Other, true);
+        table.add(&['k' as u16], CMD, Holder::Other, true);
+        table.add(&['[' as u16], CMD, Holder::Other, true);
+        table.add(&[0x08], CMD, Holder::Other, true);
+        assert!(table.is_wild());
+        assert_eq!(table.find(unit('j'), CMD), Found::Unknown, "wild");
+        assert!(!table.holds(unit('j'), CMD), "Cmd-J held by nothing");
+        assert!(table.holds(unit(','), CMD), "Cmd-,");
+        assert!(table.holds(unit('k'), CMD) && table.holds(unit('K'), CMD));
+        assert!(table.holds(unit(']'), CMD), "the mirrored pair");
+        assert!(table.holds(Some(0x7F), CMD), "Delete for Backspace");
+        assert!(!table.holds(unit('k'), OPT_CMD), "Option-Cmd-K");
+        assert!(!table.holds(None, CMD), "not one unit");
+        table.open();
+        assert!(table.holds(unit('j'), CMD), "open: cannot tell");
+        assert!(table.holds(None, CMD));
+    }
+
+    /// An item that keeps a localizable key equivalent as it is opts the
+    /// table out; a letter, a fixed key, a localizable item and an item
+    /// without Command do not.
+    #[test]
+    fn an_item_kept_from_localization_opts_out() {
+        let mut table = ChordTable::new();
+        table.add(&['k' as u16], CMD, Holder::Other, false);
+        table.add(&[0xF702], CMD, Holder::Other, false);
+        table.add(&['7' as u16], CMD, Holder::Other, true);
+        table.add(
+            &['7' as u16],
+            ChordMods::new(false, false, false),
+            Holder::Other,
+            false,
+        );
+        assert!(!table.opted_out(), "a letter, an arrow, a localizable 7");
+        table.add(&['7' as u16], OPT_CMD, Holder::Other, false);
+        assert!(table.opted_out(), "Option-Cmd-7 kept as it is");
+        let mut foreign = ChordTable::new();
+        foreign.add(&['ö' as u16], CMD, Holder::Other, false);
+        assert!(foreign.opted_out(), "ö kept as it is");
     }
 
     /// A key equivalent of more than one unit opens the table: every chord

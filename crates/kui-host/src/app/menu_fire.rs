@@ -75,10 +75,18 @@
 //!
 //! **Cost.** Per search the view makes, in the arms that find the item
 //! (the route among them): a walk of the main menu's items (a few dozen;
-//! its time is the line's `find_micros`, tens of microseconds), one target
-//! lookup and one validation, in place of AppKit's own search, which walks
-//! the same items. Release builds read no switch; dev builds add one
-//! relaxed load.
+//! its time, hit or miss, is the line's `find_micros`, tens of
+//! microseconds), one target lookup and one validation, in place of
+//! AppKit's own search, which walks the same items. The view reads the
+//! chord once, for the gate and the find ([`crate::app::menu_chords::Chord`]),
+//! and skips the walk where it could only miss or fall back: a chord the
+//! chord table holds no item on, by its key alone (a "wild" bar, one with
+//! a localizable item such as Settings… on Cmd-comma, searches every
+//! character chord), goes straight to the menu's search
+//! ([`crate::app::menu_chords::Gated::held`]); so does a localizable chord
+//! while no item opted out of localization
+//! ([`crate::app::menu_chords::ChordTable::opted_out`]). Release builds
+//! read no switch; dev builds add one relaxed load.
 
 /// How the view fires a chord it searches the menu for (module doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +319,9 @@ pub(crate) const fn one_character(typed: u16, ignoring: u16) -> bool {
     lower(typed) == lower(ignoring)
 }
 
+#[cfg(all(target_os = "macos", feature = "testing"))]
+#[doc(hidden)]
+pub use mac::finds;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::{find, fire_item};
 
@@ -321,10 +332,10 @@ mod mac {
     use objc2_06::rc::Retained;
     use objc2_06::runtime::AnyObject;
     use objc2_06::{Message, msg_send, sel};
-    use objc2_app_kit_03::{NSApplication, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem};
+    use objc2_app_kit_03::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 
     use super::{Fire, Keyed, one_character, takes};
-    use crate::app::menu_chords::{localizes, mirrors};
+    use crate::app::menu_chords::{Chord, localizes, mirrors};
 
     /// The item a chord fires, found in the main menu ([`find`]).
     #[derive(Debug)]
@@ -340,6 +351,19 @@ mod mac {
     /// The deepest menu searched; deeper ones are not.
     const DEPTH: u8 = 16;
 
+    #[cfg(feature = "testing")]
+    thread_local! {
+        /// The walks [`find`] started ([`finds`]).
+        static FINDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The walks of the main menu `find` started so far on this thread,
+    /// for tests that check a chord is fired with no walk.
+    #[cfg(feature = "testing")]
+    pub fn finds() -> u32 {
+        FINDS.with(std::cell::Cell::get)
+    }
+
     /// `flags`' four modifiers and `unit` as [`Keyed`].
     fn keyed(unit: u16, flags: NSEventModifierFlags) -> Keyed {
         Keyed {
@@ -351,7 +375,8 @@ mod mac {
         }
     }
 
-    /// The item of `main`, the main menu, that the key-down `event` fires.
+    /// The item of `main`, the main menu, that the key-down whose chord
+    /// is `chord` ([`Chord::of`], read once for the gate) fires.
     ///
     /// The first, depth first, that is not hidden and whose key equivalent
     /// [`takes`] the key-down's characters with no modifiers but Shift.
@@ -364,17 +389,29 @@ mod mac {
     /// (`allowsKeyEquivalentWhenHidden`), a key equivalent it may localize
     /// to the layout ([`localizes`]) or mirror in a right-to-left interface
     /// ([`mirrors`]).
-    pub(crate) fn find(main: &NSMenu, event: &NSEvent) -> Option<Found> {
-        let ignoring = event.charactersIgnoringModifiers()?;
-        let typed = event.characters()?;
-        if ignoring.length() != 1 || typed.length() != 1 {
+    ///
+    /// A localizable chord is `None` with no walk unless `opt_out` (an item
+    /// opted out of localization,
+    /// [`crate::app::menu_chords::ChordTable::opted_out`]; true when the
+    /// chord table cannot tell): the item that takes it has its unit, so
+    /// it is one AppKit may localize.
+    pub(crate) fn find(main: &NSMenu, chord: &Chord, opt_out: bool) -> Option<Found> {
+        let (Some(unit), Some(typed)) = (chord.ignoring, chord.typed) else {
+            return None;
+        };
+        if !one_character(typed, unit) || (localizes(unit) && !opt_out) {
             return None;
         }
-        let unit = ignoring.characterAtIndex(0);
-        if !one_character(typed.characterAtIndex(0), unit) {
-            return None;
-        }
-        match search(main, keyed(unit, event.modifierFlags()), 0) {
+        #[cfg(feature = "testing")]
+        FINDS.with(|finds| finds.set(finds.get().wrapping_add(1)));
+        let key = Keyed {
+            unit,
+            command: chord.mods.command(),
+            option: chord.mods.option(),
+            control: chord.mods.control(),
+            shift: chord.shift,
+        };
+        match search(main, key, 0) {
             ControlFlow::Break(found) => found,
             ControlFlow::Continue(()) => None,
         }
@@ -393,6 +430,13 @@ mod mac {
             };
             let hidden = item.isHidden();
             if let Some(submenu) = item.submenu() {
+                // A hidden submenu is not searched: an accepted residual
+                // (MT-24's release check). An item inside it that keeps
+                // its key equivalent when hidden
+                // (`allowsKeyEquivalentWhenHidden`) may be the one AppKit
+                // matches; then a later shown item on the same chord fires
+                // here instead. KUI's bars hide no submenu, so only a bar
+                // AppKit or the app changed could meet it.
                 if !hidden && let done @ ControlFlow::Break(_) = search(&submenu, key, depth + 1) {
                     return done;
                 }
@@ -447,8 +491,10 @@ mod mac {
     /// its answer in the item's enabled state, which
     /// `performActionForItemAtIndex:` obeys (an item an earlier validation
     /// greyed sends nothing). A menu that does not enable its items reads
-    /// the item's own enabled state. [`Fire::Menu`] fires nothing here:
-    /// false.
+    /// the item's own enabled state. `send` ([`Fire::Send`]) sends the
+    /// action to the target the validation resolved, so the responder
+    /// chain is walked once (the item's own target when its menu does not
+    /// enable its items). [`Fire::Menu`] fires nothing here: false.
     pub(crate) fn fire_item(app: &NSApplication, found: &Found, fire: Fire) -> bool {
         let Found { menu, index, item } = found;
         let Some(action) = item.action() else {
@@ -456,19 +502,19 @@ mod mac {
         };
         let target = item.target();
         let sender: &AnyObject = item;
-        let on = if menu.autoenablesItems() {
+        let (on, to) = if menu.autoenablesItems() {
             // SAFETY: the item's own action selector, its own target (or
             // nil) and the item as sender: the call AppKit makes to
             // validate it.
             let to =
                 unsafe { app.targetForAction_to_from(action, target.as_deref(), Some(sender)) };
-            let on = to.is_some_and(|to| validates(&to, item));
+            let on = to.as_deref().is_some_and(|to| validates(to, item));
             if item.isEnabled() != on {
                 item.setEnabled(on);
             }
-            on
+            (on, to)
         } else {
-            item.isEnabled()
+            (item.isEnabled(), None)
         };
         if !on {
             return false;
@@ -476,10 +522,14 @@ mod mac {
         match fire {
             Fire::Item => menu.performActionForItemAtIndex(*index),
             Fire::Send => {
-                // SAFETY: the item's own action, target and the item as
-                // sender, as its menu sends them; the action is an action
-                // method (an object in, nothing out) of whoever answers it.
-                let _ = unsafe { app.sendAction_to_from(action, target.as_deref(), Some(sender)) };
+                // SAFETY: the item's own action and the item as sender, as
+                // its menu sends them, to the target the validation
+                // resolved (the one `sendAction:to:from:` would find from
+                // the item's own), else the item's own; the action is an
+                // action method (an object in, nothing out) of whoever
+                // answers it.
+                let to = to.as_deref().or(target.as_deref());
+                let _ = unsafe { app.sendAction_to_from(action, to, Some(sender)) };
             }
             Fire::Menu => return false,
         }
