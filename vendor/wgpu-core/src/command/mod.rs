@@ -729,9 +729,11 @@ impl InnerCommandEncoder {
 
     /// KUI patch: [`Self::close_and_insert_at`], noting the buffer when
     /// `note` (on Metal). A pass's transitions buffer ("Pre Pass", from
-    /// [`Self::close_and_swap`]) holds only work its pass waits for, and,
-    /// when empty, Metal stamps it when it retires it, which can be well
-    /// after the frame's last pass; so it is not noted.
+    /// [`Self::close_and_swap`]) holds only work its pass waits for (in
+    /// wgpu 31 that includes Metal's indirect-command-buffer generation for
+    /// indirect multi-draws, which KUI does not use: re-check this before
+    /// it does), and, when empty, Metal stamps it when it retires it, which
+    /// can be well after the frame's last pass; so it is not noted.
     fn close_and_insert_noted(&mut self, index: usize, note: bool) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;

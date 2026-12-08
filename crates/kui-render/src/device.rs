@@ -507,6 +507,8 @@ impl DeviceShared {
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| queue.get_timestamp_period());
         let max_texture_dimension_2d = device.limits().max_texture_dimension_2d.max(1);
+        // Every render pipeline is made here, at device setup (the crate
+        // docs' rule): wgpu-hal 31 compiles each Metal one twice.
         let kinds = Kinds::new(&device);
         let composite = composite::Pipelines::new(&device);
         let epochs = Arc::new(SubmissionEpochs::default());
@@ -745,6 +747,13 @@ impl DeviceShared {
 
     /// The device. Poll it through [`Self::poll`] or [`Self::wait`], and
     /// configure a surface on it through [`Self::configure`].
+    ///
+    /// Not supported: an uncaptured-error handler
+    /// (`wgpu::Device::on_uncaptured_error`) or an error scope around KUI's
+    /// submits. KUI reads a submit that returns no index as a lost device
+    /// ([`Self::submit`]); with a handler, a validation error on a healthy
+    /// device returns none too, and every window on the device would then
+    /// draw nothing and report the device lost.
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }

@@ -190,7 +190,7 @@ thread-local; the thread-local itself is not upstreamable.
 initialised, or one that `pending_writes` holds. It is **gfx-rs/wgpu PR
 11101** as of its commit `ca23c2a` (open, not merged, head unchanged as of
 2026-12-08): its one hunk applies to 31.0.1's `present.rs` at the line it
-names on trunk, with no fuzz, and KUI adds only a comment line marking it.
+names on trunk, with no fuzz, and KUI adds only two comment lines marking it.
 The other path, the clear of a drawable never drawn and the transition and
 submit of a drawable `write_texture` wrote, runs as published.
 
