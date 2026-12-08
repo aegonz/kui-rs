@@ -1,6 +1,6 @@
 //! Criterion + `kui-perfcheck` benchmark for `kui-table` MT-12 (MT-D3 §3.10):
 //!
-//! - `table/tick_256x50`: 256 applies (`Local::edit_if` on a 128-byte quote
+//! - `table/tick_256x50`: 256 applies (`Local::edit_if` on a 128-byte product
 //!   row), 50 changed visible rows across 8 fixed numeric columns. Asserts
 //!   strictly `B == 0`, `M == 0`, `P == 0`, `Props == 0`, `Paint == 50`,
 //!   `segments == 50`, and exact `0` heap allocations after warm-up.
@@ -32,36 +32,36 @@ const ROW_H: f32 = 20.0;
 const WARMUP_ITERS: u64 = 32;
 const SAMPLE_ITERS: u64 = 120;
 
-/// Realistic 128-byte desk quote row (MT-D3 §3.10).
+/// A 128-byte product row (MT-D3 §3.10).
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct QuoteRow {
-    bid: i64,
-    ask: i64,
-    last: i64,
+struct ProductRow {
+    low: i64,
+    high: i64,
+    mid: i64,
     change: i64,
-    volume: u64,
-    open_interest: u64,
-    iv_bps: i64,
-    delta_bps: i64,
+    units: u64,
+    on_hand: u64,
+    rate_bps: i64,
+    ratio_bps: i64,
     generation: u32,
     sign: i8,
     _pad: [u8; 59],
 }
 
-const _: () = assert!(size_of::<QuoteRow>() == 128);
+const _: () = assert!(size_of::<ProductRow>() == 128);
 
-impl QuoteRow {
+impl ProductRow {
     const fn new(seed: i64) -> Self {
         Self {
-            bid: 10_000 + seed * 5,
-            ask: 10_010 + seed * 5,
-            last: 10_005 + seed * 5,
+            low: 10_000 + seed * 5,
+            high: 10_010 + seed * 5,
+            mid: 10_005 + seed * 5,
             change: (seed % 40) - 20,
-            volume: 1_000 + seed.unsigned_abs() * 17,
-            open_interest: 5_000 + seed.unsigned_abs() * 31,
-            iv_bps: 2_450 + (seed % 300),
-            delta_bps: 5_000 - (seed % 400) * 5,
+            units: 1_000 + seed.unsigned_abs() * 17,
+            on_hand: 5_000 + seed.unsigned_abs() * 31,
+            rate_bps: 2_450 + (seed % 300),
+            ratio_bps: 5_000 - (seed % 400) * 5,
             generation: 1,
             sign: if seed % 2 == 0 { 1 } else { -1 },
             _pad: [0; 59],
@@ -70,9 +70,9 @@ impl QuoteRow {
 }
 
 kui_core::state! {
-    struct DeskState {
+    struct ShelfState {
         table: TableState,
-        rows: Box<[Local<QuoteRow>]>,
+        rows: Box<[Local<ProductRow>]>,
         link_live: Local<bool>,
     }
 }
@@ -80,21 +80,21 @@ kui_core::state! {
 static COLS: [Col; 8] = [
     Col {
         id: 0,
-        title: "BID",
+        title: "LOW",
         chars: 8,
         align: Align::Max,
         priority: 0,
     },
     Col {
         id: 1,
-        title: "ASK",
+        title: "TOP",
         chars: 8,
         align: Align::Max,
         priority: 0,
     },
     Col {
         id: 2,
-        title: "LAST",
+        title: "MEAN",
         chars: 8,
         align: Align::Max,
         priority: 1,
@@ -108,28 +108,28 @@ static COLS: [Col; 8] = [
     },
     Col {
         id: 4,
-        title: "VOL",
+        title: "NUM",
         chars: 7,
         align: Align::Max,
         priority: 2,
     },
     Col {
         id: 5,
-        title: "OI",
+        title: "OH",
         chars: 7,
         align: Align::Max,
         priority: 2,
     },
     Col {
         id: 6,
-        title: "IV",
+        title: "RT",
         chars: 7,
         align: Align::Max,
         priority: 3,
     },
     Col {
         id: 7,
-        title: "DELTA",
+        title: "RATIO",
         chars: 7,
         align: Align::Max,
         priority: 3,
@@ -137,36 +137,36 @@ static COLS: [Col; 8] = [
 ];
 
 #[inline(never)]
-fn row_at(state: &DeskState, key: RowKey) -> &Local<QuoteRow> {
+fn row_at(state: &ShelfState, key: RowKey) -> &Local<ProductRow> {
     let idx = (key as usize).min(state.rows.len() - 1);
     &state.rows[idx]
 }
 
 #[inline(never)]
-fn cell_fn(row: &QuoteRow, col: u8) -> Cell {
+fn cell_fn(row: &ProductRow, col: u8) -> Cell {
     let chg_tone = if row.sign >= 0 {
         Tone::Positive
     } else {
         Tone::Negative
     };
     match col {
-        0 => Cell::Num(Num::scaled(Fixed::new(row.bid, 2)), Tone::Plain),
-        1 => Cell::Num(Num::scaled(Fixed::new(row.ask, 2)), Tone::Plain),
-        2 => Cell::Num(Num::scaled(Fixed::new(row.last, 2)), Tone::Muted),
+        0 => Cell::Num(Num::scaled(Fixed::new(row.low, 2)), Tone::Plain),
+        1 => Cell::Num(Num::scaled(Fixed::new(row.high, 2)), Tone::Plain),
+        2 => Cell::Num(Num::scaled(Fixed::new(row.mid, 2)), Tone::Muted),
         3 => Cell::Num(Num::scaled(Fixed::new(row.change, 2)).with_sign(), chg_tone),
-        4 => Cell::Num(Num::uint(row.volume), Tone::Plain),
-        5 => Cell::Num(Num::uint(row.open_interest), Tone::Plain),
+        4 => Cell::Num(Num::uint(row.units), Tone::Plain),
+        5 => Cell::Num(Num::uint(row.on_hand), Tone::Plain),
         6 => Cell::Num(
-            Num::scaled(Fixed::new(row.iv_bps, 2)).with_percent(),
+            Num::scaled(Fixed::new(row.rate_bps, 2)).with_percent(),
             Tone::Plain,
         ),
-        7 => Cell::Num(Num::scaled(Fixed::new(row.delta_bps, 4)), Tone::Plain),
+        7 => Cell::Num(Num::scaled(Fixed::new(row.ratio_bps, 4)), Tone::Plain),
         _ => Cell::Empty,
     }
 }
 
 #[inline(never)]
-fn ink_fn(rd: &Rd<'_, lane::Paint>, state: &DeskState, _row: &QuoteRow) -> RowInk {
+fn ink_fn(rd: &Rd<'_, lane::Paint>, state: &ShelfState, _row: &ProductRow) -> RowInk {
     let level = if *rd.local(&state.link_live) {
         Level::Live
     } else {
@@ -180,7 +180,7 @@ fn ink_fn(rd: &Rd<'_, lane::Paint>, state: &DeskState, _row: &QuoteRow) -> RowIn
 
 #[derive(PartialEq)]
 struct BenchScreen {
-    source: Source<DeskState, QuoteRow>,
+    source: Source<ShelfState, ProductRow>,
     figures: StyleId,
     text: StyleId,
 }
@@ -194,7 +194,7 @@ impl Component for BenchScreen {
 struct TickBench {
     phases: Phases,
     delta: FrameDelta,
-    state: StateId<DeskState>,
+    state: StateId<ShelfState>,
     tick: i64,
 }
 
@@ -217,14 +217,14 @@ impl TickBench {
         let (themes, state) = {
             let mut lease = unrooted.lease();
             let themes = kui_theme_rubber::THEME.install(&mut lease);
-            let st = lease.insert_state(|cx| DeskState {
+            let st = lease.insert_state(|cx| ShelfState {
                 table: TableState::new(cx, VISIBLE_SLOTS, ROW_H),
                 rows: (0..TOTAL_KEYS as i64)
-                    .map(|i| cx.local(QuoteRow::new(i)))
+                    .map(|i| cx.local(ProductRow::new(i)))
                     .collect(),
                 link_live: cx.local(true),
             });
-            lease.update(st, |s: &mut DeskState, marks: &mut Marks| {
+            lease.update(st, |s: &mut ShelfState, marks: &mut Marks| {
                 // Mount 50 visible slots spread across the 256 keys (0, 5, 10, ..., 245).
                 let slots = (0..u32::from(VISIBLE_SLOTS)).map(|i| Slot::row(i * 5));
                 s.table.set_rows(marks, slots, TOTAL_KEYS as u32);
@@ -232,7 +232,7 @@ impl TickBench {
             (themes, st)
         };
 
-        let source = Source::new(DeskState::table(state), row_at);
+        let source = Source::new(ShelfState::table(state), row_at);
         let mut phases = unrooted.root(themes.root(BenchScreen {
             source,
             figures,
@@ -280,11 +280,11 @@ impl TickBench {
                 for (k, cell) in s.rows.iter_mut().enumerate() {
                     let delta = ((tick + k as i64) & 3) + 1;
                     cell.edit_if(marks, |r| {
-                        r.bid = 10_000 + (k as i64) * 5 + delta;
-                        r.ask = r.bid + 10;
-                        r.last = r.bid + 5;
+                        r.low = 10_000 + (k as i64) * 5 + delta;
+                        r.high = r.low + 10;
+                        r.mid = r.low + 5;
                         r.change = (delta - 2) * 10;
-                        r.volume = r.volume.wrapping_add(1);
+                        r.units = r.units.wrapping_add(1);
                         r.sign = if (tick + k as i64) & 1 == 0 { 1 } else { -1 };
                         ((), true)
                     });

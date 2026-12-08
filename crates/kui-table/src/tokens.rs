@@ -8,7 +8,7 @@ use kui_widgets::Token;
 
 /// Semantic colour roles drawn directly as flat token reads by `kui-table`.
 ///
-/// Named strictly by UI role (never domain terms such as ITM):
+/// Named strictly by UI role (never domain terms):
 /// - [`Role::Tint`] maps to `Token::RowTint` today;
 /// - [`Role::Alert`] maps to translucent `Token::WarningSoft` today so a slot's
 ///   alert fill tints table-owned hover/selection recipes beneath it.

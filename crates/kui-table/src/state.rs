@@ -9,7 +9,7 @@ use kui_core::phase::{Lease, Lens, LensAt, Marks, Rd, State, StateCx, StateId, U
 use kui_core::time::FrameInstant;
 use kui_widgets::{InlineText, ScrollAt, ScrollState, Tone};
 
-/// The app's id for a row: a contract, a position slot, an order row.
+/// The app's id for a row: a record, a list entry, an inventory item.
 ///
 /// Shares the `u32` domain of [`LensAt`] so [`Source::at`] names any single row
 /// directly for `Label::of` or other cell readers.
@@ -226,7 +226,7 @@ pub enum Level {
     Muted,
     /// Stale link (`Token::MutedDim` plus `Part::RowMark` in `Finish::Warning`).
     Stale,
-    /// Row is not at the desk's generation: `"—"` in every row-sourced column
+    /// Row is not at the source's generation: `"—"` in every row-sourced column
     /// (head kept), and [`CellFn`] is never called.
     Blank,
 }
