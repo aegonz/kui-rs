@@ -1,20 +1,16 @@
 //! The host seam's executors (host-seam note §3.2, §3.5).
 //!
 //! Where a window's requests to the OS run and answer. The data is
-//! kui-types' (`kui_types::host`). B1a lands the seam headless: with
-//! `testing`, the `FakeHost` that takes the place of both executors in
-//! tests. The main-thread executor, the
-//! host worker, `HostHandle` and `HostFuture` come with B1b.
+//! kui-types' (`kui_types::host`). With `testing`, this module holds the
+//! `FakeHost`, which takes the place of the executors in tests.
 
 #[cfg(any(test, feature = "testing"))]
 pub use fake::{FakeHost, Seen};
 
 #[cfg(any(test, feature = "testing"))]
 mod fake {
-    use std::ops::Deref;
-
     use kui_types::host::{Executor, HostError, HostJob, HostReply, HostRequest, Ticket};
-    use parking_lot::{Mutex, MutexGuard};
+    use parking_lot::Mutex;
 
     /// What the fake host saw, in arrival order ([`FakeHost::seen`]).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +21,18 @@ mod fake {
             ticket: Ticket,
             /// The executor it would run on.
             on: Executor,
+        },
+        /// A request its own check refused (an [`OpenUrl`] whose
+        /// [`OpenUrl::check`] fails), answered `error` at once, as the
+        /// system host does.
+        ///
+        /// [`OpenUrl`]: kui_types::host::OpenUrl
+        /// [`OpenUrl::check`]: kui_types::host::OpenUrl::check
+        Refused {
+            /// Its ticket.
+            ticket: Ticket,
+            /// The check's error.
+            error: HostError,
         },
         /// A cancel of `ticket`: `held` when it found that job held, and
         /// took it out unanswered (as an executor's cancel removes a queued
@@ -42,7 +50,9 @@ mod fake {
     /// It records every job a window hands it and holds each request for the
     /// test to answer ([`Self::answer`]), fail ([`Self::fail`]), drop
     /// ([`Self::drop_job`], which answers `Lost`) or take
-    /// ([`Self::take`]). A cancel takes the job it names out unanswered.
+    /// ([`Self::take`]). A cancel takes the job it names out unanswered. A
+    /// request its own check refuses (a URL that may not open) is answered
+    /// that error at once, as the system host answers it.
     ///
     /// Each service's own fake (a recording opener, scripted panels, a
     /// memory keychain) joins it with that service's PR.
@@ -66,9 +76,11 @@ mod fake {
 
         /// Take `jobs` as the executors would, in order: each cancel takes
         /// the job it names out of the held ones, its sink dropped
-        /// unanswered; every other job is held.
+        /// unanswered; a request its check refuses is answered that error;
+        /// every other job is held.
         pub fn receive(&self, jobs: impl IntoIterator<Item = HostJob>) {
             let mut cancelled = Vec::new();
+            let mut refused = Vec::new();
             {
                 let mut inner = self.inner.lock();
                 for job in jobs {
@@ -84,6 +96,12 @@ mod fake {
                             held: at.is_some(),
                         });
                         cancelled.push(job);
+                    } else if let Some(error) = refusal(&job.request) {
+                        inner.seen.push(Seen::Refused {
+                            ticket: job.ticket,
+                            error,
+                        });
+                        refused.push((job, error));
                     } else {
                         inner.seen.push(Seen::Request {
                             ticket: job.ticket,
@@ -93,13 +111,29 @@ mod fake {
                     }
                 }
             }
-            // Past the lock: a request's own drop may run app code.
+            // Past the lock: a request's own drop or answer may run app
+            // code, which may call the fake.
             drop(cancelled);
+            for (job, error) in refused {
+                job.answer(Err(error));
+            }
         }
 
-        /// The requests held, in arrival order.
-        pub fn jobs(&self) -> impl Deref<Target = [HostJob]> + '_ {
-            MutexGuard::map(self.inner.lock(), |inner| inner.held.as_mut_slice())
+        /// The tickets of the requests held, in arrival order.
+        #[must_use]
+        pub fn tickets(&self) -> Vec<Ticket> {
+            self.inner
+                .lock()
+                .held
+                .iter()
+                .map(|job| job.ticket)
+                .collect()
+        }
+
+        /// Run `f` on the requests held, in arrival order. The fake is
+        /// locked while `f` runs, so `f` must not call it.
+        pub fn with_jobs<R>(&self, f: impl FnOnce(&[HostJob]) -> R) -> R {
+            f(&self.inner.lock().held)
         }
 
         /// Everything it saw so far, in arrival order: each request and
@@ -155,7 +189,16 @@ mod fake {
         }
     }
 
-    // A fake host shared with another thread (B1b's executors) needs this.
+    /// The error a request's own check gives, which every executor answers
+    /// before it runs anything.
+    fn refusal(request: &HostRequest) -> Option<HostError> {
+        match request {
+            HostRequest::OpenUrl(open) => open.check().err(),
+            _ => None,
+        }
+    }
+
+    // A test may answer from another thread, with the fake shared.
     const _: fn() = || {
         fn shared<T: Send + Sync>() {}
         shared::<FakeHost>();
@@ -180,10 +223,11 @@ mod fake {
         }
 
         fn job(log: &Log) -> HostJob {
-            HostJob::new(
-                OpenUrl::web("https://a.example").into(),
-                Some(Box::new(Record(Arc::clone(log)))),
-            )
+            open(log, OpenUrl::web("https://a.example"))
+        }
+
+        fn open(log: &Log, url: OpenUrl) -> HostJob {
+            HostJob::new(url.into(), Some(Box::new(Record(Arc::clone(log)))))
         }
 
         fn cancel(job: &HostJob) -> HostJob {
@@ -205,21 +249,58 @@ mod fake {
             let (a, b, c) = (job(&log), job(&log), job(&log));
             let tickets = [a.ticket, b.ticket, c.ticket];
             host.receive([a, b, c]);
-            assert_eq!(
-                host.jobs().iter().map(|j| j.ticket).collect::<Vec<_>>(),
-                tickets
-            );
+            assert_eq!(host.tickets(), tickets);
+            assert!(host.with_jobs(|jobs| jobs.iter().all(|job| job.reply.is_some())));
             assert!(host.answer(tickets[1], HostReply::Done));
             assert!(!host.answer(tickets[1], HostReply::Done), "answered once");
             assert!(host.fail(tickets[0], HostError::NoHandler));
             assert!(host.drop_job(tickets[2]));
-            assert!(host.jobs().is_empty());
+            assert!(host.tickets().is_empty());
             assert_eq!(
                 *log.lock().unwrap(),
                 [
                     Ok(HostReply::Done),
                     Err(HostError::NoHandler),
                     Err(HostError::Lost)
+                ]
+            );
+        }
+
+        /// A URL its check refuses is answered that error at once and not
+        /// held: a script or file URL as a web link, a URL with no scheme.
+        /// A file URL opened as any URL is held.
+        #[test]
+        fn a_url_its_check_refuses_is_answered_at_once() {
+            let log = Log::default();
+            let host = FakeHost::new();
+            let script = open(&log, OpenUrl::web("javascript:alert(1)"));
+            let file = open(&log, OpenUrl::web("file:///etc/hosts"));
+            let bare = open(&log, OpenUrl::any("a.example"));
+            let any_file = open(&log, OpenUrl::any("file:///tmp/a.txt"));
+            let (refused, held) = ([script.ticket, file.ticket, bare.ticket], any_file.ticket);
+            host.receive([script, file, bare, any_file]);
+            let web_only = HostError::Invalid("only an http or https URL opens here");
+            let no_scheme = HostError::Invalid("the URL has no scheme");
+            assert_eq!(
+                *log.lock().unwrap(),
+                [Err(web_only), Err(web_only), Err(no_scheme)]
+            );
+            assert_eq!(host.tickets(), [held]);
+            assert_eq!(
+                host.seen()[..3],
+                [
+                    Seen::Refused {
+                        ticket: refused[0],
+                        error: web_only
+                    },
+                    Seen::Refused {
+                        ticket: refused[1],
+                        error: web_only
+                    },
+                    Seen::Refused {
+                        ticket: refused[2],
+                        error: no_scheme
+                    },
                 ]
             );
         }

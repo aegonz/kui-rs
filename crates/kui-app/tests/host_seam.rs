@@ -8,9 +8,13 @@
 //!   late answer to it is stale and changes nothing. `try_start` refuses
 //!   while pending. `cancel` restores the value shown and reaches the host.
 //! - A job dropped unanswered fails `Lost`; a failed one shows the
-//!   service's error, keeping the value shown.
-//! - Removing the state cancels its request; a closed host refuses starts
-//!   and answers the requests still waiting `Closed`.
+//!   service's error, keeping the value shown; a URL that may not open
+//!   fails with the check's error.
+//! - Removing the state cancels its pending request, and sends nothing
+//!   once its answer has come; a closed host refuses starts and answers
+//!   the requests still waiting `Closed`.
+//! - An answer's apply can start the next request; an answer from another
+//!   thread wakes the window and settles the remote.
 //! - A covered window applies an answer with no frame.
 //! - `host_send` queues a request nobody waits on, and its answer wakes
 //!   nothing.
@@ -48,6 +52,8 @@ kui_core::state! {
     struct Link {
         opened: Local<Opened>,
         call: Untracked<HostCall<()>>,
+        /// A URL the next answer's apply starts.
+        next: Untracked<Option<&'static str>>,
     }
 }
 
@@ -129,9 +135,20 @@ impl Window {
             let st = lease.insert_state(|cx| Link {
                 opened: cx.local(Remote::Idle),
                 call: Untracked::new(call),
+                next: Untracked::new(None),
             });
             lease.own_inbox(replies, st, |s: &mut Link, marks, reply| {
                 reply.apply(&mut s.opened, marks);
+                // An answer may start the next request from its apply,
+                // which has no lease.
+                if !s.opened.current().is_pending()
+                    && let Some(url) = s.next.get_mut().take()
+                {
+                    let _ = s
+                        .call
+                        .get_mut()
+                        .start(&mut s.opened, marks, OpenUrl::web(url));
+                }
             });
             let other = lease.insert_state(|cx| Other { n: cx.local(0) });
             let view = lease
@@ -197,6 +214,14 @@ impl Window {
             .expect("the state")
     }
 
+    /// Have the next answer's apply start `url`.
+    fn start_next_from_the_apply(&mut self, url: &'static str) {
+        let st = self.st;
+        self.h
+            .edit(|lease| lease.update(st, |s, _| *s.next.get_mut() = Some(url)))
+            .expect("the state");
+    }
+
     /// The ticket of the call's last request.
     fn ticket(&mut self) -> Option<Ticket> {
         let st = self.st;
@@ -235,9 +260,9 @@ impl Window {
 
     /// The one request the fake host holds: its ticket.
     fn held(&self) -> Ticket {
-        let jobs = self.h.host().jobs();
-        assert_eq!(jobs.len(), 1, "{:?}", &*jobs);
-        jobs[0].ticket
+        let tickets = self.h.host().tickets();
+        assert_eq!(tickets.len(), 1, "{tickets:?}");
+        tickets[0]
     }
 }
 
@@ -267,14 +292,13 @@ fn a_request_round_trips_through_the_fake_host() {
     assert_eq!(w.paints(), (2, 1), "the pending state painted");
     let ticket = w.held();
     assert_eq!(Some(ticket), w.ticket());
-    {
-        let jobs = w.h.host().jobs();
+    w.h.host().with_jobs(|jobs| {
         assert_eq!(
             jobs[0].request,
             HostRequest::OpenUrl(OpenUrl::web("https://bank.example/link"))
         );
         assert!(jobs[0].reply.is_some(), "someone waits for this answer");
-    }
+    });
     assert_eq!(
         w.h.host().seen(),
         [Seen::Request {
@@ -375,7 +399,7 @@ fn a_cancel_restores_the_value_shown_and_reaches_the_host() {
     assert_eq!(w.cancel(), Some(ReqId::new(2)));
     assert_eq!(w.cancel(), None, "nothing pending");
     assert_eq!(w.opened(), ready(2), "the value shown, kept");
-    assert!(w.h.host().jobs().is_empty());
+    assert!(w.h.host().tickets().is_empty());
     assert_eq!(
         w.h.host().seen().last(),
         Some(&Seen::Cancel {
@@ -415,6 +439,79 @@ fn a_dropped_job_fails_lost_and_a_failed_one_shows_its_error() {
     );
 }
 
+/// A URL that may not open is answered the check's error at once, as the
+/// system host answers it, and is never held.
+#[test]
+fn a_url_that_may_not_open_fails_with_the_checks_error() {
+    let mut w = Window::new();
+    w.start("javascript:alert(1)").unwrap();
+    assert!(w.h.host().tickets().is_empty(), "refused, not held");
+    w.h.step();
+    assert_eq!(
+        w.opened().error(),
+        Some(&Failure::App(HostError::Invalid(
+            "only an http or https URL opens here"
+        )))
+    );
+}
+
+/// The note's worked example: an answer's apply (no lease) starts the next
+/// request, which the host receives like any other.
+#[test]
+fn an_answer_can_start_the_next_request_from_its_apply() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    let a = w.held();
+    w.start_next_from_the_apply("https://b.example");
+    assert!(w.h.host().answer(a, HostReply::Done));
+    w.h.step();
+    assert_eq!(
+        w.opened(),
+        Remote::Pending {
+            req: ReqId::new(2),
+            last: Some(())
+        },
+        "the apply settled the first and started the second"
+    );
+    let b = w.held();
+    assert_ne!(a, b);
+    assert_eq!(
+        w.h.host().seen().last(),
+        Some(&Seen::Request {
+            ticket: b,
+            on: Executor::Main
+        })
+    );
+    assert!(w.h.host().answer(b, HostReply::Done));
+    w.h.step();
+    assert_eq!(w.opened(), ready(2));
+}
+
+/// An answer from another thread wakes the idle window for one frame,
+/// which settles the remote.
+#[test]
+fn an_answer_from_another_thread_settles_the_remote() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    w.h.step();
+    let jobs = w.h.take_host_jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(w.h.steps(8).frames, 0, "idle while it waits");
+    let answered = std::thread::spawn(move || {
+        let mut all = true;
+        for job in jobs {
+            all &= job.answer(Ok(HostReply::Done));
+        }
+        all
+    })
+    .join()
+    .expect("the answering thread");
+    assert!(answered);
+    assert_eq!(w.h.step().frames, 1, "the answer woke one frame");
+    assert_eq!(w.opened(), ready(1));
+    assert_eq!(w.paints(), (3, 1), "only the reader repainted");
+}
+
 /// Removing the state drops its call, whose cancel reaches the host; the
 /// reply inbox closes with the state, so a late answer goes nowhere.
 #[test]
@@ -437,6 +534,28 @@ fn removing_the_state_cancels_its_request() {
     }
 }
 
+/// Removing a state whose request has its answer sends the host nothing:
+/// no cancel for work that has ended.
+#[test]
+fn removing_a_state_whose_request_was_answered_sends_nothing() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    let ticket = w.held();
+    assert!(w.h.host().answer(ticket, HostReply::Done));
+    w.h.step();
+    assert_eq!(w.opened(), ready(1));
+    let st = w.st;
+    assert!(w.h.edit(|lease| lease.remove_state(st)));
+    assert!(!w.h.host_outbox().is_waiting(), "no cancel queued");
+    assert_eq!(
+        w.h.host().seen(),
+        [Seen::Request {
+            ticket,
+            on: Executor::Main
+        }]
+    );
+}
+
 /// Once the window's host has ended, the requests still waiting answer
 /// `Closed`, and a start is refused `Closed`, changing nothing.
 #[test]
@@ -456,7 +575,7 @@ fn a_closed_host_refuses_starts_and_answers_waiting_requests_closed() {
     let revision = w.revision();
     assert_eq!(w.start("https://b.example"), Err(HostRefused::Closed));
     assert_eq!(w.revision(), revision, "a refused start changes nothing");
-    assert!(w.h.host().jobs().is_empty());
+    assert!(w.h.host().tickets().is_empty());
     assert!(w.h.host().seen().is_empty(), "nothing was ever handed off");
 }
 
@@ -488,8 +607,10 @@ fn host_send_queues_a_request_nobody_waits_on() {
     w.h.edit(|lease| lease.host_send(HostRequest::Activate));
     w.h.step();
     let ticket = w.held();
-    assert!(w.h.host().jobs()[0].reply.is_none());
-    assert_eq!(w.h.host().jobs()[0].request, HostRequest::Activate);
+    w.h.host().with_jobs(|jobs| {
+        assert!(jobs[0].reply.is_none());
+        assert_eq!(jobs[0].request, HostRequest::Activate);
+    });
     assert!(w.h.host().answer(ticket, HostReply::Done));
     assert_eq!(w.h.steps(8).frames, 0, "the answer woke nothing");
 }
