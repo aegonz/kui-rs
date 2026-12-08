@@ -1481,10 +1481,11 @@ fn nested_stretching_shrink_rows_allocate_nothing_once_warm() {
     );
 }
 
-/// Key dispatch allocates nothing once warm (MT-24a / F-494 exact gate):
-/// unhandled presses, handled press/repeat/release cycles, and `KeyRouteLoad`
-/// all run in place with 0 heap allocations. Positive control checks the
-/// counting allocator sees a `Box`.
+/// Key dispatch allocates nothing once warm (F-494's exact gate): the
+/// `core/key_route` load's unhandled presses and releases along an 8-level
+/// focus path run in place with 0 heap allocations (the hotkey passes are
+/// counted by perfcheck's `core/key_route_typing` and `core/key_route_both`).
+/// Positive control checks the counting allocator sees a `Box`.
 #[test]
 fn key_events_allocate_nothing_once_warm() {
     let planted = allocations(|| {

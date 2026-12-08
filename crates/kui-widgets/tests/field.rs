@@ -3917,7 +3917,7 @@ fn click_point(
     step_frame(phases, delta, false);
 }
 
-/// MT-24a / MT-D2 D18: clicking a `TextField` focuses it, clicking a `Button`
+/// MT-D2 §6.4a: clicking a `TextField` (`CLICK_FOCUS`) focuses it, clicking a `Button`
 /// or `Toggle` fires it while leaving focus on the `TextField`, and Tab still
 /// reaches every control (`TextField`, `Button`, `Toggle`).
 #[test]

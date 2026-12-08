@@ -2491,7 +2491,9 @@ impl KeyRouteHotkeysNode {
         // 32 distinct sorted (KeyCode, Modifiers) preempt chords, none matching plain KEY_X.
         let mut rows = [(0_u16, 0_u8); 32];
         for (i, row) in rows.iter_mut().enumerate() {
-            *row = (0x3A + (i as u16), 1 << 3); // F1..F24 + shifted chords with SUPER
+            // HID usages 0x3A..=0x59 (F1 to F12, then Print Screen through
+            // the keypad), each with Super alone: none is a plain KEY_X.
+            *row = (0x3A + (i as u16), 1 << 3);
         }
         Self {
             table: PreemptTable::Binary32(rows),

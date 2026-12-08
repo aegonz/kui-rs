@@ -91,6 +91,12 @@
 //! - `core/key_route`: a focused leaf 8 levels deep beneath alternating
 //!   `KEYS` and plain ancestors with no `HOTKEYS` node mounted; per frame
 //!   one unhandled key press and release along the key route (MT-D2 §6.1).
+//! - `core/key_route_typing` and `core/key_route_both`: the same tree with
+//!   a `HOTKEYS` node whose 32 sorted early rows a press searches first.
+//!   `typing` focuses a text-entry leaf that handles the key (the early
+//!   search misses, the leaf takes the press on the route and its release
+//!   directly); `both` sends a press no node handles, through the early
+//!   pass, the route and the last stop.
 //! - `core/reconcile_10k_{equal,one,move,move_down}`: a root that
 //!   reconciles 10,000 keyed children, each bound to a `u64` its Paint
 //!   reads. Per frame the root's Build re-runs and compares every child:
