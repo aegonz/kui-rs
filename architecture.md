@@ -10,7 +10,7 @@ From the bottom up. "Uses" names the KUI crates each one depends on.
 | Crate | What it holds | Uses |
 |---|---|---|
 | `kui-types` | Plain values: geometry, colour and the frame-path thread mark. | nothing |
-| `kui-records` | The data between the app thread and the drawing thread: draw records in the GPU's byte layout, colour words, handles, property rows and the frame delta. | types |
+| `kui-records` | The data between the UI core and the renderer: draw records in the GPU's byte layout, colour words, handles, property rows and the frame delta. | types |
 | `kui-text` | The text engine: the font library, shaping and line layout through cosmic-text, a per-thread engine with its shape cache, and glyph rasterization. | types |
 | `kui-frame` | When a window makes a frame: the frame scheduler, the demand vocabulary, the activity policy and the vsync sources. | nothing |
 | `kui-host` | The window host, which names nothing of a UI core: input vocabulary, OS services, the Metal layer, GPU completion and frame-timing records. | frame, types |
@@ -44,14 +44,20 @@ not workspace members.
 
 ## Threads and one frame
 
-- **The app thread** runs a window's phases: input, the cells' writes, the
-  rebuild of the nodes those writes reach, layout, and the frame delta in
-  `kui-records`' byte layout.
-- **The render thread** applies the delta to persistently mapped GPU slabs
-  and draws by vertex pulling into a retained target.
-- **The display link** (`NSView.displayLink`, macOS 14) paces both. A frame
-  is planned against the refresh it must land on, and every present waits
-  for vsync. When nothing changes, no frame is built and no thread wakes.
+- **The main thread** runs the AppKit event loop: windows, menus, input
+  method and OS services. It hands each window's events to that window's
+  frame thread.
+- **Each window's frame thread** (`kui-ui-<window id>`) runs the window's
+  phases: input, the cells' writes, the rebuild of the nodes those writes
+  reach, layout, and the frame delta in `kui-records`' byte layout. It then
+  applies the delta to persistently mapped GPU slabs, encodes the damaged
+  parts of a retained target by vertex pulling, and presents. Between frames
+  it parks.
+- **The display link** (`NSView.displayLink`, macOS 14) wakes the frame
+  thread for the refresh a frame must land on. Every present waits for
+  vsync. When nothing changes, no frame is built and the link stops.
+- **Helpers:** a glyph rasterization worker (`kui-raster`), the tokio
+  runtime behind `kui-tokio`, and CoreAudio's IO thread for `kui-audio`.
 
 ## Where the design is written
 
