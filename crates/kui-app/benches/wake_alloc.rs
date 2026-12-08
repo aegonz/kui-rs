@@ -19,7 +19,9 @@
 //! answer (`Continue`, `Break`, a `WaitUntil`) would time another path.
 //! The setup also checks that the loop parks on it: its link stopped and
 //! its one deadline the start of the slot that shows the wake, not the
-//! slot before or after. The row builds kui-core with `mutants` (this
+//! slot before or after; and that it stays parked doing nothing: two more
+//! refreshes present no frame, build nothing and arm no new deadline
+//! (F-711). The row builds kui-core with `mutants` (this
 //! crate's dev-dependency turns it on for the oracle's tests); no mutant
 //! hook is on `next_wake`'s path.
 
@@ -115,6 +117,23 @@ fn window() -> (Harness, Instant) {
     assert!(
         !harness.link_running() && armed.is_some_and(|at| at + period > wake && at < wake),
         "the loop parks until the wake at {wake:?}: armed {armed:?}"
+    );
+    // Parked, it works on nothing (F-711): two more refreshes, each a
+    // stray tick of the stopped link into the parked loop, present no
+    // frame, build nothing and arm no deadline; the link stays stopped and
+    // the one deadline stays where it was.
+    let arms = harness.arms();
+    let more = harness.steps(2);
+    assert_eq!(
+        (more.frames, more.builds),
+        (0, 0),
+        "parked, the loop presents and builds nothing"
+    );
+    assert_eq!(harness.arms(), arms, "parked, the loop arms no deadline");
+    assert!(
+        !harness.link_running() && harness.armed() == armed,
+        "parked, the loop keeps its link stopped and its deadline: armed {:?}",
+        harness.armed()
     );
     (harness, wake)
 }
