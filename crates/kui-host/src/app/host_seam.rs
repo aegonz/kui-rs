@@ -218,7 +218,12 @@ mod fake {
 
         impl ReplySink for Record {
             fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
-                self.0.lock().unwrap().push(result);
+                // Poison-tolerant: a failed assert holding the log must
+                // not turn the held jobs' `Lost` answers into an abort.
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(result);
             }
         }
 
