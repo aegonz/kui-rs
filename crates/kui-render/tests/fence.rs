@@ -181,6 +181,47 @@ fn device_lost_stops_writes() {
     );
 }
 
+/// A device destroyed while a frame still runs, before any poll has
+/// reported the loss (wgpu runs the lost callback for a destroyed device
+/// only once a poll finds its queue empty): the next frame's submit is
+/// refused, wgpu 31's `None`, and that frame reports the loss itself. Its
+/// staged copies number no submission, and the next frame takes the lost
+/// path.
+#[test]
+fn a_frame_refused_by_an_unreported_destroy_reports_the_loss() {
+    common::busy_group();
+    // Its own device: destroying the shared one would end the other tests.
+    let shared = common::device(&DeviceOptions::default());
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    window.apply(&one_quad(Color::rgb(220, 20, 60)).full());
+    window.render_full(&target);
+    drop(target.read_pixels(&shared));
+    window.render_full_after(&target, |encoder| busy_pass(encoder, &busy, &target));
+    let numbered = window.last_submission();
+    shared.device().destroy();
+    assert!(!shared.is_lost(), "no poll has reported the loss yet");
+
+    // The busy frame still runs, so the rewrite is staged.
+    let mut delta = FrameDelta::new();
+    one_quad(Color::rgb(10, 200, 120)).write_segment(&mut delta, 0);
+    assert!(!window.apply(&delta).in_place, "the rewrite is staged");
+    let report = window.render_full(&target);
+    assert!(
+        report.device_lost,
+        "the refused submit reports the loss: {report:?}"
+    );
+    assert!(shared.is_lost(), "the refused submit sets the lost flag");
+    assert_eq!(
+        window.last_submission(),
+        numbered,
+        "the refused frame numbered no submission"
+    );
+    assert_eq!(window.counters().upload.frames_staged, 1);
+    let next = window.render_full(&target);
+    assert!(next.device_lost, "the next frame is lost too: {next:?}");
+}
+
 /// Two overlapping translucent quads, segment 0 keyed `keys[0]` and
 /// segment 1 `keys[1]`: which draws over the other is the order list.
 fn two_quads(keys: [u64; 2]) -> Mirror {

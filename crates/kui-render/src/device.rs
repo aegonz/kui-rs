@@ -540,15 +540,20 @@ impl DeviceShared {
     }
 
     /// Submit `commands` to the queue, under the device's maintain lock.
+    /// One command buffer a submit: the present's skipped submit in KUI's
+    /// wgpu-core patch (`vendor/wgpu-core/KUI-PATCH.md`, change 3) relies on
+    /// no later command buffer of a submit drawing its drawable.
     ///
     /// `None` when nothing was submitted: wgpu 31's `Queue::submit` returns
     /// no index when the submission failed before it reached the GPU. KUI
     /// installs no uncaptured-error handler and no error scope around a
     /// submit, so a validation or out-of-memory error panics inside wgpu
     /// (its default handler) and never returns here; what does return
-    /// `None` is a lost device (wgpu reports that error only through the
-    /// device-lost callback, which sets [`Self::is_lost`]). Nothing will
-    /// complete for it, so there is nothing to wait for.
+    /// `None` is a lost or destroyed device. wgpu reports that only through
+    /// the device-lost callback, which a destroyed device runs only at a
+    /// later poll, so a `None` sets [`Self::is_lost`]'s flag here too, and
+    /// every reader agrees from this submit on. Nothing will complete for
+    /// it, so there is nothing to wait for.
     pub fn submit(&self, commands: wgpu::CommandBuffer) -> Option<wgpu::SubmissionIndex> {
         self.submit_counted(commands, &mut LockWaits::default())
     }
@@ -564,7 +569,11 @@ impl DeviceShared {
         waits: &mut LockWaits,
     ) -> Option<wgpu::SubmissionIndex> {
         let mut recent = self.maintain(waits);
-        let index = self.queue.submit(std::iter::once(commands))?;
+        let Some(index) = self.queue.submit(std::iter::once(commands)) else {
+            // The device is lost or destroyed ([`Self::submit`]).
+            self.lost.store(true, Ordering::Release);
+            return None;
+        };
         let epoch = recent.note(&index);
         self.epochs.note_submitted(epoch);
         Some(index)

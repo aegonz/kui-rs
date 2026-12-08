@@ -2265,10 +2265,10 @@ impl WindowRenderer {
         }
         if index.is_none() {
             // Nothing was submitted (wgpu 31's `None`), which KUI sees only
-            // on a lost device (`DeviceShared::submit`): the frame drew
-            // nothing, and the uploader asked for a resync, so no picture
-            // is kept below.
-            report.device_lost = shared.is_lost();
+            // on a lost or destroyed device (`DeviceShared::submit`, which
+            // set the lost flag): the frame drew nothing, and the uploader
+            // asked for a resync, so no picture is kept below.
+            report.device_lost = true;
         }
         if let Outcome::Damaged(_) = report.outcome {
             lists.count_partial();

@@ -90,6 +90,14 @@ fn encoder(shared: &DeviceShared) -> wgpu::CommandEncoder {
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
 }
 
+/// Finish `encoder` and submit it on a live device (wgpu 31 returns no
+/// index only on a lost one).
+fn submit(shared: &DeviceShared, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+    shared
+        .submit(encoder.finish())
+        .expect("a live device submits")
+}
+
 struct DrawableCopy {
     buffer: wgpu::Buffer,
     index: wgpu::SubmissionIndex,
@@ -121,7 +129,7 @@ impl DrawableCopy {
             },
             texture.size(),
         );
-        let index = shared.submit(copy.finish()).expect("a live device submits");
+        let index = submit(shared, copy);
         Self {
             buffer,
             index,
@@ -200,7 +208,7 @@ fn composite_and_note(
 ) -> wgpu::SubmissionIndex {
     let mut enc = encoder(shared);
     window.composite(&mut enc, target, onto);
-    let idx = shared.submit(enc.finish()).expect("a live device submits");
+    let idx = submit(shared, enc);
     let noted = window.note_band_submission(idx.clone());
     assert_eq!(noted, window.has_band());
     idx
@@ -615,7 +623,7 @@ fn band_only_tick_skips_retained_pass_and_allocates_nothing() {
         win.composite(&mut enc, &target, &onto);
         let still_needed = win.has_band_work();
         let (a1, b1) = own_alloc_snapshot();
-        let idx = shared.submit(enc.finish()).expect("a live device submits");
+        let idx = submit(&shared, enc);
         let (a2, b2) = own_alloc_snapshot();
         win.note_band_submission(idx.clone());
         let (a3, b3) = own_alloc_snapshot();
@@ -698,9 +706,7 @@ fn band_submission_is_fenced() {
     assert_eq!(plain_win.render(&plain_target).outcome, Outcome::Full);
     let mut plain_enc = encoder(&shared);
     plain_win.composite(&mut plain_enc, &plain_target, &plain_onto);
-    let plain_idx = shared
-        .submit(plain_enc.finish())
-        .expect("a live device submits");
+    let plain_idx = submit(&shared, plain_enc);
     assert!(
         !plain_win.note_band_submission(plain_idx.clone()),
         "non-band composite must return false from note_band_submission"
@@ -742,9 +748,7 @@ fn band_submission_is_fenced() {
     let mut enc_n = encoder(&shared);
     busy_pass(&mut enc_n, &busy, &busy_target);
     win.composite(&mut enc_n, &target, &drawable_n);
-    let idx_n = shared
-        .submit(enc_n.finish())
-        .expect("a live device submits");
+    let idx_n = submit(&shared, enc_n);
     assert!(
         win.note_band_submission(idx_n.clone()),
         "band composite must return true from note_band_submission"
@@ -901,7 +905,7 @@ fn unnoted_band_composite_panics_in_debug() {
 
     let mut enc = encoder(&shared);
     win.composite(&mut enc, &target, &onto);
-    let idx = shared.submit(enc.finish()).expect("a live device submits");
+    let idx = submit(&shared, enc);
     shared.wait(&idx, READ_BOUND).expect("composite completes");
 
     // Deliberately omit `win.note_band_submission(idx)` before next `apply`.
@@ -1300,7 +1304,7 @@ fn unnoted_band_composite_panics_on_render_only_frame() {
     win.render(&target);
     let mut enc = encoder(&shared);
     win.composite(&mut enc, &target, &onto);
-    let idx = shared.submit(enc.finish()).expect("a live device submits");
+    let idx = submit(&shared, enc);
     shared.wait(&idx, READ_BOUND).expect("composite completes");
     // Render-only frame without noting submission must trip begin()'s assert.
     win.render(&target);
@@ -1346,7 +1350,7 @@ fn unnoted_band_composite_waits_in_release() {
     // begin must.
     let mut enc = encoder(&shared);
     win.composite(&mut enc, &target, &onto);
-    let idx = shared.submit(enc.finish()).expect("a live device submits");
+    let idx = submit(&shared, enc);
     let last_before = win.last_submission();
     let mut next = FrameDelta::new();
     push_quad_seg(
@@ -1458,7 +1462,7 @@ fn band_capture_composite_preserves_dirty_and_does_not_arm_assert() {
     // has_band_work() == true, and does NOT arm the un-noted present assert.
     let mut enc = encoder(&shared);
     win.composite_for_capture(&mut enc, &target, &capture);
-    let idx = shared.submit(enc.finish()).expect("a live device submits");
+    let idx = submit(&shared, enc);
     shared.wait(&idx, READ_BOUND).expect("capture completes");
     assert_eq!(
         pixel_at(&read_drawable(&shared, &capture), 64, 32, 32),
