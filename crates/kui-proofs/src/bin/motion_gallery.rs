@@ -3,12 +3,14 @@
 //! readout on stdout. It judges nothing and runs until its window closes.
 //!
 //! ```text
-//! cargo run -p kui-proofs --release --bin motion_gallery
+//! cargo run -p kui-proofs --release --bin motion_gallery [-- --ambients]
 //! ```
 //!
 //! It is also the window harness for F-446 (an ambient step that lands a
-//! refresh late): open it, click `Run ambients` and leave the window alone,
-//! so the only frames are the drift's steps.
+//! refresh late): open it with `--ambients` (or click `Run ambients`) and
+//! leave the window alone, so the only frames are the drift's steps. With
+//! the flag the check runs as a script, with no pointer in the window
+//! (F-671); through LaunchServices, `open <bundle> --args --ambients`.
 //!
 //! ## The readout
 //!
@@ -64,8 +66,8 @@
 //!   above; `gaps R:C` counts `C` pairs of back-to-back no-visit frames
 //!   presented `R` refreshes apart.
 //!
-//!   For F-446, click `Run ambients` and leave the window alone: the only
-//!   no-visit frames are then the drift's steps. The drift changes
+//!   For F-446, run with `--ambients` (or click `Run ambients`) and leave
+//!   the window alone: the only no-visit frames are then the drift's steps. The drift changes
 //!   perceptibly every 2.6 ms, under any display's period, so it steps
 //!   every refresh: every gap should be 1, and a gap of 2 or more is a step
 //!   that landed a refresh late, even when the pacer moved its target
@@ -104,7 +106,7 @@ use std::time::{Duration, Instant};
 
 use kui_app::{FrameProbe, SetupCx, WindowCounts, WindowTimings, run};
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_frame::timings::{FrameClass, FrameOutcome, FrameStage, FrameTimings, PresentedSource};
+use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PresentedSource};
 use kui_frame::{FrameKind, refreshes_after_target};
 use kui_host::metrics::FrameTimingsRing;
 use kui_render::regions::AllocRegion;
@@ -331,12 +333,13 @@ struct Tally {
 /// Whether `rec` is an animation frame that visited no node, with no input
 /// and no geometry change: an ambient's step, or a cue effect's particles
 /// or a palette fade that no node's motion drives. The frame record does
-/// not say why the frame was built, so this cannot tell them apart.
+/// not say which, so this cannot tell them apart. The scheduler's kind
+/// (kui-host writes it into each record, F-671) rules out the rest: a
+/// geometry change is a `Resize` frame, content demand a `Content` one.
 fn no_visit(rec: &FrameTimings, seen: Option<Seen>) -> bool {
     seen.is_some_and(|s| s.visited == 0)
         && rec.input_count == 0
         && rec.kind == Some(FrameKind::Animation)
-        && !rec.class.contains(FrameClass::GEOMETRY)
 }
 
 /// What folding carries from one record to the next, across scans.
@@ -728,7 +731,39 @@ impl Readout {
     }
 }
 
+/// The command line's usage.
+const USAGE: &str = "usage: motion_gallery [--ambients]";
+
+/// What the command line asks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Args {
+    /// `--ambients`: `Run ambients` is on as the window opens.
+    ambients: bool,
+}
+
+/// Parse the command line (the program's name left out). A `-psn_`
+/// argument, which an old LaunchServices launch can add, is skipped.
+fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Args, String> {
+    let mut parsed = Args::default();
+    for arg in args {
+        match arg {
+            "--ambients" => parsed.ambients = true,
+            psn if psn.starts_with("-psn_") => {}
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    Ok(parsed)
+}
+
 fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(raw.iter().map(String::as_str)) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("motion_gallery: {error}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     let testing =
         kui_app::TESTING_ENABLED || kui_render::TESTING_ENABLED || kui_host::TESTING_ENABLED;
     println!(
@@ -738,6 +773,14 @@ fn main() -> ExitCode {
         testing,
     );
     println!("{UNTAGGED_NOTE}");
+    println!(
+        "ambients: {}",
+        if args.ambients {
+            "on at open (--ambients)"
+        } else {
+            "off at open"
+        }
+    );
     let fonts = Arc::new(
         kui_text::FontLibraryBuilder::default()
             .system_fonts(kui_text::SystemFonts::Curated)
@@ -764,7 +807,7 @@ fn main() -> ExitCode {
             }
             Err(error) => eprintln!("motion_gallery: no readout ({error})"),
         }
-        gallery::root(cx)
+        gallery::root(cx, args.ambients)
     });
     stop.store(true, Ordering::Release);
     if let Ok(handle) = handle_rx.try_recv() {
@@ -804,8 +847,8 @@ mod tests {
         SetMotion,
     };
     use super::{
-        Allocs, Carry, Counts, Folder, FrameTimingsRing, GAPS, HOLD, Probe, Seen, Tally, hooks,
-        line, summary, tail_line,
+        Allocs, Args, Carry, Counts, Folder, FrameTimingsRing, GAPS, HOLD, Probe, Seen, Tally,
+        hooks, line, parse_args, summary, tail_line,
     };
 
     /// A 120 Hz refresh.
@@ -971,11 +1014,9 @@ mod tests {
             key.toggle(&mut self.phases.lease());
         }
 
+        /// As the toggle, and as `--ambients` at open (`gallery::root`).
         fn set_ambients(&mut self, on: bool) {
-            let _ = self
-                .phases
-                .lease()
-                .update(self.catalog.state, |s, m| s.ambients.set(m, on));
+            self.catalog.run_ambients(&mut self.phases.lease(), on);
         }
 
         /// The lanes: six curves, three springs, the follow strip.
@@ -984,6 +1025,20 @@ mod tests {
             assert_eq!(lanes.len(), 10);
             lanes
         }
+    }
+
+    /// `--ambients` turns `Run ambients` on at open; nothing else is
+    /// taken, but an old LaunchServices `-psn_` argument is skipped.
+    #[test]
+    fn the_command_line_takes_ambients_and_refuses_the_rest() {
+        assert_eq!(parse_args([]), Ok(Args { ambients: false }));
+        assert_eq!(parse_args(["--ambients"]), Ok(Args { ambients: true }));
+        assert_eq!(
+            parse_args(["-psn_0_12345", "--ambients"]),
+            Ok(Args { ambients: true })
+        );
+        assert!(parse_args(["--ambient"]).is_err());
+        assert!(parse_args(["--ambients", "x"]).is_err());
     }
 
     #[test]

@@ -1353,6 +1353,9 @@ where
         record.set_stamp(FrameStage::ProduceStart, now);
         record.set_link(info.begin, info.target, info.native_period);
         record.slot_index = info.slot.0;
+        // Why the scheduler asked for it, which a readout tells an
+        // animation's step from content and input by (F-671).
+        record.kind = Some(info.kind);
         record.set_latch(produce.latch);
         let context = FrameContext {
             frame_id,
