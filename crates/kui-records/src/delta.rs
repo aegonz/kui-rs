@@ -1328,11 +1328,22 @@ impl SegmentRecorder<'_> {
     /// with the run before: for a caller that keeps the runs a recorder
     /// finished and pushes them again in their order (a FULL replay of
     /// stored records), whose runs next to each other never share a kind
-    /// and a row, as the recorder joins those. In debug builds the run
-    /// must not continue the run before it, the bytes must be its
-    /// records', a run of a kind that carries its extent must have their
-    /// footprint, bit for bit, and a run of a kind whose extent paint
-    /// gives must have their row.
+    /// and a row, as the recorder joins those.
+    ///
+    /// In every build the bytes must be as long as `run.count` records of
+    /// `run.kind`, one record or more: a renderer reads that many bytes at
+    /// the run's offset, so a run longer than its bytes would draw the
+    /// next run's records, or bytes past the arena's end, as its own. The
+    /// check is a multiply and a compare a run, and only a FULL publish
+    /// pushes finished runs. In debug builds also the run must not continue
+    /// the run before it, the bytes must be its records', a run of a kind
+    /// that carries its extent must have their footprint, bit for bit, and
+    /// a run of a kind whose extent paint gives must have their row.
+    ///
+    /// # Panics
+    ///
+    /// When `records` are not `run.count` records of `run.kind` in length,
+    /// or `run.count` is 0.
     ///
     /// ```
     /// # use kui_records::*;
@@ -1359,6 +1370,13 @@ impl SegmentRecorder<'_> {
     /// ```
     #[inline]
     pub fn push_finished<T: Pod>(&mut self, records: &[T], run: Run) {
+        let bytes = size_of_val(records);
+        // In u64: a usize product of a count and a record size can wrap on
+        // a 32-bit target.
+        let run_bytes = u64::from(run.count) * run.kind.record_size() as u64;
+        if run.count == 0 || bytes as u64 != run_bytes {
+            not_a_finished_run(run.count, run.kind, bytes);
+        }
         debug_assert!(
             finished_holds(records, &run),
             "{run:?} is not the run of these records"
@@ -1372,8 +1390,14 @@ impl SegmentRecorder<'_> {
                     .is_none_or(|last| last.kind != run.kind || last.row != run.row),
             "{run:?} continues the run before it"
         );
-        let offset = self.delta.bytes.push(records);
-        self.delta.runs.push(Run { offset, ..run });
+        // The run before its bytes: its fields then die before the copy
+        // rather than wait on the stack across it. The offset is the
+        // arena's length, where the copy starts.
+        self.delta.runs.push(Run {
+            offset: self.delta.bytes.len(),
+            ..run
+        });
+        self.delta.bytes.push(records);
     }
 
     /// Append `records` as one run whose footprint paint gives: local
@@ -1487,6 +1511,19 @@ impl SegmentRecorder<'_> {
             layer: header.layer,
         });
     }
+}
+
+/// [`SegmentRecorder::push_finished`]'s every-build check failed. Cold,
+/// out of line and given three numbers: an `assert!` that formats the
+/// whole run keeps a copy of it on the stack for every push.
+#[cold]
+#[inline(never)]
+fn not_a_finished_run(count: u32, kind: KindId, bytes: usize) -> ! {
+    assert!(
+        count != 0,
+        "a finished run holds one record or more, not 0 {kind:?} records in {bytes} bytes"
+    );
+    panic!("{bytes} bytes are not the {count} {kind:?} records of a finished run")
 }
 
 /// Whether `records` are `run.count` records of `run.kind`, of `run`'s
@@ -2528,6 +2565,63 @@ mod tests {
         assert_eq!(again.arena().as_bytes(), first.arena().as_bytes());
         let swapped = replay(&[0, 1, 3, 2, 4]);
         assert_ne!(swapped.arena().as_bytes(), first.arena().as_bytes());
+    }
+
+    /// A finished run whose bytes are not `run.count` records of its kind
+    /// in length (a record short, a record over, records of another kind's
+    /// size), or that holds no record, panics in every build: a renderer
+    /// would read the next run's records, or bytes past the arena, as its
+    /// own. Its own bytes push.
+    #[test]
+    fn a_finished_run_of_another_length_panics_in_every_build() {
+        let row = RowIndex::test(3);
+        let quads = [QuadRec::new([0.0, 0.0, 1.0, 1.0], Paint::slot(1), row); 3];
+        let lines = [LineRec::new([0.0; 2], [5.0, 1.0], 1.5, Paint::slot(2), row); 2];
+        let mut first = FrameDelta::new();
+        let mut segment = first.begin_segment(header(1, 1, 0));
+        segment.push(&quads[..2]);
+        segment.finish();
+        let run = first.runs()[0];
+        assert_eq!((run.kind, run.count), (KindId::Quad, 2), "anchor");
+        let push = |bytes: &[u8], run: Run| {
+            std::panic::catch_unwind(|| {
+                let mut again = FrameDelta::new();
+                let mut segment = again.begin_segment(header(1, 1, 0));
+                segment.push_finished(bytes, run);
+                segment.finish();
+            })
+            .map_err(|panic| panic.downcast_ref::<String>().cloned().unwrap_or_default())
+        };
+        let bytes: &[u8] = bytemuck::cast_slice(&quads);
+        assert_eq!(push(&bytes[..96], run), Ok(()), "its own bytes");
+        for (case, bytes, run, message) in [
+            (
+                "a record short",
+                &bytes[..48],
+                run,
+                "48 bytes are not the 2 Quad records of a finished run",
+            ),
+            (
+                "a record over",
+                bytes,
+                run,
+                "144 bytes are not the 2 Quad records of a finished run",
+            ),
+            (
+                "another kind's",
+                bytemuck::cast_slice(&lines),
+                run,
+                "64 bytes are not the 2 Quad records of a finished run",
+            ),
+            (
+                "no record",
+                &bytes[..0],
+                Run { count: 0, ..run },
+                "a finished run holds one record or more, not 0 Quad records in 0 bytes",
+            ),
+        ] {
+            assert_eq!(push(bytes, run), Err(message.to_owned()), "{case}");
+        }
     }
 
     /// A finished run that continues the run before it (one the recorder
