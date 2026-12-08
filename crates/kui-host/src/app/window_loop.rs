@@ -127,13 +127,14 @@
 //! with the link stopped, and the frame is decided for the deadline
 //! ([`Pacer::decide_for`]) once it starts. After a rest whose drawable
 //! drop is due, it wakes a configure's allowance early and takes the drop
-//! outside the frame's lead. Its cost: two solves an iteration while it
-//! waits (the park's and the link's), three on the early wake (the
-//! park's, `decide_for`'s check, the link's), and four on the iteration
-//! that starts it (the park's, `decide_for`'s check and its plan, the
-//! link's), each a plan with no write, at most drawables + floor glass
-//! solves to the after-idle edge and a step or two past it, and a few
-//! reads of the floor; no lock, no allocation, no clock read.
+//! outside the frame's lead. Its cost: one solve an iteration while it
+//! waits (the park's; the link takes from it that no frame is due,
+//! F-721), three on the early wake (the park's, `decide_for`'s check, the
+//! link's), and four on the iteration that starts it (the park's,
+//! `decide_for`'s check and its plan, the link's), each a plan with no
+//! write, at most drawables + floor glass solves to the after-idle edge
+//! and a step or two past it, and a few reads of the floor; no lock, no
+//! allocation, no clock read.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -621,6 +622,15 @@ where
     link_running: bool,
     /// The wake slot's quiet-link flag as the loop last set it.
     link_quiet: bool,
+    /// Whether the paced step, in the iteration it last ran, parked on its
+    /// solve of the frame's start with no frame due at that iteration's
+    /// `now` (nothing pending, or a start ahead). Nothing is written
+    /// between that solve and [`Self::sync_link`], which reads it in the
+    /// same iteration instead of solving again (F-721). The paced step runs
+    /// on every iteration of an uncovered paced window and sets it first;
+    /// the link reads it only there (on a covered window nothing is due,
+    /// whatever it holds).
+    none_due: bool,
     clock: Box<dyn Clock>,
     scheduler: FrameScheduler,
     activity: ActivityState,
@@ -676,6 +686,7 @@ where
             link: parts.link,
             link_running: false,
             link_quiet: false,
+            none_due: false,
             clock,
             scheduler,
             activity,
@@ -886,10 +897,14 @@ where
     /// Step 7 under the pacer: the frame the pending demand wants starts
     /// when the pacer says, aimed at its target refresh. A present deadline
     /// is solved to its start first, with no write: the loop parks on it
-    /// before the rest check and the link see a frame due.
+    /// before the rest check and the link see a frame due. Whether it
+    /// parks on that solve with no frame due at `now` (nothing pending, or
+    /// a start ahead) is left in [`Self::none_due`] for the link (F-721).
     fn paced_step(&mut self, now: Instant, held: &mut HeldWakes) -> Iteration {
+        self.none_due = false;
         let Some((due, present_ns)) = self.paced_start(now) else {
             self.wait(None);
+            self.none_due = true;
             return Iteration::Park;
         };
         // A present deadline's frame after a rest wakes the configure's
@@ -905,6 +920,7 @@ where
         };
         if wake > now {
             self.wait(Some(wake));
+            self.none_due = true;
             return Iteration::Park;
         }
         // After a rest the layer takes fewer drawables (F-142). It is
@@ -1648,12 +1664,22 @@ where
     /// wake the loop only while it runs for the slots: the pacer
     /// times its frames without them, and a stopped link's ticks are
     /// strays. The wake is turned on before a start, so the first tick
-    /// wakes, and off after a stop.
+    /// wakes, and off after a stop. When the paced step has just parked
+    /// with no frame due at `now` ([`Self::none_due`]), the frame's start
+    /// is not solved again (F-721).
     fn sync_link(&mut self, now: Instant) {
         let paced = self.paced();
         let want = if paced {
+            // The paced step ran in this iteration unless the window is
+            // covered, so `none_due` is read after that check (F-721).
+            debug_assert!(
+                self.activity.occluded
+                    || !self.none_due
+                    || self.paced_start(now).is_none_or(|(due, _)| due > now),
+                "the paced step parked with a frame due"
+            );
             !self.activity.occluded
-                && (self.paced_start(now).is_some_and(|(due, _)| due <= now)
+                && ((!self.none_due && self.paced_start(now).is_some_and(|(due, _)| due <= now))
                     || self.presented.reading_due().is_some())
         } else {
             self.scheduler.wants_link()
