@@ -15,7 +15,7 @@ use kui_core::input::{
     Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText,
 };
 use kui_core::layout::{Axis, Size, SizedBox};
-use kui_core::node::{NodeId, NodeKind};
+use kui_core::node::{CatalogId, NodeId, NodeKind};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig,
 };
@@ -578,9 +578,10 @@ fn find_nodes_by_kind(phases: &Phases, kind_raw: u16) -> Vec<NodeId> {
     out
 }
 
-const KIND_ACTION_BAY: u16 = 17;
-const KIND_ACTION_PAD: u16 = 18;
-const KIND_ACTION_PAD_HINT: u16 = 19;
+// The action pad family's kinds: the dashboard catalog's locals from 0x80.
+const KIND_ACTION_BAY: u16 = NodeKind::of(CatalogId::DASHBOARD, 0x80).get();
+const KIND_ACTION_PAD: u16 = NodeKind::of(CatalogId::DASHBOARD, 0x81).get();
+const KIND_ACTION_PAD_HINT: u16 = NodeKind::of(CatalogId::DASHBOARD, 0x82).get();
 
 // ---------------------------------------------------------------------------
 // Test 1: Button.staged/.blocked/.keys(false) & Toggle.blocked (0 B/M/P)

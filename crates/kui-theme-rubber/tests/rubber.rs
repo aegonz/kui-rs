@@ -3,7 +3,7 @@
 //! finishes, dual dark/light Persimmon rows, and theme install.
 
 use kui_core::layout::{Axis, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, Config, PAINT, PaintCx, Phases, Rd, lane};
 use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint, QuadRec, QuadVariant};
 use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER, RUBBER_SCROLL_METRICS, THEME};
@@ -767,7 +767,7 @@ impl Widget for RubberSwatch {
         MountSpec {
             reserve: RecordReserve::NONE
                 .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
-            ..MountSpec::new(NodeKind::new(247)).segment(SegmentSpec {
+            ..MountSpec::new(NodeKind::of(CatalogId::TEST, 247)).segment(SegmentSpec {
                 overlay: false,
                 root: false,
             })

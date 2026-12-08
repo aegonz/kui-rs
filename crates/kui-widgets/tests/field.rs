@@ -13,7 +13,7 @@ use kui_core::input::{
     NamedKey, Pending, Point, Stamp, Text as InputText,
 };
 use kui_core::layout::{Cross, EdgeInsets, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, Config, Lens, MEASURE, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
     StateId, TextConfig, lane,
@@ -3133,7 +3133,7 @@ fn planted_stale_body_field_control_fails_incremental_equals_fresh() {
         fn spec(&self) -> MountSpec {
             MountSpec {
                 rows: 1,
-                ..MountSpec::new(NodeKind::new(201)).segment(SegmentSpec {
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 201)).segment(SegmentSpec {
                     overlay: false,
                     root: true,
                 })

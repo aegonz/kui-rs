@@ -1410,7 +1410,7 @@ fn wt_seam_part_chassis_and_theme_getters() {
 
 #[test]
 fn wt_seam_look_recipe_and_layout_track_feel_switches() {
-    use kui_core::node::{MountSpec, NodeKind};
+    use kui_core::node::{CatalogId, MountSpec, NodeKind};
     use kui_core::phase::{
         BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PaintCx, Phases, Rd, lane,
     };
@@ -1427,7 +1427,7 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
             MountSpec {
                 reserve: chassis.reserve,
                 rows: chassis.rows,
-                ..MountSpec::new(NodeKind::new(202)).segment(chassis.segment)
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 202)).segment(chassis.segment)
             }
         }
         fn make() -> Self::Body {
@@ -1788,7 +1788,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
 #[test]
 fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
     use kui_core::layout::SizedBox;
-    use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
+    use kui_core::node::{CatalogId, MountSpec, NodeKind, RecordReserve, SegmentSpec};
     use kui_core::phase::{Body, Config, PaintCx, Phases, Rd, lane};
     use kui_records::{FrameDelta, KindId};
     use kui_widgets::{PartDraw, Widget, WidgetProps, paint_part};
@@ -1825,7 +1825,7 @@ fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
             MountSpec {
                 reserve: RecordReserve::NONE
                     .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
-                ..MountSpec::new(NodeKind::new(242)).segment(SegmentSpec {
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 242)).segment(SegmentSpec {
                     overlay: false,
                     root: false,
                 })
@@ -2077,7 +2077,7 @@ fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
 fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
     use kui_core::cells::Local;
     use kui_core::layout::SizedBox;
-    use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
+    use kui_core::node::{CatalogId, MountSpec, NodeKind, RecordReserve, SegmentSpec};
     use kui_core::phase::{
         BUILD, Body, Config, MEASURE, PAINT, PLACE, PaintCx, Phases, Rd, StateId, lane,
     };
@@ -2119,7 +2119,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
             MountSpec {
                 reserve: RecordReserve::NONE
                     .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
-                ..MountSpec::new(NodeKind::new(243)).segment(SegmentSpec {
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 243)).segment(SegmentSpec {
                     overlay: false,
                     root: false,
                 })
@@ -2324,7 +2324,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
 #[test]
 fn tone_drives_chip_and_cell_inks() {
     use kui_core::layout::SizedBox;
-    use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
+    use kui_core::node::{CatalogId, MountSpec, NodeKind, RecordReserve, SegmentSpec};
     use kui_core::phase::{Body, Config, PaintCx, Phases, Rd, lane};
     use kui_records::{FrameDelta, KindId};
     use kui_widgets::{PartDraw, Widget, WidgetProps, paint_part};
@@ -2356,7 +2356,7 @@ fn tone_drives_chip_and_cell_inks() {
         fn spec(&self) -> MountSpec {
             MountSpec {
                 reserve: Part::Chip.chassis().with_extra_quads(1),
-                ..MountSpec::new(NodeKind::new(244)).segment(SegmentSpec {
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 244)).segment(SegmentSpec {
                     overlay: false,
                     root: false,
                 })
@@ -2381,7 +2381,7 @@ fn tone_drives_chip_and_cell_inks() {
         fn spec(&self) -> MountSpec {
             MountSpec {
                 reserve: RecordReserve::NONE.records(KindId::Quad, 1),
-                ..MountSpec::new(NodeKind::new(245)).segment(SegmentSpec {
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 245)).segment(SegmentSpec {
                     overlay: false,
                     root: false,
                 })

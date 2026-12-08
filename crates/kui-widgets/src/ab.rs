@@ -21,7 +21,7 @@ use kui_core::anim::{Activity, Curve as FxCurve};
 use kui_core::cells::Local;
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp};
 use kui_core::layout::{Axis, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, BUILD, Body, Config, MEASURE, Marks, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
     SEMANTICS, StateId, TextConfig, lane,
@@ -1528,7 +1528,7 @@ impl Widget for PartBenchTile {
     fn spec(&self) -> MountSpec {
         MountSpec {
             reserve: Part::Key.chassis().reserve,
-            ..MountSpec::new(NodeKind::new(250)).segment(SegmentSpec {
+            ..MountSpec::new(NodeKind::of(CatalogId::TEST, 250)).segment(SegmentSpec {
                 overlay: false,
                 root: false,
             })

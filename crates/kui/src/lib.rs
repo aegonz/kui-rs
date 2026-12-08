@@ -261,7 +261,7 @@
 //! let spec = MountSpec {
 //!     flags: NodeFlags::NONE,
 //!     reserve: RecordReserve::NONE,
-//!     ..MountSpec::new(NodeKind::new(1))
+//!     ..MountSpec::new(NodeKind::of(CatalogId::app(0), 1))
 //! };
 //! let _: (MountSpec, At, Option<NodeId>, Option<Constraints>, Option<LaneBits>) =
 //!     (spec, At::End, None, None, None);
@@ -438,8 +438,11 @@ pub mod body {
     // prelude's own, so the two globs do not clash), and a rect.
     pub use kui_core::layout::Constraints;
     pub use kui_types::{Point, Rect, Size};
-    // Its node: the mount, and where among its siblings it goes.
-    pub use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve};
+    // Its node: the mount, its kind in the app's catalog, and where among
+    // its siblings it goes.
+    pub use kui_core::node::{
+        CatalogId, LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve,
+    };
     pub use kui_core::slots::At;
     // A node a view names with a body of its own, and how its body and
     // handlers read the props it was named with (kui-widgets).

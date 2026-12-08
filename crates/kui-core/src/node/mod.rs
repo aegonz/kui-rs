@@ -61,6 +61,9 @@ use std::fmt;
 use std::iter::FusedIterator;
 use std::ops::{BitOr, BitOrAssign};
 
+// What sort of node it is, numbered in the mounting crate's catalog
+// (`NodeKind::of`); the table stores it and never reads it.
+pub use kui_types::catalog::{CatalogId, NodeKind};
 pub use order::{END_STEP, LabelChange, OrderStats};
 pub use reserve::{RecordReserve, ReserveTotals};
 pub use rows::{MAX_NODE_ROWS, NodeRows};
@@ -82,25 +85,6 @@ pub enum Node {}
 /// a live node at the same index and generation answers it too. A debug
 /// build tags each table's ids, so another table answers nothing.
 pub type NodeId = Handle<Node>;
-
-/// What sort of node it is, as the code that mounts nodes numbers its
-/// node types. The table stores it and never reads it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NodeKind(u16);
-
-impl NodeKind {
-    /// Kind `id`.
-    #[must_use]
-    pub const fn new(id: u16) -> Self {
-        Self(id)
-    }
-
-    /// The kind's number.
-    #[must_use]
-    pub const fn get(self) -> u16 {
-        self.0
-    }
-}
 
 /// A node's invalidation lane bits: bit `k` set means lane `k` has work on
 /// this node. The phases name the lanes; the table only stores the bits,
