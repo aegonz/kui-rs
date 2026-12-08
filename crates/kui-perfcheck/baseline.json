@@ -547,20 +547,20 @@
       }
     },
     "core/layout_text_resize_cut_1k": {
-      "wall_ns_median": 2354363,
+      "wall_ns_median": 1555649,
       "alloc": {
         "measured": {
           "iters": 240,
-          "allocs": 321702,
-          "deallocs": 312090,
-          "alloc_bytes": 147396641,
-          "dealloc_bytes": 109196129
+          "allocs": 322748,
+          "deallocs": 313136,
+          "alloc_bytes": 147714026,
+          "dealloc_bytes": 109512762
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "49e504d88f573778106d90efdeedc70abc2639d3",
+          "git_sha": "30e2bb6a736704c11c477096dee2c5d724fcf62a",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -572,9 +572,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-a3b-cut-seed-2026-11-28"
+            "measured": "v2-f699-cut-seed-2026-12-08"
           },
-          "captured_at_unix_s": 1795875721,
+          "captured_at_unix_s": 1796742369,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -582,20 +582,20 @@
       }
     },
     "core/layout_text_resize_cut_jump_1k": {
-      "wall_ns_median": 3498818,
+      "wall_ns_median": 1611751,
       "alloc": {
         "measured": {
           "iters": 240,
-          "allocs": 261805,
-          "deallocs": 252203,
-          "alloc_bytes": 137020643,
-          "dealloc_bytes": 86562915
+          "allocs": 264726,
+          "deallocs": 255124,
+          "alloc_bytes": 137731353,
+          "dealloc_bytes": 87281865
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "b039b2f74ef6e4712e07eb1a0ff8a970ff418597",
+          "git_sha": "30e2bb6a736704c11c477096dee2c5d724fcf62a",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -607,9 +607,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-f501-jump-seed-2026-11-28"
+            "measured": "v2-f699-cut-seed-2026-12-08"
           },
-          "captured_at_unix_s": 1795907445,
+          "captured_at_unix_s": 1796742369,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
