@@ -22,6 +22,12 @@ fn library() -> Arc<FontLibrary> {
     Arc::clone(LIBRARY.get_or_init(|| Arc::new(kui_text::testing::plex_sans())))
 }
 
+/// IBM Plex Sans over the curated host fonts, built once.
+fn over_host() -> Arc<FontLibrary> {
+    static LIBRARY: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    Arc::clone(LIBRARY.get_or_init(|| Arc::new(kui_text::testing::plex_sans_over_host())))
+}
+
 /// Three declared styles, and their ids.
 fn declared() -> (DeclaredStyles, [StyleId; 3]) {
     let mut declared = DeclaredStyles::new();
@@ -248,10 +254,13 @@ fn start_up_costs() {
 /// The cutting load (`resize_cut`, its notes on one line) cycles as many
 /// cuts, and so does its twin stepping 397 pixels a frame
 /// (`resize_cut_jump`), which visits the same 1,024 widths in another
-/// order. The counts are exact, the same in every run, so the test asserts
-/// them: the labels are never made again once warm (10 shapes a frame are
-/// the notes, all evicted again), and the other loads make none. Long, so
-/// ignored: run it in release with `--ignored --nocapture`.
+/// order. The resizes whose notes walk the fallback faces under each
+/// shaping (`tofu_resize`, `tofu_basic_resize`, over the host's curated
+/// fonts) cycle as many note shapes. The counts are exact, the same in
+/// every run, so the test asserts them: the labels are never made again
+/// once warm (10 shapes a frame are the notes, all evicted again), and the
+/// other loads make none. Long, so ignored: run it in release with
+/// `--ignored --nocapture`.
 #[test]
 #[ignore = "long: run in release with --ignored --nocapture"]
 fn the_text_loads_shapes_once_warm() {
@@ -284,6 +293,16 @@ fn the_text_loads_shapes_once_warm() {
         (
             "layout_text_resize_cut_jump_1k",
             || TextLoad::resize_cut_jump(library()),
+            cycles,
+        ),
+        (
+            "layout_text_tofu_resize_1k",
+            || TextLoad::tofu_resize(over_host()),
+            cycles,
+        ),
+        (
+            "layout_text_tofu_basic_resize_1k",
+            || TextLoad::tofu_basic_resize(over_host()),
             cycles,
         ),
     ] {

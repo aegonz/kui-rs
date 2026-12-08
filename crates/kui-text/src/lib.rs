@@ -31,6 +31,8 @@ mod decoration;
 pub mod edit;
 mod engine;
 mod face_table;
+#[cfg(test)]
+mod fallback_walk;
 mod family;
 mod font_match_scans;
 mod glyph_bounds;

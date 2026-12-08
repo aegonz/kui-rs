@@ -133,6 +133,10 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/layout_text_resize_cut_jump_1k (advisory: its ten ellipsis cuts a frame are most of \
          it, and allocate; perfcheck holds its allocations)\n\
          core/layout_text_decorated_1k\n\
+         core/layout_text_tofu_resize_1k (advisory: its ten shapes a frame walk the host's \
+         fallback faces, which differ by machine; perfcheck holds its allocations)\n\
+         core/layout_text_tofu_basic_resize_1k (advisory: its ten shapes a frame walk the host's \
+         fallback faces, which differ by machine; perfcheck holds its allocations)\n\
          core/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\ncore/hit_10k_move\n\
          core/focus_1k\ncore/focus_tabs_1k\n\
          core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\

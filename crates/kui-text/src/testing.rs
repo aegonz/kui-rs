@@ -6,7 +6,9 @@
 //! ([`SystemFonts::None`]), so text shapes the same on every machine. The
 //! face has `GDEF`, `GPOS` and `GSUB` tables and no `morx` or `kern`, so
 //! it shapes on the same path as the faces an app bundles. Its digits are
-//! tabular: 600 of 1,000 units each.
+//! tabular: 600 of 1,000 units each. [`plex_sans_over_host`] adds the
+//! host's curated fonts, for the rows that measure the fallback walk; it
+//! is not the same on every machine.
 
 use std::sync::{Arc, Barrier};
 
@@ -25,6 +27,20 @@ pub const PLEX_SANS_FAMILY: &str = "IBM Plex Sans";
 pub fn plex_sans() -> FontLibrary {
     FontLibrary::builder()
         .system_fonts(SystemFonts::None)
+        .font_data(PLEX_SANS)
+        .default_family(PLEX_SANS_FAMILY)
+        .build()
+}
+
+/// [`plex_sans`] over the curated host fonts ([`SystemFonts::Curated`]).
+///
+/// A character Plex lacks walks the host's fallback faces. Unlike
+/// [`plex_sans`], what it draws and what the walk costs depend on the
+/// machine's fonts.
+#[must_use]
+pub fn plex_sans_over_host() -> FontLibrary {
+    FontLibrary::builder()
+        .system_fonts(SystemFonts::Curated)
         .font_data(PLEX_SANS)
         .default_family(PLEX_SANS_FAMILY)
         .build()

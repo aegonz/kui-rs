@@ -17,7 +17,7 @@ use std::time::Instant;
 use kui_records::{
     DeltaCapacity, FrameDelta, KindId, Paint as Fill, PaletteEntry, RowKind, RowLocal,
 };
-use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextShaping, TextStyle};
 use kui_types::Color;
 
 use crate::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
@@ -746,6 +746,11 @@ const PRICES: u64 = 64;
 /// 1,024): odd, so 1,024 frames visit every width once, and far wider than
 /// a grapheme, so no frame lands near the last.
 const RESIZE_JUMP: u64 = 397;
+/// What [`TextLoad::tofu_resize`]'s notes hold after [`NOTE`]: U+27F3,
+/// which only Apple Symbols has (in the curated library, the walk's last
+/// stage), and U+0378, which no face has (unassigned), each its own word,
+/// so each note's shape walks the fallback faces twice.
+const TOFU: &str = " \u{27F3} \u{0378}";
 
 /// The resize's viewport width at frame `k` for a step of `stride` device
 /// pixels a frame: 800 plus `k * stride` modulo 1,024, so 800 to 1,823.
@@ -780,6 +785,8 @@ enum Shows {
     Price(StateId<Tick>),
     /// A numbered note that wraps.
     Note,
+    /// A numbered note that wraps, holding [`TOFU`].
+    TofuNote,
     /// Its name and number, one line.
     Name,
 }
@@ -801,6 +808,7 @@ impl Body for TextLabel {
                 cx.text_args(format_args!("{}.{:02}", cents / 100, cents % 100), style)
             }
             Shows::Note => cx.text_args(format_args!("Note {index}: {NOTE}"), style),
+            Shows::TofuNote => cx.text_args(format_args!("Note {index}: {NOTE}{TOFU}"), style),
             Shows::Name => cx.text_args(format_args!("Label {index}"), style),
         };
         size.size
@@ -811,6 +819,17 @@ impl Body for TextLabel {
             let _ = rd.local(&rd.state(tick).cents);
         }
     }
+}
+
+/// How a [`TextLoad`]'s notes are set.
+#[derive(Debug, Clone, Copy)]
+enum Notes {
+    /// Wrapped at the column's width.
+    Wrap,
+    /// On one line, cut with an ellipsis at each width.
+    Cut,
+    /// Wrapped, each holding [`TOFU`], shaped with the given shaping.
+    Tofu(TextShaping),
 }
 
 /// Which `core/layout_text_*` workload a [`TextLoad`] runs.
@@ -847,7 +866,11 @@ pub enum TextStep {
 /// one line (the default overflow), wider than every width, so each new
 /// width cuts it again with an ellipsis instead of wrapping it, and
 /// [`TextLoad::resize_cut_jump`] is that cut resize stepping 397 device
-/// pixels a frame instead of one. Then the frame runs Build to Props. A label draws its
+/// pixels a frame instead of one. [`TextLoad::tofu_resize`] and
+/// [`TextLoad::tofu_basic_resize`] are the resize with each note holding
+/// [`TOFU`], over a library with host fonts, under each shaping: what a
+/// wrapping label holding a character the fonts lack costs a live resize
+/// (F-741). Then the frame runs Build to Props. A label draws its
 /// text, so it declares a segment, as a program's label does; the column
 /// draws nothing and declares none, so it never paints.
 pub struct TextLoad {
@@ -870,7 +893,7 @@ impl TextLoad {
     /// Never: the table holds its nodes.
     #[must_use]
     pub fn new(step: TextStep, fonts: Arc<FontLibrary>) -> Self {
-        Self::with_notes(step, fonts, false, 1)
+        Self::with_notes(step, fonts, Notes::Wrap, 1)
     }
 
     /// `core/layout_text_resize_cut_1k`'s window: [`TextStep::Resize`]'s,
@@ -883,7 +906,7 @@ impl TextLoad {
     /// Never: the table holds its nodes.
     #[must_use]
     pub fn resize_cut(fonts: Arc<FontLibrary>) -> Self {
-        Self::with_notes(TextStep::Resize, fonts, true, 1)
+        Self::with_notes(TextStep::Resize, fonts, Notes::Cut, 1)
     }
 
     /// `core/layout_text_resize_cut_1k`'s window stepping 397 device pixels
@@ -903,16 +926,54 @@ impl TextLoad {
     /// Never: the table holds its nodes.
     #[must_use]
     pub fn resize_cut_jump(fonts: Arc<FontLibrary>) -> Self {
-        Self::with_notes(TextStep::Resize, fonts, true, RESIZE_JUMP)
+        Self::with_notes(TextStep::Resize, fonts, Notes::Cut, RESIZE_JUMP)
     }
 
-    /// The window, each note on one line when `cut`, resizing `stride`
-    /// device pixels a frame.
-    fn with_notes(step: TextStep, fonts: Arc<FontLibrary>, cut: bool, stride: u64) -> Self {
+    /// `core/layout_text_tofu_resize_1k`'s window (F-741):
+    /// [`TextStep::Resize`]'s, each note holding [`TOFU`], after its first
+    /// frame. Each new width shapes each note again, and each shape walks
+    /// the fallback faces for U+27F3 and again for U+0378: what a wrapping
+    /// label holding a character the fonts lack costs a live resize under
+    /// Advanced shaping. `fonts` should hold host fonts
+    /// (`kui_text::testing::plex_sans_over_host`), or there is nothing to
+    /// walk. A constructor, like [`Self::resize_cut`].
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn tofu_resize(fonts: Arc<FontLibrary>) -> Self {
+        Self::with_notes(
+            TextStep::Resize,
+            fonts,
+            Notes::Tofu(TextShaping::Advanced),
+            1,
+        )
+    }
+
+    /// `core/layout_text_tofu_basic_resize_1k`'s window (F-741):
+    /// [`Self::tofu_resize`]'s, its notes shaped with Basic shaping.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn tofu_basic_resize(fonts: Arc<FontLibrary>) -> Self {
+        Self::with_notes(TextStep::Resize, fonts, Notes::Tofu(TextShaping::Basic), 1)
+    }
+
+    /// The window, its notes set as `notes` says, resizing `stride` device
+    /// pixels a frame.
+    fn with_notes(step: TextStep, fonts: Arc<FontLibrary>, notes: Notes, stride: u64) -> Self {
         let mut styles = DeclaredStyles::new();
         let base = TextStyle::default().font_size(13.0);
         let (line, wrap) = (styles.declare(&base.max_lines(1)), styles.declare(&base));
-        let note_style = if cut { line } else { wrap };
+        let (note_shows, note_style) = match notes {
+            Notes::Wrap => (Shows::Note, wrap),
+            Notes::Cut => (Shows::Note, line),
+            Notes::Tofu(TextShaping::Advanced) => (Shows::TofuNote, wrap),
+            Notes::Tofu(shaping) => (Shows::TofuNote, styles.declare(&base.shaping(shaping))),
+        };
         let config = Config {
             nodes: 2 + LABELS,
             ..Config::default()
@@ -934,7 +995,7 @@ impl TextLoad {
             let (mut note, mut name) = (None, None);
             for index in 0..LABELS {
                 let (shows, style) = if index % NOTE_EVERY == NOTE_AT {
-                    (Shows::Note, note_style)
+                    (note_shows, note_style)
                 } else if index.is_multiple_of(TICK_EVERY) {
                     (Shows::Price(tick), line)
                 } else {
@@ -949,7 +1010,7 @@ impl TextLoad {
                     .mount(Some(column), At::End, label_spec, label)
                     .expect("a mount");
                 match shows {
-                    Shows::Note => note.get_or_insert(label),
+                    Shows::Note | Shows::TofuNote => note.get_or_insert(label),
                     Shows::Name => name.get_or_insert(label),
                     Shows::Price(_) => &label,
                 };
