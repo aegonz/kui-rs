@@ -666,8 +666,12 @@ pub(crate) struct ShapeCache {
     stale_hit: u32,
     /// Each slot's underline cuts ([`crate::UnderlineCuts`]), with the
     /// generation of the shape and the stroke ([`CutsFor`]) they were made
-    /// for, from the slot's first underlined paint: empty until one, grown
-    /// to the slots that have had one, and cleared with the slot's shape.
+    /// for, from the slot's first underlined paint, and cleared with the
+    /// slot's shape. Empty until the cache's first underlined paint, which
+    /// reserves room for every slot at once (32 bytes a slot, 320 KB at the
+    /// engine's 10,000) so that no later one moves it; it is filled only up
+    /// to the last slot that has had one, so the untouched rest of the room
+    /// costs address space, not pages.
     cuts: Vec<Option<KeptCuts>>,
     /// Shapes the cache dropped to make room ([`crate::TextEngine::evictions`]).
     evictions: u64,
@@ -955,9 +959,18 @@ impl ShapeCache {
     pub(crate) fn set_cuts(&mut self, slot: Slot, made: CutsFor, list: Box<[[f32; 2]]>) {
         let at = slot.0 as usize;
         if self.cuts.len() <= at {
+            if self.cuts.capacity() == 0 {
+                self.cuts.reserve_exact(self.capacity);
+            }
             self.cuts.resize_with(at + 1, || None);
         }
         self.cuts[at] = Some((self.entries[at].generation, made, list));
+    }
+
+    /// The room kept for underline cuts, in slots.
+    #[cfg(test)]
+    pub(crate) fn cuts_room(&self) -> usize {
+        self.cuts.capacity()
     }
 
     /// Drop the cuts of the shape `slot` held, which another replaces.

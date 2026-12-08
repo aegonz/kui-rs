@@ -24,7 +24,7 @@ use kui_core::slots::At;
 use kui_records::{Paint, RowIndex, RowKind, RowLocal};
 use kui_text::{
     DeclaredStyles, DecorationKind, DecorationLine, FontLibrary, FontWeight, Stroke, SystemFonts,
-    TextEngine, TextStyle, underline_pieces,
+    TextEngine, TextOverflow, TextShaping, TextStyle, underline_pieces,
 };
 use kui_types::{Color, Size};
 use serde_json::Value as Json;
@@ -209,12 +209,16 @@ fn shoot_with<R>(
 ) -> (Shot, R) {
     let fonts = fonts();
     let mut styles = DeclaredStyles::new();
+    let mut numeric = Vec::new();
     let labels: Vec<_> = labels
         .iter()
         .map(|label| {
             let mut style = label.style;
             if !decorated {
                 style.decoration = kui_text::TextDecoration::NONE;
+            }
+            if style.shape.shaping == TextShaping::Numeric {
+                numeric.push(style);
             }
             (
                 label.text.clone(),
@@ -224,6 +228,22 @@ fn shoot_with<R>(
             )
         })
         .collect();
+    // A figure in a numeric style draws from its table from the first
+    // frame on: the tables are the library's, proved once for every
+    // engine on it.
+    let mut proving = DeclaredStyles::new();
+    let ids: Vec<_> = numeric.iter().map(|style| proving.declare(style)).collect();
+    let (mut engine, _) = TextEngine::prepared(&fonts, &proving);
+    for &id in &ids {
+        kui_text::testing::wait_for_numeric_worker(
+            &fonts,
+            || {
+                engine.drain_numeric();
+                engine.numeric(id).map(|_| ())
+            },
+            "the numeric table did not land",
+        );
+    }
     let group = |labels| Group {
         canvas: Size::new(canvas[0] as f32, canvas[1] as f32),
         labels,
@@ -785,8 +805,14 @@ fn a_stroke_in_another_paint_draws_over_the_glyphs() {
 
 /// The layers `count` labels in `style` stacked `pitch` × their size
 /// apart draw in at 1x, all in one node or `apart`, one a node: one past
-/// the last painter entry's layer.
-fn stacked_layers(text: &str, style: &TextStyle, count: usize, pitch: f32, apart: bool) -> u32 {
+/// the last painter entry's layer; and how many times the window shaped.
+fn stacked_layers(
+    text: &str,
+    style: &TextStyle,
+    count: usize,
+    pitch: f32,
+    apart: bool,
+) -> (u32, u64) {
     let size = style.font_size;
     let labels: Vec<Label> = (0..count)
         .map(|i| Label {
@@ -797,11 +823,17 @@ fn stacked_layers(text: &str, style: &TextStyle, count: usize, pitch: f32, apart
         })
         .collect();
     let canvas = [240, (8.0 + count as f32 * pitch * size).ceil() as u32];
-    let (_, layers) = shoot_with(1.0, canvas, &labels, IDENTITY, true, apart, |harness| {
-        let drawing = harness.core().drawing().expect("a drawing window");
-        drawing.renderer().layers()
-    });
-    layers.iter().max().map_or(0, |top| top + 1)
+    let (_, (layers, shapes)) =
+        shoot_with(1.0, canvas, &labels, IDENTITY, true, apart, |harness| {
+            let drawing = harness.core().drawing().expect("a drawing window");
+            let shapes = harness
+                .core()
+                .phases()
+                .text()
+                .map_or(0, TextEngine::shape_invocations);
+            (drawing.renderer().layers(), shapes)
+        });
+    (layers.iter().max().map_or(0, |top| top + 1), shapes)
 }
 
 /// The draws check (design note 1.13b §3.6): 100 underlined Plex 13 pt
@@ -813,10 +845,13 @@ fn stacked_layers(text: &str, style: &TextStyle, count: usize, pitch: f32, apart
 /// line height of 1.0 with accented capitals a chain would be a stated
 /// limit; there is none.
 ///
-/// Labels both underlined and struck hold too, one a node. In one node
-/// the strike of one and the underline of the next are adjacent line
+/// Labels both underlined and struck hold too, one a node, and so do
+/// underlined figures drawn from their numeric table (their underline
+/// pushed after them chained at a line height of 1.0, 20 layers at 10 and
+/// 200 at 100, where they hold at 2). In one node the
+/// strike of one label and the underline of the next are adjacent line
 /// records, so they join one run that spans both rows, and the rows chain:
-/// a stated limit, printed.
+/// a stated limit, pinned at its count.
 #[test]
 fn stacked_decorated_labels_do_not_chain_their_layers() {
     let text = "Ag gy fjord quay 1,234.56";
@@ -824,8 +859,8 @@ fn stacked_decorated_labels_do_not_chain_their_layers() {
     let underlined = face("plex", 13.0).underline();
     let both = underlined.strikethrough();
     let layers = |text: &str, style: &TextStyle, pitch: f32, apart: bool| {
-        let few = stacked_layers(text, style, 10, pitch, apart);
-        let many = stacked_layers(text, style, 100, pitch, apart);
+        let (few, _) = stacked_layers(text, style, 10, pitch, apart);
+        let (many, _) = stacked_layers(text, style, 100, pitch, apart);
         (few, many)
     };
     for apart in [false, true] {
@@ -843,8 +878,30 @@ fn stacked_decorated_labels_do_not_chain_their_layers() {
         few, many,
         "underlined and struck, one a node: {few} layers at 10, {many} at 100"
     );
+    let figures = underlined
+        .max_lines(1)
+        .overflow(TextOverflow::Visible)
+        .shaping(TextShaping::Numeric);
+    let advanced = figures.shaping(TextShaping::Advanced);
+    for apart in [false, true] {
+        let (_, shaping) = stacked_layers("1,234.56", &advanced, 10, 1.2, apart);
+        for pitch in [1.2, 1.0] {
+            let (few, shapes) = stacked_layers("1,234.56", &figures, 10, pitch, apart);
+            let (many, _) = stacked_layers("1,234.56", &figures, 100, pitch, apart);
+            assert!(
+                shapes < shaping,
+                "anchor: the figures drew from their table, {shapes} shapes to {shaping} shaped"
+            );
+            assert_eq!(
+                few, many,
+                "underlined figures, line height {pitch}, apart {apart}: {few} layers at 10, {many} at 100"
+            );
+        }
+    }
     let (few, many) = layers(text, &both, 1.2, false);
-    println!(
-        "underlined and struck in one node, line height 1.2: {few} layers at 10 labels, {many} at 100"
+    assert_eq!(
+        (few, many),
+        (21, 201),
+        "underlined and struck in one node, line height 1.2: the stated chain"
     );
 }

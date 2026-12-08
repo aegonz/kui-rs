@@ -2507,17 +2507,18 @@ impl PaintCx<'_> {
                     ];
                     GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
                 });
+        // The underline goes before the glyphs and the strike after them,
+        // as a shaped run's do, so stacked decorated figures keep to the
+        // layers their glyphs take.
+        let (left, line_y) = (origin_px[0] as f32, origin_px[1] + positions[0][1]);
+        let across = [left, left + info.width_px];
+        if decoration.underline {
+            self.decorate_numeric(style, false, across, line_y, paint);
+        }
         self.scratch
             .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
-        if decoration != TextDecoration::NONE {
-            let left = origin_px[0] as f32;
-            self.decorate_numeric(
-                style,
-                decoration,
-                [left, left + info.width_px],
-                origin_px[1] + positions[0][1],
-                paint,
-            );
+        if decoration.strikethrough {
+            self.decorate_numeric(style, true, across, line_y, paint);
         }
         text::NumericOutcome::Handled(true)
     }
@@ -2768,14 +2769,15 @@ impl PaintCx<'_> {
         }
     }
 
-    /// Draw a numeric figure's decoration, solid: across `x` (whole device
-    /// pixels from the node's origin row) on the glyphs' `baseline` row.
+    /// Draw a numeric figure's underline, or its strike when `strike`,
+    /// solid: across `x` (whole device pixels from the node's origin row)
+    /// on the glyphs' `baseline` row.
     #[cold]
     #[inline(never)]
     fn decorate_numeric(
         &mut self,
         style: StyleId,
-        decoration: TextDecoration,
+        strike: bool,
         x: [f32; 2],
         baseline: i32,
         paint: Paint,
@@ -2790,12 +2792,12 @@ impl PaintCx<'_> {
         };
         let x = [x[0] / scale, x[1] / scale];
         let baseline = baseline as f32 / scale;
-        if decoration.strikethrough {
-            *self.scratch.slot() = decoration_record(geometry.strike, x, baseline, paint, row);
-        }
-        if decoration.underline {
-            *self.scratch.slot() = decoration_record(geometry.underline, x, baseline, paint, row);
-        }
+        let line = if strike {
+            geometry.strike
+        } else {
+            geometry.underline
+        };
+        *self.scratch.slot() = decoration_record(line, x, baseline, paint, row);
     }
 
     /// Draw one decoration `line` of `style` across `x` (local points), hung

@@ -864,23 +864,34 @@ mod engine_tests {
         assert_eq!(engine.cut_passes(), 3);
     }
 
+    /// A slot drops its cuts with its shape. The first underlined paint
+    /// reserves room for every slot's cuts, and no later one moves it.
     #[test]
     fn a_slot_drops_its_cuts_with_its_shape() {
         let mut engine = TextEngine::new(&library());
         let underlined = engine.style(&plex(13.0).underline());
+        assert_eq!(engine.cuts_room(), 0, "nothing before an underline");
         engine.decorated("gully", underlined, None, 1.0, None);
         assert_eq!(engine.cut_passes(), 1);
+        let room = engine.cuts_room();
+        assert_eq!(room, usize::from(crate::engine::SHAPE_CACHE_CAPACITY.get()));
         // A different scale is a different key and shape.
         engine.decorated("gully", underlined, None, 2.0, None);
         assert_eq!(engine.cut_passes(), 2);
         let shapes = engine.shape_invocations();
         for index in 0..20_000 {
-            engine.shape(&format!("w{index}"), underlined, None, 1.0);
+            engine.decorated(&format!("w{index}"), underlined, None, 1.0, None);
         }
         assert!(engine.evictions() > 0, "anchor: the cache turned over");
+        assert_eq!(
+            engine.cuts_room(),
+            room,
+            "every slot cut, the room never moved"
+        );
+        let passes = engine.cut_passes();
         engine.decorated("gully", underlined, None, 1.0, None);
         assert!(engine.shape_invocations() > shapes);
-        assert_eq!(engine.cut_passes(), 3, "a new shape, new cuts");
+        assert_eq!(engine.cut_passes(), passes + 1, "a new shape, new cuts");
     }
 
     /// Extents: left to right from the first pen to the last advance,
