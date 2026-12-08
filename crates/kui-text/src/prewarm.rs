@@ -224,8 +224,9 @@ pub struct StylePrewarm {
 impl StylePrewarm {
     /// The weight its face draws, beside the asked one in
     /// [`Self::spec`]: a static face's own weight, whatever was asked, or a
-    /// variable face's asked weight clamped to its `wght` axis. `None`
-    /// when no face was resolved. A style whose face draws another weight
+    /// variable face's asked weight clamped to its `wght` axis, rounded
+    /// outward to a whole weight (past a fractional axis end it can read up
+    /// to 1 beyond the axis). `None` when no face was resolved. A style whose face draws another weight
     /// than it asked for (a bold style in a family with a regular face
     /// alone) shows it here:
     ///
