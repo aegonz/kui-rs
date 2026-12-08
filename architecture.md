@@ -1,8 +1,7 @@
 # KUI Architecture
 
-A map of the workspace's crates. Each crate's `lib.rs` doc says what it
-holds; the design, its decisions and the plan are in the wiki (below).
-Where the two disagree, the code is right.
+A map of the workspace's crates. Each crate's `lib.rs` doc comment says what
+it holds and why. Where this page and the code disagree, the code is right.
 
 ## Crates
 
@@ -15,11 +14,20 @@ From the bottom up. "Uses" names the KUI crates each one depends on.
 | `kui-text` | The text engine: the font library, shaping and line layout through cosmic-text, a per-thread engine with its shape cache, and glyph rasterization. | types |
 | `kui-frame` | When a window makes a frame: the frame scheduler, the demand vocabulary, the activity policy and the vsync sources. | nothing |
 | `kui-host` | The window host, which names nothing of a UI core: input vocabulary, OS services, the Metal layer, GPU completion and frame-timing records. | frame, types |
-| `kui-render` | The renderer: records drawn by vertex pulling from persistently mapped GPU slabs into a retained target. | records |
+| `kui-render` | The renderer: records drawn by vertex pulling from persistently mapped GPU slabs into a retained target. | records, types |
 | `kui-core` | The UI core: state cells, the inbox, the node table and handles, with each frame's work in proportion to what changed. | records, text, types |
-| `kui-app` | The core in a window: the window's phases on the host's loop, the runner that opens it on screen, and the headless harness (feature `testing`). | core, frame, host, records, render, text, types, counters |
-| `kui` | The one crate an app imports: a curated prelude and the surface a body is written in. | app, core, records, text, types |
+| `kui-widgets` | The component layer: the view builder and its containers, then the widgets, the theme and the elements. | core, records, text, types |
+| `kui-dashboard` | A snap grid of tiles: the grid model, its whole-pixel geometry and the tiles' state. | core, records, widgets |
+| `kui-theme-rubber` | Soft Rubber feel, Dark Titanium scheme and Persimmon palette. | core, widgets |
+| `kui-theme-trough` | CNC Trough feel, Ceramic Field light scheme and multi-accent palettes. | core, widgets |
+| `kui-app` | The core in a window: the window's phases on the host's loop, the runner that opens it on screen, and the headless harness (feature `testing`). | core, frame, host, records, render, text, time, types, counters |
+| `kui-tokio` | Async work beside the UI: tokio tasks that feed a window's inboxes, and an outbox the UI sends to them through without waiting. | core, types |
+| `kui-audio` | Platform-free audio cues: a lock-free command ring, a state machine and a 32-voice mixer, with CoreAudio output. | frame, types |
+| `kui-time` | Clock time: a zone's UTC offset cached between its transitions (Jiff's bundled tz database). | nothing |
+| `kui` | The one crate an app imports: a curated prelude and the surface a body is written in. | app, core, dashboard, records, text, types, widgets; audio, theme-rubber, time, tokio by feature |
 | `kui-reference` | The reference app: what an app built on `kui` alone looks like. | kui |
+| `kui-proofs` | Self-driving on-screen window proofs and galleries (`motion_gallery`, `theme_switch`). | app and most crates above |
+| `kui-bundle` | `cargo kui-bundle`: packages a program as an ad hoc signed macOS `.app` for development and tests. | nothing |
 
 Measurement and checks:
 
@@ -31,26 +39,26 @@ Measurement and checks:
 | `kui-perf-schema` | The versioned documents of the timing check: its committed baseline and the allocation totals the benches print. |
 | `kui-perfcheck` | `cargo perfcheck`, the local performance regression gate. |
 
-`vendor/` holds patched third-party packages. They are not workspace
-members.
+`vendor/` holds patched third-party packages (see `THIRD-PARTY.md`). They are
+not workspace members.
+
+## Threads and one frame
+
+- **The app thread** runs a window's phases: input, the cells' writes, the
+  rebuild of the nodes those writes reach, layout, and the frame delta in
+  `kui-records`' byte layout.
+- **The render thread** applies the delta to persistently mapped GPU slabs
+  and draws by vertex pulling into a retained target.
+- **The display link** (`NSView.displayLink`, macOS 14) paces both. A frame
+  is planned against the refresh it must land on, and every present waits
+  for vsync. When nothing changes, no frame is built and no thread wakes.
 
 ## Where the design is written
 
-In the project's private design wiki:
+The design log (the charter, the ADRs and the plan) is kept privately. Code
+comments cite it by ID, for example `ADR-048` (the core's work in proportion
+to change), `ADR-047` (the native-rate frame contract) or `F-205` (a tracked
+finding). The code and its tests are the public record of each decision.
 
-- `kui-v2-charter.md`: the target architecture and its principles.
-- `adr/adr-048-kui-v2-core-work-proportional-to-change.md`: the core's
-  design.
-- `adr/adr-049-kui-core-rewrite-new-crates-plan-of-record.md`: why the core
-  is these crates, and the plan of record.
-- `adr/adr-047-120hz-frame-contract.md` and `kui-120hz-frame-budget.md`: the
-  native-rate frame contract and its budget.
-- ADR-050 to ADR-055 in `adr/`: the frame planned from the GPU's end, the
-  platform floor, rendering reservations, the live-chart data path and the
-  theme.
-- `v2-app-live-data-pattern.md` and `v2-chart-rendering-and-effects.md`: how
-  an app on this core handles live data and charts.
-
-Most other pages there describe the old core (`View`, `Element`,
-`ViewContainer`, `DirtyRegistry`), deleted on 2026-11-19. Read them as
-history: the tag `old-core-last` keeps the last tree that held it.
+The v1 framework that v2 replaces is the first commit of this repository's
+history.
