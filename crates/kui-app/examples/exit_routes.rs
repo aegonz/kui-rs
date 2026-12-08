@@ -26,7 +26,7 @@
 //! | Cmd-Q, the Dock's Quit, a quit Apple event | `Quit` |
 //! | a logout, a restart, a shutdown | `System` |
 //! | `kill -INT <pid>`, `kill -TERM <pid>` | `Signal` |
-//! | `kill -INT` twice | the process dies of `SIGINT`, no hook line |
+//! | `kill -INT <pid>; kill -INT <pid>` (back to back) | the process dies of `SIGINT`, no hook line |
 //! | `--hook-sleep`, Cmd-Q, then `kill -INT` during the sleep | dies of `SIGINT` after `hook sleeping` |
 //! | `--hook-sleep`, Cmd-Q, then `kill -TERM` during the sleep | absorbed: the hook's lines follow; a second `kill -TERM` ends it |
 //! | Debug > Terminate | `Terminated` (no `run_scoped returned`) |

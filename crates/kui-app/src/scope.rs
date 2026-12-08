@@ -23,9 +23,10 @@
 //!
 //! **What the exit hook cannot cover:** `SIGKILL`, a force quit, a crash,
 //! a UI-thread panic in a `panic = "abort"` build (KUI's release profile),
-//! and a main-thread panic inside the event loop's handlers (the window's
-//! root included, which runs as the window opens) end the process, or
-//! unwind out of the run, without the hook. `SIGHUP` (the terminal closed)
+//! a main-thread panic inside the event loop's handlers (the window's root
+//! included, which runs as the window opens), and AppKit's `terminate:`
+//! called from inside one of those handlers (hop to the main queue first)
+//! end the process, or unwind out of the run, without the hook. `SIGHUP` (the terminal closed)
 //! and `SIGQUIT` keep their default actions. A child process forked
 //! without `exec` keeps the do-nothing `SIGINT` and `SIGTERM` handler and
 //! no watch: the two do nothing to it.
@@ -96,7 +97,9 @@ pub enum ExitReason {
     /// after it and the last hand-off do not run.
     Died,
     /// Code outside KUI called AppKit's `terminate:`: the process ends as
-    /// the hook returns.
+    /// the hook returns, and a panic in the hook is logged, not unwound.
+    /// (A loop that code outside KUI stopped with `stop:` reads the same,
+    /// though the process goes on.)
     Terminated,
     /// The window could not be opened (`run_scoped` returns the error).
     NotOpened,
