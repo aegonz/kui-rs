@@ -753,12 +753,16 @@ const fn resize_width(stride: u64, k: u64) -> u32 {
     800 + ((k % 1_024) * stride % 1_024) as u32
 }
 /// A note's text after its number: wider than the widest viewport the
-/// resize variant reaches, so every note wraps at every step.
-const NOTE: &str = "Birds gather in groups at the dawn, and the haze thins out by \
-    midday: the breeze stalls, the grass on each bank bends over, and a \
-    patient heron that sat comfortably beside the shore now finds itself \
-    alone at the end of the creek. The layout keeps every label on its own \
-    row, so a value that moves a step moves one label and nothing else, \
+/// resize variant reaches, so every note wraps at every step. It keeps the
+/// byte length of each word of the text the rows were first measured with,
+/// and each word that can end a line ends within a tenth of a pixel of
+/// where that text's did, so the lines break where they did at all but a
+/// few widths. A new text moves the `core/layout_text_resize_*` rows.
+const NOTE: &str = "Bands arrive in crowds at the hall, and the room thins out by \
+    midday: the clamor shifts, the noise on each side falls away, and a \
+    history piece that sat comfortably inside the arena now finds itself \
+    alone at the top of the media. The matrix keeps every print on its own \
+    row, so a pitch that moves a step moves one label and nothing else, \
     while this note wraps across lines that move only when the window does.";
 
 crate::state! {
