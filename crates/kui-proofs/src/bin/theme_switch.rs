@@ -1302,6 +1302,7 @@ mod proof {
             after: make_after_hook(Arc::clone(&shared), Arc::clone(&active)),
             presented: Some(make_presented_hook(shared, active)),
             timings: None,
+            paced: None,
         }
     }
 

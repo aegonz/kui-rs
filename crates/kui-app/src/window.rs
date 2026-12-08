@@ -12,8 +12,10 @@ use kui_core::input::{self, Input, Pending, Point, Stamp, Text, TextInput, Wheel
 use kui_core::node::{NodeId, NodeTable};
 use kui_core::phase::{Body, Config, Lease, Phases};
 use kui_core::visits::Visits;
+#[cfg(feature = "metrics")]
+use kui_frame::PaceCounts;
 use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome, timing_epoch};
-use kui_frame::{ControlFlow, PaceStart, SlotOutcome, SystemClock};
+use kui_frame::{ControlFlow, PaceReading, PaceStart, Pacer, SlotOutcome, SystemClock};
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::ime_slot::ImeSlotTx;
 use kui_host::app::wake::{WakeReason, WakeSlot};
@@ -300,6 +302,19 @@ pub type AfterPresentFn = Box<dyn FnMut(u64, bool) + Send>;
 #[cfg(feature = "metrics")]
 pub type FrameRecordFn = Box<dyn FnMut(&FrameTimings) + Send>;
 
+/// Callback run on the UI thread each time a paced window's pacer reads a
+/// frame's presented time (`metrics`; kui-host's [`UiCore::paced`]).
+///
+/// Arguments are `(frame_id, reading, counts)`: the frame the pacer read, its
+/// reading (`None` for a frame with no presented time, or planned before the
+/// pacer's grid had an anchor), and the pacer's counts after it
+/// ([`PaceCounts`]). What the counts gained since the last call is what that
+/// reading decided (a skip, a probe, a floor rise or its check), plus what
+/// the frames started since did (late-wake replans, drawables kept or
+/// overrun).
+#[cfg(feature = "metrics")]
+pub type PacedFn = Box<dyn FnMut(u64, Option<PaceReading>, PaceCounts) + Send>;
+
 /// UI-thread callbacks invoked around [`CoreWindow`]'s frame build and present
 /// (`metrics`).
 ///
@@ -328,6 +343,10 @@ pub struct FrameProbe {
     /// Optional callback run on the UI thread right after `presented`, with
     /// the frame's records (a measurement's stage split).
     pub timings: Option<FrameRecordFn>,
+    /// Optional callback run on the UI thread each time the pacer reads a
+    /// paced frame's presented time ([`UiCore::paced`]), with the frame id,
+    /// the pacer's reading and its counts after it.
+    pub paced: Option<PacedFn>,
 }
 
 /// kui-core's cursor in winit's names.
@@ -2142,6 +2161,21 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         }
     }
 
+    /// The pacer read paced frame `frame_id`'s presented time: the frame
+    /// probe's `paced` hook is told, with the reading and the pacer's counts
+    /// (`metrics`). Without `metrics` nothing is read.
+    fn paced(&mut self, frame_id: Option<u64>, pacer: &Pacer, reading: Option<PaceReading>) {
+        #[cfg(feature = "metrics")]
+        if let Some(frame_id) = frame_id
+            && let Some(p) = &mut self.probe
+            && let Some(paced) = &mut p.paced
+        {
+            paced(frame_id, reading, pacer.counts());
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = (frame_id, pacer, reading);
+    }
+
     /// The frame was drawn into the retained target but never reached the
     /// glass: the loop's retry frame must present it. The text client's
     /// owed wake goes now.
@@ -2408,6 +2442,7 @@ mod tests {
                 hook_replanned.store(replanned, Ordering::Relaxed);
             })),
             timings: None,
+            paced: None,
         });
 
         let pace = PaceStart {
@@ -2438,5 +2473,72 @@ mod tests {
             "frame 8 was not replanned and must notify the probe with false"
         );
         assert_eq!(counts.replans(), 1);
+    }
+
+    /// The pacer's reading reaches the frame probe's `paced` hook with the
+    /// frame id, the reading and the pacer's counts after it; a call with no
+    /// frame (the loop's end) does not.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn paced_hands_the_probe_the_reading_and_the_pacers_counts() {
+        use std::sync::Mutex;
+
+        use kui_frame::{PaceCounts, PaceDecision, PaceDisplay, RefreshKind};
+
+        struct EmptyBody;
+        impl Body for EmptyBody {}
+
+        let wake = WakeSlot::new();
+        let mut core = CoreWindow::new(
+            Viewport {
+                width: 800,
+                height: 600,
+                scale: 1.0,
+            },
+            &wake,
+            Config::default(),
+            |_| EmptyBody,
+            None,
+        );
+        type Seen = Vec<(u64, Option<PaceReading>, PaceCounts)>;
+        let seen: Arc<Mutex<Seen>> = Arc::default();
+        let hook = Arc::clone(&seen);
+        core.set_frame_probe(FrameProbe {
+            before: Box::new(|_, _, _, _, _| {}),
+            after: Box::new(|_, _, _| {}),
+            presented: None,
+            timings: None,
+            paced: Some(Box::new(move |frame_id, reading, counts| {
+                hook.lock().expect("hook").push((frame_id, reading, counts));
+            })),
+        });
+        // A pacer on a 120 Hz panel, its frames landing two refreshes after
+        // their targets: the first judged reading probes the startup queue.
+        const T: u64 = 8_333_333;
+        let mut pacer = Pacer::new();
+        pacer.follow(PaceDisplay {
+            id: 1,
+            period_ns: T,
+            kind: RefreshKind::Adaptive,
+        });
+        let mut now = 1_000_000_000;
+        let mut readings = Vec::new();
+        for frame_id in 0..6 {
+            let start = loop {
+                match pacer.decide(now, 1_000_000) {
+                    PaceDecision::Start(start) => break start,
+                    PaceDecision::WaitUntil(at) => now = at,
+                    other => panic!("{other:?}"),
+                }
+            };
+            now = start.call_ns;
+            pacer.on_present_called(frame_id, now, now);
+            let reading = pacer.on_reading(frame_id, Some(start.target_ns + 2 * T));
+            UiCore::<()>::paced(&mut core, Some(frame_id), &pacer, reading);
+            readings.push((frame_id, reading, pacer.counts()));
+        }
+        assert!(pacer.counts().probes > 0, "{:?}", pacer.counts());
+        UiCore::<()>::paced(&mut core, None, &pacer, None);
+        assert_eq!(*seen.lock().expect("seen"), readings);
     }
 }

@@ -1115,6 +1115,7 @@ mod probe {
                 timings: Some(Box::new(move |record: &FrameTimings| {
                     presented.presented(record);
                 })),
+                paced: None,
             });
             let counts = cx.counts();
             let state_stamps = Arc::clone(&stamps);
