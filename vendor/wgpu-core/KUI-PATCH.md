@@ -271,12 +271,13 @@ reviewing.
   moves it out of PRESENT in its transit and gets no Finalize, so the
   tracker ends in its draw state, and the patched present skips the only
   call that would repair it (wgpu-core 30 validated and baked each command
-  buffer in one loop, each with its own Finalize). KUI keeps the rule by
-  submitting one command buffer a submit (`DeviceShared::submit`, kui-host's
-  `Submit`). On Metal the missed transition would encode nothing; on Vulkan
-  or DX12 it would present from the wrong layout. Re-check this rule before
-  any multi-buffer submit or any non-Metal backend; upstream PR 11101 has the
-  same limit on trunk.
+  buffer in one loop, each with its own "(wgpu internal) Present" buffer,
+  31's Finalize). KUI keeps the rule by submitting one command buffer a
+  submit (`DeviceShared::submit`, kui-host's `Submit`). On Metal the missed
+  transition would encode nothing; on Vulkan or DX12 it would present from
+  the wrong layout. Re-check this rule before any multi-buffer submit or any
+  non-Metal backend. Upstream PR 11101's hunk is this one, so it rests on
+  the same rule.
 - `pending_writes` holds a drawable from a `write_texture` (and its
   zero-fill) until the next submit takes it.
 - A drawable's initialisation status is what the clear checks: a drawable
