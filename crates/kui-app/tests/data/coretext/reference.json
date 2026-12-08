@@ -1766,6 +1766,7 @@
         "drawing" : 2,
         "face" : "plex",
         "kind" : "marked",
+        "native_note" : "layout-manager NSUnderlineStyle.thick emulation; an offscreen NSTextView draws no marked text",
         "raster_1x_max_delta" : {
           "underline_ends" : 0.0043
         },
@@ -7771,6 +7772,7 @@
         "gated" : true,
         "id" : "plex-20-marked",
         "kind" : "marked",
+        "native_note" : "layout-manager NSUnderlineStyle.thick emulation; an offscreen NSTextView draws no marked text",
         "size_pt" : 20,
         "text" : "Ag gy fjord quay 1,234.56"
       }
