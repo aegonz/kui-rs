@@ -336,7 +336,8 @@ pub struct TableHeadBody<S> {
 impl<S: State> Body for TableHeadBody<S> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let head = rd.widget::<TableHeadNode<S>>();
-        let tracks = compute_tracks(cx, head.cols, head.figures, head.text, head.row_h);
+        // The header draws its titles in its own height, not a row's (F-644).
+        let tracks = compute_tracks(cx, head.cols, head.figures, head.text, head.head_h);
         for (col, track) in head.cols.iter().zip(tracks.as_slice()) {
             if !col.title.is_empty() {
                 let _ = cx.text_within(col.title, head.text, track.inner_w);

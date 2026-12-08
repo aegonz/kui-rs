@@ -1942,3 +1942,83 @@ fn slot_of_ignores_no_key_and_tracks_live_slots() {
     assert_eq!(table.slot_of(&lease, 30), Some(1));
     assert_eq!(table.slot_of(&lease, 99), None);
 }
+
+#[derive(PartialEq)]
+struct HeadScreen {
+    source: Source<Desk, Quote>,
+    figures: StyleId,
+    text: StyleId,
+    head_h: f32,
+}
+
+impl Component for HeadScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.add(
+            Table::new(&COLS, self.source, desk_cell, desk_ink)
+                .words(&WORDS)
+                .styles(self.figures, self.text)
+                .head_height(self.head_h),
+        );
+    }
+}
+
+/// A 20-point-row table whose header is `head_h` tall, mounted and laid out:
+/// the phases and the header node's rect.
+fn mount_head(head_h: f32) -> (Phases, [f32; 4]) {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 512,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(600, 400, 1.0);
+    let (themes, state) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Desk {
+            table: TableState::new(cx, 8, 20.0),
+            rows: (0..8_i64)
+                .map(|i| cx.local(Quote::new(1000 + i * 5, "ORD")))
+                .collect(),
+            link_live: cx.local(true),
+            parent_bump: cx.local(0),
+        });
+        lease.update(st, |s: &mut Desk, marks: &mut Marks| {
+            s.table.set_rows(marks, (0..8_u32).map(Slot::row), 8);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Desk::table(state), desk_row);
+    let mut phases = unrooted.root(themes.root(HeadScreen {
+        source,
+        figures: styles.figures,
+        text: styles.text,
+        head_h,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    let head = nodes_of::<TableHeadBody<Desk>>(&phases)[0];
+    let rect = phases.rect(head).expect("header rect");
+    (phases, rect)
+}
+
+/// F-644: the header checks its titles' line height (15 points here) against
+/// its own height, not a row's (20): an 8-point header stops a debug build.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "exceeds its line height (8)")]
+fn a_header_shorter_than_its_text_stops_a_debug_build() {
+    let _ = mount_head(8.0);
+}
+
+/// F-644's controls: a zero header (hidden) and headers at or above the text's
+/// line height mount, each measured at its own height.
+#[test]
+fn a_zero_or_fitting_header_height_mounts_at_its_own_height() {
+    for head_h in [0.0_f32, 16.0, 40.0] {
+        let (_phases, rect) = mount_head(head_h);
+        assert_eq!(rect[3], head_h, "header height {head_h}");
+    }
+}
