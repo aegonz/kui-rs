@@ -279,8 +279,10 @@ pub struct Activate;
 /// - **It zeroes its bytes as it drops,** with volatile writes the compiler
 ///   keeps.
 /// - **Its `Debug` prints neither its bytes nor its length.**
-/// - **Two secrets compare in constant time** for a given length: the
-///   compare reads every byte, whatever differs first.
+/// - **Two secrets compare with no early exit** for a given length: the
+///   compare reads every byte, whatever differs first, behind
+///   `std::hint::black_box`, a best-effort barrier to the optimiser, not
+///   a constant-time guarantee the compiler makes.
 /// - **It has no `Clone`:** each copy is one more buffer to zero.
 ///   [`Self::expose`] lends the bytes.
 ///
@@ -313,6 +315,8 @@ impl Secret {
         let capacity = bytes.capacity();
         bytes.resize(capacity, 0);
         wipe(&mut bytes);
+        #[cfg(test)]
+        tests::wiped::seen(&bytes);
         exact
     }
 
@@ -379,8 +383,9 @@ impl From<&str> for Secret {
 
 impl PartialEq for Secret {
     /// Equal lengths and equal bytes. For one length it reads every byte
-    /// and folds the differences, with no early return; the lengths
-    /// themselves are compared first, and may show in its time.
+    /// and folds the differences, with no early return (each step behind
+    /// `black_box`, best effort); the lengths themselves are compared
+    /// first, and may show in its time.
     fn eq(&self, other: &Self) -> bool {
         if self.bytes.len() != other.bytes.len() {
             return false;
@@ -1096,7 +1101,8 @@ mod tests {
             static SEEN: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
         }
 
-        /// Called by `Secret`'s drop, after its wipe.
+        /// Called by `Secret`'s drop, after its wipe, and by `Secret::new`
+        /// after it wipes a loose buffer it copied from.
         pub(in super::super) fn seen(bytes: &[u8]) {
             SEEN.with(|seen| seen.borrow_mut().push(bytes.to_vec()));
         }
@@ -1122,17 +1128,25 @@ mod tests {
     /// zeroed whole, the spare bytes a truncation left included.
     #[test]
     fn a_secret_takes_an_exact_buffer_and_zeroes_a_loose_one() {
+        let _ = wiped::take();
         let exact = b"exact".to_vec();
         let (at, len) = (exact.as_ptr(), exact.len());
         assert_eq!(exact.capacity(), len, "the test's premise");
         let secret = Secret::new(exact);
         assert_eq!(secret.expose().as_ptr(), at, "moved, not copied");
         assert_eq!(secret.len(), len);
+        assert!(wiped::take().is_empty(), "no old buffer to wipe");
 
         let mut loose = Vec::with_capacity(32);
         loose.extend_from_slice(b"a longer secret");
         loose.truncate(4);
+        let capacity = loose.capacity();
         let secret = Secret::new(loose);
+        assert_eq!(
+            wiped::take(),
+            [vec![0_u8; capacity]],
+            "the old buffer, its spare bytes included, zeroed as it goes"
+        );
         assert_eq!(secret.expose(), b"a lo");
         assert!(!secret.is_empty());
         assert!(Secret::new(Vec::new()).is_empty());
@@ -1216,6 +1230,13 @@ mod tests {
             Err(OTHER_KIND)
         );
         assert_eq!(bool::from_reply(HostReply::Secret(None)), Err(OTHER_KIND));
+        // Every other pairing, so each answer refuses both kinds not its own.
+        assert_eq!(<()>::from_reply(HostReply::Secret(None)), Err(OTHER_KIND));
+        assert_eq!(
+            <Option<Secret>>::from_reply(HostReply::Deleted(true)),
+            Err(OTHER_KIND)
+        );
+        assert_eq!(bool::from_reply(HostReply::Done), Err(OTHER_KIND));
     }
 
     /// What a recording sink was given.

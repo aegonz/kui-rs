@@ -81,7 +81,9 @@
 //!   the main thread's host queue stops, the app's exit hook runs
 //!   ([`run_scoped`]), and then the host worker serves what it has queued
 //!   and stops, within what is left of the same bound (the exit's one
-//!   budget; the hook's own time is not counted). [`run`] then
+//!   budget; the hook's own time is not counted), and never less than
+//!   [`WORKER_DRAIN_FLOOR`], which only an exit with worker work left
+//!   waits out ([`drain_budget`]). [`run`] then
 //!   returns `Ok(())`, on every one of these paths, so the app can save
 //!   before it exits. A panic on the UI thread closes the window, and
 //!   [`run`] returns [`RunError::Died`].
@@ -760,9 +762,12 @@ struct App {
     exit: Option<ExitHook>,
     /// Why the run ends, and whether its window closed cleanly.
     ending: Ending,
-    /// The end of the exit's one budget: [`UI_THREAD_EXIT_TIMEOUT`] from
-    /// the close. The UI thread's join and, after the exit hook, the host
-    /// worker's drain share it (B6); the hook's own time is not counted.
+    /// The end of the exit's one budget: the close's bound, set by the
+    /// first close (`closing`, or [`UI_THREAD_EXIT_TIMEOUT`] from a close
+    /// with none). After the exit hook, the host worker drains in what is
+    /// left of it ([`drain_budget`], B6); the hook's own time is not
+    /// counted. The UI thread's join has its own wait, which ends at this
+    /// bound only when the close began with the run's `closing`.
     exit_by: Option<Instant>,
     /// The quit signals' watch: armed as the exit begins, so one Ctrl-C
     /// ends an exit that hangs; dropped once the loop has run.
@@ -867,15 +872,38 @@ const fn quit_reason(kind: QuitKind) -> ExitReason {
     }
 }
 
+/// The least the host worker's drain at exit is given ([`drain_budget`]):
+/// a close handler that hands off its Keychain write late in the close's
+/// bound, or a UI thread detached at it, leaves the drain nothing, and a
+/// first Keychain call in a process takes about 16 to 22 ms (B3's probe,
+/// B6's example). 100 ms covers a store and a read with room for a loaded
+/// machine. It costs nothing when the worker is idle: the drain ends as
+/// soon as the thread does. `ExitCx`'s docs (scope.rs) name the figure:
+/// keep them in step.
+const WORKER_DRAIN_FLOOR: Duration = Duration::from_millis(100);
+
+/// The host worker's drain budget at exit, read at `now`, before the exit
+/// hook runs (its own time is not counted): what is left until `exit_by`
+/// (the close's bound; with no close recorded, a whole
+/// [`UI_THREAD_EXIT_TIMEOUT`] from `now`), and never less than
+/// [`WORKER_DRAIN_FLOOR`]. The exit so takes at most the close's bound,
+/// plus the hook, plus the floor when the worker still has work.
+fn drain_budget(exit_by: Option<Instant>, now: Instant) -> Duration {
+    exit_by
+        .unwrap_or(now + UI_THREAD_EXIT_TIMEOUT)
+        .saturating_duration_since(now)
+        .max(WORKER_DRAIN_FLOOR)
+}
+
 /// The run's last steps, once its window has closed (host-seam note §3.3,
 /// step 5): the main thread's requests still queued answer `Lost` and a
 /// new one `Closed` (this thread is the one exiting); the app's `hook`
 /// runs, with the host worker still running, so it can wait for worker
 /// work; then the worker drains: it serves what is queued (a Keychain
-/// write a close handler or the hook sent for its effect), within `left`,
-/// what is left of the exit's budget once the window closed (the hook's
-/// own time is not counted), and stops; past it, what still waits answers
-/// `Lost`, and a job still running is detached.
+/// write a close handler or the hook sent for its effect), within `left`
+/// ([`drain_budget`], read before the hook: its own time is not counted),
+/// and stops; past it, what still waits answers `Lost`, and a job still
+/// running is detached.
 ///
 /// A panic in the hook still stops the worker, then goes on unwinding;
 /// inside AppKit's `terminate:` (`terminating`) it is logged instead, as
@@ -1989,16 +2017,8 @@ impl ApplicationHandler<Notice> for App {
         // still up, and the worker drains, within what the close left of
         // the exit's one budget.
         self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
-        let by = self
-            .exit_by
-            .unwrap_or_else(|| Instant::now() + UI_THREAD_EXIT_TIMEOUT);
-        end_run(
-            &self.host,
-            self.exit.take(),
-            self.ending,
-            by.saturating_duration_since(Instant::now()),
-            terminating,
-        );
+        let left = drain_budget(self.exit_by, Instant::now());
+        end_run(&self.host, self.exit.take(), self.ending, left, terminating);
     }
 }
 
@@ -3433,6 +3453,26 @@ mod tests {
             "the worker stopped after the hook"
         );
         drop(answers);
+    }
+
+    /// The drain's budget (B6): what is left of the close's bound, read
+    /// before the hook; a whole [`UI_THREAD_EXIT_TIMEOUT`] when no close
+    /// recorded one; and never less than the floor: a bound already past
+    /// (a UI thread detached at it), or nearly so (a close handler's late
+    /// write), still gives the drain [`WORKER_DRAIN_FLOOR`].
+    #[test]
+    fn the_drain_gets_what_the_close_left_and_at_least_the_floor() {
+        let now = Instant::now();
+        assert_eq!(drain_budget(None, now), UI_THREAD_EXIT_TIMEOUT);
+        let ms = Duration::from_millis;
+        assert_eq!(drain_budget(Some(now + ms(200)), now), ms(200));
+        assert_eq!(drain_budget(Some(now + ms(30)), now), WORKER_DRAIN_FLOOR);
+        assert_eq!(drain_budget(Some(now), now), WORKER_DRAIN_FLOOR);
+        assert_eq!(
+            drain_budget(Some(now), now + ms(40)),
+            WORKER_DRAIN_FLOOR,
+            "a bound already past"
+        );
     }
 
     /// The worker's drain after the hook (B6): worker requests the hook

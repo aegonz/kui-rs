@@ -10,8 +10,10 @@
 //! owed. Only a cancel for a job already running goes on to its executor.
 //!
 //! **The latch** changes only under the lock. A push sets it and owes the
-//! consumer a wake only when it was clear; the consumer clears it only
-//! when a pop finds the queue empty. So while the consumer is still
+//! consumer a wake only when it was clear; the consumer clears it when a
+//! pop finds the queue empty (or takes every job), and a consumer not yet
+//! started when [`JobQueue::holds_request`] finds no request (a cancel
+//! took it out). So while the consumer is still
 //! popping, a push owes nothing (the consumer will reach it), and a push
 //! after the pop that found the queue empty owes the wake. A lock-free
 //! [`JobQueue::is_queued`] lets a consumer skip an idle queue: a push it
@@ -66,8 +68,9 @@ use kui_types::host::{HostError, HostJob, HostRequest};
 #[derive(Debug, Default)]
 pub(crate) struct JobQueue {
     waiting: Mutex<Waiting>,
-    /// Set by the push that owes the wake, cleared by the pop that finds
-    /// the queue empty; both under the lock.
+    /// Set by the push that owes the wake; cleared by the pop that finds
+    /// the queue empty, by a take or a close, and by `holds_request` when
+    /// no request waits; all under the lock.
     queued: AtomicBool,
 }
 
@@ -178,12 +181,32 @@ impl JobQueue {
 
     /// Seal the queue: every later push answers `Closed` (a cancel still
     /// takes its request out), and what waits stays for the consumer, whose
-    /// serve ends once a pop finds the queue empty. Returns whether a wake
-    /// was owed (a request waits that no pop has reached).
+    /// serve ends once a pop finds the queue empty. Returns whether a
+    /// request (not a cancel) waits: the consumer's last pop may still be
+    /// running, and a cancel may have emptied the queue with its latch set,
+    /// so the latch does not tell.
     pub(crate) fn seal(&self) -> bool {
         let mut waiting = self.lock();
         waiting.closed = true;
-        self.queued.load(Ordering::SeqCst)
+        Self::any_request(&waiting)
+    }
+
+    /// Whether a request (not a cancel) waits, read under the lock; when
+    /// none does, clear the latch, as a pop that found the queue empty
+    /// would: a cancel took out the request that set it. For a consumer
+    /// that starts only for a request (the worker's thread, made when one
+    /// waits). A push after this owes the wake again.
+    pub(crate) fn holds_request(&self) -> bool {
+        let waiting = self.lock();
+        let holds = Self::any_request(&waiting);
+        if !holds {
+            self.queued.store(false, Ordering::SeqCst);
+        }
+        holds
+    }
+
+    fn any_request(waiting: &Waiting) -> bool {
+        waiting.jobs.iter().any(|job| !job.is_cancel())
     }
 
     /// Close the queue: every later push answers `Closed`, and a pop finds
@@ -288,5 +311,34 @@ mod tests {
         assert!(queue.pop().is_none());
         drop(rest);
         assert_eq!(log.lock().unwrap()[0].1, Err(HostError::Lost));
+    }
+
+    /// A cancel that takes out the one request waiting leaves the latch set
+    /// (a consumer already woken still pops, and finds nothing); the
+    /// queue then holds no request: `holds_request` clears the latch, so
+    /// the next request owes its wake again, and a seal reports that no
+    /// request waits. An inert cancel left behind is no request either.
+    #[test]
+    fn a_cancelled_request_leaves_no_request_held() {
+        let log = Log::default();
+        let queue = JobQueue::default();
+        let a = request(&log);
+        let ta = a.ticket;
+        assert!(queue.push(a));
+        assert!(!queue.push(cancel(ta)), "a cancel owes nothing");
+        assert!(queue.is_queued(), "the latch is still set");
+        assert!(!queue.push(cancel(Ticket::next())), "an inert cancel");
+        assert!(!queue.holds_request(), "only a cancel waits");
+        assert!(!queue.is_queued(), "cleared");
+        let b = request(&log);
+        assert!(queue.push(b), "the next request owes its wake");
+        assert!(queue.holds_request());
+        assert!(queue.is_queued(), "kept while a request waits");
+        let mut taken = Vec::new();
+        queue.take(&mut taken);
+        drop(taken);
+        assert!(!queue.push(cancel(Ticket::next())));
+        assert!(!queue.seal(), "a cancel is no request");
+        assert!(log.lock().unwrap().iter().all(|(ticket, _)| *ticket != ta));
     }
 }

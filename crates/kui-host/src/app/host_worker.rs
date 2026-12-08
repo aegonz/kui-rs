@@ -15,9 +15,12 @@
 //! asks the main executor, whose next pass makes the thread
 //! ([`HostWorker::make_owed_thread`]): the first worker request costs its
 //! frame one queue push, not a thread's creation. A push from any other
-//! thread (the main thread, the exit hook's, a runtime's) makes it at
-//! once: after the main executor has stopped, no pass comes for a hook's
-//! first worker request.
+//! thread (the main thread, the exit hook's, a runtime's) that finds no
+//! thread makes it at once, whoever queued the request that is waiting:
+//! after the main executor has stopped, no pass comes for a hook's first
+//! worker request, nor for a frame-path one queued before it. The thread
+//! is made only for a request: a cancel that took out the one request
+//! waiting leaves nothing to make it for.
 //!
 //! **Wakes.** A push wakes the thread only on its queue's clean-to-dirty
 //! edge ([`JobQueue`]), and through `kui_types::wake_defer`: a UI thread's
@@ -27,7 +30,9 @@
 //! main thread) it goes at once. No worker service is latency-bound.
 //!
 //! **No thread.** When the OS refuses the thread, every job queued answers
-//! `Unsupported` on the caller: running it there would block a frame.
+//! `Unsupported` where the thread was to be made (the pusher's thread, or
+//! the main executor's pass for a frame-path push): running it there would
+//! block a frame.
 //!
 //! **At exit, the drain** ([`HostWorker::stop`], B6): the queue is sealed,
 //! so every later push answers `Closed`, and the thread serves what is
@@ -65,10 +70,15 @@ pub(crate) struct HostWorker {
 
 /// What the worker's thread shares with its pushers.
 struct Shared {
-    /// Closed by [`HostWorker::begin_stop`]: the thread ends when its pop
-    /// finds it closed.
+    /// Sealed by [`HostWorker::stop`] (the thread ends once a pop finds
+    /// it empty), closed by [`HostWorker::begin_stop`] or past the stop's
+    /// bound (the thread ends at its next pop).
     queue: JobQueue,
     run: RunWorker,
+    /// How many times the thread has parked (tests: an idle worker stays
+    /// parked).
+    #[cfg(test)]
+    parks: std::sync::atomic::AtomicU32,
 }
 
 /// The worker's thread, once made.
@@ -111,6 +121,8 @@ impl HostWorker {
             shared: Arc::new(Shared {
                 queue: JobQueue::default(),
                 run,
+                #[cfg(test)]
+                parks: std::sync::atomic::AtomicU32::new(0),
             }),
             thread: OnceLock::new(),
         }
@@ -124,27 +136,37 @@ impl HostWorker {
     /// Returns whether the caller owes the main executor a signal: a push
     /// from a frame-path thread found no thread, and the executor's next
     /// pass makes it ([`Self::make_owed_thread`]). Any other thread makes
-    /// it here.
+    /// it here, whenever a request waits with no thread: also one a
+    /// frame-path push queued (the latch already set), whose pass may never
+    /// come (the run ending).
     #[must_use = "a frame-path push that finds no thread must signal the main executor"]
     pub(crate) fn push(&self, job: HostJob) -> bool {
-        if !self.shared.queue.push(job) {
-            return false;
+        let owed = self.shared.queue.push(job);
+        match self.thread.get() {
+            Some(made) => {
+                if owed {
+                    self.wake(made.as_ref());
+                }
+                false
+            }
+            None if FramePath::current().is_some() => owed,
+            None => {
+                self.make_owed_thread();
+                false
+            }
         }
-        if let Some(made) = self.thread.get() {
-            self.wake(made.as_ref());
-            return false;
-        }
-        if FramePath::current().is_some() {
-            return true;
-        }
-        self.wake(self.thread.get_or_init(|| self.spawn()).as_ref());
-        false
     }
 
-    /// The main executor's pass: make the thread a frame-path push left
-    /// owed, when jobs wait and no thread was made. Two loads otherwise.
+    /// The main executor's pass (and an off-frame push): make the thread
+    /// when a request waits and none was made. Two loads when a thread
+    /// exists or the latch is clear; the queue's lock when the latch is set
+    /// with no thread, as a cancel may have taken out the request that set
+    /// it ([`JobQueue::holds_request`], which then clears it).
     pub(crate) fn make_owed_thread(&self) {
-        if self.thread.get().is_some() || !self.shared.queue.is_queued() {
+        if self.thread.get().is_some()
+            || !self.shared.queue.is_queued()
+            || !self.shared.queue.holds_request()
+        {
             return;
         }
         self.wake(self.thread.get_or_init(|| self.spawn()).as_ref());
@@ -197,6 +219,12 @@ impl HostWorker {
         self.thread.get().is_some_and(Option::is_some)
     }
 
+    /// How many times the thread has parked (tests).
+    #[cfg(test)]
+    pub(crate) fn parks(&self) -> u32 {
+        self.shared.parks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// No thread: every job queued answers `Unsupported`, here.
     fn refuse_queued(&self) {
         let mut jobs = Vec::new();
@@ -221,15 +249,16 @@ impl HostWorker {
     }
 
     /// At exit, the drain: seal the queue (a later push answers `Closed`;
-    /// a cancel still takes its request out), make the thread if jobs wait
-    /// and none was made (a frame-path push's, whose pass did not come),
+    /// a cancel still takes its request out), make the thread if a request
+    /// waits and none was made (a frame-path push's, whose pass did not
+    /// come),
     /// and wait up to `within` while it serves what is queued and ends.
     /// Past `within`, close the queue: what still waits answers `Lost`
     /// here, and the thread ends after its current job, detached. Returns
     /// whether it ended in time (or there was no thread).
     pub(crate) fn stop(&self, within: Duration) -> bool {
         let waiting = self.shared.queue.seal();
-        // Joins a racing push's init; makes the thread only for jobs.
+        // Joins a racing push's init; makes the thread only for a request.
         let made = self
             .thread
             .get_or_init(|| if waiting { self.spawn() } else { None });
@@ -276,7 +305,16 @@ fn serve(shared: &Shared) {
     // User-initiated, as the alert's thread: below the main thread and the
     // frame threads. A failure leaves the default class; the jobs still run.
     let _ = kui_frame::qos::set_current_thread_user_initiated();
-    shared.queue.serve(|job| run_one(shared, job), thread::park);
+    shared.queue.serve(
+        |job| run_one(shared, job),
+        || {
+            #[cfg(test)]
+            shared
+                .parks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            thread::park();
+        },
+    );
 }
 
 /// Run one job, in its own autorelease pool on macOS. A panic answers
@@ -722,6 +760,58 @@ mod tests {
         assert!(worker.stop(Duration::from_secs(2)));
         assert_eq!(answers(&log), [(ticket, Ok(()))]);
         assert_eq!(threads.lock().unwrap().len(), 1);
+    }
+
+    /// A push off the frame path makes the thread whenever a request waits
+    /// with none, also behind a frame-path push that set the latch and
+    /// whose main pass has not come (an exit hook's request after a close
+    /// handler's): both are served, in order, with no pass at all.
+    #[test]
+    fn an_off_frame_push_makes_the_thread_a_frame_push_left_owed() {
+        let log = Log::default();
+        let (worker, threads) = recording(None);
+        let (first, second) = (job(&log), job(&log));
+        let tickets = [first.ticket, second.ticket];
+        {
+            let _frame = FramePath::Ui.enter();
+            assert!(worker.push(first), "owes the main executor");
+        }
+        assert!(!worker.has_thread());
+        push(&worker, second);
+        assert!(worker.has_thread(), "made by the off-frame push");
+        assert!(wait_for(|| answers(&log).len() == 2));
+        assert_eq!(answers(&log), tickets.map(|ticket| (ticket, Ok(()))));
+        assert_eq!(threads.lock().unwrap().len(), 2);
+        assert!(worker.stop(Duration::from_secs(1)));
+    }
+
+    /// A frame-path request cancelled before the main pass came leaves no
+    /// request: neither the pass nor the stop makes a thread for it, and a
+    /// later request owes its signal again.
+    #[test]
+    fn a_cancelled_frame_path_request_makes_no_thread() {
+        let log = Log::default();
+        let (worker, threads) = recording(None);
+        let gone = job(&log);
+        let ticket = gone.ticket;
+        {
+            let _frame = FramePath::Ui.enter();
+            assert!(worker.push(gone));
+            assert!(!worker.push(cancel(ticket)), "the cancel owes nothing");
+        }
+        worker.make_owed_thread();
+        assert!(!worker.has_thread(), "the pass made none");
+        let next = job(&log);
+        let next_ticket = next.ticket;
+        {
+            let _frame = FramePath::Ui.enter();
+            assert!(worker.push(next), "a later request owes its signal");
+            assert!(!worker.push(cancel(next_ticket)));
+        }
+        assert!(worker.stop(Duration::ZERO));
+        assert!(!worker.has_thread(), "nor did the stop");
+        assert!(answers(&log).is_empty(), "both were cancelled");
+        assert!(threads.lock().unwrap().is_empty());
     }
 
     /// A sink nobody wants any more: its requester has gone.

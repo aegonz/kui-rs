@@ -114,7 +114,7 @@ pub enum ExitReason {
 /// `Closed` (the main thread is the one exiting). The host worker still
 /// runs: a hook may ask it for work and wait ([`Self::wait`]). After the
 /// hook it serves what it has queued, within what is left of the exit's
-/// budget, and stops.
+/// budget (and at least 100 ms when it still has work), and stops.
 pub struct ExitCx<'a> {
     reason: ExitReason,
     host: &'a HostHandle,
@@ -142,7 +142,8 @@ impl<'a> ExitCx<'a> {
     /// served after the hook, with what the worker has queued, within what
     /// is left of the exit's budget
     /// ([`UI_THREAD_EXIT_TIMEOUT`](kui_host::app::ui_thread::UI_THREAD_EXIT_TIMEOUT)
-    /// from the close); one not started by then answers `Lost`.
+    /// from the close; the hook's own time is not counted, and the drain
+    /// gets at least 100 ms); one not started by then answers `Lost`.
     #[must_use]
     pub const fn host(&self) -> &HostHandle {
         self.host
