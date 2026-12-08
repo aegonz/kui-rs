@@ -1634,6 +1634,7 @@ dependencies = [
  "kui-perf-schema",
  "kui-records",
  "kui-render",
+ "kui-table",
  "kui-text",
  "kui-theme-rubber",
  "kui-types",
