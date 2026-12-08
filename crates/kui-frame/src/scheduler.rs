@@ -529,7 +529,7 @@ pub struct FrameScheduler {
     last_tick: Option<u64>,
     link_active: bool,
     /// The host runs the link (`wants_link`) and it has ticked since it
-    /// last started.
+    /// last started, and has not detached it since ([`Self::link_detached`]).
     ticking: bool,
     /// A host's period reading set the periods after the last tick taken
     /// while the link ran. A tick taken while it is stopped then moves the
@@ -787,6 +787,19 @@ impl FrameScheduler {
     /// reading does the same on its own.
     pub const fn display_changed(&mut self) {
         self.unconfirmed = true;
+    }
+
+    /// The host stopped handing the scheduler its link's ticks: the window
+    /// went paced (its display reports a period), and under the pacer the
+    /// link is quiet. Until the link ticks again a host's period reading is
+    /// the only source, so it moves the slot grid and the native period, as
+    /// on a stopped link (F-666). Without it a window that took one running
+    /// tick before it went paced kept that tick's periods: its paced UI
+    /// budget, GPU cap, retry backoff and `FrameInfo::native_period` stayed
+    /// at the old display's rate. A link that still ticks keeps ignoring
+    /// main-thread readings (DLH-c).
+    pub const fn link_detached(&mut self) {
+        self.ticking = false;
     }
 
     /// The slots at `index` extrapolate a tick over [`STALE_SLOTS_AFTER`]
@@ -1265,9 +1278,10 @@ impl FrameScheduler {
     /// ticks it changes nothing: each tick carries the cadence and the
     /// native period, and a main-thread reading (winit's whole-Hz rate, a
     /// stale monitor) would flip both between ticks (DLH-c). On a link that
-    /// has not ticked since it started, or that is stopped (idle or
-    /// occluded), it is the only source, so it moves the slot grid (after
-    /// rebasing on the last produced slot) and the native period.
+    /// has not ticked since it started, that is stopped (idle or occluded),
+    /// or that the host detached (a paced window's, F-666), it is the only
+    /// source, so it moves the slot grid (after rebasing on the last
+    /// produced slot) and the native period.
     fn on_period(&mut self, period: Duration) {
         if self.ticking {
             return;
