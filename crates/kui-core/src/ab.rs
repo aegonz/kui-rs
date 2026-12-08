@@ -2145,6 +2145,10 @@ pub enum PaintKind {
     /// `core/paint_full`: a FULL frame, which replays every segment, every
     /// origin row and the palette from the store.
     Full,
+    /// `core/paint_tick_full`: the tick moves on and the frame is FULL, as
+    /// in a live resize: each FULL replays the live chunks the tick wrote
+    /// since the last, and every other segment from the store.
+    TickFull,
 }
 
 /// `core/paint_*`'s window and frame.
@@ -2202,6 +2206,10 @@ impl PaintLoad {
                 false
             }
             PaintKind::Full => true,
+            PaintKind::TickFull => {
+                self.tick.store(k + 1);
+                true
+            }
         };
         let frame = self.phases.frame(full, &mut self.delta);
         let written = self.delta.segments().len() as u64 + u64::from(frame.shown);
@@ -2212,6 +2220,109 @@ impl PaintLoad {
     /// What the window's painter did so far.
     pub fn paint_stats(&self) -> PaintStats {
         self.phases.paint_stats()
+    }
+}
+
+/// Which FULL frame of a fresh window a [`FreshPaintLoad`] measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshKind {
+    /// `core/paint_first_full`: the window's first frame, FULL: every
+    /// node's Paint runs, every chunk is written and replayed, and the
+    /// window's delta, scratch and store grow to the desk.
+    First,
+    /// `core/paint_second_full`: its second frame, FULL with nothing
+    /// written since the first: every segment replays from the store.
+    Second,
+}
+
+/// `core/paint_first_full`'s and `core/paint_second_full`'s window and
+/// frame.
+///
+/// One FULL frame of a fresh [`Desk`] window, made as [`PaintLoad::new`]
+/// makes its own (the default config, the owner's panel's size and scale,
+/// every node with its reserve).
+///
+/// [`Self::prepare`] makes the window and, for [`FreshKind::Second`],
+/// runs its first frame; [`Self::frame`] runs the measured one. A caller
+/// measures the frame alone, so each frame is its own interval.
+pub struct FreshPaintLoad {
+    kind: FreshKind,
+    window: Option<FreshWindow>,
+}
+
+/// A [`FreshPaintLoad`]'s window and its delta. The cells' writers are
+/// held so the cells live as long as the window.
+struct FreshWindow {
+    phases: Phases,
+    delta: FrameDelta,
+    _tick: LatestTx<u64>,
+    _pulse: LatestTx<u64>,
+}
+
+impl FreshPaintLoad {
+    /// A load of `kind`, with no window yet.
+    #[must_use]
+    pub const fn new(kind: FreshKind) -> Self {
+        Self { kind, window: None }
+    }
+
+    /// Drop the last window and make a fresh one: the desk mounted with
+    /// its reserves and a delta that has not grown; for
+    /// [`FreshKind::Second`], its first (FULL) frame run and the delta
+    /// reset, as a window's second frame finds it.
+    ///
+    /// # Panics
+    ///
+    /// Never: the desk fits the default window.
+    pub fn prepare(&mut self) {
+        self.window = None;
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(3024, 1964, 2.0);
+        let (tick, tick_tx) = Latest::new(phases.changes(), 0_u64);
+        let (pulse, pulse_tx) = Latest::new(phases.changes(), 0_u64);
+        let mut lease = phases.lease();
+        let root = lease.root();
+        Desk::mount(&mut lease, root, &tick, &pulse, true).expect("the desk fits the window");
+        let mut delta = FrameDelta::new();
+        if self.kind == FreshKind::Second {
+            phases.frame(true, &mut delta);
+            delta.reset();
+        }
+        self.window = Some(FreshWindow {
+            phases,
+            delta,
+            _tick: tick_tx,
+            _pulse: pulse_tx,
+        });
+    }
+
+    /// The measured frame of the window [`Self::prepare`] made: FULL.
+    /// Returns the segments it wrote, plus one when it showed something.
+    /// The delta is left as the frame wrote it; the next
+    /// [`Self::prepare`] drops it.
+    ///
+    /// # Panics
+    ///
+    /// When no window was prepared since the last frame.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        let window = self.window.as_mut().expect("a window prepared");
+        let frame = window.phases.frame(true, &mut window.delta);
+        window.delta.segments().len() as u64 + u64::from(frame.shown)
+    }
+
+    /// What the window's painter did so far.
+    ///
+    /// # Panics
+    ///
+    /// When no window was prepared.
+    #[must_use]
+    pub fn paint_stats(&self) -> PaintStats {
+        self.window
+            .as_ref()
+            .expect("a window prepared")
+            .phases
+            .paint_stats()
     }
 }
 
@@ -3643,12 +3754,12 @@ mod tests {
 
     use super::{
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
-        EQUAL, FocusLoad, FocusTabsLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS,
-        HiddenOneshotLoad, HitLoad, LABELS, LOOP_NODES, LayoutLoad, LayoutStep, LoopOutsideKind,
-        LoopOutsideLoad, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind,
-        PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad,
-        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED,
-        grid_lines, resize_width, strip_quads,
+        EQUAL, FocusLoad, FocusTabsLoad, FreshKind, FreshPaintLoad, GRID_COLUMNS, GRID_ROWS,
+        GridLoad, HIDDEN_ONESHOTS, HiddenOneshotLoad, HitLoad, LABELS, LOOP_NODES, LayoutLoad,
+        LayoutStep, LoopOutsideKind, LoopOutsideLoad, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY,
+        PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad, PaintWakeKind,
+        PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep,
+        WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED, grid_lines, resize_width, strip_quads,
     };
     use crate::node::NodeId;
     use crate::phase::{MEASURE, PAINT, PLACE, PROPS};
@@ -3882,6 +3993,63 @@ mod tests {
         let mut full = PaintLoad::new(PaintKind::Full);
         let segments = CHARTS * (1 + CHUNKS) + 3;
         assert_eq!(full.frame(0), u64::from(segments) + 1);
+    }
+
+    /// `core/paint_tick_full` writes every segment each frame, and its
+    /// FULL works out the footprints of the six live chunks the tick
+    /// wrote (and of the grid when it grows), keeping every other
+    /// chunk's: what a live resize's frames do.
+    #[test]
+    fn a_tick_full_frame_replays_every_segment_and_keeps_the_rest() {
+        let segments = u64::from(CHARTS * (1 + CHUNKS) + 3);
+        let mut load = PaintLoad::new(PaintKind::TickFull);
+        let before = load.paint_stats();
+        assert_eq!(load.frame(0), segments + 1);
+        let after = load.paint_stats();
+        assert_eq!(after.fulls - before.fulls, 1);
+        assert_eq!(
+            after.kept_feet - before.kept_feet,
+            u64::from(CHARTS),
+            "the live chunks' footprints worked out"
+        );
+        assert_eq!(
+            after.kept_pushes - before.kept_pushes,
+            segments - u64::from(CHARTS),
+            "every other run pushed with its kept footprint"
+        );
+    }
+
+    /// `core/paint_first_full` and `core/paint_second_full`: each frame
+    /// of a window just made writes every segment. The first works out
+    /// every quad and line run's footprint and pushes none kept; the
+    /// second pushes every one kept and works out none. A window's frame
+    /// runs once: the next needs a new window.
+    #[test]
+    fn fresh_full_frames_write_every_segment() {
+        let segments = u64::from(CHARTS * (1 + CHUNKS) + 3);
+        let mut first = FreshPaintLoad::new(FreshKind::First);
+        let mut second = FreshPaintLoad::new(FreshKind::Second);
+        for _ in 0..2 {
+            first.prepare();
+            assert_eq!(first.frame(), segments + 1);
+            let stats = first.paint_stats();
+            assert_eq!(
+                (stats.fulls, stats.kept_feet, stats.kept_pushes),
+                (1, segments, 0)
+            );
+            second.prepare();
+            let before = second.paint_stats();
+            assert_eq!(second.frame(), segments + 1);
+            let after = second.paint_stats();
+            assert_eq!(
+                (
+                    after.fulls - before.fulls,
+                    after.kept_feet - before.kept_feet,
+                    after.kept_pushes - before.kept_pushes,
+                ),
+                (1, 0, segments)
+            );
+        }
     }
 
     /// The wake rows' counts per frame, warm: every due node's wake fires
