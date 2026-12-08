@@ -141,7 +141,7 @@ it.
   request uses the terminal's grant.
 - **The proof launch** (F-559): `--open --wait --record-assertions`, or
   `--launch` for the three.
-  - `open -n -W`, with no role pin (no `taskpolicy`, no `at-owner-priority`):
+  - `open -n -W`, with no role pin (no `taskpolicy`, no priority wrapper):
     the app runs at the role LaunchServices gives it.
   - A separate `caffeinate -d` keeps the display awake, so the app never needs
     to. It watches the tool's pid (`-w`), so it ends with the tool even when

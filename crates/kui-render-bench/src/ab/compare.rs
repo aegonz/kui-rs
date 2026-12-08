@@ -1291,7 +1291,7 @@ pub mod tests {
         }
     }
 
-    /// `quads_145k_class_flip`'s shape under load (F-485, evidence/f484): most readings near
+    /// `quads_145k_class_flip`'s shape under load (F-485): most readings near
     /// 151,600 a frame and a few about 1.1 % lower, which one side catches more often.
     fn dipping_rounds(base_dips: usize, head_dips: usize, head_shift: f64) -> Vec<Round> {
         (0..30_u64)

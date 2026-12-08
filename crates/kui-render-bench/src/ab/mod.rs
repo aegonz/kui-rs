@@ -14,8 +14,8 @@
 //! while the floor does not replicate; one it flags on off-thread work is
 //! judged over both comparisons' rounds by a sign test (F-445). `replay`
 //! judges recorded comparisons again with this build's rules.
-//! `scripts/v2-ab-check.sh` builds the two commits and calls `compare` once
-//! per tool; docs/perf/v2-ab-check.md says what the numbers mean.
+//! The per-PR timing check builds the two commits and calls `compare` once
+//! per tool.
 //!
 //! Two tools use this driver: `kui-render-bench ab`, whose workloads are the
 //! host's window loop on the stub core ([`host`]), the state model's cells

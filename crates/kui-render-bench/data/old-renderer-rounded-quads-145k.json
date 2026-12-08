@@ -72,11 +72,11 @@
       "loaded": true,
       "locks": [
         {
-          "path": "/tmp/kui-scratch",
+          "path": "perf.lock",
           "state": "absent"
         },
         {
-          "path": "/tmp/kui-perf-quiet.lock",
+          "path": "perf-quiet.lock",
           "state": "absent"
         }
       ],
@@ -145,11 +145,11 @@
       "loaded": true,
       "locks": [
         {
-          "path": "/tmp/kui-scratch",
+          "path": "perf.lock",
           "state": "absent"
         },
         {
-          "path": "/tmp/kui-perf-quiet.lock",
+          "path": "perf-quiet.lock",
           "state": "absent"
         }
       ],
@@ -218,11 +218,11 @@
       "loaded": true,
       "locks": [
         {
-          "path": "/tmp/kui-scratch",
+          "path": "perf.lock",
           "state": "absent"
         },
         {
-          "path": "/tmp/kui-perf-quiet.lock",
+          "path": "perf-quiet.lock",
           "state": "absent"
         }
       ],
@@ -291,11 +291,11 @@
       "loaded": true,
       "locks": [
         {
-          "path": "/tmp/kui-scratch",
+          "path": "perf.lock",
           "state": "absent"
         },
         {
-          "path": "/tmp/kui-perf-quiet.lock",
+          "path": "perf-quiet.lock",
           "state": "absent"
         }
       ],
@@ -364,11 +364,11 @@
       "loaded": true,
       "locks": [
         {
-          "path": "/tmp/kui-scratch",
+          "path": "perf.lock",
           "state": "absent"
         },
         {
-          "path": "/tmp/kui-perf-quiet.lock",
+          "path": "perf-quiet.lock",
           "state": "absent"
         }
       ],
@@ -437,11 +437,11 @@
       "loaded": true,
       "locks": [
         {
-          "path": "/tmp/kui-scratch",
+          "path": "perf.lock",
           "state": "absent"
         },
         {
-          "path": "/tmp/kui-perf-quiet.lock",
+          "path": "perf-quiet.lock",
           "state": "absent"
         }
       ],
@@ -510,11 +510,11 @@
       "loaded": true,
       "locks": [
         {
-          "path": "/tmp/kui-scratch",
+          "path": "perf.lock",
           "state": "absent"
         },
         {
-          "path": "/tmp/kui-perf-quiet.lock",
+          "path": "perf-quiet.lock",
           "state": "absent"
         }
       ],
@@ -583,11 +583,11 @@
       "loaded": true,
       "locks": [
         {
-          "path": "/tmp/kui-scratch",
+          "path": "perf.lock",
           "state": "absent"
         },
         {
-          "path": "/tmp/kui-perf-quiet.lock",
+          "path": "perf-quiet.lock",
           "state": "absent"
         }
       ],

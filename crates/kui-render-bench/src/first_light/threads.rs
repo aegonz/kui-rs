@@ -29,9 +29,9 @@
 //! F-375); [`Priorities`] pairs the frame thread's and each `kui-raster`
 //! thread's `[base, current]` for the glyph read.
 //! A process the agents launch has the default role and every thread at 31.
-//! The orchestrator's `at-owner-priority.sh` gives a process the UI-focal
-//! role: a census on a user-interactive thread (as kui-host's frame thread
-//! is) then reads 47 in this module's test, the base the owner's frontmost
+//! Under a launch wrapper that gives a process the UI-focal role, a
+//! census on a user-interactive thread (as kui-host's frame thread is)
+//! reads 47 in this module's test, the base the owner's frontmost
 //! app gives its frame thread *(inferred: the role's priority, read in the
 //! agents' tree)*. A wrapped window run has not been read yet, and its
 //! other threads may sit higher than the owner's app's do, so a run's line
@@ -610,8 +610,8 @@ mod mach {
         /// A census taken on a thread at the user-interactive QoS class, as
         /// kui-host's frame thread is (`kui_frame::qos`), reads the role and
         /// that thread's base priority. Shown with --nocapture: in the
-        /// agents' shell it reads `default` and 31; run under the
-        /// orchestrator's at-owner-priority.sh, `ui_focal` and 47 (F-375).
+        /// agents' shell it reads `default` and 31; run under a
+        /// wrapper that gives the UI-focal role, `ui_focal` and 47 (F-375).
         #[test]
         fn a_census_on_a_user_interactive_thread_reads_its_priority() {
             let priority = std::thread::spawn(|| {

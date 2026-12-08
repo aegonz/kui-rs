@@ -93,7 +93,7 @@ pub enum ReconcileMutant {
 ///
 /// A child bound with them re-runs its props lanes at every reconcile of
 /// its parent. For a payload that cannot be compared, which should be
-/// rare: the gates (`scripts/v2-gates.sh`) count every use against a
+/// rare: the repository's gates count every use against a
 /// ceiling, 0 now.
 pub struct AlwaysRebuild<T>(pub T);
 

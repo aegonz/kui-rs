@@ -2,8 +2,8 @@
 //! so it outlives the old core and anything that measures can use it.
 //!
 //! - [`cpu`]: instructions retired and cycles, of the process and of the
-//!   calling thread, read without root (macOS). The timing check
-//!   (`scripts/v2-ab-check.sh`) compares the thread's instructions per frame.
+//!   calling thread, read without root (macOS). The per-PR timing check
+//!   compares the thread's instructions per frame.
 //! - [`alloc`]: a counting global allocator. Every allocation is counted
 //!   for the thread that makes it, under the region a tag reader names (the
 //!   renderer's own work or wgpu's, say), and, once switched on, for the

@@ -29,7 +29,7 @@
 //!   ceiling, 159 of them with a normal GPU time of their own; capped, 6.9 %
 //!   and 81. Sixteen frames are 133, 97 and 213 ms on the panel, the DELL and
 //!   the LG (F-183 asks for 0.25 s). Picked on held-out frames
-//!   (`evidence/f165/predictor-pick.md`): at equal risk on plan 3, the capped
+//!   (F-165): at equal risk on plan 3, the capped
 //!   predictor called 208, 19 and 16 us later than the fixed m (panel, DELL,
 //!   LG) where the uncapped one called 160, 9 and 5 us later, and the 400 us
 //!   step cost 0.88, 17.9 and 0.23 expected misses.
