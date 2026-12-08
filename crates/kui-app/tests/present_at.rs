@@ -371,7 +371,7 @@ fn a_window_parked_on_a_present_deadline_works_on_nothing() {
 
 /// The window loop's clock reads a steady paced frame on PR B's tip
 /// (0de32dc45 with the counter alone), on every display: 600 over 120
-/// frames on each (`target/f446/reads-base.txt`).
+/// frames on each (the base's reads).
 const BASE_CLOCK_READS: u64 = 5;
 
 /// A paced composite window with a slow overlay-band loop, and the stamp

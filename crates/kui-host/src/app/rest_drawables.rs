@@ -1008,7 +1008,7 @@ mod tests {
         values[values.len() / 2]
     }
 
-    /// F-188 offline proof against `v2-followups.md:591`'s bar:
+    /// F-188 offline proof against F-188's bar:
     /// - On `R2VS` (60 ms rests, 12-frame bursts × 462): naive 8 T dropping
     ///   fails badly at both frames 1-7 and 8+, while [`RestDrawables`] cuts
     ///   drops/rises to 1 and holds repeats within 1.15× of `P4VS` at both
