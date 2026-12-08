@@ -10,7 +10,7 @@
 // When we have no backends, we end up with a lot of dead or otherwise unreachable code.
 #![cfg_attr(
     all(
-        not(all(feature = "vulkan", not(target_arch = "wasm32"))),
+        not(all(feature = "vulkan", not(target_family = "wasm"))),
         not(all(feature = "metal", any(target_vendor = "apple"))),
         not(all(feature = "dx12", windows)),
         not(feature = "gles"),
@@ -62,7 +62,7 @@
 
 extern crate alloc;
 extern crate naga_types as nt;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", test))]
 extern crate std;
 extern crate wgpu_hal as hal;
 extern crate wgpu_types as wgt;
@@ -73,23 +73,10 @@ pub mod command;
 mod conv;
 pub mod device;
 pub mod error;
-pub mod global;
-pub mod hub;
 pub mod id;
-pub mod identity;
 mod indirect_validation;
 mod init_tracker;
 pub mod instance;
-// KUI patch (KUI-PATCH.md): the Metal command buffers a submit recorded.
-#[cfg(all(metal, feature = "std"))]
-pub mod kui;
-// KUI patch (KUI-PATCH.md, F-214): unconditional versioned compile-time marker
-// proving builds carry the exact KUI-patched `wgpu-core` revision (PR 9958,
-// F-249 and PR 11101 for F-448), even on non-Metal targets or when
-// `kui-host/wgpu-frame-end` is disabled. Bump this number on every change under `vendor/wgpu-core` and
-// match the `assert!` in `crates/kui-render/src/device.rs`.
-#[doc(hidden)]
-pub const KUI_WGPU_CORE_PATCH: u32 = 3;
 pub mod limits;
 mod lock;
 pub mod pipeline;
@@ -97,7 +84,7 @@ mod pipeline_cache;
 mod pool;
 pub mod present;
 pub mod ray_tracing;
-pub mod registry;
+pub mod ray_tracing_pipeline;
 pub mod resource;
 mod snatch;
 pub mod storage;
@@ -128,13 +115,10 @@ pub(crate) use nt::{FastHashMap, FastHashSet, FastIndexMap};
 /// These are the values stored in `Device::fence`.
 pub type SubmissionIndex = hal::FenceValue;
 
-type Index = u32;
-type Epoch = u32;
-
 pub type RawString = *const core::ffi::c_char;
 pub type Label<'a> = Option<Cow<'a, str>>;
 
-trait LabelHelpers<'a> {
+pub trait LabelHelpers<'a> {
     fn to_hal(&'a self, flags: wgt::InstanceFlags) -> Option<&'a str>;
     fn to_string(&self) -> String;
 }
@@ -234,11 +218,6 @@ pub(crate) fn get_greatest_common_divisor(mut a: u32, mut b: u32) -> u32 {
         }
     }
 }
-
-#[cfg(not(feature = "std"))]
-use core::cell::OnceCell as OnceCellOrLock;
-#[cfg(feature = "std")]
-use std::sync::OnceLock as OnceCellOrLock;
 
 #[cfg(test)]
 mod tests {
