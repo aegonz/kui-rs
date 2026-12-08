@@ -712,7 +712,9 @@ fn num(value: &Json, path: &[&str]) -> f64 {
 
 /// The second drawing's colour emoji: the grin at every size at both
 /// scales, its advance scaling with the picture and holding the glyph's
-/// CoreText bounds; and both pictures at their recorded sizes.
+/// CoreText bounds, every reading drawn by the bitmap; and both pictures at
+/// their recorded sizes, the 2x one (the PDF's raster) marked native for
+/// decorations only.
 #[test]
 fn the_second_drawing_carries_every_emoji_size_and_its_pictures() {
     let doc = reference_doc();
@@ -723,6 +725,9 @@ fn the_second_drawing_carries_every_emoji_size_and_its_pictures() {
         .collect();
     assert_eq!(sizes, [9.0, 11.0, 16.0, 20.0, 24.0, 32.0, 48.0]);
     let emoji = doc["readings"]["emoji"].as_array().expect("emoji");
+    for reading in emoji {
+        assert_eq!(reading["drawn_by"], "bitmap", "{reading:?}");
+    }
     for size in sizes.iter().chain(&[13.0]) {
         let at = |scale: f64| {
             let grin = emoji.iter().find(|e| {
@@ -762,6 +767,12 @@ fn the_second_drawing_carries_every_emoji_size_and_its_pictures() {
             f64::from(image.width()),
             num(picture, &["width_px"]),
             "{file}"
+        );
+        let note = picture["native_note"].as_str();
+        assert_eq!(
+            note.is_some_and(|n| n.contains("decorations only")),
+            scale == 2.0,
+            "{file}: {note:?}"
         );
     }
 }
