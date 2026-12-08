@@ -319,7 +319,9 @@ fn serve(shared: &Shared) {
 
 /// Run one job, in its own autorelease pool on macOS. A panic answers
 /// `Lost` (the job drops as it unwinds) and is logged; the thread goes on.
-/// A job nobody wants any more drops unrun (`host_seam::wanted`).
+/// A job nobody wants any more drops unrun (`host_seam::wanted`). The
+/// panic's payload drops inside a catch of its own, as on the main
+/// executor: a payload whose drop panics must not end the thread.
 fn run_one(shared: &Shared, job: HostJob) {
     let ticket = job.ticket;
     // The check is inside the catch too: a sink's `wanted` is app code.
@@ -330,8 +332,9 @@ fn run_one(shared: &Shared, job: HostJob) {
             }
         }))
     });
-    if ran.is_err() {
+    if let Err(payload) = ran {
         tracing::error!(?ticket, "a host worker job panicked; it answered Lost");
+        crate::app::host_seam::drop_payload(payload);
     }
 }
 
@@ -565,6 +568,49 @@ mod tests {
         push(&worker, after);
         assert!(wait_for(|| answers(&log).len() == 2));
         assert_eq!(answers(&log), [(tb, Err(HostError::Lost)), (ta, Ok(()))]);
+        assert!(worker.stop(Duration::from_secs(1)));
+    }
+
+    /// A panic payload whose own drop panics.
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("a planted panic in a payload's drop");
+        }
+    }
+
+    /// F-723: a job panics with a payload whose drop panics too. The job
+    /// answers `Lost`, the second panic stays inside the worker, and the
+    /// next job still runs on the same thread.
+    #[test]
+    fn a_payload_whose_drop_panics_leaves_the_worker_running() {
+        let log = Log::default();
+        let threads = Arc::new(StdMutex::new(Vec::new()));
+        let seen = Arc::clone(&threads);
+        let worker = HostWorker::new(Box::new(move |job: HostJob| {
+            if matches!(job.request, HostRequest::Activate(_)) {
+                std::panic::panic_any(PanicsOnDrop);
+            }
+            seen.lock().unwrap().push(thread::current().id());
+            job.answer(Ok(HostReply::Done));
+        }));
+        let first = job(&log);
+        let mut boom = HostJob::new(kui_types::host::Activate.into(), None);
+        boom.reply = Some(Box::new(Record(boom.ticket, Arc::clone(&log))));
+        let after = job(&log);
+        let (t1, tb, ta) = (first.ticket, boom.ticket, after.ticket);
+        push(&worker, first);
+        push(&worker, boom);
+        push(&worker, after);
+        assert!(wait_for(|| answers(&log).len() == 3), "the next job ran");
+        assert_eq!(
+            answers(&log),
+            [(t1, Ok(())), (tb, Err(HostError::Lost)), (ta, Ok(()))]
+        );
+        let threads = threads.lock().unwrap().clone();
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0], threads[1], "one thread ran both");
         assert!(worker.stop(Duration::from_secs(1)));
     }
 

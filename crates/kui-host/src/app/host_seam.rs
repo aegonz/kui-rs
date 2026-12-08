@@ -438,6 +438,10 @@ impl ProcessExecutor {
     /// pass another wake brings. (A pop does not panic: its lock ignores
     /// poison.) The panic's payload drops inside a catch of its own: a
     /// payload whose drop panics must not unwind either.
+    ///
+    /// A panic in `before` loses the rest of that window's owed calls:
+    /// they were taken as one batch. A cursor change after the panicking
+    /// call, say, waits for the view's next one. No latch stays set.
     fn visit(&self, mut pop: impl FnMut() -> Option<HostJob>, mut before: impl FnMut()) -> bool {
         for _ in 0..PASS_LIMIT {
             let mut ticket = None;
@@ -564,7 +568,7 @@ impl ImeWake for NoWake {
 
 /// Drop a caught panic's payload, catching a panic in its drop (whose own
 /// payload is leaked): nothing unwinds into the run loop.
-fn drop_payload(payload: Box<dyn std::any::Any + Send>) {
+pub(crate) fn drop_payload(payload: Box<dyn std::any::Any + Send>) {
     if let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(again);
     }
@@ -1759,6 +1763,48 @@ mod seam_tests {
                         !matches!(job.request, HostRequest::Activate(_)),
                         "a planted panic"
                     );
+                    log.borrow_mut().push(name(&job));
+                    job.answer(Ok(HostReply::Done));
+                }),
+                Box::new(drop),
+            )
+        };
+        let handle = executor.handle();
+        let mut boom = handle.request(Activate);
+        let mut after = handle.request(OpenUrl::web("https://a.example"));
+        executor.drain();
+        assert_eq!(
+            poll(&mut boom, Waker::noop()),
+            Poll::Ready(Err(HostError::Lost))
+        );
+        assert_eq!(poll(&mut after, Waker::noop()), Poll::Ready(Ok(())));
+        assert_eq!(log_of(&log), ["open https://a.example"]);
+        assert!(!executor.draining.get());
+    }
+
+    /// A panic payload whose own drop panics.
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("a planted panic in a payload's drop");
+        }
+    }
+
+    /// F-723: a main job panics with a payload whose drop panics too. The
+    /// job answers `Lost`, the second panic stays inside the pass (it must
+    /// never unwind into the run loop), and the pass goes on.
+    #[test]
+    fn a_payload_whose_drop_panics_stays_inside_the_pass() {
+        let log = Log::default();
+        let executor = {
+            let log = Rc::clone(&log);
+            ProcessExecutor::with_wake(
+                Arc::new(Wakes::default()) as Arc<dyn ImeWake>,
+                Box::new(move |job: HostJob| {
+                    if matches!(job.request, HostRequest::Activate(_)) {
+                        std::panic::panic_any(PanicsOnDrop);
+                    }
                     log.borrow_mut().push(name(&job));
                     job.answer(Ok(HostReply::Done));
                 }),
