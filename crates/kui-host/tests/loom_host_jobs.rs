@@ -321,10 +321,12 @@ fn a_stopped_worker_ends_and_every_job_answers_once() {
 /// queue's lock (a close it missed leaves it parked for ever, a deadlock
 /// to loom), and the job answers exactly once. Left out: `wake_defer`,
 /// which only delays the pusher's wake to its iteration's end, and the
-/// stop's wait for the thread (a stop that finds no thread made waits for
-/// none; B6 makes the thread on the main executor's pass, where the stop
-/// runs). The old protocol (a stop flag stored after the close) fails
-/// this model only through a stale load of that flag, which loom explores.
+/// stop's wait for the thread (since B6 the stop takes the thread's
+/// `OnceLock` through `get_or_init`, which waits out a racing push's init,
+/// so a thread made during a stop is woken and joined: the `OnceLock`'s own
+/// guarantee, not modelled here). The old protocol (a stop flag stored
+/// after the close) fails this model only through a stale load of that
+/// flag, which loom explores.
 #[test]
 fn a_worker_made_by_a_push_racing_the_stop_ends() {
     loom::model(|| {
@@ -368,6 +370,85 @@ fn a_worker_made_by_a_push_racing_the_stop_ends() {
             answered[0].1,
             Ok(()) | Err(HostError::Lost | HostError::Closed)
         ));
+    });
+}
+
+/// The exit's drain (B6, `HostWorker::stop`): the stop seals the queue and
+/// wakes the worker, which serves what is queued and ends. A push racing
+/// the seal is served or refused `Closed`, once; the job queued before the
+/// seal is served; and the worker always ends (a lost wake, or a serve
+/// that missed the seal, would leave it parked: a deadlock to loom).
+#[test]
+fn a_sealed_worker_serves_what_waits_and_ends() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let queue = Arc::new(JobQueue::default());
+        let worker = {
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || queue.serve(answer_done, thread::park))
+        };
+        let before = request(&answers);
+        let tb = before.ticket;
+        if queue.push(before) {
+            worker.thread().unpark();
+        }
+        let racing = request(&answers);
+        let tr = racing.ticket;
+        let producer = {
+            let (queue, unpark) = (Arc::clone(&queue), worker.thread().clone());
+            thread::spawn(move || {
+                if queue.push(racing) {
+                    unpark.unpark();
+                }
+            })
+        };
+        let _ = queue.seal();
+        worker.thread().unpark();
+        producer.join().expect("producer");
+        worker.join().expect("worker");
+        let answered = answers.lock().unwrap().clone();
+        assert_eq!(answered.len(), 2, "{answered:?}");
+        assert!(answered.contains(&(tb, Ok(()))), "served: {answered:?}");
+        assert!(
+            answered
+                .iter()
+                .any(|(t, r)| *t == tr && matches!(r, Ok(()) | Err(HostError::Closed))),
+            "{answered:?}"
+        );
+    });
+}
+
+/// A cancel racing the seal (a requester giving up during the drain): its
+/// request either ran before the cancel came, or is taken out unanswered,
+/// sealed queue or not; it never answers `Closed` or `Lost`, and the worker
+/// ends.
+#[test]
+fn a_cancel_racing_the_seal_removes_or_follows_its_request() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let queue = Arc::new(JobQueue::default());
+        let job = request(&answers);
+        let ticket = job.ticket;
+        assert!(queue.push(job));
+        let worker = {
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || queue.serve(answer_done, thread::park))
+        };
+        let canceller = {
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || {
+                let _ = queue.push(cancel(ticket));
+            })
+        };
+        let _ = queue.seal();
+        worker.thread().unpark();
+        canceller.join().expect("canceller");
+        worker.join().expect("worker");
+        let answered = answers.lock().unwrap().clone();
+        assert!(
+            answered.is_empty() || answered == [(ticket, Ok(()))],
+            "{answered:?}"
+        );
     });
 }
 

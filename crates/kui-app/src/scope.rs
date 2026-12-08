@@ -112,8 +112,9 @@ pub enum ExitReason {
 /// thread stopped waiting for it ([`Self::closed_cleanly`]); every main-
 /// thread request still queued has answered `Lost`, and a new one answers
 /// `Closed` (the main thread is the one exiting). The host worker still
-/// runs: a hook may ask it for work and wait ([`Self::wait`]). It stops
-/// after the hook.
+/// runs: a hook may ask it for work and wait ([`Self::wait`]). After the
+/// hook it serves what it has queued, within what is left of the exit's
+/// budget, and stops.
 pub struct ExitCx<'a> {
     reason: ExitReason,
     host: &'a HostHandle,
@@ -137,8 +138,11 @@ impl<'a> ExitCx<'a> {
 
     /// The host handle: worker requests still run, main-thread ones answer
     /// `Closed`. Only a request the hook waits for ([`Self::wait`]) is sure
-    /// to finish: the worker stops as the hook returns, and a request it
-    /// has not started by then answers `Lost`.
+    /// to finish. One it sends for its effect (`HostHandle::send`) is
+    /// served after the hook, with what the worker has queued, within what
+    /// is left of the exit's budget
+    /// ([`UI_THREAD_EXIT_TIMEOUT`](kui_host::app::ui_thread::UI_THREAD_EXIT_TIMEOUT)
+    /// from the close); one not started by then answers `Lost`.
     #[must_use]
     pub const fn host(&self) -> &HostHandle {
         self.host
@@ -241,8 +245,7 @@ mod tests {
     }
 
     /// An answer another thread gives after a delay, waking the waiter the
-    /// way a host future's sink does (no worker request exists before the
-    /// Keychain's PR, and `Ask` is sealed).
+    /// way a host future's sink does, with no worker service in the test.
     #[derive(Default)]
     struct Later {
         answer: Option<u32>,

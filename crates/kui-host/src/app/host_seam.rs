@@ -84,8 +84,10 @@ impl HostSeam {
 
     /// Any thread: queue `job` for its executor. A main job wakes the
     /// process executor at once on its queue's clean-to-dirty edge; a
-    /// worker job wakes the worker through `wake_defer`. A cancel whose
-    /// request has left the queue wakes neither (`JobQueue::push`).
+    /// worker job wakes the worker through `wake_defer` (or, the first one
+    /// from a frame-path thread, the process executor, which makes the
+    /// worker's thread). A cancel whose request has left the queue wakes
+    /// neither (`JobQueue::push`).
     fn submit(&self, job: HostJob) {
         if self.unsupported {
             job.answer(Err(HostError::Unsupported));
@@ -97,7 +99,11 @@ impl HostSeam {
                     self.main.wake();
                 }
             }
-            Executor::Worker => self.worker.push(job),
+            Executor::Worker => {
+                if self.worker.push(job) {
+                    self.main.wake();
+                }
+            }
         }
     }
 }
@@ -108,8 +114,12 @@ impl JobRoute for HostSeam {
         self.main.wake();
     }
 
+    /// A frame-path hand-off that finds no worker thread signals the
+    /// process executor, whose pass makes it: never inside a frame.
     fn worker(&self, job: HostJob) {
-        self.worker.push(job);
+        if self.worker.push(job) {
+            self.main.wake();
+        }
     }
 }
 
@@ -178,9 +188,13 @@ pub type RunWorker = Box<dyn Fn(HostJob) + Send + Sync>;
 ///
 /// **No request hangs.** A job that panics, or whose window's owed calls
 /// panic before it runs, answers `Lost` (its drop) and is logged; the pass
-/// goes on. At exit ([`Self::stop`]) every queue
-/// closes: the jobs still queued answer `Lost`, a request made later
-/// answers `Closed`, and the worker stops.
+/// goes on. At exit ([`Self::stop`]) the main queues close: the jobs
+/// still queued answer `Lost`, a request made later answers `Closed`; the
+/// worker drains what it has queued, within a bound, and stops.
+///
+/// **The worker's thread** is made by this executor's pass when the first
+/// worker request came from a frame-path thread, so no frame pays for it
+/// (B6).
 pub struct ProcessExecutor {
     seam: Arc<HostSeam>,
     windows: RefCell<Vec<Rc<dyn MainWindow>>>,
@@ -360,10 +374,12 @@ impl ProcessExecutor {
         self.windows.borrow().get(at).map(Rc::clone)
     }
 
-    /// One pass (the source's callback): each window's jobs, each after
-    /// the calls the window owes, then the process queue's, in order; again
+    /// One pass (the source's callback): the worker's thread, if a
+    /// frame-path request owed it; then each window's jobs, each after the
+    /// calls the window owes, then the process queue's, in order; again
     /// while a nested callback asked. A queue whose latch is clear costs
-    /// one load. Allocates nothing.
+    /// one load. Allocates nothing (but the one time it makes the worker's
+    /// thread).
     ///
     /// A visit pops at most [`PASS_LIMIT`] jobs from one queue. A queue
     /// left holding jobs keeps its latch set, so no push will signal: the
@@ -379,6 +395,8 @@ impl ProcessExecutor {
             self.again.set(true);
             return;
         }
+        // A frame-path push's worker thread, made here, off every frame.
+        self.seam.worker.make_owed_thread();
         let mut left = false;
         loop {
             self.again.set(false);
@@ -467,7 +485,7 @@ impl ProcessExecutor {
     }
 
     /// At exit: [`Self::stop_main`], then [`Self::stop_worker`]. Returns
-    /// whether the worker ended in time.
+    /// whether the worker drained and ended in time.
     pub fn stop(&self, within: Duration) -> bool {
         self.stop_main();
         self.stop_worker(within)
@@ -484,10 +502,14 @@ impl ProcessExecutor {
         self.close_main();
     }
 
-    /// At exit, after the exit hook: close the worker's queue (a request
-    /// made from now on answers `Closed`; the jobs still queued answer
-    /// `Lost`) and stop its thread after its current job, within `within`,
-    /// then detached. Returns whether it ended in time.
+    /// At exit, after the exit hook, the worker's drain: seal its queue (a
+    /// request made from now on answers `Closed`), let its thread serve what
+    /// is queued and end, within `within`. Past it, what still waits
+    /// answers `Lost` and the thread ends after its current job, detached.
+    /// Returns whether it ended in time. A request sent for its effect (a
+    /// Keychain write a close handler or the hook sent) runs here, after
+    /// the window has gone; a view's request whose state went with the
+    /// window is dropped unrun, as at any pass ([`HostJob::wanted`]).
     pub fn stop_worker(&self, within: Duration) -> bool {
         self.seam.worker.stop(within)
     }
@@ -1472,10 +1494,10 @@ mod seam_tests {
     }
 
     /// A worker job goes from the hand-off to the worker's queue, waking no
-    /// main thread. B1b has no worker service, so its only worker job is a
-    /// cancel, which owes no wake: it makes no thread and waits, inert,
-    /// until the stop closes the queue (this test's sink then answers
-    /// `Lost`).
+    /// main thread. A cancel for work that has left the queue owes no
+    /// wake: it makes no thread and waits, inert, until the stop, which
+    /// makes no thread for it either and drops it (this test's sink then
+    /// answers `Lost`).
     #[test]
     fn a_worker_job_wakes_no_main_thread() {
         let log = Log::default();
@@ -2215,6 +2237,50 @@ mod seam_tests {
             1,
             "the dropped job answered nothing"
         );
+    }
+
+    /// A window's first worker request from its UI thread (a frame-path
+    /// thread) makes no thread inside the frame: the hand-off signals the
+    /// process executor once, and its pass makes the thread, which runs
+    /// the request.
+    #[test]
+    fn a_frame_path_worker_request_makes_its_thread_on_the_main_pass() {
+        use kui_types::FramePath;
+        use kui_types::host::ReadSecret;
+
+        let log = Log::default();
+        let wakes = Arc::new(Wakes::default());
+        let (ran, names) = std::sync::mpsc::channel();
+        let ran = std::sync::Mutex::new(ran);
+        let executor = ProcessExecutor::with_wake(
+            Arc::clone(&wakes) as Arc<dyn ImeWake>,
+            Box::new(drop),
+            Box::new(move |job: HostJob| {
+                let name = std::thread::current().name().map(str::to_owned);
+                let _ = ran.lock().unwrap().send(name);
+                drop(job);
+            }),
+        );
+        let cell = window(&executor, &log);
+        {
+            let _frame = FramePath::Ui.enter();
+            cell.hand_off(&mut vec![HostJob::new(
+                ReadSecret::new("user").into(),
+                None,
+            )]);
+        }
+        assert!(
+            !executor.seam().worker.has_thread(),
+            "none inside the frame"
+        );
+        assert_eq!(wakes.count(), 1, "one signal for the pass");
+        executor.drain();
+        assert!(executor.seam().worker.has_thread(), "the pass made it");
+        assert_eq!(
+            names.recv_timeout(Duration::from_secs(2)),
+            Ok(Some("kui-host-worker".to_owned()))
+        );
+        assert!(executor.stop(Duration::from_secs(1)));
     }
 
     /// Keychain requests through a handle, on the worker's own thread, in

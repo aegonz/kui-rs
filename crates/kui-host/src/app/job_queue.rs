@@ -31,6 +31,13 @@
 //! consumer that pops after the close always sees it, with no flag of its
 //! own to publish.
 //!
+//! **Sealed** ([`JobQueue::seal`], the worker's drain at exit): pushes are
+//! refused as on a closed queue, but what waits stays for the consumer,
+//! whose serve ends once a pop finds the queue empty. A cancel still takes
+//! its request out of a sealed queue (and goes no further), so a request
+//! its requester gave up on during the drain does not run. A close after
+//! the seal hands the rest to the closer.
+//!
 //! The queue (a `VecDeque`: a pop takes the front in place) keeps its
 //! buffer's capacity, so a steady stream of requests allocates nothing
 //! here.
@@ -53,7 +60,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use kui_types::host::{HostError, HostJob};
+use kui_types::host::{HostError, HostJob, HostRequest};
 
 /// Jobs waiting for their executor, and whether its wake is owed.
 #[derive(Debug, Default)]
@@ -68,6 +75,8 @@ pub(crate) struct JobQueue {
 #[derive(Debug, Default)]
 struct Waiting {
     jobs: VecDeque<HostJob>,
+    /// Sealed or closed: no push is queued, and a pop that finds no job
+    /// finds the end.
     closed: bool,
 }
 
@@ -92,12 +101,23 @@ impl JobQueue {
     /// owes the consumer its wake: the job was queued, it is not a cancel
     /// (a cancel that missed its request owes none), and the latch was
     /// clear. A request a cancel removed is dropped past the lock (it was
-    /// forgotten, so it answers nothing). Once the queue is closed, `job`
-    /// answers `Closed`, past the lock.
+    /// forgotten, so it answers nothing). Once the queue is sealed or
+    /// closed, `job` answers `Closed`, past the lock, unless it is a cancel:
+    /// a cancel still takes its request out, if it waits, and is dropped.
     pub(crate) fn push(&self, job: HostJob) -> bool {
         let mut waiting = self.lock();
         if waiting.closed {
+            let removed = match job.request {
+                HostRequest::Cancel { ticket, .. } => {
+                    let at = waiting.jobs.iter().position(|held| held.ticket == ticket);
+                    at.and_then(|at| waiting.jobs.remove(at))
+                }
+                _ => None,
+            };
             drop(waiting);
+            if let Some(mut removed) = removed {
+                removed.forget();
+            }
             job.answer(Err(HostError::Closed));
             return false;
         }
@@ -156,6 +176,16 @@ impl JobQueue {
         Self::move_out(&mut self.lock(), &self.queued, into)
     }
 
+    /// Seal the queue: every later push answers `Closed` (a cancel still
+    /// takes its request out), and what waits stays for the consumer, whose
+    /// serve ends once a pop finds the queue empty. Returns whether a wake
+    /// was owed (a request waits that no pop has reached).
+    pub(crate) fn seal(&self) -> bool {
+        let mut waiting = self.lock();
+        waiting.closed = true;
+        self.queued.load(Ordering::SeqCst)
+    }
+
     /// Close the queue: every later push answers `Closed`, and a pop finds
     /// it closed. What waits moves to the end of `into`, in order, for the
     /// closer to answer or move past the lock. Returns how many moved.
@@ -176,5 +206,87 @@ impl JobQueue {
     /// One load, no lock.
     pub(crate) fn is_queued(&self) -> bool {
         self.queued.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use kui_types::host::{Activate, Executor, HostReply, ReplySink, Ticket};
+
+    use super::*;
+
+    type Log = Arc<Mutex<Vec<(Ticket, Result<(), HostError>)>>>;
+
+    struct Record(Ticket, Log);
+
+    impl ReplySink for Record {
+        fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+            self.1.lock().unwrap().push((self.0, result.map(drop)));
+        }
+    }
+
+    fn request(log: &Log) -> HostJob {
+        let mut job = HostJob::new(Activate.into(), None);
+        job.reply = Some(Box::new(Record(job.ticket, Arc::clone(log))));
+        job
+    }
+
+    fn cancel(ticket: Ticket) -> HostJob {
+        HostJob::new(
+            HostRequest::Cancel {
+                ticket,
+                on: Executor::Worker,
+            },
+            None,
+        )
+    }
+
+    /// A sealed queue refuses a push (`Closed`), keeps what waits for the
+    /// consumer, lets a cancel take its request out, and ends the serve
+    /// once a pop finds it empty: no park.
+    #[test]
+    fn a_sealed_queue_serves_what_waits_then_ends() {
+        let log = Log::default();
+        let queue = JobQueue::default();
+        let (a, b) = (request(&log), request(&log));
+        let (ta, tb) = (a.ticket, b.ticket);
+        assert!(queue.push(a), "a wake owed");
+        assert!(!queue.push(b));
+        assert!(queue.seal(), "a request waits");
+        let late = request(&log);
+        let tl = late.ticket;
+        assert!(!queue.push(late));
+        assert!(!queue.push(cancel(tb)), "a cancel owes nothing");
+        let mut ran = Vec::new();
+        queue.serve(
+            |job| {
+                ran.push(job.ticket);
+                job.answer(Ok(HostReply::Done));
+            },
+            || panic!("a sealed queue never parks its consumer"),
+        );
+        assert_eq!(ran, [ta], "b was cancelled; the serve ended");
+        assert_eq!(
+            *log.lock().unwrap(),
+            [(tl, Err(HostError::Closed)), (ta, Ok(()))],
+            "the late push answered Closed; b answered nothing"
+        );
+        assert!(!queue.seal(), "nothing waits any more");
+    }
+
+    /// A close after a seal hands the rest to the closer.
+    #[test]
+    fn a_close_after_a_seal_takes_the_rest() {
+        let log = Log::default();
+        let queue = JobQueue::default();
+        assert!(queue.push(request(&log)));
+        assert!(queue.seal());
+        let mut rest = Vec::new();
+        assert_eq!(queue.close(&mut rest), 1);
+        assert!(queue.pop().is_none());
+        drop(rest);
+        assert_eq!(log.lock().unwrap()[0].1, Err(HostError::Lost));
     }
 }

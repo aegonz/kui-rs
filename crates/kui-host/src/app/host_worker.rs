@@ -1,7 +1,7 @@
 //! The host worker (host-seam note §3.2, "The worker"): the thread that
 //! runs the jobs that may block, off the main thread and off every frame.
 //!
-//! The pattern is the alert sound's (`alert`): the thread is made by the
+//! The pattern is the alert sound's (`alert`): the thread is made for the
 //! first job, parks with no timeout between jobs, and runs at
 //! user-initiated QoS, below the main and frame threads. Jobs run one at a
 //! time, in arrival order, each popped from the queue just before it runs
@@ -9,6 +9,15 @@
 //! autorelease pool on macOS, so what a system call autoreleases is freed
 //! after its job. A job that panics answers `Lost` (its drop), and the jobs
 //! after it still run.
+//!
+//! **Never made inside a frame** (B6, F-715 (3)). A push from a frame-path
+//! thread (a window's UI thread) that finds no thread queues its job and
+//! asks the main executor, whose next pass makes the thread
+//! ([`HostWorker::make_owed_thread`]): the first worker request costs its
+//! frame one queue push, not a thread's creation. A push from any other
+//! thread (the main thread, the exit hook's, a runtime's) makes it at
+//! once: after the main executor has stopped, no pass comes for a hook's
+//! first worker request.
 //!
 //! **Wakes.** A push wakes the thread only on its queue's clean-to-dirty
 //! edge ([`JobQueue`]), and through `kui_types::wake_defer`: a UI thread's
@@ -20,13 +29,18 @@
 //! **No thread.** When the OS refuses the thread, every job queued answers
 //! `Unsupported` on the caller: running it there would block a frame.
 //!
-//! **At exit** ([`HostWorker::stop`]): the queue closes, so the jobs still
-//! queued answer `Lost` and every later push answers `Closed`; the thread
-//! stops after its current job. It learns of the close from its own pop,
-//! under the queue's lock ([`JobQueue::serve`]), so a thread made by a
-//! push racing the stop sees it too: no flag is published apart from the
-//! lock. The caller waits for it within a bound and detaches it when it
-//! is still blocked (a prompt the user never answers).
+//! **At exit, the drain** ([`HostWorker::stop`], B6): the queue is sealed,
+//! so every later push answers `Closed`, and the thread serves what is
+//! queued, then ends. The caller waits for that within its bound; past it
+//! the queue closes, what still waits answers `Lost`, and the thread ends
+//! after its current job, detached if it is still blocked (a prompt the
+//! user never answers). A request sent for its effect (a Keychain write
+//! from a close handler) is so served after the window has gone. The
+//! thread learns of the seal and the close from its own pop, under the
+//! queue's lock ([`JobQueue::serve`]): no flag is published apart from the
+//! lock. A thread a racing push is still making is waited out (the
+//! thread's cell is a `OnceLock`, whose init the stop joins), so no thread
+//! made during a stop goes unjoined.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -35,7 +49,7 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 
 use kui_types::host::{HostError, HostJob};
-use kui_types::wake_defer;
+use kui_types::{FramePath, wake_defer};
 use parking_lot::Mutex;
 
 use crate::app::host_seam::RunWorker;
@@ -44,7 +58,8 @@ use crate::app::job_queue::JobQueue;
 /// The worker's queue and thread. Any thread pushes; one thread runs.
 pub(crate) struct HostWorker {
     shared: Arc<Shared>,
-    /// The thread, made by the first job; `None` when the OS refused it.
+    /// The thread, made for the first job; `None` when the OS refused it,
+    /// or when the run ended before any job came.
     thread: OnceLock<Option<Running>>,
 }
 
@@ -89,7 +104,7 @@ impl std::fmt::Debug for HostWorker {
 }
 
 impl HostWorker {
-    /// A worker that runs each job with `run`, on a thread made by the
+    /// A worker that runs each job with `run`, on a thread made for the
     /// first job.
     pub(crate) fn new(run: RunWorker) -> Self {
         Self {
@@ -104,12 +119,41 @@ impl HostWorker {
     /// Any thread: queue `job` for the worker ([`JobQueue::push`]: a cancel
     /// whose request still waits removes it), and wake the thread when the
     /// queue was clean. After [`Self::stop`] the job answers `Closed` (the
-    /// queue is closed, under its lock, before the thread is told).
-    pub(crate) fn push(&self, job: HostJob) {
+    /// queue is sealed, under its lock, before the thread is told).
+    ///
+    /// Returns whether the caller owes the main executor a signal: a push
+    /// from a frame-path thread found no thread, and the executor's next
+    /// pass makes it ([`Self::make_owed_thread`]). Any other thread makes
+    /// it here.
+    #[must_use = "a frame-path push that finds no thread must signal the main executor"]
+    pub(crate) fn push(&self, job: HostJob) -> bool {
         if !self.shared.queue.push(job) {
+            return false;
+        }
+        if let Some(made) = self.thread.get() {
+            self.wake(made.as_ref());
+            return false;
+        }
+        if FramePath::current().is_some() {
+            return true;
+        }
+        self.wake(self.thread.get_or_init(|| self.spawn()).as_ref());
+        false
+    }
+
+    /// The main executor's pass: make the thread a frame-path push left
+    /// owed, when jobs wait and no thread was made. Two loads otherwise.
+    pub(crate) fn make_owed_thread(&self) {
+        if self.thread.get().is_some() || !self.shared.queue.is_queued() {
             return;
         }
-        match self.thread.get_or_init(|| self.spawn()) {
+        self.wake(self.thread.get_or_init(|| self.spawn()).as_ref());
+    }
+
+    /// Wake the thread to the jobs queued; with no thread (the OS refused
+    /// it), they answer `Unsupported` here.
+    fn wake(&self, made: Option<&Running>) {
+        match made {
             Some(running) => wake_defer::wake(running.waker.clone()),
             None => self.refuse_queued(),
         }
@@ -162,37 +206,60 @@ impl HostWorker {
         }
     }
 
-    /// At exit, the first step: close the queue (what waits answers `Lost`
-    /// here, and a later push `Closed`), which ends the thread after its
-    /// current job, and wake it. Waits for nothing, so an idle thread ends
-    /// while the caller does other work ([`Self::stop`] then waits). A
-    /// thread still being made by a racing push is not here to wake: that
-    /// push wakes it once made, and its pop finds the queue closed; nor is
-    /// it waited for. (B6 makes the thread on the main executor's pass,
-    /// where the stop runs, which ends that race.)
+    /// A run that ended without a stop (the executor dropped): close the
+    /// queue (what waits answers `Lost` here, and a later push `Closed`),
+    /// which ends the thread after its current job, and wake it, waiting
+    /// for nothing. A thread a racing push is still making is waited out,
+    /// then woken; with none made, none will be.
     pub(crate) fn begin_stop(&self) {
         let mut queued = Vec::new();
         self.shared.queue.close(&mut queued);
         drop(queued);
-        if let Some(Some(running)) = self.thread.get() {
+        if let Some(running) = self.thread.get_or_init(|| None) {
             running.waker.wake_by_ref();
         }
     }
 
-    /// At exit: [`Self::begin_stop`] (again, at no cost, if it ran), then
-    /// wait for the thread up to `within`. Returns whether it ended (or was
-    /// not made by then); `false` leaves it detached.
+    /// At exit, the drain: seal the queue (a later push answers `Closed`;
+    /// a cancel still takes its request out), make the thread if jobs wait
+    /// and none was made (a frame-path push's, whose pass did not come),
+    /// and wait up to `within` while it serves what is queued and ends.
+    /// Past `within`, close the queue: what still waits answers `Lost`
+    /// here, and the thread ends after its current job, detached. Returns
+    /// whether it ended in time (or there was no thread).
     pub(crate) fn stop(&self, within: Duration) -> bool {
-        self.begin_stop();
-        let Some(Some(running)) = self.thread.get() else {
+        let waiting = self.shared.queue.seal();
+        // Joins a racing push's init; makes the thread only for jobs.
+        let made = self
+            .thread
+            .get_or_init(|| if waiting { self.spawn() } else { None });
+        let Some(running) = made else {
+            // No thread: the OS refused it (what waits answers
+            // `Unsupported`), or no request came (an inert cancel drops).
+            let mut rest = Vec::new();
+            self.shared.queue.close(&mut rest);
+            for job in rest {
+                if !job.is_cancel() {
+                    job.answer(Err(HostError::Unsupported));
+                }
+            }
             return true;
         };
+        running.waker.wake_by_ref();
         let Some((handle, end)) = running.end.lock().take() else {
             return true;
         };
         match end.recv_timeout(within) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                tracing::warn!(?within, "the host worker did not stop in time; detached");
+                let mut rest = Vec::new();
+                let left = self.shared.queue.close(&mut rest);
+                drop(rest);
+                running.waker.wake_by_ref();
+                tracing::warn!(
+                    ?within,
+                    left,
+                    "the host worker did not drain in time; the rest answered Lost, detached"
+                );
                 false
             }
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -282,6 +349,12 @@ mod tests {
         )
     }
 
+    /// Push from a thread off the frame path: the worker is made here, and
+    /// nothing is owed to the main executor.
+    fn push(worker: &HostWorker, job: HostJob) {
+        assert!(!worker.push(job), "made at once off the frame path");
+    }
+
     fn answers(log: &Log) -> Vec<(Ticket, Result<(), HostError>)> {
         log.lock().unwrap().clone()
     }
@@ -349,7 +422,7 @@ mod tests {
         let jobs: Vec<HostJob> = (0..3).map(|_| job(&log)).collect();
         let tickets: Vec<Ticket> = jobs.iter().map(|job| job.ticket).collect();
         for job in jobs {
-            worker.push(job);
+            push(&worker, job);
         }
         assert!(wait_for(|| answers(&log).len() == 3));
         assert_eq!(
@@ -380,7 +453,7 @@ mod tests {
         let (worker, threads) = recording_counted(Some(Arc::clone(&gate)), Arc::clone(&started));
         // The thread is made, runs one job, and parks.
         open(&gate);
-        worker.push(job(&log));
+        push(&worker, job(&log));
         assert!(wait_for(|| answers(&log).len() == 1));
         *gate.0.lock().unwrap() = false;
         // Two jobs queue while the thread is parked (the unpark is held to
@@ -389,14 +462,14 @@ mod tests {
         let (t1, t2) = (first.ticket, second.ticket);
         {
             let _scope = wake_defer::scope();
-            worker.push(first);
-            worker.push(second);
+            push(&worker, first);
+            push(&worker, second);
         }
         assert!(
             wait_for(|| started.load(Ordering::SeqCst) == 2),
             "the first runs"
         );
-        worker.push(cancel(t2));
+        push(&worker, cancel(t2));
         open(&gate);
         assert!(wait_for(|| answers(&log).len() == 2));
         assert!(worker.stop(Duration::from_secs(1)));
@@ -418,12 +491,12 @@ mod tests {
         let (worker, threads) = recording(Some(Arc::clone(&gate)));
         let (first, second, third) = (job(&log), job(&log), job(&log));
         let (t1, t2, t3) = (first.ticket, second.ticket, third.ticket);
-        worker.push(first);
+        push(&worker, first);
         // The first may be running (held at the gate) or queued; the second
         // is queued behind it either way.
-        worker.push(second);
-        worker.push(cancel(t2));
-        worker.push(third);
+        push(&worker, second);
+        push(&worker, cancel(t2));
+        push(&worker, third);
         open(&gate);
         assert!(wait_for(|| answers(&log).len() == 2));
         assert!(worker.stop(Duration::from_secs(1)));
@@ -450,8 +523,8 @@ mod tests {
         boom.reply = Some(Box::new(Record(boom.ticket, Arc::clone(&log))));
         let (tb, after) = (boom.ticket, job(&log));
         let ta = after.ticket;
-        worker.push(boom);
-        worker.push(after);
+        push(&worker, boom);
+        push(&worker, after);
         assert!(wait_for(|| answers(&log).len() == 2));
         assert_eq!(answers(&log), [(tb, Err(HostError::Lost)), (ta, Ok(()))]);
         assert!(worker.stop(Duration::from_secs(1)));
@@ -464,13 +537,13 @@ mod tests {
         let log = Log::default();
         let (worker, _threads) = recording(None);
         // The thread is made, and parks, before the scope opens.
-        worker.push(job(&log));
+        push(&worker, job(&log));
         assert!(wait_for(|| answers(&log).len() == 1));
         let held = job(&log);
         let ticket = held.ticket;
         {
             let _scope = wake_defer::scope();
-            worker.push(held);
+            push(&worker, held);
             thread::sleep(Duration::from_millis(30));
             assert_eq!(answers(&log).len(), 1, "the unpark is held");
         }
@@ -490,14 +563,14 @@ mod tests {
         let (worker, _threads) = recording_counted(Some(Arc::clone(&gate)), Arc::clone(&started));
         let (running, queued) = (job(&log), job(&log));
         let (tr, tq) = (running.ticket, queued.ticket);
-        worker.push(running);
+        push(&worker, running);
         // The thread popped the first job and is held at the gate.
         assert!(wait_for(|| started.load(Ordering::SeqCst) == 1));
-        worker.push(queued);
+        push(&worker, queued);
         assert!(!worker.stop(Duration::from_millis(20)), "still blocked");
         let late = job(&log);
         let tl = late.ticket;
-        worker.push(late);
+        push(&worker, late);
         open(&gate);
         assert!(wait_for(|| answers(&log).len() == 3));
         let mut got = answers(&log);
@@ -519,12 +592,12 @@ mod tests {
     fn begin_stop_lets_an_idle_worker_end_before_the_wait() {
         let log = Log::default();
         let (worker, _threads) = recording(None);
-        worker.push(job(&log));
+        push(&worker, job(&log));
         assert!(wait_for(|| answers(&log).len() == 1));
         worker.begin_stop();
         let late = job(&log);
         let tl = late.ticket;
-        worker.push(late);
+        push(&worker, late);
         assert_eq!(answers(&log)[1], (tl, Err(HostError::Closed)));
         thread::sleep(Duration::from_millis(200));
         assert!(worker.stop(Duration::ZERO), "ended during the first step");
@@ -545,9 +618,110 @@ mod tests {
             job.answer(Ok(HostReply::Done));
         }));
         let log = Log::default();
-        worker.push(job(&log));
+        push(&worker, job(&log));
         assert_eq!(classes.recv_timeout(Duration::from_secs(2)), Ok(true));
         assert!(worker.stop(Duration::from_secs(1)));
+    }
+
+    /// A push from a frame-path thread (a window's UI thread) that finds
+    /// no thread makes none: it owes the main executor a signal, once per
+    /// clean queue, and the pass's `make_owed_thread` makes the thread,
+    /// which serves every job queued meanwhile, in order.
+    #[test]
+    fn a_frame_path_push_leaves_the_thread_to_the_main_pass() {
+        let log = Log::default();
+        let (worker, threads) = recording(None);
+        let (first, second) = (job(&log), job(&log));
+        let tickets = [first.ticket, second.ticket];
+        {
+            let _frame = FramePath::Ui.enter();
+            assert!(worker.push(first), "owes the main executor");
+            assert!(!worker.push(second), "the queue was not clean");
+        }
+        assert!(!worker.has_thread(), "no thread made inside the frame");
+        worker.make_owed_thread();
+        assert!(worker.has_thread());
+        assert!(wait_for(|| answers(&log).len() == 2));
+        assert_eq!(
+            answers(&log),
+            tickets.map(|ticket| (ticket, Ok(()))),
+            "in order"
+        );
+        assert_eq!(threads.lock().unwrap().len(), 2);
+        // Once made, a frame-path push only wakes it.
+        {
+            let _frame = FramePath::Ui.enter();
+            assert!(!worker.push(job(&log)));
+        }
+        assert!(wait_for(|| answers(&log).len() == 3));
+        assert!(worker.stop(Duration::from_secs(1)));
+    }
+
+    /// The main pass makes no thread when no job waits.
+    #[test]
+    fn the_main_pass_makes_no_thread_for_nothing() {
+        let (worker, _threads) = recording(None);
+        worker.make_owed_thread();
+        assert!(!worker.has_thread());
+        assert!(worker.stop(Duration::ZERO), "nothing to wait for");
+        assert!(!worker.has_thread(), "and no thread made by the stop");
+        let log = Log::default();
+        let late = job(&log);
+        let ticket = late.ticket;
+        assert!(!worker.push(late));
+        assert_eq!(answers(&log), [(ticket, Err(HostError::Closed))]);
+        assert!(!worker.has_thread(), "a push after the stop makes none");
+    }
+
+    /// The exit's drain: the stop seals the queue (a push answers
+    /// `Closed`), and the thread serves what was queued, then ends, within
+    /// the bound.
+    #[test]
+    fn the_drain_serves_what_is_queued_then_stops() {
+        let log = Log::default();
+        let gate = gate();
+        let started = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (worker, threads) = recording_counted(Some(Arc::clone(&gate)), Arc::clone(&started));
+        let (running, a, b) = (job(&log), job(&log), job(&log));
+        let tickets = [running.ticket, a.ticket, b.ticket];
+        push(&worker, running);
+        assert!(wait_for(|| started.load(Ordering::SeqCst) == 1));
+        push(&worker, a);
+        push(&worker, b);
+        let opener = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                open(&gate);
+            })
+        };
+        assert!(worker.stop(Duration::from_secs(2)), "drained in time");
+        opener.join().unwrap();
+        assert_eq!(answers(&log), tickets.map(|ticket| (ticket, Ok(()))));
+        assert_eq!(threads.lock().unwrap().len(), 3, "all three ran");
+        let late = job(&log);
+        let tl = late.ticket;
+        push(&worker, late);
+        assert_eq!(answers(&log)[3], (tl, Err(HostError::Closed)));
+    }
+
+    /// A stop whose jobs a frame-path push left with no thread (the main
+    /// pass never came: the run was ending) makes the thread and serves
+    /// them.
+    #[test]
+    fn a_stop_makes_the_thread_a_frame_push_left_owed() {
+        let log = Log::default();
+        let (worker, threads) = recording(None);
+        let queued = job(&log);
+        let ticket = queued.ticket;
+        {
+            let _frame = FramePath::Ui.enter();
+            assert!(worker.push(queued));
+        }
+        assert!(!worker.has_thread());
+        assert!(worker.stop(Duration::from_secs(2)));
+        assert_eq!(answers(&log), [(ticket, Ok(()))]);
+        assert_eq!(threads.lock().unwrap().len(), 1);
     }
 
     /// A sink nobody wants any more: its requester has gone.
@@ -574,9 +748,9 @@ mod tests {
         let mut gone = HostJob::new(OpenUrl::web("https://b.example").into(), None);
         gone.reply = Some(Box::new(Gone(gone.ticket, Arc::clone(&log))));
         let expected = vec![before.ticket, after.ticket];
-        worker.push(before);
-        worker.push(gone);
-        worker.push(after);
+        push(&worker, before);
+        push(&worker, gone);
+        push(&worker, after);
         assert!(wait_for(|| answers(&log).len() == 2));
         assert!(worker.stop(Duration::from_secs(1)));
         let tickets: Vec<Ticket> = answers(&log).iter().map(|(ticket, _)| *ticket).collect();
