@@ -366,10 +366,11 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> Box<str> {
 /// ride every scan for nothing. No shape asks for monospace any more:
 /// upstream cosmic-text's Basic shaping fell back to it, and KUI's copy
 /// walks the run's own fallback list instead (F-713, in
-/// `vendor/cosmic-text/KUI-PATCH.md`). Its family stays kept: cosmic-text
-/// names "Noto Sans Mono", which a Mac does not ship. Removing a face keeps
-/// every other face's id. Off macOS, with no fallback list, nothing is
-/// dropped.
+/// `vendor/cosmic-text/KUI-PATCH.md`). Its family stays kept, which costs
+/// nothing: the generic names "Noto Sans Mono", which a Mac does not ship,
+/// or with a default family set, that family, kept anyway; and a style that
+/// names the monospace generic would need it. Removing a face keeps every
+/// other face's id. Off macOS, with no fallback list, nothing is dropped.
 fn curate(db: &mut fontdb::Database, app_families: &[String], default_family: Option<&str>) {
     curate_keeping(
         db,

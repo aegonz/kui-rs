@@ -101,7 +101,7 @@ pub(crate) fn bundled_only() -> FontLibrary {
 /// The bundled faces and the system UI face's file (`.SF NS`, first on
 /// cosmic-text's macOS fallback list), no other host font.
 #[cfg(target_os = "macos")]
-fn bundled_and_sf_ns() -> FontLibrary {
+pub(crate) fn bundled_and_sf_ns() -> FontLibrary {
     let sf_ns = std::fs::read("/System/Library/Fonts/SFNS.ttf").expect("the system UI face");
     bundled()
         .font_data(TUFFY)
