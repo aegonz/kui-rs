@@ -12,8 +12,10 @@
 //! raw buffers it records: each pass's, each run of commands outside a
 //! pass, each deferred query resolve. Not noted: a pass's "Pre Pass"
 //! transitions buffer, whose work (discard fix-ups, query resets,
-//! indirect-draw validation; transitions are no-ops on Metal) its pass
-//! waits for through Metal's hazard tracking, and which, when empty, Metal
+//! indirect-draw validation, and in wgpu 31 Metal's indirect-command-buffer
+//! generation for indirect multi-draws, which KUI does not use: re-check
+//! this before it does; transitions are no-ops on Metal) its pass waits
+//! for through Metal's hazard tracking, and which, when empty, Metal
 //! stamps when it retires it, up to about 300 µs after the frame's last
 //! pass (measured). A submit takes the notes of each of its command buffers
 //! before the transit buffer joins, after which the encoder notes nothing

@@ -27,6 +27,11 @@
 //!   [`RasterSource`] its caller builds over the fonts.
 //! - **Allocations** are split by [`regions`]: the renderer's own per steady
 //!   frame are zero; wgpu's are counted apart.
+//! - **Pipelines** are all made at device setup ([`DeviceShared::new`]),
+//!   never during a frame: wgpu-hal 31 compiles every Metal render pipeline
+//!   twice (a plain one and one that can run from an indirect command
+//!   buffer), so a pipeline made on demand would cost the frame that made it
+//!   two compiles. A new kind or effect adds its pipelines there.
 //! - **`unsafe`** is denied crate-wide; only the mapped-upload module
 //!   allows it, each block with its safety argument.
 //!
