@@ -14,7 +14,10 @@
   <img alt="Status: pre-1.0, v2 rewrite in progress" src="https://img.shields.io/badge/status-pre--1.0-ff551a?style=flat-square">
 </p>
 
-<!-- HERO -->
+<p align="center">
+  <img src="docs/assets/showcase.gif" width="800" alt="KUI's theme showcase: the accent cross-fades from persimmon through glacier, plum and cyan, then the whole window fades to the light Ceramic Field scheme and back to Dark Titanium">
+</p>
+<p align="center"><sub>The theme showcase (<code>theme_switch --showcase</code>): palette and scheme cross-fades. Recorded at 30 fps; the window itself ran at the display's 120 Hz.</sub></p>
 
 KUI draws native desktop apps on the GPU with [wgpu](https://wgpu.rs) on Metal.
 You describe the screen in plain Rust: state cells, a view builder, widgets.
@@ -184,6 +187,29 @@ The first release build takes a few minutes, because the release profile uses
 fat LTO. `motion_gallery` prints a live readout of the display's refresh
 period, late frames and allocations every second.
 
+## See it move
+
+Both galleries ship in `kui-proofs`. The GIFs are screen recordings at 25 to
+30 fps; the windows themselves ran at the display's 120 Hz.
+
+<p align="center">
+  <img src="docs/assets/motion-curves.gif" width="680" alt="The motion gallery: six dots run along different curves and are sent back mid-flight, three springs reverse without a jump, and a dot follows the pointer along a strip">
+</p>
+
+**Curves, springs and pointer follow** (`motion_gallery`). Play sends six dots
+along different curves, and pressing it again mid-flight sends each one back
+from where it is. The springs turn around without a jump and keep their
+speed. The follow strip retargets a spring on every pointer move.
+
+<p align="center">
+  <img src="docs/assets/motion-effects.gif" width="900" alt="The full motion gallery window: keys fire burst and ring effects, a key eases on hover, and a palette key cross-fades the window to blue and back">
+</p>
+
+**Cue effects, hover eases and a palette fade.** Each key can carry its own
+effect, such as a burst or a ring. Hover and press ease in and out, and a
+palette key cross-fades the whole window. Once everything settles, the window
+draws nothing until the next input.
+
 ## What's in the box
 
 - **State and views.** Typed state cells, an inbox for work from other
@@ -195,10 +221,11 @@ period, late frames and allocations every second.
 - **Text.** Shaping and line layout through a patched
   [cosmic-text](https://github.com/pop-os/cosmic-text), a shape cache, a
   glyph atlas, IME composition and bidirectional text.
-- **Themes.** A look is a *scheme* × *palette* × *feel*, and each look ships
-  as its own crate. `kui-theme-rubber` is Dark Titanium chrome with a
-  Persimmon accent and a soft-rubber feel. `kui-theme-trough` is a light,
-  machined look.
+- **Themes.** A look is a *scheme* × *palette* × *feel*, and looks ship as
+  their own crates. `kui-theme-rubber` brings the Soft Rubber feel, the Dark
+  Titanium scheme and the Persimmon accent. `kui-theme-trough` brings the CNC
+  Trough feel, the light Ceramic Field and Machined Dark schemes, and five
+  accent palettes. The parts mix freely across crates.
 - **Motion.** Springs and timelines driven by the display clock. They stop
   when they settle, so an app with nothing moving draws nothing.
 - **Dashboards.** `kui-dashboard` is a snap grid of tiles that change tier
@@ -211,6 +238,17 @@ period, late frames and allocations every second.
 - **Native shell.** The menu bar, the clipboard, time zones (via Jiff), and
   `cargo kui-bundle`, which packages a program as a signed `.app` for
   development.
+
+<table>
+  <tr>
+    <td><img src="docs/assets/showcase-dark.png" width="420" alt="The showcase in the Dark Titanium scheme with the Soft Rubber feel"></td>
+    <td><img src="docs/assets/showcase-light.png" width="420" alt="The same window in the light Ceramic Field scheme, still with the Soft Rubber feel"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Dark Titanium scheme, Soft Rubber feel (<code>kui-theme-rubber</code>)</sub></td>
+    <td align="center"><sub>Ceramic Field scheme (<code>kui-theme-trough</code>) under the same feel</sub></td>
+  </tr>
+</table>
 
 ## Architecture
 
