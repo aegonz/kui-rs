@@ -932,7 +932,7 @@ kui_core::state! {
         latest_state: Latest<KeymapState>,
         shared_state: Shared<KeymapState>,
         shared_label: Shared<ModText<32>>,
-        latest_qty: Latest<u32>,
+        latest_count: Latest<u32>,
     }
 }
 
@@ -948,7 +948,7 @@ impl Component for MirrorScreen {
     fn view(&self, ui: &mut Ui<'_>) {
         let latest_rows = [KeymapRow::of(
             "Q",
-            MirrorModel::latest_qty(self.st),
+            MirrorModel::latest_count(self.st),
             MirrorModel::latest_state(self.st),
         )];
         let shared_rows_live = [KeymapRow::of(
@@ -1009,7 +1009,7 @@ fn sealed_latest_and_shared_sources_work_and_state_word_round_trips() {
         latest_state: ls,
         shared_state: ss,
         shared_label: sl,
-        latest_qty: lq,
+        latest_count: lq,
     });
 
     let static_rows: ByPtr<Arc<[KeymapRow]>> = ByPtr::new(Arc::from(vec![
@@ -1041,10 +1041,10 @@ fn sealed_latest_and_shared_sources_work_and_state_word_round_trips() {
 
     // Latest<u32> label update -> 0 Build/Measure/Place, 1 Paint, glyphs change.
     assert!(lq_tx.store(25));
-    let (visits_latest_qty, _) = step_frame(&mut phases, &mut delta, false);
-    assert_eq!(lanes(visits_latest_qty), [0, 0, 0, 1]);
-    let snap_latest_qty = snapshot_scene(&phases);
-    assert_ne!(snap_latest_qty.glyphs, snap_latest_state.glyphs);
+    let (visits_latest_count, _) = step_frame(&mut phases, &mut delta, false);
+    assert_eq!(lanes(visits_latest_count), [0, 0, 0, 1]);
+    let snap_latest_count = snapshot_scene(&phases);
+    assert_ne!(snap_latest_count.glyphs, snap_latest_state.glyphs);
 
     // Latest<Modifiers> Shift press -> repaints ONLY the 1 shift-sensitive row AND changes glyphs!
     assert!(lm_tx.store(Modifiers::SHIFT));
@@ -1052,7 +1052,7 @@ fn sealed_latest_and_shared_sources_work_and_state_word_round_trips() {
     assert_eq!(lanes(visits_latest_mods), [0, 0, 0, 1]);
     let snap_latest_mods = snapshot_scene(&phases);
     assert_ne!(
-        snap_latest_mods.glyphs, snap_latest_qty.glyphs,
+        snap_latest_mods.glyphs, snap_latest_count.glyphs,
         "Latest<Modifiers> Shift must actually switch painted glyphs"
     );
 
