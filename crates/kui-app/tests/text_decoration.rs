@@ -588,7 +588,7 @@ fn every_gated_decorated_row_draws_the_native_strokes() {
                     }
                     DecorationKind::Strikethrough => {
                         // Unbroken: every column of its middle row inked,
-                        // over the glyphs too.
+                        // across the glyphs too.
                         let inked: Vec<i64> = (pen - 4..end)
                             .filter(|&x| decorated.cov(x, row) > 0.5 * peak)
                             .collect();
@@ -897,7 +897,7 @@ fn stacked_layers(
 /// limit; there is none.
 ///
 /// Labels both underlined and struck hold too, and labels struck and
-/// underlined in turn (a ledger's settled rows beside its links), in one
+/// underlined in turn (done items beside links), in one
 /// node or one a node, and so do underlined figures drawn from their
 /// numeric table (their underline pushed after them chained at a line
 /// height of 1.0, 20 layers at 10 and 200 at 100, where they hold at 2).
