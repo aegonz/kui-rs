@@ -24,7 +24,7 @@ use crate::{
 };
 
 const TUFFY_FAMILY: &str = "Tuffy";
-const PLEX_FAMILY: &str = "IBM Plex Sans";
+pub(crate) const PLEX_FAMILY: &str = "IBM Plex Sans";
 
 /// The library's faces whose family names include `family`.
 fn faces_of(library: &FontLibrary, family: &str) -> Vec<fontdb::ID> {
@@ -37,7 +37,7 @@ fn faces_of(library: &FontLibrary, family: &str) -> Vec<fontdb::ID> {
 }
 
 /// `family`'s one face in `style`, upright or italic.
-fn face(library: &FontLibrary, family: &str, style: fontdb::Style) -> fontdb::ID {
+pub(crate) fn face(library: &FontLibrary, family: &str, style: fontdb::Style) -> fontdb::ID {
     let faces: Vec<_> = faces_of(library, family)
         .into_iter()
         .filter(|id| library.db.face(*id).is_some_and(|face| face.style == style))
@@ -47,7 +47,7 @@ fn face(library: &FontLibrary, family: &str, style: fontdb::Style) -> fontdb::ID
 }
 
 /// Each glyph of `text` in `style`: the face it draws in and its key.
-fn drawn(
+pub(crate) fn drawn(
     library: &FontLibrary,
     engine: &mut TextEngine,
     text: &str,
@@ -89,7 +89,7 @@ fn assert_draws_in(
 }
 
 /// The bundled faces alone: no host font, no fallback family.
-fn bundled_only() -> FontLibrary {
+pub(crate) fn bundled_only() -> FontLibrary {
     bundled()
         .font_data(TUFFY)
         .font_data(PLEX)
@@ -115,7 +115,7 @@ fn bundled_and_sf_ns() -> FontLibrary {
 /// The bundled faces over the curated host fonts (the default
 /// [`crate::SystemFonts::Curated`]): what an app that bundles them gets.
 #[cfg(target_os = "macos")]
-fn curated() -> &'static FontLibrary {
+pub(crate) fn curated() -> &'static FontLibrary {
     static LIBRARY: std::sync::OnceLock<FontLibrary> = std::sync::OnceLock::new();
     LIBRARY.get_or_init(|| {
         FontLibrary::builder()
@@ -128,7 +128,7 @@ fn curated() -> &'static FontLibrary {
 
 /// The system UI face, upright: one variable face of the family `.SF NS`.
 #[cfg(target_os = "macos")]
-fn sf_ns(library: &FontLibrary) -> fontdb::ID {
+pub(crate) fn sf_ns(library: &FontLibrary) -> fontdb::ID {
     face(library, ".SF NS", fontdb::Style::Normal)
 }
 

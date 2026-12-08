@@ -361,12 +361,13 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> Box<str> {
 
 /// Drop every host face whose families are not kept: the fallback list,
 /// the symbol families, the app's families, the default family, and the
-/// families the
-/// sans-serif and monospace generics name. Those two are the only generics
-/// a shape asks for: KUI's styles name a family or sans-serif, and
-/// cosmic-text's basic-shaping fallback asks for sans-serif or monospace
-/// (`cosmic-text-0.19.0/src/shape.rs`); a serif, cursive or fantasy
-/// family's faces would ride every scan for nothing. Removing a face keeps
+/// families the sans-serif and monospace generics name. KUI's styles name
+/// a family or sans-serif; a serif, cursive or fantasy family's faces would
+/// ride every scan for nothing. No shape asks for monospace any more:
+/// upstream cosmic-text's Basic shaping fell back to it, and KUI's copy
+/// walks the run's own fallback list instead (F-713, in
+/// `vendor/cosmic-text/KUI-PATCH.md`). Its family stays kept: cosmic-text
+/// names "Noto Sans Mono", which a Mac does not ship. Removing a face keeps
 /// every other face's id. Off macOS, with no fallback list, nothing is
 /// dropped.
 fn curate(db: &mut fontdb::Database, app_families: &[String], default_family: Option<&str>) {

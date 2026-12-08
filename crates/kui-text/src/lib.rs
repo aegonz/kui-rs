@@ -21,6 +21,8 @@
 //! holds this crate's direct dependencies to a reviewed list: a new one is
 //! added there too.
 
+#[cfg(test)]
+mod basic_fallback;
 mod buffer_cache;
 mod builder;
 #[cfg(test)]
