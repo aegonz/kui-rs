@@ -115,6 +115,51 @@ fn a_static_face_keys_each_glyph_once_whatever_weight_is_asked() {
     }
 }
 
+/// A colour face draws its own weight too: `👍` in a regular and a bold
+/// Plex label falls back to Apple Color Emoji, a static bitmap face, with
+/// one key, which rasters the pixels its key at either asked weight
+/// rasters to.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_static_colour_fallback_face_keys_each_glyph_once() {
+    let library = FontLibrary::builder()
+        .font_data(TUFFY)
+        .font_data(PLEX)
+        .font_data(PLEX_ITALIC)
+        .build();
+    let mut engine = TextEngine::new(&library);
+    let plex = TextStyle::default().font_family(PLEX_FAMILY);
+    let regular = located(&mut engine, "\u{1F44D}", &plex);
+    assert_eq!(located(&mut engine, "\u{1F44D}", &plex.bold()), regular);
+    let [(key, _)] = regular[..] else {
+        panic!("one glyph: {regular:?}")
+    };
+    let (table, _) = library.face_table();
+    let face = (table.id_of(key.face_index()))
+        .and_then(|id| library.db.face(id))
+        .expect("a library face");
+    assert!(
+        face.families
+            .iter()
+            .any(|(name, _)| name == "Apple Color Emoji"),
+        "{:?}",
+        face.families
+    );
+    assert_eq!(key.weight(), face.weight.0);
+    let mut faces = library.raster_faces();
+    let mut rasterizer = GlyphRasterizer::new();
+    let drawn = raster(&mut faces, &mut rasterizer, key);
+    assert!(drawn.0 && !drawn.3.is_empty(), "a colour image");
+    for weight in [400, 700] {
+        let asked = at_weight(&library, key, weight);
+        assert_eq!(
+            raster(&mut faces, &mut rasterizer, asked),
+            drawn,
+            "{weight}"
+        );
+    }
+}
+
 /// The system UI face, `.SF NS`, has a `wght` axis: each asked weight keys
 /// its own instance, as before.
 #[cfg(target_os = "macos")]

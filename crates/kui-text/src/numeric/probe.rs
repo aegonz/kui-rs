@@ -96,7 +96,8 @@ fn asked_weight(style: &TextStyle) -> fontdb::Weight {
 
 /// Whether `glyph`, at position `position` of a shape asking for `asked`,
 /// is `key`'s face's glyph with exactly the fields of `single`, and the
-/// face's line metrics.
+/// face's line metrics. cosmic-text gives every glyph the asked weight, so
+/// the weight test is a guard: it holds unless that changes.
 fn same_glyph(
     glyph: &ShapeGlyph,
     position: usize,

@@ -346,7 +346,10 @@ pub(crate) fn prove_with(
         flags: CacheKeyFlags::empty(),
     };
     let started = Instant::now();
-    let font = fonts.get_font(face.id, face.weight);
+    // At the asked weight, as the probe's shapes open it: a static face's
+    // key carries its own weight (F-712), and opening the face at that
+    // weight too would build its font twice.
+    let font = fonts.get_font(face.id, fontdb::Weight(spec.weight.to_numeric()));
     let index = fonts.db().face(face.id).map(|info| info.index);
     let (Some(font), Some(index)) = (font, index) else {
         return NumericFace::rejecting(
