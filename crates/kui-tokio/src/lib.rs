@@ -50,8 +50,8 @@ pub mod outbox;
 #[doc(hidden)]
 pub mod readings;
 
-pub use call::{Call, Refused, Reply, Serve, Server, call};
-pub use kui_core::remote::{Failure, Remote, ReqId};
+pub use call::{Call, Refused, Serve, Server, call};
+pub use kui_core::remote::{Failure, Remote, Reply, ReqId};
 pub use latest_table::{LatestTable, LatestTableTx, OutOfRange};
 pub use scope::{Cancel, Cancelled, Scope};
 pub use send::{Ready, Sender};
