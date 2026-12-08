@@ -881,9 +881,22 @@ impl TicketRig {
         entry: bool,
         width: Option<f32>,
     ) -> Self {
+        Self::at_scale(initial, steps, clamp, stepper, entry, width, 2.0)
+    }
+
+    /// [`Self::new`] on a viewport of device scale `scale`.
+    fn at_scale(
+        initial: Fixed,
+        steps: Option<Steps>,
+        clamp: Option<(Fixed, Fixed)>,
+        stepper: bool,
+        entry: bool,
+        width: Option<f32>,
+        scale: f32,
+    ) -> Self {
         let (cfg, numeric, _) = config();
         let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
-        unrooted.set_viewport(360, 200, 2.0);
+        unrooted.set_viewport(360, 200, scale);
         let (st, log, themes) = {
             let mut lease = unrooted.lease();
             let themes = TEST_THEME.install(&mut lease);
@@ -1867,6 +1880,66 @@ fn numfield_clean_app_write_keeps_select_all() {
     assert_eq!(rig.selection(), NumSelection::caret(3));
 }
 
+/// An app write of the value a focused, clean field already shows changes
+/// nothing: a partial selection and a caret the user placed mid-text both
+/// survive it, the next digit lands at the caret, and the write marks no
+/// Paint. A feed that re-sets the same price every tick must not move the
+/// caret under the user.
+#[test]
+fn numfield_unchanged_app_write_keeps_the_caret_and_selection() {
+    fn app_write(rig: &mut TicketRig, value: Fixed) -> Visits {
+        rig.phases.lease().update(rig.st, |s, marks| {
+            s.limit.set(marks, value);
+        });
+        step_frame(&mut rig.phases, &mut rig.delta, false)
+    }
+
+    let mut rig = TicketRig::new(fx(1200, 2), None, None, false, false, Some(180.0));
+    let mut t = Instant::now();
+    rig.phases.lease().focus(Some(rig.field));
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+
+    // Positive control: a write of a new value repaints the field.
+    let visits = app_write(&mut rig, fx(1250, 2));
+    assert_eq!(visits.lane(PAINT), 1, "a changed app write marks Paint");
+    assert_eq!(rig.text(), "12.50");
+
+    // Shift+Left twice selects "50"; the same value written again keeps it.
+    let shift_left = key_named(NamedKey::ArrowLeft, Modifiers::SHIFT, false);
+    keys(&mut rig, &mut t, &[shift_left, shift_left]);
+    let partial = NumSelection { anchor: 5, head: 3 };
+    assert_eq!(rig.selection(), partial);
+    let visits = app_write(&mut rig, fx(1250, 2));
+    assert_eq!(
+        visits.lane(PAINT),
+        0,
+        "an unchanged app write marks no Paint"
+    );
+    assert_eq!(rig.selection(), partial, "the partial selection survives");
+
+    // A caret between "12" and ".50" stays there through the same write.
+    let inputs = [
+        key_named(NamedKey::Home, Modifiers::NONE, false),
+        key_named(NamedKey::ArrowRight, Modifiers::NONE, false),
+        key_named(NamedKey::ArrowRight, Modifiers::NONE, false),
+    ];
+    keys(&mut rig, &mut t, &inputs);
+    assert_eq!(rig.selection(), NumSelection::caret(2));
+    let visits = app_write(&mut rig, fx(1250, 2));
+    assert_eq!(
+        visits.lane(PAINT),
+        0,
+        "an unchanged app write marks no Paint"
+    );
+    assert_eq!(rig.selection(), NumSelection::caret(2), "the caret stays");
+    assert!(!rig.dirty());
+
+    // The next digit lands at the caret, not at the end.
+    let seven = key_char(&mut rig.pending, "7");
+    keys(&mut rig, &mut t, &[seven]);
+    assert_eq!(rig.text(), "127.50", "the digit lands at the caret");
+}
+
 /// A right click focuses an entry field (select-all); the left click after
 /// it is a new press and places a caret. Only the primary press that gave
 /// the focus keeps the select-all.
@@ -2204,6 +2277,46 @@ fn numfield_stepper_click_400ms_hold_repeat_and_narrow_hide() {
         &[key_named(NamedKey::ArrowUp, Modifiers::NONE, false)],
     );
     assert_eq!(narrow.val(), fx(300, 2));
+}
+
+/// A stepper field at its natural width (no `.width`) shows its keys: a
+/// 1-to-3-digit clamp range measures narrower than the text room the keys
+/// need, so Measure keeps that room, and a click on `+` steps the value and
+/// commits once, at device scale 1 and 2.
+#[test]
+fn numfield_stepper_at_its_natural_width_shows_and_hits_its_keys() {
+    for scale in [1.0, 2.0] {
+        for max in [99, 999] {
+            let mut rig = TicketRig::at_scale(
+                fx(5, 0),
+                None,
+                Some((fx(1, 0), fx(max, 0))),
+                true,
+                false,
+                None,
+                scale,
+            );
+            let b = bounds_of(&rig.phases, rig.field);
+            let width = b[2] - b[0];
+            assert!(
+                width < 120.0,
+                "scale {scale}, clamp(1, {max}): the field keeps its natural width, {width} pt"
+            );
+            let plus_pt = Point::new(b[2] - 14.0, 0.5 * (b[1] + b[3]));
+            let mut t = Instant::now();
+            click(&mut rig, &mut t, plus_pt, Modifiers::NONE);
+            assert_eq!(
+                rig.val(),
+                fx(6, 0),
+                "scale {scale}, clamp(1, {max}): `+` steps 5 to 6"
+            );
+            assert_eq!(
+                rig.committed(),
+                vec![fx(6, 0)],
+                "scale {scale}, clamp(1, {max}): one commit"
+            );
+        }
+    }
 }
 
 #[test]
