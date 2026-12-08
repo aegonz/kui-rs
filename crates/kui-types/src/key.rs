@@ -242,6 +242,37 @@ impl KeyCode {
     /// Function key F24 (`0x73`).
     pub const F24: Self = Self(0x73);
 
+    /// Volume mute (`0x7F`).
+    pub const AUDIO_VOLUME_MUTE: Self = Self(0x7F);
+    /// Volume up (`0x80`).
+    pub const AUDIO_VOLUME_UP: Self = Self(0x80);
+    /// Volume down (`0x81`).
+    pub const AUDIO_VOLUME_DOWN: Self = Self(0x81);
+    /// Keypad comma (`0x85`), as on Brazilian and Japanese keypads.
+    pub const NUMPAD_COMMA: Self = Self(0x85);
+    /// International 1, the JIS Ro key (`0x87`).
+    pub const INTL_RO: Self = Self(0x87);
+    /// International 2, the JIS Kana mode key (`0x88`).
+    pub const KANA_MODE: Self = Self(0x88);
+    /// International 3, the JIS Yen key (`0x89`).
+    pub const INTL_YEN: Self = Self(0x89);
+    /// International 4, the JIS Convert key (`0x8A`).
+    pub const CONVERT: Self = Self(0x8A);
+    /// International 5, the JIS Non-convert key (`0x8B`).
+    pub const NON_CONVERT: Self = Self(0x8B);
+    /// Language 1 (`0x90`): Kana on a Mac JIS keyboard, Han/Yeong on a
+    /// Korean one.
+    pub const LANG1: Self = Self(0x90);
+    /// Language 2 (`0x91`): Eisu on a Mac JIS keyboard, Hanja on a Korean
+    /// one.
+    pub const LANG2: Self = Self(0x91);
+    /// Language 3, Katakana (`0x92`).
+    pub const LANG3: Self = Self(0x92);
+    /// Language 4, Hiragana (`0x93`).
+    pub const LANG4: Self = Self(0x93);
+    /// Language 5, Zenkaku/Hankaku (`0x94`).
+    pub const LANG5: Self = Self(0x94);
+
     /// Left Control (`0xE0`).
     pub const CONTROL_LEFT: Self = Self(0xE0);
     /// Left Shift (`0xE1`).
@@ -448,6 +479,13 @@ mod tests {
         assert_eq!(KeyCode::NUMPAD_0.0, 0x62);
         assert_eq!(KeyCode::F13.0, 0x68);
         assert_eq!(KeyCode::F24.0, 0x73);
+        assert_eq!(KeyCode::AUDIO_VOLUME_MUTE.0, 0x7F);
+        assert_eq!(KeyCode::NUMPAD_COMMA.0, 0x85);
+        assert_eq!(KeyCode::INTL_RO.0, 0x87);
+        assert_eq!(KeyCode::INTL_YEN.0, 0x89);
+        assert_eq!(KeyCode::NON_CONVERT.0, 0x8B);
+        assert_eq!(KeyCode::LANG1.0, 0x90);
+        assert_eq!(KeyCode::LANG5.0, 0x94);
         assert!(KeyCode::SHIFT_LEFT.is_modifier());
         assert!(KeyCode::SUPER_RIGHT.is_modifier());
         assert!(!KeyCode::KEY_A.is_modifier());

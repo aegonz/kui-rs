@@ -401,6 +401,12 @@ fn physical_key_maps_to_and_from_hid_key_code() {
         (PhysicalKeyCode::SuperRight, KeyCode::SUPER_RIGHT),
         (PhysicalKeyCode::Backquote, KeyCode::BACKQUOTE),
         (PhysicalKeyCode::IntlBackslash, KeyCode::INTL_BACKSLASH),
+        (PhysicalKeyCode::IntlYen, KeyCode::INTL_YEN),
+        (PhysicalKeyCode::IntlRo, KeyCode::INTL_RO),
+        (PhysicalKeyCode::Lang1, KeyCode::LANG1),
+        (PhysicalKeyCode::Lang2, KeyCode::LANG2),
+        (PhysicalKeyCode::NumpadComma, KeyCode::NUMPAD_COMMA),
+        (PhysicalKeyCode::AudioVolumeUp, KeyCode::AUDIO_VOLUME_UP),
     ];
     for (winit_code, hid) in pairs {
         assert_eq!(PhysicalKey::Code(winit_code).key_code(), Some(hid));
@@ -414,6 +420,33 @@ fn physical_key_maps_to_and_from_hid_key_code() {
         PhysicalKey::from_key_code(KeyCode(0)),
         PhysicalKey::Unidentified
     );
+}
+
+/// Every key winit names on macOS (each virtual key code it turns into a
+/// [`PhysicalKeyCode`]) has a HID usage, so its press and release pair by
+/// the physical key whatever Shift does to the character; Fn alone has
+/// none on the keyboard page. The JIS Ro, Eisu and Kana keys winit leaves
+/// unidentified, so they have no code to pair by.
+#[cfg(target_os = "macos")]
+#[test]
+fn every_key_winit_names_on_macos_has_a_hid_usage() {
+    use winit::platform::scancode::PhysicalKeyExtScancode;
+    let mut named = 0;
+    for scancode in 0..=0xFF {
+        let winit::keyboard::PhysicalKey::Code(code) =
+            winit::keyboard::PhysicalKey::from_scancode(scancode)
+        else {
+            continue;
+        };
+        named += 1;
+        let key_code = PhysicalKey::Code(code).key_code();
+        if code == PhysicalKeyCode::Fn {
+            assert_eq!(key_code, None, "Fn is on no keyboard page");
+        } else {
+            assert!(key_code.is_some(), "{code:?} (0x{scancode:02X})");
+        }
+    }
+    assert!(named > 100, "winit names {named} keys");
 }
 
 // Tests for KeyboardEvent struct creation
