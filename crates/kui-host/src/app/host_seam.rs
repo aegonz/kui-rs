@@ -24,7 +24,9 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
+#[cfg(target_os = "macos")]
+use std::rc::Weak;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -34,7 +36,7 @@ use kui_types::host::{
 };
 use parking_lot::Mutex;
 
-use crate::app::host_calls::{HostCallCell, JobRoute};
+use crate::app::host_calls::{HostCallCell, JobRoute, RUNAWAY_HAND_OFF};
 use crate::app::host_worker::HostWorker;
 use crate::app::ime_slot::ImeWake;
 use crate::app::job_queue::JobQueue;
@@ -131,6 +133,11 @@ pub trait MainWindow {
 /// What runs one main job: the system services in an app, a recorder in
 /// tests. On the main thread; it answers the job, or drops it (`Lost`).
 pub type RunMain = Box<dyn Fn(HostJob)>;
+
+/// The most jobs one pass of the process executor pops from one queue
+/// before it lets the run loop turn ([`ProcessExecutor::drain`]): the
+/// runaway hand-off's number.
+pub const PASS_LIMIT: usize = RUNAWAY_HAND_OFF;
 
 /// What runs one worker job: the worker's services in an app, a recorder
 /// in tests. On the worker's thread; it answers the job, or drops it
@@ -309,6 +316,12 @@ impl ProcessExecutor {
     /// the calls the window owes, then the process queue's, in order; again
     /// while a nested callback asked. A queue whose latch is clear costs
     /// one load. Allocates nothing.
+    ///
+    /// A visit pops at most [`PASS_LIMIT`] jobs from one queue. A queue
+    /// left holding jobs keeps its latch set, so no push will signal: the
+    /// pass signals the source once as it ends, and the run loop turns (an
+    /// input event, a frame) before the next pass. A producer as fast as
+    /// its jobs never holds the main thread.
     pub fn drain(&self) {
         #[cfg(test)]
         self.callbacks.set(self.callbacks.get() + 1);
@@ -318,30 +331,43 @@ impl ProcessExecutor {
             self.again.set(true);
             return;
         }
+        let mut left = false;
         loop {
             self.again.set(false);
             let mut at = 0;
             while let Some(window) = self.window_at(at) {
                 at += 1;
                 let cell = window.cell();
-                if !cell.jobs_queued() {
-                    continue;
-                }
-                while let Some(job) = cell.pop_job() {
-                    window.make_calls();
-                    self.run_one(job);
+                if cell.jobs_queued() {
+                    left |= self.visit(|| cell.pop_job(), || window.make_calls());
                 }
             }
             if self.seam.process.is_queued() {
-                while let Some(job) = self.seam.process.pop() {
-                    self.run_one(job);
-                }
+                left |= self.visit(|| self.seam.process.pop(), || {});
             }
             if !self.again.get() {
                 break;
             }
         }
         self.draining.set(false);
+        if left {
+            // The outer pass only: a nested callback never gets here.
+            self.seam.main.wake();
+        }
+    }
+
+    /// Pop and run one queue's jobs, each after `before`, up to
+    /// [`PASS_LIMIT`]. Returns whether the limit stopped it (jobs may be
+    /// left, its latch set).
+    fn visit(&self, mut pop: impl FnMut() -> Option<HostJob>, mut before: impl FnMut()) -> bool {
+        for _ in 0..PASS_LIMIT {
+            let Some(job) = pop() else {
+                return false;
+            };
+            before();
+            self.run_one(job);
+        }
+        true
     }
 
     /// Run one job, timed at debug level. A panic answers `Lost` (the job
@@ -362,6 +388,14 @@ impl ProcessExecutor {
         }
     }
 
+    /// At exit, before the windows close: close the worker's queue and
+    /// ask its thread to end after its current job, waiting for nothing,
+    /// so an idle worker has ended by the time [`Self::stop`] waits. A
+    /// worker job handed off after this answers `Closed`.
+    pub fn begin_stop(&self) {
+        self.seam.worker.begin_stop();
+    }
+
     /// At exit: close every queue, so a request made from now on answers
     /// `Closed` (a [`HostHandle`]'s, a detached UI thread's hand-off) and
     /// none waits for a pass that will not come; answer `Lost` to every
@@ -369,13 +403,30 @@ impl ProcessExecutor {
     /// stop the worker (within `within`, then detached). Returns whether
     /// the worker ended in time.
     pub fn stop(&self, within: Duration) -> bool {
+        self.close_main();
+        self.seam.worker.stop(within)
+    }
+
+    /// Close the process queue and every window's field; what waits
+    /// answers `Lost` here, past every lock and borrow.
+    fn close_main(&self) {
         let mut jobs = Vec::new();
         self.seam.process.close(&mut jobs);
         for window in self.windows.borrow().iter() {
             window.cell().close_jobs(&mut jobs);
         }
         drop(jobs);
-        self.seam.worker.stop(within)
+    }
+}
+
+impl Drop for ProcessExecutor {
+    /// The seam outlives its executor in every [`HostHandle`]: close it
+    /// even when the run ended without [`ProcessExecutor::stop`] (an event
+    /// loop error), so a later request answers `Closed`. The worker is
+    /// asked to end, not waited for. After a stop, this does nothing more.
+    fn drop(&mut self) {
+        self.close_main();
+        self.seam.worker.begin_stop();
     }
 }
 
@@ -1006,6 +1057,7 @@ mod fake {
 #[cfg(test)]
 mod seam_tests {
     use std::cell::{OnceCell, RefCell};
+    use std::rc::Weak;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::task::Wake;
 
@@ -1515,6 +1567,50 @@ mod seam_tests {
         )]);
         assert_eq!(rx.try_recv(), Ok(Err(HostError::Closed)));
         assert!(!second.jobs_queued());
+    }
+
+    /// A pass pops at most `PASS_LIMIT` jobs from one queue, then signals
+    /// itself once and returns, so the run loop turns before the rest run;
+    /// the next pass runs them and owes nothing more.
+    #[test]
+    fn a_pass_yields_after_its_limit_and_comes_back() {
+        let log = Log::default();
+        let (executor, wakes) = executor(&log);
+        let cell = window(&executor, &log);
+        let half = PASS_LIMIT / 2 + 3;
+        for _ in 0..2 {
+            let mut jobs: Vec<HostJob> = (0..half).map(|_| open("https://a.example")).collect();
+            cell.hand_off(&mut jobs);
+        }
+        assert_eq!(wakes.count(), 1, "the field's edge");
+        executor.drain();
+        assert_eq!(log_of(&log).len(), PASS_LIMIT);
+        assert_eq!(wakes.count(), 2, "the pass signalled itself once");
+        assert!(cell.jobs_queued());
+        executor.drain();
+        assert_eq!(log_of(&log).len(), 2 * half);
+        assert_eq!(wakes.count(), 2, "nothing left: no signal");
+        assert!(!cell.jobs_queued());
+    }
+
+    /// An executor dropped without a stop still closes the seam its
+    /// handles hold: a request made after it answers `Closed`.
+    #[test]
+    fn a_dropped_executor_closes_the_seam() {
+        let log = Log::default();
+        let (executor, _) = executor(&log);
+        let handle = executor.handle();
+        let mut queued = handle.request(Activate);
+        drop(executor);
+        assert_eq!(
+            poll(&mut queued, Waker::noop()),
+            Poll::Ready(Err(HostError::Lost))
+        );
+        let mut late = handle.request(OpenUrl::web("https://a.example"));
+        assert_eq!(
+            poll(&mut late, Waker::noop()),
+            Poll::Ready(Err(HostError::Closed))
+        );
     }
 
     /// After the executor stops, every request answers `Closed` at once:

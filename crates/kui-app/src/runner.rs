@@ -1681,6 +1681,11 @@ impl ApplicationHandler<Notice> for App {
         // process after this: end the window first.
         #[cfg(target_os = "macos")]
         let deadline = Instant::now() + UI_THREAD_EXIT_TIMEOUT;
+        // The host worker is asked first, so an idle one ends while the
+        // window closes (a worker job its last hand-off makes answers
+        // `Closed`; it would not run either way).
+        #[cfg(target_os = "macos")]
+        self.host.begin_stop();
         self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
         // Then the host's executors, within what is left of the one bound:
         // every queue closes (what waits answers `Lost`, a later request
