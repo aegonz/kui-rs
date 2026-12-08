@@ -64,8 +64,8 @@ is skipped rather than queued, and the present is placed late in the
 refresh, planned from the times earlier frames reached the glass. Every
 present still waits for vsync.
 
-**What it costs.** The pacer is built on macOS and Metal, with a small patch
-to wgpu, so each new platform needs its own. There is no tearing mode for
+**What it costs.** The pacer is built on macOS and Metal, with a
+[small patch to wgpu](#patched-dependencies-and-upstream-work), so each new platform needs its own. There is no tearing mode for
 people who want one.
 
 ### Work follows what changed
@@ -186,6 +186,11 @@ cargo run --release -p kui-proofs --bin theme_switch -- --showcase   # two looks
 The first release build takes a few minutes, because the release profile uses
 fat LTO. `motion_gallery` prints a live readout of the display's refresh
 period, late frames and allocations every second.
+
+To build your own app on KUI, follow
+[`docs/v2/outside-workspace.md`](docs/v2/outside-workspace.md). Your workspace
+repeats KUI's two `[patch.crates-io]` entries until the
+[patched dependencies](#patched-dependencies-and-upstream-work) ship upstream.
 
 ## See it move
 
@@ -328,6 +333,32 @@ See [architecture.md](architecture.md) for each crate's dependencies.
   will drive and assert on a real app end to end. It is designed but not yet
   public.
 
+## Patched dependencies and upstream work
+
+KUI carries two crates with small patches, under [`vendor/`](vendor). Each is
+the package published on crates.io with KUI's changes on top, wired in
+through `[patch.crates-io]` in the root `Cargo.toml`, so a clone builds with
+no extra steps. Each folder's `KUI-PATCH.md` records the published archive's
+checksum, every change and why, the measurements, the tests that pin it and
+when to remove it. The plain copy and each change are separate commits, so
+`git log -- vendor/wgpu-core` shows the exact diffs.
+
+| Crate | Change | Where it comes from | What it gives KUI |
+|---|---|---|---|
+| `wgpu-core` 30.0.2 | Re-read the fence before an assert in `Device::maintain` | Upstream fix [gfx-rs/wgpu#9958](https://github.com/gfx-rs/wgpu/pull/9958), applied unchanged; released in wgpu 31 | Two threads polling one device no longer panic. |
+| | Hand the submitting thread its frame's Metal command buffers | KUI's own, Metal only | Each frame's real GPU end time, read from Metal without committing an extra buffer. |
+| | Skip the redundant surface transition at present | Upstream pull request [gfx-rs/wgpu#11101](https://github.com/gfx-rs/wgpu/pull/11101), in review, for [#9937](https://github.com/gfx-rs/wgpu/issues/9937) | `present` stops submitting an empty command buffer: 15 allocations become 0, and its time roughly halves in KUI's probe. |
+| `cosmic-text` 0.19.0 | Let the font system's owner size the shape-plan cache, and count plan builds | KUI's own, requested upstream in [pop-os/cosmic-text#556](https://github.com/pop-os/cosmic-text/issues/556) | With the fixed 6 slots, a frame that shapes text in four font faces rebuilt all 8 of its plans every frame, about 51 % more work. KUI keeps 64. |
+
+An app outside this repository must repeat both `[patch.crates-io]` entries:
+[`docs/v2/outside-workspace.md`](docs/v2/outside-workspace.md) shows how, for
+a local path or a git revision. If an entry is missing or stale, the build
+fails at compile time instead of quietly linking an unpatched crate.
+
+Each patch goes away once its fix ships in a release KUI moves to. crates.io
+does not apply `[patch]`, so publishing KUI there also waits on these fixes
+being released upstream.
+
 ## Status and roadmap
 
 KUI is **pre-1.0**. The v2 rewrite of the core is in progress on this branch,
@@ -337,7 +368,9 @@ Silicon** only.
 - **Now:** finishing the v2 core, widget completeness and the reference app.
 - **Planned:** the public testing framework; Linux and Windows hosts (the
   platform code already sits behind the host and frame seam); accessibility
-  with VoiceOver; a 1.0 release on crates.io.
+  with VoiceOver; a 1.0 release on crates.io, once the
+  [patched dependencies](#patched-dependencies-and-upstream-work) are released
+  upstream.
 
 Comments and commit messages cite IDs such as `F-205`, `ADR-048` or `MT-8`.
 They point into the project's private design log and issue tracker. The code
