@@ -77,7 +77,8 @@ impl HostSeam {
 
     /// Any thread: queue `job` for its executor. A main job wakes the
     /// process executor at once on its queue's clean-to-dirty edge; a
-    /// worker job wakes the worker through `wake_defer`.
+    /// worker job wakes the worker through `wake_defer`. A cancel whose
+    /// request has left the queue wakes neither (`JobQueue::push`).
     fn submit(&self, job: HostJob) {
         match job.executor() {
             Executor::Main => {
@@ -287,9 +288,13 @@ impl ProcessExecutor {
 
     /// Stop serving window `id` (at its close, after its UI thread ended):
     /// its job field closes, so a later hand-off's main jobs answer
-    /// `Closed` (a UI thread detached past its bound), and the jobs it
+    /// `Closed` (a UI thread detached past its bound), and the requests it
     /// still holds move to the process queue, whose next pass runs them
     /// (at exit, [`Self::stop`] answers them `Lost` if no pass came first).
+    /// The inert cancels it holds (for work already running, which no B1b
+    /// service can end) drop here, unanswered (they carry no sink): moved,
+    /// they would wait in the process queue for a request that may never
+    /// come.
     pub fn remove(&self, id: WindowId) {
         let removed = {
             let mut windows = self.windows.borrow_mut();
@@ -308,7 +313,9 @@ impl ProcessExecutor {
         window.cell().close_jobs(&mut jobs);
         let mut wake = false;
         for job in jobs {
-            wake |= self.seam.process.push(job);
+            if !job.is_cancel() {
+                wake |= self.seam.process.push(job);
+            }
         }
         if wake {
             self.seam.main.wake();
@@ -371,9 +378,12 @@ impl ProcessExecutor {
     /// The pop, `before` (the window's owed calls) and the job run inside
     /// one `catch_unwind`: a panic in any of them must not unwind into the
     /// run loop, which aborts. A panic after the pop answers the job
-    /// `Lost` (it drops as it unwinds), is logged, and the visit goes on; a
-    /// pop that panicked took no job, so the visit ends there rather than
-    /// spin on it (the queue's next push, or the next pass, comes back).
+    /// `Lost` (it drops as it unwinds), is logged, and the visit goes on.
+    /// A pop that panicked took no job, so the visit ends there rather than
+    /// spin on it; its latch stays set, so the queue waits for the next
+    /// pass another wake brings. (A pop does not panic: its lock ignores
+    /// poison.) The panic's payload drops inside a catch of its own: a
+    /// payload whose drop panics must not unwind either.
     fn visit(&self, mut pop: impl FnMut() -> Option<HostJob>, mut before: impl FnMut()) -> bool {
         for _ in 0..PASS_LIMIT {
             let mut ticket = None;
@@ -389,16 +399,17 @@ impl ProcessExecutor {
             match step {
                 Ok(true) => {}
                 Ok(false) => return false,
-                Err(_) => match ticket {
-                    Some(ticket) => tracing::error!(
-                        ?ticket,
-                        "a main host job, or the calls made before it, panicked; it answered Lost"
-                    ),
-                    None => {
+                Err(payload) => {
+                    drop_payload(payload);
+                    let Some(ticket) = ticket else {
                         tracing::error!("a main host queue's pop panicked; the visit ends");
                         return false;
-                    }
-                },
+                    };
+                    tracing::error!(
+                        ?ticket,
+                        "a main host job, or the calls made before it, panicked; it answered Lost"
+                    );
+                }
             }
         }
         true
@@ -457,6 +468,14 @@ impl Drop for ProcessExecutor {
     fn drop(&mut self) {
         self.close_main();
         self.seam.worker.begin_stop();
+    }
+}
+
+/// Drop a caught panic's payload, catching a panic in its drop (whose own
+/// payload is leaked): nothing unwinds into the run loop.
+fn drop_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(again);
     }
 }
 
@@ -766,7 +785,8 @@ mod fake {
         }
 
         /// The main executor's wakes it received as a window's route: one
-        /// per clean-to-dirty edge of the window's job latch.
+        /// per clean-to-dirty edge of the window's job latch (a cancel whose
+        /// request had left the window owes none).
         pub fn main_wakes(&self) -> u32 {
             self.main_wakes.load(Ordering::Relaxed)
         }
@@ -1396,9 +1416,10 @@ mod seam_tests {
             Some(Box::new(Answer(tx))),
         );
         cell.hand_off(&mut vec![job]);
+        assert!(!executor.seam().worker.has_thread(), "no thread made");
         assert_eq!(
-            rx.recv_timeout(Duration::from_millis(50)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
             "nothing ran it"
         );
         assert_eq!(wakes.count(), 0);
@@ -1930,6 +1951,25 @@ mod seam_tests {
         assert_eq!(wakes.count(), 2, "the window's edge, then the queue's");
         executor.drain();
         assert_eq!(log_of(&log), ["open https://a.example"]);
+    }
+
+    /// A removed window's inert cancels (for work already running) drop
+    /// at the remove: none waits in the process queue for a request that
+    /// may never come.
+    #[test]
+    fn a_removed_windows_inert_cancels_drop_there() {
+        let log = Log::default();
+        let (executor, wakes) = executor(&log);
+        let cell = window(&executor, &log);
+        let a = open("https://a.example");
+        let cancel_a = cancel(&a);
+        cell.hand_off(&mut vec![a]);
+        executor.drain();
+        cell.hand_off(&mut vec![cancel_a]);
+        executor.remove(cell.id());
+        assert_eq!(wakes.count(), 1, "the request's edge only");
+        let mut left = Vec::new();
+        assert_eq!(executor.seam().process.take(&mut left), 0, "{left:?}");
     }
 
     /// At exit every job still queued answers `Lost`.

@@ -147,6 +147,12 @@ impl HostWorker {
         }
     }
 
+    /// Whether the thread has been made (tests).
+    #[cfg(test)]
+    pub(crate) fn has_thread(&self) -> bool {
+        self.thread.get().is_some_and(Option::is_some)
+    }
+
     /// No thread: every job queued answers `Unsupported`, here.
     fn refuse_queued(&self) {
         let mut jobs = Vec::new();
@@ -161,7 +167,9 @@ impl HostWorker {
     /// current job, and wake it. Waits for nothing, so an idle thread ends
     /// while the caller does other work ([`Self::stop`] then waits). A
     /// thread still being made by a racing push is not here to wake: that
-    /// push wakes it once made, and its pop finds the queue closed.
+    /// push wakes it once made, and its pop finds the queue closed; nor is
+    /// it waited for. (B6 makes the thread on the main executor's pass,
+    /// where the stop runs, which ends that race.)
     pub(crate) fn begin_stop(&self) {
         let mut queued = Vec::new();
         self.shared.queue.close(&mut queued);
@@ -173,7 +181,7 @@ impl HostWorker {
 
     /// At exit: [`Self::begin_stop`] (again, at no cost, if it ran), then
     /// wait for the thread up to `within`. Returns whether it ended (or was
-    /// never made); `false` leaves it detached.
+    /// not made by then); `false` leaves it detached.
     pub(crate) fn stop(&self, within: Duration) -> bool {
         self.begin_stop();
         let Some(Some(running)) = self.thread.get() else {
