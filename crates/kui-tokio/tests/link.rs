@@ -9,9 +9,9 @@
 
 mod common;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
 
 use common::{
     Ev, Knobs, Msg, Oops, Pipe, Plan, Req, Rig, Turn, Wire, assert_ka5, panics_in, paused_runtime,
@@ -1032,29 +1032,57 @@ fn a_wake_never_steps_the_generation_back() {
         std::thread::yield_now();
     }
     let stop = Arc::new(AtomicBool::new(false));
+    // Each reader makes its first read before the wakes start, and the
+    // wakes go on until both readers read through them and the link
+    // renewed its generation: a loaded machine cannot fail the test by
+    // starting a reader late, nor pass it with no reads to check.
+    let gate = Arc::new(Barrier::new(3));
+    let counts: Arc<[AtomicU64; 2]> = Arc::default();
     let readers: Vec<_> = (0..2)
-        .map(|_| {
+        .map(|i| {
             let (probe, stop) = (probe.clone(), Arc::clone(&stop));
+            let (gate, counts) = (Arc::clone(&gate), Arc::clone(&counts));
             std::thread::spawn(move || {
-                let (mut reads, mut last) = (0_u64, Gen(0));
+                let (mut reads, mut last) = (1_u64, probe.state().generation());
+                counts[i].store(reads, Ordering::Relaxed);
+                gate.wait();
                 while !stop.load(Ordering::Relaxed) {
                     let generation = probe.state().generation();
                     assert!(generation >= last, "{} after {}", generation.0, last.0);
                     last = generation;
                     reads += 1;
+                    counts[i].store(reads, Ordering::Relaxed);
                 }
                 reads
             })
         })
         .collect();
+    gate.wait();
     let start = probe.state().generation();
-    for _ in 0..200_000 {
+    let before = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let done = || {
+        let read = |(c, b): (&AtomicU64, u64)| c.load(Ordering::Relaxed) - b >= 1_000;
+        counts.iter().zip(before).all(read) && probe.state().generation().0 > start.0 + 100
+    };
+    // Past the 200,000 wakes, a bound on the wait for a starved thread
+    // (reaching it fails the asserts below with what was missing); a
+    // reader that saw the generation fall has ended, and ends the wait.
+    let give_up = Instant::now() + Duration::from_mins(1);
+    let ended = || readers.iter().any(std::thread::JoinHandle::is_finished);
+    let mut wakes = 0_u32;
+    while wakes < 200_000 || !(done() || ended() || Instant::now() >= give_up) {
         link.woke();
         std::hint::spin_loop();
+        wakes += 1;
     }
     stop.store(true, Ordering::Relaxed);
-    for reader in readers {
-        assert!(reader.join().expect("the generation fell") > 0);
+    for (reader, b) in readers.into_iter().zip(before) {
+        let reads = reader.join().expect("the generation fell");
+        assert!(
+            reads - b >= 1_000,
+            "a reader made {} reads through {wakes} wakes",
+            reads - b
+        );
     }
     assert!(
         probe.state().generation().0 > start.0 + 100,
