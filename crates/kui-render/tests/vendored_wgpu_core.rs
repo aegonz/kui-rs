@@ -14,7 +14,7 @@
 //!    and `vendor/cosmic-text`, and fails to compile offline (without touching
 //!    any registry cache) when pointed at:
 //!    - an unmarked `wgpu-core` copy (missing `KUI_WGPU_CORE_PATCH`),
-//!    - a stale `wgpu-core` copy (`KUI_WGPU_CORE_PATCH == 3` instead of `4`),
+//!    - a stale `wgpu-core` copy (`KUI_WGPU_CORE_PATCH == 4` instead of `5`),
 //!    - an unpatched `cosmic-text` copy (missing `FontSystem::set_shape_plan_limit`).
 
 use std::ffi::OsString;
@@ -22,7 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const EXPECTED_WGPU_CORE_PATCH: u32 = 4;
+const EXPECTED_WGPU_CORE_PATCH: u32 = 5;
 
 /// Compile-time proof that this test binary links the exact patched `wgpu-core`
 /// revision expected by `kui-render`.
@@ -273,20 +273,20 @@ fn assert_stale_wgpu_core_refused(ctx: &OutsideCtx<'_>) {
         "src-stale",
         "outside-stale-wgpu",
         |orig, marker_line| {
-            orig.replacen(marker_line, "pub const KUI_WGPU_CORE_PATCH: u32 = 3;", 1)
+            orig.replacen(marker_line, "pub const KUI_WGPU_CORE_PATCH: u32 = 4;", 1)
         },
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
-        "outside workspace with stale KUI_WGPU_CORE_PATCH=3 unexpectedly compiled!\nstdout:\n{}\nstderr:\n{}",
+        "outside workspace with stale KUI_WGPU_CORE_PATCH=4 unexpectedly compiled!\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stdout),
         stderr,
     );
     assert!(
         stderr.contains("KUI_WGPU_CORE_PATCH")
             && (stderr.contains("assertion failed") || stderr.contains("evaluation panicked")),
-        "expected stale wgpu-core build to fail the KUI_WGPU_CORE_PATCH == 4 assert, got:\n{stderr}"
+        "expected stale wgpu-core build to fail the KUI_WGPU_CORE_PATCH == 5 assert, got:\n{stderr}"
     );
 }
 

@@ -1679,7 +1679,10 @@ impl Queue {
 
         let res = 'error: {
             let mut used_surface_textures = track::TextureUsageScope::default();
-            let mut baked_command_buffers = Vec::with_capacity(command_buffers.len());
+            // KUI patch (KUI-PATCH.md, change 4): one command buffer's baked
+            // commands stay inline, so a one-buffer submit allocates no list.
+            let mut baked_command_buffers: SmallVec<[crate::command::BakedCommands; 1]> =
+                SmallVec::with_capacity(command_buffers.len());
 
             if !command_buffers.is_empty() {
                 profiling::scope!("prepare");
@@ -1761,6 +1764,14 @@ impl Queue {
                 if let Some(first_error) = first_error {
                     break 'error Err(first_error);
                 }
+
+                // KUI patch (KUI-PATCH.md, change 4): room for each command
+                // buffer's encoder and the pending writes' one, which
+                // `submit_pending_submission` inserts in front, in one
+                // allocation (a first push would grow it to four).
+                submission
+                    .executions
+                    .reserve_exact(command_buffers.len() + 1);
 
                 // At this point we have validated all the command buffers, and we start
                 // making updates to global state. If we fail between here and successful

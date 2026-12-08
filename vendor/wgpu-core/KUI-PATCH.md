@@ -24,10 +24,10 @@
   build rooted in another workspace that depends on KUI's crates would get the
   unpatched registry wgpu-core unless it repeats the entry. To prevent silent
   misbuilds on any platform or feature set (F-214), `src/lib.rs` exports an
-  unconditional `#[doc(hidden)] pub const KUI_WGPU_CORE_PATCH: u32 = 4;`
-  (bumped on every change under `vendor/wgpu-core`; 4 since the move to
-  31.0.1) checked via
-  `const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 4);` in
+  unconditional `#[doc(hidden)] pub const KUI_WGPU_CORE_PATCH: u32 = 5;`
+  (bumped on every change under `vendor/wgpu-core`; 4 on the move to
+  31.0.1, 5 with change 4) checked via
+  `const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 5);` in
   `crates/kui-render/src/device.rs`, so an outside workspace that omits the
   `[patch.crates-io]` entry — or pins a stale vendor revision — fails to
   compile. See `docs/v2/outside-workspace.md` and
@@ -35,11 +35,11 @@
 
 ## The changes
 
-Two changes, numbered as before the move to 31.0.1 (change 1 shipped
-upstream). The plain copy is one commit, change 2 is one commit, and change
-3 is one commit with the `KUI_WGPU_CORE_PATCH` bump
-(`git log -- vendor/wgpu-core`), so `git show` of each change's commit is
-exactly that change.
+Three changes, numbered as before the move to 31.0.1 (change 1 shipped
+upstream). The plain copy is one commit, change 2 is one commit, change 3
+is one commit with the `KUI_WGPU_CORE_PATCH` bump to 4, and change 4 is one
+commit with the bump to 5 (`git log -- vendor/wgpu-core`), so `git show` of
+each change's commit is exactly that change.
 
 ### 1. The poll-race fix (upstream PR 9958): retired
 
@@ -308,13 +308,53 @@ PR 11101 or another fix for #9937 (not in 31.0.1 or trunk as of
 was closed under the project's policy on LLM-written descriptions, not on
 its merits. Any comment KUI posts upstream must be the owner's own words.
 
+### 4. A one-buffer submit's lists (KUI, DEP-2)
+
+**What.** `src/device/queue.rs`, in `Queue::submit_inner`, two lines of
+published code changed and comments marking them:
+- the baked command buffers are a `SmallVec<[BakedCommands; 1]>` (published:
+  `Vec::with_capacity(command_buffers.len())`), so one command buffer's
+  stays inline;
+- once every command buffer has validated, and only when the submit has
+  any, `submission.executions.reserve_exact(command_buffers.len() + 1)`:
+  room for each command buffer's encoder and for the pending writes'
+  encoder, which `submit_pending_submission` inserts in front when
+  `write_buffer` or `write_texture` recorded anything (published: the list
+  starts empty and its first push grows it to four slots).
+
+**Why.** wgpu-core 31 bakes every command buffer of a submit before
+encoding any (30 did both in one loop), into a list allocated each submit:
+928 bytes for KUI's one buffer, a cost on the frame thread that 30 did not
+have. The in-flight list's four slots of 920 bytes (872 on 30) are three
+more than KUI's submit fills, or two with pending writes. Measured on the
+render bench's scene frames: one allocation and 2,768 bytes fewer a submit,
+which puts wgpu 31's bytes a frame below 30's (the move to 31 had added
+1,072 to 1,080). The frame thread does one malloc and free fewer and moves
+the baked commands within its stack instead of through the heap.
+
+**Rules it relies on.** None new: the same values in the same order; a
+submit of several command buffers spills the list to the heap as
+published; an error before the reserve allocates nothing more, and one after
+it drops the reserved room with the submission; a submit with no command
+buffer reserves nothing, so its pending writes' encoder grows the list as
+published. KUI's test `crates/kui-render-bench/tests/submit_alloc.rs`
+bounds a steady submit's allocations and bytes for one command buffer,
+for one after a `write_buffer`, and for none; each way of losing the
+change exceeds one bound.
+
+**Upstream path.** It is a general win for single-buffer submits, the
+common case. If the owner chooses to propose it, it is these two lines in
+`submit_inner`, in the owner's words; until then, re-apply it at every wgpu
+bump, and drop it when a release makes the lists cheaper another way.
+
 ## Checking the tree
 
 `diff -r ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-31.0.1 vendor/wgpu-core`
 lists only `.cargo-ok`, this file, `src/kui.rs`, change 2's `Cargo.toml`,
 `src/command/mod.rs` and `src/device/queue.rs` hunks, the module and
-`KUI_WGPU_CORE_PATCH` marker lines in `src/lib.rs`, and change 3's
-`present.rs` hunk.
+`KUI_WGPU_CORE_PATCH` marker lines in `src/lib.rs`, change 3's
+`present.rs` hunk, and change 4's two lines (and their comments) in
+`src/device/queue.rs`.
 
 ## When to remove it
 
@@ -329,6 +369,8 @@ lists only `.cargo-ok`, this file, `src/kui.rs`, change 2's `Cargo.toml`,
 - Change 3: when KUI moves to a wgpu release with PR 11101 or another fix
   for #9937 (none as of 2026-12-08); KUI's test above must still pass. Until
   then, re-apply it at every wgpu bump.
+- Change 4: when a wgpu release allocates neither list for a one-buffer
+  submit; `submit_alloc.rs` re-measures it at every bump.
 
 Delete `vendor/wgpu-core` and the `[patch.crates-io]` entry (and the
 `exclude` line, if nothing else is vendored) only when no change is
