@@ -79,7 +79,9 @@
 //!   so the window is never dropped elsewhere. As the event loop exits
 //!   (and inside AppKit's `terminate:`, which code outside KUI may call),
 //!   the main thread's host queue stops, the app's exit hook runs
-//!   ([`run_scoped`]), and then the host worker stops. [`run`] then
+//!   ([`run_scoped`]), and then the host worker serves what it has queued
+//!   and stops, within what is left of the same bound (the exit's one
+//!   budget; the hook's own time is not counted). [`run`] then
 //!   returns `Ok(())`, on every one of these paths, so the app can save
 //!   before it exits. A panic on the UI thread closes the window, and
 //!   [`run`] returns [`RunError::Died`].
@@ -641,6 +643,7 @@ where
         host,
         exit: Some(Box::new(move |cx: &mut ExitCx<'_>| exit(scope, cx))),
         ending: Ending::default(),
+        exit_by: None,
         signals,
         open: None,
         result: Ok(()),
@@ -757,6 +760,10 @@ struct App {
     exit: Option<ExitHook>,
     /// Why the run ends, and whether its window closed cleanly.
     ending: Ending,
+    /// The end of the exit's one budget: [`UI_THREAD_EXIT_TIMEOUT`] from
+    /// the close. The UI thread's join and, after the exit hook, the host
+    /// worker's drain share it (B6); the hook's own time is not counted.
+    exit_by: Option<Instant>,
     /// The quit signals' watch: armed as the exit begins, so one Ctrl-C
     /// ends an exit that hangs; dropped once the loop has run.
     signals: Option<SignalQuit>,
@@ -864,8 +871,11 @@ const fn quit_reason(kind: QuitKind) -> ExitReason {
 /// step 5): the main thread's requests still queued answer `Lost` and a
 /// new one `Closed` (this thread is the one exiting); the app's `hook`
 /// runs, with the host worker still running, so it can wait for worker
-/// work; then the worker stops, after its current job, within `within`
-/// (detached past it), and what it still has queued answers `Lost`.
+/// work; then the worker drains: it serves what is queued (a Keychain
+/// write a close handler or the hook sent for its effect), within `left`,
+/// what is left of the exit's budget once the window closed (the hook's
+/// own time is not counted), and stops; past it, what still waits answers
+/// `Lost`, and a job still running is detached.
 ///
 /// A panic in the hook still stops the worker, then goes on unwinding;
 /// inside AppKit's `terminate:` (`terminating`) it is logged instead, as
@@ -875,7 +885,7 @@ fn end_run(
     host: &ProcessExecutor,
     hook: Option<ExitHook>,
     ending: Ending,
-    within: Duration,
+    left: Duration,
     terminating: bool,
 ) {
     host.stop_main();
@@ -885,7 +895,7 @@ fn end_run(
             hook(&mut ExitCx::new(ending.reason(), &handle, ending.clean));
         }))
     });
-    let _ = host.stop_worker(within);
+    let _ = host.stop_worker(left);
     if let Some(Err(panic)) = hooked {
         if !terminating {
             std::panic::resume_unwind(panic);
@@ -1560,9 +1570,12 @@ impl App {
     }
 
     /// The UI thread ended, or the main thread gave up on it: join it or
-    /// detach it, let the window go ([`end`]), and exit.
+    /// detach it, let the window go ([`end`]), and exit. The exit's budget
+    /// ends where the close's bound does ([`App::exit_by`]).
     fn close(&mut self, event_loop: &ActiveEventLoop, wait: Duration) {
         if let Some(open) = self.open.take() {
+            let by = open.closing.unwrap_or_else(|| Instant::now() + wait);
+            self.exit_by.get_or_insert(by);
             if let Some(text) = &open.text {
                 // The input context goes inactive before its view can go:
                 // it does not keep its view alive. A close inside the input
@@ -1973,13 +1986,17 @@ impl ApplicationHandler<Notice> for App {
         // process after this: end the window first (its close handlers
         // run, within the bound), then the run's last steps: the main
         // thread's queue stops, the app's exit hook runs with the worker
-        // still up, and the worker stops, within a bound of its own.
+        // still up, and the worker drains, within what the close left of
+        // the exit's one budget.
         self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
+        let by = self
+            .exit_by
+            .unwrap_or_else(|| Instant::now() + UI_THREAD_EXIT_TIMEOUT);
         end_run(
             &self.host,
             self.exit.take(),
             self.ending,
-            UI_THREAD_EXIT_TIMEOUT,
+            by.saturating_duration_since(Instant::now()),
             terminating,
         );
     }
@@ -3416,6 +3433,71 @@ mod tests {
             "the worker stopped after the hook"
         );
         drop(answers);
+    }
+
+    /// The worker's drain after the hook (B6): worker requests the hook
+    /// sends for their effect, without waiting, are all served by the time
+    /// the run's last steps return, within what is left of the exit's
+    /// budget. With none left, the one still queued answers `Lost` and the
+    /// one running is detached, its answer still to come.
+    #[test]
+    fn the_worker_drains_what_the_hook_sent_within_the_budget() {
+        use kui_types::host::{HostError, HostReply};
+
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        /// Each job counts its start, then takes 40 ms.
+        fn slow_executor(started: Arc<AtomicU32>) -> Rc<ProcessExecutor> {
+            ProcessExecutor::with_wake(
+                Arc::new(NoWake),
+                Box::new(drop),
+                Box::new(move |job: kui_types::host::HostJob| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(40));
+                    job.answer(Ok(HostReply::Done));
+                }),
+            )
+        }
+        for (count, left) in [(3, Duration::from_secs(2)), (2, Duration::ZERO)] {
+            let started = Arc::new(AtomicU32::new(0));
+            let executor = slow_executor(Arc::clone(&started));
+            let seam = Arc::clone(executor.seam());
+            let (answers, answered) = mpsc::channel();
+            let hook: ExitHook = Box::new(move |_: &mut ExitCx<'_>| {
+                for _ in 0..count {
+                    JobRoute::worker(&*seam, worker_job(&answers));
+                }
+                // The first runs as the hook returns; the rest wait.
+                let since = Instant::now();
+                while started.load(Ordering::SeqCst) == 0 {
+                    assert!(since.elapsed() < Duration::from_secs(2), "it started");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            end_run(&executor, Some(hook), Ending::default(), left, false);
+            if left.is_zero() {
+                let mut got: Vec<_> = (0..count)
+                    .map(|_| answered.recv_timeout(Duration::from_secs(2)))
+                    .collect();
+                got.sort_by_key(|answer| matches!(answer, Ok(Ok(_))));
+                assert_eq!(
+                    got,
+                    [Ok(Err(HostError::Lost)), Ok(Ok(HostReply::Done))],
+                    "no budget: the queued one is lost, the running one ends"
+                );
+            } else {
+                let got: Vec<_> = answered.try_iter().collect();
+                assert_eq!(
+                    got,
+                    [
+                        Ok(HostReply::Done),
+                        Ok(HostReply::Done),
+                        Ok(HostReply::Done)
+                    ],
+                    "all served first"
+                );
+            }
+        }
     }
 
     /// A close handler past the exit bound (host-seam note §3.3, risk
