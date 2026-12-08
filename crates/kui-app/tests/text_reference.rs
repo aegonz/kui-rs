@@ -611,9 +611,11 @@ fn a_reference_without_its_conditions_is_refused() {
 }
 
 /// A face under the home directory is recorded as `~/...` and read from
-/// `HOME`; the committed reference names no home directory.
+/// `HOME`. No recorded path names a user: every face file is
+/// repository-relative, `~/`, or the system's, and neither data file holds
+/// a home directory, this machine's or another's.
 #[test]
-fn a_face_under_home_is_recorded_without_the_users_path() {
+fn recorded_paths_name_no_user() {
     let home = std::env::var("HOME").expect("HOME");
     let font = "Library/Fonts/JetBrainsMono-Regular.ttf";
     assert_eq!(
@@ -628,9 +630,24 @@ fn a_face_under_home_is_recorded_without_the_users_path() {
         face_path("crates/x.ttf"),
         Some(workspace_root().join("crates/x.ttf"))
     );
-    let text = std::fs::read_to_string(data_dir().join("reference.json")).expect("reference.json");
-    if home.len() > 1 {
-        assert!(!text.contains(&home), "reference.json names {home}");
+    for face in reference_doc()["faces"].as_array().expect("faces") {
+        for key in ["kui_file", "loaded_from"] {
+            let file = face[key].as_str().unwrap_or_default();
+            let relative = !file.is_empty() && !file.starts_with(['/', '~']);
+            let shaped = ["~/", "/System/Library/", "/Library/"]
+                .iter()
+                .any(|root| file.starts_with(root));
+            assert!(relative || shaped, "{key} {file:?} in {face:?}");
+        }
+    }
+    for name in ["reference.json", "fit.json"] {
+        let text = std::fs::read_to_string(data_dir().join(name)).expect(name);
+        let homes = ["/Users/", "/home/"]
+            .into_iter()
+            .chain(Some(home.as_str()).filter(|h| h.len() > 1));
+        for home in homes {
+            assert!(!text.contains(home), "{name} holds {home}");
+        }
     }
 }
 
@@ -871,21 +888,21 @@ fn the_native_decoration_geometry_is_recorded_and_checked() {
 }
 
 /// `fit.json`'s rows, refused when the file does not record the conditions
-/// it was drawn under, or records another macOS build than `reference`
-/// (`reference.json`): the two are drawn together, on one system.
+/// it was drawn under, or records another macOS build or tool revision
+/// than `reference` (`reference.json`): the two are drawn together, by one
+/// tool on one system.
 fn parse_fit(text: &str, reference: &Json) -> Result<Vec<Json>, String> {
     let mut doc: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let conditions = field(&doc, "conditions", "fit.json")?;
-    let build = text_of(conditions, "macos_build", "fit.json's conditions")?;
-    let drawn = text_of(
-        field(reference, "conditions", "the reference")?,
-        "macos_build",
-        "the reference's conditions",
-    )?;
-    if build.is_empty() || build != drawn {
-        return Err(format!(
-            "fit.json's `macos_build` is {build:?}, the reference's {drawn:?}: refused"
-        ));
+    let drawn = field(reference, "conditions", "the reference")?;
+    for key in ["macos_build", "tool_commit"] {
+        let ours = text_of(conditions, key, "fit.json's conditions")?;
+        let theirs = text_of(drawn, key, "the reference's conditions")?;
+        if ours.is_empty() || ours != theirs {
+            return Err(format!(
+                "fit.json's `{key}` is {ours:?}, the reference's {theirs:?}: refused"
+            ));
+        }
     }
     match doc.get_mut("rows").map(Json::take) {
         Some(Json::Array(rows)) => Ok(rows),
@@ -900,7 +917,8 @@ fn fit_rows() -> Vec<Json> {
 }
 
 /// `fit.json` is refused without its conditions (the old bare list too),
-/// and when it records another macOS build than `reference.json`.
+/// and when it records another macOS build or tool revision than
+/// `reference.json`, or none.
 #[test]
 fn a_fit_without_its_conditions_is_refused() {
     let reference = reference_doc();
@@ -917,10 +935,16 @@ fn a_fit_without_its_conditions_is_refused() {
         .expect("an object")
         .remove("conditions");
     refused(&bare, "no conditions");
-    for build in ["", "26A1"] {
-        let mut other = good.clone();
-        other["conditions"]["macos_build"] = Json::from(build);
-        refused(&other, build);
+    for key in ["macos_build", "tool_commit"] {
+        for value in ["", "26A1"] {
+            let mut other = good.clone();
+            other["conditions"][key] = Json::from(value);
+            refused(&other, &format!("{key} {value:?}"));
+        }
+        let mut gone = good.clone();
+        let conditions = gone["conditions"].as_object_mut().expect("an object");
+        conditions.remove(key);
+        refused(&gone, &format!("no {key}"));
     }
 }
 
