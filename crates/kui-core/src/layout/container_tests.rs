@@ -2076,6 +2076,8 @@ fn overridden_boxes_debug_counter_counts_tight_parent_override() {
         1,
         "only `a` is completely overridden: {step:?}"
     );
+    #[cfg(not(debug_assertions))]
+    assert_eq!(step.overridden_boxes(), 0, "{step:?}");
 }
 
 /// `Kids::child_named_hints` updates both `ParentData` and `BoxProps` in one
