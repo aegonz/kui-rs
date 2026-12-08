@@ -1212,6 +1212,114 @@ fn numfield_clamp_bounds_and_out_of_range_error() {
     assert_eq!(rig.val(), fx(500, 2));
 }
 
+/// F-645 (a): a step that cannot move a clean value (a press at a clamp
+/// wall) commits nothing, by key, by Shift+key and by the stepper; the step
+/// that reaches the wall, and a draft committed at the wall, commit once.
+#[test]
+fn numfield_press_at_each_clamp_wall_commits_nothing() {
+    // Each input batch goes 600 ms after the last (no multi-click, no hold).
+    fn keys(rig: &mut TicketRig, t: &mut Instant, inputs: &[Input]) {
+        *t += Duration::from_millis(600);
+        dispatch_at(
+            &mut rig.phases,
+            &mut rig.pending,
+            &mut rig.delta,
+            inputs,
+            *t,
+        );
+    }
+    fn click(rig: &mut TicketRig, t: &mut Instant, at: Point, modifiers: Modifiers) {
+        *t += Duration::from_millis(600);
+        let up = *t + Duration::from_millis(20);
+        let inputs = [down_at(at, modifiers, *t), up_at(at, up)];
+        dispatch_at(
+            &mut rig.phases,
+            &mut rig.pending,
+            &mut rig.delta,
+            &inputs,
+            up,
+        );
+    }
+
+    let (min, max) = (fx(5, 2), fx(500, 2));
+    let mut rig = TicketRig::new(
+        fx(490, 2),
+        Some(two_tier_steps()),
+        Some((min, max)),
+        true,
+        false,
+        Some(180.0),
+    );
+    let b = bounds_of(&rig.phases, rig.field);
+    let mid_y = 0.5 * (b[1] + b[3]);
+    let plus_pt = Point::new(b[2] - 14.0, mid_y);
+    let minus_pt = Point::new(b[2] - 42.0, mid_y);
+    rig.phases.lease().focus(Some(rig.field));
+    let mut t = Instant::now();
+
+    // Positive control: the step onto the top wall commits once.
+    let up = key_named(NamedKey::ArrowUp, Modifiers::NONE, false);
+    keys(&mut rig, &mut t, &[up]);
+    assert_eq!(rig.val(), max);
+    assert_eq!(rig.committed(), vec![max], "the step onto the wall commits");
+
+    // At the top wall: Up, Shift+Up and the `+` stepper (plain and Shift)
+    // leave the value and commit nothing.
+    for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+        keys(
+            &mut rig,
+            &mut t,
+            &[key_named(NamedKey::ArrowUp, modifiers, false)],
+        );
+        click(&mut rig, &mut t, plus_pt, modifiers);
+    }
+    assert_eq!(rig.val(), max);
+    assert_eq!(rig.text(), "5.00");
+    assert_eq!(rig.committed(), vec![max], "no commit at the top wall");
+
+    // A draft typed at the wall ("5" for 5.00) is committed by the step that
+    // cannot move it: one commit, and the field is clean again.
+    let inputs = [
+        cmd(Command::SelectAll),
+        key_char(&mut rig.pending, "5"),
+        key_named(NamedKey::ArrowUp, Modifiers::NONE, false),
+    ];
+    keys(&mut rig, &mut t, &inputs);
+    assert!(!rig.dirty());
+    assert_eq!(
+        rig.committed(),
+        vec![max, max],
+        "a draft at the wall commits once"
+    );
+
+    // The bottom wall: an app write puts the field there, then Down,
+    // Shift+Down and the `-` stepper (plain and Shift) commit nothing.
+    rig.phases.lease().update(rig.st, |s, marks| {
+        s.limit.set(marks, min);
+    });
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+    for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+        keys(
+            &mut rig,
+            &mut t,
+            &[key_named(NamedKey::ArrowDown, modifiers, false)],
+        );
+        click(&mut rig, &mut t, minus_pt, modifiers);
+    }
+    assert_eq!(rig.val(), min);
+    assert_eq!(rig.text(), "0.05");
+    assert_eq!(
+        rig.committed(),
+        vec![max, max],
+        "no commit at the bottom wall"
+    );
+
+    // Positive control at the bottom: a step off the wall commits again.
+    click(&mut rig, &mut t, plus_pt, Modifiers::NONE);
+    assert_eq!(rig.val(), fx(10, 2));
+    assert_eq!(rig.committed(), vec![max, max, fx(10, 2)]);
+}
+
 #[test]
 fn numfield_dirty_field_app_write_rule_and_paint_only_updates() {
     let mut rig = TicketRig::new(

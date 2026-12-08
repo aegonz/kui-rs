@@ -88,6 +88,12 @@ pub const STEPPER_HOLD_DELAY: Duration = Duration::from_millis(400);
 
 /// Repeat interval while holding an inline stepper micro key past
 /// [`STEPPER_HOLD_DELAY`].
+///
+/// A repeat steps when an input reaches the held key at or after its due
+/// time: a pointer move over the key, or the press's one long press
+/// (kui-core fires it once, 500 ms in). A hold that does not move steps once
+/// at the press and once at that long press, and no more, until kui-core
+/// can wake a handler at a deadline (F-645 b).
 pub const STEPPER_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Scale threshold below which numeric glyphs snap to whole-pixel pitch
@@ -1581,14 +1587,23 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         };
         let next = step_value(base, delta, steps, clamp);
         let scale = cx.lease().scale();
-        let _ = source.update(cx.lease(), |field, marks| {
-            field.value.edit_if(marks, |v| {
-                let changed = v.commit_clean(next);
-                ((), changed)
-            });
-        });
+        // F-645 (a): a step commits only when it moves the value or turns a
+        // draft into a commit. A press at a clamp wall on a clean field
+        // leaves `next` equal to the value, so it fires nothing (a clean
+        // field's `live` equals its `value`).
+        let commits = source
+            .update(cx.lease(), |field, marks| {
+                field.value.edit_if(marks, |v| {
+                    let commits = v.dirty || v.value != next || v.live != next;
+                    let changed = v.commit_clean(next);
+                    (commits, changed)
+                })
+            })
+            .unwrap_or(false);
         self.sync_scroll_after_event(cx.lease(), source, style, layout, scale);
-        on_commit.fire(cx.lease(), next);
+        if commits {
+            on_commit.fire(cx.lease(), next);
+        }
     }
 
     #[expect(
