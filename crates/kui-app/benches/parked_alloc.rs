@@ -9,18 +9,19 @@
 //!   loop where a window's thread would wait (as `host/paced_idle` does on
 //!   the host's stub core). The loop finds no wake bit and no reading,
 //!   asks the core for its next wake (the frame that shows it,
-//!   `PresentAt(wake)`, F-446), solves that frame's start twice (the
-//!   park's and the link's) and parks on the same deadline. kui-host's
-//!   window loop doc claims those solves take no lock, no allocation and
-//!   no clock read. The row gates the allocations, the reads of the
-//!   loop's own clock and its calls on its link (on a window each is a
-//!   message to the link thread, under that thread's lock): none.
+//!   `PresentAt(wake)`, F-446), solves that frame's start once (the
+//!   park's; the link takes from it that no frame is due, F-721) and
+//!   parks on the same deadline. kui-host's window loop doc claims that
+//!   solve takes no lock, no allocation and no clock read. The row gates
+//!   the allocations, the reads of the loop's own clock and its calls on
+//!   its link (on a window each is a message to the link thread, under
+//!   that thread's lock): none.
 //!
 //! The row prints one `[alloc-totals]` record over a fixed sample of
 //! iterations after a warm-up, so its counts are exact: perfcheck gates
 //! its allocations. Over the same sample the setup checks, in every
 //! profile, that the loop read its clock once an iteration (its own
-//! `now`; the solves read none), presented and built nothing, made no
+//! `now`; the solve reads none), presented and built nothing, made no
 //! call on its link (no start, stop, arm or disarm), and kept its link
 //! stopped and its one deadline. Before the warm-up one call must ask
 //! for the frame that shows the wake and the loop must park on that
@@ -35,7 +36,7 @@
 //! loop parked on the same wake just after a burst's last frame. Each of
 //! its iterations is one refresh after such a frame (a tile moves a pixel
 //! a frame), while the link runs for that frame's reading; the start's
-//! solves then walk every target up to the after-idle edge (drawables +
+//! solve then walks every target up to the after-idle edge (drawables +
 //! floor of them, none reaching the wake) before the closed form, the
 //! solve's costlier branch, which a long park never takes. The setup
 //! checks its iterations as it checks the parked ones, and that they
@@ -167,7 +168,7 @@ fn parked(harness: &mut Harness, iterations: u32) -> Snapshot {
     assert_eq!(
         harness.clock_reads() - reads,
         u64::from(iterations),
-        "one clock read an iteration, the loop's own: the solves read none"
+        "one clock read an iteration, the loop's own: the solve reads none"
     );
     assert_eq!(
         (steps.frames, steps.builds),
@@ -216,7 +217,7 @@ fn after_burst() {
         assert_eq!(
             harness.clock_reads() - reads,
             1,
-            "just after a burst, one clock read an iteration: the solves read none"
+            "just after a burst, one clock read an iteration: the solve reads none"
         );
         assert_eq!(
             (step.frames, step.builds),
