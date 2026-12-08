@@ -175,8 +175,7 @@ fn the_layout_frames_allocate_nothing() {
 /// warm-up: a tick (the live chunks re-record, the crosshair moves, the
 /// grid and the strip grow within their reserves), a pulse (every chunk
 /// re-paints, the cutoff writes nothing), a FULL replay, and a tick that
-/// is FULL (the live chunks' footprints worked out again in the
-/// footprint chunks they had).
+/// is FULL (the live chunks' runs kept again in the chunks they had).
 #[test]
 fn the_paint_frames_allocate_nothing() {
     for kind in [

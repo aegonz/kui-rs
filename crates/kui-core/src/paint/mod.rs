@@ -1566,8 +1566,7 @@ impl Painter {
     /// write had been sent (every recorded segment published, every origin
     /// row written, nothing queued). Out of line: inlined into the
     /// publish, the kept runs' replay cost the incremental publish
-    /// (core/paint_wake_move_all +0.25 %), and out of line the FULL itself
-    /// reads 0.4 % fewer instructions.
+    /// (core/paint_wake_move_all +0.25 % in an `ab compare`).
     #[inline(never)]
     fn publish_full(
         &mut self,
@@ -1683,6 +1682,13 @@ impl Painter {
     /// kept runs' chunk, which grows when the runs outgrew it. Out of line:
     /// it runs only for a chunk a FULL writes with no runs kept, beside the
     /// kept chunks' pushes of the same loop.
+    ///
+    /// The walk is checked in release builds too (a few compares a stored
+    /// run, at a FULL only): kept runs out of step with the chunk would
+    /// replay its records misplaced, so a broken step stops here instead.
+    /// A stored run holds a record (a caller of
+    /// [`Scratch::push_glyph_run`] passes its iterator's length), so each
+    /// one keeps a run that steps past its header.
     #[inline(never)]
     fn keep_runs(&mut self, index: usize, dir: &Dir, written: &[Run]) {
         const PUSHED: &str = "a stored run is pushed as one run or a run a row";
@@ -1698,12 +1704,13 @@ impl Painter {
         for run in runs(self.store.get(dir.chunk, dir.len)) {
             let per = blocks_of(run.kind) as u32;
             let count = (run.blocks.len() / per as usize) as u32;
+            assert!(count > 0, "a stored run holds a record");
             // Its header, and the bounds block of a given run.
             let mut skip = 1 + u32::from(run.given.is_some());
             let mut rows = 0;
             while rows < count {
                 let pushed = written.next().expect(PUSHED);
-                debug_assert_eq!(pushed.kind, run.kind, "{PUSHED}");
+                assert_eq!(pushed.kind, run.kind, "{PUSHED}");
                 stage[staged..staged + 2].copy_from_slice(&kept_blocks(pushed, skip, per));
                 staged += 2;
                 skip = 0;
@@ -1713,9 +1720,9 @@ impl Painter {
                     self.stats.kept_runs += 1;
                 }
             }
-            debug_assert_eq!(rows, count, "{PUSHED}");
+            assert_eq!(rows, count, "{PUSHED}");
         }
-        debug_assert!(written.as_slice().is_empty(), "{PUSHED}");
+        assert!(written.as_slice().is_empty(), "{PUSHED}");
         let need = staged as u32;
         let mut kept = self.kept[index];
         if need > kept.blocks() {
@@ -1802,15 +1809,16 @@ impl Painter {
     /// ([`SegmentRecorder::push_finished`]), walking the kept runs alone:
     /// each one's `skip` steps past the stored run's header (and bounds
     /// block), so no header is read. The kept runs cover the chunk's
-    /// blocks. Inlined into both its callers, [`Self::replay`] and
-    /// [`Self::replay_keeping`]: with two callers LLVM kept `write_kept`,
-    /// its forerunner, out of line, and a FULL publish paid a call a chunk
-    /// (core/paint_full +0.08 %).
+    /// blocks ([`Self::keep_runs`] checks its walk). They are the runs the
+    /// chunk's write pushed, so a planted `DropGivenBounds` (the `mutants`
+    /// feature) reaches them through that write. Inlined into both its
+    /// callers, [`Self::replay`] and [`Self::replay_keeping`]: out of line,
+    /// the push of kept footprints it replaced cost a FULL publish a call a
+    /// chunk (core/paint_full +0.08 %); not measured apart for this one.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn write_runs(&self, delta: &mut FrameDelta, id: NodeId, dir: &Dir, kept: &[Block]) {
         const COVER: &str = "a chunk's kept runs cover its records";
-        let drop_bounds = planted!(self, DropGivenBounds);
         let records = self.store.get(dir.chunk, dir.len);
         let mut recorder = delta.begin_segment(SegmentHeader {
             id: segment(id),
@@ -1822,11 +1830,8 @@ impl Painter {
         let mut kept = kept.chunks_exact(2);
         let mut at = 0;
         while at < records.len() {
-            let (mut run, skip, blocks) = kept_of(kept.next().expect(COVER));
+            let (run, skip, blocks) = kept_of(kept.next().expect(COVER));
             at += skip;
-            if drop_bounds && matches!(run.kind, KindId::Glyph | KindId::SeriesDraw) {
-                run.bounds = [0.0; 4];
-            }
             #[cfg(test)]
             self.kept_pushes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

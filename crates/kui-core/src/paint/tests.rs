@@ -3,10 +3,11 @@
 //! change closes one, the cutoff, the replay, a chunk move and a new
 //! reserve keep them, and a reserve counts their extra block. No public
 //! verb draws them yet, so a body pushes them through the crate's own
-//! [`PaintCx::push_given`]. Last, the footprints a FULL publish keeps for
-//! quad runs: kept until a write, through a chunk move, grown with the
-//! runs, freed with the node and not handed to the next node at its
-//! index, and none for a run of two rows.
+//! [`PaintCx::push_given`]. Last, the runs a FULL publish keeps: kept
+//! until a write, through a chunk move, grown with the runs, freed with
+//! the node and not handed to the next node at its index, a run a row for
+//! a quad or line run of two rows, and glyph runs of rows in turn; each
+//! pushed again bit for bit as its write pushed it.
 
 use kui_records::{
     AA_PAD_PX, DeltaCapacity, FrameDelta, GlyphRec, KindId, Paint, RowIndex, Run, SNAP_PAD_PX,
@@ -50,6 +51,10 @@ enum Item {
     Quad([f32; 4]),
     /// A quad filling `rect`, drawn in a group with the node's first row.
     QuadInGroup([f32; 4]),
+    /// A line from the first two values to the last two, 2 units wide.
+    Line([f32; 4]),
+    /// [`Item::Line`] drawn in a group with the node's first row.
+    LineInGroup([f32; 4]),
     /// `item` drawn in a group with the node's first row.
     InGroup(Glyph),
 }
@@ -101,6 +106,15 @@ impl Body for Given {
                 Item::QuadInGroup(rect) => {
                     let row = cx.row(0).expect("the node owns a row");
                     cx.group(row, |cx| cx.fill_rect(rect, Paint::slot(2)));
+                }
+                Item::Line([x0, y0, x1, y1]) => {
+                    cx.draw_line([x0, y0], [x1, y1], 2.0, Paint::slot(3));
+                }
+                Item::LineInGroup([x0, y0, x1, y1]) => {
+                    let row = cx.row(0).expect("the node owns a row");
+                    cx.group(row, |cx| {
+                        cx.draw_line([x0, y0], [x1, y1], 2.0, Paint::slot(3));
+                    });
                 }
                 Item::InGroup(Glyph {
                     origin,
@@ -1028,6 +1042,89 @@ fn a_quad_run_of_two_rows_keeps_a_run_a_row() {
     assert_eq!(kept_pushes(&w), pushes + 2, "both as kept");
     assert_eq!(replayed_exact(&mut w, node), runs);
     assert_eq!(kept_pushes(&w), pushes + 4);
+}
+
+/// A stored line run of two rows (two blocks a record, the tightest fit
+/// of kept runs in a chunk's blocks) is pushed as a run a row: the FULL
+/// keeps both, and the next FULL and a replay push both as kept, bit for
+/// bit.
+#[test]
+fn a_line_run_of_two_rows_keeps_a_run_a_row() {
+    let mut w = Window::new();
+    let items = vec![
+        Item::Line([0.0, 1.0, 8.0, 1.0]),
+        Item::LineInGroup([0.0, 5.0, 8.0, 9.0]),
+        Item::Line([2.0, 0.0, 2.0, 7.0]),
+    ];
+    let node = w.mount_rows(RecordReserve::NONE.records(KindId::Line, 3), 1, items);
+    let (pushes, kept) = (kept_pushes(&w), kept_runs(&w));
+    w.frame(true);
+    let runs = exact(&w.delta, &w.runs(node));
+    let shape: Vec<_> = runs.iter().map(|run| (run.0, run.1)).collect();
+    assert_eq!(
+        shape,
+        [(KindId::Line, 1), (KindId::Line, 1), (KindId::Line, 1)],
+        "anchor: one stored run, pushed as a run a row: {runs:?}"
+    );
+    assert_ne!(runs[0].2, runs[1].2, "anchor: two rows");
+    assert_eq!(kept_runs(&w), kept + 3, "each kept");
+    w.frame(true);
+    assert_eq!(
+        exact(&w.delta, &w.runs(node)),
+        runs,
+        "a FULL after it pushes the same"
+    );
+    assert_eq!(kept_pushes(&w), pushes + 3, "each as kept");
+    assert_eq!(replayed_exact(&mut w, node), runs);
+    assert_eq!(kept_pushes(&w), pushes + 6);
+}
+
+/// Glyph runs of the node's row, a group's row and its row again: three
+/// stored runs of one kind next to each other (each opens on a row
+/// change), each with its header and bounds block. The FULL keeps three
+/// runs, and the next FULL and a replay push them as kept, bit for bit.
+#[test]
+fn glyph_runs_of_rows_in_turn_keep_a_run_each() {
+    let mut w = Window::new();
+    let grouped = Item::InGroup(Glyph {
+        origin: [2.0, 3.0],
+        slot: 4,
+        bounds: [1.0, 1.0, 5.0, 6.0],
+    });
+    let node = w.mount_rows(
+        RecordReserve::NONE.glyph_run(1).glyph_run(1).glyph_run(2),
+        1,
+        vec![
+            glyph(0.0, 1, LEFT, 0.0),
+            grouped,
+            glyph(8.0, 2, RIGHT, 0.0),
+            glyph(16.0, 3, RIGHT, 1.5),
+        ],
+    );
+    let (pushes, kept) = (kept_pushes(&w), kept_runs(&w));
+    w.frame(true);
+    let runs = exact(&w.delta, &w.runs(node));
+    let shape: Vec<_> = runs.iter().map(|run| (run.0, run.1)).collect();
+    assert_eq!(
+        shape,
+        [(KindId::Glyph, 1), (KindId::Glyph, 1), (KindId::Glyph, 2)],
+        "anchor: three glyph runs, the last of two glyphs: {runs:?}"
+    );
+    assert_eq!(
+        runs[0].2, runs[2].2,
+        "anchor: the first and last share a row"
+    );
+    assert_ne!(runs[0].2, runs[1].2, "anchor: the group's is another");
+    assert_eq!(kept_runs(&w), kept + 3, "each kept");
+    w.frame(true);
+    assert_eq!(
+        exact(&w.delta, &w.runs(node)),
+        runs,
+        "a FULL after it pushes the same"
+    );
+    assert_eq!(kept_pushes(&w), pushes + 3, "each as kept");
+    assert_eq!(replayed_exact(&mut w, node), runs);
+    assert_eq!(kept_pushes(&w), pushes + 6);
 }
 
 /// A run of two rows pushed as a run a row, then a glyph run and a quad

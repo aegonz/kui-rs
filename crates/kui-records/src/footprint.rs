@@ -66,9 +66,10 @@ pub trait Footprint: Record {
 /// pad, and the [`Run`] flags all of them allow.
 ///
 /// A caller that pushes the same records again (a FULL replay of stored
-/// records) keeps it and hands it to
-/// [`crate::SegmentRecorder::push_known`], which then does no work over
-/// each record.
+/// records) keeps the run the recorder finished and hands it to
+/// [`crate::SegmentRecorder::push_finished`], which does no work over
+/// each record; in debug builds it checks the run's footprint against
+/// this one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RunFootprint {
     /// The union of the records' [`Footprint::local_bounds`].
