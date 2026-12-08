@@ -873,8 +873,9 @@ func rowStrokes(_ row: Row, _ all: [Stroke]) -> (under: [Stroke], strike: [Strok
 
 /// How far the 1x ink at each piece's ends is from what `pieces` predict
 /// (scale 1): on each piece's most covered device row, the end column and
-/// its inner neighbour, skipping pixels where the undecorated picture has
-/// glyph ink. This pins the pieces' x, which the stroke rows do not see.
+/// its neighbours on both sides, skipping pixels where the undecorated
+/// picture has glyph ink. This pins the pieces' x, which the stroke rows do
+/// not see.
 func endDelta(_ render: Pixels, plain: Pixels, _ pieces: [Stroke], inkRGB: UInt32, bg: UInt32,
               alpha: Double) -> Double
 {
@@ -887,7 +888,9 @@ func endDelta(_ render: Pixels, plain: Pixels, _ pieces: [Stroke], inkRGB: UInt3
         let rows = Int(floor(piece.y - piece.width / 2)) ..< Int(ceil(piece.y + piece.width / 2))
         guard let y = rows.max(by: { cover(piece, $0) < cover(piece, $1) }) else { continue }
         let (first, last) = (Int(floor(piece.x0)), Int(ceil(piece.x1)) - 1)
-        for x in [first, first + 1, last - 1, last] where x >= 0 && x < render.width && y >= 0 && y < render.height {
+        for x in [first - 1, first, first + 1, last - 1, last, last + 1]
+            where x >= 0 && x < render.width && y >= 0 && y < render.height
+        {
             guard same(plain.rgb(x, y), bgp) else { continue }
             // Each piece is stroked on its own, so two pieces sharing a
             // pixel composite over each other (0.544 and 0.456 read 0.75).
