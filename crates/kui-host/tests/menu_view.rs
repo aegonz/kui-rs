@@ -119,14 +119,14 @@
 //!   `itemAtIndex:`, and the main menu's own delegate: an unheld fixed
 //!   chord is then searched by the view and the main menu;
 //! - the app becoming active walks the menu again after the next search;
-//! - the fire switch's no-flash arms (F-563): `item` and `send` take the
-//!   bar's chords and send the same commands as the menu's own search,
-//!   with no search of the main menu, `item` with the menu's did-send
-//!   notice and `send` without it; an item the view validates off is
-//!   declined, and AppKit's search after it declines it too; the search
-//!   line names the arm, the find's time and the key-down's own time, a
-//!   repeat's too, and a chord the arm finds no item for falls back to the
-//!   menu's search;
+//! - the fire switch's arms that find the item (F-563): `item` and `send`
+//!   take the bar's chords and send the same commands as the menu's own
+//!   search, Caps Lock's included, with no search of the main menu, `item`
+//!   with the menu's did-send notice and `send` without it; an item the
+//!   view validates off is declined, and AppKit's search after it declines
+//!   it too; the search line names the arm, the find's time and the
+//!   key-down's own time, a repeat's too, and a key whose Command layer
+//!   types another character falls back to the menu's search;
 //! - a shut view greys every item it answers and sends nothing.
 
 #[cfg(target_os = "macos")]
@@ -2581,20 +2581,22 @@ mod mac {
         NOTICES.replace(0)
     }
 
-    /// The no-flash arms fire the bar's chords as the menu's own search
-    /// does, with no search of the main menu (F-563's arm): Keep (an app
-    /// item) and each Edit chord, Shift-Cmd-Z's Redo by its upper-case
-    /// letter among them, send their commands stamped by the key, and each
-    /// press is told. `item` asks the item's menu to send the action (one
-    /// did-send notice per chord), `send` the application (none). The
-    /// control, the menu's own search: the same Keep press searches the
-    /// main menu once.
+    /// The arms that find the item fire the bar's chords as the menu's own
+    /// search does, with no search of the main menu (F-563's arm): Keep
+    /// (an app item) and each Edit chord, Shift-Cmd-Z's Redo by its
+    /// upper-case letter among them and Cmd-Z and Shift-Cmd-Z with Caps
+    /// Lock on, send their commands stamped by the key, and each press is
+    /// told. `item` asks the item's menu to send the action (one did-send
+    /// notice per chord), `send` the application (none). The control, the
+    /// menu's own search: the same Keep press searches the main menu once,
+    /// and the Caps Lock chords send what the arms sent.
     fn the_no_flash_arms_fire_the_same_chords(t: &mut Fixture) {
         let Keys {
             a, c, k, v, x, z, ..
         } = t.keys;
         let cmd = CGEventFlags::MaskCommand;
         let shift_cmd = cmd | CGEventFlags::MaskShift;
+        let caps = CGEventFlags::MaskAlphaShift;
         t.focus(ImeMode::Disabled, false);
         WORDS.publish(u64::MAX, 0);
         assert!(t.offer(k), "walked");
@@ -2613,6 +2615,8 @@ mod mac {
             for (code, flags, command) in [
                 (z, cmd, Command::Undo),
                 (z, shift_cmd, Command::Redo),
+                (z, cmd | caps, Command::Undo),
+                (z, shift_cmd | caps, Command::Redo),
                 (c, cmd, Command::Copy),
                 (x, cmd, Command::Cut),
                 (v, cmd, Command::Paste),
@@ -2635,6 +2639,16 @@ mod mac {
         );
         assert_eq!(sent(), [(Command::App(KEEP), true)]);
         assert_eq!(took().len(), 1);
+        t.focus(ImeMode::Text, true);
+        for (flags, command) in [
+            (cmd | caps, Command::Undo),
+            (shift_cmd | caps, Command::Redo),
+        ] {
+            let counted = t.dispatch_counted(&typed(z, flags));
+            assert_eq!(counted, (true, 1, 1), "the menu's own: {command:?}");
+            assert_eq!(sent(), [(command, true)], "the menu's own: {command:?}");
+            assert_eq!(took().len(), 1, "the menu's own: {command:?} told");
+        }
     }
 
     /// A no-flash arm declines an item the view validates off, as the
@@ -2682,13 +2696,14 @@ mod mac {
     /// find's time inside `search_to_action` and the key-down's own time
     /// (`key_at`), and keeps the action's stamps, which add up (the host
     /// holds the action 2 ms), Keep's validation and check mark; a held
-    /// repeat's line too, with the action that decided `Nothing`. A chord
-    /// whose characters with no modifiers no item holds (a layout that
-    /// types `c` under Command on the `j` key) falls back to the menu's
-    /// search (`fell_back=true`). The control, the menu's arm: `fire=menu`,
-    /// no find's time.
+    /// repeat's line too, with the action that decided `Nothing`. Two
+    /// presses 150 ms apart on the event clock log their own times. A key
+    /// whose Command layer types another character (a layout that types
+    /// `c` under Command on the `k` key, Keep's) falls back to the menu's
+    /// search (`fell_back=true`): AppKit may match it by the `c`. The
+    /// control, the menu's arm: `fire=menu`, no find's time.
     fn a_no_flash_arm_logs_its_line(t: &mut Fixture) {
-        let Keys { j, k, .. } = t.keys;
+        let k = t.keys.k;
         t.focus(ImeMode::Disabled, false);
         WORDS.publish(u64::MAX, 0);
         assert!(t.offer(k), "walked");
@@ -2740,9 +2755,26 @@ mod mac {
             assert!(line.contains(field), "{field:?} in {line:?}");
         }
         spans_add_up("the arm's repeat", line);
+        let mut times = [0; 2];
+        for (time, nanos) in times.iter_mut().zip([5_000_000_000, 5_150_000_000]) {
+            let event = typed_at(k, CGEventFlags::MaskCommand, nanos);
+            let lines = captured(tracing::Level::DEBUG, || {
+                assert!(t.view.offer_as_key(&event), "the arm takes Cmd-K");
+            });
+            assert_eq!(sent(), [(Command::App(KEEP), true)]);
+            assert_eq!(took().len(), 1);
+            let line = search_line(&lines);
+            let at = Duration::from_secs_f64(event.timestamp()).as_micros();
+            *time = field(line, "key_at");
+            assert_eq!(u128::from(*time), at, "the key-down's time: {line:?}");
+        }
+        assert!(
+            times[1].abs_diff(times[0]).abs_diff(150_000) <= 1,
+            "150 ms apart: {times:?}"
+        );
         let cmd = NSEventModifierFlags::Command;
         let lines = captured(tracing::Level::DEBUG, || {
-            let (_, searches) = t.offer_event(&strung("c", "j", j, cmd));
+            let (_, searches) = t.offer_event(&strung("c", "k", k, cmd));
             assert_eq!(searches, 1, "searched: the typed c is held");
         });
         // AppKit's matcher on this layout may or may not take it: read and
@@ -2972,6 +3004,15 @@ mod mac {
             ]
         };
         event.expect("a key event")
+    }
+
+    /// A key-down of the key with `code` typed with `flags` at `nanos` on
+    /// the event clock.
+    fn typed_at(code: u16, flags: CGEventFlags, nanos: u64) -> Retained<NSEvent> {
+        let event = CGEvent::new_keyboard_event(None, code, true).expect("a key event");
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_timestamp(Some(&event), nanos);
+        NSEvent::eventWithCGEvent(&event).expect("AppKit's key event")
     }
 
     /// A held key's repeat of the key with `code`, typed with `flags`.

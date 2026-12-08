@@ -129,13 +129,16 @@
 //!     follows its own written steps). A
 //!     chord the view searches the menu for is fired either by the menu's
 //!     own search (`menu`, which flashes the item's menu title) or by the
-//!     view straight at the item (`item`, and `send`, its control).
-//!     `KUI_DEV_MENU_FIRE` sets the arm at start; typing 1, 2 or 3 with no
-//!     modifier switches it to `menu`, `item` or `send` while it runs, with
-//!     an `arm ...` line on stdout. Each search line on stderr names its arm
-//!     (`fire`) and the key-down's own time (`key_at`). The question: with
-//!     `item`, does Cmd-A flash the Edit title, and does a rapid pair or a
-//!     held repeat still wait about 27 ms before its action?
+//!     view's own find of the item, sent by its menu (`item`, which
+//!     AppKit's header says highlights it too) or by the application
+//!     (`send`, no highlight). `KUI_DEV_MENU_FIRE` sets the arm at start;
+//!     typing 1, 2 or 3 with no modifier switches it to `menu`, `item` or
+//!     `send` while it runs, with an `arm ...` line on stdout when the arm
+//!     changes. Each search line on stderr names its arm (`fire`) and the
+//!     key-down's own time (`key_at`). The question: with `send`, does
+//!     Cmd-A still flash the Edit title, and does a rapid pair or a held
+//!     repeat still wait about 27 ms before its action; with `item`, does
+//!     it?
 
 use std::fmt::{self, Write as _};
 use std::process::ExitCode;
@@ -278,7 +281,8 @@ impl Field {
     }
 
     /// Switch the fire arm when `digit` is 1, 2 or 3 (step 16); whether it
-    /// was one of them.
+    /// was one of them. A digit reaches the root twice, as a key and as the
+    /// field's text, so only a change of arm is logged.
     fn arm(&mut self, digit: char) -> bool {
         let fire = match digit {
             '1' => Fire::Menu,
@@ -286,8 +290,10 @@ impl Field {
             '3' => Fire::Send,
             _ => return false,
         };
-        let took = menu_fire::set_fire(fire);
-        self.log(format_args!("arm {} switched {took}", fire.name()));
+        if menu_fire::fire() != fire {
+            let took = menu_fire::set_fire(fire);
+            self.log(format_args!("arm {} switched {took}", fire.name()));
+        }
         true
     }
 }
@@ -472,7 +478,8 @@ impl tracing::Subscriber for Stderr {
                 || metadata.target().ends_with("host_calls")
                 || metadata.target().ends_with("::alert")
                 || metadata.target().ends_with("text_view")
-                || metadata.target().starts_with("kui_host::app::menu_chords"))
+                || metadata.target().starts_with("kui_host::app::menu_chords")
+                || metadata.target().starts_with("kui_host::app::menu_fire"))
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -508,10 +515,12 @@ fn main() -> ExitCode {
     println!("beep timing: {}", on(beep));
     println!("menu search timing: {}", on(search));
     println!("menu prefilter lines: {}", on(prefilter));
-    // The fire switch (step 16) is a dev build's; the arm at start is
-    // `KUI_DEV_MENU_FIRE`'s, `menu` when unset.
-    println!("menu fire switch: {}", on(cfg!(debug_assertions)));
-    println!("menu fire arm: {}", menu_fire::fire().name());
+    // The fire switch (step 16): whether the host's switch takes an arm (a
+    // dev build's does; the switch reads `KUI_DEV_MENU_FIRE` here, `menu`
+    // when unset), and the arm at start.
+    let arm = menu_fire::fire();
+    println!("menu fire switch: {}", on(menu_fire::set_fire(arm)));
+    println!("menu fire arm: {}", arm.name());
     let options = WindowOptions {
         title: "kui: menu edit".to_owned(),
         size: Size::new(480.0, 240.0),

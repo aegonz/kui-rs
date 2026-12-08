@@ -151,9 +151,10 @@
 //!   offers too), an app's item whose chord a field types, while a field
 //!   has the focus, and any item of a shut view. An app's item the window
 //!   disabled after the menu validated it (a menu left open across the
-//!   change) sends nothing when clicked. In a dev build the view's search
-//!   can fire the chord's item without the menu's title highlight
-//!   ([`crate::app::menu_fire`], F-563's no-flash arm, a switch).
+//!   change) sends nothing when clicked. In a dev build the view can find
+//!   and fire the chord's item itself, with no search of the menu and,
+//!   in one arm, no title highlight ([`crate::app::menu_fire`], F-563's
+//!   no-flash arm, a switch).
 //!
 //! **The mode** is the latest snapshot's ([`kui_types::ImeSnapshot::mode`]),
 //! applied as the view takes it ([`TextView::sync`]), so it changes only
@@ -2664,7 +2665,7 @@ fn mods_of(flags: NSEventModifierFlags) -> &'static str {
 /// searches only a chord the menu's items could take
 /// ([`menu_chords::gate`]); `prime`: the menu is walked after this search
 /// (logged as `prime`). The search is the menu's own
-/// (`performKeyEquivalent:`), or in a dev build switched to a no-flash arm
+/// (`performKeyEquivalent:`), or in a dev build switched to another arm
 /// the view's own find and fire of the item ([`fire_chord`]).
 ///
 /// With debug events on, one debug line per search, as the beep's
@@ -2683,9 +2684,9 @@ fn mods_of(flags: NSEventModifierFlags) -> &'static str {
 /// (`set_states`, `set_state_micros`). A held app chord's repeat runs the
 /// action, which decides `Nothing`, so its line shows AppKit's own time
 /// around an action that does no work. The line also names the arm that
-/// fired the chord (`fire`, [`menu_fire::fire`]), whether a no-flash arm
-/// found no item and fell back to the menu's search (`fell_back`), the
-/// time a no-flash arm took to find the item (`find_micros`, inside
+/// fired the chord (`fire`, [`menu_fire::fire`]), whether an arm that
+/// finds the item found none and fell back to the menu's search
+/// (`fell_back`), the time such an arm took to find it (`find_micros`, inside
 /// `search_to_action`), and the key-down's own time (`key_at`, microseconds
 /// since boot), so a run's lines can be paired press by press (F-563's
 /// no-flash arm). A build that compiles debug events out (release) reads
@@ -2756,19 +2757,20 @@ fn search_menu(
 struct Fired {
     /// The chord was taken.
     taken: bool,
-    /// When a no-flash arm found the item, in seconds on the key-down's
+    /// When the view's arm found the item, in seconds on the key-down's
     /// clock, while stamped; `None` for the menu's own search.
     found_at: Option<f64>,
-    /// A no-flash arm found no item, and the menu's own search ran.
+    /// The view's arm found no item, and the menu's own search ran.
     fell_back: bool,
 }
 
 /// Fire `event` through `menu`, the main menu, by the arm `fire`
 /// ([`menu_fire`]): the menu's own search (`performKeyEquivalent:`, with
 /// its title highlight), or the item the view finds ([`menu_fire::find`])
-/// fired with no highlight ([`menu_fire::fire_item`]), falling back to the
-/// menu's search when it finds none. `stamp`: read the clock as the item
-/// is found (debug events on).
+/// sent by its menu (with the highlight) or by the application (without
+/// it) ([`menu_fire::fire_item`]), falling back to the menu's search when
+/// it finds none. `stamp`: read the clock as the item is found (debug
+/// events on).
 fn fire_chord(menu: &NSMenu, event: &NSEvent, fire: Fire, stamp: bool) -> Fired {
     let search = |fell_back| Fired {
         taken: menu.performKeyEquivalent(event),
