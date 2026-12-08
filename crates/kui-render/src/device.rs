@@ -36,7 +36,7 @@ const _: fn() = || {
 // until upstream releases ship F-249's accessors / PR 11101 and cosmic-text#556 (see
 // `docs/v2/outside-workspace.md`). Checked here so non-Metal targets and
 // builds with `kui-host/wgpu-frame-end` disabled are guarded unconditionally.
-const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 4);
+const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 5);
 
 /// How long one window waited for a lock the device's windows share: the
 /// maintain lock, or the glyph atlas's ([`crate::GlyphStats::lock`]).
