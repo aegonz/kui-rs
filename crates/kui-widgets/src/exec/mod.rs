@@ -171,7 +171,7 @@ mod sealed {
 }
 
 /// Optional line-2 text source for [`ExecPad`] (`()` for none, or
-/// [`PadLine2<Src>`] carrying a [`LabelSource`] and [`StyleId`]). Sealed.
+/// `PadLine2<Src>` carrying a [`LabelSource`] and [`StyleId`]). Sealed.
 pub trait Line2Spec: sealed::Sealed + Clone + PartialEq + Send + 'static {
     /// Whether line 2 carries a label source.
     #[doc(hidden)]
@@ -1110,7 +1110,7 @@ impl<St: ExecBayStore, Pads: PadList> Widget for ExecBay<St, Pads> {
 }
 
 /// [`ExecBay`]'s body: builds pad children, lays out equal-width horizontal
-/// rows or narrow-tier vertical columns, and writes [`PadSlot`] cells in
+/// rows or narrow-tier vertical columns, and writes `PadSlot` cells in
 /// `Place`.
 pub struct ExecBayBody<St, Pads> {
     pad_nodes: [Option<NodeId>; MAX_EXEC_PADS],

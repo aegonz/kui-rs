@@ -698,7 +698,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
         }
     }
 
-    /// Bind an external [`Hold`] cell (`Lens`, `LensAt`, or `LensAtMut` over
+    /// Bind an external [`Hold`](crate::Hold) cell (`Lens`, `LensAt`, or `LensAtMut` over
     /// `Local<Hold>` / `Shared<Hold>`) to paint hold progress in Paint via
     /// `repaint_next_frame()` (not an animation, so Reduce Motion never snaps
     /// it full). Preserves any duration already configured via [`Self::hold_ms`].
@@ -722,7 +722,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
 
     /// Require holding the pointer (or Space/Enter when `.keys(true)`) for `ms`
     /// milliseconds before firing `on_click` once, using the shared
-    /// [`HoldRecognizer`]. Blur cancels a live hold. Preserves any cell already
+    /// [`HoldRecognizer`](crate::HoldRecognizer). Blur cancels a live hold. Preserves any cell already
     /// bound via [`Self::hold`].
     ///
     /// The recognizer has no timer of its own: it fires on the first pointer

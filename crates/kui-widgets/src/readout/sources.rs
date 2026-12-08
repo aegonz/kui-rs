@@ -443,7 +443,7 @@ impl<S: State, C: BlockerCell> BlockerSource for LensAt<S, C> {
 }
 
 /// Optional text slot inside a [`super::ReadoutRow`] (`()` for absent, or
-/// [`RowText<Src>`] carrying a [`LabelSource`]). Never read in `Measure`.
+/// `RowText<Src>` carrying a [`LabelSource`]). Never read in `Measure`.
 /// Sealed.
 pub trait RowTextSpec: sealed::Sealed + Clone + PartialEq + Send + 'static {
     /// Whether this slot carries text.

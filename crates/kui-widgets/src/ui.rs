@@ -723,10 +723,12 @@ pub trait IntoNode: sealed::IntoNode {}
 impl<W: Widget> IntoNode for W {}
 impl<W: Widget> IntoNode for Hinted<W> {}
 
-/// What [`Node::show`] can mount as a parent node: any [`Container`] (the
-/// built-in ones and an app's own, through [`Ui::container`]), and
-/// [`GridLayout`], [`Surface`], [`ClippedSurface`], [`Scroll`] and [`Clip`],
-/// each with zero runtime dispatch. Sealed beyond those.
+/// What [`Node::show`] can mount as a parent node.
+///
+/// Any [`Container`] (the built-in ones and an app's own, through
+/// [`Ui::container`]), and [`GridLayout`], [`Surface`], [`ClippedSurface`],
+/// [`Scroll`] and [`Clip`], each with zero runtime dispatch. Sealed beyond
+/// those.
 pub trait ParentNode: sealed::ParentNode {}
 
 impl<C: Container> ParentNode for C {}
