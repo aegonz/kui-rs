@@ -105,6 +105,10 @@ objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default
     "NSAttributedString",
     "NSRange",
     "objc2-core-foundation",
+    # The host seam's open URL and reveal (kui-host
+    # `app/services/open_url.rs`): the parsed URL and the open's error.
+    "NSError",
+    "NSURL",
 ] }
 objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-features = false, features = [
     "std",
@@ -132,6 +136,12 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSCell",
     # A password field's content type (`NSTextContentTypePassword`).
     "NSTextContent",
+    # The host seam's open URL (kui-host `app/services/open_url.rs`):
+    # `openURL:configuration:completionHandler:` takes a block and answers
+    # with the app it opened. block2 is in Cargo.lock already; this adds an
+    # edge to it.
+    "block2",
+    "NSRunningApplication",
 ] }
 objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", default-features = false, features = [
     "std",

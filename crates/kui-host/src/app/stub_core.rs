@@ -35,6 +35,7 @@ pub struct StubCore {
     clean: bool,
     render_outcome: Option<RenderOutcome>,
     finished: bool,
+    hand_offs: u64,
 }
 
 impl Default for StubCore {
@@ -64,6 +65,7 @@ impl StubCore {
             clean: false,
             render_outcome: None,
             finished: false,
+            hand_offs: 0,
         }
     }
 
@@ -105,6 +107,12 @@ impl StubCore {
     /// Ingest-only steps while covered.
     pub const fn ingests(&self) -> u64 {
         self.ingests
+    }
+
+    /// The loop's catch-all hand-offs ([`UiCore::hand_off`]): one per
+    /// iteration.
+    pub const fn hand_offs(&self) -> u64 {
+        self.hand_offs
     }
 
     /// Frames encoded onto a drawable.
@@ -215,5 +223,9 @@ impl<T> UiCore<T> for StubCore {
 
     fn finish(&mut self) {
         self.finished = true;
+    }
+
+    fn hand_off(&mut self) {
+        self.hand_offs += 1;
     }
 }

@@ -16,7 +16,7 @@ use kui_counters::alloc::Snapshot;
 use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, PaceDisplay, RefreshKind, SlotOutcome};
 use kui_host::app::headless::HeadlessLoop;
-use kui_host::app::host_calls::{HostCallCell, HostCalls};
+use kui_host::app::host_calls::{HostCallCell, HostCalls, JobRoute};
 use kui_host::app::host_seam::FakeHost;
 use kui_host::app::menu::CommandWords;
 use kui_host::app::wake::{WakeReason, WakeSlot};
@@ -365,11 +365,11 @@ pub struct Harness {
     /// The host calls the window writes, as a runner's cell takes them
     /// ([`Self::take_host_calls`]).
     host_calls: Arc<HostCallCell>,
-    /// The window's host outbox, which the harness hands off from
-    /// ([`Self::host`]).
+    /// The window's host outbox ([`Self::host_outbox`]).
     host_outbox: Arc<HostOutbox>,
-    /// The fake host its requests go to ([`Self::host`]).
-    host: FakeHost,
+    /// The fake host its requests go to ([`Self::host`]): the route of the
+    /// harness's host-call cell, so the window's own hand-off feeds it.
+    host: Arc<FakeHost>,
     /// The background the window opened on ([`Self::opened_on`]).
     opened_on: Option<Color>,
     /// The device's raster worker, once started ([`Self::start_glyphs`]):
@@ -538,7 +538,11 @@ impl Harness {
         #[cfg(feature = "metrics")]
         let mut attached_timings = None;
         let mut opened_on = env.background;
-        let (host_calls, _wakes) = HostCallCell::counting(kui_host::window::WindowId::next());
+        let host = Arc::new(FakeHost::new());
+        let (host_calls, _wakes) = HostCallCell::counting_routed(
+            kui_host::window::WindowId::next(),
+            Arc::clone(&host) as Arc<dyn JobRoute>,
+        );
         let make_core = |wake: &Arc<WakeSlot>| {
             let mut drawing = drawing;
             if let Some(drawing) = &mut drawing {
@@ -609,7 +613,7 @@ impl Harness {
             wall,
             host_calls,
             host_outbox,
-            host: FakeHost::new(),
+            host,
             opened_on,
             glyphs: None,
             #[cfg(feature = "metrics")]
@@ -776,6 +780,9 @@ impl Harness {
     /// frame.
     pub fn edit<R>(&mut self, edit: impl FnOnce(&mut Lease<'_>) -> R) -> R {
         let result = edit(&mut self.driver.core_mut().lease());
+        // As the loop's iteration ends after app code: the host calls and
+        // requests it started leave.
+        self.driver.core_mut().hand_off_host();
         self.driver.wake().signal(WakeReason::REBUILD);
         result
     }
@@ -1055,15 +1062,16 @@ impl Harness {
         self.host_calls.take()
     }
 
-    /// The fake host the window's requests go to (host-seam note §3.5),
-    /// after handing it every request started since the last hand-off: it
+    /// The fake host the window's requests go to (host-seam note §3.5): it
     /// holds each for the test to answer, fail or drop, and takes out the
-    /// one a cancel names.
+    /// one a cancel names; or it runs each in order
+    /// ([`FakeHost::run_in_order`]).
     ///
-    /// The harness hands off when it is asked, here and in
-    /// [`Self::take_host_jobs`], in the order the requests were started.
+    /// It is the route of the window's host-call cell: the window's own
+    /// hand-off feeds it, at the end of each step and each
+    /// [`Self::edit`], in the order the requests were started. A request
+    /// still in the window's outbox has not reached it.
     pub fn host(&self) -> &FakeHost {
-        self.hand_off_host();
         &self.host
     }
 
@@ -1072,7 +1080,6 @@ impl Harness {
     /// ([`HostJob::answer`]), or drop it, which answers `Lost`.
     #[must_use]
     pub fn take_host_jobs(&self) -> Vec<HostJob> {
-        self.hand_off_host();
         self.host.take()
     }
 
@@ -1080,15 +1087,6 @@ impl Harness {
     /// close it to end the window's host, as a runner does at exit.
     pub fn host_outbox(&self) -> &Arc<HostOutbox> {
         &self.host_outbox
-    }
-
-    /// Move the requests waiting in the window's outbox to the fake host.
-    fn hand_off_host(&self) {
-        if self.host_outbox.is_waiting() {
-            let mut jobs = Vec::new();
-            self.host_outbox.take_into(&mut jobs);
-            self.host.receive(jobs);
-        }
     }
 
     /// The window's menu words as the host's menu reads them: the app's

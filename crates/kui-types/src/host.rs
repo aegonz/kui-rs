@@ -1,8 +1,11 @@
-//! The host seam's plain data (host-seam note §3.2, B1a).
+//! The host seam's plain data (host-seam note §3.2, B1a, B1b).
 //!
 //! What app code asks the OS for ([`HostRequest`]), its answer
 //! ([`HostReply`] or [`HostError`]), and the job that carries a request
 //! from the window that asked to the thread that runs it ([`HostJob`]).
+//! App code names a request by its own type ([`OpenUrl`], [`Reveal`],
+//! [`Activate`]), each an [`Ask`] that names its answer's type; a cancel is
+//! the seam's own and no `Ask`, so app code never starts one.
 //! kui-core builds requests (`kui_core::host::HostCall`,
 //! `Lease::host_send`) and kui-host runs them. Each can name this crate and
 //! neither can name the other (kui-core's `tests/dependency_gate.rs`), so
@@ -20,6 +23,11 @@
 //!   requester waits for ever. A cancelled job's sink is dropped unanswered
 //!   instead ([`HostJob::forget`]): its requester no longer waits, and an
 //!   answer would only wake its window for nothing.
+//! - **A cancelled job still queued never runs.** Every queue on a job's way
+//!   (the window's outbox, its host-call cell, the worker's queue) takes a
+//!   cancel in through [`HostJob::queue_into`]: a cancel whose request still
+//!   waits there removes it, unanswered, and goes no further. Only a cancel
+//!   for work that has left every queue reaches its executor.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -83,7 +91,10 @@ impl OpenUrl {
         }
     }
 
-    /// Any URL with a scheme, opened by the app that handles it.
+    /// Any URL with a scheme, opened by the app that handles it: `file:`
+    /// and script schemes included. Never give it untrusted input (a URL
+    /// from the network, a document or an app event): use [`Self::web`]
+    /// for links.
     #[must_use]
     pub fn any(url: impl Into<String>) -> Self {
         Self {
@@ -214,6 +225,70 @@ fn host_of(rest: &str) -> Option<&str> {
     Some(host.split_once(':').map_or(host, |(name, _)| name))
 }
 
+/// Show files in the Finder, selected, after an export (host-seam note
+/// §4 (c)). Answers `()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reveal {
+    /// The files to select.
+    pub paths: Vec<PathBuf>,
+}
+
+impl Reveal {
+    /// Select `paths` in the Finder.
+    #[must_use]
+    pub fn new(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
+        Self {
+            paths: paths.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Whether it may be shown: at least one file, each path UTF-8 (the
+    /// Finder takes them as strings, and a lossy one could select another
+    /// file). Every executor, the fake host's included, checks it first.
+    ///
+    /// # Errors
+    ///
+    /// `Invalid`, saying which rule failed.
+    pub fn check(&self) -> Result<(), HostError> {
+        if self.paths.is_empty() {
+            return Err(HostError::Invalid("no file to reveal"));
+        }
+        if self.paths.iter().any(|path| path.to_str().is_none()) {
+            return Err(HostError::Invalid("a path is not UTF-8"));
+        }
+        Ok(())
+    }
+}
+
+/// Ask to bring the app forward, after a browser round trip (host-seam
+/// note §4 (c)). The OS may decline (activation is cooperative since
+/// macOS 14). Answers `()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activate;
+
+/// A request app code may start, naming the type of its answer.
+///
+/// kui-core's `HostCall<Self::Answer>`, `Lease::host_send` and kui-host's
+/// `HostHandle` take only these. [`HostRequest::Cancel`] is none: only
+/// the seam ends a request, for the requester that started it.
+pub trait Ask: Into<HostRequest> + Send + 'static {
+    /// The answer's type, converted from the [`HostReply`] on the
+    /// answering thread.
+    type Answer: FromReply;
+}
+
+impl Ask for OpenUrl {
+    type Answer = ();
+}
+
+impl Ask for Reveal {
+    type Answer = ();
+}
+
+impl Ask for Activate {
+    type Answer = ();
+}
+
 /// A one-off piece of OS work with an optional answer. Requests queue in
 /// order; none replaces another (host calls, the newest-wins state, are
 /// kui-host's `HostCalls`).
@@ -222,16 +297,16 @@ fn host_of(rest: &str) -> Option<&str> {
 pub enum HostRequest {
     /// Open a URL (§4 (c)). Answers [`HostReply::Done`].
     OpenUrl(OpenUrl),
-    /// Show files in the Finder, selected, after an export (§4 (c)).
-    /// Answers [`HostReply::Done`].
-    Reveal(Vec<PathBuf>),
-    /// Ask to bring the app forward, after a browser round trip (§4 (c)).
-    /// The OS may decline. Answers [`HostReply::Done`].
-    Activate,
+    /// Show files in the Finder (§4 (c)). Answers [`HostReply::Done`].
+    Reveal(Reveal),
+    /// Bring the app forward (§4 (c)). Answers [`HostReply::Done`].
+    Activate(Activate),
     /// End request `ticket`'s work, on `on`, the executor that runs it. A
-    /// queued job is removed unanswered; work already handed to the OS
-    /// may still finish. A cancel for a ticket the executor no longer
-    /// holds does nothing. It has no answer.
+    /// cancel whose request still waits in a queue removes it there
+    /// ([`HostJob::queue_into`]); one that reaches the executor ends what it
+    /// can, and work already handed to the OS may still finish. A cancel
+    /// for a ticket the executor no longer holds does nothing. It has no
+    /// answer. Only the seam makes one (no [`Ask`]).
     Cancel {
         /// The request to end.
         ticket: Ticket,
@@ -245,8 +320,23 @@ impl HostRequest {
     #[must_use]
     pub const fn executor(&self) -> Executor {
         match self {
-            Self::OpenUrl(_) | Self::Reveal(_) | Self::Activate => Executor::Main,
+            Self::OpenUrl(_) | Self::Reveal(_) | Self::Activate(_) => Executor::Main,
             Self::Cancel { on, .. } => *on,
+        }
+    }
+
+    /// The request's own check ([`OpenUrl::check`], [`Reveal::check`]),
+    /// which every executor makes before it runs anything, so the fake host
+    /// and the system host refuse alike.
+    ///
+    /// # Errors
+    ///
+    /// The check's `Invalid`.
+    pub fn check(&self) -> Result<(), HostError> {
+        match self {
+            Self::OpenUrl(open) => open.check(),
+            Self::Reveal(reveal) => reveal.check(),
+            Self::Activate(_) | Self::Cancel { .. } => Ok(()),
         }
     }
 }
@@ -254,6 +344,18 @@ impl HostRequest {
 impl From<OpenUrl> for HostRequest {
     fn from(open: OpenUrl) -> Self {
         Self::OpenUrl(open)
+    }
+}
+
+impl From<Reveal> for HostRequest {
+    fn from(reveal: Reveal) -> Self {
+        Self::Reveal(reveal)
+    }
+}
+
+impl From<Activate> for HostRequest {
+    fn from(activate: Activate) -> Self {
+        Self::Activate(activate)
     }
 }
 
@@ -333,8 +435,10 @@ impl FromReply for () {
 /// Where a reply goes: a window's reply inbox (kui-core's `HostCall`), or
 /// any other waiter. It runs on the answering thread, so it must not block.
 ///
-/// The reply ends the request: its requester sends no cancel after it, so
-/// an executor delivers it only once the request's work has ended.
+/// No cancel is sent once the requester has seen the answer, so an
+/// executor delivers it only once the request's work has ended. A cancel
+/// may still race an answer the requester has not seen: an executor
+/// ignores a cancel for a ticket it no longer holds.
 pub trait ReplySink: Send + 'static {
     /// Deliver `result`.
     fn reply(self: Box<Self>, result: Result<HostReply, HostError>);
@@ -380,8 +484,10 @@ impl HostJob {
     /// Answer `result`. Returns whether a sink took it (false when nobody
     /// waits, or it was answered or forgotten before).
     ///
-    /// The answer ends the ticket: no cancel follows it, so answer only once
-    /// the request's work has ended.
+    /// No cancel is sent once the requester has seen the answer, so answer
+    /// only once the request's work has ended. A cancel may still race the
+    /// answer: an executor ignores a cancel for a ticket it no longer
+    /// holds.
     pub fn answer(mut self, result: Result<HostReply, HostError>) -> bool {
         self.reply.take().is_some_and(|sink| {
             sink.reply(result);
@@ -393,6 +499,28 @@ impl HostJob {
     /// no longer waits.
     pub fn forget(&mut self) {
         self.reply = None;
+    }
+
+    /// Queue this job at the end of `jobs`, unless it is a cancel whose
+    /// request still waits there: then that request is taken out, in
+    /// place, its sink dropped unanswered ([`Self::forget`]), and returned
+    /// for the caller to drop past its lock; the cancel goes no further.
+    ///
+    /// Every queue on a job's way takes jobs in through this, so a
+    /// cancelled job still queued never runs, and an executor sees a
+    /// cancel only for work that has left every queue. A cancel scans
+    /// `jobs` once; any other job is one push.
+    #[must_use = "the removed job is the caller's to drop, outside any lock"]
+    pub fn queue_into(self, jobs: &mut Vec<Self>) -> Option<Self> {
+        if let HostRequest::Cancel { ticket, .. } = self.request
+            && let Some(at) = jobs.iter().position(|job| job.ticket == ticket)
+        {
+            let mut removed = jobs.remove(at);
+            removed.forget();
+            return Some(removed);
+        }
+        jobs.push(self);
+        None
     }
 }
 
@@ -458,7 +586,7 @@ mod tests {
     #[test]
     fn a_job_answers_once() {
         let (sink, seen) = recorded();
-        let job = HostJob::new(HostRequest::Activate, Some(sink));
+        let job = HostJob::new(Activate.into(), Some(sink));
         assert!(job.answer(Ok(HostReply::Done)));
         assert_eq!(*seen.lock().unwrap(), [Ok(HostReply::Done)]);
     }
@@ -468,16 +596,16 @@ mod tests {
     #[test]
     fn a_job_dropped_unanswered_answers_lost_unless_forgotten() {
         let (sink, seen) = recorded();
-        drop(HostJob::new(HostRequest::Activate, Some(sink)));
+        drop(HostJob::new(Activate.into(), Some(sink)));
         assert_eq!(*seen.lock().unwrap(), [Err(HostError::Lost)]);
 
         let (sink, seen) = recorded();
-        let mut job = HostJob::new(HostRequest::Activate, Some(sink));
+        let mut job = HostJob::new(Activate.into(), Some(sink));
         job.forget();
         drop(job);
         assert!(seen.lock().unwrap().is_empty(), "a forgotten job is silent");
 
-        let job = HostJob::new(HostRequest::Activate, None);
+        let job = HostJob::new(Activate.into(), None);
         assert!(!job.answer(Ok(HostReply::Done)), "nobody waits");
     }
 
@@ -487,12 +615,97 @@ mod tests {
             HostRequest::from(OpenUrl::web("https://a.example")).executor(),
             Executor::Main
         );
-        assert_eq!(HostRequest::Reveal(Vec::new()).executor(), Executor::Main);
-        assert_eq!(HostRequest::Activate.executor(), Executor::Main);
+        assert_eq!(
+            HostRequest::from(Reveal::new(["/tmp/a.csv"])).executor(),
+            Executor::Main
+        );
+        assert_eq!(HostRequest::from(Activate).executor(), Executor::Main);
         let ticket = Ticket::next();
         for on in [Executor::Main, Executor::Worker] {
             assert_eq!(HostRequest::Cancel { ticket, on }.executor(), on);
         }
+    }
+
+    /// A cancel whose request still waits in the queue takes it out in
+    /// place, unanswered, and is not queued; a cancel for a request no
+    /// longer queued is queued; any other job is pushed.
+    #[test]
+    fn a_cancel_removes_its_request_still_queued() {
+        let (sink_a, seen_a) = recorded();
+        let (sink_c, seen_c) = recorded();
+        let a = HostJob::new(Activate.into(), Some(sink_a));
+        let b = HostJob::new(Reveal::new(["/tmp/b"]).into(), None);
+        let c = HostJob::new(Activate.into(), Some(sink_c));
+        let (ta, tb, tc) = (a.ticket, b.ticket, c.ticket);
+        let cancel = |ticket| {
+            HostJob::new(
+                HostRequest::Cancel {
+                    ticket,
+                    on: Executor::Main,
+                },
+                None,
+            )
+        };
+        let mut jobs = Vec::new();
+        for job in [a, b, c] {
+            assert!(job.queue_into(&mut jobs).is_none(), "pushed");
+        }
+        let removed = cancel(ta).queue_into(&mut jobs).expect("a was queued");
+        assert_eq!(removed.ticket, ta);
+        assert!(removed.reply.is_none(), "forgotten");
+        drop(removed);
+        assert!(seen_a.lock().unwrap().is_empty(), "removed unanswered");
+        assert_eq!(
+            jobs.iter().map(|job| job.ticket).collect::<Vec<_>>(),
+            [tb, tc],
+            "the order of the rest kept"
+        );
+        // A cancel for a request that has left this queue goes on.
+        let gone = Ticket::next();
+        assert!(cancel(gone).queue_into(&mut jobs).is_none());
+        assert_eq!(jobs.len(), 3);
+        assert!(matches!(
+            jobs[2].request,
+            HostRequest::Cancel { ticket, .. } if ticket == gone
+        ));
+        drop(jobs);
+        assert_eq!(*seen_c.lock().unwrap(), [Err(HostError::Lost)]);
+    }
+
+    /// A reveal needs a file, and each path in UTF-8; the request's check
+    /// is its own.
+    #[test]
+    fn a_reveal_needs_a_utf8_file() {
+        assert_eq!(Reveal::new(["/tmp/a", "b.txt"]).check(), Ok(()));
+        let none = Reveal::new(Vec::<PathBuf>::new());
+        assert_eq!(none.check(), Err(HostError::Invalid("no file to reveal")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = std::ffi::OsStr::from_bytes(b"/tmp/\xff");
+            assert_eq!(
+                Reveal::new([bytes]).check(),
+                Err(HostError::Invalid("a path is not UTF-8"))
+            );
+        }
+        assert_eq!(
+            HostRequest::from(none).check(),
+            Err(HostError::Invalid("no file to reveal"))
+        );
+        assert_eq!(
+            HostRequest::from(OpenUrl::web("a.example")).check(),
+            OpenUrl::web("a.example").check()
+        );
+        assert_eq!(HostRequest::from(Activate).check(), Ok(()));
+    }
+
+    /// Each request type names its answer's type.
+    #[test]
+    fn each_ask_names_its_answer() {
+        fn answer<A: Ask<Answer = ()>>(_: A) {}
+        answer(OpenUrl::web("https://a.example"));
+        answer(Reveal::new(["/tmp/a"]));
+        answer(Activate);
     }
 
     #[test]

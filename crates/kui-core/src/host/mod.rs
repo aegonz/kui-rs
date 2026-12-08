@@ -1,4 +1,4 @@
-//! A window's requests to the OS (host-seam note §3.2, B1a).
+//! A window's requests to the OS (host-seam note §3.2, B1a, B1b).
 //!
 //! The window's [`HostOutbox`], and [`HostCall`], which a view starts like
 //! kui-tokio's `Call` and whose answer lands in the state's [`Remote`].
@@ -9,16 +9,23 @@
 //!   started: an `Arc` that the window's `Phases` and every [`HostCall`]
 //!   hold, so a call can start, cancel or drop from inside `Lease::update`,
 //!   an inbox's apply or a state's removal, none of which has the lease.
-//!   The window's hand-off takes its jobs at the end of a step
-//!   ([`HostOutbox::take_into`]); a step with no request costs one relaxed
-//!   load ([`HostOutbox::is_waiting`]) and allocates nothing.
+//!   The window's hand-off takes its jobs at the end of each step that ran
+//!   app code ([`HostOutbox::take_into`]); a step with no request costs one
+//!   relaxed load ([`HostOutbox::is_waiting`]) and allocates nothing.
 //! - **A call** stamps each start with the next [`ReqId`] and a process-wide
 //!   [`Ticket`], and sets its remote pending in the same frame, keeping the
 //!   value it showed. [`HostCall::try_start`] refuses while a request is
 //!   pending ([`HostRefused::Busy`]: a panel, a Keychain write);
-//!   [`HostCall::start`] supersedes it, queueing a cancel of the old
-//!   request's work just before the new request. Once the outbox has
-//!   closed, either is refused [`HostRefused::Closed`] and changes nothing.
+//!   [`HostCall::start`] supersedes it, ending the old request's work just
+//!   before the new request. Once the outbox has closed, either is refused
+//!   [`HostRefused::Closed`] and changes nothing. A call takes only an
+//!   [`Ask`], a request that names its answer's type, so app code never
+//!   starts a cancel.
+//! - **A cancel** (a superseding start, [`HostCall::cancel`], a dropped
+//!   call) whose request still waits in the outbox removes it there,
+//!   unanswered, and sends nothing ([`HostJob::queue_into`]): a request
+//!   started and ended in one step never leaves the window. Otherwise the
+//!   cancel follows it to its executor, in the same queue.
 //! - **The answer** comes back through a one-reply inbox
 //!   ([`crate::remote::Newer`]) that the state owns and applies with
 //!   [`Reply::apply`]: it is never full, so the host never waits on the UI,
@@ -29,7 +36,10 @@
 //!   [`Failure::App`].
 //! - **No request hangs:** a job dropped unanswered answers `Lost`
 //!   ([`HostJob`]), and the outbox answers `Closed` for each job it still
-//!   holds when it closes or drops.
+//!   holds when it closes or drops. The window's last hand-off runs as its
+//!   loop ends, after its close handlers, and its `Phases` close the outbox
+//!   as they drop afterwards, so a call that outlives its window is refused
+//!   `Closed`.
 //! - **No needless cancel:** a call sends a cancel (a superseding start,
 //!   [`HostCall::cancel`], a dropped call) only for a request whose answer
 //!   has not come, so removing a state whose request has settled sends the
@@ -39,13 +49,17 @@
 //! it ([`crate::phase::Lease::host_call`]), and is started on that window's
 //! UI thread.
 
+mod outbox;
+
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use kui_types::host::{
-    Executor, FromReply, HostError, HostJob, HostReply, HostRequest, OpenUrl, ReplySink, Ticket,
+    Activate, Ask, Executor, FromReply, HostError, HostJob, HostReply, HostRequest, OpenUrl,
+    ReplySink, Reveal, Ticket,
 };
+pub use outbox::HostOutbox;
 
 use crate::cells::Local;
 use crate::inbox::InboxTx;
@@ -75,131 +89,23 @@ impl fmt::Display for HostRefused {
 
 impl std::error::Error for HostRefused {}
 
-/// A window's queue of the requests its app code started, until the
-/// window's hand-off takes them. See the module doc.
-///
-/// A short lock that only the window's own thread takes in practice,
-/// plus a relaxed flag set while jobs wait.
-#[derive(Default)]
-pub struct HostOutbox {
-    queue: Mutex<Queue>,
-    /// Set by a push, cleared by a take: the hand-off's one load.
-    waiting: AtomicBool,
-}
+/// The window's outbox as its `Phases` hold it: the one handle that
+/// closes it as it drops (the window has gone), so a call that outlives
+/// its window is refused [`HostRefused::Closed`] and the jobs left answer
+/// `Closed`. Every [`HostCall`] holds a plain clone of the `Arc`.
+#[derive(Debug, Default)]
+pub(crate) struct WindowOutbox(Arc<HostOutbox>);
 
-#[derive(Default)]
-struct Queue {
-    jobs: Vec<HostJob>,
-    closed: bool,
-}
-
-impl HostOutbox {
-    /// An open, empty outbox. It allocates nothing until its first job.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Push the jobs `push` adds, unless the outbox has closed: then `push`
-    /// is not called (no job is made, so no sink answers), and false.
-    fn push_with(&self, push: impl FnOnce(&mut Vec<HostJob>)) -> bool {
-        let mut queue = self.lock();
-        if queue.closed {
-            return false;
-        }
-        push(&mut queue.jobs);
-        if !queue.jobs.is_empty() {
-            self.waiting.store(true, Ordering::Relaxed);
-        }
-        true
-    }
-
-    /// Queue `request` with no reply: nobody waits for its answer, and
-    /// an error is the executor's to log. Returns its ticket, or `None`
-    /// once the outbox has closed (the request drops here).
-    pub fn send(&self, request: HostRequest) -> Option<Ticket> {
-        let ticket = Ticket::next();
-        self.push_with(|jobs| {
-            jobs.push(HostJob {
-                ticket,
-                window: None,
-                request,
-                reply: None,
-            });
-        })
-        .then_some(ticket)
-    }
-
-    /// Whether jobs wait: the hand-off's check, one relaxed load. A push
-    /// from another thread may be seen a hand-off late; the window's own
-    /// pushes never are.
-    #[must_use]
-    pub fn is_waiting(&self) -> bool {
-        self.waiting.load(Ordering::Relaxed)
-    }
-
-    /// The hand-off's take: move every waiting job, in order, to the end
-    /// of `jobs`. Into an empty `jobs` it swaps the two buffers, so a
-    /// hand-off that passes back the buffer of its last take, emptied,
-    /// keeps both capacities and allocates nothing once warm. Returns how
-    /// many it moved.
-    pub fn take_into(&self, jobs: &mut Vec<HostJob>) -> usize {
-        let mut queue = self.lock();
-        self.waiting.store(false, Ordering::Relaxed);
-        let moved = queue.jobs.len();
-        if jobs.is_empty() {
-            std::mem::swap(&mut queue.jobs, jobs);
-        } else {
-            jobs.append(&mut queue.jobs);
-        }
-        moved
-    }
-
-    /// Close the outbox, as its window's host ends: later starts are
-    /// refused [`HostRefused::Closed`], and each job still waiting answers
-    /// [`HostError::Closed`] (it was never sent), past the lock.
-    pub fn close(&self) {
-        let jobs = {
-            let mut queue = self.lock();
-            queue.closed = true;
-            self.waiting.store(false, Ordering::Relaxed);
-            std::mem::take(&mut queue.jobs)
-        };
-        answer_closed(jobs);
-    }
-
-    /// Whether it has closed.
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        self.lock().closed
+impl WindowOutbox {
+    /// The outbox.
+    pub(crate) const fn get(&self) -> &Arc<HostOutbox> {
+        &self.0
     }
 }
 
-/// Answer each of `jobs` [`HostError::Closed`]: they were never sent.
-fn answer_closed(jobs: Vec<HostJob>) {
-    for job in jobs {
-        job.answer(Err(HostError::Closed));
-    }
-}
-
-impl Drop for HostOutbox {
-    /// The last holder has gone (the window and its calls): the jobs left
-    /// were never sent, and answer `Closed`.
+impl Drop for WindowOutbox {
     fn drop(&mut self) {
-        let queue = self.queue.get_mut().unwrap_or_else(PoisonError::into_inner);
-        answer_closed(std::mem::take(&mut queue.jobs));
-    }
-}
-
-impl fmt::Debug for HostOutbox {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HostOutbox")
-            .field("waiting", &self.is_waiting())
-            .finish_non_exhaustive()
+        self.0.close();
     }
 }
 
@@ -229,8 +135,8 @@ pub struct HostCall<T> {
     outbox: Arc<HostOutbox>,
     replies: InboxTx<Reply<T, HostError>, Newer>,
     /// The newest request id answered: each reply sink raises it on the
-    /// answering thread, before its push. Relaxed: a stale read only
-    /// sends a cancel the executor ignores.
+    /// answering thread, after its conversion and before its push.
+    /// Relaxed: a stale read only sends a cancel the executor ignores.
     answered: Arc<AtomicU64>,
     stamped: u64,
     /// The last request sent, until a cancel ends it.
@@ -266,7 +172,7 @@ impl<T: FromReply> HostCall<T> {
         &mut self,
         remote: &mut Local<Remote<T, HostError>>,
         marks: &mut Marks,
-        request: impl Into<HostRequest>,
+        request: impl Ask<Answer = T>,
     ) -> Result<ReqId, HostRefused> {
         if remote.current().is_pending() {
             return Err(HostRefused::Busy);
@@ -275,9 +181,11 @@ impl<T: FromReply> HostCall<T> {
     }
 
     /// Start `request`, superseding a pending one: its answer turns stale,
-    /// and a cancel of its work goes just before the new request, in the
-    /// same queue. The remote is pending from this frame, keeping the value
-    /// it showed.
+    /// and its work ends just before the new request. Still in the
+    /// window's outbox (started in this step), it is removed there,
+    /// unanswered; otherwise a cancel of its work goes just before the new
+    /// request, in the same queue. The remote is pending from this frame,
+    /// keeping the value it showed.
     ///
     /// # Errors
     ///
@@ -290,7 +198,7 @@ impl<T: FromReply> HostCall<T> {
         &mut self,
         remote: &mut Local<Remote<T, HostError>>,
         marks: &mut Marks,
-        request: impl Into<HostRequest>,
+        request: impl Ask<Answer = T>,
     ) -> Result<ReqId, HostRefused> {
         let request = request.into();
         let req = ReqId::new(self.stamped + 1);
@@ -310,15 +218,14 @@ impl<T: FromReply> HostCall<T> {
         // The job is made inside the push, so a refused start makes none
         // and no sink answers for a request id the next start will reuse.
         let sent = self.outbox.push_with(|jobs| {
-            if let Some(old) = old {
-                jobs.push(cancel_job(old));
-            }
+            let removed = old.and_then(|old| cancel_job(old).queue_into(jobs));
             jobs.push(HostJob {
                 ticket,
                 window: None,
                 request,
                 reply: Some(sink),
             });
+            removed
         });
         if !sent {
             return Err(HostRefused::Closed);
@@ -330,8 +237,9 @@ impl<T: FromReply> HostCall<T> {
     }
 
     /// Drop the pending request: the remote goes back to the value it
-    /// showed (`Ready`), or `Idle`, and a cancel of its work is queued
-    /// unless its answer has already come (not yet applied). Its
+    /// showed (`Ready`), or `Idle`, and its work ends unless its answer has
+    /// already come (not yet applied): removed from the window's outbox
+    /// when it still waits there, else by a cancel queued after it. Its
     /// effect may still have happened (an open URL already handed to the
     /// OS). Returns the request dropped, or `None` (nothing changed) when
     /// nothing is pending. Once the window's host has ended the cancel is
@@ -345,7 +253,8 @@ impl<T: FromReply> HostCall<T> {
         if let Some(sent) = self.last.take_if(|sent| sent.req == req)
             && self.unanswered(&sent)
         {
-            self.outbox.push_with(|jobs| jobs.push(cancel_job(sent)));
+            self.outbox
+                .push_with(|jobs| cancel_job(sent).queue_into(jobs));
         }
         remote.edit(marks, |remote| remote.cancel());
         Some(req)
@@ -353,7 +262,10 @@ impl<T: FromReply> HostCall<T> {
 }
 
 impl<T> HostCall<T> {
-    /// The ticket of the last request sent, until a cancel ends it.
+    /// The ticket of the last request sent, until a cancel ends it: for
+    /// logs and tests, to match the job a host received. App code cannot
+    /// cancel by it: no [`Ask`] is a cancel, so only this call ends its
+    /// request.
     #[must_use]
     pub fn ticket(&self) -> Option<Ticket> {
         self.last.map(|sent| sent.ticket)
@@ -366,15 +278,16 @@ impl<T> HostCall<T> {
 }
 
 impl<T> Drop for HostCall<T> {
-    /// Its state was removed: queue a cancel of the last request sent,
-    /// unless its answer has come. An answer racing the drop may still be
-    /// cancelled; an executor ignores a cancel for a ticket it no longer
-    /// holds.
+    /// Its state was removed: end the last request sent, unless its answer
+    /// has come (removed from the outbox when it still waits there, else
+    /// by a cancel). An answer racing the drop may still be cancelled; an
+    /// executor ignores a cancel for a ticket it no longer holds.
     fn drop(&mut self) {
         if let Some(sent) = self.last.take()
             && self.unanswered(&sent)
         {
-            self.outbox.push_with(|jobs| jobs.push(cancel_job(sent)));
+            self.outbox
+                .push_with(|jobs| cancel_job(sent).queue_into(jobs));
         }
     }
 }
@@ -388,7 +301,9 @@ impl<T> fmt::Debug for HostCall<T> {
     }
 }
 
-/// A cancel of `sent`'s work, to its executor. Nobody waits for it.
+/// A cancel of `sent`'s work, to its executor. Nobody waits for it. Taken
+/// in by [`HostJob::queue_into`], which removes `sent` instead while it
+/// still waits.
 fn cancel_job(sent: Sent) -> HostJob {
     HostJob::new(
         HostRequest::Cancel {
@@ -415,9 +330,12 @@ impl<T: FromReply> ReplySink for InboxSink<T> {
             answered,
             req,
         } = *self;
+        // The conversion first: a conversion that panics leaves the
+        // request unanswered, so its call still ends it (a cancel), and the
+        // job it unwinds through answers nothing more (its sink is gone).
+        let result = result.and_then(T::from_reply).map_err(failure);
         answered.fetch_max(req.get(), Ordering::Relaxed);
         drop(answered);
-        let result = result.and_then(T::from_reply).map_err(failure);
         let mut displaced = None;
         // A folding inbox is never full; `Closed` means the state has gone,
         // and nobody waits. What the push displaces (an applied reply's
@@ -676,7 +594,7 @@ mod tests {
         assert_eq!(rig.start("https://b.example"), Err(HostRefused::Closed));
         assert_eq!(rig.marks.srcs().len(), marked, "a refusal marks nothing");
         assert!(rig.take().is_empty());
-        assert_eq!(rig.outbox.send(HostRequest::Activate), None);
+        assert_eq!(rig.outbox.send(Activate), None);
         rig.apply();
         assert_eq!(
             rig.remote(),
@@ -777,13 +695,11 @@ mod tests {
     #[test]
     fn the_take_keeps_the_order() {
         let outbox = HostOutbox::new();
-        let tickets: Vec<_> = (0..3)
-            .map(|_| outbox.send(HostRequest::Activate).unwrap())
-            .collect();
+        let tickets: Vec<_> = (0..3).map(|_| outbox.send(Activate).unwrap()).collect();
         let mut jobs = Vec::with_capacity(8);
         assert_eq!(outbox.take_into(&mut jobs), 3);
         assert_eq!(jobs.iter().map(|j| j.ticket).collect::<Vec<_>>(), tickets);
-        let more = outbox.send(HostRequest::Activate).unwrap();
+        let more = outbox.send(Activate).unwrap();
         assert_eq!(outbox.take_into(&mut jobs), 1);
         assert_eq!(jobs.len(), 4, "appended");
         assert_eq!(jobs.last().map(|j| j.ticket), Some(more));
@@ -791,24 +707,144 @@ mod tests {
         assert!(jobs.iter().all(|job| job.reply.is_none()));
     }
 
+    /// Two starts in one step (no hand-off between): the first request
+    /// still waits in the outbox, so the second removes it there,
+    /// unanswered, and no cancel is queued. An executor that runs a batch
+    /// in order never sees the first.
+    #[test]
+    fn two_starts_in_one_step_leave_only_the_second() {
+        let mut rig = Rig::new();
+        rig.start("https://a.example").unwrap();
+        let first = rig.call.ticket().unwrap();
+        rig.start("https://b.example").unwrap();
+        let second = rig.call.ticket().unwrap();
+        let jobs = rig.take();
+        assert_eq!(
+            jobs.iter().map(|job| job.ticket).collect::<Vec<_>>(),
+            [second],
+            "the first ({first:?}) was removed, and no cancel follows"
+        );
+        assert!(cancels(&jobs).is_empty());
+        for job in jobs {
+            job.answer(Ok(HostReply::Done));
+        }
+        rig.apply();
+        assert_eq!(
+            rig.remote(),
+            Opened::Ready {
+                req: ReqId::new(2),
+                value: ()
+            },
+            "the removed request answered nothing"
+        );
+    }
+
+    /// A start cancelled, or its call dropped, in the step that started it
+    /// leaves the outbox empty: nothing reaches the host.
+    #[test]
+    fn a_request_ended_in_its_own_step_never_leaves() {
+        let mut rig = Rig::new();
+        rig.start("https://a.example").unwrap();
+        let (remote, marks) = (&mut rig.remote, &mut rig.marks);
+        assert_eq!(rig.call.cancel(remote, marks), Some(ReqId::new(1)));
+        assert!(!rig.outbox.is_waiting(), "the flag follows the queue");
+        assert!(rig.take().is_empty(), "cancelled in its own step");
+        assert_eq!(rig.remote(), Opened::Idle);
+
+        let mut rig = Rig::new();
+        rig.start("https://a.example").unwrap();
+        let Rig { outbox, call, .. } = rig;
+        drop(call);
+        let mut jobs = Vec::new();
+        assert_eq!(outbox.take_into(&mut jobs), 0, "dropped in its own step");
+    }
+
+    /// The answer type of a request whose conversion panics.
+    #[derive(Debug)]
+    struct Boom;
+
+    impl FromReply for Boom {
+        fn from_reply(_: HostReply) -> Result<Self, HostError> {
+            panic!("the conversion panics");
+        }
+    }
+
+    /// A request whose answer is a `Boom`.
+    struct Probe;
+
+    impl From<Probe> for HostRequest {
+        fn from(_: Probe) -> Self {
+            Activate.into()
+        }
+    }
+
+    impl Ask for Probe {
+        type Answer = Boom;
+    }
+
+    /// A conversion that panics raises no answered stamp (the conversion
+    /// runs before it), so the call still ends its request: its cancel
+    /// is queued. The job it unwound through answers nothing more.
+    #[test]
+    fn a_panicking_conversion_leaves_the_request_cancellable() {
+        let changes = Changes::new(64, || {});
+        let outbox = Arc::new(HostOutbox::new());
+        let (inbox, replies) = Inbox::new(&changes, 1, Newer);
+        let mut call = HostCall::<Boom>::new(Arc::clone(&outbox), replies);
+        let mut remote = Local::tracked(Remote::<Boom, HostError>::Idle, 7);
+        let mut marks = Marks::new();
+        call.start(&mut remote, &mut marks, Probe).unwrap();
+        let mut jobs = Vec::new();
+        outbox.take_into(&mut jobs);
+        let job = jobs.pop().unwrap();
+        let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            job.answer(Ok(HostReply::Done))
+        }));
+        assert!(answered.is_err(), "the conversion panicked");
+        assert_eq!(call.cancel(&mut remote, &mut marks), Some(ReqId::new(1)));
+        outbox.take_into(&mut jobs);
+        assert_eq!(
+            jobs.iter()
+                .filter(|job| matches!(job.request, HostRequest::Cancel { .. }))
+                .count(),
+            1,
+            "the unanswered request is cancelled"
+        );
+        drop(inbox);
+    }
+
+    /// The window's own handle closes the outbox as the window's `Phases`
+    /// drop: a call that outlives them is refused `Closed`.
+    #[test]
+    fn the_windows_handle_closes_the_outbox_as_it_drops() {
+        let owner = WindowOutbox::default();
+        let outbox = Arc::clone(owner.get());
+        assert!(!outbox.is_closed());
+        drop(owner);
+        assert!(outbox.is_closed());
+        assert_eq!(outbox.send(Activate), None);
+    }
+
     /// An outbox dropped with jobs in it answers them `Closed`.
     #[test]
     fn an_outbox_dropped_with_jobs_answers_closed() {
-        let mut rig = Rig::new();
-        rig.start("https://a.example").unwrap();
-        let Rig {
-            outbox,
-            call,
-            mut inbox,
-            mut remote,
-            mut marks,
-            ..
-        } = rig;
-        drop(call);
+        type Log = Arc<std::sync::Mutex<Vec<Result<HostReply, HostError>>>>;
+        struct Record(Log);
+        impl ReplySink for Record {
+            fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(result);
+            }
+        }
+        let seen = Log::default();
+        let outbox = HostOutbox::new();
+        let sink = Box::new(Record(Arc::clone(&seen)));
+        assert!(
+            outbox.push_with(|jobs| HostJob::new(Activate.into(), Some(sink)).queue_into(jobs))
+        );
         drop(outbox);
-        inbox.drain(Budget::UNLIMITED, |reply| {
-            reply.apply(&mut remote, &mut marks);
-        });
-        assert_eq!(remote.current().error(), Some(&Failure::Closed));
+        assert_eq!(*seen.lock().unwrap(), [Err(HostError::Closed)]);
     }
 }

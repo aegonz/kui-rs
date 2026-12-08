@@ -4,9 +4,12 @@
 //! cell rows, the window's changed bits ([`Changes`]) and the exposure
 //! that clears a waker's cover flag (`Changes::uncover`), the inbox (its
 //! merge at every push, and the waker a full non-blocking push leaves),
-//! the latest map, and a later window's subscription
+//! the latest map, a later window's subscription
 //! to a cell made for several (the pairing per cell shape, and the
-//! slots' reuse across a writer, a last drop and a drain). loom
+//! slots' reuse across a writer, a last drop and a drain), and a window's
+//! host outbox (`src/host/outbox.rs`) as the producer of the hand-off's
+//! take: a cancel removes its request still queued or follows it, and a
+//! close racing a push answers every job once. loom
 //! runs each model under every interleaving up to the preemption bound,
 //! including the older stores a load may read, and reports a write to a
 //! `loom::cell::UnsafeCell` that overlaps a live read with no
@@ -52,15 +55,23 @@ mod inbox;
 #[path = "../src/latest_map.rs"]
 mod latest_map;
 
+#[allow(dead_code)]
+#[path = "../src/host/outbox.rs"]
+mod outbox;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cells::Changes;
 use cells::latest::Latest;
 use cells::shared::Shared;
 use inbox::{Budget, Closed, Inbox, Never, Tail, TryPushError};
+use kui_types::host::{
+    Activate, Executor, HostError, HostJob, HostReply, HostRequest, ReplySink, Ticket,
+};
 use latest_map::LatestMap;
 use loom::sync::atomic::AtomicBool;
 use loom::thread;
+use outbox::HostOutbox;
 
 /// A change set whose wakes are counted in a std atomic, which loom does
 /// not see, so counting adds no synchronization that could hide a missing
@@ -1003,5 +1014,115 @@ fn a_revival_across_the_drain_never_frees_an_id_twice() {
         assert!(again.is_ok(), "the slot is released");
         drop(again);
         frame(&c);
+    });
+}
+
+/// What a recording sink was given, in a std lock loom does not see.
+type HostLog = std::sync::Arc<std::sync::Mutex<Vec<(u64, Result<HostReply, HostError>)>>>;
+
+/// A reply sink that records its answer under its tag.
+struct HostRecord(u64, HostLog);
+
+impl ReplySink for HostRecord {
+    fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+        self.1.lock().unwrap().push((self.0, result));
+    }
+}
+
+fn host_job(tag: u64, log: &HostLog) -> HostJob {
+    HostJob::new(
+        Activate.into(),
+        Some(Box::new(HostRecord(tag, std::sync::Arc::clone(log)))),
+    )
+}
+
+fn host_cancel(ticket: Ticket) -> HostJob {
+    HostJob::new(
+        HostRequest::Cancel {
+            ticket,
+            on: Executor::Main,
+        },
+        None,
+    )
+}
+
+/// The UI thread queues A, a cancel of A and B while the hand-off takes
+/// twice; a last take once quiet gets the rest. The cancel either found A
+/// still queued (A never leaves and answers nothing) or follows it in the
+/// taken order; B leaves last; nothing is taken twice or lost, the flag
+/// is clear once all is taken, and each job answers once.
+#[test]
+fn host_outbox_cancel_removes_or_follows_its_request() {
+    loom::model(|| {
+        let log = HostLog::default();
+        let outbox = loom::sync::Arc::new(HostOutbox::new());
+        let (a, b) = (host_job(1, &log), host_job(2, &log));
+        let (ta, tb) = (a.ticket, b.ticket);
+        let ui = {
+            let outbox = loom::sync::Arc::clone(&outbox);
+            thread::spawn(move || {
+                assert!(outbox.push_with(|jobs| a.queue_into(jobs)));
+                assert!(outbox.push_with(|jobs| host_cancel(ta).queue_into(jobs)));
+                assert!(outbox.push_with(|jobs| b.queue_into(jobs)));
+            })
+        };
+        let mut taken = Vec::new();
+        for _ in 0..2 {
+            if outbox.is_waiting() {
+                outbox.take_into(&mut taken);
+            }
+        }
+        ui.join().expect("ui thread");
+        outbox.take_into(&mut taken);
+        assert!(!outbox.is_waiting(), "all taken");
+        let at = |ticket| taken.iter().position(|job: &HostJob| job.ticket == ticket);
+        let cancel_at = taken.iter().position(
+            |job| matches!(job.request, HostRequest::Cancel { ticket, .. } if ticket == ta),
+        );
+        let ran_a = match (at(ta), cancel_at) {
+            (Some(a), Some(cancel)) => {
+                assert!(a < cancel, "the cancel follows its request");
+                true
+            }
+            (None, None) => false,
+            other => panic!("a cancel without its request, or the reverse: {other:?}"),
+        };
+        assert_eq!(at(tb), Some(taken.len() - 1), "B leaves last");
+        for job in taken {
+            job.answer(Ok(HostReply::Done));
+        }
+        let mut answered: Vec<u64> = log.lock().unwrap().iter().map(|(tag, _)| *tag).collect();
+        answered.sort_unstable();
+        assert_eq!(answered, if ran_a { vec![1, 2] } else { vec![2] });
+    });
+}
+
+/// A push races the close: a refused push makes no job (it is made inside
+/// the push), and an accepted one is answered `Closed` by the close or
+/// taken by the hand-off, never both, never lost.
+#[test]
+fn host_outbox_close_racing_a_push_answers_each_job_once() {
+    loom::model(|| {
+        let log = HostLog::default();
+        let outbox = loom::sync::Arc::new(HostOutbox::new());
+        let ui = {
+            let (outbox, log) = (loom::sync::Arc::clone(&outbox), std::sync::Arc::clone(&log));
+            thread::spawn(move || outbox.push_with(|jobs| host_job(1, &log).queue_into(jobs)))
+        };
+        let mut taken = Vec::new();
+        outbox.take_into(&mut taken);
+        outbox.close();
+        let pushed = ui.join().expect("ui thread");
+        assert!(outbox.is_closed() && !outbox.is_waiting());
+        let took = !taken.is_empty();
+        for job in taken {
+            job.answer(Ok(HostReply::Done));
+        }
+        let answers = std::mem::take(&mut *log.lock().unwrap());
+        match (pushed, took) {
+            (false, _) => assert!(answers.is_empty(), "a refused push makes no job"),
+            (true, true) => assert_eq!(answers, [(1, Ok(HostReply::Done))]),
+            (true, false) => assert_eq!(answers, [(1, Err(HostError::Closed))]),
+        }
     });
 }

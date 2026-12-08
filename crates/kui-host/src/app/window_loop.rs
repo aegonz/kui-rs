@@ -252,6 +252,17 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     /// The loop ends: the window closed or the host shut it down.
     fn finish(&mut self) {}
 
+    /// The catch-all hand-off of the host requests app code started
+    /// (host-seam note §3.2, the hand-off's step 3): the loop calls it at
+    /// the end of every iteration, all of which call into app code (the
+    /// wake check at least), inside the iteration's held-wake scope. A
+    /// core hands off its window's outbox to its host here, so a request
+    /// started where no frame follows (a covered window's ingest, a
+    /// non-input event's handler) leaves at once. With nothing started it
+    /// must cost one relaxed load. By default there is no outbox.
+    #[inline]
+    fn hand_off(&mut self) {}
+
     /// Take a pending runtime surface background colour change (`F-219`),
     /// clearing it: the loop hands it to [`Present::set_background`] after
     /// each event and after each frame's present call (or its build, when
@@ -836,6 +847,9 @@ where
             self.slot_step(now, &mut held)
         };
         self.sync_link(now);
+        // Inside the scope: a worker job's wake waits for the iteration's
+        // end, after the frame's present call.
+        self.core.hand_off();
         #[cfg(feature = "metrics")]
         held.close();
         next
@@ -3222,6 +3236,44 @@ mod tests {
             }
             assert_eq!(rig.presented().len(), presented + 1, "one frame");
         }
+    }
+
+    /// Every iteration ends with one catch-all hand-off (host-seam note
+    /// §3.2): the frame's, and a covered window's ingest's, which builds
+    /// no frame.
+    #[test]
+    fn every_iteration_ends_with_one_hand_off() {
+        let mut rig = Rig::new(false);
+        let run = |rig: &mut Rig| {
+            let mut iterations = 0;
+            for _ in 0..16 {
+                iterations += 1;
+                if matches!(rig.window_loop.iterate(), Iteration::Park) {
+                    return iterations;
+                }
+            }
+            panic!("the loop never parked");
+        };
+        let mut iterations = run(&mut rig);
+        assert_eq!(
+            rig.window_loop.core().hand_offs(),
+            iterations,
+            "the first frame's"
+        );
+        rig.events
+            .send(WindowEvent::Occluded { occluded: true })
+            .expect("queued");
+        iterations += run(&mut rig);
+        let ingests = rig.window_loop.core().ingests();
+        rig.clock.advance(Duration::from_millis(300));
+        rig.wake.signal(WakeReason::WAITING);
+        iterations += run(&mut rig);
+        assert_eq!(
+            rig.window_loop.core().ingests(),
+            ingests + 1,
+            "a covered ingest"
+        );
+        assert_eq!(rig.window_loop.core().hand_offs(), iterations);
     }
 
     /// A covered window builds nothing until it is reported visible; the
