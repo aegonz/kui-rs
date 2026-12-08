@@ -90,7 +90,7 @@ impl Component for ListRow {
 
 kui_core::state! {
     struct FormModel {
-        symbol: FieldState,
+        name: FieldState,
         note: FieldState,
     }
 }
@@ -164,18 +164,18 @@ impl FullRa0Scene {
                     .padding(EdgeInsets::all(14.0))
                     .show(|ui| {
                         ui.column().gap(10.0).hug().stretch().show(|ui| {
-                            ui.add(Label::text("Order Form", self.caption).ink(Token::Muted));
+                            ui.add(Label::text("Entry Form", self.caption).ink(Token::Muted));
                             ui.grid(&FORM_COLUMNS).gap(10.0).show(|ui| {
-                                ui.add(Label::text("Symbol", self.caption).ink(Token::Muted));
+                                ui.add(Label::text("Name", self.caption).ink(Token::Muted));
                                 ui.add(
-                                    TextField::of(FormModel::symbol(form), self.field)
-                                        .placeholder("AAPL")
+                                    TextField::of(FormModel::name(form), self.field)
+                                        .placeholder("Untitled")
                                         .width(220.0),
                                 );
                                 ui.add(Label::text("Note", self.caption).ink(Token::Muted));
                                 ui.add(
                                     TextField::of(FormModel::note(form), self.field)
-                                        .placeholder("Limit order")
+                                        .placeholder("Optional")
                                         .width(220.0),
                                 );
                             });
@@ -184,7 +184,7 @@ impl FullRa0Scene {
                                 ui.add(Button::labeled("Submit", self.body, ()).primary());
                                 ui.sized(SizedBox::height(20.0)).flex(1).show(|ui| {
                                     ui.add(
-                                        Label::text("#1: NVDA / LMT", self.caption)
+                                        Label::text("#1: Plan / Low", self.caption)
                                             .ink(Token::Muted)
                                             .align(Align2::LEFT_CENTER),
                                     );
@@ -435,11 +435,11 @@ fn assert_ra0_structural_parity(phases: &Phases, vp: [f32; 4]) {
     }
     assert_eq!(
         focusables, 4,
-        "RA0 has 4 focusable controls (Increment, Symbol, Note, Submit)"
+        "RA0 has 4 focusable controls (Increment, Name, Note, Submit)"
     );
     assert_eq!(scrolls, 1, "RA0 has 1 vertical Scroll");
-    // 1,000 ListRow labels + 6 static labels (heading, Counter, Order Form,
-    // Symbol, Note, Labels (1,000)) + 2 readout labels (Count, submitted).
+    // 1,000 ListRow labels + 6 static labels (heading, Counter, Entry Form,
+    // Name, Note, Labels (1,000)) + 2 readout labels (Count, submitted).
     assert_eq!(
         labels,
         LIST_COUNT as usize + 8,
@@ -505,7 +505,7 @@ fn verify_full_scene_at_scale(scale: f32) {
         let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
         let form_st = lease.insert_state(|cx| FormModel {
-            symbol: FieldState::with_capacity(cx, 256),
+            name: FieldState::with_capacity(cx, 256),
             note: FieldState::with_capacity(cx, 256),
         });
         let scroll_st = lease.insert_state(ScrollState::new);
@@ -566,7 +566,7 @@ fn verify_full_scene_at_scale(scale: f32) {
     }
     phases.dispatch(&mut pending, now);
     let _ = phases.lease().update(form_st, |m, marks| {
-        let _ = m.symbol.set_text(marks, "NVDA");
+        let _ = m.name.set_text(marks, "Plan");
     });
     ScrollState::set_offset(&mut phases.lease(), scroll_st, 0.0, 4_811.25);
     delta.reset();

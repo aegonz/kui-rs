@@ -1,4 +1,4 @@
-//! the app's phase-1 login (k-design §2.5, K1r's exit), written against the
+//! An app's sign-in (k-design §2.5, K1r's exit), written against the
 //! facade alone: `kui::prelude`, `kui::tokio` and `kui::testing`, on the
 //! app's own multi-thread runtime. A click on Sign In shows the request
 //! pending in the frame that handles the click; the server's reply shows on
@@ -67,7 +67,7 @@ state! {
 fn sign_in(login: &mut Login, marks: &mut Marks) {
     let password = (login.password.value).edit_if(marks, |value| (value.text().to_owned(), false));
     let credentials = Credentials {
-        user: "trader".to_owned(),
+        user: "demo".to_owned(),
         password,
     };
     let started = login
@@ -305,7 +305,7 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
     HOLD.store(false, Ordering::Release);
     assert_eq!(reply(&mut harness, "Try again"), "ready");
     let signed_in = Some(Session {
-        user: "trader".to_owned(),
+        user: "demo".to_owned(),
     });
     {
         let lease = harness.core_mut().lease();
