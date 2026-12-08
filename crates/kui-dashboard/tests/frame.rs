@@ -1410,51 +1410,49 @@ fn a_repaint_with_the_clip_unchanged_runs_no_props() {
     assert_eq!(INSET.with(Cell::get), Some(5.0), "the same inset");
 }
 
-/// The first resize of 64 frames allocates nothing: each frame's Paint
-/// asks for its Props, and kui-core reserves room for those asks from the
-/// window's node count (F-519). Before, the painter's list of asks had
-/// room for 16 and the phase queue's order started empty, and the first
-/// resize read 6 allocations, 2 and 4 of them. The first crossing of
-/// their tier still grows two other lists of kui-core's once, the hit
-/// index's refits and the deferred measures (10 allocations, 2026-12-08;
-/// not counted here). After that no resize allocates, whether it keeps
-/// the tier or crosses it, down or up.
+/// The first resize of 64 frames and the first crossing of their tier
+/// allocate nothing, each counted as kui-app runs it: the frame, then the
+/// hover re-test after its present (F-742). Each frame's Paint asks for
+/// its Props, into room kui-core reserves from the window's node count
+/// (F-519: before, the first resize's frame read 6). The re-test after
+/// the first resize refits the grid's hit index, whose refit list is
+/// reserved when the index is built (before, it read 6), and the
+/// crossing's Measure defers every tile's read list in one run, into
+/// lists reserved from the node count (before, it read 4). After that no
+/// resize allocates, whether it keeps the tier or crosses it, down or up.
+/// No pointer is in the window, so the re-test runs no hit test.
 #[test]
-fn the_first_resize_of_64_frames_allocates_nothing() {
+fn the_first_resize_and_crossing_of_64_frames_allocate_nothing() {
     let mut window = Window::open_with(1_300, 800, 1.0, GridSpec::DEFAULT, 64, |d, themes| {
         themes.root(Screen(d))
     });
     for n in 1..=64 {
         window.add(n, WIDE, None);
     }
+    let now = Instant::now();
     window.frame();
-    // The adds' hit index is built at the head of the next frame (kui-core's
-    // hit upkeep runs after a frame's present or before the next): an idle
-    // frame builds it, so the first resize counts only itself.
-    window.frame();
+    // The adds' re-test builds the grid's hit index, as in kui-app.
+    window.phases.rehover(now);
     let mut resize = |width: u32, crosses: bool| {
         clear(&MEASURED);
         clear(&VIEWED);
         window.viewport(width, 800, 1.0);
-        let (allocs, step) = allocations(|| window.frame());
+        let (frame, step) = allocations(|| window.frame());
         assert_eq!(step.lane(BUILD) > 0, crosses, "at {width}: {step:?}");
         assert!(
             step.lane(PROPS) >= 64,
             "at {width}, every frame's Props ran: {step:?}"
         );
-        allocs
+        let (rehover, ()) = allocations(|| window.phases.rehover(now));
+        (frame, rehover)
     };
-    assert_eq!(
-        resize(1_360, false),
-        0,
-        "the first resize allocates nothing"
-    );
-    resize(1_000, true);
-    resize(1_300, true);
+    assert_eq!(resize(1_360, false), (0, 0), "the first resize");
+    assert_eq!(resize(1_000, true), (0, 0), "the first crossing");
+    assert_eq!(resize(1_300, true), (0, 0), "the crossing back");
     for (width, crosses) in [(1_360, false), (1_000, true), (1_300, true)] {
         assert_eq!(
             resize(width, crosses),
-            0,
+            (0, 0),
             "a warm resize to {width} allocates nothing"
         );
     }

@@ -381,7 +381,8 @@ pub(crate) struct Scratch {
     /// Reserved at creation for one ask a node of the window, from
     /// [`PROPS_ASKS_MIN`] up to [`PROPS_ASKS`] ([`props_asks`]), so the
     /// first asks never allocate inside Paint (fix-check N1, F-519); a
-    /// Paint pass with more grows it once.
+    /// Paint pass with more grows it until they fit, and it keeps that
+    /// room.
     pub(crate) props_asks: Vec<NodeId>,
     /// The frame's time, as Paint reads it (`PaintCx::sample_time`).
     pub(crate) time: PaintTime,
@@ -398,9 +399,10 @@ pub(crate) struct Scratch {
 /// control's resize or a look swap it caught, or the first resize of a
 /// dashboard whose every tile asks ([`Scratch::props_asks`], F-519). A
 /// window reserves one a node up to this ([`props_asks`]); at the cap
-/// that is 8 KiB of node ids in the painter's scratch (12 KiB in a debug
-/// build, whose ids carry a tag) and 2 KiB of the phase queue's order,
-/// 10 KiB a window. A Paint pass that asks for more grows both, once.
+/// that is 8 KiB of node ids in the painter's scratch and 2 KiB of the
+/// phase queue's order, 10 KiB a window (14 KiB in a debug build, whose
+/// ids carry a tag: 12 + 2). A Paint pass that asks for more grows both
+/// until they fit, and they keep that room (F-742).
 const PROPS_ASKS: usize = 1_024;
 
 /// The fewest `Props` asks a window reserves room for, whatever its node
