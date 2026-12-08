@@ -56,6 +56,41 @@
         }
       }
     },
+    "app/parked_iteration_paced": {
+      "wall_ns_median": 486,
+      "alloc": {
+        "measured": {
+          "iters": 240,
+          "allocs": 0,
+          "deallocs": 0,
+          "alloc_bytes": 0,
+          "dealloc_bytes": 0
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "6b0a456a1dab69b18ebb3462e1815c53a6ec9451",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.2.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "lane-p-f711-2026-12-08"
+          },
+          "captured_at_unix_s": 1796730476,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
     "audio/bank_load": {
       "wall_ns_median": 1572487,
       "alloc": {
