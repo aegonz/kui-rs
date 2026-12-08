@@ -1254,27 +1254,36 @@ impl App {
             max_drawable_px,
         })
         .with_activity_flags(appearance.reduce_motion, appearance.low_power);
-        let thread = window_loop
-            .spawn(UiThread {
-                name: format!("kui-ui-{}", u64::from(window.id())),
-                on_exit: Some(Box::new(move || {
-                    let _ = proxy.send_event(Notice::Ended);
-                })),
-                on_death: Some(Box::new(move || {
-                    let _ = died.send_event(Notice::Died);
-                })),
-            })
-            .map_err(OpenError::UiThread)?;
-        let proxy = self.proxy.clone();
-        let preferences = SystemPreferencesObserver::new(move || {
-            let _ = proxy.send_event(Notice::SystemPreferences);
-        });
+        // The process executor serves the window before its UI thread
+        // starts, so the thread's first hand-off finds it (a pass that ran
+        // before the add would skip the window; `add` covers that too).
         #[cfg(target_os = "macos")]
         self.host.add(Rc::new(MainJobs {
             window: Arc::downgrade(&window),
             calls: Arc::clone(&calls),
             clipboard: self.clipboard.clone(),
         }));
+        let spawned = window_loop.spawn(UiThread {
+            name: format!("kui-ui-{}", u64::from(window.id())),
+            on_exit: Some(Box::new(move || {
+                let _ = proxy.send_event(Notice::Ended);
+            })),
+            on_death: Some(Box::new(move || {
+                let _ = died.send_event(Notice::Died);
+            })),
+        });
+        let thread = match spawned {
+            Ok(thread) => thread,
+            Err(error) => {
+                #[cfg(target_os = "macos")]
+                self.host.remove(calls.id());
+                return Err(OpenError::UiThread(error));
+            }
+        };
+        let proxy = self.proxy.clone();
+        let preferences = SystemPreferencesObserver::new(move || {
+            let _ = proxy.send_event(Notice::SystemPreferences);
+        });
         window.set_visible(true);
         window.focus_window();
         let mut open = Open {

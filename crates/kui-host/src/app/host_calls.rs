@@ -53,7 +53,9 @@
 //! thread. Jobs are not calls: they are taken only by the process
 //! executor, never by the text view's calls-only take before a Paste. A
 //! cancel whose request still waits in the field removes it there
-//! ([`HostJob::queue_into`]). Once the window is removed from the
+//! ([`HostJob::queue_into`]); one whose request has left is queued with no
+//! wake, since no B1b service can end work already running (`JobQueue`).
+//! Once the window is removed from the
 //! executor the field is closed ([`HostCallCell::close_jobs`]): a later
 //! hand-off's main jobs answer `Closed`.
 
@@ -305,7 +307,8 @@ impl HostCallCell {
     /// into the job field ([`HostJob::queue_into`]: a cancel whose request
     /// still waits there removes it; once the field is closed, the job
     /// answers `Closed`), a worker job to the worker. When the field gained
-    /// a job and was clean, wake the process executor once.
+    /// a job that is not a cancel and was clean, wake the process executor
+    /// once.
     /// `jobs` keeps its capacity. Never waits for the host: each lock is
     /// held for one push.
     pub fn hand_off(&self, jobs: &mut Vec<HostJob>) {

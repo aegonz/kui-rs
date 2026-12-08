@@ -33,7 +33,8 @@
 //!   The conversion from [`HostReply`] to the call's type runs on the
 //!   answering thread; [`HostError::Closed`] and [`HostError::Lost`] become
 //!   [`Failure::Closed`] and [`Failure::Lost`], and every other error
-//!   [`Failure::App`].
+//!   [`Failure::App`]. A conversion that panics answers `Lost` as it
+//!   unwinds, so the remote never waits for ever.
 //! - **No request hangs:** a job dropped unanswered answers `Lost`
 //!   ([`HostJob`]), and the outbox answers `Closed` for each job it still
 //!   holds when it closes or drops. The window's last hand-off runs as its
@@ -56,7 +57,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use kui_types::host::{
-    Activate, Ask, Asked, Executor, FromReply, HostError, HostJob, HostReply, HostRequest, OpenUrl,
+    Activate, Ask, Executor, FromReply, HostError, HostJob, HostReply, HostRequest, OpenUrl,
     ReplySink, Reveal, Ticket,
 };
 pub use outbox::HostOutbox;
@@ -200,7 +201,17 @@ impl<T: FromReply> HostCall<T> {
         marks: &mut Marks,
         request: impl Ask<Answer = T>,
     ) -> Result<ReqId, HostRefused> {
-        let request = HostRequest::from_ask(request);
+        self.start_request(remote, marks, HostRequest::from_ask(request))
+    }
+
+    /// [`Self::start`] for the request an [`Ask`] made (tests pair it with
+    /// an answer type of their own).
+    fn start_request(
+        &mut self,
+        remote: &mut Local<Remote<T, HostError>>,
+        marks: &mut Marks,
+        request: HostRequest,
+    ) -> Result<ReqId, HostRefused> {
         let req = ReqId::new(self.stamped + 1);
         let on = request.executor();
         let ticket = Ticket::next();
@@ -325,15 +336,27 @@ struct InboxSink<T> {
 
 impl<T: FromReply> ReplySink for InboxSink<T> {
     fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+        // The conversion first, under a guard: a conversion that panics
+        // answers `Lost` as it unwinds (the job it unwinds through answers
+        // nothing more: its sink is gone), so the remote never waits for
+        // ever.
+        let mut guard = LostOnUnwind(Some(*self));
+        let result = result.and_then(T::from_reply).map_err(failure);
+        if let Some(sink) = guard.0.take() {
+            sink.deliver(result);
+        }
+    }
+}
+
+impl<T: FromReply> InboxSink<T> {
+    /// Raise the call's answered stamp, then push `result` into its inbox.
+    /// The stamp first: once the answer can be seen, no cancel follows it.
+    fn deliver(self, result: Result<T, Failure<HostError>>) {
         let Self {
             mut replies,
             answered,
             req,
-        } = *self;
-        // The conversion first: a conversion that panics leaves the
-        // request unanswered, so its call still ends it (a cancel), and the
-        // job it unwinds through answers nothing more (its sink is gone).
-        let result = result.and_then(T::from_reply).map_err(failure);
+        } = self;
         answered.fetch_max(req.get(), Ordering::Relaxed);
         drop(answered);
         let mut displaced = None;
@@ -345,6 +368,18 @@ impl<T: FromReply> ReplySink for InboxSink<T> {
             displaced = reply.result.replace(result);
         });
         drop(displaced);
+    }
+}
+
+/// An [`InboxSink`] whose conversion is running: it answers `Lost` if it
+/// drops still holding the sink (the conversion unwound).
+struct LostOnUnwind<T: FromReply>(Option<InboxSink<T>>);
+
+impl<T: FromReply> Drop for LostOnUnwind<T> {
+    fn drop(&mut self) {
+        if let Some(sink) = self.0.take() {
+            sink.deliver(Err(Failure::Lost));
+        }
     }
 }
 
@@ -769,31 +804,23 @@ mod tests {
         }
     }
 
-    /// A request whose answer is a `Boom`.
-    struct Probe;
-
-    impl From<Probe> for Asked {
-        fn from(_: Probe) -> Self {
-            Activate.into()
-        }
-    }
-
-    impl Ask for Probe {
-        type Answer = Boom;
-    }
-
-    /// A conversion that panics raises no answered stamp (the conversion
-    /// runs before it), so the call still ends its request: its cancel
-    /// is queued. The job it unwound through answers nothing more.
+    /// A conversion that panics answers `Lost` as it unwinds: the remote
+    /// fails `Lost` and does not wait for ever, and the answered stamp is
+    /// raised, so the call sends no cancel for it. The job it unwound
+    /// through answers nothing more.
     #[test]
-    fn a_panicking_conversion_leaves_the_request_cancellable() {
+    fn a_panicking_conversion_answers_lost() {
         let changes = Changes::new(64, || {});
         let outbox = Arc::new(HostOutbox::new());
-        let (inbox, replies) = Inbox::new(&changes, 1, Newer);
+        let (mut inbox, replies) = Inbox::new(&changes, 1, Newer);
         let mut call = HostCall::<Boom>::new(Arc::clone(&outbox), replies);
         let mut remote = Local::tracked(Remote::<Boom, HostError>::Idle, 7);
         let mut marks = Marks::new();
-        call.start(&mut remote, &mut marks, Probe).unwrap();
+        // No `Ask` answers a `Boom` (the trait is sealed): start the
+        // request an `Ask` would make.
+        let req = call
+            .start_request(&mut remote, &mut marks, HostRequest::from_ask(Activate))
+            .unwrap();
         let mut jobs = Vec::new();
         outbox.take_into(&mut jobs);
         let job = jobs.pop().unwrap();
@@ -801,16 +828,23 @@ mod tests {
             job.answer(Ok(HostReply::Done))
         }));
         assert!(answered.is_err(), "the conversion panicked");
-        assert_eq!(call.cancel(&mut remote, &mut marks), Some(ReqId::new(1)));
+        assert_eq!(call.cancel(&mut remote, &mut marks), Some(req));
         outbox.take_into(&mut jobs);
-        assert_eq!(
-            jobs.iter()
-                .filter(|job| matches!(job.request, HostRequest::Cancel { .. }))
-                .count(),
-            1,
-            "the unanswered request is cancelled"
-        );
-        drop(inbox);
+        assert!(jobs.is_empty(), "answered: no cancel follows it");
+        let mut remote = Local::tracked(Remote::<Boom, HostError>::Idle, 7);
+        call.start_request(&mut remote, &mut marks, HostRequest::from_ask(Activate))
+            .unwrap();
+        outbox.take_into(&mut jobs);
+        let job = jobs.pop().unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            job.answer(Ok(HostReply::Done))
+        }));
+        let (remote_ref, marks_ref) = (&mut remote, &mut marks);
+        inbox.drain(Budget::UNLIMITED, |reply| {
+            reply.apply(remote_ref, marks_ref);
+        });
+        assert_eq!(remote.current().error(), Some(&Failure::Lost));
+        assert!(!remote.current().is_pending(), "it waits no more");
     }
 
     /// The window's own handle closes the outbox as the window's `Phases`

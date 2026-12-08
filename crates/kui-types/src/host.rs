@@ -29,6 +29,7 @@
 //!   waits there removes it, unanswered, and goes no further. Only a cancel
 //!   for work that has left every queue reaches its executor.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -274,39 +275,68 @@ pub struct Activate;
 /// A request app code may start, naming the type of its answer.
 ///
 /// kui-core's `HostCall<Self::Answer>`, `Lease::host_send` and kui-host's
-/// `HostHandle` take only these. It converts into an [`Asked`], which only
-/// this crate makes, from a request kind app code may start: no `Ask` is a
-/// [`HostRequest::Cancel`], so only the seam ends a request, for the
-/// requester that started it.
-pub trait Ask: Into<Asked> + Send + 'static {
+/// `HostHandle` take only these. **Sealed:** only this crate's request
+/// kinds ([`OpenUrl`], [`Reveal`], [`Activate`]) implement it, each with
+/// the answer its request gives, so a request can be paired with no other
+/// answer type, and no `Ask` is a [`HostRequest::Cancel`]: only the seam
+/// ends a request, for the requester that started it.
+///
+/// ```compile_fail
+/// // Outside this crate the seal cannot be named, so no other type is an
+/// // `Ask`.
+/// use kui_types::host::{Ask, HostRequest};
+/// struct Mine;
+/// impl kui_types::host::sealed::Request for Mine {
+///     fn into_request(self) -> HostRequest {
+///         HostRequest::from_ask(kui_types::host::Activate)
+///     }
+/// }
+/// impl Ask for Mine {
+///     type Answer = ();
+/// }
+/// ```
+pub trait Ask: sealed::Request + Send + 'static {
     /// The answer's type, converted from the [`HostReply`] on the
     /// answering thread.
     type Answer: FromReply;
 }
 
-/// The request an [`Ask`] converts into, never a cancel.
-///
-/// Its field is private and only this crate's conversions (from
-/// [`OpenUrl`], [`Reveal`] and [`Activate`]) make one, so it never holds a
-/// cancel, whatever type implements `Ask`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Asked(HostRequest);
+/// The seals: public traits no other crate can name.
+mod sealed {
+    use super::{HostJob, HostRequest, Ticket};
 
-impl From<OpenUrl> for Asked {
-    fn from(open: OpenUrl) -> Self {
-        Self(open.into())
+    /// Seals [`super::Ask`]: the request an `Ask` starts.
+    pub trait Request {
+        /// The request, never a cancel.
+        fn into_request(self) -> HostRequest;
+    }
+
+    /// Seals [`super::JobList`].
+    pub trait Jobs {
+        /// The place of the job with `ticket`, if it waits here.
+        fn position_of(&self, ticket: Ticket) -> Option<usize>;
+        /// Take out the job at `at`, keeping the others' order.
+        fn remove_at(&mut self, at: usize) -> Option<HostJob>;
+        /// Queue `job` last.
+        fn push_last(&mut self, job: HostJob);
     }
 }
 
-impl From<Reveal> for Asked {
-    fn from(reveal: Reveal) -> Self {
-        Self(reveal.into())
+impl sealed::Request for OpenUrl {
+    fn into_request(self) -> HostRequest {
+        HostRequest::OpenUrl(self)
     }
 }
 
-impl From<Activate> for Asked {
-    fn from(activate: Activate) -> Self {
-        Self(activate.into())
+impl sealed::Request for Reveal {
+    fn into_request(self) -> HostRequest {
+        HostRequest::Reveal(self)
+    }
+}
+
+impl sealed::Request for Activate {
+    fn into_request(self) -> HostRequest {
+        HostRequest::Activate(self)
     }
 }
 
@@ -321,6 +351,43 @@ impl Ask for Reveal {
 impl Ask for Activate {
     type Answer = ();
 }
+
+/// A queue a job enters through [`HostJob::queue_into`]: a `Vec` (a
+/// window's outbox) or a `VecDeque` (kui-host's job queues, popped at the
+/// front). Sealed: only these two.
+pub trait JobList: sealed::Jobs {}
+
+impl sealed::Jobs for Vec<HostJob> {
+    fn position_of(&self, ticket: Ticket) -> Option<usize> {
+        self.iter().position(|job| job.ticket == ticket)
+    }
+
+    fn remove_at(&mut self, at: usize) -> Option<HostJob> {
+        (at < self.len()).then(|| self.remove(at))
+    }
+
+    fn push_last(&mut self, job: HostJob) {
+        self.push(job);
+    }
+}
+
+impl JobList for Vec<HostJob> {}
+
+impl sealed::Jobs for VecDeque<HostJob> {
+    fn position_of(&self, ticket: Ticket) -> Option<usize> {
+        self.iter().position(|job| job.ticket == ticket)
+    }
+
+    fn remove_at(&mut self, at: usize) -> Option<HostJob> {
+        self.remove(at)
+    }
+
+    fn push_last(&mut self, job: HostJob) {
+        self.push_back(job);
+    }
+}
+
+impl JobList for VecDeque<HostJob> {}
 
 /// A one-off piece of OS work with an optional answer. Requests queue in
 /// order; none replaces another (host calls, the newest-wins state, are
@@ -349,11 +416,10 @@ pub enum HostRequest {
 }
 
 impl HostRequest {
-    /// The request `ask` starts: never a cancel ([`Asked`]).
+    /// The request `ask` starts: never a cancel (no [`Ask`] is one).
     #[must_use]
     pub fn from_ask(ask: impl Ask) -> Self {
-        let asked: Asked = ask.into();
-        asked.0
+        sealed::Request::into_request(ask)
     }
 
     /// The executor this request runs on.
@@ -553,18 +619,23 @@ impl HostJob {
     /// cancel only for work that has left every queue. A cancel scans
     /// `jobs` once; any other job is one push.
     #[must_use = "the removed job is the caller's to drop, outside any lock"]
-    pub fn queue_into(self, jobs: &mut Vec<Self>) -> Option<Self> {
+    pub fn queue_into(self, jobs: &mut impl JobList) -> Option<Self> {
         if let HostRequest::Cancel { ticket, .. } = self.request
-            && let Some(at) = jobs.iter().position(|job| job.ticket == ticket)
+            && let Some(mut removed) = jobs.position_of(ticket).and_then(|at| jobs.remove_at(at))
         {
-            let mut removed = jobs.remove(at);
             removed.forget();
             let mut cancel = self;
             cancel.forget();
             return Some(removed);
         }
-        jobs.push(self);
+        jobs.push_last(self);
         None
+    }
+
+    /// Whether it is a cancel ([`HostRequest::Cancel`]).
+    #[must_use]
+    pub const fn is_cancel(&self) -> bool {
+        matches!(self.request, HostRequest::Cancel { .. })
     }
 }
 
@@ -714,6 +785,41 @@ mod tests {
         ));
         drop(jobs);
         assert_eq!(*seen_c.lock().unwrap(), [Err(HostError::Lost)]);
+    }
+
+    /// kui-host's queues are `VecDeque`s: the same rule, the same order.
+    #[test]
+    fn a_cancel_removes_its_request_from_a_deque_in_place() {
+        let (a, b, c) = (
+            HostJob::new(Activate.into(), None),
+            HostJob::new(Activate.into(), None),
+            HostJob::new(Activate.into(), None),
+        );
+        let (ta, tb, tc) = (a.ticket, b.ticket, c.ticket);
+        let cancel = |ticket| {
+            HostJob::new(
+                HostRequest::Cancel {
+                    ticket,
+                    on: Executor::Main,
+                },
+                None,
+            )
+        };
+        let mut jobs = VecDeque::new();
+        for job in [a, b, c] {
+            assert!(job.queue_into(&mut jobs).is_none(), "pushed");
+        }
+        let removed = cancel(tb).queue_into(&mut jobs).expect("b was queued");
+        assert_eq!(removed.ticket, tb);
+        assert_eq!(
+            jobs.iter().map(|job| job.ticket).collect::<Vec<_>>(),
+            [ta, tc],
+            "the order of the rest kept"
+        );
+        let gone = Ticket::next();
+        assert!(cancel(gone).queue_into(&mut jobs).is_none());
+        assert!(jobs.back().is_some_and(HostJob::is_cancel), "queued last");
+        assert!(!jobs[0].is_cancel());
     }
 
     /// A cancel that removes its request answers nothing itself, even one

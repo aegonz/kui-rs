@@ -269,30 +269,20 @@ fn a_push_racing_a_close_answers_once_and_strands_nothing() {
     });
 }
 
-/// The worker's stop (`HostWorker::stop`): close the queue, set the stop
-/// flag, unpark. Against a push and the worker's loop, the worker always
-/// ends (a lost wake or a stranded job would leave it parked, a deadlock
-/// to loom), and the job answers exactly once: run (`Done`), taken by the
-/// close (`Lost`), or refused (`Closed`).
+/// The worker's stop (`HostWorker::begin_stop`): close the queue, unpark.
+/// The worker runs the shipped loop (`JobQueue::serve`), which ends when
+/// its pop finds the queue closed. Against a push and the worker's loop,
+/// the worker always ends (a lost wake or a stranded job would leave it
+/// parked, a deadlock to loom), and the job answers exactly once: run
+/// (`Done`), taken by the close (`Lost`), or refused (`Closed`).
 #[test]
 fn a_stopped_worker_ends_and_every_job_answers_once() {
     loom::model(|| {
         let answers = Answers::default();
         let queue = Arc::new(JobQueue::default());
-        let stop = Arc::new(AtomicBool::new(false));
         let worker = {
-            let (queue, stop) = (Arc::clone(&queue), Arc::clone(&stop));
-            thread::spawn(move || {
-                loop {
-                    match queue.pop() {
-                        Some(job) => {
-                            job.answer(Ok(HostReply::Done));
-                        }
-                        None if stop.load(Ordering::Acquire) => return,
-                        None => thread::park(),
-                    }
-                }
-            })
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || queue.serve(answer_done, thread::park))
         };
         let job = request(&answers);
         let ticket = job.ticket;
@@ -307,7 +297,6 @@ fn a_stopped_worker_ends_and_every_job_answers_once() {
         let mut taken = Vec::new();
         queue.close(&mut taken);
         drop(taken);
-        stop.store(true, Ordering::Release);
         worker.thread().unpark();
         producer.join().expect("producer");
         worker.join().expect("worker");
@@ -319,4 +308,65 @@ fn a_stopped_worker_ends_and_every_job_answers_once() {
             Ok(()) | Err(HostError::Lost | HostError::Closed)
         ));
     });
+}
+
+/// The worker's lazy start racing its stop (`HostWorker::push` and
+/// `begin_stop`). A push that owes the wake makes the thread, publishes
+/// it (the `OnceLock`: `made`, stored with `Release` once the handle is
+/// in, and read with `Acquire` as `OnceLock::get` reads it, so a stop that
+/// looks before then finds no thread and wakes none), then wakes it. The
+/// stop closes the queue, then wakes the thread if it sees one. The thread
+/// runs the shipped loop (`JobQueue::serve`). However they interleave, the
+/// thread ends, since it learns of the close from its own pop, under the
+/// queue's lock (a close it missed leaves it parked for ever, a deadlock
+/// to loom), and the job answers exactly once.
+#[test]
+fn a_worker_made_by_a_push_racing_the_stop_ends() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let queue = Arc::new(JobQueue::default());
+        let made = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(loom::sync::Mutex::new(None::<thread::Thread>));
+        let job = request(&answers);
+        let ticket = job.ticket;
+        let pusher = {
+            let (queue, made, slot) = (Arc::clone(&queue), Arc::clone(&made), Arc::clone(&slot));
+            thread::spawn(move || {
+                if !queue.push(job) {
+                    return None;
+                }
+                let worker = {
+                    let queue = Arc::clone(&queue);
+                    thread::spawn(move || queue.serve(answer_done, thread::park))
+                };
+                *slot.lock().unwrap() = Some(worker.thread().clone());
+                made.store(true, Ordering::Release);
+                worker.thread().unpark();
+                Some(worker)
+            })
+        };
+        let mut taken = Vec::new();
+        queue.close(&mut taken);
+        drop(taken);
+        if made.load(Ordering::Acquire)
+            && let Some(worker) = slot.lock().unwrap().as_ref()
+        {
+            worker.unpark();
+        }
+        if let Some(worker) = pusher.join().expect("pusher") {
+            worker.join().expect("worker");
+        }
+        let answered = answers.lock().unwrap().clone();
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        assert_eq!(answered[0].0, ticket);
+        assert!(matches!(
+            answered[0].1,
+            Ok(()) | Err(HostError::Lost | HostError::Closed)
+        ));
+    });
+}
+
+/// The worker's job: answered `Done`.
+fn answer_done(job: HostJob) {
+    job.answer(Ok(HostReply::Done));
 }

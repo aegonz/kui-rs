@@ -20,14 +20,15 @@
 //! **No thread.** When the OS refuses the thread, every job queued answers
 //! `Unsupported` on the caller: running it there would block a frame.
 //!
-//! **At exit** ([`HostWorker::stop`]): the queue closes first, so the jobs
-//! still queued answer `Lost` and every later push answers `Closed`; the
-//! thread stops after its current job. The caller waits for it within a
-//! bound and detaches it when it is still blocked (a prompt the user never
-//! answers).
+//! **At exit** ([`HostWorker::stop`]): the queue closes, so the jobs still
+//! queued answer `Lost` and every later push answers `Closed`; the thread
+//! stops after its current job. It learns of the close from its own pop,
+//! under the queue's lock ([`JobQueue::serve`]), so a thread made by a
+//! push racing the stop sees it too: no flag is published apart from the
+//! lock. The caller waits for it within a bound and detaches it when it
+//! is still blocked (a prompt the user never answers).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::task::{Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
@@ -49,10 +50,9 @@ pub(crate) struct HostWorker {
 
 /// What the worker's thread shares with its pushers.
 struct Shared {
+    /// Closed by [`HostWorker::begin_stop`]: the thread ends when its pop
+    /// finds it closed.
     queue: JobQueue,
-    /// Set by [`HostWorker::stop`], after it closed the queue: the thread
-    /// ends when it finds the queue empty.
-    stop: AtomicBool,
     run: RunWorker,
 }
 
@@ -84,7 +84,6 @@ impl std::fmt::Debug for HostWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostWorker")
             .field("queued", &self.shared.queue.is_queued())
-            .field("stopped", &self.shared.stop.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -96,7 +95,6 @@ impl HostWorker {
         Self {
             shared: Arc::new(Shared {
                 queue: JobQueue::default(),
-                stop: AtomicBool::new(false),
                 run,
             }),
             thread: OnceLock::new(),
@@ -159,14 +157,15 @@ impl HostWorker {
     }
 
     /// At exit, the first step: close the queue (what waits answers `Lost`
-    /// here, and a later push `Closed`) and ask the thread to end after its
-    /// current job. Waits for nothing, so an idle thread ends while the
-    /// caller does other work ([`Self::stop`] then waits).
+    /// here, and a later push `Closed`), which ends the thread after its
+    /// current job, and wake it. Waits for nothing, so an idle thread ends
+    /// while the caller does other work ([`Self::stop`] then waits). A
+    /// thread still being made by a racing push is not here to wake: that
+    /// push wakes it once made, and its pop finds the queue closed.
     pub(crate) fn begin_stop(&self) {
         let mut queued = Vec::new();
         self.shared.queue.close(&mut queued);
         drop(queued);
-        self.shared.stop.store(true, Ordering::Release);
         if let Some(Some(running)) = self.thread.get() {
             running.waker.wake_by_ref();
         }
@@ -196,21 +195,13 @@ impl HostWorker {
     }
 }
 
-/// The thread's loop: pop the oldest job and run it; park when none
-/// waits, and end when none waits after a stop. A spurious unpark finds
-/// nothing and parks again.
+/// The thread's loop ([`JobQueue::serve`]): pop the oldest job and run
+/// it; park when none waits, and end once the queue has closed.
 fn serve(shared: &Shared) {
     // User-initiated, as the alert's thread: below the main thread and the
     // frame threads. A failure leaves the default class; the jobs still run.
     let _ = kui_frame::qos::set_current_thread_user_initiated();
-    loop {
-        match shared.queue.pop() {
-            Some(job) => run_one(shared, job),
-            // The stop closed the queue first, so nothing more comes.
-            None if shared.stop.load(Ordering::Acquire) => return,
-            None => thread::park(),
-        }
-    }
+    shared.queue.serve(|job| run_one(shared, job), thread::park);
 }
 
 /// Run one job, in its own autorelease pool on macOS. A panic answers
@@ -239,6 +230,7 @@ fn pool<R>(work: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     use kui_types::host::{Executor, HostReply, HostRequest, OpenUrl, ReplySink, Ticket};

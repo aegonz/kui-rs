@@ -6,7 +6,8 @@
 //!   repainting only its reader.
 //! - `start` over a pending request cancels the old one's work first; the
 //!   late answer to it is stale and changes nothing. `try_start` refuses
-//!   while pending. `cancel` restores the value shown and reaches the host.
+//!   while pending. `cancel` restores the value shown and reaches the host
+//!   with the next request (a cancel of work already running owes no wake).
 //! - A job dropped unanswered fails `Lost`; a failed one shows the
 //!   service's error, keeping the value shown; a URL that may not open
 //!   fails with the check's error.
@@ -402,10 +403,12 @@ fn try_start_is_refused_busy_while_a_request_is_pending() {
     assert_eq!(w.try_start("https://b.example"), Ok(ReqId::new(2)));
 }
 
-/// A cancel restores the value shown and its cancel reaches the host,
-/// which takes the request out.
+/// A cancel restores the value shown. Its request had left the window
+/// for the host, so the cancel owes no wake (no B1b service can end work
+/// already running): it reaches the host with the next request, which
+/// takes the cancelled one out first.
 #[test]
-fn a_cancel_restores_the_value_shown_and_reaches_the_host() {
+fn a_cancel_restores_the_value_shown_and_reaches_the_host_quietly() {
     let mut w = Window::new();
     w.start("https://a.example").unwrap();
     let first = w.held();
@@ -413,18 +416,26 @@ fn a_cancel_restores_the_value_shown_and_reaches_the_host() {
     w.h.step();
     w.start("https://b.example").unwrap();
     let second = w.held();
+    let wakes = w.h.host().main_wakes();
     assert_eq!(w.cancel(), Some(ReqId::new(2)));
     assert_eq!(w.cancel(), None, "nothing pending");
     assert_eq!(w.opened(), ready(2), "the value shown, kept");
-    assert!(w.h.host().tickets().is_empty());
+    assert_eq!(w.ticket(), None);
+    assert_eq!(w.h.host().main_wakes(), wakes, "the cancel woke nothing");
+    assert_eq!(w.h.host().tickets(), [second], "not yet seen");
+    w.h.edit(|lease| lease.host_send(Activate));
+    assert_eq!(w.h.host().main_wakes(), wakes + 1, "the request's wake");
+    let seen = w.h.host().seen();
     assert_eq!(
-        w.h.host().seen().last(),
-        Some(&Seen::Cancel {
+        seen[seen.len() - 2],
+        Seen::Cancel {
             ticket: second,
             held: true
-        })
+        },
+        "the cancel first"
     );
-    assert_eq!(w.ticket(), None);
+    assert!(matches!(seen.last(), Some(Seen::Request { .. })));
+    assert!(!w.h.host().tickets().contains(&second));
 }
 
 /// A job dropped unanswered fails `Lost`; a failed one shows the
@@ -529,7 +540,8 @@ fn an_answer_from_another_thread_settles_the_remote() {
     assert_eq!(w.paints(), (3, 1), "only the reader repainted");
 }
 
-/// Removing the state drops its call, whose cancel reaches the host; the
+/// Removing the state drops its call, whose cancel follows the request to
+/// the host (quietly: it reaches the host with the next request); the
 /// reply inbox closes with the state, so a late answer goes nowhere.
 #[test]
 fn removing_the_state_cancels_its_request() {
@@ -538,13 +550,17 @@ fn removing_the_state_cancels_its_request() {
     let ticket = w.held();
     let taken = w.h.take_host_jobs();
     let st = w.st;
+    let wakes = w.h.host().main_wakes();
     assert!(w.h.edit(|lease| lease.remove_state(st)));
+    assert_eq!(w.h.host().main_wakes(), wakes, "the cancel woke nothing");
+    w.h.edit(|lease| lease.host_send(Activate));
+    let seen = w.h.host().seen();
     assert_eq!(
-        w.h.host().seen().last(),
-        Some(&Seen::Cancel {
+        seen[seen.len() - 2],
+        Seen::Cancel {
             ticket,
             held: false
-        })
+        }
     );
     for job in taken {
         assert!(job.answer(Ok(HostReply::Done)), "the sink takes it");
