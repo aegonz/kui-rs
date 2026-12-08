@@ -27,7 +27,8 @@
 //!   Buy, shown "Buy (B)", a hint with no key equivalent.
 //!
 //! The root prints each input it takes on stdout, numbered, with the
-//! milliseconds since start: `key` (a key that reached the window, down or
+//! milliseconds since start (the digits 1 to 3 switch the fire arm
+//! instead, step 16): `key` (a key that reached the window, down or
 //! up, with the text command it carries), `text` (a text input or text
 //! command), `command` (a menu's command, with a Paste's text: its bytes
 //! and first 24 characters). The modifiers' own key lines
@@ -124,6 +125,17 @@
 //!     down` line for `b` and no `command` line.
 //! 15. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
 //!     closes it, which ends the run.
+//! 16. F-563's no-flash arm (kui-host's `menu_fire`; the window run
+//!     follows its own written steps). A
+//!     chord the view searches the menu for is fired either by the menu's
+//!     own search (`menu`, which flashes the item's menu title) or by the
+//!     view straight at the item (`item`, and `send`, its control).
+//!     `KUI_DEV_MENU_FIRE` sets the arm at start; typing 1, 2 or 3 with no
+//!     modifier switches it to `menu`, `item` or `send` while it runs, with
+//!     an `arm ...` line on stdout. Each search line on stderr names its arm
+//!     (`fire`) and the key-down's own time (`key_at`). The question: with
+//!     `item`, does Cmd-A flash the Edit title, and does a rapid pair or a
+//!     held repeat still wait about 27 ms before its action?
 
 use std::fmt::{self, Write as _};
 use std::process::ExitCode;
@@ -131,9 +143,10 @@ use std::time::{Duration, Instant};
 
 use kui_app::{WindowOptions, run};
 use kui_core::inbox::{Inbox, Never};
-use kui_core::input::{Command, Event, Handled, Modifiers, TextEvent};
+use kui_core::input::{Command, Event, Handled, Key, Modifiers, TextEvent};
 use kui_core::node::NodeFlags;
 use kui_core::phase::{Body, Config, EventCx, Lease, Marks, TextInputCx};
+use kui_host::app::menu_fire::{self, Fire};
 use kui_types::{
     CheckedBar, Color, CommandId, ImeSnapshotLocal, Item, Menu, NamedKey, Point, Rect, Size,
     Utf16Range, assert_bar,
@@ -263,6 +276,26 @@ impl Field {
         self.selected = selected;
         self.revision = self.revision.wrapping_add(1);
     }
+
+    /// Switch the fire arm when `digit` is 1, 2 or 3 (step 16); whether it
+    /// was one of them.
+    fn arm(&mut self, digit: char) -> bool {
+        let fire = match digit {
+            '1' => Fire::Menu,
+            '2' => Fire::Item,
+            '3' => Fire::Send,
+            _ => return false,
+        };
+        let took = menu_fire::set_fire(fire);
+        self.log(format_args!("arm {} switched {took}", fire.name()));
+        true
+    }
+}
+
+/// The one character `text` holds, if it holds one.
+fn one_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    chars.next().filter(|_| chars.next().is_none())
 }
 
 /// `modifiers` as `shift+ctrl+alt+cmd`, or `-`.
@@ -289,6 +322,12 @@ impl Body for Field {
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         match *event {
             Event::Key {
+                key: Key::Character(digit),
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.is_empty() && self.arm(digit) => {}
+            Event::Key {
                 key,
                 pressed,
                 repeat,
@@ -303,6 +342,7 @@ impl Body for Field {
                 ));
             }
             Event::Text(input) => match input {
+                TextEvent::Insert { text, .. } if one_char(text).is_some_and(|c| self.arm(c)) => {}
                 TextEvent::Insert { text, .. } => {
                     self.log(format_args!("text insert {text:?}"));
                     self.edited(false);
@@ -468,6 +508,10 @@ fn main() -> ExitCode {
     println!("beep timing: {}", on(beep));
     println!("menu search timing: {}", on(search));
     println!("menu prefilter lines: {}", on(prefilter));
+    // The fire switch (step 16) is a dev build's; the arm at start is
+    // `KUI_DEV_MENU_FIRE`'s, `menu` when unset.
+    println!("menu fire switch: {}", on(cfg!(debug_assertions)));
+    println!("menu fire arm: {}", menu_fire::fire().name());
     let options = WindowOptions {
         title: "kui: menu edit".to_owned(),
         size: Size::new(480.0, 240.0),

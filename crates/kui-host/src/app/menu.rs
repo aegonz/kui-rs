@@ -344,7 +344,7 @@ mod mac {
     use objc2_foundation_03::{NSBundle, NSObject, NSProcessInfo, NSString};
 
     use super::{ItemTag, QuitRequests, key_equivalent, shown_title};
-    use crate::app::menu_chords;
+    use crate::app::{menu_chords, menu_fire};
     use crate::ns_string::utf8_of;
 
     define_class!(
@@ -410,9 +410,11 @@ mod mac {
             let (target, action) = quit.quit_item();
             let app = NSApplication::sharedApplication(mtm);
             let name = app_name();
-            // The dev builds' prefilter switch, read here rather than at the
-            // first key-down (`menu_chords::mode`).
+            // The dev builds' prefilter and fire switches, read here rather
+            // than at the first key-down (`menu_chords::mode`,
+            // `menu_fire::fire`).
             menu_chords::read_switch();
+            menu_fire::read_switch();
             // SAFETY: NSMenu's initializer (an empty title) on a fresh
             // allocation of the subclass, which adds no ivars.
             let main: Retained<KuiMainMenu> = unsafe { msg_send![KuiMainMenu::alloc(mtm), init] };
