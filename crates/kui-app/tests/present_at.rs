@@ -18,9 +18,10 @@ use std::time::Duration;
 use kui_app::testing::{CompositeHarness, Env, Harness, Step};
 use kui_app::{FrameProbe, Viewport};
 use kui_core::anim::{Activity, Curve, Track};
-use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
-use kui_core::phase::{Body, Config, PropsCx, Rd, lane};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::phase::{Body, Config, PAINT, PaintCx, PropsCx, Rd, lane};
 use kui_core::slots::At;
+use kui_core::time::FrameInstant;
 use kui_counters::alloc::Counting;
 use kui_frame::timings::{
     FrameStage, FrameTimings, PresentedSource, instant_from_stamp_ns, stamp_ns,
@@ -282,6 +283,88 @@ fn a_steady_paced_frame_reads_the_clock_as_before() {
             reads,
             BASE_CLOCK_READS * 120,
             "{name}: the window loop's clock reads over 120 steady frames"
+        );
+    }
+}
+
+/// A node that asks to paint again at `at` until a frame samples it.
+struct Waker {
+    at: Option<FrameInstant>,
+}
+
+impl Body for Waker {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        if let Some(at) = self.at {
+            cx.repaint_at(at);
+        }
+        cx.fill_rect([0.0, 0.0, 8.0, 8.0], kui_records::Paint::slot(1));
+    }
+}
+
+/// A paced window parked on a present deadline works on nothing until it
+/// comes: each stray tick of its stopped link runs one whole iteration of
+/// its loop, which reads its clock once (its own `now`: the two solves of
+/// the frame's start, the park's and the link's, read none), allocates
+/// nothing, presents and builds nothing, arms no deadline and keeps its
+/// link stopped. On every display. (The perfcheck row
+/// `app/parked_iteration_paced` gates the same on the built-in panel in
+/// the bench profile.)
+#[test]
+fn a_window_parked_on_a_present_deadline_works_on_nothing() {
+    for (name, period, kind, depth) in DISPLAYS {
+        let env = Env::PANEL
+            .with_viewport(Viewport {
+                width: 64,
+                height: 64,
+                scale: 1.0,
+            })
+            .with_max_drawable_px(Some((64, 64)))
+            .with_period(Duration::from_nanos(period))
+            .paced(kind, GPU[0], depth);
+        let mut node = None;
+        let mut harness = Harness::with_root(env, Config::default(), |cx| {
+            let root = cx.root();
+            let spec = MountSpec {
+                flags: NodeFlags::WAKES,
+                ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                })
+            };
+            node = cx.mount(Some(root), At::End, spec, Waker { at: None }).ok();
+            Root
+        });
+        let node = node.expect("the waker mounts");
+        // A minute out, half a refresh off the grid.
+        let wake = harness.now() + Duration::from_mins(1) + Duration::from_nanos(period / 2);
+        harness.edit_body::<Waker, _>(node, LaneBits::from_bits(1 << PAINT), |waker| {
+            waker.at = Some(FrameInstant::from_input(wake));
+        });
+        harness.steps(12);
+        let armed = harness.armed();
+        assert!(
+            !harness.link_running() && armed.is_some_and(|at| at > harness.now() && at < wake),
+            "{name}: parked on the start of the wake's frame: link {}, armed {armed:?}, wake {wake:?}",
+            harness.link_running()
+        );
+        let (arms, reads) = (harness.arms(), harness.clock_reads());
+        let parked = harness.steps(60);
+        assert_eq!(
+            harness.clock_reads() - reads,
+            60,
+            "{name}: one clock read an iteration"
+        );
+        assert_eq!(parked.allocs.region(0).allocs, 0, "{name}: no allocation");
+        assert_eq!(
+            (parked.frames, parked.builds),
+            (0, 0),
+            "{name}: no frame, no build"
+        );
+        assert_eq!(harness.arms(), arms, "{name}: no deadline armed");
+        assert!(
+            !harness.link_running() && harness.armed() == armed,
+            "{name}: still parked on its deadline: armed {:?}",
+            harness.armed()
         );
     }
 }

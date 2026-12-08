@@ -100,7 +100,7 @@ name = "wake_alloc"
 harness = false
 
 # The paced window's parked loop row for `cargo perfcheck`
-# (`app/parked_iteration_paced`, F-711): `metrics` counts the loop's clock
+# (`app/parked_iteration_paced`): `metrics` counts the loop's clock
 # reads.
 [[bench]]
 name = "parked_alloc"
