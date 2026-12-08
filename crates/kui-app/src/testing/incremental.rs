@@ -1743,7 +1743,8 @@ struct Entry {
     committed: Option<Constraints>,
     /// Inner constraints of the last commit (after applying `BoxProps`).
     inner: Option<Constraints>,
-    /// A box was added or removed since the last commit run.
+    /// A box was removed since the last commit run while that commit ran
+    /// under other inner constraints (kept across a re-add).
     rebox: bool,
     size: Size,
     /// The outermost run that last committed it.
@@ -3153,7 +3154,12 @@ impl Reference {
             let dry = m.ask(self, Id::Node(child), under(0.0, f32::INFINITY, stretch));
             let nat = pixels(dry.width, scale);
             let bp = rules::BOXES[usize::from(self.node(child).boxp)];
-            let min = pixels(bp.min.width, scale).min(nat);
+            // An infinite minimum is no floor here, as `device_px` gives 0.
+            let min = if bp.min.width.is_finite() {
+                pixels(bp.min.width, scale).min(nat)
+            } else {
+                0
+            };
             let weight = u64::from(d.shrink).saturating_mul(nat);
             total_nat = total_nat.saturating_add(nat);
             shrink_kids.push((child, d, stretch, nat, min, weight, nat, false));
@@ -4109,8 +4115,9 @@ impl Verbs for Reference {
     }
 
     /// As `BuildCx::set_box_props`: bounds changes mark `key`'s Measure,
-    /// inset changes mark its parent's Measure and Place, and adding or
-    /// removing bounds sets `rebox` for its next commit run.
+    /// inset changes mark its parent's Measure and Place, and removing the
+    /// box sets `rebox` for its next commit run when that commit ran under
+    /// other inner constraints (a pending `rebox` stays set across a re-add).
     fn box_props(&mut self, key: Key, boxp: u8) {
         let old = std::mem::replace(&mut self.node_mut(key).boxp, boxp);
         if old == boxp {
@@ -4128,10 +4135,7 @@ impl Verbs for Reference {
             self.mark_parent(self.node(key).parent);
         }
         let entry = self.runner.entry(Id::Node(key));
-        if (old == 0 && new_p.has_bounds())
-            || (boxp == 0 && old_p.has_bounds() && entry.committed.is_some())
-        {
-            entry.inner = entry.committed;
+        if boxp == 0 && entry.committed.is_some() && entry.inner != entry.committed {
             entry.rebox = true;
         }
     }

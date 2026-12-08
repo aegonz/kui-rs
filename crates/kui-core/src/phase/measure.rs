@@ -119,9 +119,10 @@ pub enum LayoutMutant {
     BoxKeepsOuterCompare,
 }
 
-/// High bit of [`BoxStore::index`]: a box was added or removed on the node
-/// since its last commit run, forcing both the `reads_constraints` Build
-/// request and text repaint compares true on that one run.
+/// High bit of [`BoxStore::index`]: a box was removed since the node's last
+/// commit run while that commit ran under other inner constraints (kept
+/// across a re-add), forcing both the `reads_constraints` Build request and
+/// text repaint compares true on that one run.
 pub(crate) const BOX_REBOX: u32 = 1 << 31;
 /// Low 31 bits of [`BoxStore::index`]: `0` = no box; `1..` = 1-based slot
 /// index into [`BoxStore::slots`].
@@ -524,8 +525,8 @@ pub(crate) struct Scratch {
     /// `Flex`'s shrink spill buffers, for a row with more shrinkable
     /// children than its inline array holds: a run takes one
     /// ([`MeasureCx::take_shrink_spill`]) and gives it back, so a row nested
-    /// in another's dry query takes a second, and each allocates only the
-    /// first time.
+    /// in another's dry query takes a second, and each allocates only until
+    /// it has grown to the widest row that takes it.
     pub(crate) shrink: Vec<Vec<ShrinkItem>>,
 }
 
