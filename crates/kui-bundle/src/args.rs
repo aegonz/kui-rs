@@ -263,6 +263,11 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             }
         }
     }
+    // `--help` prints the help whatever else the line asks for; an unknown
+    // option or a missing value above still comes first.
+    if options.help {
+        return Ok(options);
+    }
     options.launch = launch(given)?;
     if options.launch == Launch::None {
         if !options.app_args.is_empty() {
@@ -329,7 +334,15 @@ fn launch(given: Given) -> Result<Launch, Error> {
         }));
     }
     if given.every.is_some() && !given.record {
-        return usage("`--record-every` paces the proof record: add `--record-assertions`");
+        return usage(if given.run {
+            "`--record-every` paces the proof record, which needs `--open`; `--run` keeps the \
+             app in this terminal"
+        } else if given.open {
+            "`--record-every` paces the proof record: add `--record-assertions`"
+        } else {
+            "`--record-every` paces the proof record: add `--launch` (or `--open --wait \
+             --record-assertions`)"
+        });
     }
     if given.record && !given.wait {
         return usage(
@@ -398,6 +411,16 @@ mod tests {
                 .to_string()
                 .contains("unexpected argument `kui-bundle`")
         );
+    }
+
+    /// `--help` beside a flag that breaks a launch rule still asks for the
+    /// help; an unknown option is still named.
+    #[test]
+    fn help_wins_over_a_launch_rule() {
+        for line in ["--help --wait", "--wait -h", "--run --open --help"] {
+            assert!(parse(&args(line)).expect(line).help, "`{line}`");
+        }
+        assert!(parse(&args("--help --frobnicate")).is_err());
     }
 
     #[test]
@@ -521,7 +544,11 @@ mod tests {
                 "--launch --record-every 18446744073709551615",
                 "to 86400, not",
             ),
-            ("--record-every 2", "add `--record-assertions`"),
+            ("--record-every 2", "add `--launch`"),
+            (
+                "--run --record-every 2",
+                "`--run` keeps the app in this terminal",
+            ),
             (
                 "--open --wait --record-every 2",
                 "add `--record-assertions`",

@@ -379,10 +379,9 @@ fn verdict(run: &Run, control: u32) -> Verdict {
             (None, Some(end)) if !end.ok => {
                 format!("open failed ({}): {}", end.status, end.stderr.trim())
             }
-            _ => format!(
-                "the app's pid was not seen within {} s of the launch (it may have exited first)",
-                APPEAR_TIMEOUT.as_secs()
-            ),
+            // The search ends early only when `open` returned, or on a
+            // failure kept above.
+            _ => "open returned before the app's pid was seen (the app exited at once)".to_owned(),
         });
     };
     if let Some(why) = failing_reading(run, pid, control) {
@@ -409,21 +408,25 @@ fn verdict(run: &Run, control: u32) -> Verdict {
     }
 }
 
-/// The verdict line of a record written while the app still runs.
+/// The verdict line of a record written while `open` still waits: a
+/// failing reading, else the reason the search or the readings stopped,
+/// else the count so far.
 fn provisional(run: &Run, control: u32) -> String {
     let failed = run
         .app_pid
         .and_then(|pid| failing_reading(run, pid, control));
-    failed.map_or_else(
-        || {
-            format!(
-                "RUNNING: {} reading(s), none failing; the app has not exited yet (the final \
-                 verdict replaces this line)",
-                run.readings.len()
-            )
-        },
-        |why| format!("FAIL: {why}; the app has not exited yet"),
-    )
+    match (failed, &run.failure) {
+        (Some(why), _) => format!("FAIL: {why}; the app has not exited yet"),
+        (None, Some(failure)) => format!(
+            "INCONCLUSIVE so far: {failure}; waiting for open to return (the final verdict \
+             replaces this line)"
+        ),
+        (None, None) => format!(
+            "RUNNING: {} reading(s), none failing; the app has not exited yet (the final \
+             verdict replaces this line)",
+            run.readings.len()
+        ),
+    }
 }
 
 /// The proof record's fixed facts.
@@ -518,9 +521,14 @@ pub fn prove(
         env,
         args,
     );
-    let mut on_reading = |run: &Run| {
+    let mut on_progress = |run: &Run| {
         let line = provisional(run, control);
-        if let (Some(pid), Some(reading)) = (run.app_pid, run.readings.last())
+        if let Some(failure) = &run.failure {
+            eprintln!(
+                "kui-bundle: {failure}; waiting for open to return (record: {})",
+                record_path.display()
+            );
+        } else if let (Some(pid), Some(reading)) = (run.app_pid, run.readings.last())
             && let Verdict::Fail(why) = judge(&parse_assertions(&reading.text), pid, control)
         {
             eprintln!(
@@ -534,7 +542,7 @@ pub fn prove(
         // fails leaves the previous one.
         let _ = fs::write(&record_path, record_text(&header, run, &line));
     };
-    let run = watch(command, &executable, &before, every, &mut on_reading)?;
+    let run = watch(command, &executable, &before, every, &mut on_progress)?;
     drop(caffeinate);
 
     let verdict = verdict(&run, control);
@@ -560,21 +568,24 @@ pub fn prove(
 
 /// Starts `command` (`open -n -W ...`), finds the app's new pid, reads the
 /// assertions at first sight and then every `every` while the app runs,
-/// calling `on_reading` after each, and waits for `open` to return.
+/// and waits for `open` to return. `on_progress` is called after each
+/// reading, and once more when the search or the readings stop early while
+/// `open` still waits, so a tool ended then leaves the reason.
 ///
-/// Only starting `open` can fail; after it, an error stops the search or
-/// the readings and is kept in the run, so the caller always gets a run to
-/// record.
+/// Only starting `open` can fail; after it, an error or the search's
+/// timeout stops the search or the readings and is kept in the run, so the
+/// caller always gets a run to record.
 fn watch(
     mut command: Command,
     executable: &Path,
     before: &[u32],
     every: Option<Duration>,
-    on_reading: &mut dyn FnMut(&Run),
+    on_progress: &mut dyn FnMut(&Run),
 ) -> Result<Run, Error> {
     let mut open = Reaped(command.spawn().map_err(|e| Error::io("starting open", e))?);
     let start = Instant::now();
     let mut run = Run::default();
+    let mut open_done = false;
     let open_returned = |open: &mut Reaped| open.0.try_wait().map(|status| status.is_some());
     loop {
         match pids_of(executable) {
@@ -591,7 +602,10 @@ fn watch(
             }
         }
         match open_returned(&mut open) {
-            Ok(true) => break,
+            Ok(true) => {
+                open_done = true;
+                break;
+            }
             Ok(false) => {}
             Err(e) => {
                 run.failure = Some(format!("waiting for open failed: {e}"));
@@ -599,11 +613,10 @@ fn watch(
             }
         }
         if start.elapsed() > APPEAR_TIMEOUT {
-            eprintln!(
-                "kui-bundle: the app's pid was not seen within {} s; waiting for open to return \
-                 (the record will say INCONCLUSIVE)",
+            run.failure = Some(format!(
+                "the app's pid was not seen within {} s of the launch",
                 APPEAR_TIMEOUT.as_secs()
-            );
+            ));
             break;
         }
         thread::sleep(POLL);
@@ -630,7 +643,7 @@ fn watch(
             };
             let alive = reading.app_alive_after;
             run.readings.push(reading);
-            on_reading(&run);
+            on_progress(&run);
             let Some(every) = every.filter(|_| alive) else {
                 break;
             };
@@ -639,7 +652,10 @@ fn watch(
             let next = Instant::now() + every;
             while Instant::now() < next {
                 match open_returned(&mut open) {
-                    Ok(true) => break 'readings,
+                    Ok(true) => {
+                        open_done = true;
+                        break 'readings;
+                    }
                     Ok(false) => {}
                     Err(e) => {
                         run.failure = Some(format!("waiting for open failed: {e}"));
@@ -649,6 +665,9 @@ fn watch(
                 thread::sleep(WAIT_POLL);
             }
         }
+    }
+    if !open_done && run.failure.is_some() {
+        on_progress(&run);
     }
     let end = match open.0.wait() {
         Ok(status) => {
@@ -787,8 +806,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        CONTROL_KIND, OpenEnd, Reading, Run, Verdict, judge, parse_assertions, pids_in,
-        provisional, verdict,
+        CONTROL_KIND, Header, OpenEnd, PMSET, Reading, Run, Verdict, judge, open_command,
+        parse_assertions, pids_in, provisional, record_text, verdict,
     };
 
     /// The liveness check asks `ps` about one pid and compares its whole
@@ -943,9 +962,14 @@ Kernel Assertions: 0x100=MAGICWAKE
         assert!(
             matches!(verdict(&exited, 2301), Verdict::Inconclusive(ref why) if why.contains("had exited"))
         );
-        let unseen = run(None, Vec::new(), true);
+        let returned = run(None, Vec::new(), true);
         assert!(
-            matches!(verdict(&unseen, 2301), Verdict::Inconclusive(ref why) if why.contains("not seen"))
+            matches!(verdict(&returned, 2301), Verdict::Inconclusive(ref why) if why.contains("open returned before the app's pid was seen"))
+        );
+        let mut timed_out = run(None, Vec::new(), true);
+        timed_out.failure = Some("the app's pid was not seen within 20 s of the launch".to_owned());
+        assert!(
+            matches!(verdict(&timed_out, 2301), Verdict::Inconclusive(ref why) if why.contains("not seen within 20 s"))
         );
         let open_failed = run(None, Vec::new(), false);
         assert!(
@@ -997,5 +1021,161 @@ Kernel Assertions: 0x100=MAGICWAKE
             line.starts_with("FAIL: ") && line.contains("reading at 90 ms"),
             "{line}"
         );
+        // The readings stopped, or the pid was never seen, while `open`
+        // still waits: the record says why at once.
+        let mut stopped = run(Some(1234), vec![clean(90, true)], true);
+        stopped.open = None;
+        stopped.failure =
+            Some("reading 2 failed, so the readings stopped: running pmset".to_owned());
+        let line = provisional(&stopped, 2301);
+        assert!(
+            line.starts_with("INCONCLUSIVE so far: reading 2 failed"),
+            "{line}"
+        );
+        let mut unseen = run(None, Vec::new(), true);
+        unseen.open = None;
+        unseen.failure = Some("the app's pid was not seen within 20 s of the launch".to_owned());
+        let line = provisional(&unseen, 2301);
+        assert!(
+            line.starts_with("INCONCLUSIVE so far: the app's pid was not seen"),
+            "{line}"
+        );
+        // An earlier failing reading stays the headline.
+        failing.failure = stopped.failure.clone();
+        assert!(provisional(&failing, 2301).starts_with("FAIL: "));
+    }
+
+    /// `open`'s arguments: a new instance, `-W` when waited for, the output
+    /// files, each variable, the app, then `--args` only when there are
+    /// arguments.
+    #[test]
+    fn the_open_command_carries_each_option_in_order() {
+        let strings = |command: &std::process::Command| -> Vec<String> {
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let full = open_command(
+            Path::new("/b/A b.app"),
+            (Some(Path::new("/o/out.txt")), Some(Path::new("/o/err.txt"))),
+            true,
+            &[
+                ("A".to_owned(), "1".to_owned()),
+                ("B".to_owned(), "x=y".to_owned()),
+            ],
+            &["one".to_owned(), "--two".to_owned()],
+        );
+        assert_eq!(full.get_program(), "/usr/bin/open");
+        assert_eq!(
+            strings(&full),
+            [
+                "-n",
+                "-W",
+                "--stdout",
+                "/o/out.txt",
+                "--stderr",
+                "/o/err.txt",
+                "--env",
+                "A=1",
+                "--env",
+                "B=x=y",
+                "/b/A b.app",
+                "--args",
+                "one",
+                "--two",
+            ]
+        );
+        let bare = open_command(Path::new("/b/A.app"), (None, None), false, &[], &[]);
+        assert_eq!(strings(&bare), ["-n", "/b/A.app"]);
+    }
+
+    /// The record names the variables set but never their values, says
+    /// `open` still waits, and keeps whole the first, the failing and the
+    /// last readings (a clean one between them is a line only).
+    #[test]
+    fn the_record_keeps_names_not_values_and_the_readings_that_matter() {
+        let assertion_later = READING.replace(
+            "Kernel Assertions:",
+            "   pid 1234(app): [0x1] 00:00:01 PreventUserIdleSystemSleep named: \"x\"\nKernel Assertions:",
+        );
+        let mut running = run(
+            Some(1234),
+            vec![
+                reading(90, READING, true),
+                reading(5090, &assertion_later, true),
+                reading(10090, READING, true),
+                reading(15090, READING, true),
+            ],
+            true,
+        );
+        running.open = None;
+        let env = [("PROBE_TOKEN".to_owned(), "hidden-value".to_owned())];
+        let args = ["a b".to_owned()];
+        let header = Header {
+            app: Path::new("/b/A.app"),
+            started: 1,
+            control: 2301,
+            every: Some(Duration::from_secs(5)),
+            stdout: Path::new("/b/A.stdout.txt"),
+            stderr: Path::new("/b/A.stderr.txt"),
+            env: &env,
+            args: &args,
+        };
+        let text = record_text(&header, &running, &provisional(&running, 2301));
+        assert!(text.contains("app environment set: [\"PROBE_TOKEN\"] (values not recorded)"));
+        assert!(!text.contains("hidden-value"));
+        assert!(text.contains("app arguments: [\"a b\"]"));
+        assert!(text.contains("open exit: still waiting for the app"));
+        assert!(text.contains("verdict: FAIL: ") && text.contains("reading at 5090 ms"));
+        for (number, at, whole) in [
+            (1, 90, true),
+            (2, 5090, true),
+            (3, 10090, false),
+            (4, 15090, true),
+        ] {
+            assert!(text.contains(&format!("  reading {number} at {at} ms: ")));
+            assert_eq!(
+                text.contains(&format!(
+                    "{PMSET} -g assertions, reading {number} at {at} ms:"
+                )),
+                whole,
+                "reading {number}"
+            );
+        }
+    }
+
+    /// A launch whose `open` returns at once, cleanly or with an error,
+    /// comes back as a run (no early return), sees no pid, calls back
+    /// nothing, and is never a pass.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_open_that_returns_at_once_is_recorded_and_inconclusive() {
+        let nothing = Path::new("/nonexistent/kui-bundle-test/A.app/Contents/MacOS/a");
+        for (program, expected) in [
+            (
+                "/usr/bin/true",
+                "open returned before the app's pid was seen",
+            ),
+            ("/usr/bin/false", "open failed (exit status: 1)"),
+        ] {
+            let mut calls = 0;
+            let run = super::watch(
+                std::process::Command::new(program),
+                nothing,
+                &[],
+                Some(Duration::from_secs(1)),
+                &mut |_: &Run| calls += 1,
+            )
+            .expect("starts");
+            assert!(run.app_pid.is_none() && run.failure.is_none(), "{run:?}");
+            assert!(run.open.is_some());
+            assert_eq!(calls, 0);
+            assert!(
+                matches!(verdict(&run, 2301), Verdict::Inconclusive(ref why) if why.contains(expected)),
+                "{program}: {:?}",
+                verdict(&run, 2301)
+            );
+        }
     }
 }

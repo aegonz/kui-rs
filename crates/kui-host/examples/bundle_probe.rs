@@ -1,8 +1,8 @@
-//! B3's probe (host-seam note §4 (b), 1.11): three questions a bundled KUI
-//! app must have answered before the app-event route (B4) and the Keychain
-//! seam (B6) are written. Bundle it with the dev bundle tool, which reads
-//! the `kuiprobe` scheme and the Local Network text from kui-host's
-//! `Cargo.toml`:
+//! The bundle probe: three questions a bundled KUI app must have answered
+//! before the app-event route and the Keychain seam are written (the
+//! host-seam design, roadmap 1.11). Bundle it with the dev bundle tool,
+//! which reads the `kuiprobe` scheme and the Local Network text from
+//! kui-host's `Cargo.toml`:
 //!
 //! ```text
 //! cargo kui-bundle -p kui-host --example bundle_probe
@@ -24,13 +24,15 @@
 //!   prompt is up and pass once it is answered).
 //!
 //! Every line goes to stderr and to `bundle_probe.log` beside the `.app`
-//! (an app opened through LaunchServices has no terminal). A build stamp,
+//! (an app opened through LaunchServices has no terminal), a panic
+//! included: a log that starts and never ends, or holds a `--- PANIC` line,
+//! is a defect of the probe, not an answer. A build stamp,
 //! `KUI_PROBE_BUILD` at compile time, is in every line and in the binary:
 //! rebuilding with another stamp changes the code signature, as an edit
-//! would. `target/devbundle/PROBE.md` in B3's evidence has the run.
+//! would.
 //!
 //! The Security link sits in this example, not in kui-host's sources: the
-//! seam's own link comes with B6.
+//! seam's own link comes with the Keychain seam.
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
@@ -94,6 +96,13 @@ mod mac {
             Ok(file) => *LOG.lock().unwrap_or_else(PoisonError::into_inner) = Some(file),
             Err(e) => eprintln!("bundle_probe: no log file at {}: {e}", path.display()),
         }
+        // `open` drops the app's stderr, so a panic (objc2 checks each
+        // message's types in a debug build) must reach the log too.
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            log(&format!("--- PANIC: {info}"));
+            default_hook(info);
+        }));
         let args: Vec<String> = std::env::args().skip(1).collect();
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)

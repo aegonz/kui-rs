@@ -91,7 +91,9 @@ url_schemes = ["ledger-probe"]              # an example's own keys
   schemes or document types (it would take the app's links). Its own table,
   `[package.metadata.kui.bundle.examples.<name>]`, may set any key but
   `examples`; a key it sets replaces the package's whole (its own `plist`
-  table is the example's only pass-through keys).
+  table is the example's only pass-through keys, and `plist = {}` drops the
+  package's). An example cannot drop an inherited `local_network_usage`: a
+  blank text is refused.
 
 An unknown key, a value of the wrong type or a value that breaks a rule stops
 the tool before it builds, with a message naming the package, the table, the
@@ -129,8 +131,10 @@ it.
   The app has no terminal, `/` as its folder and its own environment, so its
   output is lost unless `--stdout <file>` and `--stderr <file>` name files
   (relative paths are the tool's folder's). `--wait` waits for it to exit
-  (`open -W`). The app is the process macOS asks about for privacy grants
-  (Local Network): an ad hoc rebuild may be asked again.
+  (`open -W`), but the app's exit code is not reported: `open -W` exits 0
+  whatever the app returns (`--run` reports it). The app is the process
+  macOS asks about for privacy grants (Local Network): an ad hoc rebuild may
+  be asked again.
 - **`--run`**: runs `Contents/MacOS/<exe>` in this terminal, stdout and stderr
   in view, and fails if it exits with an error. It has the bundle's id, but
   the terminal is the process macOS asks about for privacy grants, so a LAN
@@ -154,8 +158,10 @@ it.
     written after every reading with a provisional verdict (`RUNNING`, or the
     `FAIL` at once), so a tool that is killed part way leaves what it read; a
     failing reading is also printed on stderr. A reading that cannot be taken
-    (`ps` or `pmset` failing) stops the readings and makes the run
-    INCONCLUSIVE; the app is still waited for.
+    (`ps` or `pmset` failing), or an app pid not seen within 20 s, stops the
+    readings and makes the run INCONCLUSIVE: the record says so at once
+    (`INCONCLUSIVE so far`), a line on stderr names the reason, and the app is
+    still waited for.
   - The app's output goes to the `--stdout`/`--stderr` files, or to
     `<Name>.stdout.txt` and `<Name>.stderr.txt` beside the record; the
     record and those two are removed before each launch. The record lists the
@@ -170,8 +176,8 @@ identity. The bundle runs on the machine that built it; Gatekeeper refuses it
 elsewhere. An ad hoc signature names the code by its hash, which changes on
 every build that changes the binary, so the Keychain is expected to ask again
 for each rebuild's access to an item it made, and a privacy grant (Local
-Network) may be asked again too (B3's probe, `kui-host`'s `bundle_probe`
-example, reads both). To keep those grants across rebuilds, sign with a
+Network) may be asked again too (`kui-host`'s `bundle_probe` example reads
+both). To keep those grants across rebuilds, sign with a
 stable identity: an Apple Development one if you have it, or a self-signed
 code-signing certificate made once in Keychain Access (Certificate Assistant,
 Create a Certificate: identity type Self Signed Root, certificate type Code
