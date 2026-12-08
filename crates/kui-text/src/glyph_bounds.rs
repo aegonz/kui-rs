@@ -79,6 +79,9 @@ pub(crate) struct GlyphBounds {
     pub(crate) bands_measured: u64,
     /// Times the extents' map was full and started again.
     pub(crate) band_clears: u64,
+    /// The cut list being built, kept for the next one: a cut list is
+    /// boxed from it at its exact length, one allocation.
+    cuts: Vec<[f32; 2]>,
 }
 
 impl GlyphBounds {
@@ -108,6 +111,7 @@ impl GlyphBounds {
             band_capacity,
             bands_measured: 0,
             band_clears: 0,
+            cuts: Vec::new(),
         }
     }
 
@@ -154,7 +158,7 @@ impl GlyphBounds {
     /// band but whose outline reaches it. A glyph's box is measured as
     /// [`Self::ink_of`] measures it, and its extent within the rows is
     /// held by its key and rows the same way, scaled from its outline on a
-    /// miss. Only the cut list allocates.
+    /// miss. Only the boxed cut list allocates, once, at its length.
     pub(crate) fn underline_cuts(
         &mut self,
         shaped: &ShapedText,
@@ -162,7 +166,8 @@ impl GlyphBounds {
         pad: f32,
         faces: &[(u16, RasterFont)],
     ) -> Box<[[f32; 2]]> {
-        let mut list = Vec::new();
+        let mut list = std::mem::take(&mut self.cuts);
+        list.clear();
         for run in shaped.displayed_runs() {
             let start = list.len();
             let baseline = run.baseline() as f32;
@@ -192,7 +197,9 @@ impl GlyphBounds {
             }
             close_run(&mut list, start);
         }
-        list.into_boxed_slice()
+        let cuts = Box::from(list.as_slice());
+        self.cuts = list;
+        cuts
     }
 
     /// Measure `key` and keep its box, clearing the map first when it is
@@ -920,7 +927,8 @@ mod tests {
 
     /// A glyph's extent within an underline's rows is scaled from its
     /// outline once: cutting the shape again finds every extent held and
-    /// makes the same cuts, and the extents' map keeps its buckets.
+    /// makes the same cuts in one allocation (the boxed list, built in the
+    /// kept scratch list), and the extents' map keeps its buckets.
     #[test]
     fn a_held_extent_is_not_scaled_again() {
         let library = three_faces();
@@ -941,7 +949,9 @@ mod tests {
             let measured = bounds.bands_measured;
             assert!(measured >= 5, "anchor: {measured} extents scaled");
             assert!(!first.is_empty(), "anchor: the descenders cut");
+            let before = allocations();
             let again = bounds.underline_cuts(&shaped, band, pad, &fonts.0);
+            assert_eq!(allocations() - before, 1, "the boxed list only: x {scale}");
             assert_eq!(bounds.bands_measured, measured, "held: x {scale}");
             assert_eq!(again, first);
             assert_eq!(bounds.bands.capacity(), buckets, "no growth");

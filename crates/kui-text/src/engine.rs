@@ -845,6 +845,12 @@ impl TextEngine {
         self.cut_passes
     }
 
+    /// The room the shape cache keeps for underline cuts, in slots.
+    #[cfg(test)]
+    pub(crate) fn cuts_room(&self) -> usize {
+        self.cache.cuts_room()
+    }
+
     /// The scratch buffer, for a shape to make in and hand back
     /// ([`Self::keep_scratch`]); an empty placeholder takes its place until
     /// then.

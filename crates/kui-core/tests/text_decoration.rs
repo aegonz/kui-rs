@@ -1,8 +1,9 @@
 //! Text decorations drawn by the paint verbs: the line records a decorated
 //! style's text adds around its glyph run (the underline before it, the
-//! strike after; count, row, paint, cap, flags and where they hang), the
-//! numeric path's solid lines, the recheck pass, one cut list for labels on
-//! even and odd rows, and `PaintCx::decoration`.
+//! strike after; count, row, paint, cap, flags and where they hang), a
+//! wrapped and a right-to-left label's lines, the numeric path's solid
+//! lines, the recheck pass, one cut list for labels on even and odd rows,
+//! and `PaintCx::decoration`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -271,6 +272,81 @@ fn a_hairline_hangs_from_the_glyph_baseline() {
     }
 }
 
+/// A wrapped label and a right-to-left one, underlined and struck: each
+/// displayed line has its own underline pieces and its own strike, hung
+/// from its own baseline, every underline record before the glyphs and
+/// every strike after them.
+#[test]
+fn every_displayed_line_is_decorated_from_its_own_baseline() {
+    let style = plex(14.0).max_lines(0).underline().strikethrough();
+    let (mut phases, ids) = window(&[style], 1.0);
+    let texts = ["gully\nquay jig", "\u{5d0}\u{5d1}\u{5d2} gy"];
+    let nodes: Vec<NodeId> = texts
+        .iter()
+        .map(|text| mount(&mut phases, Label::new(text, ids[0])))
+        .collect();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let engine = phases.text_mut().unwrap();
+    let geometry = engine.decoration_geometry(ids[0]).unwrap();
+    let (underline, strike) = (geometry.underline, geometry.strike);
+    assert!(!underline.hairline && !strike.hairline);
+    for ((text, node), lines_shaped) in texts.iter().zip(&nodes).zip([2, 1]) {
+        let decorated = engine.decorated(text, ids[0], None, 1.0, None).unwrap();
+        let shaped_runs = decorated.shaped.displayed_runs();
+        assert_eq!(shaped_runs.len(), lines_shaped, "anchor: {text:?}'s lines");
+        let cuts = decorated.cuts.unwrap();
+        assert!(
+            cuts.runs().all(|cuts| !cuts.is_empty()),
+            "anchor: the descenders cut every line of {text:?}"
+        );
+        let pieces: Vec<usize> = shaped_runs
+            .iter()
+            .zip(cuts.runs())
+            .map(|(run, cuts)| kui_text::underline_pieces(run.extent().unwrap(), cuts).count())
+            .collect();
+        let (runs, glyphs, lines) = records(&delta, *node);
+        let kinds: Vec<KindId> = runs.iter().map(|run| run.kind).collect();
+        assert_eq!(kinds.first(), Some(&KindId::Line), "{text:?}: {kinds:?}");
+        assert_eq!(kinds.last(), Some(&KindId::Line), "{text:?}: {kinds:?}");
+        assert!(
+            kinds[1..kinds.len() - 1]
+                .iter()
+                .all(|&kind| kind == KindId::Glyph),
+            "{text:?}: the underline before the glyphs, the strike after: {kinds:?}"
+        );
+        let mut baselines: Vec<f32> = glyphs.iter().map(|glyph| glyph.origin[1]).collect();
+        baselines.dedup();
+        assert_eq!(baselines.len(), lines_shaped, "{text:?}'s baselines");
+        assert_eq!(lines.len(), pieces.iter().sum::<usize>() + lines_shaped);
+        for (baseline, pieces) in baselines.iter().zip(&pieces) {
+            let at = |offset: f32| baseline + offset + 0.5;
+            let under: Vec<&LineRec> = lines
+                .iter()
+                .filter(|line| line.ab[1] == at(underline.offset))
+                .collect();
+            let struck = lines
+                .iter()
+                .filter(|line| line.ab[1] == at(strike.offset))
+                .count();
+            assert_eq!(
+                (under.len(), struck),
+                (*pieces, 1),
+                "{text:?} at {baseline}"
+            );
+            for pair in under.windows(2) {
+                assert!(
+                    pair[0].ab[2] < pair[1].ab[0],
+                    "{text:?}: pieces apart, in order"
+                );
+            }
+        }
+        for line in &lines {
+            assert_decoration_line(line, &glyphs[0], Paint::slot(3));
+        }
+    }
+}
+
 /// At 2x, a label on an even baseline row and one on an odd row: the same
 /// offsets from the baseline and the same pieces, from one cut list.
 #[test]
@@ -306,7 +382,8 @@ fn even_and_odd_rows_share_one_cut_list() {
 }
 
 /// A figure drawn from its numeric table draws its decoration solid: the
-/// comma that cuts the shaped underline cuts nothing here.
+/// comma that cuts the shaped underline cuts nothing here. Its underline
+/// goes before its glyphs and its strike after them, as a shaped run's do.
 #[test]
 fn a_numeric_figure_draws_its_decoration_solid() {
     let style = plex(14.0)
@@ -343,9 +420,13 @@ fn a_numeric_figure_draws_its_decoration_solid() {
     let (runs, glyphs, lines) = records(&delta, node);
     assert_eq!(
         runs.iter().map(|run| run.kind).collect::<Vec<_>>(),
-        [KindId::Glyph, KindId::Line]
+        [KindId::Line, KindId::Glyph, KindId::Line],
+        "the underline before the glyphs, the strike after"
     );
-    assert_eq!(lines.len(), 2, "one strike, one solid underline");
+    assert_eq!(lines.len(), 2, "one solid underline, one strike");
+    let baseline = glyphs[0].origin[1];
+    assert!(lines[0].ab[1] > baseline, "the underline first: {lines:?}");
+    assert!(lines[1].ab[1] < baseline, "then the strike: {lines:?}");
     for line in &lines {
         assert_decoration_line(line, &glyphs[0], Paint::slot(3));
         assert_eq!(line.ab[0], glyphs[0].origin[0].floor());
