@@ -751,11 +751,14 @@ pub fn config(fonts: Arc<FontLibrary>) -> Config {
     .with_text(THEME.text_config(fonts, &styles()))
 }
 
+/// The window's title, which the motion gallery's window watch finds it by.
+pub const TITLE: &str = "kui: motion gallery";
+
 /// The window: 1280 x 800, resizable, Soft Rubber's background following
 /// [`CLEAR_SLOT`].
 pub fn options(fonts: Arc<FontLibrary>) -> WindowOptions {
     WindowOptions {
-        title: "kui: motion gallery".to_owned(),
+        title: TITLE.to_owned(),
         size: Size::new(1_280.0, 800.0),
         resizable: true,
         config: config(fonts),

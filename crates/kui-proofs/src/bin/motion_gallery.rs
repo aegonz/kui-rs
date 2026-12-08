@@ -3,7 +3,7 @@
 //! readout on stdout. It judges nothing and runs until its window closes.
 //!
 //! ```text
-//! cargo run -p kui-proofs --release --bin motion_gallery [-- --ambients]
+//! cargo run -p kui-proofs --release --bin motion_gallery [-- --ambients] [--tour]
 //! ```
 //!
 //! It is also the window harness for F-446 (an ambient step that lands a
@@ -11,16 +11,22 @@
 //! leave the window alone, so the only frames are the drift's steps. With
 //! the flag the check runs as a script, with no pointer in the window
 //! (F-671); through LaunchServices, `open <bundle> --args --ambients`.
+//! With `--tour` the gallery also moves its own window across every
+//! display, into full screen and out, and closes it (F-690, `tour.rs`), so
+//! the check runs with nobody at the screen.
 //!
 //! ## The readout
 //!
-//! A `build config:` line and a note on `allocs untagged` first, then,
-//! while frames present, one line a second:
+//! A `build config:` line, a note on `allocs untagged`, the `ambients:`
+//! and `tour:` switches and the readout's `clock` (its 0 in Unix time, to
+//! match the lines to outside samples) first, then, while frames present,
+//! one line a second:
 //!
 //! ```text
 //! motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) | late 0 of 119 \
 //!   floor 2 changes 0 unread 0 | glass err 0 of 119 | replans 0 | max produce->present 3.12 ms \
-//!   | no-visit 120 late 0 gaps 1:118 2:1 | allocs untagged 0 own 0
+//!   | no-visit 120 late 0 gaps 1:118 2:1 | allocs untagged 0 own 0 \
+//!   | window 120 Hz adaptive windowed visible changed 0 | tour A hold
 //! ```
 //!
 //! - `built`, `shown`, `replans`: the window's frames built, presents made
@@ -78,6 +84,17 @@
 //!   the known source of a steady frame's (F-448); `own` in
 //!   `AllocRegion::Own` (the renderer). The first line counts from the UI
 //!   thread's start, the window's opening included.
+//! - `window`: the window's state as the line prints (F-690): its
+//!   display, named by refresh as the pacer reads it (`120 Hz adaptive`,
+//!   `165 Hz fixed`; `no display` off every screen, `?` before the first
+//!   read), `windowed` or `full-screen`, `visible` or `occluded` (no part
+//!   of it visible), and `changed N`, the times that state changed in the
+//!   line's second. The window is read on the main thread four times a
+//!   second, so a change shows on the line it happened in or the next.
+//! - `tour`: with `--tour`, the arm the tour is on as the line prints,
+//!   `seek` while it moves the window there and `hold` once it is there,
+//!   or `done`. The tour also prints a `tour` line at each step on the
+//!   same clock: its plan, each command, each arrival, a skip.
 //!
 //! When frames stop, an `after the last frame` line if that second still
 //! folded a held-back frame or counted an allocation (a `presented` hook
@@ -96,13 +113,15 @@ mod gallery;
 #[allow(dead_code)]
 #[path = "../showcase.rs"]
 mod showcase;
+#[path = "../tour.rs"]
+mod tour;
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kui_app::{FrameProbe, SetupCx, WindowCounts, WindowTimings, run};
 use kui_counters::alloc::{Counting, Snapshot};
@@ -110,6 +129,7 @@ use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PresentedSource
 use kui_frame::{FrameKind, refreshes_after_target};
 use kui_host::metrics::FrameTimingsRing;
 use kui_render::regions::AllocRegion;
+use tour::Watch;
 
 #[global_allocator]
 static ALLOC: Counting = Counting::tagged(kui_render::regions::current_index);
@@ -675,11 +695,37 @@ struct Readout {
     timings: Arc<WindowTimings>,
     stop: Arc<AtomicBool>,
     folder: Folder,
+    /// The window's state and the tour's (F-690).
+    watch: Arc<Watch>,
+    /// The readout's 0: every line's time counts from it.
+    opened: Instant,
+}
+
+/// The readout's `clock` line: its 0, `opened`, in Unix time, so a line can
+/// be matched to samples taken outside the gallery.
+fn clock_line(opened: Instant) -> String {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(opened.elapsed());
+    format!(
+        "motion_gallery: clock 0.0 s = unix {:.3} s",
+        unix.as_secs_f64()
+    )
+}
+
+/// `line` with the window field appended: the watch's state and the tour's
+/// as they are now, and `changed`, the state's changes in the line's second.
+fn with_window(mut line: String, watch: &Watch, changed: u64) -> String {
+    tour::field(&mut line, watch.state(), changed, watch.tour());
+    line
 }
 
 impl Readout {
     fn run(mut self) {
-        let opened = Instant::now();
+        let opened = self.opened;
+        println!("{}", clock_line(opened));
+        let mut seen_changes = self.watch.changes();
         let first = Counts::of(&self.counts);
         let first_allocs = self.folder.probe.allocs();
         let (mut last, mut allocs) = (first, first_allocs);
@@ -708,10 +754,18 @@ impl Readout {
             allocs = now_allocs;
             // A tick after the frames stop still folds the records the last
             // busy tick held back, and the last frame's allocations.
-            if busy {
-                println!("{}", line(opened.elapsed(), moved, &second, allocated));
+            let now_changes = self.watch.changes();
+            let changed = now_changes.saturating_sub(seen_changes);
+            seen_changes = now_changes;
+            let printed = if busy {
+                Some(line(opened.elapsed(), moved, &second, allocated))
             } else if folded > 0 || allocated != Allocs::default() {
-                println!("{}", tail_line(opened.elapsed(), moved, &second, allocated));
+                Some(tail_line(opened.elapsed(), moved, &second, allocated))
+            } else {
+                None
+            };
+            if let Some(printed) = printed {
+                println!("{}", with_window(printed, &self.watch, changed));
             }
             if busy {
                 idle = false;
@@ -736,13 +790,16 @@ impl Readout {
 }
 
 /// The command line's usage.
-const USAGE: &str = "usage: motion_gallery [--ambients]";
+const USAGE: &str = "usage: motion_gallery [--ambients] [--tour]";
 
 /// What the command line asks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Args {
     /// `--ambients`: `Run ambients` is on as the window opens.
     ambients: bool,
+    /// `--tour`: the gallery moves its own window across the displays, into
+    /// full screen and out, then closes it (F-690, `tour.rs`).
+    tour: bool,
 }
 
 /// Parse the command line (the program's name left out). A `-psn_`
@@ -752,6 +809,7 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Args, Strin
     for arg in args {
         match arg {
             "--ambients" => parsed.ambients = true,
+            "--tour" => parsed.tour = true,
             psn if psn.starts_with("-psn_") => {}
             other => return Err(format!("unknown argument `{other}`")),
         }
@@ -785,6 +843,14 @@ fn main() -> ExitCode {
             "off at open"
         }
     );
+    println!(
+        "tour: {}",
+        if args.tour {
+            "on (--tour): every display, full screen in and out, then close"
+        } else {
+            "off"
+        }
+    );
     let fonts = Arc::new(
         kui_text::FontLibraryBuilder::default()
             .system_fonts(kui_text::SystemFonts::Curated)
@@ -793,14 +859,19 @@ fn main() -> ExitCode {
     let stop = Arc::new(AtomicBool::new(false));
     let reader_stop = Arc::clone(&stop);
     let (handle_tx, handle_rx) = mpsc::channel();
+    let (side_tx, side_rx) = mpsc::channel();
     let opened = run(gallery::options(fonts), move |cx: &mut SetupCx<'_>| {
         let probe = Arc::new(Probe::new());
         cx.set_frame_probe(hooks(&probe));
+        let watch = Arc::new(Watch::default());
+        let opened = Instant::now();
         let readout = Readout {
             counts: cx.counts(),
             timings: cx.attach_timings(RING),
-            stop: reader_stop,
+            stop: Arc::clone(&reader_stop),
             folder: Folder::new(probe),
+            watch: Arc::clone(&watch),
+            opened,
         };
         match thread::Builder::new()
             .name("motion-gallery-readout".to_owned())
@@ -811,9 +882,28 @@ fn main() -> ExitCode {
             }
             Err(error) => eprintln!("motion_gallery: no readout ({error})"),
         }
+        let title = gallery::TITLE;
+        match tour::spawn_watch(title, Arc::clone(&watch), Arc::clone(&reader_stop)) {
+            Ok(handle) => {
+                let _ = side_tx.send(handle);
+            }
+            Err(error) => eprintln!("motion_gallery: no window watch ({error})"),
+        }
+        if args.tour {
+            match tour::spawn_tour(title, watch, Arc::clone(&reader_stop), opened) {
+                Ok(handle) => {
+                    let _ = side_tx.send(handle);
+                }
+                Err(error) => eprintln!("motion_gallery: no tour ({error})"),
+            }
+        }
         gallery::root(cx, args.ambients)
     });
     stop.store(true, Ordering::Release);
+    for handle in side_rx.try_iter() {
+        handle.thread().unpark();
+        let _ = handle.join();
+    }
     if let Ok(handle) = handle_rx.try_recv() {
         handle.thread().unpark();
         let _ = handle.join();
@@ -849,9 +939,10 @@ mod tests {
     use super::gallery::{
         APP_BURST, Catalog, GalleryState, LaneBody, LaneKind, SPAN, SendLanes, SetFeel, SetMotion,
     };
+    use super::tour::{Place, TourStatus, Watch, WindowState};
     use super::{
         Allocs, Args, Carry, Counts, Folder, FrameTimingsRing, GAPS, HOLD, Probe, Seen, Tally,
-        hooks, line, parse_args, summary, tail_line,
+        clock_line, hooks, line, parse_args, summary, tail_line, with_window,
     };
 
     /// A 120 Hz refresh.
@@ -1036,14 +1127,36 @@ mod tests {
     /// `--ambients` turns `Run ambients` on at open; nothing else is
     /// taken, but an old LaunchServices `-psn_` argument is skipped.
     #[test]
-    fn the_command_line_takes_ambients_and_refuses_the_rest() {
-        assert_eq!(parse_args([]), Ok(Args { ambients: false }));
-        assert_eq!(parse_args(["--ambients"]), Ok(Args { ambients: true }));
+    fn the_command_line_takes_ambients_and_the_tour_and_refuses_the_rest() {
+        let off = Args {
+            ambients: false,
+            tour: false,
+        };
+        assert_eq!(parse_args([]), Ok(off));
+        assert_eq!(
+            parse_args(["--ambients"]),
+            Ok(Args {
+                ambients: true,
+                ..off
+            })
+        );
         assert_eq!(
             parse_args(["-psn_0_12345", "--ambients"]),
-            Ok(Args { ambients: true })
+            Ok(Args {
+                ambients: true,
+                ..off
+            })
+        );
+        assert_eq!(parse_args(["--tour"]), Ok(Args { tour: true, ..off }));
+        assert_eq!(
+            parse_args(["--ambients", "--tour"]),
+            Ok(Args {
+                ambients: true,
+                tour: true,
+            })
         );
         assert!(parse_args(["--ambient"]).is_err());
+        assert!(parse_args(["--tours"]).is_err());
         assert!(parse_args(["--ambients", "x"]).is_err());
     }
 
@@ -1927,6 +2040,85 @@ mod tests {
              | late 0 of 2 floor ? changes 1 unread 3 | glass err 0 of 0 | replans 0 \
              | max produce->present 0.00 ms | no-visit 0 late 0 gaps - | allocs untagged 3 own 0"
         );
+    }
+
+    /// Each line ends with the window's state and the tour's (F-690), as
+    /// the module's readout example shows.
+    #[test]
+    fn a_line_ends_with_the_window_and_the_tour() {
+        let watch = Watch::default();
+        assert_eq!(
+            with_window("motion_gallery: 1.0 s | built 1".to_owned(), &watch, 0),
+            "motion_gallery: 1.0 s | built 1 | window ? changed 0"
+        );
+        watch.note(WindowState {
+            screen: Some(Place {
+                index: 0,
+                hz: 120,
+                adaptive: true,
+            }),
+            full_screen: false,
+            visible: true,
+        });
+        watch.set_tour(TourStatus::Hold('A'));
+        let mut gaps = [0; GAPS];
+        gaps[1] = 118;
+        gaps[2] = 1;
+        let tally = Tally {
+            timed: 119,
+            floor: Some(2),
+            glass_timed: 119,
+            period_ns: TICK_NS,
+            max_produce_ns: 3_120_000,
+            no_visit: 120,
+            gaps,
+            ..Tally::default()
+        };
+        let counts = Counts {
+            built: 121,
+            shown: 121,
+            replans: 0,
+        };
+        assert_eq!(
+            with_window(
+                line(Duration::from_secs(12), counts, &tally, Allocs::default()),
+                &watch,
+                0
+            ),
+            "motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) \
+             | late 0 of 119 floor 2 changes 0 unread 0 | glass err 0 of 119 | replans 0 \
+             | max produce->present 3.12 ms | no-visit 120 late 0 gaps 1:118 2:1 \
+             | allocs untagged 0 own 0 | window 120 Hz adaptive windowed visible changed 0 \
+             | tour A hold"
+        );
+    }
+
+    /// The clock line gives the readout's 0 in Unix time.
+    #[test]
+    fn the_clock_line_gives_the_readouts_zero_in_unix_time() {
+        let opened = Instant::now();
+        let text = clock_line(opened);
+        let unix: f64 = text
+            .strip_prefix("motion_gallery: clock 0.0 s = unix ")
+            .and_then(|rest| rest.strip_suffix(" s"))
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or_else(|| panic!("{text}"));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs_f64();
+        assert!(
+            (now - unix - opened.elapsed().as_secs_f64()).abs() < 0.5,
+            "{text}"
+        );
+        let earlier = Instant::now()
+            .checked_sub(Duration::from_secs(30))
+            .expect("the clock reaches back 30 s");
+        let back: f64 = clock_line(earlier)["motion_gallery: clock 0.0 s = unix ".len()..]
+            .trim_end_matches(" s")
+            .parse()
+            .expect("seconds");
+        assert!((unix - back - 30.0).abs() < 0.5, "{back} against {unix}");
     }
 
     #[test]
