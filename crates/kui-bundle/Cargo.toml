@@ -1,0 +1,26 @@
+[package]
+name = "kui-bundle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Packages a KUI program as an ad hoc signed macOS .app for development and tests"
+license.workspace = true
+repository.workspace = true
+keywords = ["macos", "bundle", "codesign", "kui"]
+categories = ["development-tools::build-utils"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# One dependency (target/devbundle/DESIGN.md "Dependencies"): `serde_json`
+# reads `cargo metadata` and cargo's build messages. Arguments are parsed by
+# hand and errors are a plain enum, so no `clap`, `anyhow` or `thiserror`.
+# kui-core's `tests/dependency_gate.rs` holds this list exact and keeps every
+# KUI, GPU and window crate out.
+[dependencies]
+serde_json.workspace = true
+
+[[bin]]
+name = "kui-bundle"
+path = "src/main.rs"

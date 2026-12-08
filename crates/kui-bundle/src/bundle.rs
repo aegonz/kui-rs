@@ -1,0 +1,436 @@
+//! Choosing the program, building it through cargo, and laying out, signing
+//! and checking its bundle.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+
+use crate::Error;
+use crate::args::Options;
+use crate::meta::{self, Facts, TargetKind};
+use crate::template;
+
+/// macOS's own tools, by absolute path so `PATH` cannot swap one.
+pub const CODESIGN: &str = "/usr/bin/codesign";
+pub const PLUTIL: &str = "/usr/bin/plutil";
+const SIPS: &str = "/usr/bin/sips";
+const ICONUTIL: &str = "/usr/bin/iconutil";
+
+/// The icon set `iconutil` turns into an `.icns`: each size in points, at
+/// 1x and 2x.
+const ICON_SIZES: [u32; 5] = [16, 32, 128, 256, 512];
+
+/// A bundle laid out, signed and checked.
+#[derive(Debug, Clone)]
+pub struct Built {
+    /// The `.app` folder.
+    pub app: PathBuf,
+    /// The facts its Info.plist was written from.
+    pub facts: Facts,
+}
+
+impl Built {
+    /// The executable inside the bundle.
+    pub fn executable(&self) -> PathBuf {
+        self.app
+            .join("Contents")
+            .join("MacOS")
+            .join(&self.facts.executable)
+    }
+}
+
+/// Builds the program `options` names and makes its bundle.
+pub fn bundle(options: &Options) -> Result<Built, Error> {
+    let metadata = cargo_metadata(options)?;
+    let cwd = std::env::current_dir().map_err(|e| Error::io("reading the current directory", e))?;
+    let (package, kind, target) = select(&metadata, options, &cwd)?;
+    let facts = meta::resolve(package, kind, &target)?;
+    let package_name = package["name"].as_str().unwrap_or_default();
+    let executable = build(options, package_name, kind, &target)?;
+    let root = bundle_root(&executable, kind)?;
+    let app = root.join(format!("{}.app", facts.name));
+    lay_out(&app, &executable, &facts)?;
+    sign(&app, &options.sign)?;
+    verify(&app)?;
+    Ok(Built { app, facts })
+}
+
+/// The cargo the tool runs: `$CARGO` (cargo sets it for the programs it
+/// runs), else `cargo` from `PATH`.
+fn cargo() -> Command {
+    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")))
+}
+
+/// Runs `command` to the end; a failure carries its status and output.
+fn run(what: &str, command: &mut Command) -> Result<Output, Error> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| Error::io(format!("starting {what}"), e))?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(Error::Tool {
+            what: what.to_owned(),
+            detail: format!(
+                "{}\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .trim_end()
+            .to_owned(),
+        })
+    }
+}
+
+fn cargo_metadata(options: &Options) -> Result<Value, Error> {
+    let mut command = cargo();
+    command.args(["metadata", "--format-version", "1", "--no-deps"]);
+    if let Some(path) = &options.manifest_path {
+        command.arg("--manifest-path").arg(path);
+    }
+    if options.locked {
+        command.arg("--locked");
+    }
+    let output = run("cargo metadata", &mut command)?;
+    serde_json::from_slice(&output.stdout).map_err(|e| Error::Tool {
+        what: "reading cargo metadata".to_owned(),
+        detail: e.to_string(),
+    })
+}
+
+fn name_of(package: &Value) -> &str {
+    package["name"].as_str().unwrap_or_default()
+}
+
+/// The package and target to bundle. With `--no-deps`, `cargo metadata`
+/// lists the workspace's members alone.
+///
+/// - The package: `-p`; else the one holding the named target; else the
+///   one whose manifest `--manifest-path` names, or whose folder holds the
+///   current directory; else the workspace's only package.
+/// - The target: `--bin`/`--example`; else the package's one binary.
+pub fn select<'a>(
+    metadata: &'a Value,
+    options: &Options,
+    cwd: &Path,
+) -> Result<(&'a Value, TargetKind, String), Error> {
+    let packages: Vec<&Value> = metadata["packages"]
+        .as_array()
+        .map(|all| all.iter().collect())
+        .unwrap_or_default();
+    let names = || {
+        packages
+            .iter()
+            .map(|p| name_of(p))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let package = match &options.package {
+        Some(wanted) => {
+            let found = packages.iter().find(|p| name_of(p) == wanted);
+            Some(*found.ok_or_else(|| {
+                Error::Target(format!(
+                    "no package `{wanted}` in the workspace (its packages: {})",
+                    names()
+                ))
+            })?)
+        }
+        None => None,
+    };
+    if let Some((kind, target)) = &options.target {
+        let kind_name = kind.cargo_kind();
+        let package = if let Some(package) = package {
+            if !meta::targets(package, *kind).contains(target) {
+                return Err(Error::Target(format!(
+                    "package `{}` has no {kind_name} `{target}` (its {kind_name}s: {})",
+                    name_of(package),
+                    meta::targets(package, *kind).join(", ")
+                )));
+            }
+            package
+        } else {
+            let holders: Vec<&Value> = packages
+                .iter()
+                .copied()
+                .filter(|p| meta::targets(p, *kind).contains(target))
+                .collect();
+            match holders.as_slice() {
+                [one] => *one,
+                [] => {
+                    return Err(Error::Target(format!(
+                        "no package in the workspace has a {kind_name} `{target}`"
+                    )));
+                }
+                several => {
+                    let held: Vec<&str> = several.iter().map(|p| name_of(p)).collect();
+                    return Err(Error::Target(format!(
+                        "{kind_name} `{target}` is in packages {}: name one with -p",
+                        held.join(", ")
+                    )));
+                }
+            }
+        };
+        return Ok((package, *kind, target.clone()));
+    }
+    let package = match package {
+        Some(package) => package,
+        None => default_package(&packages, options, cwd).ok_or_else(|| {
+            Error::Target(format!(
+                "name a package with -p, or a target with --bin or --example (packages: {})",
+                names()
+            ))
+        })?,
+    };
+    let bins = meta::targets(package, TargetKind::Bin);
+    match bins.as_slice() {
+        [one] => Ok((package, TargetKind::Bin, one.clone())),
+        [] => Err(Error::Target(format!(
+            "package `{}` has no binary: name an example with --example",
+            name_of(package)
+        ))),
+        several => Err(Error::Target(format!(
+            "package `{}` has several binaries ({}): name one with --bin",
+            name_of(package),
+            several.join(", ")
+        ))),
+    }
+}
+
+fn default_package<'a>(packages: &[&'a Value], options: &Options, cwd: &Path) -> Option<&'a Value> {
+    let manifest_dir = |p: &Value| {
+        p["manifest_path"]
+            .as_str()
+            .and_then(|m| Path::new(m).parent())
+            .map(Path::to_path_buf)
+    };
+    if let Some(path) = &options.manifest_path {
+        let wanted = fs::canonicalize(path).ok()?;
+        if let Some(found) = packages.iter().find(|p| {
+            p["manifest_path"]
+                .as_str()
+                .and_then(|m| fs::canonicalize(m).ok())
+                .is_some_and(|m| m == wanted)
+        }) {
+            return Some(*found);
+        }
+    } else if let Ok(cwd) = fs::canonicalize(cwd)
+        && let Some(found) = packages.iter().find(|p| {
+            manifest_dir(p)
+                .and_then(|d| fs::canonicalize(d).ok())
+                .is_some_and(|d| cwd.starts_with(d))
+        })
+    {
+        return Some(*found);
+    }
+    match packages {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// Builds the target and returns the executable's path, read from cargo's
+/// `compiler-artifact` message. Cargo's diagnostics go to the terminal.
+fn build(
+    options: &Options,
+    package: &str,
+    kind: TargetKind,
+    target: &str,
+) -> Result<PathBuf, Error> {
+    let mut command = cargo();
+    command.arg("build");
+    if let Some(path) = &options.manifest_path {
+        command.arg("--manifest-path").arg(path);
+    }
+    command
+        .args(["-p", package, kind.flag(), target])
+        .args(options.profile.cargo_args());
+    if let Some(features) = &options.features {
+        command.args(["--features", features]);
+    }
+    if options.locked {
+        command.arg("--locked");
+    }
+    command
+        .arg("--message-format=json-render-diagnostics")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = command
+        .spawn()
+        .map_err(|e| Error::io("starting cargo build", e))?;
+    let mut executable = None;
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.map_err(|e| Error::io("reading cargo build's messages", e))?;
+            if let Ok(message) = serde_json::from_str::<Value>(&line)
+                && let Some(path) = artifact_executable(&message, kind, target)
+            {
+                executable = Some(path);
+            }
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| Error::io("waiting for cargo build", e))?;
+    if !status.success() {
+        return Err(Error::Tool {
+            what: "cargo build".to_owned(),
+            detail: format!("{status} (its messages are above)"),
+        });
+    }
+    executable.ok_or_else(|| Error::Tool {
+        what: "cargo build".to_owned(),
+        detail: format!(
+            "cargo named no executable for {} `{target}`",
+            kind.cargo_kind()
+        ),
+    })
+}
+
+/// The executable a `compiler-artifact` message names, when the message is
+/// for `target` of kind `kind`.
+pub fn artifact_executable(message: &Value, kind: TargetKind, target: &str) -> Option<PathBuf> {
+    let for_target = message["reason"] == "compiler-artifact"
+        && message["target"]["name"] == target
+        && message["target"]["kind"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|k| k == kind.cargo_kind()));
+    if !for_target {
+        return None;
+    }
+    message["executable"].as_str().map(PathBuf::from)
+}
+
+/// `<target-dir>/<profile>/bundle`: a binary is built into
+/// `<target-dir>/<profile>/`, an example into `<target-dir>/<profile>/examples/`.
+pub fn bundle_root(executable: &Path, kind: TargetKind) -> Result<PathBuf, Error> {
+    let parent = executable.parent();
+    let profile_dir = match kind {
+        TargetKind::Bin => parent,
+        TargetKind::Example => parent
+            .filter(|dir| dir.file_name().is_some_and(|name| name == "examples"))
+            .and_then(Path::parent),
+    };
+    profile_dir
+        .map(|dir| dir.join("bundle"))
+        .ok_or_else(|| Error::Tool {
+            what: "cargo build".to_owned(),
+            detail: format!(
+                "the executable {} is not where cargo puts a {}",
+                executable.display(),
+                kind.cargo_kind()
+            ),
+        })
+}
+
+/// Writes the bundle from nothing: a stale file from an earlier layout
+/// never survives into a new one.
+fn lay_out(app: &Path, executable: &Path, facts: &Facts) -> Result<(), Error> {
+    if app.exists() {
+        fs::remove_dir_all(app).map_err(|e| Error::io(format!("removing {}", app.display()), e))?;
+    }
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    fs::create_dir_all(&macos)
+        .map_err(|e| Error::io(format!("creating {}", macos.display()), e))?;
+    // A copy, never a link: codesign rewrites the file it signs.
+    let inside = macos.join(&facts.executable);
+    fs::copy(executable, &inside).map_err(|e| {
+        Error::io(
+            format!("copying {} to {}", executable.display(), inside.display()),
+            e,
+        )
+    })?;
+    write(&contents.join("Info.plist"), &template::info_plist(facts))?;
+    write(&contents.join("PkgInfo"), template::PKG_INFO)?;
+    if let Some(icon) = &facts.icon {
+        let resources = contents.join("Resources");
+        fs::create_dir_all(&resources)
+            .map_err(|e| Error::io(format!("creating {}", resources.display()), e))?;
+        let icns = resources.join(format!("{}.icns", template::ICON_NAME));
+        write_icon(icon, &icns, app)?;
+    }
+    Ok(())
+}
+
+fn write(path: &Path, text: &str) -> Result<(), Error> {
+    fs::write(path, text).map_err(|e| Error::io(format!("writing {}", path.display()), e))
+}
+
+/// Copies an `.icns`, or makes one from a `.png` with `sips` (each size of
+/// the icon set) and `iconutil`, in a scratch icon set beside the bundle.
+fn write_icon(icon: &Path, icns: &Path, app: &Path) -> Result<(), Error> {
+    let is_icns = icon
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("icns"));
+    if is_icns {
+        fs::copy(icon, icns).map_err(|e| Error::io(format!("copying {}", icon.display()), e))?;
+        return Ok(());
+    }
+    let iconset = app.with_extension("iconset");
+    if iconset.exists() {
+        fs::remove_dir_all(&iconset)
+            .map_err(|e| Error::io(format!("removing {}", iconset.display()), e))?;
+    }
+    fs::create_dir_all(&iconset)
+        .map_err(|e| Error::io(format!("creating {}", iconset.display()), e))?;
+    for size in ICON_SIZES {
+        for scale in [1, 2] {
+            let pixels = (size * scale).to_string();
+            let suffix = if scale == 2 { "@2x" } else { "" };
+            let file = iconset.join(format!("icon_{size}x{size}{suffix}.png"));
+            run(
+                "sips (resizing the icon)",
+                Command::new(SIPS)
+                    .args(["-s", "format", "png", "-z", &pixels, &pixels])
+                    .arg(icon)
+                    .arg("--out")
+                    .arg(&file),
+            )?;
+        }
+    }
+    run(
+        "iconutil",
+        Command::new(ICONUTIL)
+            .args(["-c", "icns"])
+            .arg(&iconset)
+            .arg("-o")
+            .arg(icns),
+    )?;
+    fs::remove_dir_all(&iconset)
+        .map_err(|e| Error::io(format!("removing {}", iconset.display()), e))
+}
+
+/// Signs the bundle: ad hoc with `-`, or with a named identity.
+fn sign(app: &Path, identity: &str) -> Result<(), Error> {
+    run(
+        "codesign",
+        Command::new(CODESIGN)
+            .args(["--force", "--sign", identity])
+            .arg(app),
+    )
+    .map(drop)
+}
+
+/// The two checks every bundle passes before the tool reports it.
+fn verify(app: &Path) -> Result<(), Error> {
+    run(
+        "codesign --verify",
+        Command::new(CODESIGN)
+            .args(["--verify", "--strict", "--verbose=2"])
+            .arg(app),
+    )?;
+    run(
+        "plutil -lint",
+        Command::new(PLUTIL)
+            .arg("-lint")
+            .arg(app.join("Contents").join("Info.plist")),
+    )
+    .map(drop)
+}

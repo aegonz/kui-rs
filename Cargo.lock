@@ -1432,6 +1432,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-bundle"
+version = "0.32.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "kui-core"
 version = "0.32.1"
 dependencies = [

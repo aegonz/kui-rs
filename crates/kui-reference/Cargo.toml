@@ -13,6 +13,14 @@ publish = false
 [lints]
 workspace = true
 
+# The dev bundle: `cargo kui-bundle -p kui-reference` (roadmap 1.11b; the
+# keys are in crates/kui-bundle/README.md). Its example bundles as
+# `dev.kui.reference.dashboard`.
+[package.metadata.kui.bundle]
+id = "dev.kui.reference"
+name = "KUI Reference"
+category = "public.app-category.developer-tools"
+
 # `kui` is its one KUI dependency, normal and dev (M1 exit 1, kui-core's
 # `tests/dependency_gate.rs`).
 [dependencies]
