@@ -379,15 +379,18 @@ fn family(face: &str) -> &'static str {
     }
 }
 
-/// The reference's faces from the files it names, no host font, and the
-/// face ids in the library's face order. A face whose file is missing (an
-/// advisory face on another machine) is left out.
+/// The reference's text faces from the files they name, no host font, and
+/// the face ids in the library's face order. A face whose file is missing
+/// (an advisory face on another machine) is left out, and so is a face that
+/// only decorated rows use (the decoration fit's system faces: KUI draws no
+/// text in them here).
 fn fonts(reference: &Reference) -> &'static (Arc<FontLibrary>, Vec<String>) {
     static LIBRARY: OnceLock<(Arc<FontLibrary>, Vec<String>)> = OnceLock::new();
     LIBRARY.get_or_init(|| {
         let mut builder = FontLibrary::builder().system_fonts(SystemFonts::None);
         let mut order = Vec::new();
-        for face in &reference.faces {
+        let drawn = |id: &str| (reference.rows.iter()).any(|r| r.face == id && r.kind == "text");
+        for face in reference.faces.iter().filter(|f| drawn(&f.id)) {
             let file = &face.file;
             let path = if file.starts_with('/') {
                 PathBuf::from(file)
@@ -639,6 +642,17 @@ fn the_reference_carries_the_decoration_and_emoji_readings() {
         .count();
     assert_eq!(decorations.len(), decorated * reference.pictures.len());
     for reading in decorations {
+        // A 2x bitmap snaps strokes to its own pixels; a window does not.
+        let at_1x = reading
+            .get("picture")
+            .and_then(Json::as_str)
+            .is_some_and(|p| p.contains("-1x"));
+        assert_eq!(
+            reading.get("native"),
+            Some(&Json::Bool(at_1x)),
+            "{reading:?}"
+        );
+        assert_eq!(reading.get("native_note").is_some(), !at_1x, "{reading:?}");
         for stroke in ["underline", "strikethrough"] {
             let thickness = reading
                 .get(stroke)
@@ -675,6 +689,78 @@ fn the_reference_carries_the_decoration_and_emoji_readings() {
                 Some("AppleColorEmoji")
             );
         }
+    }
+    // The second drawing: the grin at every size at both scales, with its
+    // advance and the pen after it.
+    let second = doc.get("second_drawing").expect("second_drawing");
+    let rows2 = (second.get("rows").and_then(Json::as_array)).expect("second rows");
+    let sizes: Vec<f64> = (rows2.iter())
+        .filter(|r| r.get("kind").and_then(Json::as_str) == Some("emoji"))
+        .filter_map(|r| r.get("size_pt").and_then(Json::as_f64))
+        .collect();
+    assert_eq!(sizes, [9.0, 11.0, 16.0, 20.0, 24.0, 32.0, 48.0]);
+    for size in sizes.iter().chain(&[13.0]) {
+        for scale in [1.0, 2.0] {
+            let grin = emoji.iter().find(|e| {
+                e.get("text").and_then(Json::as_str) == Some("\u{1F600}")
+                    && e.get("font_size_pt").and_then(Json::as_f64) == Some(*size)
+                    && e.get("scale").and_then(Json::as_f64) == Some(scale)
+            });
+            let grin = grin.unwrap_or_else(|| panic!("the grin at {size} pt, {scale}x"));
+            let n = |k: &str| grin.get(k).and_then(Json::as_f64).unwrap_or(f64::NAN);
+            assert!(n("advance_px") > 0.0, "{grin:?}");
+            assert!(
+                (n("pen_after_px") - n("pen_px") - n("advance_px")).abs() < 1.0,
+                "{grin:?}"
+            );
+        }
+    }
+    // The native geometry: every decorated row of both drawings, each
+    // stroke piece's ends, and each uniform stroke checked against the 1x
+    // bitmap (the marked row's two underline weights are not one stroke).
+    let geometry = (readings.get("decoration_geometry").and_then(Json::as_array))
+        .expect("decoration_geometry");
+    let decorated2 = (rows2.iter())
+        .filter(|r| r.get("kind").and_then(Json::as_str) != Some("emoji"))
+        .count();
+    assert_eq!(geometry.len(), decorated + decorated2);
+    for g in geometry {
+        let kind = g.get("kind").and_then(Json::as_str).unwrap_or_default();
+        let strikes = !matches!(kind, "underline_emoji" | "marked");
+        for stroke in ["underline", "strikethrough"]
+            .into_iter()
+            .take(1 + usize::from(strikes))
+        {
+            let s = g.get(stroke).unwrap_or_else(|| panic!("{stroke} in {g:?}"));
+            let pieces = (s.get("pieces_pt_from_pen").and_then(Json::as_array))
+                .unwrap_or_else(|| panic!("{stroke} pieces in {g:?}"));
+            assert!(!pieces.is_empty(), "{stroke} in {g:?}");
+            for piece in pieces {
+                let p = piece.as_array().expect("[x0, x1, centre, width]");
+                let x = |i: usize| p[i].as_f64().unwrap_or(f64::NAN);
+                assert!(
+                    p.len() == 4 && x(0) < x(1) && x(3) > 0.2,
+                    "{piece:?} in {g:?}"
+                );
+            }
+            let delta =
+                (g.get("raster_1x_max_delta").and_then(|d| d.get(stroke))).and_then(Json::as_f64);
+            if s.get("uniform") == Some(&Json::Bool(true)) {
+                assert!(delta.is_some_and(|d| d <= 0.03), "{stroke} delta in {g:?}");
+            }
+        }
+    }
+    // FIT.md's sweep: one row per line, every fit face.
+    let fit: Json = serde_json::from_str(
+        &std::fs::read_to_string(data_dir().join("fit.json")).expect("fit.json"),
+    )
+    .expect("fit.json is JSON");
+    let fit = fit.as_array().expect("fit rows");
+    for face in ["plex", "tuffy", "sfns", "verdana", "futura"] {
+        assert!(
+            (fit.iter()).any(|r| r.get("face").and_then(Json::as_str) == Some(face)),
+            "{face} in fit.json"
+        );
     }
 }
 

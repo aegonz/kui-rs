@@ -14,7 +14,22 @@
 // Faces: the gated ones are loaded from the files KUI bundles
 // (`crates/kui-text/fonts/`), never by family name. The advisory ones are
 // the system UI font (as an app gets it, with CoreText's optical size and
-// tracking) and JetBrains Mono when its plain build is installed.
+// tracking), JetBrains Mono when its plain build is installed, and, in the
+// second drawing and the fit only, Verdana and Futura Medium from the
+// system's supplemental fonts.
+//
+// Decorations are not snapped as this bitmap snaps them. A window draws
+// TextKit's underline and strikethrough on the point grid at any backing
+// scale (the 2x window picture is the 1x one doubled), while a bitmap
+// context snaps them to its own device pixels. So the native decoration
+// geometry is read, scale-free, from a PDF of the view (`readings.
+// decoration_geometry`): TextKit strokes each underline piece and each
+// strikethrough as one segment, and the PDF keeps its centre, width and
+// ends in points. The 1x bitmap must agree with it row by row (the tool
+// fails otherwise); the 2x readings in `readings.decorations` are marked
+// non-native. The second drawing (`second_drawing`) holds the rows the
+// decoration and emoji PRs fit to; `render fit` sweeps sizes, faces and
+// baseline phases for the decoration rule (`fit.json`, `FIT.md`).
 //
 // From the repository root (no window opens, nothing prompts):
 //   mkdir -p target/coretext-ref
@@ -22,13 +37,16 @@
 //     crates/kui-app/tools/coretext-ref/render.swift
 //   target/coretext-ref/render render --repo . --out crates/kui-app/tests/data/coretext \
 //     [--window-validation "<the validation's result>"]   # recorded; default "not run"
+//   target/coretext-ref/render fit --repo . --out crates/kui-app/tests/data/coretext
 //   target/coretext-ref/render preflight   # may this process capture its window?
 //
 // The one-time validation (design note 1.13b §4.4) opens one opaque,
 // borderless sRGB window per screen and polarity, captures it with
 // ScreenCaptureKit and compares the optical weight of each gated text row
-// and each row decorated in the ink with the offscreen picture at that
-// screen's scale. It passes when every row is within 1 %, both scales were
+// and each row decorated in the ink with the native offscreen picture at
+// that screen's scale (the bitmap at 1x; at 2x the PDF of the view
+// rasterized, whose decorations sit on the point grid as a window's do).
+// It passes when every row is within 1 %, both scales were
 // read (a 1x reading needs a 1x screen connected) and no capture's
 // background moved; then re-draw the reference with its result in
 // `--window-validation`.
@@ -64,6 +82,10 @@ let penX: CGFloat = 12
 let textLine = "Sphinx of black quartz, judge my vow. 1,234.56"
 let decoLine = "Ag gy fjord quay 1,234.56"
 let emojiLine = "a\u{1F600}b \u{1F44D}\u{1F3FD} \u{1F1FA}\u{1F1F8} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{2764}\u{FE0F}"
+/// Does a colour glyph cut the underline, and as a box?
+let underlineEmojiLine = "a\u{1F600}gy"
+/// The marked row's first clause (selected) is this many UTF-16 units.
+let markedClause = 5
 
 enum Source {
     /// A font file: repository-relative, or absolute.
@@ -78,6 +100,8 @@ struct Face {
     let source: Source
     /// The file KUI's side loads (repository-relative, or absolute).
     let kuiFile: String
+    /// The face's PostScript name, for a file holding several faces.
+    var postscript: String? = nil
 }
 
 let jetbrainsCandidates = [
@@ -107,6 +131,22 @@ func faces() -> (available: [Face], missing: [String]) {
     return (available, missing)
 }
 
+/// The second drawing's and the fit's advisory faces: other x-heights and
+/// strikeout metrics than the bundled faces' (C1 rulings §7 row 3).
+func supplementalFaces() -> (available: [Face], missing: [String]) {
+    var available: [Face] = []
+    var missing: [String] = []
+    for (id, file, name) in [("verdana", "Verdana.ttf", "Verdana"), ("futura", "Futura.ttc", "Futura-Medium")] {
+        let path = "/System/Library/Fonts/Supplemental/" + file
+        if FileManager.default.fileExists(atPath: path) {
+            available.append(Face(id: id, gated: false, source: .file(path), kuiFile: path, postscript: name))
+        } else {
+            missing.append(id)
+        }
+    }
+    return (available, missing)
+}
+
 enum Kind: String {
     /// Plain text in the polarity's ink.
     case text
@@ -118,6 +158,26 @@ enum Kind: String {
     case decoAccent = "deco_accent"
     /// An emoji line in the gated face, falling back to Apple Color Emoji.
     case emoji
+    /// Underlined only, in the ink, with a colour glyph inside.
+    case underlineEmoji = "underline_emoji"
+    /// An input method's marked text, as its clause attributes ask for it:
+    /// the first clause (selected) underlined thick, the rest single. An
+    /// NSTextView draws marked text's decorations only in a window (offscreen
+    /// it keeps no underline attribute and its PDF holds no stroke), so this
+    /// is NSLayoutManager drawing those attributes.
+    case marked
+
+    /// Whether the row draws an underline, and a strikethrough.
+    var strokes: (underline: Bool, strike: Bool) {
+        switch self {
+        case .decorated, .translucent, .decoAccent: return (true, true)
+        case .underlineEmoji, .marked: return (true, false)
+        case .text, .emoji: return (false, false)
+        }
+    }
+
+    /// Whether the row's line reaches emoji height.
+    var tall: Bool { self == .emoji || self == .underlineEmoji }
 }
 
 struct Row {
@@ -131,34 +191,77 @@ struct Row {
     let box: [CGFloat]
 }
 
-func layoutRows(_ faces: [Face]) -> (rows: [Row], height: CGFloat) {
+/// Rows stacked down a canvas `width` points wide, each boxed with room
+/// for its ink. `phase` moves a row's baseline off the point grid.
+struct Stack {
+    let width: CGFloat
     var rows: [Row] = []
     var y: CGFloat = 4
-    func add(_ id: String, _ face: Face, _ kind: Kind, _ size: CGFloat, _ text: String) {
-        let above = ceil(size * (kind == .emoji ? 1.3 : 1.05)) + 3
-        let below = ceil(size * (kind == .emoji ? 0.5 : 0.4)) + 3
+
+    mutating func add(_ id: String, _ face: Face, _ kind: Kind, _ size: CGFloat, _ text: String,
+                      phase: CGFloat = 0)
+    {
+        let above = ceil(size * (kind.tall ? 1.3 : 1.05)) + 3
+        let below = ceil(size * (kind.tall ? 0.5 : 0.4)) + 3
         let baseline = y + above
-        rows.append(Row(id: id, face: face, kind: kind, size: size, text: text, baseline: baseline,
-                        box: [4, y, canvasWidth - 4, baseline + below]))
+        rows.append(Row(id: id, face: face, kind: kind, size: size, text: text, baseline: baseline + phase,
+                        box: [4, y, width - 4, baseline + below]))
         y = baseline + below + 4
     }
+}
+
+func layoutRows(_ faces: [Face]) -> (rows: [Row], height: CGFloat) {
+    var stack = Stack(width: canvasWidth)
     for face in faces {
         for size in sizes {
-            add("\(face.id)-\(Int(size))", face, .text, size, textLine)
+            stack.add("\(face.id)-\(Int(size))", face, .text, size, textLine)
         }
     }
     let plex = faces[0]
     let tuffy = faces[1]
     // Two sizes per face, so a stroke rule (the font's tables, or a share of
     // the x-height) can be told apart from the rows it lands on.
-    add("plex-13-decorated", plex, .decorated, 13, decoLine)
-    add("tuffy-13-decorated", tuffy, .decorated, 13, decoLine)
-    add("plex-16-decorated", plex, .decorated, 16, decoLine)
-    add("tuffy-16-decorated", tuffy, .decorated, 16, decoLine)
-    add("plex-13-translucent", plex, .translucent, 13, decoLine)
-    add("plex-13-deco-accent", plex, .decoAccent, 13, decoLine)
-    add("plex-13-emoji", plex, .emoji, 13, emojiLine)
-    return (rows, y)
+    stack.add("plex-13-decorated", plex, .decorated, 13, decoLine)
+    stack.add("tuffy-13-decorated", tuffy, .decorated, 13, decoLine)
+    stack.add("plex-16-decorated", plex, .decorated, 16, decoLine)
+    stack.add("tuffy-16-decorated", tuffy, .decorated, 16, decoLine)
+    stack.add("plex-13-translucent", plex, .translucent, 13, decoLine)
+    stack.add("plex-13-deco-accent", plex, .decoAccent, 13, decoLine)
+    stack.add("plex-13-emoji", plex, .emoji, 13, emojiLine)
+    return (stack.rows, stack.y)
+}
+
+/// The second drawing (C1 rulings §7): Apple Color Emoji after Plex text at
+/// the other sizes B4 fits (13 pt is the first drawing's; its trak changes
+/// at 16, 22 and 29 pt), decorated rows at larger sizes in the bundled
+/// faces and in two advisory faces, an underlined colour glyph, and an
+/// input method's marked text. The canvas is as wide as its widest line.
+func secondRows(_ faces: [Face], _ supplemental: [Face]) -> (rows: [Row], width: CGFloat, height: CGFloat) {
+    let plex = faces[0]
+    let tuffy = faces[1]
+    var plan: [(String, Face, Kind, CGFloat, String)] = []
+    for size: CGFloat in [9, 11, 16, 20, 24, 32, 48] {
+        plan.append(("plex-\(Int(size))-emoji", plex, .emoji, size, emojiLine))
+    }
+    for size: CGFloat in [20, 32, 48] {
+        for face in [plex, tuffy] {
+            plan.append(("\(face.id)-\(Int(size))-decorated", face, .decorated, size, decoLine))
+        }
+    }
+    for face in supplemental {
+        for size: CGFloat in [13, 20, 32] {
+            plan.append(("\(face.id)-\(Int(size))-decorated", face, .decorated, size, decoLine))
+        }
+    }
+    for size: CGFloat in [16, 32] {
+        plan.append(("plex-\(Int(size))-underline-emoji", plex, .underlineEmoji, size, underlineEmojiLine))
+    }
+    plan.append(("plex-20-marked", plex, .marked, 20, decoLine))
+    let widest = plan.map { NSAttributedString(string: $0.4, attributes: [.font: font($0.1, $0.3)]).size().width }
+        .max() ?? 0
+    var stack = Stack(width: ceil((widest + penX + 12) / 10) * 10)
+    for (id, face, kind, size, text) in plan { stack.add(id, face, kind, size, text) }
+    return (stack.rows, stack.width, stack.y)
 }
 
 // MARK: Fonts
@@ -181,8 +284,11 @@ func font(_ face: Face, _ size: CGFloat) -> NSFont {
     case .file(let file):
         let url = path(file)
         guard let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
-              let descriptor = descriptors.first
-        else { fail("cannot read a face from \(url.path)") }
+              let descriptor = descriptors.first(where: {
+                  face.postscript == nil
+                      || CTFontDescriptorCopyAttribute($0, kCTFontNameAttribute) as? String == face.postscript
+              })
+        else { fail("cannot read \(face.postscript ?? "a face") from \(url.path)") }
         return unsafeBitCast(CTFontCreateWithFontDescriptor(descriptor, size, nil), to: NSFont.self)
     }
 }
@@ -279,6 +385,9 @@ final class Line {
 
     var glyphCount: Int { manager.numberOfGlyphs }
 
+    /// The pen after the line's last glyph.
+    var end: CGFloat { origin.x + manager.lineFragmentUsedRect(forGlyphAt: 0, effectiveRange: nil).maxX }
+
     /// Whether glyph `index` draws: not the null glyph TextKit gives the
     /// rest of a multi-unit cluster, nor a control character.
     func draws(_ index: Int) -> Bool {
@@ -315,10 +424,10 @@ final class MatrixView: NSView {
     var smoothing = "on"
     var variant = Variant.full
 
-    init(rows: [Row], polarity: Polarity, height: CGFloat) {
+    init(rows: [Row], polarity: Polarity, height: CGFloat, width: CGFloat = canvasWidth) {
         self.rows = rows
         self.polarity = polarity
-        super.init(frame: NSRect(x: 0, y: 0, width: canvasWidth, height: height))
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
         wantsLayer = true
         layer?.isOpaque = true
     }
@@ -334,16 +443,26 @@ final class MatrixView: NSView {
             .font: font(row.face, row.size),
             .foregroundColor: row.kind == .translucent ? color(polarity.fg, alpha: 0.5) : opaque,
         ]
-        let decorated = [.decorated, .translucent, .decoAccent].contains(row.kind)
-        if decorated && variant != .plain {
-            if variant != .strikeOnly { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
-            if variant != .underlineOnly { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        if variant != .plain {
+            if row.kind.strokes.underline && variant != .strikeOnly {
+                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            }
+            if row.kind.strokes.strike && variant != .underlineOnly {
+                attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+            }
             if row.kind == .decoAccent {
                 attrs[.underlineColor] = color(accent)
                 attrs[.strikethroughColor] = color(accent)
             }
         }
-        return Line(NSAttributedString(string: row.text, attributes: attrs), pen: penX, baseline: row.baseline)
+        let text = NSMutableAttributedString(string: row.text, attributes: attrs)
+        if row.kind == .marked && attrs[.underlineStyle] != nil {
+            // The clause styles an input method hands over: the selected
+            // clause thick, the rest single.
+            text.addAttribute(.underlineStyle, value: NSUnderlineStyle.thick.rawValue,
+                              range: NSRange(location: 0, length: markedClause))
+        }
+        return Line(text, pen: penX, baseline: row.baseline)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -404,6 +523,172 @@ func render(_ view: MatrixView, scale: Int) -> Pixels {
     return Pixels(context)
 }
 
+/// The view drawn by AppKit into a one-page PDF: device space in points, so
+/// TextKit puts its decorations on the point grid, as in a window.
+func pdf(_ view: NSView) -> CGPDFPage {
+    let data = NSMutableData()
+    var box = CGRect(origin: .zero, size: view.bounds.size)
+    let context = CGContext(consumer: CGDataConsumer(data: data as CFMutableData)!, mediaBox: &box, nil)!
+    context.beginPDFPage(nil)
+    view.displayIgnoringOpacity(view.bounds, in: NSGraphicsContext(cgContext: context, flipped: false))
+    context.endPDFPage()
+    context.closePDF()
+    return CGPDFDocument(CGDataProvider(data: data as CFData)!)!.page(at: 1)!
+}
+
+/// The native picture at `scale`: the bitmap at 1x; above it the view's PDF
+/// rasterized, whose decorations sit on the point grid as a window's do
+/// (it matched the C1 window validation's 2x captures pixel for pixel but
+/// for 80 px of one glyph and 0.003 of a translucent row's ink). At 1x the
+/// PDF's glyphs land off the window's, so 1x keeps the bitmap, which
+/// matches the window exactly.
+func native(_ view: MatrixView, scale: Int) -> Pixels {
+    if scale == 1 { return render(view, scale: 1) }
+    let context = bitmap(Int(view.bounds.width) * scale, Int(view.bounds.height) * scale)
+    context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+    if view.smoothing == "off" { context.setShouldSmoothFonts(false) }
+    context.drawPDFPage(pdf(view))
+    return Pixels(context)
+}
+
+/// A horizontal segment TextKit stroked: its ends, centre and width, in
+/// points, y down from the canvas's top.
+struct Stroke {
+    let x0: Double
+    let x1: Double
+    let y: Double
+    let width: Double
+}
+
+/// What the PDF scan keeps between operators.
+final class StrokeScan {
+    var ctm = CGAffineTransform.identity
+    var width: CGFloat = 1
+    var saved: [(CGAffineTransform, CGFloat)] = []
+    var point = CGPoint.zero
+    var path: [(CGPoint, CGPoint)] = []
+    var strokes: [Stroke] = []
+}
+
+func scan(_ info: UnsafeMutableRawPointer?) -> StrokeScan {
+    Unmanaged<StrokeScan>.fromOpaque(info!).takeUnretainedValue()
+}
+
+func pop(_ scanner: CGPDFScannerRef, _ count: Int) -> [CGFloat] {
+    var values = [CGFloat](repeating: 0, count: count)
+    for i in (0 ..< count).reversed() {
+        var v: CGPDFReal = 0
+        if !CGPDFScannerPopNumber(scanner, &v) { fail("a PDF operator without its numbers") }
+        values[i] = v
+    }
+    return values
+}
+
+/// Every horizontal segment stroked in the view's PDF (`q Q cm w m l S`;
+/// fills and text are skipped). TextKit 1 strokes each underline piece and
+/// each strikethrough as one butt-capped segment.
+func strokes(_ view: NSView) -> [Stroke] {
+    let table = CGPDFOperatorTableCreate()!
+    CGPDFOperatorTableSetCallback(table, "q") { _, i in let s = scan(i); s.saved.append((s.ctm, s.width)) }
+    CGPDFOperatorTableSetCallback(table, "Q") { _, i in
+        let s = scan(i)
+        if let (ctm, width) = s.saved.popLast() { (s.ctm, s.width) = (ctm, width) }
+    }
+    CGPDFOperatorTableSetCallback(table, "cm") { p, i in
+        let (s, v) = (scan(i), pop(p, 6))
+        s.ctm = CGAffineTransform(a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5]).concatenating(s.ctm)
+    }
+    CGPDFOperatorTableSetCallback(table, "w") { p, i in scan(i).width = pop(p, 1)[0] }
+    CGPDFOperatorTableSetCallback(table, "m") { p, i in
+        let (s, v) = (scan(i), pop(p, 2))
+        s.point = CGPoint(x: v[0], y: v[1]).applying(s.ctm)
+    }
+    CGPDFOperatorTableSetCallback(table, "l") { p, i in
+        let (s, v) = (scan(i), pop(p, 2))
+        let to = CGPoint(x: v[0], y: v[1]).applying(s.ctm)
+        s.path.append((s.point, to))
+        s.point = to
+    }
+    CGPDFOperatorTableSetCallback(table, "S") { _, i in
+        let s = scan(i)
+        let scale = Double(sqrt(abs(s.ctm.a * s.ctm.d - s.ctm.b * s.ctm.c)))
+        for (a, b) in s.path where abs(a.y - b.y) < 1e-6 {
+            s.strokes.append(Stroke(x0: Double(min(a.x, b.x)), x1: Double(max(a.x, b.x)), y: Double(a.y),
+                                    width: Double(s.width) * scale))
+        }
+        s.path = []
+    }
+    for op in ["f", "f*", "n", "s", "b", "b*", "B", "B*", "Do", "sh"] {
+        CGPDFOperatorTableSetCallback(table, op) { _, i in scan(i).path = [] }
+    }
+    let page = pdf(view)
+    let state = StrokeScan()
+    let content = CGPDFContentStreamCreateWithPage(page)
+    let scanner = CGPDFScannerCreate(content, table, Unmanaged.passUnretained(state).toOpaque())
+    CGPDFScannerScan(scanner)
+    CGPDFScannerRelease(scanner)
+    CGPDFContentStreamRelease(content)
+    let height = Double(page.getBoxRect(.mediaBox).height)
+    return state.strokes.map { Stroke(x0: $0.x0, x1: $0.x1, y: height - $0.y, width: $0.width) }
+}
+
+/// One row's decorations as TextKit drew them, read from `all` (the view's
+/// strokes): per stroke, its pieces from the pen as [start, end, centre
+/// below the baseline, width] in points, the first piece's centre and
+/// width, whether every piece shares them, and whether every edge is on
+/// the point grid (snapped) or not (a hairline TextKit leaves unsnapped).
+func geometry(_ row: Row, _ all: [Stroke]) -> [String: Any] {
+    let (under, strike) = rowStrokes(row, all)
+    let base = Double(row.baseline)
+    var out: [String: Any] = ["row": row.id, "face": row.face.id, "kind": row.kind.rawValue,
+                              "size_pt": Double(row.size), "baseline_pt": round4(base)]
+    func stroke(_ pieces: [Stroke]) -> [String: Any] {
+        let grid = { (v: Double) in abs(v - v.rounded()) < 1e-3 }
+        let first = pieces[0]
+        return [
+            "centre_pt_below_baseline": round4(first.y - base),
+            "thickness_pt": round4(first.width),
+            "uniform": pieces.allSatisfy { abs($0.y - first.y) < 1e-4 && abs($0.width - first.width) < 1e-4 },
+            "on_point_grid": pieces.allSatisfy { grid($0.width) && grid($0.y - $0.width / 2) },
+            "pieces_pt_from_pen": pieces.map { [round4($0.x0 - Double(penX)), round4($0.x1 - Double(penX)),
+                                                round4($0.y - base), round4($0.width)] },
+        ]
+    }
+    if row.kind.strokes.underline {
+        if under.isEmpty { fail("\(row.id): no underline in the PDF") }
+        out["underline"] = stroke(under)
+    }
+    if row.kind.strokes.strike {
+        if strike.isEmpty { fail("\(row.id): no strikethrough in the PDF") }
+        out["strikethrough"] = stroke(strike)
+    }
+    return out
+}
+
+/// How far a raster's stroke rows (`profile`'s median ink per device row
+/// from the baseline) are from the ink `pieces`' geometry predicts at
+/// `scale`, for a stroke whose pieces share one geometry; nil otherwise.
+func rasterDelta(_ measured: [(Int, Double)], _ pieces: [Stroke], row: Row, scale: Int, alpha: Double) -> Double? {
+    guard let first = pieces.first,
+          pieces.allSatisfy({ abs($0.y - first.y) < 1e-4 && abs($0.width - first.width) < 1e-4 })
+    else { return nil }
+    let s = Double(scale)
+    let (top, bottom) = ((first.y - first.width / 2) * s, (first.y + first.width / 2) * s)
+    let base = Int(row.baseline) * scale
+    var predicted: [Int: Double] = [:]
+    for r in Int(floor(top)) ..< Int(ceil(bottom)) {
+        let cover = (min(bottom, Double(r + 1)) - max(top, Double(r))) * alpha
+        if cover >= 0.02 { predicted[r - base] = cover }
+    }
+    let read = Dictionary(measured, uniquingKeysWith: { a, _ in a })
+    return Set(predicted.keys).union(read.keys).map { abs((predicted[$0] ?? 0) - (read[$0] ?? 0)) }.max() ?? 0
+}
+
+/// The largest raster/geometry difference a stroke may show at 1x: the
+/// 1x bitmap is validated against the window, so its rows must be the
+/// geometry's (antialiased coverage of a hairline reads within this).
+let rasterSlack = 0.03
+
 /// `image` converted into an opaque sRGB bitmap of its own size.
 func pixels(of image: CGImage) -> Pixels {
     let context = bitmap(image.width, image.height)
@@ -445,6 +730,29 @@ func weight(_ p: Pixels, _ row: Row, _ scale: Int, _ pol: Polarity) -> Double {
 }
 
 func round4(_ v: Double) -> Double { (v * 10_000).rounded() / 10_000 }
+
+/// `JSONSerialization` writes 17 significant digits (13.2 comes out as
+/// 13.199999999999999); rewrite each such number in its shortest form, which
+/// parses back to the same double.
+func shortestNumbers(_ data: Data) -> String {
+    let text = String(data: data, encoding: .utf8)!
+    let pattern = try! NSRegularExpression(pattern: #"(?<=[:\[,\s])-?\d+\.\d{6,}(?:[eE][-+]?\d+)?(?=[,\]\}\s])"#)
+    var result = ""
+    var last = text.startIndex
+    for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+        let range = Range(match.range, in: text)!
+        result += text[last ..< range.lowerBound]
+        result += Double(text[range])!.description
+        last = range.upperBound
+    }
+    return result + text[last...]
+}
+
+func writeJSON(_ object: Any, _ url: URL, options: JSONSerialization.WritingOptions) {
+    let data = try! JSONSerialization.data(withJSONObject: object, options: options.union(.sortedKeys))
+    try! (shortestNumbers(data) + (options.contains(.prettyPrinted) ? "\n" : "")).write(
+        to: url, atomically: true, encoding: .utf8)
+}
 
 func same(_ a: (UInt8, UInt8, UInt8), _ b: (UInt8, UInt8, UInt8)) -> Bool { a == b }
 
@@ -545,14 +853,83 @@ func crossing(full: Pixels, plain: Pixels, strokeRows: [(Int, Double)], row: Row
 
 // MARK: render
 
+/// The 2x readings in `readings.decorations` come from a bitmap, which
+/// snaps strokes to its own device pixels; a window does not.
+let nonNative2x = "not native: this bitmap snaps strokes to its device pixels, a window draws them on the "
+    + "point grid; use readings.decoration_geometry times the scale"
+
+/// A row's underline pieces and strikethrough among `all` (the view's
+/// strokes): those inside its box, below and above its baseline.
+func rowStrokes(_ row: Row, _ all: [Stroke]) -> (under: [Stroke], strike: [Stroke]) {
+    let mine = all.filter { $0.y >= Double(row.box[1]) && $0.y < Double(row.box[3]) && $0.x1 > $0.x0 }
+        .sorted { $0.x0 < $1.x0 }
+    return (mine.filter { $0.y > Double(row.baseline) }, mine.filter { $0.y <= Double(row.baseline) })
+}
+
+/// Each decorated row's 1x stroke rows against its geometry, across the
+/// 1x renders seen so far: the largest difference per row and stroke.
+struct RasterCheck {
+    var worst: [String: Double] = [:]
+
+    mutating func add(_ row: Row, _ all: [Stroke], plain: Pixels, under: Pixels, strike: Pixels,
+                      inkRGB: UInt32, bg: UInt32)
+    {
+        let (u, s) = rowStrokes(row, all)
+        let alpha = row.kind == .translucent ? 0.5 : 1
+        for (name, pieces, render) in [("underline", u, under), ("strikethrough", s, strike)] where !pieces.isEmpty {
+            let read = profile(stroke: render, plain: plain, row: row, scale: 1, inkRGB: inkRGB, bg: bg).rows
+            if let d = rasterDelta(read, pieces, row: row, scale: 1, alpha: alpha) {
+                worst["\(row.id) \(name)", default: 0] = max(worst["\(row.id) \(name)", default: 0], d)
+            }
+        }
+    }
+
+    /// The row's entry, or a failure when its bitmap and geometry differ.
+    func entry(_ row: Row) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for name in ["underline", "strikethrough"] {
+            guard let d = worst["\(row.id) \(name)"] else { continue }
+            if d > rasterSlack { fail("\(row.id): the 1x \(name) differs from the PDF's geometry by \(round4(d))") }
+            out[name] = round4(d)
+        }
+        return out
+    }
+}
+
+/// Each colour glyph of `row` drawn alone, with its CoreText bounds, ink
+/// box, advance and the pen after it.
+func emojiReadings(_ view: MatrixView, _ rows: [Row], scale: Int, pol: Polarity) -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    for row in rows where row.kind == .emoji {
+        let line = view.line(row)
+        for index in 0 ..< line.glyphCount {
+            let g = line.glyph(index)
+            if !line.draws(index) || g.font.fontName == font(row.face, row.size).fontName { continue }
+            let next = (index + 1 ..< line.glyphCount).first(where: line.draws).map { line.glyph($0).pen } ?? line.end
+            view.variant = .glyph(row: row.id, index: index)
+            let alone = render(view, scale: scale)
+            var reading = emojiReading(alone, row: row, scale: scale, pol: pol, glyph: g)
+            reading["pen_after_px"] = round4(Double(next) * Double(scale))
+            reading["advance_px"] = round4(Double(next - g.pen) * Double(scale))
+            out.append(reading)
+        }
+    }
+    view.variant = .full
+    return out
+}
+
 func runRender(out: URL, windowValidation: String) {
     let (available, missing) = faces()
+    let (supplemental, missingSupplemental) = supplementalFaces()
     let (rows, height) = layoutRows(available)
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
     var pictures: [[String: Any]] = []
     var decorations: [[String: Any]] = []
     var emoji: [[String: Any]] = []
     var smoothingDefault: [[String: Any]] = []
+    // TextKit's own decoration geometry, the same in either polarity.
+    let strokes1 = strokes(MatrixView(rows: rows, polarity: polarities[0], height: height))
+    var check1 = RasterCheck()
     for pol in polarities {
         let view = MatrixView(rows: rows, polarity: pol, height: height)
         for scale in scales {
@@ -580,7 +957,7 @@ func runRender(out: URL, windowValidation: String) {
                 let under = render(view, scale: scale)
                 view.variant = .strikeOnly
                 let strike = render(view, scale: scale)
-                for row in rows where [.decorated, .translucent, .decoAccent].contains(row.kind) {
+                for row in rows where row.kind.strokes.strike {
                     let strokeRGB = row.kind == .decoAccent ? accent : pol.fg
                     let u = profile(stroke: under, plain: plain, row: row, scale: scale, inkRGB: strokeRGB, bg: pol.bg)
                     let s = profile(stroke: strike, plain: plain, row: row, scale: scale, inkRGB: strokeRGB, bg: pol.bg)
@@ -590,10 +967,17 @@ func runRender(out: URL, windowValidation: String) {
                         "underline": strokeSummary(u.rows, alpha: alpha),
                         "strikethrough": strokeSummary(s.rows, alpha: alpha),
                         "underline_span_px": [u.span.0, u.span.1], "underline_skip_ink_gap_columns": u.gaps,
+                        // The 1x bitmap is the window's picture; the 2x
+                        // bitmap is not (the C1 window validation).
+                        "native": scale == 1,
                     ]
+                    if scale != 1 { reading["native_note"] = nonNative2x }
                     if row.kind != .decorated {
                         reading["underline_crossing"] = crossing(full: under, plain: plain, strokeRows: u.rows, row: row, scale: scale, pol: pol, strokeRGB: strokeRGB)
                         reading["strikethrough_crossing"] = crossing(full: strike, plain: plain, strokeRows: s.rows, row: row, scale: scale, pol: pol, strokeRGB: strokeRGB)
+                    }
+                    if scale == 1 {
+                        check1.add(row, strokes1, plain: plain, under: under, strike: strike, inkRGB: strokeRGB, bg: pol.bg)
                     }
                     decorations.append(reading)
                 }
@@ -607,38 +991,174 @@ func runRender(out: URL, windowValidation: String) {
             smoothingDefault.append(["polarity": pol.id, "scale": scale,
                                      "default_equals_explicit_on": byDefault.bytes == explicit.bytes])
             // Emoji: each emoji glyph alone, on the "on" arm.
-            for row in rows where row.kind == .emoji {
-                let line = view.line(row)
-                for index in 0 ..< line.glyphCount {
-                    let g = line.glyph(index)
-                    if !line.draws(index) || g.font.fontName == font(row.face, row.size).fontName { continue }
-                    view.variant = .glyph(row: row.id, index: index)
-                    let alone = render(view, scale: scale)
-                    emoji.append(emojiReading(alone, row: row, scale: scale, pol: pol, glyph: g))
-                }
-            }
-            view.variant = .full
+            emoji += emojiReadings(view, rows, scale: scale, pol: pol)
         }
+    }
+    var geometries = rows.filter { $0.kind.strokes.underline }.map { row -> [String: Any] in
+        var g = geometry(row, strokes1)
+        g["drawing"] = 1
+        g["raster_1x_max_delta"] = check1.entry(row)
+        return g
+    }
+    // The second drawing: one polarity, smoothing off (the stroke readings
+    // do not depend on either), at 1x (the bitmap) and 2x (native).
+    let (rows2, width2, height2) = secondRows(available, supplemental)
+    let pol = polarities[0]
+    let view2 = MatrixView(rows: rows2, polarity: pol, height: height2, width: width2)
+    view2.smoothing = "off"
+    let strokes2 = strokes(view2)
+    var pictures2: [[String: Any]] = []
+    for scale in scales {
+        view2.variant = .full
+        let picture = native(view2, scale: scale)
+        let file = "second-\(pol.id)-\(scale)x.png"
+        writePNG(picture.image, out.appendingPathComponent(file))
+        pictures2.append(["file": file, "scale": scale, "width_px": picture.width, "height_px": picture.height,
+                          "drawn_by": scale == 1 ? "NSView.displayIgnoringOpacity(_:in:) into the bitmap"
+                              : "the view's PDF, rasterized (decorations on the point grid, as a window draws them)"])
+        emoji += emojiReadings(view2, rows2, scale: scale, pol: pol)
+    }
+    view2.variant = .plain
+    let plain2 = render(view2, scale: 1)
+    view2.variant = .underlineOnly
+    let under2 = render(view2, scale: 1)
+    view2.variant = .strikeOnly
+    let strike2 = render(view2, scale: 1)
+    view2.variant = .full
+    var check2 = RasterCheck()
+    for row in rows2 where row.kind.strokes.underline {
+        check2.add(row, strokes2, plain: plain2, under: under2, strike: strike2, inkRGB: pol.fg, bg: pol.bg)
+    }
+    for row in rows2 where row.kind.strokes.underline {
+        var g = geometry(row, strokes2)
+        g["drawing"] = 2
+        g["raster_1x_max_delta"] = check2.entry(row)
+        if row.kind == .underlineEmoji {
+            // Each colour glyph's CoreText bounds and pens, from the pen.
+            let line = view2.line(row)
+            g["colour_glyphs_pt_from_pen"] = (0 ..< line.glyphCount).filter(line.draws).compactMap { i -> [Double]? in
+                let glyph = line.glyph(i)
+                guard glyph.font.fontName != font(row.face, row.size).fontName else { return nil }
+                var id = glyph.id
+                var rect = CGRect.zero
+                CTFontGetBoundingRectsForGlyphs(ctFont(glyph.font), .horizontal, &id, &rect, 1)
+                let next = (i + 1 ..< line.glyphCount).first(where: line.draws).map { line.glyph($0).pen } ?? line.end
+                return [glyph.pen + rect.minX, glyph.pen + rect.maxX, glyph.pen, next].map { round4(Double($0 - penX)) }
+            }
+        }
+        if row.kind == .marked {
+            // The two clauses' pen spans, from the pen.
+            let line = view2.line(row)
+            let clause = line.glyph(markedClause).pen - penX
+            g["clauses_pt_from_pen"] = [[0, round4(Double(clause))], [round4(Double(clause)), round4(Double(line.end - penX))]]
+        }
+        geometries.append(g)
+    }
+    func rowEntry(_ row: Row) -> [String: Any] {
+        ["id": row.id, "face": row.face.id, "gated": row.face.gated, "kind": row.kind.rawValue,
+         "size_pt": Double(row.size), "text": row.text, "baseline_pt": Int(row.baseline),
+         "box_pt": row.box.map { Int($0) }]
     }
     let doc: [String: Any] = [
         "schema": 1,
         "tool": "crates/kui-app/tools/coretext-ref/render.swift",
-        "conditions": conditions(missing: missing, windowValidation: windowValidation),
+        "conditions": conditions(missing: missing + missingSupplemental, windowValidation: windowValidation),
         "canvas_pt": [Int(canvasWidth), Int(height)],
         "pen_x_pt": Int(penX),
-        "faces": available.map(faceFacts),
-        "rows": rows.map { row -> [String: Any] in
-            ["id": row.id, "face": row.face.id, "gated": row.face.gated, "kind": row.kind.rawValue,
-             "size_pt": Double(row.size), "text": row.text, "baseline_pt": Int(row.baseline),
-             "box_pt": row.box.map { Int($0) }]
-        },
+        "faces": (available + supplemental).map(faceFacts),
+        "rows": rows.map(rowEntry),
         "pictures": pictures,
-        "readings": ["decorations": decorations, "emoji": emoji, "smoothing_default": smoothingDefault],
+        "second_drawing": [
+            "canvas_pt": [Int(width2), Int(height2)], "pen_x_pt": Int(penX),
+            "polarity": pol.id, "fg": String(format: "#%06X", pol.fg), "bg": String(format: "#%06X", pol.bg),
+            "smoothing": "off", "rows": rows2.map(rowEntry), "pictures": pictures2,
+        ],
+        "readings": ["decorations": decorations, "decoration_geometry": geometries, "emoji": emoji,
+                     "smoothing_default": smoothingDefault],
     ]
-    let json = try! JSONSerialization.data(withJSONObject: doc,
-                                          options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-    try! json.write(to: out.appendingPathComponent("reference.json"))
-    print("wrote \(pictures.count) pictures and reference.json to \(out.path)")
+    writeJSON(doc, out.appendingPathComponent("reference.json"), options: [.prettyPrinted, .withoutEscapingSlashes])
+    print("wrote \(pictures.count + pictures2.count) pictures and reference.json to \(out.path)")
+}
+
+// MARK: fit
+
+/// What CoreText reports for `face` at `size`, in points (y up): the inputs
+/// a decoration rule may read.
+func metrics(_ face: Face, _ size: CGFloat) -> [String: Any] {
+    let f = font(face, size)
+    let ct = ctFont(f)
+    let os2 = table(f, kCTFontTableOS2)
+    let units = Double(CTFontGetUnitsPerEm(ct))
+    func scaled(_ v: Int?) -> Any { v.map { round4(Double($0) / units * Double(size)) as Any } ?? NSNull() }
+    return [
+        "underline_position": round4(Double(CTFontGetUnderlinePosition(ct))),
+        "underline_thickness": round4(Double(CTFontGetUnderlineThickness(ct))),
+        "x_height": round4(Double(CTFontGetXHeight(ct))),
+        "cap_height": round4(Double(CTFontGetCapHeight(ct))),
+        "ascent": round4(Double(CTFontGetAscent(ct))),
+        "descent": round4(Double(CTFontGetDescent(ct))),
+        "os2_strikeout_position": scaled(i16(os2, 28)),
+        "os2_strikeout_size": scaled(i16(os2, 26)),
+    ]
+}
+
+/// The sweep behind FIT.md: each fit face's decorated line at every whole
+/// size from 5 to 48 pt, Tuffy from 13.1 to 15.9 pt in tenths (its
+/// underline crosses the hairline threshold there), and at six sizes with
+/// the baseline moved off the point grid in eighths. Geometry comes from
+/// the PDF and is checked against the 1x bitmap row by row. One row per
+/// line of `fit.json`.
+func runFit(out: URL) {
+    let (base, _) = faces()
+    let (supplemental, missing) = supplementalFaces()
+    if !missing.isEmpty { fail("the fit needs \(missing.joined(separator: ", "))") }
+    let pol = polarities[0]
+    var lines: [String] = []
+    for face in base.filter({ $0.id != "jbmono" }) + supplemental {
+        var plan: [(CGFloat, CGFloat)] = (5 ... 48).map { (CGFloat($0), 0) }
+        if face.id == "tuffy" { plan += (131 ... 159).filter { $0 % 10 != 0 }.map { (CGFloat($0) / 10, 0) } }
+        for size: CGFloat in [9, 13, 16, 20, 32, 48] { plan += (1 ... 7).map { (size, CGFloat($0) / 8) } }
+        var stack = Stack(width: 1000)
+        for (size, phase) in plan {
+            stack.add("\(face.id)-\(size)-\(phase)", face, .decorated, size, decoLine, phase: phase)
+        }
+        let view = MatrixView(rows: stack.rows, polarity: pol, height: stack.y, width: stack.width)
+        let all = strokes(view)
+        view.variant = .plain
+        let plain = render(view, scale: 1)
+        view.variant = .underlineOnly
+        let under = render(view, scale: 1)
+        view.variant = .strikeOnly
+        let strike = render(view, scale: 1)
+        var check = RasterCheck()
+        for (row, (size, phase)) in zip(stack.rows, plan) {
+            check.add(row, all, plain: plain, under: under, strike: strike, inkRGB: pol.fg, bg: pol.bg)
+            var g = geometry(row, all)
+            for name in ["underline", "strikethrough"] {
+                var stroke = g[name] as! [String: Any]
+                stroke["pieces"] = (stroke.removeValue(forKey: "pieces_pt_from_pen") as! [Any]).count
+                g[name] = stroke
+            }
+            g["row"] = nil
+            g["kind"] = nil
+            g["size_pt"] = round4(Double(size))
+            g["baseline_phase_pt"] = Double(phase)
+            g["metrics_pt"] = metrics(face, size)
+            // TextKit's own line metrics: the baseline's offset from the
+            // line fragment's top, and the fragment's height.
+            let fragment = view.line(row)
+            g["textkit_line_pt"] = [
+                "baseline_offset": round4(Double(fragment.manager.location(forGlyphAt: 0).y)),
+                "height": round4(Double(fragment.manager.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil).height)),
+            ]
+            g["raster_1x_max_delta"] = check.entry(row)
+            lines.append(shortestNumbers(try! JSONSerialization.data(withJSONObject: g, options: [.sortedKeys])))
+        }
+    }
+    try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+    try! ("[\n" + lines.joined(separator: ",\n") + "\n]\n").write(to: out.appendingPathComponent("fit.json"),
+                                                                    atomically: true, encoding: .utf8)
+    print("wrote \(lines.count) fit rows to \(out.appendingPathComponent("fit.json").path)")
 }
 
 func renderExplicitSmoothing(_ view: MatrixView, scale: Int) -> Pixels {
@@ -735,10 +1255,14 @@ func conditions(missing: [String], windowValidation: String) -> [String: Any] {
         "smoothing_arms": "on: the context as AppKit leaves it; off: setShouldSmoothFonts(false) in draw(_:)",
         "advisory_missing": missing,
         "hardware": sysctl("hw.model"),
-        // Offscreen, a view has no window: AppKit's own pixel alignment
-        // (TextKit's strokes) follows the main screen's scale. The window
-        // validation compares the decorated rows too.
+        // Recorded, not used: the pictures do not depend on it. Offscreen,
+        // TextKit snaps its strokes to the bitmap's own device pixels (1x
+        // or 2x, whatever the main screen's scale); a window snaps them to
+        // the point grid at any scale (the C1 window validation, 2026-12-07,
+        // with the main screen at 1x and at 2x).
         "main_screen_backing_scale": Double(NSScreen.main?.backingScaleFactor ?? 0),
+        "decoration_grid": "bitmap pictures: device pixels (native at 1x only); "
+            + "readings.decoration_geometry and the second drawing's 2x picture: points, as a window",
         // Whether these offscreen pictures were checked against a real
         // window (`render validate`), and its result.
         "window_validation": windowValidation,
@@ -829,8 +1353,8 @@ func runValidation(out: URL) async {
                 shifted.append("\(file): corner \(corner), background \(bgPixel(pol.bg))")
             }
             view.smoothing = "on"
-            let offscreen = render(view, scale: scale)
-            writePNG(offscreen.image, out.appendingPathComponent("offscreen-screen\(index)-\(pol.id)-\(scale)x.png"))
+            let offscreen = native(view, scale: scale)
+            writePNG(offscreen.image, out.appendingPathComponent("native-screen\(index)-\(pol.id)-\(scale)x.png"))
             for row in rows {
                 let w = weight(captured, row, scale, pol)
                 let o = weight(offscreen, row, scale, pol)
@@ -853,8 +1377,7 @@ func runValidation(out: URL) async {
                               "rows": results, "scales_read": scalesRead.sorted(),
                               "colour_shifted_captures": shifted,
                               "worst_abs_ratio_minus_one": round4(worst), "verdict": verdict.0]
-    let json = try! JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys])
-    try! json.write(to: out.appendingPathComponent("validation.json"))
+    writeJSON(doc, out.appendingPathComponent("validation.json"), options: [.prettyPrinted])
     shifted.forEach { print("colour-shifted capture: \($0)") }
     print("validation: worst |window/offscreen - 1| = \(round4(worst)) (bar 0.01), scales read "
         + "\(scalesRead.sorted()): \(verdict.0)")
@@ -874,6 +1397,9 @@ switch command {
 case "render":
     guard let out = option("--out") else { fail("render needs --out <dir>") }
     runRender(out: URL(fileURLWithPath: out), windowValidation: option("--window-validation") ?? "not run")
+case "fit":
+    guard let out = option("--out") else { fail("fit needs --out <dir>") }
+    runFit(out: URL(fileURLWithPath: out))
 case "preflight":
     let granted = CGPreflightScreenCaptureAccess()
     print("screen capture access: \(granted ? "granted" : "not granted (validate needs Screen Recording for the launching app)")")
@@ -897,7 +1423,7 @@ case "validate":
     Task { @MainActor in await runValidation(out: URL(fileURLWithPath: out)) }
     app.run()
 default:
-    print("usage: render (render --out <dir> [--window-validation <result>] | preflight | "
+    print("usage: render (render --out <dir> [--window-validation <result>] | fit --out <dir> | preflight | "
         + "validate --out <dir> [--request-access]) [--repo <root>]")
     exit(command == "help" ? 0 : 1)
 }
