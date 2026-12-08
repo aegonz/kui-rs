@@ -1358,7 +1358,9 @@ where
         record.set_stamp(FrameStage::ProduceStart, now);
         record.set_link(info.begin, info.target, info.native_period);
         record.slot_index = info.slot.0;
-        record.kind = Some(info.kind); // The readout's drift-step test (F-671).
+        // Why the scheduler asked for it, which a readout tells an
+        // animation's step from content and input by (F-671).
+        record.kind = Some(info.kind);
         record.set_latch(produce.latch);
         let context = FrameContext {
             frame_id,
@@ -1378,8 +1380,8 @@ where
         }
         let published = self.clock.now();
         record.set_stamp(FrameStage::Published, published);
-        let ui = published.saturating_duration_since(now);
-        self.cost_join.note_ui(frame_id, ui);
+        self.cost_join
+            .note_ui(frame_id, published.saturating_duration_since(now));
         self.scheduler.observe(SchedulerEvent::Completed {
             published: Some(frame_id),
         });
