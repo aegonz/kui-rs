@@ -46,8 +46,10 @@ exactly that change.
 **gfx-rs/wgpu PR 9958** (a spurious assertion failure in `Device::maintain`
 when threads race to poll one device) ships in wgpu-core 31.0.0, so this copy
 no longer carries it: `Device::maintain` in `src/device/resource.rs` is
-published 31.0.1 code. `crates/kui-render/tests/wgpu_poll_race.rs` still
-reproduces the race and must keep passing.
+published 31.0.1 code. `crates/kui-render/tests/wgpu_poll_race.rs` now
+guards the fix: two threads poll one device with no lock of KUI's. It is
+ignored by default (it runs for seconds); run it with `--ignored` on every
+wgpu move, as it was on the move to 31.0.1.
 
 kui-render's device-wide maintain lock (`DeviceShared`), the workaround KUI
 used before the fix, is still in place; removing it is a later, measured
@@ -92,7 +94,8 @@ backends and platforms build as published.
   `objc2-metal` 0.3 (`MTLCommandBuffer`), which wgpu-hal already uses, so
   `Cargo.lock` gains two dependency edges and no package.
 
-**Not noted, and why that never reads early.** Each excluded buffer holds
+**Not noted, and why that never reads early** (while KUI discards no 3D
+depth slice: see the Finalize buffer below). Each excluded buffer holds
 only work that a noted buffer touching the same resource waits for through
 Metal's hazard tracking (wgpu-hal 31, like 30, makes every buffer and
 texture tracked: `HazardTrackingModeUntracked` is still a TODO in its
@@ -106,7 +109,10 @@ hold ids):
   uses;
 - the Finalize buffer: the transition to PRESENT (a no-op on Metal) and the
   clears of discarded depth slices (new in 31; KUI renders to no 3D
-  texture), made only when the frame used a drawable or discarded a slice;
+  texture), made only when the frame used a drawable or discarded a slice.
+  Those clears run after the frame's passes and nothing of the frame waits
+  for them, so a frame that discarded a slice would read early: re-check
+  this rule before KUI renders to a 3D texture;
 - pending writes (`write_buffer`/`write_texture` uploads and, new in 31,
   their batch's hoisted barriers in a "PendingWrites Transit" buffer).
 
@@ -195,7 +201,8 @@ clips them to the surface before the hunk and hands them to
 
 **Why.** The frame's own `Queue::submit` already moves the drawable to
 PRESENT in the device tracker (its Finalize buffer's transition,
-`src/device/queue.rs`). `prepare_surface_texture_for_present` then sets it
+`src/device/queue.rs`; for a submit of one command buffer, the first rule
+below). `prepare_surface_texture_for_present` then sets it
 to PRESENT again and returns early when that yields no transition, but the
 tracker skips a same-state transition only for a backend's ordered usages
 (`skip_barrier`, `src/track/mod.rs`), and no backend orders PRESENT
@@ -205,8 +212,9 @@ empty barrier into the pending writes' encoder and submits it, inside the
 present call, the frame's latency-critical step. That is a Metal command
 buffer more a frame, with its fence signal and completion handler, and 15
 allocations (counted on 30.0.2). The submit also runs outside kui-render's
-device maintain lock (`DeviceShared`), so it could fail another window's
-surface configure (`GpuWaitTimeout`, the note on change 1). Upstream tracks
+device maintain lock (`DeviceShared`); on 30 it could fail another window's
+surface configure (`GpuWaitTimeout`, the note on change 1), which 31's
+configure no longer does. Upstream tracks
 it as **gfx-rs/wgpu#9937** (present's wall time regressed in wgpu 30, from
 #9361, the fix for #6748); 31.0.1's `prepare_surface_texture_for_present`
 still allocates a submission and submits the barrier.
@@ -253,10 +261,22 @@ handles the `write_texture`-only present, and is the one upstream is
 reviewing.
 
 **Rules it relies on.**
-- A submit that uses a drawable leaves it in PRESENT in the device tracker
-  (`Queue::submit` transitions every surface texture its command buffers
-  used, in its Finalize buffer), and only pending writes move it out again
-  before the present.
+- A submit of **one** command buffer that uses a drawable leaves it in
+  PRESENT in the device tracker, and only pending writes move it out again
+  before the present. wgpu-core 31 splits `Queue::submit` into two loops:
+  the first validates every command buffer and gathers the surface textures
+  they all used, the second bakes them in order, and the **first** baked
+  buffer's Finalize moves every gathered texture to PRESENT and resets the
+  set. A later command buffer of the same submit that draws the drawable
+  moves it out of PRESENT in its transit and gets no Finalize, so the
+  tracker ends in its draw state, and the patched present skips the only
+  call that would repair it (wgpu-core 30 validated and baked each command
+  buffer in one loop, each with its own Finalize). KUI keeps the rule by
+  submitting one command buffer a submit (`DeviceShared::submit`, kui-host's
+  `Submit`). On Metal the missed transition would encode nothing; on Vulkan
+  or DX12 it would present from the wrong layout. Re-check this rule before
+  any multi-buffer submit or any non-Metal backend; upstream PR 11101 has the
+  same limit on trunk.
 - `pending_writes` holds a drawable from a `write_texture` (and its
   zero-fill) until the next submit takes it.
 - A drawable's initialisation status is what the clear checks: a drawable

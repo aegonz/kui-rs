@@ -700,8 +700,9 @@ impl WgpuFrame {
     }
 
     /// The frame in `shape` (writing `word` for [`Shape::Copy`]), and an
-    /// empty command buffer submitted after it (as wgpu-core adds an empty
-    /// present barrier after a drawable's frame).
+    /// empty command buffer submitted after it (as wgpu-core adds its
+    /// "(wgpu internal) Finalize" buffer, empty on Metal, after a
+    /// drawable's frame).
     fn encode(
         &self,
         device: &wgpu::Device,
@@ -908,9 +909,9 @@ fn control_lead(
 /// Every buffer a [`WgpuFrame`] in `shape` records, and none other: each
 /// pass's and the frame encoder's own; not a pass's "Pre Pass" buffer (an
 /// empty one is stamped when Metal retires it, often after the frame), the
-/// submit's transit buffer, its present barrier (relabelled "(wgpu
-/// internal) Signal"), or anything of the empty command buffer submitted
-/// after the frame.
+/// submit's transit buffer, its "(wgpu internal) Finalize" buffer
+/// (relabelled "(wgpu internal) Signal" when it comes last), or anything of
+/// the empty command buffer submitted after the frame.
 #[cfg(feature = "wgpu-frame-end")]
 fn assert_every_buffer(shape: Shape, readings: &[WgpuReading]) {
     for (index, reading) in readings.iter().enumerate() {
