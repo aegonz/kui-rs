@@ -18,11 +18,12 @@ fn device() -> Arc<DeviceShared> {
         .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"))
 }
 
-/// Lost before the submit: wgpu hands back an index past the last one
-/// done, and the wait's poll fails on it.
+/// Lost before the submit: wgpu 31 submits nothing (`Queue::submit`
+/// returns `None`; wgpu 30 handed back an index past the last one done, and
+/// the wait's poll failed on it), and the frame panics at its submit.
 #[test]
-#[should_panic(expected = "a composite frame did not complete")]
-fn a_frame_submitted_on_a_lost_device_panics_in_the_wait() {
+#[should_panic(expected = "wgpu submits nothing on a lost device")]
+fn a_frame_submitted_on_a_lost_device_panics_at_its_submit() {
     let shared = device();
     let mut run = CompositeOnly::new(&shared);
     shared.device().destroy();
