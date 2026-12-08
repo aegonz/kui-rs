@@ -368,7 +368,7 @@ impl Visits {
     /// node's `BoxProps` size hint (debug builds only; 0 in release).
     #[cfg(debug_assertions)]
     #[inline]
-    pub const fn overridden_box(&mut self) {
+    pub(crate) const fn overridden_box(&mut self) {
         self.overridden_boxes += 1;
     }
 

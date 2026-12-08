@@ -322,13 +322,15 @@ const SEEN_STRETCH_FLEX: u8 = 1 << 3;
 const SEEN_SHRINK: u8 = 1 << 4;
 const SEEN_SHRINK_STRETCH: u8 = 1 << 5;
 
-/// Inline stack capacity for shrinkable children in one [`Flex`] run (falls
-/// back to a temporary `Vec` only past 32 shrinkable siblings in one row).
+/// Inline stack capacity for shrinkable children in one [`Flex`] run. Past
+/// it, the run spills into one of the window's kept buffers
+/// ([`MeasureCx::take_shrink_spill`]), so a wider row allocates only the
+/// first time.
 const INLINE_SHRINK: usize = 32;
 
-/// Cached natural/floor/target metrics for one shrinkable child (`F-430`).
-#[derive(Clone, Copy, Default)]
-struct ShrinkItem {
+/// Cached natural, floor and target main sizes for one shrinkable child.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ShrinkItem {
     nat: u64,
     min: u64,
     weight: u64,
@@ -338,7 +340,7 @@ struct ShrinkItem {
 }
 
 /// Proportional deficit solver (`shrink * natural`) with one `BoxProps::min`
-/// floor clamp pass and one redistribution pass (`F-430`).
+/// floor clamp pass and one redistribution pass.
 fn solve_shrink_targets(items: &mut [ShrinkItem], deficit: u64, total_weight: u64) {
     let mut shares = Shares::new(deficit, total_weight, || items.iter().map(|it| it.weight));
     let mut clamped_any = false;
@@ -579,7 +581,7 @@ impl Flex {
         }
     }
 
-    /// Out-of-line opt-in `shrink` path (`F-430`, ADR-056 §6.1 / §6.4):
+    /// Out-of-line opt-in `shrink` path:
     /// dry-queries each shrinkable child's natural size once, computes
     /// proportional `shrink * natural` deficit cuts with one `BoxProps::min`
     /// floor clamp pass, and commits every remaining child strictly once
@@ -601,13 +603,12 @@ impl Flex {
     ) {
         let axis = self.axis;
         let mut inline = [ShrinkItem::default(); INLINE_SHRINK];
-        let mut heap: Vec<ShrinkItem> = Vec::new();
+        let mut spill: Option<Vec<ShrinkItem>> = None;
         let (n_shrink, total_nat, total_weight, rigid_stretch_used) =
-            self.collect_shrink_items(cx, cross_max, cross_tight, scale, &mut inline, &mut heap);
-        let items: &mut [ShrinkItem] = if heap.is_empty() {
-            &mut inline[..n_shrink]
-        } else {
-            &mut heap
+            self.collect_shrink_items(cx, cross_max, cross_tight, scale, &mut inline, &mut spill);
+        let items: &mut [ShrinkItem] = match spill.as_mut() {
+            Some(heap) => heap,
+            None => &mut inline[..n_shrink],
         };
 
         // 2. Proportional deficit distribution (`shrink * natural`) with one
@@ -655,34 +656,35 @@ impl Flex {
         // 4. Commit remaining flex and deferred-stretch children.
         let has_deferred =
             !cross_tight && p1.has(SEEN_RIGID_STRETCH | SEEN_STRETCH_FLEX | SEEN_SHRINK_STRETCH);
-        if !has_deferred {
-            if p1.weight > 0 {
-                self.commit_flex_direct::<LINE>(
-                    cx,
-                    p1,
-                    tally,
-                    main_max,
-                    cross_max,
-                    cross_tight,
-                    gaps,
-                    scale,
-                );
-            }
-            return;
+        if has_deferred {
+            self.commit_shrink_deferred::<LINE>(
+                cx,
+                p1,
+                tally,
+                items,
+                shrunk,
+                avail,
+                rigid_stretch_used,
+                shrink_deferred_main,
+                (cross_min, cross_max),
+                gaps,
+                scale,
+            );
+        } else if p1.weight > 0 {
+            self.commit_flex_direct::<LINE>(
+                cx,
+                p1,
+                tally,
+                main_max,
+                cross_max,
+                cross_tight,
+                gaps,
+                scale,
+            );
         }
-        self.commit_shrink_deferred::<LINE>(
-            cx,
-            p1,
-            tally,
-            items,
-            shrunk,
-            avail,
-            rigid_stretch_used,
-            shrink_deferred_main,
-            (cross_min, cross_max),
-            gaps,
-            scale,
-        );
+        if let Some(heap) = spill {
+            cx.keep_shrink_spill(heap);
+        }
     }
 
     /// Dry-query shrinkable children (and any rigid deferred-stretch children)
@@ -694,7 +696,7 @@ impl Flex {
         cross_tight: bool,
         scale: f32,
         inline: &mut [ShrinkItem; INLINE_SHRINK],
-        heap: &mut Vec<ShrinkItem>,
+        spill: &mut Option<Vec<ShrinkItem>>,
     ) -> (usize, u64, u64, u64) {
         let axis = self.axis;
         let (mut n_shrink, mut total_nat, mut total_weight, mut rigid_stretch_used) =
@@ -736,14 +738,16 @@ impl Flex {
             };
             total_nat = total_nat.saturating_add(nat);
             total_weight = total_weight.saturating_add(weight);
-            if heap.is_empty() && n_shrink < INLINE_SHRINK {
-                inline[n_shrink] = item;
-            } else {
-                if heap.is_empty() {
-                    heap.reserve(INLINE_SHRINK * 2);
-                    heap.extend_from_slice(&inline[..n_shrink]);
-                }
-                heap.push(item);
+            match spill {
+                None if n_shrink < INLINE_SHRINK => inline[n_shrink] = item,
+                _ => spill
+                    .get_or_insert_with(|| {
+                        let mut heap = cx.take_shrink_spill();
+                        heap.reserve(INLINE_SHRINK * 2);
+                        heap.extend_from_slice(&inline[..n_shrink]);
+                        heap
+                    })
+                    .push(item),
             }
             n_shrink += 1;
         }

@@ -40,7 +40,7 @@ use crate::cells::Rows;
 
 #[cfg(feature = "mutants")]
 use crate::layout::snap_size;
-use crate::layout::{BoxProps, Constraints, ParentData, Size, fit, snap};
+use crate::layout::{BoxProps, Constraints, ParentData, ShrinkItem, Size, fit, snap};
 use crate::node::{LaneBits, NodeId, NodeTable};
 use crate::visits::Visits;
 
@@ -242,6 +242,12 @@ impl BoxStore {
             slot
         } else {
             self.slots.push(slot_val);
+            // Every slot can come back to `free` at once (an unmount frame),
+            // so `free` grows here, beside `slots`, never in `release`.
+            if self.free.capacity() < self.slots.capacity() {
+                self.free
+                    .reserve_exact(self.slots.capacity() - self.free.len());
+            }
             let slot = u32::try_from(self.slots.len()).expect("fewer than 2^31 boxed nodes");
             debug_assert!(
                 slot & BOX_REBOX == 0,
@@ -375,7 +381,7 @@ pub(crate) struct Entry {
     /// The frame it last moved in: [`Layout::moved`] holds it once.
     pub(crate) moved: u32,
     /// What it tells its parent's layout (8 bytes: flex, fit, self-alignment,
-    /// and reserved `F-430` fields).
+    /// shrink, grid spans and flags).
     pub(crate) data: ParentData,
     /// Its first baseline from its top, on the grid, as its last commit
     /// declared it ([`MeasureCx::set_baseline`]), or [`NO_BASELINE`] (`f32::NAN`)
@@ -509,6 +515,20 @@ pub(crate) struct Deferred {
     pub(crate) len: u32,
 }
 
+/// Buffers the Measure lane keeps across frames ([`Layout::scratch`]).
+#[derive(Debug, Default)]
+pub(crate) struct Scratch {
+    /// The bytes [`MeasureCx::text_args`] formats into: kept, so a label
+    /// grows it once.
+    pub(crate) text: String,
+    /// `Flex`'s shrink spill buffers, for a row with more shrinkable
+    /// children than its inline array holds: a run takes one
+    /// ([`MeasureCx::take_shrink_spill`]) and gives it back, so a row nested
+    /// in another's dry query takes a second, and each allocates only the
+    /// first time.
+    pub(crate) shrink: Vec<Vec<ShrinkItem>>,
+}
+
 /// The window's layout state beside its tree.
 #[derive(Debug)]
 pub(crate) struct Layout {
@@ -576,10 +596,9 @@ pub(crate) struct Layout {
     /// across frames until that re-test runs, and the re-test sets it again
     /// while the focus still has no layout.
     pub(crate) hid: bool,
-    /// The bytes [`MeasureCx::text_args`] formats into: boxed to keep
-    /// `size_of::<Phases>()` pinned, and kept so a label grows it once.
-    #[allow(clippy::box_collection)]
-    pub(crate) scratch: Box<String>,
+    /// Buffers Measure keeps across frames, boxed so `size_of::<Phases>()`
+    /// stays pinned.
+    pub(crate) scratch: Box<Scratch>,
     /// Text verb calls in a window with no text engine
     /// ([`super::Phases::textless_measures`]).
     pub(crate) textless: u64,
@@ -613,7 +632,7 @@ impl Layout {
             asked: 0,
             stale_sizes: false,
             hid: false,
-            scratch: Box::new(String::new()),
+            scratch: Box::default(),
             textless: 0,
             #[cfg(any(test, feature = "counters"))]
             last_overflow: None,

@@ -50,6 +50,8 @@ mod wrap;
 #[cfg(not(all(test, loom)))]
 pub use boxes::{AlignBox, Padding, SizedBox, Stack, StackFit};
 #[cfg(not(all(test, loom)))]
+pub(crate) use flex::ShrinkItem;
+#[cfg(not(all(test, loom)))]
 pub use flex::{Axis, Cross, Flex, Main, MainSize};
 #[cfg(not(all(test, loom)))]
 pub use grid::{Grid, Track};
@@ -195,9 +197,11 @@ impl std::fmt::Debug for SelfAlign {
 /// What a child tells the container it is placed in (Flutter's parent data):
 /// 8 bytes, compared as one word.
 ///
-/// A container reads only the fields it uses (`Flex` reads `flex`, `fit`, and
-/// `align`; `Stack` reads `align`). Reserved fields (`shrink`, `col_span`,
-/// `row_span`, `flags`) are parked for `F-430`. Set by
+/// A container reads only the fields it uses: `Flex` reads `flex`, `fit`,
+/// `align` and `shrink`; `Stack` reads `align` and the
+/// [`Self::POSITIONED`] flag; [`Wrap`] reads `align` and the [`Self::BREAK`]
+/// flag. `col_span` and `row_span` are kept for the grid and no container
+/// reads them yet. Set by
 /// `BuildCx::set_parent_data`, `Kids::set_parent_data`,
 /// `Lease::set_parent_data` or a reconcile's naming call
 /// (`Kids::child_named`, the builder's); a change runs the parent's Measure
@@ -212,22 +216,24 @@ pub struct ParentData {
     pub fit: Fit,
     /// Per-child self-alignment on both axes (`x` and `y`, 4 bits each).
     pub align: SelfAlign,
-    /// Reserved for `F-430` flex shrink factor (`0`: rigid).
+    /// The child's weight when its `Flex` row overflows: it gives up room
+    /// in proportion to this times its natural size (`0`: rigid).
     pub shrink: u8,
-    /// Reserved for `F-430` grid column span (`0` and `1`: one column).
+    /// Grid column span (`0` and `1`: one column); no container reads it yet.
     pub col_span: u8,
-    /// Reserved for `F-430` grid row span (`0` and `1`: one row).
+    /// Grid row span (`0` and `1`: one row); no container reads it yet.
     pub row_span: u8,
-    /// Reserved for `F-430` layout flags ([`Self::POSITIONED`], [`Self::BREAK`]).
+    /// Layout flags: [`Self::POSITIONED`] and [`Self::BREAK`].
     pub flags: u8,
 }
 
 const _: () = assert!(size_of::<ParentData>() == 8);
 
 impl ParentData {
-    /// Reserved flag for an out-of-flow positioned child in `Stack` (`F-430`).
+    /// Flag: an out-of-flow child of a [`Stack`], placed by its
+    /// [`BoxProps`] insets and left out of the stack's size.
     pub const POSITIONED: u8 = 1 << 0;
-    /// Reserved flag to start a new row or wrap line (`F-430`).
+    /// Flag: the child starts a new line of a [`Wrap`].
     pub const BREAK: u8 = 1 << 1;
 
     /// No flex and container-default alignment: the child is sized by itself.
@@ -344,7 +350,7 @@ impl ParentData {
         }
     }
 
-    /// Force a new line before this child inside a [`Wrap`] (or a new row in a grid).
+    /// Force a new line before this child inside a [`Wrap`].
     #[must_use]
     pub const fn line_break() -> Self {
         Self {
@@ -377,10 +383,12 @@ impl ParentData {
     }
 }
 
-/// Sanitize a minimum bound (NaN, negative, or non-finite becomes `0.0`; `-0.0` becomes `+0.0`).
+/// Sanitize a minimum bound: NaN, negative and `-0.0` become `+0.0`; `+∞`
+/// stays, and [`BoxProps::within`] reads it as "fill the parent's maximum",
+/// as [`SizedBox`] does.
 #[inline]
 const fn clean_min(v: f32) -> f32 {
-    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+    if v > 0.0 { v } else { 0.0 }
 }
 
 /// Sanitize a maximum bound (NaN becomes `+∞`; negative or `-0.0` becomes `+0.0`).
@@ -415,8 +423,10 @@ const fn clean_inset(v: f32, active: bool) -> f32 {
 /// measure without wrapping the node in a [`SizedBox`].
 ///
 /// Every stored field is NaN-free (unset `inset` slots are `0.0`, `aspect` is
-/// `0.0` when unset, `min` is finite `>= 0.0`, `max` is `>= 0.0` or `+∞`), so
-/// `PartialEq` is reflexive and an equal box marks nothing.
+/// `0.0` when unset, `min` and `max` are `>= 0.0` or `+∞`), so `PartialEq` is
+/// reflexive and an equal box marks nothing. A `+∞` minimum, such as
+/// `BoxProps::width(f32::INFINITY)`, fills the parent's maximum on that axis
+/// and is no minimum when the parent is unbounded there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxProps {
     /// Minimum logical size (`Size::ZERO` = no minimum).
@@ -425,7 +435,7 @@ pub struct BoxProps {
     pub max: Size,
     /// Target `width / height` ratio (`0.0` = none; applied when `> 0.0`).
     pub aspect: f32,
-    /// Positioned child's `[left, top, right, bottom]` insets (`F-430`; `0.0` when unset).
+    /// A positioned child's `[left, top, right, bottom]` insets (`0.0` when unset).
     pub inset: [f32; 4],
     /// Bitmask of which `inset` edges are set (`INSET_*`).
     pub set: u8,
@@ -448,13 +458,13 @@ impl BoxProps {
         set: 0,
     };
 
-    /// Bit in [`Self::set`] indicating `inset[0]` (`left`) is set (`F-430`).
+    /// Bit in [`Self::set`] indicating `inset[0]` (`left`) is set.
     pub const INSET_LEFT: u8 = 1 << 0;
-    /// Bit in [`Self::set`] indicating `inset[1]` (`top`) is set (`F-430`).
+    /// Bit in [`Self::set`] indicating `inset[1]` (`top`) is set.
     pub const INSET_TOP: u8 = 1 << 1;
-    /// Bit in [`Self::set`] indicating `inset[2]` (`right`) is set (`F-430`).
+    /// Bit in [`Self::set`] indicating `inset[2]` (`right`) is set.
     pub const INSET_RIGHT: u8 = 1 << 2;
-    /// Bit in [`Self::set`] indicating `inset[3]` (`bottom`) is set (`F-430`).
+    /// Bit in [`Self::set`] indicating `inset[3]` (`bottom`) is set.
     pub const INSET_BOTTOM: u8 = 1 << 3;
 
     /// Exactly `w` wide (clamped into parent constraints), any height.
@@ -742,8 +752,19 @@ impl BoxProps {
         let clamp = |value: f32, min: f32, max: f32| value.max(min).min(max);
         let max_w = clamp(clean_max(self.max.width), c.min.width, c.max.width);
         let max_h = clamp(clean_max(self.max.height), c.min.height, c.max.height);
-        let min_w = clamp(clean_min(self.min.width), c.min.width, c.max.width).min(max_w);
-        let min_h = clamp(clean_min(self.min.height), c.min.height, c.max.height).min(max_h);
+        // A `+∞` minimum clamps to a finite parent maximum (fill it, as
+        // `SizedBox` does); under an unbounded one it is the parent's minimum,
+        // never an infinite one.
+        let finite_or =
+            |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+        let min_w = finite_or(
+            clamp(clean_min(self.min.width), c.min.width, c.max.width).min(max_w),
+            c.min.width,
+        );
+        let min_h = finite_or(
+            clamp(clean_min(self.min.height), c.min.height, c.max.height).min(max_h),
+            c.min.height,
+        );
         let inner = Constraints {
             min: Size::new(min_w, min_h),
             max: Size::new(max_w, max_h),
