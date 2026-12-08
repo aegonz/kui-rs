@@ -16,8 +16,7 @@
   `[patch.crates-io] wgpu-core = { path = "vendor/wgpu-core" }`. A `[patch]`
   path is not a workspace member, so workspace clippy and lints never reach
   it; `exclude = ["vendor"]` keeps it out of the workspace even if a path
-  dependency ever names it. The floor's fmt step skips `vendor/` too
-  (`scripts/v2-floor-check.sh`).
+  dependency ever names it. The floor's fmt step skips `vendor/` too.
 - Cargo reads `[patch]` only from the manifest at the root of a build. A
   build rooted in another workspace that depends on KUI's crates would get the
   unfixed registry wgpu-core unless it repeats the entry. To prevent silent

@@ -11,8 +11,8 @@
 //! - **The proof record** (F-559; `--open --wait --record-assertions`, or
 //!   `--launch` for the three): the bundle runs as a user's app would, and a
 //!   record shows that the app itself holds no power assertion.
-//!   - `open -n -W`. No role pin (no `taskpolicy`, no `at-owner-priority`
-//!     wrapper): the app runs at the role LaunchServices gives it.
+//!   - `open -n -W`. No role pin (no `taskpolicy`, no priority wrapper):
+//!     the app runs at the role LaunchServices gives it.
 //!   - A separate `caffeinate -d` keeps the display awake for the run, so
 //!     the app never needs to. It watches the tool's own pid (`-w`), so it
 //!     ends with the tool even when a signal kills the tool.
@@ -703,7 +703,7 @@ fn record_text(header: &Header<'_>, run: &Run, verdict_line: &str) -> String {
     let _ = writeln!(out, "started (unix seconds): {}", header.started);
     let _ = writeln!(
         out,
-        "launch: {OPEN} -n -W (LaunchServices; no role pin: no taskpolicy, no at-owner-priority)"
+        "launch: {OPEN} -n -W (LaunchServices; no role pin: no taskpolicy, no priority wrapper)"
     );
     let _ = writeln!(
         out,

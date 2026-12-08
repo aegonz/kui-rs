@@ -13,8 +13,7 @@
 - The root `Cargo.toml` wires it in with
   `[patch.crates-io] cosmic-text = { path = "vendor/cosmic-text" }`. A
   `[patch]` path is not a workspace member, so workspace clippy and lints
-  never reach it, and the floor's fmt step skips `vendor/`
-  (`scripts/v2-floor-check.sh`).
+  never reach it, and the floor's fmt step skips `vendor/`.
 - Cargo reads `[patch]` only from the manifest at the root of a build. A
   build rooted in another workspace that depends on KUI's crates gets the
   registry cosmic-text, whose `FontSystem` lacks the two methods below, so

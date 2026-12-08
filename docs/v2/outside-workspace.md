@@ -16,7 +16,7 @@ third-party crates under `vendor/`:
 
 Cargo reads `[patch.crates-io]` **and `[profile.*]` only from the root manifest
 of the workspace being built** — both tables in KUI's own `Cargo.toml` are
-ignored when Cargo runs in an external application workspace (such as the app).
+ignored when Cargo runs in an external application workspace.
 
 ## Copy-Paste `Cargo.toml` (Local Checkout)
 
@@ -90,10 +90,10 @@ cosmic-text = { git = "https://github.com/aegonz/kui-rs", rev = "<kui-v2-sha>" }
 Include the same `[profile.release]` and `[profile.dev]` blocks in your root
 workspace manifest.
 
-**A private KUI repository.** Use the SSH URL in all three entries
-(`git = "ssh://git@github.com/aegonz/kui-rs.git"`), and let Cargo fetch through
-the `git` command line, which uses your SSH agent and credentials, by adding
-this to the workspace's `.cargo/config.toml`:
+**A private mirror.** If you pin KUI from a private mirror, use its SSH URL
+in all three entries (`git = "ssh://git@<host>/<owner>/<repo>.git"`), and let
+Cargo fetch through the `git` command line, which uses your SSH agent and
+credentials, by adding this to the workspace's `.cargo/config.toml`:
 
 ```toml
 [net]

@@ -745,10 +745,9 @@ pub fn load_average() -> f64 {
 }
 
 /// The quiet-time locks' states. `KUI_AB_PERF_LOCK` names them, space
-/// separated, as for the per-PR timing check (`scripts/v2-ab-check.sh`).
+/// separated, as the per-PR timing check reads it; unset, there are none.
 pub fn lock_states() -> Vec<LockState> {
-    const DEFAULT: &str = "";
-    let paths = std::env::var("KUI_AB_PERF_LOCK").unwrap_or_else(|_| DEFAULT.to_owned());
+    let paths = std::env::var("KUI_AB_PERF_LOCK").unwrap_or_default();
     paths
         .split_whitespace()
         .map(|path| {

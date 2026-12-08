@@ -1,11 +1,10 @@
 //! A 1,000-key board switching feel on screen (ADR-055, WT1c / F-397 window
 //! proof).
 //!
-//! Launch on a quiet machine through the owner-priority wrapper:
+//! Launch on a quiet machine, at the priority a frontmost app gets:
 //!
 //! ```text
-//! tools/at-owner-priority.sh \
-//!   cargo run -p kui-proofs --release --bin theme_switch
+//! cargo run -p kui-proofs --release --bin theme_switch
 //! ```
 //!
 //! **Shipping build configuration (`crates/kui-proofs`):** Because `kui-proofs`
@@ -24,7 +23,7 @@
 //! tail, runs 1 post-tail flush switch to poll Metal's final `GPUEndTime`,
 //! prints `judge()` results, and closes its own window.
 //!
-//! ## Pre-registered bars (ADR-055 §5, `evidence/wt1c/window/PLAN.md`)
+//! ## Pre-registered bars (ADR-055 §5)
 //!
 //! Every bar below is judged across all 40 measured switches:
 //! - **One-period switch & zero missed refreshes:** every measured switch

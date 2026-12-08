@@ -26,7 +26,7 @@
 //! left out and counted; the reachability line prints the held sends, the
 //! flushes that woke one, and the overflows.
 //!
-//! F-497's bar 1 (re-registered 2026-11-28, `evidence/f497-wake/bar1-council`)
+//! F-497's bar 1 (re-registered 2026-11-28)
 //! reads the held-ab rows: the same send, item by item in one process, with
 //! the wake held (arm 0) or the waker taken by the readings' capture hook
 //! at the top of the producer's wake (arm 1, `kui_tokio::readings`, which
@@ -619,7 +619,7 @@ fn reading_a_burst_to_eight_parked_consumers() {
     drop(txs);
 }
 
-// F-497 bar 1, re-registered (evidence/f497-wake/bar1-council): the held
+// F-497 bar 1, re-registered 2026-11-28: the held
 // send against the same send with its waker taken by the readings' capture
 // hook (`kui_tokio::readings`), in one process, item by item.
 
