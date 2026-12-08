@@ -325,7 +325,10 @@ impl Phases {
             // A typed single character on a non-text focus goes as a fresh
             // press followed by its release to the holder (F-494), skipping
             // the release if the press unmounted the holder or nobody
-            // handled the press.
+            // handled the press. The press takes the passes a key's fresh
+            // press takes (the hotkey node's too, MT-D2 §3.1); it is never
+            // held (its release comes at once, so it takes no entry), and
+            // the release counts as a key's (`last_key_up`).
             let press = Event::Key {
                 key,
                 pressed: true,
@@ -335,7 +338,12 @@ impl Phases {
                 command: None,
             };
             self.input.key_modality = true;
-            let by = self.key_route(&press, None, stamp, now);
+            let by = if self.tree.table.has_hotkeys() {
+                self.route_with_hotkeys(&press, None, stamp, now)
+            } else {
+                self.key_route(&press, None, stamp, now)
+            };
+            self.input.keys.note_key_up(stamp.os);
             if let Some(holder) = by
                 && self.tree.table.contains(holder)
             {

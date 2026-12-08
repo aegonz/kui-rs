@@ -1,5 +1,4 @@
-//! MT-24 (`KI1-a`) input routing tests covering MT-D2 §3.1, §3.1b, §3.2,
-//! and §6.4: `Pass::{Preempt, Route, LastStop, Direct}`, `HOTKEYS`,
+//! Key routing tests covering MT-D2 §3.1, §3.1b, §3.2 and §6.4: `Pass::{Preempt, Route, LastStop, Direct}`, `HOTKEYS`,
 //! `MODAL` focus clearing and `key_root`, `KeyCode` pairing,
 //! `focus_takes_text()`, `keys_down()`, `HeldKeys` eviction priority +
 //! `Event::Cancel`, `fresh_modifiers()` / `last_key_up()`, and
@@ -1346,6 +1345,14 @@ fn held_keys_eviction_priority_protects_hotkeys_and_cancels_evicted_node() {
                 .any(|rec| rec.node == "H" && rec.pass == Pass::Direct && rec.kind == "cancel"),
             "9th H key must evict 1st and send Event::Cancel: {log:?}"
         );
+        // The Cancel names the evicted press, so `H` can tell it from the
+        // seven it still holds.
+        let cancels: Vec<_> = log
+            .iter()
+            .filter(|rec| rec.kind == "cancel")
+            .map(|rec| rec.key_code)
+            .collect();
+        assert_eq!(cancels, [Some(codes[0].1)], "the evicted key's code");
         // Releasing 1st reaches nobody (hold ended Cancelled, never Held).
         let rel1 = r.dispatch(
             &[key_input(
@@ -2034,7 +2041,7 @@ fn modal_focus_clear_repeat_suppression_direct_releases_and_overlays() {
         None,
         "MODAL mount cleared outside focus before repeat"
     );
-    assert_eq!(r.phases.modal_opener(), Some(field), "opener saved for W4");
+    assert_eq!(r.phases.modal_opener(), Some(field), "the opener kept");
     assert!(*reverted.lock().unwrap(), "FocusLost reverted the field");
     assert!(
         log.iter().all(|rec| !rec.kind.starts_with("key:")),
@@ -2550,4 +2557,161 @@ fn input_event_and_held_keys_size_budget_report() {
     );
     assert!(input_size <= 88, "Input grew past 88 B: {input_size}");
     assert!(event_size <= 32, "Event grew past 32 B: {event_size}");
+}
+
+/// A key the text system types as one character on a focus that takes no
+/// text (F-494's path) takes a fresh press's passes (MT-D2 §3.1): the
+/// focus hears it on the route, `H` at `LastStop` takes it, then hears its
+/// release `Direct`, and the release counts as a key's (`last_key_up`).
+#[test]
+fn a_typed_character_on_a_plain_focus_reaches_hotkeys_at_last_stop() {
+    let mut r = Rig::new();
+    let root = r.root();
+    let button = r.mount_child(
+        root,
+        [0.0, 0.0, 50.0, 20.0],
+        spec_with(FOCUSABLE | KEYS | POINTER),
+        Probe::container("button", Size::new(50.0, 20.0), Arc::clone(&r.log)),
+    );
+    let _h = r.mount_child(
+        root,
+        [0.0; 4],
+        hotkeys_spec(false),
+        Probe::new("H", Size::ZERO, Arc::clone(&r.log), |cx, ev| {
+            if matches!(
+                ev,
+                Event::Key {
+                    key: Key::Character('j'),
+                    pressed: true,
+                    ..
+                }
+            ) && cx.pass() == Pass::LastStop
+            {
+                Handled::Yes
+            } else {
+                Handled::No
+            }
+        }),
+    );
+    r.frame();
+    r.phases.lease().focus(Some(button));
+    r.dispatch(&[], 5);
+    assert_eq!(r.phases.focused(), Some(button));
+    let text = r.pending.text("j");
+    let typed = Input::Text {
+        input: TextInput::Insert {
+            text,
+            typed: Some(Modifiers::NONE),
+            replace: None,
+        },
+        entry: TextEntry::fresh(1),
+        stamp: r.stamp(10),
+    };
+    let log = r.dispatch(&[typed], 10);
+    let heard: Vec<_> = log
+        .iter()
+        .filter(|rec| rec.kind.starts_with("key:"))
+        .map(|rec| (rec.node, rec.pass, rec.kind.split(':').nth(1).unwrap_or("")))
+        .collect();
+    assert_eq!(
+        heard,
+        [
+            ("button", Pass::Route, "down"),
+            ("H", Pass::LastStop, "down"),
+            ("H", Pass::Direct, "up"),
+        ],
+        "{log:?}"
+    );
+    let up = log
+        .iter()
+        .find(|rec| rec.kind.starts_with("key:up"))
+        .expect("the release");
+    assert_eq!(up.last_key_up, Some(r.at(10)), "the release counts");
+}
+
+/// The opener a `MODAL` root's mount records (`Phases::modal_opener`): a
+/// sheet that asks for its own focus as it mounts takes over the focus its
+/// ask replaces (its check, at the next input, keeps it), and a later sheet
+/// that finds no focus records none, not the first sheet's opener.
+#[test]
+fn a_sheet_records_the_focus_it_takes_over_and_none_without_one() {
+    let mut r = Rig::new();
+    let root = r.root();
+    let field = r.mount_child(
+        root,
+        [0.0, 0.0, 200.0, 30.0],
+        spec_with(FOCUSABLE | CLICK_FOCUS | POINTER),
+        Probe::container("field", Size::new(200.0, 30.0), Arc::clone(&r.log)),
+    );
+    r.frame();
+    r.phases.lease().focus(Some(field));
+    r.dispatch(&[], 1);
+    assert_eq!(r.phases.focused(), Some(field));
+
+    // A sheet mounts and asks for its own field's focus at once.
+    let sheet = r.mount_root(
+        spec_with(MODAL | KEYS | POINTER),
+        Probe::container("sheet", Size::new(300.0, 200.0), Arc::clone(&r.log)),
+    );
+    let inner = r.mount_child(
+        sheet,
+        [0.0, 0.0, 100.0, 30.0],
+        spec_with(FOCUSABLE | CLICK_FOCUS | POINTER),
+        Probe::container("inner", Size::new(100.0, 30.0), Arc::clone(&r.log)),
+    );
+    r.frame();
+    r.phases.lease().focus(Some(inner));
+    let log = r.dispatch(&[], 10);
+    assert_eq!(r.phases.focused(), Some(inner));
+    assert_eq!(
+        r.phases.modal_opener(),
+        Some(field),
+        "the focus the sheet took over"
+    );
+    let moves: Vec<_> = log
+        .iter()
+        .filter(|rec| rec.kind.starts_with("focus_"))
+        .map(|rec| (rec.node, rec.kind.as_str()))
+        .collect();
+    assert_eq!(
+        moves,
+        [("field", "focus_lost"), ("inner", "focus_gained:Program")]
+    );
+    // The next input runs the sheet's check, which keeps that opener.
+    let base = r.base;
+    let q = |pressed, ms| {
+        key_input(
+            Key::Character('q'),
+            Some(KeyCode::KEY_Q),
+            pressed,
+            false,
+            Modifiers::NONE,
+            Stamp::at(base + Duration::from_millis(ms)),
+        )
+    };
+    let (down, up) = (q(true, 12), q(false, 13));
+    r.dispatch(&[down, up], 13);
+    assert_eq!(r.phases.focused(), Some(inner));
+    assert_eq!(r.phases.modal_opener(), Some(field), "kept by the check");
+
+    // The sheet closes, and its focus goes with it; a second sheet mounts
+    // over no focus.
+    r.phases.lease().unmount(sheet).unwrap();
+    r.frame();
+    let (down, up) = (q(true, 20), q(false, 21));
+    r.dispatch(&[down, up], 21);
+    assert_eq!(r.phases.focused(), None);
+    let _second = r.mount_root(
+        spec_with(MODAL | KEYS | POINTER),
+        Probe::container("second", Size::new(300.0, 200.0), Arc::clone(&r.log)),
+    );
+    r.frame();
+    let (down, up) = (q(true, 30), q(false, 31));
+    r.dispatch(&[down, up], 31);
+    assert_eq!(r.phases.focused(), None);
+    assert_eq!(
+        r.phases.modal_opener(),
+        None,
+        "no focus to take over: the first sheet's opener is not kept"
+    );
 }
