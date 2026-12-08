@@ -14,8 +14,11 @@ use swash::zeno::{self, Angle, Command, Fill, Format, PathData, Transform, Vecto
 
 use crate::GlyphKey;
 
-/// A face of the font library at the weight a variable face is instanced
-/// at, as a style resolves it ([`crate::StylePrewarm::face`]).
+/// A face of the font library at the weight it draws, as a style
+/// resolves it ([`crate::StylePrewarm::face`]): a static face at its own
+/// weight whatever weight was asked, a variable face at the asked weight
+/// clamped to its `wght` axis ([`DrawnWeight`]), so every asked weight a
+/// face draws alike makes one key.
 ///
 /// Equal in every engine built from one
 /// [`FontLibrary`](crate::FontLibrary). A glyph key names its face by
@@ -44,11 +47,25 @@ use crate::GlyphKey;
 pub struct FaceKey {
     /// The face's font-database id.
     pub(crate) id: fontdb::ID,
-    /// The weight a variable face is instanced at.
+    /// The weight the face draws ([`DrawnWeight`]).
     pub(crate) weight: fontdb::Weight,
 }
 
 impl FaceKey {
+    /// `font`'s key for a style that asks for `asked`: at the weight the
+    /// face draws ([`DrawnWeight`]).
+    #[must_use]
+    pub(crate) fn drawn(
+        font: &cosmic_text::Font,
+        db: &fontdb::Database,
+        asked: fontdb::Weight,
+    ) -> Self {
+        Self {
+            id: font.id(),
+            weight: DrawnWeight::of(font.as_swash(), font.id(), db).at(asked),
+        }
+    }
+
     /// The face a glyph cache key names.
     #[cfg(test)]
     #[must_use]
@@ -194,6 +211,54 @@ pub(crate) fn hinting(scale: f32, size: f32) -> CacheKeyFlags {
         CacheKeyFlags::DISABLE_HINTING
     } else {
         CacheKeyFlags::empty()
+    }
+}
+
+/// The weight a face draws an asked weight at, as [`scaler_for`]
+/// instances it. A glyph key and a [`FaceKey`] carry this weight, not the
+/// asked one, so a face draws one key per glyph however many asked weights
+/// resolve to it (F-712): two asked weights in a static face used to
+/// raster and store the same bitmap twice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DrawnWeight {
+    /// A face with no `wght` axis draws its own weight (the font
+    /// database's), whatever was asked.
+    Own(fontdb::Weight),
+    /// A variable face draws the asked weight within its axis, `min` to
+    /// `max`.
+    Axis { min: f32, max: f32 },
+}
+
+impl DrawnWeight {
+    /// The rule of `face`, whose font-database id in `db` is `id`.
+    pub(crate) fn of(face: swash::FontRef<'_>, id: fontdb::ID, db: &fontdb::Database) -> Self {
+        match face
+            .variations()
+            .find_by_tag(swash::Tag::from_be_bytes(*b"wght"))
+        {
+            Some(axis) => Self::Axis {
+                min: axis.min_value(),
+                max: axis.max_value(),
+            },
+            None => Self::Own(
+                db.face(id)
+                    .map_or(fontdb::Weight::NORMAL, |face| face.weight),
+            ),
+        }
+    }
+
+    /// The weight drawn when `asked` is asked: a static face's own; a
+    /// variable face's `asked`, or past its axis the axis's end rounded
+    /// outward, which the rasterizer clamps back onto the same end.
+    pub(crate) fn at(self, asked: fontdb::Weight) -> fontdb::Weight {
+        match self {
+            Self::Own(own) => own,
+            Self::Axis { min, .. } if f32::from(asked.0) < min => {
+                fontdb::Weight(min.floor() as u16)
+            }
+            Self::Axis { max, .. } if f32::from(asked.0) > max => fontdb::Weight(max.ceil() as u16),
+            Self::Axis { .. } => asked,
+        }
     }
 }
 

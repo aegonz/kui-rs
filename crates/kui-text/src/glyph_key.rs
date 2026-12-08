@@ -107,7 +107,8 @@ impl GlyphKey {
         f32::from_bits(self.0[2])
     }
 
-    /// The weight it is drawn at (a variable face's `wght`).
+    /// The weight it is drawn at: its face's own for a face with no `wght`
+    /// axis, whatever weight was asked; a variable face's `wght`.
     #[must_use]
     pub const fn weight(self) -> u16 {
         (self.0[3] >> WEIGHT_SHIFT) as u16

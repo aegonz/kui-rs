@@ -13,6 +13,10 @@
 //! Without the patch the macOS cases draw in `.SF NS`. A library with no
 //! fallback family on its list (the bundled-only arm) drew the family
 //! before the patch too, through cosmic-text's last pass over every face.
+//!
+//! A glyph's key carries the weight its face draws (F-712): a static face's
+//! own (Tuffy's 500, Plex's 400) whatever was asked, a variable face's
+//! (`.SF NS`) the asked weight.
 
 use cosmic_text::CacheKeyFlags;
 use kui_types::FramePath;
@@ -64,7 +68,7 @@ pub(crate) fn drawn(
 }
 
 /// Asserts every glyph of `text` in `style` draws in `face` with keys at
-/// `weight`.
+/// `weight`, the weight the face draws.
 fn assert_draws_in(
     library: &FontLibrary,
     engine: &mut TextEngine,
@@ -152,21 +156,20 @@ fn a_bundled_only_library_draws_the_family_at_every_weight() {
         FontWeight::Bold,
         FontWeight::Black,
     ] {
-        let at = weight.to_numeric();
         let style = TextStyle::default().weight(weight);
-        assert_draws_in(&library, &mut engine, SAMPLE, &style, tuffy, at);
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, tuffy, 500);
         let style = style.font_family(TUFFY_FAMILY);
-        assert_draws_in(&library, &mut engine, SAMPLE, &style, tuffy, at);
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, tuffy, 500);
         let style = style.font_family(PLEX_FAMILY);
-        assert_draws_in(&library, &mut engine, SAMPLE, &style, plex, at);
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, plex, 400);
         let style = style.italic();
-        assert_draws_in(&library, &mut engine, SAMPLE, &style, plex_italic, at);
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, plex_italic, 400);
     }
 }
 
 /// Tuffy asked at 400 draws Tuffy's one face (500), in a library that holds
-/// `.SF NS` as a file and in the curated host fonts; so do 700 and 100.
-/// Without the patch the text draws in `.SF NS`.
+/// `.SF NS` as a file and in the curated host fonts; so do 700 and 100,
+/// every one keyed at 500. Without the patch the text draws in `.SF NS`.
 #[cfg(target_os = "macos")]
 #[test]
 fn tuffy_at_400_draws_tuffy_beside_sf_ns() {
@@ -183,22 +186,15 @@ fn tuffy_at_400_draws_tuffy_beside_sf_ns() {
             let style = TextStyle::default()
                 .font_family(TUFFY_FAMILY)
                 .weight(weight);
-            assert_draws_in(
-                library,
-                &mut engine,
-                SAMPLE,
-                &style,
-                tuffy,
-                weight.to_numeric(),
-            );
+            assert_draws_in(library, &mut engine, SAMPLE, &style, tuffy, 500);
         }
     }
 }
 
 /// IBM Plex Sans, bundled as Regular and Italic, asked at bold draws Plex
-/// Regular (Italic for bold italic, its own slant), not `.SF NS` at 700:
-/// named, and as the default family a style with no family resolves to
-/// (the generic sans-serif, which takes the same path).
+/// Regular (Italic for bold italic, its own slant), keyed at 400, not
+/// `.SF NS` at 700: named, and as the default family a style with no
+/// family resolves to (the generic sans-serif, which takes the same path).
 #[cfg(target_os = "macos")]
 #[test]
 fn plex_at_bold_draws_plex_regular_not_sf_ns_bold() {
@@ -214,14 +210,14 @@ fn plex_at_bold_draws_plex_regular_not_sf_ns_bold() {
         let mut engine = TextEngine::new(library);
         let plex = face(library, PLEX_FAMILY, fontdb::Style::Normal);
         let plex_italic = face(library, PLEX_FAMILY, fontdb::Style::Italic);
-        assert_draws_in(library, &mut engine, SAMPLE, &bold, plex, 700);
+        assert_draws_in(library, &mut engine, SAMPLE, &bold, plex, 400);
         assert_draws_in(
             library,
             &mut engine,
             SAMPLE,
             &bold.italic(),
             plex_italic,
-            700,
+            400,
         );
         for (_, key) in drawn(library, &mut engine, SAMPLE, &bold.italic()) {
             assert!(
@@ -234,7 +230,7 @@ fn plex_at_bold_draws_plex_regular_not_sf_ns_bold() {
 
 /// A character Plex lacks (`⌘`) in a bold Plex label still falls back to
 /// `.SF NS`, instanced at the asked 700 (at 400 in a regular label), while
-/// the rest of the label draws in Plex Regular.
+/// the rest of the label draws in Plex Regular, keyed at its 400.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_glyph_the_family_lacks_falls_back_at_the_asked_weight() {
@@ -252,10 +248,8 @@ fn a_glyph_the_family_lacks_falls_back_at_the_asked_weight() {
             [plex, plex, plex, plex, plex, sf_ns, plex],
             "{weight:?}"
         );
-        assert!(
-            glyphs.iter().all(|(_, key)| key.weight() == at),
-            "{weight:?}: {glyphs:?}"
-        );
+        let weights: Vec<_> = glyphs.iter().map(|(_, key)| key.weight()).collect();
+        assert_eq!(weights, [400, 400, 400, 400, 400, at, 400], "{weight:?}");
     }
 }
 
@@ -401,7 +395,8 @@ fn an_exact_weight_wins_before_style_as_before() {
 /// the asked weight in the curated host fonts, reported once by name. In a
 /// bundled-only library, whose fallback list names no face it holds,
 /// cosmic-text's last pass takes the face nearest the asked weight of all
-/// (not the default family): Plex Regular at 400, Tuffy (500) at 700.
+/// (not the default family): Plex Regular at 400, Tuffy (500) at 700, each
+/// keyed at its own weight.
 #[test]
 fn a_family_no_font_has_falls_back_as_before() {
     let missing = TextStyle::default().font_family("No Such Family");
@@ -409,10 +404,12 @@ fn a_family_no_font_has_falls_back_as_before() {
     let mut engine = TextEngine::new(&library);
     let tuffy = face(&library, TUFFY_FAMILY, fontdb::Style::Normal);
     let plex = face(&library, PLEX_FAMILY, fontdb::Style::Normal);
-    for (weight, nearest) in [(FontWeight::Normal, plex), (FontWeight::Bold, tuffy)] {
+    for (weight, nearest, own) in [
+        (FontWeight::Normal, plex, 400),
+        (FontWeight::Bold, tuffy, 500),
+    ] {
         let style = missing.weight(weight);
-        let at = weight.to_numeric();
-        assert_draws_in(&library, &mut engine, SAMPLE, &style, nearest, at);
+        assert_draws_in(&library, &mut engine, SAMPLE, &style, nearest, own);
     }
     #[cfg(target_os = "macos")]
     {

@@ -98,6 +98,14 @@ impl PositionedGlyph {
         self.glyph.metadata = face as usize;
     }
 
+    /// Set the weight its key carries: the weight its face draws
+    /// ([`crate::raster::DrawnWeight`]), where cosmic-text gives the
+    /// weight the style asked for.
+    #[inline]
+    pub(crate) const fn set_weight(&mut self, weight: fontdb::Weight) {
+        self.glyph.font_weight = weight;
+    }
+
     /// The glyph as cosmic-text laid it out, letter spacing applied.
     #[inline]
     pub(crate) const fn layout(&self) -> &LayoutGlyph {

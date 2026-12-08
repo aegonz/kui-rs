@@ -28,6 +28,8 @@ mod builder;
 #[cfg(test)]
 mod counters;
 mod decoration;
+#[cfg(test)]
+mod drawn_weight;
 pub mod edit;
 mod engine;
 mod face_table;

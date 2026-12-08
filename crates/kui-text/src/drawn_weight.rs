@@ -1,0 +1,207 @@
+//! Tests: a glyph key carries the weight its face draws (F-712).
+//!
+//! A face with no `wght` axis draws its own weight whatever weight a style
+//! asks for (a family's nearest face since F-688, or a fallback face), so
+//! its glyphs key at that weight: a bold and a regular label in IBM Plex
+//! Sans, bundled as Regular alone, share every key, and a glyph is rastered
+//! and stored once instead of once per asked weight. A variable face keys
+//! the asked weight, clamped to its axis as the rasterizer clamps it. The
+//! prewarm report gives the weight the face draws beside the asked one.
+
+use std::collections::HashSet;
+
+use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled};
+use crate::raster::DrawnWeight;
+use crate::{
+    FontFamily, FontLibrary, FontSpec, FontWeight, GlyphKey, GlyphRasterizer, RasterImage,
+    TextEngine, TextStyle,
+};
+
+const SAMPLE: &str = "Sphinx of black quartz";
+const PLEX_FAMILY: &str = "IBM Plex Sans";
+
+const WEIGHTS: [FontWeight; 5] = [
+    FontWeight::Thin,
+    FontWeight::Normal,
+    FontWeight::SemiBold,
+    FontWeight::Bold,
+    FontWeight::Black,
+];
+
+/// Tuffy (one face, 500) and IBM Plex Sans (Regular and Italic, 400): no
+/// host font, no variable face.
+fn bundled_only() -> FontLibrary {
+    bundled()
+        .font_data(TUFFY)
+        .font_data(PLEX)
+        .font_data(PLEX_ITALIC)
+        .default_family("Tuffy")
+        .build()
+}
+
+/// Each glyph's key and position for `text` in `style`.
+fn located(engine: &mut TextEngine, text: &str, style: &TextStyle) -> Vec<(GlyphKey, [i32; 2])> {
+    let shaped = engine.shape_style(text, style, None, 1.0);
+    (shaped.glyph_runs().iter())
+        .flat_map(|run| run.located())
+        .collect()
+}
+
+/// `key` at weight `weight`, as a glyph was keyed before F-712 when its
+/// style asked for `weight`.
+fn at_weight(library: &FontLibrary, key: GlyphKey, weight: u16) -> GlyphKey {
+    let (table, tag) = library.face_table();
+    let id = table.id_of(key.face_index()).expect("a library face");
+    let mut cache = key.cache_key(id);
+    cache.font_weight = fontdb::Weight(weight);
+    GlyphKey::of(tag, key.face_index(), &cache)
+}
+
+/// The pixels and their placement `key` rasters to.
+fn raster(
+    faces: &mut crate::RasterFaces,
+    rasterizer: &mut GlyphRasterizer,
+    key: GlyphKey,
+) -> (bool, [u32; 2], [i32; 2], Vec<u8>) {
+    let mut image = RasterImage::new();
+    let drawn = faces
+        .rasterize(key, rasterizer, &mut image)
+        .expect("a library face");
+    (drawn, image.size(), image.offset(), image.pixels().to_vec())
+}
+
+/// Plex asked at every weight from 100 to 900 draws Plex Regular with the
+/// same keys at the same places, each keyed at 400: one key per glyph in
+/// all, where each asked weight used to make a key of its own. Each glyph
+/// rasters to the pixels its key at the asked weight rasters to, so the
+/// keys a weight no longer makes drew nothing else.
+#[test]
+fn a_static_face_keys_each_glyph_once_whatever_weight_is_asked() {
+    let library = bundled_only();
+    let mut engine = TextEngine::new(&library);
+    let plex = TextStyle::default().font_family(PLEX_FAMILY);
+    let regular = located(&mut engine, SAMPLE, &plex);
+    let glyphs: HashSet<GlyphKey> = regular.iter().map(|(key, _)| *key).collect();
+    assert!(regular.iter().all(|(key, _)| key.weight() == 400));
+    let mut keys = HashSet::new();
+    let mut faces = library.raster_faces();
+    let mut rasterizer = GlyphRasterizer::new();
+    for weight in WEIGHTS {
+        let drawn = located(&mut engine, SAMPLE, &plex.weight(weight));
+        assert_eq!(drawn, regular, "{weight:?}");
+        keys.extend(drawn.iter().map(|(key, _)| *key));
+        for key in &glyphs {
+            let asked = at_weight(&library, *key, weight.to_numeric());
+            assert_eq!(
+                raster(&mut faces, &mut rasterizer, *key),
+                raster(&mut faces, &mut rasterizer, asked),
+                "{weight:?}: {key:?}"
+            );
+        }
+    }
+    assert_eq!(
+        keys.len(),
+        glyphs.len(),
+        "one key a glyph, not one a weight"
+    );
+    // Tuffy's one face is 500: every asked weight keys at 500.
+    for weight in WEIGHTS {
+        let tuffy = TextStyle::default().weight(weight);
+        let drawn = located(&mut engine, SAMPLE, &tuffy);
+        assert!(
+            drawn.iter().all(|(key, _)| key.weight() == 500),
+            "{weight:?}"
+        );
+    }
+}
+
+/// The system UI face, `.SF NS`, has a `wght` axis: each asked weight keys
+/// its own instance, as before.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_variable_face_keys_the_asked_weight() {
+    let sf_ns = std::fs::read("/System/Library/Fonts/SFNS.ttf").expect("the system UI face");
+    let library = bundled().font_data(sf_ns).default_family(".SF NS").build();
+    let mut engine = TextEngine::new(&library);
+    for weight in WEIGHTS {
+        let drawn = located(&mut engine, SAMPLE, &TextStyle::default().weight(weight));
+        let at = weight.to_numeric();
+        assert!(
+            drawn.iter().all(|(key, _)| key.weight() == at),
+            "{weight:?}"
+        );
+    }
+}
+
+/// The rule itself: a static face draws its own weight; a variable face
+/// the asked one within its axis, past it the axis's end rounded outward,
+/// which the rasterizer's clamp takes back onto the end.
+#[test]
+fn the_drawn_weight_is_the_face_s_own_or_the_asked_one_on_the_axis() {
+    let own = DrawnWeight::Own(fontdb::Weight(500));
+    for asked in [100, 400, 500, 900] {
+        assert_eq!(own.at(fontdb::Weight(asked)), fontdb::Weight(500));
+    }
+    let axis = DrawnWeight::Axis {
+        min: 250.5,
+        max: 650.5,
+    };
+    let cases = [
+        (100, 250),
+        (250, 250),
+        (251, 251),
+        (400, 400),
+        (650, 650),
+        (651, 651),
+        (900, 651),
+    ];
+    for (asked, drawn) in cases {
+        assert_eq!(
+            axis.at(fontdb::Weight(asked)),
+            fontdb::Weight(drawn),
+            "{asked}"
+        );
+        assert_eq!(
+            f32::from(drawn).clamp(250.5, 650.5),
+            f32::from(asked).clamp(250.5, 650.5),
+            "{asked}: the rasterizer's coordinate"
+        );
+    }
+}
+
+/// The prewarm report gives the weight each style's face draws beside the
+/// weight it asked for: bold Plex draws 400, Tuffy at any weight 500. Its
+/// face key is the one its glyphs carry, so bold and regular Plex prewarm
+/// one face.
+#[test]
+fn the_prewarm_report_gives_the_drawn_weight_beside_the_asked_one() {
+    let library = bundled_only();
+    let plex = Some(FontFamily::intern(PLEX_FAMILY));
+    let specs = [
+        FontSpec::new(plex, FontWeight::Bold),
+        FontSpec::new(plex, FontWeight::Normal),
+        FontSpec::new(None, FontWeight::Normal),
+        FontSpec::new(None, FontWeight::Black),
+    ];
+    let mut engine = TextEngine::new(&library);
+    let report = engine.prewarm(&specs);
+    let weights: Vec<_> = (report.styles.iter())
+        .map(|style| (style.spec.weight.to_numeric(), style.drawn_weight()))
+        .collect();
+    assert_eq!(
+        weights,
+        [
+            (700, Some(400)),
+            (400, Some(400)),
+            (400, Some(500)),
+            (900, Some(500))
+        ]
+    );
+    assert_eq!(report.styles[0].face, report.styles[1].face);
+    for (spec, style) in specs.iter().zip(&report.styles) {
+        let face = style.face.expect("a face");
+        for (key, _) in located(&mut engine, SAMPLE, &spec.text_style()) {
+            assert_eq!(key.weight(), face.weight.0, "{spec:?}");
+        }
+    }
+}

@@ -202,7 +202,8 @@ impl FontSpec {
 pub struct StylePrewarm {
     /// The style.
     pub spec: FontSpec,
-    /// The face its first word resolves to, if any.
+    /// The face its first word resolves to, if any, at the weight it
+    /// draws ([`Self::drawn_weight`]).
     pub face: Option<FaceKey>,
     /// Whether the engine scanned the font database for it: `false` when
     /// an earlier prewarm or shape had.
@@ -221,6 +222,25 @@ pub struct StylePrewarm {
 }
 
 impl StylePrewarm {
+    /// The weight its face draws, beside the asked one in
+    /// [`Self::spec`]: a static face's own weight, whatever was asked, or a
+    /// variable face's asked weight clamped to its `wght` axis. `None`
+    /// when no face was resolved. A style whose face draws another weight
+    /// than it asked for (a bold style in a family with a regular face
+    /// alone) shows it here:
+    ///
+    /// ```
+    /// fn draws_lighter(style: &kui_text::StylePrewarm) -> bool {
+    ///     style
+    ///         .drawn_weight()
+    ///         .is_some_and(|drawn| drawn < style.spec.weight.to_numeric())
+    /// }
+    /// ```
+    #[must_use]
+    pub fn drawn_weight(&self) -> Option<u16> {
+        self.face.map(|face| face.weight.0)
+    }
+
     /// The three parts together.
     #[must_use]
     pub fn total(&self) -> Duration {
@@ -659,7 +679,10 @@ mod tests {
         let tuffy = report.styles[0].face.expect("a face");
         let name = &library.db.face(tuffy.id).expect("a face").post_script_name;
         assert!(name.contains("Tuffy"), "the default family: {name}");
-        assert_eq!(report.styles[1].face.map(|face| face.weight.0), Some(700));
+        // Tuffy's one face draws 500, at bold too (F-712): bold and regular
+        // Tuffy prewarm one face key.
+        assert_eq!(report.styles[1].drawn_weight(), Some(500));
+        assert_eq!(report.styles[1].face, report.styles[0].face);
         assert_eq!(
             report.shape_plans(),
             4,

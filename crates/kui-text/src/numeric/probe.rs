@@ -88,19 +88,27 @@ struct Singles {
     flags: Option<CacheKeyFlags>,
 }
 
-/// Whether `glyph`, at position `position`, is `key`'s face's glyph with
-/// exactly the fields of `single`, and the face's line metrics.
+/// The weight a shape in `style` gives its glyphs: the asked one, where
+/// the key carries the weight the face draws (F-712).
+fn asked_weight(style: &TextStyle) -> fontdb::Weight {
+    fontdb::Weight(style.shape.weight.to_numeric())
+}
+
+/// Whether `glyph`, at position `position` of a shape asking for `asked`,
+/// is `key`'s face's glyph with exactly the fields of `single`, and the
+/// face's line metrics.
 fn same_glyph(
     glyph: &ShapeGlyph,
     position: usize,
     key: NumericKey,
+    asked: fontdb::Weight,
     single: &Single,
     metrics: (f32, f32),
 ) -> bool {
     glyph.start == position
         && glyph.end == position + 1
         && glyph.font_id == key.face.id
-        && glyph.font_weight == key.face.weight
+        && glyph.font_weight == asked
         && glyph.glyph_id == single.glyph
         && glyph.x_advance.to_bits() == single.adv.to_bits()
         && glyph.y_advance.to_bits() == 0.0_f32.to_bits()
@@ -119,6 +127,7 @@ fn singles(fonts: &mut CosmicFontSystem, key: NumericKey, style: &TextStyle) -> 
         metrics: None,
         flags: None,
     };
+    let asked = asked_weight(style);
     for (index, byte) in ALPHABET.iter().enumerate() {
         let text = [*byte];
         let text = std::str::from_utf8(&text).expect("ASCII");
@@ -129,7 +138,7 @@ fn singles(fonts: &mut CosmicFontSystem, key: NumericKey, style: &TextStyle) -> 
         };
         // The line metrics and flags are the face's: a character that fell
         // back to another face is not valid and lends neither.
-        if glyph.font_id != key.face.id || glyph.font_weight != key.face.weight {
+        if glyph.font_id != key.face.id || glyph.font_weight != asked {
             continue;
         }
         let single = Single {
@@ -142,7 +151,7 @@ fn singles(fonts: &mut CosmicFontSystem, key: NumericKey, style: &TextStyle) -> 
         let flags = *found.flags.get_or_insert(glyph.cache_key_flags);
         if glyph.glyph_id != 0
             && glyph.cache_key_flags == flags
-            && same_glyph(glyph, 0, key, &single, metrics)
+            && same_glyph(glyph, 0, key, asked, &single, metrics)
         {
             found.single[index] = single;
             found.valid |= 1 << index;
@@ -164,6 +173,7 @@ fn matches_singles(
     };
     let text = std::str::from_utf8(bytes).expect("ASCII");
     let buffer = TextBuffer::new(fonts, text, style, None);
+    let asked = asked_weight(style);
     let mut count = 0;
     for (position, glyph) in shaped_glyphs(&buffer).enumerate() {
         let Some(byte) = bytes.get(position) else {
@@ -172,7 +182,7 @@ fn matches_singles(
         let Some(index) = super::alphabet_index(*byte) else {
             return false;
         };
-        if !same_glyph(glyph, position, key, &singles.single[index], metrics)
+        if !same_glyph(glyph, position, key, asked, &singles.single[index], metrics)
             || Some(glyph.cache_key_flags) != singles.flags
         {
             return false;
