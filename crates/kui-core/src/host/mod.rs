@@ -56,7 +56,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use kui_types::host::{
-    Activate, Ask, Executor, FromReply, HostError, HostJob, HostReply, HostRequest, OpenUrl,
+    Activate, Ask, Asked, Executor, FromReply, HostError, HostJob, HostReply, HostRequest, OpenUrl,
     ReplySink, Reveal, Ticket,
 };
 pub use outbox::HostOutbox;
@@ -200,7 +200,7 @@ impl<T: FromReply> HostCall<T> {
         marks: &mut Marks,
         request: impl Ask<Answer = T>,
     ) -> Result<ReqId, HostRefused> {
-        let request = request.into();
+        let request = HostRequest::from_ask(request);
         let req = ReqId::new(self.stamped + 1);
         let on = request.executor();
         let ticket = Ticket::next();
@@ -772,7 +772,7 @@ mod tests {
     /// A request whose answer is a `Boom`.
     struct Probe;
 
-    impl From<Probe> for HostRequest {
+    impl From<Probe> for Asked {
         fn from(_: Probe) -> Self {
             Activate.into()
         }

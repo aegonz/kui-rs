@@ -8,7 +8,7 @@
 use std::fmt;
 use std::sync::PoisonError;
 
-use kui_types::host::{Ask, HostError, HostJob, Ticket};
+use kui_types::host::{Ask, HostError, HostJob, HostRequest, Ticket};
 
 use crate::cells::sync::{AtomicBool, Mutex, MutexGuard, Ordering};
 
@@ -78,7 +78,7 @@ impl HostOutbox {
     /// an error is the executor's to log. Returns its ticket, or `None`
     /// once the outbox has closed (the request drops here).
     pub fn send<A: Ask>(&self, request: A) -> Option<Ticket> {
-        let job = HostJob::new(request.into(), None);
+        let job = HostJob::new(HostRequest::from_ask(request), None);
         let ticket = job.ticket;
         self.push_with(|jobs| job.queue_into(jobs))
             .then_some(ticket)

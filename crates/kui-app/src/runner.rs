@@ -1140,7 +1140,7 @@ impl App {
         #[cfg(target_os = "macos")]
         let route = Arc::clone(self.host.seam()) as Arc<dyn JobRoute>;
         #[cfg(not(target_os = "macos"))]
-        let route: Arc<dyn JobRoute> = Arc::new(kui_host::app::host_seam::Unsupported);
+        let route: Arc<dyn JobRoute> = Arc::new(kui_host::app::host_seam::NoServices);
         let (sink, calls) = CallsSink::cell(self.proxy.clone(), route);
         let translator = InputTranslator::new(scale);
         let numbers = Rc::new(TextNumbers::default());
@@ -1322,9 +1322,13 @@ impl App {
             let exit = end(thread, window, wait, |window: &Window| {
                 window.set_visible(false);
             });
-            // After the UI thread's last hand-off: what it still holds moves
-            // to the process queue (answered `Lost` at exit, if the run
-            // ends now).
+            // After the UI thread's last hand-off: its job field closes (a
+            // thread detached past the bound answers `Closed`), and what it
+            // still holds moves to the process queue, whose next pass runs
+            // it, usually even as the run ends (the source is signalled
+            // before `exiting`); jobs a stop finds still queued answer
+            // `Lost`. A closed window's requests run: its states' cancels
+            // drop with its closed outbox.
             #[cfg(target_os = "macos")]
             self.host.remove(calls.id());
             #[cfg(not(target_os = "macos"))]
@@ -1675,12 +1679,16 @@ impl ApplicationHandler<Notice> for App {
         // The loop ends after a close (nothing is left to do), or because
         // code outside KUI called AppKit's `terminate:`, which ends the
         // process after this: end the window first.
-        self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
-        // Then the host's executors: the worker stops after its current
-        // job (detached past the bound), and every request still queued
-        // answers `Lost`.
         #[cfg(target_os = "macos")]
-        self.host.stop(UI_THREAD_EXIT_TIMEOUT);
+        let deadline = Instant::now() + UI_THREAD_EXIT_TIMEOUT;
+        self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
+        // Then the host's executors, within what is left of the one bound:
+        // every queue closes (what waits answers `Lost`, a later request
+        // `Closed`), and the worker stops after its current job (detached
+        // past the bound).
+        #[cfg(target_os = "macos")]
+        self.host
+            .stop(deadline.saturating_duration_since(Instant::now()));
     }
 }
 
