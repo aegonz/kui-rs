@@ -474,23 +474,8 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             black_box(load.frame(k));
         });
     }
-    if name == KEY_ROUTE {
-        let mut load = KeyRouteLoad::new();
-        return measure(name, advisory, |k| {
-            black_box(load.frame(k));
-        });
-    }
-    if name == KEY_ROUTE_TYPING {
-        let mut load = KeyRouteHotkeysLoad::typing();
-        return measure(name, advisory, |k| {
-            black_box(load.frame(k));
-        });
-    }
-    if name == KEY_ROUTE_BOTH {
-        let mut load = KeyRouteHotkeysLoad::both();
-        return measure(name, advisory, |k| {
-            black_box(load.frame(k));
-        });
+    if let Some(run) = key_route(name, advisory) {
+        return run;
     }
     if name == RECONCILE[0] {
         let mut load = ReconcileLoad::new(SIBLINGS);
@@ -569,6 +554,25 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         .find(|workload| workload.0 == name)
         .unwrap_or_else(|| panic!("no core workload is named {name}"));
     rows(name, advisory, cells, stored)
+}
+
+/// The key routing rows ([`KEY_ROUTE`], [`KEY_ROUTE_TYPING`] and
+/// [`KEY_ROUTE_BOTH`]); `None` for any other name.
+fn key_route(name: &str, advisory: bool) -> Option<WorkloadRun> {
+    if name == KEY_ROUTE {
+        let mut load = KeyRouteLoad::new();
+        return Some(measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        }));
+    }
+    let mut load = match name {
+        KEY_ROUTE_TYPING => KeyRouteHotkeysLoad::typing(),
+        KEY_ROUTE_BOTH => KeyRouteHotkeysLoad::both(),
+        _ => return None,
+    };
+    Some(measure(name, advisory, |k| {
+        black_box(load.frame(k));
+    }))
 }
 
 fn cell_store(name: &str, advisory: bool) -> WorkloadRun {
