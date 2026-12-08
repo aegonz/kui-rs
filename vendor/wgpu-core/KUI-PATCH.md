@@ -39,7 +39,7 @@ Three changes, numbered as before the move to 31.0.1 (change 1 shipped
 upstream). The plain copy is one commit, change 2 is one commit, change 3
 is one commit with the `KUI_WGPU_CORE_PATCH` bump to 4, and change 4 is one
 commit with the bump to 5 (`git log -- vendor/wgpu-core`), so `git show` of
-each change's commit is exactly that change.
+each change's commit is exactly that change, with its test and docs.
 
 ### 1. The poll-race fix (upstream PR 9958): retired
 
@@ -326,7 +326,7 @@ published code changed and comments marking them:
 encoding any (30 did both in one loop), into a list allocated each submit:
 928 bytes for KUI's one buffer, a cost on the frame thread that 30 did not
 have. The in-flight list's four slots of 920 bytes (872 on 30) are three
-more than KUI's submit fills, or two with pending writes. Measured on the
+more than KUI's submit uses, or two with pending writes. Measured on the
 render bench's scene frames: one allocation and 2,768 bytes fewer a submit,
 which puts wgpu 31's bytes a frame below 30's (the move to 31 had added
 1,072 to 1,080). The frame thread does one malloc and free fewer and moves

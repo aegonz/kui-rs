@@ -38,6 +38,11 @@ const ONE_BUFFER_AFTER_A_WRITE: (u64, u64) = (20, 3_293);
 /// A submit of no command buffer and no pending writes (measured: exactly
 /// these). A list reserved anyway is one more allocation of 920 bytes.
 const EMPTY: (u64, u64) = (3, 80);
+/// A two-buffer submit with no pending writes (measured: exactly these):
+/// its baked list spills to the heap in one exact allocation, as
+/// upstream's does, and its in-flight list is reserved once at three slots.
+/// Without the reserve: four slots, 920 bytes more.
+const TWO_BUFFERS: (u64, u64) = (15, 5_208);
 
 /// A device of its own, so no other test's resources reach its pools, and
 /// a small texture its passes clear.
@@ -95,10 +100,10 @@ fn commands(shared: &DeviceShared, view: &wgpu::TextureView) -> wgpu::CommandBuf
 /// The allocations and bytes of [`SUBMITS`] steady submits that `submit`
 /// makes, counted over the submit call alone: `prepare` runs first,
 /// uncounted, and each submit's work completes before the next starts.
-fn per_submit(
+fn per_submit<T>(
     shared: &DeviceShared,
-    mut prepare: impl FnMut() -> Option<wgpu::CommandBuffer>,
-    mut submit: impl FnMut(Option<wgpu::CommandBuffer>) -> wgpu::SubmissionIndex,
+    mut prepare: impl FnMut() -> T,
+    mut submit: impl FnMut(T) -> wgpu::SubmissionIndex,
 ) -> (u64, u64) {
     let mut counted = Snapshot::default();
     for round in 0..WARMUP + SUBMITS {
@@ -181,14 +186,32 @@ fn a_one_buffer_submit_after_a_write_grows_no_list() {
     );
 }
 
+/// A two-buffer submit's baked list spills to the heap once, and its
+/// in-flight list is reserved once.
+#[test]
+fn a_two_buffer_submit_spills_its_baked_commands_once() {
+    let (shared, view, _buffer) = device();
+    let measured = per_submit(
+        &shared,
+        || [commands(&shared, &view), commands(&shared, &view)],
+        |commands| {
+            shared
+                .queue()
+                .submit(commands)
+                .expect("a live device submits")
+        },
+    );
+    assert_within("two buffers", measured, TWO_BUFFERS);
+}
+
 /// A submit of no command buffer reserves nothing.
 #[test]
 fn an_empty_submit_reserves_no_list() {
     let (shared, _view, _buffer) = device();
     let measured = per_submit(
         &shared,
-        || None,
-        |_| {
+        || (),
+        |()| {
             shared
                 .queue()
                 .submit(std::iter::empty())
