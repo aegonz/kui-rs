@@ -1328,6 +1328,9 @@ impl Pacer {
     /// (startup, ladder or confirming) is dropped, counted with those
     /// dropped after idle: it tested that path. `path` takes back the
     /// lowest floor it kept, or with none starts with startup probes.
+    /// Rare, and out of line: the loop's steady code stays as it was.
+    #[cold]
+    #[inline(never)]
     fn leave_path(&mut self, path: PacePath) {
         let settled = self.confirm_at.is_none() && self.judge_from.is_none() && self.skip_due == 0;
         if let Some(base) = self.base.filter(|_| settled)
@@ -2233,6 +2236,33 @@ impl Pacer {
         self.unread_next = (self.unread_next + 1) % UNREAD_SLOTS;
     }
 
+    /// The reading of `frame`, planned on the path the window left, `late`
+    /// refreshes after its target: its landing is that path's. No floor
+    /// reads it, nor the reserve (rule 4). Out of line, as
+    /// [`Self::leave_path`].
+    #[cold]
+    #[inline(never)]
+    fn left_path_reading(&self, frame: &Unread, late: i64) -> PaceReading {
+        PaceReading {
+            late,
+            floor: self.window.floor().unwrap_or(late),
+            landing: Landing::Off,
+            gpu_ns: frame.gpu_ns,
+            gpu_end_ns: frame
+                .gpu_ns
+                .map(|gpu| frame.submitted_ns.saturating_add(gpu)),
+        }
+    }
+
+    /// The first reading of a frame planned on the new path: its floor
+    /// starts (rule 4). Out of line, as [`Self::leave_path`].
+    #[cold]
+    #[inline(never)]
+    fn start_path_floor(&mut self) {
+        self.floor_left = false;
+        self.window.clear();
+    }
+
     /// The started frame made no present call (no drawable, an occluded
     /// window): the gate opens. Its target is not planned again.
     pub fn abandon(&mut self) {
@@ -2269,21 +2299,10 @@ impl Pacer {
         }
         let late = refreshes_after_target(presented, frame.target_ns, self.grid.period_ns())?;
         if frame.lead.left_path {
-            // Planned on the path the window left: its landing is that
-            // path's. No floor reads it, nor the reserve (rule 4).
-            return Some(PaceReading {
-                late,
-                floor: self.window.floor().unwrap_or(late),
-                landing: Landing::Off,
-                gpu_ns: frame.gpu_ns,
-                gpu_end_ns: frame
-                    .gpu_ns
-                    .map(|gpu| frame.submitted_ns.saturating_add(gpu)),
-            });
+            return Some(self.left_path_reading(&frame, late));
         }
-        if std::mem::take(&mut self.floor_left) {
-            // The first frame planned on the new path: its floor starts.
-            self.window.clear();
+        if self.floor_left {
+            self.start_path_floor();
         }
         let before = self.window.floor();
         self.window.push(presented, late);
