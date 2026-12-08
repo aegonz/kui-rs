@@ -15,6 +15,9 @@ so the native 2x picture is the 1x geometry times two.
   moved off the point grid in eighths of a point at 9, 13, 16, 20, 32 and
   48 pt. That makes 457 rows, one per line of the file. Each row carries
   CoreText's metrics (`metrics_pt`) and TextKit's line (`textkit_line_pt`).
+  The file opens with the conditions it was drawn under, the same as
+  `reference.json`'s (the tool's commit among them); the test refuses it
+  without them, or from another macOS build than `reference.json`'s.
   The test `fit_md_rule_holds_on_fit_json` recomputes the rule below on
   it and expects exactly the misses listed here.
 - `reference.json`, from `render render`. The decorated rows of both

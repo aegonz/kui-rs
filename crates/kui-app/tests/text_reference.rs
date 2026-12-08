@@ -23,8 +23,10 @@
 //! PRs fit to: the native decoration geometry of every decorated row (read
 //! from a PDF of the view, which puts strokes on the point grid as a window
 //! does), a second drawing at more sizes and faces, and `fit.json`, the
-//! sweep behind `FIT.md`'s decoration rule. The tests below check that
-//! they are there and recompute the rule on the sweep.
+//! sweep behind `FIT.md`'s decoration rule, which records the same
+//! conditions and is refused without them or from another macOS build. The
+//! tests below check that they are there and agree, and recompute the rule
+//! on the sweep.
 //!
 //! Needs a Metal adapter: no adapter is a failure.
 
@@ -868,13 +870,95 @@ fn the_native_decoration_geometry_is_recorded_and_checked() {
     }
 }
 
+/// `fit.json`'s rows, refused when the file does not record the conditions
+/// it was drawn under, or records another macOS build than `reference`
+/// (`reference.json`): the two are drawn together, on one system.
+fn parse_fit(text: &str, reference: &Json) -> Result<Vec<Json>, String> {
+    let mut doc: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let conditions = field(&doc, "conditions", "fit.json")?;
+    let build = text_of(conditions, "macos_build", "fit.json's conditions")?;
+    let drawn = text_of(
+        field(reference, "conditions", "the reference")?,
+        "macos_build",
+        "the reference's conditions",
+    )?;
+    if build.is_empty() || build != drawn {
+        return Err(format!(
+            "fit.json's `macos_build` is {build:?}, the reference's {drawn:?}: refused"
+        ));
+    }
+    match doc.get_mut("rows").map(Json::take) {
+        Some(Json::Array(rows)) => Ok(rows),
+        _ => Err("fit.json's `rows` is no list: refused".into()),
+    }
+}
+
 /// `fit.json`'s rows: one decorated line per face, size and baseline phase.
 fn fit_rows() -> Vec<Json> {
     let text = std::fs::read_to_string(data_dir().join("fit.json")).expect("fit.json");
-    match serde_json::from_str(&text).expect("fit.json is JSON") {
-        Json::Array(rows) => rows,
-        other => panic!("fit.json is not a list of rows: {other:?}"),
+    parse_fit(&text, &reference_doc()).unwrap_or_else(|e| panic!("fit.json: {e}"))
+}
+
+/// `fit.json` is refused without its conditions (the old bare list too),
+/// and when it records another macOS build than `reference.json`.
+#[test]
+fn a_fit_without_its_conditions_is_refused() {
+    let reference = reference_doc();
+    let text = std::fs::read_to_string(data_dir().join("fit.json")).expect("fit.json");
+    assert_eq!(parse_fit(&text, &reference).map(|rows| rows.len()), Ok(457));
+    let good: Json = serde_json::from_str(&text).expect("fit.json is JSON");
+    let refused = |doc: &Json, why: &str| {
+        let error = parse_fit(&doc.to_string(), &reference).expect_err(why);
+        assert!(error.contains("refused"), "{why}: {error}");
+    };
+    refused(&good["rows"], "the rows alone");
+    let mut bare = good.clone();
+    bare.as_object_mut()
+        .expect("an object")
+        .remove("conditions");
+    refused(&bare, "no conditions");
+    for build in ["", "26A1"] {
+        let mut other = good.clone();
+        other["conditions"]["macos_build"] = Json::from(build);
+        refused(&other, build);
     }
+}
+
+/// The second drawing's decorated rows equal `fit.json`'s rows at the same
+/// face and size with the baseline on the grid (both strokes' centre,
+/// thickness, snapping and piece count), so the two files cannot drift
+/// apart unnoticed.
+#[test]
+fn the_second_drawing_agrees_with_fit_json() {
+    let doc = reference_doc();
+    let fit = fit_rows();
+    let geometry = doc["readings"]["decoration_geometry"]
+        .as_array()
+        .expect("decoration_geometry");
+    let mut matched = 0;
+    for g in geometry
+        .iter()
+        .filter(|g| g["drawing"] == 2 && g["kind"] == "decorated")
+    {
+        let row = fit.iter().find(|r| {
+            r["face"] == g["face"]
+                && num(r, &["size_pt"]) == num(g, &["size_pt"])
+                && num(r, &["baseline_phase_pt"]) == 0.0
+        });
+        let row = row.unwrap_or_else(|| panic!("no fit.json row for {}", g["row"]));
+        for stroke in ["underline", "strikethrough"] {
+            let (drawn, fitted) = (&g[stroke], &row[stroke]);
+            let pieces = drawn["pieces_pt_from_pen"].as_array().map(Vec::len);
+            let same = ["centre_pt_below_baseline", "thickness_pt"]
+                .iter()
+                .all(|key| num(drawn, &[key]) == num(fitted, &[key]))
+                && drawn["on_point_grid"] == fitted["on_point_grid"]
+                && pieces == fitted["pieces"].as_u64().map(|n| n as usize);
+            assert!(same, "{} {stroke}: {drawn:?} against {fitted:?}", g["row"]);
+        }
+        matched += 1;
+    }
+    assert_eq!(matched, 12, "the second drawing's decorated rows");
 }
 
 /// FIT.md's underline for one `fit.json` row: whether it snaps, its centre

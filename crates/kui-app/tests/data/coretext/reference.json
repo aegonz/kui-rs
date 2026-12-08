@@ -15,6 +15,7 @@
     "main_screen_backing_scale" : 2,
     "smoothing_arms" : "on: the context as AppKit leaves it; off: setShouldSmoothFonts(false) in draw(_:)",
     "text_system" : "TextKit 1 (NSLayoutManager), lineFragmentPadding 0",
+    "tool_commit" : "e8e6421de160c48d0e7df95356ecd2bacfeb6bfd+modified",
     "window_validation" : "not run"
   },
   "faces" : [
