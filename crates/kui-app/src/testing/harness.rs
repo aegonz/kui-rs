@@ -757,6 +757,12 @@ impl Harness {
         self.driver.arms()
     }
 
+    /// Calls the loop made on its link so far: starts, stops, arms,
+    /// disarms and period changes ([`HeadlessLoop::link_calls`]).
+    pub fn link_calls(&self) -> u64 {
+        self.driver.link_calls()
+    }
+
     /// The harness's own frame-timings hub (`metrics`). It is never
     /// registered, so no process-wide report reads it.
     #[cfg(feature = "metrics")]

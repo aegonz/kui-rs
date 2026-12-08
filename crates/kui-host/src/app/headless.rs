@@ -402,6 +402,14 @@ where
         self.link.lock().arms
     }
 
+    /// Calls the loop made on its link so far: starts, stops, arms,
+    /// disarms and period changes. On a window each is a message to its
+    /// link thread, under that thread's lock, so a loop that makes none
+    /// takes no lock there.
+    pub fn link_calls(&self) -> u64 {
+        self.link.lock().calls
+    }
+
     /// Move the clock to the next vsync (a paced present held past it
     /// keeps the clock where it is).
     pub fn next_refresh(&mut self) {
@@ -710,6 +718,9 @@ struct LinkLog {
     running: bool,
     armed: Option<Instant>,
     arms: u64,
+    /// Every call the loop made on its link: each is a message to a real
+    /// window's link thread, under its lock.
+    calls: u64,
 }
 
 /// The fake link: it records what the loop asks; the driver ticks and
@@ -718,24 +729,33 @@ struct HeadlessLink(Arc<Mutex<LinkLog>>);
 
 impl LinkControl for HeadlessLink {
     fn start(&self) {
-        self.0.lock().running = true;
+        let mut log = self.0.lock();
+        log.running = true;
+        log.calls += 1;
     }
 
     fn stop(&self) {
-        self.0.lock().running = false;
+        let mut log = self.0.lock();
+        log.running = false;
+        log.calls += 1;
     }
 
     fn arm_deadline(&self, at: Instant) {
         let mut log = self.0.lock();
         log.armed = Some(at);
         log.arms += 1;
+        log.calls += 1;
     }
 
     fn disarm_deadline(&self) {
-        self.0.lock().armed = None;
+        let mut log = self.0.lock();
+        log.armed = None;
+        log.calls += 1;
     }
 
-    fn set_period(&self, _period: Duration) {}
+    fn set_period(&self, _period: Duration) {
+        self.0.lock().calls += 1;
+    }
 }
 
 /// The driver's clock, shared with the loop and the surface. With

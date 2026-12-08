@@ -287,9 +287,11 @@ fn a_steady_paced_frame_reads_the_clock_as_before() {
     }
 }
 
-/// A node that asks to paint again at `at` until a frame samples it.
+/// A node at `x` that asks to paint again at `at` until a frame samples
+/// it.
 struct Waker {
     at: Option<FrameInstant>,
+    x: f32,
 }
 
 impl Body for Waker {
@@ -297,7 +299,7 @@ impl Body for Waker {
         if let Some(at) = self.at {
             cx.repaint_at(at);
         }
-        cx.fill_rect([0.0, 0.0, 8.0, 8.0], kui_records::Paint::slot(1));
+        cx.fill_rect([self.x, 0.0, 8.0, 8.0], kui_records::Paint::slot(1));
     }
 }
 
@@ -305,10 +307,14 @@ impl Body for Waker {
 /// comes: each stray tick of its stopped link runs one whole iteration of
 /// its loop, which reads its clock once (its own `now`: the two solves of
 /// the frame's start, the park's and the link's, read none), allocates
-/// nothing, presents and builds nothing, arms no deadline and keeps its
-/// link stopped. On every display. (The perfcheck row
-/// `app/parked_iteration_paced` gates the same on the built-in panel in
-/// the bench profile.)
+/// nothing, presents and builds nothing, makes no call on its link (no
+/// start, stop, arm or disarm: on a window each takes the link thread's
+/// lock) and keeps it stopped. Just after a burst's last frame, parked on
+/// the same deadline while the link runs for that frame's reading, an
+/// iteration does the same, though the start's solves then walk every
+/// target up to the after-idle edge before the closed form. On every
+/// display. (The perfcheck row `app/parked_iteration_paced` gates the
+/// same on the built-in panel in the bench profile.)
 #[test]
 fn a_window_parked_on_a_present_deadline_works_on_nothing() {
     for (name, period, kind, depth) in DISPLAYS {
@@ -321,7 +327,7 @@ fn a_window_parked_on_a_present_deadline_works_on_nothing() {
             .with_max_drawable_px(Some((64, 64)))
             .with_period(Duration::from_nanos(period))
             .paced(kind, GPU[0], depth);
-        let mut node = None;
+        let mut nodes = Vec::new();
         let mut harness = Harness::with_root(env, Config::default(), |cx| {
             let root = cx.root();
             let spec = MountSpec {
@@ -331,10 +337,15 @@ fn a_window_parked_on_a_present_deadline_works_on_nothing() {
                     root: true,
                 })
             };
-            node = cx.mount(Some(root), At::End, spec, Waker { at: None }).ok();
+            for _ in 0..2 {
+                let waker = Waker { at: None, x: 0.0 };
+                nodes.extend(cx.mount(Some(root), At::End, spec, waker).ok());
+            }
             Root
         });
-        let node = node.expect("the waker mounts");
+        let [node, mover] = nodes[..] else {
+            panic!("the wakers mount");
+        };
         // A minute out, half a refresh off the grid.
         let wake = harness.now() + Duration::from_mins(1) + Duration::from_nanos(period / 2);
         harness.edit_body::<Waker, _>(node, LaneBits::from_bits(1 << PAINT), |waker| {
@@ -347,7 +358,7 @@ fn a_window_parked_on_a_present_deadline_works_on_nothing() {
             "{name}: parked on the start of the wake's frame: link {}, armed {armed:?}, wake {wake:?}",
             harness.link_running()
         );
-        let (arms, reads) = (harness.arms(), harness.clock_reads());
+        let (calls, reads) = (harness.link_calls(), harness.clock_reads());
         let parked = harness.steps(60);
         assert_eq!(
             harness.clock_reads() - reads,
@@ -360,11 +371,66 @@ fn a_window_parked_on_a_present_deadline_works_on_nothing() {
             (0, 0),
             "{name}: no frame, no build"
         );
-        assert_eq!(harness.arms(), arms, "{name}: no deadline armed");
+        assert_eq!(harness.link_calls(), calls, "{name}: no call on the link");
         assert!(
             !harness.link_running() && harness.armed() == armed,
             "{name}: still parked on its deadline: armed {:?}",
             harness.armed()
+        );
+        // Bursts of three frames, the second waker a pixel on each; then
+        // one refresh just after the burst's last frame, the link running
+        // for that frame's reading.
+        let mut after = Step::default();
+        for _ in 0..12 {
+            for _ in 0..3 {
+                harness.edit_body::<Waker, _>(mover, LaneBits::from_bits(1 << PAINT), |waker| {
+                    waker.x = (waker.x + 1.0) % 32.0;
+                });
+                harness.step();
+            }
+            // The burst's last frame, a refresh late when the pacer held it.
+            let mut late = 0;
+            while harness.core().phases().wants_frame() {
+                late += 1;
+                assert!(late <= 4, "{name}: the burst's last frame is made");
+                harness.step();
+            }
+            let armed = harness.armed();
+            let (calls, reads) = (harness.link_calls(), harness.clock_reads());
+            let step = harness.step();
+            assert_eq!(
+                harness.clock_reads() - reads,
+                1,
+                "{name}: just after a burst, one clock read an iteration"
+            );
+            assert_eq!(
+                (step.frames, step.builds),
+                (0, 0),
+                "{name}: just after a burst, no frame, no build"
+            );
+            assert_eq!(
+                harness.link_calls(),
+                calls,
+                "{name}: just after a burst, no call on the link"
+            );
+            assert!(
+                harness.link_running() && harness.armed() == armed,
+                "{name}: just after a burst, the link runs for the reading and the deadline \
+                 stays: armed {:?}",
+                harness.armed()
+            );
+            after.add(step);
+            harness.steps(8);
+            let armed = harness.armed();
+            assert!(
+                !harness.link_running() && armed.is_some_and(|at| at > harness.now() && at < wake),
+                "{name}: after the burst, parked on the start of the wake's frame: armed {armed:?}"
+            );
+        }
+        assert_eq!(
+            after.allocs.region(0).allocs,
+            0,
+            "{name}: just after a burst, no allocation"
         );
     }
 }
