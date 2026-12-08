@@ -178,6 +178,88 @@ fn a_variable_face_keys_the_asked_weight() {
     }
 }
 
+/// The family name of the one face in `data`, from a font database of its
+/// own.
+#[cfg(target_os = "macos")]
+fn family_of(data: &[u8]) -> String {
+    let mut db = fontdb::Database::new();
+    db.load_font_data(data.to_vec());
+    let face = db.faces().next().expect("a face");
+    face.families[0].0.clone()
+}
+
+/// A variable face asked past its `wght` axis keys the axis's end, rounded
+/// outward, at every such weight, and inside the axis the asked weight.
+/// New York's axis is 400 to 1000, so Thin, ExtraLight and Light key 400;
+/// SF Mono's is 294.67 to 900, a fractional end, so Thin and ExtraLight
+/// key 294. Each clamped glyph rasters the pixels its key at the asked
+/// weight rasters to (the face draws its axis's end for both), and each
+/// weight inside the axis keys apart.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_variable_face_asked_past_its_axis_keys_the_axis_end() {
+    let cases: [(&str, &[FontWeight], u16, &[FontWeight]); 2] = [
+        (
+            "/System/Library/Fonts/NewYork.ttf",
+            &[FontWeight::Thin, FontWeight::ExtraLight, FontWeight::Light],
+            400,
+            &[FontWeight::Medium, FontWeight::Bold, FontWeight::Black],
+        ),
+        (
+            "/System/Library/Fonts/SFNSMono.ttf",
+            &[FontWeight::Thin, FontWeight::ExtraLight],
+            294,
+            &[FontWeight::Light, FontWeight::Normal, FontWeight::Bold],
+        ),
+    ];
+    for (path, past, end, inside) in cases {
+        let data = std::fs::read(path).expect("a system face");
+        let family = family_of(&data);
+        let library = bundled().font_data(data).build();
+        let (table, _) = library.face_table();
+        let mut engine = TextEngine::new(&library);
+        let mut faces = library.raster_faces();
+        let mut rasterizer = GlyphRasterizer::new();
+        let style = TextStyle::default().font_family(family.as_str());
+        let clamped = located(&mut engine, SAMPLE, &style.weight(past[0]));
+        for (key, _) in &clamped {
+            let face = (table.id_of(key.face_index()))
+                .and_then(|id| library.db.face(id))
+                .expect("a library face");
+            assert!(
+                face.families.iter().any(|(name, _)| *name == family),
+                "{path}: drawn in {:?}",
+                face.families
+            );
+            assert_eq!(key.weight(), end, "{path}");
+        }
+        for weight in past {
+            let drawn = located(&mut engine, SAMPLE, &style.weight(*weight));
+            assert_eq!(drawn, clamped, "{path} {weight:?}");
+            for (key, _) in &drawn {
+                let asked = at_weight(&library, *key, weight.to_numeric());
+                assert_eq!(
+                    raster(&mut faces, &mut rasterizer, *key),
+                    raster(&mut faces, &mut rasterizer, asked),
+                    "{path} {weight:?}: {key:?}"
+                );
+            }
+        }
+        let mut keys: HashSet<GlyphKey> = clamped.iter().map(|(key, _)| *key).collect();
+        for weight in inside {
+            let drawn = located(&mut engine, SAMPLE, &style.weight(*weight));
+            for (key, _) in &drawn {
+                assert_eq!(key.weight(), weight.to_numeric(), "{path} {weight:?}");
+                assert!(
+                    !keys.contains(key),
+                    "{path} {weight:?}: {key:?} keyed apart"
+                );
+            }
+            keys.extend(drawn.iter().map(|(key, _)| *key));
+        }
+    }
+}
+
 /// The rule itself: a static face draws its own weight; a variable face
 /// the asked one within its axis, past it the axis's end rounded outward,
 /// which the rasterizer's clamp takes back onto the end.

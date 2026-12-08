@@ -108,7 +108,9 @@ impl GlyphKey {
     }
 
     /// The weight it is drawn at: its face's own for a face with no `wght`
-    /// axis, whatever weight was asked; a variable face's `wght`.
+    /// axis, whatever weight was asked; for a variable face, the asked
+    /// weight clamped to its `wght` axis, rounded outward to a whole weight
+    /// (past a fractional axis end it can read up to 1 beyond the axis).
     #[must_use]
     pub const fn weight(self) -> u16 {
         (self.0[3] >> WEIGHT_SHIFT) as u16

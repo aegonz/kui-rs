@@ -18,8 +18,10 @@ use crate::GlyphKey;
 /// resolves it ([`crate::StylePrewarm::face`]).
 ///
 /// A static face is at its own weight whatever weight was asked, a
-/// variable face at the asked weight clamped to its `wght` axis, so every
-/// asked weight a face draws alike makes one key.
+/// variable face at the asked weight clamped to its `wght` axis, rounded
+/// outward to a whole weight (past a fractional axis end it can read up to
+/// 1 beyond the axis), so every asked weight a face draws alike makes one
+/// key.
 ///
 /// Equal in every engine built from one
 /// [`FontLibrary`](crate::FontLibrary). A glyph key names its face by
