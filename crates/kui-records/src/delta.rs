@@ -1321,53 +1321,6 @@ impl SegmentRecorder<'_> {
         }
     }
 
-    /// Append `records`, all of one row, with the footprint
-    /// [`RunFootprint::of`] gave them: the run [`SegmentRecorder::push`]
-    /// appends for them, with no work over each record. For a caller that
-    /// keeps the footprint of records it pushes again (a FULL replay of
-    /// stored records). In debug builds the records must give that
-    /// footprint, bit for bit.
-    ///
-    /// ```
-    /// # use kui_records::*;
-    /// let row = RowIndex::new(2).unwrap();
-    /// let mut delta = FrameDelta::new();
-    /// let mut segment = delta.begin_segment(SegmentHeader {
-    ///     id: SegmentId::new(0, 0).unwrap(),
-    ///     layer: Layer::Base,
-    ///     root_row: row,
-    ///     order_key: 0,
-    ///     clip_group: 0,
-    /// });
-    /// let quads = [QuadRec::new([0.0, 0.0, 10.0, 10.0], Paint::slot(1), row); 2];
-    /// let footprint = RunFootprint::of(&quads).unwrap();
-    /// segment.push_known(&quads, footprint);
-    /// segment.finish();
-    /// assert_eq!(delta.runs()[0].count, 2);
-    /// assert_eq!(delta.runs()[0].bounds, footprint.bounds);
-    /// ```
-    #[inline]
-    pub fn push_known<R: Footprint>(&mut self, records: &[R], footprint: RunFootprint) {
-        let Some(first) = records.first() else {
-            return;
-        };
-        debug_assert!(
-            RunFootprint::of(records).is_some_and(|of| of.bits() == footprint.bits()),
-            "{footprint:?} is not the footprint of these records: {:?}",
-            RunFootprint::of(records)
-        );
-        let offset = self.delta.bytes.push(records);
-        self.add_run(Run {
-            bounds: footprint.bounds,
-            offset,
-            count: records.len() as u32,
-            row: first.row(),
-            pad: footprint.pad,
-            kind: R::KIND,
-            flags: footprint.flags,
-        });
-    }
-
     /// Append a run a recorder finished before, with its records' bytes
     /// (`records`, which must be `run.count` records of `run.kind`): `run`
     /// as it is, its kind, count, row, bounds, pad and flags, at the
@@ -1377,8 +1330,9 @@ impl SegmentRecorder<'_> {
     /// stored records), whose runs next to each other never share a kind
     /// and a row, as the recorder joins those. In debug builds the run
     /// must not continue the run before it, the bytes must be its
-    /// records', and a run of a kind that carries its extent must have
-    /// their footprint, bit for bit.
+    /// records', a run of a kind that carries its extent must have their
+    /// footprint, bit for bit, and a run of a kind whose extent paint
+    /// gives must have their row.
     ///
     /// ```
     /// # use kui_records::*;
@@ -1537,7 +1491,9 @@ impl SegmentRecorder<'_> {
 
 /// Whether `records` are `run.count` records of `run.kind`, of `run`'s
 /// row, and, for a kind that carries its extent, give `run`'s footprint
-/// bit for bit ([`SegmentRecorder::push_finished`]'s debug check).
+/// bit for bit ([`SegmentRecorder::push_finished`]'s debug check). A copy
+/// a block or two off (a stored run's header or bounds block read as a
+/// record) names no record of the run's row.
 fn finished_holds<T: Pod>(records: &[T], run: &Run) -> bool {
     fn holds<R: Footprint>(bytes: &[u8], run: &Run) -> bool {
         let Ok(records) = bytemuck::try_cast_slice::<u8, R>(bytes) else {
@@ -1553,6 +1509,10 @@ fn finished_holds<T: Pod>(records: &[T], run: &Run) -> bool {
                 .bits()
         }) && records.first().is_some_and(|first| first.row() == run.row)
     }
+    fn rows_hold<R: GivenBounds>(bytes: &[u8], run: &Run) -> bool {
+        bytemuck::try_cast_slice::<u8, R>(bytes)
+            .is_ok_and(|records| records.iter().all(|record| record.row() == run.row))
+    }
     let bytes: &[u8] = bytemuck::cast_slice(records);
     if bytes.len() != run.byte_len() || run.count == 0 {
         return false;
@@ -1560,6 +1520,8 @@ fn finished_holds<T: Pod>(records: &[T], run: &Run) -> bool {
     match run.kind {
         KindId::Quad => holds::<crate::QuadRec>(bytes, run),
         KindId::Line => holds::<crate::LineRec>(bytes, run),
+        KindId::Glyph => rows_hold::<crate::GlyphRec>(bytes, run),
+        KindId::SeriesDraw => rows_hold::<crate::SeriesDrawRec>(bytes, run),
         _ => true,
     }
 }
@@ -2353,32 +2315,41 @@ mod tests {
         run_bits(&delta)
     }
 
-    /// [`SegmentRecorder::push_known`] with the footprint
-    /// [`RunFootprint::of`] gives appends the runs and bytes
-    /// [`SegmentRecorder::push`] appends: each window of one to four of the
-    /// quads above, and of lines of each cap, pushed alone, after a run it
-    /// extends and after a run of another row. The footprint of a window
-    /// less its first record (planted) is told apart.
+    /// [`SegmentRecorder::push_finished`] of the run
+    /// [`SegmentRecorder::push`] finished appends the runs and bytes `push`
+    /// appends: each window of one to four of the quads above, and of
+    /// lines of each cap, pushed alone and after a run of another row (a
+    /// finished run is never pushed after one it would join). The run of a
+    /// window less its first record (planted) has another footprint, which
+    /// the debug check tells apart.
     #[test]
-    fn a_known_footprint_pushes_what_push_pushes() {
-        fn check<R: Footprint + Copy + std::fmt::Debug>(
-            records: &[R],
-            leads: [R; 2],
-        ) -> (usize, usize) {
+    fn a_finished_run_pushes_what_push_pushes() {
+        fn check<R: Footprint + Copy + std::fmt::Debug>(records: &[R], lead: R) -> (usize, usize) {
             let (mut cases, mut planted_apart) = (0, 0);
             for n in 1..=4 {
                 for window in records.windows(n) {
-                    let footprint = RunFootprint::of(window).expect("one row");
-                    for lead in [None, Some(leads[0]), Some(leads[1])] {
+                    let mut first = FrameDelta::new();
+                    let mut segment = first.begin_segment(header(1, 1, 0));
+                    segment.push(window);
+                    segment.finish();
+                    let [run] = first.runs() else {
+                        panic!("{window:?} is one run")
+                    };
+                    for lead in [None, Some(lead)] {
                         assert_eq!(
-                            pushed(lead, |segment| segment.push_known(window, footprint)),
+                            pushed(lead, |segment| segment.push_finished(window, *run)),
                             pushed(lead, |segment| segment.push(window)),
                             "{window:?} after {lead:?}"
                         );
                         cases += 1;
                     }
                     if let Some(planted) = RunFootprint::of(&window[1..]) {
-                        planted_apart += usize::from(planted.bits() != footprint.bits());
+                        let kept = RunFootprint {
+                            bounds: run.bounds,
+                            pad: run.pad,
+                            flags: run.flags,
+                        };
+                        planted_apart += usize::from(planted.bits() != kept.bits());
                     }
                 }
             }
@@ -2386,9 +2357,9 @@ mod tests {
         }
         let (row, other) = (RowIndex::test(3), RowIndex::test(4));
         let quads = footprint_quads(row);
-        let lead = |row| QuadRec::new([1.0, 1.0, 2.0, 2.0], Paint::slot(1), row);
-        let (cases, planted_apart) = check(&quads, [lead(row), lead(other)]);
-        assert_eq!(cases, 3 * (4 * quads.len() - 6));
+        let lead = QuadRec::new([1.0, 1.0, 2.0, 2.0], Paint::slot(1), other);
+        let (cases, planted_apart) = check(&quads, lead);
+        assert_eq!(cases, 2 * (4 * quads.len() - 6));
         assert!(planted_apart > 0, "the planted footprint is told apart");
         let mut lines = Vec::new();
         for cap in [LineCap::Butt, LineCap::Square, LineCap::Round] {
@@ -2397,9 +2368,9 @@ mod tests {
                 lines.push(line.with_cap(cap).with_common_flags(common));
             }
         }
-        let lead = |row| LineRec::new([0.0; 2], [1.0, 0.0], 1.0, Paint::slot(1), row);
-        let (cases, planted_apart) = check(&lines, [lead(row), lead(other)]);
-        assert_eq!(cases, 3 * (4 * lines.len() - 6));
+        let lead = LineRec::new([0.0; 2], [1.0, 0.0], 1.0, Paint::slot(1), other);
+        let (cases, planted_apart) = check(&lines, lead);
+        assert_eq!(cases, 2 * (4 * lines.len() - 6));
         assert!(planted_apart > 0, "the planted footprint is told apart");
     }
 
@@ -2589,16 +2560,24 @@ mod tests {
         segment.push_finished(&[quad(2.0)], run);
     }
 
-    /// A kept footprint that is not the records' (a stale copy) is caught
-    /// in debug builds.
+    /// A finished glyph run whose bytes are of another row (a copy a block
+    /// or two off reads as one) is caught in debug builds.
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "is not the footprint of these records")]
-    fn a_stale_known_footprint_is_caught_in_debug_builds() {
-        let quad = |x1| QuadRec::new([0.0, 0.0, x1, 1.0], Paint::slot(1), RowIndex::test(3));
-        let stale = RunFootprint::of(&[quad(1.0)]).expect("one row");
-        let mut delta = FrameDelta::new();
-        let mut segment = delta.begin_segment(header(1, 1, 0));
-        segment.push_known(&[quad(2.0)], stale);
+    #[should_panic(expected = "is not the run of these records")]
+    fn a_finished_glyph_run_of_another_row_is_caught_in_debug_builds() {
+        use crate::{GlyphRec, SlotRef};
+        let slot = SlotRef::new(1, 1).expect("fits");
+        let glyph = |row| GlyphRec::new([0.0, 10.0], slot, Paint::slot(1), row);
+        let mut first = FrameDelta::new();
+        let mut segment = first.begin_segment(header(1, 1, 0));
+        segment
+            .push_with_bounds(&[glyph(RowIndex::test(3))], [0.0, 0.0, 8.0, 12.0], 0.5)
+            .expect("one row");
+        segment.finish();
+        let run = first.runs()[0];
+        let mut again = FrameDelta::new();
+        let mut segment = again.begin_segment(header(1, 1, 0));
+        segment.push_finished(&[glyph(RowIndex::test(4))], run);
     }
 }

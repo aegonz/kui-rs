@@ -89,14 +89,15 @@
 //!   the records it holds (the cutoff writes nothing), and `full` replays
 //!   every segment, origin row and the palette.
 //! - `core/paint_tick_full`: the same desk, each frame a tick and FULL, as
-//!   a live resize's frames are: each FULL replays the live chunks the tick
-//!   wrote since the last, and the rest from the store.
+//!   a renderer's resync of a live window is: each FULL replays the live
+//!   chunks the tick wrote since the last, and the rest from the store.
 //! - `core/paint_first_full` and `core/paint_second_full`: a fresh desk
 //!   window's first frame, FULL (every Paint runs, every chunk is written
-//!   and replayed, and the delta, scratch and store grow), or its second,
-//!   FULL with nothing written since the first. Each measured frame is its
-//!   own interval, after its window is made (and, for the second, its
-//!   first frame run) outside it; 240 frames after 60.
+//!   and its runs kept, and the scratch, the store and the delta, made with
+//!   an app window's room, grow), or its second, FULL with nothing written
+//!   since the first. Each measured frame is its own interval, after its
+//!   window is made (and, for the second, its first frame run) outside it;
+//!   240 frames after 60.
 //! - `core/paint_wake_{frame,128}`: a window's phases whose frames are
 //!   sampled a refresh apart, with one node, or 128, whose Paint asks for
 //!   the next frame and draws the same rect. Per frame each wake fires,

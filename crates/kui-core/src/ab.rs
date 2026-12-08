@@ -2146,8 +2146,9 @@ pub enum PaintKind {
     /// origin row and the palette from the store.
     Full,
     /// `core/paint_tick_full`: the tick moves on and the frame is FULL, as
-    /// in a live resize: each FULL replays the live chunks the tick wrote
-    /// since the last, and every other segment from the store.
+    /// a renderer's resync of a live window is: each FULL replays the live
+    /// chunks the tick wrote since the last, and every other segment from
+    /// the store.
     TickFull,
 }
 
@@ -2227,8 +2228,9 @@ impl PaintLoad {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreshKind {
     /// `core/paint_first_full`: the window's first frame, FULL: every
-    /// node's Paint runs, every chunk is written and replayed, and the
-    /// window's delta, scratch and store grow to the desk.
+    /// node's Paint runs, every chunk is written and its runs kept, the
+    /// window's scratch and store grow to the desk, and its delta past the
+    /// room an app window gives it.
     First,
     /// `core/paint_second_full`: its second frame, FULL with nothing
     /// written since the first: every segment replays from the store.
@@ -2250,6 +2252,20 @@ pub struct FreshPaintLoad {
     window: Option<FreshWindow>,
 }
 
+/// The room a kui-app window gives its delta for `config`, as
+/// `kui_app::delta_capacity` gives it (this crate cannot call it): a
+/// segment write and two runs a node, an order edit a node and a row
+/// write a row, an index past every node and row, and a 64 KiB arena.
+const fn app_delta_capacity(config: &Config) -> DeltaCapacity {
+    DeltaCapacity {
+        arena_bytes: 64 << 10,
+        segments: config.nodes,
+        runs: 2 * config.nodes,
+        edits: config.nodes + config.rows,
+        ids: config.nodes + config.rows,
+    }
+}
+
 /// A [`FreshPaintLoad`]'s window and its delta. The cells' writers are
 /// held so the cells live as long as the window.
 struct FreshWindow {
@@ -2267,7 +2283,8 @@ impl FreshPaintLoad {
     }
 
     /// Drop the last window and make a fresh one: the desk mounted with
-    /// its reserves and a delta that has not grown; for
+    /// its reserves and a delta with the room an app window gives its own
+    /// ([`app_delta_capacity`]); for
     /// [`FreshKind::Second`], its first (FULL) frame run and the delta
     /// reset, as a window's second frame finds it.
     ///
@@ -2283,7 +2300,7 @@ impl FreshPaintLoad {
         let mut lease = phases.lease();
         let root = lease.root();
         Desk::mount(&mut lease, root, &tick, &pulse, true).expect("the desk fits the window");
-        let mut delta = FrameDelta::new();
+        let mut delta = FrameDelta::with_capacity(app_delta_capacity(&Config::default()));
         if self.kind == FreshKind::Second {
             phases.frame(true, &mut delta);
             delta.reset();
@@ -3998,7 +4015,7 @@ mod tests {
     /// `core/paint_tick_full` writes every segment each frame: its FULL
     /// keeps the runs of the six live chunks the tick wrote (and of the
     /// grid when it grows), and pushes every other chunk's kept runs: what
-    /// a live resize's frames do.
+    /// a renderer's resync of a live window does.
     #[test]
     fn a_tick_full_frame_replays_every_segment_and_keeps_the_rest() {
         let segments = u64::from(CHARTS * (1 + CHUNKS) + 3);
