@@ -127,13 +127,16 @@
 //! id, its presented time and its build's target (ms from the readout's 0),
 //! its depth after that target, the pacer's floor, `late`, the pacer's own
 //! reading (`pace_late`), its glass estimate's offset after the target
-//! (µs), its glass error (refreshes) and `slew`, whether the pacer moved it,
-//! what the pacer's reading of it decided (`skip` targets, `probe`, floor
-//! `rise`, rise `check`) and what the frames started since the reading
-//! before did (`wake` replans, `held` drawables that kept their plan, build
-//! `overrun`s), the acquire's wait, the call lead (its target less its
-//! present call's return, µs), its produce time (µs), the scheduler's kind
-//! and `no_visit`. An empty field is not known.
+//! (µs), its glass error (refreshes) and `slew` (1 slew, 0 `x`, empty when
+//! the error is neither), whether the pacer moved it, what the pacer's
+//! reading of it decided (`skip` targets, `probe`, floor `rise`, rise
+//! `check`) and what the frames started since the reading before did
+//! (`wake_since` replans, `held_since` drawables that kept their plan, build
+//! `overrun_since`s, `drop_since` skips or probes dropped after idle: they
+//! land on the row of the next frame the pacer read, one to three frames
+//! after the frame they belong to), the acquire's wait, the call lead (its
+//! target less its present call's return, µs), its produce time (µs), the
+//! scheduler's kind and `no_visit`. An empty field is not known.
 //!
 //! When frames stop, an `after the last frame` line if that second still
 //! folded a held-back frame or counted an allocation (a `presented` hook
@@ -202,8 +205,8 @@ const SLEW_DIV: u64 = 16;
 const TRACE_ENV: &str = "KUI_GALLERY_TRACE";
 /// The trace's header: one row a folded frame ([`Trace::row`]).
 const TRACE_HEADER: &str = "frame,presented_ms,target_ms,depth,floor,late,pace_late,\
-offset_us,glass_err,slew,moved,skip,probe,rise,check,wake,held,overrun,wait_us,lead_us,\
-produce_us,kind,no_visit";
+offset_us,glass_err,slew,moved,skip,probe,rise,check,wake_since,held_since,overrun_since,\
+drop_since,wait_us,lead_us,produce_us,kind,no_visit";
 
 /// What the hooks kept of one frame's build.
 #[derive(Default)]
@@ -222,7 +225,8 @@ struct Slot {
 /// What the pacer's counts gained at one reading of a frame (F-707), each
 /// held to 255: what that reading decided (a skip, a probe, a floor rise,
 /// a rise check), and what the frames started since the reading before did
-/// (late-wake replans, drawables kept or overrun at their acquire).
+/// (late-wake replans, drawables kept or overrun at their acquire, skips or
+/// probes dropped after idle).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Events {
     /// Targets the drain rule skipped.
@@ -240,9 +244,15 @@ struct Events {
     held: u8,
     /// Frames whose own build overran their call with a free drawable.
     overrun: u8,
+    /// Skips or probes due that a frame after idle dropped: no queue was
+    /// left for them, so they repeated no refresh.
+    drop: u8,
 }
 
 impl Events {
+    /// No events (the tests' starting point; a slot's 0 before its
+    /// reading).
+    #[cfg(test)]
     const NONE: Self = Self {
         skip: 0,
         probe: 0,
@@ -251,6 +261,7 @@ impl Events {
         wake: 0,
         held: 0,
         overrun: 0,
+        drop: 0,
     };
 
     /// What `after` gained over `before`.
@@ -264,6 +275,7 @@ impl Events {
             wake: gain(before.replans, after.replans),
             held: gain(before.acquire_kept, after.acquire_kept),
             overrun: gain(before.acquire_overruns, after.acquire_overruns),
+            drop: gain(before.dropped_after_idle, after.dropped_after_idle),
         }
     }
 
@@ -276,6 +288,7 @@ impl Events {
             | (self.wake as u64) << 32
             | (self.held as u64) << 40
             | (self.overrun as u64) << 48
+            | (self.drop as u64) << 56
     }
 
     /// The events `word` packs.
@@ -288,6 +301,7 @@ impl Events {
             wake: (word >> 32) as u8,
             held: (word >> 40) as u8,
             overrun: (word >> 48) as u8,
+            drop: (word >> 56) as u8,
         }
     }
 }
@@ -370,9 +384,10 @@ impl Probe {
 }
 
 /// The window's frame hooks over `probe`: they store, and allocate nothing.
-/// The slots the hooks write after a build (the move, the pacer's events)
-/// are written before the frame's record reaches the timings ring, under its
-/// lock, so a scan that folds the record reads them.
+/// The move is stored before the frame's record is committed to the timings
+/// ring, and the pacer's events before the amend that marks the record read;
+/// both take the ring's lock after the store, so a scan that copies the
+/// amended record also reads them.
 fn hooks(probe: &Arc<Probe>) -> FrameProbe {
     let before = Arc::clone(probe);
     let after = Arc::clone(probe);
@@ -589,8 +604,9 @@ struct Frame {
     offset_ns: Option<i64>,
     /// Refreshes from its estimate to the glass; `None` without one.
     glass_err: Option<i64>,
-    /// A glass error on time while the estimate followed a floor change.
-    slew: bool,
+    /// Of a glass error on time, whether the estimate followed a floor
+    /// change (`slew`) or sat at its floor (`x`); `None` for any other frame.
+    slew: Option<bool>,
     /// The acquire's wait, `Published -> Acquired`.
     wait_ns: Option<u64>,
     /// Its (moved) target less its present call's return.
@@ -709,7 +725,8 @@ impl Tally {
     /// How far the frame's sample time was from its glass (F-449), on a
     /// paced frame, and of a glass error on time, whether its estimate was
     /// following a floor change (`slew`) or sat at its floor (`x`, F-707).
-    /// Its glass error, its estimate's offset, and whether it is slew.
+    /// Its glass error, its estimate's offset, and of an error on time,
+    /// whether it is slew.
     fn fold_glass(
         &mut self,
         rec: &FrameTimings,
@@ -717,7 +734,7 @@ impl Tally {
         late: bool,
         floor: Option<i64>,
         timed: bool,
-    ) -> (Option<i64>, Option<i64>, bool) {
+    ) -> (Option<i64>, Option<i64>, Option<bool>) {
         let period = rec.native_period_ns;
         let (target, sample) = sampled(rec, seen);
         let glass_err = timed
@@ -728,16 +745,16 @@ impl Tally {
         let off = glass_err.is_some_and(|err| err != 0);
         self.glass_off += u64::from(off);
         if !off || late {
-            return (glass_err, offset_ns, false);
+            return (glass_err, offset_ns, None);
         }
         let Some((offset, floor)) = offset_ns.zip(floor) else {
-            return (glass_err, offset_ns, false);
+            return (glass_err, offset_ns, None);
         };
         let at_floor = i128::from(floor) * i128::from(period);
         let slew = (i128::from(offset) - at_floor).unsigned_abs() >= u128::from(period / SLEW_DIV);
         self.glass_slew += u64::from(slew);
         self.glass_x += u64::from(!slew);
-        (glass_err, offset_ns, slew)
+        (glass_err, offset_ns, Some(slew))
     }
 
     fn merge(&mut self, other: &Self) {
@@ -1064,13 +1081,16 @@ impl Trace {
     /// Record `rec`'s row, built as `seen`, read as `frame` (the header,
     /// [`TRACE_HEADER`], names the columns; an empty field is not known).
     fn row(&mut self, rec: &FrameTimings, seen: Option<Seen>, frame: &Frame) {
-        let events = seen.map_or(Events::NONE, |s| s.events);
+        // The pacer's events are known for a frame whose build was seen and
+        // that the pacer read.
+        let events = seen.filter(|_| frame.pace_late.is_some()).map(|s| s.events);
+        let event = |field: fn(Events) -> u8| Opt(events.map(field));
         let presented = frame.depth.map(|_| self.at_ms(rec.presented_ns));
         let target = self.at_ms(frame.target_ns);
         let us = |ns: Option<i64>| Fixed(ns.map(|ns| ns as f64 / 1e3), 1);
         let unsigned = |ns: Option<u64>| us(ns.map(|ns| i64::try_from(ns).unwrap_or(i64::MAX)));
         self.write(format_args!(
-            "{},{},{target:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:?},{}\n",
+            "{},{},{target:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:?},{}\n",
             rec.frame_id,
             Fixed(presented, 3),
             Opt(frame.depth),
@@ -1079,15 +1099,16 @@ impl Trace {
             Opt(frame.pace_late),
             us(frame.offset_ns),
             Opt(frame.glass_err),
-            u8::from(frame.slew),
+            Opt(frame.slew.map(u8::from)),
             Opt(seen.map(|s| u8::from(s.moved))),
-            events.skip,
-            events.probe,
-            events.rise,
-            events.check,
-            events.wake,
-            events.held,
-            events.overrun,
+            event(|e| e.skip),
+            event(|e| e.probe),
+            event(|e| e.rise),
+            event(|e| e.check),
+            event(|e| e.wake),
+            event(|e| e.held),
+            event(|e| e.overrun),
+            event(|e| e.drop),
             unsigned(frame.wait_ns),
             us(frame.lead_ns),
             unsigned(frame.produce_ns),
@@ -1109,7 +1130,7 @@ impl<T: fmt::Display> fmt::Display for Opt<T> {
     }
 }
 
-/// A trace field with `.1` decimals (`.1` = this many): its value, or
+/// A trace field with a fixed number of decimals (`.1`): its value, or
 /// nothing.
 struct Fixed(Option<f64>, usize);
 
@@ -1307,7 +1328,7 @@ fn main() -> ExitCode {
     println!(
         "tour: {}",
         if args.tour {
-            "on (--tour): every display, full screen in and out, then close"
+            "on (--tour): every display, full screen in and out, half off a free edge, then close"
         } else {
             "off"
         }
@@ -2690,8 +2711,9 @@ mod tests {
 
     /// The presented hook keeps whether the pacer moved the frame, and the
     /// paced hook what the pacer's counts gained at its reading, on the
-    /// frame's slot; the pacer's probes so far reach the line's counts. A slot that holds another frame is left alone, and a
-    /// build clears what the slot's last frame had.
+    /// frame's slot; the pacer's probes so far reach the line's counts. A
+    /// slot that holds another frame is left alone, and a build clears what
+    /// the slot's last frame had.
     #[test]
     fn the_hooks_keep_each_frames_move_and_the_pacers_events() {
         let probe = Arc::new(Probe::new());
@@ -2713,6 +2735,7 @@ mod tests {
             probes: 1,
             replans: 3,
             acquire_kept: 1,
+            dropped_after_idle: 1,
             ..PaceCounts::default()
         };
         paced(1, None, first);
@@ -2735,6 +2758,7 @@ mod tests {
                 probe: 1,
                 wake: 3,
                 held: 1,
+                drop: 1,
                 ..Events::NONE
             }
         );
@@ -2787,7 +2811,8 @@ mod tests {
                 check: 3,
                 wake: 4,
                 held: 5,
-                overrun: 255,
+                overrun: 6,
+                drop: 255,
             },
         ] {
             assert_eq!(Events::unpack(events.pack()), events);
@@ -2819,20 +2844,29 @@ mod tests {
         };
         // At its floor, estimate on the floor: no error.
         let frame = fold(&mut tally, 1, 2, 2 * TICK_NS, 2 * TICK_NS);
-        assert_eq!((frame.glass_err, frame.slew), (Some(0), false));
+        assert_eq!((frame.glass_err, frame.slew), (Some(0), None));
         // The floor fell to 1 while the estimate still sat at 2: on time
         // against floor 1, a refresh early against its estimate: slew.
         let frame = fold(&mut tally, 2, 1, 2 * TICK_NS, TICK_NS);
-        assert_eq!((frame.glass_err, frame.slew), (Some(-1), true));
+        assert_eq!((frame.glass_err, frame.slew), (Some(-1), Some(true)));
         // Halfway through the slew (an eighth of a refresh a frame), still
         // half a refresh off: slew.
         fold(&mut tally, 3, 1, TICK_NS + TICK_NS / 2 + 1, TICK_NS);
-        // The estimate at its floor, yet the frame reached the glass a
-        // refresh early: x.
-        let frame = fold(&mut tally, 4, 1, TICK_NS + TICK_NS / 17, TICK_NS / 2 - 100);
+        // The estimate at its floor, the frame presented off the grid a
+        // little over half a refresh after its target: read at depth 1, at
+        // its floor, yet a refresh early to its estimate: x. (The pacer's
+        // floor after a reading is never above it, so only such an edge
+        // reaches x.)
+        let frame = fold(
+            &mut tally,
+            4,
+            1,
+            TICK_NS + TICK_NS / 17,
+            TICK_NS / 2 + TICK_NS / 32,
+        );
         assert_eq!(
-            (frame.glass_err, frame.slew, frame.late),
-            (Some(-1), false, false)
+            (frame.glass_err, frame.slew, frame.late, frame.pace_late),
+            (Some(-1), Some(false), false, Some(1))
         );
         // A late frame's error is lateness, neither.
         let frame = fold(&mut tally, 5, 1, TICK_NS, 2 * TICK_NS);
@@ -2987,12 +3021,9 @@ mod tests {
         );
         assert_eq!(
             rows[1],
-            "1,108.333,83.333,3,2,1,2,16666.7,1,0,1,0,1,0,0,2,0,0,500.0,2000.0,2000.0,Animation,1"
+            "1,108.333,83.333,3,2,1,2,16666.7,1,,1,0,1,0,0,2,0,0,0,500.0,2000.0,2000.0,Animation,1"
         );
-        assert_eq!(
-            rows[2],
-            "2,,116.667,,,,,,,0,,0,0,0,0,0,0,0,,1000.0,2000.0,,0"
-        );
+        assert_eq!(rows[2], "2,,116.667,,,,,,,,,,,,,,,,,,1000.0,2000.0,,0");
     }
 
     const SLOTS_PLUS_64: u64 = super::SLOTS as u64 + 64;
