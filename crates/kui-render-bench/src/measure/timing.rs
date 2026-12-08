@@ -386,7 +386,9 @@ impl PassTimer {
                 }
                 let (frame, used) = (*frame, *used);
                 let commands = self.encode_resolve(device, slot);
-                let index = queue.submit(std::iter::once(commands));
+                let index = queue.submit(std::iter::once(commands)).expect(
+                    "the timestamp resolve is submitted (wgpu submits nothing on a lost device)",
+                );
                 self.slots[slot] = Slot::Resolving { frame, used, index };
             }
             Slot::Resolving { frame, used, index } => {
@@ -520,7 +522,7 @@ fn mapped(device: &wgpu::Device, buffer: &wgpu::Buffer, mappable: bool) -> Optio
     }
     // SAFETY: both handles are live objects of this device. wgpu-hal's Metal
     // `map_buffer` only returns `contents()` of the shared-storage buffer
-    // (`wgpu-hal-30.0.2/src/metal/device.rs:504-514`), valid for the
+    // (`wgpu-hal-31.0.1/src/metal/device.rs:541-551`), valid for the
     // buffer's life; wgpu-core never learns of the mapping, so the buffer
     // stays usable as a resolve destination. The hal guards are dropped
     // before this returns, so no wgpu lock is held afterwards.

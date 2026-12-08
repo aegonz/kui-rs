@@ -205,6 +205,7 @@ impl Probe {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let source = texture(
@@ -292,7 +293,9 @@ impl Probe {
                 pass.set_bind_group(0, &self.bind, &[]);
                 pass.draw(0..3, 0..1);
             }
-            let index = queue.submit(std::iter::once(encoder.finish()));
+            let index = queue
+                .submit(std::iter::once(encoder.finish()))
+                .expect("the clock probe is submitted (wgpu submits nothing on a lost device)");
             self.timer.submitted(index);
             self.timer.finish(device, queue, None, &mut |_, times| {
                 if let Some(ns) = times.frame_ns {

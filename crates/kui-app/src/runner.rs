@@ -1108,7 +1108,8 @@ fn presentation(window: &Window) -> WindowPresentation {
 
 /// Build the window surface's [`DeviceAccess`] on [`DeviceShared`]'s
 /// device-wide maintain lock: a submit returns its [`wgpu::SubmissionIndex`]
-/// (F-89), which the window notes as its band submission, and a
+/// (F-89), which the window notes as its band submission (`None` on a lost
+/// device, which the window's next frame reads as lost), and a
 /// configure waits out the other windows' submits.
 fn device_access(shared: &Arc<DeviceShared>) -> DeviceAccess {
     let (submit_on, configure_on) = (Arc::clone(shared), Arc::clone(shared));
@@ -2882,8 +2883,8 @@ mod tests {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
                 .finish()
         };
-        let first = (access.submit)(encode());
-        let second = (access.submit)(encode());
+        let first = (access.submit)(encode()).expect("a live device submits");
+        let second = (access.submit)(encode()).expect("a live device submits");
         assert_ne!(format!("{first:?}"), format!("{second:?}"));
         shared
             .wait(&second, Duration::from_secs(5))

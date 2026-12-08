@@ -15,7 +15,7 @@
 //!   sentinel the ring commits on wgpu's own Metal queue right after the
 //!   submit. An empty one shares no resource with the frame, and Metal may
 //!   overlap independent command buffers in a queue
-//!   (`wgpu-hal-30.0.0/src/metal/mod.rs:498-502`), so it may end while the
+//!   (`wgpu-hal-31.0.1/src/metal/mod.rs:541-545`), so it may end while the
 //!   frame still runs. Headless it never did, and ended 57 to 138 µs after
 //!   the frame: Metal stamps an empty buffer when it retires it
 //!   (`gpu_completion/tests/stand_in.rs`); that order is observed, not
@@ -484,7 +484,7 @@ mod metal {
     // at most one encoded and uncommitted, which it only commits or
     // releases. Metal command buffers may be committed, queried and
     // released on any thread; wgpu-hal asserts the same for its own
-    // (`wgpu-hal-30.0.0/src/metal/mod.rs:1381`, `unsafe impl Send for
+    // (`wgpu-hal-31.0.1/src/metal/mod.rs:1466`, `unsafe impl Send for
     // CommandBuffer`; its `CommandEncoder`, which holds an uncommitted one,
     // is `Send` too). The retained queue is `Send` and `Sync` already:
     // objc2-metal declares `MTLCommandQueue: Send + Sync`, and so are the
@@ -592,11 +592,12 @@ mod metal {
             // initialised (zeroed above). The descriptor's usages need no
             // Metal option at creation: wgpu-hal makes such a buffer with
             // default hazard tracking, and in private storage only because
-            // it is not mapped, which this one never is. (wgpu 31 drops
-            // `buffer_from_raw`'s size argument: F-251.)
+            // it is not mapped, which this one never is. wgpu-hal 31's
+            // `buffer_from_raw` takes no size: the buffer's size is the
+            // descriptor's, `SYNC_WORD_SIZE`, the raw buffer's length.
             let buffer = unsafe {
                 device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
-                    wgpu::hal::metal::Device::buffer_from_raw(word.clone(), SYNC_WORD_SIZE),
+                    wgpu::hal::metal::Device::buffer_from_raw(word.clone()),
                     &wgpu::BufferDescriptor {
                         label: Some("kui-sync-word"),
                         size: SYNC_WORD_SIZE,
@@ -1209,7 +1210,7 @@ mod metal {
     ///
     /// An empty buffer records no resource, and wgpu-hal commits its own
     /// internal buffers on this queue the same way
-    /// (`wgpu-hal-30.0.0/src/metal/mod.rs:625-627`). The copy records only
+    /// (`wgpu-hal-31.0.1/src/metal/mod.rs:667-669`). The copy records only
     /// the ring's two buffers: it reads the word, which the frame writes
     /// through wgpu, and writes the copy, which only the ring touches; the
     /// buffer retains them until it completes (Metal's default). As in
@@ -1567,8 +1568,8 @@ mod tests {
     /// costs that agree with a blocking fence wait on the same frame. The
     /// fence reading is the host time when `device.poll(Wait)` returned:
     /// wgpu-hal waits on a condvar that the frame's own completed handler
-    /// signals (`wgpu-hal-30.0.0/src/metal/mod.rs:737-756`,
-    /// `device.rs:2017-2051`). A sentinel that runs after the frame on the
+    /// signals (`wgpu-hal-31.0.1/src/metal/mod.rs:788-809`,
+    /// `device.rs:2237-2260`). A sentinel that runs after the frame on the
     /// same queue has its `GPUEndTime` near that reading: earlier by the
     /// handler's and the wake's latency, later by at most the GPU's gap
     /// before the empty sentinel. One that overlaps the frame ends earlier
@@ -1908,6 +1909,7 @@ mod tests {
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::default(),
+            default_queue: wgpu::QueueDescriptor::default(),
         }))
         .map_err(|err| format!("request_device failed: {err}"))
     }
@@ -1929,6 +1931,7 @@ mod tests {
                 format: wgpu::TextureFormat::Bgra8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&wgpu::TextureViewDescriptor::default())
     }

@@ -4823,11 +4823,12 @@ mod tests {
         let (_device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("headless device for submission indices");
-        Some([
-            queue.submit(std::iter::empty()),
-            queue.submit(std::iter::empty()),
-            queue.submit(std::iter::empty()),
-        ])
+        let submit = || {
+            queue
+                .submit(std::iter::empty())
+                .expect("a live device submits")
+        };
+        Some([submit(), submit(), submit()])
     }
 
     /// Ask 3 (`F-89`) & Ask 7a: `UiCore::submitted` receives the exact

@@ -256,7 +256,9 @@ impl TrailingPass {
             encoder.resolve_query_set(set, 0..2 * count, &resolved, u64::from(first) * FRAME_BYTES);
         }
         encoder.copy_buffer_to_buffer(&resolved, 0, &readback, 0, bytes);
-        let index = shared.submit(encoder.finish());
+        let index = shared
+            .submit(encoder.finish())
+            .ok_or("the trailing pass's resolve: the device is lost")?;
         let slice = readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         shared
@@ -289,9 +291,9 @@ impl TrailingPass {
 ///
 /// That the earlier frames are done too rests on Metal completing one
 /// queue's command buffers in the order they were committed: wgpu-hal's
-/// Metal fence takes the value of any buffer it finds completed
-/// (`wgpu-hal-30.0.2/src/metal/mod.rs:1272-1284`), and Metal may run
-/// buffers that share nothing side by side. First light's frames share
+/// Metal fence takes the largest value whose submit's last buffer has
+/// completed (its completed handler, `wgpu-hal-31.0.1/src/metal/mod.rs:788-809`),
+/// and Metal may run buffers that share nothing side by side. First light's frames share
 /// the retained target, so each one's passes wait for the last's. The
 /// test that reads straight after unwaited frames makes the last frame
 /// the long one in half its runs and a middle one in the other half.

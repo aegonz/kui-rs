@@ -93,6 +93,7 @@ fn drawable(shared: &DeviceShared, width: u32, height: u32) -> wgpu::Texture {
         format: RetainedTarget::FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -133,7 +134,7 @@ impl DrawableCopy {
             },
             texture.size(),
         );
-        let index = shared.submit(copy.finish());
+        let index = shared.submit(copy.finish()).expect("a live device submits");
         Self {
             buffer,
             index,
@@ -242,7 +243,7 @@ fn composite_and_note(
 ) -> wgpu::SubmissionIndex {
     let mut enc = encoder(shared);
     window.composite(&mut enc, target, onto);
-    let idx = shared.submit(enc.finish());
+    let idx = shared.submit(enc.finish()).expect("a live device submits");
     window.note_band_submission(idx.clone());
     idx
 }
@@ -1026,7 +1027,7 @@ fn emitter_60_ticks_skip_retained_pass_and_allocate_nothing() {
         win.composite(&mut enc, &target, &onto);
         let still_needed = win.has_band_work();
         let (a1, b1) = own_alloc_snapshot();
-        let idx = shared.submit(enc.finish());
+        let idx = shared.submit(enc.finish()).expect("a live device submits");
         let (a2, b2) = own_alloc_snapshot();
         win.note_band_submission(idx.clone());
         let (a3, b3) = own_alloc_snapshot();
@@ -1123,7 +1124,9 @@ fn emitter_submission_is_fenced_and_slab_grows() {
     let mut enc_n = encoder(&shared);
     busy_pass(&mut enc_n, &busy, &busy_target);
     win.composite(&mut enc_n, &target, &drawable_n);
-    let idx_n = shared.submit(enc_n.finish());
+    let idx_n = shared
+        .submit(enc_n.finish())
+        .expect("a live device submits");
     assert!(win.note_band_submission(idx_n));
     let copy_n = DrawableCopy::queue(&shared, &drawable_n);
 

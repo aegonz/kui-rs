@@ -53,8 +53,9 @@ pub(crate) fn view(texture: &wgpu::Texture) -> View {
 }
 
 /// A [`view`]'s view, whose drop is counted as wgpu's (F-333): its handle
-/// is wgpu's (wgpu 30.0.2 frees an `Arc` of 32 B when it drops; wgpu-core's
-/// own view is freed later, in a poll). It drops where it lies, never
+/// is wgpu's (in wgpu 31 it holds wgpu-core's own view, which is freed when
+/// its last holder lets go: at this drop, or in a later poll while a
+/// submission still holds it). It drops where it lies, never
 /// moved: [`Drop::drop`] enters wgpu's region, then the fields drop in
 /// their order, the view first and the region's guard last.
 pub(crate) struct View {
@@ -119,12 +120,13 @@ pub(crate) fn write_texture(
 }
 
 /// Finish `encoder` and submit it, under the device's maintain lock, its
-/// wait counted.
+/// wait counted. `None`: nothing was submitted, the device is lost
+/// ([`DeviceShared::submit`]).
 pub(crate) fn submit(
     shared: &DeviceShared,
     encoder: wgpu::CommandEncoder,
     waits: &mut LockWaits,
-) -> wgpu::SubmissionIndex {
+) -> Option<wgpu::SubmissionIndex> {
     let _wgpu = AllocRegion::Wgpu.enter();
     shared.submit_counted(encoder.finish(), waits)
 }

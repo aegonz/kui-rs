@@ -311,6 +311,7 @@ impl RetainedTarget {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let composite = composite::group(shared.device(), &shared.composite, &view);
@@ -348,6 +349,7 @@ impl RetainedTarget {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         shared.queue().write_texture(
             texture.as_image_copy(),
@@ -501,7 +503,12 @@ impl RetainedTarget {
                 depth_or_array_layers: 1,
             },
         );
-        let index = shared.submit(encoder.finish());
+        // Measurement only: a copy wgpu did not submit (`None`, a lost
+        // device) is a readback that cannot complete, so it fails here, as
+        // a readback whose wait fails does ([`late_readback`]).
+        let index = shared
+            .submit(encoder.finish())
+            .expect("the readback copy is submitted (wgpu submits nothing on a lost device)");
         Readback {
             buffer,
             index,
@@ -1572,8 +1579,11 @@ impl WindowRenderer {
                 .band
                 .as_deref_mut()
                 .is_some_and(|b| *b.encoded.get_mut());
+            // A composite on a lost device may have submitted nothing
+            // (wgpu 31's `Queue::submit` returns `None`), so its host had no
+            // index to note.
             debug_assert!(
-                !unnoted,
+                !unnoted || self.shared.is_lost(),
                 "WindowRenderer::composite drew overlay band items without a matching \
                  WindowRenderer::note_band_submission call before the next frame"
             );
@@ -2253,6 +2263,13 @@ impl WindowRenderer {
         {
             report.submit_ns = start.elapsed().as_nanos() as u64;
         }
+        if index.is_none() {
+            // Nothing was submitted (wgpu 31's `None`), which KUI sees only
+            // on a lost device (`DeviceShared::submit`): the frame drew
+            // nothing, and the uploader asked for a resync, so no picture
+            // is kept below.
+            report.device_lost = shared.is_lost();
+        }
         if let Outcome::Damaged(_) = report.outcome {
             lists.count_partial();
         }
@@ -2268,7 +2285,7 @@ impl WindowRenderer {
         self.whole_next = false;
         self.frame += 1;
         self.frame_begun = false;
-        (report, Some(index))
+        (report, index)
     }
 
     /// Refresh overlay-band draw items and track whether the band owes a

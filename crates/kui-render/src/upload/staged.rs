@@ -178,4 +178,10 @@ impl StagingRing {
             self.tags[region] = Some((frame, index.clone()));
         }
     }
+
+    /// The copies were not submitted (the device is lost): close the active
+    /// region untagged, since no GPU work reads it.
+    pub(crate) fn not_submitted(&mut self) {
+        self.active = None;
+    }
 }

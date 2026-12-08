@@ -42,6 +42,7 @@ fn drawable(shared: &DeviceShared, width: u32, height: u32) -> wgpu::Texture {
         format: RetainedTarget::FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -69,7 +70,9 @@ fn read_drawable(shared: &DeviceShared, texture: &wgpu::Texture) -> Vec<u8> {
         },
         texture.size(),
     );
-    let index = shared.submit(encoder.finish());
+    let index = shared
+        .submit(encoder.finish())
+        .expect("a live device submits");
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     shared.wait(&index, READ_BOUND).expect("readback completes");

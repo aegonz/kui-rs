@@ -362,6 +362,7 @@ impl FxTick {
             format: RetainedTarget::FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mut tick = Self {
             shared: Arc::clone(shared),
@@ -429,7 +430,9 @@ impl FxTick {
         }
         let index = {
             let _wgpu = Region::Wgpu.enter();
-            self.shared.submit(commands)
+            self.shared
+                .submit(commands)
+                .expect("a bench frame is submitted (wgpu submits nothing on a lost device)")
         };
         if let Some(cx) = cx {
             cx.after_submit(index.clone());

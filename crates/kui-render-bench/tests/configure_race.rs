@@ -1,9 +1,11 @@
 //! A surface configure racing another thread's submits on one device
-//! (F-284). wgpu-core 30's configure waits for the device to go idle, and
-//! fails (`GpuWaitTimeout`, a wgpu error, which panics by default) when a
-//! submit lands while it waits. `DeviceShared::configure` holds the
-//! device's maintain lock across it, which every submit takes too, so a
-//! window's configure waits out another window's submit instead.
+//! (F-284). wgpu-core 30's configure waited for the device to go idle, and
+//! failed (`GpuWaitTimeout`, a wgpu error, which panics by default) when a
+//! submit landed while it waited; wgpu-core 31's waits with no timeout and
+//! holds the queue's submit lock across the swapchain's remaking.
+//! `DeviceShared::configure` holds the device's maintain lock across it,
+//! which every submit takes too, so a window's configure waits out another
+//! window's submit either way.
 //!
 //! Needs a Metal adapter, not a window: the surface is on a bare
 //! `CAMetalLayer`. A source gate keeps the shared device's windows on the
@@ -87,6 +89,7 @@ fn a_configure_waits_out_another_threads_submits() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let (stop, submits) = (AtomicBool::new(false), AtomicU64::new(0));

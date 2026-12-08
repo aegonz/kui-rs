@@ -49,6 +49,7 @@ pub fn open() -> Result<BenchGpu, OpenError> {
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
         experimental_features: wgpu::ExperimentalFeatures::default(),
+        default_queue: wgpu::QueueDescriptor::default(),
     }))
     .map_err(|err| OpenError::Other(format!("request_device: {err}")))?;
     Ok(BenchGpu {

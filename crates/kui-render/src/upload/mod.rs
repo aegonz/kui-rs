@@ -604,7 +604,11 @@ impl Uploader {
             return;
         }
         let encoder = gpu::encoder(shared.device());
-        let index = gpu::submit(shared, encoder, &mut self.lock);
+        // `None`: nothing was submitted, the device is lost (it was not a
+        // moment ago): no composite runs on it to wait for.
+        let Some(index) = gpu::submit(shared, encoder, &mut self.lock) else {
+            return;
+        };
         self.note_external_submission(index);
         self.wait_idle(shared);
     }
@@ -1079,7 +1083,21 @@ impl Uploader {
 
     /// A submission that may read the slabs or the ring went out as
     /// `index`.
-    fn submitted(&mut self, index: wgpu::SubmissionIndex) {
+    ///
+    /// `None`: nothing was submitted, because the device is lost
+    /// ([`DeviceShared::submit`]). The GPU reads nothing for it, so no
+    /// completion check waits for it and the active ring region closes
+    /// free; but the staged copies it carried never land, so the slabs no
+    /// longer hold what the window wrote, and a resync is asked for (a lost
+    /// window writes nothing more anyway).
+    fn submitted(&mut self, index: Option<wgpu::SubmissionIndex>) {
+        let Some(index) = index else {
+            if let Some(ring) = self.staging.as_mut() {
+                ring.not_submitted();
+            }
+            self.resync = true;
+            return;
+        };
         self.seq += 1;
         if let Some(ring) = self.staging.as_mut() {
             ring.submitted(self.seq, &index);
@@ -1088,12 +1106,13 @@ impl Uploader {
     }
 
     /// Submit the frame's `encoder` (its copies already encoded): the next
-    /// frame runs its own completion check.
+    /// frame runs its own completion check. `None` when nothing was
+    /// submitted (the device is lost; [`Self::submitted`]).
     pub(crate) fn submit_frame(
         &mut self,
         shared: &DeviceShared,
         encoder: wgpu::CommandEncoder,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         let index = gpu::submit(shared, encoder, &mut self.lock);
         self.submitted(index.clone());
         self.mode = Mode::Undecided;
