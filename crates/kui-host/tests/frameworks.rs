@@ -10,13 +10,14 @@
 //!
 //! The note's list started at AudioToolbox alone; the host already linked
 //! AppKit (the text view's `NSTextInputContext` symbols) and Carbon (secure
-//! input), so the list holds all three as found when the check landed.
+//! input), so the list held all three as found when the check landed.
+//! Security joined with the Keychain seam (B6, `app/services/keychain.rs`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The frameworks the host's source may link by hand.
-const REVIEWED: &[&str] = &["AppKit", "AudioToolbox", "Carbon"];
+const REVIEWED: &[&str] = &["AppKit", "AudioToolbox", "Carbon", "Security"];
 
 #[test]
 fn the_frameworks_linked_by_hand_are_the_reviewed_list() {
