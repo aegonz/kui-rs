@@ -260,7 +260,9 @@ impl NumFieldValue {
     /// applies immediately when clean, updates [`Self::live`] only when dirty.
     /// A clean field whose whole text is selected (entry mode's select on
     /// focus, or Select All) keeps it selected, so the digits typed next
-    /// still replace the value instead of appending to the app's.
+    /// still replace the value instead of appending to the app's. A write of
+    /// the value a clean field already shows changes nothing, so a caret or
+    /// selection the user placed survives a feed that re-sets the same value.
     fn apply_app_write(&mut self, next: Fixed) -> bool {
         if self.dirty {
             if self.live == next {
@@ -269,6 +271,11 @@ impl NumFieldValue {
             self.live = next;
             true
         } else {
+            // Only `set_clean` clears `dirty`, so a clean field already shows
+            // `NumText::from_fixed(self.value)` with `live == value`.
+            if self.value == next {
+                return false;
+            }
             let select_all = self.selects_all();
             self.set_clean(next, select_all)
         }
@@ -1220,10 +1227,12 @@ impl NumFieldLayout {
         let minus_x0 = snap(plus_x0 - STEPPER_GAP - key_w, scale);
         let stepper_text_right = snap((minus_x0 - STEPPER_GAP).max(left), scale);
 
+        // One device pixel of slack: each edge above is snapped, so a field
+        // Measure sized to exactly `MIN_TEXT_ROOM` can come out a pixel short.
         let show_stepper = stepper_enabled
             && key_w > 0.0
             && key_h > 0.0
-            && (stepper_text_right - left) >= MIN_TEXT_ROOM;
+            && (stepper_text_right - left) >= MIN_TEXT_ROOM - 1.0 / scale;
 
         if show_stepper {
             Self {
@@ -1917,7 +1926,8 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         }
 
         // 5. Numeric characters only; letters and other characters return
-        //    Handled::No so key routers observe focus_takes_text().
+        //    Handled::No, and key routers read `NodeFlags::TEXT_ENTRY` to
+        //    tell that the focused field takes plain keys.
         if !text.is_empty()
             && !modifiers.contains(Modifiers::SUPER)
             && !modifiers.contains(Modifiers::CONTROL)
@@ -2355,9 +2365,11 @@ where
                 let key_w = micro.min.width.min(avail_h).max(key_h);
                 let key_pad_y = ((preferred_h - key_h) * 0.5).max(0.0);
                 let key_pad_r = key_pad_y.max(2.0).min(insets.right.max(2.0));
+                // `NumFieldLayout::compute` shows the keys only with
+                // `MIN_TEXT_ROOM` of text room: keep at least that much, so
+                // a short clamp range does not measure its own keys away.
                 insets.left
-                    + text_w
-                    + CARET_WIDTH_PT
+                    + (text_w + CARET_WIDTH_PT).max(MIN_TEXT_ROOM)
                     + STEPPER_GAP
                     + key_w
                     + STEPPER_GAP
