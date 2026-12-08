@@ -1,0 +1,646 @@
+//! The bundle facts an app declares in its `Cargo.toml`, under
+//! `[package.metadata.kui.bundle]`, read from one package's entry in
+//! `cargo metadata`'s JSON. Every key and rule is in the crate's README.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+use crate::Error;
+
+/// The keys of the package's table.
+pub const PACKAGE_KEYS: &[&str] = &[
+    "build",
+    "category",
+    "document_types",
+    "examples",
+    "icon",
+    "id",
+    "name",
+    "url_schemes",
+];
+
+/// The keys of an example's own table: the package's, less `examples`.
+pub const EXAMPLE_KEYS: &[&str] = &[
+    "build",
+    "category",
+    "document_types",
+    "icon",
+    "id",
+    "name",
+    "url_schemes",
+];
+
+/// The keys of one entry of `document_types`.
+pub const DOCUMENT_KEYS: &[&str] = &["content_types", "name", "rank", "role"];
+
+/// Schemes a dev bundle may not claim: registering one would take the
+/// browser's, Finder's or Mail's links.
+pub const REFUSED_SCHEMES: &[&str] = &["file", "http", "https", "mailto"];
+
+/// Which kind of cargo target is bundled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Bin,
+    Example,
+}
+
+impl TargetKind {
+    /// The cargo flag that names a target of this kind.
+    pub const fn flag(self) -> &'static str {
+        match self {
+            Self::Bin => "--bin",
+            Self::Example => "--example",
+        }
+    }
+
+    /// The kind as `cargo metadata` and cargo's build messages list it.
+    pub const fn cargo_kind(self) -> &'static str {
+        match self {
+            Self::Bin => "bin",
+            Self::Example => "example",
+        }
+    }
+}
+
+/// What a document type lets the app do with the file (`CFBundleTypeRole`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Editor,
+    Viewer,
+    Shell,
+    None,
+}
+
+impl Role {
+    /// The Info.plist value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Editor => "Editor",
+            Self::Viewer => "Viewer",
+            Self::Shell => "Shell",
+            Self::None => "None",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        [Self::Editor, Self::Viewer, Self::Shell, Self::None]
+            .into_iter()
+            .find(|role| role.as_str() == text)
+    }
+}
+
+/// How strongly the app claims a document type (`LSHandlerRank`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rank {
+    Owner,
+    Default,
+    Alternate,
+    None,
+}
+
+impl Rank {
+    /// The Info.plist value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "Owner",
+            Self::Default => "Default",
+            Self::Alternate => "Alternate",
+            Self::None => "None",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        [Self::Owner, Self::Default, Self::Alternate, Self::None]
+            .into_iter()
+            .find(|rank| rank.as_str() == text)
+    }
+}
+
+/// One file type the app opens (an entry of `CFBundleDocumentTypes`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentType {
+    /// `CFBundleTypeName`.
+    pub name: String,
+    /// `CFBundleTypeRole`; `Viewer` unless the table says otherwise.
+    pub role: Role,
+    /// `LSHandlerRank`; `Alternate` unless the table says otherwise, so a
+    /// dev bundle never becomes the default app for a file type.
+    pub rank: Rank,
+    /// `LSItemContentTypes`: one or more uniform type identifiers.
+    pub content_types: Vec<String>,
+}
+
+/// Everything the bundle of one target says about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
+    /// `CFBundleIdentifier`.
+    pub id: String,
+    /// `CFBundleName` and `CFBundleDisplayName`, and the `.app` folder's name.
+    pub name: String,
+    /// The cargo target's name: the executable's file name.
+    pub executable: String,
+    /// `CFBundleShortVersionString`: the package's version.
+    pub version: String,
+    /// `CFBundleVersion`.
+    pub build: String,
+    /// The icon file (absolute), `.png` or `.icns`.
+    pub icon: Option<PathBuf>,
+    /// `LSApplicationCategoryType`.
+    pub category: Option<String>,
+    /// `CFBundleURLTypes`' schemes.
+    pub url_schemes: Vec<String>,
+    /// `CFBundleDocumentTypes`.
+    pub document_types: Vec<DocumentType>,
+}
+
+/// What one table says; every key is optional at this level.
+#[derive(Debug, Default)]
+struct Table {
+    id: Option<String>,
+    name: Option<String>,
+    icon: Option<PathBuf>,
+    build: Option<String>,
+    category: Option<String>,
+    url_schemes: Option<Vec<String>>,
+    document_types: Option<Vec<DocumentType>>,
+}
+
+/// The facts for the target `target` of kind `kind` in `package`.
+///
+/// `package` is one entry of `cargo metadata`'s `packages`. The whole table
+/// is checked, the tables of other examples included, so a mistake is found
+/// on any run.
+pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts, Error> {
+    let package_name = package_text(package, "name")?;
+    let version = package_text(package, "version")?;
+    let manifest = Path::new(package_text(package, "manifest_path")?);
+    let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+    let label = format!("{package_name}: [package.metadata.kui.bundle]");
+    let Some(value) = package
+        .get("metadata")
+        .and_then(|metadata| metadata.get("kui"))
+        .and_then(|kui| kui.get("bundle"))
+    else {
+        return Err(Error::NoTable {
+            package: package_name.to_owned(),
+        });
+    };
+    let Value::Object(map) = value else {
+        return Err(Error::WrongType {
+            table: format!("{package_name}: [package.metadata.kui]"),
+            key: "bundle".to_owned(),
+            expected: "a table",
+        });
+    };
+    let base = Table::parse(&label, map, PACKAGE_KEYS, dir)?;
+    let mut examples = parse_examples(package_name, &label, map, package, dir)?;
+    let Some(id) = base.id else {
+        return Err(Error::MissingKey {
+            table: label,
+            key: "id",
+        });
+    };
+    let facts = match kind {
+        TargetKind::Bin => Facts {
+            id,
+            name: base.name.unwrap_or_else(|| target.to_owned()),
+            executable: target.to_owned(),
+            version: version.to_owned(),
+            build: base.build.unwrap_or_else(|| version.to_owned()),
+            icon: base.icon,
+            category: base.category,
+            url_schemes: base.url_schemes.unwrap_or_default(),
+            document_types: base.document_types.unwrap_or_default(),
+        },
+        TargetKind::Example => {
+            let own = examples.remove(target).unwrap_or_default();
+            let id = if let Some(id) = own.id {
+                id
+            } else {
+                let derived = example_id(&id, target);
+                check_id(
+                    &format!("{label} (the id derived for example `{target}`)"),
+                    "id",
+                    &derived,
+                )?;
+                derived
+            };
+            Facts {
+                id,
+                name: own.name.unwrap_or_else(|| target.to_owned()),
+                executable: target.to_owned(),
+                version: version.to_owned(),
+                build: own
+                    .build
+                    .or(base.build)
+                    .unwrap_or_else(|| version.to_owned()),
+                icon: own.icon.or(base.icon),
+                category: own.category.or(base.category),
+                // An example claims no scheme or file type of the app's:
+                // it would take the app's links.
+                url_schemes: own.url_schemes.unwrap_or_default(),
+                document_types: own.document_types.unwrap_or_default(),
+            }
+        }
+    };
+    Ok(facts)
+}
+
+/// The id an example gets when its table names none: the package's id and
+/// the example's name, `_` (not allowed in a bundle id) made `-`.
+pub fn example_id(package_id: &str, example: &str) -> String {
+    format!("{package_id}.{}", example.replace('_', "-"))
+}
+
+/// The names of `package`'s targets of kind `kind`, in manifest order.
+pub fn targets(package: &Value, kind: TargetKind) -> Vec<String> {
+    package
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(|targets| {
+            targets
+                .iter()
+                .filter(|target| {
+                    target
+                        .get("kind")
+                        .and_then(Value::as_array)
+                        .is_some_and(|kinds| {
+                            kinds.iter().any(|k| k.as_str() == Some(kind.cargo_kind()))
+                        })
+                })
+                .filter_map(|target| target.get("name").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn package_text<'a>(package: &'a Value, field: &str) -> Result<&'a str, Error> {
+    package
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Tool {
+            what: "reading cargo metadata".to_owned(),
+            detail: format!("a package has no `{field}`"),
+        })
+}
+
+fn parse_examples(
+    package_name: &str,
+    label: &str,
+    map: &Map<String, Value>,
+    package: &Value,
+    dir: &Path,
+) -> Result<BTreeMap<String, Table>, Error> {
+    let mut out = BTreeMap::new();
+    let Some(value) = map.get("examples") else {
+        return Ok(out);
+    };
+    let Value::Object(examples) = value else {
+        return Err(Error::WrongType {
+            table: label.to_owned(),
+            key: "examples".to_owned(),
+            expected: "a table of example tables",
+        });
+    };
+    let known = targets(package, TargetKind::Example);
+    for (name, value) in examples {
+        if !known.contains(name) {
+            return Err(bad(
+                label,
+                "examples",
+                name,
+                "the package has no example of that name",
+            ));
+        }
+        let Value::Object(own) = value else {
+            return Err(Error::WrongType {
+                table: label.to_owned(),
+                key: format!("examples.{name}"),
+                expected: "a table",
+            });
+        };
+        let own_label = format!("{package_name}: [package.metadata.kui.bundle.examples.{name}]");
+        out.insert(
+            name.clone(),
+            Table::parse(&own_label, own, EXAMPLE_KEYS, dir)?,
+        );
+    }
+    Ok(out)
+}
+
+impl Table {
+    fn parse(
+        label: &str,
+        map: &Map<String, Value>,
+        known: &'static [&'static str],
+        dir: &Path,
+    ) -> Result<Self, Error> {
+        refuse_unknown(label, map, known)?;
+        let id = string(label, map, "id")?;
+        if let Some(id) = &id {
+            check_id(label, "id", id)?;
+        }
+        let name = string(label, map, "name")?;
+        if let Some(name) = &name {
+            check_name(label, name)?;
+        }
+        let icon = match string(label, map, "icon")? {
+            Some(path) => Some(check_icon(label, dir, &path)?),
+            None => None,
+        };
+        let build = string(label, map, "build")?;
+        if let Some(build) = &build
+            && build.is_empty()
+        {
+            return Err(bad(label, "build", build, "must not be empty"));
+        }
+        let category = string(label, map, "category")?;
+        if let Some(category) = &category {
+            check_category(label, category)?;
+        }
+        let url_schemes = strings(label, map, "url_schemes")?;
+        for scheme in url_schemes.iter().flatten() {
+            check_scheme(label, scheme)?;
+        }
+        let document_types = match map.get("document_types") {
+            None => None,
+            Some(Value::Array(items)) => Some(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| parse_document_type(label, index, item))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(_) => {
+                return Err(Error::WrongType {
+                    table: label.to_owned(),
+                    key: "document_types".to_owned(),
+                    expected: "an array of tables",
+                });
+            }
+        };
+        Ok(Self {
+            id,
+            name,
+            icon,
+            build,
+            category,
+            url_schemes,
+            document_types,
+        })
+    }
+}
+
+fn parse_document_type(label: &str, index: usize, value: &Value) -> Result<DocumentType, Error> {
+    let Value::Object(map) = value else {
+        return Err(Error::WrongType {
+            table: label.to_owned(),
+            key: format!("document_types[{index}]"),
+            expected: "a table with `name` and `content_types`",
+        });
+    };
+    let label = format!("{label} document_types[{index}]");
+    refuse_unknown(&label, map, DOCUMENT_KEYS)?;
+    let Some(name) = string(&label, map, "name")? else {
+        return Err(Error::MissingKey {
+            table: label,
+            key: "name",
+        });
+    };
+    if name.is_empty() {
+        return Err(bad(&label, "name", &name, "must not be empty"));
+    }
+    let Some(content_types) = strings(&label, map, "content_types")? else {
+        return Err(Error::MissingKey {
+            table: label,
+            key: "content_types",
+        });
+    };
+    if content_types.is_empty() {
+        return Err(bad(
+            &label,
+            "content_types",
+            "[]",
+            "name at least one content type (UTI)",
+        ));
+    }
+    for content_type in &content_types {
+        if !is_reverse_dns(content_type) {
+            return Err(bad(
+                &label,
+                "content_types",
+                content_type,
+                "a content type (UTI) is letters, digits and `-`, in parts joined by `.`",
+            ));
+        }
+    }
+    let role = match string(&label, map, "role")? {
+        None => Role::Viewer,
+        Some(text) => Role::parse(&text).ok_or_else(|| {
+            bad(
+                &label,
+                "role",
+                &text,
+                "a role is one of Editor, Viewer, Shell, None",
+            )
+        })?,
+    };
+    let rank = match string(&label, map, "rank")? {
+        None => Rank::Alternate,
+        Some(text) => Rank::parse(&text).ok_or_else(|| {
+            bad(
+                &label,
+                "rank",
+                &text,
+                "a rank is one of Owner, Default, Alternate, None",
+            )
+        })?,
+    };
+    Ok(DocumentType {
+        name,
+        role,
+        rank,
+        content_types,
+    })
+}
+
+fn bad(label: &str, key: &str, value: &str, why: &'static str) -> Error {
+    Error::BadValue {
+        table: label.to_owned(),
+        key: key.to_owned(),
+        value: value.to_owned(),
+        why,
+    }
+}
+
+fn refuse_unknown(
+    label: &str,
+    map: &Map<String, Value>,
+    known: &'static [&'static str],
+) -> Result<(), Error> {
+    match map.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(Error::UnknownKey {
+            table: label.to_owned(),
+            key: key.clone(),
+            known,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a control character: XML 1.0 cannot carry one, so no
+/// Info.plist could hold the value.
+fn check_text(label: &str, key: &str, text: &str) -> Result<(), Error> {
+    if text.chars().any(char::is_control) {
+        return Err(bad(
+            label,
+            key,
+            text,
+            "control characters cannot be written in an Info.plist (XML 1.0)",
+        ));
+    }
+    Ok(())
+}
+
+fn string(label: &str, map: &Map<String, Value>, key: &str) -> Result<Option<String>, Error> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => {
+            check_text(label, key, text)?;
+            Ok(Some(text.clone()))
+        }
+        Some(_) => Err(Error::WrongType {
+            table: label.to_owned(),
+            key: key.to_owned(),
+            expected: "a string",
+        }),
+    }
+}
+
+fn strings(label: &str, map: &Map<String, Value>, key: &str) -> Result<Option<Vec<String>>, Error> {
+    let wrong = || Error::WrongType {
+        table: label.to_owned(),
+        key: key.to_owned(),
+        expected: "an array of strings",
+    };
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) => {
+                    check_text(label, key, text)?;
+                    Ok(text.clone())
+                }
+                _ => Err(wrong()),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(wrong()),
+    }
+}
+
+/// Letters, digits and `-`, in non-empty parts joined by `.`: the rule for a
+/// bundle id and for a uniform type identifier.
+fn is_reverse_dns(text: &str) -> bool {
+    !text.is_empty()
+        && text.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn check_id(label: &str, key: &str, id: &str) -> Result<(), Error> {
+    if is_reverse_dns(id) {
+        Ok(())
+    } else {
+        Err(bad(
+            label,
+            key,
+            id,
+            "a bundle id is letters, digits and `-`, in parts joined by `.` (Apple's rule; no \
+             empty part)",
+        ))
+    }
+}
+
+fn check_name(label: &str, name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', ':']) {
+        Err(bad(
+            label,
+            "name",
+            name,
+            "the name is the `.app` folder's name: not empty, no `/` or `:`, not starting with `.`",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_category(label: &str, category: &str) -> Result<(), Error> {
+    let ok = category
+        .strip_prefix("public.app-category.")
+        .is_some_and(is_reverse_dns);
+    if ok {
+        Ok(())
+    } else {
+        Err(bad(
+            label,
+            "category",
+            category,
+            "a category is `public.app-category.<name>`, e.g. `public.app-category.finance`",
+        ))
+    }
+}
+
+fn check_scheme(label: &str, scheme: &str) -> Result<(), Error> {
+    let mut bytes = scheme.bytes();
+    let syntax = matches!(bytes.next(), Some(b'a'..=b'z'))
+        && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'+' | b'-' | b'.'));
+    if !syntax {
+        return Err(bad(
+            label,
+            "url_schemes",
+            scheme,
+            "a URL scheme is a lowercase letter, then lowercase letters, digits, `+`, `-` and `.` \
+             (RFC 3986)",
+        ));
+    }
+    if REFUSED_SCHEMES.contains(&scheme) {
+        return Err(bad(
+            label,
+            "url_schemes",
+            scheme,
+            "a dev bundle may not claim a scheme the browser, Finder or Mail owns",
+        ));
+    }
+    Ok(())
+}
+
+fn check_icon(label: &str, dir: &Path, value: &str) -> Result<PathBuf, Error> {
+    let path = dir.join(value);
+    let extension = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    if !matches!(extension.as_deref(), Some("png" | "icns")) {
+        return Err(bad(
+            label,
+            "icon",
+            value,
+            "an icon is a `.png` (converted) or a `.icns` (copied)",
+        ));
+    }
+    if !path.is_file() {
+        return Err(bad(
+            label,
+            "icon",
+            value,
+            "no file at that path (it is relative to the package's Cargo.toml)",
+        ));
+    }
+    Ok(path)
+}

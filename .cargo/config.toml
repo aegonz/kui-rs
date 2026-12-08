@@ -1,5 +1,10 @@
 [alias]
 perfcheck = "run --locked -p kui-perfcheck --release --"
+# The dev bundle tool (roadmap 1.11b): `cargo kui-bundle -p <package>` builds
+# a program and packages it as an ad hoc signed .app (crates/kui-bundle, its
+# README). The tool itself builds in debug: it only runs cargo and macOS's
+# own tools. Not `bundle`: that would shadow the third-party `cargo bundle`.
+kui-bundle = "run --locked -p kui-bundle --"
 
 # KUI's macOS floor: NSView.displayLink, its only display link, needs macOS
 # 14. rustc and the C build scripts read this, so every binary built in this

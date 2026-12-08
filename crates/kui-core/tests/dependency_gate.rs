@@ -71,6 +71,11 @@
 //! - **`kui-counters`**, the counters the timing check and the allocation
 //!   tests read, has no normal dependency: whatever measures may depend on
 //!   it.
+//! - **The dev bundle tool** (`kui-bundle`, roadmap 1.11b): a build tool
+//!   that runs cargo and macOS's own tools, never linked into a program. It
+//!   depends on exactly [`BUNDLE_DIRECT`], reaches no KUI crate and no GPU,
+//!   window or objc2 crate ([`gpu_or_window`]), and no workspace crate
+//!   depends on it, as a normal, dev or build dependency.
 //! - **The async edge** (k-design §6, R8, R10; ADR-049 lane K): `kui-tokio`
 //!   is the one crate that reaches tokio. The core, the host, the frame
 //!   clock, the app, the widgets, the dashboard, the looks, the leaves and
@@ -1712,6 +1717,87 @@ fn kui_counters_has_no_dependencies() {
     );
     // The renderer bench reaches it, so the graph read is the real one.
     assert!(reached(graph, "kui-render-bench").contains("kui-counters"));
+}
+
+/// The dev bundle tool's direct normal dependencies: exactly these. It reads
+/// `cargo metadata` and cargo's build messages as JSON; everything else is
+/// std and macOS's own tools (`crates/kui-bundle/Cargo.toml`).
+const BUNDLE_DIRECT: &[&str] = &["serde_json"];
+
+/// What the dev bundle tool's line finds in `graph`: each KUI crate and each
+/// GPU, window or objc2 crate that `kui-bundle` reaches.
+fn bundle_offences(graph: &Graph) -> Vec<String> {
+    reached(graph, "kui-bundle")
+        .into_iter()
+        .filter(|name| graph.members.contains_key(name) || gpu_or_window(name))
+        .collect()
+}
+
+/// Each workspace member of `metadata` that names `kui-bundle` as a
+/// dependency of any kind: `package (kind)`. Read from the manifests, since
+/// the graph follows normal edges only.
+fn bundle_dependants(metadata: &Value, graph: &Graph) -> Vec<String> {
+    let mut found = Vec::new();
+    for package in metadata["packages"].as_array().expect("packages") {
+        let name = package["name"].as_str().expect("name");
+        let id = package["id"].as_str().expect("id");
+        if graph.members.get(name).map(String::as_str) != Some(id) {
+            continue;
+        }
+        for dep in package["dependencies"].as_array().expect("dependencies") {
+            if dep["name"].as_str() == Some("kui-bundle") {
+                let kind = dep["kind"].as_str().unwrap_or("normal");
+                found.push(format!("{name} ({kind})"));
+            }
+        }
+    }
+    found
+}
+
+/// kui-bundle is a tool, not a library any program links: its own exact
+/// list, no KUI, GPU or window crate in its closure, and no dependant. The
+/// controls: planted edges to the core and to winit are found, and so is a
+/// planted dev-dependency on the tool.
+#[test]
+fn kui_bundle_is_a_tool_that_no_crate_depends_on() {
+    let graph = graph();
+    let listed: BTreeSet<String> = BUNDLE_DIRECT.iter().map(|&n| n.to_owned()).collect();
+    assert_eq!(
+        direct(graph, "kui-bundle"),
+        listed,
+        "kui-bundle's normal dependencies changed: check the new one keeps the tool off every \
+         KUI, GPU and window crate, then update BUNDLE_DIRECT"
+    );
+    let offences = bundle_offences(graph);
+    assert!(offences.is_empty(), "kui-bundle reaches {offences:?}");
+    for planted in ["kui-core", "winit"] {
+        assert!(
+            bundle_offences(&with_edge(graph, "kui-bundle", planted)).contains(&planted.to_owned()),
+            "a planted kui-bundle -> {planted} edge was not found"
+        );
+    }
+
+    let dependants = bundle_dependants(metadata(), graph);
+    assert!(
+        dependants.is_empty(),
+        "no workspace crate may depend on kui-bundle: {dependants:?}"
+    );
+    let mut planted = metadata().clone();
+    let reference = planted["packages"]
+        .as_array_mut()
+        .expect("packages")
+        .iter_mut()
+        .find(|p| p["name"] == "kui-reference")
+        .expect("kui-reference in metadata");
+    reference["dependencies"]
+        .as_array_mut()
+        .expect("dependencies")
+        .push(serde_json::json!({ "name": "kui-bundle", "kind": "dev" }));
+    assert_eq!(
+        bundle_dependants(&planted, graph),
+        ["kui-reference (dev)"],
+        "a planted dev-dependency on kui-bundle was not found"
+    );
 }
 
 /// Patterns forbidden in the public reference app and examples once `Unrooted`
