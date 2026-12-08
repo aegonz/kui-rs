@@ -1442,12 +1442,16 @@ mod mac {
     /// other rules, so the item AppKit fires is the one that runs: a digit
     /// AppKit localizes to the layout (Cmd-7), and a hidden item it still
     /// matches (`allowsKeyEquivalentWhenHidden`) ahead of a shown one on the
-    /// same chord (Cmd-F). The main menu searches each such press
-    /// under every arm. The control: the digit, not localized, goes by the
-    /// arm. A first press after an item is added may prime (a localizable
-    /// item walks the table again), so the second press is the one counted.
+    /// same chord (Cmd-F), and a mirrored pair (Cmd-Right) in a menu laid
+    /// out right to left. The main menu searches each such press under
+    /// every arm. The controls: the digit, not localized, and Cmd-Right in
+    /// a menu laid out left to right go by the arm. A first press after an
+    /// item is added may prime (a localizable item walks the table again),
+    /// so the second press is the one counted.
     fn a_chord_appkit_may_match_otherwise_is_left_to_its_search(t: &mut Fixture) {
-        let Keys { f, k, seven, .. } = t.keys;
+        let Keys {
+            f, k, seven, right, ..
+        } = t.keys;
         let cmd = CGEventFlags::MaskCommand;
         t.focus(ImeMode::Disabled, false);
         WORDS.publish(u64::MAX, 0);
@@ -1490,6 +1494,28 @@ mod mac {
         }
         window.removeItem(&hidden);
         window.removeItem(&shown);
+        let (window, item) = t.add_item("\u{f703}", NSEventModifierFlags::Command, true);
+        for direction in [0_isize, 1] {
+            // SAFETY: NSMenu's property setter (macOS 10.11 and later): an
+            // `NSInteger` in (1, right to left), nothing out.
+            let () = unsafe { msg_send![&*window, setUserInterfaceLayoutDirection: direction] };
+            for press in 0..2 {
+                let (taken, view, searched) = t.dispatch_counted(&typed(right, cmd));
+                let what = format!("Cmd-Right, direction {direction}, press {press}");
+                assert_eq!(view, 1, "{what}: searched by the view");
+                if press == 1 && direction == 0 {
+                    assert_eq!((taken, searched), (true, by_menu()), "{what}: by the arm");
+                }
+                if press == 1 && direction == 1 {
+                    assert!(searched > 0, "{what}: left to the menu's search");
+                }
+                SYSTEM.set(0);
+                let _ = took();
+            }
+        }
+        // SAFETY: as above; back to left to right.
+        let () = unsafe { msg_send![&*window, setUserInterfaceLayoutDirection: 0_isize] };
+        window.removeItem(&item);
     }
 
     /// A new bar is walked again: its first offer searches it, then its
