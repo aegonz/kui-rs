@@ -291,7 +291,7 @@ fn a_swallowed_repeat_is_no_keyboard_use() {
 
 /// The keys held never outgrow their list: past eight, the oldest goes,
 /// so its entry is no longer held (and its unrecorded release reaches no
-/// node under D19). A fresh press of a key still held (its release was
+/// node: a release pairs only with a recorded press). A fresh press of a key still held (its release was
 /// lost) makes it the newest, and the blurred entries go first.
 #[test]
 fn the_keys_held_keep_to_their_list() {
@@ -1838,7 +1838,7 @@ fn field_flags() -> NodeFlags {
     field().flags
 }
 
-/// F-494 & D19 (MT-D2 §6.4a): a focused route node handles a press, then
+/// F-494 (MT-D2 §6.4a): a focused route node handles a press, then
 /// mid-press focus moves to another field, is cleared by an outside press
 /// (`BLUR_OUTSIDE`), is cleared by `Lease::focus(None)` from outside a
 /// handler, or a `KEYS` overlay root mounts: repeats type nothing anywhere
@@ -2005,7 +2005,8 @@ fn held_tab_repeats_cycle_only_when_unhandled() {
     );
 }
 
-/// Council regression (D19 / MT-D2 §3.1): when a node handles a `Tab` press
+/// A held key's repeats go to its holder or nowhere (MT-D2 §3.1): when a
+/// node handles a `Tab` press
 /// and unmounts itself in the press handler (Case A), or unmounts mid-hold
 /// (Case B), repeats of that held `Tab` are swallowed and NEVER leak into
 /// `self.tab(...)` focus cycling; release clears the tombstone cleanly.
@@ -2097,7 +2098,7 @@ fn handled_tab_whose_holder_unmounts_never_leaks_repeats_to_focus_cycle() {
     w.send(&[key_at(TAB, false, false)]);
 }
 
-/// MT-D2 §6.4a [C5, RC4]: with no focus, a `KEYS` root handles a Down press
+/// MT-D2 §6.4a: with no focus, a `KEYS` root handles a Down press
 /// and receives its repeats and release; when a field in ANOTHER root takes
 /// focus mid-press, the old root gets the release only and the new field
 /// hears no repeat; when a field INSIDE that same root takes focus instead,
@@ -2166,7 +2167,7 @@ fn no_focus_key_root_holder_repeat_and_release_rules() {
     );
 }
 
-/// MT-D2 §6.4a (D19, C6): orphan releases with no recorded press reach no
+/// MT-D2 §6.4a: orphan releases with no recorded press reach no
 /// node; unmounted press holders get no repeat or release; a `KEYS` captor
 /// no longer intercepts the rest of a press another node handled, while
 /// modifier down AND up edges still take the route to a `KEYS` captor.
@@ -2201,7 +2202,7 @@ fn orphan_releases_unmounted_holders_and_modifier_edges() {
     );
 
     // f1 handles 'a', then grip captures mid-press:
-    // - grip hears Shift down AND Shift up (modifier edges take the route, C6),
+    // - grip hears Shift down AND Shift up (modifier edges take the route),
     // - grip does NOT hear 'a' repeat or 'a' release (direct to f1, F-494).
     assert_eq!(
         w.send(&[key_at(a, true, false)]),
@@ -2237,7 +2238,7 @@ fn orphan_releases_unmounted_holders_and_modifier_edges() {
     );
 }
 
-/// MT-D2 §6.4a (D18, A5, C3): `CLICK_FOCUS` gates pointer-down focus (so a
+/// MT-D2 §6.4a: `CLICK_FOCUS` gates pointer-down focus (so a
 /// `FOCUSABLE`-only control leaves focus untouched while Tab still reaches
 /// it, and clicking a button inside a `CLICK_FOCUS` table focuses the
 /// table); `BLUR_OUTSIDE` clears focus on outside clicks (empty space or

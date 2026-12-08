@@ -630,7 +630,7 @@ fn assert_toggle_keyboard_and_disable(
     tb: NodeId,
 ) {
     let at_a = center_of(phases, ta);
-    // Clicking ta does not steal focus (D18); Tab focuses ta, then Space toggles checked_a back off.
+    // Clicking ta does not take the focus (it is not `CLICK_FOCUS`); Tab focuses ta, then Space toggles checked_a back off.
     assert_eq!(phases.focused(), None);
     let (v_tab_a, _) = send_inputs(phases, pending, delta, &tab());
     assert_eq!(phases.focused(), Some(ta));

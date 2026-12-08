@@ -276,8 +276,8 @@ pub struct Response {
 ///   a press that began enabled cannot fire after a disable. It still
 ///   takes its primary down and the up that ends it, so a clickable
 ///   ancestor gets no part of its press, as a browser's disabled button
-///   keeps its clicks (the core may still move the focus to a focusable
-///   ancestor). An up whose down it did not take goes on up;
+///   keeps its clicks (the core may still move the focus to a
+///   `CLICK_FOCUS` ancestor). An up whose down it did not take goes on up;
 /// - the focus ring follows `FocusGained`'s `visible` (the core's
 ///   `:focus-visible` advice), never the cause.
 ///

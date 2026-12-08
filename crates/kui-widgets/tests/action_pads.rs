@@ -1108,7 +1108,7 @@ fn action_pad_live_value_tick_repaints_one_pad_with_zero_bmp() {
 
 #[test]
 fn focused_action_pad_ignores_enter_and_space_and_draws_flush_segment_ring() {
-    let (mut phases, st, bay, plus, _minus) = setup_form(&THEME_A, 280, 100, false, 0, 0.0);
+    let (mut phases, st, bay, plus, minus) = setup_form(&THEME_A, 280, 100, false, 0, 0.0);
     let mut delta = FrameDelta::with_capacity(CAP);
     let t0 = Instant::now();
     let _ = step_frame(&mut phases, true, t0, &mut delta);
@@ -1156,6 +1156,16 @@ fn focused_action_pad_ignores_enter_and_space_and_draws_flush_segment_ring() {
         read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)),
         1,
         "pointer click still activates ActionPad"
+    );
+
+    // A click takes no focus: a pad is focusable (Tab) but not
+    // `CLICK_FOCUS`, so a click on the other pad leaves it where it was.
+    let pt_other = center_of(&phases, minus);
+    send_click(&mut phases, pt_other, t0 + 48 * MS);
+    assert_eq!(
+        phases.focused(),
+        Some(plus),
+        "a click on the other pad leaves the focus"
     );
 }
 

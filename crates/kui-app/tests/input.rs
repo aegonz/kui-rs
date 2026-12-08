@@ -1031,7 +1031,7 @@ fn a_key_let_go_under_another_name_holds_nothing_at_the_focus_loss() {
     assert_eq!(
         run(PhysicalKey::Unidentified),
         [down, "board cancel"],
-        "the control: paired by the logical key, so unrecorded 'a' release reaches no node (D19)"
+        "the control: paired by the logical key, so unrecorded 'a' release reaches no node"
     );
 }
 

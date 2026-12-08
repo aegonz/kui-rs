@@ -556,10 +556,11 @@ impl Component for Menu {
 }
 
 /// The ring shows for keyboard focus only: clicking a button leaves focus
-/// untouched (D18), Tab focuses each button with the ring, and a pointer
-/// down on the focused button clears its ring. The program's focus follows
-/// the core's advice (`visible`), never the cause: no ring after a click,
-/// the ring after a key press.
+/// untouched (only a `CLICK_FOCUS` node takes it on a click), Tab focuses
+/// each button with the ring, and a pointer down on the focused button
+/// clears its ring. The program's focus follows the core's advice
+/// (`visible`), never the cause: no ring after a click, the ring after a
+/// key press.
 #[test]
 fn the_ring_follows_keyboard_focus() {
     let keys = [Spec::new(0), Spec::new(1)];
