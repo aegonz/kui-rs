@@ -151,10 +151,11 @@
 //!   offers too), an app's item whose chord a field types, while a field
 //!   has the focus, and any item of a shut view. An app's item the window
 //!   disabled after the menu validated it (a menu left open across the
-//!   change) sends nothing when clicked. In a dev build the view can find
-//!   and fire the chord's item itself, with no search of the menu and,
-//!   in one arm, no title highlight ([`crate::app::menu_fire`], F-563's
-//!   no-flash arm, a switch).
+//!   change) sends nothing when clicked. The view finds and fires the
+//!   chord's item itself, with no search of the menu and no title
+//!   highlight, and falls back to the menu's search when it finds none
+//!   ([`crate::app::menu_fire::ROUTE`], F-563's route, `send`); a dev
+//!   build's switch picks another arm.
 //!
 //! **The mode** is the latest snapshot's ([`kui_types::ImeSnapshot::mode`]),
 //! applied as the view takes it ([`TextView::sync`]), so it changes only
@@ -2664,9 +2665,10 @@ fn mods_of(flags: NSEventModifierFlags) -> &'static str {
 /// `menu`'s search for `event`'s item: whether it took the key. The view
 /// searches only a chord the menu's items could take
 /// ([`menu_chords::gate`]); `prime`: the menu is walked after this search
-/// (logged as `prime`). The search is the menu's own
-/// (`performKeyEquivalent:`), or in a dev build switched to another arm
-/// the view's own find and fire of the item ([`fire_chord`]).
+/// (logged as `prime`). The search is the view's own find and fire of the
+/// item by the route ([`menu_fire::ROUTE`], [`fire_chord`]), or the menu's
+/// own (`performKeyEquivalent:`) when the route finds no item or a dev
+/// build's switch picks it.
 ///
 /// With debug events on, one debug line per search, as the beep's
 /// ([`crate::app::host_calls::system_beep`]): the search's time (`micros`),
