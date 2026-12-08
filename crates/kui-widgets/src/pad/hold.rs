@@ -337,8 +337,9 @@ impl<S: CoreState> HoldSource for LensAtMut<S, Local<Hold>> {
     }
 }
 
-/// Bound hold configuration carried by [`crate::Button`] and [`super::ActionPad`]:
-/// an optional external [`HoldSource`] cell plus an optional built-in hold
+/// Bound hold configuration carried by [`crate::Button`] and [`super::ActionPad`].
+///
+/// An optional external [`HoldSource`] cell plus an optional built-in hold
 /// duration in milliseconds (`0` = cell-driven only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HoldBind<Src = ()> {
