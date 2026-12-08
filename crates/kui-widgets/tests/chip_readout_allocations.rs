@@ -308,22 +308,27 @@ fn chip_led_and_readout_steady_updates_allocate_zero() {
     });
     let _ = step_frame(&mut phases, false, t0 + MS * 2, &mut delta);
 
-    // Ensure numeric table has landed before asserting 0 allocs on unseen ticks.
-    for tick in 3..200_u32 {
-        if phases.text().and_then(|t| t.numeric(num_style)).is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-        let _ = step_frame(&mut phases, false, t0 + MS * tick, &mut delta);
-    }
-    assert!(
-        phases.text().and_then(|t| t.numeric(num_style)).is_some(),
-        "numeric table must land for single-line numeric style"
+    // Ensure numeric table has landed before asserting 0 allocs on unseen
+    // ticks. The shared wait counts active ticks, so a numeric worker that
+    // build load starves does not fail the test by wall clock (F-419).
+    let mut tick = 3_u32;
+    kui_text::testing::wait_for_numeric_worker(
+        &library(),
+        || {
+            if phases.text().and_then(|t| t.numeric(num_style)).is_some() {
+                return Some(());
+            }
+            let _ = step_frame(&mut phases, false, t0 + MS * tick, &mut delta);
+            tick += 1;
+            None
+        },
+        "numeric table must land for single-line numeric style",
     );
-    let _ = step_frame(&mut phases, false, t0 + MS * 250, &mut delta);
+    let settle = tick.max(250);
+    let _ = step_frame(&mut phases, false, t0 + MS * settle, &mut delta);
 
     let stats_before = phases.paint_stats();
-    let mut now = t0 + MS * 260;
+    let mut now = t0 + MS * (settle + 10);
     verify_chip_and_led_zero_allocs(&mut phases, st, &mut now, &mut delta);
     verify_readout_zero_allocs(&mut phases, st, &mut now, &mut delta);
 
