@@ -19,7 +19,7 @@ use kui_reference::{Reference, app, format_count};
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSnapshot {
     pub count: u32,
-    pub symbol: FieldValue,
+    pub name: FieldValue,
     pub note: FieldValue,
     pub submissions: u32,
     pub last_submitted: InlineText<96>,
@@ -32,7 +32,7 @@ pub fn snapshot(window: &mut CoreWindow, screen: Reference) -> AppSnapshot {
     let app = lease.state(screen.app()).expect("AppState installed");
     AppSnapshot {
         count: *app.count.get(&lease),
-        symbol: app.symbol.get(&lease).clone(),
+        name: app.name.get(&lease).clone(),
         note: app.note.get(&lease).clone(),
         submissions: *app.submissions.get(&lease),
         last_submitted: *app.last_submitted.get(&lease),
@@ -47,7 +47,7 @@ pub fn seed_snapshot(lease: &mut Lease<'_>, screen: Reference, snap: &AppSnapsho
     let _ = lease.update(screen.app(), |st, marks| {
         let _ = st.count.set(marks, snap.count);
         let _ = st.count_text.set(marks, format_count(snap.count));
-        st.symbol.edit(marks, |v| *v = snap.symbol.clone());
+        st.name.edit(marks, |v| *v = snap.name.clone());
         st.note.edit(marks, |v| *v = snap.note.clone());
         let _ = st.submissions.set(marks, snap.submissions);
         let _ = st.last_submitted.set(marks, snap.last_submitted);
@@ -80,7 +80,7 @@ impl RectPts {
 #[derive(Debug, Clone, Copy)]
 pub struct ScreenWidgets {
     pub inc_btn: (NodeId, RectPts),
-    pub symbol_field: (NodeId, RectPts),
+    pub name_field: (NodeId, RectPts),
     pub note_field: (NodeId, RectPts),
     pub submit_btn: (NodeId, RectPts),
     pub scroll_vp: (NodeId, RectPts),
@@ -138,7 +138,7 @@ pub fn locate_widgets(harness: &Harness) -> ScreenWidgets {
     assert_eq!(
         focusables.len(),
         4,
-        "RA0 has exactly 4 focusable controls (Increment, Symbol, Note, Submit)"
+        "RA0 has exactly 4 focusable controls (Increment, Name, Note, Submit)"
     );
     let scroll_vp = all
         .iter()
@@ -147,7 +147,7 @@ pub fn locate_widgets(harness: &Harness) -> ScreenWidgets {
         .expect("RA0 has a vertical Scroll viewport");
     ScreenWidgets {
         inc_btn: focusables[0],
-        symbol_field: focusables[1],
+        name_field: focusables[1],
         note_field: focusables[2],
         submit_btn: focusables[3],
         scroll_vp,

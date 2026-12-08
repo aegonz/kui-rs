@@ -51,7 +51,7 @@ fn steady_hover_tab_counter_scroll_typing_and_live_resize_allocate_nothing() {
 
     let w = locate_widgets(&harness);
     let (ix, iy) = w.inc_btn.1.center();
-    let (sx, sy) = w.symbol_field.1.center();
+    let (sx, sy) = w.name_field.1.center();
     let (nx, ny) = w.note_field.1.center();
     let (bx, by) = w.submit_btn.1.center();
     let (vx, vy) = w.scroll_vp.1.center();
@@ -223,15 +223,15 @@ fn assert_resize_and_typing_allocs(harness: &mut Harness, screen: Reference) {
     );
 
     // 6. Steady typing/editing over already-shaped strings in pre-reserved
-    // capacity (F-205a): warm "AAPL" & "AAP", then alternate Backspace + 'L'.
+    // capacity (F-205a): warm "NOTE" & "NOT", then alternate Backspace + 'E'.
     let w_now = locate_widgets(harness);
-    let (fx, fy) = w_now.symbol_field.1.center();
+    let (fx, fy) = w_now.name_field.1.center();
     harness.pointer_click(fx, fy);
-    harness.key_text("AAPL");
+    harness.key_text("NOTE");
     harness.step();
     harness.key_named(NamedKey::Backspace, Modifiers::NONE);
     harness.step();
-    harness.key_char('L', Modifiers::NONE);
+    harness.key_char('E', Modifiers::NONE);
     harness.step();
     assert!(harness.wait_for_glyphs(Duration::from_secs(5)));
 
@@ -241,7 +241,7 @@ fn assert_resize_and_typing_allocs(harness: &mut Harness, screen: Reference) {
         if edit_i.is_multiple_of(2) {
             h.key_named(NamedKey::Backspace, Modifiers::NONE);
         } else {
-            h.key_char('L', Modifiers::NONE);
+            h.key_char('E', Modifiers::NONE);
         }
         edit_i += 1;
     });
@@ -259,12 +259,9 @@ fn assert_resize_and_typing_allocs(harness: &mut Harness, screen: Reference) {
     let unseen_counts = Snapshot::now().since(before_unseen);
     assert!(unseen_step.builds >= 1);
     let (unseen_app, unseen_own) = app_and_own(unseen_counts);
-    eprintln!("unseen string 'AAPLZQ9!' allocs: app={unseen_app} own={unseen_own}");
+    eprintln!("unseen string 'NOTEZQ9!' allocs: app={unseen_app} own={unseen_own}");
     assert!(harness.wait_for_glyphs(Duration::from_secs(5)));
-    assert_eq!(
-        snapshot(harness.core_mut(), screen).symbol.text(),
-        "AAPLZQ9!"
-    );
+    assert_eq!(snapshot(harness.core_mut(), screen).name.text(), "NOTEZQ9!");
 
     // 8. In-frame planted-allocation positive control: proves `Counting` +
     // `assert_no_allocs` catches a heap allocation inside a frame tick!

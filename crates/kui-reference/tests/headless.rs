@@ -283,9 +283,9 @@ fn idle_window_does_no_work_initially_and_after_interactions() {
     harness.pointer_click(ix, iy);
     assert!(harness.step().frames >= 1);
 
-    let (sx, sy) = w.symbol_field.1.center();
+    let (sx, sy) = w.name_field.1.center();
     harness.pointer_click(sx, sy);
-    harness.key_text("NVDA");
+    harness.key_text("Plan");
     assert!(harness.step().frames >= 1);
 
     let (vx, vy) = w.scroll_vp.1.center();
@@ -298,7 +298,7 @@ fn idle_window_does_no_work_initially_and_after_interactions() {
 
     let snap = snapshot(harness.core_mut(), handles);
     assert_eq!(snap.count, 1);
-    assert_eq!(snap.symbol.text(), "NVDA");
+    assert_eq!(snap.name.text(), "Plan");
     assert!(snap.scroll_offset[1] > 80.0);
 
     // Settled after all interactions: 120 idle refreshes do zero work.
@@ -325,13 +325,8 @@ fn tab_focus_order_editing_and_form_submission() {
     let (mut harness, handles, _, _) = spawn_app(env, None);
     let w = locate_widgets(&harness);
 
-    // Tab traverses Increment -> Symbol -> Note -> Submit -> Increment.
-    let expected = [
-        w.inc_btn.0,
-        w.symbol_field.0,
-        w.note_field.0,
-        w.submit_btn.0,
-    ];
+    // Tab traverses Increment -> Name -> Note -> Submit -> Increment.
+    let expected = [w.inc_btn.0, w.name_field.0, w.note_field.0, w.submit_btn.0];
     for &node in &expected {
         harness.key_named(NamedKey::Tab, Modifiers::NONE);
         harness.step();
@@ -341,59 +336,59 @@ fn tab_focus_order_editing_and_form_submission() {
     harness.step();
     assert_eq!(harness.core().phases().focused(), Some(w.inc_btn.0));
 
-    // Shift+Tab walks backward back to Submit -> Note -> Symbol.
-    for &node in &[w.submit_btn.0, w.note_field.0, w.symbol_field.0] {
+    // Shift+Tab walks backward back to Submit -> Note -> Name.
+    for &node in &[w.submit_btn.0, w.note_field.0, w.name_field.0] {
         harness.key_named(NamedKey::Tab, Modifiers::SHIFT);
         harness.step();
         assert_eq!(harness.core().phases().focused(), Some(node));
     }
 
     // Exercise typing, Home/End, arrows, Shift-selection overwrite, Backspace, Delete, Cmd+A.
-    harness.key_text("AAPLX");
+    harness.key_text("TEXTX");
     harness.key_named(NamedKey::Backspace, Modifiers::NONE);
     harness.key_named(NamedKey::Home, Modifiers::NONE);
     harness.key_named(NamedKey::ArrowRight, Modifiers::SHIFT);
-    harness.key_text("M");
+    harness.key_text("N");
     harness.key_named(NamedKey::End, Modifiers::NONE);
     harness.key_named(NamedKey::ArrowLeft, Modifiers::NONE);
     harness.key_named(NamedKey::Delete, Modifiers::NONE);
-    harness.key_text("FT");
+    harness.key_text("US");
     harness.step();
-    assert_eq!(snapshot(harness.core_mut(), handles).symbol.text(), "MAPFT");
+    assert_eq!(snapshot(harness.core_mut(), handles).name.text(), "NEXUS");
 
     harness.key_char('a', Modifiers::SUPER);
-    harness.key_text("MSFT");
+    harness.key_text("Memo");
     harness.step();
-    assert_eq!(snapshot(harness.core_mut(), handles).symbol.text(), "MSFT");
+    assert_eq!(snapshot(harness.core_mut(), handles).name.text(), "Memo");
 
     // Tab to Note, type with Shift-selection replace, then submit via Enter.
     harness.key_named(NamedKey::Tab, Modifiers::NONE);
-    harness.key_text("Buy 100");
+    harness.key_text("Draft 1");
     harness.step();
     assert_eq!(harness.core().phases().focused(), Some(w.note_field.0));
-    assert_eq!(snapshot(harness.core_mut(), handles).note.text(), "Buy 100");
+    assert_eq!(snapshot(harness.core_mut(), handles).note.text(), "Draft 1");
 
     harness.key_named(NamedKey::Enter, Modifiers::NONE);
     harness.step();
     let snap = snapshot(harness.core_mut(), handles);
     assert_eq!(snap.submissions, 1);
-    assert_eq!(snap.last_submitted.as_str(), "#1: MSFT / Buy 100");
-    assert_eq!(snap.symbol.text(), "");
+    assert_eq!(snap.last_submitted.as_str(), "#1: Memo / Draft 1");
+    assert_eq!(snap.name.text(), "");
     assert_eq!(snap.note.text(), "");
 
     // Second submission via clicking the primary Submit button.
-    let (sx, sy) = w.symbol_field.1.center();
+    let (sx, sy) = w.name_field.1.center();
     harness.pointer_click(sx, sy);
-    harness.key_text("NVDA");
+    harness.key_text("Plan");
     let (nx, ny) = w.note_field.1.center();
     harness.pointer_click(nx, ny);
-    harness.key_text("MKT");
+    harness.key_text("Low");
     let (bx, by) = w.submit_btn.1.center();
     harness.pointer_click(bx, by);
     harness.step();
     let snap2 = snapshot(harness.core_mut(), handles);
     assert_eq!(snap2.submissions, 2);
-    assert_eq!(snap2.last_submitted.as_str(), "#2: NVDA / MKT");
+    assert_eq!(snap2.last_submitted.as_str(), "#2: Plan / Low");
 }
 
 #[test]
@@ -406,7 +401,7 @@ fn adr027_size_boundary_typing_relayouts_nothing() {
     let (mut harness, handles, _, _) = spawn_app(env, None);
     let w = locate_widgets(&harness);
 
-    let (sx, sy) = w.symbol_field.1.center();
+    let (sx, sy) = w.name_field.1.center();
     harness.pointer_click(sx, sy);
     harness.step();
 
@@ -415,7 +410,7 @@ fn adr027_size_boundary_typing_relayouts_nothing() {
         .map(|(id, _, _, r)| (id, [r.x0, r.y0, r.x1, r.y1]))
         .collect();
 
-    // Type 120 characters into Symbol: 0 Build, 0 Measure, 0 Place anywhere in RA0.
+    // Type 120 characters into Name: 0 Build, 0 Measure, 0 Place anywhere in RA0.
     let payload = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz0123456789\
                    ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijkl";
     assert_eq!(payload.len(), 120);
@@ -435,7 +430,7 @@ fn adr027_size_boundary_typing_relayouts_nothing() {
             "ADR-027 size boundary: typing must run 0 Place visits anywhere in RA0"
         );
     }
-    assert_eq!(snapshot(harness.core_mut(), handles).symbol.text(), payload);
+    assert_eq!(snapshot(harness.core_mut(), handles).name.text(), payload);
 
     // Also type 120 characters into Note after Tab: still 0 Build / Measure / Place!
     harness.key_named(NamedKey::Tab, Modifiers::NONE);
@@ -476,7 +471,7 @@ fn adr027_size_boundary_typing_relayouts_nothing() {
         "counter growth must never shift sibling panels"
     );
     assert_eq!(
-        after_counter[&w.symbol_field.0], baseline_rects[&w.symbol_field.0],
+        after_counter[&w.name_field.0], baseline_rects[&w.name_field.0],
         "counter growth must never shift form fields"
     );
 }
@@ -529,15 +524,10 @@ fn assert_incremental_matches_fresh(
     let snap = snapshot(harness.core_mut(), screen);
     let viewport = harness.core().viewport();
     let w = locate_widgets(harness);
-    let focus_slot = [
-        w.inc_btn.0,
-        w.symbol_field.0,
-        w.note_field.0,
-        w.submit_btn.0,
-    ]
-    .iter()
-    .position(|&id| Some(id) == harness.core().phases().focused())
-    .expect("Tab left focus on one of the 4 controls");
+    let focus_slot = [w.inc_btn.0, w.name_field.0, w.note_field.0, w.submit_btn.0]
+        .iter()
+        .position(|&id| Some(id) == harness.core().phases().focused())
+        .expect("Tab left focus on one of the 4 controls");
 
     let mut fresh_env = Env::PANEL
         .with_viewport(viewport)

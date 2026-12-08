@@ -9,19 +9,19 @@
 //! - One resizable window on the Dark Titanium / Persimmon / Soft Rubber theme
 //!   with zero looping animations so idle draws zero frames;
 //! - A counter section (`Increment` button + fixed-width readout label);
-//! - A two-field Latin single-line form (`Symbol` and `Note` `TextField`s with
+//! - A two-field Latin single-line form (`Name` and `Note` `TextField`s with
 //!   typing, Backspace/Delete, arrows, Home/End, `Cmd+A`, Shift-selection, and
 //!   Enter submit) + a primary `Submit` button and status readout;
 //! - A clipped scrolling list of `1,000` keyed row components (`ListRow`)
 //!   driven by wheel and trackpad momentum (`Scroll`);
-//! - `Tab` / `Shift+Tab` focus traversal across Increment -> Symbol -> Note ->
+//! - `Tab` / `Shift+Tab` focus traversal across Increment -> Name -> Note ->
 //!   Submit.
 //!
-//! [`desk`] is a second screen: a dashboard of three tile kinds that switch
-//! tiers as the window resizes (`cargo run -p kui-reference --example
+//! [`monitor`] is a second screen: a system-monitor dashboard whose tile kinds
+//! switch tiers as the window resizes (`cargo run -p kui-reference --example
 //! dashboard`).
 
-pub mod desk;
+pub mod monitor;
 
 use std::sync::{Arc, OnceLock};
 
@@ -106,13 +106,13 @@ state! {
         pub count: Local<u32>,
         /// Stack-formatted counter label readout (`"Count: N"`).
         pub count_text: Local<InlineText<32>>,
-        /// First Latin single-line form field (`Symbol`).
-        pub symbol: FieldState,
+        /// First Latin single-line form field (`Name`).
+        pub name: FieldState,
         /// Second Latin single-line form field (`Note`).
         pub note: FieldState,
         /// Total number of form submissions completed.
         pub submissions: Local<u32>,
-        /// Stack-formatted last submission readout (`"#N: SYM / NOTE"`).
+        /// Stack-formatted last submission readout (`"#N: NAME / NOTE"`).
         pub last_submitted: Local<InlineText<96>>,
     }
 }
@@ -125,10 +125,10 @@ pub fn format_count(count: u32) -> InlineText<32> {
 
 /// Format a submission readout on the stack (`0` heap allocations).
 #[must_use]
-pub fn format_submitted(submissions: u32, symbol: &str, note: &str) -> InlineText<96> {
-    let sym = if symbol.is_empty() { "-" } else { symbol };
+pub fn format_submitted(submissions: u32, name: &str, note: &str) -> InlineText<96> {
+    let name_str = if name.is_empty() { "-" } else { name };
     let note_str = if note.is_empty() { "-" } else { note };
-    InlineText::format_truncating(format_args!("#{submissions}: {sym} / {note_str}"))
+    InlineText::format_truncating(format_args!("#{submissions}: {name_str} / {note_str}"))
 }
 
 fn increment(app: &mut AppState, marks: &mut Marks) {
@@ -140,7 +140,7 @@ fn increment(app: &mut AppState, marks: &mut Marks) {
 }
 
 fn submit(app: &mut AppState, marks: &mut Marks) {
-    let sym: InlineText<32> = app.symbol.edit(marks, |v| {
+    let name: InlineText<32> = app.name.edit(marks, |v| {
         let captured = InlineText::from_str_truncating(v.text());
         let _ = v.clear();
         captured
@@ -155,7 +155,7 @@ fn submit(app: &mut AppState, marks: &mut Marks) {
         *n
     });
     app.last_submitted
-        .set(marks, format_submitted(next, sym.as_str(), note.as_str()));
+        .set(marks, format_submitted(next, name.as_str(), note.as_str()));
 }
 
 /// Shared immutable labels for the 1,000 list rows, built once per process so
@@ -190,7 +190,7 @@ impl Reference {
         let app = cx.insert_state(|cx| AppState {
             count: cx.local(0),
             count_text: cx.local(format_count(0)),
-            symbol: FieldState::with_capacity(cx, FIELD_CAPACITY),
+            name: FieldState::with_capacity(cx, FIELD_CAPACITY),
             note: FieldState::with_capacity(cx, FIELD_CAPACITY),
             submissions: cx.local(0),
             last_submitted: cx.local(InlineText::from_str_truncating(INITIAL_SUBMITTED)),
@@ -291,19 +291,19 @@ impl Component for FormPanel {
             .padding(EdgeInsets::all(14.0))
             .show(|ui| {
                 ui.column().gap(10.0).hug().stretch().show(|ui| {
-                    ui.add(Label::text("Order Form", styles.caption).ink(Token::Muted));
+                    ui.add(Label::text("Entry Form", styles.caption).ink(Token::Muted));
                     ui.grid(&FORM_COLUMNS[..]).gap(10.0).show(|ui| {
-                        ui.add(Label::text("Symbol", styles.caption).ink(Token::Muted));
+                        ui.add(Label::text("Name", styles.caption).ink(Token::Muted));
                         ui.add(
-                            TextField::of(AppState::symbol(self.app), styles.field)
-                                .placeholder("AAPL")
+                            TextField::of(AppState::name(self.app), styles.field)
+                                .placeholder("Untitled")
                                 .width(220.0)
                                 .on_submit(on_submit),
                         );
                         ui.add(Label::text("Note", styles.caption).ink(Token::Muted));
                         ui.add(
                             TextField::of(AppState::note(self.app), styles.field)
-                                .placeholder("Limit order")
+                                .placeholder("Optional")
                                 .width(220.0)
                                 .on_submit(on_submit),
                         );
