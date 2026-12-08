@@ -118,6 +118,13 @@ impl Fire {
 /// The route: the arm every build fires a chord by, unless a dev build's
 /// switch picks another (F-563). The one switch point: `send` until
 /// F-563's window run confirms or reverses it (module doc).
+///
+/// AppKit's automatic key-equivalent localization stays on for KUI's
+/// items (`allowsAutomaticKeyEquivalentLocalization`, AppKit's default),
+/// as it is right on layouts other than US. So under `send` a digit or
+/// punctuation chord (Cmd-comma, Cmd-1 to Cmd-9) still goes by the menu's
+/// own search and flashes its menu's title, as in any native app; the
+/// route's gain is on letters and the layout-free keys.
 pub const ROUTE: Fire = Fire::Send;
 
 /// The switch's environment variable: `menu`, `item` or `send`
