@@ -1,7 +1,8 @@
 //! Zero-allocation steady-frame proofs for `MT-31` (`Keymap` and `Legend`),
 //! counted by `kui-counters`' global allocator on this thread.
 //!
-//! Positive controls: a planted `Box::new(7_u64)` counts `1` allocation, and
+//! Positive controls: a planted `Box::new(7_u64)` counts `1` allocation, a
+//! legend label never drawn before allocates `> 0` (its first shape), and
 //! cold Frame 1 allocates `> 0`.
 
 use std::sync::{Arc, OnceLock};
@@ -262,6 +263,22 @@ fn build_warm_rig() -> WarmRig {
     }
 }
 
+/// Set the legend's first label to `text` and run one frame: its lanes and
+/// deferred count.
+fn tick_legend_label(rig: &mut WarmRig, text: &str) -> ([u64; 4], usize) {
+    rig.phases.lease().update(rig.st, |m, marks| {
+        m.leg_labels[0].set(marks, inline32(text));
+    });
+    rig.delta.reset();
+    let before = rig.phases.visits();
+    let frame = rig.phases.frame(false, &mut rig.delta);
+    let v = rig.phases.visits().since(before);
+    (
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        frame.deferred,
+    )
+}
+
 #[test]
 fn steady_keymap_and_legend_frames_allocate_zero() {
     // Positive control 1: planted Box::new counts >= 1.
@@ -317,6 +334,24 @@ fn steady_keymap_and_legend_frames_allocate_zero() {
         assert_eq!(rig.phases.paint_stats().over_reserve, 0);
         assert_eq!(rig.phases.paint_stats().chunk_moves, 0);
     }
+
+    // 2b. Control: the 0 above holds for values already in the shape cache. A
+    // value never drawn before is shaped in Paint, which allocates; drawn
+    // again it allocates 0. One item repaints either way, with 0 B/M/P.
+    let fresh = "Buy @ 100.37";
+    let (first, (v, def)) = allocations(|| tick_legend_label(&mut rig, fresh));
+    eprintln!("never-seen legend label '{fresh}': {first} allocations");
+    assert!(
+        first > 0,
+        "a never-seen label shapes in Paint and allocates; if this is 0, widen the keymap \
+         module doc's allocation claim"
+    );
+    assert_eq!((v, def), ([0, 0, 0, 1], 0));
+    let (warm, _) = allocations(|| tick_legend_label(&mut rig, "Buy @ 100.00"));
+    assert_eq!(warm, 0);
+    let (again, (v, def)) = allocations(|| tick_legend_label(&mut rig, fresh));
+    assert_eq!(again, 0, "'{fresh}' drawn a second time must allocate 0");
+    assert_eq!((v, def), ([0, 0, 0, 1], 0));
 
     // 3. Holding and releasing Shift on Local<Modifiers> (Keymap): exact 0 allocs, 0 B/M/P.
     for mods in [Modifiers::SHIFT, Modifiers::NONE] {

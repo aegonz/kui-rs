@@ -9,7 +9,9 @@
 //!   update repaints solely that row (`1` Paint, `0` Build, `0` Measure, `0`
 //!   Place, `0` allocations). With [`Keymap::label_chars`] /
 //!   [`Legend::label_chars`], live label cell updates likewise run `0` Measure
-//!   and repaint solely that row.
+//!   and repaint solely that row; they allocate nothing for a value already in
+//!   the shape cache, while a value drawn for the first time is shaped in
+//!   Paint, which allocates (as any text does on a shaping miss).
 //! - **Follows held modifiers in Paint:** [`Keymap::modifiers`] and
 //!   [`Legend::modifiers`] accept a `Local<Modifiers>`, `Latest<Modifiers>`,
 //!   `Shared<Modifiers>`, or `Memo<Modifiers>` cell read strictly in `Paint`
@@ -35,12 +37,13 @@ use kui_core::input::Modifiers;
 use kui_core::layout::{Align2, Constraints, Size, device_px, snap};
 use kui_core::node::{MountSpec, NodeFlags, NodeKind};
 use kui_core::numeric::MAX_NUM_BYTES;
-use kui_core::phase::{Body, BuildCx, MeasureCx, PaintCx, PlaceCx, Rd, lane};
+use kui_core::phase::{Body, BuildCx, MeasureCx, PaintCx, PlaceCx, Rd, TextSize, lane};
 use kui_text::StyleId;
 
 use crate::control::chrome_px;
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::kinds;
+use crate::label::{LabelSlot, mark_num};
 use crate::look::WidgetProps;
 use crate::non_negative;
 use crate::segmented::zeros_num;
@@ -555,9 +558,19 @@ impl<L, St, Mods> Keymap<L, St, Mods> {
         self
     }
 
-    /// Reserve a fixed tabular character width for every row's label at
-    /// `Measure`, skipping cell reads in `Measure` so live label ticks run `0`
-    /// Measure and repaint solely the changed row.
+    /// Reserve a slot of `chars` tabular zeros (or the overflow mark, when
+    /// wider) for every row's label at `Measure`, skipping cell reads in
+    /// `Measure` so live label ticks run `0` Measure and repaint solely the
+    /// changed row.
+    ///
+    /// Paint draws each label into its slot as [`crate::Label::fixed_chars`]
+    /// does: a value of more than `chars` characters (or, placed from the
+    /// numeric table, wider than the slot) draws the overflow mark `####` in
+    /// the warning ink instead of spilling past the row. A value of at most
+    /// `chars` characters draws whole, so a proportional label with letters
+    /// wider than a zero draws past the slot by the difference. A live value
+    /// allocates nothing once it is in the shape cache; its first draw shapes
+    /// it.
     #[must_use]
     pub const fn label_chars(mut self, chars: u8) -> Self {
         self.label_chars = clamp_chars(chars);
@@ -775,9 +788,19 @@ impl<L, St, Mods> Legend<L, St, Mods> {
         self
     }
 
-    /// Reserve a fixed tabular character width for each item's label at
-    /// `Measure`, skipping cell reads in `Measure` so live label updates run
-    /// `0` Measure and repaint solely that segment.
+    /// Reserve a slot of `chars` tabular zeros (or the overflow mark, when
+    /// wider) for each item's label at `Measure`, skipping cell reads in
+    /// `Measure` so live label updates run `0` Measure and repaint solely that
+    /// segment.
+    ///
+    /// Paint draws each label into its slot as [`crate::Label::fixed_chars`]
+    /// does: a value of more than `chars` characters (or, placed from the
+    /// numeric table, wider than the slot) draws the overflow mark `####` in
+    /// the warning ink instead of spilling over the next item's keycap. A
+    /// value of at most `chars` characters draws whole, so a proportional
+    /// label with letters wider than a zero draws past the slot by the
+    /// difference. A live value allocates nothing once it is in the shape
+    /// cache; its first draw shapes it.
     #[must_use]
     pub const fn label_chars(mut self, chars: u8) -> Self {
         self.label_chars = clamp_chars(chars);
@@ -930,6 +953,7 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Widget
     fn make() -> RowEntryBody<L, St, Mods> {
         RowEntryBody {
             key_box: Cell::new(Size::ZERO),
+            label_room: Cell::new(0.0),
             _marker: PhantomData,
         }
     }
@@ -940,6 +964,10 @@ struct RowEntryBody<L, St, Mods> {
     /// Keycap box computed at `Measure` (independent of constraints; re-computed
     /// on any feel, scale, or prop change).
     key_box: Cell<Size>,
+    /// The label slot's room for Paint ([`LabelSlot::room`]): the wider of
+    /// `label_chars` zeros and the overflow mark, as Measure placed them; `0`
+    /// with no slot.
+    label_room: Cell<f32>,
     _marker: BodyMarker<L, St, Mods>,
 }
 
@@ -974,7 +1002,17 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
         self.key_box.set(Size::new(key_w, key_h));
 
         let label_measured = if entry.label_chars > 0 {
-            cx.numeric(zeros_num(entry.label_chars), entry.label_style)
+            // The slot, not the value, as `Label::fixed_chars` measures it:
+            // zeros, widened to the overflow mark (shaped now, so the frame
+            // that first draws it finds it in the shape cache).
+            let zeros = cx.numeric(zeros_num(entry.label_chars), entry.label_style);
+            let mark = cx.numeric(mark_num(entry.label_chars), entry.label_style);
+            let room = zeros.size.width.max(mark.size.width);
+            self.label_room.set(room);
+            TextSize {
+                size: Size::new(room, zeros.size.height),
+                ..zeros
+            }
         } else {
             let mut m = entry.row.label.measure_source(rd, cx, entry.label_style);
             if let Some(ref alt) = entry.row.alt_label {
@@ -1069,6 +1107,16 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
         if label_ink != Token::Clear && label_x < size.width {
             let label_at = [label_x, 0.5 * size.height];
             let paint = look.paint(label_ink);
+            let slot = if entry.label_chars == 0 {
+                LabelSlot::NONE
+            } else {
+                LabelSlot {
+                    chars: entry.label_chars,
+                    mark: look.paint(Token::Warning),
+                    // A row narrower than its Measure keeps the reservation.
+                    room: self.label_room.get().max(size.width - label_x),
+                }
+            };
             if use_alt && let Some(ref alt) = entry.row.alt_label {
                 alt.paint_source(
                     mods,
@@ -1078,6 +1126,7 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
                     entry.label_style,
                     Align2::LEFT_CENTER,
                     paint,
+                    slot,
                 );
             } else {
                 entry.row.label.paint_source(
@@ -1088,6 +1137,7 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
                     entry.label_style,
                     Align2::LEFT_CENTER,
                     paint,
+                    slot,
                 );
             }
         }
