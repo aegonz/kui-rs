@@ -34,6 +34,8 @@ mod glyph_bounds;
 mod glyph_key;
 mod library;
 mod match_ledger;
+#[cfg(test)]
+mod nearest_weight;
 mod numeric;
 mod prewarm;
 mod qos;
