@@ -68,11 +68,11 @@ and differs from the configuration KUI's frame budgets and benchmarks measure.
 
 > **Note:** This recipe has been used in practice: a private app workspace that
 > pins KUI by git revision (at `2242dbcf8`, 2026-11-28) built cleanly, and its
-> `Cargo.lock` resolved `wgpu-core` 30.0.2 and `cosmic-text` 0.19.0 from the
-> KUI git source, with no registry entries for either. KUI's automated tests
-> still check only the sibling path recipe (offline, in
-> `crates/kui-render/tests/vendored_wgpu_core.rs`), so check your resolved
-> `Cargo.lock` after you adopt it.
+> `Cargo.lock` resolved `wgpu-core` 30.0.2 (KUI vendors 31.0.1 since) and
+> `cosmic-text` 0.19.0 from the KUI git source, with no registry entries for
+> either. KUI's automated tests still check only the sibling path recipe
+> (offline, in `crates/kui-render/tests/vendored_wgpu_core.rs`), so check
+> your resolved `Cargo.lock` after you adopt it.
 
 A standalone workspace can also pin KUI by git revision before `1.0` crates.io
 publication, pointing both `[dependencies]` and `[patch.crates-io]` at the

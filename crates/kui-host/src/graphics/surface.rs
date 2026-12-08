@@ -108,6 +108,10 @@ pub struct DrawablePresented {
 /// out-of-memory error panics inside wgpu, so in KUI it means the device
 /// was lost. The frame then has no index, and the core is not told of one.
 ///
+/// One command buffer a submit: [`WindowSurface::present`]'s skipped
+/// present-time submit relies on no later command buffer of the same
+/// submit drawing the drawable.
+///
 /// [`UiCore::submitted`]: crate::app::window_loop::UiCore::submitted
 /// [`UiCore::presented_call`]: crate::app::window_loop::UiCore::presented_call
 pub type Submit = Box<dyn Fn(wgpu::CommandBuffer) -> Option<wgpu::SubmissionIndex> + Send>;
@@ -681,13 +685,16 @@ impl WindowSurface {
     /// `encode` must write the drawable. wgpu's present then submits
     /// nothing: the frame's own submit already moved the drawable to the
     /// present state, and KUI's wgpu-core patch skips the present's own
-    /// submit (`vendor/wgpu-core/KUI-PATCH.md`, change 3). For a drawable
-    /// the frame did not write, the present still submits a clear and that
-    /// move itself, past [`DeviceAccess::submit`], and so outside a
-    /// renderer's device lock, where it can fail another window's
-    /// configure. It does the same for a drawable a `Queue::write_texture`
-    /// wrote after the frame's submit, which this path never makes: a
-    /// write made in `encode` goes with the frame's submit.
+    /// submit (`vendor/wgpu-core/KUI-PATCH.md`, change 3). That holds
+    /// because the frame is one command buffer, submitted alone: wgpu-core
+    /// 31 moves a submit's drawables to the present state after its first
+    /// command buffer, so a later one in the same submit that drew the
+    /// drawable would leave it out of that state. For a drawable the frame
+    /// did not write, the present still submits a clear and that move
+    /// itself, past [`DeviceAccess::submit`], and so outside a renderer's
+    /// device lock. It does the same for a drawable a `Queue::write_texture`
+    /// wrote after the frame's submit, which this path never makes: a write
+    /// made in `encode` goes with the frame's submit.
     pub fn present(
         &mut self,
         frame_id: Option<u64>,
@@ -1600,8 +1607,9 @@ mod tests {
     /// [`SYNC_HEAVY_PASSES`] passes' and the drawable copy's, labelled with
     /// the frame encoder's "kui-frame"), and none wgpu-core adds: not a
     /// pass's "Pre Pass" buffer, nor at the submit the transit buffer or
-    /// the present barrier, which wgpu-hal relabels "(wgpu internal)
-    /// Signal" and Metal stamps tens of µs after the frame. Every frame
+    /// the "(wgpu internal) Finalize" buffer, which comes last, so
+    /// wgpu-hal relabels it "(wgpu internal) Signal", and which Metal
+    /// stamps tens of µs after the frame. Every frame
     /// after the first reports a fresh cost, and none misses. Needs a Metal
     /// device, not a window.
     #[cfg(all(target_os = "macos", feature = "wgpu-frame-end"))]

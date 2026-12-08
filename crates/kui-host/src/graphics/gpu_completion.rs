@@ -41,13 +41,15 @@
 //!   Metal retires it, which for an empty one can be hundreds of µs after
 //!   the frame: a pass's "Pre Pass" buffer (zero-fills of discarded
 //!   textures, indirect-draw validation), the buffers wgpu-core adds at the
-//!   submit (its transit buffer of zero-fills; its empty present barrier)
-//!   and its pending writes (uploads). A frame that hands none over gets no
-//!   sample, never a sentinel ([`GpuCompletion::frame_end_misses`]). In a
-//!   paced window (F-253) it raised neither the misses, the acquire waits
-//!   nor the frames without a drawable, and it ended within 2 µs of the
-//!   frame's last GPU work on 99.6 % of frames or more, which an empty
-//!   sentinel ended a median 50 µs after: so it is the default.
+//!   submit (its transit buffer of zero-fills; its "(wgpu internal)
+//!   Finalize" buffer, whose transition to present encodes nothing on
+//!   Metal) and its pending writes (uploads). A frame that hands none over
+//!   gets no sample, never a sentinel
+//!   ([`GpuCompletion::frame_end_misses`]). In a paced window (F-253) it
+//!   raised neither the misses, the acquire waits nor the frames without a
+//!   drawable, and it ended within 2 µs of the frame's last GPU work on
+//!   99.6 % of frames or more, which an empty sentinel ended a median 50 µs
+//!   after: so it is the default.
 //!
 //! A sentinel that ends more than 0.5 ms (`FENCE_LEAD`) before the fence's
 //! wake falls outside the band of

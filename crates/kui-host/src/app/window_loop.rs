@@ -1561,9 +1561,11 @@ where
         // Before the first present, an acquire can still find the window
         // occluded: the loop produces the first frame only after the host
         // relayed the window's visible report, but the window can be
-        // covered again before the acquire (wgpu-hal 31 refuses a drawable
-        // only once the window has been visible; wgpu-hal 30 refused one
-        // until then too), and nothing else would re-produce the frame.
+        // covered again before the acquire, and nothing else would
+        // re-produce the frame. (wgpu-hal 30 refused every acquire while
+        // the window was not visible; wgpu-hal 31 refuses only a window
+        // that was visible and is covered now, so before the window's
+        // first visible report it hands a drawable over.)
         let retry =
             outcome.is_transient() || (outcome == SlotOutcome::Occluded && !self.presented_any);
         // A window known to be covered owes no re-produce: its un-occlusion
