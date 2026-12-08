@@ -13,6 +13,19 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# The dev bundle tool's metadata (`cargo kui-bundle`, crates/kui-bundle).
+# kui-host has no program of its own; its one example, `bundle_probe`, is
+# the bundle tool's probe (host-seam note §4 (b)): a launch URL, a Keychain
+# item and a LAN request, asked of a real bundle.
+[package.metadata.kui.bundle]
+id = "dev.kui.host"
+
+[package.metadata.kui.bundle.examples.bundle_probe]
+id = "dev.kui.probe"
+name = "KUI Probe"
+url_schemes = ["kuiprobe"]
+local_network_usage = "KUI Probe makes one request to the LAN host you name, to check the Local Network prompt."
+
 [features]
 default = ["wgpu-frame-end"]
 # A frame's GPU end read from the Metal command buffers its submit recorded
