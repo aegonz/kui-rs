@@ -44,11 +44,11 @@ use std::time::Duration;
 use kui_core::cells::Local;
 use kui_core::input::{CursorIcon, Event, Handled};
 use kui_core::layout::{Align2, Axis, Constraints, Size, device_px, snap};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId};
+use kui_core::node::{MountSpec, NodeFlags, NodeId};
 use kui_core::numeric::MAX_NUM_BYTES;
 use kui_core::phase::{
-    Body, BuildCx, CursorCx, EventCx, Lease, MeasureCx, Memo, PAINT, PaintCx, PlaceCx, PropsCx, Rd,
-    StateCx, StateId, lane,
+    Body, BuildCx, CursorCx, EventCx, MeasureCx, Memo, PaintCx, PlaceCx, PropsCx, Rd, StateCx,
+    StateId, lane,
 };
 use kui_core::time::FrameInstant;
 use kui_text::StyleId;
@@ -1637,39 +1637,6 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
         }
         self.motion.write_props(cx, look, pad.enabled);
         self.motion.finish_first_run(cx);
-    }
-}
-
-impl<St, L2, Stg, Blk, Src, Ref, Act, Hnt>
-    ExecPadBody<St, L2, Stg, Blk, HoldBind<Src>, Ref, Act, Hnt>
-where
-    Src: HoldSource,
-    Act: OnPress,
-{
-    /// This pad's press-and-hold recognizer state.
-    #[must_use]
-    pub const fn hold_recognizer(&self) -> &HoldRecognizer {
-        &self.hold
-    }
-
-    /// Poll a live press-and-hold against `at`, firing `on_press` once and
-    /// clearing `source` when the hold completes before release.
-    pub fn poll_hold(
-        &mut self,
-        lease: &mut Lease<'_>,
-        node: NodeId,
-        source: Src,
-        on_press: Act,
-        at: FrameInstant,
-    ) -> bool {
-        if self.hold.poll(at) == HoldStep::Fired {
-            source.write_hold(lease, Hold::IDLE);
-            lease.dirty(node, LaneBits::from_bits(1 << PAINT));
-            on_press.press(lease, at);
-            true
-        } else {
-            false
-        }
     }
 }
 

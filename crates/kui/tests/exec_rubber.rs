@@ -25,8 +25,9 @@ use kui::core::phase::{Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, P
 use kui::core::time::FrameInstant;
 use kui::core::visits::Visits;
 use kui::records::{DeltaCapacity, FrameDelta, QuadRec};
-use kui::widgets::exec::{ExecBay, ExecBayState, ExecPad, Hold, Holds, refuse};
-use kui::widgets::{Component, Finish, Part, Ui};
+use kui::widgets::{
+    Component, ExecBay, ExecBayState, ExecPad, Finish, Hold, Holds, Part, Ui, refuse,
+};
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 128 << 10,

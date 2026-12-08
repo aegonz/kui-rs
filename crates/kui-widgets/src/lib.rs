@@ -94,12 +94,12 @@
 pub mod ab;
 mod button;
 pub mod chassis;
-pub mod chip;
+mod chip;
 mod clip;
 mod container;
 mod control;
 mod divider;
-pub mod exec;
+mod exec;
 pub mod feel;
 mod field;
 pub mod fx;
@@ -113,7 +113,7 @@ pub mod metrics;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod probe;
-pub mod readout;
+mod readout;
 mod scroll;
 mod segmented;
 mod spacer;
