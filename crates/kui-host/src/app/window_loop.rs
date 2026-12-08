@@ -1876,11 +1876,14 @@ impl PresentedTimes {
         let period_ns = u64::try_from(info.native_period.as_nanos()).unwrap_or(u64::MAX);
         // Refreshes of the display the frame presents on: a paced frame's
         // period is the pacer's, while the scheduler's native period can
-        // still be the old display's after a rate change (a reading is
-        // ignored while its link ticks, DLH-c). Waited on the old one, a
-        // drop's first reading (120 -> 75 Hz) comes after the wait, the
-        // loop parks unread, and a timed wake solved before the reading
-        // moves its grid lands a refresh or two late (F-446 r2).
+        // still be the old display's after a rate change (the link is quiet
+        // under the pacer, so the scheduler still counts it as ticking from
+        // its last tick and ignores the reading, DLH-c). Waited on the old
+        // one, a drop's first reading (120 -> 75 Hz) comes after the wait,
+        // the loop parks unread, and a timed wake solved before the reading
+        // moves its grid lands a refresh or two late (F-446). Once the
+        // scheduler's period follows a paced rate change, `info.period`
+        // alone will do.
         let refresh = info.native_period.max(info.period);
         self.reading_due = Some(present_called + refresh * READING_WAIT_REFRESHES);
         let _given_up = self.join.note(kui_frame::PendingPresent {

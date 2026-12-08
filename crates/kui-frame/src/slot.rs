@@ -37,7 +37,8 @@ fn periods(span: Duration, period: Duration) -> u64 {
     u64::try_from(span.as_nanos() / period.as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn times(period: Duration, count: u64) -> Duration {
+/// `count` periods, saturating at `u64::MAX` nanoseconds.
+pub(crate) fn times(period: Duration, count: u64) -> Duration {
     Duration::from_nanos(u64::try_from(period.as_nanos() * u128::from(count)).unwrap_or(u64::MAX))
 }
 
@@ -169,8 +170,10 @@ mod tests {
     /// F-650: a tick's index on either side of a boundary, many periods out
     /// (a stopped link's extrapolation), and just before the anchor: under
     /// half a period before it is the anchor's slot, exactly half a period
-    /// too, a nanosecond more is stale; half a period past a boundary rounds
-    /// up.
+    /// too, a nanosecond more is stale; a microsecond past half a period
+    /// after a boundary rounds up, a microsecond short rounds down, and
+    /// exactly half (truncated, the period an odd number of nanoseconds)
+    /// rounds down.
     #[test]
     fn a_ticks_index_rounds_to_the_nearest_boundary() {
         let v = Instant::now() + T * 1_000;
@@ -186,6 +189,7 @@ mod tests {
         assert_eq!(index(v - T / 2 - Duration::from_nanos(1)), None);
         assert_eq!(index(v + T * 3 + T / 2 - us(1)), Some(1_003));
         assert_eq!(index(v + T * 3 + T / 2 + us(1)), Some(1_004));
+        assert_eq!(index(v + T * 3 + T / 2), Some(1_003), "exactly half");
         assert_eq!(index(v - T), None, "stale");
     }
 }
