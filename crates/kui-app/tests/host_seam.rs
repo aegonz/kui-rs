@@ -1,0 +1,515 @@
+//! The host seam, headless (host-seam note §3.2, §3.5, B1a): a view's
+//! `HostCall` in a harness window whose requests go to the fake host.
+//!
+//! - A request round-trips: pending in its own frame, one job held by the
+//!   fake host, and its answer settles the remote on the next frame,
+//!   repainting only its reader.
+//! - `start` over a pending request cancels the old one's work first; the
+//!   late answer to it is stale and changes nothing. `try_start` refuses
+//!   while pending. `cancel` restores the value shown and reaches the host.
+//! - A job dropped unanswered fails `Lost`; a failed one shows the
+//!   service's error, keeping the value shown.
+//! - Removing the state cancels its request; a closed host refuses starts
+//!   and answers the requests still waiting `Closed`.
+//! - A covered window applies an answer with no frame.
+//! - `host_send` queues a request nobody waits on, and its answer wakes
+//!   nothing.
+//! - Idle: no frame while a request waits, none after its answer, and
+//!   steady frames after a reply allocate nothing.
+//!
+//! The hand-off at the window loop's step ends, the main-thread executor
+//! and its wakes are B1b's: here the harness hands its window's outbox to
+//! the fake host when the test asks (`Harness::host`).
+
+use kui_app::testing::{Env, Harness};
+use kui_core::cells::Local;
+use kui_core::host::{
+    Executor, HostCall, HostError, HostRefused, HostReply, HostRequest, OpenUrl, Ticket,
+};
+use kui_core::node::{MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::phase::lane::Paint;
+use kui_core::phase::{Body, PaintCx, Rd, StateId, Untracked};
+use kui_core::remote::{Failure, Remote, ReqId};
+use kui_core::slots::At;
+use kui_counters::alloc::Counting;
+use kui_host::app::host_seam::Seen;
+use kui_host::event::WindowEvent;
+use kui_records::KindId;
+use kui_types::Color;
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+type Opened = Remote<(), HostError>;
+
+kui_core::state! {
+    /// A link's state: the remote its view reads and the call that
+    /// opens it.
+    struct Link {
+        opened: Local<Opened>,
+        call: Untracked<HostCall<()>>,
+    }
+}
+
+kui_core::state! {
+    /// Something else the window shows, which no host answer touches.
+    struct Other {
+        n: Local<u64>,
+    }
+}
+
+/// What a view draws: one square.
+const SQUARE: [f32; 4] = [0.0, 0.0, 10.0, 10.0];
+
+/// A node of `kind` with room for its square that declares a segment, so
+/// its Paint runs.
+fn painting(kind: u16) -> MountSpec {
+    MountSpec {
+        reserve: RecordReserve::NONE.records(KindId::Quad, 1),
+        ..MountSpec::new(NodeKind::new(kind)).segment(SegmentSpec::default())
+    }
+}
+
+/// A colour that follows the remote, so a changed remote writes records.
+fn shade(opened: &Opened) -> Color {
+    match opened {
+        Remote::Idle => Color::rgb(0, 0, 0),
+        Remote::Pending { req, .. } => Color::rgb(1, req.get() as u8, 0),
+        Remote::Ready { req, .. } => Color::rgb(2, req.get() as u8, 0),
+        Remote::Failed { req, .. } => Color::rgb(3, req.get() as u8, 0),
+    }
+}
+
+/// The link's view: it paints what the remote shows, and counts its Paints.
+struct LinkView {
+    st: StateId<Link>,
+    paints: u64,
+}
+
+impl Body for LinkView {
+    fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
+        self.paints += 1;
+        let color = shade(rd.local(&rd.state(self.st).opened));
+        cx.fill_rect(SQUARE, kui_records::Paint::Literal(color));
+    }
+}
+
+/// The other view: it reads only `Other`.
+struct OtherView {
+    st: StateId<Other>,
+    paints: u64,
+}
+
+impl Body for OtherView {
+    fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
+        self.paints += 1;
+        let n = *rd.local(&rd.state(self.st).n);
+        cx.fill_rect(
+            SQUARE,
+            kui_records::Paint::Literal(Color::rgb(n as u8, 9, 9)),
+        );
+    }
+}
+
+/// A settled window with the link's state and view, and the other's.
+struct Window {
+    h: Harness,
+    st: StateId<Link>,
+    other: StateId<Other>,
+    view: NodeId,
+    other_view: NodeId,
+}
+
+impl Window {
+    fn new() -> Self {
+        let mut h = Harness::new(Env::PANEL, ());
+        let root = h.root();
+        let (st, other, view, other_view) = h.edit(|lease| {
+            let (call, replies) = lease.host_call::<()>();
+            let st = lease.insert_state(|cx| Link {
+                opened: cx.local(Remote::Idle),
+                call: Untracked::new(call),
+            });
+            lease.own_inbox(replies, st, |s: &mut Link, marks, reply| {
+                reply.apply(&mut s.opened, marks);
+            });
+            let other = lease.insert_state(|cx| Other { n: cx.local(0) });
+            let view = lease
+                .mount(Some(root), At::End, painting(1), LinkView { st, paints: 0 })
+                .expect("a mount");
+            let other_view = lease
+                .mount(
+                    Some(root),
+                    At::End,
+                    painting(2),
+                    OtherView {
+                        st: other,
+                        paints: 0,
+                    },
+                )
+                .expect("a mount");
+            (st, other, view, other_view)
+        });
+        h.steps(16);
+        let window = Self {
+            h,
+            st,
+            other,
+            view,
+            other_view,
+        };
+        assert_eq!(window.paints(), (1, 1), "each view painted once");
+        window
+    }
+
+    fn start(&mut self, url: &str) -> Result<ReqId, HostRefused> {
+        let st = self.st;
+        self.h
+            .edit(|lease| {
+                lease.update(st, |s, marks| {
+                    s.call
+                        .get_mut()
+                        .start(&mut s.opened, marks, OpenUrl::web(url))
+                })
+            })
+            .expect("the state")
+    }
+
+    fn try_start(&mut self, url: &str) -> Result<ReqId, HostRefused> {
+        let st = self.st;
+        self.h
+            .edit(|lease| {
+                lease.update(st, |s, marks| {
+                    s.call
+                        .get_mut()
+                        .try_start(&mut s.opened, marks, OpenUrl::web(url))
+                })
+            })
+            .expect("the state")
+    }
+
+    fn cancel(&mut self) -> Option<ReqId> {
+        let st = self.st;
+        self.h
+            .edit(|lease| {
+                lease.update(st, |s, marks| s.call.get_mut().cancel(&mut s.opened, marks))
+            })
+            .expect("the state")
+    }
+
+    /// The ticket of the call's last request.
+    fn ticket(&mut self) -> Option<Ticket> {
+        let st = self.st;
+        let lease = self.h.core_mut().lease();
+        lease
+            .state(st)
+            .expect("the state")
+            .call
+            .get(&lease)
+            .ticket()
+    }
+
+    fn opened(&mut self) -> Opened {
+        let st = self.st;
+        let lease = self.h.core_mut().lease();
+        lease
+            .state(st)
+            .expect("the state")
+            .opened
+            .get(&lease)
+            .clone()
+    }
+
+    fn revision(&mut self) -> u32 {
+        let st = self.st;
+        let lease = self.h.core_mut().lease();
+        lease.state(st).expect("the state").opened.revision(&lease)
+    }
+
+    /// Each view's Paints so far: the link's, the other's.
+    fn paints(&self) -> (u64, u64) {
+        let link = self.h.body::<LinkView>(self.view).expect("the view");
+        let other = self.h.body::<OtherView>(self.other_view).expect("the view");
+        (link.paints, other.paints)
+    }
+
+    /// The one request the fake host holds: its ticket.
+    fn held(&self) -> Ticket {
+        let jobs = self.h.host().jobs();
+        assert_eq!(jobs.len(), 1, "{:?}", &*jobs);
+        jobs[0].ticket
+    }
+}
+
+fn ready(req: u64) -> Opened {
+    Remote::Ready {
+        req: ReqId::new(req),
+        value: (),
+    }
+}
+
+/// A request round-trips: pending in its own frame, held by the fake host
+/// as the open-URL request it is, and settled by its answer on the next
+/// frame, which repaints the link's view and not the other.
+#[test]
+fn a_request_round_trips_through_the_fake_host() {
+    let mut w = Window::new();
+    assert_eq!(w.start("https://bank.example/link"), Ok(ReqId::new(1)));
+    assert_eq!(
+        w.opened(),
+        Remote::Pending {
+            req: ReqId::new(1),
+            last: None
+        },
+        "pending in the frame that started it"
+    );
+    w.h.step();
+    assert_eq!(w.paints(), (2, 1), "the pending state painted");
+    let ticket = w.held();
+    assert_eq!(Some(ticket), w.ticket());
+    {
+        let jobs = w.h.host().jobs();
+        assert_eq!(
+            jobs[0].request,
+            HostRequest::OpenUrl(OpenUrl::web("https://bank.example/link"))
+        );
+        assert!(jobs[0].reply.is_some(), "someone waits for this answer");
+    }
+    assert_eq!(
+        w.h.host().seen(),
+        [Seen::Request {
+            ticket,
+            on: Executor::Main
+        }]
+    );
+    let waiting = w.h.steps(8);
+    assert_eq!(waiting.frames, 0, "no frame while the request waits");
+    assert!(w.h.host().answer(ticket, HostReply::Done));
+    w.h.step();
+    assert_eq!(w.opened(), ready(1));
+    assert_eq!(w.paints(), (3, 1), "only the reader repainted");
+    assert_eq!(w.h.steps(8).frames, 0, "idle after the answer");
+}
+
+/// `start` over a pending request queues a cancel of its work before the
+/// new request: the fake host takes the old one out unanswered. An answer
+/// to a superseded request that the host had already taken lands late and
+/// changes nothing.
+#[test]
+fn a_superseding_start_cancels_the_old_request_and_its_late_answer_is_stale() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    let a = w.held();
+    w.start("https://b.example").unwrap();
+    let b = w.held();
+    assert_eq!(
+        w.h.host().seen(),
+        [
+            Seen::Request {
+                ticket: a,
+                on: Executor::Main
+            },
+            Seen::Cancel {
+                ticket: a,
+                held: true
+            },
+            Seen::Request {
+                ticket: b,
+                on: Executor::Main
+            },
+        ]
+    );
+    // A third request supersedes `b`, which the host already took to work
+    // on: its cancel finds nothing held, and its late answer is stale.
+    let taken = w.h.take_host_jobs();
+    w.start("https://c.example").unwrap();
+    let c = w.held();
+    assert!(w.h.host().answer(c, HostReply::Done));
+    w.h.step();
+    assert_eq!(w.opened(), ready(3));
+    let (revision, paints) = (w.revision(), w.paints());
+    for job in taken {
+        assert!(job.answer(Err(HostError::NoHandler)));
+    }
+    w.h.step();
+    assert_eq!(w.opened(), ready(3), "the late answer is stale");
+    assert_eq!(w.revision(), revision, "and marks nothing");
+    assert_eq!(w.paints(), paints);
+    assert_eq!(
+        w.h.host().seen().last(),
+        Some(&Seen::Request {
+            ticket: c,
+            on: Executor::Main
+        })
+    );
+    assert!(w.h.host().seen().contains(&Seen::Cancel {
+        ticket: b,
+        held: false
+    }));
+}
+
+#[test]
+fn try_start_is_refused_busy_while_a_request_is_pending() {
+    let mut w = Window::new();
+    assert_eq!(w.try_start("https://a.example"), Ok(ReqId::new(1)));
+    let revision = w.revision();
+    assert_eq!(w.try_start("https://b.example"), Err(HostRefused::Busy));
+    assert_eq!(w.revision(), revision, "a refusal changes nothing");
+    let ticket = w.held();
+    w.h.host().answer(ticket, HostReply::Done);
+    w.h.step();
+    assert_eq!(w.try_start("https://b.example"), Ok(ReqId::new(2)));
+}
+
+/// A cancel restores the value shown and its cancel reaches the host,
+/// which takes the request out.
+#[test]
+fn a_cancel_restores_the_value_shown_and_reaches_the_host() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    let first = w.held();
+    w.h.host().answer(first, HostReply::Done);
+    w.h.step();
+    w.start("https://b.example").unwrap();
+    let second = w.held();
+    assert_eq!(w.cancel(), Some(ReqId::new(2)));
+    assert_eq!(w.cancel(), None, "nothing pending");
+    assert_eq!(w.opened(), ready(2), "the value shown, kept");
+    assert!(w.h.host().jobs().is_empty());
+    assert_eq!(
+        w.h.host().seen().last(),
+        Some(&Seen::Cancel {
+            ticket: second,
+            held: true
+        })
+    );
+    assert_eq!(w.ticket(), None);
+}
+
+/// A job dropped unanswered fails `Lost`; a failed one shows the
+/// service's error and keeps the value shown.
+#[test]
+fn a_dropped_job_fails_lost_and_a_failed_one_shows_its_error() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    let ticket = w.held();
+    assert!(w.h.host().drop_job(ticket));
+    w.h.step();
+    assert_eq!(w.opened().error(), Some(&Failure::Lost));
+
+    w.start("https://a.example").unwrap();
+    let ticket = w.held();
+    w.h.host().answer(ticket, HostReply::Done);
+    w.h.step();
+    w.start("https://b.example").unwrap();
+    let ticket = w.held();
+    assert!(w.h.host().fail(ticket, HostError::NoHandler));
+    w.h.step();
+    assert_eq!(
+        w.opened(),
+        Remote::Failed {
+            req: ReqId::new(3),
+            error: Failure::App(HostError::NoHandler),
+            last: Some(()),
+        }
+    );
+}
+
+/// Removing the state drops its call, whose cancel reaches the host; the
+/// reply inbox closes with the state, so a late answer goes nowhere.
+#[test]
+fn removing_the_state_cancels_its_request() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    let ticket = w.held();
+    let taken = w.h.take_host_jobs();
+    let st = w.st;
+    assert!(w.h.edit(|lease| lease.remove_state(st)));
+    assert_eq!(
+        w.h.host().seen().last(),
+        Some(&Seen::Cancel {
+            ticket,
+            held: false
+        })
+    );
+    for job in taken {
+        assert!(job.answer(Ok(HostReply::Done)), "the sink takes it");
+    }
+}
+
+/// Once the window's host has ended, the requests still waiting answer
+/// `Closed`, and a start is refused `Closed`, changing nothing.
+#[test]
+fn a_closed_host_refuses_starts_and_answers_waiting_requests_closed() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    w.h.host_outbox().close();
+    w.h.step();
+    assert_eq!(
+        w.opened(),
+        Remote::Failed {
+            req: ReqId::new(1),
+            error: Failure::Closed,
+            last: None
+        }
+    );
+    let revision = w.revision();
+    assert_eq!(w.start("https://b.example"), Err(HostRefused::Closed));
+    assert_eq!(w.revision(), revision, "a refused start changes nothing");
+    assert!(w.h.host().jobs().is_empty());
+    assert!(w.h.host().seen().is_empty(), "nothing was ever handed off");
+}
+
+/// A covered window applies an answer at once, with no frame: the push
+/// into a one-reply inbox fills it, which a covered window ingests on.
+#[test]
+fn a_covered_window_applies_an_answer_with_no_frame() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    w.h.step();
+    let ticket = w.held();
+    w.h.send(WindowEvent::Occluded { occluded: true });
+    let now = w.h.now();
+    w.h.run_until(now);
+    let (builds, presents, ingests) = (w.h.core().builds(), w.h.presents(), w.h.core().ingests());
+    assert!(w.h.host().answer(ticket, HostReply::Done));
+    let now = w.h.now();
+    w.h.run_until(now);
+    assert!(w.h.core().ingests() > ingests, "it ingested the answer");
+    assert_eq!(w.h.core().builds(), builds, "with no frame");
+    assert_eq!(w.h.presents(), presents);
+    assert_eq!(w.opened(), ready(1));
+}
+
+/// `host_send` queues a request with no reply; its answer wakes nothing.
+#[test]
+fn host_send_queues_a_request_nobody_waits_on() {
+    let mut w = Window::new();
+    w.h.edit(|lease| lease.host_send(HostRequest::Activate));
+    w.h.step();
+    let ticket = w.held();
+    assert!(w.h.host().jobs()[0].reply.is_none());
+    assert_eq!(w.h.host().jobs()[0].request, HostRequest::Activate);
+    assert!(w.h.host().answer(ticket, HostReply::Done));
+    assert_eq!(w.h.steps(8).frames, 0, "the answer woke nothing");
+}
+
+/// After a round trip, steady frames (the other view's, each tick)
+/// allocate nothing on the app side or in the renderer's own work.
+#[test]
+fn steady_frames_after_a_reply_allocate_nothing() {
+    let mut w = Window::new();
+    w.start("https://a.example").unwrap();
+    let ticket = w.held();
+    w.h.host().answer(ticket, HostReply::Done);
+    let settled = w.h.step();
+    assert_eq!(w.opened(), ready(1));
+    assert_eq!(settled.frames, 1);
+    let other = w.other;
+    let mut n = 0_u64;
+    w.h.assert_no_allocs(120, |h| {
+        n += 1;
+        h.edit(|lease| lease.update(other, |s, marks| s.n.set(marks, n)));
+    });
+    assert_eq!(w.h.steps(8).frames, 0, "idle again");
+}

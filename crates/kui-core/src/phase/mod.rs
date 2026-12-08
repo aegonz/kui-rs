@@ -115,6 +115,7 @@ mod cx;
 mod dispatch;
 mod edges;
 mod hit;
+mod host;
 mod measure;
 mod memo;
 mod reconcile;
@@ -2149,6 +2150,9 @@ pub struct Phases {
     /// The text engine, when [`Config::text`] is set: boxed, as an engine
     /// is large and `Phases` moves whole.
     text: Option<Box<text::WindowText>>,
+    /// The window's host outbox, which every `HostCall` also holds
+    /// ([`crate::host`], host-seam note B1a).
+    host: std::sync::Arc<crate::host::HostOutbox>,
 }
 
 /// Zero-sized placeholder mounted at the root node by [`Phases::unrooted`]
@@ -2326,6 +2330,7 @@ impl Phases {
             root,
             input: dispatch::InputState::new(),
             text,
+            host: std::sync::Arc::default(),
             config,
         })
     }

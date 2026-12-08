@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
+use kui_core::host::{HostJob, HostOutbox};
 use kui_core::input::{Modifiers as CoreModifiers, NamedKey};
 use kui_core::node::{LaneBits, NodeId};
 use kui_core::phase::{Body, Config, Lease};
@@ -16,6 +17,7 @@ use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, PaceDisplay, RefreshKind, SlotOutcome};
 use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
+use kui_host::app::host_seam::FakeHost;
 use kui_host::app::menu::CommandWords;
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{Iteration, Present, WindowLoop, WindowLoopParts};
@@ -363,6 +365,11 @@ pub struct Harness {
     /// The host calls the window writes, as a runner's cell takes them
     /// ([`Self::take_host_calls`]).
     host_calls: Arc<HostCallCell>,
+    /// The window's host outbox, which the harness hands off from
+    /// ([`Self::host`]).
+    host_outbox: Arc<HostOutbox>,
+    /// The fake host its requests go to ([`Self::host`]).
+    host: FakeHost,
     /// The background the window opened on ([`Self::opened_on`]).
     opened_on: Option<Color>,
     /// The device's raster worker, once started ([`Self::start_glyphs`]):
@@ -595,11 +602,14 @@ impl Harness {
             .core_mut()
             .phases_mut()
             .set_wall_source(Box::new(wall.clone()));
+        let host_outbox = Arc::clone(driver.core().phases().host_outbox());
         let mut harness = Self {
             driver,
             env,
             wall,
             host_calls,
+            host_outbox,
+            host: FakeHost::new(),
             opened_on,
             glyphs: None,
             #[cfg(feature = "metrics")]
@@ -1043,6 +1053,42 @@ impl Harness {
     /// ([`Self::with_attached`]).
     pub fn take_host_calls(&self) -> HostCalls {
         self.host_calls.take()
+    }
+
+    /// The fake host the window's requests go to (host-seam note §3.5),
+    /// after handing it every request started since the last hand-off: it
+    /// holds each for the test to answer, fail or drop, and takes out the
+    /// one a cancel names.
+    ///
+    /// The harness hands off when it is asked, here and in
+    /// [`Self::take_host_jobs`], in the order the requests were started.
+    pub fn host(&self) -> &FakeHost {
+        self.hand_off_host();
+        &self.host
+    }
+
+    /// The requests the window started and the fake host holds, taken out,
+    /// beside [`Self::take_host_calls`]: answer each
+    /// ([`HostJob::answer`]), or drop it, which answers `Lost`.
+    #[must_use]
+    pub fn take_host_jobs(&self) -> Vec<HostJob> {
+        self.hand_off_host();
+        self.host.take()
+    }
+
+    /// The window's host outbox ([`kui_core::phase::Phases::host_outbox`]):
+    /// close it to end the window's host, as a runner does at exit.
+    pub fn host_outbox(&self) -> &Arc<HostOutbox> {
+        &self.host_outbox
+    }
+
+    /// Move the requests waiting in the window's outbox to the fake host.
+    fn hand_off_host(&self) {
+        if self.host_outbox.is_waiting() {
+            let mut jobs = Vec::new();
+            self.host_outbox.take_into(&mut jobs);
+            self.host.receive(jobs);
+        }
     }
 
     /// The window's menu words as the host's menu reads them: the app's

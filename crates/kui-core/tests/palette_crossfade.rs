@@ -566,18 +566,20 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     // The Paint wakes take 8 B of `Tree`: the boxed table, which holds
     // each node's slot. F-621's two hide/show bits on `Layout` and the
     // hidden-check counter fit padding in the default build and take 8 B
-    // under the mutants feature (3432 -> 3440).
+    // under the mutants feature (3432 -> 3440). The window's host outbox
+    // handle takes 8 B in both (host-seam note B1a: 3416 -> 3424, 3440 ->
+    // 3448).
     #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
-        3416,
-        "Phases size must stay pinned at 3416 B"
+        3424,
+        "Phases size must stay pinned at 3424 B"
     );
     #[cfg(all(feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
-        3440,
-        "Phases size under mutants feature must stay pinned at 3440 B"
+        3448,
+        "Phases size under mutants feature must stay pinned at 3448 B"
     );
 }
 
