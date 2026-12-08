@@ -566,6 +566,19 @@ where
 }
 
 impl Queue {
+    /// A queue whose order holds `asks` entries before it grows: a window
+    /// reserves one for each `Props` ask it reserves room for
+    /// ([`crate::paint::props_asks`]), so a Paint that asks for many
+    /// nodes' Props pushes into room it already has (F-519). The order
+    /// also takes the phase's own writes, and a body may ask twice: a
+    /// Paint whose asks and writes together pass the room grows it once.
+    pub(crate) fn with_capacity(asks: usize) -> Self {
+        Self {
+            kinds: Vec::new(),
+            order: Vec::with_capacity(asks),
+        }
+    }
+
     pub(crate) fn push<S, F>(&mut self, id: StateId<S>, write: F)
     where
         S: Send + 'static,

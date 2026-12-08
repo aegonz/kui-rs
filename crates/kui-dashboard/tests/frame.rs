@@ -1410,12 +1410,17 @@ fn a_repaint_with_the_clip_unchanged_runs_no_props() {
     assert_eq!(INSET.with(Cell::get), Some(5.0), "the same inset");
 }
 
-/// A warm resize of 64 frames allocates nothing, whether it keeps their
-/// tier or crosses it, down or up. The warm-up includes a resize each way: kui-core's
-/// Paint keeps room for 16 Props asks and grows its list on the first
-/// resize of more frames than that, once (F-519).
+/// The first resize of 64 frames allocates nothing: each frame's Paint
+/// asks for its Props, and kui-core reserves room for those asks from the
+/// window's node count (F-519). Before, the painter's list of asks had
+/// room for 16 and the phase queue's order started empty, and the first
+/// resize read 6 allocations, 2 and 4 of them. The first crossing of
+/// their tier still grows two other lists of kui-core's once, the hit
+/// index's refits and the deferred measures (10 allocations, 2026-12-08;
+/// not counted here). After that no resize allocates, whether it keeps
+/// the tier or crosses it, down or up.
 #[test]
-fn a_warm_resize_of_64_frames_allocates_nothing() {
+fn the_first_resize_of_64_frames_allocates_nothing() {
     let mut window = Window::open_with(1_300, 800, 1.0, GridSpec::DEFAULT, 64, |d, themes| {
         themes.root(Screen(d))
     });
@@ -1423,17 +1428,35 @@ fn a_warm_resize_of_64_frames_allocates_nothing() {
         window.add(n, WIDE, None);
     }
     window.frame();
-    for width in [1_360, 1_000, 1_300] {
-        window.viewport(width, 800, 1.0);
-        window.frame();
-    }
-    for (width, crosses) in [(1_360, false), (1_000, true), (1_300, true)] {
+    // The adds' hit index is built at the head of the next frame (kui-core's
+    // hit upkeep runs after a frame's present or before the next): an idle
+    // frame builds it, so the first resize counts only itself.
+    window.frame();
+    let mut resize = |width: u32, crosses: bool| {
         clear(&MEASURED);
         clear(&VIEWED);
         window.viewport(width, 800, 1.0);
         let (allocs, step) = allocations(|| window.frame());
         assert_eq!(step.lane(BUILD) > 0, crosses, "at {width}: {step:?}");
-        assert_eq!(allocs, 0, "a warm resize to {width} allocates nothing");
+        assert!(
+            step.lane(PROPS) >= 64,
+            "at {width}, every frame's Props ran: {step:?}"
+        );
+        allocs
+    };
+    assert_eq!(
+        resize(1_360, false),
+        0,
+        "the first resize allocates nothing"
+    );
+    resize(1_000, true);
+    resize(1_300, true);
+    for (width, crosses) in [(1_360, false), (1_000, true), (1_300, true)] {
+        assert_eq!(
+            resize(width, crosses),
+            0,
+            "a warm resize to {width} allocates nothing"
+        );
     }
     let tier = window.body(window.tile(64)).tier();
     assert_eq!(tier, Some(Tier(1)), "crossed down and back up");

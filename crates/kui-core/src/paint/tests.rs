@@ -17,7 +17,7 @@ use kui_records::{
     SegmentId, SeriesDrawRec, SlotRef,
 };
 
-use super::Scratch;
+use super::{PROPS_ASKS, PROPS_ASKS_MIN, Scratch, props_asks};
 use crate::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use crate::phase::{BUILD, Body, BuildCx, Config, PAINT, PaintCx, Phases, Rd, lane};
 use crate::slots::At;
@@ -595,13 +595,25 @@ fn a_reserve_holds_a_given_run_s_extra_block() {
     );
 }
 
+/// A window reserves room for one `Props` ask a node, from a floor up to
+/// the cap, so a Paint whose every node asks grows nothing (F-519).
+#[test]
+fn the_scratch_reserves_a_props_ask_a_node_up_to_the_cap() {
+    assert_eq!(props_asks(0), PROPS_ASKS_MIN);
+    assert_eq!(props_asks(4), PROPS_ASKS_MIN);
+    assert_eq!(props_asks(64), 64);
+    assert_eq!(props_asks(1 << 20), PROPS_ASKS);
+    assert!(Scratch::new(64).props_asks.capacity() >= 64);
+    assert!(Scratch::new(1 << 20).props_asks.capacity() >= PROPS_ASKS);
+}
+
 #[test]
 fn the_scratch_counts_each_time_a_given_push_outgrows_it() {
     let row = RowIndex::new(3).expect("a row");
     let other = RowIndex::new(4).expect("a row");
     let slot = SlotRef::new(1, 1).expect("a slot");
     let glyph = |row| GlyphRec::new([0.0; 2], slot, Paint::slot(1), row);
-    let mut scratch = Scratch::new();
+    let mut scratch = Scratch::new(16);
     scratch.reserve(7);
     let base = scratch.grows;
     // A new run is a header, a bounds block and a glyph's two blocks. In
