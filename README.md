@@ -40,6 +40,82 @@ repository, not just promised.
 The work for each frame is proportional to what changed. KUI does not diff
 the whole tree: state cells mark exactly the nodes they feed.
 
+## How KUI compares
+
+Every UI toolkit picks what to optimise. Most pick portability, a simple
+programming model or a large ecosystem, and for most apps those are the
+right choices. KUI picks frame timing for apps that stay open all day and
+update constantly, and it pays for that elsewhere. This compares designs,
+not speed: the repository holds no benchmarks against other frameworks.
+
+### Frame timing is owned end to end
+
+**The usual approach.** A typical winit and wgpu loop redraws when the
+window asks and presents into a vsync'd queue a few frames deep. Web-stack
+apps (Electron, Tauri) hand timing to the browser engine. Both are portable
+and simple, but a finished frame can wait in the queue before it is shown.
+
+**What KUI does.** Each window runs its frames on its own thread, paced by
+the display link. The swapchain holds one frame in flight, a missed refresh
+is skipped rather than queued, and the present is placed late in the
+refresh, planned from the times earlier frames reached the glass. Every
+present still waits for vsync.
+
+**What it costs.** The pacer is built on macOS and Metal, with a small patch
+to wgpu, so each new platform needs its own. There is no tearing mode for
+people who want one.
+
+### Work follows what changed
+
+**The usual approach.** Immediate-mode GUIs (egui, Dear ImGui) run the whole
+UI code on every repaint. Elm-style toolkits (iced) rebuild a description of
+the view after an update and diff it. Both keep app code short and make
+stale UI hard to write.
+
+**What KUI does.** State lives in typed cells. A read records which node
+depends on which cell, so a write marks only those nodes, and writing an
+equal value marks nothing. The renderer keeps the last picture and redraws
+only the damaged rectangles.
+
+**What it costs.** More machinery and more ceremony: you declare state up
+front and pass a marks handle to each write. Each window also keeps a
+retained texture and composites it onto the screen for every frame.
+
+### Idle costs nothing
+
+**The usual approach.** Game-style loops draw every refresh, which is the
+simplest way to stay smooth. Reactive toolkits sleep until an event arrives.
+
+**What KUI does.** The scheduler produces a frame only when something asked
+for one, and after two idle refreshes it stops the display link. Animations
+stop when they settle, and a covered or minimised window draws no frames.
+
+**What it costs.** Everything that moves must register its demand with the
+scheduler. A plain "redraw every frame" loop is not on offer.
+
+### Steady frames do not allocate
+
+**The usual approach.** Garbage-collected runtimes (Flutter on Dart,
+JavaScript in a webview) make allocation cheap and productive and collect
+later. Most pauses are short, but their timing belongs to the collector.
+
+**What KUI does.** There is no collector. Draw records are written in the
+GPU's byte layout into buffers that stay mapped, so a warm frame has nothing
+to allocate. A test with a counting allocator fails if hovering, scrolling,
+typing known text or resizing allocates in KUI's code or the app's.
+
+**What it costs.** Buffers are reserved ahead, and fixed-capacity types such
+as `InlineText<32>` show up in the API. The first frame that shows new text
+still allocates. wgpu's own allocations are counted separately, not held to
+zero. The mapped-buffer path exists only on Metal.
+
+### The overall price
+
+KUI runs only on macOS 14+ on Apple Silicon today, its APIs change without
+notice before 1.0, and it has a small widget set and no accessibility
+support yet. If you need a cross-platform app this year, or a tool that
+redraws rarely, one of the frameworks above is the better choice.
+
 ## A taste of the API
 
 This is an excerpt from the [reference app](crates/kui-reference/src/lib.rs),
@@ -167,11 +243,12 @@ flowchart TB
 ```
 
 One frame works like this. Input or a cell write marks the nodes that changed.
-The app thread rebuilds only those nodes and writes the result as compact draw
-records in the GPU's byte layout. The render thread draws them by vertex
-pulling from persistently mapped GPU buffers into a retained target. The frame
-is presented on the display link's vsync and timed against the moment it
-reached the glass.
+Each window has its own frame thread, woken by the display link. On it, KUI
+rebuilds only the marked nodes, lays them out and writes the result as compact
+draw records in the GPU's byte layout. The GPU reads them by vertex pulling
+from persistently mapped buffers and redraws only the damaged parts of a
+retained target. The frame is presented on vsync, late in the refresh, and
+timed against the moment it reached the glass.
 
 | Crate | What it holds |
 |---|---|
@@ -200,8 +277,9 @@ See [architecture.md](architecture.md) for each crate's dependencies.
 
 - **4,800+ tests** across the workspace, including headless window tests that
   step a real window one refresh at a time on a scripted clock.
-- **74 [loom](https://github.com/tokio-rs/loom) models** of the lock-free
-  handoffs between the app, render and audio threads.
+- **74 [loom](https://github.com/tokio-rs/loom) models** of the handoffs
+  between threads: the main thread, each window's frame thread, the display
+  link, async tasks and the audio thread.
 - **A pixel oracle.** Frames from the GPU renderer are compared against a CPU
   rasterization of the same draw records.
 - **Allocation gates.** A counting global allocator fails a test if a steady
