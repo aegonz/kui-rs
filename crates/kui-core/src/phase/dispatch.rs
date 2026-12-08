@@ -1785,6 +1785,11 @@ impl Phases {
                     self.leave_all(stamp, now);
                 }
             }
+            // A covered window gets this Cancel as a pointer capture loss
+            // only: its held keys are not cancelled, and their key-ups still
+            // arrive. Ending them on a cover needs a cover cause on
+            // `Input::Cancel`, which MT-25 owns (with the input contract's
+            // §3.1 edit).
             Input::Cancel { .. } => {
                 self.cancel(stamp, now);
                 self.end_latch(stamp, now);
