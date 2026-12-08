@@ -42,9 +42,15 @@
 //! layout whose Command layer types another character, and Option's and
 //! Control's characters, are left to AppKit), and an item takes it; any
 //! other chord falls back to the menu's search, and the line says so
-//! (`fell_back`). An item found but validated off is declined, as AppKit
-//! declines it: the chord goes on, and AppKit's own search after the view
-//! declines it too.
+//! (`fell_back`). So does a chord whose first item AppKit may match by
+//! other rules (a hidden item it still matches, a key equivalent it may
+//! localize or mirror), and one whose item validates off: AppKit
+//! goes on past that item to a later one on the same chord, and its search
+//! runs inside the view's offer, so a chord it takes is told. The menu's
+//! own search also fires the prime (the first chord a new bar or an
+//! activation offers, whose search fills the menus AppKit fills lazily
+//! before the walk) and every chord while a menu fills itself (the chord
+//! table is open): the find reads the bar as the walk saw it.
 //!
 //! **Why fire the live item, and not a detached menu.** A menu outside the
 //! bar would keep AppKit's key-equivalent machinery, the part under
@@ -300,12 +306,15 @@ pub(crate) use mac::{find, fire_item};
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::ops::ControlFlow;
+
     use objc2_06::rc::Retained;
     use objc2_06::runtime::AnyObject;
     use objc2_06::{Message, msg_send, sel};
     use objc2_app_kit_03::{NSApplication, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem};
 
     use super::{Fire, Keyed, one_character, takes};
+    use crate::app::menu_chords::{localizes, mirrors};
 
     /// The item a chord fires, found in the main menu ([`find`]).
     #[derive(Debug)]
@@ -339,7 +348,12 @@ mod mac {
     /// `None` when no item does, and for a key-down whose characters are
     /// not one unit, or not the same character with its modifiers and
     /// without them ([`one_character`]): the caller falls back to the
-    /// menu's search.
+    /// menu's search. `None` too when the first item that takes it is one
+    /// AppKit may match otherwise, so only its search can say which item
+    /// fires: a hidden item it still matches
+    /// (`allowsKeyEquivalentWhenHidden`), a key equivalent it may localize
+    /// to the layout ([`localizes`]) or mirror in a right-to-left interface
+    /// ([`mirrors`]).
     pub(crate) fn find(main: &NSMenu, event: &NSEvent) -> Option<Found> {
         let ignoring = event.charactersIgnoringModifiers()?;
         let typed = event.characters()?;
@@ -350,25 +364,31 @@ mod mac {
         if !one_character(typed.characterAtIndex(0), unit) {
             return None;
         }
-        search(main, keyed(unit, event.modifierFlags()), 0)
+        match search(main, keyed(unit, event.modifierFlags()), 0) {
+            ControlFlow::Break(found) => found,
+            ControlFlow::Continue(()) => None,
+        }
     }
 
-    /// [`find`]'s walk of `menu`, `depth` menus below the main menu.
-    fn search(menu: &NSMenu, key: Keyed, depth: u8) -> Option<Found> {
+    /// [`find`]'s walk of `menu`, `depth` menus below the main menu: on to
+    /// the next menu when no item takes the key, else the item, or `None`
+    /// to leave the chord to AppKit's search.
+    fn search(menu: &NSMenu, key: Keyed, depth: u8) -> ControlFlow<Option<Found>> {
         if depth > DEPTH {
-            return None;
+            return ControlFlow::Continue(());
         }
         for index in 0..menu.numberOfItems() {
             let Some(item) = menu.itemAtIndex(index) else {
                 continue;
             };
-            if item.isHidden() {
+            let hidden = item.isHidden();
+            if let Some(submenu) = item.submenu() {
+                if !hidden && let done @ ControlFlow::Break(_) = search(&submenu, key, depth + 1) {
+                    return done;
+                }
                 continue;
             }
-            if let Some(submenu) = item.submenu() {
-                if let Some(found) = search(&submenu, key, depth + 1) {
-                    return Some(found);
-                }
+            if hidden && !item.allowsKeyEquivalentWhenHidden() {
                 continue;
             }
             let equivalent = item.keyEquivalent();
@@ -380,14 +400,17 @@ mod mac {
                 item.keyEquivalentModifierMask(),
             );
             if takes(held, key) {
-                return Some(Found {
+                let other = hidden
+                    || (localizes(held.unit) && item.allowsAutomaticKeyEquivalentLocalization())
+                    || (mirrors(held.unit) && item.allowsAutomaticKeyEquivalentMirroring());
+                return ControlFlow::Break((!other).then(|| Found {
                     menu: menu.retain(),
                     index,
                     item,
-                });
+                }));
             }
         }
-        None
+        ControlFlow::Continue(())
     }
 
     /// Fire `found` by `fire`, a no-flash arm; whether it was taken: false

@@ -227,6 +227,9 @@ mod mac {
         static SLOW: Cell<Option<Duration>> = const { Cell::new(None) };
         /// The actions AppKit's own item (an item outside the bar) ran.
         static SYSTEM: Cell<u32> = const { Cell::new(0) };
+        /// The actions an item on an earlier item's chord ran
+        /// ([`System`]'s `otherAction:`).
+        static OTHER: Cell<u32> = const { Cell::new(0) };
         /// The key-downs the view forwarded to the root (winit's view).
         static FORWARDED: Cell<u32> = const { Cell::new(0) };
         /// [`System`]'s receiver, for the menus that fill themselves.
@@ -265,6 +268,11 @@ mod mac {
             #[unsafe(method(systemAction:))]
             fn system_action(&self, _sender: Option<&AnyObject>) {
                 SYSTEM.set(SYSTEM.get() + 1);
+            }
+
+            #[unsafe(method(otherAction:))]
+            fn other_action(&self, _sender: Option<&AnyObject>) {
+                OTHER.set(OTHER.get() + 1);
             }
         }
     );
@@ -756,7 +764,7 @@ mod mac {
 
     /// The checks, run in this order on one fixture: a constant, since as a
     /// function the list alone is longer than clippy's line cap.
-    const CHECKS: [Check; 40] = [
+    const CHECKS: [Check; 41] = [
         (
             "the_menu_passes_a_greyed_copys_typed_chord_by",
             the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -808,6 +816,10 @@ mod mac {
         (
             "a_chord_appkit_adds_reaches_the_offer",
             a_chord_appkit_adds_reaches_the_offer,
+        ),
+        (
+            "a_chord_appkit_may_match_otherwise_is_left_to_its_search",
+            a_chord_appkit_may_match_otherwise_is_left_to_its_search,
         ),
         ("a_new_bar_is_walked_again", a_new_bar_is_walked_again),
         (
@@ -906,8 +918,18 @@ mod mac {
             the_app_menu_places_greys_and_hints_its_item,
         ),
         // Last: it shuts the view.
-        ("a_shut_view_greys_every_item", a_shut_view_greys_every_item),
+        (SHUTS_THE_VIEW, a_shut_view_greys_every_item),
     ];
+
+    /// The check that shuts the view, last in [`CHECKS`].
+    const SHUTS_THE_VIEW: &str = "a_shut_view_greys_every_item";
+
+    /// The main menu's searches of a chord the view's find takes: one
+    /// under the menu's own arm, whose search runs through the main menu,
+    /// none under an arm that finds the item itself.
+    fn by_menu() -> u32 {
+        u32::from(menu_fire::fire() == Fire::Menu)
+    }
 
     pub(super) fn run() {
         let mtm = MainThreadMarker::new().expect("the test's main is the main thread");
@@ -930,31 +952,46 @@ mod mac {
         // Arm, Remove, Keep, the six Edit items, Minimize and Close.
         assert_eq!(aim(&t.main, &t.view), 11, "the items the view answers");
         SYSTEM_TARGET.set(Retained::as_ptr(&t.system).cast_mut().cast());
-        // Release builds' mode, whatever the shell set, and the menu's own
-        // search: these checks count its searches, and the route's arms
-        // fall back to it; the arms' own checks below set the route's arm
-        // (`menu_fire::ROUTE`) and put this one back.
+        // Release builds' mode, whatever the shell set.
         menu_chords::set_mode(Mode::Skip);
-        assert!(menu_fire::set_fire(Fire::Menu), "a testing build's switch");
-        for (name, check) in CHECKS {
-            autoreleasepool(|_| check(&mut t));
-            assert!(sent().is_empty(), "{name}: every command read");
-            pasted_after_the_owed_calls(name, 0);
-            assert!(took().is_empty(), "{name}: every press told read");
-            assert_eq!(SYSTEM.get(), 0, "{name}: every system action read");
-            assert_eq!(
-                menu_chords::mode(),
-                Mode::Skip,
-                "{name}: the switch put back"
-            );
-            assert_eq!(menu_fire::fire(), Fire::Menu, "{name}: the arm put back");
-            println!("test menu_view::{name} ... ok");
+        // Every check runs once per arm a chord may fire by: the menu's own
+        // search, then the route (`menu_fire::ROUTE`, F-563), so a reversal
+        // of the route keeps every check. A check that counts the main
+        // menu's searches of a chord the view's find takes expects one
+        // under the menu's arm and none under the route ([`by_menu`]). The
+        // last check shuts the view: it runs in the last pass only.
+        let arms: &[Fire] = if menu_fire::ROUTE == Fire::Menu {
+            &[Fire::Menu]
+        } else {
+            &[Fire::Menu, menu_fire::ROUTE]
+        };
+        let mut passed = 0;
+        for (pass, &arm) in arms.iter().enumerate() {
+            let last = pass + 1 == arms.len();
+            assert!(menu_fire::set_fire(arm), "a testing build's switch");
+            for (name, check) in CHECKS {
+                if !last && name == SHUTS_THE_VIEW {
+                    continue;
+                }
+                autoreleasepool(|_| check(&mut t));
+                assert!(sent().is_empty(), "{name}: every command read");
+                pasted_after_the_owed_calls(name, 0);
+                assert!(took().is_empty(), "{name}: every press told read");
+                assert_eq!(SYSTEM.get(), 0, "{name}: every system action read");
+                assert_eq!(
+                    menu_chords::mode(),
+                    Mode::Skip,
+                    "{name}: the switch put back"
+                );
+                assert_eq!(menu_fire::fire(), arm, "{name}: the arm put back");
+                println!("test menu_view::{name} ({}) ... ok", arm.name());
+                passed += 1;
+            }
         }
         drop(t);
         drop(root);
         println!(
-            "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
-            CHECKS.len()
+            "test result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
         );
     }
 
@@ -1398,6 +1435,61 @@ mod mac {
         window.removeItem(&item);
         assert_eq!(t.offer_counted(f, ctrl_cmd), (false, 1), "removed");
         assert_eq!(SYSTEM.get(), 0);
+    }
+
+    /// The route's find leaves to the menu's own search (inside the view's
+    /// offer, so the press is told) a chord whose item AppKit may match by
+    /// other rules, so the item AppKit fires is the one that runs: a digit
+    /// AppKit localizes to the layout (Cmd-7), and a hidden item it still
+    /// matches (`allowsKeyEquivalentWhenHidden`) ahead of a shown one on the
+    /// same chord (Cmd-F). The main menu searches each such press
+    /// under every arm. The control: the digit, not localized, goes by the
+    /// arm. A first press after an item is added may prime (a localizable
+    /// item walks the table again), so the second press is the one counted.
+    fn a_chord_appkit_may_match_otherwise_is_left_to_its_search(t: &mut Fixture) {
+        let Keys { f, k, seven, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        for (localize, main) in [(true, 1), (false, by_menu())] {
+            let (window, item) = t.add_item("7", NSEventModifierFlags::Command, localize);
+            for press in 0..2 {
+                let (taken, view, searched) = t.dispatch_counted(&typed(seven, cmd));
+                let what = format!("Cmd-7, localized {localize}, press {press}");
+                assert!(taken && view == 1, "{what}");
+                if press == 1 {
+                    assert_eq!(searched, main, "{what}: the main menu's searches");
+                }
+                assert_eq!(SYSTEM.replace(0), 1, "{what}: its action ran once");
+                assert_eq!(took().len(), 1, "{what}: the press told");
+            }
+            window.removeItem(&item);
+        }
+        let (window, hidden) = t.add_item("f", NSEventModifierFlags::Command, true);
+        hidden.setHidden(true);
+        // SAFETY: NSMenuItem's setter (macOS 10.13 and later): a `BOOL` in,
+        // nothing out.
+        let () = unsafe { msg_send![&*hidden, setAllowsKeyEquivalentWhenHidden: true] };
+        let (_, shown) = t.add_item("f", NSEventModifierFlags::Command, true);
+        // SAFETY: an action method of the item's target ([`System`]): the
+        // sender in, nothing out.
+        unsafe { shown.setAction(Some(sel!(otherAction:))) };
+        for press in 0..2 {
+            let (taken, view, searched) = t.dispatch_counted(&typed(f, cmd));
+            let what = format!("Cmd-F, press {press}");
+            assert!(taken && view == 1, "{what}");
+            if press == 1 {
+                assert_eq!(searched, 1, "{what}: the menu's own search");
+            }
+            assert_eq!(SYSTEM.replace(0), 1, "{what}: the hidden item's action");
+            assert_eq!(OTHER.replace(0), 0, "{what}: not the shown one's");
+            assert_eq!(took().len(), 1, "{what}: the press told");
+        }
+        window.removeItem(&hidden);
+        window.removeItem(&shown);
     }
 
     /// A new bar is walked again: its first offer searches it, then its
@@ -1982,14 +2074,14 @@ mod mac {
         t.focus(ImeMode::Disabled, false);
         assert_eq!(
             t.dispatch_counted(&typed(k, cmd)),
-            (true, 1, 1),
-            "Keep: the view's search, through the main menu"
+            (true, 1, by_menu()),
+            "Keep: the view's search, through the main menu under its arm"
         );
         assert_eq!(sent(), [(Command::App(KEEP), true)]);
         assert_eq!(took().len(), 1);
         assert_eq!(
             t.dispatch_counted(&typed(delete, cmd)),
-            (true, 1, 1),
+            (true, 1, by_menu()),
             "Remove, no field: held, searched, taken"
         );
         assert_eq!(sent(), [(Command::App(REMOVE), true)]);
@@ -2108,8 +2200,8 @@ mod mac {
         );
         assert_eq!(
             menu_chords::main_searches() - main,
-            1,
-            "the view's search ran through the main menu, not skipped"
+            by_menu(),
+            "the view's search ran (through the main menu under its arm), not skipped"
         );
         assert_eq!(sent(), [(Command::App(REMOVE), true)]);
         assert_eq!(took().len(), 1, "the press told");
@@ -2532,7 +2624,11 @@ mod mac {
 
     /// The app becoming active (`NSApplicationDidBecomeActiveNotification`)
     /// walks the menu again after the next search: Cmd-Left, passed by
-    /// before, is searched once (no mark), then passed by again.
+    /// before, is searched once (no mark), then passed by again. That
+    /// search, the prime, is the menu's own under every arm, so AppKit
+    /// fills its lazy menus (Services, Window) before the walk: Cmd-K,
+    /// which the route's find takes, primes through the main menu, and only
+    /// the next press goes by the arm.
     fn activation_walks_the_menu_again(t: &mut Fixture) {
         let Keys { k, left, .. } = t.keys;
         let cmd = CGEventFlags::MaskCommand;
@@ -2557,6 +2653,23 @@ mod mac {
         );
         assert!(!menu_chords::marked(), "a primed chord: no mark");
         assert_eq!(t.offer_counted(left, cmd), (false, 0), "passed by again");
+        // SAFETY: as above.
+        unsafe {
+            NSNotificationCenter::defaultCenter()
+                .postNotificationName_object(NSApplicationDidBecomeActiveNotification, Some(&app));
+        }
+        for (main, what) in [
+            (1, "the prime: the menu's own search"),
+            (by_menu(), "the arm"),
+        ] {
+            assert_eq!(
+                t.dispatch_counted(&typed(k, cmd)),
+                (true, 1, main),
+                "Keep, {what}"
+            );
+            assert_eq!(sent(), [(Command::App(KEEP), true)], "{what}");
+            assert_eq!(took().len(), 1, "{what}: the press told");
+        }
     }
 
     /// The menus' did-send notices posted while `run` runs.
@@ -2605,6 +2718,7 @@ mod mac {
         assert!(t.offer(k), "walked");
         assert_eq!(sent().len(), 1);
         assert_eq!(took().len(), 1);
+        let arm = menu_fire::fire();
         for (fire, notices) in [(Fire::Item, 1), (Fire::Send, 0)] {
             menu_fire::set_fire(fire);
             t.focus(ImeMode::Disabled, false);
@@ -2652,14 +2766,17 @@ mod mac {
             assert_eq!(sent(), [(command, true)], "the menu's own: {command:?}");
             assert_eq!(took().len(), 1, "the menu's own: {command:?} told");
         }
+        menu_fire::set_fire(arm);
     }
 
     /// A no-flash arm declines an item the view validates off, as the
     /// menu's search does: with the prefilter off (so the view searches a
     /// chord the gate would pass by) and Keep disabled by the window's
     /// words, the arm finds Keep, its validation says no, and the view
-    /// declines Cmd-K; AppKit's own search after it declines it too, and the
-    /// key reaches `keyDown:`. The control: Keep enabled, the arm takes it.
+    /// falls back to the menu's search inside its offer (AppKit may go on
+    /// to a later item on the chord), which declines Cmd-K; AppKit's own
+    /// search after the view declines it too, and the key reaches
+    /// `keyDown:`. The control: Keep enabled, the arm takes it.
     fn a_no_flash_arm_declines_an_item_validated_off(t: &mut Fixture) {
         let k = t.keys.k;
         let cmd = CGEventFlags::MaskCommand;
@@ -2669,14 +2786,16 @@ mod mac {
         assert_eq!(sent().len(), 1);
         assert_eq!(took().len(), 1);
         menu_chords::set_mode(Mode::Off);
+        let arm = menu_fire::fire();
         for fire in [Fire::Item, Fire::Send] {
             menu_fire::set_fire(fire);
             WORDS.publish(!on(KEEP), 0);
             let forwarded = FORWARDED.get();
             assert_eq!(
                 t.dispatch_counted(&typed(k, cmd)),
-                (false, 1, 1),
-                "{fire:?}: declined by the view, then by AppKit's search"
+                (false, 1, 2),
+                "{fire:?}: declined by the view's arm, by the menu's search it falls back to, \
+                 then by AppKit's search"
             );
             assert_eq!(FORWARDED.get(), forwarded + 1, "{fire:?}: on to keyDown:");
             assert!(sent().is_empty(), "{fire:?}: nothing sent");
@@ -2690,7 +2809,7 @@ mod mac {
             assert_eq!(sent(), [(Command::App(KEEP), true)], "{fire:?}");
             assert_eq!(took().len(), 1, "{fire:?}");
         }
-        menu_fire::set_fire(Fire::Menu);
+        menu_fire::set_fire(arm);
         menu_chords::set_mode(Mode::Skip);
     }
 
@@ -2712,6 +2831,7 @@ mod mac {
         assert!(t.offer(k), "walked");
         assert_eq!(sent().len(), 1);
         assert_eq!(took().len(), 1);
+        let arm = menu_fire::fire();
         menu_fire::set_fire(Fire::Item);
         SLOW.set(Some(Duration::from_millis(2)));
         let lines = captured(tracing::Level::DEBUG, || {
@@ -2801,6 +2921,7 @@ mod mac {
         }
         assert!(!line.contains(" find_micros="), "the menu's arm: {line:?}");
         spans_add_up("the menu's press", line);
+        menu_fire::set_fire(arm);
     }
 
     /// The one search line in `lines`.

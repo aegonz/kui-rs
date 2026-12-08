@@ -252,6 +252,23 @@ const fn class(unit: u16) -> Class {
     }
 }
 
+/// Whether AppKit may localize a key equivalent of `unit` to the layout
+/// (`allowsAutomaticKeyEquivalentLocalization`): a digit, a punctuation
+/// mark or a character outside ASCII; never a letter or a layout-free key.
+pub const fn localizes(unit: u16) -> bool {
+    matches!(class(unit), Class::Symbol | Class::Foreign)
+}
+
+/// Whether `unit` is one of a pair AppKit mirrors in a right-to-left
+/// interface (`allowsAutomaticKeyEquivalentMirroring`): the arrows Left and
+/// Right, `[]`, `{}`, `()` and `<>`.
+pub const fn mirrors(unit: u16) -> bool {
+    matches!(
+        unit,
+        0xF702 | 0xF703 | 0x5B | 0x5D | 0x7B | 0x7D | 0x28 | 0x29 | 0x3C | 0x3E
+    )
+}
+
 /// `unit` as the table holds it: letters in lower case, the keys AppKit
 /// matches to one another as one, each mirrored pair as one.
 pub const fn fold(unit: u16) -> u16 {
@@ -334,7 +351,7 @@ impl ChordTable {
             self.open |= !key.is_empty();
             return;
         };
-        self.wild |= localizable && matches!(class(unit), Class::Symbol | Class::Foreign);
+        self.wild |= localizable && localizes(unit);
         let key = chord_key(unit, mods);
         match self.entries.binary_search_by_key(&key, |&(key, _)| key) {
             Ok(at) => {
@@ -617,7 +634,7 @@ mod switch {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{clear, clear_stale, gate, main_menu_search, pass, skipped, skips, walked};
+pub use mac::{clear, clear_stale, gate, is_open, main_menu_search, pass, skipped, skips, walked};
 #[cfg(all(target_os = "macos", feature = "testing"))]
 pub use mac::{main_searches, marked, state};
 
@@ -1114,6 +1131,19 @@ mod mac {
                 live.dirty.set(true);
             }
         });
+    }
+
+    /// Whether the table is open: a menu fills itself inside a search, or
+    /// a key equivalent is more than one unit, so the walk does not vouch
+    /// for the items a search sees. The view then fires a chord by the
+    /// menu's own search ([`crate::app::menu_fire`]). One thread-local
+    /// read; open while a walk holds the table.
+    pub fn is_open() -> bool {
+        LIVE.with(|live| {
+            live.table
+                .try_borrow()
+                .map_or(true, |table| table.is_open())
+        })
     }
 
     /// The table's state, for tests: the chords held and whether it is

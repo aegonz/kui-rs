@@ -153,9 +153,12 @@
 //!   disabled after the menu validated it (a menu left open across the
 //!   change) sends nothing when clicked. The view finds and fires the
 //!   chord's item itself, with no search of the menu and no title
-//!   highlight, and falls back to the menu's search when it finds none
-//!   ([`crate::app::menu_fire::ROUTE`], F-563's route, `send`); a dev
-//!   build's switch picks another arm.
+//!   highlight, and falls back to the menu's search when it finds none or
+//!   declines it ([`crate::app::menu_fire::ROUTE`], F-563's route,
+//!   `send`); a dev build's switch picks another arm. The menu's own
+//!   search fires the first chord a new bar or an activation offers (the
+//!   prime, which fills the lazy Services and Window menus before the
+//!   walk) and every chord while a menu fills itself.
 //!
 //! **The mode** is the latest snapshot's ([`kui_types::ImeSnapshot::mode`]),
 //! applied as the view takes it ([`TextView::sync`]), so it changes only
@@ -2667,8 +2670,10 @@ fn mods_of(flags: NSEventModifierFlags) -> &'static str {
 /// ([`menu_chords::gate`]); `prime`: the menu is walked after this search
 /// (logged as `prime`). The search is the view's own find and fire of the
 /// item by the route ([`menu_fire::ROUTE`], [`fire_chord`]), or the menu's
-/// own (`performKeyEquivalent:`) when the route finds no item or a dev
-/// build's switch picks it.
+/// own (`performKeyEquivalent:`) when the route finds no item, declines
+/// the one it finds, or a dev build's switch picks it; always the menu's
+/// own for the prime and while the chord table is open
+/// ([`menu_chords::is_open`]).
 ///
 /// With debug events on, one debug line per search, as the beep's
 /// ([`crate::app::host_calls::system_beep`]): the search's time (`micros`),
@@ -2702,7 +2707,15 @@ fn search_menu(
 ) -> bool {
     #[cfg(feature = "testing")]
     SEARCHES.set(SEARCHES.get().wrapping_add(1));
-    let fire = menu_fire::fire();
+    // The view's find reads the bar as the last walk saw it: the menu's own
+    // search fires the prime (it fills the menus AppKit fills lazily, at
+    // the first search, before the walk that follows it) and any chord
+    // while the table is open (a menu that fills itself inside a search).
+    let fire = if prime || menu_chords::is_open() {
+        Fire::Menu
+    } else {
+        menu_fire::fire()
+    };
     if !tracing::enabled!(tracing::Level::DEBUG) {
         return fire_chord(menu, event, fire, false).taken;
     }
@@ -2760,9 +2773,11 @@ struct Fired {
     /// The chord was taken.
     taken: bool,
     /// When the view's arm found the item, in seconds on the key-down's
-    /// clock, while stamped; `None` for the menu's own search.
+    /// clock, while stamped; `None` for the menu's own search and when the
+    /// arm found none.
     found_at: Option<f64>,
-    /// The view's arm found no item, and the menu's own search ran.
+    /// The view's arm found no item, or declined the one it found, and the
+    /// menu's own search ran.
     fell_back: bool,
 }
 
@@ -2771,24 +2786,30 @@ struct Fired {
 /// its title highlight), or the item the view finds ([`menu_fire::find`])
 /// sent by its menu (with the highlight) or by the application (without
 /// it) ([`menu_fire::fire_item`]), falling back to the menu's search when
-/// it finds none. `stamp`: read the clock as the item is found (debug
+/// it finds none, or when the item it finds validates off: AppKit's search
+/// goes on past such an item to a later one on the same chord, and runs
+/// here, inside the view's offer, so a chord it takes is told
+/// (`MenuTook`). `stamp`: read the clock as the item is found (debug
 /// events on).
 fn fire_chord(menu: &NSMenu, event: &NSEvent, fire: Fire, stamp: bool) -> Fired {
-    let search = |fell_back| Fired {
+    let search = |found_at, fell_back| Fired {
         taken: menu.performKeyEquivalent(event),
-        found_at: None,
+        found_at,
         fell_back,
     };
     if fire == Fire::Menu {
-        return search(false);
+        return search(None, false);
     }
     let Some(found) = menu_fire::find(menu, event) else {
-        return search(true);
+        return search(None, true);
     };
     let found_at = stamp.then(uptime);
     let app = NSApplication::sharedApplication(MainThreadMarker::from(menu));
+    if !menu_fire::fire_item(&app, &found, fire) {
+        return search(found_at, true);
+    }
     Fired {
-        taken: menu_fire::fire_item(&app, &found, fire),
+        taken: true,
         found_at,
         fell_back: false,
     }
