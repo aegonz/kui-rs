@@ -22,8 +22,8 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextShaping, 
 use kui_widgets::feel::{Feel, Finish, Layer, Part, Recipe, State, StateLook};
 use kui_widgets::theme::{Palette, Scheme, Srgb, Token};
 use kui_widgets::{
-    Button, Component, FieldState, NumError, NumField, NumFieldBody, NumFieldState, Root,
-    STEPPER_HOLD_DELAY, STEPPER_REPEAT_INTERVAL, TextField, TextFieldBody, Theme, Themes, Ui,
+    Button, Component, FieldState, NumError, NumField, NumFieldBody, NumFieldState, NumSelection,
+    Root, STEPPER_HOLD_DELAY, STEPPER_REPEAT_INTERVAL, TextField, TextFieldBody, Theme, Themes, Ui,
 };
 
 const CAP: DeltaCapacity = DeltaCapacity {
@@ -239,6 +239,37 @@ fn up_at(at: Point, now: Instant) -> Input {
         modifiers: Modifiers::NONE,
         stamp: Stamp::at(now),
     }
+}
+
+/// A press and release of `button` at `at`, 20 ms apart.
+fn press(button: Pointer, at: Point, now: Instant) -> [Input; 2] {
+    [
+        Input::Down {
+            button,
+            at,
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(now),
+        },
+        Input::Up {
+            button,
+            at,
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(now + Duration::from_millis(20)),
+        },
+    ]
+}
+
+/// Drains `phases` until `style`'s numeric table lands.
+fn wait_for_numeric(phases: &mut Phases, style: StyleId) {
+    let engine = phases.text_mut().expect("text engine");
+    kui_text::testing::wait_for_numeric_worker(
+        &library(),
+        || {
+            engine.drain_numeric();
+            engine.numeric(style).map(|_| ())
+        },
+        "numeric table did not land",
+    );
 }
 
 fn bounds_of(phases: &Phases, node: NodeId) -> [f32; 4] {
@@ -836,6 +867,7 @@ struct TicketRig {
     st: StateId<TicketState>,
     log: StateId<BubbleLog>,
     themes: Themes,
+    style: StyleId,
     field: NodeId,
     other_btn: NodeId,
 }
@@ -894,9 +926,15 @@ impl TicketRig {
             st,
             log,
             themes,
+            style: numeric,
             field,
             other_btn,
         }
+    }
+
+    fn selection(&mut self) -> NumSelection {
+        let lease = self.phases.lease();
+        lease.state(self.st).unwrap().limit.get(&lease).selection()
     }
 
     fn val(&mut self) -> Fixed {
@@ -1212,35 +1250,37 @@ fn numfield_clamp_bounds_and_out_of_range_error() {
     assert_eq!(rig.val(), fx(500, 2));
 }
 
+/// Dispatches `inputs` 600 ms after the last batch (no multi-click, no hold).
+fn keys(rig: &mut TicketRig, t: &mut Instant, inputs: &[Input]) {
+    *t += Duration::from_millis(600);
+    dispatch_at(
+        &mut rig.phases,
+        &mut rig.pending,
+        &mut rig.delta,
+        inputs,
+        *t,
+    );
+}
+
+/// A primary click at `at`, 600 ms after the last batch.
+fn click(rig: &mut TicketRig, t: &mut Instant, at: Point, modifiers: Modifiers) {
+    *t += Duration::from_millis(600);
+    let up = *t + Duration::from_millis(20);
+    let inputs = [down_at(at, modifiers, *t), up_at(at, up)];
+    dispatch_at(
+        &mut rig.phases,
+        &mut rig.pending,
+        &mut rig.delta,
+        &inputs,
+        up,
+    );
+}
+
 /// F-645 (a): a step that cannot move a clean value (a press at a clamp
 /// wall) commits nothing, by key, by Shift+key and by the stepper; the step
 /// that reaches the wall, and a draft committed at the wall, commit once.
 #[test]
 fn numfield_press_at_each_clamp_wall_commits_nothing() {
-    // Each input batch goes 600 ms after the last (no multi-click, no hold).
-    fn keys(rig: &mut TicketRig, t: &mut Instant, inputs: &[Input]) {
-        *t += Duration::from_millis(600);
-        dispatch_at(
-            &mut rig.phases,
-            &mut rig.pending,
-            &mut rig.delta,
-            inputs,
-            *t,
-        );
-    }
-    fn click(rig: &mut TicketRig, t: &mut Instant, at: Point, modifiers: Modifiers) {
-        *t += Duration::from_millis(600);
-        let up = *t + Duration::from_millis(20);
-        let inputs = [down_at(at, modifiers, *t), up_at(at, up)];
-        dispatch_at(
-            &mut rig.phases,
-            &mut rig.pending,
-            &mut rig.delta,
-            &inputs,
-            up,
-        );
-    }
-
     let (min, max) = (fx(5, 2), fx(500, 2));
     let mut rig = TicketRig::new(
         fx(490, 2),
@@ -1318,6 +1358,52 @@ fn numfield_press_at_each_clamp_wall_commits_nothing() {
     click(&mut rig, &mut t, plus_pt, Modifiers::NONE);
     assert_eq!(rig.val(), fx(10, 2));
     assert_eq!(rig.committed(), vec![max, max, fx(10, 2)]);
+}
+
+/// A step from a draft that does not parse starts from the app's latest
+/// value (`live`), not from the older committed one; at a wall it commits
+/// nothing, since no draft turned into a value.
+#[test]
+fn numfield_step_from_an_unparsable_draft_starts_at_the_app_value() {
+    let mut rig = TicketRig::new(
+        fx(310, 2),
+        Some(two_tier_steps()),
+        Some((fx(5, 2), fx(500, 2))),
+        false,
+        false,
+        None,
+    );
+    rig.phases.lease().focus(Some(rig.field));
+    let mut t = Instant::now();
+    let up = key_named(NamedKey::ArrowUp, Modifiers::NONE, false);
+
+    // Draft "-" (no number), then the app writes 3.50 under it.
+    let inputs = [cmd(Command::SelectAll), key_char(&mut rig.pending, "-")];
+    keys(&mut rig, &mut t, &inputs);
+    assert!(rig.dirty());
+    rig.phases.lease().update(rig.st, |s, marks| {
+        s.limit.set(marks, fx(350, 2));
+    });
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+    assert_eq!((rig.val(), rig.live()), (fx(310, 2), fx(350, 2)));
+    // Up steps from 3.50, not from 3.10.
+    keys(&mut rig, &mut t, &[up]);
+    assert_eq!(rig.val(), fx(360, 2));
+    assert_eq!(rig.committed(), vec![fx(360, 2)]);
+
+    // At the top wall, Up from a draft that does not parse commits nothing
+    // and shows the value again.
+    rig.phases.lease().update(rig.st, |s, marks| {
+        s.limit.set(marks, fx(500, 2));
+    });
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+    let inputs = [cmd(Command::SelectAll), key_char(&mut rig.pending, "-")];
+    keys(&mut rig, &mut t, &inputs);
+    keys(&mut rig, &mut t, &[up]);
+    assert_eq!(rig.val(), fx(500, 2));
+    assert_eq!(rig.text(), "5.00");
+    assert!(!rig.dirty());
+    assert_eq!(rig.committed(), vec![fx(360, 2)], "no commit at the wall");
 }
 
 #[test]
@@ -1529,18 +1615,321 @@ fn numfield_entry_mode_full_lifecycle() {
     assert_eq!(rig.committed(), vec![fx(37, 0)]);
 }
 
+/// In entry mode a step (key or stepper) edits the draft as typing does:
+/// Enter commits once with the last value, Escape and a blur revert and
+/// commit nothing.
+#[test]
+fn numfield_entry_mode_steps_edit_the_draft_until_enter() {
+    let mut rig = TicketRig::new(
+        fx(10, 0),
+        Some(Steps::uniform(fx(1, 0))),
+        Some((fx(1, 0), fx(999, 0))),
+        true,
+        true,
+        Some(180.0),
+    );
+    let b = bounds_of(&rig.phases, rig.field);
+    let plus_pt = Point::new(b[2] - 14.0, 0.5 * (b[1] + b[3]));
+    let btn_b = bounds_of(&rig.phases, rig.other_btn);
+    let btn_pt = Point::new(0.5 * (btn_b[0] + btn_b[2]), 0.5 * (btn_b[1] + btn_b[3]));
+    let up = key_named(NamedKey::ArrowUp, Modifiers::NONE, false);
+    let down = key_named(NamedKey::ArrowDown, Modifiers::NONE, false);
+    let enter = key_named(NamedKey::Enter, Modifiers::NONE, false);
+    let escape = key_named(NamedKey::Escape, Modifiers::NONE, false);
+    let mut t = Instant::now();
+
+    // Up, Up: the draft reads 12; nothing commits yet.
+    rig.phases.lease().focus(Some(rig.field));
+    keys(&mut rig, &mut t, &[up, up]);
+    assert_eq!(rig.text(), "12");
+    assert!(rig.dirty());
+    assert_eq!(rig.val(), fx(10, 0));
+    assert!(
+        rig.committed().is_empty(),
+        "a step in entry mode commits nothing"
+    );
+    // Enter commits once, with the last value, and leaves the field.
+    keys(&mut rig, &mut t, &[enter]);
+    assert_eq!(rig.committed(), vec![fx(12, 0)]);
+    assert_eq!(rig.val(), fx(12, 0));
+    assert!(!rig.dirty());
+    assert_eq!(rig.phases.focused(), None);
+
+    // Up, Up, Escape: back to 12, no commit.
+    rig.phases.lease().focus(Some(rig.field));
+    keys(&mut rig, &mut t, &[up, up]);
+    assert_eq!(rig.text(), "14");
+    keys(&mut rig, &mut t, &[escape]);
+    assert_eq!(rig.text(), "12");
+    assert!(!rig.dirty());
+    assert_eq!(rig.phases.focused(), None);
+    assert_eq!(rig.committed(), vec![fx(12, 0)], "Escape commits nothing");
+
+    // Up, Up, then a click on the button (a blur): back to 12, no commit.
+    rig.phases.lease().focus(Some(rig.field));
+    keys(&mut rig, &mut t, &[up, up]);
+    assert_eq!(rig.text(), "14");
+    click(&mut rig, &mut t, btn_pt, Modifiers::NONE);
+    assert_eq!(rig.phases.focused(), Some(rig.other_btn));
+    assert_eq!(rig.text(), "12");
+    assert!(!rig.dirty());
+    assert_eq!(rig.committed(), vec![fx(12, 0)], "a blur commits nothing");
+
+    // Up then Down lands on the app's value: the field is clean again.
+    rig.phases.lease().focus(Some(rig.field));
+    keys(&mut rig, &mut t, &[up, down]);
+    assert_eq!(rig.text(), "12");
+    assert!(!rig.dirty());
+    keys(&mut rig, &mut t, &[escape]);
+    assert_eq!(rig.committed(), vec![fx(12, 0)]);
+
+    // The stepper: two clicks on `+` focus the field and edit the draft; a
+    // blur reverts them.
+    click(&mut rig, &mut t, plus_pt, Modifiers::NONE);
+    click(&mut rig, &mut t, plus_pt, Modifiers::NONE);
+    assert_eq!(rig.phases.focused(), Some(rig.field));
+    assert_eq!(rig.text(), "14");
+    assert!(rig.dirty());
+    assert_eq!(
+        rig.committed(),
+        vec![fx(12, 0)],
+        "a stepper click commits nothing"
+    );
+    click(&mut rig, &mut t, btn_pt, Modifiers::NONE);
+    assert_eq!(rig.text(), "12");
+    assert_eq!(rig.committed(), vec![fx(12, 0)]);
+
+    // A stepper click then Enter commits once.
+    click(&mut rig, &mut t, plus_pt, Modifiers::NONE);
+    keys(&mut rig, &mut t, &[enter]);
+    assert_eq!(rig.committed(), vec![fx(12, 0), fx(13, 0)]);
+    assert_eq!(rig.val(), fx(13, 0));
+    assert_eq!(rig.phases.focused(), None);
+}
+
+/// A clean app write keeps an entry field's select-all, so typing still
+/// replaces the whole value; a field showing a caret keeps a caret.
+#[test]
+fn numfield_clean_app_write_keeps_select_all() {
+    let mut rig = TicketRig::new(
+        fx(10, 0),
+        Some(Steps::uniform(fx(1, 0))),
+        Some((fx(1, 0), fx(999, 0))),
+        false,
+        true,
+        None,
+    );
+    let mut t = Instant::now();
+
+    // Entry focus selects all; an app write lands while the field is clean.
+    rig.phases.lease().focus(Some(rig.field));
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+    assert_eq!(rig.selection(), NumSelection::all(2));
+    rig.phases.lease().update(rig.st, |s, marks| {
+        s.limit.set(marks, fx(250, 0));
+    });
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+    assert_eq!(rig.text(), "250");
+    assert_eq!(rig.selection(), NumSelection::all(3), "select-all survives");
+    let inputs = [
+        key_char(&mut rig.pending, "3"),
+        key_char(&mut rig.pending, "7"),
+        key_named(NamedKey::Enter, Modifiers::NONE, false),
+    ];
+    keys(&mut rig, &mut t, &inputs);
+    assert_eq!(
+        rig.committed(),
+        vec![fx(37, 0)],
+        "typing replaced the whole value"
+    );
+
+    // A caret stays a caret (at the end) through an app write.
+    let mut rig = TicketRig::new(fx(10, 0), None, None, false, false, None);
+    rig.phases.lease().focus(Some(rig.field));
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+    assert!(rig.selection().is_caret());
+    rig.phases.lease().update(rig.st, |s, marks| {
+        s.limit.set(marks, fx(250, 0));
+    });
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+    assert_eq!(rig.selection(), NumSelection::caret(3));
+}
+
+/// A right click focuses an entry field (select-all); the left click after
+/// it is a new press and places a caret. Only the primary press that gave
+/// the focus keeps the select-all.
+#[test]
+fn entry_fields_keep_select_all_only_for_the_press_that_focused_them() {
+    // NumField.
+    let mut rig = TicketRig::new(fx(1234, 0), None, None, false, true, Some(180.0));
+    let b = bounds_of(&rig.phases, rig.field);
+    let text_pt = Point::new(b[0] + 16.0, 0.5 * (b[1] + b[3]));
+    let mut t = Instant::now();
+    let right = press(Pointer::Secondary, text_pt, t);
+    dispatch_at(
+        &mut rig.phases,
+        &mut rig.pending,
+        &mut rig.delta,
+        &right,
+        t + Duration::from_millis(20),
+    );
+    assert_eq!(rig.phases.focused(), Some(rig.field));
+    assert_eq!(rig.selection(), NumSelection::all(4));
+    click(&mut rig, &mut t, text_pt, Modifiers::NONE);
+    assert!(rig.selection().is_caret(), "the left click places a caret");
+    // Control: a left click that gives the focus keeps the select-all.
+    rig.phases.lease().focus(None);
+    step_frame(&mut rig.phases, &mut rig.delta, false);
+    click(&mut rig, &mut t, text_pt, Modifiers::NONE);
+    assert_eq!(rig.selection(), NumSelection::all(4));
+
+    // Entry TextField.
+    let (cfg, _, plain) = config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 200, 2.0);
+    let (st, themes) = {
+        let mut lease = unrooted.lease();
+        let themes = TEST_THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| TextEntryState {
+            symbol: FieldState::with_text(cx, "AAPL"),
+            plain: FieldState::with_text(cx, "NOTE"),
+            submits: cx.local(Vec::new()),
+        });
+        (st, themes)
+    };
+    let mut phases = unrooted.root(themes.root(TextEntryScreen { st, style: plain }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    step_frame(&mut phases, &mut delta, true);
+    type EntryBody =
+        TextFieldBody<Lens<TextEntryState, FieldState>, (), Action<TextEntryState, (), ()>>;
+    let entry_node = nodes_of::<EntryBody>(&phases)[0];
+    let b = bounds_of(&phases, entry_node);
+    let mid = Point::new(0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]));
+    let selected = |phases: &mut Phases| {
+        let lease = phases.lease();
+        lease
+            .state(st)
+            .unwrap()
+            .symbol
+            .get(&lease)
+            .selected_text()
+            .to_owned()
+    };
+    t += Duration::from_millis(600);
+    let right = press(Pointer::Secondary, mid, t);
+    let up = t + Duration::from_millis(20);
+    dispatch_at(&mut phases, &mut pending, &mut delta, &right, up);
+    assert_eq!(phases.focused(), Some(entry_node));
+    assert_eq!(selected(&mut phases), "AAPL");
+    t += Duration::from_millis(600);
+    let left = press(Pointer::Primary, mid, t);
+    let up = t + Duration::from_millis(20);
+    dispatch_at(&mut phases, &mut pending, &mut delta, &left, up);
+    assert_eq!(selected(&mut phases), "", "the left click places a caret");
+    // Control: a left click that gives the focus keeps the select-all.
+    phases.lease().focus(None);
+    step_frame(&mut phases, &mut delta, false);
+    t += Duration::from_millis(600);
+    let left = press(Pointer::Primary, mid, t);
+    let up = t + Duration::from_millis(20);
+    dispatch_at(&mut phases, &mut pending, &mut delta, &left, up);
+    assert_eq!(selected(&mut phases), "AAPL");
+}
+
+/// At scale 1 (whole-pixel digit pitch) on the landed numeric table, the
+/// caret NumField places from its own stops sits on the digit the core
+/// painted, a click between two digits puts the caret between them, and a
+/// drag selects the digits it crosses.
+#[test]
+fn numfield_caret_follows_the_painted_digits_at_scale_one() {
+    let mut rig = TicketRig::new(fx(123_456_789, 2), None, None, false, false, Some(240.0));
+    rig.phases.set_viewport(360, 200, 1.0);
+    wait_for_numeric(&mut rig.phases, rig.style);
+    step_frame(&mut rig.phases, &mut rig.delta, true);
+    assert_eq!(rig.text(), "1234567.89");
+    let b = bounds_of(&rig.phases, rig.field);
+    let mid_y = 0.5 * (b[1] + b[3]);
+    let caret_paint = slot_of(rig.themes, Token::Accent);
+    let soft = slot_of(rig.themes, Token::AccentSoft);
+    let mut t = Instant::now();
+
+    // The glyph origins, in the row's units (the node's own while the text
+    // fits and nothing scrolls).
+    let (_, glyphs) = segment_records(&rig.phases, rig.field);
+    let xs: Vec<f32> = glyphs.iter().map(|g| g.origin[0]).collect();
+    assert_eq!(xs.len(), 10, "one glyph per byte");
+    let pitch = xs[1] - xs[0];
+    assert!(pitch > 2.0, "digits have a pitch: {xs:?}");
+    // A point a quarter pitch right of glyph `k`'s left edge: the nearest
+    // caret stop is `k`.
+    let at = |k: usize| Point::new(b[0] + xs[k] + 0.25 * pitch, mid_y);
+
+    for (k, &x) in xs.iter().enumerate().skip(1) {
+        click(&mut rig, &mut t, at(k), Modifiers::NONE);
+        assert_eq!(
+            rig.selection(),
+            NumSelection::caret(u8::try_from(k).unwrap()),
+            "a click on glyph {k}'s left quarter puts the caret before it"
+        );
+        let (quads, _) = segment_records(&rig.phases, rig.field);
+        let caret: Vec<[f32; 4]> = quads
+            .iter()
+            .filter(|q| q.fill() == caret_paint && q.rect[2] - q.rect[0] <= 2.0)
+            .map(|q| q.rect)
+            .collect();
+        assert_eq!(caret.len(), 1, "one caret quad: {caret:?}");
+        assert!(
+            (caret[0][0] - x).abs() <= 1.0,
+            "the caret before glyph {k} sits at its left edge: caret {:?}, glyph x {x}",
+            caret[0],
+        );
+    }
+
+    // A drag from glyph 2 to glyph 6 selects bytes 2..6 and paints them.
+    t += Duration::from_millis(600);
+    let inputs = [
+        down_at(at(2), Modifiers::NONE, t),
+        move_at(at(4), t + Duration::from_millis(16)),
+        move_at(at(6), t + Duration::from_millis(32)),
+        up_at(at(6), t + Duration::from_millis(48)),
+    ];
+    dispatch_at(
+        &mut rig.phases,
+        &mut rig.pending,
+        &mut rig.delta,
+        &inputs,
+        t + Duration::from_millis(48),
+    );
+    assert_eq!(rig.selection(), NumSelection { anchor: 2, head: 6 });
+    let (quads, _) = segment_records(&rig.phases, rig.field);
+    let band: Vec<[f32; 4]> = quads
+        .iter()
+        .filter(|q| q.fill() == soft)
+        .map(|q| q.rect)
+        .collect();
+    assert_eq!(band.len(), 1, "one selection band: {band:?}");
+    assert!(
+        (band[0][0] - xs[2]).abs() <= 1.0 && (band[0][2] - xs[6]).abs() <= 1.0,
+        "the band spans glyphs 2 to 5: band {:?}, glyph xs {xs:?}",
+        band[0]
+    );
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end stepper click, 400 ms hold repeat, stationary LongPress, and narrow-hide sequence"
 )]
 fn numfield_stepper_click_400ms_hold_repeat_and_narrow_hide() {
+    // Not in entry mode: each step commits at once (entry-mode steps edit
+    // the draft; see `numfield_entry_mode_steps_edit_the_draft_until_enter`).
     let mut rig = TicketRig::new(
         fx(295, 2),
         Some(two_tier_steps()),
         None,
         true,
-        true,
+        false,
         Some(180.0),
     );
     let b = bounds_of(&rig.phases, rig.field);

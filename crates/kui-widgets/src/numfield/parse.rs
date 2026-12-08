@@ -352,7 +352,7 @@ impl fmt::Display for NumError {
 ///
 /// Returns `None` if either value has `scale > MAX_SCALE`.
 #[must_use]
-pub const fn cmp_fixed(a: Fixed, b: Fixed) -> Option<Ordering> {
+pub(crate) const fn cmp_fixed(a: Fixed, b: Fixed) -> Option<Ordering> {
     if a.scale > MAX_SCALE || b.scale > MAX_SCALE {
         return None;
     }
@@ -372,7 +372,7 @@ pub const fn cmp_fixed(a: Fixed, b: Fixed) -> Option<Ordering> {
 /// numeric entry (`0-9`, `.`, `-`, `+`, `,`). Letters and other characters
 /// return `false` so [`super::NumField`] returns `Handled::No`.
 #[must_use]
-pub fn is_numeric_key_text(text: &str) -> bool {
+pub(crate) fn is_numeric_key_text(text: &str) -> bool {
     !text.is_empty()
         && text
             .bytes()
@@ -383,7 +383,7 @@ pub fn is_numeric_key_text(text: &str) -> bool {
 /// (never `f64`).
 ///
 /// Rules:
-/// - Leading and trailing ASCII whitespace is trimmed.
+/// - Leading and trailing whitespace (any Unicode space) is trimmed.
 /// - Optional leading `'+'` or `'-'`.
 /// - Grouping commas are accepted in the integer part when properly grouped
 ///   (for example `"1,234.50"`, `"12,345,678"`); misplaced or repeated commas
@@ -393,7 +393,7 @@ pub fn is_numeric_key_text(text: &str) -> bool {
 /// - Multiple decimal points (`"1.2.3"`), letters (`"abc"`, `"1e5"`), scales
 ///   past [`MAX_SCALE`], and values overflowing `i64` are rejected.
 #[must_use]
-pub fn parse_fixed(input: &str) -> Option<Fixed> {
+pub(crate) fn parse_fixed(input: &str) -> Option<Fixed> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -502,7 +502,7 @@ pub fn parse_fixed(input: &str) -> Option<Fixed> {
 /// Validate `text` against an optional [`Steps`] schedule and optional
 /// `(min, max)` clamp, returning the exact [`Fixed`] value on success or the
 /// specific [`NumError`] reason on failure.
-pub fn validate_draft(
+pub(crate) fn validate_draft(
     text: &str,
     steps: Option<Steps>,
     clamp: Option<(Fixed, Fixed)>,
@@ -531,64 +531,81 @@ pub fn validate_draft(
 /// Step `base` by `delta` ticks (`+1`, `-1`, `+5`, `-5`, ...) using `steps`
 /// (or 1 unit of `base`'s own scale when `steps` is `None`) and clamp to
 /// `clamp`, purely in exact integers (never `f64`).
+///
+/// A clamped result takes the decimals of the step it replaces when that is
+/// exact (a wall written `100.0` reached from `99` by whole steps is `100`),
+/// and a step from a value inside the range never moves against its own
+/// direction: up from an off-grid maximum stays there instead of snapping
+/// down onto the grid. A value outside the range is clamped into it in
+/// either direction.
 #[must_use]
-pub fn step_value(
+pub(crate) fn step_value(
     base: Fixed,
     delta: i32,
     steps: Option<Steps>,
     clamp: Option<(Fixed, Fixed)>,
 ) -> Fixed {
-    let target_scale = base.scale;
-    let mut next = if let Some(schedule) = steps {
+    let next = if let Some(schedule) = steps {
         schedule.next(base, delta)
     } else if base.scale <= MAX_SCALE {
         Steps::uniform(Fixed::new(1, base.scale)).next(base, delta)
     } else {
         base
     };
-
-    if let Some((min, max)) = clamp {
-        if cmp_fixed(next, min) == Some(Ordering::Less) {
-            let clamped = match steps {
-                Some(schedule) if !schedule.on_step(min) => {
-                    let up = schedule.snap(min, Snap::Up);
-                    if cmp_fixed(up, max) != Some(Ordering::Greater) {
-                        up
-                    } else {
-                        min
-                    }
+    let Some((min, max)) = clamp else {
+        return next;
+    };
+    let clamped = if cmp_fixed(next, min) == Some(Ordering::Less) {
+        match steps {
+            Some(schedule) if !schedule.on_step(min) => {
+                let up = schedule.snap(min, Snap::Up);
+                if cmp_fixed(up, max) != Some(Ordering::Greater) {
+                    up
+                } else {
+                    min
                 }
-                Some(schedule) => schedule.snap(min, Snap::Nearest),
-                None => min,
-            };
-            next = preserve_scale(clamped, target_scale);
-        } else if cmp_fixed(next, max) == Some(Ordering::Greater) {
-            let clamped = match steps {
-                Some(schedule) if !schedule.on_step(max) => {
-                    let down = schedule.snap(max, Snap::Down);
-                    if cmp_fixed(down, min) != Some(Ordering::Less) {
-                        down
-                    } else {
-                        max
-                    }
-                }
-                Some(schedule) => schedule.snap(max, Snap::Nearest),
-                None => max,
-            };
-            next = preserve_scale(clamped, target_scale);
+            }
+            Some(schedule) => schedule.snap(min, Snap::Nearest),
+            None => min,
         }
-    }
-
-    next
+    } else if cmp_fixed(next, max) == Some(Ordering::Greater) {
+        match steps {
+            Some(schedule) if !schedule.on_step(max) => {
+                let down = schedule.snap(max, Snap::Down);
+                if cmp_fixed(down, min) != Some(Ordering::Less) {
+                    down
+                } else {
+                    max
+                }
+            }
+            Some(schedule) => schedule.snap(max, Snap::Nearest),
+            None => max,
+        }
+    } else {
+        return next;
+    };
+    let clamped = fit_scale(clamped, next.scale);
+    let inside = cmp_fixed(base, min) != Some(Ordering::Less)
+        && cmp_fixed(base, max) != Some(Ordering::Greater);
+    let backwards = match delta.cmp(&0) {
+        Ordering::Greater => cmp_fixed(clamped, base) == Some(Ordering::Less),
+        Ordering::Less => cmp_fixed(clamped, base) == Some(Ordering::Greater),
+        Ordering::Equal => false,
+    };
+    if inside && backwards { base } else { clamped }
 }
 
-/// Keep at least `min_scale` decimal digits on `value` when representable in `i64`.
-fn preserve_scale(value: Fixed, min_scale: u8) -> Fixed {
-    if value.scale < min_scale {
-        value.rescale(min_scale).unwrap_or(value)
-    } else {
-        value
+/// `value` with `scale` decimals when that is exact and an `i64` holds it
+/// (more decimals, or trailing zeros dropped), else `value` as it is.
+fn fit_scale(value: Fixed, scale: u8) -> Fixed {
+    if value.scale < scale {
+        return value.rescale(scale).unwrap_or(value);
     }
+    let mut fitted = value;
+    while fitted.scale > scale && fitted.raw % 10 == 0 {
+        fitted = Fixed::new(fitted.raw / 10, fitted.scale - 1);
+    }
+    fitted
 }
 
 /// Build a sizing template from a [`Fixed`] endpoint by replacing digits with
@@ -743,6 +760,66 @@ mod tests {
         assert_eq!(
             step_value(Fixed::new(490, 2), 5, Some(steps), clamp),
             Fixed::new(500, 2)
+        );
+    }
+
+    #[test]
+    fn clamped_step_keeps_the_steps_decimals() {
+        // A wall written with more decimals than the field steps in: the
+        // clamped step keeps whole units, so the value and its text do not
+        // change at the wall and the next step is still one unit.
+        let clamp = Some((Fixed::new(0, 0), Fixed::new(1000, 1)));
+        assert_eq!(
+            step_value(Fixed::new(100, 0), 1, None, clamp),
+            Fixed::new(100, 0)
+        );
+        assert_eq!(
+            step_value(Fixed::new(99, 0), 5, None, clamp),
+            Fixed::new(100, 0)
+        );
+        // Not exact at the step's decimals: the bound keeps its own.
+        let clamp = Some((Fixed::new(0, 0), Fixed::new(1005, 1)));
+        assert_eq!(
+            step_value(Fixed::new(100, 0), 1, None, clamp),
+            Fixed::new(1005, 1)
+        );
+        // A grid step reaching a wall written with fewer decimals takes the
+        // grid's (5 on a 0.05 grid is 5.00).
+        let clamp = Some((Fixed::new(5, 2), Fixed::new(5, 0)));
+        assert_eq!(
+            step_value(Fixed::new(490, 2), 5, Some(two_tier_steps()), clamp),
+            Fixed::new(500, 2)
+        );
+    }
+
+    #[test]
+    fn step_from_inside_the_range_never_moves_backwards() {
+        let grid = Steps::uniform(Fixed::new(5, 2));
+        // Off-grid walls: 0.03 and 4.97 on a 0.05 grid.
+        let clamp = Some((Fixed::new(3, 2), Fixed::new(497, 2)));
+        // Up at the off-grid maximum stays (it used to snap down to 4.95).
+        assert_eq!(
+            step_value(Fixed::new(497, 2), 1, Some(grid), clamp),
+            Fixed::new(497, 2)
+        );
+        // Down at the off-grid minimum stays (it used to snap up to 0.05).
+        assert_eq!(
+            step_value(Fixed::new(3, 2), -1, Some(grid), clamp),
+            Fixed::new(3, 2)
+        );
+        // Up from below the top wall still clamps onto the grid under it.
+        assert_eq!(
+            step_value(Fixed::new(490, 2), 5, Some(grid), clamp),
+            Fixed::new(495, 2)
+        );
+        // From outside the range a step clamps in, whichever way it moves.
+        assert_eq!(
+            step_value(Fixed::new(600, 2), 1, Some(grid), clamp),
+            Fixed::new(495, 2)
+        );
+        assert_eq!(
+            step_value(Fixed::new(-100, 2), -1, Some(grid), clamp),
+            Fixed::new(5, 2)
         );
     }
 
