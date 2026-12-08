@@ -71,7 +71,7 @@ pub enum Executor {
 /// Open a URL with the app the system picks for it (host-seam note §4 (c)).
 ///
 /// [`Self::web`] takes an http or https link with a host (a sign-in page,
-/// a bank link); [`Self::any`] any URL with a scheme. Its `Debug` prints
+/// a consent page); [`Self::any`] any URL with a scheme. Its `Debug` prints
 /// the scheme (when the URL has a valid one) and the length only: a link
 /// can carry a token, and a malformed one can start with it.
 #[derive(Clone, PartialEq, Eq)]
@@ -913,10 +913,7 @@ mod tests {
         }
         for (bad, why) in [
             ("file:///etc/hosts", "only an http or https URL opens here"),
-            (
-                "myapp://auth/done",
-                "only an http or https URL opens here",
-            ),
+            ("myapp://auth/done", "only an http or https URL opens here"),
             ("https:a.example", "the URL has no host"),
             ("https://", "the URL has no host"),
             ("https:///path", "the URL has no host"),
