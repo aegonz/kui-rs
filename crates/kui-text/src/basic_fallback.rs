@@ -9,9 +9,17 @@
 //! app's default family as the generic family, that face was the run's own
 //! family again, so the character drew as a missing glyph.
 //!
-//! What Advanced shaping never reports missing starts no walk: a tab draws
-//! as the face's space, and a default-ignorable character the face lacks is
-//! hidden in it with no advance, as harfrust hides it.
+//! A tab and a hidden character start no walk: a tab draws as the face's
+//! space, and one of harfrust's default-ignorables (a subset of Unicode's)
+//! the face lacks is hidden in it with no advance, as harfrust hides it.
+//!
+//! Basic shaping maps one character at a time, so it still differs where
+//! harfrust's normalizer keeps a character the face lacks in the run's face
+//! (a missing space character, U+2011, a letter Advanced shaping decomposes:
+//! each walks under Basic shaping), on clusters of several characters (a
+//! variation selector, a ZWJ emoji sequence, a skin tone, a flag, a keycap:
+//! one glyph per character under Basic shaping), and on a default-ignorable
+//! character the face has (a soft hyphen draws under Basic shaping).
 
 use cosmic_text::CacheKeyFlags;
 
@@ -38,8 +46,10 @@ fn plex_default() -> &'static FontLibrary {
 
 /// A ligature-free Plex label draws `⌘`, which Plex lacks, from `.SF NS`
 /// (a variable face) at the asked weight, at 400 and at 700, named or as
-/// the default family; the rest of the label draws in Plex Regular. Without
-/// the patch `⌘` is a missing glyph in Plex.
+/// the default family; the rest of the label draws in Plex Regular. At 400,
+/// `.SF NS`'s default instance, the final `S` sits where Advanced shaping
+/// puts it, so `⌘` takes `.SF NS`'s advance. Without the patch `⌘` is a
+/// missing glyph in Plex.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_ligature_free_plex_label_draws_command_from_a_fallback_face() {
@@ -65,6 +75,13 @@ fn a_ligature_free_plex_label_draws_command_from_a_fallback_face() {
                 assert_ne!(key.glyph_id(), 0, "{style:?}: {key:?}");
             }
             assert_eq!(glyphs[5].1.weight(), weight.to_numeric(), "{style:?}");
+            if weight == FontWeight::Normal {
+                assert_eq!(
+                    last_glyph(&mut engine, "Save \u{2318}S", style, TextShaping::Basic),
+                    last_glyph(&mut engine, "Save \u{2318}S", style, TextShaping::Advanced),
+                    "{style:?}"
+                );
+            }
         }
     }
 }
@@ -114,12 +131,15 @@ fn last_glyph(
 
 /// Basic shaping draws each character in the face Advanced shaping draws
 /// it in, with the same flags: the family's, a common family's (`⌘`, `⌥`),
-/// an emoji's, a script family's (kana, Hangul, Armenian: without the run's
-/// scripts the walk would take them from a common family, Arial Unicode
-/// MS), the family's for a tab and a word joiner, an upright fallback face
-/// faked italic for an italic style, and in a library with no face for a
+/// an emoji's, a script family's (kana, Hangul, Armenian, the Hangul filler
+/// harfrust keeps as a glyph: without the run's scripts the walk would take
+/// them from a common family, Arial Unicode MS), two faces in one word (`⌘`
+/// from `.SF NS`, `⟳` from Apple Symbols, in the walk's last stage), the
+/// family's for a tab and a word joiner, an upright fallback face faked
+/// italic for an italic style, and in a library with no face for a
 /// character, the missing glyph in the family's face under both. The
-/// strings have one glyph per character under either shaping.
+/// strings have one glyph per character under either shaping; where Basic
+/// shaping still differs (see the module doc) is not compared.
 #[test]
 fn basic_shaping_draws_each_character_in_advanced_shapings_face() {
     let texts = [
@@ -130,6 +150,8 @@ fn basic_shaping_draws_each_character_in_advanced_shapings_face() {
         "\u{D55C}\u{AE00} \u{0531}\u{0532}",
         "Tab\there",
         "Word\u{2060}joiner",
+        "a\u{3164}b",
+        "\u{2318}\u{27F3}",
     ];
     let bundled = bundled_only();
     #[cfg(not(target_os = "macos"))]
