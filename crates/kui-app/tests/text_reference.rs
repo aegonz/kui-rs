@@ -781,7 +781,8 @@ fn the_second_drawing_carries_every_emoji_size_and_its_pictures() {
 /// stroke's pieces as [start, end, centre, width] in points from the pen,
 /// and the tool's check of the 1x bitmap against them, in the stroke's
 /// rows and at its pieces' ends. The tool exits above 0.03, so the bound
-/// here only guards a hand-edited file.
+/// here only guards a hand-edited file. The marked row, an emulation of an
+/// input method's clauses, says so on the row and on its geometry.
 #[test]
 fn the_native_decoration_geometry_is_recorded_and_checked() {
     let doc = reference_doc();
@@ -797,6 +798,15 @@ fn the_native_decoration_geometry_is_recorded_and_checked() {
         geometry.len(),
         decorated(&doc["rows"]) + decorated(&doc["second_drawing"]["rows"])
     );
+    let second = doc["second_drawing"]["rows"].as_array().expect("rows");
+    let marked: Vec<&Json> = (second.iter().chain(geometry))
+        .filter(|r| r["kind"] == "marked")
+        .collect();
+    assert_eq!(marked.len(), 2, "the marked row and its geometry");
+    for m in marked {
+        let note = m["native_note"].as_str();
+        assert!(note.is_some_and(|n| n.contains("emulation")), "{m:?}");
+    }
     for g in geometry {
         // The underlined colour glyph and the marked row are underlined only.
         let strokes: &[&str] = if g["kind"] == "underline_emoji" || g["kind"] == "marked" {

@@ -869,6 +869,10 @@ let nonNative2x = "not native: this bitmap snaps strokes to its device pixels, a
 let pdfRasterNote = "native for decorations only; emoji and text rows are the PDF's raster, "
     + "not validated in a window"
 
+/// The marked row is TextKit drawing an input method's clause attributes,
+/// not marked text: an offscreen NSTextView draws none.
+let markedNote = "layout-manager NSUnderlineStyle.thick emulation; an offscreen NSTextView draws no marked text"
+
 /// A row's underline pieces and strikethrough among `all` (the view's
 /// strokes): those inside its box, below and above its baseline.
 func rowStrokes(_ row: Row, _ all: [Stroke]) -> (under: [Stroke], strike: [Stroke]) {
@@ -1104,6 +1108,7 @@ func runRender(out: URL, windowValidation: String) {
             }
         }
         if row.kind == .marked {
+            g["native_note"] = markedNote
             // The two clauses' pen spans, from the pen.
             let line = view2.line(row)
             let clause = line.glyph(markedClause).pen - penX
@@ -1112,9 +1117,13 @@ func runRender(out: URL, windowValidation: String) {
         geometries.append(g)
     }
     func rowEntry(_ row: Row) -> [String: Any] {
-        ["id": row.id, "face": row.face.id, "gated": row.face.gated, "kind": row.kind.rawValue,
-         "size_pt": Double(row.size), "text": row.text, "baseline_pt": Int(row.baseline),
-         "box_pt": row.box.map { Int($0) }]
+        var entry: [String: Any] = [
+            "id": row.id, "face": row.face.id, "gated": row.face.gated, "kind": row.kind.rawValue,
+            "size_pt": Double(row.size), "text": row.text, "baseline_pt": Int(row.baseline),
+            "box_pt": row.box.map { Int($0) },
+        ]
+        if row.kind == .marked { entry["native_note"] = markedNote }
+        return entry
     }
     let doc: [String: Any] = [
         "schema": 1,

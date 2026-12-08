@@ -229,15 +229,20 @@ Against `fit.json`:
   - at 16 pt, no underline is left under `gy`;
   - at 32 pt, a 3.6 pt piece is left between the `g` and the `y`.
 
-**Marked text** (Plex 20 pt).
+**Marked text** (Plex 20 pt), an emulation.
 - An offscreen `NSTextView` draws no marked-text decorations, with either
   text system. So the row draws the clause attributes through the layout
   manager:
   - a thick underline (`NSUnderlineStyle.thick`) on the selected clause,
     its first five characters;
   - a single underline on the rest.
+
+  The row and its geometry in `reference.json` carry a `native_note` that
+  says so.
 - The thick clause underline is centred 2.5 pt below the baseline and is
   3 pt thick; the single one is centred at 2 pt and is 2 pt thick.
-- Both skip descender ink: the thick piece ends at 10.68 pt, and the next
-  piece starts at the clause boundary, 48.74 pt.
-- What a real input method draws in a window is still to be checked.
+- Drawn this way, both skip descender ink: the thick piece ends at
+  10.68 pt, and the next piece starts at the clause boundary, 48.74 pt.
+  That is TextKit's thick underline, not an input method's marked text.
+- So the C1 rulings' §7 row 5 (does an input method's underline skip
+  ink?) is unanswered here. F-706 reads a real input method in a window.
