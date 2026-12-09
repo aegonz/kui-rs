@@ -10,6 +10,11 @@
 //!    re-centring 48 slots onto 48 keys that never had a reader records its
 //!    amortised edge-arena allocations, and subsequent switches between both
 //!    key sets allocate `0`.
+//! 4. `level_flips_and_a_first_overflow_mark_allocate_zero`: after one warm
+//!    tick and the first stale flip (whose new reader edges on the leading
+//!    mark's recipe are recorded, as in 3), every shown row turning blank
+//!    (dashes), live and stale again, and a figure's first overflow mark,
+//!    allocate `0`.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -22,7 +27,7 @@ use kui_core::phase::{
     BUILD, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
 };
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_records::{DeltaCapacity, FrameDelta};
+use kui_records::{DeltaCapacity, FrameDelta, KindId};
 use kui_table::{Cell, Col, Level, RowInk, RowKey, Slot, Source, Table, TableState, Tone};
 use kui_text::{DeclaredStyles, StyleId, TextStyle};
 use kui_widgets::{Component, Ui};
@@ -39,10 +44,12 @@ struct ProductRow {
     change: i64,
     units: u64,
     on_hand: u64,
-    iv: i64,
-    delta: i64,
+    rate: i64,
+    ratio: i64,
     word: u8,
-    _pad: [u8; 63],
+    /// The row's level for [`ink_fn`]: 0 live, 1 stale, 2 blank.
+    level: u8,
+    _pad: [u8; 62],
 }
 
 const _: () = assert!(size_of::<ProductRow>() == 128);
@@ -56,10 +63,11 @@ impl ProductRow {
             change: seed % 50,
             units: 500 + seed.unsigned_abs() * 3,
             on_hand: 2_000 + seed.unsigned_abs() * 7,
-            iv: 2_200 + seed,
-            delta: 4_500 - seed * 10,
+            rate: 2_200 + seed,
+            ratio: 4_500 - seed * 10,
             word: (seed.unsigned_abs() % 3) as u8,
-            _pad: [0; 63],
+            level: 0,
+            _pad: [0; 62],
         }
     }
 }
@@ -151,7 +159,7 @@ fn cell_fn(row: &ProductRow, col: u8) -> Cell {
         4 => Cell::Num(Num::uint(row.units), Tone::Plain),
         5 => Cell::Num(Num::uint(row.on_hand), Tone::Plain),
         6 => Cell::Num(
-            Num::scaled(Fixed::new(row.iv, 2)).with_percent(),
+            Num::scaled(Fixed::new(row.rate, 2)).with_percent(),
             Tone::Plain,
         ),
         7 => Cell::Word(row.word, Tone::Warning),
@@ -160,9 +168,14 @@ fn cell_fn(row: &ProductRow, col: u8) -> Cell {
 }
 
 #[inline(never)]
-fn ink_fn(_rd: &Rd<'_, lane::Paint>, _state: &ShelfState, _row: &ProductRow) -> RowInk {
+fn ink_fn(_rd: &Rd<'_, lane::Paint>, _state: &ShelfState, row: &ProductRow) -> RowInk {
+    let level = match row.level {
+        0 => Level::Live,
+        1 => Level::Stale,
+        _ => Level::Blank,
+    };
     RowInk {
-        level: Level::Live,
+        level,
         alert_until: None,
     }
 }
@@ -414,5 +427,141 @@ fn first_time_48_key_recentre_records_edge_arena_growth_and_reuses_capacity() {
         (warm.allocs, warm.alloc_bytes),
         (0, 0),
         "re-centring between warmed key sets must allocate 0: {warm:?}"
+    );
+}
+
+/// The glyph and quad records a frame wrote, over every segment.
+fn drawn(delta: &FrameDelta) -> (u32, u32) {
+    let mut glyphs = 0;
+    let mut quads = 0;
+    for write in delta.segments() {
+        for run in delta.runs_of(write) {
+            match run.kind {
+                KindId::Glyph => glyphs += run.count,
+                KindId::Quad => quads += run.count,
+                _ => {}
+            }
+        }
+    }
+    (glyphs, quads)
+}
+
+#[test]
+fn level_flips_and_a_first_overflow_mark_allocate_zero() {
+    let (mut phases, state, mut delta) = setup(64, 16, (0..16_u32).map(Slot::row));
+    let set_level = |phases: &mut Phases, level: u8| {
+        let mut lease = phases.lease();
+        lease.update(state, |s, marks| {
+            for cell in &mut s.rows {
+                cell.edit_if(marks, |r| {
+                    let changed = r.level != level;
+                    r.level = level;
+                    ((), changed)
+                });
+            }
+        });
+    };
+
+    // Warm one tick, so the delta's scratch has its tick capacity and no
+    // more: the flips below draw what a tick never does.
+    {
+        let mut lease = phases.lease();
+        lease.update(state, |s, marks| {
+            for cell in &mut s.rows {
+                cell.edit_if(marks, |r| {
+                    r.low += 1;
+                    ((), true)
+                });
+            }
+        });
+    }
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let live = drawn(&delta);
+
+    // Positive control: the counting allocator observes a planted allocation.
+    let ctrl_start = Snapshot::now();
+    let planted = black_box(Box::new(7_u32));
+    let ctrl = Snapshot::now().since(ctrl_start).region(0);
+    drop(planted);
+    assert_eq!(ctrl.allocs, 1, "positive control must count 1 allocation");
+
+    let mut seen = [(0_u32, 0_u32); 3];
+    let mut flip = |phases: &mut Phases, delta: &mut FrameDelta, level: u8| {
+        let before = phases.visits();
+        set_level(phases, level);
+        delta.reset();
+        phases.frame(false, delta);
+        let v = phases.visits().since(before);
+        assert_eq!(
+            (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)),
+            (0, 0, 0, 16),
+            "a level flip repaints the 16 shown slots only"
+        );
+        seen[usize::from(level)] = drawn(delta);
+    };
+
+    // The first stale flip: each slot's first read of the leading mark's
+    // recipe cell is a new reader edge, so the edge arena grows once, as a
+    // first re-centre's does (test 3). Recorded, not gated.
+    let cold_start = Snapshot::now();
+    flip(&mut phases, &mut delta, 1);
+    let cold = Snapshot::now().since(cold_start).region(0);
+    eprintln!(
+        "first stale flip of 16 slots: allocs={}, alloc_bytes={}",
+        cold.allocs, cold.alloc_bytes
+    );
+
+    let start = Snapshot::now();
+    for level in [2_u8, 0, 2, 1, 0] {
+        flip(&mut phases, &mut delta, level);
+    }
+
+    // Row 3's units at seven digits (its column's width), then past it: the
+    // overflow mark, first time. Each frame repaints row 3's slot alone.
+    let set_units = |phases: &mut Phases, delta: &mut FrameDelta, units: u64| {
+        let before = phases.visits();
+        {
+            let mut lease = phases.lease();
+            lease.update(state, |s, marks| {
+                s.rows[3].edit_if(marks, |r| {
+                    r.units = units;
+                    ((), true)
+                });
+            });
+        }
+        delta.reset();
+        phases.frame(false, delta);
+        assert_eq!(phases.visits().since(before).lane(PAINT), 1);
+        drawn(delta)
+    };
+    let fits = set_units(&mut phases, &mut delta, 1_234_567);
+    let overflow = set_units(&mut phases, &mut delta, 123_456_789_012);
+    let counts = Snapshot::now().since(start).region(0);
+    assert_eq!(
+        (counts.allocs, counts.alloc_bytes),
+        (0, 0),
+        "warm level flips, a first blank flip and a first overflow mark must allocate 0: \
+         {counts:?}"
+    );
+
+    // The paths ran: stale rows draw their leading mark (more quads than
+    // live), blank rows draw dashes (fewer glyphs than live), the live
+    // frames match, and the overflowing figure draws its mark.
+    let [live_again, stale_rows, blank] = seen;
+    assert_eq!(live_again.1, live.1, "live frames draw the same quads");
+    assert!(
+        stale_rows.1 > live.1,
+        "stale rows draw their mark: {stale_rows:?} vs {live:?}"
+    );
+    assert!(
+        blank.0 < live.0,
+        "blank rows draw dashes: {blank:?} vs {live:?}"
+    );
+    assert_eq!(
+        overflow.0 + 3,
+        fits.0,
+        "the overflowing figure draws its 4-character mark where 7 digits fit: \
+         {overflow:?} vs {fits:?}"
     );
 }

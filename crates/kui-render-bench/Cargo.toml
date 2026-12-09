@@ -66,7 +66,7 @@ kui-types.workspace = true
 kui-theme-rubber.workspace = true
 kui-widgets = { workspace = true, features = ["testing"] }
 # The timing check's `table/` workload: the table's tick, stepped headless.
-kui-table.workspace = true
+kui-table = { workspace = true, features = ["testing"] }
 # getloadavg, recorded per run.
 libc = "0.2.186"
 # Used by the noop-device test today, and by the bench harness that is

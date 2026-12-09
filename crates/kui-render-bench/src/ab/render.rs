@@ -42,8 +42,8 @@
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
 //! model's workloads ([`cells`]), the widgets' ([`widgets`]) and the
-//! table's ([`table`]) run first, in a process that has not opened the GPU yet, so no Metal thread runs
-//! beside them.
+//! table's ([`table`]) run first, in a process that has not opened the GPU
+//! yet, so no Metal thread runs beside them.
 
 use kui_counters::cpu::CpuReading;
 use kui_render::{DeviceOptions, DeviceShared};

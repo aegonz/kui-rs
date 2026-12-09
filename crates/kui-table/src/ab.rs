@@ -7,8 +7,10 @@
 //! 256 `Local::edit_if` writes that each change their row, then runs the
 //! frame: Paint re-runs on exactly the 50 shown slots and nothing else runs.
 //! Each step asserts that (0 Build, Measure, Place and Props visits, 50
-//! Paint visits, 50 segments written), so a step that did less stops the run
-//! instead of reading as faster.
+//! Paint visits, 50 segments written, at least `MIN_GLYPHS` glyphs drawn),
+//! so a step that did less stops the run instead of reading as faster. Each
+//! step adds one to every row's `units`, so the figures drawn are not the
+//! same from step to step: a run's glyph count only rises.
 //!
 //! The caller brings the theme and the fonts, so the table reaches no theme
 //! crate and no test font of its own (kui-core's dependency gate).
@@ -22,7 +24,7 @@ use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
     BUILD, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
 };
-use kui_records::{DeltaCapacity, FrameDelta};
+use kui_records::{DeltaCapacity, FrameDelta, KindId};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::{Component, Theme, Ui};
 
@@ -34,6 +36,13 @@ const TOTAL_KEYS: usize = 256;
 const VISIBLE_SLOTS: u16 = 50;
 /// A row's height in logical points.
 const ROW_H: f32 = 20.0;
+/// The fewest glyphs a tick's frame draws: the digits, signs, points and
+/// percent marks of its 50 slots' 400 figures, read from a run (2,154 and
+/// 2,155 on alternate ticks). A slot that drew fewer cells, an overflow mark
+/// or dashes in place of figures draws fewer. The `units` column grows by
+/// one a tick, so the count only rises over a long run, until that column
+/// passes seven digits (about ten million ticks).
+const MIN_GLYPHS: u32 = 2_154;
 
 /// A 128-byte product row (MT-D3 §3.10).
 #[repr(C)]
@@ -320,8 +329,9 @@ impl TickLoad {
     ///
     /// # Panics
     ///
-    /// If the frame ran any Build, Measure, Place or Props visit, or did not
-    /// repaint exactly the 50 shown slots into 50 segments.
+    /// If the frame ran any Build, Measure, Place or Props visit, did not
+    /// repaint exactly the 50 shown slots into 50 segments, or drew fewer
+    /// than `MIN_GLYPHS` glyphs.
     #[inline]
     pub fn frame(&mut self) -> u64 {
         let before = self.phases.visits();
@@ -341,6 +351,15 @@ impl TickLoad {
             self.delta.segments().len(),
             usize::from(VISIBLE_SLOTS),
             "tick must emit exactly 50 painted slot segments"
+        );
+        let glyphs: u32 = (self.delta.segments().iter())
+            .flat_map(|write| self.delta.runs_of(write))
+            .filter(|run| run.kind == KindId::Glyph)
+            .map(|run| run.count)
+            .sum();
+        assert!(
+            glyphs >= MIN_GLYPHS,
+            "tick must draw every shown figure: {glyphs} glyphs, at least {MIN_GLYPHS}"
         );
         v.lane(PAINT)
     }

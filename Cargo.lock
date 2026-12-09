@@ -1673,10 +1673,9 @@ dependencies = [
  "kui-counters",
  "kui-perf-schema",
  "kui-records",
+ "kui-table",
  "kui-text",
  "kui-theme-rubber",
- "kui-theme-trough",
- "kui-types",
  "kui-widgets",
 ]
 

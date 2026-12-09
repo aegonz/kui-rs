@@ -99,38 +99,84 @@ fn slot_zeros(chars: u8) -> Num {
     Num::from_buf(buf)
 }
 
+/// The heights a caller draws one line of each style in, which a debug build
+/// checks each style's line height against. Zero skips that style's check.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LineFit {
+    /// The figures style's height: a row's for the rows, zero for the
+    /// header, which draws no figure.
+    pub(crate) figures: f32,
+    /// The text style's height: a row's for the rows, the header's own for
+    /// its titles. Zero for a hidden header, which draws no line.
+    pub(crate) text: f32,
+}
+
+impl LineFit {
+    /// Rows draw figures and text in `row_h`.
+    pub(crate) const fn row(row_h: f32) -> Self {
+        Self {
+            figures: row_h,
+            text: row_h,
+        }
+    }
+
+    /// The header draws only its titles, in the text style, in its own
+    /// height `head_h` (F-644); zero (a hidden header) checks nothing.
+    pub(crate) const fn head(head_h: f32) -> Self {
+        Self {
+            figures: 0.0,
+            text: head_h,
+        }
+    }
+}
+
+/// Stop a debug build when a style's line is taller than the height `fit`
+/// draws it in. Release builds skip the probes.
+fn check_line_fit(cx: &mut MeasureCx<'_>, figures: StyleId, text: StyleId, fit: LineFit) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    if fit.figures != 0.0 {
+        let line = cx.numeric(Num::uint(0), figures).size.height;
+        assert!(
+            line <= fit.figures,
+            "table figures style's line height ({line}) exceeds the height it is drawn in ({})",
+            fit.figures
+        );
+    }
+    if fit.text != 0.0 {
+        let line = cx.text_within(DASH, text, f32::INFINITY).size.height;
+        assert!(
+            line <= fit.text,
+            "table text style's line height ({line}) exceeds the height it is drawn in ({})",
+            fit.text
+        );
+    }
+}
+
 /// Compute fixed column tracks in `Measure` and pre-shape each track's overflow
 /// mark.
 ///
-/// `line_h` is the height the caller draws one line of each style in: a row's
-/// `row_h` for the rows, the header's own height for the header. A zero
-/// height (a hidden header) draws no line, so it skips the check.
+/// `fit` names the height each style is drawn in, for the debug check: see
+/// [`LineFit`].
 ///
 /// # Panics
 ///
-/// Panics if `cols.len() > MAX_COLS`, or in debug builds if `line_h` is not
-/// zero and either style's line height exceeds it.
+/// Panics if `cols.len() > MAX_COLS`, or in debug builds if a style's line
+/// height exceeds its non-zero height in `fit`.
 pub(crate) fn compute_tracks(
     cx: &mut MeasureCx<'_>,
     cols: &[Col],
     figures: StyleId,
     text: StyleId,
-    line_h: f32,
+    fit: LineFit,
 ) -> TrackCache {
     assert!(
         cols.len() <= MAX_COLS,
         "kui-table supports at most {MAX_COLS} columns, got {}",
         cols.len()
     );
-
-    let fig_probe = cx.numeric(Num::uint(0), figures);
-    let text_probe = cx.text_within(DASH, text, f32::INFINITY);
-    debug_assert!(
-        line_h == 0.0 || (fig_probe.size.height <= line_h && text_probe.size.height <= line_h),
-        "table style line height (figures={}, text={}) exceeds its line height ({line_h})",
-        fig_probe.size.height,
-        text_probe.size.height
-    );
+    check_line_fit(cx, figures, text, fit);
 
     let mut cache = TrackCache::EMPTY;
     let mut x = 0.0_f32;
