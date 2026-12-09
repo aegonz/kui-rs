@@ -2197,6 +2197,12 @@ impl Pacer {
         let waited = target_ns.saturating_sub(next) / period;
         let mut plan = if target_ns == first.target_ns {
             first
+        } else if first.after_idle {
+            // Past the edge the lead does not hang on the target: a later
+            // target is after idle too, and `first` carries the lead
+            // `plan_led` would ask the reserve for again (cold, or the call
+            // plan's warm one). One lead a parked solve (F-508 council).
+            self.plan_on(target_ns, work_ns, first.reserve_ns, first.lead)
         } else {
             self.plan_led(target_ns, work_ns)
         };
@@ -2252,10 +2258,20 @@ impl Pacer {
     fn present_target(&self, first_ns: u64, present_ns: u64) -> u64 {
         let floor = self.window.floor();
         let period = self.grid.period_ns().max(1);
-        let reaches = |target_ns: u64| self.glass_on(target_ns, floor) >= present_ns;
+        // The edge once a walk, not once a target tried: each target's
+        // glass asks whether it comes after idle, as `glass_on` does.
+        let edge = self
+            .last_target_ns
+            .map(|last| self.idle_edge_ns(last, floor));
+        let reaches = |target_ns: u64| {
+            let after_idle = edge.is_some_and(|edge| target_ns > edge);
+            self.glass
+                .solve(target_ns, after_idle, floor, self.grid.period_ns())
+                .glass_ns
+                >= present_ns
+        };
         let mut low = first_ns;
-        if let Some(last) = self.last_target_ns {
-            let edge = self.idle_edge_ns(last, floor);
+        if let Some(edge) = edge {
             while low <= edge {
                 if reaches(low) {
                     return low;
@@ -2292,6 +2308,8 @@ impl Pacer {
 
     /// The glass a frame aimed at `target_ns` would take on the floor
     /// `floor` ([`GlassClock::solve`]): what its start commits.
+    /// [`Self::present_target`] solves it with the edge found once.
+    #[cfg(test)]
     fn glass_on(&self, target_ns: u64, floor: Option<i64>) -> u64 {
         let after_idle = self.after_idle_on(target_ns, floor);
         self.glass
@@ -8805,6 +8823,42 @@ mod tests {
             panic!("the gate opens at frame 1's call instant")
         };
         assert_eq!(second.target_ns, first.target_ns + t);
+    }
+
+    /// F-508 council (Opus F1): a present deadline far past the after-idle
+    /// edge is led cold on its own target, whatever the first plan its solve
+    /// starts from: one not after idle (parked right after a frame) lends
+    /// it nothing, and one after idle (parked a rest later) lends it its
+    /// cold lead, which is the target's own (one lead a parked solve). The
+    /// one-sided plan, whose cold lead (1 ms) is shorter than its warm one
+    /// (4 ms).
+    #[test]
+    fn a_far_present_deadline_is_led_cold_whatever_its_first_plan() {
+        let t = PANEL.period_ns;
+        let mut sim = Sim::gpu_end(PANEL, 2, 0, MS, 1_000 * US);
+        sim.pacer.set_plan(PacePlan::OneSided);
+        sim.pacer.set_fixed_lead(Some(signed_us(1_000)));
+        sim.gpu.push((300, 4_000 * US));
+        sim.run(1_200);
+        let (warm, _) = sim.pacer.lead_of(false);
+        let (cold, _) = sim.pacer.lead_of(true);
+        assert_eq!((warm, cold), (signed_us(4_000), signed_us(1_000)));
+        let floor = sim.pacer.floor();
+        let last = sim.pacer.last_target_ns.expect("a frame");
+        let far = last + 10 * t;
+        assert!(sim.pacer.after_idle(far));
+        let at = sim.pacer.glass_on(far, floor);
+        let tolerance = PACE_MAX_SPIN_NS.max(WORK / 2);
+        for (now, first_idle) in [(sim.now, false), (last + 4 * t, true)] {
+            let first = sim.pacer.plan_at_of(now - tolerance, WORK);
+            assert_eq!(first.after_idle, first_idle);
+            let (plan, _) = sim.pacer.present_plan_of(now, WORK, at);
+            assert_eq!(
+                (plan.target_ns, plan.after_idle, plan.reserve_ns),
+                (far, true, cold),
+                "first plan after idle: {first_idle}"
+            );
+        }
     }
 
     /// F-446: a frame planned between the warm and cold starts of the
