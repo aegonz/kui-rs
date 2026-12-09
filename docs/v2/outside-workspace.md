@@ -13,7 +13,8 @@ third-party crates under `vendor/`:
   weight it lacks drawn in its nearest face instead of a fallback family
   (`F-688`, `pop-os/cosmic-text#241`), and Basic shaping's missing
   characters looked up down Advanced shaping's fallback list (`F-713`, KUI's
-  own). See
+  own), and its own rasterizer asking swash for no colour bitmap (`F-772`,
+  KUI's own: KUI reads and decodes colour bitmaps itself). See
   [`vendor/cosmic-text/KUI-PATCH.md`](../../vendor/cosmic-text/KUI-PATCH.md).
 
 Cargo reads `[patch.crates-io]` **and `[profile.*]` only from the root manifest
