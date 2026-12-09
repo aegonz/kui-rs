@@ -23,9 +23,9 @@
 //! it is queued without setting the latch, since no executor can end most
 //! work already running (an open URL is LaunchServices' once handed over).
 //! It waits, inert, for the next pass that comes for a request, or for the
-//! close. A panel's cancel is the exception (B5): the process executor
-//! closes a panel as it shows, so that cancel is marked (`Cancel`'s
-//! `wakes`) and owes the wake like a request.
+//! close. A panel's cancel is the exception: the process executor closes
+//! a panel as it shows, so that cancel is marked (`Cancel`'s `wakes`) and
+//! owes the wake like a request.
 //!
 //! **Closed** ([`JobQueue::close`], at the run's end or a window's): every
 //! later push answers `Closed`, past the lock, and what waited is handed

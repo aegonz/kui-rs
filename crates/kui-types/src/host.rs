@@ -281,6 +281,12 @@ pub struct Activate;
 ///
 /// One sheet shows on a window at a time: a second request while one shows
 /// answers [`HostError::Busy`] (a view starts it with `try_start`).
+///
+/// The window's close, or the run's end, answers a panel still showing
+/// [`HostError::Lost`], never "nothing picked"; a window already hidden
+/// for its close answers [`HostError::NoWindow`]. A sheet that something
+/// other than the close ends (its window closed by other code) answers as
+/// AppKit ends it: as the user's Cancel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenPanel {
     /// The text at the panel's top; the system's own when `None`.

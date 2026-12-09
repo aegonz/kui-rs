@@ -37,7 +37,7 @@
 //! for the window check's record ([`panel_show_times`], the first one
 //! apart) and logged at debug.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -76,11 +76,14 @@ pub fn panel_show_times() -> PanelShowTimes {
 }
 
 /// Keep a show's time: the first one apart. At least 1, so 0 stays
-/// "none yet".
-fn keep_show_time(micros: u64) {
+/// "none yet". Returns whether it was the process's first.
+fn keep_show_time(micros: u64) -> bool {
     let micros = micros.max(1);
-    let _ = FIRST_SHOW_US.compare_exchange(0, micros, Ordering::Relaxed, Ordering::Relaxed);
+    let first = FIRST_SHOW_US
+        .compare_exchange(0, micros, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok();
     LATEST_SHOW_US.store(micros, Ordering::Relaxed);
+    first
 }
 
 /// How a panel ended.
@@ -114,10 +117,10 @@ pub(crate) trait Panels {
     ///
     /// # Errors
     ///
-    /// `NoWindow` when the parent's window has gone or is hidden (its
-    /// close has begun); `Busy` when it already shows a sheet of another's;
-    /// `Invalid` for a type that names no file type; `Unsupported` where
-    /// there are no panels.
+    /// `NoWindow` when the parent's window has gone or is hidden for its
+    /// close (not minimized, and the app is not hidden); `Invalid` for a
+    /// type that names no file type; `Unsupported` where there are no
+    /// panels. (`Busy` is the table's, not the maker's.)
     fn make(
         &self,
         request: &HostRequest,
@@ -156,8 +159,6 @@ struct Live {
 pub(crate) struct Sheets {
     live: RefCell<Vec<Live>>,
     panels: Box<dyn Panels>,
-    /// A panel showed in this run: the first one's time is marked.
-    shown: Cell<bool>,
 }
 
 impl Sheets {
@@ -166,7 +167,6 @@ impl Sheets {
         Rc::new(Self {
             live: RefCell::new(Vec::new()),
             panels,
-            shown: Cell::new(false),
         })
     }
 
@@ -216,8 +216,7 @@ impl Sheets {
             return;
         }
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        keep_show_time(micros);
-        let first = !self.shown.replace(true);
+        let first = keep_show_time(micros);
         tracing::debug!(?ticket, first, micros, "a panel showed");
     }
 
@@ -362,8 +361,8 @@ mod appkit {
     use objc2_06::rc::Retained;
     use objc2_06::runtime::{AnyClass, AnyObject};
     use objc2_app_kit_03::{
-        NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSSavePanel,
-        NSView, NSWindow,
+        NSApplication, NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel,
+        NSSavePanel, NSView, NSWindow,
     };
     use objc2_foundation_03::{NSArray, NSString, NSURL};
     use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -395,12 +394,16 @@ mod appkit {
                     let ns_window = ns_window(&window, mtm).ok_or(HostError::NoWindow)?;
                     // A window hidden for its close (the runner hides it
                     // as the close begins, its UI thread still running)
-                    // takes no new sheet: it would show on no window.
-                    if !ns_window.isVisible() && !ns_window.isMiniaturized() {
+                    // takes no new sheet: it would show on no window. A
+                    // minimized window, or one the app's hiding (⌘H)
+                    // ordered out, takes one: it shows when they come
+                    // back. A sheet AppKit still shows (one this table has
+                    // just ended, as it animates out, or another
+                    // component's) is no refusal: AppKit queues a sheet
+                    // begun while one is attached. `Busy` is the table's.
+                    let hidden_app = NSApplication::sharedApplication(mtm).isHidden();
+                    if !ns_window.isVisible() && !ns_window.isMiniaturized() && !hidden_app {
                         return Err(HostError::NoWindow);
-                    }
-                    if ns_window.attachedSheet().is_some() {
-                        return Err(HostError::Busy);
                     }
                     Some(ns_window)
                 }
@@ -590,14 +593,15 @@ mod appkit {
     /// `None` when it is not a file URL.
     fn path(url: &NSURL) -> Option<PathBuf> {
         // SAFETY: a file URL's `fileSystemRepresentation`: no argument, a
-        // NUL-terminated C string that lives as long as the URL (or NULL
-        // when the path cannot be represented); copied before the URL
-        // drops.
+        // NUL-terminated C string AppKit autoreleases (or NULL when the
+        // path cannot be represented); copied at once, before this main
+        // thread's pool can drain.
         let path: *const c_char = unsafe { msg_send![url, fileSystemRepresentation] };
         if path.is_null() {
             return None;
         }
-        // SAFETY: non-null, NUL-terminated, alive while `url` is.
+        // SAFETY: non-null, NUL-terminated, alive until the pool drains,
+        // which cannot happen inside this call.
         let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
         Some(PathBuf::from(OsStr::from_bytes(bytes)))
     }
@@ -667,7 +671,7 @@ mod appkit {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
@@ -754,6 +758,51 @@ mod tests {
 
         fn ended(&self) -> u32 {
             self.0.borrow().ended
+        }
+    }
+
+    /// Panels whose completion runs at once, as AppKit may run it: inside
+    /// `end` (a `cancel:` that ends the panel as it returns), or inside
+    /// `begin` when `fails` holds a status (a panel that cannot show).
+    #[derive(Clone, Default)]
+    struct AtOnce {
+        fails: Option<i64>,
+        ended: Rc<Cell<u32>>,
+    }
+
+    struct AtOncePanel {
+        fails: Option<i64>,
+        done: Cell<Option<Done>>,
+        ended: Rc<Cell<u32>>,
+    }
+
+    impl Panel for AtOncePanel {
+        fn begin(&self, done: Done) {
+            match self.fails {
+                Some(status) => done(Outcome::Failed(status)),
+                None => self.done.set(Some(done)),
+            }
+        }
+
+        fn end(&self) {
+            self.ended.set(self.ended.get() + 1);
+            if let Some(done) = self.done.take() {
+                done(Outcome::Cancelled);
+            }
+        }
+    }
+
+    impl Panels for AtOnce {
+        fn make(
+            &self,
+            _: &HostRequest,
+            _: Option<&dyn MainWindow>,
+        ) -> Result<Rc<dyn Panel>, HostError> {
+            Ok(Rc::new(AtOncePanel {
+                fails: self.fails,
+                done: Cell::new(None),
+                ended: Rc::clone(&self.ended),
+            }))
         }
     }
 
@@ -863,6 +912,56 @@ mod tests {
         held.complete(0, Outcome::Cancelled);
         sheets.show(job(&log, SavePanel::new(), Some(id1)), Some(&one));
         assert_eq!(held.0.borrow().shown.len(), 5, "free again once answered");
+    }
+
+    /// AppKit may run a completion inside the call that ends its panel, or
+    /// inside the show. The table holds no borrow across either and takes
+    /// an entry out before it ends it, so a close answers exactly one
+    /// `Lost` (not the end's empty pick), a cancel answers nothing, and a
+    /// show that fails at once answers its status and leaves no entry.
+    #[test]
+    fn a_completion_run_inside_the_end_or_the_show_answers_once() {
+        let window = parent();
+        let id = window.cell().host_id();
+        let at_once = AtOnce::default();
+        let ended = Rc::clone(&at_once.ended);
+        let sheets = Sheets::new(Box::new(at_once));
+        let log = Log::default();
+        sheets.show(job(&log, OpenPanel::files(), Some(id)), Some(&window));
+        assert_eq!(sheets.end_window(id), 1);
+        assert_eq!(
+            log_of(&log),
+            [Err(HostError::Lost)],
+            "one Lost, no empty pick"
+        );
+        let cancelled = job(&log, SavePanel::new(), Some(id));
+        let ticket = cancelled.ticket;
+        sheets.show(cancelled, Some(&window));
+        assert!(sheets.cancel(ticket));
+        sheets.show(job(&log, SavePanel::new(), None), None);
+        assert_eq!(sheets.end_all(), 1);
+        assert_eq!(
+            log_of(&log),
+            [Err(HostError::Lost), Err(HostError::Lost)],
+            "the cancel answered nothing; the stop one Lost"
+        );
+        assert_eq!(ended.get(), 3);
+        assert_eq!(sheets.len(), 0);
+
+        let failing = Sheets::new(Box::new(AtOnce {
+            fails: Some(-2),
+            ..AtOnce::default()
+        }));
+        let log = Log::default();
+        failing.show(job(&log, OpenPanel::files(), Some(id)), Some(&window));
+        assert_eq!(log_of(&log), [Err(HostError::Os(-2))]);
+        assert_eq!(failing.len(), 0, "its entry left with its answer");
+        failing.show(job(&log, OpenPanel::files(), Some(id)), Some(&window));
+        assert_eq!(
+            log_of(&log),
+            [Err(HostError::Os(-2)), Err(HostError::Os(-2))],
+            "the window is free again: no Busy"
+        );
     }
 
     /// A window that closes with a sheet up: the sheet answers `Lost`, not
@@ -1087,7 +1186,8 @@ mod tests {
     /// A window that closes answers its sheet `Lost` and ends it, and the
     /// stop does the same for a free-standing panel; their completions,
     /// run after, answer nothing more. A panel for a window that has left
-    /// the executor answers `NoWindow`.
+    /// the executor answers `NoWindow`; a window removed with its sheet
+    /// still up (no close ended it) answers it `Lost` too.
     #[test]
     fn a_close_and_the_stop_answer_lost() {
         let (executor, held, _wakes) = executor();
@@ -1111,10 +1211,25 @@ mod tests {
             [Err(HostError::Lost), Err(HostError::NoWindow)],
             "its window had left the executor"
         );
+        let left = served(&executor);
+        left.hand_off(&mut vec![job(&log, SavePanel::new(), None)]);
+        executor.drain();
+        assert_eq!(executor.sheets_showing(), 2);
+        executor.remove(left.id());
+        assert_eq!(
+            log_of(&log),
+            [
+                Err(HostError::Lost),
+                Err(HostError::NoWindow),
+                Err(HostError::Lost)
+            ],
+            "a window removed with its sheet up ends it too"
+        );
         executor.stop_main();
         assert_eq!(poll(&mut future), Poll::Ready(Err(HostError::Lost)));
         held.complete(1, Outcome::Picked(vec![PathBuf::from("/tmp/a")]));
-        assert_eq!(held.ended(), 2);
+        held.complete(2, Outcome::Cancelled);
+        assert_eq!(held.ended(), 3);
         assert_eq!(executor.sheets_showing(), 0);
     }
 

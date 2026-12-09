@@ -407,10 +407,11 @@ impl ProcessExecutor {
     /// first). A view's request among them whose state went with the
     /// window is not wanted any more, and that pass drops it unrun
     /// ([`HostJob::wanted`], B2a's ruling); a request sent for its effect
-    /// alone runs. The inert cancels it holds (for work already running,
-    /// which no B1b service can end) drop here, unanswered (they carry no
-    /// sink): moved, they would wait in the process queue for a request
-    /// that may never come.
+    /// alone runs. The cancels it holds drop here, unanswered (they carry
+    /// no sink): moved, they would wait in the process queue for a request
+    /// that may never come. Its panels, if any still show (the runner ends
+    /// them as the close begins: [`Self::end_sheets`]), answer `Lost` and
+    /// end here, so a panel's dropped cancel leaves none showing.
     pub fn remove(&self, id: WindowId) {
         let removed = {
             let mut windows = self.windows.borrow_mut();
@@ -420,6 +421,10 @@ impl ProcessExecutor {
         let Some(window) = removed else {
             return;
         };
+        let ended = self.sheets.end_window(window.cell().host_id());
+        if ended > 0 {
+            tracing::warn!(ended, "a removed window's panels ended at its removal");
+        }
         // A pass running now (this is a job's nested loop) moved past an
         // index that just shifted: it runs again.
         if self.draining.get() {
