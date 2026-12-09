@@ -1,7 +1,7 @@
 //! Deterministic headless test harness (`FakeOutput`) and mixer comparison
 //! hooks (MT-D5 §2.1, §2.5, §5).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -579,6 +579,20 @@ impl Default for FakeDeviceSpec {
     }
 }
 
+/// One HAL call the fake backend saw, in order ([`FakePropertySource::hal_calls`]).
+#[derive(Clone, Copy, Debug)]
+pub enum HalCall {
+    /// `AudioOutputUnitStart`: whether it landed, and when.
+    Start {
+        /// The start landed.
+        ok: bool,
+        /// When the backend made it.
+        at: Instant,
+    },
+    /// A `SleepingIsAllowed` write of this value, landed or not.
+    SleepingWrite(bool),
+}
+
 struct FakeHalState {
     default_device: Option<u32>,
     devices: BTreeMap<u32, FakeDeviceSpec>,
@@ -604,6 +618,10 @@ struct FakeHalState {
     start_fails_next: u32,
     /// `start_unit` calls, failed or not.
     start_calls: usize,
+    /// The `start_unit` calls (counted from 1) that fail.
+    fail_start_calls: BTreeSet<usize>,
+    /// Starts and `SleepingIsAllowed` writes, in order.
+    hal_calls: Vec<HalCall>,
 }
 
 struct FakeHalShared {
@@ -725,6 +743,7 @@ impl HalClient for FakeHal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.sleeping_writes += 1;
+        st.hal_calls.push(HalCall::SleepingWrite(allowed));
         if st.sleeping_write_fails {
             return false;
         }
@@ -773,11 +792,18 @@ impl HalClient for FakeHal {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.start_calls += 1;
-            if st.start_fails_next > 0 {
+            let call = st.start_calls;
+            let fails = if st.start_fails_next > 0 {
                 st.start_fails_next -= 1;
-                return Err(());
-            }
-            if st.start_fails {
+                true
+            } else {
+                st.fail_start_calls.remove(&call) || st.start_fails
+            };
+            st.hal_calls.push(HalCall::Start {
+                ok: !fails,
+                at: Instant::now(),
+            });
+            if fails {
                 return Err(());
             }
         }
@@ -847,6 +873,8 @@ impl FakePropertySource {
                     start_fails: false,
                     start_fails_next: 0,
                     start_calls: 0,
+                    fail_start_calls: BTreeSet::new(),
+                    hal_calls: Vec::new(),
                 }),
                 signals: ListenerSignals::new(Arc::clone(&shared)),
                 gate: FakeShared::new(config, &fake_cfg),
@@ -940,6 +968,28 @@ impl FakePropertySource {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .start_fails_next = n;
+    }
+
+    /// Makes the unit start calls with these numbers (counted from 1 over
+    /// the source's life) fail, with no device event.
+    pub fn fail_start_calls(&self, calls: &[usize]) {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fail_start_calls
+            .extend(calls);
+    }
+
+    /// The starts and `SleepingIsAllowed` writes so far, in order, each
+    /// start stamped when it was made.
+    pub fn hal_calls(&self) -> Vec<HalCall> {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hal_calls
+            .clone()
     }
 
     /// How many unit starts the backend has tried, failed or not.
@@ -1354,7 +1404,11 @@ impl MacosOutputWatch {
     /// `AUDIO_PROOF_DEVICE_CHANGED` naming both and returns `true`: the
     /// proof stops there and reports, rather than failing.
     pub fn report_change(&self) -> bool {
-        if !self.changed.load(Ordering::Acquire) {
+        // The thread reads every 50 ms: read once more for a change since.
+        let first_id = self.first.as_ref().map(|output| output.id);
+        if !self.changed.load(Ordering::Acquire)
+            && crate::platform::macos::read_default_output_id() == first_id
+        {
             return false;
         }
         let from = self

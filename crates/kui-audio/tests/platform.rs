@@ -7,7 +7,9 @@
 //! name, transport, latency terms; F-766). Latency and host-time bounds count
 //! only on the built-in output or a wired one named in
 //! `KUI_AUDIO_PINNED_OUTPUT`; a run that sees the default output change prints
-//! `AUDIO_PROOF_DEVICE_CHANGED` and stops there instead of failing.
+//! `AUDIO_PROOF_DEVICE_CHANGED` and stops there instead of failing. Such a run
+//! passes, so read its output: one that printed `AUDIO_PROOF_DEVICE_CHANGED`
+//! or `AU1C_TIMING_NOT_COUNTED` proves nothing and is run again.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

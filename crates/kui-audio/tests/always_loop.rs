@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use kui_audio::testing::{FakeDeviceSpec, FakeOutput, FakeOutputConfig, FakePropertySource};
+use kui_audio::testing::{
+    FakeDeviceSpec, FakeOutput, FakeOutputConfig, FakePropertySource, HalCall,
+};
 use kui_audio::{
     Audio, AudioConfig, Clip, OutputLatency, PcmClip, RunState, Scope, Sent, Sound, SoundBank,
     Source, WindowSlot,
@@ -381,6 +383,53 @@ fn wait_for(timeout: Duration, cond: impl Fn() -> bool) -> bool {
     cond()
 }
 
+/// The fake's HAL calls as `('s', landed)` for a start and `('w', value)`
+/// for a `SleepingIsAllowed` write.
+fn call_kinds(calls: &[HalCall]) -> Vec<(char, bool)> {
+    calls
+        .iter()
+        .map(|call| match *call {
+            HalCall::Start { ok, .. } => ('s', ok),
+            HalCall::SleepingWrite(value) => ('w', value),
+        })
+        .collect()
+}
+
+/// When each start was made, in order.
+fn start_times(calls: &[HalCall]) -> Vec<Instant> {
+    calls
+        .iter()
+        .filter_map(|call| match *call {
+            HalCall::Start { at, .. } => Some(at),
+            HalCall::SleepingWrite(_) => None,
+        })
+        .collect()
+}
+
+/// Waits until the fake has seen `starts` start calls, the last of them
+/// landed, and the write that follows a landed start; returns the calls. The
+/// output runs with no callback, so a stall restart may follow 500 ms on:
+/// checks read a prefix, never a total.
+fn wait_for_landed_start(src: &FakePropertySource, starts: usize) -> Vec<HalCall> {
+    let landed = || {
+        let calls = src.hal_calls();
+        let nth = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| matches!(call, HalCall::Start { .. }))
+            .nth(starts - 1);
+        nth.is_some_and(|(at, call)| {
+            matches!(call, HalCall::Start { ok: true, .. }) && calls.len() > at + 1
+        })
+    };
+    assert!(
+        wait_for(Duration::from_secs(5), landed),
+        "start {starts} did not land: {:?}",
+        call_kinds(&src.hal_calls())
+    );
+    src.hal_calls()
+}
+
 /// A unit start that fails while an `Always` loop is live, on a device that
 /// stays present and alive and sends no event, is retried after 100, 200
 /// and 400 ms, and the alarm then runs with SleepingIsAllowed = 0 written
@@ -391,30 +440,26 @@ fn a_failed_start_on_a_present_device_is_retried_until_the_alarm_runs() {
     load_always_bank(&audio);
     src.fail_next_starts(3);
     let tx = audio.tx();
-    let from = Instant::now();
     let _id = tx
         .start_loop(ALARM_A, Scope::Always)
         .expect("Always start answers Ok; the unit's start fails later");
-    assert!(
-        src.wait_until_state(RunState::Running, Duration::from_secs(3)),
-        "the retries reach a start that lands ({} starts tried)",
-        src.start_calls()
-    );
-    let took = from.elapsed();
+    let calls = wait_for_landed_start(&src, 4);
     assert_eq!(
-        src.start_calls(),
-        4,
-        "three failed starts, then one that landed"
+        call_kinds(&calls)[..5],
+        [
+            ('s', false),
+            ('s', false),
+            ('s', false),
+            ('s', true),
+            ('w', false)
+        ],
+        "three failed starts, then one that landed; only it writes"
     );
+    let starts = start_times(&calls);
+    let took = starts[3] - starts[0];
     assert!(
         took >= Duration::from_millis(700),
         "the retries waited 100 + 200 + 400 ms: {took:?}"
-    );
-    assert_eq!(src.last_sleeping_allowed(), Some(false));
-    assert_eq!(
-        src.sleeping_allowed_writes(),
-        1,
-        "only the start that landed writes"
     );
 }
 
@@ -548,44 +593,42 @@ fn a_window_shown_wakes_a_no_output_for_its_app_loop() {
 fn a_failed_stall_restart_is_retried_and_the_alarm_runs_again() {
     let (audio, src) = open_property_source(Duration::from_millis(80));
     load_always_bank(&audio);
-    // The first start fails three times, so its backoff reached 800 ms.
-    src.fail_next_starts(3);
+    // The first start fails three times, so its backoff reached 800 ms. No
+    // callback runs, so the stall restart comes 500 ms after the start that
+    // landed: its start (the fifth) fails too.
+    src.fail_start_calls(&[1, 2, 3, 5]);
     let tx = audio.tx();
     let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(3)));
-    assert_eq!(src.start_calls(), 4);
-    // No callback runs, so the stall restart comes 500 ms after the start;
-    // its start fails once.
-    src.fail_next_starts(1);
-    assert!(
-        wait_for(Duration::from_secs(3), || src.start_calls() >= 5),
-        "the stall restart: {} starts",
-        src.start_calls()
+    let calls = wait_for_landed_start(&src, 6);
+    // Read the count first: later stall restarts only add to the calls.
+    let stall_restarts = audio.stats().stall_restarts;
+    let calls_now = src.hal_calls();
+    assert_eq!(
+        call_kinds(&calls)[..9],
+        [
+            ('s', false),
+            ('s', false),
+            ('s', false),
+            ('s', true),
+            ('w', false),
+            ('w', true),
+            ('s', false),
+            ('s', true),
+            ('w', false),
+        ],
+        "the start's 0, the restart's stop's 1, its failed start nothing, the retry's 0"
     );
-    let failed_at = Instant::now();
+    let starts = start_times(&calls);
+    let gap = starts[5] - starts[4];
     assert!(
-        wait_for(Duration::from_secs(3), || src.start_calls() >= 6
-            && audio.run_state() == RunState::Running),
-        "the retry: {} starts, {:?}",
-        src.start_calls(),
-        audio.run_state()
-    );
-    let gap = failed_at.elapsed();
-    assert_eq!(src.start_calls(), 6);
-    assert!(
-        gap < Duration::from_millis(500),
+        gap < Duration::from_millis(800),
         "the backoff starts again at 100 ms once the output ran, not at 800 ms: {gap:?}"
     );
-    assert_eq!(
-        audio.stats().stall_restarts,
-        0,
-        "a failed restart counts none"
-    );
-    assert_eq!(src.last_sleeping_allowed(), Some(false));
-    assert_eq!(
-        src.sleeping_allowed_writes(),
-        3,
-        "the start's 0, the restart's stop's 1, the retry's 0"
+    assert!(gap >= Duration::from_millis(100), "{gap:?}");
+    let later_starts = start_times(&calls_now).len() - 6;
+    assert!(
+        usize::try_from(stall_restarts).expect("small") <= later_starts,
+        "a failed restart counts none: {stall_restarts} counted, {later_starts} landed restarts since"
     );
 }
 
