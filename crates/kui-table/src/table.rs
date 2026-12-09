@@ -20,7 +20,8 @@ use kui_widgets::{
 use crate::kinds;
 use crate::state::{
     By, Cell, CellFn, Col, Cursor, InkFn, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked, RowAct,
-    RowAction, RowHit, SlotRect, Source, TableAction, TableScroll, TableState, row_y, slot_span,
+    RowAction, RowHit, RowKey, SlotRect, Source, TableAction, TableScroll, TableState, row_y,
+    slot_span,
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
@@ -242,8 +243,9 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     /// When enabled, the table takes every unmodified `Enter` (repeats
     /// included, which fire nothing), so the window's confirm key never sees
     /// it. It fires [`Self::on_activate`] with `col: 0` only when the cursor's
-    /// row is shown and its slot did not last paint [`Level::Blank`];
-    /// otherwise it fires nothing.
+    /// row is the one its slot last painted, and not as [`Level::Blank`];
+    /// otherwise (no row shown, a blank row, a row not painted yet, a second
+    /// band's row, which this table does not paint) it fires nothing.
     #[must_use]
     pub const fn enter(mut self, enabled: bool) -> Self {
         self.enter = enabled;
@@ -472,15 +474,18 @@ where
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
 {
-    /// Whether the slot `slot` last painted a [`Level::Blank`] row, read from
-    /// its body (one lookup per body, on `Enter` only).
-    fn painted_blank(&self, cx: &mut EventCx<'_>, slot: u16) -> bool {
+    /// Whether `Enter` may activate `key` in slot `slot`: the slot's last
+    /// Paint drew `key`'s row, and not as [`Level::Blank`]. Read from the
+    /// slot's body (one lookup per body, on `Enter` only). Anything it cannot
+    /// confirm (a slot not painted since its row changed, a second band's
+    /// row, which a slot does not paint) fires nothing.
+    fn painted_live(&self, cx: &mut EventCx<'_>, slot: u16, key: RowKey) -> bool {
         let lease = cx.lease();
         self.rows_node
             .and_then(|rows| lease.body::<RowsBody<S, R, P, A, RA>>(rows))
             .and_then(|rows| rows.slot_node(slot))
             .and_then(|node| lease.body::<SlotRowBody<S, R, P, A, RA>>(node))
-            .is_some_and(|body| body.last_level == Level::Blank)
+            .is_some_and(|body| body.last_key == key && body.last_level != Level::Blank)
     }
 
     fn handle_key(
@@ -532,9 +537,9 @@ where
                         hit = lens.get_mut(s).shown_cursor();
                     });
                     // A blank row fires nothing, as a pointer press on it
-                    // does: read the level its slot last painted.
+                    // does: read what its slot last painted.
                     if let Some((k, band, slot)) = hit
-                        && !self.painted_blank(cx, slot)
+                        && self.painted_live(cx, slot, k)
                     {
                         let stamp = cx.stamp();
                         table.on_activate.fire(
@@ -1326,8 +1331,8 @@ impl<S: State> Widget for SelectionNode<S> {
 ///
 /// Draws `Part::Row` (`WidgetState::Selected`) over `TableState.sel_rect`
 /// independent of keyboard focus, with zero chassis rows and one reserve per
-/// table. Reads only `sel_rect` in `Paint` so moving selection repaints this
-/// node plus the old and new `SlotRow`s alone.
+/// table. Reads only `sel_rect` in `Paint`, so moving the selection repaints
+/// this node alone (a slot reads no look).
 pub struct SelectionBody<S>(PhantomData<fn(&S)>);
 
 impl<S: State> Body for SelectionBody<S> {
@@ -1731,6 +1736,7 @@ where
         SlotRowBody {
             tracks: StdCell::new(TrackCache::EMPTY),
             last_level: Level::Live,
+            last_key: NO_KEY,
             pressed: None,
             last_click: None,
             _marker: PhantomData,
@@ -1771,6 +1777,8 @@ type LastClick<S> = (kui_core::phase::Lens<S, TableState>, u32, u8);
 pub struct SlotRowBody<S, R, P = (), A = (), RA = ()> {
     tracks: StdCell<TrackCache>,
     last_level: Level,
+    /// The key whose row the last Paint drew ([`NO_KEY`] for none).
+    last_key: RowKey,
     pressed: Option<PendingPress<S>>,
     last_click: Option<LastClick<S>>,
     _marker: TableMarker<S, R, P, A, RA>,
@@ -2040,6 +2048,7 @@ where
         let key = slot.keys[0];
         if key == NO_KEY {
             self.last_level = Level::Live;
+            self.last_key = NO_KEY;
             // The head cell is column 0's: a tier that hides column 0
             // hides it.
             if slot.head != Cell::Empty
@@ -2066,6 +2075,7 @@ where
         let row = rd.local((props.source.row)(state, key));
         let row_ink = (props.ink)(rd, state, row);
         self.last_level = row_ink.level;
+        self.last_key = key;
 
         // Opt-in row alert fill (MT-D3 §3.8): flat translucent Role::Alert
         // fill painted above table-owned hover/selection nodes and beneath

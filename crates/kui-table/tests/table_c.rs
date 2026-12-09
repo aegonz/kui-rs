@@ -505,6 +505,52 @@ fn enter_on_a_row_painted_blank_does_not_activate() {
     assert_eq!((hits[0].key, hits[0].stamp), (1, Stamp::at(enter_t)));
 }
 
+/// `Enter` fires only for the row its slot last painted: after a
+/// `set_rows` moves the cursor's row into a slot that has not painted it
+/// yet, `Enter` fires nothing; after the frame it activates the row.
+#[test]
+fn enter_before_a_moved_row_paints_fires_nothing() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        16,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        true,
+        &kui_widgets::probe::THEME,
+    );
+    let t0 = Instant::now();
+    click_point(&mut phases, Point::new(50.0, 50.0), t0); // selects key 1 in slot 1
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    // Key 1 moves to slot 0, which last painted key 0; no frame yet.
+    phases.lease().update(st, |s, marks| {
+        let rows = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9].map(Slot::row);
+        s.table.set_rows(marks, rows, 10);
+    });
+    press_enter(&mut phases, t0 + Duration::from_millis(100));
+    {
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert_eq!(shelf.table.slot_of(&lease, 1), Some(0));
+        assert!(
+            shelf.hits.get(&lease).is_empty(),
+            "Enter before the moved row paints must not activate"
+        );
+    }
+
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let enter_t = t0 + Duration::from_millis(200);
+    press_enter(&mut phases, enter_t);
+    let lease = phases.lease();
+    let shelf = lease.state(st).expect("shelf");
+    let hits = shelf.hits.get(&lease);
+    assert_eq!(hits.len(), 1, "Enter once the row painted activates it");
+    assert_eq!((hits[0].key, hits[0].stamp), (1, Stamp::at(enter_t)));
+}
+
 /// A pointer selection does not reveal: a click on the last visible row
 /// leaves the offset where it was, so a double click there activates the row
 /// it pressed. Positive control: `select` of that row from code reveals it
@@ -681,6 +727,12 @@ fn top_visible_slot(phases: &mut Phases, slot_nodes: &[NodeId], head_h: f32) -> 
         .iter()
         .position(|&n| n == hit)
         .expect("top hit must be a mounted SlotRow")
+}
+
+/// The slot at the viewport's top (head 20), if a slot is there.
+fn top_row(phases: &mut Phases, slot_nodes: &[NodeId]) -> Option<usize> {
+    let hit = phases.hit(Point::new(50.0, 30.0))?;
+    slot_nodes.iter().position(|&n| n == hit)
 }
 
 /// Each slot's (row cell, look cell) revision.
@@ -1090,9 +1142,11 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
         }
 
         /// A cursor or pivot writer ran 0 B/M/P, marked no row cell and
-        /// exactly the looks whose expected value changed, and repainted the
-        /// selection node once if its rect moved (plus the head's edge when
-        /// the reveal scrolled); a slot reads no look, so none repaints.
+        /// exactly the looks whose expected value changed, ran the port's and
+        /// its bar's 2 Props whenever the top row moved (`rows_at_top`, before
+        /// and after), and repainted the selection node once if its rect moved
+        /// plus the head once if the offset left or reached 0; a slot reads
+        /// no look, so none repaints.
         #[allow(clippy::too_many_arguments)]
         fn check_writes(
             &self,
@@ -1102,6 +1156,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
             old_looks: &[(Option<u8>, PivotSide, bool, bool)],
             revs: &[(u32, u32)],
             prev_rect: Option<(u16, u8)>,
+            rows_at_top: (Option<usize>, Option<usize>),
             lanes: [u64; 5],
         ) {
             let [build, measure, place, props, paint] = lanes;
@@ -1118,10 +1173,20 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 looks, changed,
                 "step {step}: marked looks differ from changed looks"
             );
-            let moved = u64::from(prev_rect != self.sel_rect());
+            let (before, after) = rows_at_top;
+            // A moved top row runs the port's and its bar's Props; a reveal
+            // that rewrites an offset stored past the end runs them with the
+            // top row unchanged.
             assert!(
-                (moved..=moved + u64::from(props > 0)).contains(&paint),
-                "step {step}: {paint} Paints for a selection move of {moved} ({props} Props)"
+                props == 2 || (props == 0 && before == after),
+                "step {step}: {props} Props for a top row {before:?} -> {after:?}"
+            );
+            let moved = u64::from(prev_rect != self.sel_rect());
+            let head = u64::from((before == Some(0)) != (after == Some(0)));
+            assert_eq!(
+                paint,
+                moved + head,
+                "step {step}: Paints for a selection move of {moved}, head edge {head}"
             );
         }
 
@@ -1299,6 +1364,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
                 let prev_rect = oracle.sel_rect();
                 let revs = revisions(&mut phases, st, CAP);
+                let top_before = top_row(&mut phases, &slot_nodes);
                 let before = phases.visits();
                 let mut shown = Shown::No;
                 phases.lease().update(st, |s, marks| {
@@ -1319,7 +1385,17 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     "step {step}: select Shown mismatch"
                 );
                 let lanes = [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|l| v.lane(l));
-                oracle.check_writes(&mut phases, st, step, &old_looks, &revs, prev_rect, lanes);
+                let rows_at_top = (top_before, top_row(&mut phases, &slot_nodes));
+                oracle.check_writes(
+                    &mut phases,
+                    st,
+                    step,
+                    &old_looks,
+                    &revs,
+                    prev_rect,
+                    rows_at_top,
+                    lanes,
+                );
             }
             6..=7 => {
                 // `nav` with a random verb, against the oracle's own `nav`.
@@ -1334,6 +1410,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
                 let prev_rect = oracle.sel_rect();
                 let revs = revisions(&mut phases, st, CAP);
+                let top_before = top_row(&mut phases, &slot_nodes);
                 let before = phases.visits();
                 let mut out = NavOutcome::Empty;
                 phases.lease().update(st, |s, marks| {
@@ -1351,7 +1428,17 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     oracle.cursor = c;
                 }
                 let lanes = [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|l| v.lane(l));
-                oracle.check_writes(&mut phases, st, step, &old_looks, &revs, prev_rect, lanes);
+                let rows_at_top = (top_before, top_row(&mut phases, &slot_nodes));
+                oracle.check_writes(
+                    &mut phases,
+                    st,
+                    step,
+                    &old_looks,
+                    &revs,
+                    prev_rect,
+                    rows_at_top,
+                    lanes,
+                );
             }
             _ => {
                 // `set_pivot`: None, End, Above(shown key), or Above(unshown key).
@@ -1371,6 +1458,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
                 let prev_rect = oracle.sel_rect();
                 let revs = revisions(&mut phases, st, CAP);
+                let top_before = top_row(&mut phases, &slot_nodes);
                 let before = phases.visits();
                 phases.lease().update(st, |s, marks| {
                     s.table.set_pivot(marks, pivot);
@@ -1384,7 +1472,17 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     other => other,
                 };
                 let lanes = [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|l| v.lane(l));
-                oracle.check_writes(&mut phases, st, step, &old_looks, &revs, prev_rect, lanes);
+                let rows_at_top = (top_before, top_row(&mut phases, &slot_nodes));
+                oracle.check_writes(
+                    &mut phases,
+                    st,
+                    step,
+                    &old_looks,
+                    &revs,
+                    prev_rect,
+                    rows_at_top,
+                    lanes,
+                );
             }
         }
         oracle.verify(&mut phases, st, step);

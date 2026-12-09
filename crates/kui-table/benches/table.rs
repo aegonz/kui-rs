@@ -8,10 +8,11 @@
 //!   whose labels each slot draws flat.
 //! - `table/tick_256x50_alerts`: the same tick built with `.alerts(true)`,
 //!   one in five shown rows alerting.
-//! - `table/arrow`: `select` + reveal of the next key on a 64-slot table,
-//!   10 rows shown, 1,000 times a sample. Asserts `B == 0`, `M == 0`,
-//!   `P == 0`, Props only for a scroll, `Paint == 1` (the selection node),
-//!   and exact `0` heap allocations after warm-up.
+//! - `table/arrow`: one `select` + reveal of the next key on a 64-slot
+//!   table, 10 rows shown, then the frame. Asserts `B == 0`, `M == 0`,
+//!   `P == 0`, Props exactly when the reveal scrolls, `Paint == 1` and one
+//!   segment (the selection node's), and exact `0` heap allocations after
+//!   warm-up.
 //!
 //! The ticks are `kui_table::ab::TickLoad`'s arms and the arrow is
 //! `kui_table::ab::ArrowLoad`, the timing check's `table/` frames, under

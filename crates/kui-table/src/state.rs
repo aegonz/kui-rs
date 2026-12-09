@@ -233,10 +233,10 @@ pub struct RowHit {
     pub band: u8,
     /// Column id under the pointer at the press down: for a press in the
     /// filler, the action rail's pads or the gap between keys, the nearest
-    /// visible column's (there is no "no column" value).
-    /// A key activation (`Enter`, see [`crate::Table::enter`]) has no
-    /// pointer and reports `0`, which is also a real column id: tell the two
-    /// apart by how the app asked for activation, not by `col`.
+    /// visible column's (there is no "no column" value). A key activation
+    /// (`Enter`, see [`crate::Table::enter`]) has no pointer and reports `0`,
+    /// which is also a real column id, so `col` does not tell a key
+    /// activation from a click on column 0.
     pub col: u8,
     /// Input stamp of the activating press's pointer-down event (or of the
     /// `Enter` key down) so an app can enforce its own settle window.
