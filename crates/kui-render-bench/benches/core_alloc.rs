@@ -16,6 +16,11 @@
 //!   pixels a frame (`kui_core::ab::TextLoad::resize_cut_jump`), to a width
 //!   far from the last and not seen before, so every frame cuts every
 //!   note: what a cut allocates when it misses.
+//! - `core/layout_text_resize_bold_1k`, the timing check's row of the same
+//!   name (`kui_core::ab::TextLoad::resize_bold`): the resize with its ten
+//!   notes bold in a family with no bold face, so each note's glyphs are
+//!   keyed at the weight the face draws (the text engine's second pass):
+//!   each shape allocates, and the row holds how much.
 //! - `core/layout_text_tofu_resize_1k` and
 //!   `core/layout_text_tofu_basic_resize_1k` (F-741), the timing check's
 //!   rows of those names (`kui_core::ab::TextLoad::tofu_resize` and
@@ -156,6 +161,12 @@ fn core_alloc(c: &mut Criterion) {
         &mut group,
         "layout_text_resize_cut_jump_1k",
         TextLoad::resize_cut_jump,
+        kui_text::testing::plex_sans,
+    );
+    text_row(
+        &mut group,
+        "layout_text_resize_bold_1k",
+        TextLoad::resize_bold,
         kui_text::testing::plex_sans,
     );
     text_row(
