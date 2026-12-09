@@ -180,6 +180,13 @@ fn activate() {
 mod tests {
     use super::*;
 
+    /// Held by each test that reaches `failure`'s debug line, so they take
+    /// turns: tracing caches a line's interest when it is first reached,
+    /// and a first reach on another test's thread, with no subscriber, can
+    /// overwrite the interest a subscriber set up at the same moment (the
+    /// line was lost in 24 of 60 runs of these tests without it).
+    static FAILURE_LINE: Mutex<()> = parking_lot::const_mutex(());
+
     /// Foundation's parse, with no percent-encoding, refuses what the
     /// kui-types check would let through to it, and the checks run again
     /// on the parsed URL. Nothing opens: only `parse` runs.
@@ -211,6 +218,7 @@ mod tests {
     /// another domain, names nothing.
     #[test]
     fn an_open_error_maps_to_its_host_error() {
+        let _turn = FAILURE_LINE.lock();
         let status = NSString::from_str("NSOSStatusErrorDomain");
         let cocoa = NSString::from_str("NSCocoaErrorDomain");
         let none = NSError::new(APPLICATION_NOT_FOUND, &status);
@@ -252,6 +260,7 @@ mod tests {
         use crate::ns_string::of_units;
         use crate::ns_string::testing::{empty, logged};
 
+        let _turn = FAILURE_LINE.lock();
         let error = NSError::new(7, &of_units(&[0xD800]));
         let mut answer = None;
         let lines = logged(tracing::Level::DEBUG, || answer = Some(failure(&error)));
