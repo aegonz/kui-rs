@@ -1,22 +1,27 @@
 //! The row table: keyed, latest-wins rows that grow, written from any
 //! thread and shown through a fixed pool of slots (lists and tables at
-//! any size, 1.5; the data worker's store, F-218).
+//! any size; the data worker's store, F-218).
 //!
 //! A large table keeps its rows here, not in one cell per row: the UI
 //! thread holds only a cell per slot, and the slots show the rows in view.
 //! One lock orders every access, so a key's writes reach the UI thread and
-//! the data worker in one order:
+//! the data worker in one order. Nobody holds it long: a writer for at most
+//! a page of 1,024 rows, the worker for a batch of 256 keys, and the UI
+//! thread's drain never waits for it (a held lock defers the drain a
+//! frame).
 //!
 //! - **Keys** are dense `u32`s handed out by [`RowTableTx::insert`]. A
 //!   removed key keeps its last value until the UI thread frees it
-//!   ([`RowSlots::free`]), after the worker's order dropped it; only then
-//!   is it handed out again. So a selection by key never jumps to a new
-//!   row, and a removed row shown in a slot never flashes.
+//!   ([`RowSlots::free`]), after the worker took the removal (once) and
+//!   its order dropped the key; only then is it handed out again. So a
+//!   selection by key never jumps to a new row, and a removed row shown in
+//!   a slot never flashes.
 //! - **Storage grows in chunks** of 1,024 keys, on the writer's thread: a
-//!   chunk is allocated outside the lock (a spare made ahead, or the
-//!   page's chunks before an [`RowTableTx::extend`] takes the lock), so a
-//!   growth never holds the lock for an allocation the UI thread could
-//!   wait on. The chunk list is reserved for the table's `max` keys.
+//!   chunk is allocated and its pages written outside the lock (a spare
+//!   made ahead, or the page's chunks before an [`RowTableTx::extend`]
+//!   takes the lock), so a growth never holds the lock for an allocation
+//!   or a page fault the UI thread could wait on. The chunk list is
+//!   reserved for the table's `max` keys.
 //! - **A write marks whoever shows or mirrors its key, and nobody else.**
 //!   An equal write marks nothing. Otherwise the key is set dirty for the
 //!   worker (a bit set sized for `max`, waking the worker on the first
@@ -52,6 +57,9 @@ const CHUNK: u32 = 1_024;
 /// Keys the worker copies per lock.
 const BATCH: usize = 256;
 
+/// Rows a writer hands out, writes or removes per lock.
+const PAGE: usize = 1_024;
+
 /// No key, or no slot.
 pub const NO_ROW: u32 = u32::MAX;
 
@@ -59,8 +67,13 @@ pub const NO_ROW: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Live,
-    /// Removed, its value kept until the UI thread frees the key.
+    /// Removed and not yet taken by the worker; its value kept until the UI
+    /// thread frees the key.
     Removed,
+    /// Removed and taken by the worker, once (a `None` from
+    /// [`RowWorker::take`]); its value kept until the UI thread frees the
+    /// key.
+    Dropped,
     /// Free: `slot` links the next free key.
     Free,
 }
@@ -80,7 +93,8 @@ pub struct Capacity {
     /// The most keys the table hands out: [`RowTableTx::insert`] past it
     /// is refused ([`RowError::Full`]). Allocated with the table for it:
     /// the worker's dirty bits (two bits a key: 250 KB at 1,000,000) and
-    /// the chunk list (a pointer a chunk of 1,024 keys).
+    /// the chunk list (a `Vec` header, 24 bytes, a chunk of 1,024 keys:
+    /// 23 KB at 1,000,000).
     pub max: u32,
     /// Keys whose storage is allocated with the table.
     pub hint: u32,
@@ -101,7 +115,8 @@ pub enum RowError {
     Closed,
     /// The table holds [`Capacity::max`] keys.
     Full,
-    /// The key was never handed out, or is removed or free.
+    /// The key was never handed out, or is not in the state the call
+    /// needs (live to write or remove; taken by the worker to free).
     Unknown,
 }
 
@@ -178,6 +193,11 @@ struct Table<R> {
     next: u32,
     /// The first free key, [`NO_ROW`] if none.
     free: u32,
+    /// How many keys are free.
+    free_len: u32,
+    /// Keys an [`RowTableTx::extend`] in progress made room for and has
+    /// not handed out yet: other writers count them as taken.
+    reserved: u32,
     /// A chunk allocated outside the lock, for the next growth.
     spare: Option<Vec<Entry<R>>>,
     /// The worker's dirty keys, its writers' half.
@@ -193,6 +213,8 @@ struct Table<R> {
     /// The table's bit was set since the last drain.
     marked: bool,
     closed: bool,
+    /// The worker's end was dropped: a removed key is freed with no take.
+    worker_gone: bool,
 }
 
 impl<R: Copy> Table<R> {
@@ -212,6 +234,13 @@ impl<R: Copy> Table<R> {
 
     fn live(&self, key: u32) -> bool {
         self.entry(key).is_some_and(|e| e.state == State::Live)
+    }
+
+    /// Keys a writer may still take: never handed out, or free, less those
+    /// an `extend` reserved.
+    fn room(&self, max: u32) -> u32 {
+        // `free_len <= next <= max` and `reserved` is at most the rest.
+        max - self.next + self.free_len - self.reserved
     }
 
     /// Set `slot` dirty; whether this is the first mark since the drain.
@@ -243,6 +272,7 @@ impl<R: Copy> Table<R> {
             let next = at.slot;
             *at = entry;
             self.free = next;
+            self.free_len -= 1;
             return Some(key);
         }
         if self.next >= max {
@@ -268,6 +298,38 @@ impl<R: Copy> Table<R> {
     fn wants_spare(&self, max: u32) -> bool {
         self.spare.is_none() && (self.chunks.len() as u64) * u64::from(CHUNK) < u64::from(max)
     }
+
+    /// Mark `key` dirty for the worker; whether to wake it. The first mark
+    /// since it waited takes its waiting flag, so a burst notifies once.
+    fn worker_dirty(&mut self, key: u32) -> bool {
+        self.worker.set(key) && std::mem::take(&mut self.worker_waiting)
+    }
+
+    /// Remove live `key`; `None` if it is not live, else whether to wake
+    /// the worker.
+    fn remove(&mut self, key: u32) -> Option<bool> {
+        let entry = self.entry_mut(key).filter(|e| e.state == State::Live)?;
+        entry.state = State::Removed;
+        Some(self.worker_dirty(key))
+    }
+}
+
+/// A chunk for [`CHUNK`] keys whose pages are written here, outside the
+/// lock, so the growth that takes it faults no page under the lock.
+fn touched_chunk<R: Copy>(filler: R) -> Vec<Entry<R>> {
+    let mut chunk = Vec::with_capacity(CHUNK as usize);
+    chunk.resize(
+        CHUNK as usize,
+        Entry {
+            row: filler,
+            slot: NO_ROW,
+            state: State::Free,
+        },
+    );
+    // The writes are the point: keep them.
+    std::hint::black_box(chunk.as_slice());
+    chunk.clear();
+    chunk
 }
 
 struct Shared<R> {
@@ -287,6 +349,15 @@ impl<R> Shared<R> {
         self.table
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The lock if no one holds it: the UI thread's drain never waits.
+    fn try_lock(&self) -> Option<MutexGuard<'_, Table<R>>> {
+        match self.table.try_lock() {
+            Ok(table) => Some(table),
+            Err(std::sync::TryLockError::Poisoned(table)) => Some(table.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// Past the lock: the first dirty slot since a drain marks the table's
@@ -347,6 +418,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             chunks,
             next: 0,
             free: NO_ROW,
+            free_len: 0,
+            reserved: 0,
             spare: None,
             worker: Bits::new(capacity.max),
             worker_waiting: false,
@@ -356,6 +429,7 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             dirty: Vec::with_capacity(pool as usize),
             marked: false,
             closed: false,
+            worker_gone: false,
         };
         if table.wants_spare(capacity.max) {
             table.spare = Some(Vec::with_capacity(CHUNK as usize));
@@ -411,80 +485,97 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         if table.closed {
             return Err(RowError::Closed);
         }
+        if table.room(self.shared.max) == 0 {
+            return Err(RowError::Full);
+        }
         let key = table
             .hand_out(row, self.shared.max, &mut none)
             .ok_or(RowError::Full)?;
-        let wake = table.worker.set(key) && table.worker_waiting;
+        let wake = table.worker_dirty(key);
         let spare = table.wants_spare(self.shared.max);
         drop(table);
         self.shared.after_write(false, wake);
         if spare {
-            self.make_spare();
+            self.make_spare(row);
         }
         Ok(key)
     }
 
-    /// Add each of `rows` under a new key, pushed to `keys` in order, under
-    /// one lock (a page of a load; F-128's lesson: one lock a page, not a
-    /// row). The chunks it may need are allocated before the lock.
+    /// Add each of `rows` under a new key, pushed to `keys` in order, a
+    /// page of 1,024 rows per lock (F-128's lesson: one lock a page, not a
+    /// row; and a bounded one, since the UI thread's `assign` waits behind
+    /// it). The room for every row is reserved under the first lock, so a
+    /// concurrent writer cannot take it; the chunks it may need are
+    /// allocated, and their pages written, before the pages' locks. Other
+    /// writers' keys may land between two pages.
     ///
     /// # Errors
     ///
-    /// [`RowError::Closed`], or [`RowError::Full`] if the table has no room
-    /// for all of `rows`: then nothing is added.
+    /// [`RowError::Full`] if the table has no room for all of `rows`: then
+    /// nothing is added. [`RowError::Closed`] if the table is closed, or
+    /// closes between two pages: the rows of the pages before stay added,
+    /// their keys in `keys`.
     pub fn extend(&self, rows: &[R], keys: &mut Vec<u32>) -> Result<(), RowError> {
         let Ok(count) = u32::try_from(rows.len()) else {
             return Err(RowError::Full);
         };
-        // The chunks the page needs past the table's and its spare, read
-        // under a first lock; a growth by another writer meanwhile is the
-        // rare case that allocates under the lock (`Table::hand_out`).
+        // Reserve the room, and read the chunks the rows may need past the
+        // table's and its spare. A growth by another writer meanwhile is
+        // the rare case that allocates under the lock (`Table::hand_out`).
         let need = {
-            let table = self.shared.lock();
-            let keys = (u64::from(table.next) + u64::from(count)).div_ceil(u64::from(CHUNK));
+            let mut table = self.shared.lock();
+            if table.closed {
+                return Err(RowError::Closed);
+            }
+            if table.room(self.shared.max) < count {
+                return Err(RowError::Full);
+            }
+            table.reserved += count;
+            let past_free = count.saturating_sub(table.free_len);
+            let keys = (u64::from(table.next) + u64::from(past_free)).div_ceil(u64::from(CHUNK));
             let have = table.chunks.len() as u64 + u64::from(table.spare.is_some());
             keys.saturating_sub(have)
         };
-        let mut fresh: Vec<Vec<Entry<R>>> = (0..need)
-            .map(|_| Vec::with_capacity(CHUNK as usize))
-            .collect();
+        let Some(&filler) = rows.first() else {
+            return Ok(());
+        };
+        let mut fresh: Vec<Vec<Entry<R>>> = (0..need).map(|_| touched_chunk(filler)).collect();
         keys.reserve(rows.len());
-        let mut table = self.shared.lock();
-        if table.closed {
-            return Err(RowError::Closed);
+        let mut left = count;
+        let mut spare = false;
+        for page in rows.chunks(PAGE) {
+            let mut table = self.shared.lock();
+            if table.closed {
+                table.reserved -= left;
+                return Err(RowError::Closed);
+            }
+            debug_assert!(page.len() <= PAGE, "a page past {PAGE} rows");
+            let mut wake = false;
+            for &row in page {
+                let key = table
+                    .hand_out(row, self.shared.max, &mut fresh)
+                    .expect("the room was reserved");
+                table.reserved -= 1;
+                wake |= table.worker_dirty(key);
+                keys.push(key);
+            }
+            left -= page.len() as u32;
+            if table.spare.is_none() {
+                table.spare = fresh.pop();
+            }
+            spare = table.wants_spare(self.shared.max);
+            drop(table);
+            self.shared.after_write(false, wake);
         }
-        let mut room = self.shared.max - table.next;
-        let mut free = table.free;
-        while free != NO_ROW && room < count {
-            room += 1;
-            free = table.entry(free).map_or(NO_ROW, |e| e.slot);
-        }
-        if room < count {
-            return Err(RowError::Full);
-        }
-        let mut wake = false;
-        for &row in rows {
-            let key = table
-                .hand_out(row, self.shared.max, &mut fresh)
-                .ok_or(RowError::Full)?;
-            wake |= table.worker.set(key);
-            keys.push(key);
-        }
-        wake &= table.worker_waiting;
-        if table.spare.is_none() {
-            table.spare = fresh.pop();
-        }
-        let spare = table.wants_spare(self.shared.max);
-        drop(table);
         drop(fresh);
-        self.shared.after_write(false, wake);
         if spare {
-            self.make_spare();
+            self.make_spare(filler);
         }
         Ok(())
     }
 
-    /// Set `key`'s row (latest wins; an equal row changes nothing).
+    /// Set `key`'s row (latest wins; an equal row changes nothing). `R`'s
+    /// `==` runs under the table's lock: keep it cheap.
     ///
     /// # Errors
     ///
@@ -503,34 +594,46 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         Ok(())
     }
 
-    /// Set each pair's row under one lock.
+    /// Set each pair's row, a page of 1,024 pairs per lock, as
+    /// [`Self::upsert`] does: every live key is written, and a key that is
+    /// not live is skipped.
     ///
     /// # Errors
     ///
-    /// [`RowError::Closed`], or [`RowError::Unknown`] if a key is not live:
-    /// then nothing is written.
+    /// [`RowError::Unknown`] once every page is written, if a key was not
+    /// live. [`RowError::Closed`] if the table is closed, or closes between
+    /// two pages: the pages before stay written.
     pub fn upsert_all(&self, pairs: &[(u32, R)]) -> Result<(), RowError> {
-        let mut table = self.shared.lock();
-        if table.closed {
-            return Err(RowError::Closed);
+        let mut skipped = false;
+        for page in pairs.chunks(PAGE) {
+            let mut table = self.shared.lock();
+            if table.closed {
+                return Err(RowError::Closed);
+            }
+            debug_assert!(page.len() <= PAGE, "a page past {PAGE} pairs");
+            let (mut ui_first, mut wake) = (false, false);
+            for &(key, row) in page {
+                if !table.live(key) {
+                    skipped = true;
+                    continue;
+                }
+                let (ui, worker) = Self::write(&mut table, key, row);
+                ui_first |= ui;
+                wake |= worker;
+            }
+            drop(table);
+            self.shared.after_write(ui_first, wake);
         }
-        if !pairs.iter().all(|&(key, _)| table.live(key)) {
-            return Err(RowError::Unknown);
+        if skipped {
+            Err(RowError::Unknown)
+        } else {
+            Ok(())
         }
-        let (mut ui_first, mut wake) = (false, false);
-        for &(key, row) in pairs {
-            let (ui, worker) = Self::write(&mut table, key, row);
-            ui_first |= ui;
-            wake |= worker;
-        }
-        drop(table);
-        self.shared.after_write(ui_first, wake);
-        Ok(())
     }
 
-    /// Remove `key`: the worker's next order drops it, and a slot showing
-    /// it keeps its last row until the UI thread frees the key
-    /// ([`RowSlots::free`]).
+    /// Remove `key`: the worker's next take reports it once, as `None`, and
+    /// a slot showing it keeps its last row until the UI thread frees the
+    /// key ([`RowSlots::free`]).
     ///
     /// # Errors
     ///
@@ -540,14 +643,44 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         if table.closed {
             return Err(RowError::Closed);
         }
-        let Some(entry) = table.entry_mut(key).filter(|e| e.state == State::Live) else {
-            return Err(RowError::Unknown);
-        };
-        entry.state = State::Removed;
-        let wake = table.worker.set(key) && table.worker_waiting;
+        let wake = table.remove(key).ok_or(RowError::Unknown)?;
         drop(table);
         self.shared.after_write(false, wake);
         Ok(())
+    }
+
+    /// Remove each of `keys`, a page of 1,024 keys per lock, as
+    /// [`Self::remove`] does: every live key is removed, and a key that is
+    /// not live is skipped.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::Unknown`] once every page is removed, if a key was not
+    /// live. [`RowError::Closed`] if the table is closed, or closes between
+    /// two pages: the pages before stay removed.
+    pub fn remove_all(&self, keys: &[u32]) -> Result<(), RowError> {
+        let mut skipped = false;
+        for page in keys.chunks(PAGE) {
+            let mut table = self.shared.lock();
+            if table.closed {
+                return Err(RowError::Closed);
+            }
+            debug_assert!(page.len() <= PAGE, "a page past {PAGE} keys");
+            let mut wake = false;
+            for &key in page {
+                match table.remove(key) {
+                    Some(worker) => wake |= worker,
+                    None => skipped = true,
+                }
+            }
+            drop(table);
+            self.shared.after_write(false, wake);
+        }
+        if skipped {
+            Err(RowError::Unknown)
+        } else {
+            Ok(())
+        }
     }
 
     /// `key`'s row, if it is live (a copy, under the lock).
@@ -565,7 +698,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     pub fn nudge(&self) {
         let mut table = self.shared.lock();
         table.nudged = true;
-        let wake = table.worker_waiting;
+        let wake = std::mem::take(&mut table.worker_waiting);
         drop(table);
         self.shared.after_write(false, wake);
     }
@@ -580,15 +713,16 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         }
         entry.row = row;
         let slot = entry.slot;
-        let wake = table.worker.set(key) && table.worker_waiting;
+        let wake = table.worker_dirty(key);
         let ui_first = slot != NO_ROW && table.dirty_slot(slot);
         (ui_first, wake)
     }
 
-    /// Allocate the next growth's chunk outside the lock.
+    /// Make the next growth's chunk outside the lock, its pages written
+    /// with `filler`.
     #[cold]
-    fn make_spare(&self) {
-        let chunk = Vec::with_capacity(CHUNK as usize);
+    fn make_spare(&self, filler: R) {
+        let chunk = touched_chunk(filler);
         let mut table = self.shared.lock();
         if table.spare.is_none() {
             table.spare = Some(chunk);
@@ -633,9 +767,26 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
     /// in line, and the table marks itself changed (their rows are read
     /// again next time, so the newest wins). A dirty slot whose key was
     /// unassigned since is skipped.
+    ///
+    /// The drain never waits for the lock: if a writer's page or the
+    /// worker's batch holds it, the drain applies nothing, marks the table
+    /// changed and reports one slot left, so the next frame drains (the
+    /// rows are read then, so the newest still wins). Only the hand-back
+    /// after a spent budget waits for the lock, on that cold path.
+    ///
+    /// If `apply` panics, the slots not yet applied stay as they were until
+    /// their keys are written again.
     pub fn drain(&mut self, budget: Budget, mut apply: impl FnMut(u32, &R)) -> Drained {
+        let Some(mut table) = self.shared.try_lock() else {
+            self.mark.set();
+            return Drained {
+                applied: 0,
+                left: 1,
+            };
+        };
         if budget.spent(0) {
-            let left = self.shared.lock().dirty.len();
+            let left = table.dirty.len();
+            drop(table);
             if left > 0 {
                 self.mark.set();
             }
@@ -643,7 +794,6 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
         }
         self.staged.clear();
         {
-            let mut table = self.shared.lock();
             let mut at = 0;
             while let Some(&slot) = table.dirty.get(at) {
                 at += 1;
@@ -655,6 +805,7 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
             }
             table.dirty.clear();
             table.marked = false;
+            drop(table);
         }
         let mut applied = 0;
         while let Some((slot, row)) = self.staged.get(applied) {
@@ -732,7 +883,9 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
     /// lock, then give `apply` each newly shown slot and its row, outside
     /// it. A key moved from another slot leaves that slot empty; a slot
     /// that already shows its key is left as it is. From the lock on, a
-    /// write to a shown key marks its slot.
+    /// write to a shown key marks its slot. A removed key may still be
+    /// shown (the order on glass may hold it until the worker's next one).
+    /// If `apply` panics, call `assign` again for the same slots.
     ///
     /// # Errors
     ///
@@ -770,6 +923,7 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
                     entry.slot = NO_ROW;
                 }
                 table.slots[slot as usize] = key;
+                self.keys[slot as usize] = key;
                 let Some(entry) = table.entry_mut(key) else {
                     continue;
                 };
@@ -777,6 +931,7 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
                 let row = entry.row;
                 if moved != NO_ROW {
                     table.slots[moved as usize] = NO_ROW;
+                    self.keys[moved as usize] = NO_ROW;
                 }
                 // At most one copy a slot (a slot named twice: its last key
                 // wins), so the copies fit the pool.
@@ -788,10 +943,13 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
                     self.staged[*at as usize].1 = row;
                 }
             }
-            self.keys.copy_from_slice(&table.slots);
+        }
+        // Every staged slot leaves `staged_at` before the first `apply`, so
+        // an `apply` that panics leaves no stale place for the next call.
+        for &(slot, _) in &self.staged {
+            self.staged_at[slot as usize] = NO_ROW;
         }
         for (slot, row) in &self.staged {
-            self.staged_at[*slot as usize] = NO_ROW;
             // A slot emptied later in the list shows nothing.
             if self.keys[*slot as usize] != NO_ROW {
                 apply(*slot, row);
@@ -800,35 +958,45 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
         Ok(())
     }
 
-    /// Free each removed key, once the worker's order dropped it: a slot
+    /// Free each removed key the worker took (its `None` from
+    /// [`RowWorker::take`]), once the worker's order dropped it: a slot
     /// showing it shows none, and [`RowTableTx::insert`] may hand the key
-    /// out again.
+    /// out again. With the worker's end dropped, a removed key is freed
+    /// with no take.
+    ///
+    /// Every key the worker reports as `None` must be freed once, or it
+    /// stays taken (it counts against [`Capacity::max`]) for good.
     ///
     /// # Errors
     ///
-    /// [`RowError::Unknown`] if a key is not removed: then nothing changes.
+    /// [`RowError::Unknown`] if a key is live, free, or removed and not yet
+    /// taken by a worker that is still there: then nothing changes.
     pub fn free(&mut self, keys: &[u32]) -> Result<(), RowError> {
         let mut table = self.shared.lock();
+        let gone = table.worker_gone;
+        let freeable =
+            |e: &Entry<R>| e.state == State::Dropped || (gone && e.state == State::Removed);
         if !keys
             .iter()
-            .all(|&key| table.entry(key).is_some_and(|e| e.state == State::Removed))
+            .all(|&key| table.entry(key).is_some_and(freeable))
         {
             return Err(RowError::Unknown);
         }
         for &key in keys {
             let head = table.free;
-            let Some(entry) = table.entry_mut(key).filter(|e| e.state == State::Removed) else {
+            let Some(entry) = table.entry_mut(key).filter(|e| freeable(e)) else {
                 // The same key twice: freed already.
                 continue;
             };
             let slot = std::mem::replace(&mut entry.slot, head);
             entry.state = State::Free;
             table.free = key;
+            table.free_len += 1;
             if slot != NO_ROW {
                 table.slots[slot as usize] = NO_ROW;
+                self.keys[slot as usize] = NO_ROW;
             }
         }
-        self.keys.copy_from_slice(&table.slots);
         Ok(())
     }
 }
@@ -844,11 +1012,14 @@ pub struct RowWorker<R> {
 }
 
 impl<R: Copy + PartialEq + Send> RowWorker<R> {
-    /// Each key written since the last take, in key order, with its row
-    /// (`None`: removed, its key not yet freed). Returns how many. The
-    /// dirty keys are swapped out under the lock, then copied in batches
-    /// of 256 under short locks: a write meanwhile is in its batch's copy,
-    /// or dirties its key again for the next take.
+    /// Each key written since the last take, in key order, with its row,
+    /// or `None` for a removed key: reported once, then left out of later
+    /// takes until the key is freed and handed out again. A `None` means
+    /// "release this key": drop it from the order, and have the UI thread
+    /// free it ([`RowSlots::free`]) once the order without it is shown.
+    /// Returns how many. The dirty keys are swapped out under the lock,
+    /// then copied in batches of 256 under short locks: a write meanwhile
+    /// is in its batch's copy, or dirties its key again for the next take.
     pub fn take(&mut self, mut each: impl FnMut(u32, Option<&R>)) -> usize {
         std::mem::swap(&mut self.shared.lock().worker, &mut self.taken);
         let mut count = 0;
@@ -864,13 +1035,20 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
                 return count;
             }
             {
-                let table = self.shared.lock();
-                for (key, row) in &mut self.batch {
-                    *row = table
-                        .entry(*key)
-                        .filter(|e| e.state == State::Live)
-                        .map(|e| e.row);
-                }
+                let mut table = self.shared.lock();
+                // A removal is reported once: `Removed` becomes `Dropped`,
+                // and a dropped or free key's leftover bit reports nothing.
+                self.batch.retain_mut(|(key, row)| {
+                    let Some(entry) = table.entry_mut(*key) else {
+                        return false;
+                    };
+                    match entry.state {
+                        State::Live => *row = Some(entry.row),
+                        State::Removed => entry.state = State::Dropped,
+                        State::Dropped | State::Free => return false,
+                    }
+                    true
+                });
             }
             for (key, row) in &self.batch {
                 each(*key, row.as_ref());
@@ -899,6 +1077,14 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             table.worker_waiting = false;
         }
+    }
+}
+
+impl<R> Drop for RowWorker<R> {
+    /// With no worker to take removals, the UI thread frees removed keys
+    /// as they are.
+    fn drop(&mut self) {
+        self.shared.lock().worker_gone = true;
     }
 }
 
@@ -1005,9 +1191,9 @@ mod tests {
         assert_eq!(tx.get(1), Some((1, 5)), "reads go on");
     }
 
-    /// Test 23 of the 1.5 note (`out_of_view_tick_wakes_nothing`): a write
-    /// to a key no slot shows wakes no window and marks nothing; once a slot
-    /// shows it, the slot gets its newest row and its writes wake.
+    /// A write to a key no slot shows wakes no window and marks nothing;
+    /// once a slot shows it, the slot gets its newest row and its writes
+    /// wake.
     #[test]
     fn a_write_out_of_view_wakes_nothing() {
         let (changes, wakes) = counted();
@@ -1183,10 +1369,9 @@ mod tests {
         assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, [(1, (0, 1))]);
     }
 
-    /// Test 32 of the 1.5 note (`removed_row_no_flash`): a removed row
-    /// keeps its row in its slot, marks nothing for the window, reaches
-    /// the worker as removed, and is refused writes; freed, its slot
-    /// empties and its key is handed out again, newest first.
+    /// A removed row keeps its row in its slot, marks nothing for the
+    /// window, reaches the worker as removed, and is refused writes; freed,
+    /// its slot empties and its key is handed out again, newest first.
     #[test]
     fn a_removed_row_keeps_its_row_until_freed() {
         let (changes, wakes) = counted();
@@ -1221,6 +1406,7 @@ mod tests {
             "free"
         );
         tx.remove(2).unwrap();
+        assert_eq!(take(&mut worker), [(2, None)]);
         slots.free(&[2]).unwrap();
         assert_eq!(tx.insert((8, 8)), Ok(2), "the last freed first");
         assert_eq!(tx.insert((9, 9)), Ok(1));
@@ -1229,6 +1415,162 @@ mod tests {
         assert_eq!(
             take(&mut worker),
             [(1, Some((9, 9))), (2, Some((8, 8))), (3, Some((7, 7)))]
+        );
+    }
+
+    /// A removal reaches the worker once, as `None`, whether or not the
+    /// worker saw the key live; later takes leave it out. While the worker
+    /// is there, a removed key it has not taken is not freed; once the
+    /// worker's end is dropped, it is.
+    #[test]
+    fn a_removal_reaches_the_worker_once() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut slots,
+            mut worker,
+        } = table(&changes, 8, 2);
+        let seen = tx.insert((0, 0)).unwrap();
+        take(&mut worker);
+        let unseen = tx.insert((1, 0)).unwrap();
+        tx.remove(seen).unwrap();
+        tx.remove(unseen).unwrap();
+        assert_eq!(slots.free(&[seen]), Err(RowError::Unknown), "not yet taken");
+        assert_eq!(take(&mut worker), [(seen, None), (unseen, None)]);
+        assert_eq!(take(&mut worker), [], "reported once");
+        slots.free(&[seen, unseen]).unwrap();
+        assert_eq!(slots.free(&[seen]), Err(RowError::Unknown), "freed already");
+        // Reused, the key reaches the worker live again.
+        assert_eq!(tx.insert((2, 2)), Ok(unseen));
+        assert_eq!(take(&mut worker), [(unseen, Some((2, 2)))]);
+        // With no worker, a removal is freed as it is.
+        tx.remove(unseen).unwrap();
+        drop(worker);
+        slots.free(&[unseen]).unwrap();
+    }
+
+    /// `upsert_all` writes every live key and refuses the rest after;
+    /// `remove_all` removes every live key and refuses the rest after.
+    #[test]
+    fn the_bulk_writes_skip_keys_that_are_not_live() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = table(&changes, 8, 2);
+        for k in 0..4 {
+            tx.insert((k, 0)).unwrap();
+        }
+        take(&mut worker);
+        assert_eq!(
+            tx.upsert_all(&[(0, (0, 1)), (9, (9, 1)), (2, (2, 1))]),
+            Err(RowError::Unknown)
+        );
+        assert_eq!((tx.get(0), tx.get(2)), (Some((0, 1)), Some((2, 1))));
+        assert_eq!(tx.remove_all(&[1, 9, 3, 1]), Err(RowError::Unknown));
+        assert_eq!((tx.get(1), tx.get(3)), (None, None));
+        assert_eq!(
+            take(&mut worker),
+            [(0, Some((0, 1))), (1, None), (2, Some((2, 1))), (3, None)]
+        );
+        tx.remove_all(&[0, 2]).unwrap();
+        assert_eq!(take(&mut worker), [(0, None), (2, None)]);
+    }
+
+    /// A drain that finds the lock held applies nothing, marks the table
+    /// and reports a slot left; the next drain applies the newest rows.
+    #[test]
+    fn a_drain_behind_a_held_lock_defers_to_the_next_frame() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            ..
+        } = table(&changes, 4, 2);
+        tx.insert((0, 0)).unwrap();
+        assign(&mut slots, &[(0, 0)]);
+        tx.upsert(0, (0, 1)).unwrap();
+        changes.take(|_| {});
+        let held = tx.shared.lock();
+        let (seen, drained) = drain(&mut feed, Budget::UNLIMITED);
+        drop(held);
+        assert_eq!(
+            (seen, drained),
+            (
+                vec![],
+                Drained {
+                    applied: 0,
+                    left: 1
+                }
+            )
+        );
+        assert!(changes.take(|id| assert_eq!(id, feed.id())), "marked");
+        tx.upsert(0, (0, 2)).unwrap();
+        assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, [(0, (0, 2))]);
+    }
+
+    /// The hand-back puts the slots the budget did not reach before a slot
+    /// written while the drain applied, so they go first next time.
+    #[test]
+    fn the_hand_back_goes_before_a_write_made_during_the_drain() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            ..
+        } = table(&changes, 8, 8);
+        for k in 0..4 {
+            tx.insert((k, 0)).unwrap();
+        }
+        let pairs: Vec<(u32, u32)> = (0..4).map(|k| (k, k)).collect();
+        assign(&mut slots, &pairs);
+        for k in 0..4 {
+            tx.upsert(k, (k, 1)).unwrap();
+        }
+        let mut seen = Vec::new();
+        feed.drain(Budget::events(2), |slot, row| {
+            seen.push((slot, *row));
+            if slot == 0 {
+                tx.upsert(0, (0, 2)).unwrap();
+            }
+        });
+        assert_eq!(seen, [(0, (0, 1)), (1, (1, 1))]);
+        assert_eq!(
+            drain(&mut feed, Budget::UNLIMITED).0,
+            [(2, (2, 1)), (3, (3, 1)), (0, (0, 2))]
+        );
+    }
+
+    /// An `apply` that panics leaves the next `assign` whole: each slot
+    /// gets its own key's row.
+    #[test]
+    fn an_assign_after_a_panicking_apply_applies_the_right_rows() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut slots,
+            ..
+        } = table(&changes, 8, 8);
+        for k in 0..6 {
+            tx.insert((k, u64::from(k) * 100)).unwrap();
+        }
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slots
+                .assign(&[(0, 0), (1, 1), (2, 2)], |slot, _| {
+                    assert_ne!(slot, 0, "a planted panic");
+                })
+                .unwrap();
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            assign(&mut slots, &[(3, 3), (4, 4), (1, 5)]),
+            [(3, (3, 300)), (4, (4, 400)), (1, (5, 500))]
         );
     }
 
@@ -1262,6 +1604,33 @@ mod tests {
         assert_eq!(take(&mut worker), []);
         tx.extend(&rows[..1_000], &mut keys).unwrap();
         assert_eq!(tx.insert((0, 0)), Err(RowError::Full));
+    }
+
+    /// The room an extend checks counts the freed keys, less those handed
+    /// out again: a page past it is refused whole, one that fits takes the
+    /// freed key.
+    #[test]
+    fn an_extend_counts_freed_keys_as_room() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut slots,
+            mut worker,
+        } = table(&changes, 4, 2);
+        for k in 0..4 {
+            tx.insert((k, 0)).unwrap();
+        }
+        tx.remove_all(&[1, 2]).unwrap();
+        take(&mut worker);
+        slots.free(&[1, 2]).unwrap();
+        assert_eq!(tx.insert((9, 9)), Ok(2), "the last freed first");
+        let mut keys = Vec::new();
+        assert_eq!(tx.extend(&[(7, 7), (8, 8)], &mut keys), Err(RowError::Full));
+        assert!(keys.is_empty());
+        tx.extend(&[(7, 7)], &mut keys).unwrap();
+        assert_eq!(keys, [1]);
+        assert_eq!(tx.insert((6, 6)), Err(RowError::Full));
     }
 
     /// The worker's wait returns at once when keys are dirty or a nudge
