@@ -64,7 +64,7 @@ pub fn run(args: &[String]) -> Result<(), Error> {
     println!("{}", built.app.display());
     // The hash the signature names the code by: an unchanged build signs to
     // the same one, so equal hashes say two runs made the same code.
-    let cdhash = signature::cdhash(&built.app)?;
+    let cdhash = signature::cdhash_of_path(&built.app)?;
     eprintln!("kui-bundle: CDHash {cdhash}");
     let (env, app_args) = (&options.env, &options.app_args);
     match &options.launch {
@@ -80,4 +80,45 @@ pub fn run(args: &[String]) -> Result<(), Error> {
         args::Launch::Run => launch::run(&built, env, app_args)?,
     }
     Ok(())
+}
+
+/// A process of a test's own: this test binary, or a copy of it, running
+/// only [`test_process::sleeps_when_asked`], which sleeps the time given.
+/// No other program on the machine runs from that path, so a test that
+/// finds processes by their path finds this one alone.
+#[cfg(test)]
+mod test_process {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    /// The variable that holds the time to sleep, in milliseconds.
+    const SLEEP_MS: &str = "KUI_BUNDLE_TEST_SLEEP_MS";
+
+    /// A command that runs `program` (this test binary or a copy of it)
+    /// for about `ms` milliseconds.
+    pub fn sleeper(program: &Path, ms: u64) -> Command {
+        let mut command = Command::new(program);
+        command
+            .args([
+                "test_process::sleeps_when_asked",
+                "--exact",
+                "--test-threads=1",
+                "--quiet",
+            ])
+            .env(SLEEP_MS, ms.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// Sleeps when [`sleeper`] started this process; otherwise returns at
+    /// once.
+    #[test]
+    fn sleeps_when_asked() {
+        if let Some(ms) = std::env::var(SLEEP_MS).ok().and_then(|ms| ms.parse().ok()) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
 }

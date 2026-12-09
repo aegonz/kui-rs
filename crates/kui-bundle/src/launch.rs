@@ -406,8 +406,8 @@ struct Run {
     appeared_after: Option<Duration>,
     readings: Vec<Reading>,
     /// The running code's CDHash, read from the app's pid once the first
-    /// reading is in (`codesign -d`); the error's text when it could not
-    /// be read. `None` before that.
+    /// reading is in ([`signature::launched_cdhash`]); why it was not read
+    /// otherwise. `None` before that.
     launched_cdhash: Option<Result<String, String>>,
     /// Why the search or the readings stopped early, if one did.
     failure: Option<String>,
@@ -748,10 +748,14 @@ fn watch(
             let alive = reading.app_alive_after();
             run.readings.push(reading);
             if run.launched_cdhash.is_none() {
-                // After the first reading, so it does not delay it (about
-                // 15-20 ms); the record names the code it judged.
-                run.launched_cdhash =
-                    Some(signature::cdhash(pid.to_string()).map_err(|e| e.to_string()));
+                // After the first reading, so the first reading is not late
+                // by it (two codesign runs, about 25-70 ms); the record
+                // names the code it judged.
+                run.launched_cdhash = Some(if alive {
+                    signature::launched_cdhash(pid).map_err(|e| e.to_string())
+                } else {
+                    Err("the app no longer ran after reading 1".to_owned())
+                });
             }
             on_progress(&run);
             let Some(every) = every.filter(|_| alive) else {
@@ -795,7 +799,8 @@ fn yes_no(flag: bool) -> &'static str {
 fn launched_line(run: &Run, signed_cdhash: &str) -> Option<String> {
     Some(match run.launched_cdhash.as_ref()? {
         Ok(hash) => format!(
-            "launched: CDHash {hash} (codesign -d on the app's pid after reading 1), {}",
+            "launched: CDHash {hash} (codesign -d and --verify on the app's pid after reading \
+             1), {}",
             if hash == signed_cdhash {
                 "the same as signed"
             } else {
@@ -932,28 +937,29 @@ mod tests {
 
     /// The liveness check asks `ps` about one pid and compares its whole
     /// executable path, and reads its priority: this test's own process is
-    /// running, with the priority `ps` gives it; under another path it is
-    /// not; a pid nothing runs is not.
+    /// running, with its nice value and a priority in the scheduler's range
+    /// (`pri` moves from one read to the next, so it is not compared);
+    /// under another path it is not; a pid nothing runs is not.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_liveness_check_asks_about_one_pid_by_its_whole_path() {
         let me = std::fs::canonicalize(std::env::current_exe().expect("this test's path"))
             .expect("canonical");
         let pid = std::process::id();
-        let listing = std::process::Command::new("/bin/ps")
-            .args(["-o", "pri=,nice=", "-p"])
+        let nice = std::process::Command::new("/bin/ps")
+            .args(["-o", "nice=", "-p"])
             .arg(pid.to_string())
             .output()
             .expect("ps runs");
-        let listing = String::from_utf8_lossy(&listing.stdout);
-        let mut numbers = listing
-            .split_whitespace()
-            .map(|n| n.parse().expect("a number"));
-        let own = Priority {
-            pri: numbers.next().expect("pri"),
-            nice: numbers.next().expect("nice"),
-        };
-        assert_eq!(super::app_after(pid, &me).expect("ps runs"), Some(own));
+        let nice: i32 = String::from_utf8_lossy(&nice.stdout)
+            .trim()
+            .parse()
+            .expect("a number");
+        let own = super::app_after(pid, &me)
+            .expect("ps runs")
+            .expect("this process runs this binary");
+        assert_eq!(own.nice, nice);
+        assert!((0..=127).contains(&own.pri), "{own:?}");
         assert_eq!(
             super::app_after(pid, Path::new("/bin/sh")).expect("ps runs"),
             None
@@ -1305,16 +1311,16 @@ Kernel Assertions: 0x100=MAGICWAKE
         assert!(text.contains("the app's priority, `ps -o pri,nice`, is read after each reading"));
         assert!(text.contains(&format!("signed: CDHash {signed}\n")));
         assert!(text.contains(&format!(
-            "launched: CDHash {signed} (codesign -d on the app's pid after reading 1), the same \
-             as signed\n"
+            "launched: CDHash {signed} (codesign -d and --verify on the app's pid after reading \
+             1), the same as signed\n"
         )));
         // Another hash is named as not the one signed; one not read says
         // why; before the first reading there is no line.
         running.launched_cdhash = Some(Ok("1b0ea3e27fb70399a5f15776aec9e556651f751c".to_owned()));
         let text_other = record_text(&header, &running, "x");
         assert!(text_other.contains(
-            "launched: CDHash 1b0ea3e27fb70399a5f15776aec9e556651f751c (codesign -d on the app's \
-             pid after reading 1), NOT the one signed"
+            "launched: CDHash 1b0ea3e27fb70399a5f15776aec9e556651f751c (codesign -d and --verify \
+             on the app's pid after reading 1), NOT the one signed"
         ));
         running.launched_cdhash = Some(Err("codesign -d 1234 failed: gone".to_owned()));
         let text_unread = record_text(&header, &running, "x");
@@ -1347,20 +1353,21 @@ Kernel Assertions: 0x100=MAGICWAKE
 
     /// `open` returning while the readings wait for the next one ends the
     /// wait at once, not at the next reading: a stand-in `open` that is
-    /// itself the "app" (`/bin/sleep 1`) is seen, read once, and its exit
-    /// ends a 30 s wait about a second later.
+    /// itself the "app" (this test binary, sleeping 1 s: no other process
+    /// runs from its path) is seen, read once, and its exit ends a 30 s
+    /// wait about a second later.
     #[cfg(target_os = "macos")]
     #[test]
     fn open_returning_ends_the_wait_between_readings() {
-        let sleep = Path::new("/bin/sleep");
-        let before = super::pids_of(sleep).expect("ps runs");
-        let mut command = std::process::Command::new(sleep);
-        command.arg("1");
+        let me = std::fs::canonicalize(std::env::current_exe().expect("this test's path"))
+            .expect("canonical");
+        let before = super::pids_of(&me).expect("ps runs");
+        let command = crate::test_process::sleeper(&me, 1000);
         let started = std::time::Instant::now();
         let mut calls = 0;
         let run = super::watch(
             command,
-            sleep,
+            &me,
             &before,
             Some(Duration::from_secs(30)),
             &mut |_: &Run| calls += 1,
@@ -1374,7 +1381,10 @@ Kernel Assertions: 0x100=MAGICWAKE
         assert!(run.open.as_ref().is_some_and(|end| end.ok), "{run:?}");
         // The running code's CDHash, read after the first reading.
         let hash = run.launched_cdhash.expect("read after reading 1");
-        assert_eq!(hash.map(|h| h.len()), Ok(40));
+        assert_eq!(
+            hash,
+            super::signature::cdhash_of_path(&me).map_err(|e| e.to_string())
+        );
     }
 
     /// A launch whose `open` returns at once, cleanly or with an error,
