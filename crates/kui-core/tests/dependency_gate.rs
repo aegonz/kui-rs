@@ -2063,8 +2063,8 @@ fn find_forbidden_widgets_looks(source: &str) -> Vec<(usize, &'static str)> {
 }
 
 /// Colour literal constructors forbidden in `crates/kui-widgets/src/` outside
-/// `crates/kui-widgets/src/{probe,ab}.rs`, doc comments, and `#[cfg(test)]`
-/// items (R6, Batch 20 N1 holes 1-3).
+/// the probe theme's `crates/kui-widgets/src/probe/`, `crates/kui-widgets/src/ab.rs`,
+/// doc comments, and `#[cfg(test)]` items (R6, Batch 20 N1 holes 1-3).
 const FORBIDDEN_COLOR_LITERALS: &[&str] = &[
     "Srgb::hex(",
     "Srgb::rgba(",
@@ -2074,7 +2074,7 @@ const FORBIDDEN_COLOR_LITERALS: &[&str] = &[
 ];
 
 /// Structural check: public named theme items forbidden in `kui-widgets/src/`
-/// outside `crates/kui-widgets/src/probe.rs` (Batch 20 N1 hole 5).
+/// outside the probe theme's `crates/kui-widgets/src/probe/` (Batch 20 N1 hole 5).
 const FORBIDDEN_PUBLIC_THEME_TYPES: &[&str] = &[": Scheme", ": Palette", ": Feel", ": Theme"];
 
 fn find_forbidden_color_literals(source: &str) -> Vec<(usize, &'static str)> {
@@ -2271,16 +2271,20 @@ fn kui_widgets_holds_no_named_rubber_look() {
         files.len()
     );
 
-    let probe_rel = Path::new("crates/kui-widgets/src/probe.rs");
+    // The probe theme is a module directory: every file in it is exempt, and
+    // `Path::starts_with` compares whole components, so a sibling such as
+    // `probe_x.rs` is not.
+    let probe_dir = Path::new("crates/kui-widgets/src/probe");
     let ab_rel = Path::new("crates/kui-widgets/src/ab.rs");
     let mut offenders = Vec::new();
     for file in &files {
         let src = std::fs::read_to_string(file).expect("read widgets source file");
         let rel = file.strip_prefix(&root).unwrap_or(file);
+        let in_probe = rel.starts_with(probe_dir);
         for (line, pat) in find_forbidden_widgets_looks(&src) {
             offenders.push(format!("{}:{line}: forbidden look `{pat}`", rel.display()));
         }
-        if rel != probe_rel && rel != ab_rel {
+        if !in_probe && rel != ab_rel {
             for (line, pat) in find_forbidden_color_literals(&src) {
                 offenders.push(format!(
                     "{}:{line}: forbidden colour literal `{pat}`",
@@ -2288,7 +2292,7 @@ fn kui_widgets_holds_no_named_rubber_look() {
                 ));
             }
         }
-        if rel != probe_rel {
+        if !in_probe {
             for (line, ty) in find_forbidden_public_theme_items(&src) {
                 offenders.push(format!(
                     "{}:{line}: forbidden public theme item `{ty}`",
