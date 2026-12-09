@@ -870,6 +870,16 @@ pub enum Event<'a> {
         /// click.
         repeat: bool,
     },
+    /// A deadline the node armed ([`crate::phase::EventCx::arm_deadline`],
+    /// [`crate::phase::Lease::arm_deadline`]) came due: once, to that node
+    /// alone ([`Pass::Direct`]), in time order among the input, stamped at
+    /// its own instant ([`Stamp::at`]). A deadline that passed while the
+    /// window was covered fires at the first dispatch after it shows
+    /// ([`crate::phase::EventCx::covered_epoch`] tells a handler so).
+    Deadline {
+        /// The instant the node armed.
+        at: Instant,
+    },
 }
 
 // Each hop of a chain gets its own copy, moved to its origin: `Text` holds
@@ -961,7 +971,9 @@ impl Event<'_> {
             | Self::LongPress { .. }
             | Self::Enter
             | Self::Leave => FocusCause::Pointer,
-            Self::Cancel | Self::FocusGained { .. } | Self::FocusLost => FocusCause::Program,
+            Self::Cancel | Self::FocusGained { .. } | Self::FocusLost | Self::Deadline { .. } => {
+                FocusCause::Program
+            }
         }
     }
 }

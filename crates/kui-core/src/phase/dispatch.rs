@@ -158,6 +158,18 @@
 //! A cancel also goes to the nodes that handled the long press and the
 //! drag's start, each node once.
 //!
+//! **Deadlines.** A node asks for [`Event::Deadline`] at an instant with
+//! [`EventCx::arm_deadline`] (outside a handler, [`Lease::arm_deadline`]):
+//! one a node, a new ask replacing the old and `None` cancelling, eight in
+//! the window. Each fires once, to that node alone ([`Pass::Direct`]), in
+//! time order with the long press and among the input, as the long press
+//! does; [`Phases::next_deadline`] asks the window for the dispatch that
+//! fires the earliest. Nothing is armed while idle, so an idle window
+//! wakes for nothing. A node's unmount clears its deadline. A covered
+//! window wakes for none: one that passed fires at the first dispatch
+//! after the window shows, and [`EventCx::covered_epoch`] tells a handler
+//! that the window was covered in between.
+//!
 //! **The wheel's target** (F-289). A phased scroll
 //! ([`crate::input::WheelPhase`]) is a sequence, from its `Began` through
 //! the momentum after its fingers lift. Its start is hit-tested (its
@@ -312,6 +324,9 @@ pub use ime::TextInputCx;
 
 use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
+use super::overlay::Planted;
+#[cfg(feature = "mutants")]
+use super::overlay::PopupMutant;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
     Button, Command, CursorIcon, Event, FocusCause, Handled, Input, Key, KeyCode, KeysDown,
@@ -325,6 +340,14 @@ use crate::visits::Visits;
 const DEPTH: usize = 64;
 /// Keys held at once: the list never grows past them ([`Phases::key_input`]).
 const KEYS_HELD: usize = 8;
+/// Nodes that may hold a deadline at once ([`EventCx::arm_deadline`]): a
+/// pop-up layer uses up to four together (a tooltip's delay, a submenu's
+/// hover intent, a toast's expiry, a held key's repeat), so eight leave
+/// room. MT-D2 §3.5 had four.
+const NODE_DEADLINES: usize = 8;
+/// The most deadlines one [`Phases::fire_due`] fires: the long press and a
+/// full table.
+pub(super) const FIRES_A_CALL: usize = 1 + NODE_DEADLINES;
 
 /// What pairs a key's press with its release: its physical key code
 /// when the host gave one, else its logical key.
@@ -407,9 +430,9 @@ impl HeldMods {
 
 /// Every fresh non-modifier press whose release has not come (both handled
 /// and unhandled, plus blurred presses awaiting release), held modifier
-/// timestamps, `last_key_up`, fresh-modifier cutoff, and the modal opener
-/// (the focus a sheet took, for its return when the sheet closes). One
-/// entry per key, oldest first, at most
+/// timestamps, `last_key_up`, fresh-modifier cutoff, the modal opener
+/// (the focus a sheet took, for its return when the sheet closes), and the
+/// nodes' deadlines. One entry per key, oldest first, at most
 /// [`KEYS_HELD`], boxed in [`InputState`].
 #[derive(Debug)]
 struct HeldKeys {
@@ -422,17 +445,28 @@ struct HeldKeys {
     /// The focus the last `MODAL` mount took over: cleared by its check,
     /// or none when there was none to take ([`Phases::modal_opener`]).
     modal_opener: Option<NodeId>,
+    /// The nodes' deadlines ([`EventCx::arm_deadline`]), one a node, in
+    /// arming order: the first `node_deadlines_len` are `Some`. An
+    /// unmounted node's entry is skipped by every reader and freed at an
+    /// armed dispatch's end, or when an arm finds the table full.
+    node_deadlines: [Option<(NodeId, Instant)>; NODE_DEADLINES],
+    node_deadlines_len: u8,
+    /// Arms refused because the table was full of mounted nodes'
+    /// deadlines ([`Phases::deadlines_full`]).
+    node_deadlines_full: u64,
 }
 
 // Boxed in the input state, which keeps only the pointer: pinned, so the
 // box grows only on purpose. A debug build's node ids carry their space's
 // tag (`Handle` in handle.rs), and `Option<Instant>` varies by OS (16 B
-// on macOS, 24 B on Linux).
+// on macOS, 24 B on Linux). The deadlines add their table and the refusal
+// count; their length fits in the padding.
 const HELD_KEYS_SIZE: usize = if cfg!(debug_assertions) {
     216 + 6 * size_of::<Option<Instant>>()
 } else {
     184 + 6 * size_of::<Option<Instant>>()
-};
+} + NODE_DEADLINES * size_of::<Option<(NodeId, Instant)>>()
+    + size_of::<u64>();
 const _: () = assert!(size_of::<HeldKeys>() == HELD_KEYS_SIZE);
 
 impl HeldKeys {
@@ -445,6 +479,9 @@ impl HeldKeys {
             last_key_up: None,
             last_menu_or_cmd: None,
             modal_opener: None,
+            node_deadlines: [None; NODE_DEADLINES],
+            node_deadlines_len: 0,
+            node_deadlines_full: 0,
         }
     }
 
@@ -579,6 +616,88 @@ impl HeldKeys {
             self.recompute_fresh();
         }
     }
+
+    #[inline]
+    const fn has_any_deadline(&self) -> bool {
+        self.node_deadlines_len != 0
+    }
+
+    fn node_deadline_position(&self, node: NodeId) -> Option<usize> {
+        let len = usize::from(self.node_deadlines_len);
+        (0..len).find(|&i| self.node_deadlines[i].is_some_and(|(n, _)| n == node))
+    }
+
+    fn remove_node_deadline(&mut self, i: usize) {
+        let len = usize::from(self.node_deadlines_len);
+        debug_assert!(i < len, "removing node deadline {i} of {len}");
+        let last = len - 1;
+        if i < last {
+            self.node_deadlines.copy_within(i + 1..=last, i);
+        }
+        self.node_deadlines[last] = None;
+        self.node_deadlines_len = last as u8;
+    }
+
+    /// Free the unmounted nodes' entries, keeping the others' order.
+    fn prune_dead_deadlines(&mut self, table: &NodeTable) {
+        let len = usize::from(self.node_deadlines_len);
+        let mut write = 0;
+        for read in 0..len {
+            let entry = self.node_deadlines[read].expect("occupied node deadline");
+            if table.contains(entry.0) {
+                self.node_deadlines[write] = Some(entry);
+                write += 1;
+            }
+        }
+        for slot in &mut self.node_deadlines[write..len] {
+            *slot = None;
+        }
+        self.node_deadlines_len = write as u8;
+    }
+
+    /// `node`'s deadline at `at`, replacing its earlier one; `None`
+    /// cancels. False when the table is full of mounted nodes' deadlines
+    /// (counted), never for a cancel.
+    fn arm_node_deadline(&mut self, node: NodeId, at: Option<Instant>, table: &NodeTable) -> bool {
+        match (at, self.node_deadline_position(node)) {
+            (None, Some(i)) => {
+                self.remove_node_deadline(i);
+                true
+            }
+            (None, None) => true,
+            (Some(at), Some(i)) => {
+                self.node_deadlines[i] = Some((node, at));
+                true
+            }
+            (Some(at), None) => {
+                if usize::from(self.node_deadlines_len) == NODE_DEADLINES {
+                    self.prune_dead_deadlines(table);
+                }
+                let len = usize::from(self.node_deadlines_len);
+                if len == NODE_DEADLINES {
+                    self.node_deadlines_full += 1;
+                    return false;
+                }
+                self.node_deadlines[len] = Some((node, at));
+                self.node_deadlines_len = (len + 1) as u8;
+                true
+            }
+        }
+    }
+
+    /// The earliest mounted node's deadline.
+    fn earliest_deadline(&self, table: &NodeTable) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for &(node, at) in self.node_deadlines[..usize::from(self.node_deadlines_len)]
+            .iter()
+            .flatten()
+        {
+            if table.contains(node) {
+                earliest = Some(earliest.map_or(at, |e| e.min(at)));
+            }
+        }
+        earliest
+    }
 }
 
 /// How far a press moves, in points, before it is a drag.
@@ -592,6 +711,23 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 fn past_slop(a: Point, b: Point) -> bool {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     dx * dx + dy * dy > SLOP * SLOP
+}
+
+/// The earliest due deadline ([`Phases::earliest_due`]).
+#[derive(Debug, Clone, Copy)]
+enum DueDeadline {
+    /// The press's long press.
+    LongPress(Instant),
+    /// A node's deadline: its index in the table, the node, the instant.
+    Node(usize, NodeId, Instant),
+}
+
+impl DueDeadline {
+    const fn at(self) -> Instant {
+        match self {
+            Self::LongPress(at) | Self::Node(_, _, at) => at,
+        }
+    }
 }
 
 /// The press a click, a drag or a long press may come of: its first
@@ -734,6 +870,9 @@ const INPUT_BEEP: u8 = 1 << 0;
 const INPUT_COPIED: u8 = 1 << 1;
 const INPUT_FOCUS_ORIGINS_STALE: u8 = 1 << 2;
 const INPUT_FOCUS_TAKES_TEXT: u8 = 1 << 3;
+/// A node holds a deadline ([`HeldKeys::node_deadlines`]): kept inline so
+/// an idle window reads no box.
+const INPUT_HAS_DEADLINES: u8 = 1 << 4;
 
 /// The pointer's state between dispatches.
 #[derive(Debug)]
@@ -787,11 +926,11 @@ pub(super) struct InputState {
     /// lease's from outside any handler ([`super::Lease::focus`]), before
     /// the next input.
     asked: Asked,
-    /// A first down or a focus ask (a handler's or a lease's), since the
-    /// last dispatch's end that ran with it set; it stays set while a press
-    /// lasts. The long press's deadline and the focus asked are checked
-    /// only while it is set, so it is set whenever either exists (see
-    /// [`Phases::settled`]).
+    /// A first down, a focus ask (a handler's or a lease's) or a node's
+    /// deadline, since the last dispatch's end that ran with it set; it
+    /// stays set while a press or a deadline lasts. The deadlines and the
+    /// focus asked are checked only while it is set, so it is set whenever
+    /// any exists (see [`Phases::settled`]).
     armed: bool,
     /// The press in progress, for its gestures.
     gesture: Option<Gesture>,
@@ -823,7 +962,8 @@ pub(super) struct InputState {
     /// Text inputs dropped at a focus that takes no text.
     text_dropped: u64,
     /// Packed booleans (`INPUT_BEEP`, `INPUT_COPIED`,
-    /// `INPUT_FOCUS_ORIGINS_STALE`).
+    /// `INPUT_FOCUS_ORIGINS_STALE`, `INPUT_FOCUS_TAKES_TEXT`,
+    /// `INPUT_HAS_DEADLINES`).
     flags: u8,
     /// The focused node when it takes text, as last seen: inline, since
     /// each delivered event compares it and each Place, Paint and Props
@@ -832,6 +972,8 @@ pub(super) struct InputState {
     /// The text inputs' sequence and the owner's answer, boxed: only text
     /// input and the owner's asks read them.
     ime: Box<ImeState>,
+    #[cfg(feature = "mutants")]
+    mutant: Option<PopupMutant>,
 }
 
 impl InputState {
@@ -873,6 +1015,8 @@ impl InputState {
             flags: 0,
             ime_owner: None,
             ime: Box::new(ImeState::new()),
+            #[cfg(feature = "mutants")]
+            mutant: None,
         }
     }
 }
@@ -1153,6 +1297,32 @@ impl<'a> EventCx<'a> {
             self.focus = true;
         }
     }
+
+    /// Ask for [`Event::Deadline`] at `at`, to this node alone, once,
+    /// replacing this node's earlier ask; `None` cancels. It fires in time
+    /// order among the input: before an input stamped after it, or at the
+    /// first dispatch whose `now` reaches it ([`Phases::next_deadline`]
+    /// asks the window for that dispatch). A time already past fires in
+    /// time order too, in this dispatch. It is cleared when the node
+    /// unmounts, and wakes nothing while the window is covered: one that
+    /// passed then fires at the first dispatch after the window shows
+    /// ([`Self::covered_epoch`]).
+    ///
+    /// The window holds eight; an ask that finds them all held by mounted
+    /// nodes is refused (`false`, counted by [`Phases::deadlines_full`]).
+    /// A cancel is never refused.
+    pub fn arm_deadline(&mut self, at: Option<Instant>) -> bool {
+        self.lease.phases.arm_node_deadline(self.node, at)
+    }
+
+    /// How many times the window has been covered ([`Phases::covered_epoch`]):
+    /// a node that keeps it when it arms a deadline can tell, when the
+    /// deadline fires, whether the window was covered in between (a toast
+    /// then lives afresh rather than vanish as the window shows).
+    #[must_use]
+    pub fn covered_epoch(&self) -> u32 {
+        self.lease.phases.covered_epoch()
+    }
 }
 
 /// What the cursor query reads ([`super::Body::cursor`]): the node's size,
@@ -1387,7 +1557,9 @@ impl Phases {
             // A lease's ask from outside any handler: the next input sees it.
             self.take_asked(Stamp::at(now), now);
         }
-        if pending.is_empty() && self.next_deadline().is_none_or(|at| at > now) {
+        // Unarmed, nothing waits: no press, so no long press, and no
+        // deadline (`settled`).
+        if pending.is_empty() && !(self.input.armed && self.deadline_due(now)) {
             return;
         }
         let mut user_active = false;
@@ -1404,14 +1576,96 @@ impl Phases {
         if self.input.armed {
             self.fire_due(now, now);
             self.take_asked(Stamp::at(now), now);
-            // No focus is asked now: only a press keeps it armed.
-            self.input.armed = self.input.gesture.is_some();
+            if self.input.flags & INPUT_HAS_DEADLINES != 0 {
+                self.prune_dead_deadlines();
+            }
+            // No focus is asked now: only a press or a deadline keeps it
+            // armed.
+            self.input.armed =
+                self.input.gesture.is_some() || self.input.flags & INPUT_HAS_DEADLINES != 0;
         }
         debug_assert!(
             !self.input.asked.waits() && self.settled(),
-            "a focus ask or a press outlived the dispatch unarmed"
+            "a focus ask, a press or a deadline outlived the dispatch unarmed"
         );
         self.ask_cursor();
+    }
+
+    /// Whether an armed dispatch with no input has a deadline to fire by
+    /// `now`. Out of line, so an idle dispatch's early return reads one
+    /// flag.
+    #[inline(never)]
+    fn deadline_due(&self, now: Instant) -> bool {
+        self.next_deadline().is_some_and(|at| at <= now)
+    }
+
+    /// `node`'s deadline at `at` ([`EventCx::arm_deadline`],
+    /// [`Lease::arm_deadline`]): an unmounted node arms nothing (`false`),
+    /// and its cancel is a no-op (`true`).
+    pub(super) fn arm_node_deadline(&mut self, node: NodeId, at: Option<Instant>) -> bool {
+        if !self.tree.table.contains(node) {
+            return at.is_none();
+        }
+        let ok = self
+            .input
+            .keys
+            .arm_node_deadline(node, at, &self.tree.table);
+        self.sync_deadline_flag();
+        ok
+    }
+
+    /// Set `INPUT_HAS_DEADLINES` from the table, and `armed` with it: a
+    /// deadline is checked only while the input is armed (`settled`).
+    fn sync_deadline_flag(&mut self) {
+        if self.input.keys.has_any_deadline() {
+            self.input.flags |= INPUT_HAS_DEADLINES;
+            self.input.armed = true;
+        } else {
+            self.input.flags &= !INPUT_HAS_DEADLINES;
+        }
+    }
+
+    /// Free the unmounted nodes' deadlines, so a dead node neither holds a
+    /// slot nor keeps the input armed. At an armed dispatch's end, not per
+    /// input: every reader skips an unmounted node already.
+    #[cold]
+    #[inline(never)]
+    fn prune_dead_deadlines(&mut self) {
+        self.input.keys.prune_dead_deadlines(&self.tree.table);
+        self.sync_deadline_flag();
+    }
+
+    /// Plant `mutant` on the pop-up layer's input side (the 1.3 flows'
+    /// tests).
+    #[cfg(feature = "mutants")]
+    pub const fn plant_popup(&mut self, mutant: PopupMutant) {
+        self.input.mutant = Some(mutant);
+    }
+
+    #[cfg(feature = "mutants")]
+    fn popup_planted(&self, mutant: PopupMutant) -> bool {
+        self.input.mutant == Some(mutant)
+    }
+
+    #[cfg(not(feature = "mutants"))]
+    #[allow(clippy::unused_self)]
+    const fn popup_planted(&self, _mutant: Planted) -> bool {
+        false
+    }
+
+    /// Arms refused because all eight deadlines were held by mounted
+    /// nodes ([`EventCx::arm_deadline`]).
+    #[must_use]
+    pub fn deadlines_full(&self) -> u64 {
+        self.input.keys.node_deadlines_full
+    }
+
+    /// How many times the window has been covered: each cover of a shown
+    /// window ([`Self::set_occluded`] with `true`) adds one, wrapping.
+    /// [`EventCx::covered_epoch`] reads it.
+    #[must_use]
+    pub fn covered_epoch(&self) -> u32 {
+        self.tree.anim.table.covered_epoch()
     }
 
     /// Cold slow path: record user activity on `Box<AnimState>` and wake any
@@ -1425,11 +1679,15 @@ impl Phases {
         }
     }
 
-    /// What `armed` promises: no press (so no deadline) and no focus asked
-    /// without it. Every place that sets either sets `armed`, and only the
-    /// dispatch's end clears it, after taking the ask.
+    /// What `armed` promises: no press (so no long press), no node's
+    /// deadline and no focus asked without it. Every place that sets any
+    /// of them sets `armed`, and only the dispatch's end clears it, after
+    /// taking the ask.
     const fn settled(&self) -> bool {
-        self.input.armed || (!self.input.asked.waits() && self.input.gesture.is_none())
+        self.input.armed
+            || (!self.input.asked.waits()
+                && self.input.gesture.is_none()
+                && self.input.flags & INPUT_HAS_DEADLINES == 0)
     }
 
     /// Whether the deadline and focus checks run for the next input.
@@ -1503,10 +1761,18 @@ impl Phases {
         self.input.ime.clipboard_writes
     }
 
-    /// When the input needs a dispatch of its own: an armed long press's
-    /// deadline. A frame whose `now` reaches it fires it.
+    /// When the input needs a dispatch of its own: the earliest of an
+    /// armed long press's deadline and the mounted nodes' deadlines
+    /// ([`EventCx::arm_deadline`]). A dispatch whose `now` reaches it fires
+    /// it.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.input.gesture.and_then(|gesture| gesture.long_at)
+        let mut earliest = self.input.gesture.and_then(|gesture| gesture.long_at);
+        if self.input.flags & INPUT_HAS_DEADLINES != 0
+            && let Some(at) = self.input.keys.earliest_deadline(&self.tree.table)
+        {
+            earliest = Some(earliest.map_or(at, |e| e.min(at)));
+        }
+        earliest
     }
 
     /// Keep the hover chain against the last frame: once per frame, when
@@ -1633,7 +1899,7 @@ impl Phases {
     /// One input, then the focus asked for during it; its text is in
     /// `arena`, the queue's whole text.
     fn one(&mut self, input: &Input, arena: &str, now: Instant) {
-        debug_assert!(self.settled(), "a focus ask or a press unarmed");
+        debug_assert!(self.settled(), "a focus ask, a press or a deadline unarmed");
         self.visits.dispatch();
         let stamp = input.stamp();
         self.check_live(stamp, now);
@@ -1646,23 +1912,77 @@ impl Phases {
         }
     }
 
-    /// Fire the long press when its deadline is at or before `at`: to its
-    /// target, then up its `POINTER` ancestors.
-    fn fire_due(&mut self, at: Instant, now: Instant) {
-        let Some(deadline) = self.next_deadline().filter(|&deadline| deadline <= at) else {
-            return;
-        };
-        let stamp = Stamp::at(deadline);
-        self.check_live(stamp, now);
-        let Some(gesture) = self.input.gesture.as_mut().filter(|g| g.long_at.is_some()) else {
-            return;
-        };
-        gesture.long_at = None;
-        gesture.longed = true;
-        let (target, button, at) = (gesture.target, gesture.button, gesture.at);
-        let out = self.bubble(target, &Event::LongPress { button, at }, stamp, now, true);
-        self.input.long_by = out.by;
-        self.settle(out, stamp, now);
+    /// The earliest deadline at or before `limit`: the long press's or a
+    /// mounted node's (the first armed on a tie).
+    fn earliest_due(&self, limit: Instant) -> Option<DueDeadline> {
+        let mut best = self
+            .input
+            .gesture
+            .and_then(|gesture| gesture.long_at)
+            .filter(|&at| at <= limit)
+            .map(DueDeadline::LongPress);
+        if self.input.flags & INPUT_HAS_DEADLINES != 0 {
+            let early = self.popup_planted(Planted::DeadlineFiresAtNow);
+            let keys = &self.input.keys;
+            for i in 0..usize::from(keys.node_deadlines_len) {
+                if let Some((node, at)) = keys.node_deadlines[i]
+                    && (at <= limit || early)
+                    && best.is_none_or(|best| at < best.at())
+                    && self.tree.table.contains(node)
+                {
+                    best = Some(DueDeadline::Node(i, node, at));
+                }
+            }
+        }
+        best
+    }
+
+    /// Fire every deadline at or before `limit`, in time order: the long
+    /// press to its target, then up its `POINTER` ancestors; a node's
+    /// [`Event::Deadline`] to that node alone ([`Pass::Direct`]). Each is
+    /// stamped at its own instant, and the focus a handler asks moves
+    /// before the next fires. A deadline a handler arms for a time already
+    /// past fires in its turn, in this call; to bound a node that keeps
+    /// re-arming in the past, one call fires at most [`FIRES_A_CALL`], and
+    /// the rest wait for the next input or dispatch.
+    fn fire_due(&mut self, limit: Instant, now: Instant) {
+        let mut budget = FIRES_A_CALL;
+        while budget > 0 {
+            let Some(first) = self.earliest_due(limit) else {
+                return;
+            };
+            budget -= 1;
+            // The press's target or the focus may be gone by now: settle
+            // them first, which can disarm the long press.
+            self.check_live(Stamp::at(first.at()), now);
+            let Some(due) = self.earliest_due(limit) else {
+                return;
+            };
+            let stamp = Stamp::at(due.at());
+            match due {
+                DueDeadline::LongPress(_) => {
+                    let Some(gesture) = self.input.gesture.as_mut().filter(|g| g.long_at.is_some())
+                    else {
+                        continue;
+                    };
+                    gesture.long_at = None;
+                    gesture.longed = true;
+                    let (target, button, at) = (gesture.target, gesture.button, gesture.at);
+                    let out =
+                        self.bubble(target, &Event::LongPress { button, at }, stamp, now, true);
+                    self.input.long_by = out.by;
+                    self.settle(out, stamp, now);
+                }
+                DueDeadline::Node(i, node, at) => {
+                    self.input.keys.remove_node_deadline(i);
+                    self.sync_deadline_flag();
+                    self.deliver_held(node, &Event::Deadline { at }, None, stamp, now);
+                }
+            }
+            if self.input.asked.waits() {
+                self.take_asked(stamp, now);
+            }
+        }
     }
 
     /// The focus asked for: to its node if that node is still mounted and
