@@ -241,7 +241,7 @@ impl RasterWorker {
                 };
                 // A raster past the whole heap is refused before it is
                 // copied into the pad (4 bytes a texel for RGBA).
-                if padded_bytes(&raster) > self.shared.atlas.heap_bytes() {
+                if past_heap(&raster, self.shared.atlas.heap_bytes()) {
                     Err(GlyphUnplaced::TooLarge)
                 } else {
                     pad(&raster, padded).and_then(|raster| self.fill(key, &raster))
@@ -272,6 +272,12 @@ pub fn pad_raster<'a>(
     padded: &'a mut Vec<u8>,
 ) -> Result<GlyphRaster<'a>, GlyphUnplaced> {
     pad(raster, padded)
+}
+
+/// Whether `raster`, padded, is past a heap of `heap` bytes: it could
+/// never be placed.
+fn past_heap(raster: &GlyphRaster<'_>, heap: u64) -> bool {
+    padded_bytes(raster) > heap
 }
 
 /// The bytes `raster` holds once padded ([`pad`]): (w + 2) × (h + 2)
@@ -352,6 +358,33 @@ mod tests {
             pixels,
         };
         pad(&raster, padded)
+    }
+
+    /// A padded raster's bytes: its texels with the pad, at 1 byte a
+    /// coverage texel and 4 an RGBA one; none for an empty raster, and no
+    /// wrap at the largest sides. One exactly the heap's size passes; one
+    /// byte over is past it.
+    #[test]
+    fn a_raster_s_padded_bytes_count_the_pad_and_its_format() {
+        let raster = |size: [u16; 2], format| GlyphRaster {
+            size,
+            bearing: [0, 0],
+            format,
+            pixels: &[],
+        };
+        let (coverage, rgba) = (SlotFormat::Coverage, SlotFormat::Rgba8);
+        assert_eq!(padded_bytes(&raster([3, 2], coverage)), 5 * 4);
+        assert_eq!(padded_bytes(&raster([3, 2], rgba)), 5 * 4 * 4);
+        for size in [[0, 7], [7, 0], [0, 0]] {
+            assert_eq!(padded_bytes(&raster(size, rgba)), 0, "{size:?}");
+        }
+        let side = u64::from(u16::MAX) + 2;
+        assert_eq!(padded_bytes(&raster([u16::MAX; 2], rgba)), side * side * 4);
+        let emoji = raster([40, 38], rgba);
+        let bytes = 42 * 40 * 4;
+        assert!(!past_heap(&emoji, bytes), "exactly the heap");
+        assert!(past_heap(&emoji, bytes - 1), "one byte over");
+        assert!(!past_heap(&raster([40, 38], coverage), bytes / 4));
     }
 
     #[test]
