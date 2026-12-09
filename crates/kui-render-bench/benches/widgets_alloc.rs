@@ -11,6 +11,11 @@
 //! every node was compared, only the changed button ran a lane), so a row
 //! that did less stops instead of reading as faster.
 //!
+//! `widgets/feel_switch_parts` switches the feel over every part, and
+//! `widgets/declared_part_paint_1k` with its `_styled` and `_lent` arms
+//! repaints 1,000 tiles painting `KEY`, an app catalog's part the feel
+//! styles, and one whose row `KEY` lends (`kui_widgets::ab::DeclaredArm`).
+//!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of frames
 //! after a warm-up, so its counts are exact; kui-widgets'
 //! `tests/allocations.rs` asserts the same frames allocate nothing.
@@ -23,7 +28,9 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
-use kui_widgets::ab::{FeelSwitchPartsLoad, RebindLoad, RebindStep};
+use kui_widgets::ab::{
+    DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, RebindLoad, RebindStep,
+};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -33,14 +40,14 @@ const WARMUP_FRAMES: u64 = 64;
 /// Frames in the allocation sample.
 const SAMPLE_FRAMES: u64 = 240;
 
-/// The row's counts over [`SAMPLE_FRAMES`] frames, after the warm-up.
-fn sample(load: &mut RebindLoad) -> AllocTotals {
+/// The counts of `frame` over [`SAMPLE_FRAMES`] frames, after the warm-up.
+fn sample<T>(mut frame: impl FnMut() -> T) -> AllocTotals {
     for _ in 0..WARMUP_FRAMES {
-        black_box(load.frame());
+        black_box(frame());
     }
     let start = Snapshot::now();
     for _ in 0..SAMPLE_FRAMES {
-        black_box(load.frame());
+        black_box(frame());
     }
     let counts = Snapshot::now().since(start).region(0);
     AllocTotals {
@@ -67,7 +74,7 @@ fn row(
             empty => {
                 let fonts = Arc::new(kui_text::testing::plex_sans());
                 let mut load = RebindLoad::with_theme(step, fonts, kui_theme_rubber::THEME);
-                let totals = sample(&mut load);
+                let totals = sample(|| load.frame());
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line(&id, &totals)
@@ -93,21 +100,7 @@ fn widgets_alloc(c: &mut Criterion) {
             Some(load) => load,
             empty => {
                 let mut load = FeelSwitchPartsLoad::new();
-                for _ in 0..WARMUP_FRAMES {
-                    black_box(load.frame());
-                }
-                let start = Snapshot::now();
-                for _ in 0..SAMPLE_FRAMES {
-                    black_box(load.frame());
-                }
-                let counts = Snapshot::now().since(start).region(0);
-                let totals = AllocTotals {
-                    iters: SAMPLE_FRAMES,
-                    allocs: counts.allocs,
-                    deallocs: counts.deallocs,
-                    alloc_bytes: counts.alloc_bytes,
-                    dealloc_bytes: counts.dealloc_bytes,
-                };
+                let totals = sample(|| load.frame());
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line("widgets/feel_switch_parts", &totals)
@@ -117,6 +110,29 @@ fn widgets_alloc(c: &mut Criterion) {
         };
         b.iter(|| black_box(load.frame()));
     });
+    for (name, arm) in [
+        ("declared_part_paint_1k", DeclaredArm::Key),
+        ("declared_part_paint_1k_styled", DeclaredArm::Styled),
+        ("declared_part_paint_1k_lent", DeclaredArm::Lent),
+    ] {
+        let id = format!("widgets/{name}");
+        let mut load: Option<DeclaredPartPaintLoad> = None;
+        group.bench_function(name, move |b| {
+            let load = match &mut load {
+                Some(load) => load,
+                empty => {
+                    let mut load = DeclaredPartPaintLoad::new(arm);
+                    let totals = sample(|| load.frame());
+                    eprintln!(
+                        "{}",
+                        kui_perf_schema::format_alloc_totals_line(&id, &totals)
+                    );
+                    empty.insert(load)
+                }
+            };
+            b.iter(|| black_box(load.frame()));
+        });
+    }
     group.finish();
 }
 
