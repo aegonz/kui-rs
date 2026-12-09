@@ -237,13 +237,37 @@ impl ScrollState {
     }
 
     /// Scroll vertically so `span = [top, bottom]` sits at least `margin`
-    /// logical points inside the viewport, storing the new offset unclamped
-    /// (`ScrollPort::props` clamps it on glass).
+    /// logical points inside the viewport, against the content height the
+    /// port last placed. See [`Self::reveal_y_within`].
     ///
     /// Before the first `ScrollPort::place` (viewport height `<= 0.0`), records
     /// `(span, margin)` as a pending reveal that `ScrollPort::place` applies
     /// once in its existing update closure on the first frame.
     pub fn reveal_y(&mut self, marks: &mut Marks, span: [f32; 2], margin: f32) {
+        let content_h = self.placed.current().extent.content.height;
+        self.reveal_y_within(marks, span, margin, content_h);
+    }
+
+    /// Scroll vertically so `span = [top, bottom]` sits at least `margin`
+    /// logical points inside the viewport, for content `content_h` points
+    /// tall: a writer that changed the content in the same frame (before the
+    /// port places it) passes the height it will have.
+    ///
+    /// The stored offset is clamped to `max(content_h, bottom) - viewport`,
+    /// so no offset past the content's end is kept for later growth to
+    /// release. An offset stored past that end is pulled back even when the
+    /// span needs no scroll.
+    ///
+    /// Before the first `ScrollPort::place` (viewport height `<= 0.0`), records
+    /// `(span, margin)` as a pending reveal that `ScrollPort::place` applies
+    /// once on the first frame, against the content it places.
+    pub fn reveal_y_within(
+        &mut self,
+        marks: &mut Marks,
+        span: [f32; 2],
+        margin: f32,
+        content_h: f32,
+    ) {
         let top = sanitize_offset(span[0]);
         let bottom = sanitize_offset(span[1]).max(top);
         let margin = sanitize_offset(margin);
@@ -255,19 +279,41 @@ impl ScrollState {
         }
         *self.pending_reveal.get_mut() = None;
         let raw = *self.stored_offset.current();
-        let cur_y = clamp_offset(raw, max_offset(placed.extent, placed.axes), placed.axes)[1];
+        // A port that does not scroll vertically draws y at 0.
+        let content_h = if placed.axes.scrolls_y() {
+            sanitize_offset(content_h)
+        } else {
+            0.0
+        };
+        let cur_y = raw[1].clamp(0.0, (content_h - vp_h).max(0.0));
         let span_h = bottom - top;
         let eff_margin = margin.min(((vp_h - span_h) * 0.5).max(0.0));
         let next_y = if top < cur_y + eff_margin {
-            (top - eff_margin).max(0.0)
+            top - eff_margin
         } else if bottom > cur_y + vp_h - eff_margin {
-            (bottom + eff_margin - vp_h).max(0.0)
+            bottom + eff_margin - vp_h
         } else {
             cur_y
         };
-        if next_y != cur_y {
+        let max_y = if placed.axes.scrolls_y() {
+            (content_h.max(bottom) - vp_h).max(0.0)
+        } else {
+            0.0
+        };
+        let next_y = next_y.clamp(0.0, max_y);
+        if next_y != raw[1] {
             self.set_offset_in(marks, raw[0], next_y);
         }
+    }
+
+    /// Read the stored (unclamped) vertical offset, as the last writer left
+    /// it.
+    ///
+    /// Takes `&mut self` like [`Self::shown_y`], for writers inside an update
+    /// closure.
+    #[must_use]
+    pub fn stored_y(&mut self) -> f32 {
+        self.stored_offset.current()[1]
     }
 
     /// Read the clamped vertical scroll offset currently drawn for `axes`.

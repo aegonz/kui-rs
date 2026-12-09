@@ -416,8 +416,9 @@ fn row_actions_and_row_hit_carry_down_stamp_and_blank_fires_neither() {
     delta.reset();
     phases.frame(false, &mut delta);
 
-    // At width = 400: rail_w = 6 + 36 + 4 + 24 + 24 + 6 = 100.
-    // Action 10 ("DEL"): [306, 342], Action 20 ("A"): [346, 370], Action 21 ("D"): [370, 394].
+    // At width = 400: rail_w = 6 + 36 + 4 + 24 + 24 + 12 = 106 (the
+    // scrollbar's gutter pad is inset 2 + thickness 6 + gap 4 = 12).
+    // Action 10 ("DEL"): [300, 336], Action 20 ("A"): [340, 364], Action 21 ("D"): [364, 388].
     let t0 = Instant::now();
     let cxl_down = t0 + Duration::from_millis(10);
     let cxl_up = t0 + Duration::from_millis(45);
@@ -925,7 +926,9 @@ fn assert_rows_fit(phases: &mut Phases, slots: &[NodeId], w: u32, delta: &mut Fr
 /// the reverse order; every tier crossing runs 2 Builds (the table's own,
 /// and its rows', whose props carry the mask),
 /// a resize inside a tier runs 0 Builds, and the rows' figures stay inside
-/// the width at every step.
+/// the width at every step. Overflows are read from the glyphs' origins,
+/// not `Visits::overflows`: the counters feature stays out of measured
+/// builds.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
@@ -1387,8 +1390,19 @@ fn wheel_head_shadow_hover_isolation_and_outer_page_bubbling() {
     let _ = wheel_at(&mut phases, Point::new(50.0, 10.0), 140.0, &mut delta);
     assert_eq!(delta.segments().len(), 1);
     assert_eq!(delta.segments()[0].id.index(), head.index());
-    // Scroll up at offset 0 bubbles to outer page (outer already 0 -> stays 0).
-    let _ = wheel_at(&mut phases, Point::new(50.0, 10.0), 30.0, &mut delta);
+    // Scroll up at the table's offset 0 bubbles to the outer page: with the
+    // page at 30 (the table 30 points up the screen), a wheel up over the
+    // rows moves the page back to 0.
+    let _ = wheel_at(&mut phases, Point::new(50.0, 160.0), -30.0, &mut delta);
+    assert_eq!(ScrollState::get_offset(&phases.lease(), page_lens)[1], 30.0);
+    let _ = wheel_at(&mut phases, Point::new(50.0, 40.0), 30.0, &mut delta);
+    assert_eq!(
+        ScrollState::get_offset(&phases.lease(), page_lens)[1],
+        0.0,
+        "at the top end of the table, a wheel up must bubble to the outer page"
+    );
+    // Back over the head, as (c) starts.
+    let _ = wheel_at(&mut phases, Point::new(50.0, 10.0), 0.0, &mut delta);
 
     // (c) Hover move across slots and micro keys paints ONLY Hover (0 SlotRows, 0 B/M/P).
     let mut pending = Pending::new();
@@ -1457,6 +1471,30 @@ fn wheel_head_shadow_hover_isolation_and_outer_page_bubbling() {
         phases.dispatch(&mut pending, now);
         delta.reset();
         phases.frame(false, &mut delta);
+        // The wheel's own frame moves the rows by Props: it paints the
+        // head alone (its shadow, on the crossing from 0), no slot and no
+        // hover.
+        let wheel_v = phases.visits().since(before);
+        assert_eq!(
+            (
+                wheel_v.lane(BUILD),
+                wheel_v.lane(MEASURE),
+                wheel_v.lane(PLACE)
+            ),
+            (0, 0, 0)
+        );
+        assert!(
+            delta
+                .segments()
+                .iter()
+                .all(|s| s.id.index() == head.index()),
+            "the wheel's frame paints the head alone"
+        );
+        assert_eq!(
+            wheel_v.lane(PAINT),
+            delta.segments().len() as u64,
+            "the wheel's frame paints what it emits"
+        );
         phases.rehover(now);
         // Flush the rehover's hover paint on the next frame (as MT-D3 §3.3 says: a frame later).
         delta.reset();
@@ -1890,26 +1928,26 @@ fn hover_pressed_and_row_actions_match_both_probe_feels_byte_exact() {
                     let _ = paint_part(
                         cx,
                         look,
-                        PartDraw::new(key_r, s.1, [306.0, 21.0, 342.0, 39.0]),
+                        PartDraw::new(key_r, s.1, [300.0, 21.0, 336.0, 39.0]),
                     );
                     let cush_r = look.recipe(rd, Part::SegmentGroupInRow, Finish::Neutral);
                     let _ = paint_part(
                         cx,
                         look,
-                        PartDraw::new(cush_r, WidgetState::Idle, [346.0, 21.0, 394.0, 39.0]),
+                        PartDraw::new(cush_r, WidgetState::Idle, [340.0, 21.0, 388.0, 39.0]),
                     );
                     let seg0 = look.recipe(rd, Part::GroupSegment, Finish::Positive);
                     let _ = paint_part(
                         cx,
                         look,
-                        PartDraw::new(seg0, WidgetState::Idle, [346.0, 21.0, 370.0, 39.0])
+                        PartDraw::new(seg0, WidgetState::Idle, [340.0, 21.0, 364.0, 39.0])
                             .run(Position::First, Axis::Row),
                     );
                     let seg1 = look.recipe(rd, Part::GroupSegment, Finish::Warning);
                     let _ = paint_part(
                         cx,
                         look,
-                        PartDraw::new(seg1, WidgetState::Idle, [370.0, 21.0, 394.0, 39.0])
+                        PartDraw::new(seg1, WidgetState::Idle, [364.0, 21.0, 388.0, 39.0])
                             .run(Position::Last, Axis::Row),
                     );
                 }
@@ -2297,7 +2335,7 @@ fn hover_quads_at(actions: &'static [RowAction], at: Point) -> Vec<QuadRec> {
 #[test]
 fn an_action_with_id_255_is_not_hovered_from_the_row_body() {
     // Row 1's body (column 0), y = head 20 + 20 + 10; its key spans the
-    // rail's [358, 394] at width 400.
+    // rail's [352, 388] at width 400.
     let body = Point::new(20.0, 50.0);
     let on_key = Point::new(376.0, 50.0);
     let with_255 = hover_quads_at(&ACTION_255, body);
@@ -2401,4 +2439,928 @@ fn hovered_keys_follow_the_rows_level_and_key_under_a_still_pointer() {
         live,
         "a slot that shows a key again under the pointer is hovered again"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fix round (release check I2-I4, M8, M15, M18, M23; gap check G1, G2, G4-G7,
+// G9), 2026-12-09.
+// ---------------------------------------------------------------------------
+
+type ShelfSlot = SlotRowBody<
+    Shelf,
+    Product,
+    Action<Shelf, (), Picked>,
+    Action<Shelf, (), RowHit>,
+    Action<Shelf, (), RowAct>,
+>;
+
+/// Move the pointer to `at` (no button) and run a frame.
+fn move_to(phases: &mut Phases, at: Point, now: Instant, delta: &mut FrameDelta) {
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at,
+        stamp: Stamp::at(now),
+    });
+    phases.dispatch(&mut pending, now);
+    delta.reset();
+    phases.frame(false, delta);
+}
+
+/// Wheel by `dy` at `at` and run a frame.
+fn wheel(phases: &mut Phases, at: Point, dy: f32, now: Instant, delta: &mut FrameDelta) {
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at,
+        stamp: Stamp::at(now),
+    });
+    pending.push(Input::Wheel {
+        delta: Point::new(0.0, dy),
+        phase: WheelPhase::None,
+        stamp: Stamp::at(now),
+    });
+    phases.dispatch(&mut pending, now);
+    delta.reset();
+    phases.frame(false, delta);
+}
+
+/// Write `rows` with `total` and run a frame.
+fn write_rows(
+    phases: &mut Phases,
+    st: StateId<Shelf>,
+    rows: &[u32],
+    total: u32,
+    delta: &mut FrameDelta,
+) {
+    phases.lease().update(st, |s, marks| {
+        s.table
+            .set_rows(marks, rows.iter().copied().map(Slot::row), total);
+    });
+    delta.reset();
+    phases.frame(false, delta);
+}
+
+/// The rows-local y the hover node drew its row at in `delta`, `None` when
+/// it drew nothing (every quad of a hovered row with no keys starts there).
+fn hover_y(phases: &Phases, delta: &FrameDelta) -> Option<f32> {
+    let hover = nodes_of::<HoverBody<Shelf, Product>>(phases)[0];
+    let ys: Vec<f32> = segment_quads(delta, hover)
+        .iter()
+        .map(|q| q.rect[1])
+        .collect();
+    let first = *ys.first()?;
+    assert!(ys.iter().all(|&y| y == first), "one hovered row: {ys:?}");
+    Some(first)
+}
+
+/// Release check I2: an offset stored past the rows' end is never kept for
+/// growth to release. A shrink pulls it back to the end the table shows, so
+/// the regrow that follows (a data tick) leaves the table where it was.
+#[test]
+fn a_shrink_then_a_regrow_leaves_the_table_where_it_showed() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        20,
+        30,
+        (0..20_u32).map(Slot::row),
+        (400, 120), // head 20 + scroll viewport 100 (5 visible rows)
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    let slots = nodes_of::<ShelfSlot>(&phases);
+    let now = Instant::now();
+    // 20 rows in 100 points: the end is at 300, slot 15 at the top.
+    wheel(
+        &mut phases,
+        Point::new(50.0, 10.0),
+        -1_000.0,
+        now,
+        &mut delta,
+    );
+    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[15]));
+
+    // Shrink to 10 rows: the port shows its end, 100, slot 5 at the top.
+    let ten: Vec<u32> = (0..10).collect();
+    write_rows(&mut phases, st, &ten, 10, &mut delta);
+    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[5]));
+
+    // Regrow to 20 rows: still at 100, slot 5 at the top (an offset of 300
+    // kept from before the shrink would jump back to slot 15).
+    let twenty: Vec<u32> = (0..20).collect();
+    write_rows(&mut phases, st, &twenty, 20, &mut delta);
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[5]),
+        "a data tick that regrows the rows must not scroll the table"
+    );
+}
+
+/// Release check I3 (short table): an anchored insert into a table that
+/// cannot scroll moves nothing, so the pointer and its hover stay on the
+/// slot under the pointer; no offset is stored for later growth to release.
+#[test]
+fn an_anchored_insert_into_a_short_table_keeps_the_hover_under_the_pointer() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        10,
+        30,
+        (0..3_u32).map(Slot::row),
+        (400, 120),
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    write_rows(&mut phases, st, &[0, 1, 2], 3, &mut delta);
+    let slots = nodes_of::<ShelfSlot>(&phases);
+    let now = Instant::now();
+    // The pointer over slot 1 (screen y 50, rows-local 20..40).
+    move_to(&mut phases, Point::new(50.0, 50.0), now, &mut delta);
+    assert_eq!(hover_y(&phases, &delta), Some(20.0));
+
+    // Two rows above: 5 rows fill the 100-point viewport, which cannot
+    // scroll, so the hover stays on slot 1.
+    write_rows(&mut phases, st, &[3, 4, 0, 1, 2], 5, &mut delta);
+    delta.reset();
+    phases.replay(&mut delta);
+    assert_eq!(
+        hover_y(&phases, &delta),
+        Some(20.0),
+        "the hover stays on the slot under the pointer"
+    );
+    assert_eq!(phases.hit(Point::new(50.0, 50.0)), Some(slots[1]));
+
+    // Growth with the pointer still over slot 1: no offset kept from the
+    // insert is released (the table stays at its top).
+    write_rows(
+        &mut phases,
+        st,
+        &[3, 4, 0, 1, 2, 5, 6, 7, 8, 9],
+        10,
+        &mut delta,
+    );
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[0]),
+        "the table stays at its top"
+    );
+}
+
+/// Release check I3 (full table at its end): an anchored insert that would
+/// scroll past the end scrolls to the end only, and the pointer and its
+/// hover move by the rows the port really scrolled (none here).
+#[test]
+fn an_anchored_insert_at_the_end_moves_the_hover_by_the_rows_scrolled() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        12,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 120),
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    let ten: Vec<u32> = (0..10).collect();
+    write_rows(&mut phases, st, &ten, 10, &mut delta);
+    let slots = nodes_of::<ShelfSlot>(&phases);
+    let now = Instant::now();
+    // 10 rows in 100 points: the end is at 100, slot 5 at the top.
+    wheel(
+        &mut phases,
+        Point::new(50.0, 10.0),
+        -1_000.0,
+        now,
+        &mut delta,
+    );
+    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[5]));
+    // The pointer over slot 7 (screen y 70; rows-local 140..160).
+    move_to(&mut phases, Point::new(50.0, 70.0), now, &mut delta);
+    assert_eq!(hover_y(&phases, &delta), Some(140.0));
+
+    // Two rows above and two gone below: the anchor (key 5) moves to slot
+    // 7, which would need offset 140, past the end at 100.
+    write_rows(
+        &mut phases,
+        st,
+        &[10, 11, 0, 1, 2, 3, 4, 5, 6, 7],
+        10,
+        &mut delta,
+    );
+    delta.reset();
+    phases.replay(&mut delta);
+    assert_eq!(
+        hover_y(&phases, &delta),
+        Some(140.0),
+        "the port cannot scroll: the hover stays on the slot under the pointer"
+    );
+    assert_eq!(phases.hit(Point::new(50.0, 70.0)), Some(slots[7]));
+    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[5]));
+}
+
+/// Gap check G7 (release builds, where a duplicated key is not stopped):
+/// the anchor holds the copy nearest where it was, not the first.
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_duplicated_anchor_key_holds_the_nearest_copy() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        12,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 80), // head 20 + scroll viewport 60
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    let ten: Vec<u32> = (0..10).collect();
+    write_rows(&mut phases, st, &ten, 10, &mut delta);
+    let slots = nodes_of::<ShelfSlot>(&phases);
+    let now = Instant::now();
+    wheel(&mut phases, Point::new(50.0, 10.0), -100.0, now, &mut delta);
+    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[5]));
+    // Key 5 now shows in slots 2 and 6: slot 6 is nearest slot 5.
+    write_rows(
+        &mut phases,
+        st,
+        &[0, 1, 5, 3, 4, 6, 5, 7, 8, 9],
+        10,
+        &mut delta,
+    );
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[6]),
+        "the anchor holds the copy of key 5 nearest slot 5"
+    );
+}
+
+/// `ScrollState::reveal_y` stores no offset past the content's end, and a
+/// reveal that needs no scroll pulls back one stored past it.
+#[test]
+fn a_reveal_stores_no_offset_past_the_end() {
+    kui_core::state! {
+        struct ScrollApp {
+            scroll: ScrollState,
+        }
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    struct Box400;
+    struct Box400Body;
+    impl Body for Box400Body {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(200.0, 400.0))
+        }
+    }
+    impl Widget for Box400 {
+        type Body = Box400Body;
+        fn spec(&self) -> MountSpec {
+            MountSpec::new(NodeKind::new(226))
+        }
+        fn make() -> Box400Body {
+            Box400Body
+        }
+    }
+    #[derive(PartialEq)]
+    struct Screen(kui_core::phase::Lens<ScrollApp, ScrollState>);
+    impl Component for Screen {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.scroll(self.0).vertical().show(|ui| {
+                ui.add(Box400);
+            });
+        }
+    }
+
+    let mut u = Phases::unrooted(Config::default(), || {}, |_| {});
+    u.set_viewport(200, 100, 1.0);
+    let (themes, st) = {
+        let mut lease = u.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| ScrollApp {
+            scroll: ScrollState::new(cx),
+        });
+        (themes, st)
+    };
+    let mut phases = u.root(themes.root(Screen(ScrollApp::scroll(st))));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    let stored = |phases: &mut Phases| {
+        let mut y = f32::NAN;
+        phases.lease().update(st, |s, _| y = s.scroll.stored_y());
+        y
+    };
+
+    // The last 20 points with a 40-point margin: 400 + 40 - 100 = 340 is
+    // past the end at 300, so 300 is stored.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y(marks, [380.0, 400.0], 40.0);
+    });
+    assert_eq!(stored(&mut phases), 300.0);
+
+    // A span below the content (not laid out yet) may scroll to show it.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y(marks, [500.0, 520.0], 0.0);
+    });
+    assert_eq!(stored(&mut phases), 420.0);
+
+    // Stored past the end, a reveal of a span in view pulls it back.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.set_offset_in(marks, 0.0, 999.0);
+        s.scroll.reveal_y(marks, [300.0, 320.0], 0.0);
+    });
+    assert_eq!(stored(&mut phases), 300.0);
+
+    // Against a content height the caller names (rows written this frame):
+    // 200 points of content in 100 end at 100.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y_within(marks, [180.0, 200.0], 10.0, 200.0);
+    });
+    assert_eq!(stored(&mut phases), 100.0);
+}
+
+/// Columns whose first (the head cell's) drops first.
+static HEAD_TIER_COLS: [Col; 2] = [
+    Col {
+        id: 0,
+        title: "TAG",
+        chars: 6,
+        align: Align::Min,
+        priority: 1,
+    },
+    Col {
+        id: 2,
+        title: "AMT",
+        chars: 6,
+        align: Align::Max,
+        priority: 0,
+    },
+];
+
+/// A 6-slot table of `cols` with `actions` showing `rows`, at `width` x
+/// 200, with its scrollbar.
+fn mount_cols(
+    cols: &'static [Col],
+    actions: &'static [RowAction],
+    rows: Vec<Slot>,
+    width: u32,
+) -> (Phases, NodeId, Vec<NodeId>, FrameDelta) {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(width, 200, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 6, 20.0),
+            rows: (0..6_i64)
+                .map(|i| cx.local(Product::new(1_000 + i)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            acts: cx.local(Vec::new()),
+        });
+        let count = rows.len() as u32;
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, rows, count);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(InteractiveScreen {
+        source,
+        cols,
+        actions,
+        empty: "",
+        figures: styles.figures,
+        text: styles.text,
+        alerts: false,
+        head_height: None,
+        on_pick: (),
+        on_activate: (),
+        on_action: (),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let table = nodes_of::<TableBody<Shelf, Product>>(&phases)[0];
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+    (phases, table, slots, delta)
+}
+
+/// Release check I4: the head cell is column 0's. While a tier hides column
+/// 0, a row with a head draws its own figure in the first visible column,
+/// as a row without one does, and a keyless row with a head draws nothing.
+#[test]
+fn a_tier_that_hides_column_0_hides_the_head_cell() {
+    let head = Cell::Text(InlineText::from_str_truncating("HD"), Tone::Plain);
+    let rows = vec![
+        Slot::row_with_head(0, head),
+        Slot::row(1),
+        Slot::row_with_head(NO_KEY, head),
+    ];
+    // Wide: both columns, the head cell in column 0.
+    let (phases, table, slots, mut delta) = mount_cols(&HEAD_TIER_COLS, &[], rows.clone(), 400);
+    assert_eq!(tier_mask(&phases, table), 0b11);
+    delta.reset();
+    phases.replay(&mut delta);
+    assert!(
+        !segment_glyphs(&delta, slots[2]).is_empty(),
+        "positive control: the keyless row draws its head in column 0"
+    );
+
+    // Narrow: column 0 (priority 1) drops, AMT ("100") stays.
+    let (phases, table, slots, mut delta) = mount_cols(&HEAD_TIER_COLS, &[], rows, 80);
+    assert_eq!(tier_mask(&phases, table), 0b10);
+    delta.reset();
+    phases.replay(&mut delta);
+    let with_head = segment_glyphs(&delta, slots[0]).len();
+    let without = segment_glyphs(&delta, slots[1]).len();
+    assert_eq!(
+        (with_head, without),
+        (3, 3),
+        "both rows draw their amount, \"100\": no head cell in column 1"
+    );
+    assert!(
+        segment_glyphs(&delta, slots[2]).is_empty(),
+        "the keyless row's head is column 0's, which is hidden"
+    );
+}
+
+/// Gap check G1: with its scrollbar, the action keys end left of the bar
+/// (`x1 <= W - inset - thickness`), and a press on the shown bar reaches no
+/// row; with the bar not shown (rows fit), a press there selects the row.
+#[test]
+fn the_rail_keeps_clear_of_the_scrollbar_and_its_presses() {
+    // Probe metrics: inset 2, thickness 6, so the bar's zone is [392, 400].
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        40,
+        30,
+        (0..20_u32).map(Slot::row),
+        (400, 120),
+        &kui_widgets::probe::THEME,
+        &ACTIONS,
+    );
+    let now = Instant::now();
+    move_to(&mut phases, Point::new(20.0, 50.0), now, &mut delta);
+    let hover = nodes_of::<HoverBody<Shelf, Product>>(&phases)[0];
+    let keys_x1 = segment_quads(&delta, hover)
+        .iter()
+        .filter(|q| q.rect[0] > 0.0)
+        .map(|q| q.rect[2])
+        .fold(f32::MIN, f32::max);
+    assert!(
+        keys_x1 > 300.0 && keys_x1 <= 392.0,
+        "the last key ends left of the bar: {keys_x1}"
+    );
+
+    // A press on the bar (rows overflow, so it shows) selects nothing.
+    send_click(
+        &mut phases,
+        Point::new(396.0, 50.0),
+        now + Duration::from_millis(10),
+        now + Duration::from_millis(20),
+    );
+    {
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert!(shelf.picks.get(&lease).is_empty(), "no pick from the bar");
+        assert!(shelf.acts.get(&lease).is_empty(), "no action from the bar");
+        assert_eq!(shelf.table.cursor(&lease).key, None);
+    }
+
+    // Three rows fit: no bar, and the same press selects row 1.
+    let (mut phases, st, _, _, _) = mount_interactive(
+        3,
+        30,
+        (0..3_u32).map(Slot::row),
+        (400, 120),
+        &kui_widgets::probe::THEME,
+        &ACTIONS,
+    );
+    send_click(
+        &mut phases,
+        Point::new(396.0, 50.0),
+        now + Duration::from_millis(10),
+        now + Duration::from_millis(20),
+    );
+    let lease = phases.lease();
+    let shelf = lease.state(st).expect("shelf");
+    assert_eq!(
+        shelf.picks.get(&lease).len(),
+        1,
+        "with no bar, the row takes the press"
+    );
+    assert_eq!(shelf.table.cursor(&lease).key, Some(1));
+}
+
+/// Gap check G6: below one column and the rail, the rail stays inside the
+/// row (every glyph starts inside the width), and the column is cut to the
+/// room left of the rail: its figures, or its overflow mark, start left of
+/// the rail's leading pad.
+#[test]
+fn below_one_column_and_the_rail_the_tracks_stay_inside_the_row() {
+    // One 6-character column and ACTIONS: the rail is 6 + 36 + 4 + 24 + 24
+    // + 12 = 106 points wide.
+    let rows: Vec<Slot> = (0..6_u32).map(Slot::row).collect();
+    let (mut phases, _, slots, mut delta) = mount_cols(&BASE_COLS[..1], &ACTIONS, rows, 200);
+    let mut seen_cut = false;
+    for w in (107..=170_u32).rev().step_by(3) {
+        phases.set_viewport(w, 200, 1.0);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        delta.reset();
+        phases.replay(&mut delta);
+        let rail_x0 = w as f32 - 106.0;
+        for &slot in &slots {
+            for g in segment_glyphs(&delta, slot) {
+                let x = g.origin[0];
+                assert!(
+                    (0.0..w as f32).contains(&x),
+                    "width {w}: a glyph at x {x} lies outside the row"
+                );
+                // Left of the first key (rail_x0 + 6): the column's glyphs.
+                if x < rail_x0 + 6.0 {
+                    assert!(
+                        x < rail_x0,
+                        "width {w}: a figure glyph at x {x} runs into the rail at {rail_x0}"
+                    );
+                    seen_cut |= rail_x0 < 60.0;
+                }
+            }
+        }
+    }
+    assert!(seen_cut, "the sweep drew a cut column");
+}
+
+kui_core::state! {
+    struct Gate {
+        shown: Local<u8>,
+    }
+}
+
+/// Shows shelf 0, shelf 1, or (any other value) no table, as `Gate::shown`
+/// says; the table's actions write to the shelf it shows.
+#[derive(PartialEq)]
+struct GatedScreen {
+    gate: StateId<Gate>,
+    shelves: [StateId<Shelf>; 2],
+    figures: StyleId,
+    text: StyleId,
+}
+
+impl Component for GatedScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let shown = *ui.read(&ui.state(self.gate).shown);
+        let Some(&st) = self.shelves.get(usize::from(shown)) else {
+            return;
+        };
+        let source = Source::new(Shelf::table(st), shelf_row);
+        ui.add(
+            Table::new(&BASE_COLS, source, shelf_cell, shelf_ink)
+                .styles(self.figures, self.text)
+                .on_pick(Action::new(st, (), on_pick))
+                .on_activate(Action::new(st, (), on_activate))
+                .on_action(Action::new(st, (), on_action)),
+        );
+    }
+}
+
+/// Two shelves of 12 rows, 10 slots each showing keys 0..10 of 12, behind
+/// a gate showing shelf 0, at 400 x 120 (5 rows in view).
+fn mount_gated() -> (Phases, StateId<Gate>, [StateId<Shelf>; 2], FrameDelta) {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 120, 1.0);
+    let (themes, gate, shelves) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let gate = lease.insert_state(|cx| Gate { shown: cx.local(0) });
+        let shelves = [0, 1].map(|_| {
+            let st = lease.insert_state(|cx| Shelf {
+                table: TableState::new(cx, 10, 20.0),
+                rows: (0..12_i64)
+                    .map(|i| cx.local(Product::new(1_000 + i)))
+                    .collect(),
+                picks: cx.local(Vec::new()),
+                hits: cx.local(Vec::new()),
+                acts: cx.local(Vec::new()),
+            });
+            lease.update(st, |s, marks| {
+                s.table.set_rows(marks, (0..10_u32).map(Slot::row), 12);
+            });
+            st
+        });
+        (themes, gate, shelves)
+    };
+    let mut phases = unrooted.root(themes.root(GatedScreen {
+        gate,
+        shelves,
+        figures: styles.figures,
+        text: styles.text,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    (phases, gate, shelves, delta)
+}
+
+fn set_gate(phases: &mut Phases, gate: StateId<Gate>, shown: u8, delta: &mut FrameDelta) {
+    phases
+        .lease()
+        .update(gate, |g, marks| g.shown.set(marks, shown));
+    delta.reset();
+    phases.frame(false, delta);
+}
+
+/// Gap check G2: an unmounted table gets no `Leave`, so its pointer slot
+/// and hover stay in the state; the next mount's first Place drops them.
+/// The remounted table draws no hover the pointer is not over, and an
+/// insert with the pointer elsewhere shows the new rows at the top.
+#[test]
+fn a_remounted_table_forgets_the_pointer_of_its_last_mount() {
+    let (mut phases, gate, [a, _], mut delta) = mount_gated();
+    let now = Instant::now();
+    move_to(&mut phases, Point::new(50.0, 50.0), now, &mut delta);
+    assert_eq!(
+        hover_y(&phases, &delta),
+        Some(20.0),
+        "positive control: slot 1 is hovered"
+    );
+
+    // Unmount; the pointer moves to where the head will be; remount.
+    set_gate(&mut phases, gate, 2, &mut delta);
+    move_to(
+        &mut phases,
+        Point::new(50.0, 10.0),
+        now + Duration::from_millis(10),
+        &mut delta,
+    );
+    set_gate(&mut phases, gate, 0, &mut delta);
+    assert_eq!(
+        hover_y(&phases, &delta),
+        None,
+        "the remounted table draws no hover"
+    );
+
+    // Two rows above at offset 0, the pointer over the head: no anchor.
+    let rows = [10, 11, 0, 1, 2, 3, 4, 5, 6, 7];
+    write_rows(&mut phases, a, &rows, 12, &mut delta);
+    let slots = nodes_of::<ShelfSlot>(&phases);
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[0]),
+        "the new top row shows: the table is at offset 0"
+    );
+}
+
+/// Gap check G5: a click binds the table it was made on. Two clicks on one
+/// slot with the table's source swapped between them activate nothing; a
+/// third, on the new source's row, does.
+#[test]
+fn a_source_swap_between_two_clicks_activates_nothing() {
+    let (mut phases, gate, [a, b], mut delta) = mount_gated();
+    let t0 = Instant::now();
+    let body = Point::new(20.0, 50.0);
+    let hits = |phases: &mut Phases| {
+        let lease = phases.lease();
+        [a, b].map(|st| lease.state(st).expect("shelf").hits.get(&lease).len())
+    };
+    send_click(&mut phases, body, t0, t0 + Duration::from_millis(10));
+    set_gate(&mut phases, gate, 1, &mut delta);
+    send_click(
+        &mut phases,
+        body,
+        t0 + Duration::from_millis(100),
+        t0 + Duration::from_millis(110),
+    );
+    assert_eq!(hits(&mut phases), [0, 0], "a swap between two clicks");
+
+    send_click(
+        &mut phases,
+        body,
+        t0 + Duration::from_millis(200),
+        t0 + Duration::from_millis(210),
+    );
+    assert_eq!(
+        hits(&mut phases),
+        [0, 1],
+        "positive control: two clicks on the new source activate its row"
+    );
+}
+
+/// Gap check G4: a double click cannot start on a blank row, whether the
+/// row turns live between the clicks (one key) or another key's live row
+/// takes the slot (two keys).
+#[test]
+fn a_double_click_cannot_start_on_a_blank_row() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        10,
+        6,
+        (0..6_u32).map(Slot::row),
+        (400, 200),
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    // Slot 2's body: y = head 20 + 2 * 20 + 10.
+    let body = Point::new(20.0, 70.0);
+    let set_level = |phases: &mut Phases, delta: &mut FrameDelta, key: usize, level: Level| {
+        phases.lease().update(st, |s, marks| {
+            s.rows[key].edit(marks, |r| r.level = level);
+        });
+        delta.reset();
+        phases.frame(false, delta);
+    };
+    let hits = |phases: &mut Phases| {
+        let lease = phases.lease();
+        lease.state(st).expect("shelf").hits.get(&lease).len()
+    };
+
+    // Blank to live: a click on key 2 (live); much later one while it is
+    // blank, then one once it is live again.
+    send_click(&mut phases, body, at(0), at(10));
+    set_level(&mut phases, &mut delta, 2, Level::Blank);
+    send_click(&mut phases, body, at(2_000), at(2_010));
+    set_level(&mut phases, &mut delta, 2, Level::Live);
+    send_click(&mut phases, body, at(2_150), at(2_160));
+    assert_eq!(hits(&mut phases), 0, "blank to live activates nothing");
+
+    // B blank to A live: a click on key 2; much later one on key 3 (blank)
+    // in slot 2, then one on key 2 (live) back in slot 2.
+    send_click(&mut phases, body, at(5_000), at(5_010));
+    set_level(&mut phases, &mut delta, 3, Level::Blank);
+    write_rows(&mut phases, st, &[0, 1, 3, 2, 4, 5], 6, &mut delta);
+    send_click(&mut phases, body, at(8_000), at(8_010));
+    write_rows(&mut phases, st, &[0, 1, 2, 3, 4, 5], 6, &mut delta);
+    send_click(&mut phases, body, at(8_150), at(8_160));
+    assert_eq!(hits(&mut phases), 0, "B blank to A live activates nothing");
+
+    // Positive control: a double click on a live row activates.
+    send_click(&mut phases, body, at(11_000), at(11_010));
+    send_click(&mut phases, body, at(11_150), at(11_160));
+    assert_eq!(hits(&mut phases), 1, "a double click on a live row");
+}
+
+/// The hover node's quads in what the window holds now.
+fn held_hover_quads(phases: &mut Phases, delta: &mut FrameDelta) -> Vec<QuadRec> {
+    delta.reset();
+    phases.replay(delta);
+    let hover = nodes_of::<HoverBody<Shelf, Product>>(phases)[0];
+    segment_quads(delta, hover)
+}
+
+fn button(phases: &mut Phases, down: bool, button: PointerButton, at: Point, now: Instant) {
+    let mut pending = Pending::new();
+    let stamp = Stamp::at(now);
+    let modifiers = Modifiers::NONE;
+    pending.push(if down {
+        Input::Down {
+            button,
+            at,
+            modifiers,
+            stamp,
+        }
+    } else {
+        Input::Up {
+            button,
+            at,
+            modifiers,
+            stamp,
+        }
+    });
+    phases.dispatch(&mut pending, now);
+}
+
+/// Gap check G9 (under Soft Rubber, whose pressed row and keys draw
+/// otherwise than hovered ones): the pressed look is the hover rect's bit. A primary press
+/// made while another button is held gets no click, and the row it left
+/// draws hovered, not pressed, under a pointer moving with no button down.
+#[test]
+fn a_press_that_gets_no_click_leaves_no_pressed_look() {
+    let (mut phases, _, _, _, mut delta) = mount_interactive(
+        10,
+        6,
+        (0..6_u32).map(Slot::row),
+        (400, 200),
+        &kui_theme_rubber::THEME,
+        &ACTIONS,
+    );
+    let now = Instant::now();
+    let row = Point::new(20.0, 50.0);
+    move_to(&mut phases, row, now, &mut delta);
+    let hovered = held_hover_quads(&mut phases, &mut delta);
+
+    button(&mut phases, true, PointerButton::Secondary, row, now);
+    button(&mut phases, true, PointerButton::Primary, row, now);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_ne!(
+        held_hover_quads(&mut phases, &mut delta),
+        hovered,
+        "positive control: the pressed row draws otherwise"
+    );
+    button(&mut phases, false, PointerButton::Primary, row, now);
+    button(&mut phases, false, PointerButton::Secondary, row, now);
+    move_to(&mut phases, Point::new(24.0, 50.0), now, &mut delta);
+    assert_eq!(
+        held_hover_quads(&mut phases, &mut delta),
+        hovered,
+        "with no button down the row draws hovered"
+    );
+}
+
+/// Release check M18 (under Soft Rubber, whose pressed keys draw otherwise
+/// than idle ones): while a key is pressed, only that key draws pressed,
+/// and only under the pointer. A press on key 20 that moves (inside the
+/// drag slop) onto key 21, flush beside it, draws as a press on the row's
+/// body does: the row pressed, every key idle.
+#[test]
+fn a_pressed_key_alone_draws_pressed() {
+    let pressed_at = |down: Point, then: Point| {
+        let (mut phases, _, _, _, mut delta) = mount_interactive(
+            10,
+            6,
+            (0..6_u32).map(Slot::row),
+            (400, 200),
+            &kui_theme_rubber::THEME,
+            &ACTIONS,
+        );
+        let now = Instant::now();
+        move_to(&mut phases, down, now, &mut delta);
+        button(&mut phases, true, PointerButton::Primary, down, now);
+        move_to(&mut phases, then, now, &mut delta);
+        held_hover_quads(&mut phases, &mut delta)
+    };
+    // Row 1 (y 50); key 20 ("A") spans [340, 364], key 21 ("D") [364, 388].
+    let on_body = pressed_at(Point::new(200.0, 50.0), Point::new(202.0, 50.0));
+    let on_20 = pressed_at(Point::new(362.0, 50.0), Point::new(363.0, 50.0));
+    let onto_21 = pressed_at(Point::new(362.0, 50.0), Point::new(365.0, 50.0));
+    assert_ne!(
+        on_20, on_body,
+        "positive control: the pressed key draws pressed under the pointer"
+    );
+    assert_eq!(onto_21, on_body, "the key beside it does not draw pressed");
+}
+
+/// Release check M23 (MT-13 test 2 case (c), anchored): on a table
+/// scrolled to 40, a press on a micro key or on a row body (the second of
+/// a double click), then three rows inserted above, moves the pressed row
+/// three slots down under the pointer: the release fires nothing, and the
+/// key selected at the down stays selected.
+#[test]
+fn an_anchored_insert_between_down_and_up_fires_nothing() {
+    for x in [318.0_f32, 20.0] {
+        let (mut phases, st, _, _, mut delta) = mount_interactive(
+            20,
+            20,
+            (0..12_u32).map(Slot::row),
+            (400, 120),
+            &kui_widgets::probe::THEME,
+            &ACTIONS,
+        );
+        let twelve: Vec<u32> = (0..12).collect();
+        write_rows(&mut phases, st, &twelve, 12, &mut delta);
+        let slots = nodes_of::<ShelfSlot>(&phases);
+        let t0 = Instant::now();
+        wheel(&mut phases, Point::new(50.0, 10.0), -40.0, t0, &mut delta);
+        // Slot 2 (key 2) at the viewport's top, screen y 20..40.
+        assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[2]));
+
+        let at = Point::new(x, 30.0);
+        let t = t0 + Duration::from_millis(500);
+        if x < 100.0 {
+            send_click(&mut phases, at, t, t + Duration::from_millis(10));
+        }
+        let t = t + Duration::from_millis(100);
+        move_to(&mut phases, at, t, &mut delta);
+        button(&mut phases, true, PointerButton::Primary, at, t);
+        let rows: Vec<u32> = [17, 18, 19].into_iter().chain(0..12).collect();
+        write_rows(&mut phases, st, &rows, 15, &mut delta);
+        assert_eq!(
+            phases.hit(at),
+            Some(slots[5]),
+            "x {x}: the anchor keeps key 2 (now slot 5) under the pointer"
+        );
+        phases.rehover(t + Duration::from_millis(10));
+        button(
+            &mut phases,
+            false,
+            PointerButton::Primary,
+            at,
+            t + Duration::from_millis(20),
+        );
+
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert!(shelf.acts.get(&lease).is_empty(), "x {x}: no RowAct");
+        assert!(shelf.hits.get(&lease).is_empty(), "x {x}: no RowHit");
+        assert_eq!(shelf.table.cursor(&lease).key, Some(2), "x {x}");
+    }
 }

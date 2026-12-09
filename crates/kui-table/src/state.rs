@@ -10,7 +10,7 @@ use kui_core::phase::{
     Action, Lease, Lens, LensAt, Marks, Rd, State, StateCx, StateId, Untracked, lane,
 };
 use kui_core::time::FrameInstant;
-use kui_widgets::{Finish, InlineText, ScrollAt, ScrollAxes, ScrollState, Tone};
+use kui_widgets::{Finish, InlineText, ScrollAt, ScrollState, Tone};
 
 /// The app's id for a row: a record, a list entry, an inventory item.
 ///
@@ -204,7 +204,9 @@ pub struct RowHit {
     pub key: RowKey,
     /// Band (`0` for a single-band table; `0` or `1` for a ladder).
     pub band: u8,
-    /// Column id under the pointer at the press down.
+    /// Column id under the pointer at the press down: for a press in the
+    /// filler, the action rail's pads or the gap between keys, the nearest
+    /// visible column's (there is no "no column" value).
     pub col: u8,
     /// Input stamp of the activating press's pointer-down event so an app can
     /// enforce its own settle window.
@@ -386,7 +388,9 @@ pub enum Level {
     /// Stale link (`Token::MutedDim` plus `Part::RowMark` in `Finish::Warning`).
     Stale,
     /// Row is not at the source's generation: `"—"` in every row-sourced column
-    /// (head kept), and [`CellFn`] is never called.
+    /// (head kept), and [`CellFn`] is never called. A blank row draws no
+    /// stale edge mark, even with the link down: [`RowInk`] carries one
+    /// level, so a row that is both blank and stale draws as blank.
     Blank,
 }
 
@@ -499,32 +503,16 @@ impl TableState {
     ) {
         // Capture pointer-stable insert anchor before mutating slots: engage
         // when the shown offset is > 0 or the pointer is over a row.
-        // The offset the port shows, clamped to the placed extent: that
-        // extent holds the "+N more" footer row when there is one, so no
-        // clamp to `count` rows here (it would cut a bottom offset by a row).
+        // The offset shown is clamped to the table's own content as the
+        // last writer left it (its rows and the "+N more" footer row), not
+        // to the extent the port last placed: a second writer in the same
+        // frame reads the first one's rows.
         let old_count = *self.count_cell.current();
+        let old_more = *self.has_more_cell.current();
         let row_h = self.book.get_mut().row_h;
-        let pointer_over = self.book.get_mut().pointer_slot.is_some();
-        let shown_y = self.scroll.shown_y(ScrollAxes::Vertical);
-        let anchor = if old_count > 0 && (shown_y > 0.0 || pointer_over) {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "shown_y >= 0 and clamped to old_count - 1 <= MAX_SLOTS"
-            )]
-            let first_vis = ((shown_y / row_h).floor().max(0.0) as usize)
-                .min(usize::from(old_count).saturating_sub(1));
-            let s = *self.slots[first_vis].current();
-            if s.keys[0] != NO_KEY {
-                Some((first_vis, s.keys[0], 0_u8))
-            } else if s.keys[1] != NO_KEY {
-                Some((first_vis, s.keys[1], 1_u8))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let stored_y = self.scroll.stored_y();
+        let shown_y = self.own_shown_y(old_count, old_more);
+        let anchor = self.insert_anchor(old_count, shown_y);
 
         let cap = self.slots.len();
         let mut written: usize = 0;
@@ -576,28 +564,40 @@ impl TableState {
         self.has_more_cell.set(marks, more > 0);
 
         // Apply pointer-stable insert anchor: keep the anchor key at its
-        // screen y by shifting scroll offset by whole rows.
+        // screen y by shifting scroll offset by whole rows. The offset is
+        // clamped to the new rows' end and written whenever it differs from
+        // the stored one, so an offset past the end is never kept for later
+        // growth to release, and the pointer and hover move by the rows the
+        // port really scrolls.
         let mut moved_rows = 0_i32;
-        if let Some((old_slot, anchor_key, band)) = anchor
-            && let Some(new_slot) = self.find_key_in_band(count, Some(anchor_key), band)
-        {
-            let delta_slots = i32::from(new_slot) - i32::try_from(old_slot).unwrap_or(0);
-            if delta_slots != 0 {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "delta_slots is within -1024..=1024, exact in f32"
-                )]
-                let next_y = (shown_y + (delta_slots as f32) * row_h).max(0.0);
+        if let Some(max_y) = self.own_max_y(count, more > 0) {
+            let delta_slots = anchor
+                .and_then(|(old_slot, anchor_key, band)| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "old_slot < MAX_SLOTS (1024)"
+                    )]
+                    let near = old_slot as u16;
+                    let new_slot = self.find_key_near(count, anchor_key, band, near)?;
+                    Some(i32::from(new_slot) - i32::from(near))
+                })
+                .unwrap_or(0);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "delta_slots is within -1024..=1024, exact in f32"
+            )]
+            let next_y = (shown_y + (delta_slots as f32) * row_h).clamp(0.0, max_y);
+            if next_y != stored_y {
                 // The table's port scrolls vertically only: x is drawn as 0
                 // whatever is stored.
                 self.scroll.set_offset_in(marks, 0.0, next_y);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "whole rows within -1024..=1024"
-                )]
-                {
-                    moved_rows = ((next_y - shown_y) / row_h).round() as i32;
-                }
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "whole rows within -1024..=1024"
+            )]
+            {
+                moved_rows = ((next_y - shown_y) / row_h).round() as i32;
             }
         }
 
@@ -737,6 +737,18 @@ impl TableState {
         &self.hover_rect
     }
 
+    /// The hover rect as the last writer left it.
+    pub(crate) fn hover_current(&mut self) -> SlotRect {
+        *self.hover_rect.current()
+    }
+
+    /// Drop the pointer slot and the hover: a fresh mount has not seen the
+    /// pointer yet.
+    pub(crate) fn forget_pointer(&mut self, marks: &mut Marks) {
+        self.book.get_mut().pointer_slot = None;
+        self.set_hover(marks, SlotRect::NONE);
+    }
+
     pub(crate) fn set_hover(&mut self, marks: &mut Marks, next: SlotRect) {
         self.hover_rect.edit_if(marks, |cur| {
             if *cur == next {
@@ -806,6 +818,81 @@ impl TableState {
 
     pub(crate) const fn scroll_mut(&mut self) -> &mut ScrollState {
         &mut self.scroll
+    }
+
+    /// The offset the port will show for `count` rows (and the footer row
+    /// when `has_more`): the stored offset clamped to the table's own
+    /// content; `0.0` before the first `Place`.
+    fn own_shown_y(&mut self, count: u16, has_more: bool) -> f32 {
+        let stored_y = self.scroll.stored_y();
+        self.own_max_y(count, has_more)
+            .map_or(0.0, |max_y| stored_y.clamp(0.0, max_y))
+    }
+
+    /// The insert anchor over the first `count` slots at offset `shown_y`:
+    /// the first visible slot, its key and band. Engaged when the offset is
+    /// past the top or the pointer is over a row; `None` otherwise, or when
+    /// that slot shows no key.
+    fn insert_anchor(&mut self, count: u16, shown_y: f32) -> Option<(usize, RowKey, u8)> {
+        let book = self.book.get_mut();
+        let (row_h, pointer_over) = (book.row_h, book.pointer_slot.is_some());
+        if count == 0 || (shown_y <= 0.0 && !pointer_over) {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "shown_y >= 0 and clamped to count - 1 <= MAX_SLOTS"
+        )]
+        let first_vis =
+            ((shown_y / row_h).floor().max(0.0) as usize).min(usize::from(count).saturating_sub(1));
+        let s = *self.slots[first_vis].current();
+        if s.keys[0] != NO_KEY {
+            Some((first_vis, s.keys[0], 0_u8))
+        } else if s.keys[1] != NO_KEY {
+            Some((first_vis, s.keys[1], 1_u8))
+        } else {
+            None
+        }
+    }
+
+    /// The largest offset the table's port can show for `count` rows (and
+    /// the "+N more" footer row when `has_more`), against the viewport the
+    /// port last placed; `None` before the first `Place`.
+    fn own_max_y(&mut self, count: u16, has_more: bool) -> Option<f32> {
+        let vp_h = self.scroll.viewport_h();
+        if !vp_h.is_finite() || vp_h <= 0.0 {
+            return None;
+        }
+        let row_h = self.book.get_mut().row_h;
+        let rows = count.saturating_add(u16::from(has_more));
+        Some((f32::from(rows) * row_h - vp_h).max(0.0))
+    }
+
+    /// The live slot showing `key` in `band` nearest `near`, searching
+    /// outward (ties go up). A release build with a duplicated key keeps the
+    /// anchor on the copy nearest where it was.
+    fn find_key_near(&mut self, count: u16, key: RowKey, band: u8, near: u16) -> Option<u16> {
+        let band_idx = usize::from(band);
+        if key == NO_KEY || band_idx >= 2 || count == 0 {
+            return None;
+        }
+        let n = usize::from(count);
+        let near = usize::from(near).min(n - 1);
+        for dist in 0..n {
+            let up = near.checked_sub(dist);
+            let down = Some(near + dist).filter(|&i| dist > 0 && i < n);
+            if up.is_none() && down.is_none() {
+                break;
+            }
+            for idx in [up, down].into_iter().flatten() {
+                if self.slots[idx].current().keys[band_idx] == key {
+                    #[expect(clippy::cast_possible_truncation, reason = "idx < MAX_SLOTS")]
+                    return Some(idx as u16);
+                }
+            }
+        }
+        None
     }
 
     fn find_key_in_band(&mut self, count: u16, key: Option<RowKey>, band: u8) -> Option<u16> {
