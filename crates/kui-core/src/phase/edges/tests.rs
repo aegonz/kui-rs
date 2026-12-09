@@ -244,6 +244,45 @@ fn a_reader_of_one_source_twice_gives_its_span_back_once() {
     }
 }
 
+/// The check counts every span and head: one taken off its free list and
+/// held by nothing (a leak), or on it twice (a double release), fails it.
+#[test]
+fn the_check_finds_a_span_or_a_head_leaked_or_freed_twice() {
+    let left = || {
+        let mut list = List::new(2);
+        list.leave(1);
+        list.check();
+        list
+    };
+    let class = |list: &List| {
+        list.edges
+            .rev
+            .free
+            .iter()
+            .position(|(free, _)| !free.is_empty())
+            .expect("a free reverse span")
+    };
+    let error = |list: &List| list.edges.check(&list.table).expect_err("caught");
+
+    let mut leak = left();
+    let c = class(&leak);
+    leak.edges.rev.free[c].0.pop();
+    assert!(error(&leak).starts_with("reverse class"), "a span leaked");
+
+    let mut twice = left();
+    let c = class(&twice);
+    let start = twice.edges.rev.free[c].0[0];
+    twice.edges.rev.free[c].0.push(start);
+    assert!(
+        error(&twice).starts_with("reverse class"),
+        "a span freed twice"
+    );
+
+    let mut head = left();
+    head.edges.free_heads.pop();
+    assert!(error(&head).contains("heads in use"), "a head leaked");
+}
+
 crate::state! {
     /// A row model's state: locals past the cells' ids and a memo.
     struct Rows {

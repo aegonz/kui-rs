@@ -19,9 +19,9 @@
 //! So a list that shows new rows, each reading a source no reader read
 //! before, takes the room the rows that left gave back: once the arenas
 //! hold room for the most spans live at once, a step or a jump grows
-//! neither. Room is taken from the allocator only when an arena grows,
-//! and the free list of the class it grows for, and the free heads, gain
-//! room for the new span then, so giving a span back never allocates.
+//! neither. An arena takes room only where it grows, which also gives the
+//! class's free list room for the new span, and the free heads gain room
+//! when a head is made, so giving a span or a head back never allocates.
 //! The per-source columns are sized for a state's ids when the state is
 //! inserted ([`Edges::reserve`]), in a lease, and for the cells' ids from
 //! the start, so a frame's first read of a source grows no column.
@@ -251,11 +251,49 @@ impl<T: Copy> Arena<T> {
     fn release(&mut self, span: &mut Span) {
         if span.class != NO_CLASS {
             let (free, spans) = &mut self.free[span.class as usize];
-            debug_assert!(free.len() < *spans as usize, "a span released twice");
+            debug_assert!(
+                free.len() < *spans as usize,
+                "more spans released than the class holds"
+            );
             free.push(span.start);
         }
         *span = Span::EMPTY;
     }
+
+    /// Each class's spans are each held or free, once: `held` counts the
+    /// held ones by class. A span dropped without its release, or released
+    /// twice, fails it.
+    fn check_room(&self, held: &[u32; CLASSES], arena: &str) -> Result<(), String> {
+        for class in 0..CLASSES.max(self.free.len()) {
+            let held = held.get(class).copied().unwrap_or(0) as usize;
+            let (free, spans) = self
+                .free
+                .get(class)
+                .map_or((0, 0), |(free, spans)| (free.len(), *spans as usize));
+            if held + free != spans {
+                return Err(format!(
+                    "{arena} class {class}: {held} held and {free} free of {spans}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many span classes a check counts: a class's room is `1 << class`
+/// entries of a `u32`-indexed arena.
+const CLASSES: usize = 32;
+
+/// Count `span`, if it holds room, as held in its class.
+fn hold(held: &mut [u32; CLASSES], span: Span) -> Result<(), String> {
+    if span.class == NO_CLASS {
+        return Ok(());
+    }
+    let count = held
+        .get_mut(span.class as usize)
+        .ok_or_else(|| format!("{span:?} has no class"))?;
+    *count += 1;
+    Ok(())
 }
 
 /// A window's read edges. See the module doc.
@@ -963,6 +1001,29 @@ impl Edges {
                     return Err(format!("source {src} reader {rev:?} points at {fwd:?}"));
                 }
             }
+        }
+        // Every span is held or on its free list, once, and every head is
+        // in use or free, once: a leak or a double release fails here. A
+        // free head's spans and a removed memo's are empty.
+        let (mut fwd, mut rev) = ([0; CLASSES], [0; CLASSES]);
+        for &span in self.heads.iter().flatten() {
+            hold(&mut fwd, span)?;
+        }
+        for memo in &self.memos {
+            hold(&mut fwd, memo.fwd)?;
+        }
+        for &span in &self.revs {
+            hold(&mut rev, span)?;
+        }
+        self.fwd.check_room(&fwd, "forward")?;
+        self.rev.check_room(&rev, "reverse")?;
+        let used = self.head_of.iter().filter(|&&head| head != NONE).count();
+        if used + self.free_heads.len() != self.heads.len() {
+            return Err(format!(
+                "{used} heads in use and {} free of {}",
+                self.free_heads.len(),
+                self.heads.len()
+            ));
         }
         Ok(())
     }
