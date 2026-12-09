@@ -69,7 +69,8 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
     if len <= STACK_UNITS {
         let mut units = [0; STACK_UNITS];
         let units = &mut units[..len];
-        copy_units(string, units);
+        // SAFETY: `units` is `len` long, the string's length just read.
+        unsafe { copy_units(string, units) };
         // At most 3 bytes a unit: a unit alone is at most 3 bytes of UTF-8
         // (U+FFFD is 3), a pair 4.
         let mut bytes = [0; 3 * STACK_UNITS];
@@ -77,24 +78,33 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
         for character in chars_of(units) {
             end += character.encode_utf8(&mut bytes[end..]).len();
         }
-        // Whole characters only: always UTF-8.
-        let text = str::from_utf8(&bytes[..end]).unwrap_or_default();
-        (read(text), len)
+        let text = str::from_utf8(&bytes[..end]);
+        debug_assert!(text.is_ok(), "whole characters are UTF-8");
+        (read(text.unwrap_or_default()), len)
     } else {
         let mut units = vec![0; len];
-        copy_units(string, &mut units);
-        let text: String = chars_of(&units).collect();
+        // SAFETY: as above.
+        unsafe { copy_units(string, &mut units) };
+        let mut text = String::with_capacity(3 * len);
+        text.extend(chars_of(&units));
         (read(&text), len)
     }
 }
 
-/// `string`'s UTF-16 units into `units`, which is as long as the string.
-fn copy_units(string: &NSString, units: &mut [u16]) {
+/// `string`'s first `units.len()` UTF-16 units into `units`.
+///
+/// # Safety
+///
+/// `units` is no longer than `string` at the call: a range past its end
+/// makes Foundation raise, through the Rust frames between.
+unsafe fn copy_units(string: &NSString, units: &mut [u16]) {
     let range = NSRange::new(0, units.len());
-    // SAFETY: `getCharacters:range:` writes the range's units, the whole
-    // string's (`units` is as long as its `length`, and the caller holds it
-    // borrowed on this thread, so it does not change), into a live buffer
-    // that holds them all.
+    // SAFETY: `getCharacters:range:` writes the range's units into a live
+    // buffer of as many (the range is the buffer's length, so it writes
+    // nothing past it). The range lies inside the string by the caller's
+    // promise: the caller reads the length just before, on this thread,
+    // with nothing run between, and a string AppKit hands a text input
+    // client is not changed by another thread during the call.
     unsafe {
         string.getCharacters_range(NonNull::from(units).cast(), range);
     }
@@ -256,7 +266,7 @@ mod tests {
             assert_eq!(
                 lossy(units),
                 (expected.to_owned(), units.len(), units.len()),
-                "{units:x?}"
+                "lossy read of {units:x?}"
             );
         }
         let (pair, _, _) = lossy(&[0xD83D, 0xDE00]);
@@ -265,7 +275,9 @@ mod tests {
 
     /// Strings just under, at and past the stack buffer's length (read on
     /// the heap) read as std's lossy decode of the same units, each ending
-    /// in a pair and a lone surrogate; a mutable string too.
+    /// in a pair and a lone surrogate; two at its length whose text fills
+    /// the byte buffer (3 bytes a unit: U+6C34, and lone surrogates read
+    /// as U+FFFD); a mutable string too.
     #[test]
     fn a_string_past_the_stack_buffer_reads_lossy_too() {
         for len in [
@@ -278,6 +290,16 @@ mod tests {
             units.extend([0xD83D, 0xDE00, 0xDC00]);
             let expected = String::from_utf16_lossy(&units);
             assert_eq!(lossy(&units), (expected, len, len), "{len} units");
+        }
+        for unit in [0x6C34, 0xD800] {
+            let units = [unit; STACK_UNITS];
+            let expected = String::from_utf16_lossy(&units);
+            assert_eq!(expected.len(), 3 * STACK_UNITS);
+            assert_eq!(
+                lossy(&units),
+                (expected, STACK_UNITS, STACK_UNITS),
+                "{unit:x}"
+            );
         }
         let mutable = NSMutableString::from_str("a mutable string, é");
         assert_eq!(

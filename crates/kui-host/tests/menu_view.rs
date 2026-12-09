@@ -1646,8 +1646,9 @@ mod mac {
     /// method may send; F-754) reaches the field lossy: `insertText:` with
     /// U+D800, plain and inside an attributed string, inserts U+FFFD, and
     /// with `a`, U+D800, `b` inserts `a`, U+FFFD, `b`; `setMarkedText:`
-    /// with U+D800 marks U+FFFD, its selection AppKit's, and the view's
-    /// marked range is one unit long, as AppKit counts the string, until
+    /// with U+D800, plain and attributed, marks U+FFFD, its selection
+    /// AppKit's, and the marked range the view answers (from the field's
+    /// text) is one unit long, as AppKit counts the string, until
     /// `unmarkText`. The unchecked conversion sliced the string's NULL
     /// `UTF8String` (an abort); the checked one dropped the text, and the
     /// mark's length then disagreed with the field's.
@@ -1676,39 +1677,44 @@ mod mac {
                 "an insert of {expected:?}: {input:?}"
             );
         }
-        // SAFETY: NSTextInputClient's method, with its signature: a string
-        // and two ranges in, nothing out.
-        let () = unsafe {
-            msg_send![
-                view,
-                setMarkedText: &*lone,
-                selectedRange: NSRange::new(1, 0),
-                replacementRange: nowhere
-            ]
-        };
-        let input = INPUT.take();
-        assert!(
-            matches!(
-                &input,
-                Some(TextInputEvent::Mark { text, selected, .. })
-                    if text == "\u{FFFD}" && *selected == Utf16Range::new(1, 1)
-            ),
-            "a mark of U+FFFD, its selection AppKit's: {input:?}"
-        );
-        // SAFETY: NSTextInputClient's methods: nothing in, a `BOOL` or a
-        // range out.
-        let (has, marked): (bool, NSRange) =
-            unsafe { (msg_send![view, hasMarkedText], msg_send![view, markedRange]) };
-        assert!(
-            has && marked.length == 1,
-            "one unit marked: {has} {marked:?}"
-        );
-        // SAFETY: NSTextInputClient's method: nothing in, nothing out.
-        let () = unsafe { msg_send![view, unmarkText] };
-        assert_eq!(INPUT.take(), Some(TextInputEvent::Unmark));
-        // SAFETY: as above.
-        let has: bool = unsafe { msg_send![view, hasMarkedText] };
-        assert!(!has, "nothing marked after unmarkText");
+        for string in [
+            Retained::into_super(lone.clone()),
+            Retained::into_super(NSAttributedString::from_nsstring(&lone)),
+        ] {
+            // SAFETY: NSTextInputClient's method, with its signature: a
+            // string or an attributed string and two ranges in, nothing out.
+            let () = unsafe {
+                msg_send![
+                    view,
+                    setMarkedText: &*string,
+                    selectedRange: NSRange::new(1, 0),
+                    replacementRange: nowhere
+                ]
+            };
+            let input = INPUT.take();
+            assert!(
+                matches!(
+                    &input,
+                    Some(TextInputEvent::Mark { text, selected, .. })
+                        if text == "\u{FFFD}" && *selected == Utf16Range::new(1, 1)
+                ),
+                "a mark of U+FFFD, its selection AppKit's: {input:?}"
+            );
+            // SAFETY: NSTextInputClient's methods: nothing in, a `BOOL` or
+            // a range out.
+            let (has, marked): (bool, NSRange) =
+                unsafe { (msg_send![view, hasMarkedText], msg_send![view, markedRange]) };
+            assert!(
+                has && marked.length == 1,
+                "one unit marked: {has} {marked:?}"
+            );
+            // SAFETY: NSTextInputClient's method: nothing in, nothing out.
+            let () = unsafe { msg_send![view, unmarkText] };
+            assert_eq!(INPUT.take(), Some(TextInputEvent::Unmark));
+            // SAFETY: as above.
+            let has: bool = unsafe { msg_send![view, hasMarkedText] };
+            assert!(!has, "nothing marked after unmarkText");
+        }
     }
 
     /// A key-down whose strings have no UTF-8 form (each a lone surrogate,
