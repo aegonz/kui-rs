@@ -190,8 +190,9 @@ pub type RunWorker = Box<dyn Fn(HostJob) + Send + Sync>;
 /// **No request hangs.** A job that panics, or whose window's owed calls
 /// panic before it runs, answers `Lost` (its drop) and is logged; the pass
 /// goes on. At exit ([`Self::stop`]) the main queues close: the jobs
-/// still queued answer `Lost`, a request made later answers `Closed`; the
-/// worker drains what it has queued, within a bound, and stops.
+/// still queued answer `Lost` (each inside a catch, `answer_each`), a
+/// request made later answers `Closed`; the worker drains what it has
+/// queued, within a bound, and stops.
 ///
 /// **The worker's thread** is made by this executor's pass when the first
 /// worker request came from a frame-path thread, so no frame pays for it
@@ -541,14 +542,16 @@ impl ProcessExecutor {
     }
 
     /// Close the process queue and every window's field; what waits
-    /// answers `Lost` here, past every lock and borrow.
+    /// answers `Lost` here, past every lock and borrow, each answer inside
+    /// a catch ([`answer_each`]): this runs before the exit hook, and a
+    /// panicking sink must not skip it.
     fn close_main(&self) {
         let mut jobs = Vec::new();
         self.seam.process.close(&mut jobs);
         for window in self.windows.borrow().iter() {
             window.cell().close_jobs(&mut jobs);
         }
-        drop(jobs);
+        answer_each(jobs, HostError::Lost);
     }
 }
 
@@ -591,6 +594,36 @@ impl ImeWake for NoWake {
 pub(crate) fn drop_payload(payload: Box<dyn std::any::Any + Send>) {
     if let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(again);
+    }
+}
+
+/// Answer each of `jobs` `error`, in order, each inside a `catch_unwind`
+/// of its own (F-748): the batches the main thread answers at exit (the
+/// main queues' `Lost`, the worker's drain past its bound and with no
+/// thread) and a refused worker thread's `Unsupported` (in the process
+/// executor's pass, too). A reply sink is app code (a future's waker): a
+/// panic in one is logged and its payload dropped ([`drop_payload`]), and
+/// the answers after it still go, with no unwind out of the exit's steps
+/// (the exit hook still runs; nothing unwinds into AppKit's `terminate:`,
+/// nor out of a run-loop callback, which aborts). A cancel drops,
+/// answering nothing (it carries no sink). Nothing more than the answers
+/// themselves while none panics.
+pub(crate) fn answer_each(jobs: Vec<HostJob>, error: HostError) {
+    for job in jobs {
+        let ticket = job.ticket;
+        let answered = catch_unwind(AssertUnwindSafe(move || {
+            if !job.is_cancel() {
+                job.answer(Err(error));
+            }
+        }));
+        if let Err(payload) = answered {
+            drop_payload(payload);
+            tracing::error!(
+                ?ticket,
+                %error,
+                "a host request's answer panicked; the answers after it still go"
+            );
+        }
     }
 }
 
@@ -2156,6 +2189,42 @@ mod seam_tests {
         assert_eq!(
             poll(&mut queued, Waker::noop()),
             Poll::Ready(Err(HostError::Lost))
+        );
+        executor.drain();
+        assert!(log_of(&log).is_empty(), "nothing ran");
+    }
+
+    /// A sink that panics as it answers: app code (a future's waker).
+    struct PanickySink;
+
+    impl ReplySink for PanickySink {
+        fn reply(self: Box<Self>, _: Result<HostReply, HostError>) {
+            panic!("a planted panic in a reply sink");
+        }
+    }
+
+    /// F-748, the main queues' close at exit, before the exit hook: a
+    /// panicking sink among the jobs still queued stops neither the stop
+    /// nor the `Lost` answers after it, the process queue's and a
+    /// window's.
+    #[test]
+    fn stop_main_answers_lost_past_a_panicking_sink() {
+        let log = Log::default();
+        let (executor, _) = executor(&log);
+        let cell = window(&executor, &log);
+        let answered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = || Some(Box::new(Recorded(Arc::clone(&answered))) as Box<dyn ReplySink>);
+        let process = &executor.seam().process;
+        assert!(process.push(HostJob::new(Activate.into(), Some(Box::new(PanickySink)))));
+        assert!(!process.push(HostJob::new(Activate.into(), recorded())));
+        cell.hand_off(&mut vec![HostJob::new(
+            OpenUrl::web("https://a.example").into(),
+            recorded(),
+        )]);
+        executor.stop_main();
+        assert_eq!(
+            *answered.lock().unwrap(),
+            [Err(HostError::Lost), Err(HostError::Lost)]
         );
         executor.drain();
         assert!(log_of(&log).is_empty(), "nothing ran");
