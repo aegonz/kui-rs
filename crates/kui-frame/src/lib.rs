@@ -104,11 +104,11 @@ pub use lateness::{
 };
 pub use outcome::{SlotOutcome, SlotOutcomeCounts};
 pub use pacing::{
-    FAST_FIXED_HZ, FAST_JUDGE_RANK, FLOOR_RISE_READINGS, FLOOR_SLOTS, FLOOR_SPAN, GLASS_SLEW_DIV,
-    GRID_MAX_GAP_PERIODS, GRID_SAMPLES, HELD_DRAWABLE_WAIT, LEAST_RANK_ADAPTIVE_MAX_HZ,
-    LEAST_RANK_FIXED_MAX_HZ, MOVES_IN_A_ROW, PACE_MAX_SPIN, PROBE_FIRST_GAP, PROBE_MAX_GAP,
-    PaceCounts, PaceDecision, PaceDisplay, PacePlan, PaceReading, PaceStart, Pacer, PresentedGrid,
-    RefreshKind, UNREAD_SLOTS,
+    FAST_FIXED_HZ, FAST_JUDGE_RANK, FLOOR_DROP_READINGS, FLOOR_RISE_READINGS, FLOOR_SLOTS,
+    FLOOR_SPAN, GLASS_SLEW_DIV, GRID_MAX_GAP_PERIODS, GRID_SAMPLES, HELD_DRAWABLE_WAIT,
+    LADDER_PROBES, LEAST_RANK_ADAPTIVE_MAX_HZ, LEAST_RANK_FIXED_MAX_HZ, MOVES_IN_A_ROW,
+    PACE_MAX_SPIN, PROBE_FIRST_GAP, PaceCounts, PaceDecision, PaceDisplay, PacePlan, PaceReading,
+    PaceStart, Pacer, PresentedGrid, RefreshKind, UNREAD_SLOTS,
 };
 pub use presented::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedReader, PresentedRing};
 pub use presented_join::{
