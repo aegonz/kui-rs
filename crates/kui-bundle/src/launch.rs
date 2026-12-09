@@ -12,7 +12,8 @@
 //!   `--launch` for the three): the bundle runs as a user's app would, and a
 //!   record shows that the app itself holds no power assertion.
 //!   - `open -n -W`. No role pin (no `taskpolicy`, no priority wrapper):
-//!     the app runs at the role LaunchServices gives it.
+//!     the app runs at the role LaunchServices gives it, and each reading
+//!     records the priority that role gives it (`ps -o pri,nice`).
 //!   - A separate `caffeinate -d` keeps the display awake for the run, so
 //!     the app never needs to. It watches the tool's own pid (`-w`), so it
 //!     ends with the tool even when a signal kills the tool.
@@ -22,6 +23,9 @@
 //!     Its control: each reading must show caffeinate's own
 //!     `PreventUserIdleDisplaySleep`, so a reading or a parse that saw
 //!     nothing fails instead of passing.
+//!   - `open` is waited for on its own thread: between two readings the
+//!     tool sleeps on that thread's channel until the next reading is due
+//!     or `open` returns, so it never wakes in between.
 //!   - The record is written after every reading, with a provisional
 //!     verdict, and once more with the final one when the app has exited:
 //!     a tool that is killed part way leaves the readings it took. It keeps
@@ -35,6 +39,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -51,13 +56,12 @@ const PS: &str = "/bin/ps";
 const APPEAR_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often the process list is read while waiting for the app.
 const POLL: Duration = Duration::from_millis(25);
-/// How often the tool looks whether `open` has returned between readings.
-const WAIT_POLL: Duration = Duration::from_millis(100);
 /// The default time between two readings (`--record-every`).
 pub const DEFAULT_EVERY: Duration = Duration::from_secs(5);
 /// The longest time between two readings: one day.
 ///
-/// A larger one could overflow the next reading's `Instant`.
+/// The wait for the next reading adds it to the current `Instant`; a
+/// larger one could overflow that.
 pub const MAX_EVERY: Duration = Duration::from_hours(24);
 /// The assertion `caffeinate -d` holds: the reading's control.
 pub const CONTROL_KIND: &str = "PreventUserIdleDisplaySleep";
@@ -304,18 +308,60 @@ fn pids_of(executable: &Path) -> Result<Vec<u32>, Error> {
     ))
 }
 
-/// Whether `pid` still runs `executable`: one process asked about, not the
-/// whole list (about 2 ms against 22 ms for `ps -ax`).
-fn still_running(pid: u32, executable: &Path) -> Result<bool, Error> {
+/// A process's scheduling priority as `ps` reads it: `pri`, which follows
+/// the role macOS gives the process (LaunchServices gives an app it starts
+/// its role), and `nice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Priority {
+    /// `ps -o pri`: the scheduling priority.
+    pub pri: i32,
+    /// `ps -o nice`: the nice value.
+    pub nice: i32,
+}
+
+/// The priority in a `ps -o pri=,nice=,comm=` line whose command is
+/// `executable`.
+///
+/// `Ok(None)` when it is another command, or no line (the pid is gone, or
+/// reused by another program); an error when the command is `executable`
+/// but a number does not read.
+pub fn priority_in(listing: &str, executable: &Path) -> Result<Option<Priority>, String> {
+    let line = listing.trim();
+    let Some((pri, rest)) = line.split_once(char::is_whitespace) else {
+        return Ok(None);
+    };
+    let Some((nice, command)) = rest.trim_start().split_once(char::is_whitespace) else {
+        return Ok(None);
+    };
+    if Path::new(command.trim()) != executable {
+        return Ok(None);
+    }
+    match (pri.parse(), nice.parse()) {
+        (Ok(pri), Ok(nice)) => Ok(Some(Priority { pri, nice })),
+        _ => Err(format!(
+            "ps printed `{line}`, whose priority and nice value do not read"
+        )),
+    }
+}
+
+/// `pid`'s priority while it still runs `executable`, `None` once it does
+/// not: one process asked about, not the whole list (about 2 ms against
+/// 22 ms for `ps -ax`).
+fn app_after(pid: u32, executable: &Path) -> Result<Option<Priority>, Error> {
     let output = Command::new(PS)
-        .args(["-ww", "-o", "comm=", "-p"])
+        .args(["-ww", "-o", "pri=,nice=,comm=", "-p"])
         .arg(pid.to_string())
         .stdin(Stdio::null())
         .output()
         .map_err(|e| Error::io("running ps -p", e))?;
     // A pid that is gone prints nothing (and exits 1); a reused one prints
     // another path.
-    Ok(Path::new(String::from_utf8_lossy(&output.stdout).trim()) == executable)
+    priority_in(&String::from_utf8_lossy(&output.stdout), executable).map_err(|detail| {
+        Error::Tool {
+            what: "ps -p".to_owned(),
+            detail,
+        }
+    })
 }
 
 fn pmset_reading() -> Result<String, Error> {
@@ -333,8 +379,16 @@ struct Reading {
     /// When it was started, from the start of `open`.
     at: Duration,
     text: String,
+    /// The app's priority read once the reading was taken; `None` when
+    /// its pid no longer ran the app then.
+    app_after: Option<Priority>,
+}
+
+impl Reading {
     /// Whether the app's pid was still running once the reading was taken.
-    app_alive_after: bool,
+    fn app_alive_after(&self) -> bool {
+        self.app_after.is_some()
+    }
 }
 
 /// How `open` ended.
@@ -399,7 +453,7 @@ fn verdict(run: &Run, control: u32) -> Verdict {
             end.stderr.trim()
         ));
     }
-    if run.readings.iter().any(|r| r.app_alive_after) {
+    if run.readings.iter().any(Reading::app_alive_after) {
         Verdict::Pass
     } else {
         Verdict::Inconclusive(format!(
@@ -566,15 +620,56 @@ pub fn prove(
     }
 }
 
+/// What the run records when the thread that waits for `open` ended
+/// without handing over its end (it panicked).
+const WAITER_GONE: &str = "the thread that waits for open ended without its exit status";
+
+/// Waits for `open` on a thread of its own and hands its end over the
+/// returned channel: the readings sleep on it until the next one is due or
+/// `open` returns, so the tool never wakes in between (it polled `open` ten
+/// times a second before). The thread owns `open`; if the thread cannot
+/// start, dropping it kills and reaps `open`.
+fn wait_on_thread(open: Reaped) -> Result<Receiver<OpenEnd>, Error> {
+    let (sender, ended) = mpsc::channel();
+    thread::Builder::new()
+        .name("kui-bundle: open -W".to_owned())
+        .spawn(move || {
+            let mut open = open;
+            let end = match open.0.wait() {
+                Ok(status) => {
+                    let mut stderr = String::new();
+                    if let Some(mut pipe) = open.0.stderr.take() {
+                        let _ = pipe.read_to_string(&mut stderr);
+                    }
+                    OpenEnd {
+                        ok: status.success(),
+                        status: status.to_string(),
+                        stderr,
+                    }
+                }
+                Err(e) => OpenEnd {
+                    ok: false,
+                    status: format!("unknown: waiting for open failed: {e}"),
+                    stderr: String::new(),
+                },
+            };
+            // The receiver outlives the wait: the tool returns only once it
+            // has this end.
+            let _ = sender.send(end);
+        })
+        .map_err(|e| Error::io("starting the thread that waits for open", e))?;
+    Ok(ended)
+}
+
 /// Starts `command` (`open -n -W ...`), finds the app's new pid, reads the
 /// assertions at first sight and then every `every` while the app runs,
 /// and waits for `open` to return. `on_progress` is called after each
 /// reading, and once more when the search or the readings stop early while
 /// `open` still waits, so a tool ended then leaves the reason.
 ///
-/// Only starting `open` can fail; after it, an error or the search's
-/// timeout stops the search or the readings and is kept in the run, so the
-/// caller always gets a run to record.
+/// Only starting `open`, or the thread that waits for it, can fail; after
+/// that, an error or the search's timeout stops the search or the readings
+/// and is kept in the run, so the caller always gets a run to record.
 fn watch(
     mut command: Command,
     executable: &Path,
@@ -582,11 +677,10 @@ fn watch(
     every: Option<Duration>,
     on_progress: &mut dyn FnMut(&Run),
 ) -> Result<Run, Error> {
-    let mut open = Reaped(command.spawn().map_err(|e| Error::io("starting open", e))?);
+    let open = Reaped(command.spawn().map_err(|e| Error::io("starting open", e))?);
     let start = Instant::now();
+    let ended = wait_on_thread(open)?;
     let mut run = Run::default();
-    let mut open_done = false;
-    let open_returned = |open: &mut Reaped| open.0.try_wait().map(|status| status.is_some());
     loop {
         match pids_of(executable) {
             Ok(now) => {
@@ -601,14 +695,14 @@ fn watch(
                 break;
             }
         }
-        match open_returned(&mut open) {
-            Ok(true) => {
-                open_done = true;
+        match ended.try_recv() {
+            Ok(end) => {
+                run.open = Some(end);
                 break;
             }
-            Ok(false) => {}
-            Err(e) => {
-                run.failure = Some(format!("waiting for open failed: {e}"));
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                run.failure = Some(WAITER_GONE.to_owned());
                 break;
             }
         }
@@ -622,13 +716,13 @@ fn watch(
         thread::sleep(POLL);
     }
     if let (Some(pid), None) = (run.app_pid, &run.failure) {
-        'readings: loop {
+        loop {
             let at = start.elapsed();
             let reading = pmset_reading().and_then(|text| {
-                still_running(pid, executable).map(|app_alive_after| Reading {
+                app_after(pid, executable).map(|app_after| Reading {
                     at,
                     text,
-                    app_alive_after,
+                    app_after,
                 })
             });
             let reading = match reading {
@@ -641,53 +735,38 @@ fn watch(
                     break;
                 }
             };
-            let alive = reading.app_alive_after;
+            let alive = reading.app_alive_after();
             run.readings.push(reading);
             on_progress(&run);
             let Some(every) = every.filter(|_| alive) else {
                 break;
             };
+            // Asleep until the next reading is due or `open` returns.
             // `every` is at most a day (the command line refuses more), so
-            // this cannot overflow.
-            let next = Instant::now() + every;
-            while Instant::now() < next {
-                match open_returned(&mut open) {
-                    Ok(true) => {
-                        open_done = true;
-                        break 'readings;
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        run.failure = Some(format!("waiting for open failed: {e}"));
-                        break 'readings;
-                    }
+            // the deadline cannot overflow.
+            match ended.recv_timeout(every) {
+                Ok(end) => {
+                    run.open = Some(end);
+                    break;
                 }
-                thread::sleep(WAIT_POLL);
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    run.failure = Some(WAITER_GONE.to_owned());
+                    break;
+                }
             }
         }
     }
-    if !open_done && run.failure.is_some() {
-        on_progress(&run);
-    }
-    let end = match open.0.wait() {
-        Ok(status) => {
-            let mut stderr = String::new();
-            if let Some(mut pipe) = open.0.stderr.take() {
-                let _ = pipe.read_to_string(&mut stderr);
-            }
-            OpenEnd {
-                ok: status.success(),
-                status: status.to_string(),
-                stderr,
-            }
+    if run.open.is_none() {
+        if run.failure.is_some() {
+            on_progress(&run);
         }
-        Err(e) => OpenEnd {
+        run.open = Some(ended.recv().unwrap_or_else(|_| OpenEnd {
             ok: false,
-            status: format!("unknown: waiting for open failed: {e}"),
+            status: format!("unknown: {WAITER_GONE}"),
             stderr: String::new(),
-        },
-    };
-    run.open = Some(end);
+        }));
+    }
     Ok(run)
 }
 
@@ -703,7 +782,8 @@ fn record_text(header: &Header<'_>, run: &Run, verdict_line: &str) -> String {
     let _ = writeln!(out, "started (unix seconds): {}", header.started);
     let _ = writeln!(
         out,
-        "launch: {OPEN} -n -W (LaunchServices; no role pin: no taskpolicy, no priority wrapper)"
+        "launch: {OPEN} -n -W (LaunchServices; no role pin: no taskpolicy, no priority wrapper; \
+         the app's priority, `ps -o pri,nice`, is read after each reading)"
     );
     let _ = writeln!(
         out,
@@ -768,7 +848,7 @@ fn record_text(header: &Header<'_>, run: &Run, verdict_line: &str) -> String {
         let _ = writeln!(
             out,
             "  reading {} at {} ms: control ({CONTROL_KIND} owned by caffeinate's pid) {}; \
-             assertions owned by or made for the app's pid: {}; app still running after it: {}",
+             assertions owned by or made for the app's pid: {}; app still running after it: {}{}",
             index + 1,
             reading.at.as_millis(),
             if control_seen { "seen" } else { "NOT SEEN" },
@@ -777,7 +857,11 @@ fn record_text(header: &Header<'_>, run: &Run, verdict_line: &str) -> String {
             } else {
                 held.len().to_string()
             },
-            yes_no(reading.app_alive_after)
+            yes_no(reading.app_alive_after()),
+            reading.app_after.map_or_else(String::new, |p| format!(
+                ", priority {} (nice {})",
+                p.pri, p.nice
+            ))
         );
         for assertion in &held {
             let _ = writeln!(out, "    {}", assertion.text.replace('\n', "\n    "));
@@ -806,22 +890,72 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        CONTROL_KIND, Header, OpenEnd, PMSET, Reading, Run, Verdict, judge, open_command,
-        parse_assertions, pids_in, provisional, record_text, verdict,
+        CONTROL_KIND, Header, OpenEnd, PMSET, Priority, Reading, Run, Verdict, judge, open_command,
+        parse_assertions, pids_in, priority_in, provisional, record_text, verdict,
     };
 
     /// The liveness check asks `ps` about one pid and compares its whole
-    /// executable path: this test's own process is running; under another
-    /// path it is not; a pid nothing runs is not.
+    /// executable path, and reads its priority: this test's own process is
+    /// running, with the priority `ps` gives it; under another path it is
+    /// not; a pid nothing runs is not.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_liveness_check_asks_about_one_pid_by_its_whole_path() {
         let me = std::fs::canonicalize(std::env::current_exe().expect("this test's path"))
             .expect("canonical");
         let pid = std::process::id();
-        assert!(super::still_running(pid, &me).expect("ps runs"));
-        assert!(!super::still_running(pid, Path::new("/bin/sh")).expect("ps runs"));
-        assert!(!super::still_running(i32::MAX as u32, &me).expect("ps runs"));
+        let listing = std::process::Command::new("/bin/ps")
+            .args(["-o", "pri=,nice=", "-p"])
+            .arg(pid.to_string())
+            .output()
+            .expect("ps runs");
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        let mut numbers = listing
+            .split_whitespace()
+            .map(|n| n.parse().expect("a number"));
+        let own = Priority {
+            pri: numbers.next().expect("pri"),
+            nice: numbers.next().expect("nice"),
+        };
+        assert_eq!(super::app_after(pid, &me).expect("ps runs"), Some(own));
+        assert_eq!(
+            super::app_after(pid, Path::new("/bin/sh")).expect("ps runs"),
+            None
+        );
+        assert_eq!(
+            super::app_after(i32::MAX as u32, &me).expect("ps runs"),
+            None
+        );
+    }
+
+    /// A `ps -o pri=,nice=,comm=` line: the priority when the whole path
+    /// is the executable's (spaces in it, a negative nice); nothing for
+    /// another path, a prefix of it, or no line; an error when the path
+    /// matches but a number does not read.
+    #[test]
+    fn reads_the_priority_of_the_apps_own_line() {
+        let app = Path::new("/t/debug/bundle/A & <B>.app/Contents/MacOS/a b");
+        let line = "  47   0 /t/debug/bundle/A & <B>.app/Contents/MacOS/a b\n";
+        assert_eq!(
+            priority_in(line, app),
+            Ok(Some(Priority { pri: 47, nice: 0 }))
+        );
+        assert_eq!(
+            priority_in("31 -5 /t/debug/bundle/A & <B>.app/Contents/MacOS/a b", app),
+            Ok(Some(Priority { pri: 31, nice: -5 }))
+        );
+        for other in [
+            "47 0 /t/debug/bundle/A & <B>.app/Contents/MacOS/a",
+            "47 0 /bin/sh",
+            "",
+            "   \n",
+            "47",
+        ] {
+            assert_eq!(priority_in(other, app), Ok(None), "{other:?}");
+        }
+        let error = priority_in("x 0 /t/debug/bundle/A & <B>.app/Contents/MacOS/a b", app)
+            .expect_err("a priority that does not read");
+        assert!(error.contains("do not read"), "{error}");
     }
 
     /// The shape of a real reading (pids changed): system-wide counts, the
@@ -900,7 +1034,7 @@ Kernel Assertions: 0x100=MAGICWAKE
         Reading {
             at: Duration::from_millis(at_ms),
             text: text.to_owned(),
-            app_alive_after,
+            app_after: app_alive_after.then_some(Priority { pri: 47, nice: 0 }),
         }
     }
 
@@ -1128,13 +1262,21 @@ Kernel Assertions: 0x100=MAGICWAKE
         assert!(text.contains("app arguments: [\"a b\"]"));
         assert!(text.contains("open exit: still waiting for the app"));
         assert!(text.contains("verdict: FAIL: ") && text.contains("reading at 5090 ms"));
+        assert!(text.contains("the app's priority, `ps -o pri,nice`, is read after each reading"));
         for (number, at, whole) in [
             (1, 90, true),
             (2, 5090, true),
             (3, 10090, false),
             (4, 15090, true),
         ] {
-            assert!(text.contains(&format!("  reading {number} at {at} ms: ")));
+            let line = text
+                .lines()
+                .find(|l| l.starts_with(&format!("  reading {number} at {at} ms: ")))
+                .expect("a line per reading");
+            assert!(
+                line.ends_with("app still running after it: yes, priority 47 (nice 0)"),
+                "{line}"
+            );
             assert_eq!(
                 text.contains(&format!(
                     "{PMSET} -g assertions, reading {number} at {at} ms:"
@@ -1143,6 +1285,35 @@ Kernel Assertions: 0x100=MAGICWAKE
                 "reading {number}"
             );
         }
+    }
+
+    /// `open` returning while the readings wait for the next one ends the
+    /// wait at once, not at the next reading: a stand-in `open` that is
+    /// itself the "app" (`/bin/sleep 1`) is seen, read once, and its exit
+    /// ends a 30 s wait about a second later.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_returning_ends_the_wait_between_readings() {
+        let sleep = Path::new("/bin/sleep");
+        let before = super::pids_of(sleep).expect("ps runs");
+        let mut command = std::process::Command::new(sleep);
+        command.arg("1");
+        let started = std::time::Instant::now();
+        let mut calls = 0;
+        let run = super::watch(
+            command,
+            sleep,
+            &before,
+            Some(Duration::from_secs(30)),
+            &mut |_: &Run| calls += 1,
+        )
+        .expect("starts");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "the wait took {took:?}");
+        assert!(run.app_pid.is_some() && run.failure.is_none(), "{run:?}");
+        assert_eq!(run.readings.len(), 1, "{run:?}");
+        assert_eq!(calls, 1);
+        assert!(run.open.as_ref().is_some_and(|end| end.ok), "{run:?}");
     }
 
     /// A launch whose `open` returns at once, cleanly or with an error,
