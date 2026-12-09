@@ -307,7 +307,9 @@ impl<H: HalClient> HalBackend<H> {
     }
 
     /// Writes `SleepingIsAllowed` = `allowed` and notes it if it landed: a
-    /// write the HAL refused is tried again at the next running wake.
+    /// write the HAL refused at a running wake or a start is tried again at
+    /// the next running wake; one refused at a stop or at the drop stays
+    /// until the next start.
     fn write_sleeping_allowed(&mut self, allowed: bool) {
         let landed = self.hal.set_sleeping_is_allowed(allowed);
         self.sleeping_allowed = landed.then_some(allowed);

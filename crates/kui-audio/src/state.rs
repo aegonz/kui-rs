@@ -39,8 +39,10 @@ pub enum Sent {
     Busy,
     /// Sound's bank is not loaded.
     Unknown,
-    /// Output is unavailable (`NoOutput`: no device, or a start that failed
-    /// and is being retried) or [`crate::Audio`] was dropped (`Closed`).
+    /// Output is unavailable (`NoOutput`: no device, or a start that failed;
+    /// it is retried while something live is wanted and a few times
+    /// otherwise, then waits for a device change or a live want) or
+    /// [`crate::Audio`] was dropped (`Closed`).
     NoOutput,
 }
 
