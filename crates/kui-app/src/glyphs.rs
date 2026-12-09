@@ -58,33 +58,40 @@ impl RasterSource for TextSource {
         let Some(key) = GlyphKey::from_bits(key.words()) else {
             return Raster::UnknownFace;
         };
-        match self
+        let drawn = self
             .faces
-            .rasterize(key, &mut self.rasterizer, &mut self.image)
-        {
-            Err(RasterError::ColorFailed) => Raster::ColorFailed,
-            Err(_) => Raster::UnknownFace,
-            Ok(false) => Raster::Empty,
-            Ok(true) => {
-                let ([w, h], [x, y]) = (self.image.size(), self.image.offset());
-                if w == 0 || h == 0 {
-                    return Raster::Empty;
-                }
-                let (Ok(w), Ok(h), Ok(x), Ok(y)) = (
-                    u16::try_from(w),
-                    u16::try_from(h),
-                    i16::try_from(x),
-                    i16::try_from(y),
-                ) else {
-                    return Raster::TooLarge;
-                };
-                out.pixels.extend_from_slice(self.image.pixels());
-                let (size, bearing) = ([w, h], [x, y]);
-                if self.image.is_color() {
-                    Raster::Rgba { size, bearing }
-                } else {
-                    Raster::Coverage { size, bearing }
-                }
+            .rasterize(key, &mut self.rasterizer, &mut self.image);
+        raster_of(drawn, &self.image, out)
+    }
+}
+
+/// What kui-text's answer `drawn` for a key, its image `image`, hands the
+/// raster worker: the pixels appended to `out`, and the raster's kind and
+/// placement, or the reason it has none.
+fn raster_of(drawn: Result<bool, RasterError>, image: &RasterImage, out: &mut RasterOut) -> Raster {
+    match drawn {
+        Err(RasterError::ColorFailed) => Raster::ColorFailed,
+        Err(_) => Raster::UnknownFace,
+        Ok(false) => Raster::Empty,
+        Ok(true) => {
+            let ([w, h], [x, y]) = (image.size(), image.offset());
+            if w == 0 || h == 0 {
+                return Raster::Empty;
+            }
+            let (Ok(w), Ok(h), Ok(x), Ok(y)) = (
+                u16::try_from(w),
+                u16::try_from(h),
+                i16::try_from(x),
+                i16::try_from(y),
+            ) else {
+                return Raster::TooLarge;
+            };
+            out.pixels.extend_from_slice(image.pixels());
+            let (size, bearing) = ([w, h], [x, y]);
+            if image.is_color() {
+                Raster::Rgba { size, bearing }
+            } else {
+                Raster::Coverage { size, bearing }
             }
         }
     }
@@ -185,7 +192,7 @@ mod tests {
     use kui_text::testing::{PLEX_SANS_FAMILY, plex_sans};
     use kui_text::{FontLibrary, GlyphKey, GlyphRasterizer, RasterImage, TextEngine, TextStyle};
 
-    use super::TextSource;
+    use super::{TextSource, raster_of};
     use kui_records::GlyphKeyBits;
 
     /// The keys of `text` in `fonts`, at 24 points and scale 2.
@@ -242,6 +249,28 @@ mod tests {
         );
         let other = keys(&plex_sans(), "g")[0];
         assert_eq!(source.rasterize(bits(other), &mut out), Raster::UnknownFace);
+    }
+
+    /// Each of kui-text's failures is its own counted reason: a colour
+    /// glyph kui-text cannot draw is `ColorFailed`, a face it cannot reach
+    /// is an unknown face; neither hands on pixels.
+    #[test]
+    fn kui_text_failures_map_to_their_reasons() {
+        let image = RasterImage::new();
+        let mut out = RasterOut::default();
+        for (drawn, raster) in [
+            (Err(kui_text::RasterError::ColorFailed), Raster::ColorFailed),
+            (Err(kui_text::RasterError::FaceFailed), Raster::UnknownFace),
+            (Err(kui_text::RasterError::UnknownFace), Raster::UnknownFace),
+            (
+                Err(kui_text::RasterError::OtherLibrary),
+                Raster::UnknownFace,
+            ),
+            (Ok(false), Raster::Empty),
+        ] {
+            assert_eq!(raster_of(drawn, &image, &mut out), raster, "{drawn:?}");
+            assert!(out.pixels.is_empty());
+        }
     }
 
     /// A colour glyph (Apple Color Emoji, by fallback) comes out RGBA:

@@ -3333,7 +3333,8 @@ impl GlyphPush {
             });
         // A shape with a glyph from a colour face may raster RGBA: its run
         // draws on the colour glyph pipeline. Any other is slim, on the
-        // plain one (1.13b B2's price of an emoji layer).
+        // plain one, so plain text pays the colour pipeline's cost only
+        // inside an emoji's layer.
         let class = if shaped.has_color_faces() {
             0
         } else {

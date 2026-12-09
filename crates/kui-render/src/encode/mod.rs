@@ -105,8 +105,8 @@ pub const DIRECT_MIN: u32 = 4096;
 /// holds `SLIM_MIN` records. At about 0.45 µs a cut, glyphs break even
 /// near 26 records on the snapped root row (17.6 ns saved a glyph) but only
 /// near 690 to 1,381 on a turned or zoomed row (+0.4 %: 0.3 to 0.7 ns a
-/// glyph), where 1,024 is already near the best. So a per-kind minimum (the
-/// follow-up, F-761) measures a turned or zoomed emoji row as well as
+/// glyph), where 1,024 is already near the best. So a per-kind minimum
+/// must be measured on a turned or zoomed emoji row as well as on
 /// `render/glyphs_emoji_tick`, which is root-row and snapped only.
 pub const SLIM_MIN: u32 = 1024;
 

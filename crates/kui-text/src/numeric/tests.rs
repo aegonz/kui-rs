@@ -827,6 +827,28 @@ fn only_face(library: &FontLibrary) -> FaceKey {
     }
 }
 
+/// A colour face gets no numeric table, failed closed before any walk:
+/// its figures raster RGBA, which only the shaping path's colour runs
+/// draw. The same face without its colour tables is walked (and fails
+/// closed on its own `morx`, as Tuffy does).
+#[test]
+fn a_colour_face_fails_closed() {
+    let colour = bundled()
+        .font_data(crate::raster::color_tests::tuffy_with_colr())
+        .default_family("Tuffy")
+        .build();
+    let plain = crate::library::tests::tuffy();
+    let spec = FontSpec::of(&numeric_style("Tuffy"));
+    let [colour, plain] = [&colour, &plain].map(|library| {
+        let mut fonts = library.font_system();
+        let face = only_face(library);
+        prove_with(&mut fonts, face, spec, false, &|_| false)
+    });
+    assert_eq!(colour.proof().fail_closed, Some(FailClosed::ColorFace));
+    assert_eq!(colour.accepted, 0);
+    assert_eq!(plain.proof().fail_closed, Some(FailClosed::Morx));
+}
+
 #[test]
 fn a_planted_probe_failure_drops_the_preferred_character() {
     let library = library_of(Face::A);

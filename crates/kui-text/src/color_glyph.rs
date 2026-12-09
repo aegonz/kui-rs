@@ -1,5 +1,5 @@
 //! Colour bitmap glyphs (sbix, CBDT): which strike draws a glyph, what an
-//! sbix record holds, and where the image goes (1.13b B3).
+//! sbix record holds, and where the image goes.
 //!
 //! swash decodes the PNGs, at the strike's own size so it never resizes;
 //! KUI does the rest, for swash's sbix path truncates sizes, cuts origin
@@ -13,13 +13,18 @@
 //! - **The record** ([`Sbix::resolve`]): `png `, or `dupe` and `flip`
 //!   naming a `png ` glyph one level deep (`flip` mirrors it); anything
 //!   else fails, counted ([`crate::RasterError::ColorFailed`]). The PNG's
-//!   size comes from its own header; the origin offsets are 16 bits.
+//!   size comes from its own header; the origin offsets are 16 bits. A
+//!   `dupe` or `flip` record is placed by its own origin offsets.
 //! - **The box** ([`place`]): one function for the raster and for the ink
 //!   box, rounded, never truncated. Apple Color Emoji's images (origin
-//!   offsets 0) are centre-anchored as CoreText draws them (C1): side
+//!   offsets 0) are centre-anchored as CoreText draws them: side
 //!   `round(k × size)`, centre x half the advance after the pen, centre y
 //!   0.375 em above the baseline, top-left on a whole pixel. Other faces
 //!   use their origin offsets with k = 1.
+//! - **Bounds** ([`MAX_SIDE`]): a strike image, or a drawn box, past
+//!   [`MAX_SIDE`] pixels on a side fails, counted, before anything is
+//!   decoded or allocated; the reader clamps every count and offset to the
+//!   table, so a malformed table costs at most a walk of its own bytes.
 
 use swash::FontRef;
 use swash::tag_from_bytes;
@@ -33,7 +38,7 @@ pub(crate) enum ColorClass {
     None,
     /// Colour bitmaps (sbix, or CBDT and CBLC) and no colour outlines.
     Bitmap,
-    /// Colour outlines (COLR).
+    /// Colour outlines (COLR, with the CPAL palette swash draws them in).
     Outline,
 }
 
@@ -41,7 +46,7 @@ impl ColorClass {
     /// `face`'s class, from its tables.
     pub(crate) fn of(face: &FontRef<'_>) -> Self {
         let has = |tag: &[u8; 4]| face.table(tag_from_bytes(tag)).is_some();
-        if has(b"COLR") {
+        if has(b"COLR") && has(b"CPAL") {
             Self::Outline
         } else if has(b"sbix") || (has(b"CBDT") && has(b"CBLC")) {
             Self::Bitmap
@@ -51,12 +56,17 @@ impl ColorClass {
     }
 }
 
+/// The longest side, in pixels, of a strike image KUI decodes or a box it
+/// draws: 4 MiB of RGBA. Apple Color Emoji's largest strike is 160 px; a
+/// box past this is past the glyph heap's default size anyway.
+pub(crate) const MAX_SIDE: u32 = 1024;
+
 /// The family whose images are centre-anchored ([`Anchor::Centre`]).
 pub(crate) const APPLE_COLOR_EMOJI: &str = "Apple Color Emoji";
 
-/// k: an Apple Color Emoji image's side, in ems of the font size. 1 in
-/// B3, which centres a 1 em image where CoreText centres its 1.25 em one;
-/// B4 sets 1.25 with CoreText's advance.
+/// k: an Apple Color Emoji image's side, in ems of the font size. 1 for
+/// now, which centres a 1 em image where CoreText centres its 1.25 em one
+/// (CoreText's size waits for its advance to come with it).
 pub(crate) const APPLE_EMOJI_SIDE_EM: f32 = 1.0;
 
 /// How far above the baseline an Apple Color Emoji image's centre sits,
@@ -116,10 +126,11 @@ pub(crate) fn choose_strike(
 
 /// The box an image of `image` pixels from a strike of `ppem` covers at
 /// `size` px, as `[left, top, right, bottom]` from the glyph's whole-pixel
-/// pen on the baseline (x right, y down, max exclusive): every edge
-/// rounded. `advance` is the glyph's advance at `size` px; `origin` the
-/// record's offsets in strike pixels (y up), which [`Anchor::Centre`]
-/// ignores.
+/// pen on the baseline (x right, y down, max exclusive): the top-left
+/// corner and the size each rounded, never truncated. `advance` is the
+/// glyph's advance at `size` px; `origin` the record's offsets in strike
+/// pixels (y up), which [`Anchor::Centre`] ignores. A centre-anchored image
+/// the strike's size on a side is [`Anchor::drawn_side`] on that side.
 pub(crate) fn place(
     anchor: Anchor,
     size: f32,
@@ -131,9 +142,11 @@ pub(crate) fn place(
     let ppem = f32::from(ppem.max(1));
     let [w, h] = image.map(|v| v as f32);
     match anchor {
-        Anchor::Centre { side_em, centre_em } => {
-            let scale = side_em * size / ppem;
-            let [dw, dh] = [w, h].map(|v| (v * scale).round().max(1.0));
+        Anchor::Centre { centre_em, .. } => {
+            // Multiplied before it is divided, so a side of `ppem` pixels
+            // is exactly the drawn side, whatever `size / ppem` rounds to.
+            let drawn = anchor.drawn_side(size) as f32;
+            let [dw, dh] = [w, h].map(|v| (v * drawn / ppem).round().max(1.0));
             let left = (advance / 2.0 - dw / 2.0).round();
             let top = (-centre_em * size - dh / 2.0).round();
             [left, top, left + dw, top + dh].map(|v| v as i32)
@@ -149,6 +162,14 @@ pub(crate) fn place(
     }
 }
 
+/// `bounds`' width and height when neither is past [`MAX_SIDE`]: a box KUI
+/// draws. `None` for a larger one, a counted failure.
+pub(crate) fn drawable(bounds: [i32; 4]) -> Option<[u32; 2]> {
+    let [left, top, right, bottom] = bounds.map(i64::from);
+    let side = |from: i64, to: i64| u32::try_from(to - from).ok().filter(|&v| v <= MAX_SIDE);
+    Some([side(left, right)?, side(top, bottom)?])
+}
+
 /// What one sbix strike holds for a glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Record {
@@ -158,8 +179,8 @@ pub(crate) enum Record {
     Dupe(u16),
     /// The image of the glyph named, mirrored left to right.
     Flip(u16),
-    /// A graphic type KUI does not read (or a PNG too short for its
-    /// header).
+    /// A graphic type KUI does not read, a PNG too short for its header,
+    /// or one of no pixels or past [`MAX_SIDE`] on a side.
     Other,
 }
 
@@ -205,14 +226,17 @@ impl<'a> Sbix<'a> {
         self.glyphs
     }
 
-    /// How many strikes it has.
+    /// How many strikes it has: its count, clamped to the offsets the
+    /// table has room for.
     pub(crate) fn strike_count(&self) -> usize {
-        u32_at(self.table, 4).map_or(0, |n| n as usize)
+        let room = self.table.len().saturating_sub(8) / 4;
+        u32_at(self.table, 4).map_or(0, |n| (n as usize).min(room))
     }
 
     /// Strike `index`'s ppem and its offset in the table.
     pub(crate) fn strike(&self, index: usize) -> Option<(u16, usize)> {
-        let offset = u32_at(self.table, 8 + index * 4)? as usize;
+        let at = index.checked_mul(4)?.checked_add(8)?;
+        let offset = u32_at(self.table, at)? as usize;
         Some((u16_at(self.table, offset)?, offset))
     }
 
@@ -222,19 +246,23 @@ impl<'a> Sbix<'a> {
         if glyph >= self.glyphs {
             return None;
         }
-        let at = strike + 4 + usize::from(glyph) * 4;
+        let at = strike.checked_add(4 + usize::from(glyph) * 4)?;
         let (start, end) = (u32_at(self.table, at)?, u32_at(self.table, at + 4)?);
         if end <= start {
             return None;
         }
         let data = self
             .table
-            .get(strike + start as usize..strike + end as usize)?;
+            .get(strike.checked_add(start as usize)?..strike.checked_add(end as usize)?)?;
         let origin = [u16_at(data, 0)? as i16, u16_at(data, 2)? as i16];
         let body = data.get(8..).unwrap_or(&[]);
         let record = match data.get(4..8)? {
             b"png " => match (u32_at(body, 16), u32_at(body, 20)) {
-                (Some(w), Some(h)) if w > 0 && h > 0 => Record::Png { size: [w, h] },
+                (Some(w), Some(h))
+                    if (1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h) =>
+                {
+                    Record::Png { size: [w, h] }
+                }
                 _ => Record::Other,
             },
             b"dupe" => u16_at(body, 0).map_or(Record::Other, Record::Dupe),
@@ -317,7 +345,7 @@ pub(crate) mod tests {
             place(apple, 26.0, 26.0, 26, [26, 26], [0, 0]),
             [0, -23, 26, 3]
         );
-        // k = 1.25 (B4's) at 13 px: 16 px, centred on the same point.
+        // k = 1.25 at 13 px: 16 px, centred on the same point.
         assert_eq!(
             place(Anchor::apple(1.25), 13.0, 13.0, 20, [20, 20], [0, 0]),
             [-2, -13, 14, 3]
@@ -422,5 +450,84 @@ pub(crate) mod tests {
             "a dupe of a flip: two levels"
         );
         assert_eq!(sbix.resolve(strike, 4), Ok(None), "past maxp");
+    }
+
+    /// A centre-anchored image the strike's size on a side is the drawn
+    /// side, `round(k × size)`, at every size from every strike: the
+    /// strike is chosen for the side the box gets.
+    #[test]
+    fn a_centred_strike_sized_image_is_the_drawn_side() {
+        for ppem in [20_u16, 26, 32, 40, 48, 52, 64, 96, 160] {
+            for k in [1.0_f32, 1.25] {
+                for step in 8 * 64..=200 * 64 {
+                    let size = step as f32 / 64.0;
+                    let anchor = Anchor::apple(k);
+                    let edge = u32::from(ppem);
+                    let [left, top, right, bottom] =
+                        place(anchor, size, size, ppem, [edge, edge], [0, 0]);
+                    let drawn = anchor.drawn_side(size) as i32;
+                    assert_eq!(
+                        (right - left, bottom - top),
+                        (drawn, drawn),
+                        "{ppem} ppem, k {k}, {size} px"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A box is drawn up to `MAX_SIDE` on a side and refused past it, also
+    /// when its edges are far apart (no overflow).
+    #[test]
+    fn a_box_is_drawable_up_to_the_largest_side() {
+        let max = MAX_SIDE as i32;
+        assert_eq!(drawable([0, -max, max, 0]), Some([MAX_SIDE; 2]));
+        assert_eq!(drawable([0, 0, max + 1, 1]), None);
+        assert_eq!(drawable([0, 0, 1, max + 1]), None);
+        assert_eq!(drawable([i32::MIN, 0, i32::MAX, 1]), None);
+        assert_eq!(drawable([1, 0, 0, 1]), None, "inside out");
+    }
+
+    /// A malformed table costs at most a walk of its own bytes: the strike
+    /// count is clamped to the offsets it has room for, an offset past the
+    /// table or past `usize` reads nothing, and a PNG header past
+    /// `MAX_SIDE` (or of no pixels) is a record KUI does not draw.
+    #[test]
+    fn a_malformed_table_is_bounded() {
+        let mut bytes = table();
+        bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        let sbix = Sbix {
+            table: &bytes,
+            glyphs: 4,
+        };
+        assert_eq!(sbix.strike_count(), (bytes.len() - 8) / 4);
+        assert_eq!(sbix.strike(usize::MAX), None);
+        assert_eq!(sbix.record(usize::MAX - 2, 1), None);
+        // Glyph 1's record runs to u32::MAX.
+        let (_, strike) = sbix.strike(0).expect("a strike");
+        let mut long = bytes.clone();
+        let end = strike + 4 + 2 * 4;
+        long[end..end + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let sbix = Sbix {
+            table: &long,
+            glyphs: 4,
+        };
+        assert_eq!(sbix.record(strike, 1), None);
+        // Glyph 1's PNG header: 18 x 19, then past the largest side, then 0.
+        let ihdr = strike + 4 + 5 * 4 + 8 + 16;
+        assert_eq!(&bytes[ihdr..ihdr + 4], &18_u32.to_be_bytes());
+        for (width, drawn) in [(MAX_SIDE, true), (MAX_SIDE + 1, false), (0, false)] {
+            let mut sized = bytes.clone();
+            sized[ihdr..ihdr + 4].copy_from_slice(&width.to_be_bytes());
+            let sbix = Sbix {
+                table: &sized,
+                glyphs: 4,
+            };
+            assert_eq!(
+                sbix.resolve(strike, 1).is_ok(),
+                drawn,
+                "a PNG {width} px wide"
+            );
+        }
     }
 }

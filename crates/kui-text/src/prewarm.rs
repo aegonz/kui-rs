@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashSet;
 
+use crate::color_glyph::ColorClass;
 use crate::engine::{StyleId, TextEngine};
 use crate::family::FontFamily;
 use crate::glyph_key::GlyphKey;
@@ -471,9 +472,13 @@ impl TextEngine {
         }
         let mut glyphs: Vec<u16> = Vec::with_capacity(TEMPLATE_LEN);
         for (template, specs) in &templates {
-            self.template_glyphs(template, specs, &mut glyphs);
+            // A bitmap colour face's glyphs sit on whole pixels: bin 0.
+            let bins = match self.template_glyphs(template, specs, &mut glyphs) {
+                ColorClass::Bitmap => 1,
+                ColorClass::None | ColorClass::Outline => kui_types::SUBPIXEL_BINS,
+            };
             for &glyph in &glyphs {
-                for bin in 0..kui_types::SUBPIXEL_BINS {
+                for bin in 0..bins {
                     let key = template.key(glyph, bin);
                     if held.is_empty() || !held.contains(&key) {
                         out.push(key);
@@ -1017,7 +1022,8 @@ mod tests {
             let template = engine.template_key(&style, 2.0).expect("a face");
             assert!(!templates.contains(&template), "{template:?}");
             templates.push(template);
-            engine.template_glyphs(&template, &[FontSpec::of(&style)], &mut glyphs);
+            let class = engine.template_glyphs(&template, &[FontSpec::of(&style)], &mut glyphs);
+            assert_eq!(class, ColorClass::None);
             assert_eq!(glyphs.len(), TEMPLATE_LEN, "{template:?}");
             for &glyph in &glyphs {
                 for bin in 0..kui_types::SUBPIXEL_BINS {

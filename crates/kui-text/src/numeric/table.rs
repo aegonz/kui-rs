@@ -30,6 +30,7 @@ use cosmic_text::{CacheKeyFlags, FontSystem as CosmicFontSystem};
 
 use super::walk::{WalkFeatures, walk};
 use super::{NumericFace, ProofCost, ProofDigest, probe};
+use crate::color_glyph::ColorClass;
 use crate::face_table::FaceTable;
 use crate::glyph_key::NO_FACE;
 use crate::prewarm::FontSpec;
@@ -360,6 +361,15 @@ pub(crate) fn prove_with(
             },
         );
     };
+    if ColorClass::of(&font.as_swash()) != ColorClass::None {
+        return NumericFace::rejecting(
+            key,
+            ProofDigest {
+                fail_closed: Some(super::FailClosed::ColorFace),
+                ..ProofDigest::default()
+            },
+        );
+    }
     let loaded = Instant::now();
     let report = walk(
         font.data(),

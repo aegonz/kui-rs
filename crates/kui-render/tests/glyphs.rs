@@ -1132,7 +1132,15 @@ fn rgba_glyphs_match_the_oracle_at_1x_2x_and_transformed() {
         let per_run = scene
             .draw_on(&shared, |window| window.set_encode_mode(EncodeMode::PerRun))
             .0;
-        let direct = scene.draw_on(&shared, |window| window.set_direct_min(1)).0;
+        let (direct, direct_report) = scene.draw_on(&shared, |window| window.set_direct_min(1));
+        // The redraw took the direct entry: its frame orders nothing, where
+        // the layered frame orders its runs.
+        if report.ordered_instances == 0 || direct_report.ordered_instances != 0 {
+            failed.push(format!(
+                "{name}: ordered {} layered, {} with every run direct",
+                report.ordered_instances, direct_report.ordered_instances
+            ));
+        }
         for (how, other) in [("per run", per_run), ("every run direct", direct)] {
             let differ = differing(image.as_raw(), other.as_raw());
             if differ != 0 {

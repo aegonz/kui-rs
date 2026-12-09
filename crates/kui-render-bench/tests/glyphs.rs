@@ -96,8 +96,8 @@ fn steady_glyph_frames_allocate_nothing_and_take_no_atlas_lock() {
 /// colour draws (no plain stretch between two emoji labels reaches the
 /// split minimum), 16,000 instances, no allocation, and the 64 coverage
 /// and 8 RGBA rasters resident. Should the scene's class or its emoji
-/// move it off the colour pipeline, this fails before F-761 reads the
-/// row.
+/// move it off the colour pipeline, this fails before the row's timings
+/// are read as an emoji row's.
 #[test]
 fn emoji_labels_draw_on_the_colour_pipeline() {
     const EMOJI_COLOR_DRAWS: u32 = 1;

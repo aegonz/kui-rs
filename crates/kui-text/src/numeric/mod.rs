@@ -146,6 +146,9 @@ pub enum FailClosed {
     /// cosmic-text could not load the face, or shaped no character of the
     /// alphabet in it.
     NoFace,
+    /// The face draws in colour (colour outlines or bitmaps): its glyphs
+    /// raster RGBA, which only the shaping path's colour runs draw.
+    ColorFace,
 }
 
 /// One placed glyph of a numeric string.

@@ -135,7 +135,7 @@ impl PositionedGlyph {
     /// A glyph of a colour bitmap face sits at the nearest whole pixel,
     /// with x bin 0: its image ignores the subpixel offset (swash offsets
     /// outlines only), so one raster serves every position, and none is
-    /// drawn up to ¾ px left of its pen (1.13b B3).
+    /// drawn up to ¾ px left of its pen.
     #[inline]
     #[must_use]
     pub(crate) fn locate(&self, line_y: f32, tag: u32) -> (GlyphKey, [i32; 2]) {

@@ -3042,7 +3042,7 @@ mod tests {
         state.alloc.check_invariants();
     }
 
-    /// B1 review finding 3, pinned as it stands: over the budget with every
+    /// Pinned as it stands: over the budget with every
     /// RGBA entry released at a submission still in flight, the RGBA sweep
     /// finds nothing it may take, and plain CLOCK takes the cold coverage
     /// entry; no poll comes first (the attempt polls only when nothing was
@@ -3323,6 +3323,57 @@ mod tests {
         assert!(
             min_micros <= 2.0,
             "CLOCK sweep 8k best {min_micros:.3} us exceeded 2 us target"
+        );
+        state.alloc.check_invariants();
+    }
+
+    /// `atlas/rgba_sweep_8k`: the lock hold an RGBA raster pays past the
+    /// budget when every resident RGBA entry is pinned. 8,191 pinned RGBA
+    /// entries and one warm coverage entry at the tail: the RGBA sweep
+    /// scans all 128 words twice and finds nothing, then the plain sweep
+    /// scans them twice to the tail. Two full scans under the atlas lock;
+    /// at or under 4 µs (twice the plain bound) in release builds.
+    #[test]
+    fn atlas_rgba_sweep_8k() {
+        const N: u32 = 8_192;
+        let mut state = budgeted(N * 32, 64);
+        for i in 0..N - 1 {
+            let id = place_raster(&mut state, key([241, i, 0, 0]), &rgba([2, 4])).0; // 32 B
+            state.retain(id);
+        }
+        let tail = place_key(&mut state, key([241, N - 1, 0, 0]), [4, 8]);
+        state.retain(tail);
+        state.release(tail);
+        assert_eq!(state.stats.heap_used, u64::from(N * 32));
+        assert_eq!(state.stats.color_bytes, u64::from((N - 1) * 32));
+
+        let mut best_ns = u128::MAX;
+        let mut total_ns = 0u128;
+        const ROUNDS: u32 = 32;
+        for r in 0..ROUNDS {
+            (state.clock_word, state.color_clock_word) = (0, 0);
+            let start = std::time::Instant::now();
+            let off = state.evict_for(32, 32).expect("the coverage entry goes");
+            let ns = start.elapsed().as_nanos();
+            best_ns = best_ns.min(ns);
+            total_ns += ns;
+            state.alloc.free(off);
+            let id = place_key(&mut state, key([241, N + r, 0, 0]), [4, 8]);
+            state.retain(id);
+            state.release(id);
+        }
+        assert_eq!(
+            state.stats.color_bytes,
+            u64::from((N - 1) * 32),
+            "no RGBA entry went"
+        );
+        let min_micros = best_ns as f64 / 1_000.0;
+        let avg_micros = (total_ns as f64 / f64::from(ROUNDS)) / 1_000.0;
+        eprintln!("atlas/rgba_sweep_8k: best_us={min_micros:.3} mean_us={avg_micros:.3}");
+        #[cfg(not(debug_assertions))]
+        assert!(
+            min_micros <= 4.0,
+            "RGBA sweep 8k best {min_micros:.3} us exceeded 4 us"
         );
         state.alloc.check_invariants();
     }

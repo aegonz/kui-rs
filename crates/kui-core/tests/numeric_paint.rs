@@ -266,7 +266,8 @@ fn segment_glyphs(delta: &FrameDelta, node: NodeId) -> Option<(Vec<GlyphRec>, [f
     assert_eq!(runs.len(), 1, "expected single glyph run");
     let run = &runs[0];
     // The numeric verb's table holds one face's figures, never a colour
-    // face's: its runs draw on the plain glyph pipeline (1.13b B2/B3).
+    // face's (a colour face fails the numeric proof): its runs draw on the
+    // plain glyph pipeline.
     assert_ne!(run.flags & Run::SLIM, 0, "a numeric run is slim");
     let glyphs = delta.run_records::<GlyphRec>(run)?.to_vec();
     Some((glyphs, run.bounds, run.pad))
