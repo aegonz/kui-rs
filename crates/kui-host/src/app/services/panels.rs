@@ -1,0 +1,1133 @@
+//! File open and save panels, as sheets (host-seam note §4 (e)).
+//!
+//! A panel request is a main job. The process executor shows its panel as
+//! a sheet on the asking window, or free-standing for a request from a
+//! handle (no window), and keeps it in **the live-sheet table**
+//! ([`Sheets`]): one entry per panel showing, with its window (or none),
+//! its ticket, the panel and the job, whose sink waits for the answer.
+//!
+//! - **The completion answers only if its entry is still in the table,**
+//!   and takes it out: the picks, or an empty answer for the user's Cancel.
+//! - **A window that closes, or the run that ends,** takes its entries out
+//!   first and answers each `Lost`, then ends each panel (`cancel:`).
+//!   Ending a panel runs its completion as a user's Cancel; with its entry
+//!   gone, the completion answers nothing, so the requester reads `Lost`,
+//!   not "nothing picked". At exit the loop has stopped and a completion
+//!   may never run; the table has already answered.
+//! - **A cancel** (the requester's call superseded, cancelled or dropped)
+//!   takes its entry out unanswered and ends the panel. It is marked to
+//!   wake the executor (`Cancel`'s `wakes`), so a panel closes as soon as
+//!   its requester gives up.
+//! - **One sheet per window:** a second request while one shows answers
+//!   `Busy`. Free-standing panels are not limited.
+//! - **Nothing unwinds into AppKit:** a completion runs inside AppKit's
+//!   block, and its answer converts the reply (`FromReply`), so it answers
+//!   inside `catch_unwind`; so does every answer and end at a close.
+//!
+//! The AppKit side ([`AppKitPanels`]) makes `NSOpenPanel` and `NSSavePanel`
+//! and shows them with `beginSheetModalForWindow:completionHandler:` or
+//! `beginWithCompletionHandler:`. The types are `UTType`s, made at run time
+//! from a type identifier or a filename extension (the class is looked up
+//! by name and its framework linked by hand: its binding package is not in
+//! `Cargo.lock`, host-seam note decision 9).
+//!
+//! The first panel of a run costs the main thread AppKit's load of the
+//! panel service, tens to hundreds of milliseconds: rule 3's named
+//! exception (host-seam note §3.1). Each show's main-thread time is kept
+//! for the window check's record ([`panel_show_times`], the first one
+//! apart) and logged at debug.
+
+use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use kui_types::host::{HostError, HostJob, HostReply, HostRequest, Ticket};
+
+use crate::app::host_seam::{MainWindow, drop_payload};
+
+/// The main thread's time to make and show a panel, in microseconds, for
+/// the window check's record (host-seam note §4 (e)); 0 until a panel has
+/// shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelShowTimes {
+    /// The process's first panel: AppKit loads the panel service for it,
+    /// rule 3's named exception (§3.1).
+    pub first_us: u64,
+    /// The latest panel.
+    pub latest_us: u64,
+}
+
+/// The first show's time, in µs (0: none yet).
+static FIRST_SHOW_US: AtomicU64 = AtomicU64::new(0);
+/// The latest show's time, in µs (0: none yet).
+static LATEST_SHOW_US: AtomicU64 = AtomicU64::new(0);
+
+/// The panels' main-thread times so far ([`PanelShowTimes`]): two relaxed
+/// loads.
+#[must_use]
+pub fn panel_show_times() -> PanelShowTimes {
+    PanelShowTimes {
+        first_us: FIRST_SHOW_US.load(Ordering::Relaxed),
+        latest_us: LATEST_SHOW_US.load(Ordering::Relaxed),
+    }
+}
+
+/// Keep a show's time: the first one apart. At least 1, so 0 stays
+/// "none yet".
+fn keep_show_time(micros: u64) {
+    let micros = micros.max(1);
+    let _ = FIRST_SHOW_US.compare_exchange(0, micros, Ordering::Relaxed, Ordering::Relaxed);
+    LATEST_SHOW_US.store(micros, Ordering::Relaxed);
+}
+
+/// How a panel ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// The user picked these: an open panel's picks, or a save panel's one
+    /// path.
+    Picked(Vec<PathBuf>),
+    /// The user cancelled, or the panel was ended.
+    Cancelled,
+    /// The panel could not show: the OS's response.
+    Failed(i64),
+}
+
+/// Runs once, on the main thread, with how its panel ended.
+pub(crate) type Done = Box<dyn FnOnce(Outcome)>;
+
+/// A panel made for a request.
+pub(crate) trait Panel {
+    /// Show it. `done` runs once: when the user closes it, when it is
+    /// ended, or when it cannot show (maybe inside this call).
+    fn begin(&self, done: Done);
+    /// End it as the user's Cancel would: its `done` runs, if it has not.
+    fn end(&self);
+}
+
+/// What makes panels: AppKit's in an app, a stand-in in tests.
+pub(crate) trait Panels {
+    /// The panel `request` asks for, set up and not yet shown: a sheet on
+    /// `parent`'s window, or free-standing when `parent` is `None`.
+    ///
+    /// # Errors
+    ///
+    /// `NoWindow` when the parent's window has gone or is hidden (its
+    /// close has begun); `Busy` when it already shows a sheet of another's;
+    /// `Invalid` for a type that names no file type; `Unsupported` where
+    /// there are no panels.
+    fn make(
+        &self,
+        request: &HostRequest,
+        parent: Option<&dyn MainWindow>,
+    ) -> Result<Rc<dyn Panel>, HostError>;
+}
+
+/// No panels here: every panel request answers `Unsupported`.
+pub(crate) struct NoPanels;
+
+impl Panels for NoPanels {
+    fn make(
+        &self,
+        _: &HostRequest,
+        _: Option<&dyn MainWindow>,
+    ) -> Result<Rc<dyn Panel>, HostError> {
+        Err(HostError::Unsupported)
+    }
+}
+
+/// A panel showing: one entry of the live-sheet table.
+struct Live {
+    /// The asking window's host id; `None` for a free-standing panel.
+    window: Option<u64>,
+    ticket: Ticket,
+    panel: Rc<dyn Panel>,
+    /// Its sink waits for the answer; dropped unanswered, it answers
+    /// `Lost`.
+    job: HostJob,
+}
+
+/// The live-sheet table (host-seam note §4 (e)), in the process executor's
+/// state: main thread only. No borrow of it is held while a panel shows,
+/// ends or answers, so a completion that runs inside any of them finds the
+/// table free.
+pub(crate) struct Sheets {
+    live: RefCell<Vec<Live>>,
+    panels: Box<dyn Panels>,
+    /// A panel showed in this run: the first one's time is marked.
+    shown: Cell<bool>,
+}
+
+impl Sheets {
+    /// A table with nothing showing, whose panels `panels` makes.
+    pub(crate) fn new(panels: Box<dyn Panels>) -> Rc<Self> {
+        Rc::new(Self {
+            live: RefCell::new(Vec::new()),
+            panels,
+            shown: Cell::new(false),
+        })
+    }
+
+    /// Show `job`'s panel (an open or a save panel), on `parent` (the
+    /// asking window, found by the executor) or free-standing. The
+    /// request's own check comes first; a window already showing a sheet
+    /// answers `Busy`; a panel that cannot be made answers why. Its answer
+    /// comes from its completion ([`Self::finish`]), or `Lost` from a
+    /// close.
+    pub(crate) fn show(self: &Rc<Self>, job: HostJob, parent: Option<&dyn MainWindow>) {
+        if let Err(error) = job.request.check() {
+            super::answer(job, Err(error));
+            return;
+        }
+        if job.window.is_some_and(|window| self.shows_on(window)) {
+            super::answer(job, Err(HostError::Busy));
+            return;
+        }
+        let started = Instant::now();
+        let panel = match self.panels.make(&job.request, parent) {
+            Ok(panel) => panel,
+            Err(error) => {
+                super::answer(job, Err(error));
+                return;
+            }
+        };
+        let ticket = job.ticket;
+        // In the table before it shows: a completion that runs inside the
+        // show (a panel that cannot show) finds its entry.
+        self.live.borrow_mut().push(Live {
+            window: job.window,
+            ticket,
+            panel: Rc::clone(&panel),
+            job,
+        });
+        let table = Rc::downgrade(self);
+        let done: Done = Box::new(move |outcome| {
+            if let Some(table) = table.upgrade() {
+                table.finish(ticket, outcome);
+            }
+        });
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| panel.begin(done))) {
+            // It never showed: its entry answers `Lost` as it drops.
+            drop(self.take(ticket));
+            drop_payload(payload);
+            tracing::error!(?ticket, "a panel's show panicked; it answered Lost");
+            return;
+        }
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        keep_show_time(micros);
+        let first = !self.shown.replace(true);
+        tracing::debug!(?ticket, first, micros, "a panel showed");
+    }
+
+    /// A panel's completion: answer its job from `outcome`, if its entry
+    /// is still in the table (taken out here); otherwise it was cancelled
+    /// or ended by a close, which answered for it, and this answers
+    /// nothing. It runs inside AppKit's block, so nothing unwinds out of
+    /// it: a panicking answer (its reply's conversion) is caught and logged,
+    /// and the requester reads `Lost` (the conversion's own guard).
+    pub(crate) fn finish(&self, ticket: Ticket, outcome: Outcome) {
+        guarded("a panel's completion", || {
+            let Some(Live { job, panel, .. }) = self.take(ticket) else {
+                return;
+            };
+            let result = reply(&job.request, outcome);
+            super::answer(job, result);
+            drop(panel);
+        });
+    }
+
+    /// A cancel of `ticket`: when its panel shows, take its entry out
+    /// unanswered (its requester has gone) and end the panel, whose
+    /// completion then finds nothing. Returns whether `ticket` was showing.
+    pub(crate) fn cancel(&self, ticket: Ticket) -> bool {
+        let Some(Live { mut job, panel, .. }) = self.take(ticket) else {
+            return false;
+        };
+        job.forget();
+        drop(job);
+        guarded("a cancelled panel's end", || panel.end());
+        true
+    }
+
+    /// Window `window` closes: answer its panels `Lost`, then end them.
+    /// Returns how many it ended.
+    pub(crate) fn end_window(&self, window: u64) -> usize {
+        self.end_where(|live| live.window == Some(window))
+    }
+
+    /// The run ends: answer every panel `Lost`, then end each.
+    pub(crate) fn end_all(&self) -> usize {
+        self.end_where(|_| true)
+    }
+
+    /// How many panels show (tests).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.live.borrow().len()
+    }
+
+    /// Whether a sheet shows on `window`.
+    fn shows_on(&self, window: u64) -> bool {
+        self.live
+            .borrow()
+            .iter()
+            .any(|live| live.window == Some(window))
+    }
+
+    /// The entry of `ticket`, out of the table, the borrow released.
+    fn take(&self, ticket: Ticket) -> Option<Live> {
+        let mut live = self.live.borrow_mut();
+        let at = live.iter().position(|entry| entry.ticket == ticket)?;
+        Some(live.remove(at))
+    }
+
+    /// Take out every entry `ends` picks; answer each `Lost`, then end
+    /// each panel, all past the borrow: an answer first, so a completion
+    /// the end runs finds nothing.
+    fn end_where(&self, ends: impl Fn(&Live) -> bool) -> usize {
+        let ended: Vec<Live> = {
+            let mut live = self.live.borrow_mut();
+            if !live.iter().any(&ends) {
+                return 0;
+            }
+            let (ended, kept) = std::mem::take(&mut *live).into_iter().partition(&ends);
+            *live = kept;
+            ended
+        };
+        let count = ended.len();
+        let mut panels = Vec::with_capacity(count);
+        for Live { job, panel, .. } in ended {
+            guarded("a closed panel's answer", || {
+                super::answer(job, Err(HostError::Lost));
+            });
+            panels.push(panel);
+        }
+        for panel in panels {
+            guarded("a closed panel's end", || panel.end());
+        }
+        count
+    }
+}
+
+impl Drop for Sheets {
+    /// The executor has gone: its panels answer `Lost` and end.
+    fn drop(&mut self) {
+        self.end_all();
+    }
+}
+
+/// The reply a panel's outcome gives its request: the picks (empty, or
+/// `None`, for a Cancel), or `Os` for a panel that could not show.
+fn reply(request: &HostRequest, outcome: Outcome) -> Result<HostReply, HostError> {
+    let open = match request {
+        HostRequest::OpenPanel(_) => true,
+        HostRequest::SavePanel(_) => false,
+        _ => return Err(HostError::Unsupported),
+    };
+    match outcome {
+        Outcome::Picked(paths) if open => Ok(HostReply::Paths(paths)),
+        Outcome::Picked(paths) => Ok(HostReply::Path(paths.into_iter().next())),
+        Outcome::Cancelled if open => Ok(HostReply::Paths(Vec::new())),
+        Outcome::Cancelled => Ok(HostReply::Path(None)),
+        Outcome::Failed(status) => Err(HostError::Os(status)),
+    }
+}
+
+/// Run `f`, catching and logging a panic in it (`what` names it): nothing
+/// unwinds into AppKit or out of a close.
+fn guarded(what: &'static str, f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        drop_payload(payload);
+        tracing::error!("{what} panicked");
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use appkit::AppKitPanels;
+
+#[cfg(target_os = "macos")]
+mod appkit {
+    use std::cell::Cell;
+    use std::ffi::{CStr, OsStr, c_char};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use kui_types::host::{HostError, HostRequest, OpenPanel, SavePanel};
+    use objc2_06::MainThreadMarker;
+    use objc2_06::msg_send;
+    use objc2_06::rc::Retained;
+    use objc2_06::runtime::{AnyClass, AnyObject};
+    use objc2_app_kit_03::{
+        NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSSavePanel,
+        NSView, NSWindow,
+    };
+    use objc2_foundation_03::{NSArray, NSString, NSURL};
+    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+    use super::{Done, Outcome, Panel, Panels};
+    use crate::app::host_seam::{MainWindow, drop_payload};
+
+    // `UTType` (macOS 11), looked up by name at run time: its binding
+    // package is not in `Cargo.lock` (host-seam note decision 9). The
+    // link loads the framework that defines the class, whoever else links
+    // it.
+    #[link(name = "UniformTypeIdentifiers", kind = "framework")]
+    unsafe extern "C" {}
+
+    /// AppKit's open and save panels.
+    pub(crate) struct AppKitPanels;
+
+    impl Panels for AppKitPanels {
+        fn make(
+            &self,
+            request: &HostRequest,
+            parent: Option<&dyn MainWindow>,
+        ) -> Result<Rc<dyn Panel>, HostError> {
+            let mtm = MainThreadMarker::new().ok_or(HostError::Unsupported)?;
+            let sheet_on = match parent {
+                None => None,
+                Some(parent) => {
+                    let window = parent.window().ok_or(HostError::NoWindow)?;
+                    let ns_window = ns_window(&window, mtm).ok_or(HostError::NoWindow)?;
+                    // A window hidden for its close (the runner hides it
+                    // as the close begins, its UI thread still running)
+                    // takes no new sheet: it would show on no window.
+                    if !ns_window.isVisible() && !ns_window.isMiniaturized() {
+                        return Err(HostError::NoWindow);
+                    }
+                    if ns_window.attachedSheet().is_some() {
+                        return Err(HostError::Busy);
+                    }
+                    Some(ns_window)
+                }
+            };
+            let kind = match request {
+                HostRequest::OpenPanel(spec) => Kind::Open(open_panel(spec, mtm)?),
+                HostRequest::SavePanel(spec) => Kind::Save(save_panel(spec, mtm)?),
+                _ => return Err(HostError::Unsupported),
+            };
+            Ok(Rc::new(AppKitPanel { kind, sheet_on }))
+        }
+    }
+
+    /// The panel, of its kind (an open panel's picks are its `URLs`).
+    #[derive(Clone)]
+    enum Kind {
+        Open(Retained<NSOpenPanel>),
+        Save(Retained<NSSavePanel>),
+    }
+
+    impl Kind {
+        fn panel(&self) -> &NSSavePanel {
+            match self {
+                Self::Open(open) => open,
+                Self::Save(save) => save,
+            }
+        }
+    }
+
+    struct AppKitPanel {
+        kind: Kind,
+        /// The window it shows on as a sheet; free-standing when `None`.
+        sheet_on: Option<Retained<NSWindow>>,
+    }
+
+    impl Panel for AppKitPanel {
+        fn begin(&self, done: Done) {
+            // The block holds the panel until AppKit, having called it once,
+            // releases it.
+            let kind = self.kind.clone();
+            let done = Cell::new(Some(done));
+            let completion = block2_06::RcBlock::new(move |response: NSModalResponse| {
+                // Inside AppKit's call: nothing may unwind out of it.
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    if let Some(done) = done.take() {
+                        done(outcome(&kind, response));
+                    }
+                }));
+                if let Err(payload) = ran {
+                    drop_payload(payload);
+                    tracing::error!("a panel's completion panicked");
+                }
+            });
+            let panel = self.kind.panel();
+            match &self.sheet_on {
+                Some(window) => {
+                    panel.beginSheetModalForWindow_completionHandler(window, &completion)
+                }
+                None => panel.beginWithCompletionHandler(&completion),
+            }
+        }
+
+        fn end(&self) {
+            // SAFETY: `cancel:` takes any sender; nil is the usual one.
+            unsafe { self.kind.panel().cancel(None) };
+        }
+    }
+
+    /// How the panel ended, from its response: the picks for OK.
+    fn outcome(kind: &Kind, response: NSModalResponse) -> Outcome {
+        if response == NSModalResponseOK {
+            let paths = match kind {
+                Kind::Open(open) => open.URLs().iter().filter_map(|url| path(&url)).collect(),
+                Kind::Save(save) => save.URL().and_then(|url| path(&url)).into_iter().collect(),
+            };
+            Outcome::Picked(paths)
+        } else if response == NSModalResponseCancel {
+            Outcome::Cancelled
+        } else {
+            Outcome::Failed(i64::try_from(response).unwrap_or(i64::MIN))
+        }
+    }
+
+    /// An open panel set up as `spec` asks.
+    fn open_panel(
+        spec: &OpenPanel,
+        mtm: MainThreadMarker,
+    ) -> Result<Retained<NSOpenPanel>, HostError> {
+        let types = content_types(&spec.types)?;
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(spec.files);
+        panel.setCanChooseDirectories(spec.folders);
+        panel.setAllowsMultipleSelection(spec.multiple);
+        if let Some(title) = &spec.title {
+            let title = NSString::from_str(title);
+            panel.setTitle(Some(&title));
+            // A sheet has no title bar: the message is what shows.
+            panel.setMessage(Some(&title));
+        }
+        if let Some(prompt) = &spec.prompt {
+            panel.setPrompt(Some(&NSString::from_str(prompt)));
+        }
+        set_common(&panel, spec.directory.as_deref(), types.as_deref());
+        Ok(panel)
+    }
+
+    /// A save panel set up as `spec` asks.
+    fn save_panel(
+        spec: &SavePanel,
+        mtm: MainThreadMarker,
+    ) -> Result<Retained<NSSavePanel>, HostError> {
+        let types = content_types(&spec.types)?;
+        let panel = NSSavePanel::savePanel(mtm);
+        if let Some(name) = &spec.name {
+            panel.setNameFieldStringValue(&NSString::from_str(name));
+        }
+        panel.setCanCreateDirectories(spec.create_folders);
+        set_common(&panel, spec.directory.as_deref(), types.as_deref());
+        Ok(panel)
+    }
+
+    /// The directory shown first and the types allowed.
+    fn set_common(
+        panel: &NSSavePanel,
+        directory: Option<&std::path::Path>,
+        types: Option<&NSArray<AnyObject>>,
+    ) {
+        if let Some(directory) = directory.and_then(std::path::Path::to_str) {
+            let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(directory), true);
+            panel.setDirectoryURL(Some(&url));
+        }
+        if let Some(types) = types {
+            // SAFETY: `allowedContentTypes` (macOS 11) takes an array of
+            // `UTType`, which `content_types` made; it is copied.
+            let () = unsafe { msg_send![panel, setAllowedContentTypes: types] };
+        }
+    }
+
+    /// `types` as `UTType`s, in order; `None` when there are none (every
+    /// file). An identifier (`public.png`) is looked up as one, and a
+    /// string that is not one as a filename extension (`csv`, `.csv`): one
+    /// part gives a type, a dynamic one for an extension the system does
+    /// not know; a compound one (`tar.gz`) gives none.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` without the `UTType` class; `Invalid` for a type that
+    /// names no file type.
+    pub(super) fn content_types(
+        types: &[String],
+    ) -> Result<Option<Retained<NSArray<AnyObject>>>, HostError> {
+        if types.is_empty() {
+            return Ok(None);
+        }
+        let class = AnyClass::get(c"UTType").ok_or(HostError::Unsupported)?;
+        let mut found = Vec::with_capacity(types.len());
+        for kind in types {
+            let kind = kind.trim();
+            let by_identifier = || {
+                let string = NSString::from_str(kind);
+                // SAFETY: `+[UTType typeWithIdentifier:]` takes a string
+                // and returns a type or nil.
+                let found: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![class, typeWithIdentifier: &*string] };
+                found
+            };
+            let by_extension = || {
+                let string = NSString::from_str(kind.trim_start_matches('.'));
+                // SAFETY: `+[UTType typeWithFilenameExtension:]` takes a
+                // string and returns a type or nil.
+                let found: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![class, typeWithFilenameExtension: &*string] };
+                found
+            };
+            let identifier = kind.contains('.') && !kind.starts_with('.');
+            let utt = if identifier {
+                by_identifier().or_else(by_extension)
+            } else {
+                by_extension()
+            };
+            found.push(utt.ok_or(HostError::Invalid("a type names no file type"))?);
+        }
+        Ok(Some(NSArray::from_retained_slice(&found)))
+    }
+
+    /// `url`'s path, byte for byte as the file system calls take it;
+    /// `None` when it is not a file URL.
+    fn path(url: &NSURL) -> Option<PathBuf> {
+        // SAFETY: a file URL's `fileSystemRepresentation`: no argument, a
+        // NUL-terminated C string that lives as long as the URL (or NULL
+        // when the path cannot be represented); copied before the URL
+        // drops.
+        let path: *const c_char = unsafe { msg_send![url, fileSystemRepresentation] };
+        if path.is_null() {
+            return None;
+        }
+        // SAFETY: non-null, NUL-terminated, alive while `url` is.
+        let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+
+    /// `window`'s AppKit window, on the main thread (`_mtm`).
+    fn ns_window(
+        window: &winit::window::Window,
+        _mtm: MainThreadMarker,
+    ) -> Option<Retained<NSWindow>> {
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return None;
+        };
+        // SAFETY: the borrowed handle keeps `ns_view` a live NSView for
+        // this call, and this runs on the main thread (`_mtm`), where
+        // AppKit's views are used.
+        let view: &NSView = unsafe { appkit.ns_view.cast().as_ref() };
+        view.window()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The identifier of each type made, as `UTType` reports it.
+        fn identifiers(types: &[&str]) -> Result<Vec<String>, HostError> {
+            let types: Vec<String> = types.iter().map(|&kind| kind.to_owned()).collect();
+            let Some(made) = content_types(&types)? else {
+                return Ok(Vec::new());
+            };
+            Ok(made
+                .iter()
+                .map(|utt| {
+                    // SAFETY: `-[UTType identifier]`: no argument, a string.
+                    let id: Retained<NSString> = unsafe { msg_send![&*utt, identifier] };
+                    id.to_string()
+                })
+                .collect())
+        }
+
+        /// Identifiers and extensions, with or without a dot, become the
+        /// system's types, in order; none means every file. No window: a
+        /// type is plain data.
+        #[test]
+        fn types_become_the_systems_types_in_order() {
+            assert_eq!(identifiers(&[]), Ok(Vec::new()));
+            assert_eq!(
+                identifiers(&["public.png", "csv", ".pdf", " public.plain-text "]),
+                Ok(vec![
+                    "public.png".to_owned(),
+                    "public.comma-separated-values-text".to_owned(),
+                    "com.adobe.pdf".to_owned(),
+                    "public.plain-text".to_owned(),
+                ])
+            );
+            let unknown = identifiers(&["kuiproofx", "gz"]).expect("dynamic types");
+            assert_eq!(unknown.len(), 2, "{unknown:?}");
+            assert!(unknown[0].starts_with("dyn."), "{unknown:?}");
+            assert_eq!(
+                identifiers(&["tar.gz"]),
+                Err(HostError::Invalid("a type names no file type")),
+                "a compound extension names no type"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use kui_types::host::{OpenPanel, ReplySink, SavePanel};
+
+    use std::future::Future as _;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::app::host_calls::{HostCallCell, HostCallSink, JobRoute};
+    use crate::app::host_seam::{HostFuture, ProcessExecutor};
+    use crate::window::WindowId;
+
+    struct Quiet;
+
+    impl HostCallSink for Quiet {
+        fn queue(&self, _id: WindowId) {}
+    }
+
+    type Log = Arc<Mutex<Vec<Result<HostReply, HostError>>>>;
+
+    struct Record(Log);
+
+    impl ReplySink for Record {
+        fn reply(self: Box<Self>, result: Result<HostReply, HostError>) {
+            self.0.lock().unwrap().push(result);
+        }
+    }
+
+    /// What the stand-in panels saw.
+    #[derive(Default)]
+    struct Shelf {
+        /// Each panel shown: its parent's host id (or none), and its
+        /// completion, held for the test.
+        shown: Vec<(Option<u64>, Option<Done>)>,
+        /// How many panels were ended.
+        ended: u32,
+    }
+
+    /// Panels that show nothing: each holds its completion for the test
+    /// to run ([`Held::complete`]), and counts its ends without running
+    /// it, as a completion AppKit runs later.
+    #[derive(Clone, Default)]
+    struct Held(Rc<RefCell<Shelf>>);
+
+    struct HeldPanel {
+        shelf: Rc<RefCell<Shelf>>,
+        parent: Option<u64>,
+    }
+
+    impl Panel for HeldPanel {
+        fn begin(&self, done: Done) {
+            self.shelf
+                .borrow_mut()
+                .shown
+                .push((self.parent, Some(done)));
+        }
+
+        fn end(&self) {
+            self.shelf.borrow_mut().ended += 1;
+        }
+    }
+
+    impl Panels for Held {
+        fn make(
+            &self,
+            _: &HostRequest,
+            parent: Option<&dyn MainWindow>,
+        ) -> Result<Rc<dyn Panel>, HostError> {
+            Ok(Rc::new(HeldPanel {
+                shelf: Rc::clone(&self.0),
+                parent: parent.map(|window| window.cell().host_id()),
+            }))
+        }
+    }
+
+    impl Held {
+        /// Run panel `at`'s completion with `outcome`, as AppKit would.
+        fn complete(&self, at: usize, outcome: Outcome) {
+            let done = self.0.borrow_mut().shown[at].1.take().expect("runs once");
+            done(outcome);
+        }
+
+        fn ended(&self) -> u32 {
+            self.0.borrow().ended
+        }
+    }
+
+    struct Parent(HostCallCell);
+
+    impl MainWindow for Parent {
+        fn cell(&self) -> &HostCallCell {
+            &self.0
+        }
+
+        fn make_calls(&self) {}
+    }
+
+    fn parent() -> Parent {
+        Parent(HostCallCell::new(WindowId::next(), Arc::new(Quiet)))
+    }
+
+    fn job(log: &Log, request: impl Into<HostRequest>, window: Option<u64>) -> HostJob {
+        let mut job = HostJob::new(request.into(), Some(Box::new(Record(Arc::clone(log)))));
+        job.window = window;
+        job
+    }
+
+    fn rig() -> (Rc<Sheets>, Held, Log) {
+        let held = Held::default();
+        (Sheets::new(Box::new(held.clone())), held, Log::default())
+    }
+
+    /// The answers so far (a panel's: a reply holds no secret here).
+    fn log_of(log: &Log) -> Vec<Result<HostReply, HostError>> {
+        let copy = |reply: &HostReply| match reply {
+            HostReply::Paths(paths) => HostReply::Paths(paths.clone()),
+            HostReply::Path(path) => HostReply::Path(path.clone()),
+            other => panic!("not a panel's answer: {other:?}"),
+        };
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|result| result.as_ref().map(copy).map_err(|error| *error))
+            .collect()
+    }
+
+    /// The round trip: the sheet shows on its window, the user picks, the
+    /// picks answer and the entry leaves the table.
+    #[test]
+    fn a_pick_answers_the_paths() {
+        let (sheets, held, log) = rig();
+        let window = parent();
+        let host_id = window.cell().host_id();
+        sheets.show(
+            job(&log, OpenPanel::files().multiple(), Some(host_id)),
+            Some(&window),
+        );
+        sheets.show(job(&log, SavePanel::new(), None), None);
+        assert_eq!(sheets.len(), 2);
+        assert!(log_of(&log).is_empty(), "nothing answers before a pick");
+        let picked = vec![PathBuf::from("/tmp/a.csv"), PathBuf::from("/tmp/b.csv")];
+        held.complete(0, Outcome::Picked(picked.clone()));
+        held.complete(1, Outcome::Picked(vec![PathBuf::from("/tmp/c.csv")]));
+        assert_eq!(
+            log_of(&log),
+            [
+                Ok(HostReply::Paths(picked)),
+                Ok(HostReply::Path(Some(PathBuf::from("/tmp/c.csv")))),
+            ]
+        );
+        assert_eq!(sheets.len(), 0);
+        assert_eq!(held.0.borrow().shown[0].0, Some(host_id), "a sheet on it");
+        assert_eq!(held.0.borrow().shown[1].0, None, "free-standing");
+    }
+
+    /// The user's Cancel is an answer, an empty one; a panel that could not
+    /// show answers the OS's status.
+    #[test]
+    fn a_cancel_answers_empty_and_a_failure_its_status() {
+        let (sheets, held, log) = rig();
+        sheets.show(job(&log, OpenPanel::files(), None), None);
+        sheets.show(job(&log, SavePanel::new(), None), None);
+        sheets.show(job(&log, OpenPanel::folders(), None), None);
+        held.complete(0, Outcome::Cancelled);
+        held.complete(1, Outcome::Cancelled);
+        held.complete(2, Outcome::Failed(-1001));
+        assert_eq!(
+            log_of(&log),
+            [
+                Ok(HostReply::Paths(Vec::new())),
+                Ok(HostReply::Path(None)),
+                Err(HostError::Os(-1001)),
+            ]
+        );
+    }
+
+    /// One sheet per window: a second request answers `Busy` and shows
+    /// nothing; another window, and a free-standing panel, still show.
+    #[test]
+    fn a_second_sheet_on_a_window_answers_busy() {
+        let (sheets, held, log) = rig();
+        let (one, two) = (parent(), parent());
+        let (id1, id2) = (one.cell().host_id(), two.cell().host_id());
+        sheets.show(job(&log, OpenPanel::files(), Some(id1)), Some(&one));
+        sheets.show(job(&log, SavePanel::new(), Some(id1)), Some(&one));
+        sheets.show(job(&log, SavePanel::new(), Some(id2)), Some(&two));
+        sheets.show(job(&log, OpenPanel::files(), None), None);
+        sheets.show(job(&log, OpenPanel::files(), None), None);
+        assert_eq!(log_of(&log), [Err(HostError::Busy)]);
+        assert_eq!(held.0.borrow().shown.len(), 4);
+        held.complete(0, Outcome::Cancelled);
+        sheets.show(job(&log, SavePanel::new(), Some(id1)), Some(&one));
+        assert_eq!(held.0.borrow().shown.len(), 5, "free again once answered");
+    }
+
+    /// A window that closes with a sheet up: the sheet answers `Lost`, not
+    /// an empty answer, and ends; its completion, run after the close as
+    /// the end's Cancel, answers nothing. The other window's sheet stays.
+    #[test]
+    fn a_close_answers_lost_even_when_the_completion_runs_after() {
+        let (sheets, held, log) = rig();
+        let (one, two) = (parent(), parent());
+        let (id1, id2) = (one.cell().host_id(), two.cell().host_id());
+        sheets.show(job(&log, OpenPanel::files(), Some(id1)), Some(&one));
+        sheets.show(job(&log, OpenPanel::files(), Some(id2)), Some(&two));
+        assert_eq!(sheets.end_window(id1), 1);
+        assert_eq!(log_of(&log), [Err(HostError::Lost)]);
+        assert_eq!(held.ended(), 1, "the sheet ended after its answer");
+        held.complete(0, Outcome::Cancelled);
+        assert_eq!(log_of(&log), [Err(HostError::Lost)], "no second answer");
+        assert_eq!(sheets.len(), 1, "the other window's sheet stays");
+        assert_eq!(sheets.end_window(id1), 0, "nothing left on it");
+        assert_eq!(sheets.end_all(), 1);
+        held.complete(1, Outcome::Picked(vec![PathBuf::from("/tmp/a")]));
+        assert_eq!(log_of(&log), [Err(HostError::Lost), Err(HostError::Lost)]);
+        assert_eq!(held.ended(), 2);
+    }
+
+    /// A cancel of a showing panel takes it out unanswered and ends it; a
+    /// cancel of a ticket not showing does nothing.
+    #[test]
+    fn a_cancel_ends_its_panel_unanswered() {
+        let (sheets, held, log) = rig();
+        let first = job(&log, OpenPanel::files(), None);
+        let ticket = first.ticket;
+        sheets.show(first, None);
+        assert!(!sheets.cancel(Ticket::next()), "not showing");
+        assert_eq!(held.ended(), 0);
+        assert!(sheets.cancel(ticket));
+        assert_eq!(held.ended(), 1);
+        held.complete(0, Outcome::Cancelled);
+        assert!(log_of(&log).is_empty(), "its requester had gone");
+        assert!(!sheets.cancel(ticket), "once");
+    }
+
+    /// The request's check comes first, and a panel that cannot be made
+    /// answers why; neither enters the table.
+    #[test]
+    fn a_refused_panel_answers_at_once() {
+        let (sheets, _held, log) = rig();
+        let neither = OpenPanel {
+            files: false,
+            ..OpenPanel::files()
+        };
+        sheets.show(job(&log, neither, None), None);
+        let none = Sheets::new(Box::new(NoPanels));
+        none.show(job(&log, SavePanel::new(), None), None);
+        assert_eq!(
+            log_of(&log),
+            [
+                Err(HostError::Invalid(
+                    "the panel picks neither files nor folders"
+                )),
+                Err(HostError::Unsupported),
+            ]
+        );
+        assert_eq!(sheets.len() + none.len(), 0);
+    }
+
+    /// A completion whose answer panics (the requester's conversion) does
+    /// not unwind into AppKit: the entry leaves the table, and the panic
+    /// is caught.
+    #[test]
+    fn a_panicking_answer_does_not_unwind_out_of_the_completion() {
+        struct Panics;
+        impl ReplySink for Panics {
+            fn reply(self: Box<Self>, _: Result<HostReply, HostError>) {
+                panic!("a conversion that panics");
+            }
+        }
+        let (sheets, held, _log) = rig();
+        let job = HostJob::new(OpenPanel::files().into(), Some(Box::new(Panics)));
+        sheets.show(job, None);
+        held.complete(0, Outcome::Picked(Vec::new()));
+        assert_eq!(sheets.len(), 0);
+    }
+
+    /// A show that panics never leaves an entry behind: it answers `Lost`.
+    #[test]
+    fn a_panicking_show_answers_lost() {
+        struct Bad;
+        impl Panel for Bad {
+            fn begin(&self, _: Done) {
+                panic!("a show that panics");
+            }
+            fn end(&self) {}
+        }
+        struct Makes;
+        impl Panels for Makes {
+            fn make(
+                &self,
+                _: &HostRequest,
+                _: Option<&dyn MainWindow>,
+            ) -> Result<Rc<dyn Panel>, HostError> {
+                Ok(Rc::new(Bad))
+            }
+        }
+        let sheets = Sheets::new(Box::new(Makes));
+        let log = Log::default();
+        sheets.show(job(&log, OpenPanel::files(), None), None);
+        assert_eq!(log_of(&log), [Err(HostError::Lost)]);
+        assert_eq!(sheets.len(), 0);
+    }
+
+    /// The executor's wake, counted.
+    #[derive(Default)]
+    struct Wakes(std::sync::atomic::AtomicU32);
+
+    impl crate::app::ime_slot::ImeWake for Wakes {
+        fn wake(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl Wakes {
+        fn count(&self) -> u32 {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// A window the executor serves, its cell routed through the seam.
+    struct Served(Arc<HostCallCell>);
+
+    impl MainWindow for Served {
+        fn cell(&self) -> &HostCallCell {
+            &self.0
+        }
+
+        fn make_calls(&self) {}
+    }
+
+    /// An executor whose panels are held stand-ins; any other main job
+    /// answers `Done`.
+    fn executor() -> (Rc<ProcessExecutor>, Held, Arc<Wakes>) {
+        let held = Held::default();
+        let wakes = Arc::new(Wakes::default());
+        let executor = ProcessExecutor::with_panels(
+            Arc::clone(&wakes) as Arc<dyn crate::app::ime_slot::ImeWake>,
+            Box::new(|job: HostJob| {
+                job.answer(Ok(HostReply::Done));
+            }),
+            Box::new(drop),
+            Box::new(held.clone()),
+        );
+        (executor, held, wakes)
+    }
+
+    fn served(executor: &ProcessExecutor) -> Arc<HostCallCell> {
+        let cell = Arc::new(
+            HostCallCell::new(WindowId::next(), Arc::new(Quiet))
+                .with_route(Arc::clone(executor.seam()) as Arc<dyn JobRoute>),
+        );
+        executor.add(Rc::new(Served(Arc::clone(&cell))));
+        cell
+    }
+
+    fn poll<T>(future: &mut HostFuture<T>) -> Poll<Result<T, HostError>> {
+        Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A window's panel shows as a sheet on that window, found by the
+    /// host id its hand-off stamped; its cancel wakes the executor, which
+    /// takes it out unanswered and ends it. A second panel on that window
+    /// while one shows answers `Busy`.
+    #[test]
+    fn a_windows_panel_is_a_sheet_its_cancel_closes() {
+        let (executor, held, wakes) = executor();
+        let cell = served(&executor);
+        let log = Log::default();
+        let panel = job(&log, OpenPanel::files(), None);
+        let cancel = panel.request.cancel_of(panel.ticket);
+        cell.hand_off(&mut vec![panel]);
+        assert_eq!(wakes.count(), 1);
+        executor.drain();
+        assert_eq!(executor.sheets_showing(), 1);
+        assert_eq!(held.0.borrow().shown[0].0, Some(cell.host_id()), "a sheet");
+        cell.hand_off(&mut vec![job(&log, SavePanel::new(), None)]);
+        executor.drain();
+        assert_eq!(log_of(&log), [Err(HostError::Busy)]);
+        cell.hand_off(&mut vec![HostJob::new(cancel, None)]);
+        assert_eq!(wakes.count(), 3, "the panel's cancel woke the executor");
+        executor.drain();
+        assert_eq!(held.ended(), 1, "the cancel ended the sheet");
+        assert_eq!(executor.sheets_showing(), 0);
+        held.complete(0, Outcome::Cancelled);
+        assert_eq!(log_of(&log), [Err(HostError::Busy)], "nothing more");
+    }
+
+    /// A handle's panel shows free-standing and answers its future; a
+    /// future dropped while its panel shows wakes the executor, which ends
+    /// the panel.
+    #[test]
+    fn a_handles_panel_is_free_standing() {
+        let (executor, held, wakes) = executor();
+        let handle = executor.handle();
+        let mut future = handle.request(SavePanel::new());
+        executor.drain();
+        assert_eq!(held.0.borrow().shown[0].0, None, "free-standing");
+        assert!(poll(&mut future).is_pending());
+        held.complete(0, Outcome::Picked(vec![PathBuf::from("/tmp/a.csv")]));
+        assert_eq!(
+            poll(&mut future),
+            Poll::Ready(Ok(Some(PathBuf::from("/tmp/a.csv"))))
+        );
+        let dropped = handle.request(OpenPanel::folders());
+        executor.drain();
+        let before = wakes.count();
+        drop(dropped);
+        assert_eq!(wakes.count(), before + 1, "its cancel woke the executor");
+        executor.drain();
+        assert_eq!(held.ended(), 1);
+        assert_eq!(executor.sheets_showing(), 0);
+    }
+
+    /// A window that closes answers its sheet `Lost` and ends it, and the
+    /// stop does the same for a free-standing panel; their completions,
+    /// run after, answer nothing more. A panel for a window that has left
+    /// the executor answers `NoWindow`.
+    #[test]
+    fn a_close_and_the_stop_answer_lost() {
+        let (executor, held, _wakes) = executor();
+        let cell = served(&executor);
+        let log = Log::default();
+        cell.hand_off(&mut vec![job(&log, OpenPanel::files(), None)]);
+        executor.drain();
+        let mut future = executor.handle().request(OpenPanel::files());
+        executor.drain();
+        assert_eq!(executor.sheets_showing(), 2);
+        assert_eq!(executor.end_sheets(cell.host_id()), 1);
+        assert_eq!(log_of(&log), [Err(HostError::Lost)]);
+        held.complete(0, Outcome::Cancelled);
+        assert_eq!(log_of(&log), [Err(HostError::Lost)], "not an empty answer");
+        let gone = served(&executor);
+        gone.hand_off(&mut vec![job(&log, SavePanel::new(), None)]);
+        executor.remove(gone.id());
+        executor.drain();
+        assert_eq!(
+            log_of(&log),
+            [Err(HostError::Lost), Err(HostError::NoWindow)],
+            "its window had left the executor"
+        );
+        executor.stop_main();
+        assert_eq!(poll(&mut future), Poll::Ready(Err(HostError::Lost)));
+        held.complete(1, Outcome::Picked(vec![PathBuf::from("/tmp/a")]));
+        assert_eq!(held.ended(), 2);
+        assert_eq!(executor.sheets_showing(), 0);
+    }
+
+    /// The table dropped with panels showing (the executor gone): each
+    /// answers `Lost` and ends.
+    #[test]
+    fn a_dropped_table_answers_lost_and_ends() {
+        let (sheets, held, log) = rig();
+        sheets.show(job(&log, OpenPanel::files(), None), None);
+        drop(sheets);
+        assert_eq!(log_of(&log), [Err(HostError::Lost)]);
+        assert_eq!(held.ended(), 1);
+        held.complete(0, Outcome::Cancelled);
+        assert_eq!(log_of(&log), [Err(HostError::Lost)]);
+    }
+}

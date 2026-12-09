@@ -4,8 +4,9 @@
 //! ([`HostReply`] or [`HostError`]), and the job that carries a request
 //! from the window that asked to the thread that runs it ([`HostJob`]).
 //! App code names a request by its own type ([`OpenUrl`], [`Reveal`],
-//! [`Activate`], the Keychain's [`StoreSecret`], [`ReadSecret`] and
-//! [`DeleteSecret`]), each an [`Ask`] that names its answer's type; a
+//! [`Activate`], the panels' [`OpenPanel`] and [`SavePanel`], the
+//! Keychain's [`StoreSecret`], [`ReadSecret`] and [`DeleteSecret`]), each
+//! an [`Ask`] that names its answer's type; a
 //! cancel is the seam's own and no `Ask`, so app code never starts one.
 //! kui-core builds requests (`kui_core::host::HostCall`,
 //! `Lease::host_send`) and kui-host runs them. Each can name this crate and
@@ -14,8 +15,7 @@
 //!
 //! - **A request is plain data,** so a test's fake host can match on it.
 //!   The enums are `#[non_exhaustive]`: each service adds its request and
-//!   its reply (the open and save panels next) in its own PR, with its
-//!   executor and its fake.
+//!   its reply in its own PR, with its executor and its fake.
 //! - **Each request runs on one executor** ([`Executor`]): the main thread
 //!   (AppKit) or the host worker (calls that may block).
 //! - **A job answers once.** [`HostJob::answer`] gives its reply sink the
@@ -272,6 +272,219 @@ impl Reveal {
 /// macOS 14). Answers `()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Activate;
+
+/// Pick files or folders to open (host-seam note §4 (e)).
+///
+/// An open panel, as a sheet on the asking window, or free-standing when
+/// asked from a handle (no window). Answers the paths picked,
+/// `Vec<PathBuf>`, empty when the user cancels.
+///
+/// One sheet shows on a window at a time: a second request while one shows
+/// answers [`HostError::Busy`] (a view starts it with `try_start`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenPanel {
+    /// The text at the panel's top; the system's own when `None`.
+    pub title: Option<String>,
+    /// The default button's label; the system's ("Open") when `None`.
+    pub prompt: Option<String>,
+    /// The folder it shows first, absolute; the one the user last saw
+    /// when `None`.
+    pub directory: Option<PathBuf>,
+    /// The types it enables: type identifiers (`public.png`) or filename
+    /// extensions (`csv`, one part: `gz`, not `tar.gz`, which names no
+    /// type); every file when empty.
+    pub types: Vec<String>,
+    /// Whether more than one may be picked.
+    pub multiple: bool,
+    /// Whether folders may be picked.
+    pub folders: bool,
+    /// Whether files may be picked.
+    pub files: bool,
+}
+
+impl OpenPanel {
+    /// Pick one file.
+    #[must_use]
+    pub const fn files() -> Self {
+        Self {
+            title: None,
+            prompt: None,
+            directory: None,
+            types: Vec::new(),
+            multiple: false,
+            folders: false,
+            files: true,
+        }
+    }
+
+    /// Pick one folder.
+    #[must_use]
+    pub const fn folders() -> Self {
+        Self {
+            title: None,
+            prompt: None,
+            directory: None,
+            types: Vec::new(),
+            multiple: false,
+            folders: true,
+            files: false,
+        }
+    }
+
+    /// Let more than one be picked.
+    #[must_use]
+    pub const fn multiple(mut self) -> Self {
+        self.multiple = true;
+        self
+    }
+
+    /// Enable only `types`: type identifiers or filename extensions.
+    #[must_use]
+    pub fn of_types(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.types = types.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Show `directory` first.
+    #[must_use]
+    pub fn in_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.directory = Some(directory.into());
+        self
+    }
+
+    /// Show `title` at the panel's top.
+    #[must_use]
+    pub fn titled(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Label the default button `prompt`.
+    #[must_use]
+    pub fn prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = Some(prompt.into());
+        self
+    }
+
+    /// Whether it may be shown: it picks files or folders, its directory
+    /// is absolute and UTF-8, and no type is empty. Every executor, the
+    /// fake host's included, checks it first.
+    ///
+    /// # Errors
+    ///
+    /// `Invalid`, saying which rule failed.
+    pub fn check(&self) -> Result<(), HostError> {
+        if !self.files && !self.folders {
+            return Err(HostError::Invalid(
+                "the panel picks neither files nor folders",
+            ));
+        }
+        check_panel(self.directory.as_deref(), &self.types)
+    }
+}
+
+/// Pick where to save a file (host-seam note §4 (e)).
+///
+/// A save panel, as a sheet on the asking window, or free-standing when
+/// asked from a handle. Answers the path picked, `Option<PathBuf>`, `None`
+/// when the user cancels. A file may already be there if the user chose to
+/// replace it.
+///
+/// One sheet shows on a window at a time, as for [`OpenPanel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavePanel {
+    /// The name the name field starts with; empty when `None`.
+    pub name: Option<String>,
+    /// The folder it shows first, absolute; the one the user last saw
+    /// when `None`.
+    pub directory: Option<PathBuf>,
+    /// The types it may save as: type identifiers or filename extensions;
+    /// any when empty. The first one's extension is added to a name typed
+    /// without one.
+    pub types: Vec<String>,
+    /// Whether the panel offers to make a new folder.
+    pub create_folders: bool,
+}
+
+impl SavePanel {
+    /// Pick where to save, with a New Folder button.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            name: None,
+            directory: None,
+            types: Vec::new(),
+            create_folders: true,
+        }
+    }
+
+    /// Start the name field with `name`.
+    #[must_use]
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Save only as `types`: type identifiers or filename extensions.
+    #[must_use]
+    pub fn of_types(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.types = types.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Show `directory` first.
+    #[must_use]
+    pub fn in_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.directory = Some(directory.into());
+        self
+    }
+
+    /// Offer no New Folder button.
+    #[must_use]
+    pub const fn no_new_folder(mut self) -> Self {
+        self.create_folders = false;
+        self
+    }
+
+    /// Whether it may be shown: its name holds no `/`, its directory is
+    /// absolute and UTF-8, and no type is empty. Every executor checks it
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// `Invalid`, saying which rule failed.
+    pub fn check(&self) -> Result<(), HostError> {
+        if self.name.as_deref().is_some_and(|name| name.contains('/')) {
+            return Err(HostError::Invalid("the name holds a '/'"));
+        }
+        check_panel(self.directory.as_deref(), &self.types)
+    }
+}
+
+impl Default for SavePanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The rules both panels share: an absolute UTF-8 directory, no empty type.
+fn check_panel(directory: Option<&std::path::Path>, types: &[String]) -> Result<(), HostError> {
+    if let Some(directory) = directory {
+        if directory.to_str().is_none() {
+            return Err(HostError::Invalid("the directory is not UTF-8"));
+        }
+        if !directory.is_absolute() {
+            return Err(HostError::Invalid("the directory is not absolute"));
+        }
+    }
+    if types
+        .iter()
+        .any(|kind| kind.trim().trim_start_matches('.').is_empty())
+    {
+        return Err(HostError::Invalid("a type is empty"));
+    }
+    Ok(())
+}
 
 /// A secret's bytes: a password, a token (host-seam note §4 (f)). What the
 /// Keychain stores ([`StoreSecret`]) and reads back ([`ReadSecret`]).
@@ -615,7 +828,8 @@ impl KeychainOp {
 ///
 /// kui-core's `HostCall<Self::Answer>`, `Lease::host_send` and kui-host's
 /// `HostHandle` take only these. **Sealed:** only this crate's request
-/// kinds ([`OpenUrl`], [`Reveal`], [`Activate`], and the Keychain's
+/// kinds ([`OpenUrl`], [`Reveal`], [`Activate`], the panels'
+/// [`OpenPanel`] and [`SavePanel`], and the Keychain's
 /// [`StoreSecret`], [`ReadSecret`] and [`DeleteSecret`]) implement it,
 /// each with the answer its request gives, so a request can be paired with
 /// no other answer type, and no `Ask` is a [`HostRequest::Cancel`]: only
@@ -700,6 +914,26 @@ impl Ask for Activate {
     type Answer = ();
 }
 
+impl sealed::Request for OpenPanel {
+    fn into_request(self) -> HostRequest {
+        HostRequest::OpenPanel(self)
+    }
+}
+
+impl sealed::Request for SavePanel {
+    fn into_request(self) -> HostRequest {
+        HostRequest::SavePanel(self)
+    }
+}
+
+impl Ask for OpenPanel {
+    type Answer = Vec<PathBuf>;
+}
+
+impl Ask for SavePanel {
+    type Answer = Option<PathBuf>;
+}
+
 impl sealed::Request for StoreSecret {
     fn into_request(self) -> HostRequest {
         HostRequest::Keychain(KeychainOp::Store(self))
@@ -779,6 +1013,11 @@ pub enum HostRequest {
     Reveal(Reveal),
     /// Bring the app forward (§4 (c)). Answers [`HostReply::Done`].
     Activate(Activate),
+    /// Pick files or folders to open (§4 (e)). Answers
+    /// [`HostReply::Paths`].
+    OpenPanel(OpenPanel),
+    /// Pick where to save (§4 (e)). Answers [`HostReply::Path`].
+    SavePanel(SavePanel),
     /// Store, read or delete a Keychain item (§4 (f)), on the worker.
     /// Answers [`HostReply::Done`], [`HostReply::Secret`] or
     /// [`HostReply::Deleted`].
@@ -794,6 +1033,12 @@ pub enum HostRequest {
         ticket: Ticket,
         /// Its executor, which this cancel goes to.
         on: Executor,
+        /// Whether it wakes its executor when it finds its request gone
+        /// from the queues: set for a request the executor can end while
+        /// it runs ([`HostRequest::ends_while_running`]: a panel showing).
+        /// Any other cancel waits, inert, for the executor's next pass,
+        /// since no executor can take that work back.
+        wakes: bool,
     },
 }
 
@@ -808,9 +1053,33 @@ impl HostRequest {
     #[must_use]
     pub const fn executor(&self) -> Executor {
         match self {
-            Self::OpenUrl(_) | Self::Reveal(_) | Self::Activate(_) => Executor::Main,
+            Self::OpenUrl(_)
+            | Self::Reveal(_)
+            | Self::Activate(_)
+            | Self::OpenPanel(_)
+            | Self::SavePanel(_) => Executor::Main,
             Self::Keychain(_) => Executor::Worker,
             Self::Cancel { on, .. } => *on,
+        }
+    }
+
+    /// Whether its executor can end its work while it runs: a panel, which
+    /// a cancel closes as it shows. A cancel of it wakes the executor
+    /// (`Cancel`'s `wakes`); every other request's work, once started, is
+    /// the OS's.
+    #[must_use]
+    pub const fn ends_while_running(&self) -> bool {
+        matches!(self, Self::OpenPanel(_) | Self::SavePanel(_))
+    }
+
+    /// A cancel of this request, `ticket`: to its executor, waking it when
+    /// the executor can end the work ([`Self::ends_while_running`]).
+    #[must_use]
+    pub const fn cancel_of(&self, ticket: Ticket) -> Self {
+        Self::Cancel {
+            ticket,
+            on: self.executor(),
+            wakes: self.ends_while_running(),
         }
     }
 
@@ -825,6 +1094,8 @@ impl HostRequest {
         match self {
             Self::OpenUrl(open) => open.check(),
             Self::Reveal(reveal) => reveal.check(),
+            Self::OpenPanel(panel) => panel.check(),
+            Self::SavePanel(panel) => panel.check(),
             Self::Keychain(op) => op.check(),
             Self::Activate(_) | Self::Cancel { .. } => Ok(()),
         }
@@ -867,6 +1138,18 @@ impl From<Activate> for HostRequest {
     }
 }
 
+impl From<OpenPanel> for HostRequest {
+    fn from(panel: OpenPanel) -> Self {
+        Self::OpenPanel(panel)
+    }
+}
+
+impl From<SavePanel> for HostRequest {
+    fn from(panel: SavePanel) -> Self {
+        Self::SavePanel(panel)
+    }
+}
+
 /// A request's answer. A user's Cancel in a panel is an answer (an empty
 /// one), not an error.
 #[non_exhaustive]
@@ -878,6 +1161,10 @@ pub enum HostReply {
     Secret(Option<Secret>),
     /// Whether a Keychain delete found an item to delete.
     Deleted(bool),
+    /// An open panel's picks; empty when the user cancelled.
+    Paths(Vec<PathBuf>),
+    /// A save panel's pick; `None` when the user cancelled.
+    Path(Option<PathBuf>),
 }
 
 /// Why a request gave no answer.
@@ -943,7 +1230,10 @@ impl FromReply for () {
     fn from_reply(reply: HostReply) -> Result<Self, HostError> {
         match reply {
             HostReply::Done => Ok(()),
-            HostReply::Secret(_) | HostReply::Deleted(_) => Err(OTHER_KIND),
+            HostReply::Secret(_)
+            | HostReply::Deleted(_)
+            | HostReply::Paths(_)
+            | HostReply::Path(_) => Err(OTHER_KIND),
         }
     }
 }
@@ -952,7 +1242,9 @@ impl FromReply for Option<Secret> {
     fn from_reply(reply: HostReply) -> Result<Self, HostError> {
         match reply {
             HostReply::Secret(secret) => Ok(secret),
-            HostReply::Done | HostReply::Deleted(_) => Err(OTHER_KIND),
+            HostReply::Done | HostReply::Deleted(_) | HostReply::Paths(_) | HostReply::Path(_) => {
+                Err(OTHER_KIND)
+            }
         }
     }
 }
@@ -961,7 +1253,32 @@ impl FromReply for bool {
     fn from_reply(reply: HostReply) -> Result<Self, HostError> {
         match reply {
             HostReply::Deleted(found) => Ok(found),
-            HostReply::Done | HostReply::Secret(_) => Err(OTHER_KIND),
+            HostReply::Done | HostReply::Secret(_) | HostReply::Paths(_) | HostReply::Path(_) => {
+                Err(OTHER_KIND)
+            }
+        }
+    }
+}
+
+impl FromReply for Vec<PathBuf> {
+    fn from_reply(reply: HostReply) -> Result<Self, HostError> {
+        match reply {
+            HostReply::Paths(paths) => Ok(paths),
+            HostReply::Done | HostReply::Secret(_) | HostReply::Deleted(_) | HostReply::Path(_) => {
+                Err(OTHER_KIND)
+            }
+        }
+    }
+}
+
+impl FromReply for Option<PathBuf> {
+    fn from_reply(reply: HostReply) -> Result<Self, HostError> {
+        match reply {
+            HostReply::Path(path) => Ok(path),
+            HostReply::Done
+            | HostReply::Secret(_)
+            | HostReply::Deleted(_)
+            | HostReply::Paths(_) => Err(OTHER_KIND),
         }
     }
 }
@@ -1077,6 +1394,18 @@ impl HostJob {
     #[must_use]
     pub const fn is_cancel(&self) -> bool {
         matches!(self.request, HostRequest::Cancel { .. })
+    }
+
+    /// Whether queued, it owes its executor a wake: a request does; a
+    /// cancel only when marked to (`Cancel`'s `wakes`: a panel showing,
+    /// which its executor can close). Any other cancel that reaches a
+    /// queue names work already running, which no executor can take back.
+    #[must_use]
+    pub const fn owes_wake(&self) -> bool {
+        match self.request {
+            HostRequest::Cancel { wakes, .. } => wakes,
+            _ => true,
+        }
     }
 
     /// Whether it should still run: a job with no sink, or whose sink
@@ -1270,6 +1599,50 @@ mod tests {
             Err(OTHER_KIND)
         );
         assert_eq!(bool::from_reply(HostReply::Done), Err(OTHER_KIND));
+        let picked = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")];
+        assert_eq!(
+            <Vec<PathBuf>>::from_reply(HostReply::Paths(picked.clone())),
+            Ok(picked)
+        );
+        assert_eq!(
+            <Vec<PathBuf>>::from_reply(HostReply::Paths(Vec::new())),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            <Option<PathBuf>>::from_reply(HostReply::Path(Some("/tmp/a".into()))),
+            Ok(Some(PathBuf::from("/tmp/a")))
+        );
+        assert_eq!(
+            <Option<PathBuf>>::from_reply(HostReply::Path(None)),
+            Ok(None)
+        );
+        for other in [
+            HostReply::Done,
+            HostReply::Secret(None),
+            HostReply::Deleted(true),
+            HostReply::Path(None),
+        ] {
+            assert_eq!(<Vec<PathBuf>>::from_reply(other), Err(OTHER_KIND));
+        }
+        for other in [
+            HostReply::Done,
+            HostReply::Secret(None),
+            HostReply::Deleted(true),
+            HostReply::Paths(Vec::new()),
+        ] {
+            assert_eq!(<Option<PathBuf>>::from_reply(other), Err(OTHER_KIND));
+        }
+        for panel in [HostReply::Paths(Vec::new()), HostReply::Path(None)] {
+            assert_eq!(<()>::from_reply(panel), Err(OTHER_KIND));
+        }
+        assert_eq!(
+            <Option<Secret>>::from_reply(HostReply::Path(None)),
+            Err(OTHER_KIND)
+        );
+        assert_eq!(
+            bool::from_reply(HostReply::Paths(Vec::new())),
+            Err(OTHER_KIND)
+        );
     }
 
     /// What a recording sink was given.
@@ -1343,7 +1716,15 @@ mod tests {
         assert_eq!(HostRequest::from(Activate).executor(), Executor::Main);
         let ticket = Ticket::next();
         for on in [Executor::Main, Executor::Worker] {
-            assert_eq!(HostRequest::Cancel { ticket, on }.executor(), on);
+            assert_eq!(
+                HostRequest::Cancel {
+                    ticket,
+                    on,
+                    wakes: false
+                }
+                .executor(),
+                on
+            );
         }
     }
 
@@ -1363,6 +1744,7 @@ mod tests {
                 HostRequest::Cancel {
                     ticket,
                     on: Executor::Main,
+                    wakes: false,
                 },
                 None,
             )
@@ -1407,6 +1789,7 @@ mod tests {
                 HostRequest::Cancel {
                     ticket,
                     on: Executor::Main,
+                    wakes: false,
                 },
                 None,
             )
@@ -1442,6 +1825,7 @@ mod tests {
             HostRequest::Cancel {
                 ticket,
                 on: Executor::Main,
+                wakes: false,
             },
             Some(sink),
         );
@@ -1495,6 +1879,129 @@ mod tests {
         assert_eq!(
             HostRequest::from_ask(Activate),
             HostRequest::Activate(Activate)
+        );
+        fn paths<A: Ask<Answer = Vec<PathBuf>>>(_: A) {}
+        fn path<A: Ask<Answer = Option<PathBuf>>>(_: A) {}
+        paths(OpenPanel::files());
+        path(SavePanel::new());
+        assert_eq!(
+            HostRequest::from_ask(OpenPanel::folders()),
+            HostRequest::OpenPanel(OpenPanel::folders())
+        );
+        assert_eq!(
+            HostRequest::from_ask(SavePanel::new().named("a.csv")),
+            HostRequest::SavePanel(SavePanel::new().named("a.csv"))
+        );
+    }
+
+    /// The panels run on the main thread, and only their cancels wake it:
+    /// a cancel built for another request waits, inert, for the
+    /// executor's next pass.
+    #[test]
+    fn only_a_panels_cancel_wakes_its_executor() {
+        let ticket = Ticket::next();
+        let open = HostRequest::from(OpenPanel::files());
+        let save = HostRequest::from(SavePanel::new());
+        for panel in [&open, &save] {
+            assert_eq!(panel.executor(), Executor::Main);
+            assert!(panel.ends_while_running());
+            assert_eq!(
+                panel.cancel_of(ticket),
+                HostRequest::Cancel {
+                    ticket,
+                    on: Executor::Main,
+                    wakes: true,
+                }
+            );
+            assert!(HostJob::new(panel.cancel_of(ticket), None).owes_wake());
+        }
+        let others = [
+            HostRequest::from(Activate),
+            HostRequest::from(OpenUrl::web("https://a.example")),
+            HostRequest::from(Reveal::new(["/tmp/a"])),
+            HostRequest::from(ReadSecret::new("a")),
+        ];
+        for other in &others {
+            assert!(!other.ends_while_running(), "{other:?}");
+            let cancel = other.cancel_of(ticket);
+            assert_eq!(cancel.executor(), other.executor());
+            assert!(!HostJob::new(cancel, None).owes_wake(), "{other:?}");
+        }
+        assert!(
+            HostJob::new(Activate.into(), None).owes_wake(),
+            "a request wakes"
+        );
+    }
+
+    #[test]
+    fn a_panel_picks_something_from_an_absolute_folder_with_no_empty_type() {
+        assert_eq!(OpenPanel::files().check(), Ok(()));
+        assert_eq!(OpenPanel::folders().multiple().check(), Ok(()));
+        let neither = OpenPanel {
+            files: false,
+            ..OpenPanel::files()
+        };
+        assert_eq!(
+            neither.check(),
+            Err(HostError::Invalid(
+                "the panel picks neither files nor folders"
+            ))
+        );
+        let typed = OpenPanel::files().of_types(["public.png", "csv", ".txt", "tar.gz"]);
+        assert_eq!(typed.check(), Ok(()));
+        for empty in ["", " ", "."] {
+            assert_eq!(
+                OpenPanel::files().of_types([empty]).check(),
+                Err(HostError::Invalid("a type is empty")),
+                "{empty:?}"
+            );
+            assert_eq!(
+                SavePanel::new().of_types([empty]).check(),
+                Err(HostError::Invalid("a type is empty")),
+                "{empty:?}"
+            );
+        }
+        assert_eq!(OpenPanel::files().in_directory("/tmp").check(), Ok(()));
+        assert_eq!(
+            OpenPanel::files().in_directory("tmp").check(),
+            Err(HostError::Invalid("the directory is not absolute"))
+        );
+        assert_eq!(
+            SavePanel::new().in_directory("tmp").check(),
+            Err(HostError::Invalid("the directory is not absolute"))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let lossy = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+            assert_eq!(
+                OpenPanel::files().in_directory(lossy).check(),
+                Err(HostError::Invalid("the directory is not UTF-8"))
+            );
+        }
+        assert_eq!(SavePanel::new().named("a.csv").check(), Ok(()));
+        assert_eq!(
+            SavePanel::new().named("a/b.csv").check(),
+            Err(HostError::Invalid("the name holds a '/'"))
+        );
+        assert_eq!(SavePanel::default(), SavePanel::new());
+        assert!(SavePanel::new().create_folders);
+        assert!(!SavePanel::new().no_new_folder().create_folders);
+        let titled = OpenPanel::files().titled("Import").prompt("Import");
+        assert_eq!(
+            (titled.title.as_deref(), titled.prompt.as_deref()),
+            (Some("Import"), Some("Import"))
+        );
+        // Every executor checks it: the request's own check is the panel's.
+        assert_eq!(
+            HostRequest::from(neither).check(),
+            Err(HostError::Invalid(
+                "the panel picks neither files nor folders"
+            ))
+        );
+        assert_eq!(
+            HostRequest::from(SavePanel::new().named("a/b")).check(),
+            Err(HostError::Invalid("the name holds a '/'"))
         );
     }
 

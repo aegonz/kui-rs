@@ -58,6 +58,7 @@ fn cancel(ticket: Ticket) -> HostJob {
         HostRequest::Cancel {
             ticket,
             on: Executor::Main,
+            wakes: false,
         },
         None,
     )

@@ -20,11 +20,12 @@
 //! missed owes a wake of its own.
 //!
 //! **A cancel that missed its request owes no wake** (amended 2026-12-08):
-//! it is queued without setting the latch, since no B1b executor can end
+//! it is queued without setting the latch, since no executor can end most
 //! work already running (an open URL is LaunchServices' once handed over).
 //! It waits, inert, for the next pass that comes for a request, or for the
-//! close. B5's panels, which a cancel can close while they show, wake for
-//! their own cancels.
+//! close. A panel's cancel is the exception (B5): the process executor
+//! closes a panel as it shows, so that cancel is marked (`Cancel`'s
+//! `wakes`) and owes the wake like a request.
 //!
 //! **Closed** ([`JobQueue::close`], at the run's end or a window's): every
 //! later push answers `Closed`, past the lock, and what waited is handed
@@ -101,8 +102,9 @@ impl JobQueue {
     }
 
     /// Queue `job` ([`HostJob::queue_into`]). Returns whether the caller
-    /// owes the consumer its wake: the job was queued, it is not a cancel
-    /// (a cancel that missed its request owes none), and the latch was
+    /// owes the consumer its wake: the job was queued, it owes one
+    /// ([`HostJob::owes_wake`]: a request, or a panel's cancel; any other
+    /// cancel that missed its request owes none), and the latch was
     /// clear. A request a cancel removed is dropped past the lock (it was
     /// forgotten, so it answers nothing). Once the queue is sealed or
     /// closed, `job` answers `Closed`, past the lock, unless it is a cancel:
@@ -124,9 +126,11 @@ impl JobQueue {
             job.answer(Err(HostError::Closed));
             return false;
         }
-        let wakes = !job.is_cancel();
+        let wakes = job.owes_wake();
         let removed = job.queue_into(&mut waiting.jobs);
-        let owed = wakes && !self.queued.swap(true, Ordering::SeqCst);
+        // A cancel that took its request out was not queued: nothing to
+        // wake for.
+        let owed = wakes && removed.is_none() && !self.queued.swap(true, Ordering::SeqCst);
         drop(waiting);
         drop(removed);
         owed
@@ -261,9 +265,56 @@ mod tests {
             HostRequest::Cancel {
                 ticket,
                 on: Executor::Worker,
+                wakes: false,
             },
             None,
         )
+    }
+
+    /// A panel's cancel ([`HostRequest::ends_while_running`]).
+    fn waking_cancel(ticket: Ticket) -> HostJob {
+        HostJob::new(
+            HostRequest::Cancel {
+                ticket,
+                on: Executor::Main,
+                wakes: true,
+            },
+            None,
+        )
+    }
+
+    /// A panel's cancel that missed its request owes the wake, as a request
+    /// does (the executor closes the panel showing); one that took its
+    /// request out of the queue owes none (nothing was queued), and with
+    /// the latch already set no push owes it again.
+    #[test]
+    fn a_panels_cancel_wakes_unless_it_took_its_request_out() {
+        let log = Log::default();
+        let queue = JobQueue::default();
+        let shown = Ticket::next();
+        assert!(queue.push(waking_cancel(shown)), "the panel shows: wake");
+        assert!(queue.is_queued());
+        assert!(queue.pop().is_some_and(|job| job.is_cancel()));
+        assert!(queue.pop().is_none(), "the empty pop clears the latch");
+        let waiting = request(&log);
+        let ticket = waiting.ticket;
+        assert!(queue.push(waiting));
+        assert!(
+            !queue.push(waking_cancel(ticket)),
+            "it took its request out"
+        );
+        assert!(queue.pop().is_none(), "nothing queued");
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "the request answered nothing"
+        );
+        assert!(!queue.push(cancel(shown)), "an unmarked cancel owes none");
+        assert!(queue.pop().is_some_and(|job| job.is_cancel()));
+        assert!(queue.push(waking_cancel(shown)), "latch clear again: wake");
+        assert!(
+            !queue.push(waking_cancel(shown)),
+            "latch set: no second wake"
+        );
     }
 
     /// A sealed queue refuses a push (`Closed`), keeps what waits for the

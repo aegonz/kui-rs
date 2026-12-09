@@ -407,6 +407,7 @@ mod tests {
             HostRequest::Cancel {
                 ticket,
                 on: Executor::Worker,
+                wakes: false,
             },
             None,
         )

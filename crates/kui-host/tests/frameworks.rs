@@ -11,13 +11,21 @@
 //! The note's list started at AudioToolbox alone; the host already linked
 //! AppKit (the text view's `NSTextInputContext` symbols) and Carbon (secure
 //! input), so the list held all three as found when the check landed.
-//! Security joined with the Keychain seam (B6, `app/services/keychain.rs`).
+//! Security joined with the Keychain seam (B6, `app/services/keychain.rs`),
+//! UniformTypeIdentifiers with the panels (B5, `app/services/panels.rs`:
+//! the `UTType` class, looked up at run time).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The frameworks the host's source may link by hand.
-const REVIEWED: &[&str] = &["AppKit", "AudioToolbox", "Carbon", "Security"];
+const REVIEWED: &[&str] = &[
+    "AppKit",
+    "AudioToolbox",
+    "Carbon",
+    "Security",
+    "UniformTypeIdentifiers",
+];
 
 #[test]
 fn the_frameworks_linked_by_hand_are_the_reviewed_list() {
