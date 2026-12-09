@@ -410,6 +410,11 @@ impl Memos {
         }
     }
 
+    /// One past the largest memo slot index given so far.
+    pub(crate) const fn slots_end(&self) -> u32 {
+        self.slots.slots()
+    }
+
     /// Memo `key` computes from state `state`.
     pub(crate) fn bind(&mut self, key: MemoKey, state: StateKey) {
         if let Some(slot) = self.slots.get_mut(key) {

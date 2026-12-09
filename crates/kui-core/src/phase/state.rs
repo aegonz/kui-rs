@@ -1050,6 +1050,11 @@ impl States {
         self.slab.get(id.handle)?.value.downcast_ref()
     }
 
+    /// One past the largest local or memo source id given so far.
+    pub(crate) const fn sources_end(&self) -> u32 {
+        self.sources.next
+    }
+
     pub(crate) fn get_mut<S: Send + 'static>(&mut self, id: StateId<S>) -> Option<&mut S> {
         self.slab.get_mut(id.handle)?.value.downcast_mut()
     }
