@@ -325,8 +325,8 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
 
 /// The table's ticks (plain, row actions on, alerts on), measured through
 /// the binary as the gate does: warm, 256 applies and a frame that repaints
-/// the 50 shown slots allocate nothing. Each frame asserts its own visits and segments, so a run that
-/// completes did each frame's work.
+/// the 50 shown slots allocate nothing. Each frame asserts its own visits
+/// and segments, so a run that completes did each frame's work.
 #[test]
 fn the_table_workload_allocates_nothing_once_warm() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");

@@ -45,4 +45,6 @@ pub use state::{
     By, Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Picked, Pivot, RowAct,
     RowAction, RowHit, RowInk, RowKey, Shown, Slot, SlotLook, Source, TableAction, TableState,
 };
-pub use table::{HoverBody, RowsBody, SlotRowBody, Table, TableBody, TableHeadBody};
+#[cfg(any(test, feature = "testing"))]
+pub use table::HoverBody;
+pub use table::{RowsBody, SlotRowBody, Table, TableBody, TableHeadBody};

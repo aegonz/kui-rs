@@ -575,23 +575,9 @@ impl TableState {
         // repaints the footer and measures nothing.
         self.has_more_cell.set(marks, more > 0);
 
-        // Drop the hover when its slot is no longer live or now shows no key
-        // in its band (a pointer over a keyless slot sets none either).
-        let hover = *self.hover_rect.current();
-        if hover.slot != u16::MAX
-            && (hover.slot >= count
-                || self.slots[usize::from(hover.slot)].current().keys
-                    [usize::from(hover.band.min(1))]
-                    == NO_KEY)
-        {
-            self.set_hover(marks, SlotRect::NONE);
-        }
-        if self.book.get_mut().pointer_slot.is_some_and(|s| s >= count) {
-            self.book.get_mut().pointer_slot = None;
-        }
-
         // Apply pointer-stable insert anchor: keep the anchor key at its
         // screen y by shifting scroll offset by whole rows.
+        let mut moved_rows = 0_i32;
         if let Some((old_slot, anchor_key, band)) = anchor
             && let Some(new_slot) = self.find_key_in_band(count, Some(anchor_key), band)
         {
@@ -605,8 +591,44 @@ impl TableState {
                 // The table's port scrolls vertically only: x is drawn as 0
                 // whatever is stored.
                 self.scroll.set_offset_in(marks, 0.0, next_y);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "whole rows within -1024..=1024"
+                )]
+                {
+                    moved_rows = ((next_y - shown_y) / row_h).round() as i32;
+                }
             }
         }
+
+        // The pointer stays put on screen, so after an anchored move it is
+        // over the slot the offset moved by, and the hover goes with it. A
+        // slot past `count`, or one that shows no key in the hover's band,
+        // has no hover; a slot under a resting pointer that shows a key
+        // again has one.
+        let shifted = |slot: u16| {
+            u16::try_from(i32::from(slot) + moved_rows)
+                .ok()
+                .filter(|&s| s < count)
+        };
+        let pointer = self.book.get_mut().pointer_slot.and_then(shifted);
+        self.book.get_mut().pointer_slot = pointer;
+        let hover = *self.hover_rect.current();
+        let next_hover = if hover.slot == u16::MAX {
+            match pointer {
+                Some(slot) if self.slot_shows_key(slot, 0) => SlotRect {
+                    slot,
+                    ..SlotRect::NONE
+                },
+                _ => SlotRect::NONE,
+            }
+        } else {
+            match shifted(hover.slot) {
+                Some(slot) if self.slot_shows_key(slot, hover.band) => SlotRect { slot, ..hover },
+                _ => SlotRect::NONE,
+            }
+        };
+        self.set_hover(marks, next_hover);
 
         // Re-track the cursor key's slot without changing `cursor`.
         let cur = *self.cursor_cell.current();
@@ -746,6 +768,11 @@ impl TableState {
                 ((), false)
             }
         });
+    }
+
+    /// Whether live slot `slot` shows a key in `band`.
+    fn slot_shows_key(&mut self, slot: u16, band: u8) -> bool {
+        self.slots[usize::from(slot)].current().keys[usize::from(band.min(1))] != NO_KEY
     }
 
     pub(crate) fn set_pointer_slot(&mut self, slot: u16) {
