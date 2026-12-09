@@ -314,8 +314,9 @@ impl ColorBitmaps {
     /// The strike that draws `glyph` at `size` px, and what it holds:
     /// `None` when no strike holds the glyph, `Err` when the one chosen
     /// holds a record or image KUI does not draw. Both tables are read by
-    /// KUI's clamped readers ([`Sbix`], [`Cblc`]), so a strike count past
-    /// the table costs a walk of the table at most.
+    /// KUI's clamped readers ([`Sbix`], [`Cblc`]): a malformed one costs a
+    /// few reads a strike (sbix) or two walks of the table in all (CBDT:
+    /// the search, then the chosen strike again).
     fn find(
         &self,
         face: BitmapFace,
@@ -359,8 +360,9 @@ impl ColorBitmaps {
             })
         } else {
             let cblc = Cblc::of(swash)?;
+            let mut budget = cblc.walk_budget();
             let holding = (0..cblc.strike_count()).filter_map(|index| {
-                cblc.image(index, glyph)?;
+                cblc.image(index, glyph, &mut budget)?;
                 Some((index, cblc.strike(index)?.0))
             });
             let index = choose_strike(holding, drawn)?;
@@ -372,7 +374,7 @@ impl ColorBitmaps {
                 anchor: Anchor::Origin,
                 coverage,
             };
-            Some(match cblc.image(index, glyph)? {
+            Some(match cblc.image(index, glyph, &mut cblc.walk_budget())? {
                 CbdtImage::Png => Ok(found(false)),
                 CbdtImage::Coverage => Ok(found(true)),
                 CbdtImage::Other => Err(ColorFailed),
