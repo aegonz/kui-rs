@@ -1,8 +1,8 @@
 //! Resampling RGBA images: straight-alpha sRGB8 in, straight-alpha sRGB8
 //! out, four bytes a texel (R, G, B, A), rows top to bottom.
 //!
-//! It knows no glyph: the colour glyph path sizes emoji bitmaps with it
-//! (1.13b B3), and images (2.11) can share it.
+//! It knows no glyph: the colour glyph path sizes emoji bitmaps with it,
+//! and images can share it.
 //!
 //! - **In light, premultiplied.** Each texel is decoded from sRGB to linear
 //!   light and multiplied by its alpha before any filtering, so a
@@ -19,7 +19,9 @@
 //!   trip through light.
 //! - **A mirror** is taken of the output, row by row, so a mirrored
 //!   resample is exactly the resample mirrored.
-//! - **Warm, it allocates nothing:** a [`Resampler`] keeps its scratch.
+//! - **Warm, it allocates nothing:** a [`Resampler`] keeps its scratch, up
+//!   to [`KEEP_TEXELS`] texels a buffer; a larger image's scratch is
+//!   given back after it.
 
 use std::cmp::Ordering;
 use std::sync::OnceLock;
@@ -38,6 +40,11 @@ fn decode_table() -> &'static [f32; 256] {
         })
     })
 }
+
+/// The scratch a [`Resampler`] keeps between images, in texels a buffer
+/// (16 bytes each): enough for a 256 × 256 image, past Apple Color
+/// Emoji's largest strike (160 px).
+pub const KEEP_TEXELS: usize = 256 * 256;
 
 /// Steps of [`encode_table`] over linear light 0 to 1.
 const ENCODE_STEPS: usize = 4096;
@@ -59,11 +66,11 @@ fn encode_table() -> &'static [f32; ENCODE_STEPS + 1] {
     })
 }
 
-/// Linear light `l` (clamped to 0-1) as an sRGB8 byte.
-fn encode(l: f32) -> u8 {
+/// Linear light `l` (clamped to 0-1) as an sRGB8 byte, through `table`
+/// ([`encode_table`]).
+fn encode(table: &[f32; ENCODE_STEPS + 1], l: f32) -> u8 {
     let at = l.clamp(0.0, 1.0) * ENCODE_STEPS as f32;
     let i = (at as usize).min(ENCODE_STEPS - 1);
-    let table = encode_table();
     let (a, b) = (table[i], table[i + 1]);
     (a + (b - a) * (at - i as f32)).round() as u8
 }
@@ -104,6 +111,7 @@ impl Resampler {
     /// resampled to `to` = w × h texels into `dst` (cleared first). Every
     /// size must be at least 1 and `src` must hold w × h × 4 bytes, or
     /// `dst` is left empty and `false` returned.
+    #[must_use]
     pub fn resample(
         &mut self,
         src: &[u8],
@@ -165,6 +173,8 @@ impl Resampler {
             }
         }
         dst.reserve(dw * dh * 4);
+        let table = encode_table();
+        let byte = |l: f32| encode(table, l);
         for row in self.done.chunks_exact(dw) {
             let mut push = |&[r, g, b, a]: &[f32; 4]| {
                 let a = a.clamp(0.0, 1.0);
@@ -172,7 +182,7 @@ impl Resampler {
                 if alpha == 0 {
                     dst.extend_from_slice(&[0; 4]);
                 } else {
-                    dst.extend_from_slice(&[encode(r / a), encode(g / a), encode(b / a), alpha]);
+                    dst.extend_from_slice(&[byte(r / a), byte(g / a), byte(b / a), alpha]);
                 }
             };
             if flip {
@@ -181,7 +191,28 @@ impl Resampler {
                 row.iter().for_each(&mut push);
             }
         }
+        self.trim();
         true
+    }
+
+    /// Give back the scratch an image past [`KEEP_TEXELS`] grew.
+    fn trim(&mut self) {
+        for texels in [&mut self.light, &mut self.across, &mut self.done] {
+            if texels.capacity() > KEEP_TEXELS {
+                texels.clear();
+                texels.shrink_to(KEEP_TEXELS);
+            }
+        }
+        for taps in [&mut self.columns, &mut self.rows] {
+            if taps.capacity() > KEEP_TEXELS {
+                taps.clear();
+                taps.shrink_to(KEEP_TEXELS);
+            }
+        }
+        if self.weights.capacity() > KEEP_TEXELS {
+            self.weights.clear();
+            self.weights.shrink_to(KEEP_TEXELS);
+        }
     }
 }
 
@@ -282,7 +313,7 @@ mod tests {
 
     /// A red texel beside a transparent one (black colour bytes, as PNGs
     /// often store it) halves to red at half alpha: premultiplied, the
-    /// transparent texel adds no black. Straight averaging would give
+    /// transparent texel adds no black. Averaging the bytes would give
     /// (128, 0, 0) at half alpha, a darker red.
     #[test]
     fn a_red_edge_stays_red_as_it_fades() {
@@ -293,6 +324,31 @@ mod tests {
         for texel in run(&src, [4, 1], false, [3, 1]) {
             assert_eq!(texel[..3], [255, 0, 0], "{texel:?}");
         }
+    }
+
+    /// A transparent texel adds no colour whatever its colour bytes: red
+    /// beside a transparent blue stays red. Beside an opaque blue, a half
+    /// transparent red weighs half: in light, red 0.502 × 0.5 and blue
+    /// 1 × 0.5 over alpha 0.751, so red 0.334 (sRGB 156) and blue 0.666
+    /// (sRGB 213). Averaging colour without the alpha weights would give
+    /// blue at full strength beside the clear texel, and red 0.666 (213)
+    /// beside the opaque one.
+    #[test]
+    fn a_texel_s_colour_counts_by_its_alpha() {
+        let clear_blue = [0, 0, 255, 0];
+        assert_eq!(
+            run(&[RED, clear_blue], [2, 1], false, [1, 1]),
+            [[255, 0, 0, 128]]
+        );
+        let [[r, g, b, a]] = run(&[[255, 0, 0, 128], [0, 0, 255, 255]], [2, 1], false, [1, 1])[..]
+        else {
+            panic!("one texel");
+        };
+        assert!(
+            r.abs_diff(156) <= 1 && g == 0 && b.abs_diff(213) <= 1,
+            "{r} {g} {b}"
+        );
+        assert!(matches!(a, 191 | 192), "(128 + 255) / 2 = 191.5: {a}");
     }
 
     /// Black and white average in light: linear 0.5 is sRGB 188, not 128.
@@ -362,9 +418,27 @@ mod tests {
     /// changes nothing.
     #[test]
     fn encode_inverts_decode() {
-        let decode = decode_table();
+        let (decode, table) = (decode_table(), encode_table());
         for byte in 0..=255u8 {
-            assert_eq!(encode(decode[usize::from(byte)]), byte);
+            assert_eq!(encode(table, decode[usize::from(byte)]), byte);
+        }
+    }
+
+    /// An image past [`KEEP_TEXELS`] gives its scratch back after it.
+    #[test]
+    fn a_large_image_s_scratch_is_given_back() {
+        let mut resampler = Resampler::new();
+        let src = image(&vec![RED; 300 * 300]);
+        let mut out = Vec::new();
+        assert!(resampler.resample(&src, [300, 300], false, [301, 301], &mut out));
+        assert_eq!(out.len(), 301 * 301 * 4);
+        for (name, capacity) in [
+            ("light", resampler.light.capacity()),
+            ("across", resampler.across.capacity()),
+            ("done", resampler.done.capacity()),
+            ("weights", resampler.weights.capacity()),
+        ] {
+            assert!(capacity <= KEEP_TEXELS, "{name}: {capacity}");
         }
     }
 

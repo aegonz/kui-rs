@@ -1,4 +1,4 @@
-//! The colour glyph path (1.13b B3): colour outlines come out straight
+//! The colour glyph path: colour outlines come out straight
 //! alpha, an sbix record KUI cannot draw fails counted, and on macOS every
 //! Apple Color Emoji glyph draws from the strike, record and box KUI picks.
 
@@ -55,7 +55,7 @@ fn tables_of(data: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
 
 /// Tuffy with a COLR layer over its `A`: the glyph itself in palette
 /// colour 0, R 200 G 100 B 50 at alpha 128.
-fn tuffy_with_colr() -> Vec<u8> {
+pub(crate) fn tuffy_with_colr() -> Vec<u8> {
     let a = FontRef::from_index(TUFFY, 0)
         .expect("Tuffy reads")
         .charmap()
@@ -134,6 +134,35 @@ fn colour_outlines_come_out_straight_alpha() {
         .shape_style("A", &TextStyle::default(), None, 1.0)
         .clone();
     assert!(!shaped.has_color_faces());
+}
+
+/// Colour outlines need their palette: COLR without CPAL is a plain face
+/// (swash draws it as outlines, coverage).
+#[test]
+fn colr_without_cpal_is_plain() {
+    let tables: Vec<_> = tables_of(&tuffy_with_colr())
+        .into_iter()
+        .filter(|(tag, _)| tag != b"CPAL")
+        .collect();
+    let file = font_file(&tables);
+    let swash = FontRef::from_index(&file, 0).expect("the file reads");
+    assert_eq!(ColorClass::of(&swash), ColorClass::None);
+}
+
+/// Only swash's colour outline composite is premultiplied: a colour
+/// bitmap it decoded (from a face with both) is handed on as it came.
+#[test]
+fn only_a_colour_outline_is_un_premultiplied() {
+    let premultiplied = vec![100, 50, 25, 128];
+    let mut image = SwashImage::new();
+    image.content = Content::Color;
+    image.data.clone_from(&premultiplied);
+    image.source = Source::ColorBitmap(StrikeWith::BestFit);
+    straighten(&mut image);
+    assert_eq!(image.data, premultiplied, "a decoded bitmap is straight");
+    image.source = Source::ColorOutline(0);
+    straighten(&mut image);
+    assert_eq!(image.data, [199, 100, 50, 128]);
 }
 
 /// The un-premultiply on its own: rounded, and a clear texel all zero.
@@ -256,6 +285,47 @@ mod apple {
         fn advance(&self, glyph: u16, size: f32) -> f32 {
             advance_of(&self.font.as_swash(), glyph, size)
         }
+    }
+
+    /// A declared Apple Color Emoji style prewarms its template glyphs at
+    /// x bin 0 only, as shapes locate a bitmap face's glyphs on whole
+    /// pixels; the other three bins would be rasters nothing asks for.
+    #[test]
+    fn a_bitmap_face_prewarms_bin_0_only() {
+        let library = FontLibrary::builder()
+            .system_fonts(crate::SystemFonts::Curated)
+            .app_family("Apple Color Emoji")
+            .build();
+        let mut declared = crate::DeclaredStyles::new();
+        declared.declare(&Apple::style(13.0));
+        let (mut engine, _) = TextEngine::prepared(&library, &declared);
+        let mut keys = Vec::new();
+        engine.prewarm_glyphs(2.0, &mut keys);
+        assert!(keys.len() >= 12, "the digits, # and *: {}", keys.len());
+        assert!(keys.iter().all(|key| key.x_bin() == 0), "{keys:?}");
+    }
+
+    /// A glyph whose box would pass `MAX_SIDE` fails, counted, before
+    /// anything is decoded, and has no ink box; one at the bound draws.
+    #[test]
+    fn a_box_past_the_largest_side_fails() {
+        let apple = Apple::new();
+        let glyph = apple.grin.glyph_id();
+        let mut rasterizer = GlyphRasterizer::new();
+        let mut out = RasterImage::new();
+        let at_bound = apple.key(glyph, 1_024.0);
+        assert_eq!(
+            rasterizer.rasterize_key(&apple.font, at_bound, &mut out),
+            Ok(true)
+        );
+        assert_eq!(out.size(), [1_024, 1_024]);
+        assert!(rasterizer.ink_box(&apple.font, at_bound).is_some());
+        let past = apple.key(glyph, 1_025.0);
+        assert_eq!(
+            rasterizer.rasterize_key(&apple.font, past, &mut out),
+            Err(ColorFailed)
+        );
+        assert_eq!(rasterizer.ink_box(&apple.font, past), None);
     }
 
     /// The strike is the smallest at or above the drawn side, round(k ×
@@ -404,6 +474,15 @@ mod apple {
         assert!(
             out.0.data.chunks_exact(4).any(|t| t[3] > 0 && t[3] < 255),
             "anchor: edges"
+        );
+        // Straight alpha on its own terms: some edge texel has a colour
+        // byte above its alpha, which a premultiplied texel cannot.
+        assert!(
+            out.0
+                .data
+                .chunks_exact(4)
+                .any(|t| t[3] < 255 && t[..3].iter().any(|&c| c > t[3])),
+            "straight, not premultiplied"
         );
     }
 

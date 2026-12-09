@@ -16,7 +16,7 @@ use swash::zeno::{self, Angle, Command, Fill, Format, PathData, Transform, Vecto
 use crate::GlyphKey;
 use crate::color_glyph::{
     APPLE_COLOR_EMOJI, APPLE_EMOJI_SIDE_EM, Anchor, ColorClass, Resolved, Sbix, choose_strike,
-    place,
+    drawable, place,
 };
 use crate::resample::Resampler;
 
@@ -201,7 +201,7 @@ pub(crate) fn unpremultiply(pixels: &mut [u8]) {
 
 /// Render the glyph `key` names with `scaler` into `out`, as cosmic-text
 /// does; returns whether the face has an image for it. A colour outline
-/// glyph comes out un-premultiplied ([`unpremultiply`]).
+/// glyph comes out un-premultiplied ([`straighten`]).
 fn render(scaler: &mut Scaler<'_>, key: &CacheKey, out: &mut RasterImage) -> bool {
     // `render_into` resizes the pixels without zeroing what an earlier
     // glyph left; a fresh image (`get_image_uncached`) starts at zero.
@@ -215,10 +215,18 @@ fn render(scaler: &mut Scaler<'_>, key: &CacheKey, out: &mut RasterImage) -> boo
     .offset(offset_of(key))
     .transform(skew_of(key))
     .render_into(scaler, key.glyph_id, &mut out.0);
-    if drawn && out.0.content == Content::Color {
-        unpremultiply(&mut out.0.data);
+    if drawn {
+        straighten(&mut out.0);
     }
     drawn
+}
+
+/// Un-premultiply `image` if it is swash's colour outline composite; a
+/// colour bitmap swash decoded (a face with both) is straight already.
+fn straighten(image: &mut SwashImage) {
+    if matches!(image.source, Source::ColorOutline(_)) && image.content == Content::Color {
+        unpremultiply(&mut image.data);
+    }
 }
 
 /// What the rasterizer knows of the bitmap face it last drew from.
@@ -251,8 +259,9 @@ struct ColorBitmaps {
     face: Option<BitmapFace>,
     decoded: SwashImage,
     resampler: Resampler,
-    /// k for Apple Color Emoji ([`APPLE_EMOJI_SIDE_EM`]; a test sets
-    /// another).
+    /// k for Apple Color Emoji, when a test sets one other than
+    /// [`APPLE_EMOJI_SIDE_EM`].
+    #[cfg(test)]
     side_em: Option<f32>,
     /// The colour class of the face last asked ([`Self::class`]).
     class: Option<(fontdb::ID, ColorClass)>,
@@ -303,7 +312,10 @@ impl ColorBitmaps {
         glyph: u16,
         size: f32,
     ) -> Option<Result<Found, ColorFailed>> {
+        #[cfg(test)]
         let side_em = self.side_em.unwrap_or(APPLE_EMOJI_SIDE_EM);
+        #[cfg(not(test))]
+        let side_em = APPLE_EMOJI_SIDE_EM;
         let anchor = if face.apple {
             Anchor::apple(side_em)
         } else {
@@ -595,9 +607,11 @@ impl GlyphRasterizer {
             return Some(Err(ColorFailed));
         };
         let advance = advance_of(&swash, key.glyph_id, size);
-        let [left, top, right, bottom] =
-            place(found.anchor, size, advance, found.ppem, image, origin);
-        let to = [(right - left) as u32, (bottom - top) as u32];
+        let bounds = place(found.anchor, size, advance, found.ppem, image, origin);
+        let Some(to) = drawable(bounds) else {
+            return Some(Err(ColorFailed));
+        };
+        let [left, top, ..] = bounds;
         let flip = found.record.is_some_and(|record| record.flip);
         if !self
             .color
@@ -618,7 +632,7 @@ impl GlyphRasterizer {
     }
 
     /// Set k, Apple Color Emoji's image side in ems, for a test of the
-    /// strike choice at B4's 1.25.
+    /// strike choice at 1.25.
     #[cfg(test)]
     pub(crate) fn set_apple_side_em(&mut self, side_em: f32) {
         self.color.side_em = Some(side_em);
@@ -632,8 +646,9 @@ impl GlyphRasterizer {
     /// sbix glyph's box is [`place`]'s, from its record, with no decode; a
     /// glyph of another colour face (COLR, CBDT) is drawn to measure it, as
     /// the outline may not be what it draws.
-    /// `None` when the glyph draws no pixel (a space, or a colour glyph
-    /// that fails).
+    /// `None` when the glyph draws no pixel: a space, or a colour glyph
+    /// that fails by its record or its box. An sbix PNG is not decoded
+    /// here, so one that would fail to decode still has its box.
     ///
     /// `font` must be the face `key` names. A warm rasterizer allocates
     /// nothing for an unhinted outline glyph, or a hinted one whose face
@@ -655,14 +670,8 @@ impl GlyphRasterizer {
                     ..
                 })) => {
                     let advance = advance_of(&swash, key.glyph_id, size);
-                    return Some(place(
-                        anchor,
-                        size,
-                        advance,
-                        ppem,
-                        record.size,
-                        record.origin,
-                    ));
+                    let bounds = place(anchor, size, advance, ppem, record.size, record.origin);
+                    return drawable(bounds).map(|_| bounds);
                 }
                 Some(Err(ColorFailed)) => return None,
                 // CBDT, or no strike holds it: as it rasters.
@@ -1217,4 +1226,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod color_tests;
+pub(crate) mod color_tests;

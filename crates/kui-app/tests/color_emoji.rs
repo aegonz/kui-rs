@@ -1,11 +1,11 @@
-//! Colour emoji through the harness (design note 1.13b §2.7, B3): "a😀b"
+//! Colour emoji through the harness: "a😀b"
 //! in IBM Plex Sans at 13 pt, the grin from Apple Color Emoji by fallback,
 //! drawn at 1x and 2x on the CoreText reference's dark background and
 //! checked against its readings (`tests/data/coretext/reference.json`,
 //! `readings.emoji`, row `plex-13-emoji`).
 //!
-//! B3 draws the grin 1 em square with a 1 em advance; CoreText draws it
-//! 1.25 em square with a 1.3075 em advance (B4 matches those). Both centre
+//! KUI draws the grin 1 em square with a 1 em advance for now; CoreText
+//! draws it 1.25 em square with a 1.3075 em advance. Both centre
 //! it half the glyph's advance after its pen and 0.375 em above the
 //! baseline, so the test checks:
 //! - its pixels are coloured, so the run drew on the colour pipeline;
@@ -52,8 +52,9 @@ const FG: [u8; 3] = [0xE6, 0xE8, 0xEC];
 /// brighter (1x 191/151/62 against 179/145/57; 2x 212/168/61 against
 /// 198/159/60). The images differ in size (1 em against 1.25 em), strike
 /// and filter, so the edge pixels blended with the background weigh
-/// differently; 24 leaves room for that and fails a tinted, faded or
-/// undecoded grin.
+/// differently; 24 leaves room for that and fails a faded or undecoded
+/// grin. A tint by this near-white paint stays within it: kui-render's
+/// RGBA oracle tests are the tint guard.
 const MEAN_TOLERANCE: f64 = 24.0;
 /// A pixel whose channels spread by more than this is the grin's: the
 /// background's spread is 10 and the ink's 6, and any blend of the two

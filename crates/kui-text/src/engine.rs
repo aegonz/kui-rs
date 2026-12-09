@@ -1289,12 +1289,13 @@ impl TextEngine {
     /// glyphs the samples of `specs` drew in it that the cmap did not give
     /// (a numeric style's tabular figures), each glyph once. Opens the
     /// face if no shape had; `out` is left empty if it does not open.
+    /// Returns the face's colour class.
     pub(crate) fn template_glyphs(
         &mut self,
         template: &TemplateKey,
         specs: &[FontSpec],
         out: &mut Vec<u16>,
-    ) {
+    ) -> ColorClass {
         out.clear();
         let at = match self
             .faces
@@ -1303,7 +1304,7 @@ impl TextEngine {
             Ok(at) => at,
             Err(at) => {
                 let Some(font) = self.fonts.get_font(template.id, template.weight) else {
-                    return;
+                    return ColorClass::None;
                 };
                 self.insert_face(at, template.face, RasterFont(font));
                 at
@@ -1322,6 +1323,7 @@ impl TextEngine {
                 }
             }
         }
+        self.face_classes[at]
     }
 
     /// The faces shapes have used, by face index.
