@@ -1702,20 +1702,20 @@
       }
     },
     "render/key_hover_10k/metal/own": {
-      "wall_ns_median": 18429390,
+      "wall_ns_median": 3251783,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 20,
-          "deallocs": 20,
-          "alloc_bytes": 2560,
-          "dealloc_bytes": 1280
+          "allocs": 0,
+          "deallocs": 0,
+          "alloc_bytes": 0,
+          "dealloc_bytes": 0
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "924f7da6ad5c629bedbaa9466005b65413ac1d7b",
+          "git_sha": "0609395bb8a0eeca768192ecbc4e800eaa0b05c1",
           "git_dirty": true,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1727,9 +1727,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "lane-p-f580-2026-12-08"
+            "measured": "lane-p-f580-fix-2026-12-09"
           },
-          "captured_at_unix_s": 1796791183,
+          "captured_at_unix_s": 1796795943,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1772,20 +1772,20 @@
       }
     },
     "render/key_hover_1k/metal/own": {
-      "wall_ns_median": 1125059,
+      "wall_ns_median": 323093,
       "alloc": {
         "measured": {
           "iters": 64,
-          "allocs": 20,
-          "deallocs": 20,
-          "alloc_bytes": 2560,
-          "dealloc_bytes": 1280
+          "allocs": 0,
+          "deallocs": 0,
+          "alloc_bytes": 0,
+          "dealloc_bytes": 0
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "924f7da6ad5c629bedbaa9466005b65413ac1d7b",
+          "git_sha": "0609395bb8a0eeca768192ecbc4e800eaa0b05c1",
           "git_dirty": true,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1797,9 +1797,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "lane-p-f580-2026-12-08"
+            "measured": "lane-p-f580-fix-2026-12-09"
           },
-          "captured_at_unix_s": 1796791183,
+          "captured_at_unix_s": 1796795943,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
