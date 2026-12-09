@@ -800,10 +800,12 @@ pub struct FrameReport {
     pub entries_walked: u32,
     /// Container groups the layering visited, counted once for the layers
     /// and once for the absolute layers: every group twice on a structural
-    /// frame; on a frame layered from what changed, the groups with work
-    /// (a seed, a vacated footprint, a changed container entry) and the
+    /// frame or one layered whole; on a frame layered from what changed,
+    /// the groups with work (a seed, a changed container entry) and the
     /// groups whose base they may have moved, however many groups the
-    /// window holds.
+    /// window holds, and every group once more on the first such frame
+    /// after a cut with a changed container entry (the container chain's
+    /// walk).
     pub groups_visited: u32,
     /// Nanoseconds preparing the draws: the painter list brought up to
     /// date (a re-sort and a walk after a structural change), the layers

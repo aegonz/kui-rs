@@ -59,10 +59,10 @@
 //! come from the runs the store reshaped in place, the
 //! runs of rows whose container geometry changed (through a row-to-runs
 //! index built with the groups) and the child groups whose entry
-//! changed; only groups with a seed, a vacated footprint or a changed
-//! entry are visited, found through a work list (no walk over every group:
-//! a container's groups through a chain built when first needed after a
-//! cut); only offsets that changed, and every seed's, go back
+//! changed; only groups with a seed or a changed container entry are
+//! visited, found through a work list (a container's groups through a
+//! chain, built in one walk on the first such update after a cut); only
+//! offsets that changed, and every seed's, go back
 //! into the caches; a group's kind profile is walked whole only when an
 //! entry that held a kind's highest or lowest offset left it; and absolute
 //! layers are written only where an offset or a group's base changed, the
@@ -622,8 +622,9 @@ pub(crate) struct LayerReport {
     pub(crate) layers: u32,
     /// Entries walked in passes over a whole group or the painter list.
     pub(crate) walked: u32,
-    /// Group visits: each group layered or checked for work, and each
-    /// group whose base and absolute layers were computed.
+    /// Group visits: each group layered or checked for work, each group
+    /// whose base and absolute layers were computed, and each group the
+    /// container chain was built over.
     pub(crate) groups: u32,
 }
 
@@ -675,9 +676,9 @@ pub(crate) struct Layering {
     /// offset each had before.
     touched: Vec<(u32, i32)>,
     /// An incremental update's work lists, as bits by group, all clear
-    /// between updates: `work` the groups with a seed, a vacated footprint
-    /// in their container or a changed container entry (taken from the last
-    /// group down, so a parent that a child's change seeds is still ahead);
+    /// between updates: `work` the groups with a seed or a changed
+    /// container entry (taken from the last group down, so a parent seeded
+    /// by its child is still ahead);
     /// `rebase` the groups whose base or absolute layers may have changed
     /// (taken from the first group up, so a parent's base is final before
     /// its children's).
@@ -894,12 +895,13 @@ impl Layering {
     /// An update with no structural change, driven by what changed: the
     /// runs reshaped in place and the runs of rows whose container
     /// geometry changed are seeds, and so is a child group whose entry
-    /// changed; only groups with a seed, a vacated footprint or a changed
-    /// entry are visited, and only offsets that changed are written back.
-    /// A group with a quarter of its entries seeded is layered whole.
-    /// Nothing here walks every group: the visits come from the work
-    /// lists, and the per-group state (`seed_count`, `touched_at`, `whole`)
-    /// is cleared at the groups that set it.
+    /// changed; only groups with a seed or a changed container entry are
+    /// visited, and only offsets that changed are written back. A group
+    /// with a quarter of its entries seeded is layered whole. The visits
+    /// come from the work lists; no pass goes over every group but the
+    /// container chain's, once after a cut. The per-group state
+    /// (`seed_count`, `touched_at`, `whole`) is cleared at the groups that
+    /// set it.
     fn incremental(
         &mut self,
         painter: &[PRun],
@@ -921,16 +923,28 @@ impl Layering {
                 self.seed_run(p, painter, runs, report);
             }
         }
-        // The groups of the containers with a vacated footprint or a
-        // changed entry (`vacated` is sorted by container).
-        if !self.vacated.is_empty() || !self.containers.dirty_entries.is_empty() {
-            self.chain_groups();
-            for at in 0..self.vacated.len() {
-                let container = self.vacated[at].0;
-                if at == 0 || self.vacated[at - 1].0 != container {
-                    self.mark_groups_of(container);
-                }
-            }
+        // Without a structural change a footprint is vacated only by a run
+        // reshaped in place, a stale seed of its own group (whose visit
+        // queries the vacated list there: the seed's `prev` is empty, so
+        // that query is what reaches the old footprint), or by an effect
+        // barrier, in no group. No other group holds an offset that
+        // depends on it, so a vacated footprint puts no group on the list.
+        #[cfg(debug_assertions)]
+        for &(container, _) in &self.vacated {
+            debug_assert!(
+                reshaped.iter().any(|&(start, end)| {
+                    (start as usize..end as usize).any(|p| {
+                        painter[p].slot == BARRIER
+                            || self.groups[self.group_of[p] as usize].container == container
+                    })
+                }),
+                "a footprint vacated without a structural change is a reshaped run's"
+            );
+        }
+        // The groups of each container whose entry changed: their entry
+        // footprints in their parents are computed again.
+        if !self.containers.dirty_entries.is_empty() {
+            self.chain_groups(report);
             for at in 0..self.containers.dirty_entries.len() {
                 self.mark_groups_of(self.containers.dirty_entries[at]);
             }
@@ -947,14 +961,22 @@ impl Layering {
         debug_assert!(self.work.iter().all(|&bits| bits == 0), "work left");
         report.changed = self.absolute_incremental(report);
         debug_assert!(self.rebase.iter().all(|&bits| bits == 0), "bases left");
+        debug_assert!(
+            self.seed_count.iter().all(|&n| n == 0)
+                && self.whole.iter().all(|&whole| !whole)
+                && self.touched_at.iter().all(|&range| range == (0, 0)),
+            "per-group state left"
+        );
     }
 
-    /// Chain each container's groups, once after a cut.
-    fn chain_groups(&mut self) {
+    /// Chain each container's groups, once after a cut: a walk over every
+    /// group, counted as visits.
+    fn chain_groups(&mut self, report: &mut LayerReport) {
         if self.chained {
             return;
         }
         self.chained = true;
+        report.groups += self.groups.len() as u32;
         self.chain_next.resize(self.groups.len(), NO_GROUP);
         for g in (0..self.groups.len()).rev() {
             let slot = chain_slot(self.groups[g].container);
