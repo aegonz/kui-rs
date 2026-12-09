@@ -2344,8 +2344,8 @@ fn slot_boxes_tile_at_a_fractional_row_height() {
     assert_eq!(rects[9][1] + rects[9][3], 204.0);
 }
 
-/// G12: at the same fractional row height the selection draws over its
-/// slot's snapped box, not the unsnapped row (61.2 to 81.6 for slot 3).
+/// At the same fractional row height the selection draws over its slot's
+/// snapped box, not the unsnapped row (61.2 to 81.6 for slot 3).
 #[test]
 fn the_selection_covers_its_slots_snapped_box_at_a_fractional_row_height() {
     let (mut phases, state, _, _, mut delta) = mount_shelf(

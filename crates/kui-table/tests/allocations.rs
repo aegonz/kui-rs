@@ -1005,11 +1005,11 @@ fn press_key(phases: &mut Phases, pending: &mut Pending, key: NamedKey, at: Inst
     }
 }
 
-/// Key-driven arrows on a focused table allocate nothing (release finding
-/// M16): 1,000 `ArrowDown`/`ArrowUp` presses, each with its release, walk
-/// keys 12 to 38 and back on a 64-row table in a 10-row viewport, each
-/// firing an `on_pick` that writes a `Copy` cell; each frame runs 0
-/// Build/Measure/Place and one Paint, the selection node's.
+/// Key-driven arrows on a focused table allocate nothing: 1,000
+/// `ArrowDown`/`ArrowUp` presses, each with its release, walk keys 12 to 38 and
+/// back on a 64-row table in a 10-row viewport, each firing an `on_pick` that
+/// writes a `Copy` cell; each frame runs 0 Build/Measure/Place and one Paint,
+/// the selection node's.
 #[test]
 fn key_driven_arrows_with_on_pick_allocate_zero_with_positive_control() {
     let (mut phases, state, mut delta) =

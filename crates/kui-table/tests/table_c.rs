@@ -551,11 +551,10 @@ fn enter_before_a_moved_row_paints_fires_nothing() {
     assert_eq!((hits[0].key, hits[0].stamp), (1, Stamp::at(enter_t)));
 }
 
-/// A press binds the row its slot last painted, as `Enter` does (release
-/// finding M14): after a `set_rows` moves another row into the pressed slot
-/// and before the slot paints it, a double click there selects, picks and
-/// activates nothing; after the frame the same double click does all three
-/// for the row now drawn.
+/// A press binds the row its slot last painted, as `Enter` does: after a
+/// `set_rows` moves another row into the pressed slot and before the slot
+/// paints it, a double click there selects, picks and activates nothing; after
+/// the frame the same double click does all three for the row now drawn.
 #[test]
 fn a_press_before_a_moved_row_paints_binds_nothing() {
     let (mut phases, st, _, mut delta) = mount_keyed(
@@ -608,8 +607,8 @@ fn a_press_before_a_moved_row_paints_binds_nothing() {
 }
 
 /// `End` reveals the last row at the scroll's end, and rows appended after it
-/// do not move the table (release finding I2, reveal path): the reveal stores
-/// no offset past the end, and `set_rows` keeps the top row's key.
+/// do not move the table: the reveal stores no offset past the end, and
+/// `set_rows` keeps the top row's key.
 #[test]
 fn end_then_appends_keep_the_top_row() {
     let (mut phases, st, _, mut delta) = mount_keyed(
@@ -650,7 +649,7 @@ fn end_then_appends_keep_the_top_row() {
 }
 
 /// A reveal after a `set_rows` in the same update reads the rows as written,
-/// not as the port last placed them (release finding M6, reveal variant):
+/// not as the port last placed them:
 /// 10 rows fill the viewport, then one update grows them to 30 and selects
 /// key 25, which lands with its full 2-row margin below (top slot 18), not
 /// flush with the old extent's clamp (top slot 16).
@@ -678,7 +677,7 @@ fn a_reveal_after_set_rows_in_one_update_reads_the_new_rows() {
 
 /// A release build does not stop on a duplicated key: a step onto a later
 /// copy of the cursor's key resolves to the cursor's own slot, so it is an
-/// `Edge`, not a `Moved` that leaves the cursor where it was (gap G7).
+/// `Edge`, not a `Moved` that leaves the cursor where it was.
 /// Positive control: the same step onto another key moves.
 #[cfg(not(debug_assertions))]
 #[test]
@@ -1832,11 +1831,11 @@ fn nav_verbs_edge_lost_first_visible_and_skip_missing_band_keys() {
     );
 }
 
-/// The opted-in Page, Home/End and Side keys reach the table as key events
-/// (release finding M16): on a focused ladder with every group opted in,
-/// `PageDown`, `PageUp`, `End`, `Home`, `ArrowRight` and `ArrowLeft` each move
-/// the cursor (a page is the viewport's rows less one) and reveal it, fire
-/// one keyboard `on_pick`, and none reaches the ancestor `KEYS` node.
+/// The opted-in Page, Home/End and Side keys reach the table as key events: on
+/// a focused ladder with every group opted in, `PageDown`, `PageUp`, `End`,
+/// `Home`, `ArrowRight` and `ArrowLeft` each move the cursor (a page is the
+/// viewport's rows less one) and reveal it, fire one keyboard `on_pick`, and
+/// none reaches the ancestor `KEYS` node.
 #[test]
 fn opted_in_page_home_end_and_side_keys_move_the_cursor() {
     let (mut phases, st, _, mut delta) = mount_keyed(
