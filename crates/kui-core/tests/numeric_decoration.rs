@@ -46,12 +46,13 @@ fn figure(size: f32) -> TextStyle {
         .shaping(TextShaping::Numeric)
 }
 
-/// One figure, `texts[shown]`, drawn at the node's origin; within `width`
-/// points when it has one.
+/// One figure, `texts[shown]`, drawn `at` from the node's origin; within
+/// `width` points when it has one.
 struct Figure {
     texts: Vec<String>,
     shown: usize,
     style: StyleId,
+    at: [f32; 2],
     width: Option<f32>,
 }
 
@@ -61,6 +62,7 @@ impl Figure {
             texts: vec![text.to_owned()],
             shown: 0,
             style,
+            at: [0.0, 0.0],
             width: None,
         }
     }
@@ -77,7 +79,7 @@ impl Body for Figure {
 
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let text = &self.texts[self.shown];
-        let (at, align, paint) = ([0.0, 0.0], Align2::LEFT_TOP, Paint::slot(3));
+        let (at, align, paint) = (self.at, Align2::LEFT_TOP, Paint::slot(3));
         match self.width {
             Some(width) => cx.text_str_within(at, text, self.style, width, align, paint),
             None => cx.text_str(at, text, self.style, align, paint),
@@ -448,19 +450,22 @@ fn an_ellipsizing_figure_cuts_at_the_same_place_when_it_falls_back() {
     }
 }
 
-/// Underlined and struck: the underline's pieces, cut at the comma, then
-/// the strike whole from the figure's left, both before the glyphs, in
-/// the figure's row and paint.
+/// Underlined and struck, drawn 5 points in: the underline's pieces, cut
+/// at the comma, from the figure's left, then the strike whole from the
+/// same left, both before the glyphs, in the figure's row and paint.
 #[test]
 fn a_struck_figure_draws_its_strike_whole_after_its_underline() {
     let library = library();
     let (mut phases, ids, _) = window(&library, &[figure(14.0).underline().strikethrough()], 1.0);
     wait_for_tables(&library, &mut phases, &ids);
-    let node = mount(&mut phases, Figure::new("1,234.56", ids[0]));
+    let mut struck = Figure::new("1,234.56", ids[0]);
+    struck.at = [5.0, 0.0];
+    let node = mount(&mut phases, struck);
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
     let (kinds, glyphs, lines) = records(&delta, node);
     assert_eq!(kinds, [KindId::Line, KindId::Glyph], "the lines first");
+    assert_eq!(glyphs[0].origin[0], 5.0, "anchor: 5 points in");
     let baseline = glyphs[0].origin[1];
     let pieces = lines
         .iter()
