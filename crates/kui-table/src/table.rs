@@ -795,7 +795,7 @@ fn format_more(buf: &mut [u8; 32], more: u32) -> &str {
     std::str::from_utf8(&buf[..len]).expect("ASCII more string")
 }
 
-/// Container holding the table-owned [`HoverBody`] and mounted [`SlotRowBody`]
+/// Container holding the table-owned hover node and mounted [`SlotRowBody`]
 /// pool, painting flat row background fills, the empty line, and the `"+N more"`
 /// footer beneath all slots.
 ///

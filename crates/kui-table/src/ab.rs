@@ -4,14 +4,14 @@
 //!
 //! [`TickLoad`] mounts a 50-slot table over 256 keyed 128-byte product rows
 //! in 8 fixed numeric columns, built as its [`Arm`] says. Each
-//! [`TickLoad::step`] applies
-//! 256 `Local::edit_if` writes that each change their row, then runs the
-//! frame: Paint re-runs on exactly the 50 shown slots and nothing else runs.
-//! Each step asserts that (0 Build, Measure, Place and Props visits, 50
-//! Paint visits, 50 segments written, at least `MIN_GLYPHS` glyphs drawn),
-//! so a step that did less stops the run instead of reading as faster. Each
-//! step adds one to every row's `units`, kept within four digits (1,000 to
-//! 9,999), so a long run draws the same glyph counts as a short one.
+//! [`TickLoad::step`] applies 256 `Local::edit_if` writes that each change
+//! their row, then runs the frame: Paint re-runs on exactly the 50 shown
+//! slots and nothing else runs. Each step asserts that (0 Build, Measure,
+//! Place and Props visits, 50 Paint visits, 50 segments written, at least
+//! `MIN_GLYPHS` glyphs drawn, exactly the arm's quads), so a step that did
+//! less stops the run instead of reading as faster. Each step adds one to
+//! every row's `units`, kept within four digits (1,000 to 9,999), so a long
+//! run draws the same glyph counts as a short one.
 //!
 //! The caller brings the theme and the fonts, so the table reaches no theme
 //! crate and no test font of its own (kui-core's dependency gate).
@@ -46,6 +46,10 @@ const MIN_GLYPHS: u32 = 2_154;
 /// The glyphs each slot's row-action labels add in [`Arm::Actions`]
 /// ("EDIT", "UP", "DN").
 const ACTION_GLYPHS: u32 = 8;
+/// The quads a tick's frame draws in [`Arm::Alerts`]: one alert fill on
+/// each of the 10 alerting shown rows (keys 0, 25, ..., 225). The other
+/// arms draw none (live rows read no recipe; no key draws its recipe).
+const ALERT_QUADS: u32 = 10;
 
 /// How the tick's table is built: one perfcheck row and one timing-check
 /// workload each.
@@ -258,6 +262,7 @@ pub struct TickLoad {
     state: StateId<ShelfState>,
     tick: i64,
     min_glyphs: u32,
+    quads: u32,
 }
 
 impl TickLoad {
@@ -353,6 +358,7 @@ impl TickLoad {
             state,
             tick: 1,
             min_glyphs: MIN_GLYPHS + labels,
+            quads: if arm == Arm::Alerts { ALERT_QUADS } else { 0 },
         }
     }
 
@@ -401,7 +407,8 @@ impl TickLoad {
     /// If the frame ran any Build, Measure, Place or Props visit, did not
     /// repaint exactly the 50 shown slots into 50 segments, or drew fewer
     /// than `MIN_GLYPHS` glyphs (and, with row actions, each slot's label
-    /// glyphs).
+    /// glyphs), or drew other than its arm's quads (10 alert fills with
+    /// alerts, none otherwise).
     #[inline]
     pub fn frame(&mut self) -> u64 {
         let before = self.phases.visits();
@@ -432,6 +439,12 @@ impl TickLoad {
             "tick must draw every shown figure: {glyphs} glyphs, at least {}",
             self.min_glyphs
         );
+        let quads: u32 = (self.delta.segments().iter())
+            .flat_map(|write| self.delta.runs_of(write))
+            .filter(|run| run.kind == KindId::Quad)
+            .map(|run| run.count)
+            .sum();
+        assert_eq!(quads, self.quads, "tick must draw its arm's quads");
         v.lane(PAINT)
     }
 }

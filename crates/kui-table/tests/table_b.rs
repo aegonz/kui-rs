@@ -720,6 +720,24 @@ fn pointer_stable_insert_anchor_scrolled_and_at_offset_zero() {
         Some(slots[3]),
         "row under pointer (key 10, now slot 3) must remain pinned under pointer"
     );
+    // The hover moved with it in the same frame (slot 1 -> slot 3: rows-local
+    // y 60), before any re-hover after the frame.
+    let hover = nodes_of::<HoverBody<Shelf, Product>>(&phases)[0];
+    let hover_y: Vec<f32> = segment_quads(&delta, hover)
+        .iter()
+        .map(|q| q.rect[1])
+        .collect();
+    assert!(
+        !hover_y.is_empty() && hover_y.iter().all(|&y| y == 60.0),
+        "the hover follows the row under the pointer to slot 3: {hover_y:?}"
+    );
+    // The host's re-hover after the frame finds the pointer where the hover
+    // already is: no frame is owed.
+    phases.rehover(now + Duration::from_millis(15));
+    assert!(
+        !phases.wants_frame(),
+        "a re-hover after an anchored insert changes nothing"
+    );
 
     // (c) Pointer moved back to Head, ALREADY scrolled at y = 40: insert 3 rows (4, 5, 6) above.
     // Offset must grow by 3*20 = 60 (40 -> 100), so y = 30 now hits slot 5 (still key 9) with 0 Build!
@@ -904,8 +922,8 @@ fn assert_rows_fit(phases: &mut Phases, slots: &[NodeId], w: u32, delta: &mut Fr
 
 /// MT-13 test 4: width sweep hides the lowest retention priorities first
 /// (priority 4, 3, 2, 1; priority 0 kept) and widening brings them back in
-/// the reverse order; every tier crossing runs the same small number of
-/// Builds (the table's own, and the containers whose props carry the mask),
+/// the reverse order; every tier crossing runs 2 Builds (the table's own,
+/// and its rows', whose props carry the mask),
 /// a resize inside a tier runs 0 Builds, and the rows' figures stay inside
 /// the width at every step.
 #[test]
@@ -934,7 +952,6 @@ fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
     // steps; record every dropped and every restored bit.
     let mut dropped_order: Vec<usize> = Vec::new();
     let mut restored_order: Vec<usize> = Vec::new();
-    let mut crossing_builds: Option<u64> = None;
     let widths: Vec<u32> = (60..=560_u32)
         .rev()
         .step_by(10)
@@ -955,11 +972,10 @@ fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
             );
             continue;
         }
-        let want = *crossing_builds.get_or_insert(builds);
-        assert!(
-            (1..=3).contains(&builds) && builds == want,
-            "tier crossing at width {w} ({prev_mask:#b} -> {mask:#b}) ran {builds} Builds, \
-             the first crossing ran {want}"
+        assert_eq!(
+            builds, 2,
+            "tier crossing at width {w} ({prev_mask:#b} -> {mask:#b}): the table builds \
+             once, and its rows, whose props carry the mask"
         );
         for bit in 0..5 {
             if (prev_mask & !mask) & (1 << bit) != 0 {
@@ -1189,10 +1205,18 @@ fn empty_loading_and_row_cap_more_footer() {
         "a new total builds, measures and places nothing"
     );
     assert_eq!(v.lane(PAINT), 1, "only Rows repaints, for the new count");
+    // A replay names every glyph's raster (a frame names only new ones).
+    delta.reset();
+    phases.replay(&mut delta);
+    let keys_76 = keys_of(&ref_d, &want_glyphs);
+    let keys_77 = keys_of(&delta, &segment_glyphs(&delta, rows_node));
+    let changed: Vec<usize> = (0..keys_76.len().max(keys_77.len()))
+        .filter(|&i| keys_76.get(i) != keys_77.get(i))
+        .collect();
     assert_eq!(
-        segment_glyphs(&delta, rows_node).len(),
-        want_glyphs.len(),
-        "'+77 more' is as many glyphs as '+76 more'"
+        (keys_77.len(), changed),
+        (keys_76.len(), vec![2]),
+        "'+77 more' differs from '+76 more' in its third glyph alone"
     );
 }
 
@@ -2244,14 +2268,15 @@ static ACTION_255: [RowAction; 1] = [RowAction::new(255, "GO").width(36.0)];
 static ACTION_254: [RowAction; 1] = [RowAction::new(254, "GO").width(36.0)];
 
 /// The hover node's quads after the pointer moves to `at` over a 6-row
-/// table with `actions`.
+/// table with `actions`, under Soft Rubber (whose hovered key differs from
+/// an idle one).
 fn hover_quads_at(actions: &'static [RowAction], at: Point) -> Vec<QuadRec> {
     let (mut phases, _st, _, _, mut delta) = mount_interactive(
         10,
         6,
         (0..6_u32).map(Slot::row),
         (400, 200),
-        &kui_widgets::probe::THEME,
+        &kui_theme_rubber::THEME,
         actions,
     );
     let hover = nodes_of::<HoverBody<Shelf, Product>>(&phases)[0];
@@ -2271,15 +2296,25 @@ fn hover_quads_at(actions: &'static [RowAction], at: Point) -> Vec<QuadRec> {
 /// pointer is over the row body, as one with id 254 is.
 #[test]
 fn an_action_with_id_255_is_not_hovered_from_the_row_body() {
-    // Row 1's body (column 0), y = head 20 + 20 + 10.
+    // Row 1's body (column 0), y = head 20 + 20 + 10; its key spans the
+    // rail's [358, 394] at width 400.
     let body = Point::new(20.0, 50.0);
+    let on_key = Point::new(376.0, 50.0);
     let with_255 = hover_quads_at(&ACTION_255, body);
     let with_254 = hover_quads_at(&ACTION_254, body);
     assert!(
         !with_255.is_empty(),
         "the hovered row draws its hover and its key"
     );
-    assert_eq!(with_255, with_254);
+    assert_ne!(
+        hover_quads_at(&ACTION_255, on_key),
+        with_255,
+        "positive control: a hovered key draws otherwise than an idle one"
+    );
+    assert_eq!(
+        with_255, with_254,
+        "from the body, id 255 is idle as 254 is"
+    );
 }
 
 /// The hover node draws the hovered row's keys only while the row is not
@@ -2351,5 +2386,19 @@ fn hovered_keys_follow_the_rows_level_and_key_under_a_still_pointer() {
     assert!(
         segment_quads(&delta, hover).is_empty(),
         "a keyless slot under the pointer has no hover"
+    );
+
+    // The key comes back under the still pointer: so does the hover.
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, (0..6_u32).map(Slot::row), 6);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    phases.replay(&mut delta);
+    assert_eq!(
+        segment_quads(&delta, hover),
+        live,
+        "a slot that shows a key again under the pointer is hovered again"
     );
 }
