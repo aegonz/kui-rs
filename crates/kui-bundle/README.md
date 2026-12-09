@@ -159,7 +159,12 @@ it.
 - **The proof launch** (F-559): `--open --wait --record-assertions`, or
   `--launch` for the three.
   - `open -n -W`, with no role pin (no `taskpolicy`, no priority wrapper):
-    the app runs at the role LaunchServices gives it.
+    the app runs at the role LaunchServices gives it, and each reading
+    records the priority that gives it (`ps -o pri,nice`, read with the
+    check that the app still runs), so a timed run names its priority.
+  - `open` is waited for on a thread of its own: between two readings the
+    tool sleeps until the next one is due or `open` returns, and never
+    wakes in between.
   - A separate `caffeinate -d` keeps the display awake, so the app never needs
     to. It watches the tool's pid (`-w`), so it ends with the tool even when
     the tool is killed.

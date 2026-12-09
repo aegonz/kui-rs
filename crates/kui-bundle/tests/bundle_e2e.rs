@@ -354,7 +354,8 @@ fn the_launch_modes_work_for_a_headless_probe() {
         "caffeinate -d -w",
         "app environment set: [\"PROBE_ENV\"] (values not recorded)",
         "control (PreventUserIdleDisplaySleep owned by caffeinate's pid) seen; assertions owned \
-         by or made for the app's pid: none; app still running after it: yes",
+         by or made for the app's pid: none; app still running after it: yes, priority ",
+        "the app's priority, `ps -o pri,nice`, is read after each reading",
         "verdict: PASS",
     ] {
         assert!(
