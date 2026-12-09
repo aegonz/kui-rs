@@ -6,12 +6,14 @@
 //! (exit 0), `fail` (exit 1), `eye` (exit 2: the twice arm, when only the
 //! owner's eye can decide) or `inconclusive` (exit 3: the case the arm
 //! checks did not come up; repeat it). An unknown `KUI_PANELS_ARM` (only
-//! unset or `pick`, `twice`, `close`, `idle`, `free` are taken) prints the
-//! names and exits 64 before any window opens.
+//! unset or `pick`, `twice`, `close`, `idle`, `free` are taken), or a
+//! `KUI_PANELS_TWICE_GAP` that is not a whole number of ticks from 1 to
+//! 240, prints what is taken and exits 64 before any window opens.
 //!
 //! ```text
 //! cargo run -p kui-proofs --release --example panels_check
 //! KUI_PANELS_ARM=twice cargo run -p kui-proofs --release --example panels_check
+//! KUI_PANELS_ARM=twice KUI_PANELS_TWICE_GAP=20 cargo run -p kui-proofs --release --example panels_check
 //! KUI_PANELS_ARM=close cargo run -p kui-proofs --release --example panels_check
 //! KUI_PANELS_ARM=idle  cargo run -p kui-proofs --release --example panels_check
 //! KUI_PANELS_ARM=free  cargo run -p kui-proofs --release --example panels_check
@@ -21,7 +23,8 @@
 //! file `KUI_PANELS_RECORD` names, appended to one line per step: `t_ms`
 //! (since the process started), `unix_ms`, `frames` (the window's presents
 //! so far) and what happened: `start pid=<pid> arm=<arm>`, `setup`,
-//! `replaced <n>`, `open answered n=<picks>`, `save answered some=<bool>`,
+//! `replaced <n> tick=<tick>` (the twice arm's second also `gap=<ticks>
+//! gap_ms=<ms>`), `open answered n=<picks>`, `save answered some=<bool>`,
 //! `<panel> failed <error>`, `grid ...`, `idle ...`, `free ...`,
 //! `close pending=<bool>`, `exit ...`, `ends ...`,
 //! `verdict pass|fail|eye|inconclusive`.
@@ -57,9 +60,15 @@
 //!    (⌘Q). Passes when the open answered at least one path and the save
 //!    a path; an empty answer (Cancel, Escape) fails.
 //! 2. **twice**: as pick, but the sheet is replaced twice inside the first
-//!    one's dismissal (ticks 240 and 250, 42 ms apart): the middle sheet is
-//!    begun while the first animates out, so AppKit queues it, and it is
-//!    ended while still queued. Its text says `ORPHAN`: it must never stay
+//!    one's dismissal (ticks 240 and 240 + the gap, `KUI_PANELS_TWICE_GAP`
+//!    ticks, default 10: 42 ms): the middle sheet is begun while the first
+//!    animates out, so AppKit queues it, and it is ended while still
+//!    queued. When the gap is too short, the second replace's cancel
+//!    reaches the middle sheet's job before it runs, and the sheet is
+//!    dropped unbegun: `twice ends ... began=false`, from the panels the
+//!    table ended since the first replace (2: the middle sheet had begun
+//!    and its cancel ended it; 1: only the first sheet was ended); sweep
+//!    the gap up until `queued >= 1`. Its text says `ORPHAN`: it must never stay
 //!    up (a flash as AppKit shows it at once is no orphan). One second
 //!    after the second replace, `twice ends ...` reads the ends, and the
 //!    verdict follows them, in this order:
@@ -77,8 +86,8 @@
 //!
 //!    Pick a file in the last sheet (an empty answer fails), then quit. A
 //!    quit by a signal once the read has run needs no pick, so the arm
-//!    repeats unattended (`kill -TERM <pid>` 3 s after the `setup` line)
-//!    until `queued >= 1`.
+//!    repeats unattended (`kill -TERM <pid>` once the `twice ends` line is
+//!    written), sweeping the gap until `queued >= 1`.
 //! 3. **close**: the open sheet's text says to quit without picking. Quit
 //!    (⌘Q; unattended, `kill -TERM <pid>`, the pid from the `start` line,
 //!    once the `setup` line is written): the
@@ -160,11 +169,15 @@ const FREE_QUIT_CUE: &str = "KUI panels check (free panel): quit now (Command-Q)
 const SAVE_NAME: &str = "kui-panels-check.txt";
 /// The feed tick of the first replacement (pick and twice arms): 1 s.
 const REPLACE_TICK: u64 = 240;
-/// The twice arm's second replacement: 42 ms later, inside the first
-/// sheet's dismissal (about 250 ms).
-const SECOND_REPLACE_TICK: u64 = 250;
-/// The twice arm's orphan read: 1 s after the second replacement.
-const ORPHAN_READ_TICK: u64 = SECOND_REPLACE_TICK + 240;
+/// The twice arm's ticks from the first replacement to the second, unless
+/// `KUI_PANELS_TWICE_GAP` names others: 42 ms, inside the first sheet's
+/// dismissal (about 250 ms).
+const TWICE_GAP_DEFAULT: u64 = 10;
+/// The largest `KUI_PANELS_TWICE_GAP`: 1 s.
+const TWICE_GAP_MAX: u64 = 240;
+/// The twice arm's orphan read: this many ticks (1 s) after the second
+/// replacement.
+const ORPHAN_READ_AFTER: u64 = 240;
 /// How long a grid read lasts.
 const GRID_NS: u64 = 2_000_000_000;
 /// The feed's period: 240 Hz.
@@ -185,8 +198,9 @@ const IDLE_FRAMES_ALLOWED: u64 = 2;
 const IDLE_WAKES_ALLOWED: u64 = 6;
 /// The arm names `KUI_PANELS_ARM` takes (unset is `pick`).
 const ARMS: &str = "pick, twice, close, idle, free";
-/// The exit code of an unknown arm.
-const UNKNOWN_ARM: u8 = 64;
+/// The exit code of a setting not taken (an unknown arm, a gap out of
+/// range): `EX_USAGE`.
+const USAGE: u8 = 64;
 
 /// When the process started.
 static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -196,6 +210,11 @@ static COUNTS: OnceLock<Arc<WindowCounts>> = OnceLock::new();
 static IDLE_ANSWERED: AtomicBool = AtomicBool::new(false);
 /// The twice arm's orphan read: the ends 1 s after the second replace.
 static TWICE_READ: OnceLock<PanelEnds> = OnceLock::new();
+/// The twice arm's gap (`KUI_PANELS_TWICE_GAP`), once read.
+static TWICE_GAP: OnceLock<u64> = OnceLock::new();
+/// The panels ended before the first replacement (the twice arm's
+/// `began` reads the rise from here).
+static ENDED_BEFORE_REPLACE: OnceLock<u64> = OnceLock::new();
 /// Why the run ended (the exit hook's).
 static EXIT_REASON: OnceLock<ExitReason> = OnceLock::new();
 /// What the arm saw that its verdict needs.
@@ -257,12 +276,13 @@ impl Arm {
         }
     }
 
-    /// The replacements: at which tick, with which text.
-    const fn replacements(self) -> &'static [(u64, &'static str)] {
-        match self {
-            Self::Pick => &[(REPLACE_TICK, PICK_CUE)],
-            Self::Twice => &[(REPLACE_TICK, ORPHAN_CUE), (SECOND_REPLACE_TICK, PICK_CUE)],
-            Self::Close | Self::Idle | Self::Free => &[],
+    /// The replacement at `index`, if any: at which tick, with which text.
+    fn replacement(self, index: usize) -> Option<(u64, &'static str)> {
+        match (self, index) {
+            (Self::Pick, 0) => Some((REPLACE_TICK, PICK_CUE)),
+            (Self::Twice, 0) => Some((REPLACE_TICK, ORPHAN_CUE)),
+            (Self::Twice, 1) => Some((REPLACE_TICK + twice_gap(), PICK_CUE)),
+            _ => None,
         }
     }
 
@@ -276,6 +296,24 @@ impl Arm {
             Self::Free => &["free-picked", "free-quit-lost"],
         }
     }
+}
+
+/// The twice arm's gap: ticks from the first replacement to the second.
+fn twice_gap() -> u64 {
+    TWICE_GAP.get().copied().unwrap_or(TWICE_GAP_DEFAULT)
+}
+
+/// The gap `KUI_PANELS_TWICE_GAP` names: unset is the default; anything
+/// but a whole number from 1 to [`TWICE_GAP_MAX`] is returned as the error.
+fn twice_gap_from_env() -> Result<u64, String> {
+    let Some(value) = std::env::var_os("KUI_PANELS_TWICE_GAP") else {
+        return Ok(TWICE_GAP_DEFAULT);
+    };
+    value
+        .to_str()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|gap| (1..=TWICE_GAP_MAX).contains(gap))
+        .ok_or_else(|| value.to_string_lossy().into_owned())
 }
 
 /// The record file.
@@ -558,24 +596,44 @@ fn on_tick(check: &mut Check, marks: &mut Marks, tick: &mut u64) {
     check.tick.set(marks, tick);
     let arm = *check.arm.get_mut();
     let done = *check.replaced.get_mut();
-    if let Some(&(at, cue)) = arm.replacements().get(done)
+    if let Some((at, cue)) = arm.replacement(done)
         && tick >= at
     {
         *check.replaced.get_mut() = done + 1;
+        if done == 0 {
+            let _ = ENDED_BEFORE_REPLACE.set(panel_ends().ended);
+        }
+        // The twice arm's second replace names its gap.
+        let gap = if arm == Arm::Twice && done == 1 {
+            let gap = twice_gap();
+            format!(" gap={gap} gap_ms={}", gap * 4_167 / 1_000)
+        } else {
+            String::new()
+        };
         let panel = OpenPanel::files().titled(cue);
         match check.open.get_mut().start(&mut check.picked, marks, panel) {
-            Ok(_) => record(&format!("replaced {} tick={tick}", done + 1)),
-            Err(refused) => record(&format!("replace {} refused {refused:?}", done + 1)),
+            Ok(_) => record(&format!("replaced {} tick={tick}{gap}", done + 1)),
+            Err(refused) => record(&format!("replace {} refused {refused:?}{gap}", done + 1)),
         }
         arm_grid(check, "replace");
         return;
     }
-    if arm == Arm::Twice && tick >= ORPHAN_READ_TICK && std::mem::take(check.orphan_read.get_mut())
+    if arm == Arm::Twice
+        && tick >= REPLACE_TICK + twice_gap() + ORPHAN_READ_AFTER
+        && std::mem::take(check.orphan_read.get_mut())
     {
         let read = panel_ends();
         let _ = TWICE_READ.set(read);
+        // The first replace's cancel ended the first sheet; the second's
+        // ended the middle one only if its job had run (a cancel ends
+        // only a panel showing; one not yet begun is dropped unrun).
+        let since = read
+            .ended
+            .saturating_sub(ENDED_BEFORE_REPLACE.get().copied().unwrap_or(0));
         record(&format!(
-            "twice ends tick={tick} {} reads={}",
+            "twice ends tick={tick} gap={} began={} ended_since_replace={since} {} reads={}",
+            twice_gap(),
+            since >= 2,
             ends(),
             twice_outcome(&read).1
         ));
@@ -892,13 +950,26 @@ fn main() -> ExitCode {
             record(&format!(
                 "error unknown KUI_PANELS_ARM={unknown:?}; accepted: unset (pick), {ARMS}"
             ));
-            return ExitCode::from(UNKNOWN_ARM);
+            return ExitCode::from(USAGE);
         }
     };
+    match twice_gap_from_env() {
+        Ok(gap) => {
+            let _ = TWICE_GAP.set(gap);
+        }
+        Err(bad) => {
+            record(&format!(
+                "error KUI_PANELS_TWICE_GAP={bad:?} not taken; accepted: unset \
+                 ({TWICE_GAP_DEFAULT}) or whole ticks 1 to {TWICE_GAP_MAX}"
+            ));
+            return ExitCode::from(USAGE);
+        }
+    }
     record(&format!(
-        "start pid={} arm={}",
+        "start pid={} arm={} twice_gap={}",
         std::process::id(),
-        arm.name()
+        arm.name(),
+        twice_gap()
     ));
     let options = WindowOptions {
         title: "kui: panels check".to_owned(),
