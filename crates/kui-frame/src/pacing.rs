@@ -126,10 +126,18 @@
 //!    its startup probes read 1 on a path two deep, and the 2026-12-08
 //!    window run probed it on a doubling ladder to a minute, each probe a
 //!    repeat and a chance at a shallow landing) is raised, and a path still
-//!    deep costs two repeats, not one a minute. What that gives up: a path
-//!    that comes back shallower after its ladder is not probed for; its
-//!    frames, each queued behind the one before, stay a refresh deep until
-//!    idle, a path change or a drain finds it.
+//!    deep costs two repeats in its first second. If the startup's
+//!    confirming probe is still due (it waits while the floor stands above
+//!    the lowest), it runs on the next steady reading. Two probes can be
+//!    wrong: a compositor miss on each probe's frame hides both drains (the
+//!    DELL's misses cluster, and clustered misses are what raise it to a
+//!    false 3), and a path can come back shallower later; either leaves
+//!    every frame a refresh deep, and a miss's skip drains only the miss's
+//!    own refresh. So a lowest floor the ladder set is rechecked: one probe
+//!    [`RECHECK_FIRST_GAP`] after it was set, then at gaps that double to
+//!    [`PROBE_MAX_GAP`], on steady readings once the confirmation has run,
+//!    each drain guarded as below. A reading lower than the lowest ends the
+//!    rechecks: the lowest is a reading again.
 //!
 //!    The shallow landing (F-691 (b)). The DELL shows the first frame
 //!    planned after an empty target, with nothing queued in front, a
@@ -143,7 +151,9 @@
 //!    below it after that one; the [`FLOOR_DROP_READINGS`]th in a row
 //!    lowers the floor to the highest of them, and a reading at the lowest
 //!    or above, or a frame after idle, ends the run unread. A path that
-//!    came back costs two readings' wait; a lone early landing, nothing.
+//!    came back costs two readings' wait; a lone early landing after a skip
+//!    or probe, nothing. A frame after idle, or after a target the stream
+//!    itself left empty, is not guarded: its landing is read as it comes.
 //!
 //!    The lowest floor is the window's path's (F-708). Full screen is
 //!    another surface, often a refresh shallower than the desktop: with one
@@ -356,9 +366,13 @@ pub const FLOOR_SLOTS: usize = 256;
 pub const FLOOR_RISE_READINGS: u32 = 3;
 
 /// Judged readings in a row below the path's lowest floor, from the first
-/// frame planned after a skip or probe, that lower the floor: as many as
-/// raise it (rule 4 in the module docs).
-pub const FLOOR_DROP_READINGS: u32 = FLOOR_RISE_READINGS;
+/// frame planned after a skip or probe, that lower the floor (rule 4 in
+/// the module docs).
+///
+/// In the 2026-12-08 window run, one of the DELL's nine early landings
+/// after a probe ran three frames or more; a path that came back waits two
+/// readings.
+pub const FLOOR_DROP_READINGS: u32 = 3;
 
 /// The wait, on the presented clock, before the first probe of a floor
 /// above the path's lowest (rule 4 in the module docs): a quarter of
@@ -370,6 +384,18 @@ pub const PROBE_FIRST_GAP: Duration = Duration::from_millis(250);
 /// They test a floor above the path's lowest (rule 4 in the module docs):
 /// [`PROBE_FIRST_GAP`] after the floor got there, then twice that later.
 pub const LADDER_PROBES: u32 = 2;
+
+/// The wait before the first recheck of a lowest floor the ladder set.
+///
+/// Rechecks run at gaps that double from this to [`PROBE_MAX_GAP`] (rule 4
+/// in the module docs): a floor the ladder kept because a miss hid both
+/// its probes' drains, or a path that came back shallower, costs a refresh
+/// a frame for this long, not until idle.
+pub const RECHECK_FIRST_GAP: Duration = Duration::from_secs(4);
+
+/// The longest wait between rechecks: about one repeat a minute while the
+/// floor stands.
+pub const PROBE_MAX_GAP: Duration = Duration::from_secs(64);
 
 /// Presented gaps the grid learns its period from (the newest ones).
 pub const GRID_SAMPLES: usize = 64;
@@ -395,6 +421,8 @@ const FLOOR_SPAN_NS: u64 = FLOOR_SPAN.as_nanos() as u64;
 const PROBE_FIRST_GAP_NS: u64 = PROBE_FIRST_GAP.as_nanos() as u64;
 /// The ladder's gap once [`LADDER_PROBES`] probes have doubled it.
 const LADDER_DONE_GAP_NS: u64 = PROBE_FIRST_GAP_NS << LADDER_PROBES;
+const RECHECK_FIRST_GAP_NS: u64 = RECHECK_FIRST_GAP.as_nanos() as u64;
+const PROBE_MAX_GAP_NS: u64 = PROBE_MAX_GAP.as_nanos() as u64;
 const PACE_MAX_SPIN_NS: u64 = PACE_MAX_SPIN.as_nanos() as u64;
 const PACED_CALL_SLACK_NS: u64 = crate::PACED_CALL_SLACK.as_nanos() as u64;
 const GPU_MISS_EXCESS_NS: u64 = GPU_MISS_EXCESS.as_nanos() as u64;
@@ -675,6 +703,9 @@ pub struct PaceCounts {
     /// Floors above the path's lowest that the ladder's probes found the
     /// path holding, made its lowest (rule 4).
     pub rebases: u64,
+    /// Probes of a lowest floor the ladder set (rule 4); counted in
+    /// `probes` too.
+    pub rechecks: u64,
 }
 
 /// The refresh grid learned from presented times: a fixed-rate display's
@@ -1202,6 +1233,11 @@ pub struct Pacer {
     /// due.
     probe_at: Option<u64>,
     probe_gap_ns: u64,
+    /// When the lowest floor the ladder set is probed again, guarded, and
+    /// the gap after that one (rule 4); `None` while the lowest floor is
+    /// one the path read.
+    recheck_at: Option<u64>,
+    recheck_gap_ns: Option<u64>,
     /// The skip due is a probe of a raised floor: applied, it doubles the
     /// gap to the next; dropped after idle, it tested nothing.
     probe_due: bool,
@@ -1294,6 +1330,8 @@ impl Pacer {
             startup: None,
             probe_at: None,
             probe_gap_ns: PROBE_FIRST_GAP_NS,
+            recheck_at: None,
+            recheck_gap_ns: None,
             probe_due: false,
             confirm_at: None,
             confirm_due: false,
@@ -1401,6 +1439,8 @@ impl Pacer {
         }
         self.probe_at = None;
         self.probe_gap_ns = PROBE_FIRST_GAP_NS;
+        self.recheck_at = None;
+        self.recheck_gap_ns = None;
         self.confirm_at = None;
         self.floor_probed = false;
         self.base = self
@@ -1563,6 +1603,8 @@ impl Pacer {
             self.startup = None;
             self.probe_at = None;
             self.probe_gap_ns = PROBE_FIRST_GAP_NS;
+            self.recheck_at = None;
+            self.recheck_gap_ns = None;
             self.probe_due = false;
             self.confirm_at = None;
             self.confirm_due = false;
@@ -2388,6 +2430,10 @@ impl Pacer {
             None => true,
         };
         let floor = self.window.floor().unwrap_or(late);
+        if before.is_some() && self.window.floor() != before {
+            // Before the judge reads it: the probe rule tests the new floor.
+            self.restart_ladder();
+        }
         // Nor does it read a frame after idle once it has a phase (rule 5).
         let idle = self.reserve.learned()
             && previous.is_some_and(|previous| {
@@ -2439,14 +2485,11 @@ impl Pacer {
         if late > floor {
             self.counts.late_readings += 1;
         }
-        self.judge(&frame, late, floor, landing, presented, check);
+        self.judge(&frame, late, floor, landing, presented, check, held);
         let after = self.window.floor();
         if before.is_some() && after != before {
             self.counts.floor_changes += 1;
             self.floor_probed = false;
-            // The ladder starts again at the new floor.
-            self.probe_at = None;
-            self.probe_gap_ns = PROBE_FIRST_GAP_NS;
             self.reserve.floor_moved();
             // A rise read against the old floor, and a lead suspected
             // there, go with it.
@@ -2499,7 +2542,13 @@ impl Pacer {
     }
 
     /// The drain rule and the floor-rise rule for one reading of `frame`
-    /// (rule 4); `check` is the rise check `frame` was called for.
+    /// (rule 4); `check` is the rise check `frame` was called for, and
+    /// `held` says the shallow guard holds the reading (no probe rule runs
+    /// on it).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one reading's parts, read once on the reading path"
+    )]
     fn judge(
         &mut self,
         frame: &Unread,
@@ -2508,6 +2557,7 @@ impl Pacer {
         landing: Landing,
         at: u64,
         check: Option<RiseCheck>,
+        held: bool,
     ) {
         if self.skip_due > 0 {
             return;
@@ -2589,7 +2639,11 @@ impl Pacer {
         let excess = late - floor;
         if excess <= 0 {
             self.rise = None;
-            self.at_floor(floor, at, !frame.after_idle);
+            // A held reading is not at the floor: it waits for the ones
+            // after it (the shallow guard).
+            if !held {
+                self.at_floor(floor, at, !frame.after_idle);
+            }
             return;
         }
         let by_display = !ours && !proven && !frame.after_idle;
@@ -2637,6 +2691,7 @@ impl Pacer {
 
     /// The floor-rise rule's rise to `level`, read at `at` (rule 4).
     fn raise_floor(&mut self, level: i64, at: u64) {
+        self.restart_ladder();
         self.window.clear();
         self.window.push(at, level);
         self.rise = None;
@@ -2673,6 +2728,11 @@ impl Pacer {
                 floor
             }
         };
+        if self.base.is_some_and(|kept| base < kept) {
+            // Read lower: the path's lowest is a reading again.
+            self.recheck_at = None;
+            self.recheck_gap_ns = None;
+        }
         self.base = Some(base);
         if floor <= base {
             self.probe_at = None;
@@ -2683,6 +2743,24 @@ impl Pacer {
             if steady && self.confirm_at.is_some_and(|due| at >= due) {
                 self.confirm_due = true;
                 self.probe();
+                return;
+            }
+            // A lowest floor the ladder set is rechecked on steady frames
+            // once the confirmation has run; its drain is guarded.
+            if let Some(gap) = self.recheck_gap_ns
+                && steady
+                && self.confirm_at.is_none()
+            {
+                match self.recheck_at {
+                    None => self.recheck_at = Some(at.saturating_add(gap)),
+                    Some(due) if at >= due => {
+                        self.recheck_at = None;
+                        self.recheck_gap_ns = Some((gap * 2).min(PROBE_MAX_GAP_NS));
+                        self.counts.rechecks += 1;
+                        self.probe();
+                    }
+                    Some(_) => {}
+                }
             }
             return;
         }
@@ -2692,6 +2770,8 @@ impl Pacer {
             None if self.probe_gap_ns >= LADDER_DONE_GAP_NS => {
                 self.base = Some(floor);
                 self.probe_gap_ns = PROBE_FIRST_GAP_NS;
+                self.recheck_at = None;
+                self.recheck_gap_ns = Some(RECHECK_FIRST_GAP_NS);
                 self.counts.rebases += 1;
             }
             None => self.probe_at = Some(at.saturating_add(self.probe_gap_ns)),
@@ -2708,6 +2788,13 @@ impl Pacer {
         self.counts.startup_probes += 1;
         self.probe();
         self.startup_due = true;
+    }
+
+    /// The probe ladder starts again: the floor moved (rule 4).
+    const fn restart_ladder(&mut self) {
+        self.probe_at = None;
+        self.probe_gap_ns = PROBE_FIRST_GAP_NS;
+        self.recheck_at = None;
     }
 
     /// Skip one target to see whether the floor is a queue.
@@ -3173,6 +3260,18 @@ mod tests {
                     other => panic!("{other:?} at {}", self.now),
                 }
             }
+        }
+
+        /// Frames until `done` holds, at most `most` of them: whether it
+        /// does.
+        fn run_until(&mut self, most: u64, done: impl Fn(&Self) -> bool) -> bool {
+            for _ in 0..most {
+                if done(self) {
+                    return true;
+                }
+                self.run(1);
+            }
+            done(self)
         }
 
         /// One frame asked for `gap` after the clock: the readings due
@@ -4107,8 +4206,15 @@ mod tests {
         let floor = sim.pacer.floor().expect("a floor");
         sim.pacer.skip_due = 0;
         sim.pacer.judge_from = None;
-        sim.pacer
-            .judge(frame, floor + excess, floor, landing, frame.target_ns, None);
+        sim.pacer.judge(
+            frame,
+            floor + excess,
+            floor,
+            landing,
+            frame.target_ns,
+            None,
+            false,
+        );
     }
 
     /// A suspected lead is proven by one of the next three judged frames
@@ -5462,22 +5568,23 @@ mod tests {
 
     /// A floor above the path's lowest is probed [`PROBE_FIRST_GAP`] after
     /// it rose and twice that after the first probe. Two probes that change
-    /// nothing make it the path's lowest (F-758): nothing probes it again
-    /// while the path stays deep (the pacer before F-758 probed on at gaps
-    /// doubling to a minute, a repeat each).
+    /// nothing make it the path's lowest (F-758), and then it is rechecked:
+    /// [`RECHECK_FIRST_GAP`] after that, then at gaps that double up to
+    /// [`PROBE_MAX_GAP`], and on at that gap while the path stays deep.
     #[test]
-    fn a_raised_floor_is_probed_twice_then_kept_as_the_paths_lowest() {
+    fn a_raised_floor_is_probed_twice_then_rechecked_at_doubling_gaps() {
         let mut sim = dell(600 * US);
         sim.run(200);
         assert_eq!(sim.pacer.base, Some(1));
         sim.deadline += DELL.period_ns;
         let (startup, readings) = (sim.probed_at.len(), sim.readings.len());
-        // About 200 s of frames.
+        // About 200 s of frames: past two rechecks at the longest gap.
         sim.run(33_000);
         assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
-        assert_eq!(sim.pacer.counts().rebases, 1);
+        let counts = sim.pacer.counts();
+        assert_eq!((counts.rebases, counts.rechecks), (1, 6), "{counts:?}");
         let probes = &sim.probed_at[startup..];
-        assert_eq!(probes.len(), LADDER_PROBES as usize, "{probes:?}");
+        assert_eq!(probes.len(), LADDER_PROBES as usize + 6, "{probes:?}");
         // A gap starts at the first judged reading at the floor, a few
         // frames after the rise or the probe before.
         let risen = sim.readings[readings..]
@@ -5485,10 +5592,15 @@ mod tests {
             .position(|reading| reading.floor == 2)
             .map(|at| sim.glasses[readings + at])
             .expect("the floor rose");
-        for (gap, expected) in [
-            (probes[0] - risen, PROBE_FIRST_GAP_NS),
-            (probes[1] - probes[0], 2 * PROBE_FIRST_GAP_NS),
-        ] {
+        let mut expected = vec![PROBE_FIRST_GAP_NS, 2 * PROBE_FIRST_GAP_NS];
+        let mut recheck = RECHECK_FIRST_GAP_NS;
+        for _ in 0..6 {
+            expected.push(recheck);
+            recheck = (recheck * 2).min(PROBE_MAX_GAP_NS);
+        }
+        let gaps = std::iter::once(probes[0] - risen)
+            .chain(probes.windows(2).map(|pair| pair[1] - pair[0]));
+        for (gap, expected) in gaps.zip(expected) {
             assert!(
                 (expected..expected + 50 * MS).contains(&gap),
                 "{gap} ns, expected {expected}"
@@ -5496,45 +5608,64 @@ mod tests {
         }
     }
 
-    /// The ladder starts again at each floor change (rule 4): a floor that
-    /// rises again between its first probe and its second is probed
-    /// [`PROBE_FIRST_GAP`] after it got there, not on the gap the floor
-    /// below had doubled to.
+    /// The ladder starts again at each floor change, before the reading
+    /// that moved the floor is judged (rule 4): a probe due on the floor
+    /// below goes with it. Floor 2's second probe falls due 30 ms after
+    /// the path goes a refresh deeper; floor 3's first probe comes
+    /// [`PROBE_FIRST_GAP`] after the rise, not at the rise.
     #[test]
     fn the_ladder_starts_again_at_a_floor_change() {
         let mut sim = dell(600 * US);
         sim.run(200);
         sim.deadline += DELL.period_ns;
         let startup = sim.probed_at.len();
-        while sim.probed_at.len() == startup {
-            sim.run(1);
-        }
-        let first = sim.probed_at[startup];
-        while sim
-            .glasses
-            .last()
-            .is_some_and(|&glass| glass < first + 100 * MS)
-        {
-            sim.run(1);
-        }
+        assert!(sim.run_until(1_000, |sim| sim.probed_at.len() > startup));
+        assert!(sim.run_until(100, |sim| sim.pacer.probe_at.is_some()));
+        let due = sim.pacer.probe_at.expect("floor 2's second probe");
+        assert!(sim.run_until(1_000, |sim| {
+            sim.glasses
+                .last()
+                .is_some_and(|&glass| glass + 30 * MS >= due)
+        }));
         sim.deadline += DELL.period_ns;
         let readings = sim.readings.len();
-        while sim.pacer.floor() != Some(3) {
-            sim.run(1);
-        }
+        assert!(sim.run_until(1_000, |sim| sim.pacer.floor() == Some(3)));
         let risen = sim.readings[readings..]
             .iter()
             .position(|reading| reading.floor == 3)
             .map(|at| sim.glasses[readings + at])
             .expect("the floor rose");
-        while sim.probed_at.len() == startup + 1 {
-            sim.run(1);
-        }
-        let gap = sim.probed_at[startup + 1] - risen;
+        let before = sim.probed_at.len();
+        assert!(sim.run_until(1_000, |sim| sim.probed_at.len() > before));
+        let gap = sim.probed_at[before] - risen;
         assert!(
             (PROBE_FIRST_GAP_NS..PROBE_FIRST_GAP_NS + 50 * MS).contains(&gap),
             "{gap} ns after the rise to 3"
         );
+    }
+
+    /// A ladder probe that drains the floor to a level still above the
+    /// path's lowest changed something: the ladder starts again there, a
+    /// floor no probe has tested, rather than taking it as the path's
+    /// lowest. Floor 3 over a lowest of 1: the first probe finds the path
+    /// three deep; the path is back to one deep before the second probe,
+    /// which drains a refresh of the queue that leaves (floor 2); floor 2's
+    /// ladder drains the rest.
+    #[test]
+    fn a_probe_that_drains_to_a_floor_above_the_lowest_starts_the_ladder_again() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.deadline += 2 * t;
+        assert!(sim.run_until(1_000, |sim| sim.pacer.floor() == Some(3)));
+        let probes = sim.probed_at.len();
+        assert!(sim.run_until(1_000, |sim| sim.probed_at.len() > probes));
+        sim.run(20);
+        sim.deadline -= 2 * t;
+        sim.run(3_000);
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(1), Some(1)));
+        assert!(sim.last_late(8).iter().all(|&late| late == 1));
+        assert_eq!(sim.pacer.counts().rebases, 0);
     }
 
     /// F-758: a lowest floor read too low on arrival is raised by the
@@ -5542,8 +5673,8 @@ mod tests {
     /// the 2026-12-08 window run; 60 here, so the startup probes end among
     /// them), so its startup probes read 1 on a path two deep; two probes
     /// of the floor 2 that follow change nothing, so 2 is the path's
-    /// lowest, and after the startup's confirmation nothing probes it again
-    /// in the next minute.
+    /// lowest. After the startup's confirmation, the only probes in the
+    /// next minute are its rechecks, and the floor stays.
     #[test]
     fn a_lowest_floor_too_low_on_arrival_is_raised_by_the_ladder() {
         let mut sim = dell_path();
@@ -5555,13 +5686,19 @@ mod tests {
         }
         assert!(read_1, "the arrival's lowest floor");
         assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
-        let counts = sim.pacer.counts();
+        let (counts, readings) = (sim.pacer.counts(), sim.readings.len());
         while sim.now < BASE + 62_000 * MS {
             sim.run(1);
         }
-        assert_eq!(sim.pacer.counts().probes, counts.probes);
-        assert_eq!(sim.pacer.counts().rebases, 1);
-        assert_eq!(sim.pacer.floor(), Some(2));
+        assert!(
+            sim.readings[readings..]
+                .iter()
+                .all(|reading| reading.floor == 2)
+        );
+        let now = sim.pacer.counts();
+        assert_eq!(now.rebases, 1);
+        assert_eq!(now.probes - counts.probes, now.rechecks - counts.rechecks);
+        assert_eq!(now.rechecks - counts.rechecks, 4, "{now:?}");
     }
 
     /// F-691 (b): a frame planned after a probe that lands a refresh below
@@ -5583,20 +5720,20 @@ mod tests {
         while sim.now < BASE + 3_000 * MS {
             sim.run(1);
         }
-        let counts = sim.pacer.counts();
-        assert_eq!(
-            (counts.shallow_held, counts.shallow_dropped),
-            (1, 1),
-            "{counts:?}"
+        assert!(
+            sim.readings[readings..]
+                .iter()
+                .all(|reading| reading.floor == 2)
         );
         assert_eq!(
             sim.depths(from).iter().filter(|&&depth| depth == 1).count(),
             1
         );
-        assert!(
-            sim.readings[readings..]
-                .iter()
-                .all(|reading| reading.floor == 2)
+        let counts = sim.pacer.counts();
+        assert_eq!(
+            (counts.shallow_held, counts.shallow_dropped),
+            (1, 1),
+            "{counts:?}"
         );
     }
 
@@ -5615,13 +5752,6 @@ mod tests {
         while sim.now < BASE + 3_000 * MS {
             sim.run(1);
         }
-        let counts = sim.pacer.counts();
-        assert_eq!(
-            (counts.shallow_held, counts.shallow_dropped),
-            (1, 0),
-            "{counts:?}"
-        );
-        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(1), Some(1)));
         let first = readings
             + sim.readings[readings..]
                 .iter()
@@ -5632,29 +5762,83 @@ mod tests {
             .map(|reading| reading.floor)
             .collect();
         assert_eq!(floors, [2, 2, 1]);
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(1), Some(1)));
+        let counts = sim.pacer.counts();
+        assert_eq!(
+            (counts.shallow_held, counts.shallow_dropped),
+            (1, 0),
+            "{counts:?}"
+        );
     }
 
-    /// What F-758's ladder gives up: a path that comes back a refresh
-    /// shallower after the ladder took its deeper floor as the path's
-    /// lowest is not probed for, so its frames, each queued a refresh
-    /// behind the one before, stay a refresh deep while the stream runs.
-    /// Idle ends it: the first frame after a rest reads the path again.
+    /// A reading the shallow guard holds is not at the floor: judged, it
+    /// runs no probe rule. With floor 2's ladder done over a lowest of 1, a
+    /// held reading neither makes 2 the path's lowest nor fires a probe;
+    /// the same reading not held does (the positive control).
     #[test]
-    fn a_path_back_after_the_ladder_stays_deep_until_idle() {
+    fn a_held_reading_runs_no_probe_rule() {
+        for held in [true, false] {
+            let mut sim = dell(600 * US);
+            sim.run(200);
+            sim.deadline += DELL.period_ns;
+            assert!(sim.run_until(1_000, |sim| sim.pacer.floor() == Some(2)));
+            assert_eq!(sim.pacer.base, Some(1));
+            let frame = sim
+                .pacer
+                .unread
+                .iter()
+                .flatten()
+                .copied()
+                .find(|frame| !frame.lead.check)
+                .expect("a frame in flight");
+            sim.pacer.probe_at = None;
+            sim.pacer.probe_gap_ns = LADDER_DONE_GAP_NS;
+            sim.pacer.skip_due = 0;
+            sim.pacer.judge_from = None;
+            let probes = sim.pacer.counts().probes;
+            sim.pacer
+                .judge(&frame, 1, 2, Landing::Off, frame.target_ns, None, held);
+            assert_eq!(
+                (sim.pacer.base, sim.pacer.counts().rebases),
+                if held { (Some(1), 0) } else { (Some(2), 1) },
+                "held {held}"
+            );
+            assert_eq!(sim.pacer.counts().probes, probes, "held {held}");
+        }
+    }
+
+    /// A path that comes back a refresh shallower after the ladder took its
+    /// deeper floor as the path's lowest is found by the first recheck:
+    /// until then its frames, each queued a refresh behind the one before,
+    /// stay a refresh deep (a miss's skip drains only its own refresh);
+    /// the recheck's drain lands a refresh shallower, three readings in a
+    /// row, and the floor follows.
+    #[test]
+    fn a_path_back_after_the_ladder_is_found_by_its_recheck() {
         let t = DELL.period_ns;
         let mut sim = dell(600 * US);
         sim.run(200);
         sim.deadline += t;
-        sim.run(300);
+        assert!(sim.run_until(1_000, |sim| sim.pacer.counts().rebases == 1));
+        let rebased = sim.now;
         assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
         sim.deadline -= t;
-        sim.run(2_000);
+        while sim.now < rebased + RECHECK_FIRST_GAP_NS - 200 * MS {
+            sim.run(1);
+        }
         assert_eq!(sim.pacer.floor(), Some(2));
         assert!(sim.last_late(200).iter().all(|&late| late == 2));
-        sim.after_idle(500 * MS);
-        sim.run(10);
-        assert_eq!(sim.pacer.floor(), Some(1));
-        assert!(sim.last_late(5).iter().all(|&late| late == 1));
+        while sim.now < rebased + RECHECK_FIRST_GAP_NS + 300 * MS {
+            sim.run(1);
+        }
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(1), Some(1)));
+        assert!(sim.last_late(20).iter().all(|&late| late == 1));
+        let counts = sim.pacer.counts();
+        assert_eq!(
+            (counts.rechecks, counts.shallow_held, counts.shallow_dropped),
+            (1, 1, 0),
+            "{counts:?}"
+        );
     }
 
     /// T is learned from presented times, not taken from the display: the
@@ -6611,7 +6795,8 @@ mod tests {
                 (0.20..=0.30).contains(&shape.late_share),
                 "{name}: {shape:?}"
             );
-            assert!(10 * shape.late_runs[&4] >= 7 * runs, "{name}: {shape:?}");
+            let fours = shape.late_runs.get(&4).copied().unwrap_or(0);
+            assert!(10 * fours >= 7 * runs, "{name}: {shape:?}");
             assert!(100 * at_2 >= 95 * shape.readings, "{name}: {shape:?}");
             assert_eq!(shape.floors.get(&1), None, "{name}: {shape:?}");
         }
@@ -6687,18 +6872,15 @@ mod tests {
     }
 
     /// F-691 (b) and F-758 on the DELL's misses and shallow landings, 64
-    /// replays an arm (printed with `--nocapture`). The pacer before this
-    /// rule read floor 1 in 13 of the 64 at `next` 60 % (935 readings),
-    /// probed 204 times and took 14.23 ms from target to glass: a stale
-    /// lowest floor of 1 from the arrival kept the ladder probing, and
-    /// each probe that landed shallower dropped the floor. Now the ladder
-    /// makes the floor it found twice the path's lowest, and a landing
-    /// below that waits for three readings: at most 4 replays touch the
-    /// floor of 1, under 1.5 probes a replay (the one false rise to 3 each
-    /// hold has costs one), and target to glass is the no-shallow arm's
-    /// within 0.1 ms. The control: with no shallow landings, nothing reads
-    /// a floor of 1. Floor 3 (a path three deep) is not the fix: it costs
-    /// every frame a refresh (F-691 (b)'s arm (b)).
+    /// replays an arm (printed with `--nocapture`): with the ladder making
+    /// the floor it found twice the path's lowest, rechecks of it, and a
+    /// landing below it waiting for three readings, at most 2 replays touch
+    /// a floor of 1 (without the guard, 3 and 5), under 1.75 probes a
+    /// replay (the one false rise to 3 each hold has costs one; rechecks
+    /// the rest), and target to glass is the no-shallow arm's within
+    /// 0.1 ms. The control: with no shallow landings, nothing reads a floor
+    /// of 1. Floor 3 (a path three deep) is not the fix: it costs every
+    /// frame a refresh (F-691 (b)'s arm (b)).
     #[test]
     fn the_dells_shallow_landings_keep_floor_2() {
         let clean = dell_shallow_replays(2, None);
@@ -6707,8 +6889,8 @@ mod tests {
         for next in [450, 600] {
             let totals = dell_shallow_replays(2, Some(next));
             println!("next {next}: {totals:?}");
-            assert!(totals.replays_at_floor_1 <= 4, "{totals:?}");
-            assert!(2 * totals.probes <= 3 * totals.replays as u64, "{totals:?}");
+            assert!(totals.replays_at_floor_1 <= 2, "{totals:?}");
+            assert!(4 * totals.probes <= 7 * totals.replays as u64, "{totals:?}");
             assert!(
                 totals.glass_ms_mean <= clean.glass_ms_mean + 0.1,
                 "{totals:?}"
@@ -6998,8 +7180,10 @@ mod tests {
     /// (the first drains the queue a refresh shallower path leaves, two
     /// find nothing more), onto the desktop two. The control: the same depths
     /// with no path change probe the desktop's floor twice, which makes it
-    /// the lowest (F-758), and nothing probes the full-screen legs after
-    /// it. A display move forgets every path's floor.
+    /// the lowest (F-758), then recheck it three times in the leg; the
+    /// first recheck in full screen finds the path back, and the desktop's
+    /// next leg starts the ladder again. A display move forgets every
+    /// path's floor.
     #[test]
     fn the_lowest_floor_is_the_paths() {
         let full = PacePath {
@@ -7040,7 +7224,7 @@ mod tests {
         assert_eq!(read, [(3, 0), (0, 0), (3, 1), (0, 0)], "{read:?}");
         let mut control = dell(600 * US);
         let read = path_tour(&mut control, &legs, false);
-        assert_eq!(read, [(0, 2), (0, 0), (0, 0)], "one path: {read:?}");
+        assert_eq!(read, [(0, 5), (0, 1), (0, 5)], "one path: {read:?}");
     }
 
     /// F-708: the frames in flight at a path change (the waiting plan's
