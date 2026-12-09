@@ -10,6 +10,18 @@
 //! design before KUI decoded a PNG of its own; where png does otherwise,
 //! the case says so. A panic is reported by the case's name, as a
 //! panic.
+//!
+//! Its broken copies, each failing the tests named: no IHDR pre-read
+//! (`a_header_kui_refuses_is_never_decoded`, `malformed_sbix_records`); no
+//! upper size bound (`a_header_kui_refuses_is_never_decoded`); no ppem 0
+//! refusal (`an_sbix_strike_of_ppem_0_holds_nothing`); KUI picking its own
+//! table (`kui_and_swash_read_the_same_colour_table`); sbix by its entry
+//! alone (`the_colour_table_is_picked_by_swash_s_rule`); no `PLTE` length
+//! check (`a_palette_of_part_entries_fails_at_its_decode`, a panic, and
+//! `color_png`'s unit test); a 48 MiB drawing bound
+//! (`a_largest_image_resampled_near_1_to_1_draws_within_the_bound`). The
+//! frame check's copy fails `color_png`'s unit test, one texel off fails
+//! the Apple hash, and png off kui-core's dependency gate fails it.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -212,12 +224,16 @@ const WALL: Duration = Duration::from_secs(10);
 const CPU: Duration = Duration::from_secs(1);
 
 /// The bytes a case may hold at its peak: one refused before its decode,
-/// and any other (a 1024 px image decoded and placed; the design's 48 MiB,
-/// from [`crate::color_glyph::MAX_SIDE`]). A refusal holds 256 bytes; one
-/// that reached png's header read would hold about 20 KB, so 4 KiB (the
-/// design had 64 KiB) tells the two apart.
+/// and any other. A refusal holds 256 bytes; one that reached png's header
+/// read would hold about 20 KB, so 4 KiB (the design had 64 KiB) tells the
+/// two apart. A drawing's worst is a 1024 px image ([`MAX_SIDE`]) drawn
+/// near 1:1, at 1023 px: its decode (4 MiB), the resampler's linear-light
+/// copy (16 MiB), its pass across (16 MiB) and down (16 MiB), and the
+/// image drawn into (4 MiB), about 56 MiB, which the near-1:1 control
+/// measures; 64 MiB holds it (the design had 48 MiB, from a 512 px draw's
+/// 33 MiB).
 const REFUSING: u64 = 4 << 10;
-const DRAWING: u64 = 48 << 20;
+const DRAWING: u64 = 64 << 20;
 
 /// What a case's thread measures, from [`Meter::arm`] to [`Meter::stop`].
 struct Meter {
@@ -328,6 +344,8 @@ fn face(records: &[(char, Vec<u8>)]) -> Vec<u8> {
 enum Ask {
     /// The glyph shaping gives for the character.
     Char(char),
+    /// The same, shaped and drawn at this size, px.
+    CharAt(char, f32),
     /// The first glyph id past the face's `maxp` count.
     PastMaxp,
 }
@@ -343,11 +361,16 @@ struct Glyph {
     ink: Option<[i32; 4]>,
 }
 
-/// Draw `ask` from `file` at 20 px through [`GlyphRasterizer::rasterize_key`]
-/// and [`GlyphRasterizer::ink_box`], on its own thread, bounded. Setup
-/// shapes the glyph and warms the rasterizer on a glyph with no record
-/// (`z`), so the measure is the glyph's alone.
+/// Draw `ask` from `file` at 20 px (or its own size) through
+/// [`GlyphRasterizer::rasterize_key`] and [`GlyphRasterizer::ink_box`], on
+/// its own thread, bounded. Setup shapes the glyph and warms the
+/// rasterizer on a glyph with no record (`z`), so the measure is the
+/// glyph's alone.
 fn run(file: Vec<u8>, ask: Ask) -> Ended<Glyph> {
+    let size = match ask {
+        Ask::CharAt(_, size) => size,
+        Ask::Char(_) | Ask::PastMaxp => 20.0,
+    };
     bounded(move |meter| {
         let library = bundled().font_data(file).default_family("Tuffy").build();
         let mut engine = TextEngine::new(&library);
@@ -355,7 +378,7 @@ fn run(file: Vec<u8>, ask: Ask) -> Ended<Glyph> {
             let shaped = engine
                 .shape_style(
                     &ch.to_string(),
-                    &TextStyle::default().font_size(20.0),
+                    &TextStyle::default().font_size(size),
                     None,
                     1.0,
                 )
@@ -365,7 +388,7 @@ fn run(file: Vec<u8>, ask: Ask) -> Ended<Glyph> {
         };
         let (warm, font) = key_of('z');
         let key = match ask {
-            Ask::Char(ch) => key_of(ch).0,
+            Ask::Char(ch) | Ask::CharAt(ch, _) => key_of(ch).0,
             Ask::PastMaxp => {
                 let count = font.as_swash().metrics(&[]).glyph_count;
                 let mut cache = warm.cache_key(font.0.id());
@@ -412,6 +435,9 @@ enum Expect {
     Nothing,
     /// A CBDT coverage bitmap draws in this box.
     Mask([i32; 4]),
+    /// Drawn resampled to `w` × `h`, placed by the origin `(0, 0)`, every
+    /// texel within 1 of this one (the image is all of it).
+    Resampled(u32, u32, [u8; 4]),
     /// No bitmap: its COLR layer draws (Tuffy's `A` in R 200 G 100 B 50
     /// at alpha 128).
     Colr,
@@ -460,6 +486,18 @@ fn check(wrong: &mut Vec<String>, name: &str, file: Vec<u8>, ask: Ask, expect: E
                 && !value.colour
                 && value.placed == Some(*placed)
                 && value.ink == value.placed
+        }
+        Expect::Resampled(w, h, texel) => {
+            let placed = Some([0, -(*h as i32), *w as i32, 0]);
+            value.answer == Ok(true)
+                && value.colour
+                && value.placed == placed
+                && value.ink == placed
+                && value.texels.len() == *w as usize * *h as usize
+                && value
+                    .texels
+                    .iter()
+                    .all(|t| t.iter().zip(texel).all(|(a, b)| a.abs_diff(*b) <= 1))
         }
         Expect::Colr => {
             let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
@@ -510,6 +548,24 @@ pub(crate) fn rgba16(w: u32, h: u32, texel: impl Fn(u32, u32) -> [u16; 4]) -> Ve
         .map(|y| wide((0..w).flat_map(|x| texel(x, y))))
         .collect();
     png_of([w, h], 16, 6, &[], &rows)
+}
+
+/// The near-1:1 resample control: a 1024 px image ([`MAX_SIDE`]) in a
+/// 1024 ppem strike, drawn at 1023 px, holds the resampler's whole working
+/// set (the drawing bound's derivation) and draws within it.
+#[test]
+fn a_largest_image_resampled_near_1_to_1_draws_within_the_bound() {
+    let colour = [10, 200, 30, 255];
+    let png = rgba8(MAX_SIDE, MAX_SIDE, |_, _| colour);
+    let mut sbix = tuffy_sbix(&[('A', record([0, 0], b"png ", &png))]);
+    // The one strike's ppem, after the 12-byte header and its offset.
+    sbix[12..14].copy_from_slice(&1024_u16.to_be_bytes());
+    check_all(vec![(
+        "1024 px at 1023",
+        face_of(sbix),
+        Ask::CharAt('A', 1023.0),
+        Expect::Resampled(1023, 1023, colour),
+    )]);
 }
 
 /// Positive controls: an 8-bit RGBA PNG and its interlaced copy draw the
@@ -859,6 +915,107 @@ fn a_damaged_png_fails_at_its_decode() {
     ]);
 }
 
+/// A palette that is not whole RGB entries (png 0.18.1 checks only 3 to
+/// 768 bytes, then panics expanding it) fails at its decode, at 8 and 1
+/// bits and interlaced, as does a palette image with no palette; a whole
+/// palette of 256 entries draws.
+#[test]
+fn a_palette_of_part_entries_fails_at_its_decode() {
+    let plte = |len: usize| chunk(b"PLTE", &(0..len).map(|n| n as u8).collect::<Vec<_>>());
+    let eight = |len: usize| png_of([2, 1], 8, 3, &[plte(len)], &narrow(&[&[0, 1]]));
+    let one_bit = |len: usize| png_of([2, 1], 1, 3, &[plte(len)], &narrow(&[&[0b0100_0000]]));
+    // 1 × 1, interlaced: only the first Adam7 pass has a pixel.
+    let interlaced = |len: usize| {
+        file(
+            ihdr([1, 1], 8, 3, 1),
+            &[plte(len), chunk(b"IDAT", &zlib_stored(&[0, 0]))],
+        )
+    };
+    let fails = |name, png| png_case(name, png, Expect::FailsDecoding);
+    check_all(vec![
+        fails("PLTE of 4 bytes, 8-bit", eight(4)),
+        fails("PLTE of 5 bytes, 8-bit", eight(5)),
+        fails("PLTE of 7 bytes, 8-bit", eight(7)),
+        fails("PLTE of 767 bytes, 8-bit", eight(767)),
+        fails("PLTE of 4 bytes, 1-bit", one_bit(4)),
+        fails("PLTE of 5 bytes, 1-bit", one_bit(5)),
+        fails("PLTE of 4 bytes, interlaced", interlaced(4)),
+        fails(
+            "a palette image with no PLTE",
+            png_of([2, 1], 8, 3, &[], &narrow(&[&[0, 1]])),
+        ),
+        png_case(
+            "a whole PLTE of 256 entries",
+            png_of([2, 1], 8, 3, &[plte(768)], &narrow(&[&[0, 255]])),
+            Expect::Draws(2, 1, vec![[0, 1, 2, 255], [253, 254, 255, 255]]),
+        ),
+    ]);
+}
+
+/// png's error paths fail at the decode, counted, and never panic: a row
+/// filter past 4, a stored block whose length and its complement
+/// disagree, a chunk length past 2^31 - 1 (an IDAT's runs out of input),
+/// an `IHDR` with a bad CRC, and an `eXIf` twice png's limit. A record of 20 bytes is refused before its
+/// decode (its header needs 29). What png does not check is pinned: a bad
+/// `IEND` CRC draws (nothing after the image data is read).
+#[test]
+fn png_error_paths_fail_at_the_decode() {
+    let whole = rgba8(2, 1, tile);
+    let header = || ihdr([2, 1], 8, 6, 0);
+    let rows = [tile(0, 0), tile(1, 0)].concat();
+    let filter_5 = file(
+        header(),
+        &[chunk(b"IDAT", &zlib_stored(&[&[5_u8][..], &rows].concat()))],
+    );
+    let mut nlen = zlib_stored(&[&[0_u8][..], &rows].concat());
+    // The zlib header, the block's first byte, then LEN: NLEN starts at 5.
+    nlen[5] ^= 1;
+    let len_nlen = file(header(), &[chunk(b"IDAT", &nlen)]);
+    let idat = || chunk(b"IDAT", &zlib_stored(&[&[0_u8][..], &rows].concat()));
+    // png checks a chunk's length as it starts one other than IDAT; an
+    // IDAT of that length runs out of input.
+    let huge = |tag: &[u8; 4], rest: Vec<Vec<u8>>| {
+        let mut huge = u32::MAX.to_be_bytes().to_vec();
+        huge.extend_from_slice(tag);
+        huge.extend_from_slice(&[0; 16]);
+        file(header(), &[vec![huge], rest].concat())
+    };
+    let mut bad_ihdr = whole.clone();
+    // Signature (8), then IHDR's length, tag and 13 bytes: its CRC is at 29.
+    bad_ihdr[29] ^= 1;
+    let exif = file(
+        header(),
+        &[chunk(b"eXIf", &vec![0; 2 * DECODER_LIMIT_BYTES]), idat()],
+    );
+    let mut bad_iend = whole.clone();
+    *bad_iend.last_mut().unwrap() ^= 1;
+    check_all(vec![
+        png_case("filter 5", filter_5, Expect::FailsDecoding),
+        png_case("LEN and NLEN disagree", len_nlen, Expect::FailsDecoding),
+        png_case(
+            "a tEXt length of 0xFFFFFFFF",
+            huge(b"tEXt", vec![idat()]),
+            Expect::FailsDecoding,
+        ),
+        png_case(
+            "an IDAT length of 0xFFFFFFFF",
+            huge(b"IDAT", Vec::new()),
+            Expect::FailsDecoding,
+        ),
+        png_case("an IHDR with a bad CRC", bad_ihdr, Expect::FailsDecoding),
+        png_case("eXIf twice png's limit", exif, Expect::FailsDecoding),
+        png_case("a 20-byte record", whole[..20].to_vec(), Expect::Refused),
+        png_case(
+            "an IEND with a bad CRC",
+            bad_iend,
+            Expect::Draws(2, 1, tiles(2, 1)),
+        ),
+    ]);
+}
+
+/// png's memory limit, as [`crate::color_png`] sets it (1 MiB).
+const DECODER_LIMIT_BYTES: usize = 1 << 20;
+
 /// PNG streams that draw: data split across IDATs mid-row, Adam7
 /// interlacing (one pixel wide too), an APNG's default image (in its
 /// animation or apart); an iCCP or zTXt bomb is skipped, bounded.
@@ -1076,30 +1233,99 @@ fn two_tables(patch: impl Fn(u32, u32) -> (u32, u32), maxp: bool) -> Vec<u8> {
         tuffy_sbix(&[('A', record([0, 0], b"png ", &rgba16(4, 4, |_, _| [0; 4])))]),
     ));
     let mut file = font_file(&tables);
+    repoint(&mut file, b"sbix", patch);
+    file
+}
+
+/// Rewrite the table directory entry of `tag` in the font `file`, as
+/// `(offset, length)` from `patch(offset, length)`.
+fn repoint(file: &mut [u8], tag: &[u8; 4], patch: impl Fn(u32, u32) -> (u32, u32)) {
     let count = usize::from(u16::from_be_bytes([file[4], file[5]]));
     let entry = (0..count)
         .map(|n| 12 + 16 * n)
-        .find(|&at| &file[at..at + 4] == b"sbix")
-        .expect("an sbix entry");
+        .find(|&at| &file[at..at + 4] == tag)
+        .expect("the table's entry");
     let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
     let (offset, length) = patch(word(entry + 8), word(entry + 12));
     file[entry + 8..entry + 12].copy_from_slice(&offset.to_be_bytes());
     file[entry + 12..entry + 16].copy_from_slice(&length.to_be_bytes());
+}
+
+/// Tuffy with the valid CBDT strike of [`two_tables`] and no sbix, its
+/// `CBDT` entry rewritten to `CBLC`'s when `shared`: one offset, which
+/// swash reads as an sbix table.
+fn one_offset(shared: bool) -> Vec<u8> {
+    let ramp: Vec<u8> = [0, 85, 170, 255].repeat(4);
+    let (cblc, cbdt) = cbdt_tables(&[(20, 8, 'A', 1, small_image(1, 4, 4, &ramp))]);
+    let mut tables = tables_of(TUFFY);
+    tables.push((*b"CBLC", cblc));
+    tables.push((*b"CBDT", cbdt));
+    let mut file = font_file(&tables);
+    if shared {
+        let count = usize::from(u16::from_be_bytes([file[4], file[5]]));
+        let cblc = (0..count)
+            .map(|n| 12 + 16 * n)
+            .find(|&at| &file[at..at + 4] == b"CBLC")
+            .expect("a CBLC entry");
+        let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+        let (offset, length) = (word(cblc + 8), word(cblc + 12));
+        repoint(&mut file, b"CBDT", |_, _| (offset, length));
+    }
     file
+}
+
+/// swash's pick of a face's colour table, as KUI reads it
+/// ([`reads_as_sbix`]): an `sbix` entry (past the file too) is sbix, one
+/// at offset 0 is none; with none, `CBLC` and `CBDT` at one offset are
+/// sbix, apart they are CBDT.
+#[test]
+fn the_colour_table_is_picked_by_swash_s_rule() {
+    let sbix_of = |file: Vec<u8>| {
+        let face = FontRef::from_index(&file, 0).expect("a face");
+        reads_as_sbix(&face)
+    };
+    assert!(!sbix_of(TUFFY.to_vec()), "no colour table");
+    assert!(sbix_of(face(&[])), "sbix");
+    assert!(!sbix_of(one_offset(false)), "CBLC and CBDT apart");
+    assert!(sbix_of(one_offset(true)), "CBLC and CBDT at one offset");
+    assert!(sbix_of(two_tables(|offset, length| (offset, length), true)));
+    assert!(
+        sbix_of(two_tables(|o, _| (o, u32::MAX - o), true)),
+        "past the file"
+    );
+    assert!(!sbix_of(two_tables(|_, length| (0, length), true)), "at 0");
+    assert!(
+        !sbix_of(two_tables(|o, _| (o, u32::MAX - o + 1), true)),
+        "an end that overflows u32"
+    );
 }
 
 /// Faces where KUI's reading of the table directory and swash's could
 /// differ, over a valid CBDT strike: KUI picks sbix or CBDT by swash's own
 /// rule, so swash decodes only what KUI located. An sbix entry that runs
-/// past the file, or one beside no `maxp`, is sbix to both and fails,
-/// counted (swash's CBDT is never asked); one at offset 0 is CBDT to both,
-/// and the CBDT strike KUI checked draws.
+/// past the file, one beside no `maxp`, and `CBLC` and `CBDT` at one
+/// offset with no sbix are sbix to both and fail, counted (swash's CBDT is
+/// never asked); an sbix entry at offset 0, or one whose end overflows
+/// `u32`, is none to both, and the CBDT strike KUI checked draws.
 #[test]
 fn kui_and_swash_read_the_same_colour_table() {
     let past_file = two_tables(|offset, _| (offset, u32::MAX - offset), true);
     let no_maxp = two_tables(|offset, length| (offset, length), false);
     let at_zero = two_tables(|_, length| (0, length), true);
+    let overflows = two_tables(|offset, _| (offset, u32::MAX - offset + 1), true);
     check_all(vec![
+        (
+            "CBLC and CBDT at one offset",
+            one_offset(true),
+            Ask::Char('A'),
+            Expect::Refused,
+        ),
+        (
+            "sbix whose end overflows u32",
+            overflows,
+            Ask::Char('A'),
+            Expect::Mask([1, -3, 5, 1]),
+        ),
         (
             "sbix past the file",
             past_file,

@@ -1087,12 +1087,14 @@ mod apple {
     /// Every Apple Color Emoji raster, hashed: every glyph some strike
     /// holds at 13 and 26 px, and every eighth one at each strike's own
     /// size, through `rasterize_key` (answer, placement and texels). The
-    /// sum was recorded at 87846fe89, when swash still decoded every PNG,
-    /// so the decoder KUI uses now must give the same bytes (F-772).
-    /// Changed one texel, the sum changes. The sum is of one version of
-    /// the font, named by its `sbix` length and `head` checksum: another
-    /// version skips the test, saying so (the ignored all-PNG test below
-    /// then stays the oracle).
+    /// sum was recorded by this test at add4f26a6 (on 87846fe89, when swash
+    /// still decoded every PNG), with `cargo test -p kui-text --lib --
+    /// every_apple_raster_hashes_as_recorded`, whose failure names the sum
+    /// it found; so the decoder KUI uses now must give the same bytes
+    /// (F-772). Changed one texel, the sum changes. The sum is of one
+    /// version of the font, named by its `sbix` length and `head` checksum:
+    /// another version skips the test, saying so (the ignored all-PNG test
+    /// above then stays the oracle; re-record after a macOS font update).
     #[test]
     fn every_apple_raster_hashes_as_recorded() {
         const RECORDED: u64 = 0x11ac_019a_0ae5_2012;
