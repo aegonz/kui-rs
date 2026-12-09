@@ -97,6 +97,26 @@ fn clean_up(dir: &Path) {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The CDHash the tool printed after signing, checked against the one
+/// `codesign -d` reads from `app`.
+fn printed_cdhash(output: &Output, app: &Path) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let printed = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("kui-bundle: CDHash "))
+        .unwrap_or_else(|| panic!("no CDHash printed:\n{stderr}"))
+        .to_owned();
+    let details = tool("/usr/bin/codesign", &["-d", "-vvv"], app);
+    let details = String::from_utf8_lossy(&details.stderr);
+    assert!(
+        details
+            .lines()
+            .any(|line| line == format!("CDHash={printed}")),
+        "printed {printed}; codesign -d says:\n{details}"
+    );
+    printed
+}
+
 fn tool(program: &str, args: &[&str], path: &Path) -> Output {
     Command::new(program)
         .args(args)
@@ -131,6 +151,7 @@ fn a_headless_crate_bundles_signs_and_checks() {
             && !stderr.contains("kui-bundle: warning"),
         "registered, outside a temporary folder: {stderr}"
     );
+    let first_cdhash = printed_cdhash(&first, &app);
 
     let contents = app.join("Contents");
     let plist = contents.join("Info.plist");
@@ -186,10 +207,14 @@ fn a_headless_crate_bundles_signs_and_checks() {
     assert!(details.contains("Signature=adhoc"), "{details}");
     assert!(details.contains(&format!("Identifier={ID}")), "{details}");
 
-    // A second run starts from nothing: a stale file is gone.
+    // A second run starts from nothing: a stale file is gone. Nothing
+    // changed, so it signs to the same CDHash (ad hoc signing hashes the
+    // contents only).
     fs::write(contents.join("stale.txt"), "left over").unwrap();
-    assert_eq!(bundle_path(&kui_bundle(&dir, &[])), app);
+    let second = kui_bundle(&dir, &[]);
+    assert_eq!(bundle_path(&second), app);
     assert!(!contents.join("stale.txt").exists());
+    assert_eq!(printed_cdhash(&second, &app), first_cdhash);
 
     // The control: the strict check fails on a bundle changed after signing,
     // so its pass above is not vacuous.
@@ -210,11 +235,14 @@ fn a_headless_crate_bundles_signs_and_checks() {
     let manifest = dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, text.replace("icon.png", "icon.icns")).unwrap();
-    let app = bundle_path(&kui_bundle(&dir, &[]));
+    let changed = kui_bundle(&dir, &[]);
+    let app = bundle_path(&changed);
     assert_eq!(
         fs::read(app.join("Contents/Resources/AppIcon.icns")).unwrap(),
         given
     );
+    // A changed resource is a changed CDHash.
+    assert_ne!(printed_cdhash(&changed, &app), first_cdhash);
 
     run_and_sign(&dir, &app);
     release_and_example(&dir);
@@ -349,6 +377,14 @@ fn the_launch_modes_work_for_a_headless_probe() {
     let app = bundle_path(&output);
     let root = app.parent().unwrap();
     let record = fs::read_to_string(root.join(format!("{NAME}.launch.txt"))).expect("the record");
+    // The record names the code it judged: the running pid's CDHash, the
+    // one the tool signed.
+    let cdhash = printed_cdhash(&output, &app);
+    let signed = format!("signed: CDHash {cdhash}\n");
+    let launched = format!(
+        "launched: CDHash {cdhash} (codesign -d on the app's pid after reading 1), the same as \
+         signed\n"
+    );
     for line in [
         "no role pin",
         "caffeinate -d -w",
@@ -356,6 +392,8 @@ fn the_launch_modes_work_for_a_headless_probe() {
         "control (PreventUserIdleDisplaySleep owned by caffeinate's pid) seen; assertions owned \
          by or made for the app's pid: none; app still running after it: yes, priority ",
         "the app's priority, `ps -o pri,nice`, is read after each reading",
+        signed.as_str(),
+        launched.as_str(),
         "verdict: PASS",
     ] {
         assert!(

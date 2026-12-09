@@ -11,6 +11,8 @@
 //! - [`bundle`] builds the target and lays out, signs and checks the bundle.
 //! - [`launch`] launches the bundle: `--open`, `--run`, and F-559's proof
 //!   record (`--open --wait --record-assertions`, or `--launch`).
+//! - [`signature`] reads a signature's CDHash (printed after signing, and
+//!   in the proof record).
 //!
 //! Release signing, notarization and updates stay with the app (ruling 4,
 //! 2026-12-07); the hardened runtime and entitlements come in roadmap 2.15.
@@ -23,6 +25,7 @@ mod error;
 pub mod launch;
 pub mod meta;
 pub mod plist;
+pub mod signature;
 pub mod template;
 
 pub use error::Error;
@@ -59,12 +62,16 @@ pub fn run(args: &[String]) -> Result<(), Error> {
         );
     }
     println!("{}", built.app.display());
+    // The hash the signature names the code by: an unchanged build signs to
+    // the same one, so equal hashes say two runs made the same code.
+    let cdhash = signature::cdhash(&built.app)?;
+    eprintln!("kui-bundle: CDHash {cdhash}");
     let (env, app_args) = (&options.env, &options.app_args);
     match &options.launch {
         args::Launch::None => {}
         args::Launch::Open(how) => {
             if let Some(every) = how.record {
-                let record = launch::prove(&built, how, every, env, app_args)?;
+                let record = launch::prove(&built, &cdhash, how, every, env, app_args)?;
                 eprintln!("kui-bundle: launch proof passed: {}", record.display());
             } else {
                 launch::open(&built, how, env, app_args)?;
