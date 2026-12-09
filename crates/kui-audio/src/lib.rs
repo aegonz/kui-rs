@@ -217,7 +217,9 @@ impl Shared {
 /// [`Scope::Always`] loop is live, 1 otherwise) at a start, at a stop, and
 /// at a running wake that wants a value other than its last write: a second
 /// `Audio`'s start or stop writes 1 over a live alarm's 0, and the 1 stays
-/// until the first one's output stops or restarts (F-765).
+/// until the first one's output stops or restarts (F-765). A write refused
+/// at a running wake is tried again at the next one; a write refused at a
+/// stop or at the drop stays until the next start.
 ///
 /// Dropping `Audio` stores [`RunState::Closed`], unparks the control thread,
 /// stops and disposes of the output unit, counts any commands left in the ring
@@ -506,8 +508,9 @@ impl SoundTx {
     ///   `always_refused`) while one is live, before the bank is looked up;
     ///   allowed during `NoOutput` (it claims, pushes and wakes the control
     ///   thread: a start that failed on a device still present is retried at
-    ///   once, then with a backoff of 100 ms doubling to 1 s; with no device
-    ///   it sounds once one returns) and refused with `Err(Sent::NoOutput)`
+    ///   once when nothing live was already wanted, else at the next due try,
+    ///   then with a backoff of 100 ms doubling to 1 s; with no device it
+    ///   sounds once one returns) and refused with `Err(Sent::NoOutput)`
     ///   when `Closed` or on the no-output stub ([`Audio::open_stub`], and
     ///   [`Audio::open`] where no output unit exists), which has no device to
     ///   return. While a real device stays absent, each start waits in the
@@ -876,13 +879,18 @@ impl StartRetry {
 
 /// `NoOutput`'s step (F-768). A start that failed on a device that is still
 /// present and alive is retried after a backoff (100 ms, doubling, capped
-/// at 1 s): for as long as a loop is live or `hold_warm` is on, and
-/// otherwise for [`START_RETRY_IDLE_TRIES`]. A start made elsewhere that
+/// at 1 s): for as long as something live is wanted (an `Always` loop is
+/// live, an app loop is live with a window visible, or `hold_warm` is on),
+/// and otherwise for [`START_RETRY_IDLE_TRIES`]. A start made elsewhere that
 /// fails (a device that came back) earns fresh tries; a live want that
 /// appears, or a wake after a park with no timeout, retries at once. With no
 /// device, or the budget spent, the thread parks until a device
 /// notification, a live want or the drop wakes it.
 fn no_output_step(proto: &Protocol, backend: &mut dyn AudioBackend, retry: &mut StartRetry) {
+    // Pairs with the wakers' store, `fence(SeqCst)`, state load: a want
+    // stored before the waker read `NoOutput` is seen here, whether or not
+    // its unpark came before this thread's last park.
+    fence(Ordering::SeqCst);
     let epoch = proto.start_epoch.load(Ordering::Relaxed);
     let live = proto.live_wanted();
     if epoch != retry.epoch && !retry.asked {
@@ -910,8 +918,9 @@ fn no_output_step(proto: &Protocol, backend: &mut dyn AudioBackend, retry: &mut 
         return;
     }
     if retry.parked || appeared {
-        // No start has failed since the park, or an alarm just arrived: try
-        // now, uncounted, then back off afresh.
+        // No start has failed since the park, or a live want just appeared
+        // (one that arrives while another holds the retries waits for the
+        // next due try): try now, uncounted, then back off afresh.
         *retry = StartRetry::fresh(epoch, live);
         retry.asked = true;
         backend.retry_start();
