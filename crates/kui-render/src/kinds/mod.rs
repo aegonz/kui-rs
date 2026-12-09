@@ -425,7 +425,13 @@ pub(crate) struct Kinds {
     /// (`kui_records::Run::SLIM`), with fewer registers and varyings.
     pub(crate) quad_slim: KindPipelines,
     pub(crate) line: KindPipelines,
+    /// The plain glyph pipelines: coverage rasters, nothing for an RGBA one.
     pub(crate) glyph: KindPipelines,
+    /// The colour glyph pipelines: RGBA rasters as well as coverage ones.
+    pub(crate) glyph_color: KindPipelines,
+    /// Every glyph run draws with [`Self::glyph_color`]
+    /// ([`crate::DeviceOptions::glyphs_on_color`]: a measurement arm).
+    glyphs_on_color: bool,
     /// Closed-form overlay-band emitter pipeline (`Burst` & `Ring`, `Over` & `Add`).
     pub(crate) emitter: wgpu::RenderPipeline,
     /// The damaged rects' fill.
@@ -433,7 +439,7 @@ pub(crate) struct Kinds {
 }
 
 impl Kinds {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, glyphs_on_color: bool) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kui window"),
             entries: &ENTRIES,
@@ -461,7 +467,7 @@ impl Kinds {
         };
         let [quad_slim, quad] = quad::pipelines(device, over(KindId::Quad));
         let line = line::pipelines(device, over(KindId::Line));
-        let glyph = glyph::pipelines(device, over(KindId::Glyph));
+        let [glyph, glyph_color] = glyph::pipelines(device, over(KindId::Glyph));
         let fill = fill_pipeline(device, &main_only);
         Self {
             layout,
@@ -471,6 +477,8 @@ impl Kinds {
             quad_slim,
             line,
             glyph,
+            glyph_color,
+            glyphs_on_color,
             emitter,
             fill,
         }
@@ -501,6 +509,7 @@ impl Kinds {
             KindId::Quad if full => &self.quad,
             KindId::Quad => &self.quad_slim,
             KindId::Line => &self.line,
+            KindId::Glyph if self.glyphs_on_color => &self.glyph_color,
             KindId::Glyph => &self.glyph,
             kind => unreachable!("{kind:?} is not drawn"),
         };
@@ -522,6 +531,7 @@ impl Kinds {
             (KindId::Quad, &self.quad_slim),
             (KindId::Line, &self.line),
             (KindId::Glyph, &self.glyph),
+            (KindId::Glyph, &self.glyph_color),
         ];
         for (kind, pipelines) in kinds {
             if [&pipelines.direct, &pipelines.ordered]
@@ -634,6 +644,7 @@ mod tests {
             ("quad slim", &kinds.quad_slim, false),
             ("line", &kinds.line, false),
             ("glyph", &kinds.glyph, true),
+            ("glyph colour", &kinds.glyph_color, true),
         ] {
             for pipeline in [&pipelines.direct, &pipelines.ordered] {
                 assert_eq!(takes_slotted(pipeline), slotted, "{name}");

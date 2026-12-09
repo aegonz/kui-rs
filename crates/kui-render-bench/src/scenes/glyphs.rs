@@ -24,7 +24,8 @@
 //! filter), and each glyph's ink box (its raster before the border) as
 //! one flat quad on either row (snapped on the root row).
 //!
-//! [`MixedLabels`], outside the acceptance run, stacks the two kinds: the
+//! [`MixedLabels`] (its GPU time read in the acceptance run's glyph family,
+//! outside its summary) stacks the two kinds: the
 //! same labels on the root row, each glyph over a quad that also covers
 //! the glyph before it, so a label is 16 layers, quad and glyph in turn,
 //! and a frame's one pass switches from quads to glyphs 8 times. It is a
@@ -433,6 +434,9 @@ impl Default for MixedLabels {
 }
 
 impl MixedLabels {
+    /// The scene's size name in the acceptance run's rows.
+    pub const SIZE_NAME: &'static str = "2k_mixed";
+
     /// The 2,000 labels, each glyph over a quad.
     pub fn new() -> Self {
         Self {
@@ -497,7 +501,7 @@ impl SceneGrid for MixedLabels {
     }
 
     fn size_name(&self) -> &'static str {
-        "2k_mixed"
+        Self::SIZE_NAME
     }
 
     fn records(&self) -> usize {

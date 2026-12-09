@@ -19,7 +19,7 @@ use kui_render::{
 
 use crate::counters::Snapshot as AllocSnapshot;
 use crate::scenes::board::CellBoard;
-use crate::scenes::glyphs::{GlyphLabels, GlyphStyle};
+use crate::scenes::glyphs::{GlyphLabels, GlyphStyle, MixedLabels};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{FLUSH_FAMILY, ListRows, ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
@@ -792,9 +792,9 @@ fn load_average() -> Option<f64> {
 /// then spinning) with the per-run reference renderer, and a summary
 /// follows (`list_summary`). The flush rows and their reference
 /// (`ui/list_flush`, 2,000 rows at scale 2 and at 1) run spinning only, and
-/// their summary follows (`flush_summary`). The glyph labels and their
-/// quad equivalents run spinning only, and their summary follows
-/// (`glyph_summary`).
+/// their summary follows (`flush_summary`). The glyph labels, their
+/// quad equivalents and the mixed labels (quad and glyph in turn) run
+/// spinning only, and the labels' summary follows (`glyph_summary`).
 pub fn main(args: impl Iterator<Item = String>) -> i32 {
     let (mut frames, mut family) = (480, None);
     for arg in args {
@@ -828,7 +828,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         damage_main(&shared, frames);
         return 0;
     }
-    let grids: [MakeGrid; 15] = [
+    let grids: [MakeGrid; 16] = [
         || Box::new(QuadGrid::new(GridSize::K1)),
         || Box::new(QuadGrid::new(GridSize::K145)),
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -837,6 +837,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         || Box::new(GlyphLabels::new(GlyphStyle::TurnedGlyphs)),
         || Box::new(GlyphLabels::new(GlyphStyle::Quads)),
         || Box::new(GlyphLabels::new(GlyphStyle::TurnedQuads)),
+        || Box::new(MixedLabels::new()),
         || Box::new(ListScene::new(ListSize::Rows2k)),
         || Box::new(ListScene::new(ListSize::Rows200)),
         || Box::new(ListScene::new(ListSize::Rows20k)),
@@ -910,7 +911,8 @@ const GLYPHS: &str = "glyphs";
 /// The glyph scenes' summary: per phase, the GPU p50 of the labels drawn
 /// as glyphs and as their quads, on the root row (the normal path) and on
 /// the turned row (the transformed path), each glyph row's over its quads'
-/// (`gpu_ratio`), and the render call's CPU p50 of the two glyph rows.
+/// (`gpu_ratio`), the mixed labels' GPU p50, and the render call's CPU p50
+/// of the two glyph rows.
 fn glyph_summary(reports: &[PhaseReport]) {
     let find = |style: GlyphStyle, phase: Phase| {
         reports
@@ -930,9 +932,13 @@ fn glyph_summary(reports: &[PhaseReport]) {
         };
         let (normal_gpu, turned_gpu) = (gpu(normal), gpu(turned));
         let (quads_gpu, turned_quads_gpu) = (gpu(quads), gpu(turned_quads));
+        let mixed_gpu = reports
+            .iter()
+            .find(|report| report.scene == MixedLabels::SIZE_NAME && report.phase == phase)
+            .and_then(gpu);
         println!(
             "{GLYPHS} summary phase={} glyphs_gpu_ms={} quads_gpu_ms={} gpu_ratio={} \
-             turned_gpu_ms={} turned_quads_gpu_ms={} turned_gpu_ratio={} \
+             turned_gpu_ms={} turned_quads_gpu_ms={} turned_gpu_ratio={} mixed_gpu_ms={} \
              glyphs_render_us_p50={:.1} turned_render_us_p50={:.1}",
             phase.name(),
             text(normal_gpu),
@@ -941,6 +947,7 @@ fn glyph_summary(reports: &[PhaseReport]) {
             text(turned_gpu),
             text(turned_quads_gpu),
             ratio(turned_gpu, turned_quads_gpu),
+            text(mixed_gpu),
             normal.render_us.p50,
             turned.render_us.p50,
         );
