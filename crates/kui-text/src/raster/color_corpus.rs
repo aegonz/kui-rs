@@ -1,5 +1,6 @@
-//! F-772's malformed-font corpus for colour bitmap glyphs, sbix part
-//! (CBDT joins with F-772's second part). Each case is Tuffy with an sbix
+//! F-772's malformed-font corpus for colour bitmap glyphs: its harness,
+//! the PNG cases and the sbix cases (the CBDT cases are
+//! [`super::cbdt_corpus`]'s). Each case is Tuffy with a colour bitmap
 //! table whose 20 ppem strike holds the case's records, run on its own
 //! thread: the face is built and the glyph shaped first, then the glyph
 //! goes through the two KUI entry points that read its record, the
@@ -7,9 +8,10 @@
 //! [`GlyphRasterizer::ink_box`]. Those two calls are bounded in wall time
 //! (a hang), in the thread's CPU time (work) and in the bytes it holds at
 //! its peak (memory), and held to an outcome written down in F-772's
-//! design before KUI decoded a PNG of its own; where png does otherwise,
-//! the case says so. A panic is reported by the case's name, as a
-//! panic.
+//! design before KUI decoded an image of its own; where png does
+//! otherwise, the case says so. A panic is reported by the case's name,
+//! as a panic. Every PNG case runs twice, as an sbix `png ` record and as
+//! a CBDT format 17 record ([`check_pngs`]).
 //!
 //! Its broken copies, each failing the tests named: no IHDR pre-read
 //! (`a_header_kui_refuses_is_never_decoded`, `malformed_sbix_records`); no
@@ -19,19 +21,28 @@
 //! alone (`the_colour_table_is_picked_by_swash_s_rule`); no `PLTE` length
 //! check (`a_palette_of_part_entries_fails_at_its_decode`, a panic, and
 //! `color_png`'s unit test); a 48 MiB drawing bound
-//! (`a_largest_image_resampled_near_1_to_1_draws_within_the_bound`). The
-//! frame check's copy fails `color_png`'s unit test, one texel off fails
-//! the Apple hash, and png off kui-core's dependency gate fails it.
+//! (`a_largest_image_resampled_near_1_to_1_draws_within_the_bound`); png
+//! with no memory limit (`png_error_paths_fail_at_the_decode`) or keeping
+//! ICC profiles (`png_streams_that_draw`, past the small bound); no length
+//! cap (`a_png_past_its_longest_is_refused`, `an_idat_bomb_is_bounded`)
+//! or none at 1 MiB (`a_png_past_its_longest_is_refused`), each failing
+//! `color_png`'s unit test too; an unreadable sbix failing every glyph of
+//! its face (`kui_and_swash_read_the_same_colour_table`). The frame
+//! check's copy fails `color_png`'s unit test, one texel off fails the
+//! Apple hash, and png off kui-core's dependency gate fails it.
 
 use std::sync::mpsc;
 use std::time::Duration;
 
+use swash::scale::StrikeWith;
 use swash::scale::image::Content;
 
+use super::cbdt_corpus::cbdt_png_face;
 use super::color_tests::{
     cbdt_tables, font_file, small_image, tables_of, texels, tuffy_glyph, tuffy_sbix,
 };
 use super::*;
+use crate::color_glyph::MAX_SIDE;
 use crate::color_glyph::tests::record;
 use crate::library::tests::{TUFFY, bundled};
 use crate::{TextEngine, TextStyle};
@@ -65,7 +76,7 @@ pub(crate) fn chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn adler32(bytes: &[u8]) -> u32 {
+pub(super) fn adler32(bytes: &[u8]) -> u32 {
     let (mut a, mut b) = (1_u32, 0_u32);
     for &byte in bytes {
         a = (a + u32::from(byte)) % 65_521;
@@ -93,36 +104,73 @@ pub(crate) fn zlib_stored(raw: &[u8]) -> Vec<u8> {
     zlib
 }
 
-/// A zlib stream that inflates to about `bytes` zero bytes from about
-/// `bytes / 160` of input: one literal 0, then copies of 258 bytes at
-/// distance 1, in fixed Huffman codes (RFC 1951 §3.2.6).
-fn zlib_bomb(bytes: usize) -> Vec<u8> {
-    struct Bits {
-        out: Vec<u8>,
-        acc: u64,
-        n: u32,
-    }
-    impl Bits {
-        fn put(&mut self, value: u64, count: u32) {
-            self.acc |= value << self.n;
-            self.n += count;
-            while self.n >= 8 {
-                self.out.push(self.acc as u8);
-                self.acc >>= 8;
-                self.n -= 8;
-            }
-        }
-        /// A Huffman code, most significant bit first.
-        fn code(&mut self, code: u32, len: u32) {
-            self.put(u64::from(code.reverse_bits() >> (32 - len)), len);
+/// Bits of a deflate stream, least significant first (RFC 1951 §3.1.1).
+struct Bits {
+    out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+
+impl Bits {
+    fn put(&mut self, value: u64, count: u32) {
+        self.acc |= value << self.n;
+        self.n += count;
+        while self.n >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.n -= 8;
         }
     }
-    let copies = bytes.saturating_sub(1) / 258;
+
+    /// A Huffman code, most significant bit first.
+    fn code(&mut self, code: u32, len: u32) {
+        self.put(u64::from(code.reverse_bits() >> (32 - len)), len);
+    }
+
+    /// An empty block of dynamic Huffman codes, 96 bits: literal 0 and end
+    /// of block of 1 bit each, two distance codes of 1 bit, all sent with
+    /// a code-length code of 18 (a run of zeros), 0 and 1. An inflater
+    /// builds its tables for each one and gets no byte from it.
+    fn empty_dynamic_block(&mut self) {
+        self.put(0, 1); // not the last block
+        self.put(2, 2); // dynamic Huffman codes
+        self.put(0, 5); // 257 literal and length codes
+        self.put(1, 5); // 2 distance codes
+        self.put(14, 4); // 18 code-length code lengths
+        // In their order (16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3,
+        // 13, 2, 14, 1): 18 of 1 bit, 0 and 1 of 2 bits.
+        for length in [0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2] {
+            self.put(length, 3);
+        }
+        // The canonical code: 18 is 0, 0 is 10, 1 is 11.
+        let one = |bits: &mut Self| bits.code(0b11, 2);
+        one(self); // literal 0
+        for zeros in [138, 117] {
+            self.code(0, 1); // 18: a run of zeros
+            self.put(zeros - 11, 7);
+        }
+        one(self); // end of block
+        one(self); // distance 1
+        one(self); // distance 2
+        self.code(1, 1); // end of block (literal 0 is 0)
+    }
+}
+
+/// A zlib stream of `blocks` empty blocks ([`Bits::empty_dynamic_block`]),
+/// then a last block of fixed Huffman codes (RFC 1951 §3.2.6) that
+/// inflates to `zeros` zero bytes (at least 1) from about `zeros / 160`
+/// of input: one literal 0, copies of 258 bytes at distance 1, then
+/// literal 0s.
+pub(super) fn zlib_zeros(blocks: usize, zeros: usize) -> Vec<u8> {
+    let (copies, rest) = (zeros.saturating_sub(1) / 258, zeros.saturating_sub(1) % 258);
     let mut bits = Bits {
         out: vec![0x78, 0x01],
         acc: 0,
         n: 0,
     };
+    for _ in 0..blocks {
+        bits.empty_dynamic_block();
+    }
     bits.put(1, 1); // the last block
     bits.put(1, 2); // fixed Huffman codes
     bits.code(0x30, 8); // literal 0
@@ -130,19 +178,107 @@ fn zlib_bomb(bytes: usize) -> Vec<u8> {
         bits.code(0xC5, 8); // length 258 (symbol 285)
         bits.code(0, 5); // distance 1
     }
+    for _ in 0..rest {
+        bits.code(0x30, 8); // literal 0
+    }
     bits.code(0, 7); // end of block
     if bits.n > 0 {
         bits.put(0, 8 - bits.n);
     }
-    let inflated = 1 + copies * 258;
-    let b = (inflated % 65_521) as u32;
+    let b = (zeros.max(1) % 65_521) as u32;
     let mut out = bits.out;
     out.extend_from_slice(&((b << 16) | 1).to_be_bytes());
     out
 }
 
+/// A fixed Huffman code of the literal or length symbol `symbol`
+/// (RFC 1951 §3.2.6).
+fn fixed(bits: &mut Bits, symbol: u32) {
+    match symbol {
+        0..=143 => bits.code(0x30 + symbol, 8),
+        144..=255 => bits.code(0x190 + symbol - 144, 9),
+        256..=279 => bits.code(symbol - 256, 7),
+        _ => bits.code(0xC0 + symbol - 280, 8),
+    }
+}
+
+/// A zlib stream of `raw` in one block of fixed Huffman codes, each run
+/// that repeats the bytes 1 to 4 before it copied (258 bytes at most a
+/// copy), every other byte a literal: an image whose filtered rows are a
+/// few runs each ([`rgba8_runs`]) in a few bytes a row.
+pub(super) fn zlib_runs(raw: &[u8]) -> Vec<u8> {
+    // The lengths each length symbol from 257 starts at, and its extra
+    // bits.
+    const BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    let mut bits = Bits {
+        out: vec![0x78, 0x01],
+        acc: 0,
+        n: 0,
+    };
+    bits.put(1, 1); // the last block
+    bits.put(1, 2); // fixed Huffman codes
+    let mut at = 0;
+    while at < raw.len() {
+        let run = |back: usize| {
+            if back > at {
+                return 0;
+            }
+            (0..258.min(raw.len() - at))
+                .take_while(|&i| raw[at + i] == raw[at + i - back])
+                .count()
+        };
+        let (length, back) = (1..=4).map(|back| (run(back), back)).max().unwrap();
+        if length >= 3 {
+            let code = BASE.iter().rposition(|&base| base <= length).unwrap();
+            fixed(&mut bits, 257 + code as u32);
+            bits.put((length - BASE[code]) as u64, EXTRA[code]);
+            bits.code(back as u32 - 1, 5); // distances 1 to 4: codes 0 to 3
+            at += length;
+        } else {
+            fixed(&mut bits, u32::from(raw[at]));
+            at += 1;
+        }
+    }
+    fixed(&mut bits, 256); // end of block
+    if bits.n > 0 {
+        bits.put(0, 8 - bits.n);
+    }
+    let mut out = bits.out;
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+/// An 8-bit RGBA PNG of `w` × `h` texels, `texel(x, y)` each, its rows
+/// filtered by Sub (each byte less the one a texel before) and compressed
+/// by runs ([`zlib_runs`]): a large image whose texels step evenly along
+/// a row in a few KB, within `color_png`'s cap where its rows stored are
+/// not.
+pub(crate) fn rgba8_runs(w: u32, h: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for y in 0..h {
+        let row: Vec<u8> = (0..w).flat_map(|x| texel(x, y)).collect();
+        raw.push(1);
+        raw.extend(
+            (0..row.len()).map(|at| row[at].wrapping_sub(at.checked_sub(4).map_or(0, |a| row[a]))),
+        );
+    }
+    file(ihdr([w, h], 8, 6, 0), &[chunk(b"IDAT", &zlib_runs(&raw))])
+}
+
+/// A zlib stream that inflates to about `bytes` zero bytes from about
+/// `bytes / 160` of input ([`zlib_zeros`]).
+pub(super) fn zlib_bomb(bytes: usize) -> Vec<u8> {
+    zlib_zeros(0, 1 + bytes.saturating_sub(1) / 258 * 258)
+}
+
 /// An `IHDR` chunk.
-fn ihdr(size: [u32; 2], depth: u8, colour: u8, interlace: u8) -> Vec<u8> {
+pub(super) fn ihdr(size: [u32; 2], depth: u8, colour: u8, interlace: u8) -> Vec<u8> {
     let mut data = size[0].to_be_bytes().to_vec();
     data.extend_from_slice(&size[1].to_be_bytes());
     data.extend_from_slice(&[depth, colour, 0, 0, interlace]);
@@ -150,7 +286,7 @@ fn ihdr(size: [u32; 2], depth: u8, colour: u8, interlace: u8) -> Vec<u8> {
 }
 
 /// A PNG file: its signature, `IHDR`, the `chunks` given, then `IEND`.
-fn file(header: Vec<u8>, chunks: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn file(header: Vec<u8>, chunks: &[Vec<u8>]) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
     bytes.extend_from_slice(&header);
     for piece in chunks {
@@ -161,14 +297,20 @@ fn file(header: Vec<u8>, chunks: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Rows of packed samples as unfiltered scanlines (filter byte 0 each).
-fn scanlines(rows: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn scanlines(rows: &[Vec<u8>]) -> Vec<u8> {
     rows.iter()
         .flat_map(|row| std::iter::once(0).chain(row.iter().copied()))
         .collect()
 }
 
 /// A non-interlaced PNG of `rows` (packed samples), stored.
-fn png_of(size: [u32; 2], depth: u8, colour: u8, before: &[Vec<u8>], rows: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn png_of(
+    size: [u32; 2],
+    depth: u8,
+    colour: u8,
+    before: &[Vec<u8>],
+    rows: &[Vec<u8>],
+) -> Vec<u8> {
     let mut chunks = before.to_vec();
     chunks.push(chunk(b"IDAT", &zlib_stored(&scanlines(rows))));
     file(ihdr(size, depth, colour, 0), &chunks)
@@ -210,7 +352,7 @@ fn rgba8_interlaced(w: u32, h: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<
 }
 
 /// A distinct opaque texel for each pixel of a small image.
-fn tile(x: u32, y: u32) -> [u8; 4] {
+pub(super) fn tile(x: u32, y: u32) -> [u8; 4] {
     [(x * 40) as u8, (y * 40) as u8, 200, 255]
 }
 
@@ -218,25 +360,76 @@ fn tile(x: u32, y: u32) -> [u8; 4] {
 
 /// The wall time a case may take after its face is built: a hang is
 /// infinite, so this only keeps load from failing a case.
-const WALL: Duration = Duration::from_secs(10);
+pub(super) const WALL: Duration = Duration::from_secs(10);
 
 /// The CPU time a case's thread may spend after its face is built.
-const CPU: Duration = Duration::from_secs(1);
+pub(super) const CPU: Duration = Duration::from_secs(1);
 
 /// The bytes a case may hold at its peak: one refused before its decode,
 /// and any other. A refusal holds 256 bytes; one that reached png's header
-/// read would hold about 20 KB, so 4 KiB (the design had 64 KiB) tells the
+/// read would hold about 20 KB, so 4 KiB (F-772's design had 64 KiB) tells the
 /// two apart. A drawing's worst is a 1024 px image ([`MAX_SIDE`]) drawn
 /// near 1:1, at 1023 px: its decode (4 MiB), the resampler's linear-light
 /// copy (16 MiB), its pass across (16 MiB) and down (16 MiB), and the
 /// image drawn into (4 MiB), about 56 MiB, which the near-1:1 control
-/// measures; 64 MiB holds it (the design had 48 MiB, from a 512 px draw's
-/// 33 MiB).
-const REFUSING: u64 = 4 << 10;
-const DRAWING: u64 = 64 << 20;
+/// measures; 64 MiB holds it (F-772's design had 48 MiB, from a 512 px
+/// draw's 33 MiB).
+pub(super) const REFUSING: u64 = 4 << 10;
+pub(super) const DRAWING: u64 = 64 << 20;
+
+/// The bytes a case that fails at its decode may hold: what png takes for
+/// itself (about 1.2 MiB at most, `color_png`'s limit and what it leaves
+/// uncharged), with room.
+pub(super) const FAILING: u64 = 3 << 19;
+
+/// The bytes a case whose image is at most [`SMALL_TEXELS`] (or that draws
+/// no image) may hold: its decode, png's working buffers and the image
+/// drawn, 39 KB at most in the corpus. An ICC profile or text png kept
+/// rather than skipped (a bomb's 52 KB compressed, up to 1 MiB inflated)
+/// passes it.
+pub(super) const SMALL: u64 = 64 << 10;
+
+/// The texels of an image [`SMALL`] bounds: 64 × 64.
+const SMALL_TEXELS: usize = 64 * 64;
+
+/// The bytes a 1024 px image drawn at its own size may hold: its decode
+/// and the image drawn into (8 MiB), with room. No resample runs, so a
+/// decoder or resampler that kept another copy passes it.
+const DRAWN_AT_ITS_SIZE: u64 = 12 << 20;
+
+/// `expect`, for a 1024 px image drawn at its own size
+/// ([`DRAWN_AT_ITS_SIZE`]).
+fn at_its_size(expect: Expect) -> Expect {
+    Expect::Within(DRAWN_AT_ITS_SIZE, Box::new(expect))
+}
+
+impl Expect {
+    /// The bytes a case held to this outcome may hold at its peak.
+    pub(super) fn bound(&self) -> u64 {
+        let small = |texels: usize| {
+            if texels <= SMALL_TEXELS {
+                SMALL
+            } else {
+                DRAWING
+            }
+        };
+        match self {
+            Self::Refused => REFUSING,
+            Self::FailsDecoding => FAILING,
+            Self::Draws(w, h, _) | Self::Resampled(w, h, _) => small(*w as usize * *h as usize),
+            Self::Paints(_, texels) => small(texels.len()),
+            Self::Covers(_, coverage) => small(coverage.len()),
+            Self::Mask([left, top, right, bottom]) => {
+                small(((right - left) * (bottom - top)).unsigned_abs() as usize)
+            }
+            Self::Outline | Self::Nothing | Self::Colr => SMALL,
+            Self::Within(bound, _) => *bound,
+        }
+    }
+}
 
 /// What a case's thread measures, from [`Meter::arm`] to [`Meter::stop`].
-struct Meter {
+pub(super) struct Meter {
     armed: Option<mpsc::Sender<()>>,
     base: i64,
     cpu: Option<Duration>,
@@ -246,7 +439,7 @@ struct Meter {
 impl Meter {
     /// Start measuring, and the wall clock: the bytes held now are the
     /// base.
-    fn arm(&mut self) {
+    pub(super) fn arm(&mut self) {
         self.base = crate::glyph_bounds::tests::arm_peak();
         self.cpu = thread_cpu();
         if let Some(armed) = self.armed.take() {
@@ -255,7 +448,7 @@ impl Meter {
     }
 
     /// Stop measuring: the peak above the base, and the CPU time spent.
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         let peak = crate::glyph_bounds::tests::peak_since(self.base);
         let cpu = thread_cpu()
             .zip(self.cpu)
@@ -284,7 +477,7 @@ fn thread_cpu() -> Option<Duration> {
 
 /// How a bounded run ended.
 #[derive(Debug)]
-enum Ended<T> {
+pub(super) enum Ended<T> {
     Done {
         value: T,
         /// Peak bytes held above the base.
@@ -298,7 +491,9 @@ enum Ended<T> {
 /// Run `work` on its own thread. The wall clock starts once it arms its
 /// [`Meter`] (after its setup). A hung thread is left spinning; the test
 /// process ends it.
-fn bounded<T: Send + 'static>(work: impl FnOnce(&mut Meter) -> T + Send + 'static) -> Ended<T> {
+pub(super) fn bounded<T: Send + 'static>(
+    work: impl FnOnce(&mut Meter) -> T + Send + 'static,
+) -> Ended<T> {
     let (armed, on_armed) = mpsc::channel();
     let (done, on_done) = mpsc::channel();
     std::thread::spawn(move || {
@@ -341,7 +536,7 @@ fn face(records: &[(char, Vec<u8>)]) -> Vec<u8> {
 
 /// The glyph a case asks for.
 #[derive(Clone, Copy, Debug)]
-enum Ask {
+pub(super) enum Ask {
     /// The glyph shaping gives for the character.
     Char(char),
     /// The same, shaped and drawn at this size, px.
@@ -352,12 +547,14 @@ enum Ask {
 
 /// What one glyph gives through both entry points.
 #[derive(Debug, PartialEq)]
-struct Glyph {
+pub(super) struct Glyph {
     answer: Result<bool, ColorFailed>,
     colour: bool,
     /// Its image's box, as [`box_of`] gives it.
     placed: Option<[i32; 4]>,
     texels: Vec<[u8; 4]>,
+    /// A coverage image's bytes (drawn, not colour).
+    coverage: Vec<u8>,
     ink: Option<[i32; 4]>,
 }
 
@@ -366,7 +563,7 @@ struct Glyph {
 /// its own thread, bounded. Setup shapes the glyph and warms the
 /// rasterizer on a glyph with no record (`z`), so the measure is the
 /// glyph's alone.
-fn run(file: Vec<u8>, ask: Ask) -> Ended<Glyph> {
+pub(super) fn run(file: Vec<u8>, ask: Ask) -> Ended<Glyph> {
     let size = match ask {
         Ask::CharAt(_, size) => size,
         Ask::Char(_) | Ask::PastMaxp => 20.0,
@@ -412,14 +609,19 @@ fn run(file: Vec<u8>, ask: Ask) -> Ended<Glyph> {
                 .then(|| box_of(out.0.placement))
                 .flatten(),
             texels: if colour { texels(&out) } else { Vec::new() },
+            coverage: if colour || answer != Ok(true) {
+                Vec::new()
+            } else {
+                out.0.data.clone()
+            },
             ink,
         }
     })
 }
 
-/// What a case is held to, written before KUI decoded a PNG.
-#[derive(Debug)]
-enum Expect {
+/// What a case is held to, written before KUI decoded an image.
+#[derive(Clone, Debug)]
+pub(super) enum Expect {
     /// Drawn from its PNG at the strike's size: these texels, its box
     /// placed by the origin `(0, 0)`, its ink box the same.
     Draws(u32, u32, Vec<[u8; 4]>),
@@ -438,22 +640,29 @@ enum Expect {
     /// Drawn resampled to `w` × `h`, placed by the origin `(0, 0)`, every
     /// texel within 1 of this one (the image is all of it).
     Resampled(u32, u32, [u8; 4]),
+    /// A colour image draws in this box, these texels.
+    Paints([i32; 4], Vec<[u8; 4]>),
+    /// A coverage image draws in this box, these bytes.
+    Covers([i32; 4], Vec<u8>),
     /// No bitmap: its COLR layer draws (Tuffy's `A` in R 200 G 100 B 50
     /// at alpha 128).
     Colr,
+    /// This outcome, its peak held to these bytes rather than to its own
+    /// bound ([`Expect::bound`]).
+    Within(u64, Box<Expect>),
 }
 
 /// Check one case, adding what is wrong to `wrong` by `name`.
-fn check(wrong: &mut Vec<String>, name: &str, file: Vec<u8>, ask: Ask, expect: Expect) {
+pub(super) fn check(wrong: &mut Vec<String>, name: &str, file: Vec<u8>, ask: Ask, expect: Expect) {
     let ended = run(file, ask);
     let Ended::Done { value, peak, cpu } = ended else {
         wrong.push(format!("{name}: {ended:?}"));
         return;
     };
-    let bound = if matches!(expect, Expect::Refused) {
-        REFUSING
-    } else {
-        DRAWING
+    let bound = expect.bound();
+    let expect = match expect {
+        Expect::Within(_, expect) => *expect,
+        expect => expect,
     };
     if peak > bound {
         wrong.push(format!("{name}: peak {peak} B over {bound}"));
@@ -499,6 +708,20 @@ fn check(wrong: &mut Vec<String>, name: &str, file: Vec<u8>, ask: Ask, expect: E
                     .iter()
                     .all(|t| t.iter().zip(texel).all(|(a, b)| a.abs_diff(*b) <= 1))
         }
+        Expect::Paints(placed, texels) => {
+            value.answer == Ok(true)
+                && value.colour
+                && value.placed == Some(*placed)
+                && value.ink == value.placed
+                && value.texels == *texels
+        }
+        Expect::Covers(placed, coverage) => {
+            value.answer == Ok(true)
+                && !value.colour
+                && value.placed == Some(*placed)
+                && value.ink == value.placed
+                && value.coverage == *coverage
+        }
         Expect::Colr => {
             let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
             value.answer == Ok(true)
@@ -507,6 +730,8 @@ fn check(wrong: &mut Vec<String>, name: &str, file: Vec<u8>, ask: Ask, expect: E
                     near(t[0], 200) && near(t[1], 100) && near(t[2], 50) && near(t[3], 128)
                 })
         }
+        // Unwrapped above: one inside another holds nothing.
+        Expect::Within(..) => false,
     };
     if !held {
         wrong.push(format!("{name}: {value:?}, not {expect:?}"));
@@ -515,7 +740,7 @@ fn check(wrong: &mut Vec<String>, name: &str, file: Vec<u8>, ask: Ask, expect: E
 }
 
 /// Check every case of `cases`: they all run before any is reported.
-fn check_all(cases: Vec<(&str, Vec<u8>, Ask, Expect)>) {
+pub(super) fn check_all(cases: Vec<(&str, Vec<u8>, Ask, Expect)>) {
     let mut wrong = Vec::new();
     for (name, file, ask, expect) in cases {
         check(&mut wrong, name, file, ask, expect);
@@ -523,22 +748,60 @@ fn check_all(cases: Vec<(&str, Vec<u8>, Ask, Expect)>) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// One glyph `A` whose record is a PNG of `bytes`.
-fn png_case(
+impl Expect {
+    /// The same outcome for the PNG as a CBDT record placed by bearings 0
+    /// ([`cbdt_png_face`]): its box `(0, 0)` to `(w, h)`, y down, where an
+    /// sbix record of origin offsets 0 has `(0, -h)` to `(w, 0)`.
+    fn in_cbdt(self) -> Self {
+        match self {
+            Self::Draws(w, h, texels) => Self::Paints([0, 0, w as i32, h as i32], texels),
+            Self::Within(bound, expect) => Self::Within(bound, Box::new(expect.in_cbdt())),
+            other => other,
+        }
+    }
+}
+
+/// A PNG case: one glyph `A` whose image is the PNG `png`.
+pub(super) struct PngCase {
     name: &'static str,
-    bytes: Vec<u8>,
+    png: Vec<u8>,
     expect: Expect,
-) -> (&'static str, Vec<u8>, Ask, Expect) {
-    (
-        name,
-        face(&[('A', record([0, 0], b"png ", &bytes))]),
-        Ask::Char('A'),
-        expect,
-    )
+}
+
+/// One glyph `A` whose image is a PNG of `png`.
+fn png_case(name: &'static str, png: Vec<u8>, expect: Expect) -> PngCase {
+    PngCase { name, png, expect }
+}
+
+/// Check every case of `cases` twice: as an sbix `png ` record (origin
+/// offsets 0) and as a CBDT format 17 record ([`cbdt_png_face`], its
+/// metrics 1 × 1, which the PNG's header overrides). They all run before
+/// any is reported.
+fn check_pngs(cases: Vec<PngCase>) {
+    let mut wrong = Vec::new();
+    for PngCase { name, png, expect } in cases {
+        let sbix = face(&[('A', record([0, 0], b"png ", &png))]);
+        let cbdt = cbdt_png_face('A', &png);
+        check(
+            &mut wrong,
+            &format!("{name} in sbix"),
+            sbix,
+            Ask::Char('A'),
+            expect.clone(),
+        );
+        check(
+            &mut wrong,
+            &format!("{name} in CBDT"),
+            cbdt,
+            Ask::Char('A'),
+            expect.in_cbdt(),
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// 16-bit samples, big-endian, as a row's bytes.
-fn wide(samples: impl IntoIterator<Item = u16>) -> Vec<u8> {
+pub(super) fn wide(samples: impl IntoIterator<Item = u16>) -> Vec<u8> {
     samples.into_iter().flat_map(u16::to_be_bytes).collect()
 }
 
@@ -556,7 +819,7 @@ pub(crate) fn rgba16(w: u32, h: u32, texel: impl Fn(u32, u32) -> [u16; 4]) -> Ve
 #[test]
 fn a_largest_image_resampled_near_1_to_1_draws_within_the_bound() {
     let colour = [10, 200, 30, 255];
-    let png = rgba8(MAX_SIDE, MAX_SIDE, |_, _| colour);
+    let png = rgba8_runs(MAX_SIDE, MAX_SIDE, |_, _| colour);
     let mut sbix = tuffy_sbix(&[('A', record([0, 0], b"png ", &png))]);
     // The one strike's ppem, after the 12-byte header and its offset.
     sbix[12..14].copy_from_slice(&1024_u16.to_be_bytes());
@@ -569,13 +832,14 @@ fn a_largest_image_resampled_near_1_to_1_draws_within_the_bound() {
 }
 
 /// Positive controls: an 8-bit RGBA PNG and its interlaced copy draw the
-/// same exact texels, and a 1024 px one (at [`MAX_SIDE`]) draws within
-/// the drawing bound.
+/// same exact texels, and a 1024 px one (at [`MAX_SIDE`], compressed: its
+/// rows stored pass the 1 MiB cap) draws within the bound of an image
+/// drawn at its own size.
 #[test]
 fn an_8_bit_png_draws_exactly() {
     let side = MAX_SIDE;
     let big = |x: u32, y: u32| [x as u8, y as u8, (x >> 8) as u8 ^ (y >> 8) as u8, 255];
-    check_all(vec![
+    check_pngs(vec![
         png_case("rgba8", rgba8(4, 3, tile), Expect::Draws(4, 3, tiles(4, 3))),
         png_case(
             "rgba8 interlaced",
@@ -584,20 +848,20 @@ fn an_8_bit_png_draws_exactly() {
         ),
         png_case(
             "rgba8 at MAX_SIDE",
-            rgba8(side, side, big),
-            Expect::Draws(
+            rgba8_runs(side, side, big),
+            at_its_size(Expect::Draws(
                 side,
                 side,
                 (0..side)
                     .flat_map(|y| (0..side).map(move |x| big(x, y)))
                     .collect(),
-            ),
+            )),
         ),
     ]);
 }
 
 /// Rows of one 8-bit sample a texel, as a grey PNG's rows.
-fn narrow(rows: &[&[u8]]) -> Vec<Vec<u8>> {
+pub(super) fn narrow(rows: &[&[u8]]) -> Vec<Vec<u8>> {
     rows.iter().map(|row| row.to_vec()).collect()
 }
 
@@ -609,7 +873,7 @@ fn every_depth_and_colour_type_draws() {
     let trns = |key: u16| vec![chunk(b"tRNS", &key.to_be_bytes())];
     let rgb_trns = vec![chunk(b"tRNS", &wide([10, 20, 30]))];
     let grey = |v: u8, a: u8| [v, v, v, a];
-    check_all(vec![
+    check_pngs(vec![
         png_case(
             "rgba16",
             rgba16(2, 2, |x, y| {
@@ -703,10 +967,11 @@ fn a_header_kui_refuses_is_never_decoded() {
         png_case("16384 square", with_row([16384, 16384]), Expect::Refused),
         png_case("1025 wide", with_row([MAX_SIDE + 1, 1]), Expect::Refused),
         png_case("0 high", with_row([4, 0]), Expect::Refused),
+        // Its texels (4 MiB) are allocated before its decode fails.
         png_case(
             "1024 square over one row",
             with_row([MAX_SIDE, MAX_SIDE]),
-            Expect::FailsDecoding,
+            Expect::Within(FAILING + (4 << 20), Box::new(Expect::FailsDecoding)),
         ),
     ];
     for (name, rest) in [
@@ -726,37 +991,123 @@ fn a_header_kui_refuses_is_never_decoded() {
     }
     // Past MAX_SIDE in a strike of 2000 ppem: drawn at 20 px its box is
     // 20 px, so only the header's own bound refuses it.
-    let mut big_strike = tuffy_sbix(&[('A', record([0, 0], b"png ", &with_row([2000, 2000])))]);
-    big_strike[12..14].copy_from_slice(&2000_u16.to_be_bytes());
-    cases.push((
-        "2000 square in a 2000 ppem strike",
-        face_of(big_strike),
-        Ask::Char('A'),
-        Expect::Refused,
-    ));
     let mut short = header(ihdr_raw([4, 4], [8, 6, 0, 0, 0]));
     short[11] = 12;
     cases.push(png_case("IHDR of 12 bytes", short, Expect::Refused));
     let mut tag = header(ihdr_raw([4, 4], [8, 6, 0, 0, 0]));
     tag[15] = b'X';
     cases.push(png_case("IHDX", tag, Expect::Refused));
-    check_all(cases);
+    check_pngs(cases);
+    let mut big_strike = tuffy_sbix(&[('A', record([0, 0], b"png ", &with_row([2000, 2000])))]);
+    big_strike[12..14].copy_from_slice(&2000_u16.to_be_bytes());
+    check_all(vec![(
+        "2000 square in a 2000 ppem strike",
+        face_of(big_strike),
+        Ask::Char('A'),
+        Expect::Refused,
+    )]);
 }
 
-/// A characterization of png: a 1 × 1 RGBA PNG whose one IDAT
-/// inflates to 128 MiB. png inflates the rows it needs and stops, so it
-/// draws its one clear texel, bounded; no KUI line can be broken to fail
-/// this, it pins what png does.
+/// The inflated size of a bomb that fits a small image's longest PNG
+/// ([`a_png_past_its_longest_is_refused`]): 8 MiB from about 52 KB.
+const BOMB: usize = 8 << 20;
+
+/// A characterization of png: a 1 × 1 RGBA PNG whose one IDAT inflates
+/// to 8 MiB ([`BOMB`]). png inflates the rows it needs and stops, so it
+/// draws its one clear texel within the small bound; no KUI line can be
+/// broken to fail this, it pins what png does. One that inflates to 128
+/// MiB is longer than its rows stored, and refused before its decode.
 #[test]
 fn an_idat_bomb_is_bounded() {
-    check_all(vec![png_case(
-        "IDAT bomb",
-        file(
-            ihdr([1, 1], 8, 6, 0),
-            &[chunk(b"IDAT", &zlib_bomb(128 << 20))],
+    let bomb = |bytes| file(ihdr([1, 1], 8, 6, 0), &[chunk(b"IDAT", &zlib_bomb(bytes))]);
+    check_pngs(vec![
+        png_case("IDAT bomb", bomb(BOMB), Expect::Draws(1, 1, vec![[0; 4]])),
+        png_case("IDAT bomb of 128 MiB", bomb(128 << 20), Expect::Refused),
+    ]);
+}
+
+/// A PNG is no longer than its rows stored, plus room, and never past 1
+/// MiB (`color_png`'s cap), in both tables: a 2 × 1 RGBA one (one row of
+/// 1 + 8 bytes) padded to 9 + 16 + 64 KiB bytes draws, and one byte more
+/// is refused before its decode; a 1024 px RGBA one (4 MiB of rows) at 1
+/// MiB draws, and one byte more is refused.
+#[test]
+fn a_png_past_its_longest_is_refused() {
+    let small = rgba8(2, 1, tile);
+    let large = clear_png([1024; 2], 8, 0);
+    let small_longest = 9 + 16 + (64 << 10);
+    check_pngs(vec![
+        png_case(
+            "a PNG at its longest",
+            padded(&small, small_longest),
+            Expect::Draws(2, 1, tiles(2, 1)),
         ),
-        Expect::Draws(1, 1, vec![[0; 4]]),
-    )]);
+        png_case(
+            "a PNG a byte past",
+            padded(&small, small_longest + 1),
+            Expect::Refused,
+        ),
+        png_case(
+            "a 1024 px PNG at 1 MiB",
+            padded(&large, 1 << 20),
+            at_its_size(clear(1024)),
+        ),
+        png_case(
+            "a 1024 px PNG a byte past 1 MiB",
+            padded(&large, (1 << 20) + 1),
+            Expect::Refused,
+        ),
+    ]);
+}
+
+/// `png` with a private ancillary chunk png skips put after its `IHDR`,
+/// to make it `length` bytes (at least 12 more than it was: the chunk's
+/// length, tag and CRC).
+fn padded(png: &[u8], length: usize) -> Vec<u8> {
+    let pad = chunk(b"prVt", &vec![0; length - png.len() - 12]);
+    [&png[..33], &pad, &png[33..]].concat()
+}
+
+/// A PNG of `size` clear RGBA texels at `depth` bits (8 or 16), its rows
+/// in a few KB, after `blocks` empty blocks ([`Bits::empty_dynamic_block`],
+/// 12 bytes each).
+fn clear_png(size: [u32; 2], depth: u8, blocks: usize) -> Vec<u8> {
+    let rows = size[1] as usize * (1 + size[0] as usize * 4 * usize::from(depth) / 8);
+    file(
+        ihdr(size, depth, 6, 0),
+        &[chunk(b"IDAT", &zlib_zeros(blocks, rows))],
+    )
+}
+
+/// [`clear_png`] with as many empty blocks as fit in `length` bytes.
+fn empty_blocks_png(size: [u32; 2], depth: u8, length: usize) -> Vec<u8> {
+    clear_png(size, depth, (length - clear_png(size, depth, 0).len()) / 12)
+}
+
+/// `side` × `side` clear texels, drawn.
+fn clear(side: u32) -> Expect {
+    Expect::Draws(side, side, vec![[0; 4]; (side * side) as usize])
+}
+
+/// The CPU a PNG of the most empty blocks its cap allows costs: each
+/// block costs png's inflater its tables, and gives no byte. A 256 × 256
+/// RGBA one (its cap 333,057 bytes) and a 1024 × 1024 one (1 MiB, the
+/// most any PNG may take) draw within the CPU bound; `--nocapture` prints
+/// the CPU each took, the cost per MiB `color_png`'s cap states.
+#[test]
+fn a_longest_png_of_empty_blocks_draws_within_the_cpu_bound() {
+    check_pngs(vec![
+        png_case(
+            "256 px of empty blocks",
+            empty_blocks_png([256; 2], 8, 333_057),
+            clear(256),
+        ),
+        png_case(
+            "1024 px at 16 bits of empty blocks",
+            empty_blocks_png([1024; 2], 16, 1 << 20),
+            at_its_size(clear(1024)),
+        ),
+    ]);
 }
 
 /// Malformed sbix records. A record past the table's end, one
@@ -822,8 +1173,12 @@ fn malformed_sbix_records() {
             Ask::Char('A'),
             Expect::Refused,
         ),
-        png_case("wrong signature", signature, Expect::Refused),
     ]);
+    check_pngs(vec![png_case(
+        "wrong signature",
+        signature,
+        Expect::Refused,
+    )]);
 }
 
 /// An `fcTL` chunk: frame `sequence`, `size`, at (0, 0).
@@ -852,16 +1207,16 @@ fn rgba8_zlib(w: u32, h: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
 }
 
 /// An ancillary chunk of `keyword`, compression method 0, then a zlib
-/// stream that inflates to 128 MiB (an `iCCP` or `zTXt` bomb).
+/// stream that inflates to 8 MiB ([`BOMB`]; an `iCCP` or `zTXt` bomb).
 fn bomb_chunk(tag: &[u8; 4], keyword: &[u8]) -> Vec<u8> {
     let mut data = keyword.to_vec();
     data.extend_from_slice(&[0, 0]);
-    data.extend_from_slice(&zlib_bomb(128 << 20));
+    data.extend_from_slice(&zlib_bomb(BOMB));
     chunk(tag, &data)
 }
 
 /// `tile`'s texels over `w` × `h`, rows top to bottom.
-fn tiles(w: u32, h: u32) -> Vec<[u8; 4]> {
+pub(super) fn tiles(w: u32, h: u32) -> Vec<[u8; 4]> {
     (0..h)
         .flat_map(|y| (0..w).map(move |x| tile(x, y)))
         .collect()
@@ -895,7 +1250,7 @@ fn a_damaged_png_fails_at_its_decode() {
     *plte.last_mut().unwrap() ^= 1;
     let bad_plte = png_of([2, 1], 8, 3, &[plte], &narrow(&[&[0, 1]]));
     let no_iend = rgba8(4, 3, tile)[..41 + idat.len() + 4].to_vec();
-    check_all(vec![
+    check_pngs(vec![
         png_case("cut in its IDAT", cut, Expect::FailsDecoding),
         png_case(
             "header only",
@@ -932,7 +1287,7 @@ fn a_palette_of_part_entries_fails_at_its_decode() {
         )
     };
     let fails = |name, png| png_case(name, png, Expect::FailsDecoding);
-    check_all(vec![
+    check_pngs(vec![
         fails("PLTE of 4 bytes, 8-bit", eight(4)),
         fails("PLTE of 5 bytes, 8-bit", eight(5)),
         fails("PLTE of 7 bytes, 8-bit", eight(7)),
@@ -955,9 +1310,10 @@ fn a_palette_of_part_entries_fails_at_its_decode() {
 /// png's error paths fail at the decode, counted, and never panic: a row
 /// filter past 4, a stored block whose length and its complement
 /// disagree, a chunk length past 2^31 - 1 (an IDAT's runs out of input),
-/// an `IHDR` with a bad CRC, and an `eXIf` twice png's limit. A record of 20 bytes is refused before its
-/// decode (its header needs 29). What png does not check is pinned: a bad
-/// `IEND` CRC draws (nothing after the image data is read).
+/// an `IHDR` with a bad CRC, and an `eXIf` past png's limit. A PNG of
+/// 20 bytes is refused before its decode (its header needs 29). What png
+/// does not check is pinned: a bad `IEND` CRC draws (nothing after the
+/// image data is read).
 #[test]
 fn png_error_paths_fail_at_the_decode() {
     let whole = rgba8(2, 1, tile);
@@ -983,13 +1339,17 @@ fn png_error_paths_fail_at_the_decode() {
     let mut bad_ihdr = whole.clone();
     // Signature (8), then IHDR's length, tag and 13 bytes: its CRC is at 29.
     bad_ihdr[29] ^= 1;
+    // On a 1024 px RGBA image, whose cap (1 MiB) leaves it room.
     let exif = file(
-        header(),
-        &[chunk(b"eXIf", &vec![0; 2 * DECODER_LIMIT_BYTES]), idat()],
+        ihdr([1024; 2], 8, 6, 0),
+        &[
+            chunk(b"eXIf", &vec![0; DECODER_LIMIT_BYTES * 3 / 2]),
+            chunk(b"IDAT", &zlib_zeros(0, 1024 * 4097)),
+        ],
     );
     let mut bad_iend = whole.clone();
     *bad_iend.last_mut().unwrap() ^= 1;
-    check_all(vec![
+    check_pngs(vec![
         png_case("filter 5", filter_5, Expect::FailsDecoding),
         png_case("LEN and NLEN disagree", len_nlen, Expect::FailsDecoding),
         png_case(
@@ -1003,7 +1363,7 @@ fn png_error_paths_fail_at_the_decode() {
             Expect::FailsDecoding,
         ),
         png_case("an IHDR with a bad CRC", bad_ihdr, Expect::FailsDecoding),
-        png_case("eXIf twice png's limit", exif, Expect::FailsDecoding),
+        png_case("eXIf 1.5 times png's limit", exif, Expect::FailsDecoding),
         png_case("a 20-byte record", whole[..20].to_vec(), Expect::Refused),
         png_case(
             "an IEND with a bad CRC",
@@ -1013,8 +1373,8 @@ fn png_error_paths_fail_at_the_decode() {
     ]);
 }
 
-/// png's memory limit, as [`crate::color_png`] sets it (1 MiB).
-const DECODER_LIMIT_BYTES: usize = 1 << 20;
+/// png's memory limit, as [`crate::color_png`] sets it (512 KiB).
+const DECODER_LIMIT_BYTES: usize = 512 << 10;
 
 /// PNG streams that draw: data split across IDATs mid-row, Adam7
 /// interlacing (one pixel wide too), an APNG's default image (in its
@@ -1046,7 +1406,7 @@ fn png_streams_that_draw() {
         ],
     );
     let with = |before: Vec<u8>| file(ihdr([4, 3], 8, 6, 0), &[before, chunk(b"IDAT", &idat)]);
-    check_all(vec![
+    check_pngs(vec![
         png_case(
             "IDAT split mid-row",
             split,
@@ -1098,7 +1458,7 @@ fn palette_pngs_draw_as_png_reads_them() {
         [0, 0, 255, 255],
         [0, 255, 0, 255],
     ];
-    check_all(vec![
+    check_pngs(vec![
         png_case(
             "palette tRNS",
             with(chunk(b"tRNS", &[0, 128])),
@@ -1304,9 +1664,11 @@ fn the_colour_table_is_picked_by_swash_s_rule() {
 /// differ, over a valid CBDT strike: KUI picks sbix or CBDT by swash's own
 /// rule, so swash decodes only what KUI located. An sbix entry that runs
 /// past the file, one beside no `maxp`, and `CBLC` and `CBDT` at one
-/// offset with no sbix are sbix to both and fail, counted (swash's CBDT is
-/// never asked); an sbix entry at offset 0, or one whose end overflows
-/// `u32`, is none to both, and the CBDT strike KUI checked draws.
+/// offset with no sbix are sbix to both; KUI cannot read them, so the
+/// face holds no bitmap and its glyphs draw their outlines (with no `maxp`
+/// there are none, and nothing draws; swash's CBDT is never asked); an
+/// sbix entry at offset 0, or one whose end overflows `u32`, is none to
+/// both, and the CBDT strike KUI checked draws.
 #[test]
 fn kui_and_swash_read_the_same_colour_table() {
     let past_file = two_tables(|offset, _| (offset, u32::MAX - offset), true);
@@ -1318,7 +1680,7 @@ fn kui_and_swash_read_the_same_colour_table() {
             "CBLC and CBDT at one offset",
             one_offset(true),
             Ask::Char('A'),
-            Expect::Refused,
+            Expect::Outline,
         ),
         (
             "sbix whose end overflows u32",
@@ -1330,13 +1692,13 @@ fn kui_and_swash_read_the_same_colour_table() {
             "sbix past the file",
             past_file,
             Ask::Char('A'),
-            Expect::Refused,
+            Expect::Outline,
         ),
         (
             "sbix with no maxp",
             no_maxp,
             Ask::Char('A'),
-            Expect::Refused,
+            Expect::Nothing,
         ),
         (
             "sbix at offset 0",

@@ -7,6 +7,7 @@ use swash::scale::StrikeWith;
 use swash::scale::image::Content;
 
 use super::*;
+use crate::color_glyph::MAX_SIDE;
 use crate::color_glyph::tests::{png_header, record, table_of};
 use crate::library::tests::{TUFFY, bundled};
 use crate::{FontLibrary, TextEngine, TextStyle};
@@ -209,12 +210,14 @@ fn an_sbix_record_past_one_level_fails() {
         (found.strike, found.ppem, found.anchor),
         (0, 20, Anchor::Origin)
     );
-    let record = found.record.expect("an sbix record");
+    let FoundImage::Sbix(record) = found.image else {
+        panic!("an sbix record");
+    };
     assert_eq!((record.image_glyph, record.flip), (1, true));
     let Some(Ok(png)) = bitmaps.find(face, &swash, 1, 20.0) else {
         panic!("a PNG is found");
     };
-    assert_eq!(png.record.map(|record| record.origin), Some([300, -4]));
+    assert_eq!(png.image.origin(), [300, -4]);
     // Apple's face centres an image whose origin offsets are 0 and places
     // any other by its offsets.
     let apple = BitmapFace {
@@ -633,7 +636,7 @@ mod apple {
 
         /// The ppem of the strike `out` was drawn from.
         fn strike_of(&self, out: &RasterImage) -> u16 {
-            let swash::scale::Source::ColorBitmap(StrikeWith::Index(index)) = out.0.source else {
+            let Some(index) = out.1 else {
                 panic!("not a colour bitmap: {:?}", out.0.source);
             };
             self.sbix().strike(index as usize).expect("the strike").0
@@ -1093,8 +1096,10 @@ mod apple {
     /// it found; so the decoder KUI uses now must give the same bytes
     /// (F-772). Changed one texel, the sum changes. The sum is of one
     /// version of the font, named by its `sbix` length and `head` checksum:
-    /// another version skips the test, saying so (the ignored all-PNG test
-    /// above then stays the oracle; re-record after a macOS font update).
+    /// another version fails the test, naming it, unless
+    /// `KUI_SKIP_APPLE_HASH` is set, when it skips it, saying so. After a
+    /// macOS font update the ignored all-PNG test above is the oracle:
+    /// once it passes, re-record `FONT` and the sum.
     #[test]
     fn every_apple_raster_hashes_as_recorded() {
         const RECORDED: u64 = 0x11ac_019a_0ae5_2012;
@@ -1111,7 +1116,15 @@ mod apple {
                 .map_or(0, |bytes| u32::from_be_bytes(bytes.try_into().unwrap())),
         );
         if font != FONT {
-            eprintln!("Apple Color Emoji is not the font the sum was recorded on: {font:?}");
+            assert!(
+                std::env::var_os("KUI_SKIP_APPLE_HASH").is_some(),
+                "Apple Color Emoji is not the font the sum was recorded on: {font:?}. Once \
+                 the ignored all-PNG test passes on it, set FONT to that and RECORDED to the \
+                 sum this test then names; or set KUI_SKIP_APPLE_HASH=1 to skip it"
+            );
+            eprintln!(
+                "skipped: Apple Color Emoji is not the font the sum was recorded on: {font:?}"
+            );
             return;
         }
         let sbix = apple.sbix();
