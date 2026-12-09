@@ -1,6 +1,6 @@
 //! The Keychain (host-seam note §4 (f)): generic-password items in the
-//! login keychain, through Security's item calls. Worker jobs, after the
-//! request's own check.
+//! user's file-based keychains, through Security's item calls. Worker
+//! jobs, after the request's own check.
 //!
 //! - **Calls.** `SecItemCopyMatching`, `SecItemAdd`, `SecItemUpdate` and
 //!   `SecItemDelete`, declared here with Security linked by hand (the
@@ -8,10 +8,14 @@
 //!   built with Core Foundation. A store updates the item's secret, then
 //!   adds the item when there was none (and updates once more if another
 //!   process added it in between). A new item carries the app's name as
-//!   its label. The login keychain never syncs.
-//! - **Which keychain.** The login keychain, the file-based one, which
-//!   works with an ad hoc signature. The data-protection keychain needs a
-//!   team-signed build (a later option, with a migration the API hides).
+//!   its label. The file-based keychains never sync.
+//! - **Which keychain.** An add goes to the default keychain (the login
+//!   keychain unless the user changed it); lookups (a read, an update, a
+//!   delete) follow the search list, so an item of the same service and
+//!   account in another keychain of the list is the one read or updated.
+//!   The file-based keychains work with an ad hoc signature. The
+//!   data-protection keychain needs a team-signed build (a later option,
+//!   with a migration the API hides).
 //! - **The worker only.** A call can wait on a system prompt for as long as
 //!   the user leaves it, so it never runs on the main thread or a UI
 //!   thread. No call here hops to the main thread: the exit hook's

@@ -394,9 +394,11 @@ impl ProcessExecutor {
     /// One pass (the source's callback): the worker's thread, if a
     /// frame-path request owed it; then each window's jobs, each after the
     /// calls the window owes, then the process queue's, in order, then the
-    /// app events waiting, to the owner's sink; all of it
-    /// again while a nested callback asked (a frame-path worker request
-    /// whose signal a nested loop took gets its thread then). A queue whose
+    /// app events waiting, to the owner's sink; all of it again while a
+    /// nested callback asked. A nested callback (a job's nested AppKit
+    /// loop: a menu, a modal) makes the worker's thread too when a
+    /// frame-path request owes it (one load when none does), so that
+    /// request does not wait out the nested loop (F-749). A queue whose
     /// latch is clear costs one load. Allocates nothing (but the one time
     /// it makes the worker's thread).
     ///
@@ -410,8 +412,11 @@ impl ProcessExecutor {
         self.callbacks.set(self.callbacks.get() + 1);
         if self.draining.replace(true) {
             // A nested loop inside a job: never signal; the outer pass
-            // loops.
+            // loops. A frame-path worker request's thread is made now, not
+            // when the nested loop ends; it runs no job and sends no
+            // signal.
             self.again.set(true);
+            self.seam.worker.make_owed_thread();
             return;
         }
         let mut left = false;
@@ -2421,22 +2426,30 @@ mod seam_tests {
         assert!(executor.stop(Duration::from_secs(1)));
     }
 
-    /// A frame-path worker request whose signal a nested loop took (the
-    /// nested callback only sets `again`) gets its thread from the outer
-    /// pass's next round: the latch it set owes no later push a signal, so
-    /// no other pass would come for it.
+    /// A frame-path worker request whose signal a nested loop took gets
+    /// its thread from that nested callback (F-749), not when the nested
+    /// loop ends (a menu the user keeps open), and the outer pass's next
+    /// round finds it made: the latch it set owes no later push a signal,
+    /// so no other pass would come for it.
     #[test]
-    fn a_nested_loop_leaves_the_owed_thread_to_the_outer_pass() {
+    fn a_nested_callback_makes_the_owed_thread() {
         use kui_types::FramePath;
         use kui_types::host::ReadSecret;
 
         let handle: Rc<OnceCell<HostHandle>> = Rc::default();
         let this: Rc<OnceCell<Weak<ProcessExecutor>>> = Rc::default();
+        // Whether the thread was made once the nested callback returned,
+        // read outside the job (a failed assert inside it is caught).
+        let nested_made: Rc<Cell<Option<bool>>> = Rc::default();
         let wakes = Arc::new(Wakes::default());
         let (ran, names) = std::sync::mpsc::channel();
         let ran = std::sync::Mutex::new(ran);
         let executor = {
-            let (handle, this) = (Rc::clone(&handle), Rc::clone(&this));
+            let (handle, this, nested_made) = (
+                Rc::clone(&handle),
+                Rc::clone(&this),
+                Rc::clone(&nested_made),
+            );
             ProcessExecutor::with_wake(
                 Arc::clone(&wakes) as Arc<dyn ImeWake>,
                 Box::new(move |job: HostJob| {
@@ -2448,6 +2461,7 @@ mod seam_tests {
                     }
                     let executor = this.get().and_then(Weak::upgrade).expect("alive");
                     executor.drain();
+                    nested_made.set(Some(executor.seam().worker.has_thread()));
                     job.answer(Ok(HostReply::Done));
                 }),
                 Box::new(move |job: HostJob| {
@@ -2463,10 +2477,12 @@ mod seam_tests {
         assert_eq!(wakes.count(), 1);
         executor.drain();
         assert_eq!(wakes.count(), 2, "the worker request's one signal");
-        assert!(
-            executor.seam().worker.has_thread(),
-            "the outer pass made it"
+        assert_eq!(
+            nested_made.get(),
+            Some(true),
+            "the nested callback made it, inside the nested loop"
         );
+        assert!(executor.seam().worker.has_thread());
         assert_eq!(
             names.recv_timeout(Duration::from_secs(2)),
             Ok(Some("kui-host-worker".to_owned()))

@@ -68,7 +68,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use kui_types::host::{
-        Activate, Executor, HostReply, OpenUrl, ReadSecret, ReplySink, Reveal, StoreSecret,
+        Activate, DeleteSecret, Executor, HostReply, OpenUrl, ReadSecret, ReplySink, Reveal,
     };
 
     use super::*;
@@ -88,7 +88,11 @@ mod tests {
     }
 
     /// A request its own check refuses is answered that error before any
-    /// system call: no URL opens, no Finder window shows.
+    /// system call: no URL opens, no Finder window shows. The worker's
+    /// cases are a read and a delete, never a store: a copy of
+    /// `run_worker` that skips the check then reads and deletes nothing
+    /// that exists (and fails here, answering `None` and `false`), and
+    /// writes nothing to the user's keychain.
     #[test]
     fn a_refused_request_answers_its_check_and_calls_nothing() {
         let log = Log::default();
@@ -98,7 +102,7 @@ mod tests {
         run_worker(job(&log, ReadSecret::new("").into()));
         run_worker(job(
             &log,
-            StoreSecret::new("user", "pw").in_service("").into(),
+            DeleteSecret::new("kui-refused-check").in_service("").into(),
         ));
         assert_eq!(
             *log.lock().unwrap(),

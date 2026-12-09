@@ -469,6 +469,9 @@ impl fmt::Debug for KeychainItem {
 /// secret is replaced, or the item is added when there is none. Answers
 /// `()`.
 ///
+/// An empty secret is refused (`Invalid`, [`KeychainOp::check`]): delete
+/// the item instead ([`DeleteSecret`]).
+///
 /// It runs on the host worker, as every Keychain call does: a call can wait
 /// on a system prompt (the user asked whether this app may use the item),
 /// and the requests behind it wait too. An ad hoc signed build is a new
@@ -584,6 +587,26 @@ impl KeychainOp {
             Self::Store(store) => &store.item,
             Self::Read(read) => &read.item,
             Self::Delete(delete) => &delete.item,
+        }
+    }
+
+    /// Whether it can run: its item's check ([`KeychainItem::check`]), and
+    /// for a store, a secret that is not empty. An empty secret is refused
+    /// rather than stored, so the fake keychain and the system's answer
+    /// alike (Security's round trip of a zero-length item is untested);
+    /// delete the item instead. Every executor, the fake's included,
+    /// checks it first.
+    ///
+    /// # Errors
+    ///
+    /// `Invalid`, saying which rule failed.
+    pub fn check(&self) -> Result<(), HostError> {
+        self.item().check()?;
+        match self {
+            Self::Store(store) if store.secret.is_empty() => {
+                Err(HostError::Invalid("the Keychain secret is empty"))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -792,7 +815,7 @@ impl HostRequest {
     }
 
     /// The request's own check ([`OpenUrl::check`], [`Reveal::check`],
-    /// [`KeychainItem::check`]), which every executor makes before it runs
+    /// [`KeychainOp::check`]), which every executor makes before it runs
     /// anything, so the fake host and the system host refuse alike.
     ///
     /// # Errors
@@ -802,7 +825,7 @@ impl HostRequest {
         match self {
             Self::OpenUrl(open) => open.check(),
             Self::Reveal(reveal) => reveal.check(),
-            Self::Keychain(op) => op.item().check(),
+            Self::Keychain(op) => op.check(),
             Self::Activate(_) | Self::Cancel { .. } => Ok(()),
         }
     }
@@ -1207,6 +1230,16 @@ mod tests {
         assert_eq!(
             HostRequest::from(DeleteSecret::new("user").in_service("")).check(),
             Err(HostError::Invalid("the Keychain service is empty"))
+        );
+        assert_eq!(
+            HostRequest::from(StoreSecret::new("user", "")).check(),
+            Err(HostError::Invalid("the Keychain secret is empty")),
+            "refused, so the fake and the system keychain agree"
+        );
+        assert_eq!(
+            HostRequest::from(StoreSecret::new("", "")).check(),
+            Err(HostError::Invalid("the Keychain account is empty")),
+            "the item's rules first"
         );
     }
 
