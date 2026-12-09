@@ -418,30 +418,44 @@ fn a_failed_start_on_a_present_device_is_retried_until_the_alarm_runs() {
     );
 }
 
-/// The retries stop once nothing live is wanted: after the `Always` loop
-/// stops, the thread parks with no timeout (no start, no wake). A new
+/// Waits until the failed starts' retries are spent (`calls` start calls
+/// in all), then checks that over 1.1 s (past the 1 s cap) nothing starts
+/// or wakes.
+fn assert_retries_spent(audio: &Audio, src: &FakePropertySource, calls: usize) {
+    assert!(
+        wait_for(Duration::from_secs(5), || src.start_calls() >= calls),
+        "{} of {calls} start calls",
+        src.start_calls()
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let (calls_now, wakes) = (src.start_calls(), audio.control_wakes());
+    assert_eq!(calls_now, calls, "no start past the retries");
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(src.start_calls(), calls, "no retry once they are spent");
+    assert_eq!(audio.control_wakes(), wakes, "and no wake");
+    assert_eq!(audio.run_state(), RunState::NoOutput);
+}
+
+/// Once the `Always` loop stops, its failed start earns only the idle
+/// retries (five in all), then the thread parks with no timeout. A new
 /// `Always` start in `NoOutput` wakes it and the retry starts the unit
 /// (F-768).
 #[test]
-fn failed_start_retries_stop_with_the_loop_and_a_new_start_wakes_them() {
+fn failed_start_retries_end_after_the_loop_stops_and_a_new_start_wakes_them() {
     let (audio, src) = open_property_source(Duration::from_millis(80));
     load_always_bank(&audio);
     src.set_start_fails(true);
     let tx = audio.tx();
     let id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
     assert!(
-        wait_for(Duration::from_secs(2), || src.start_calls() >= 3),
+        wait_for(Duration::from_secs(2), || src.start_calls() >= 2),
         "the failed start is retried: {} starts",
         src.start_calls()
     );
     tx.stop_loop(id);
-    // The retry due next (at most the 1 s cap away) sees nothing wanted.
-    std::thread::sleep(Duration::from_millis(1050));
-    let (calls, wakes) = (src.start_calls(), audio.control_wakes());
-    std::thread::sleep(Duration::from_millis(1100));
-    assert_eq!(src.start_calls(), calls, "no retry once the loop stopped");
-    assert_eq!(audio.control_wakes(), wakes, "and no wake");
-    assert_eq!(audio.run_state(), RunState::NoOutput);
+    // The first start and five retries: the stopped loop's start waits in
+    // the ring, so each retry starts the unit.
+    assert_retries_spent(&audio, &src, 6);
 
     src.set_start_fails(false);
     let _id = tx.start_loop(ALARM_B, Scope::Always).expect("start Always");
@@ -451,9 +465,9 @@ fn failed_start_retries_stop_with_the_loop_and_a_new_start_wakes_them() {
     );
 }
 
-/// `hold_warm` is a live want too: its failed start is retried, the retries
-/// stop when it is released, and setting it again in `NoOutput` wakes them
-/// (F-768).
+/// `hold_warm` is a live want: its failed start is retried, and once it is
+/// released with nothing else wanted the next retry leaves the output
+/// `Stopped`, which accepts sends again (F-768).
 #[test]
 fn failed_start_retries_follow_hold_warm() {
     let (audio, src) = open_property_source(Duration::from_millis(80));
@@ -466,11 +480,34 @@ fn failed_start_retries_follow_hold_warm() {
         src.start_calls()
     );
     audio.hold_warm(false);
-    std::thread::sleep(Duration::from_millis(1050));
-    let (calls, wakes) = (src.start_calls(), audio.control_wakes());
+    assert!(
+        src.wait_until_state(RunState::Stopped, Duration::from_secs(2)),
+        "the next retry binds the device and, with nothing wanted, stops there"
+    );
+    let calls = src.start_calls();
     std::thread::sleep(Duration::from_millis(1100));
-    assert_eq!(src.start_calls(), calls, "no retry once hold_warm is off");
-    assert_eq!(audio.control_wakes(), wakes, "and no wake");
+    assert_eq!(src.start_calls(), calls, "no start with nothing wanted");
+
+    src.set_start_fails(false);
+    assert_eq!(
+        audio.tx().play(ALERT),
+        Sent::Queued,
+        "Stopped accepts sends"
+    );
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+}
+
+/// A one-shot alert whose start fails earns the idle retries; once they are
+/// spent, `hold_warm(true)` in `NoOutput` wakes the thread and the retry
+/// starts the unit (F-768).
+#[test]
+fn hold_warm_wakes_a_no_output_whose_retries_are_spent() {
+    let (audio, src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    src.set_start_fails(true);
+    assert_eq!(audio.tx().play(ALERT), Sent::Queued);
+    // The alert waits in the ring, so each of the five retries starts.
+    assert_retries_spent(&audio, &src, 6);
 
     src.set_start_fails(false);
     audio.hold_warm(true);
@@ -478,6 +515,138 @@ fn failed_start_retries_follow_hold_warm() {
         src.wait_until_state(RunState::Running, Duration::from_secs(1)),
         "hold_warm(true) wakes the parked thread, which retries"
     );
+}
+
+/// A live app loop with its window hidden is no live want, so its failed
+/// start earns only the idle retries; showing the window then wakes the
+/// thread and the retry starts the unit (F-768).
+#[test]
+fn a_window_shown_wakes_a_no_output_for_its_app_loop() {
+    let (audio, src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    let tx = audio.tx();
+    let slot = tx.window_slot().expect("window slot");
+    let _id = tx
+        .start_loop(APP_LOOP, Scope::App)
+        .expect("start an app loop, window hidden");
+    src.set_start_fails(true);
+    assert_eq!(tx.play(ALERT), Sent::Queued);
+    assert_retries_spent(&audio, &src, 6);
+
+    src.set_start_fails(false);
+    slot.visible(0);
+    assert!(
+        src.wait_until_state(RunState::Running, Duration::from_secs(1)),
+        "a window shown with a live app loop wakes the parked thread"
+    );
+}
+
+/// The case the release check named: a stall restart's start fails once on
+/// a device that stays present; the retry restarts the alarm, and its
+/// backoff starts again at 100 ms, since the output ran in between (F-768).
+#[test]
+fn a_failed_stall_restart_is_retried_and_the_alarm_runs_again() {
+    let (audio, src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    // The first start fails three times, so its backoff reached 800 ms.
+    src.fail_next_starts(3);
+    let tx = audio.tx();
+    let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(3)));
+    assert_eq!(src.start_calls(), 4);
+    // No callback runs, so the stall restart comes 500 ms after the start;
+    // its start fails once.
+    src.fail_next_starts(1);
+    assert!(
+        wait_for(Duration::from_secs(3), || src.start_calls() >= 5),
+        "the stall restart: {} starts",
+        src.start_calls()
+    );
+    let failed_at = Instant::now();
+    assert!(
+        wait_for(Duration::from_secs(3), || src.start_calls() >= 6
+            && audio.run_state() == RunState::Running),
+        "the retry: {} starts, {:?}",
+        src.start_calls(),
+        audio.run_state()
+    );
+    let gap = failed_at.elapsed();
+    assert_eq!(src.start_calls(), 6);
+    assert!(
+        gap < Duration::from_millis(500),
+        "the backoff starts again at 100 ms once the output ran, not at 800 ms: {gap:?}"
+    );
+    assert_eq!(
+        audio.stats().stall_restarts,
+        0,
+        "a failed restart counts none"
+    );
+    assert_eq!(src.last_sleeping_allowed(), Some(false));
+    assert_eq!(
+        src.sleeping_allowed_writes(),
+        3,
+        "the start's 0, the restart's stop's 1, the retry's 0"
+    );
+}
+
+/// A start retry binds the device again and so queues its rate each time;
+/// a swap to that rate that already failed on these banks must not be tried
+/// again at every retry (F-768).
+#[test]
+fn start_retries_do_not_respawn_a_failed_resample() {
+    static BIG_BANK: SoundBank = SoundBank {
+        name: "always-big-48k-bank",
+        clips: &[
+            Clip {
+                name: "c0",
+                wav: &[],
+            },
+            Clip {
+                name: "c1",
+                wav: &[],
+            },
+            Clip {
+                name: "c2",
+                wav: &[],
+            },
+        ],
+    };
+    let (audio, src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    // 10.8 MiB at 48 kHz; at 96 kHz it would pass the 16 MiB bank cap.
+    let big = || PcmClip::stereo(vec![0.1; 450_000], vec![0.1; 450_000]).expect("clip");
+    audio
+        .load_pcm(&BIG_BANK, vec![big(), big(), big()])
+        .expect("load the big bank");
+    let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_spawns = Arc::clone(&spawns);
+    src.set_on_resample_hook(Some(Arc::new(move |_| {
+        hook_spawns.fetch_add(1, Ordering::AcqRel);
+    })));
+    let tx = audio.tx();
+    let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+
+    src.set_device_rate(10, 96_000);
+    assert!(
+        wait_for(Duration::from_secs(2), || spawns.load(Ordering::Acquire)
+            == 1),
+        "the 96 kHz resample runs once"
+    );
+    // The stall restart (no callbacks) fails; each retry binds the 96 kHz
+    // device again.
+    src.set_start_fails(true);
+    assert!(
+        wait_for(Duration::from_secs(4), || src.start_calls() >= 5),
+        "the failed restart is retried: {} starts",
+        src.start_calls()
+    );
+    assert_eq!(
+        spawns.load(Ordering::Acquire),
+        1,
+        "the failed resample stays settled across the retries"
+    );
+    src.set_on_resample_hook(None);
 }
 
 /// With no device, `NoOutput` parks with no timeout even while an `Always`
@@ -948,11 +1117,16 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
     // A second start while that one is claimed answers `Busy`, during
     // `NoOutput` too.
     assert_eq!(tx.start_loop(ALARM_A, Scope::Always), Err(Sent::Busy));
+    assert!(
+        wait_for(Duration::from_secs(1), || audio.control_wakes()
+            > wakes_before),
+        "an Always start during NoOutput wakes control"
+    );
     std::thread::sleep(Duration::from_millis(25));
     assert_eq!(
         audio.control_wakes(),
         wakes_before + 1,
-        "an Always start during NoOutput wakes control once; with no device it parks again"
+        "once: with no device it parks again"
     );
 
     src.set_device_alive(10, true);
