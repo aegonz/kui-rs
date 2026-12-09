@@ -1350,15 +1350,18 @@ impl TextEngine {
     /// and one weight rule per change of face along the glyphs; a glyph
     /// whose face draws the weight it asked for is left as cosmic-text
     /// keyed it. Each face's colour class (read from its tables when it is
-    /// first held) marks a colour bitmap face's glyphs for whole-pixel
-    /// placement and the shape as one with colour faces
-    /// ([`ShapedText::has_color_faces`]).
+    /// first held) marks the shape as one with colour faces
+    /// ([`ShapedText::has_color_faces`]) when a displayed run uses the
+    /// face.
     ///
-    /// The weights are set by a second pass ([`Self::rewrite_weights`]),
-    /// run only when a face of the shape draws another weight, so a shape
-    /// whose faces all draw the asked one pays the loop it paid before
-    /// F-712: a weight branch in this loop doubled the instructions a glyph
-    /// takes in the release build (register copies around it).
+    /// Two second passes, each run only for a shape that needs it, so a
+    /// shape whose faces all draw the asked weight and none draws colour
+    /// bitmaps pays the loop it paid before F-712: the weights
+    /// ([`Self::rewrite_weights`]), when a face of the shape draws another
+    /// weight, and whole pixels for a colour bitmap face's glyphs
+    /// ([`Self::snap_bitmap_glyphs`]). A weight branch in this loop doubled
+    /// the instructions a glyph takes in the release build (register
+    /// copies around it).
     ///
     /// One shape asks one weight: kui shapes a text with one `Attrs` (the
     /// single `set_text` in `text_buffer::shape_into`, no spans), and
@@ -1371,12 +1374,13 @@ impl TextEngine {
             .iter()
             .find_map(|run| run.glyphs.first())
             .map_or(fontdb::Weight::NORMAL, |glyph| glyph.layout().font_weight);
-        // The face last seen, its index and colour class; whether a face
-        // of the shape draws a weight other than the asked one, and
-        // whether one is a colour face.
-        let mut last: Option<(fontdb::ID, u16, ColorClass)> = None;
-        let (mut rewrites, mut color_faces) = (false, false);
-        for run in &mut shaped.glyph_runs {
+        // The face last seen and its index; whether a face of the shape
+        // draws a weight other than the asked one, whether a displayed run
+        // uses a colour face, and whether one draws colour bitmaps.
+        let mut last: Option<(fontdb::ID, u16)> = None;
+        let (mut rewrites, mut color_faces, mut bitmap_faces) = (false, false, false);
+        let displayed = shaped.displayed as usize;
+        for (at, run) in shaped.glyph_runs.iter_mut().enumerate() {
             run.tag = self.tag;
             for glyph in &mut run.glyphs {
                 let id = glyph.layout().font_id;
@@ -1385,22 +1389,28 @@ impl TextEngine {
                     asked,
                     "one shape asks one weight"
                 );
-                let (index, class) = match last {
-                    Some((seen, index, class)) if seen == id => (index, class),
+                let index = match last {
+                    Some((seen, index)) if seen == id => index,
                     _ => {
                         let (index, class, rewrite) = self.note_face(id, asked);
                         rewrites |= rewrite.is_some();
-                        color_faces |= class != ColorClass::None;
-                        last = Some((id, index, class));
-                        (index, class)
+                        // Only the displayed runs are drawn; they come
+                        // first, so a face they use changes `last` in one.
+                        color_faces |= at < displayed && class != ColorClass::None;
+                        bitmap_faces |= class == ColorClass::Bitmap;
+                        last = Some((id, index));
+                        index
                     }
                 };
-                glyph.set_face(index, class == ColorClass::Bitmap);
+                glyph.set_face(index);
             }
         }
         shaped.color_faces = color_faces;
         if rewrites {
             self.rewrite_weights(shaped, asked);
+        }
+        if bitmap_faces {
+            self.snap_bitmap_glyphs(shaped);
         }
     }
 
@@ -1433,10 +1443,11 @@ impl TextEngine {
 
     /// Face `id`, first seen along a shape's glyphs asked for `weight`: its
     /// index in the face table, or [`NO_FACE`], opened for ink boxes if the
-    /// engine had not seen it; its colour class ([`ColorClass::None`] when
-    /// the engine does not hold it); and the weight its glyphs key at
-    /// ([`DrawnWeight::at`]) when that is not `weight` (`None` when the
-    /// face draws `weight`, or the engine does not hold it).
+    /// engine had not seen it; its colour class, held from its tables when
+    /// it is first opened ([`ColorClass::None`] when the engine does not
+    /// hold it); and the weight its glyphs key at ([`DrawnWeight::at`])
+    /// when that is not `weight` (`None` when the face draws `weight`, or
+    /// the engine does not hold it).
     fn note_face(
         &mut self,
         id: fontdb::ID,
@@ -1461,6 +1472,35 @@ impl TextEngine {
             .map(|at| DrawnWeight::of(self.faces[at].1.as_swash(), id, self.fonts.db()).at(weight))
             .filter(|drawn| *drawn != weight);
         (index, class, rewrite)
+    }
+
+    /// Put each glyph of a colour bitmap face on a whole pixel
+    /// ([`crate::buffer_cache::PositionedGlyph::snap_to_pixel`]): a second
+    /// pass over a shape that holds one, so a shape without one pays
+    /// nothing per glyph.
+    #[cold]
+    #[inline(never)]
+    fn snap_bitmap_glyphs(&self, shaped: &mut ShapedText) {
+        let mut last: Option<(u16, bool)> = None;
+        for run in &mut shaped.glyph_runs {
+            for glyph in &mut run.glyphs {
+                let face = glyph.face();
+                let bitmap = match last {
+                    Some((seen, bitmap)) if seen == face => bitmap,
+                    _ => {
+                        let bitmap = self
+                            .faces
+                            .binary_search_by_key(&face, |(held, _)| *held)
+                            .is_ok_and(|at| self.face_classes[at] == ColorClass::Bitmap);
+                        last = Some((face, bitmap));
+                        bitmap
+                    }
+                };
+                if bitmap {
+                    glyph.snap_to_pixel();
+                }
+            }
+        }
     }
 
     /// Hold `font`, face `index`, at `at` in [`Self::faces`], with its

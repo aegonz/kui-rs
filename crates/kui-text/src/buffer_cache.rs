@@ -9,11 +9,6 @@ use crate::style::TextOverflow;
 use crate::style::TextStyle;
 use kui_types::Size;
 
-/// The bit of a shaped glyph's `metadata` word, above its 16-bit face
-/// index, that marks a colour bitmap face's glyph
-/// ([`PositionedGlyph::locate`] puts it on a whole pixel).
-const WHOLE_PIXEL: usize = 1 << 16;
-
 /// Pair each glyph of a layout run with its CLUSTER index, in the run's
 /// EMISSION order.
 ///
@@ -97,18 +92,28 @@ impl PositionedGlyph {
         self.glyph.metadata as u16
     }
 
-    /// Set the face's index in its library's face table, and whether the
-    /// face draws colour bitmaps ([`Self::locate`] puts those on whole
-    /// pixels).
+    /// Set the face's index in its library's face table.
     #[inline]
-    pub(crate) const fn set_face(&mut self, face: u16, bitmap: bool) {
-        self.glyph.metadata = face as usize | if bitmap { WHOLE_PIXEL } else { 0 };
+    pub(crate) const fn set_face(&mut self, face: u16) {
+        self.glyph.metadata = face as usize;
     }
 
-    /// Whether the glyph's face draws colour bitmaps.
-    #[inline]
-    const fn whole_pixel(&self) -> bool {
-        self.glyph.metadata & WHOLE_PIXEL != 0
+    /// Put the glyph's pen on the nearest whole pixel, so [`Self::locate`]
+    /// gives it x bin 0: for a colour bitmap face's glyph, whose image
+    /// ignores the subpixel offset (swash offsets outlines only), so one
+    /// raster serves every position and none is drawn up to ¾ px left of
+    /// its pen. The pen moves through the glyph's drawing offset alone;
+    /// its advance and its x (carets, hit tests) stay. The engine that
+    /// shapes the glyph calls this once, when the shape is made.
+    pub(crate) fn snap_to_pixel(&mut self) {
+        let size = self.glyph.font_size;
+        if size == 0.0 || !size.is_finite() {
+            return;
+        }
+        let pen = size.mul_add(self.glyph.x_offset, self.glyph.x);
+        // `physical` adds `x + size × x_offset` back: the whole pixel, to
+        // well inside the ⅛ px that rounds to bin 0.
+        self.glyph.x_offset = (pen.round() - self.glyph.x) / size;
     }
 
     /// Set the weight its key carries: the weight its face draws
@@ -130,24 +135,13 @@ impl PositionedGlyph {
     /// `line_y`, from the shape alone: the key and position cosmic-text
     /// gives the glyph for a run origin of `(0, line_y)`, its face named
     /// by its index under `tag`. [`GlyphRun::located`] is the public form:
-    /// it pairs each glyph with its own run's baseline and tag.
-    ///
-    /// A glyph of a colour bitmap face sits at the nearest whole pixel,
-    /// with x bin 0: its image ignores the subpixel offset (swash offsets
-    /// outlines only), so one raster serves every position, and none is
-    /// drawn up to ¾ px left of its pen.
+    /// it pairs each glyph with its own run's baseline and tag. A colour
+    /// bitmap face's glyph is on a whole pixel, x bin 0
+    /// ([`Self::snap_to_pixel`]).
     #[inline]
     #[must_use]
     pub(crate) fn locate(&self, line_y: f32, tag: u32) -> (GlyphKey, [i32; 2]) {
-        let mut physical = self.glyph.physical((0.0, line_y), 1.0);
-        if self.whole_pixel() {
-            let pen = self
-                .glyph
-                .font_size
-                .mul_add(self.glyph.x_offset, self.glyph.x);
-            physical.x = pen.round() as i32;
-            physical.cache_key.x_bin = cosmic_text::SubpixelBin::Zero;
-        }
+        let physical = self.glyph.physical((0.0, line_y), 1.0);
         (
             GlyphKey::of(tag, self.face(), &physical.cache_key),
             [physical.x, physical.y],
@@ -577,6 +571,48 @@ impl ShapedText {
 mod tests {
     use super::*;
     use cosmic_text::FontSystem as CosmicFontSystem;
+
+    /// A snapped glyph sits on its pen's nearest whole pixel with x bin 0,
+    /// for pens left and right of the origin, at sizes whose ems are not
+    /// whole pixels, with and without a drawing offset; its x and advance
+    /// stay, so carets and hit tests do not move.
+    #[test]
+    fn a_snapped_glyph_sits_on_the_nearest_whole_pixel() {
+        let mut fonts = crate::library::tests::tuffy().font_system();
+        let mut checked = 0;
+        for size in [9.5_f32, 13.0, 13.3, 26.5, 61.0] {
+            let shaped = ShapedText::from_buffer(&TextBuffer::new(
+                &mut fonts,
+                "AV.A",
+                &TextStyle::default().font_size(size),
+                None,
+            ));
+            for run in &shaped.glyph_runs {
+                for glyph in &run.glyphs {
+                    for step in 0..200 {
+                        let mut moved = glyph.clone();
+                        moved.glyph.x += step as f32 * 0.137 - 13.0;
+                        moved.glyph.x_offset = (step % 5) as f32 * 0.011 - 0.02;
+                        let pen = moved
+                            .glyph
+                            .font_size
+                            .mul_add(moved.glyph.x_offset, moved.glyph.x);
+                        let (x, w) = (moved.glyph.x, moved.glyph.w);
+                        moved.snap_to_pixel();
+                        let (key, at) = moved.locate(run.line_y, run.tag);
+                        assert_eq!(
+                            (key.x_bin(), at[0]),
+                            (0, pen.round() as i32),
+                            "{size} px, pen {pen}"
+                        );
+                        assert_eq!((moved.glyph.x, moved.glyph.w), (x, w));
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked >= 5 * 4 * 200, "{checked}");
+    }
 
     /// A shape wider than [`crate::MAX_EXACT_PX`] fits no width a key
     /// holds, as [`ShapedText::fits`] says at that widest one. A width that

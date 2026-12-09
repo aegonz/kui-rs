@@ -1277,7 +1277,7 @@ fn differs(
         // A shape made outside an engine names no face: name it as the
         // engine that copied the table would.
         let mut named = glyph.clone();
-        named.set_face(table.index, false);
+        named.set_face(table.index);
         let theirs = named.locate(run.line_y, table.tag);
         if ours != theirs {
             return Some(format!(
