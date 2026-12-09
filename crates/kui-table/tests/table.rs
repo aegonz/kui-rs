@@ -9,7 +9,7 @@ use kui_app::testing::{Env, Harness};
 use kui_core::cells::Local;
 use kui_core::input::{Input, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::{Align, Align2, Constraints, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
     BUILD, Body, BuildCx, Config, MEASURE, Marks, MeasureCx, PAINT, PLACE, PROPS, PaintCx, Phases,
@@ -531,7 +531,7 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
     impl Widget for ConstraintBox {
         type Body = ConstraintBoxBody;
         fn spec(&self) -> MountSpec {
-            MountSpec::new(NodeKind::new(220))
+            MountSpec::new(NodeKind::of(CatalogId::TEST, 220))
         }
         fn make() -> ConstraintBoxBody {
             ConstraintBoxBody {
@@ -1183,7 +1183,7 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
                     MountSpec {
                         reserve: kui_core::node::RecordReserve::NONE
                             .records(kui_records::KindId::Quad, self.0.cap()),
-                        ..MountSpec::new(NodeKind::new(221)).segment(SegmentSpec {
+                        ..MountSpec::new(NodeKind::of(CatalogId::TEST, 221)).segment(SegmentSpec {
                             overlay: false,
                             root: false,
                         })
@@ -1781,7 +1781,7 @@ fn nested_scroll_state_scrolls_by_wheel_and_tracks_at_start() {
     impl Widget for TallContent {
         type Body = TallContentBody;
         fn spec(&self) -> MountSpec {
-            MountSpec::new(NodeKind::new(222))
+            MountSpec::new(NodeKind::of(CatalogId::TEST, 222))
         }
         fn make() -> TallContentBody {
             TallContentBody
@@ -1807,7 +1807,7 @@ fn nested_scroll_state_scrolls_by_wheel_and_tracks_at_start() {
     impl Widget for StartWatcher {
         type Body = StartWatcherBody;
         fn spec(&self) -> MountSpec {
-            MountSpec::new(NodeKind::new(223)).segment(SegmentSpec {
+            MountSpec::new(NodeKind::of(CatalogId::TEST, 223)).segment(SegmentSpec {
                 overlay: false,
                 root: false,
             })

@@ -11,7 +11,7 @@ use kui_core::input::{
     Button as PointerButton, Input, Modifiers, Pending, Point, Stamp, WheelPhase,
 };
 use kui_core::layout::{Align, Axis, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PROPS, PaintCx,
@@ -1958,7 +1958,7 @@ fn hover_pressed_and_row_actions_match_both_probe_feels_byte_exact() {
                     MountSpec {
                         reserve: kui_core::node::RecordReserve::NONE
                             .records(kui_records::KindId::Quad, 32),
-                        ..MountSpec::new(NodeKind::new(225)).segment(SegmentSpec {
+                        ..MountSpec::new(NodeKind::of(CatalogId::TEST, 225)).segment(SegmentSpec {
                             overlay: false,
                             root: false,
                         })
@@ -2086,7 +2086,7 @@ fn a_startup_reveal_that_needs_no_scroll_still_clears_at_start() {
     impl Widget for Box400 {
         type Body = Box400Body;
         fn spec(&self) -> MountSpec {
-            MountSpec::new(NodeKind::new(226))
+            MountSpec::new(NodeKind::of(CatalogId::TEST, 226))
         }
         fn make() -> Box400Body {
             Box400Body
@@ -2154,7 +2154,7 @@ fn scroll_state_reads_writers_and_pending_startup_reveal() {
     impl Widget for Box400 {
         type Body = Box400Body;
         fn spec(&self) -> MountSpec {
-            MountSpec::new(NodeKind::new(226))
+            MountSpec::new(NodeKind::of(CatalogId::TEST, 226))
         }
         fn make() -> Box400Body {
             Box400Body

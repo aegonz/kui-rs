@@ -11,7 +11,7 @@ use kui_core::input::{
     Stamp, Text,
 };
 use kui_core::layout::{Align, Size};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, BuildCx, Config, EventCx, MEASURE, MeasureCx, PAINT, PLACE,
@@ -220,7 +220,7 @@ where
     fn spec(&self) -> MountSpec {
         MountSpec {
             flags: NodeFlags::KEYS,
-            ..MountSpec::new(NodeKind::new(200))
+            ..MountSpec::new(NodeKind::of(CatalogId::TEST, 200))
         }
     }
 
@@ -2227,7 +2227,7 @@ fn selected_look_matches_both_probe_feels_byte_exact_and_persists_on_blur() {
         impl Widget for Swatch {
             type Body = SwatchBody;
             fn spec(&self) -> MountSpec {
-                MountSpec::new(NodeKind::new(201)).segment(SegmentSpec {
+                MountSpec::new(NodeKind::of(CatalogId::TEST, 201)).segment(SegmentSpec {
                     overlay: false,
                     root: false,
                 })
@@ -2402,7 +2402,7 @@ fn scroll_port_sync_at_start_after_noop_pre_mount_reveal() {
     impl Widget for TallBox {
         type Body = TallBoxBody;
         fn spec(&self) -> MountSpec {
-            MountSpec::new(NodeKind::new(202))
+            MountSpec::new(NodeKind::of(CatalogId::TEST, 202))
         }
         fn make() -> TallBoxBody {
             TallBoxBody
