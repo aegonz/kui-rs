@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use kui_bundle::meta::{DocumentType, Facts, Rank, Role};
 use kui_bundle::plist::{Value, entry};
-use kui_bundle::template::{MINIMUM_MACOS, TEMPLATE_KEYS, info_plist};
+use kui_bundle::template::{FLOOR, MINIMUM_MACOS, TEMPLATE_KEYS, info_plist};
 
 fn minimal() -> Facts {
     Facts {
@@ -21,6 +21,7 @@ fn minimal() -> Facts {
         document_types: Vec::new(),
         local_network_usage: None,
         plist: Vec::new(),
+        minimum_macos: MINIMUM_MACOS.to_owned(),
     }
 }
 
@@ -91,6 +92,7 @@ fn full() -> Facts {
         ],
         local_network_usage: None,
         plist: Vec::new(),
+        minimum_macos: MINIMUM_MACOS.to_owned(),
     }
 }
 
@@ -274,13 +276,24 @@ fn text_is_escaped_in_every_string() {
     }
 }
 
-/// The minimum-version key is written for every bundle, with KUI's floor.
+/// The minimum-version key is written for every bundle: the facts' own
+/// (the binary's `minos`, which the bundle step sets), KUI's floor when the
+/// metadata alone was read.
 #[test]
 fn every_bundle_carries_the_minimum_macos_version() {
     let key = "\t<key>LSMinimumSystemVersion</key>\n\t<string>14.0</string>\n";
     assert!(info_plist(&minimal()).contains(key));
     assert!(info_plist(&full()).contains(key));
     assert_eq!(MINIMUM_MACOS, "14.0");
+    assert_eq!(FLOOR.to_string(), MINIMUM_MACOS);
+    let later = Facts {
+        minimum_macos: "15.2".to_owned(),
+        ..minimal()
+    };
+    assert!(
+        info_plist(&later)
+            .contains("\t<key>LSMinimumSystemVersion</key>\n\t<string>15.2</string>\n")
+    );
 }
 
 /// `LSMinimumSystemVersion` and the `minos` every KUI binary carries come

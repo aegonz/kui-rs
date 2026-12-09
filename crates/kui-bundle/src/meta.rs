@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::Error;
 use crate::plist;
-use crate::template::template_key;
+use crate::template::{MINIMUM_MACOS, template_key};
 
 /// The keys of the package's table.
 pub const PACKAGE_KEYS: &[&str] = &[
@@ -166,6 +166,10 @@ pub struct Facts {
     /// The pass-through keys (`[package.metadata.kui.bundle.plist]`), as
     /// given; none is one of the template's.
     pub plist: Vec<plist::Entry>,
+    /// `LSMinimumSystemVersion`: KUI's floor when read from the metadata;
+    /// the bundle step sets the built binary's own `minos` (a lower one
+    /// than the floor is refused).
+    pub minimum_macos: String,
 }
 
 /// What one table says; every key is optional at this level.
@@ -230,6 +234,7 @@ pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts,
             document_types: base.document_types.unwrap_or_default(),
             local_network_usage: base.local_network_usage,
             plist: base.plist.unwrap_or_default(),
+            minimum_macos: MINIMUM_MACOS.to_owned(),
         },
         TargetKind::Example => {
             let own = examples.remove(target).unwrap_or_default();
@@ -263,6 +268,7 @@ pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts,
                 // category do: an example's own table replaces them whole.
                 local_network_usage: own.local_network_usage.or(base.local_network_usage),
                 plist: own.plist.or(base.plist).unwrap_or_default(),
+                minimum_macos: MINIMUM_MACOS.to_owned(),
             }
         }
     };

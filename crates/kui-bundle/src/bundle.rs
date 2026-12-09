@@ -11,8 +11,9 @@ use serde_json::Value;
 
 use crate::Error;
 use crate::args::Options;
+use crate::macho;
 use crate::meta::{self, Facts, TargetKind};
-use crate::template;
+use crate::template::{self, FLOOR};
 
 /// macOS's own tools, by absolute path so `PATH` cannot swap one.
 pub const CODESIGN: &str = "/usr/bin/codesign";
@@ -51,9 +52,10 @@ pub fn bundle(options: &Options) -> Result<Built, Error> {
     let metadata = cargo_metadata(options)?;
     let cwd = std::env::current_dir().map_err(|e| Error::io("reading the current directory", e))?;
     let (package, kind, target) = select(&metadata, options, &cwd)?;
-    let facts = meta::resolve(package, kind, &target)?;
+    let mut facts = meta::resolve(package, kind, &target)?;
     let package_name = package["name"].as_str().unwrap_or_default();
     let executable = build(options, package_name, kind, &target)?;
+    facts.minimum_macos = minimum_macos(&executable)?;
     let root = bundle_root(&executable, kind)?;
     let app = root.join(format!("{}.app", facts.name));
     lay_out(&app, &executable, &facts)?;
@@ -61,6 +63,32 @@ pub fn bundle(options: &Options) -> Result<Built, Error> {
     verify(&app)?;
     register(&app)?;
     Ok(Built { app, facts })
+}
+
+/// The facts of the program `options` names, from the metadata alone
+/// (`--check`): nothing is built. Its `LSMinimumSystemVersion` is KUI's
+/// floor; [`bundle`] writes the built binary's own.
+pub fn facts(options: &Options) -> Result<Facts, Error> {
+    let metadata = cargo_metadata(options)?;
+    let cwd = std::env::current_dir().map_err(|e| Error::io("reading the current directory", e))?;
+    let (package, kind, target) = select(&metadata, options, &cwd)?;
+    meta::resolve(package, kind, &target)
+}
+
+/// The bundle's `LSMinimumSystemVersion`: the built binary's own `minos`,
+/// so the plist never admits a macOS the loader refuses. One below KUI's
+/// floor is refused: KUI's code assumes the floor's APIs.
+fn minimum_macos(executable: &Path) -> Result<String, Error> {
+    let minos = macho::minimum_macos(executable)?;
+    if minos < FLOOR {
+        return Err(Error::Binary(format!(
+            "{} is built to run on macOS {minos} and later, below KUI's floor, {FLOOR}: build \
+             it with MACOSX_DEPLOYMENT_TARGET={FLOOR} or higher (KUI's workspace sets it in \
+             .cargo/config.toml)",
+            executable.display()
+        )));
+    }
+    Ok(minos.to_string())
 }
 
 /// The cargo the tool runs: `$CARGO` (cargo sets it for the programs it

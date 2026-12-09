@@ -1,14 +1,24 @@
 //! The Info.plist template: which keys a KUI dev bundle carries and why.
 
+use crate::macho::MacosVersion;
 use crate::meta::Facts;
 use crate::plist::{self, Entry, Value, entry};
 
-/// KUI's macOS floor, written as `LSMinimumSystemVersion`.
+/// KUI's macOS floor, as `LSMinimumSystemVersion` writes it.
 ///
 /// It is the same value as `MACOSX_DEPLOYMENT_TARGET` in the workspace's
 /// `.cargo/config.toml`, which gives every KUI binary its `minos` (a test
-/// holds the two equal).
+/// holds the two equal). A bundle's own minimum is its binary's `minos`;
+/// one below the floor is refused.
 pub const MINIMUM_MACOS: &str = "14.0";
+
+/// [`MINIMUM_MACOS`] as a version, to compare a binary's `minos` with (a
+/// test holds the two equal).
+pub const FLOOR: MacosVersion = MacosVersion {
+    major: 14,
+    minor: 0,
+    patch: 0,
+};
 
 /// The icon's file name in `Contents/Resources`, without its `.icns`.
 pub const ICON_NAME: &str = "AppIcon";
@@ -33,7 +43,10 @@ pub const TEMPLATE_KEYS: &[(&str, &str)] = &[
     ("CFBundleURLTypes", "from `url_schemes`"),
     ("CFBundleVersion", "from `build`"),
     ("LSApplicationCategoryType", "from `category`"),
-    ("LSMinimumSystemVersion", "KUI's floor, 14.0"),
+    (
+        "LSMinimumSystemVersion",
+        "the binary's own minimum (`minos`), at least KUI's floor, 14.0",
+    ),
     ("NSHighResolutionCapable", "always true"),
     (
         "NSLocalNetworkUsageDescription",
@@ -68,7 +81,10 @@ pub fn info_plist(facts: &Facts) -> String {
         entry("CFBundlePackageType", Value::string("APPL")),
         entry("CFBundleShortVersionString", Value::string(&facts.version)),
         entry("CFBundleVersion", Value::string(&facts.build)),
-        entry("LSMinimumSystemVersion", Value::string(MINIMUM_MACOS)),
+        entry(
+            "LSMinimumSystemVersion",
+            Value::string(&facts.minimum_macos),
+        ),
         entry("NSHighResolutionCapable", Value::Bool(true)),
         entry("NSPrincipalClass", Value::string("NSApplication")),
         // The macOS defaults, written down: the OS never ends the process

@@ -40,6 +40,8 @@ pub enum Error {
     },
     /// The program to bundle could not be chosen; the text says why.
     Target(String),
+    /// The built binary cannot be bundled as it is; the text says why.
+    Binary(String),
     /// A command the tool runs failed or said something unexpected.
     Tool { what: String, detail: String },
     /// A file operation failed.
@@ -65,7 +67,9 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage(text) | Self::Target(text) | Self::Launch(text) => f.write_str(text),
+            Self::Usage(text) | Self::Target(text) | Self::Binary(text) | Self::Launch(text) => {
+                f.write_str(text)
+            }
             Self::NoTable { package } => write!(
                 f,
                 "package `{package}` has no [package.metadata.kui.bundle] table: add one to its \
