@@ -106,13 +106,24 @@ pub(crate) fn lossy_copy(string: &NSString) -> Retained<NSString> {
 /// debug build, and for `getCharacters:range:` that allocated; it does not
 /// check a C call. The length stays a message, which costs no allocation
 /// and, in a release build, up to a nanosecond less than CoreFoundation's
-/// call on an Objective-C string. Their ASCII start is narrowed to bytes as
-/// it is, and only the rest decoded. No `UTF8String`, no autorelease pool,
-/// and no allocation of its own for a string of up to [`STACK_UNITS`]
-/// units; past them, the units and the text, the text reserved at its
-/// UTF-8 length (at most one byte a unit over it, for a surrogate pair).
+/// call on an Objective-C string. A string of one unit, a keystroke's most
+/// common text, reads as its one character, with no buffer to clear and no
+/// UTF-8 check after; in a longer one the ASCII start is narrowed to bytes
+/// as it is, and only the rest decoded. No `UTF8String`, no autorelease
+/// pool, and no allocation of its own for a string of up to
+/// [`STACK_UNITS`] units; past them, the units and the text, the text
+/// reserved at its UTF-8 length (at most one byte a unit over it, for a
+/// surrogate pair).
 pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R, usize) {
     let len = string.length();
+    if len == 1 {
+        let mut unit = [0];
+        // SAFETY: `unit` is 1 long, the string's length just read.
+        unsafe { copy_units(string, &mut unit) };
+        // A lone surrogate is the one unit that is no character.
+        let character = char::from_u32(u32::from(unit[0])).unwrap_or(char::REPLACEMENT_CHARACTER);
+        return (read(character.encode_utf8(&mut [0; 4])), 1);
+    }
     if len <= STACK_UNITS {
         let mut units = [0; STACK_UNITS];
         let units = &mut units[..len];
@@ -121,11 +132,10 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
         // At most 3 bytes a unit: a unit alone is at most 3 bytes of UTF-8
         // (U+FFFD is 3), a pair 4.
         let mut bytes = [0; 3 * STACK_UNITS];
-        // A keystroke's text is most often one character, so each step
-        // here is one measured against the plain decode of one: text that
-        // starts past ASCII is decoded whole; an ASCII start is narrowed one
-        // unit at a time (the heap's 16-unit runs cost more than they save
-        // here), and a rest decoded only if there is one.
+        // Text of a few units, a composition or a keystroke's few: text
+        // that starts past ASCII is decoded whole; an ASCII start is
+        // narrowed one unit at a time (the heap's 16-unit runs cost more
+        // than they save here), and a rest decoded only if there is one.
         let mut end = 0;
         if units.first().is_some_and(|&unit| unit >= 0x80) {
             for character in chars_of(units) {
@@ -168,9 +178,11 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
 ///
 /// # Safety
 ///
-/// `units` is no longer than `string` at the call: a range past its end
-/// makes Foundation raise (CoreFoundation hands an Objective-C string's
-/// read to its `getCharacters:range:`), through the Rust frames between.
+/// `units` is no longer than `string` at the call. Past its end,
+/// CoreFoundation reads beyond the storage of a string of its own class
+/// (it checks the range only in its own debug build), and makes Foundation
+/// raise, through the Rust frames between, for a string it hands to
+/// `getCharacters:range:` (a tagged pointer, an Objective-C subclass).
 unsafe fn copy_units(string: &NSString, units: &mut [u16]) {
     let string: &CFString = string.as_ref();
     // A slice of `u16` is at most `isize::MAX` bytes long, so its length
@@ -499,6 +511,29 @@ mod tests {
                 assert_eq!(delta.allocs, heap, "{what}: {delta:?}");
             }
         }
+    }
+
+    /// A string of one unit reads as its character, with no allocation: at
+    /// each edge of UTF-8's one-, two- and three-byte forms, each edge of
+    /// the surrogates (U+FFFD for each), NUL, and a mutable string's (not a
+    /// tagged pointer). Two units do not take the one unit's read.
+    #[test]
+    fn a_string_of_one_unit_reads_as_its_character() {
+        for unit in [
+            0, 0x61, 0x7F, 0x80, 0xE9, 0x7FF, 0x800, 0x6C34, 0xD7FF, 0xD800, 0xDBFF, 0xDC00,
+            0xDFFF, 0xE000, 0xFFFD, 0xFFFF,
+        ] {
+            let expected = String::from_utf16_lossy(&[unit]);
+            let string = units(&[unit]);
+            let before = crate::alloc_counter::thread_snapshot();
+            let read = lossy_of(&string, |text| text == expected);
+            let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+            assert_eq!(read, (true, 1), "{unit:x}");
+            assert!(delta.is_zero(), "{unit:x}: {delta:?}");
+        }
+        let mutable = NSMutableString::from_str("é");
+        assert_eq!(lossy_of(&mutable, str::to_owned), ("é".to_owned(), 1));
+        assert_eq!(lossy(&[0xE9, 0x61]), ("éa".to_owned(), 2, 2));
     }
 
     /// A string of up to 64 units reads with no allocation, in a debug
