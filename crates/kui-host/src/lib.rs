@@ -27,6 +27,8 @@ pub mod event;
 pub mod graphics;
 pub mod input;
 pub mod metrics;
+#[cfg(target_os = "macos")]
+mod ns_string;
 pub mod window;
 
 /// Whether `kui-host` was built with its test-only `testing` feature.

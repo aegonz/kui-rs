@@ -81,6 +81,12 @@
 //!   different key-down, log none; the view's own pass and search lines
 //!   are timed apart (`log_micros`) and left out of its part and of the
 //!   whole (each line made to take 2 ms);
+//! - text with no UTF-8 form (a lone UTF-16 surrogate, F-754) reaches a
+//!   field as no text through `insertText:`, plain or attributed, and
+//!   `setMarkedText:`, which keeps AppKit's UTF-16 index; a key-down whose
+//!   strings have none is searched and logs them empty in the view's
+//!   search and dispatch lines, and an item titled with none logs its
+//!   title empty;
 //! - the main menu skips its own search of a key-down the view passed by
 //!   on fixed keys (Cmd-Left and its repeat, Cmd-Right, Cmd-Delete in a
 //!   field): neither the view nor the main menu searches, and the key
@@ -128,6 +134,7 @@ fn main() {
 mod mac {
     use std::cell::{Cell, RefCell};
     use std::fmt::{self, Write as _};
+    use std::ptr::NonNull;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -143,14 +150,18 @@ mod mac {
     };
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::{AnyObject, NSObject};
-    use objc2_06::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_06::{
+        AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    };
     use objc2_app_kit_03::{
         NSApplication, NSApplicationDidBecomeActiveNotification, NSControlStateValueOff,
         NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSResponder,
         NSView,
     };
     use objc2_core_graphics_03::{CGEvent, CGEventField, CGEventFlags};
-    use objc2_foundation_03::{NSNotificationCenter, NSString};
+    use objc2_foundation_03::{
+        NSAttributedString, NSNotFound, NSNotificationCenter, NSRange, NSString,
+    };
 
     const PRIMARY: Modifiers = Modifiers::PRIMARY;
     const REMOVE: CommandId = CommandId(1);
@@ -191,6 +202,8 @@ mod mac {
         static SENT: RefCell<Vec<(Command, bool)>> = const { RefCell::new(Vec::new()) };
         /// The text inputs the view sent.
         static TOLD: Cell<u64> = const { Cell::new(0) };
+        /// The last text input the view sent.
+        static INPUT: RefCell<Option<TextInputEvent>> = const { RefCell::new(None) };
         /// The owed calls the view had the host make.
         static CALLS: Cell<u32> = const { Cell::new(0) };
         /// The mark the last Paste carried.
@@ -503,7 +516,8 @@ mod mac {
             MARK
         }
 
-        fn send(&self, _: TextInputEvent, _: TextFrom) -> TextEntry {
+        fn send(&self, input: TextInputEvent, _: TextFrom) -> TextEntry {
+            INPUT.set(Some(input));
             let seq = TOLD.get() + 1;
             TOLD.set(seq);
             TextEntry::fresh(seq)
@@ -730,7 +744,7 @@ mod mac {
 
     /// The checks, run in this order on one fixture: a constant, since as a
     /// function the list alone is longer than clippy's line cap.
-    const CHECKS: [Check; 35] = [
+    const CHECKS: [Check; 37] = [
         (
             "the_menu_passes_a_greyed_copys_typed_chord_by",
             the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -799,6 +813,15 @@ mod mac {
         (
             "a_declined_chord_s_whole_dispatch_is_logged",
             a_declined_chord_s_whole_dispatch_is_logged,
+        ),
+        // Before a delegate that reads a key-down's strings is set.
+        (
+            "text_with_no_utf8_form_reaches_the_field_empty",
+            text_with_no_utf8_form_reaches_the_field_empty,
+        ),
+        (
+            "a_key_with_no_utf8_form_logs_its_strings_empty",
+            a_key_with_no_utf8_form_logs_its_strings_empty,
         ),
         (
             "the_view_s_log_lines_are_left_out_of_its_part",
@@ -1616,6 +1639,118 @@ mod mac {
                 "{how}: the view's part covers its own line's time: {line:?} {own:?}"
             );
         }
+    }
+
+    /// Text with no UTF-8 form (a lone UTF-16 surrogate, which an input
+    /// method may send; F-754) reaches the field as no text: `insertText:`
+    /// with U+D800, plain and inside an attributed string, sends an insert
+    /// of no text, and `setMarkedText:` a mark of no text whose selection
+    /// keeps AppKit's UTF-16 index. The unchecked conversion sliced the
+    /// string's NULL `UTF8String`: an abort.
+    fn text_with_no_utf8_form_reaches_the_field_empty(t: &mut Fixture) {
+        t.focus(ImeMode::Text, false);
+        let lone = lone();
+        let attributed = NSAttributedString::from_nsstring(&lone);
+        let view: &AnyObject = &t.view;
+        let nowhere = NSRange::new(NSNotFound as usize, 0);
+        for string in [
+            Retained::into_super(lone.clone()),
+            Retained::into_super(attributed),
+        ] {
+            // SAFETY: NSTextInputClient's method, with its signature: a
+            // string or an attributed string and a range in, nothing out.
+            let () = unsafe { msg_send![view, insertText: &*string, replacementRange: nowhere] };
+            let input = INPUT.take();
+            assert!(
+                matches!(&input, Some(TextInputEvent::Insert { text, .. }) if text.is_empty()),
+                "an insert of no text: {input:?}"
+            );
+        }
+        // SAFETY: NSTextInputClient's method, with its signature: a string
+        // and two ranges in, nothing out.
+        let () = unsafe {
+            msg_send![
+                view,
+                setMarkedText: &*lone,
+                selectedRange: NSRange::new(1, 0),
+                replacementRange: nowhere
+            ]
+        };
+        let input = INPUT.take();
+        assert!(
+            matches!(
+                &input,
+                Some(TextInputEvent::Mark { text, selected, .. })
+                    if text.is_empty() && *selected == Utf16Range::new(1, 1)
+            ),
+            "a mark of no text, its selection AppKit's: {input:?}"
+        );
+        // SAFETY: NSTextInputClient's method: nothing in, nothing out.
+        let () = unsafe { msg_send![view, unmarkText] };
+        assert_eq!(INPUT.take(), Some(TextInputEvent::Unmark));
+    }
+
+    /// A key-down whose strings have no UTF-8 form (each a lone surrogate,
+    /// which a keyboard layout or a posted event can type; F-754) is
+    /// searched (a foreign unit), and logs them empty in the view's search
+    /// line and, declined, in its dispatch line as it reaches `keyDown:`.
+    /// Keep retitled to a lone surrogate logs the search line's `item`
+    /// empty as Cmd-K takes it (its `chars`, `k`, the control). The
+    /// unchecked conversions sliced the strings' NULL `UTF8String`: an
+    /// abort. The pass line and the shadow warning, which the gate never
+    /// gives such a key-down, are fed one by kui-host's unit tests.
+    fn a_key_with_no_utf8_form_logs_its_strings_empty(t: &mut Fixture) {
+        let Keys { j, k, .. } = t.keys;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        let lone = lone();
+        let before = menu_searches();
+        let lines = captured(tracing::Level::DEBUG, || {
+            let key = strung_ns(&lone, &lone, j, NSEventModifierFlags::Command);
+            assert!(!t.dispatch(&key), "declined");
+        });
+        assert_eq!(menu_searches(), before + 1, "searched by the view");
+        let search = search_line(&lines);
+        assert!(empty(search, "chars"), "{search:?}");
+        let dispatches: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("a chord the view declined reached keyDown:"))
+            .collect();
+        assert_eq!(dispatches.len(), 1, "one dispatch line: {lines:?}");
+        assert!(
+            empty(dispatches[0], "chars") && dispatches[0].contains(" how=Searched "),
+            "{dispatches:?}"
+        );
+        let (_, keep) = keep_item(&t.main);
+        keep.setTitle(&lone);
+        let taken = captured(tracing::Level::DEBUG, || {
+            assert!(t.offer(k), "Cmd-K taken");
+        });
+        keep.setTitle(&NSString::from_str("Keep"));
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+        let search = search_line(&taken);
+        assert!(empty(search, "item"), "{search:?}");
+        assert!(search.contains(" chars=k "), "the control: {search:?}");
+    }
+
+    /// One lone UTF-16 surrogate, U+D800: a string with no UTF-8 form.
+    fn lone() -> Retained<NSString> {
+        let unit: [u16; 1] = [0xD800];
+        // SAFETY: NSString's initializer on a fresh allocation, which
+        // copies one UTF-16 unit from a live array.
+        unsafe {
+            NSString::initWithCharacters_length(NSString::alloc(), NonNull::from(&unit).cast(), 1)
+        }
+    }
+
+    /// Whether the debug line `line` holds the field `name` empty.
+    fn empty(line: &str, name: &str) -> bool {
+        let field = format!("{name}=");
+        line.split(' ').any(|word| word == field)
     }
 
     /// The view's own debug lines (its pass line, its search line) are
@@ -2539,6 +2674,16 @@ mod mac {
     ) -> Retained<NSEvent> {
         let typed = NSString::from_str(typed);
         let ignoring = NSString::from_str(ignoring);
+        strung_ns(&typed, &ignoring, code, flags)
+    }
+
+    /// [`strung`] with AppKit's strings, which may have no UTF-8 form.
+    fn strung_ns(
+        typed: &NSString,
+        ignoring: &NSString,
+        code: u16,
+        flags: NSEventModifierFlags,
+    ) -> Retained<NSEvent> {
         // SAFETY: NSEvent's class factory, with its signature: a key-down's
         // type (10), a point, flags, a time, a window number, a nil
         // context, two strings, a `BOOL` and a key code in, an event out.
@@ -2551,8 +2696,8 @@ mod mac {
                 timestamp: 0.0f64,
                 windowNumber: 0isize,
                 context: std::ptr::null::<AnyObject>(),
-                characters: &*typed,
-                charactersIgnoringModifiers: &*ignoring,
+                characters: typed,
+                charactersIgnoringModifiers: ignoring,
                 isARepeat: false,
                 keyCode: code
             ]

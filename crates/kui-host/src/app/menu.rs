@@ -345,6 +345,7 @@ mod mac {
 
     use super::{ItemTag, QuitRequests, key_equivalent, shown_title};
     use crate::app::menu_chords;
+    use crate::ns_string::utf8_of;
 
     define_class!(
         /// The main menu (F-564): an `NSMenu` whose key-equivalent search
@@ -474,16 +475,21 @@ mod mac {
         }
     }
 
-    /// The app's name, as its menu shows it.
+    /// The app's name, as its menu shows it: the bundle's names, then the
+    /// process's, each read checked ([`utf8_of`]; one with no UTF-8 form is
+    /// passed over, as an empty one is).
     fn app_name() -> String {
         let bundle = NSBundle::mainBundle();
         ["CFBundleDisplayName", "CFBundleName"]
             .into_iter()
             .filter_map(|key| bundle.objectForInfoDictionaryKey(&NSString::from_str(key)))
             .filter_map(|value| value.downcast::<NSString>().ok())
-            .map(|name| name.to_string())
+            .filter_map(|name| utf8_of(&name, str::to_owned))
             .find(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| NSProcessInfo::processInfo().processName().to_string())
+            .unwrap_or_else(|| {
+                utf8_of(&NSProcessInfo::processInfo().processName(), str::to_owned)
+                    .unwrap_or_default()
+            })
     }
 
     /// An item titled `title` that sends `action` along the responder chain
