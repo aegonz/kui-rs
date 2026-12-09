@@ -115,6 +115,31 @@ fn a_static_face_keys_each_glyph_once_whatever_weight_is_asked() {
     }
 }
 
+/// A shape whose first line is empty takes its asked weight from the first
+/// glyph it has: a bold Plex label after a line break keys at Plex
+/// Regular's 400, as it does on one line.
+#[test]
+fn a_shape_whose_first_line_is_empty_keys_the_drawn_weight() {
+    let library = bundled_only();
+    let mut engine = TextEngine::new(&library);
+    let bold = TextStyle::default().font_family(PLEX_FAMILY).bold();
+    let shaped = engine.shape_style("\nA", &bold, None, 1.0);
+    let runs = shaped.glyph_runs();
+    assert!(
+        runs.len() == 2 && runs[0].glyphs.is_empty() && runs[1].glyphs.len() == 1,
+        "an empty first line, then one glyph"
+    );
+    let keys: Vec<GlyphKey> = (runs.iter())
+        .flat_map(|run| run.located())
+        .map(|(key, _)| key)
+        .collect();
+    let one_line: Vec<GlyphKey> = (located(&mut engine, "A", &bold).into_iter())
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(keys, one_line);
+    assert_eq!(keys[0].weight(), 400);
+}
+
 /// A colour face draws its own weight too: `👍` in a regular and a bold
 /// Plex label falls back to Apple Color Emoji, a static bitmap face, with
 /// one key, which rasters the pixels its key at either asked weight
