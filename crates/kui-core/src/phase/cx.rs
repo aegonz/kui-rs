@@ -2689,9 +2689,9 @@ impl PaintCx<'_> {
                 });
         // The lines go before the glyphs, as a shaped run's do, so stacked
         // decorated figures keep to the layers their glyphs take.
-        let line_y = positions[0][1];
+        let line_y = info.line_y as i32;
         if DECORATED && decoration.underline {
-            let figure = (&placed[..info.len], info.device_size, info.line_y);
+            let figure = (bytes, &placed[..info.len], info.device_size, info.line_y);
             self.decorate_numeric(style, Some(figure), origin_px, info.width_px, line_y, paint);
         }
         if DECORATED && decoration.strikethrough {
@@ -2961,18 +2961,20 @@ impl PaintCx<'_> {
     /// pixels from the node's origin row) on the glyphs' `line_y` row.
     ///
     /// The underline skips ink as a shaped run's does: `underline` is the
-    /// figure's placed glyphs with the device size and line they were
-    /// placed at, and each glyph whose outline reaches the underline's
-    /// band cuts it ([`kui_text::TextEngine::numeric_underline_cuts`]), so
-    /// it draws one piece between each two cuts. The cuts go in a list on
-    /// the stack: a paint whose extents are held allocates nothing. The
-    /// strike is drawn whole.
+    /// figure's characters and placed glyphs with the device size and line
+    /// they were placed at, and each glyph whose outline reaches the
+    /// underline's band cuts it
+    /// ([`kui_text::TextEngine::numeric_underline_cuts`]), so it draws one
+    /// piece between each two cuts. The cuts go in a list on the stack: a
+    /// paint whose extents are held allocates nothing. The strike is drawn
+    /// whole. Both hang from the line's baseline row, as a shaped run's
+    /// do.
     #[cold]
     #[inline(never)]
     fn decorate_numeric(
         &mut self,
         style: StyleId,
-        underline: Option<(&[GlyphPlace], f32, f32)>,
+        underline: Option<(&[u8], &[GlyphPlace], f32, f32)>,
         origin: [i32; 2],
         width: f32,
         line_y: i32,
@@ -2987,13 +2989,14 @@ impl PaintCx<'_> {
         let Some(geometry) = wt.engine.decoration_geometry(style) else {
             return;
         };
-        let Some((placed, size, at_y)) = underline else {
+        let Some((bytes, placed, size, at_y)) = underline else {
             let x = [left / scale, (left + width) / scale];
             *self.scratch.slot() = decoration_record(geometry.strike, x, baseline, paint, row);
             return;
         };
         let mut list = [[0.0_f32; 2]; MAX_NUM_BYTES];
-        let cuts = (wt.engine).numeric_underline_cuts(style, placed, size, scale, at_y, &mut list);
+        let cuts =
+            (wt.engine).numeric_underline_cuts(style, bytes, placed, size, scale, at_y, &mut list);
         for [x0, x1] in kui_text::underline_pieces([0.0, width], cuts) {
             let x = [(left + x0) / scale, (left + x1) / scale];
             *self.scratch.slot() = decoration_record(geometry.underline, x, baseline, paint, row);

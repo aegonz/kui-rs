@@ -15,7 +15,9 @@ use kui_core::phase::{
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, KindId, LineRec, Paint, Record};
+use kui_records::{
+    DeltaCapacity, FrameDelta, GlyphRec, KindId, LineCap, LineRec, Paint, Record, flags,
+};
 use kui_text::{
     DeclaredStyles, FontLibrary, NumericStatus, StyleId, TextOverflow, TextShaping, TextStyle,
 };
@@ -187,19 +189,33 @@ fn shaped_pieces(
 }
 
 /// An underline as drawn: its glyphs' pen positions and its pieces, in
-/// device pixels from one origin.
+/// device pixels from one origin, and where it hangs (its pieces' y ends
+/// and width, in points; `None` for one drawn from no records).
 #[derive(Debug)]
 struct Drawn {
     xs: Vec<f32>,
     pieces: Vec<[f32; 2]>,
+    hangs: Option<[f32; 3]>,
 }
 
 impl Drawn {
     /// A node's, from its records.
     fn of(lines: &[LineRec], glyphs: &[GlyphRec], scale: f32) -> Self {
+        let baseline = glyphs[0].origin[1];
+        let under: Vec<&LineRec> = lines.iter().filter(|line| line.ab[1] > baseline).collect();
+        let hangs = under
+            .first()
+            .map(|line| [line.ab[1], line.ab[3], line.width]);
+        assert!(
+            under
+                .iter()
+                .all(|line| Some([line.ab[1], line.ab[3], line.width]) == hangs),
+            "one row: {lines:?}"
+        );
         Self {
             xs: glyphs.iter().map(|glyph| glyph.origin[0] * scale).collect(),
             pieces: underline_px(lines, glyphs, scale),
+            hangs,
         }
     }
 
@@ -242,6 +258,7 @@ fn shaped(
     Drawn {
         xs: run.located().map(|(_, [x, _])| x as f32).collect(),
         pieces: pieces.to_vec(),
+        hangs: None,
     }
 }
 
@@ -341,6 +358,12 @@ fn a_figure_s_underline_pieces_match_its_shape_s() {
                 assert_eq!(drawn.xs, shape.xs, "anchor: {at}: the shape's glyphs");
                 assert_close(&drawn.pieces, &shape.pieces, &at);
             }
+            if !text.ends_with(')') {
+                // To the figure's right, where 1x places the digits too.
+                let right = phases.rect(node).unwrap()[2] * scale;
+                let end = drawn.pieces.last().unwrap()[1];
+                assert!((end - right).abs() < 1e-3, "{at}: {end} against {right}");
+            }
         }
         assert_eq!(phases.recheck_paint(), [], "{scale}x");
     }
@@ -404,6 +427,7 @@ fn an_underlined_figure_keeps_its_pieces_when_its_table_lands() {
             if !snaps(14.0, scale) {
                 assert_close(&landed.pieces, &before.pieces, &at);
             }
+            assert_eq!(landed.hangs, before.hangs, "{at}: where it hangs");
         }
         assert_eq!(phases.recheck_paint(), []);
     }
@@ -482,8 +506,16 @@ fn a_struck_figure_draws_its_strike_whole_after_its_underline() {
         "to where it ends: {lines:?}"
     );
     for line in &lines {
+        assert_eq!(line.cap(), Some(LineCap::Butt));
+        assert_eq!(line.dash(), 0, "solid");
         assert_eq!(line.row(), glyphs[0].row());
         assert_eq!(line.color_paint(), Some(Paint::slot(3)));
+        assert_eq!(line.flags() & flags::SNAP, flags::SNAP);
+        assert_eq!(
+            line.flags() & flags::LINE_SNAP_ON_SCALE,
+            flags::LINE_SNAP_ON_SCALE
+        );
+        assert_eq!(line.ab[1], line.ab[3], "horizontal");
     }
     assert_eq!(phases.recheck_paint(), []);
 }

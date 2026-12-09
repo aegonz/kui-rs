@@ -53,18 +53,22 @@
 //!   shaped with Advanced or Basic shaping, so each note's shape walks the
 //!   fallback faces at each new width (240 frames after 60; advisory).
 //! - `core/layout_text_decorated_1k`: the tick window with its hundred
-//!   prices struck through, a hundred names underlined (with descenders,
-//!   so the underline is cut) and a hundred amounts past a thousand drawn
-//!   from their numeric table, fifty struck and fifty underlined (cut at
-//!   the comma), those 300 labels drawing their text. Per frame the prices
-//!   and amounts tick a cent (Measure and Paint; each is written, its
-//!   glyph run and its line records) and the names paint again at the
-//!   same text (their underline pieces as their shape keeps them, made
-//!   once from its ink cuts; nothing written); then Build to Props.
-//! - `core/layout_text_paint_1k` (F-738): the same window with its 200
-//!   shaped labels' styles undecorated and its amounts plain names, so
-//!   they paint plain shaped text: the path every label's repaint takes,
-//!   which no other gating row paints.
+//!   prices struck through and a hundred names underlined (with
+//!   descenders, so the underline is cut), those 200 labels drawing their
+//!   text. Per frame the prices tick a cent (Measure and Paint; each is
+//!   written, its glyph run and one line record) and the names paint again
+//!   at the same text (their underline pieces as their shape keeps them,
+//!   made once from its ink cuts; nothing written); then Build to Props.
+//! - `core/layout_text_paint_1k` (F-738): the same window with those 200
+//!   labels' styles undecorated, so they paint plain shaped text: the path
+//!   every label's repaint takes, which no other gating row paints.
+//! - `core/numeric_decorated_1k`, `core/numeric_decorated_2x_1k`: the tick
+//!   window at scale 1 and 2 with its hundred prices amounts past a
+//!   thousand drawn from their numeric table, fifty struck through and
+//!   fifty underlined in brackets (cut at the brackets and the comma).
+//!   Per frame the amounts tick a cent (Measure and Paint from the table,
+//!   no shape; each is written, its glyph run and its line records); then
+//!   Build to Props.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
 //!   frame, one pointer move into another tile, its dispatch (the hit
@@ -192,8 +196,9 @@ use kui_core::ab::{
     BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
     DecoratedTextLoad, FocusLoad, FocusTabsLoad, FreshKind, FreshPaintLoad, GridLoad,
     HiddenOneshotLoad, HitLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad, KeyRouteLoad,
-    LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad,
-    PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
+    LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NumFormatLoad, NumericDecoratedLoad,
+    PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad,
+    TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -277,6 +282,12 @@ const TEXT_MADE: &[(&str, MakeText, Fonts)] = &[
 const TEXT_DECORATED: &str = "core/layout_text_decorated_1k";
 /// Its undecorated twin: the same 200 labels painting plain shaped text.
 const TEXT_PAINT: &str = "core/layout_text_paint_1k";
+/// The tick with its prices amounts from their numeric table, struck
+/// through and underlined by turns: name and scale.
+const NUMERIC_DECORATED: &[(&str, f32)] = &[
+    ("core/numeric_decorated_1k", 1.0),
+    ("core/numeric_decorated_2x_1k", 2.0),
+];
 
 /// The hit-test workloads.
 const HITS: &[&str] = &[
@@ -395,6 +406,8 @@ pub const NAMES: &[&str] = &[
     TEXT_PAINT,
     TEXT_MADE[3].0,
     TEXT_MADE[4].0,
+    NUMERIC_DECORATED[0].0,
+    NUMERIC_DECORATED[1].0,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -437,18 +450,27 @@ pub const NAMES: &[&str] = &[
     LOOPS[3].0,
 ];
 
-/// `core/layout_text_decorated_1k`'s window, or its undecorated twin
-/// `core/layout_text_paint_1k`.
-fn decorated(name: &str, advisory: bool) -> WorkloadRun {
+/// The decorated text rows: the shaped one, its undecorated twin
+/// `core/layout_text_paint_1k` and the numeric ones, by `name`; `None` for
+/// any other.
+fn decorated(name: &str, advisory: bool) -> Option<WorkloadRun> {
+    if name == TEXT_DECORATED || name == TEXT_PAINT {
+        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let mut load = if name == TEXT_DECORATED {
+            DecoratedTextLoad::new(fonts)
+        } else {
+            DecoratedTextLoad::plain(fonts)
+        };
+        return Some(measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        }));
+    }
+    let &(_, scale) = NUMERIC_DECORATED.iter().find(|row| row.0 == name)?;
     let fonts = Arc::new(kui_text::testing::plex_sans());
-    let mut load = if name == TEXT_DECORATED {
-        DecoratedTextLoad::new(fonts)
-    } else {
-        DecoratedTextLoad::plain(fonts)
-    };
-    measure(name, advisory, |k| {
+    let mut load = NumericDecoratedLoad::new(fonts, scale);
+    Some(measure(name, advisory, |k| {
         black_box(load.frame(k));
-    })
+    }))
 }
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -482,8 +504,8 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if let Some(&(_, make, fonts)) = TEXT_MADE.iter().find(|workload| workload.0 == name) {
         return text_made(name, advisory, make, fonts);
     }
-    if name == TEXT_DECORATED || name == TEXT_PAINT {
-        return decorated(name, advisory);
+    if let Some(run) = decorated(name, advisory) {
+        return run;
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
@@ -768,8 +790,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CHAINS, FRESH, HITS, LAYOUT, LOOPS, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_BOLD,
-        TEXT_CUT, TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, TEXT_PAINT, WAKES,
+        CHAINS, FRESH, HITS, LAYOUT, LOOPS, NAMES, NUMERIC_DECORATED, PAINTS, RECONCILE, ROWS,
+        TEXT, TEXT_BOLD, TEXT_CUT, TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, TEXT_PAINT, WAKES,
     };
 
     /// Every row of every workload table is listed in [`NAMES`] exactly
@@ -781,6 +803,7 @@ mod tests {
             .chain(TEXT.iter().map(|row| row.0))
             .chain(TEXT_MADE.iter().map(|row| row.0))
             .chain([TEXT_DECORATED, TEXT_PAINT])
+            .chain(NUMERIC_DECORATED.iter().map(|row| row.0))
             .chain(HITS.iter().copied())
             .chain(RECONCILE.iter().copied())
             .chain(PAINTS.iter().map(|row| row.0))

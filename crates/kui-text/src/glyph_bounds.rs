@@ -204,9 +204,10 @@ impl GlyphBounds {
             let start = list.len();
             let baseline = run.baseline() as f32;
             let rows = [baseline + band[0], baseline + band[1]];
-            for (key, at) in run.located() {
-                if let Some(cut) = self.cut(key, at, rows, pad, faces) {
-                    list.push(cut);
+            for (key, [x, y]) in run.located() {
+                if let Some([x0, x1]) = self.cut_extent(key, y, rows, faces) {
+                    let x = x as f32;
+                    list.push([x + x0 - pad, x + x1 + pad]);
                 }
             }
             merge_run(&mut list, start);
@@ -228,20 +229,19 @@ impl GlyphBounds {
         }
     }
 
-    /// The cut one glyph makes in an underline's `rows` (`[top, bottom)`,
-    /// device rows down from the text's top): the glyph `key` at its
-    /// whole-pixel position `[x, y]` cuts the x-extent of its outline
-    /// within them, widened by `pad` on each side, when its box, grown by a
-    /// pixel up and down, reaches them ([`Self::underline_pieces`]). Held
-    /// boxes and extents cost a hash lookup each; a miss measures and
-    /// keeps.
+    /// The extent one glyph cuts from an underline's `rows` (`[top,
+    /// bottom)`, device rows down from the text's top), from its pen
+    /// position and before the pad ([`Self::underline_pieces`]): the glyph
+    /// `key`, its baseline on device row `y`, cuts the x-extent of its
+    /// outline within the rows when its box, grown by a pixel up and down,
+    /// reaches them. Held boxes and extents cost a hash lookup each; a miss
+    /// measures and keeps.
     #[inline]
-    pub(crate) fn cut(
+    pub(crate) fn cut_extent(
         &mut self,
         key: GlyphKey,
-        [x, y]: [i32; 2],
+        y: i32,
         [top, bottom]: [f32; 2],
-        pad: f32,
         faces: &[(u16, RasterFont)],
     ) -> Option<[f32; 2]> {
         let held = match self.boxes.get(&key) {
@@ -254,13 +254,12 @@ impl GlyphBounds {
         }
         // The rows in the outline's frame: up from the glyph's own
         // baseline row.
-        let (x, y) = (x as f32, y as f32);
+        let y = y as f32;
         let band = (key, (y - bottom).to_bits(), (y - top).to_bits());
-        let held = match self.bands.get(&band) {
+        match self.bands.get(&band) {
             Some(held) => *held,
             None => self.measure_band(band, faces),
-        };
-        held.map(|[x0, x1]| [x + x0 - pad, x + x1 + pad])
+        }
     }
 
     /// Measure `key` and keep its box, clearing the map first when it is

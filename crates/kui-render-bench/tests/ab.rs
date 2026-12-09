@@ -149,6 +149,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          fallback faces, which differ by machine; perfcheck holds its allocations)\n\
          core/layout_text_tofu_basic_resize_1k (advisory: its ten shapes a frame walk the host's \
          fallback faces, which differ by machine; perfcheck holds its allocations)\n\
+         core/numeric_decorated_1k\ncore/numeric_decorated_2x_1k\n\
          core/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\ncore/hit_10k_move\n\
          core/focus_1k\ncore/focus_tabs_1k\ncore/key_route\n\
          core/key_route_typing\ncore/key_route_both\ncore/key_route_deadline\n\
