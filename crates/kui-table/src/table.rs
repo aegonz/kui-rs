@@ -24,7 +24,7 @@ use crate::state::{
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
-    CELL_PAD_X, DASH, LineFit, MAX_CHARS, MAX_COLS, TrackCache, all_cols_mask,
+    CELL_PAD_X, DASH, Gutter, LineFit, MAX_ACTIONS, MAX_CHARS, MAX_COLS, TrackCache, all_cols_mask,
     compute_tracks_masked, mark_text, preshape_words, select_col_mask,
 };
 
@@ -156,8 +156,21 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     }
 
     /// Trailing in-row action keys (`Part::MicroKey` / `Part::SegmentGroupInRow`).
+    ///
+    /// Every live row draws its keys' labels as flat ink; the key recipes
+    /// (fill, rim, pressed look) are drawn on the hovered row only, never on
+    /// the selected one, so a tick of the selected row repaints no recipe.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `actions` holds more than 8 keys (where the table is built,
+    /// at compile time in a `const` context).
     #[must_use]
     pub const fn row_actions(mut self, actions: &'static [RowAction]) -> Self {
+        assert!(
+            actions.len() <= MAX_ACTIONS,
+            "kui-table supports at most 8 row actions (Table::row_actions)"
+        );
         self.actions = actions;
         self
     }
@@ -186,6 +199,11 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     }
 
     /// Show or hide the foreground scrollbar overlay (default `true`).
+    ///
+    /// With the scrollbar, the rows keep a right gutter clear of it (the
+    /// bar's inset and thickness and a 4-point gap): the action keys and the
+    /// last column end left of the bar, and a press on the shown bar reaches
+    /// no row.
     #[must_use]
     pub const fn scrollbar(mut self, show: bool) -> Self {
         self.scrollbar = show;
@@ -379,6 +397,7 @@ where
             figures: table.figures,
             text: table.text,
             head_h,
+            scrollbar: table.scrollbar,
         });
         ui.scroll(TableScroll(table.source.table))
             .vertical()
@@ -398,6 +417,7 @@ where
                     slots,
                     row_h,
                     alerts: table.alerts,
+                    scrollbar: table.scrollbar,
                     on_pick: table.on_pick,
                     on_activate: table.on_activate,
                     on_action: table.on_action,
@@ -415,12 +435,14 @@ where
 
         // Column priority tiers (MT-D3 §3.4): check whether the set of columns
         // fitting `c.max.width` differs from what `Build` last named.
+        let gutter = Gutter::new(table.scrollbar, table.look.scroll_metrics(rd));
         let desired = select_col_mask(
             cx,
             table.cols,
             table.actions,
             table.figures,
             table.text,
+            gutter,
             c.max.width,
         );
         if desired != self.built_mask.get() && cx.request_build() {
@@ -528,6 +550,7 @@ struct TableHeadNode<S> {
     figures: StyleId,
     text: StyleId,
     head_h: f32,
+    scrollbar: bool,
 }
 
 impl<S> Clone for TableHeadNode<S> {
@@ -547,6 +570,7 @@ impl<S> PartialEq for TableHeadNode<S> {
             && self.figures == other.figures
             && self.text == other.text
             && self.head_h.to_bits() == other.head_h.to_bits()
+            && self.scrollbar == other.scrollbar
     }
 }
 
@@ -619,6 +643,7 @@ impl<S: State> Body for TableHeadBody<S> {
             head.figures,
             head.text,
             LineFit::head(head.head_h),
+            Gutter::new(head.scrollbar, head.look.scroll_metrics(rd)),
             c.max.width,
         );
         // A hidden (zero-height) header paints nothing, so shapes no title.
@@ -701,6 +726,7 @@ struct RowsNode<S, R, P, A, RA> {
     slots: u16,
     row_h: f32,
     alerts: bool,
+    scrollbar: bool,
     on_pick: P,
     on_activate: A,
     on_action: RA,
@@ -727,6 +753,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for RowsNode<S, 
             && self.figures == other.figures
             && self.text == other.text
             && self.slots == other.slots
+            && self.scrollbar == other.scrollbar
             && self.row_h.to_bits() == other.row_h.to_bits()
             && self.alerts == other.alerts
             && self.on_pick == other.on_pick
@@ -764,7 +791,10 @@ where
     }
 
     fn make() -> RowsBody<S, R, P, A, RA> {
-        RowsBody(PhantomData)
+        RowsBody {
+            placed: false,
+            _marker: PhantomData,
+        }
     }
 }
 
@@ -803,7 +833,13 @@ fn format_more(buf: &mut [u8; 32], more: u32) -> &str {
 /// `Paint`) and its "+N more" count (in `Paint`; `Measure` reads only whether
 /// the footer shows). Slots past `count` are left unmeasured so they paint
 /// nothing and take no pointer hits.
-pub struct RowsBody<S, R, P = (), A = (), RA = ()>(TableMarker<S, R, P, A, RA>);
+pub struct RowsBody<S, R, P = (), A = (), RA = ()> {
+    /// Whether this mount has placed its slots yet: the first Place drops
+    /// the pointer slot and the hover a previous mount left in the state
+    /// (an unmounted table gets no `Leave`).
+    placed: bool,
+    _marker: TableMarker<S, R, P, A, RA>,
+}
 
 impl<S, R, P, A, RA> Body for RowsBody<S, R, P, A, RA>
 where
@@ -829,6 +865,7 @@ where
                 figures: rows.figures,
                 text: rows.text,
                 row_h: rows.row_h,
+                scrollbar: rows.scrollbar,
             }
             .key(u64::MAX - 1),
         );
@@ -848,6 +885,7 @@ where
                     text: rows.text,
                     row_h: rows.row_h,
                     alerts: rows.alerts,
+                    scrollbar: rows.scrollbar,
                     on_pick: rows.on_pick,
                     on_activate: rows.on_activate,
                     on_action: rows.on_action,
@@ -873,6 +911,7 @@ where
             rows.figures,
             rows.text,
             LineFit::row(rows.row_h),
+            Gutter::new(rows.scrollbar, rows.look.scroll_metrics(rd)),
             c.max.width,
         );
         preshape_words(cx, &tracks, rows.words, rows.text);
@@ -897,11 +936,13 @@ where
         // count changes with every new total, and Measure reads only
         // whether the footer shows.
 
-        // First child is HoverNode (measured to Rows' full box).
+        // First child is HoverNode, measured to every slot's box whatever
+        // the count, so a count change measures, places and paints it not.
         let Some(hover) = cx.first_child() else {
             return size;
         };
-        let _ = cx.measure(hover, Constraints::tight(size));
+        let slots_h = f32::from(rows.slots) * rows.row_h;
+        let _ = cx.measure(hover, Constraints::tight(Size::new(size.width, slots_h)));
 
         // Remaining children are SlotRow[0..slots]: measure strictly `0..count`
         // so slots `>= count` stay unmeasured, paint nothing, and take 0 hits.
@@ -924,6 +965,15 @@ where
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
+        if !self.placed {
+            // A fresh mount: the pointer slot and hover in the state are a
+            // previous mount's, which got no `Leave` when it went away.
+            self.placed = true;
+            let lens = rows.source.table;
+            cx.update(lens.state(), move |s, marks| {
+                lens.get_mut(s).forget_pointer(marks);
+            });
+        }
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.count_local());
         let Some(hover) = cx.first_child() else {
@@ -1004,6 +1054,7 @@ struct HoverNode<S, R> {
     figures: StyleId,
     text: StyleId,
     row_h: f32,
+    scrollbar: bool,
 }
 
 impl<S, R> Clone for HoverNode<S, R> {
@@ -1024,6 +1075,7 @@ impl<S, R> PartialEq for HoverNode<S, R> {
             && self.figures == other.figures
             && self.text == other.text
             && self.row_h.to_bits() == other.row_h.to_bits()
+            && self.scrollbar == other.scrollbar
     }
 }
 
@@ -1103,6 +1155,7 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
             props.figures,
             props.text,
             LineFit::row(props.row_h),
+            Gutter::new(props.scrollbar, props.look.scroll_metrics(rd)),
             size.width,
         );
         self.tracks.set(tracks);
@@ -1122,8 +1175,8 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
             return;
         }
 
-        let y0 = row_y(hover.slot, props.row_h);
-        let y1 = y0 + props.row_h;
+        // The slot's snapped span, as Rows places the slot.
+        let [y0, y1] = slot_span(hover.slot, props.row_h, cx.scale());
         if y0 >= size.height || y1 <= 0.0 {
             return;
         }
@@ -1255,6 +1308,7 @@ struct SlotRow<S, R, P, A, RA> {
     text: StyleId,
     row_h: f32,
     alerts: bool,
+    scrollbar: bool,
     on_pick: P,
     on_activate: A,
     on_action: RA,
@@ -1282,6 +1336,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for SlotRow<S, R
             && self.text == other.text
             && self.row_h.to_bits() == other.row_h.to_bits()
             && self.alerts == other.alerts
+            && self.scrollbar == other.scrollbar
             && self.on_pick == other.on_pick
             && self.on_activate == other.on_activate
             && self.on_action == other.on_action
@@ -1362,14 +1417,26 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PendingPress {
+/// A primary press waiting for its click: the table and key it bound.
+struct PendingPress<S> {
+    table: kui_core::phase::Lens<S, TableState>,
     key: u32,
     band: u8,
     col: u8,
     action: Option<u8>,
     stamp: Stamp,
 }
+
+impl<S> Clone for PendingPress<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for PendingPress<S> {}
+
+/// A click waiting for its second: the table, key and band it bound.
+type LastClick<S> = (kui_core::phase::Lens<S, TableState>, u32, u8);
 
 /// Painted body of a single mounted table slot.
 ///
@@ -1383,8 +1450,8 @@ struct PendingPress {
 pub struct SlotRowBody<S, R, P = (), A = (), RA = ()> {
     tracks: StdCell<TrackCache>,
     last_level: Level,
-    pressed: Option<PendingPress>,
-    last_click: Option<(u32, u8)>,
+    pressed: Option<PendingPress<S>>,
+    last_click: Option<LastClick<S>>,
     _marker: TableMarker<S, R, P, A, RA>,
 }
 
@@ -1406,15 +1473,24 @@ where
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
 {
+    /// Hover `slot` with the action key `under` the pointer. The pressed
+    /// look is the hover rect's own bit (set on a down, cleared on an up or
+    /// by `release`), not this body's pending press, which a press that
+    /// gets no click leaves behind; while pressed, only the key the press
+    /// bound shows, and only when it is under the pointer.
     fn set_slot_hover(
         &mut self,
         cx: &mut EventCx<'_>,
         table_lens: kui_core::phase::Lens<S, TableState>,
         slot: u16,
-        pressed: bool,
-        action: Option<u8>,
+        under: Option<u8>,
+        release: bool,
         update_pointer: bool,
     ) {
+        let bound = self
+            .pressed
+            .filter(|p| p.table == table_lens)
+            .map(|p| p.action);
         cx.update(table_lens.state(), |s, marks| {
             let st = table_lens.get_mut(s);
             if update_pointer {
@@ -1422,6 +1498,13 @@ where
             }
             let key = st.slot_key_current(slot, 0);
             if key != NO_KEY {
+                let cur = st.hover_current();
+                let pressed = !release && cur.slot == slot && cur.pressed;
+                let action = if pressed {
+                    under.filter(|&a| bound == Some(Some(a)))
+                } else {
+                    under
+                };
                 st.set_hover(
                     marks,
                     SlotRect {
@@ -1445,10 +1528,23 @@ where
         at_x: f32,
         on_pick: P,
     ) -> Handled {
+        // A down starts a new press: drop one a press that got no click left
+        // (a chord, a long press).
+        self.pressed = None;
         let is_blank = self.last_level == Level::Blank;
         let tracks = self.tracks.get_mut();
+        let under_bar = tracks.under_bar(at_x);
         let action = tracks.action_at(at_x);
         let col = tracks.col_at(at_x);
+        if under_bar {
+            // The overlay scrollbar's zone: while the bar shows, the press
+            // is the bar's, and no row's.
+            let extent = ScrollState::extent(cx.lease(), TableScroll(table_lens));
+            if extent.content.height > extent.viewport.height {
+                self.last_click = None;
+                return Handled::No;
+            }
+        }
         let stamp = cx.stamp();
         let mut picked: Option<Cursor> = None;
         let mut hit_key = NO_KEY;
@@ -1477,13 +1573,16 @@ where
             );
         });
         if hit_key == NO_KEY {
+            self.last_click = None;
             return Handled::No;
         }
         if is_blank {
-            // Blank rows select on down but never fire micro keys or activate.
-            self.pressed = None;
+            // Blank rows select on down but never fire micro keys or
+            // activate, and a double click cannot start on one.
+            self.last_click = None;
         } else {
             self.pressed = Some(PendingPress {
+                table: table_lens,
                 key: hit_key,
                 band: 0,
                 col,
@@ -1511,6 +1610,7 @@ where
         count: u32,
     ) -> Handled {
         let Some(press) = self.pressed.take() else {
+            self.last_click = None;
             return Handled::No;
         };
         if self.last_level == Level::Blank {
@@ -1518,6 +1618,12 @@ where
             return Handled::No;
         }
         let table_lens = props.source.table;
+        // The table may show another source since the down: its keys are
+        // another table's, so the press fires nothing.
+        if press.table != table_lens {
+            self.last_click = None;
+            return Handled::Yes;
+        }
         let mut current_key = NO_KEY;
         cx.update(table_lens.state(), |s, _| {
             current_key = table_lens
@@ -1546,7 +1652,7 @@ where
         }
         // Row body click: double click activates only when both downs bound
         // the exact same `(key, band)` (MT-D3 §3.6).
-        if count >= 2 && self.last_click == Some((press.key, press.band)) {
+        if count >= 2 && self.last_click == Some((table_lens, press.key, press.band)) {
             self.last_click = None;
             props.on_activate.fire(
                 cx.lease(),
@@ -1558,7 +1664,7 @@ where
                 },
             );
         } else {
-            self.last_click = Some((press.key, press.band));
+            self.last_click = Some((table_lens, press.key, press.band));
         }
         Handled::Yes
     }
@@ -1583,6 +1689,7 @@ where
             props.figures,
             props.text,
             LineFit::row(props.row_h),
+            Gutter::new(props.scrollbar, props.look.scroll_metrics(rd)),
             c.max.width,
         );
         self.tracks.set(tracks);
@@ -1610,8 +1717,10 @@ where
         let key = slot.keys[0];
         if key == NO_KEY {
             self.last_level = Level::Live;
+            // The head cell is column 0's: a tier that hides column 0
+            // hides it.
             if slot.head != Cell::Empty
-                && let Some(track) = tracks.as_slice().first()
+                && let Some(track) = tracks.as_slice().first().filter(|t| t.col_idx == 0)
             {
                 paint_cell(
                     cx,
@@ -1668,8 +1777,11 @@ where
         }
 
         let has_head = slot.head != Cell::Empty;
-        for (idx, track) in tracks.as_slice().iter().enumerate() {
-            let (cell, cell_level) = if idx == 0 && has_head {
+        for track in tracks.as_slice() {
+            // The head cell is column 0's, so it shows only while a tier
+            // keeps column 0; the first visible column otherwise draws the
+            // row's own cell.
+            let (cell, cell_level) = if track.col_idx == 0 && has_head {
                 // Head cell comes from structure, never from the row; kept on Blank.
                 let head_level = if row_ink.level == Level::Blank {
                     Level::Live
@@ -1736,14 +1848,12 @@ where
 
         match *event {
             Event::Enter => {
-                let pressed = self.pressed.is_some();
-                self.set_slot_hover(cx, table_lens, slot, pressed, None, true);
+                self.set_slot_hover(cx, table_lens, slot, None, false, true);
                 Handled::No
             }
             Event::Move { at } => {
                 let action = self.tracks.get_mut().action_at(at.x);
-                let pressed = self.pressed.is_some();
-                self.set_slot_hover(cx, table_lens, slot, pressed, action, true);
+                self.set_slot_hover(cx, table_lens, slot, action, false, true);
                 Handled::No
             }
             Event::Leave => {
@@ -1755,7 +1865,7 @@ where
                 });
                 Handled::No
             }
-            Event::Cancel | Event::DragStart { .. } => {
+            Event::Cancel | Event::DragStart { .. } | Event::LongPress { .. } => {
                 self.pressed = None;
                 cx.update(table_lens.state(), |s, marks| {
                     table_lens
@@ -1775,7 +1885,7 @@ where
                 ..
             } => {
                 let action = self.tracks.get_mut().action_at(at.x);
-                self.set_slot_hover(cx, table_lens, slot, false, action, false);
+                self.set_slot_hover(cx, table_lens, slot, action, true, false);
                 Handled::Yes
             }
             Event::Click {
@@ -1827,7 +1937,7 @@ fn paint_cell(
             let fits = buf.len() <= usize::from(track.chars)
                 && cx.text_str_in_slot(at, buf.as_str(), figures, track.inner_w, align, paint);
             if !fits {
-                let mark = mark_text(track.chars);
+                let mark = mark_text(track.mark_chars);
                 if !mark.is_empty() {
                     cx.text_str_unbounded(at, mark, figures, align, overflow_paint);
                 }

@@ -6,6 +6,7 @@ use kui_core::numeric::{MAX_NUM_BYTES, Num, NumBuf};
 use kui_core::phase::MeasureCx;
 use kui_text::{StyleId, TextDecoration, TextShaping};
 use kui_widgets::Finish;
+use kui_widgets::feel::ScrollMetrics;
 
 use crate::state::{Col, RowAction};
 
@@ -31,6 +32,39 @@ const ACT_PAD_X: f32 = 6.0;
 
 /// Horizontal gap between standalone action keys (grouped keys sit flush).
 const ACT_GAP: f32 = 4.0;
+
+/// The room a table keeps at its rows' right edge: [`CELL_PAD_X`], or with
+/// the overlay scrollbar enough to keep the action keys and the last column
+/// clear of the bar (its inset and thickness plus [`ACT_GAP`]), and where
+/// the bar's track starts, to keep presses on it from the rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Gutter {
+    /// Right pad after the last key, or after the last column's own pad
+    /// when the table has no keys.
+    pad: f32,
+    /// Width of the bar's zone at the right edge (inset and thickness);
+    /// `0.0` without a scrollbar.
+    bar_w: f32,
+}
+
+impl Gutter {
+    /// The gutter of a table that shows its scrollbar (`scrollbar`) under
+    /// a look whose bar has metrics `m`.
+    pub(crate) fn new(scrollbar: bool, m: ScrollMetrics) -> Self {
+        if scrollbar {
+            let bar_w = (m.inset + m.thickness).max(0.0);
+            Self {
+                pad: CELL_PAD_X.max(bar_w + ACT_GAP),
+                bar_w,
+            }
+        } else {
+            Self {
+                pad: CELL_PAD_X,
+                bar_w: 0.0,
+            }
+        }
+    }
+}
 
 /// Full overflow mark string (`####`), cut to narrower column tracks.
 const MARK: &str = "####";
@@ -69,6 +103,10 @@ pub(crate) struct ColTrack {
     pub(crate) inner_w: f32,
     /// Fixed character budget (`Col::chars`).
     pub(crate) chars: u8,
+    /// Characters of the overflow mark drawn when a figure does not fit:
+    /// `chars` cut to `####`, and fewer on a last column cut to the room
+    /// left of the action rail, so the mark stays inside the track.
+    pub(crate) mark_chars: u8,
     /// Horizontal alignment within the track.
     pub(crate) align: Align,
 }
@@ -82,6 +120,7 @@ impl ColTrack {
         anchor_x: 0.0,
         inner_w: 0.0,
         chars: 0,
+        mark_chars: 0,
         align: Align::Min,
     };
 }
@@ -136,6 +175,9 @@ pub(crate) struct TrackCache {
     actions: [ActionTrack; MAX_ACTIONS],
     actions_len: u8,
     pub(crate) total_width: f32,
+    /// Row-local x where the scrollbar's zone starts (`INFINITY` without a
+    /// scrollbar or in an unbounded row).
+    bar_x0: f32,
 }
 
 impl TrackCache {
@@ -145,6 +187,7 @@ impl TrackCache {
         actions: [ActionTrack::EMPTY; MAX_ACTIONS],
         actions_len: 0,
         total_width: 0.0,
+        bar_x0: f32::INFINITY,
     };
 
     #[inline]
@@ -170,8 +213,17 @@ impl TrackCache {
         None
     }
 
-    /// Return the column id containing `x` (or the nearest visible column id,
-    /// `0` when no columns exist).
+    /// Whether row-local `x` lies in the scrollbar's zone at the right edge
+    /// (the bar is drawn there while the rows overflow the viewport).
+    #[inline]
+    #[must_use]
+    pub(crate) fn under_bar(&self, x: f32) -> bool {
+        x >= self.bar_x0
+    }
+
+    /// Return the column id containing `x`, or the nearest visible column's
+    /// id for an `x` in the filler, the rail's pads or the gap between keys
+    /// (`0` when no columns exist).
     #[inline]
     #[must_use]
     pub(crate) fn col_at(&self, x: f32) -> u8 {
@@ -293,10 +345,14 @@ fn check_line_fit(cx: &mut MeasureCx<'_>, figures: StyleId, text: StyleId, fit: 
     }
 }
 
+/// The action keys' widths, and the width of the row's tail after the last
+/// column's box: the rail (a pad, the keys and their gaps, the gutter's pad)
+/// or, without keys, what the gutter's pad adds to the last column's own.
 fn measure_action_widths(
     cx: &mut MeasureCx<'_>,
     actions: &[RowAction],
     text: StyleId,
+    gutter: Gutter,
 ) -> ([f32; MAX_ACTIONS], f32) {
     assert!(
         actions.len() <= MAX_ACTIONS,
@@ -305,7 +361,7 @@ fn measure_action_widths(
     );
     let mut widths = [0.0_f32; MAX_ACTIONS];
     if actions.is_empty() {
-        return (widths, 0.0);
+        return (widths, gutter.pad - CELL_PAD_X);
     }
     let mut rail = CELL_PAD_X;
     for (idx, act) in actions.iter().enumerate() {
@@ -331,7 +387,7 @@ fn measure_action_widths(
         }
         rail += w;
     }
-    rail += CELL_PAD_X;
+    rail += gutter.pad;
     (widths, rail)
 }
 
@@ -346,6 +402,7 @@ pub(crate) fn select_col_mask(
     actions: &[RowAction],
     figures: StyleId,
     text: StyleId,
+    gutter: Gutter,
     max_width: f32,
 ) -> u32 {
     assert!(
@@ -358,7 +415,7 @@ pub(crate) fn select_col_mask(
         return full;
     }
 
-    let (_, rail_w) = measure_action_widths(cx, actions, text);
+    let (_, rail_w) = measure_action_widths(cx, actions, text, gutter);
     let mut col_w = [0.0_f32; MAX_COLS];
     let mut total = rail_w;
     for (idx, col) in cols.iter().enumerate() {
@@ -405,9 +462,11 @@ pub(crate) fn select_col_mask(
 /// Compute fixed column tracks for active columns in `col_mask` and trailing
 /// `actions` in `Measure`, pre-shaping each track's overflow mark.
 ///
-/// When `row_width` is finite and wider than the natural content width, the
-/// trailing action rail aligns flush to the row's right edge (`row_width -
-/// CELL_PAD_X`).
+/// When `row_width` is finite, the trailing action rail ends the gutter's
+/// pad inside the row's right edge, and a last column that would run into
+/// the rail (a row narrower than one column and the rail) is cut to the room
+/// left of it, with an overflow mark cut to fit. Below the rail's own width
+/// the leftmost keys start left of the row.
 ///
 /// `fit` names the height each style is drawn in, for the debug check: see
 /// [`LineFit`].
@@ -429,6 +488,7 @@ pub(crate) fn compute_tracks_masked(
     figures: StyleId,
     text: StyleId,
     fit: LineFit,
+    gutter: Gutter,
     row_width: f32,
 ) -> TrackCache {
     assert!(
@@ -465,6 +525,7 @@ pub(crate) fn compute_tracks_masked(
             anchor_x,
             inner_w,
             chars: col.chars,
+            mark_chars: col.chars,
             align: col.align,
         };
         out_len += 1;
@@ -475,11 +536,21 @@ pub(crate) fn compute_tracks_masked(
         cache.len = out_len as u8;
     }
 
-    let (act_widths, rail_w) = measure_action_widths(cx, actions, text);
+    let (act_widths, rail_w) = measure_action_widths(cx, actions, text, gutter);
     let natural_total = x + rail_w;
+    if row_width.is_finite() {
+        if gutter.bar_w > 0.0 {
+            cache.bar_x0 = row_width - gutter.bar_w;
+        }
+        // Half a point of slack: the tier sum and this one round apart.
+        let room = (row_width - rail_w).max(0.0);
+        if out_len > 0 && cache.tracks[out_len - 1].x1 > room + 0.5 {
+            cut_track(cx, &mut cache.tracks[out_len - 1], room, figures);
+        }
+    }
     if !actions.is_empty() {
         let target_w = if row_width.is_finite() {
-            row_width.max(natural_total)
+            row_width
         } else {
             natural_total
         };
@@ -512,6 +583,20 @@ pub(crate) fn compute_tracks_masked(
     }
     cache.total_width = natural_total;
     cache
+}
+
+/// Cut `track` to end at `x1` (not left of its start), and its overflow mark
+/// to the characters that fit what is left inside its pads.
+fn cut_track(cx: &mut MeasureCx<'_>, track: &mut ColTrack, x1: f32, figures: StyleId) {
+    track.x1 = x1.max(track.x0);
+    let inner_w = (track.x1 - track.x0 - 2.0 * CELL_PAD_X).max(0.0);
+    track.inner_w = inner_w;
+    track.anchor_x = track.x0 + CELL_PAD_X + track.align.to_factor() * inner_w;
+    let mut mark = track.chars.min(4);
+    while mark > 0 && cx.numeric(mark_num(mark), figures).size.width > inner_w {
+        mark -= 1;
+    }
+    track.mark_chars = mark;
 }
 
 /// Pre-shape [`DASH`] and every static word in `words` at each distinct column

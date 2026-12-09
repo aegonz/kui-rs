@@ -11,6 +11,9 @@
 //!   with zero Build, Measure, Place, Props, or heap allocations (a
 //!   [`Cell::Text`] string the window has not shaped before is the one
 //!   exception: it shapes, once, in the Paint that first draws it).
+//! - **Row actions:** every live row draws its action keys' labels as flat
+//!   ink; the keys' recipes are drawn on the hovered row only, never on the
+//!   selected one, so a tick of the selected row repaints no recipe.
 //! - **Mount about as many slots as can be seen:** a mounted slot repaints
 //!   on its row's ticks whether it is in view or not, until the virtual list
 //!   and virtual table mount only the rows in view.

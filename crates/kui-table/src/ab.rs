@@ -64,7 +64,9 @@ pub enum Arm {
     /// `table/tick_256x50_alerts`: built with `.alerts(true)`, one in five
     /// shown rows alerting until an hour out, so each frame 10 slots draw
     /// the alert fill and ask to paint again at its end. The plain row is
-    /// the arm with alerts off.
+    /// the arm with alerts off. It runs at 50 slots, as the other arms do,
+    /// not the contract's 64; a wheel with alerts on has no arm yet (read
+    /// in W6a's measurement).
     Alerts,
 }
 

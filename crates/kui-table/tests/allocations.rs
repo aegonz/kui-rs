@@ -603,6 +603,77 @@ fn level_flips_and_a_first_overflow_mark_allocate_zero() {
     );
 }
 
+/// Release check M15 (contract §10 item 1): with the pointer over a row
+/// that ticks, a tick repaints the 50 slots and the hover node, which reads
+/// the hovered row's level (51 Paints, 50 segments: the hover draws what it
+/// drew); while the hovered row is still, the
+/// other rows' ticks repaint their slots alone, and no hover segment. Both
+/// allocate nothing.
+#[test]
+fn a_tick_of_the_hovered_row_repaints_the_hover_node_too() {
+    let (mut phases, state, mut delta) = setup_with(
+        256,
+        50,
+        (0..50_u32).map(|i| Slot::row(i * 5)),
+        (1_120, 1_100),
+        &ACTIONS,
+    );
+    // The pointer over slot 3 (key 15): y = head 20 + 3 * 20 + 10.
+    let now = Instant::now();
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at: Point::new(40.0, 90.0),
+        stamp: Stamp::at(now),
+    });
+    phases.dispatch(&mut pending, now);
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let tick = |phases: &mut Phases, delta: &mut FrameDelta, n: i64, hovered: bool| {
+        let before = phases.visits();
+        phases.lease().update(state, |s, marks| {
+            for (k, cell) in s.rows.iter_mut().enumerate() {
+                if k == 15 && !hovered {
+                    continue;
+                }
+                cell.edit_if(marks, |r| {
+                    r.low = 10_000 + (k as i64) * 5 + n;
+                    ((), true)
+                });
+            }
+        });
+        delta.reset();
+        phases.frame(false, delta);
+        let v = phases.visits().since(before);
+        (v.lane(PAINT), delta.segments().len())
+    };
+    // Warm both paths once.
+    let _ = tick(&mut phases, &mut delta, 1, true);
+    let _ = tick(&mut phases, &mut delta, 2, false);
+
+    let start = Snapshot::now();
+    for n in 3..=20_i64 {
+        // The hover node repaints and draws what it drew (the row stays
+        // live), so it sends no new segment.
+        assert_eq!(
+            tick(&mut phases, &mut delta, n, true),
+            (51, 50),
+            "the hovered row ticks: 50 slots and the hover node paint"
+        );
+        assert_eq!(
+            tick(&mut phases, &mut delta, n + 100, false),
+            (49, 49),
+            "the hovered row is still: the 49 other slots, no hover segment"
+        );
+    }
+    let counts = Snapshot::now().since(start).region(0);
+    assert_eq!(
+        (counts.allocs, counts.alloc_bytes),
+        (0, 0),
+        "hovered ticks allocate 0: {counts:?}"
+    );
+}
+
 #[test]
 fn tick_256x50_with_row_actions_allocates_zero_and_draws_no_microkey_quads() {
     let (mut phases, state, mut delta) = setup_with(
