@@ -8,6 +8,10 @@
 //! `AcqRel`, and load buffering is not explored. The queue's latch changes
 //! only under its lock, so it needs no more than the lock's order.
 //!
+//! The last two models check the host worker's protocol (B6: its thread
+//! made off every frame, its `OnceLock`, its stop) on a stand-in of
+//! `HostWorker` over the real queue (F-749).
+//!
 //! The crate compiles only under `cfg(loom)`. It includes the shipped
 //! source by path, so `cfg(all(test, loom))` holds in it and it takes
 //! loom's lock and atomics. From the workspace root:
@@ -458,4 +462,225 @@ fn a_cancel_racing_the_seal_removes_or_follows_its_request() {
 /// The worker's job: answered `Done`.
 fn answer_done(job: HostJob) {
     job.answer(Ok(HostReply::Done));
+}
+
+/// The worker thread's park token, once made, and its join (taken by the
+/// stop).
+type Made = (Arc<Parker>, Option<thread::JoinHandle<()>>);
+
+/// `thread::park` and `unpark`'s token, under a lock and a condvar: loom's
+/// own `unpark` also wakes a thread blocked on a lock, which then fails
+/// loom's lock check (a false failure, not the protocol's).
+#[derive(Default)]
+struct Parker {
+    token: loom::sync::Mutex<bool>,
+    turn: loom::sync::Condvar,
+}
+
+impl Parker {
+    fn park(&self) {
+        let mut token = self.token.lock().unwrap();
+        while !*token {
+            token = self.turn.wait(token).unwrap();
+        }
+        *token = false;
+    }
+
+    fn unpark(&self) {
+        *self.token.lock().unwrap() = true;
+        self.turn.notify_one();
+    }
+}
+
+/// A stand-in for `HostWorker` (`src/app/host_worker.rs`, B6), whose file
+/// is not included (parking_lot, `wake_defer`, `FramePath`, std's thread
+/// builder): the real queue, its `push`, `make_owed_thread` and `stop`
+/// step for step, and the thread's `OnceLock` as model 7 has it (`made`,
+/// stored with `Release` once the init is in, read with `Acquire` as
+/// `get`), with a blocking init: a lock held across it, as `get_or_init`
+/// waits out a racing init. The thread parks on a [`Parker`]. The OS never
+/// refuses the thread here.
+struct Worker {
+    queue: Arc<JobQueue>,
+    made: AtomicBool,
+    slot: loom::sync::Mutex<Option<Option<Made>>>,
+    spawns: AtomicU32,
+    /// The jobs the thread ran, for a test that waits for them.
+    ran: Arc<(loom::sync::Mutex<u32>, loom::sync::Condvar)>,
+}
+
+impl Worker {
+    fn new() -> Self {
+        Self {
+            queue: Arc::new(JobQueue::default()),
+            made: AtomicBool::new(false),
+            slot: loom::sync::Mutex::new(None),
+            spawns: AtomicU32::new(0),
+            ran: Arc::default(),
+        }
+    }
+
+    /// `OnceLock::get`: `Some` once the init is in.
+    fn get(&self) -> Option<Option<Arc<Parker>>> {
+        if !self.made.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = self.slot.lock().unwrap();
+        Some(
+            slot.as_ref()
+                .and_then(|made| made.as_ref().map(|m| Arc::clone(&m.0))),
+        )
+    }
+
+    /// `OnceLock::get_or_init`, making the thread when `make` says so.
+    fn get_or_init(&self, make: impl FnOnce() -> bool) -> Option<Arc<Parker>> {
+        let mut slot = self.slot.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(make().then(|| self.spawn()));
+            self.made.store(true, Ordering::Release);
+        }
+        slot.as_ref()
+            .and_then(|made| made.as_ref().map(|m| Arc::clone(&m.0)))
+    }
+
+    fn spawn(&self) -> Made {
+        self.spawns.fetch_add(1, Ordering::Relaxed);
+        let (queue, ran) = (Arc::clone(&self.queue), Arc::clone(&self.ran));
+        let parker = Arc::new(Parker::default());
+        let park = Arc::clone(&parker);
+        let run = move |job| {
+            answer_done(job);
+            *ran.0.lock().unwrap() += 1;
+            ran.1.notify_all();
+        };
+        let handle = thread::spawn(move || queue.serve(run, || park.park()));
+        (parker, Some(handle))
+    }
+
+    /// `HostWorker::push`: whether a frame-path push owes main a signal.
+    fn push(&self, job: HostJob, frame_path: bool) -> bool {
+        let owed = self.queue.push(job);
+        match self.get() {
+            Some(made) => {
+                if owed && let Some(thread) = made {
+                    thread.unpark();
+                }
+                false
+            }
+            None if frame_path => owed,
+            None => {
+                self.make_owed_thread();
+                false
+            }
+        }
+    }
+
+    /// `HostWorker::make_owed_thread`: the main pass, and an off-frame push.
+    fn make_owed_thread(&self) {
+        if self.get().is_some() || !self.queue.is_queued() || !self.queue.holds_request() {
+            return;
+        }
+        if let Some(thread) = self.get_or_init(|| true) {
+            thread.unpark();
+        }
+    }
+
+    /// `HostWorker::stop`, waiting with no bound (no job blocks here).
+    fn stop(&self) {
+        let waiting = self.queue.seal();
+        let Some(thread) = self.get_or_init(|| waiting) else {
+            let mut rest = Vec::new();
+            self.queue.close(&mut rest);
+            for job in rest {
+                job.answer(Err(HostError::Unsupported));
+            }
+            return;
+        };
+        thread.unpark();
+        let mut slot = self.slot.lock().unwrap();
+        let join = slot
+            .as_mut()
+            .and_then(Option::as_mut)
+            .and_then(|m| m.1.take());
+        drop(slot);
+        join.expect("joined once").join().expect("worker");
+    }
+}
+
+/// Push one request from its own thread: a window's UI thread (on the
+/// frame path), or a runtime's. Returns the push's owed signal.
+fn pusher(worker: &Arc<Worker>, answers: &Answers, frame_path: bool) -> thread::JoinHandle<bool> {
+    let (worker, job) = (Arc::clone(worker), request(answers));
+    thread::spawn(move || worker.push(job, frame_path))
+}
+
+/// B6's protocol (F-749): a UI thread's and a runtime's first requests,
+/// against main's pass anywhere and the pass the UI thread's signal brings.
+/// One thread is made, never on the frame path, and both are served
+/// before any stop: a lost wake (a frame-path push that sees no thread
+/// while another's init is in flight, and whose signal's pass then finds
+/// it made) leaves the wait below for ever, a deadlock to loom.
+#[test]
+fn the_worker_protocol_serves_both_first_requests_before_a_stop() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let worker = Arc::new(Worker::new());
+        let (ui, runtime) = (
+            pusher(&worker, &answers, true),
+            pusher(&worker, &answers, false),
+        );
+        worker.make_owed_thread();
+        let signalled = ui.join().expect("ui");
+        assert!(
+            !runtime.join().expect("runtime"),
+            "off the frame: no signal"
+        );
+        if signalled {
+            worker.make_owed_thread();
+        }
+        {
+            let (ran, turn) = &*worker.ran;
+            let mut ran = ran.lock().unwrap();
+            while *ran < 2 {
+                ran = turn.wait(ran).unwrap();
+            }
+        }
+        worker.stop();
+        assert_eq!(worker.spawns.load(Ordering::Relaxed), 1);
+        assert!(answers.lock().unwrap().iter().all(|(_, r)| r.is_ok()));
+    });
+}
+
+/// The same two pushes racing `stop` (its seal, and its `get_or_init`,
+/// which joins a racing push's init): each request is served or refused
+/// `Closed`, once, never `Lost` or `Unsupported` (a stop that missed a
+/// thread in the making, or a request waiting with none); at most one
+/// thread is made, and the stop joins it.
+#[test]
+fn the_worker_protocol_against_a_racing_stop() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let worker = Arc::new(Worker::new());
+        let (ui, runtime) = (
+            pusher(&worker, &answers, true),
+            pusher(&worker, &answers, false),
+        );
+        worker.stop();
+        if ui.join().expect("ui") {
+            worker.make_owed_thread();
+        }
+        let _ = runtime.join().expect("runtime");
+        let answered = answers.lock().unwrap().clone();
+        assert_eq!(answered.len(), 2, "{answered:?}");
+        assert!(
+            answered
+                .iter()
+                .all(|(_, r)| matches!(r, Ok(()) | Err(HostError::Closed))),
+            "{answered:?}"
+        );
+        let ran = *worker.ran.0.lock().unwrap();
+        let served = answered.iter().filter(|(_, r)| r.is_ok()).count() as u32;
+        assert_eq!(ran, served, "every job the thread ran, before its join");
+        assert!(worker.spawns.load(Ordering::Relaxed) <= 1);
+    });
 }
