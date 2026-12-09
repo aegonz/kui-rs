@@ -124,8 +124,8 @@ pub(crate) struct Item {
     /// Reads the order list (`first` is a position in it), else the kind's
     /// slab directly (`first` is a record).
     pub(crate) ordered: bool,
-    /// Drawn by the kind's full pipeline: some record may need it. Only
-    /// quads have a slim one.
+    /// Drawn by the kind's full pipeline: some record may need it (for
+    /// glyphs, the colour pipeline). Lines have only one.
     pub(crate) full: bool,
     pub(crate) first: u32,
     pub(crate) count: u32,
@@ -174,7 +174,8 @@ impl Unit {
     }
 }
 
-/// How the lists split a bucket between the quad pipelines.
+/// How the lists split a bucket between a kind's slim and full pipelines
+/// (quads', and glyphs' plain and colour ones).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Split {
     /// The fewest records a slim block between full entries holds to be
@@ -377,7 +378,7 @@ pub(crate) struct Lists {
     chain: Vec<(u32, u32, u32)>,
     /// Never built with spans (the damage lists): no room is made for them.
     no_spans: bool,
-    /// How buckets split between the quad pipelines.
+    /// How buckets split between the slim and full pipelines.
     split: Split,
 }
 
@@ -408,8 +409,8 @@ impl Lists {
         self.ordered_instances() - self.held
     }
 
-    /// Split buckets between the quad pipelines by `split` from the next
-    /// build on.
+    /// Split buckets between the slim and full pipelines by `split` from
+    /// the next build on.
     #[cfg(feature = "testing")]
     pub(crate) fn set_split(&mut self, split: Split) {
         self.split = split;
@@ -2651,7 +2652,7 @@ mod tests {
                     assert!(item.full || slim, "a slim draw of full records: {item:?}");
                     assert!(
                         item.slot == 0 || !item.full,
-                        "only quads draw full: {item:?}"
+                        "this test's full entries are quads: {item:?}"
                     );
                 }
             }

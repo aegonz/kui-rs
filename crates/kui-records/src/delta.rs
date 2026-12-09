@@ -1468,10 +1468,12 @@ impl SegmentRecorder<'_> {
         self.push_with_bounds_flagged(records, bounds, pad, 0)
     }
 
-    /// [`Self::push_with_bounds`], the run carrying `flags`: of the
-    /// [`Run`] flags only [`Run::SLIM`] means anything for these kinds (a
-    /// glyph run none of whose glyphs comes from a colour face). A run
-    /// that joins the one before it keeps the flags both have.
+    /// [`Self::push_with_bounds`], the run carrying `flags`' [`Run::SLIM`]
+    /// (a glyph run none of whose glyphs comes from a colour face); its
+    /// other bits are dropped, since the encoder reads
+    /// [`Run::SNAPPED_PLAIN`] and [`Run::WIDE`] as an exact footprint,
+    /// which a run of given bounds never has. A run that joins the one
+    /// before it keeps the flags both have.
     ///
     /// ```
     /// # use kui_records::*;
@@ -1523,7 +1525,7 @@ impl SegmentRecorder<'_> {
             row,
             pad: pad.max(AA_PAD_PX),
             kind: R::KIND,
-            flags,
+            flags: flags & Run::SLIM,
         });
         Ok(())
     }
@@ -1915,6 +1917,9 @@ mod tests {
             }),
             [Run::SLIM]
         );
+        // Only the class is kept: an exact-footprint bit would drop the
+        // run's pad from damage and overlap.
+        assert_eq!(flags_of(&|s| push(s, Run::SLIM | Run::WIDE)), [Run::SLIM]);
         for order in [[Run::SLIM, 0], [0, Run::SLIM]] {
             assert_eq!(
                 flags_of(&|s| order.iter().for_each(|&flags| push(s, flags))),

@@ -303,7 +303,7 @@ fn a_glyph_run_is_slim_only_when_every_push_into_it_is() {
     // A batch with a glyph from a colour face makes the run it joins full
     // (drawn by the colour glyph pipeline), whichever comes first; a push
     // with no class (a given record) is full. The stored segment's replay
-    // keeps the class.
+    // and a FULL publish's kept runs keep the class.
     let classed = |x, flags| Item::Classed { x, slot: 1, flags };
     let cases = [
         (
@@ -316,6 +316,7 @@ fn a_glyph_run_is_slim_only_when_every_push_into_it_is() {
         ([classed(0.0, Run::SLIM), glyph(8.0, 1, RIGHT, 0.0)], 0),
     ];
     let mut w = Window::new();
+    let mut nodes = Vec::new();
     for (items, flags) in cases {
         let node = w.mount(RecordReserve::NONE.glyph_run(2), items.to_vec());
         let runs = w.runs(node);
@@ -329,6 +330,12 @@ fn a_glyph_run_is_slim_only_when_every_push_into_it_is() {
             flags,
             "replayed: {items:?}"
         );
+        nodes.push((node, flags));
+    }
+    // A FULL publish pushes the runs it kept.
+    w.frame(true);
+    for (node, flags) in nodes {
+        assert_eq!(w.runs(node)[0].flags, flags, "kept: {node:?}");
     }
 }
 

@@ -3332,7 +3332,8 @@ impl GlyphPush {
                 GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
             });
         // Every run slim until the shape knows its colour faces (1.13b B3):
-        // the colour pipeline draws nothing an RGBA raster could reach yet.
+        // until then kui-text puts no RGBA raster in the heap, so no text
+        // glyph needs the colour pipeline.
         scratch.push_glyph_run(
             row,
             bounds,

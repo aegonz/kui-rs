@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kui_records::{
-    DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, Layer, Paint, RowIndex, SegmentHeader,
+    DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, Layer, Paint, RowIndex, Run, SegmentHeader,
     SegmentId, SlotRef,
 };
 use kui_render::{
@@ -221,6 +221,8 @@ fn header(index: usize) -> SegmentHeader {
 /// A delta drawing each glyph of `glyphs` (its slot's index, its key, its
 /// whole origin) white, as a segment of its own at the slot's index, and
 /// assigning its slot at generation 1; FULL with the root row when `full`.
+/// A glyph of the RGBA fakes is pushed with no class (the colour
+/// pipeline), every other one slim (the plain pipeline, as text).
 fn draw(glyphs: &[(u32, GlyphKeyBits, [f32; 2])], full: bool) -> FrameDelta {
     let mut delta = FrameDelta::new();
     if full {
@@ -231,12 +233,18 @@ fn draw(glyphs: &[(u32, GlyphKeyBits, [f32; 2])], full: bool) -> FrameDelta {
     for &(index, key, origin) in glyphs {
         let slot = SlotRef::new(index, 1).expect("small index");
         let [x, y] = origin;
+        let class = if [RGBA, RGBA_MALFORMED].contains(&key.words()[0]) {
+            0
+        } else {
+            Run::SLIM
+        };
         let mut segment = delta.begin_segment(header(index as usize));
         segment
-            .push_with_bounds(
+            .push_with_bounds_flagged(
                 &[GlyphRec::new(origin, slot, white, RowIndex::ZERO)],
                 [x - 2.0, y - 8.0, x + 8.0, y + 2.0],
                 1.0,
+                class,
             )
             .expect("one row");
         segment.finish();
@@ -530,10 +538,11 @@ fn assign(keys: &[GlyphKeyBits], generation: u8, full: bool) -> FrameDelta {
     let first = SlotRef::new(0, generation).expect("small index");
     let mut segment = delta.begin_segment(header(0));
     segment
-        .push_with_bounds(
+        .push_with_bounds_flagged(
             &[GlyphRec::new([4.0, 20.0], first, white, RowIndex::ZERO)],
             [2.0, 12.0, 12.0, 22.0],
             1.0,
+            Run::SLIM,
         )
         .expect("one row");
     segment.finish();
@@ -680,9 +689,9 @@ fn an_rgba_raster_is_padded_by_whole_texels_placed_and_drawn_in_its_own_colour()
         (1, 176),
         "{stats:?}"
     );
-    // The glyph run has no class, so the colour pipeline draws both: the
-    // RGBA raster exactly over its box (its border texels are clear), in
-    // its own orange under a white paint; the malformed one draws nothing.
+    // The colour pipeline draws the RGBA raster exactly over its box (its
+    // border texels are clear), in its own orange under a white paint; the
+    // plain one draws the coverage raster; the malformed one draws nothing.
     let pixels = target.read_pixels(&rig.shared);
     let mut both = [covered([10, 20]), covered([30, 20])].concat();
     both.sort_by_key(|&(x, y)| (y, x));

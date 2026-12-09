@@ -225,8 +225,9 @@ pub(crate) struct PRun {
     pub(crate) seg: u32,
     /// Its kind's slot in [`DRAWN`], or [`BARRIER`].
     pub(crate) slot: u8,
-    /// Every record of it draws with the slim quad pipeline
-    /// ([`Run::SLIM`]); true for the other kinds, which have one pipeline.
+    /// Every record of it draws with its kind's slim pipeline
+    /// ([`Run::SLIM`]: the slim quad or the plain glyph pipeline); true for
+    /// lines, which have one.
     pub(crate) slim: bool,
 }
 

@@ -95,6 +95,16 @@ pub const DIRECT_MIN: u32 = 4096;
 /// split beat no split in every round at B = 512 and 1,024 on small quads,
 /// but on large quads (about 24 x 24 px) only at 1,024 (B = 512 lost a
 /// round, 795 µs against 723 µs). So the default is 1,024.
+///
+/// Glyphs share it (1.13b B2), the plain glyph pipeline as slim and the
+/// colour one as full. Plain text drawn by the colour pipeline costs more
+/// GPU time: +21.6 % on the 2,000 glyph labels' normal path (about 17.6 ns
+/// a glyph), +0.4 % turned and +5.7 % for the labels over quads (a quiet
+/// window, 8 rounds, 2026-12-08). That is the price plain text pays inside
+/// an emoji layer: a plain block there stays in the colour draw unless it
+/// holds `SLIM_MIN` records. At about 0.45 µs a cut, glyphs would break
+/// even near 26 records, so a per-kind minimum is the follow-up that
+/// `render/glyphs_emoji_tick` measures.
 pub const SLIM_MIN: u32 = 1024;
 
 /// Regions of the order ring.
@@ -310,8 +320,8 @@ impl Encoder {
         self.stale = true;
     }
 
-    /// How the lists split buckets between the quad pipelines; the next
-    /// frame builds its lists again.
+    /// How the lists split buckets between the slim and full pipelines;
+    /// the next frame builds its lists again.
     #[cfg(feature = "testing")]
     pub(crate) fn set_split(&mut self, split: Split) {
         self.lists.set_split(split);
@@ -739,8 +749,8 @@ pub(crate) struct Bound {
 }
 
 /// Encode draws of a pass, `bound` what it has bound so far. A pipeline is
-/// bound when the kind, the list read or the quad pipeline (slim or full)
-/// changes; the main group with the pass's first, and the slotted group
+/// bound when the kind, the list read or the pipeline (slim or full: for
+/// glyphs, plain or colour) changes; the main group with the pass's first, and the slotted group
 /// once, before the pass's first draw of a slotted kind. From then on the
 /// pass draws every kind with pipelines over both groups, so no switch
 /// makes wgpu bind one again.
