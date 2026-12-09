@@ -24,6 +24,9 @@ Options:
       --locked               pass --locked to cargo
       --manifest-path <path> the Cargo.toml to read (an app outside this workspace)
       --sign <identity>      codesign identity (default: -, ad hoc)
+      --check                print the Info.plist the metadata resolves to and
+                             build nothing (LSMinimumSystemVersion: KUI's floor;
+                             a build writes its binary's own when higher)
   -h, --help                 print this text
 
 Launching (optional, after the bundle is signed, checked and registered):
@@ -122,6 +125,8 @@ pub struct Options {
     pub env: Vec<(String, String)>,
     /// The arguments after `--`, passed to the launched app.
     pub app_args: Vec<String>,
+    /// `--check`: print the Info.plist and build nothing.
+    pub check: bool,
     /// `-h`/`--help`.
     pub help: bool,
 }
@@ -139,6 +144,7 @@ impl Default for Options {
             launch: Launch::None,
             env: Vec::new(),
             app_args: Vec::new(),
+            check: false,
             help: false,
         }
     }
@@ -170,6 +176,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     let mut options = Options::default();
     let mut given = Given::default();
     let mut profile_given = false;
+    let mut sign_given = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         if arg == "--" {
@@ -198,6 +205,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             | "--wait"
             | "--record-assertions"
             | "--launch"
+            | "--check"
             | "-h"
             | "--help"
                 if inline.is_some() =>
@@ -237,7 +245,10 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             }
             "--features" => options.features = Some(value(flag)?),
             "--manifest-path" => options.manifest_path = Some(PathBuf::from(value(flag)?)),
-            "--sign" => options.sign = value(flag)?,
+            "--sign" => {
+                options.sign = value(flag)?;
+                sign_given = true;
+            }
             "--stdout" => given.stdout = Some(PathBuf::from(value(flag)?)),
             "--stderr" => given.stderr = Some(PathBuf::from(value(flag)?)),
             "--env" => options.env.push(env_pair(&value(flag)?)?),
@@ -252,6 +263,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 given.wait = true;
                 given.record = true;
             }
+            "--check" => options.check = true,
             "-h" | "--help" => options.help = true,
             other if other.starts_with('-') => {
                 return Err(Error::Usage(format!(
@@ -265,10 +277,18 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             }
         }
     }
+    finish(options, given, sign_given)
+}
+
+/// The rules between flags, once the whole line is read.
+fn finish(mut options: Options, given: Given, sign_given: bool) -> Result<Options, Error> {
     // `--help` prints the help whatever else the line asks for; an unknown
     // option or a missing value above still comes first.
     if options.help {
         return Ok(options);
+    }
+    if options.check {
+        check_only(&options, &given, sign_given)?;
     }
     options.launch = launch(given)?;
     if options.launch == Launch::None {
@@ -284,6 +304,26 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
         }
     }
     Ok(options)
+}
+
+/// `--check` builds and signs nothing, so it refuses what only a built
+/// bundle uses: a launch flag, `--sign`, `--env` and the app's arguments.
+fn check_only(options: &Options, given: &Given, sign_given: bool) -> Result<(), Error> {
+    let launches = given.open
+        || given.run
+        || given.wait
+        || given.record
+        || given.every.is_some()
+        || given.stdout.is_some()
+        || given.stderr.is_some();
+    if launches || sign_given || !options.env.is_empty() || !options.app_args.is_empty() {
+        return Err(Error::Usage(
+            "`--check` prints the Info.plist and builds nothing: it takes no launch flag, \
+             `--sign`, `--env` or arguments after `--`"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// `--env`'s `NAME=VALUE`, split at the first `=`.
@@ -464,6 +504,12 @@ mod tests {
             ]
         );
         assert_eq!(options.app_args, ["one", "two"]);
+        assert!(!options.check);
+        let check = parse(&args(
+            "-p app --example menu_edit --release --locked --check",
+        ))
+        .expect("parses");
+        assert!(check.check && check.launch == Launch::None && check.sign == "-");
         assert_eq!(
             parse(&args("--sign -")).expect("parses").sign,
             "-",
@@ -566,6 +612,16 @@ mod tests {
             ("--open --env A", "`--env` takes NAME=VALUE, not `A`"),
             ("--open --env =1", "`--env` takes NAME=VALUE, not `=1`"),
             ("--bin a -- x", "add `--open` or `--run`"),
+            ("--check=x", "`--check` takes no value"),
+            ("--check --launch", "`--check` prints the Info.plist"),
+            ("--check --wait", "`--check` prints the Info.plist"),
+            (
+                "--check --record-every 2",
+                "`--check` prints the Info.plist",
+            ),
+            ("--check --sign -", "`--check` prints the Info.plist"),
+            ("--check --env A=1", "`--check` prints the Info.plist"),
+            ("--check -- x", "`--check` prints the Info.plist"),
         ];
         for (line, expected) in cases {
             let error = parse(&args(line)).expect_err(line).to_string();

@@ -80,6 +80,7 @@ fn a_binary_takes_every_key_of_the_package_table() {
             ],
             local_network_usage: None,
             plist: Vec::new(),
+            minimum_macos: "14.0".to_owned(),
         }
     );
 }
@@ -180,7 +181,10 @@ fn pass_through_mistakes_name_the_key() {
     let pass = |keys: Value| json!({ "id": "a.b", "plist": keys });
     for (key, set_by) in [
         ("CFBundleIdentifier", "from `id`"),
-        ("LSMinimumSystemVersion", "KUI's floor, 14.0"),
+        (
+            "LSMinimumSystemVersion",
+            "the binary's own minimum (`minos`), at least KUI's floor, 14.0",
+        ),
         ("CFBundleURLTypes", "from `url_schemes`"),
         ("CFBundleIconFile", "from `icon`"),
         (

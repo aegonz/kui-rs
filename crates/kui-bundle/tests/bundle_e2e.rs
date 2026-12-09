@@ -5,6 +5,10 @@
 //! - `a_headless_crate_bundles_signs_and_checks` runs by default on macOS:
 //!   one small cargo build, `codesign` and `plutil`, a few seconds; and one
 //!   `--run` of the probe in the test's own process tree (no LaunchServices).
+//! - `the_minimum_macos_is_the_binarys_own` runs by default too: the probe
+//!   built at deployment targets 15.0 and 13.0, in a folder outside KUI's
+//!   tree (the workspace's `.cargo/config.toml` forces 14.0 on any build
+//!   run from inside it).
 //! - `the_launch_modes_work_for_a_headless_probe` is ignored: it launches a
 //!   process through LaunchServices (no window: the probe never starts
 //!   AppKit) and holds a display assertion with `caffeinate -d`, which no
@@ -139,6 +143,15 @@ fn plist_value(plist: &Path, key: &str) -> String {
 fn a_headless_crate_bundles_signs_and_checks() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-e2e");
     probe_crate(&dir);
+    // `--check` prints the Info.plist and builds nothing: no target folder
+    // yet. The bundle built next carries the same text (both at the floor).
+    let checked = kui_bundle(&dir, &["--check"]);
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(!dir.join("target").exists(), "--check built something");
     let first = kui_bundle(&dir, &[]);
     let app = bundle_path(&first);
     assert_eq!(
@@ -170,6 +183,10 @@ fn a_headless_crate_bundles_signs_and_checks() {
     assert_eq!(plist_value(&plist, "CFBundleName"), NAME);
     assert_eq!(plist_value(&plist, "CFBundleShortVersionString"), "0.3.1");
     assert_eq!(plist_value(&plist, "LSMinimumSystemVersion"), "14.0");
+    assert_eq!(
+        String::from_utf8_lossy(&checked.stdout),
+        fs::read_to_string(&plist).unwrap()
+    );
     assert_eq!(plist_value(&plist, "CFBundleIconFile"), "AppIcon");
     assert_eq!(
         plist_value(&plist, "CFBundleURLTypes.0.CFBundleURLSchemes.0"),
@@ -259,6 +276,67 @@ fn a_headless_crate_bundles_signs_and_checks() {
         "{stderr}"
     );
     clean_up(&dir);
+}
+
+/// `LSMinimumSystemVersion` is the binary's own `minos`: the probe built at
+/// deployment target 15.0 writes 15.0 (`vtool` reads the same `minos`, the
+/// control that the build really is 15.0); built at 13.0, below KUI's
+/// floor, it is refused with the fix. The probe lives outside KUI's tree
+/// and the tool runs there: inside it, the workspace's config would force
+/// 14.0. Each target gets its own target folder, so the second build is
+/// not the first one's output.
+#[test]
+fn the_minimum_macos_is_the_binarys_own() {
+    let dir = std::env::temp_dir().join(format!("kui-bundle-minos-{}", std::process::id()));
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workspace = fs::canonicalize(workspace).unwrap();
+    probe_crate(&dir);
+    assert!(
+        !fs::canonicalize(&dir).unwrap().starts_with(&workspace),
+        "{} is inside KUI's tree",
+        dir.display()
+    );
+    let at = |target: &str| {
+        Command::new(env!("CARGO_BIN_EXE_cargo-kui-bundle"))
+            .arg("--manifest-path")
+            .arg(dir.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", dir.join(format!("target-{target}")))
+            .env("MACOSX_DEPLOYMENT_TARGET", target)
+            .current_dir(&dir)
+            .output()
+            .expect("run kui-bundle")
+    };
+    let app = bundle_path(&at("15.0"));
+    assert_eq!(
+        plist_value(&app.join("Contents/Info.plist"), "LSMinimumSystemVersion"),
+        "15.0"
+    );
+    let build = tool(
+        "/usr/bin/vtool",
+        &["-show-build"],
+        &app.join("Contents/MacOS/kui-bundle-probe"),
+    );
+    let build = String::from_utf8_lossy(&build.stdout);
+    assert!(
+        build
+            .lines()
+            .any(|line| line.split_whitespace().eq(["minos", "15.0"])),
+        "{build}"
+    );
+
+    let refused = at("13.0");
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("is built to run on macOS 13.0 and later, below KUI's floor, 14.0")
+            && stderr.contains("MACOSX_DEPLOYMENT_TARGET=14.0 or higher"),
+        "{stderr}"
+    );
+    assert!(
+        !dir.join("target-13.0/debug/bundle").exists(),
+        "a refused bundle was laid out"
+    );
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `--run` runs the inner executable here, its output on the tool's stdout

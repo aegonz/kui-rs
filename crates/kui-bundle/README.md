@@ -11,6 +11,7 @@ cargo kui-bundle -p kui-reference --example dashboard --release
 cargo kui-bundle --bin my-app --open --stderr err.txt -- --flag  # bundle, then launch as a user would
 cargo kui-bundle --bin my-app --run -- --flag     # bundle, then run it in this terminal
 cargo kui-bundle --bin my-app --launch            # bundle, then F-559's proof launch
+cargo kui-bundle --bin my-app --check             # print the Info.plist, build nothing
 ```
 
 The bundle is written to `<target-dir>/<profile>/bundle/<Name>.app` (`debug`
@@ -22,8 +23,10 @@ LaunchServices (`lsregister -f`), so its URL schemes and document types work at
 once: a link to a scheme of a bundle LaunchServices has never seen fails with
 -10814. Stderr names the signature's code hash (`kui-bundle: CDHash <hex>`, read
 with `codesign -d`; of the native slice, for a universal binary): the same bytes
-sign to the same hash, so equal hashes say two runs made the same code. `--help`
-lists the flags.
+sign to the same hash, so equal hashes say two runs made the same code.
+`--check` builds nothing: it prints the Info.plist the metadata resolves to
+(with KUI's floor as the minimum: a build writes its binary's own), so a
+manifest's table is checked in milliseconds. `--help` lists the flags.
 
 **Not in a temporary folder** (F-680): macOS binds no URL scheme to an app in
 `/tmp`, `/var/folders` or `$TMPDIR`, even registered (`lsregister -dump` lists
@@ -132,7 +135,7 @@ Written by the tool's own XML writer in `plutil`'s exact form (keys sorted,
 | `CFBundleInfoDictionaryVersion` | `6.0` |
 | `CFBundlePackageType` | `APPL` (and `Contents/PkgInfo` = `APPL????`) |
 | `CFBundleShortVersionString`, `CFBundleVersion` | the version, the build |
-| `LSMinimumSystemVersion` | `14.0`: KUI's floor, the workspace's `MACOSX_DEPLOYMENT_TARGET` (a test holds them equal) |
+| `LSMinimumSystemVersion` | the binary's own minimum, its `minos` (`LC_BUILD_VERSION`, which the linker writes from `MACOSX_DEPLOYMENT_TARGET`), so the plist never admits a macOS the loader refuses. Below KUI's floor, `14.0`, the tool refuses the binary and names the fix. KUI's workspace builds at the floor (`.cargo/config.toml`; a test holds the two equal); an app outside it may build higher, and its bundle says so |
 | `NSHighResolutionCapable` | true |
 | `NSPrincipalClass` | `NSApplication` |
 | `NSSupportsAutomaticTermination`, `NSSupportsSuddenTermination` | false (the macOS defaults, written down: the OS never ends the app silently, so its exit hook runs on every quit) |
@@ -208,12 +211,13 @@ elsewhere. An ad hoc signature names the code by its hash (the CDHash the tool
 prints). Signing is deterministic, so a run where cargo did not relink keeps the
 hash; but cargo's dev profile builds incrementally, and an incremental relink
 makes new bytes even from the same source (a touched file, a branch switched and
-back). So the Keychain is expected to ask again for a rebuild's access to an
-item it made (`kui-host`'s `bundle_probe` example reads it). The Local Network
-grant is not keyed by the hash: it follows the bundle id and survives ad hoc
-rebuilds. When checking it, use a LAN host that is not the default gateway
-(requests to the gateway need no grant, so a router check proves nothing); until
-the user answers the prompt, every connect fails at once with os error 65
+back); with `CARGO_INCREMENTAL=0` a rebuild of the same source keeps the hash.
+So the Keychain is expected to ask again for a rebuild's access to an item it
+made (`kui-host`'s `bundle_probe` example reads it). The Local Network grant is
+not keyed by the hash: it follows the bundle id and survives ad hoc rebuilds.
+When checking it, use a LAN host that is not the default gateway (requests to
+the gateway need no grant, so a router check proves nothing); until the user
+answers the prompt, every connect fails at once with os error 65
 (`No route to host`), a "not allowed yet" rather than a dead host. To keep the
 Keychain's access across rebuilds, sign with a stable identity: an Apple
 Development one if you have it, or a self-signed code-signing certificate made

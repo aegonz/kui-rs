@@ -11,6 +11,8 @@
 //! - [`bundle`] builds the target and lays out, signs and checks the bundle.
 //! - [`launch`] launches the bundle: `--open`, `--run`, and F-559's proof
 //!   record (`--open --wait --record-assertions`, or `--launch`).
+//! - [`macho`] reads the lowest macOS a built binary runs on (its
+//!   `minos`), which the bundle's `LSMinimumSystemVersion` is taken from.
 //! - [`signature`] reads a signature's CDHash (printed after signing, and
 //!   in the proof record).
 //!
@@ -23,6 +25,7 @@ pub mod args;
 pub mod bundle;
 mod error;
 pub mod launch;
+pub mod macho;
 pub mod meta;
 pub mod plist;
 pub mod signature;
@@ -40,6 +43,18 @@ pub fn run(args: &[String]) -> Result<(), Error> {
     let options = args::parse(args)?;
     if options.help {
         println!("{}", args::USAGE);
+        return Ok(());
+    }
+    if options.check {
+        // Nothing is built, so no macOS tool runs: this works anywhere.
+        let facts = bundle::facts(&options)?;
+        eprintln!(
+            "kui-bundle: {} ({}): the Info.plist its metadata resolves to; nothing built \
+             (LSMinimumSystemVersion is KUI's floor here: a build writes its binary's own \
+             minimum when that is higher)",
+            facts.name, facts.id
+        );
+        print!("{}", template::info_plist(&facts));
         return Ok(());
     }
     if !cfg!(target_os = "macos") {
