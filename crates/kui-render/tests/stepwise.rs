@@ -1,16 +1,17 @@
 //! Layering driven by what changed: frames of row moves and in-place
 //! reshapes, layered from the changes alone, leave the layers that a window
 //! layering every frame from scratch computes, and draw its pixels, on a
-//! mixed scene and on a board of the key rows' shape (a group per key);
-//! and a move or a reshape walks no more of a scene ten times larger, nor
-//! visits more of its groups. Needs the Metal adapter; never skipped.
+//! mixed scene (reparented rows among them; an effect reshaped in place,
+//! then its row moved) and on a board of the key rows' shape (a group per
+//! key); and a move or a reshape walks no more of a scene ten times larger,
+//! nor visits more of its groups. Needs the Metal adapter; never skipped.
 
 mod common;
 
 use common::{Rng, differing};
 use kui_records::{
-    DeltaFlags, FrameDelta, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, Record, RowIndex,
-    RowKind, RowLocal, SegmentHeader, SegmentId,
+    DeltaFlags, EffectRec, FrameDelta, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec,
+    Record, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId,
 };
 use kui_render::{EncodeMode, FrameReport, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_types::Color;
@@ -91,6 +92,16 @@ fn quad(rng: &mut Rng, on: u32) -> QuadRec {
     )
 }
 
+/// Row `local` again under `parent` as a `kind` row, with its own affine,
+/// opacity, clip and parameters.
+fn reparented(local: RowLocal, parent: u32, kind: RowKind) -> RowLocal {
+    let mut moved = RowLocal::new(row(parent), kind).with_affine(local.affine);
+    moved.opacity = local.opacity;
+    moved.clip = local.clip;
+    moved.params = local.params;
+    moved
+}
+
 fn line(rng: &mut Rng, on: u32) -> LineRec {
     let [x0, y0, x1, y1] = rect(rng);
     LineRec::new(
@@ -104,6 +115,8 @@ fn line(rng: &mut Rng, on: u32) -> LineRec {
 
 /// The app side: every segment's stretches, keys and liveness, the rows.
 struct Scene {
+    /// The reparent edits made of rows 5, 6 and 7.
+    reparented: [u32; 3],
     segments: Vec<Vec<Stretch>>,
     keys: Vec<u64>,
     generations: Vec<u32>,
@@ -119,6 +132,7 @@ impl Scene {
             generations: vec![0; SEGMENTS],
             live: vec![false; SEGMENTS],
             rows: rows(),
+            reparented: [0; 3],
         };
         for index in 0..SEGMENTS {
             scene.refill(rng, index);
@@ -265,6 +279,25 @@ impl Scene {
                     self.write(delta, index);
                 }
             }
+            85..88 => {
+                // Reparenting, a regroup (structural): row 5 between the
+                // scroll and the transform inside it, row 7 between that
+                // transform and the scroll, or row 6 between a transform
+                // and an opacity row (its runs then join the root's
+                // container, or leave it for their own).
+                let index = [5, 6, 7][rng.below(3) as usize];
+                let local = self.rows[index];
+                let parent = local.parent().map_or(0, RowIndex::get);
+                let kind = local.row_kind().expect("a kind");
+                let (parent, kind) = match index {
+                    5 | 7 => (if parent == 1 { 3 } else { 1 }, kind),
+                    _ if kind == RowKind::Affine => (parent, RowKind::Opacity),
+                    _ => (parent, RowKind::Affine),
+                };
+                self.rows[index] = reparented(local, parent, kind);
+                self.reparented[index - 5] += 1;
+                self.write_row(delta, index);
+            }
             80..85 => {
                 // Structural: new content, a removal or a key change.
                 let index = rng.below(SEGMENTS as u64) as usize;
@@ -293,9 +326,9 @@ impl Scene {
 /// A window layering from the changes, and a window layering everything
 /// again every frame, fed the same frames (an eighth of them two deltas
 /// before one render): the same layers every frame, and the same pixels
-/// every [`CHECK_EVERY`] frames. The changes alone
-/// must drive a third of the frames that layer at least (the positive
-/// control that the stepwise path runs).
+/// every [`CHECK_EVERY`] frames, with rows reparented among the edits. The
+/// changes alone must drive a third of the frames that layer at least (the
+/// positive control that the stepwise path runs).
 #[test]
 fn stepwise_layers_equal_layers_from_scratch() {
     let shared = common::shared();
@@ -346,6 +379,147 @@ fn stepwise_layers_equal_layers_from_scratch() {
     }
     eprintln!("{light} of {layered} layering frames walked under a quarter of the entries");
     assert!(light * 3 > layered, "{light} of {layered}");
+    assert!(
+        scene.reparented.iter().all(|&edits| edits > 0),
+        "rows 5, 6 and 7 reparented {:?} times",
+        scene.reparented
+    );
+}
+
+/// Apply `delta` to both windows, layer `scratch` again from nothing, and
+/// render both: the stepwise and the fresh reports, once the two windows'
+/// layers and pixels are asserted equal.
+fn step_both(
+    shared: &kui_render::DeviceShared,
+    [stepwise, scratch]: [&mut WindowRenderer; 2],
+    [target_a, target_b]: [&RetainedTarget; 2],
+    delta: &FrameDelta,
+    what: &str,
+) -> [FrameReport; 2] {
+    stepwise.apply(delta);
+    scratch.apply(delta);
+    scratch.set_encode_mode(EncodeMode::PerRun);
+    scratch.set_encode_mode(EncodeMode::Layered);
+    let report = stepwise.render_full(target_a);
+    let whole = scratch.render_full(target_b);
+    assert_eq!(
+        stepwise.layers(),
+        scratch.layers(),
+        "{what}: the layers differ"
+    );
+    let (a, b) = (target_a.read_pixels(shared), target_b.read_pixels(shared));
+    assert_eq!(differing(&a, &b), 0, "{what}: the pixels differ");
+    [report, whole]
+}
+
+/// An effect reshaped in place beside a run reshaped in place, then its
+/// container moved (F-764 B's release check, F1). Row 1, a transform under
+/// the root, holds a quad, an effect (a barrier, in no group) and a quad
+/// over the first; 32 quads on row 2 pad the window. The frame that
+/// re-records the effect over a new rect and, in the same delta, reshapes
+/// the first quad stays incremental (it layers, walking under a quarter of
+/// the entries a fresh build walks, and visits fewer than every group
+/// once) and leaves a fresh build's layers and pixels. The next frame,
+/// which moves row 1, leaves them too, walking fewer entries than a fresh
+/// build.
+#[test]
+fn an_effect_reshaped_in_place_then_its_row_moved_layers_as_from_scratch() {
+    let shared = common::shared();
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    let on = |index: u32| RowIndex::new(index).expect("small");
+    let fill = |shade: u8| Paint::Literal(Color::rgba(shade, 90, 255 - shade, 180));
+    let first = |w: f32| QuadRec::new([0.0, 0.0, w, 20.0], fill(40), on(1));
+    let barrier = |x: f32| EffectRec::new([x, 4.0, x + 30.0, 24.0], 0, 0, on(1));
+    let over = QuadRec::new([12.0, 6.0, 50.0, 30.0], fill(200), on(1));
+    let header = |index: u32| SegmentHeader {
+        id: SegmentId::new(index, 0).expect("small"),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: u64::from(index),
+        clip_group: 0,
+    };
+    let row_one = |x: f32| RowLocal::new(row(0), RowKind::Affine).with_translation(x, 8.0);
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    for (index, local) in [
+        common::root_row(1.0, 0.0, 0.0),
+        row_one(10.0),
+        RowLocal::new(row(0), RowKind::Affine).with_translation(4.0, 60.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        delta.write_row(PropId::new(index as u32, 0).expect("small"), local);
+    }
+    let mut segment = delta.begin_segment(header(0));
+    segment.push(&[first(40.0)]);
+    segment.finish();
+    let mut segment = delta.begin_segment(header(1));
+    segment.push(&[barrier(8.0)]);
+    segment.finish();
+    let mut segment = delta.begin_segment(header(2));
+    segment.push(&[over]);
+    segment.finish();
+    for index in 3..35 {
+        let mut segment = delta.begin_segment(header(index));
+        segment.push(&[quad(&mut rng, 2)]);
+        segment.finish();
+    }
+    delta
+        .write_palette(0, &[PaletteEntry::from_color(Color::rgb(9, 9, 9))])
+        .expect("fits");
+    let mut stepwise = WindowRenderer::new(&shared, config());
+    let mut scratch = WindowRenderer::new(&shared, config());
+    let targets = [
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    ];
+    step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &delta,
+        "the full frame",
+    );
+    delta.reset();
+    let mut segment = delta.begin_segment(header(1));
+    segment.push(&[barrier(20.0)]);
+    segment.finish();
+    let mut segment = delta.begin_segment(header(0));
+    segment.push(&[first(56.0)]);
+    segment.finish();
+    let [report, whole] = step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &delta,
+        "the effect and the quad reshaped",
+    );
+    assert!(report.effect_barriers > 0, "{:?}", work(&report));
+    assert!(
+        report.footprint_writes + report.layer_writes > 0
+            && report.entries_walked * 4 < whole.entries_walked
+            // A fresh build visits every group twice.
+            && report.groups_visited * 2 < whole.groups_visited,
+        "not incremental: {:?} against {:?}",
+        work(&report),
+        work(&whole)
+    );
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), row_one(17.5));
+    let [report, whole] = step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &delta,
+        "row 1 moved",
+    );
+    assert!(
+        report.entries_walked < whole.entries_walked,
+        "not incremental: {:?} against {:?}",
+        work(&report),
+        work(&whole)
+    );
 }
 
 /// The list of [`list_window`]: `rows` rows in a scroll's content, each a
@@ -988,12 +1162,20 @@ fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
     assert!(light * 2 > layered, "{light} of {layered}");
 }
 
+/// The frames of key edits [`board_work`] reads first: 12 of each kind.
+const KEY_FRAMES: usize = 36;
+
 /// The work ([`work`]) of 12 frames of each edit that layers from what
 /// changed (a key moved, a chassis moved, a key's face reshaped in place),
-/// on a board of `keys` keys; before them, the group visits of the
-/// structural frame and of the first frame after it that changes a
-/// container's entry (key 50 moved: the chain's walk).
-fn board_work(keys: usize) -> ([u32; 2], Vec<Work>) {
+/// then of the content's viewport a step narrower and the hairs' row a
+/// step across (each the entry of a container with several groups; the
+/// hairs stay over the content, so the root's overlaps hold), on a board
+/// of `keys` keys; before them, the group visits of the structural frame
+/// and of the first frame after it that changes a container's entry (key
+/// 50 moved: the chain's walk); after them, the work of the three edits
+/// on key 95, in the last content group (14 keys on a board of 100, 914 on
+/// one of 1,000).
+fn board_work(keys: usize) -> ([u32; 2], Vec<Work>, Vec<Work>) {
     let shared = common::shared();
     let mut board = Board::grid(keys);
     let mut window = WindowRenderer::new(&shared, board.config());
@@ -1006,7 +1188,7 @@ fn board_work(keys: usize) -> ([u32; 2], Vec<Work>) {
     window.apply(&delta);
     let first = window.render_full(&target).groups_visited;
     let mut frames = Vec::new();
-    for frame in 0..36 {
+    for frame in 0..KEY_FRAMES {
         delta.reset();
         let index = (frame * 7) % 40;
         match frame % 3 {
@@ -1026,21 +1208,56 @@ fn board_work(keys: usize) -> ([u32; 2], Vec<Work>) {
         window.apply(&delta);
         frames.push(work(&window.render_full(&target)));
     }
-    ([structural, first], frames)
+    let mut last = Vec::new();
+    for edit in 0..5 {
+        delta.reset();
+        match edit {
+            0 => {
+                board.view -= 2.0;
+                board.write_scroll(&mut delta);
+            }
+            1 => {
+                board.hairs += 1.5;
+                board.write_hairs_row(&mut delta);
+            }
+            2 => {
+                board.at[95][1] += 1.5;
+                board.write_key_rows(&mut delta, 95);
+            }
+            3 => {
+                board.chassis[95][0] += 1.0;
+                board.write_key_rows(&mut delta, 95);
+            }
+            _ => {
+                board.face[95][0] += 2.0;
+                board.write_key(&mut delta, 95);
+            }
+        }
+        window.apply(&delta);
+        let done = work(&window.render_full(&target));
+        if edit < 2 {
+            frames.push(done)
+        } else {
+            last.push(done)
+        }
+    }
+    ([structural, first], frames, last)
 }
 
-/// A key moved, a chassis moved or a face reshaped does the same work and
-/// visits the same groups on a board of 100 keys and of 1,000: the
+/// A key moved, a chassis moved or a face reshaped, the content's
+/// viewport resized and the hairs' row moved each do the same work and
+/// visit the same groups on a board of 100 keys and of 1,000: the
 /// incremental layering's work follows what changed, not how many groups
-/// the window holds. A structural frame visits every group twice (layers
-/// and bases: the counter counts), the first container entry change after
-/// it every group once more (the chain's walk, counted), and every edit
-/// visits at least its own key's group and the content's (the positive
-/// control).
+/// the window holds. In the last content group, which grows with the
+/// board, a key's edits visit the same groups and walk at most 16 entries.
+/// A structural frame visits every group twice (layers and bases: the
+/// counter counts), the first container entry change after it every group
+/// once more (the chain's walk, counted), and every edit visits at least
+/// two groups (the positive control).
 #[test]
 fn a_key_edit_visits_the_same_groups_on_a_board_ten_times_larger() {
-    let ([small_whole, small_first], small) = board_work(100);
-    let ([large_whole, large_first], large) = board_work(1_000);
+    let ([small_whole, small_first], small, small_last) = board_work(100);
+    let ([large_whole, large_first], large, large_last) = board_work(1_000);
     for (keys, whole, first) in [
         (100, small_whole, small_first),
         (1_000, large_whole, large_first),
@@ -1048,11 +1265,28 @@ fn a_key_edit_visits_the_same_groups_on_a_board_ten_times_larger() {
         assert!(whole >= 2 * keys, "{keys} keys: {whole}");
         assert!(first >= whole / 2, "{keys} keys: {first} after {whole}");
     }
+    assert_eq!((small_last.len(), large_last.len()), (3, 3));
+    for (small, large) in small_last.iter().zip(&large_last) {
+        assert_eq!(small.3, large.3, "{small_last:?} against {large_last:?}");
+        assert!(
+            small.2 <= 16 && large.2 <= 16 && (2..=16).contains(&large.3),
+            "{small_last:?} against {large_last:?}"
+        );
+    }
     assert_eq!(small, large);
+    assert_eq!(large.len(), KEY_FRAMES + 2);
+    let (keys, containers) = large.split_at(KEY_FRAMES);
     assert!(
-        large
-            .iter()
+        keys.iter()
             .all(|&(_, _, _, visits)| (2..=16).contains(&visits)),
-        "{large:?}"
+        "{keys:?}"
+    );
+    // The viewport and the hairs: the groups their containers' entries
+    // reach (18 and 17 when written), alike on either board.
+    assert!(
+        containers
+            .iter()
+            .all(|&(_, _, walked, visits)| walked >= 2 && visits >= 2),
+        "{containers:?}"
     );
 }
