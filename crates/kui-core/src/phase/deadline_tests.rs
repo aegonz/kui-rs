@@ -1,12 +1,16 @@
-//! Node deadlines (1.3 P0, extracted from MT-25's): `EventCx::arm_deadline`,
-//! `Lease::arm_deadline`, `Event::Deadline`, the 8-entry table, its order
-//! among the input, unmount clearing and the covered epoch.
+//! Node deadlines: `EventCx::arm_deadline`, `Lease::arm_deadline`,
+//! `Event::Deadline`, the 8-entry table, its order among the input and
+//! with the long press, unmount clearing, the bound on one call's fires,
+//! the covered window and its epoch.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::dispatch_tests::{As, PLAIN, TAKES, Win};
 use super::{Body, Config, EventCx, Phases};
-use crate::input::{Event, Handled, Input, Key, KeyCode, Modifiers, Pass, Pending, Stamp};
+use crate::input::{
+    Button, Event, Handled, Input, Key, KeyCode, Modifiers, Pass, Pending, Point, Stamp,
+};
 use crate::node::{MountSpec, NodeFlags, NodeId, NodeKind};
 use crate::slots::At;
 
@@ -27,6 +31,10 @@ struct Timer {
     rearm: Option<Duration>,
     /// Take the focus from the deadline's handler.
     focus_on_deadline: bool,
+    /// Cancel this node's deadline from the deadline's handler.
+    cancels: Option<NodeId>,
+    /// Unmount this node from the deadline's handler.
+    unmounts: Option<NodeId>,
 }
 
 impl Timer {
@@ -39,6 +47,8 @@ impl Timer {
             cancel_on_release: false,
             rearm: None,
             focus_on_deadline: false,
+            cancels: None,
+            unmounts: None,
         }
     }
 
@@ -87,6 +97,19 @@ impl Body for Timer {
                 if self.focus_on_deadline {
                     cx.focus();
                 }
+                if let Some(other) = self.cancels {
+                    assert!(cx.lease().arm_deadline(other, None));
+                }
+                if let Some(other) = self.unmounts {
+                    cx.lease().unmount(other).expect("unmounts");
+                }
+                Handled::Yes
+            }
+            Event::FocusGained { by, .. } => {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:focus {by:?}", self.name));
                 Handled::Yes
             }
             _ => Handled::No,
@@ -156,6 +179,11 @@ fn deadlines_fire_once_in_time_order_and_a_ninth_is_refused() {
         "a ninth is refused"
     );
     assert_eq!(phases.deadlines_full(), 1, "and counted");
+    assert!(
+        phases.lease().arm_deadline(nodes[1], Some(t0 + 100 * MS)),
+        "a node that holds one replaces it in a full table"
+    );
+    assert_eq!(phases.deadlines_full(), 1, "not a refusal");
     assert!(phases.armed());
     phases.lease().unmount(nodes[2]).expect("unmounts");
     assert_eq!(phases.next_deadline(), Some(t0 + 100 * MS));
@@ -200,7 +228,11 @@ fn a_new_ask_replaces_the_old_and_none_cancels() {
     assert!(phases.lease().arm_deadline(node, Some(t0 + 200 * MS)));
     assert_eq!(phases.next_deadline(), Some(t0 + 200 * MS), "replaced");
     phases.dispatch(&mut pending, t0 + 150 * MS);
-    assert!(taken(&log).is_empty(), "the replaced time does not fire");
+    assert_eq!(
+        taken(&log),
+        ["n:focus Program"],
+        "the replaced time does not fire"
+    );
     phases.dispatch(&mut pending, t0 + 250 * MS);
     assert_eq!(taken(&log), ["n:deadline@200 epoch 0"]);
 
@@ -236,7 +268,12 @@ fn a_deadline_fires_in_order_among_the_input() {
     phases.dispatch(&mut pending, t0 + 300 * MS);
     assert_eq!(
         taken(&log),
-        ["n:deadline@100 epoch 0", "n:key@200", "n:up@210"]
+        [
+            "n:focus Program",
+            "n:deadline@100 epoch 0",
+            "n:key@200",
+            "n:up@210"
+        ]
     );
 
     assert!(phases.lease().arm_deadline(node, Some(t0 + 400 * MS)));
@@ -283,9 +320,16 @@ fn an_unmounted_nodes_deadline_is_cleared() {
         "no wake for an unmounted node"
     );
     let mut pending = Pending::new();
-    key(&mut pending, true, t0 + 200 * MS);
     phases.dispatch(&mut pending, t0 + 200 * MS);
     assert!(taken(&log).is_empty(), "it never fires");
+    assert!(!phases.armed(), "freed at a dispatch with no input too");
+    assert!(phases.lease().arm_deadline(lone, None));
+    let other = mount(&mut phases, Timer::new("other", t0, &log));
+    assert!(phases.lease().arm_deadline(other, Some(t0 + 250 * MS)));
+    phases.lease().unmount(other).expect("unmounts");
+    key(&mut pending, true, t0 + 300 * MS);
+    phases.dispatch(&mut pending, t0 + 300 * MS);
+    assert!(taken(&log).is_empty(), "nor with input");
     assert!(!phases.armed(), "freed at the dispatch's end");
 
     let nodes: Vec<NodeId> = (0..9)
@@ -350,8 +394,14 @@ fn a_node_rearming_in_the_past_is_bounded() {
     phases.dispatch(&mut pending, t0 + 100 * MS);
     assert_eq!(taken(&log).len(), super::dispatch::FIRES_A_CALL);
     assert_eq!(phases.next_deadline(), Some(t0 + 100 * MS), "still due");
+    assert_eq!(phases.deadline_fires_capped(), 1, "counted");
     phases.dispatch(&mut pending, t0 + 100 * MS);
     assert_eq!(taken(&log).len(), super::dispatch::FIRES_A_CALL);
+    assert_eq!(phases.deadline_fires_capped(), 2);
+    phases.lease().body_mut::<Timer>(node).unwrap().rearm = None;
+    phases.dispatch(&mut pending, t0 + 100 * MS);
+    assert_eq!(taken(&log).len(), 1, "its last fire");
+    assert_eq!(phases.deadline_fires_capped(), 2, "under the bound");
 }
 
 /// The covered epoch counts each cover of a shown window, and a deadline
@@ -371,15 +421,26 @@ fn the_covered_epoch_counts_covers() {
     assert_eq!(phases.covered_epoch(), 1, "showing is no cover");
     assert_eq!(phases.lease().covered_epoch(), 1);
 
+    phases.lease().focus(Some(node));
     assert!(phases.lease().arm_deadline(node, Some(t0 + 100 * MS)));
     phases.set_occluded(true);
-    phases.set_occluded(false);
     let mut pending = Pending::new();
+    phases.dispatch(&mut pending, t0 + 200 * MS);
+    key(&mut pending, true, t0 + 300 * MS);
+    key(&mut pending, false, t0 + 310 * MS);
+    phases.dispatch(&mut pending, t0 + 400 * MS);
+    assert_eq!(
+        taken(&log),
+        ["n:focus Program", "n:key@300", "n:up@310"],
+        "covered: input is dispatched, no deadline fires"
+    );
+    assert_eq!(phases.next_deadline(), Some(t0 + 100 * MS), "still held");
+    phases.set_occluded(false);
     phases.dispatch(&mut pending, t0 + 5000 * MS);
     assert_eq!(
         taken(&log),
         ["n:deadline@100 epoch 2"],
-        "fires once, late, and its handler sees the cover"
+        "fires once, late, at the first dispatch shown, and sees the cover"
     );
 }
 
@@ -401,8 +462,8 @@ fn a_deadlines_handler_takes_the_focus() {
     assert_eq!(phases.focused(), Some(node));
     assert_eq!(
         taken(&log),
-        ["n:deadline@100 epoch 0", "n:key@200"],
-        "the key went to the focus the deadline took"
+        ["n:deadline@100 epoch 0", "n:focus Program", "n:key@200"],
+        "the focus moved at the deadline, the program's, and the key went to it"
     );
 }
 
@@ -421,12 +482,12 @@ fn an_idle_window_is_unarmed() {
 }
 
 /// `DeadlineFiresAtNow` fires a deadline at the first dispatch after its
-/// arming: an input before the deadline brings it early, which the
-/// unplanted window never does.
+/// arming, with input or without: the unplanted window waits for its
+/// instant both times.
 #[test]
 #[cfg(feature = "mutants")]
 fn a_deadline_fired_at_now_is_caught() {
-    let answer = |plant: bool| {
+    let answer = |plant: bool, input: bool| {
         let t0 = Instant::now();
         let log = Log::default();
         let mut phases = window();
@@ -437,10 +498,97 @@ fn a_deadline_fired_at_now_is_caught() {
         phases.lease().focus(Some(node));
         assert!(phases.lease().arm_deadline(node, Some(t0 + 300 * MS)));
         let mut pending = Pending::new();
-        key(&mut pending, true, t0 + 100 * MS);
+        if input {
+            key(&mut pending, true, t0 + 100 * MS);
+        }
         phases.dispatch(&mut pending, t0 + 100 * MS);
         taken(&log)
     };
-    assert_eq!(answer(false), ["n:key@100"], "unplanted: on time");
-    assert_ne!(answer(true), answer(false), "planted: caught");
+    assert_eq!(answer(false, false), ["n:focus Program"]);
+    assert_eq!(answer(false, true), ["n:focus Program", "n:key@100"]);
+    assert_eq!(
+        answer(true, false),
+        ["n:focus Program", "n:deadline@300 epoch 0"],
+        "planted, no input: caught"
+    );
+    assert_eq!(
+        answer(true, true),
+        ["n:focus Program", "n:deadline@300 epoch 0", "n:key@100"],
+        "planted, an input: caught"
+    );
+}
+
+/// A long press and a node's deadline in one call fire in time order;
+/// on a tie the long press first. Each goes its own way: the long press
+/// up the `POINTER` chain, the deadline to its node alone.
+#[test]
+fn a_long_press_and_a_deadline_fire_in_time_order() {
+    let mut w = Win::new();
+    let base = w.now;
+    let root = w.root();
+    let gestures = As {
+        flags: NodeFlags::POINTER | NodeFlags::GESTURES,
+        ..PLAIN
+    };
+    let card = w.add(root, "card", [0.0, 0.0, 500.0, 500.0], gestures);
+    let item = w.add(card, "item", [100.0, 100.0, 100.0, 50.0], TAKES);
+    let other = w.add(root, "other", [600.0, 0.0, 10.0, 10.0], PLAIN);
+    w.frame();
+    let down = Input::Down {
+        button: Button::Primary,
+        at: Point::new(110.0, 110.0),
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(base),
+    };
+    let log = w.send(&[down]);
+    assert_eq!(
+        Win::only(&log, "down"),
+        ["item down 10 10", "card down 110 110"]
+    );
+    assert_eq!(w.phases.next_deadline(), Some(base + 500 * MS));
+    assert!(w.phases.lease().arm_deadline(item, Some(base + 500 * MS)));
+    assert!(w.phases.lease().arm_deadline(other, Some(base + 400 * MS)));
+    assert!(w.phases.lease().arm_deadline(card, Some(base + 600 * MS)));
+    w.now = base + 700 * MS;
+    assert_eq!(
+        w.send(&[]),
+        [
+            "other deadline",
+            "item long 10 10",
+            "card long 110 110",
+            "item deadline",
+            "card deadline",
+        ]
+    );
+    assert_eq!(w.phases.next_deadline(), None);
+}
+
+/// A deadline's handler that cancels another node's due deadline, or
+/// unmounts that node, keeps it from firing in the same call.
+#[test]
+fn a_handler_cancels_or_unmounts_another_due_deadline() {
+    for unmount in [false, true] {
+        let t0 = Instant::now();
+        let log = Log::default();
+        let mut phases = window();
+        let later = mount(&mut phases, Timer::new("later", t0, &log));
+        let mut first = Timer::new("first", t0, &log);
+        if unmount {
+            first.unmounts = Some(later);
+        } else {
+            first.cancels = Some(later);
+        }
+        let first = mount(&mut phases, first);
+        assert!(phases.lease().arm_deadline(first, Some(t0 + 100 * MS)));
+        assert!(phases.lease().arm_deadline(later, Some(t0 + 200 * MS)));
+        let mut pending = Pending::new();
+        phases.dispatch(&mut pending, t0 + 300 * MS);
+        assert_eq!(
+            taken(&log),
+            ["first:deadline@100 epoch 0"],
+            "unmount {unmount}"
+        );
+        assert_eq!(phases.next_deadline(), None);
+        assert!(!phases.armed(), "nothing held");
+    }
 }

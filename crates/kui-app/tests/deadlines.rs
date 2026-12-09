@@ -1,8 +1,9 @@
-//! Node deadlines in a window (1.3 P0): an idle window with a deadline
-//! armed builds no frame before it and wakes once at it; a cancel before
-//! it costs no wake and no frame at the old time; one that passed while
-//! the window was covered woke nothing and fires at the first dispatch
-//! after the window shows, where its handler sees the cover counted.
+//! Node deadlines in a window: an idle window with a deadline armed builds
+//! no frame before it and wakes once at it, and neither the arm nor the
+//! fire allocates; a cancel before it costs no wake and no frame at the
+//! old time; one that passed while the window was covered woke nothing and
+//! fires at the first dispatch after the window shows, where its handler
+//! sees the cover counted.
 
 use std::time::{Duration, Instant};
 
@@ -11,15 +12,19 @@ use kui_core::input::{Event, Handled};
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{Body, Config, EventCx, MeasureCx, PAINT, PaintCx, Rd, lane};
 use kui_core::slots::At;
+use kui_counters::alloc::{Counting, Snapshot};
 use kui_host::event::WindowEvent;
 use kui_types::Size;
 
 const MS: Duration = Duration::from_millis(1);
 const S: Duration = Duration::from_secs(1);
 
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
 /// A node that keeps each deadline it hears, with the covered epoch its
-/// handler read, and repaints for it: the deadline's frame.
-#[derive(Default)]
+/// handler read, and repaints for it: the deadline's frame. Its list has
+/// room ahead, so its own push allocates nothing.
 struct Timer {
     fired: Vec<(Instant, u32)>,
     paints: u32,
@@ -66,8 +71,16 @@ fn window() -> (Harness, NodeId) {
     let mut harness = Harness::with_root(Env::PANEL, Config::default(), |cx| {
         let root = cx.root();
         node = Some(
-            cx.mount(Some(root), At::End, painting(), Timer::default())
-                .expect("the timer mounts"),
+            cx.mount(
+                Some(root),
+                At::End,
+                painting(),
+                Timer {
+                    fired: Vec::with_capacity(4),
+                    paints: 0,
+                },
+            )
+            .expect("the timer mounts"),
         );
         Root
     });
@@ -79,11 +92,13 @@ fn fired(harness: &Harness, node: NodeId) -> &[(Instant, u32)] {
     &harness.body::<Timer>(node).expect("the timer").fired
 }
 
-/// Arm `node`'s deadline `after` from now through a lease, and run the
-/// edit's wake. Returns the deadline.
+/// Arm `node`'s deadline `after` from now through a lease, with no
+/// allocation, and run the edit's wake. Returns the deadline.
 fn arm(harness: &mut Harness, node: NodeId, after: Duration) -> Instant {
     let at = harness.now() + after;
+    let before = Snapshot::now();
     assert!(harness.edit(|lease| lease.arm_deadline(node, Some(at))));
+    assert_eq!(Snapshot::now().since(before).allocs(), 0, "the arm");
     let now = harness.now();
     harness.run_until(now);
     at
@@ -93,6 +108,12 @@ fn arm(harness: &mut Harness, node: NodeId, after: Duration) -> Instant {
 /// one wake and one frame at it (its handler's), then idle again.
 #[test]
 fn an_idle_window_wakes_once_for_a_deadline() {
+    let control = Snapshot::now();
+    drop(std::hint::black_box(vec![0_u8; 8]));
+    assert!(
+        Snapshot::now().since(control).allocs() > 0,
+        "the count counts"
+    );
     let (mut harness, node) = window();
     let presents = harness.presents();
     let at = arm(&mut harness, node, 300 * MS);
@@ -104,6 +125,7 @@ fn an_idle_window_wakes_once_for_a_deadline() {
     assert!(fired(&harness, node).is_empty());
     let due = harness.steps(4);
     assert_eq!((due.builds, due.frames), (1, 1), "its frame: {due:?}");
+    assert_eq!(due.allocs.allocs(), 0, "the fire and its frame");
     assert_eq!(fired(&harness, node), [(at, 0)], "once, at its instant");
     assert_eq!(harness.core().phases().next_deadline(), None);
     assert_eq!(harness.armed(), None);

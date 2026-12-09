@@ -166,9 +166,10 @@
 //! does; [`Phases::next_deadline`] asks the window for the dispatch that
 //! fires the earliest. Nothing is armed while idle, so an idle window
 //! wakes for nothing. A node's unmount clears its deadline. A covered
-//! window wakes for none: one that passed fires at the first dispatch
-//! after the window shows, and [`EventCx::covered_epoch`] tells a handler
-//! that the window was covered in between.
+//! window wakes for none, and none fires there, input or no input: one
+//! that passed fires at the first dispatch after the window shows, and
+//! [`EventCx::covered_epoch`] tells a handler that the window was covered
+//! in between.
 //!
 //! **The wheel's target** (F-289). A phased scroll
 //! ([`crate::input::WheelPhase`]) is a sequence, from its `Began` through
@@ -343,10 +344,11 @@ const KEYS_HELD: usize = 8;
 /// Nodes that may hold a deadline at once ([`EventCx::arm_deadline`]): a
 /// pop-up layer uses up to four together (a tooltip's delay, a submenu's
 /// hover intent, a toast's expiry, a held key's repeat), so eight leave
-/// room. MT-D2 §3.5 had four.
+/// room.
 const NODE_DEADLINES: usize = 8;
 /// The most deadlines one [`Phases::fire_due`] fires: the long press and a
-/// full table.
+/// full table. A node that keeps re-arming in the past cannot hold the
+/// thread past it.
 pub(super) const FIRES_A_CALL: usize = 1 + NODE_DEADLINES;
 
 /// What pairs a key's press with its release: its physical key code
@@ -453,19 +455,27 @@ struct HeldKeys {
     node_deadlines_len: u8,
     /// Arms refused because the table was full of mounted nodes'
     /// deadlines ([`Phases::deadlines_full`]).
-    node_deadlines_full: u64,
+    node_deadlines_full: u32,
+    /// Calls that fired [`FIRES_A_CALL`] deadlines and left due ones for
+    /// the next ([`Phases::deadline_fires_capped`]).
+    node_deadline_caps: u32,
+    /// The tree's restructure count when the unmounted nodes' entries were
+    /// last freed: only an unmount leaves one, and every unmount counts.
+    node_deadlines_pruned: u64,
 }
 
 // Boxed in the input state, which keeps only the pointer: pinned, so the
 // box grows only on purpose. A debug build's node ids carry their space's
 // tag (`Handle` in handle.rs), and `Option<Instant>` varies by OS (16 B
-// on macOS, 24 B on Linux). The deadlines add their table and the refusal
-// count; their length fits in the padding.
+// on macOS, 24 B on Linux). The deadlines add their table, two counts and
+// the restructure count of their last prune; their length fits in the
+// padding.
 const HELD_KEYS_SIZE: usize = if cfg!(debug_assertions) {
     216 + 6 * size_of::<Option<Instant>>()
 } else {
     184 + 6 * size_of::<Option<Instant>>()
 } + NODE_DEADLINES * size_of::<Option<(NodeId, Instant)>>()
+    + 2 * size_of::<u32>()
     + size_of::<u64>();
 const _: () = assert!(size_of::<HeldKeys>() == HELD_KEYS_SIZE);
 
@@ -482,6 +492,8 @@ impl HeldKeys {
             node_deadlines: [None; NODE_DEADLINES],
             node_deadlines_len: 0,
             node_deadlines_full: 0,
+            node_deadline_caps: 0,
+            node_deadlines_pruned: 0,
         }
     }
 
@@ -675,7 +687,7 @@ impl HeldKeys {
                 }
                 let len = usize::from(self.node_deadlines_len);
                 if len == NODE_DEADLINES {
-                    self.node_deadlines_full += 1;
+                    self.node_deadlines_full = self.node_deadlines_full.saturating_add(1);
                     return false;
                 }
                 self.node_deadlines[len] = Some((node, at));
@@ -1104,7 +1116,8 @@ impl<'a> EventCx<'a> {
 
     /// Which routing pass delivered this event. A key or a command reads
     /// its pass; an event a key holder hears directly (a held key's repeat
-    /// or release, a key's [`Event::Cancel`]) reads [`Pass::Direct`]; any
+    /// or release, a key's [`Event::Cancel`]) and a node's own
+    /// [`Event::Deadline`] read [`Pass::Direct`]; any
     /// other event (the pointer's, the focus's, the pointer's cancel, text)
     /// reads [`Pass::Route`].
     #[must_use]
@@ -1304,13 +1317,21 @@ impl<'a> EventCx<'a> {
     /// first dispatch whose `now` reaches it ([`Phases::next_deadline`]
     /// asks the window for that dispatch). A time already past fires in
     /// time order too, in this dispatch. It is cleared when the node
-    /// unmounts, and wakes nothing while the window is covered: one that
-    /// passed then fires at the first dispatch after the window shows
-    /// ([`Self::covered_epoch`]).
+    /// unmounts. It never fires while the window is covered, input or no
+    /// input: one that passed then fires at the first dispatch after the
+    /// window shows ([`Self::covered_epoch`]).
+    ///
+    /// A repeat (a held key's, a held button's) re-arms from its handler.
+    /// Re-armed from the instant that fired, it catches up on beats a
+    /// stalled thread missed, up to the bound on one dispatch's fires
+    /// ([`Phases::deadline_fires_capped`]), after which an input may come
+    /// before the rest; re-armed from [`Self::now`], it skips them.
     ///
     /// The window holds eight; an ask that finds them all held by mounted
-    /// nodes is refused (`false`, counted by [`Phases::deadlines_full`]).
-    /// A cancel is never refused.
+    /// nodes is refused (`false`, counted by [`Phases::deadlines_full`]):
+    /// the node then holds none, and may ask again later or act at once (a
+    /// tooltip shows without its delay). A node that holds one is never
+    /// refused (its new ask takes its slot), nor is a cancel.
     pub fn arm_deadline(&mut self, at: Option<Instant>) -> bool {
         self.lease.phases.arm_node_deadline(self.node, at)
     }
@@ -1559,7 +1580,7 @@ impl Phases {
         }
         // Unarmed, nothing waits: no press, so no long press, and no
         // deadline (`settled`).
-        if pending.is_empty() && !(self.input.armed && self.deadline_due(now)) {
+        if pending.is_empty() && !(self.input.armed && self.armed_without_input(now)) {
             return;
         }
         let mut user_active = false;
@@ -1576,7 +1597,9 @@ impl Phases {
         if self.input.armed {
             self.fire_due(now, now);
             self.take_asked(Stamp::at(now), now);
-            if self.input.flags & INPUT_HAS_DEADLINES != 0 {
+            if self.input.flags & INPUT_HAS_DEADLINES != 0
+                && self.input.keys.node_deadlines_pruned != self.tree.restructures
+            {
                 self.prune_dead_deadlines();
             }
             // No focus is asked now: only a press or a deadline keeps it
@@ -1592,11 +1615,28 @@ impl Phases {
     }
 
     /// Whether an armed dispatch with no input has a deadline to fire by
-    /// `now`. Out of line, so an idle dispatch's early return reads one
-    /// flag.
+    /// `now` (none of the nodes' while covered). When it has none, it
+    /// settles here what the dispatch's end would: the unmounted nodes'
+    /// entries freed after a restructure, and `armed` kept only for a
+    /// press or a deadline still held, so a window left with dead entries
+    /// stops paying for them before its next input. Out of line, so an
+    /// idle dispatch's early return reads one flag.
     #[inline(never)]
-    fn deadline_due(&self, now: Instant) -> bool {
-        self.next_deadline().is_some_and(|at| at <= now)
+    fn armed_without_input(&mut self, now: Instant) -> bool {
+        if self.earliest_due(now).is_some() {
+            return true;
+        }
+        if self.input.flags & INPUT_HAS_DEADLINES != 0
+            && self.input.keys.node_deadlines_pruned != self.tree.restructures
+        {
+            self.prune_dead_deadlines();
+        }
+        // The lease's focus ask was taken above, but its handlers (a key
+        // holder's cancel among them) may have asked again.
+        self.input.armed = self.input.gesture.is_some()
+            || self.input.flags & INPUT_HAS_DEADLINES != 0
+            || self.input.asked.waits();
+        false
     }
 
     /// `node`'s deadline at `at` ([`EventCx::arm_deadline`],
@@ -1626,16 +1666,18 @@ impl Phases {
     }
 
     /// Free the unmounted nodes' deadlines, so a dead node neither holds a
-    /// slot nor keeps the input armed. At an armed dispatch's end, not per
-    /// input: every reader skips an unmounted node already.
+    /// slot nor keeps the input armed. At an armed dispatch's end after the
+    /// tree restructured, not per input: every reader skips an unmounted
+    /// node already.
     #[cold]
     #[inline(never)]
     fn prune_dead_deadlines(&mut self) {
         self.input.keys.prune_dead_deadlines(&self.tree.table);
+        self.input.keys.node_deadlines_pruned = self.tree.restructures;
         self.sync_deadline_flag();
     }
 
-    /// Plant `mutant` on the pop-up layer's input side (the 1.3 flows'
+    /// Plant `mutant` on the pop-up layer's input side (the pop-up flows'
     /// tests).
     #[cfg(feature = "mutants")]
     pub const fn plant_popup(&mut self, mutant: PopupMutant) {
@@ -1654,10 +1696,19 @@ impl Phases {
     }
 
     /// Arms refused because all eight deadlines were held by mounted
-    /// nodes ([`EventCx::arm_deadline`]).
+    /// nodes ([`EventCx::arm_deadline`]), saturating.
     #[must_use]
     pub fn deadlines_full(&self) -> u64 {
-        self.input.keys.node_deadlines_full
+        u64::from(self.input.keys.node_deadlines_full)
+    }
+
+    /// Dispatch steps that fired as many deadlines as one may and left due
+    /// ones for the next input or dispatch, saturating: a node re-arming
+    /// in the past, or a repeat catching up on a long stall
+    /// ([`EventCx::arm_deadline`]).
+    #[must_use]
+    pub fn deadline_fires_capped(&self) -> u64 {
+        u64::from(self.input.keys.node_deadline_caps)
     }
 
     /// How many times the window has been covered: each cover of a shown
@@ -1764,7 +1815,8 @@ impl Phases {
     /// When the input needs a dispatch of its own: the earliest of an
     /// armed long press's deadline and the mounted nodes' deadlines
     /// ([`EventCx::arm_deadline`]). A dispatch whose `now` reaches it fires
-    /// it.
+    /// it; while the window is covered the host asks for no wake, and no
+    /// node's deadline fires.
     pub fn next_deadline(&self) -> Option<Instant> {
         let mut earliest = self.input.gesture.and_then(|gesture| gesture.long_at);
         if self.input.flags & INPUT_HAS_DEADLINES != 0
@@ -1824,7 +1876,7 @@ impl Phases {
             return;
         }
         let stamp = Stamp::at(now);
-        debug_assert!(self.settled(), "a focus ask or a press unarmed");
+        debug_assert!(self.settled(), "a focus ask, a press or a deadline unarmed");
         self.check_live(stamp, now);
         // A hide, or a focus with no layout, which the frame may have
         // passed over (or the check before it may have left on trust).
@@ -1912,8 +1964,9 @@ impl Phases {
         }
     }
 
-    /// The earliest deadline at or before `limit`: the long press's or a
-    /// mounted node's (the first armed on a tie).
+    /// The earliest deadline at or before `limit`: the long press's or,
+    /// unless the window is covered, a mounted node's. On a tie the long
+    /// press comes first, then the node that has held its slot longest.
     fn earliest_due(&self, limit: Instant) -> Option<DueDeadline> {
         let mut best = self
             .input
@@ -1921,7 +1974,7 @@ impl Phases {
             .and_then(|gesture| gesture.long_at)
             .filter(|&at| at <= limit)
             .map(DueDeadline::LongPress);
-        if self.input.flags & INPUT_HAS_DEADLINES != 0 {
+        if self.input.flags & INPUT_HAS_DEADLINES != 0 && !self.tree.is_occluded() {
             let early = self.popup_planted(Planted::DeadlineFiresAtNow);
             let keys = &self.input.keys;
             for i in 0..usize::from(keys.node_deadlines_len) {
@@ -1942,16 +1995,16 @@ impl Phases {
     /// [`Event::Deadline`] to that node alone ([`Pass::Direct`]). Each is
     /// stamped at its own instant, and the focus a handler asks moves
     /// before the next fires. A deadline a handler arms for a time already
-    /// past fires in its turn, in this call; to bound a node that keeps
-    /// re-arming in the past, one call fires at most [`FIRES_A_CALL`], and
-    /// the rest wait for the next input or dispatch.
+    /// past fires in its turn, in this call. One call fires at most
+    /// [`FIRES_A_CALL`]: the rest wait for the next input or dispatch
+    /// (counted, [`Self::deadline_fires_capped`]), so a node that keeps
+    /// re-arming in the past cannot hold the thread, though it holds the
+    /// others' due deadlines back while it does.
     fn fire_due(&mut self, limit: Instant, now: Instant) {
-        let mut budget = FIRES_A_CALL;
-        while budget > 0 {
+        for _ in 0..FIRES_A_CALL {
             let Some(first) = self.earliest_due(limit) else {
                 return;
             };
-            budget -= 1;
             // The press's target or the focus may be gone by now: settle
             // them first, which can disarm the long press.
             self.check_live(Stamp::at(first.at()), now);
@@ -1983,6 +2036,16 @@ impl Phases {
                 self.take_asked(stamp, now);
             }
         }
+        if self.earliest_due(limit).is_some() {
+            self.note_fires_capped();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_fires_capped(&mut self) {
+        let keys = &mut self.input.keys;
+        keys.node_deadline_caps = keys.node_deadline_caps.saturating_add(1);
     }
 
     /// The focus asked for: to its node if that node is still mounted and

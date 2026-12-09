@@ -1,25 +1,25 @@
-//! The pop-up layer's side of the lease (1.3, `popup-foundation` §4.1).
+//! The pop-up layer's side of the lease: what a pop-up's host does from
+//! outside a handler.
 //!
-//! Today it holds the node deadlines a lease arms from outside a handler
-//! (P0): a toast host or a test arms one for a node it names, as a
-//! handler does for its own node with
-//! [`EventCx::arm_deadline`](super::EventCx::arm_deadline). The table, its
-//! firing order and its clearing live with the input
-//! (`dispatch.rs`, "Deadlines").
+//! A node's deadline, armed here for a node the caller names, as a handler
+//! arms its own with
+//! [`EventCx::arm_deadline`](super::EventCx::arm_deadline) (a toast host
+//! arms its toast's expiry when it shows it). The table, its firing order
+//! and its clearing live with the input (`dispatch.rs`, "Deadlines").
 
 use std::time::Instant;
 
 use super::Lease;
 use crate::node::NodeId;
 
-/// A planted pop-up layer bug (`mutants`), so the 1.3 flows' tests can show
-/// that their checks catch it. Never planted outside them.
+/// A planted pop-up layer bug (`mutants`), so the pop-up flows' tests can
+/// show that their checks catch it. Never planted outside them.
 #[cfg(feature = "mutants")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PopupMutant {
-    /// A node's deadline fires at the first dispatch after its arming, at
-    /// that dispatch, not at its own instant (flow 10: a tooltip shown
-    /// before its delay).
+    /// A node's deadline fires at the first dispatch after its arming,
+    /// input or none, not at its own instant: a tooltip shows before its
+    /// delay.
     DeadlineFiresAtNow,
 }
 
