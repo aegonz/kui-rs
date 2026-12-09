@@ -1,8 +1,9 @@
 //! Layering driven by what changed: frames of row moves and in-place
 //! reshapes, layered from the changes alone, leave the layers that a window
-//! layering every frame from scratch computes, and draw its pixels; and a
-//! move or a reshape walks no more of a scene ten times larger. Needs the
-//! Metal adapter; never skipped.
+//! layering every frame from scratch computes, and draw its pixels, on a
+//! mixed scene and on a board of the key rows' shape (a group per key);
+//! and a move or a reshape walks no more of a scene ten times larger, nor
+//! visits more of its groups. Needs the Metal adapter; never skipped.
 
 mod common;
 
@@ -488,13 +489,14 @@ fn list_reports(rows: u32, flat: bool) -> (Vec<FrameReport>, Vec<FrameReport>) {
     (moves, reshapes)
 }
 
-/// The work of a frame that layered: footprints, offsets and entries
-/// walked.
-fn work(report: &FrameReport) -> (u32, u32, u32) {
+/// The work of a frame that layered: footprints, offsets, entries walked
+/// and group visits.
+fn work(report: &FrameReport) -> (u32, u32, u32, u32) {
     (
         report.footprint_writes,
         report.layer_writes,
         report.entries_walked,
+        report.groups_visited,
     )
 }
 
@@ -515,7 +517,7 @@ fn a_move_or_a_reshape_costs_the_same_in_a_list_ten_times_longer() {
             let large: Vec<_> = large.iter().map(work).collect();
             assert_eq!(small, large, "flat {flat}");
             assert!(
-                large.iter().all(|&(_, _, walked)| walked <= 16),
+                large.iter().all(|&(_, _, walked, _)| walked <= 16),
                 "flat {flat}: {large:?}"
             );
         }
@@ -640,4 +642,372 @@ fn reshapes_past_the_stores_list_layer_every_entry() {
     assert_eq!(stepwise.layers(), scratch.layers(), "the layers differ");
     let (a, b) = (target_a.read_pixels(&shared), target_b.read_pixels(&shared));
     assert_eq!(differing(&a, &b), 0, "the pixels differ");
+}
+
+/// A board of the key rows' shape (F-764): every key is a segment with an
+/// Affine row of its own (its origin) in a scroll's content and an Affine
+/// chassis row inside that, so every key is a group in the content's
+/// group, with its chassis a group inside it. A key paints a plate on the
+/// content row itself, a face on its own row, a label on its chassis and,
+/// for some, a rim on its own row after the label. Hairs on a row under the
+/// root sit between keys in painter's order (after keys 40, 55, 70 and 85),
+/// so the content's container holds several groups.
+struct Board {
+    keys: usize,
+    /// Per key: its origin, its chassis offset, its face's size, whether it
+    /// has a rim, its order key, its generation and whether it is live.
+    at: Vec<[f32; 2]>,
+    chassis: Vec<[f32; 2]>,
+    face: Vec<[f32; 2]>,
+    rim: Vec<bool>,
+    order: Vec<u64>,
+    generations: Vec<u32>,
+    live: Vec<bool>,
+    scroll: f32,
+}
+
+/// The hairs' segments come after the keys'.
+const HAIRS: usize = 4;
+
+impl Board {
+    /// `keys` keys (at least 100) at `at`, a third with a rim.
+    fn with(keys: usize, at: impl Iterator<Item = [f32; 2]>) -> Self {
+        assert!(keys >= 100, "the hairs sit among the first 100 keys");
+        Self {
+            keys,
+            at: at.take(keys).collect(),
+            chassis: vec![[2.0, 2.0]; keys],
+            face: vec![[14.0, 10.0]; keys],
+            rim: (0..keys).map(|index| index % 3 == 0).collect(),
+            order: (0..keys).map(|index| 2 * index as u64 + 1).collect(),
+            generations: vec![0; keys],
+            live: vec![true; keys],
+            scroll: 0.0,
+        }
+    }
+
+    /// Keys at random places, most overlapping others.
+    fn scattered(keys: usize, rng: &mut Rng) -> Self {
+        let at: Vec<_> = (0..keys)
+            .map(|_| [rng.unit() * 140.0, rng.unit() * 100.0 + 4.0])
+            .collect();
+        Self::with(keys, at.into_iter())
+    }
+
+    /// Keys on a grid ten across, each 20 by 16 units apart: a key's
+    /// neighbours are the same on every board of 100 keys or more.
+    fn grid(keys: usize) -> Self {
+        Self::with(
+            keys,
+            (0..keys).map(|index| {
+                [
+                    (index % 10) as f32 * 20.0 + 2.0,
+                    (index / 10) as f32 * 16.0 + 4.0,
+                ]
+            }),
+        )
+    }
+
+    fn config(&self) -> WindowConfig {
+        let rows = (3 + 2 * self.keys as u32).next_power_of_two();
+        WindowConfig {
+            max_rows: rows,
+            max_segments: (self.keys as u32 + 8).next_power_of_two().max(1024),
+            max_runs: (8 * self.keys as u32).next_power_of_two().max(4096),
+            max_quads: (8 * self.keys as u32).next_power_of_two().max(8192),
+            max_lines: (8 * self.keys as u32).next_power_of_two().max(8192),
+            ..config()
+        }
+    }
+
+    const fn key_row(index: usize) -> u32 {
+        3 + 2 * index as u32
+    }
+
+    fn header(&self, index: usize) -> SegmentHeader {
+        let order_key = if index < self.keys {
+            self.order[index]
+        } else {
+            // After key 40, 55, 70 or 85.
+            2 * (40 + 15 * (index - self.keys) as u64) + 2
+        };
+        let generation = self.generations.get(index).copied().unwrap_or(0);
+        SegmentHeader {
+            id: SegmentId::new(index as u32, generation).expect("small"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key,
+            clip_group: 0,
+        }
+    }
+
+    fn write_key(&self, delta: &mut FrameDelta, index: usize) {
+        let on = |row: u32| RowIndex::new(row).expect("small");
+        let (content, key, chassis) = (
+            on(1),
+            on(Self::key_row(index)),
+            on(Self::key_row(index) + 1),
+        );
+        let [x, y] = self.at[index];
+        let [w, h] = self.face[index];
+        let fill = |shade: u8| Paint::Literal(Color::rgba(shade, 120, 255 - shade, 170));
+        let mut segment = delta.begin_segment(self.header(index));
+        segment.push(&[QuadRec::new(
+            [x - 1.0, y + 1.0, x + w + 1.0, y + h + 2.0],
+            fill(30),
+            content,
+        )]);
+        segment.push(&[QuadRec::new([0.0, 0.0, w, h], fill(90), key)]);
+        segment.push(&[LineRec::new(
+            [1.0, h / 2.0],
+            [w - 4.0, h / 2.0],
+            1.5,
+            fill(220),
+            chassis,
+        )]);
+        if self.rim[index] {
+            segment.push(&[
+                QuadRec::new([0.0, 0.0, w, h], fill(160), key).with_border(fill(250), 1.0)
+            ]);
+        }
+        segment.finish();
+    }
+
+    fn write_hair(&self, delta: &mut FrameDelta, at: usize) {
+        let fill = Paint::Literal(Color::rgba(250, 250, 40, 200));
+        let y = 10.0 + at as f32 * 25.0;
+        let mut segment = delta.begin_segment(self.header(self.keys + at));
+        segment.push(&[LineRec::new(
+            [0.0, y],
+            [150.0, y + 3.0],
+            1.0,
+            fill,
+            RowIndex::new(2).expect("small"),
+        )]);
+        segment.finish();
+    }
+
+    fn write_row(delta: &mut FrameDelta, index: u32, row: RowLocal) {
+        delta.write_row(PropId::new(index, 0).expect("small"), row);
+    }
+
+    fn write_scroll(&self, delta: &mut FrameDelta) {
+        let mut scroll = RowLocal::new(row(0), RowKind::Scroll).with_translation(0.0, self.scroll);
+        scroll.params = [4.0, 4.0, 156.0, 116.0];
+        Self::write_row(delta, 1, scroll);
+    }
+
+    fn write_key_rows(&self, delta: &mut FrameDelta, index: usize) {
+        let [x, y] = self.at[index];
+        let [cx, cy] = self.chassis[index];
+        Self::write_row(
+            delta,
+            Self::key_row(index),
+            RowLocal::new(row(1), RowKind::Affine).with_translation(x, y),
+        );
+        Self::write_row(
+            delta,
+            Self::key_row(index) + 1,
+            RowLocal::new(row(Self::key_row(index)), RowKind::Affine).with_translation(cx, cy),
+        );
+    }
+
+    fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        Self::write_row(&mut delta, 0, common::root_row(1.0, 0.0, 0.0));
+        self.write_scroll(&mut delta);
+        Self::write_row(
+            &mut delta,
+            2,
+            RowLocal::new(row(0), RowKind::Affine).with_translation(0.0, 1.0),
+        );
+        for index in 0..self.keys {
+            self.write_key_rows(&mut delta, index);
+            if self.live[index] {
+                self.write_key(&mut delta, index);
+            }
+        }
+        for at in 0..HAIRS {
+            self.write_hair(&mut delta, at);
+        }
+        delta
+            .write_palette(0, &[PaletteEntry::from_color(Color::rgb(9, 9, 9))])
+            .expect("fits");
+        delta
+    }
+
+    /// A step of `-6..=6` units, a whole, half or fractional one.
+    fn step(rng: &mut Rng) -> f32 {
+        (rng.below(13) as f32 - 6.0) * [1.0, 0.5, 0.37][rng.below(3) as usize]
+    }
+
+    /// One frame of random edits: mostly a key or a chassis moved, a key
+    /// reshaped in place, the content scrolled, a colour changed; now and
+    /// then a structural change (a rim added or dropped, a key removed or
+    /// back, a new order key).
+    fn edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
+        delta.reset();
+        let index = rng.below(self.keys as u64) as usize;
+        match rng.below(100) {
+            0..30 => {
+                self.at[index][0] = (self.at[index][0] + Self::step(rng)).clamp(-10.0, 150.0);
+                self.at[index][1] = (self.at[index][1] + Self::step(rng)).clamp(-10.0, 110.0);
+                self.write_key_rows(delta, index);
+            }
+            30..45 => {
+                self.chassis[index][0] =
+                    (self.chassis[index][0] + Self::step(rng)).clamp(-6.0, 12.0);
+                self.chassis[index][1] =
+                    (self.chassis[index][1] + Self::step(rng)).clamp(-6.0, 12.0);
+                self.write_key_rows(delta, index);
+            }
+            45..70 if self.live[index] => {
+                // The same runs, new boxes: in place.
+                self.face[index] = [8.0 + rng.unit() * 14.0, 6.0 + rng.unit() * 10.0];
+                self.write_key(delta, index);
+            }
+            70..75 => {
+                self.scroll = (self.scroll + Self::step(rng)).clamp(-20.0, 20.0);
+                self.write_scroll(delta);
+            }
+            75..80 => {
+                // Two keys moved in one frame.
+                let other = rng.below(self.keys as u64) as usize;
+                for index in [index, other] {
+                    self.at[index][1] = (self.at[index][1] + Self::step(rng)).clamp(-10.0, 110.0);
+                    self.write_key_rows(delta, index);
+                }
+            }
+            80..84 if self.live[index] => {
+                self.rim[index] = !self.rim[index];
+                self.write_key(delta, index);
+            }
+            84..86 => {
+                if self.live[index] {
+                    delta.remove_segment(self.header(index).id);
+                    self.live[index] = false;
+                    self.generations[index] += 1;
+                } else {
+                    self.live[index] = true;
+                    self.write_key(delta, index);
+                }
+            }
+            86..88 if self.live[index] => {
+                self.order[index] = rng.below(2 * self.keys as u64 + 2);
+                self.write_key(delta, index);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// On a board of the key rows' shape, a window layering from the changes
+/// and one layering everything again every frame, fed the same frames (an
+/// eighth of them two deltas before one render): the same layers every
+/// frame and the same pixels every [`CHECK_EVERY`] frames. The changes
+/// alone must drive a third of the frames that layer at least, each
+/// visiting under a tenth of the groups (the positive control that the
+/// work lists, not a walk over every group, drive them).
+#[test]
+fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
+    let shared = common::shared();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut board = Board::scattered(300, &mut rng);
+    let mut stepwise = WindowRenderer::new(&shared, board.config());
+    let mut scratch = WindowRenderer::new(&shared, board.config());
+    let (target_a, target_b) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    );
+    let full = board.full();
+    stepwise.apply(&full);
+    scratch.apply(&full);
+    stepwise.render_full(&target_a);
+    scratch.render_full(&target_b);
+    let mut delta = FrameDelta::new();
+    let (mut light, mut layered) = (0u32, 0u32);
+    for frame in 1..=600 {
+        if rng.below(8) == 0 {
+            board.edit(&mut rng, &mut delta);
+            stepwise.apply(&delta);
+            scratch.apply(&delta);
+        }
+        board.edit(&mut rng, &mut delta);
+        stepwise.apply(&delta);
+        scratch.apply(&delta);
+        scratch.set_encode_mode(EncodeMode::PerRun);
+        scratch.set_encode_mode(EncodeMode::Layered);
+        let report = stepwise.render_full(&target_a);
+        let whole = scratch.render_full(&target_b);
+        assert_eq!(
+            stepwise.layers(),
+            scratch.layers(),
+            "frame {frame}: the layers differ"
+        );
+        if report.footprint_writes + report.layer_writes > 0 {
+            layered += 1;
+            light += u32::from(report.groups_visited * 10 < whole.groups_visited);
+        }
+        if frame % CHECK_EVERY == 0 {
+            let (a, b) = (target_a.read_pixels(&shared), target_b.read_pixels(&shared));
+            assert!(a.chunks(4).any(|p| p != [0; 4]), "the board draws");
+            assert_eq!(differing(&a, &b), 0, "frame {frame}: the pixels differ");
+        }
+    }
+    eprintln!("{light} of {layered} layering frames visited under a tenth of the groups");
+    assert!(light * 3 > layered, "{light} of {layered}");
+}
+
+/// The group visits of 12 frames of each edit that layers from what
+/// changed (a key moved, a chassis moved, a key's face reshaped in place),
+/// on a board of `keys` keys, after a structural frame's.
+fn board_visits(keys: usize) -> (u32, Vec<u32>) {
+    let shared = common::shared();
+    let mut board = Board::grid(keys);
+    let mut window = WindowRenderer::new(&shared, board.config());
+    let target = RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    window.apply(&board.full());
+    let structural = window.render_full(&target).groups_visited;
+    let mut delta = FrameDelta::new();
+    let mut visits = Vec::new();
+    for frame in 0..36 {
+        delta.reset();
+        let index = (frame * 7) % 40;
+        match frame % 3 {
+            0 => {
+                board.at[index][1] += 1.5;
+                board.write_key_rows(&mut delta, index);
+            }
+            1 => {
+                board.chassis[index][0] += 1.0;
+                board.write_key_rows(&mut delta, index);
+            }
+            _ => {
+                board.face[index][0] += 2.0;
+                board.write_key(&mut delta, index);
+            }
+        }
+        window.apply(&delta);
+        visits.push(window.render_full(&target).groups_visited);
+    }
+    (structural, visits)
+}
+
+/// A key moved, a chassis moved or a face reshaped visits the same groups
+/// on a board of 100 keys and of 1,000: the incremental layering's work
+/// follows what changed, not how many groups the window holds. A
+/// structural frame visits every group twice (layers and bases: the
+/// counter counts), and every edit visits at least its own key's group
+/// and the content's (the positive control).
+#[test]
+fn a_key_edit_visits_the_same_groups_on_a_board_ten_times_larger() {
+    let (small_whole, small) = board_visits(100);
+    let (large_whole, large) = board_visits(1_000);
+    assert!(
+        small_whole >= 2 * 100 && large_whole >= 2 * 1_000,
+        "{small_whole} {large_whole}"
+    );
+    assert_eq!(small, large);
+    assert!(large.iter().all(|&v| (2..=16).contains(&v)), "{large:?}");
 }

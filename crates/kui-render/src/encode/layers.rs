@@ -60,10 +60,13 @@
 //! runs of rows whose container geometry changed (through a row-to-runs
 //! index built with the groups) and the child groups whose entry
 //! changed; only groups with a seed, a vacated footprint or a changed
-//! entry are visited; only offsets that changed, and every seed's, go back
+//! entry are visited, found through a work list (no walk over every group:
+//! a container's groups through a chain built when first needed after a
+//! cut); only offsets that changed, and every seed's, go back
 //! into the caches; a group's kind profile is walked whole only when an
 //! entry that held a kind's highest or lowest offset left it; and absolute
-//! layers are written only where an offset or a group's base changed.
+//! layers are written only where an offset or a group's base changed, the
+//! groups whose base may have moved found from their parents.
 //! What stays in proportion to what changed when rows move: `Containers::update`
 //! reads only `rows.geom_touched()` (only the dirty root(s) on pure container
 //! translations, or the dirty subtree(s) on linear/structural changes).
@@ -619,6 +622,9 @@ pub(crate) struct LayerReport {
     pub(crate) layers: u32,
     /// Entries walked in passes over a whole group or the painter list.
     pub(crate) walked: u32,
+    /// Group visits: each group layered or checked for work, and each
+    /// group whose base and absolute layers were computed.
+    pub(crate) groups: u32,
 }
 
 /// What the layering reads from the store.
@@ -668,6 +674,23 @@ pub(crate) struct Layering {
     /// Entries a pass layered that are seeds or changed offset, with the
     /// offset each had before.
     touched: Vec<(u32, i32)>,
+    /// An incremental update's work lists, as bits by group, all clear
+    /// between updates: `work` the groups with a seed, a vacated footprint
+    /// in their container or a changed container entry (taken from the last
+    /// group down, so a parent that a child's change seeds is still ahead);
+    /// `rebase` the groups whose base or absolute layers may have changed
+    /// (taken from the first group up, so a parent's base is final before
+    /// its children's).
+    work: Vec<u64>,
+    rebase: Vec<u64>,
+    /// Each container's groups in cut order, as a chain: `chain_head` by
+    /// [`chain_slot`], `chain_next` by group. Built on the first
+    /// incremental update after a cut that needs it (`chained`), and
+    /// cleared at the next cut through `chain_used`, the slots it set.
+    chain_head: Vec<u32>,
+    chain_next: Vec<u32>,
+    chain_used: Vec<u32>,
+    chained: bool,
     /// Updates so far.
     now: u64,
     /// The update in progress is incremental.
@@ -741,6 +764,37 @@ fn take_next(bits: &mut [u64], from: usize, to: usize) -> Option<usize> {
         return Some(found);
     }
     None
+}
+
+/// The last set bit in `from..to`, cleared.
+fn take_last(bits: &mut [u64], from: usize, to: usize) -> Option<usize> {
+    let mut end = to;
+    while end > from {
+        let word = (end - 1) / 64;
+        let high = end - word * 64;
+        let span = if high == 64 {
+            u64::MAX
+        } else {
+            (1u64 << high) - 1
+        };
+        let held = bits[word] & span;
+        if held == 0 {
+            end = word * 64;
+            continue;
+        }
+        let found = word * 64 + 63 - held.leading_zeros() as usize;
+        if found < from {
+            return None;
+        }
+        bits[word] &= !(1 << (found % 64));
+        return Some(found);
+    }
+    None
+}
+
+/// A container's place in [`Layering::chain_head`]: [`ROOT`] first.
+fn chain_slot(container: u32) -> usize {
+    container.wrapping_add(1) as usize
 }
 
 /// Move a kind's highest offset in a profile from an entry's `old`
@@ -829,6 +883,7 @@ impl Layering {
                 for &p in &self.barriers {
                     self.barrier_footprint(p as usize, painter, runs, false, &mut report);
                 }
+                report.groups += 2 * self.groups.len() as u32;
                 report.walked += painter.len() as u32;
                 report.changed = self.absolute(painter) || structure;
             }
@@ -842,6 +897,9 @@ impl Layering {
     /// changed; only groups with a seed, a vacated footprint or a changed
     /// entry are visited, and only offsets that changed are written back.
     /// A group with a quarter of its entries seeded is layered whole.
+    /// Nothing here walks every group: the visits come from the work
+    /// lists, and the per-group state (`seed_count`, `touched_at`, `whole`)
+    /// is cleared at the groups that set it.
     fn incremental(
         &mut self,
         painter: &[PRun],
@@ -850,13 +908,6 @@ impl Layering {
         report: &mut LayerReport,
     ) {
         self.touched.clear();
-        let groups = self.groups.len();
-        self.seed_count.clear();
-        self.seed_count.resize(groups, 0);
-        self.touched_at.clear();
-        self.touched_at.resize(groups, (0, 0));
-        self.whole.clear();
-        self.whole.resize(groups, false);
         for &(start, end) in reshaped {
             for p in start..end {
                 self.seed_run(p as usize, painter, runs, report);
@@ -870,10 +921,63 @@ impl Layering {
                 self.seed_run(p, painter, runs, report);
             }
         }
-        for g in (0..groups).rev() {
+        // The groups of the containers with a vacated footprint or a
+        // changed entry (`vacated` is sorted by container).
+        if !self.vacated.is_empty() || !self.containers.dirty_entries.is_empty() {
+            self.chain_groups();
+            for at in 0..self.vacated.len() {
+                let container = self.vacated[at].0;
+                if at == 0 || self.vacated[at - 1].0 != container {
+                    self.mark_groups_of(container);
+                }
+            }
+            for at in 0..self.containers.dirty_entries.len() {
+                self.mark_groups_of(self.containers.dirty_entries[at]);
+            }
+        }
+        // Children before their parents, from the last group down: a
+        // child's `settle` marks its parent, which is cut before it.
+        let mut below = self.groups.len();
+        while let Some(g) = take_last(&mut self.work, 0, below) {
+            below = g;
+            report.groups += 1;
+            set_bit(&mut self.rebase, g);
             self.layer_group_incremental(g, painter, runs, report);
         }
+        debug_assert!(self.work.iter().all(|&bits| bits == 0), "work left");
         report.changed = self.absolute_incremental(report);
+        debug_assert!(self.rebase.iter().all(|&bits| bits == 0), "bases left");
+    }
+
+    /// Chain each container's groups, once after a cut.
+    fn chain_groups(&mut self) {
+        if self.chained {
+            return;
+        }
+        self.chained = true;
+        self.chain_next.resize(self.groups.len(), NO_GROUP);
+        for g in (0..self.groups.len()).rev() {
+            let slot = chain_slot(self.groups[g].container);
+            let head = &mut self.chain_head[slot];
+            if *head == NO_GROUP {
+                self.chain_used.push(slot as u32);
+            }
+            self.chain_next[g] = *head;
+            *head = g as u32;
+        }
+    }
+
+    /// Put every group of `container` on the work list.
+    fn mark_groups_of(&mut self, container: u32) {
+        let mut g = self
+            .chain_head
+            .get(chain_slot(container))
+            .copied()
+            .unwrap_or(NO_GROUP);
+        while g != NO_GROUP {
+            set_bit(&mut self.work, g as usize);
+            g = self.chain_next[g as usize];
+        }
     }
 
     /// Compute and cache the footprint of effect-barrier entry `p` in its
@@ -941,6 +1045,7 @@ impl Layering {
             set_bit(&mut self.seeds, e);
             set_bit(&mut self.marks, e);
             self.seed_count[g] += 1;
+            set_bit(&mut self.work, g);
             self.trees[g].set(e - group.first as usize, foot);
         }
     }
@@ -1261,22 +1366,43 @@ impl Layering {
             self.trees
                 .resize_with(self.groups.len(), BoundsTree::default);
         }
-        // Sized here, so a frame without a structural change allocates
-        // nothing: each group's seed count, touched range and whole flag,
-        // the entries a frame touches (each at most once) or a query
-        // finds, and the vacated footprints it checks (at most a quarter
-        // of the entries, past which it layers every group whole).
+        self.size_for_cut(at as usize, max_rows);
+        self.index_rows(painter, runs, max_rows);
+    }
+
+    /// Sized at a cut of `entries` entries, so a frame without a structural
+    /// change allocates nothing: each group's seed count, touched range and
+    /// whole flag (clear between updates: an incremental update clears what
+    /// it set), the work lists (clear too), the container chain, the
+    /// entries a frame touches (each at most once) or a query finds, and
+    /// the vacated footprints it checks (at most a quarter of the entries,
+    /// past which it layers every group whole).
+    fn size_for_cut(&mut self, entries: usize, max_rows: usize) {
         let groups = self.groups.len();
         self.seed_count.resize(groups, 0);
         self.touched_at.resize(groups, (0, 0));
         self.whole.resize(groups, false);
+        self.work.resize(groups.div_ceil(64), 0);
+        self.rebase.resize(groups.div_ceil(64), 0);
+        // The last cut's chain, cleared through the heads it set.
+        for &slot in &self.chain_used {
+            self.chain_head[slot as usize] = NO_GROUP;
+        }
+        self.chain_used.clear();
+        if self.chain_head.len() != max_rows + 1 {
+            self.chain_head.clear();
+            self.chain_head.resize(max_rows + 1, NO_GROUP);
+        }
+        self.chain_next.clear();
+        self.chain_next.reserve(groups);
+        self.chain_used.reserve(groups);
+        self.chained = false;
         self.touched.clear();
-        self.touched.reserve(at as usize);
+        self.touched.reserve(entries);
         self.cands.clear();
-        self.cands.reserve(at as usize);
+        self.cands.reserve(entries);
         self.vacated.clear();
-        self.vacated.reserve(at as usize / 4);
-        self.index_rows(painter, runs, max_rows);
+        self.vacated.reserve(entries / 4);
     }
 
     /// The painter entries by row: a stable counting sort, keeping
@@ -1608,6 +1734,7 @@ impl Layering {
             self.trees[parent].set(at - lo, foot);
             set_bit(&mut self.marks, at);
             self.seed_count[parent] += 1;
+            set_bit(&mut self.work, parent);
         }
         // A seed in its parent.
         set_bit(&mut self.seeds, at);
@@ -1735,10 +1862,19 @@ impl Layering {
     /// their parent changed, and the absolute layers of the runs whose
     /// offset or group base changed; whether any run's changed. An epoch's
     /// highest layer only rises here (a stale high one adds empty lists),
-    /// and is computed again on the next structural update.
+    /// and is computed again on the next structural update. Visits the
+    /// groups the update visited and, from the first up, each child whose
+    /// entry its parent wrote (a touched entry, or every entry of a group
+    /// layered whole or whose base changed): a base moves only with its
+    /// parent's base or its entry's offset. Clears each visited group's
+    /// per-group state.
     fn absolute_incremental(&mut self, report: &mut LayerReport) -> bool {
         let mut changed = false;
-        for g in 0..self.groups.len() {
+        let groups = self.groups.len();
+        let mut from = 0;
+        while let Some(g) = take_next(&mut self.rebase, from, groups) {
+            from = g + 1;
+            report.groups += 1;
             let group = self.groups[g];
             let base = if group.parent == NO_GROUP {
                 0
@@ -1751,6 +1887,10 @@ impl Layering {
             let mut set = |layering: &mut Self, e: usize| {
                 let entry = layering.entries[e];
                 if entry & GROUP != 0 {
+                    // Its base is this group's plus this entry's offset.
+                    let child = (entry & !GROUP) as usize;
+                    debug_assert!(child > g, "a child is cut after its parent");
+                    set_bit(&mut layering.rebase, child);
                     return;
                 }
                 let layer = (base + layering.off[e]).max(0) as u32;
@@ -1772,6 +1912,9 @@ impl Layering {
                     set(self, e);
                 }
             }
+            self.seed_count[g] = 0;
+            self.touched_at[g] = (0, 0);
+            self.whole[g] = false;
         }
         changed
     }
@@ -1872,6 +2015,35 @@ mod tests {
         );
         assert_eq!(take_next(&mut bits, 0, 192), Some(131));
         assert_eq!(take_next(&mut bits, 0, 192), None);
+    }
+
+    /// The work list's walk down: the last set bit below `to` and at or
+    /// above `from`, across words and at their edges, each taken once.
+    #[test]
+    fn marks_are_taken_from_the_last_down_once() {
+        let mut bits = vec![0u64; 3];
+        for at in [0, 3, 63, 64, 127, 130] {
+            set_bit(&mut bits, at);
+        }
+        assert_eq!(take_last(&mut bits, 0, 192), Some(130));
+        assert_eq!(take_last(&mut bits, 0, 130), Some(127));
+        assert_eq!(take_last(&mut bits, 0, 127), Some(64));
+        assert_eq!(take_last(&mut bits, 64, 64), None, "an empty range");
+        assert_eq!(take_last(&mut bits, 4, 64), Some(63));
+        assert_eq!(take_last(&mut bits, 4, 63), None, "3 is below the range");
+        assert_eq!(take_last(&mut bits, 0, 192), Some(3));
+        assert_eq!(take_last(&mut bits, 0, 1), Some(0));
+        assert_eq!(take_last(&mut bits, 0, 192), None);
+        assert!(bits.iter().all(|&word| word == 0));
+    }
+
+    /// A container's slot in the chain heads: the root first, then each
+    /// container row one up.
+    #[test]
+    fn the_root_chains_first() {
+        assert_eq!(chain_slot(ROOT), 0);
+        assert_eq!(chain_slot(0), 1);
+        assert_eq!(chain_slot(41), 42);
     }
 
     #[test]

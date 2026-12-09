@@ -798,6 +798,13 @@ pub struct FrameReport {
     /// scene. Small on a frame layered from what changed: only the groups
     /// it layered whole, such as a group of a few entries with a seed.
     pub entries_walked: u32,
+    /// Container groups the layering visited, counted once for the layers
+    /// and once for the absolute layers: every group twice on a structural
+    /// frame; on a frame layered from what changed, the groups with work
+    /// (a seed, a vacated footprint, a changed container entry) and the
+    /// groups whose base they may have moved, however many groups the
+    /// window holds.
+    pub groups_visited: u32,
     /// Nanoseconds preparing the draws: the painter list brought up to
     /// date (a re-sort and a walk after a structural change), the layers
     /// and the draw lists. Only with the `metrics` feature; 0 without.
@@ -2432,6 +2439,7 @@ impl WindowRenderer {
         report.footprint_writes = prepared.layers.footprints;
         report.layer_writes = prepared.layers.layers;
         report.entries_walked = prepared.layers.walked;
+        report.groups_visited = prepared.layers.groups;
         report.ordered_instances = self.encoder.ordered_instances();
         report.spare_slots = self.encoder.spare_slots();
         self.choose_outcome(picture, how, wanted, report);
