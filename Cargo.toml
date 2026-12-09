@@ -208,7 +208,7 @@ objc2-core-foundation-03 = { package = "objc2-core-foundation", version = "0.3.2
     # secret's data and a true flag. Features only: no new package and no
     # new edge (bitflags is already on, for `CFRunLoop`). `CFString` is also
     # kui-host's text-input read (`ns_string::lossy_of`, F-767): a string's
-    # length and UTF-16 units by C call, with no objc2 type check.
+    # UTF-16 units by C call, with no objc2 type check.
     "CFData",
     "CFDictionary",
     "CFNumber",

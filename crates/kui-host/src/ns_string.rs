@@ -100,19 +100,19 @@ pub(crate) fn lossy_copy(string: &NSString) -> Retained<NSString> {
 /// surrogate was), so ranges AppKit gives in the string's units hold in the
 /// text.
 ///
-/// The string is read as the CFString it is bridged to (F-767): its length
-/// and units by CoreFoundation's C calls, which objc2 does not check
-/// against a method's types, so a debug build allocates nothing for them
-/// either. The units go into a stack buffer of [`STACK_UNITS`] (the heap
-/// past it); their ASCII start is narrowed to bytes as it is, and only the
-/// rest decoded. No `UTF8String`, no autorelease pool, and no allocation
-/// of its own for a string of up to [`STACK_UNITS`] units; past them, the
-/// units and the text, the text's reserve its exact UTF-8 length (at most
-/// one byte over a unit of a surrogate pair).
+/// The units go into a stack buffer of [`STACK_UNITS`] (the heap past
+/// it), copied by CoreFoundation from the CFString the string is bridged
+/// to (F-767): objc2 checks a message's types against its method's in a
+/// debug build, and for `getCharacters:range:` that allocated; it does not
+/// check a C call. The length stays a message, which costs no allocation
+/// and, in a release build, about a nanosecond less than CoreFoundation's
+/// call on an Objective-C string. Their ASCII start is narrowed to bytes as
+/// it is, and only the rest decoded. No `UTF8String`, no autorelease pool,
+/// and no allocation of its own for a string of up to [`STACK_UNITS`]
+/// units; past them, the units and the text, the text reserved at its
+/// UTF-8 length (at most one byte a unit over it, for a surrogate pair).
 pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R, usize) {
-    let string: &CFString = string.as_ref();
-    // A length is never negative.
-    let len = usize::try_from(string.length()).unwrap_or(0);
+    let len = string.length();
     if len <= STACK_UNITS {
         let mut units = [0; STACK_UNITS];
         let units = &mut units[..len];
@@ -121,7 +121,17 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
         // At most 3 bytes a unit: a unit alone is at most 3 bytes of UTF-8
         // (U+FFFD is 3), a pair 4.
         let mut bytes = [0; 3 * STACK_UNITS];
-        let mut end = narrow_ascii(units, &mut bytes);
+        // The ASCII start one unit at a time: a keystroke's text is most
+        // often one character, where the 16-unit runs the heap's scan
+        // takes cost more than they save.
+        let mut end = 0;
+        for (byte, &unit) in bytes.iter_mut().zip(&*units) {
+            if unit >= 0x80 {
+                break;
+            }
+            *byte = unit as u8;
+            end += 1;
+        }
         for character in chars_of(&units[end..]) {
             end += character.encode_utf8(&mut bytes[end..]).len();
         }
@@ -151,7 +161,8 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
 /// `units` is no longer than `string` at the call: a range past its end
 /// makes Foundation raise (CoreFoundation hands an Objective-C string's
 /// read to its `getCharacters:range:`), through the Rust frames between.
-unsafe fn copy_units(string: &CFString, units: &mut [u16]) {
+unsafe fn copy_units(string: &NSString, units: &mut [u16]) {
+    let string: &CFString = string.as_ref();
     // A slice of `u16` is at most `isize::MAX` bytes long, so its length
     // fits a `CFIndex`.
     let range = CFRange::new(0, CFIndex::try_from(units.len()).unwrap_or(0));
@@ -165,7 +176,9 @@ unsafe fn copy_units(string: &CFString, units: &mut [u16]) {
 }
 
 /// How many of `units`' first units are ASCII (below 0x80): sixteen at a
-/// time while they all are, then one at a time.
+/// time while they all are (a pass the compiler vectorizes), then one at a
+/// time. For text past the stack buffer: 1 MB of ASCII reads in about a
+/// quarter of the decode's time.
 fn ascii_prefix(units: &[u16]) -> usize {
     const LANES: usize = 16;
     let mut at = 0;
@@ -180,16 +193,6 @@ fn ascii_prefix(units: &[u16]) -> usize {
         .iter()
         .position(|&unit| unit >= 0x80)
         .unwrap_or(rest.len())
-}
-
-/// `units`' ASCII start ([`ascii_prefix`]) into `bytes` as it is, one byte
-/// a unit; how many. `bytes` is at least as long as `units`.
-fn narrow_ascii(units: &[u16], bytes: &mut [u8]) -> usize {
-    let ascii = ascii_prefix(units);
-    for (byte, &unit) in bytes.iter_mut().zip(&units[..ascii]) {
-        *byte = unit as u8;
-    }
-    ascii
 }
 
 /// The UTF-8 length of the text `units` decode to, or at most one byte a
@@ -451,16 +454,18 @@ mod tests {
 
     /// Text with an ASCII start, which the read narrows as it is, then
     /// anything (U+0080, the first unit past ASCII, a two-byte and a
-    /// three-byte character, a pair, a lone surrogate, ASCII again) reads
-    /// as std's lossy decode of the same units, on the stack and on the
-    /// heap, the start ending inside and at each edge of the 16-unit runs
-    /// the ASCII scan takes. On the heap it allocates twice, the units and
+    /// three-byte character, a pair, a lone surrogate, 40 units of ASCII
+    /// again) reads as std's lossy decode of the same units, on the stack
+    /// and on the heap, the start ending inside and at each edge of the
+    /// 16-unit runs the heap's ASCII scan takes, with whole runs of ASCII
+    /// after the rest. On the heap it allocates twice, the units and
     /// the text, the text reserved whole (no third allocation to grow it).
     #[test]
     fn an_ascii_start_reads_as_it_is_and_the_rest_decoded() {
         let tail: Vec<u16> = "\u{80}é水\u{1F600}z"
             .encode_utf16()
-            .chain([0xDC00, 0x7A])
+            .chain([0xDC00])
+            .chain([0x7A; 40])
             .collect();
         for ascii in [0, 1, 15, 16, 17, 31, 32, 33, 59, 64, 70, 200] {
             for rest in [&[][..], &tail] {
@@ -487,10 +492,11 @@ mod tests {
     }
 
     /// A string of up to 64 units reads with no allocation, in a debug
-    /// build too (CoreFoundation's C calls, which objc2 does not check
-    /// against a method's types; F-767): one ASCII character, 40, 64 CJK
-    /// units (the byte buffer's whole 192), 63 then a lone surrogate. One
-    /// of 65 is read on the heap: the control, so the count sees one.
+    /// build too (the units copied by CoreFoundation's C call, which objc2
+    /// does not check against a method's types; F-767): one ASCII
+    /// character, 40, 64 CJK units (the byte buffer's whole 192), 63 then a
+    /// lone surrogate. One of 65 is read on the heap: the control, so the
+    /// count sees one.
     #[test]
     fn a_string_of_up_to_64_units_reads_with_no_allocation() {
         let mut lone: Vec<u16> = "é".encode_utf16().cycle().take(63).collect();
