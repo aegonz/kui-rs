@@ -19,9 +19,11 @@
 //! So a list that shows new rows, each reading a source no reader read
 //! before, takes the room the rows that left gave back: once the arenas
 //! hold room for the most spans live at once, a step or a jump grows
-//! neither. An arena takes room only where it grows, which also gives the
-//! class's free list room for the new span, and the free heads gain room
-//! when a head is made, so giving a span or a head back never allocates.
+//! neither. The free lists are linked through the free spans themselves
+//! (a free span's first entry holds the next one's start), and the free
+//! heads through their first lane, so giving a span or a head back, or
+//! taking a free one, never allocates: an arena takes room only where it
+//! grows, and the heads only where a head is made.
 //! The per-source columns are sized for a state's ids when the state is
 //! inserted ([`Edges::reserve`]), in a lease, and for the cells' ids from
 //! the start, so a frame's first read of a source grows no column.
@@ -162,22 +164,64 @@ impl Span {
     }
 }
 
-/// Spans of `T` in one vector, with a free list per size.
+/// An arena entry that can hold a free span's link: a free span's entries
+/// are read by nothing, so its first entry's `back` holds the start of the
+/// next free span of its class.
+trait Link: Copy {
+    fn next(self) -> u32;
+    fn set_next(&mut self, next: u32);
+}
+
+impl Link for Fwd {
+    fn next(self) -> u32 {
+        self.back
+    }
+
+    fn set_next(&mut self, next: u32) {
+        self.back = next;
+    }
+}
+
+impl Link for Rev {
+    fn next(self) -> u32 {
+        self.back
+    }
+
+    fn set_next(&mut self, next: u32) {
+        self.back = next;
+    }
+}
+
+/// How many span classes an arena has: a class's room is `1 << class`
+/// entries of a `u32`-indexed arena.
+const CLASSES: usize = 32;
+
+/// Spans of `T` in one vector, with a free list per size linked through
+/// the free spans themselves ([`Link`]): giving a span back or taking one
+/// never allocates.
 #[derive(Debug)]
 struct Arena<T> {
     items: Vec<T>,
-    /// Each class's free spans' starts, and how many spans of the class
-    /// the arena holds: the list keeps room for all of them, so a release
-    /// never allocates.
-    free: Vec<(Vec<u32>, u32)>,
+    /// Each class's first free span's start, or `NONE`.
+    free: [u32; CLASSES],
 }
 
-impl<T: Copy> Arena<T> {
+impl<T: Link> Arena<T> {
     const fn new() -> Self {
         Self {
             items: Vec::new(),
-            free: Vec::new(),
+            free: [NONE; CLASSES],
         }
+    }
+
+    /// A free span of `class`, off its list.
+    fn take(&mut self, class: u8) -> Option<u32> {
+        let first = &mut self.free[class as usize];
+        (*first != NONE).then(|| {
+            let start = *first;
+            *first = self.items[start as usize].next();
+            start
+        })
     }
 
     fn slice(&self, span: Span) -> &[T] {
@@ -197,14 +241,12 @@ impl<T: Copy> Arena<T> {
             } else {
                 span.class + 1
             };
-            let start = match self
-                .free
-                .get_mut(class as usize)
-                .and_then(|(free, _)| free.pop())
-            {
+            let start = match self.take(class) {
                 Some(start) => start,
                 None => self.grow(class, item),
             };
+            // The entries move before the old span is released: the release
+            // writes its first entry (the free list's link).
             let old = span.start as usize;
             self.items
                 .copy_within(old..old + span.len as usize, start as usize);
@@ -230,70 +272,61 @@ impl<T: Copy> Arena<T> {
     }
 
     /// A new span of `class`, at the arena's end: the one place the arena
-    /// and its free lists take room from the allocator.
+    /// takes room from the allocator.
     #[cold]
     #[inline(never)]
     fn grow(&mut self, class: u8, item: T) -> u32 {
         let start = u32::try_from(self.items.len()).expect("fewer than 2^32 edges");
         self.items
             .resize(self.items.len() + (1_usize << class), item);
-        let class = class as usize;
-        if self.free.len() <= class {
-            self.free.resize_with(class + 1, || (Vec::new(), 0));
-        }
-        let (free, spans) = &mut self.free[class];
-        *spans += 1;
-        let room = *spans as usize - free.len();
-        free.reserve(room);
         start
     }
 
+    /// Give `span` back to its class's free list (its first entry links
+    /// the list's old first) and leave it empty.
     fn release(&mut self, span: &mut Span) {
         if span.class != NO_CLASS {
-            let (free, spans) = &mut self.free[span.class as usize];
-            debug_assert!(
-                free.len() < *spans as usize,
-                "more spans released than the class holds"
-            );
-            free.push(span.start);
+            let first = &mut self.free[span.class as usize];
+            debug_assert_ne!(*first, span.start, "a span released twice");
+            self.items[span.start as usize].set_next(*first);
+            *first = span.start;
         }
         *span = Span::EMPTY;
     }
 
-    /// Each class's spans are each held or free, once: `held` counts the
-    /// held ones by class. A span dropped without its release, or released
-    /// twice, fails it.
-    fn check_room(&self, held: &[u32; CLASSES], arena: &str) -> Result<(), String> {
-        for class in 0..CLASSES.max(self.free.len()) {
-            let held = held.get(class).copied().unwrap_or(0) as usize;
-            let (free, spans) = self
-                .free
-                .get(class)
-                .map_or((0, 0), |(free, spans)| (free.len(), *spans as usize));
-            if held + free != spans {
-                return Err(format!(
-                    "{arena} class {class}: {held} held and {free} free of {spans}"
-                ));
+    /// Each entry is in one span, held or free, once: `held` is the held
+    /// spans' room. A span dropped without its release, or released twice
+    /// (a cycle in its list), fails it.
+    fn check_room(&self, held: usize, arena: &str) -> Result<(), String> {
+        let entries = self.items.len();
+        let mut free = 0;
+        for (class, &first) in self.free.iter().enumerate() {
+            let mut at = first;
+            while at != NONE {
+                free += 1 << class;
+                if held + free > entries {
+                    return Err(format!(
+                        "{arena} class {class}: {held} entries held and over {} free of {entries}",
+                        free - (1 << class)
+                    ));
+                }
+                at = match self.items.get(at as usize) {
+                    Some(&item) => item.next(),
+                    None => {
+                        return Err(format!(
+                            "{arena} class {class}: a free span at {at} past {entries}"
+                        ));
+                    }
+                };
             }
+        }
+        if held + free != entries {
+            return Err(format!(
+                "{arena}: {held} entries held and {free} free of {entries}"
+            ));
         }
         Ok(())
     }
-}
-
-/// How many span classes a check counts: a class's room is `1 << class`
-/// entries of a `u32`-indexed arena.
-const CLASSES: usize = 32;
-
-/// Count `span`, if it holds room, as held in its class.
-fn hold(held: &mut [u32; CLASSES], span: Span) -> Result<(), String> {
-    if span.class == NO_CLASS {
-        return Ok(());
-    }
-    let count = held
-        .get_mut(span.class as usize)
-        .ok_or_else(|| format!("{span:?} has no class"))?;
-    *count += 1;
-    Ok(())
 }
 
 /// A window's read edges. See the module doc.
@@ -305,7 +338,9 @@ pub(crate) struct Edges {
     heads: Vec<[Span; LANES]>,
     /// A node index's head, or `NONE`.
     head_of: Vec<u32>,
-    free_heads: Vec<u32>,
+    /// The first free head, or `NONE`: a free head's lanes are empty and
+    /// its first lane's `start` links the next one.
+    free_head: u32,
     /// Each source's reverse span.
     revs: Vec<Span>,
     /// Each source's lanes, as of its last walk or later.
@@ -347,7 +382,7 @@ impl Edges {
             rev: Arena::new(),
             heads: Vec::with_capacity(nodes),
             head_of: Vec::with_capacity(nodes),
-            free_heads: Vec::new(),
+            free_head: NONE,
             revs: vec![Span::EMPTY; sources],
             summary: vec![0; sources],
             walked: vec![0; sources],
@@ -548,14 +583,11 @@ impl Edges {
         self.revs[src as usize] = span;
     }
 
-    /// A reader's new head, past the last: the free heads gain room for it
-    /// here, so an unmount that gives it back never allocates.
+    /// A reader's new head, past the last.
     #[cold]
     #[inline(never)]
     fn new_head(&mut self) -> u32 {
         self.heads.push([Span::EMPTY; LANES]);
-        let room = self.heads.len() - self.free_heads.len();
-        self.free_heads.reserve(room);
         (self.heads.len() - 1) as u32
     }
 
@@ -628,9 +660,14 @@ impl Edges {
             Some(head) => head,
             None if tail.is_empty() => return,
             None => {
-                let head = match self.free_heads.pop() {
-                    Some(head) => head,
-                    None => self.new_head(),
+                let head = match self.free_head {
+                    NONE => self.new_head(),
+                    head => {
+                        let first = &mut self.heads[head as usize][0];
+                        self.free_head = first.start;
+                        *first = Span::EMPTY;
+                        head
+                    }
                 };
                 if self.head_of.len() <= index {
                     self.head_of.resize(index + 1, NONE);
@@ -858,7 +895,8 @@ impl Edges {
             self.fwd.release(&mut self.heads[head][lane]);
         }
         self.head_of[node.index() as usize] = NONE;
-        self.free_heads.push(head as u32);
+        self.heads[head][0].start = self.free_head;
+        self.free_head = head as u32;
     }
 
     /// `src` changed: report each reader there (a mounted node's lane, or
@@ -1005,23 +1043,39 @@ impl Edges {
         // Every span is held or on its free list, once, and every head is
         // in use or free, once: a leak or a double release fails here. A
         // free head's spans and a removed memo's are empty.
-        let (mut fwd, mut rev) = ([0; CLASSES], [0; CLASSES]);
-        for &span in self.heads.iter().flatten() {
-            hold(&mut fwd, span)?;
-        }
-        for memo in &self.memos {
-            hold(&mut fwd, memo.fwd)?;
-        }
-        for &span in &self.revs {
-            hold(&mut rev, span)?;
-        }
-        self.fwd.check_room(&fwd, "forward")?;
-        self.rev.check_room(&rev, "reverse")?;
+        let room = |span: &Span| span.room() as usize;
+        let fwd = self.heads.iter().flatten().map(room).sum::<usize>()
+            + self.memos.iter().map(|memo| room(&memo.fwd)).sum::<usize>();
+        let rev = self.revs.iter().map(room).sum();
+        self.fwd.check_room(fwd, "forward")?;
+        self.rev.check_room(rev, "reverse")?;
         let used = self.head_of.iter().filter(|&&head| head != NONE).count();
-        if used + self.free_heads.len() != self.heads.len() {
+        let mut free = 0;
+        let mut at = self.free_head;
+        while at != NONE {
+            free += 1;
+            if used + free > self.heads.len() {
+                return Err(format!(
+                    "{used} heads in use and over {} free of {}",
+                    free - 1,
+                    self.heads.len()
+                ));
+            }
+            let lanes = self
+                .heads
+                .get(at as usize)
+                .ok_or_else(|| format!("a free head at {at} past {}", self.heads.len()))?;
+            if lanes
+                .iter()
+                .any(|span| span.len != 0 || span.class != NO_CLASS)
+            {
+                return Err(format!("free head {at} holds a span {lanes:?}"));
+            }
+            at = lanes[0].start;
+        }
+        if used + free != self.heads.len() {
             return Err(format!(
-                "{used} heads in use and {} free of {}",
-                self.free_heads.len(),
+                "{used} heads in use and {free} free of {}",
                 self.heads.len()
             ));
         }
