@@ -339,7 +339,7 @@ mod mac {
             "armed",
             "armed\n",
             Some(SIGINT),
-            "armed, the first signal ended it with no call back",
+            "armed, the first SIGINT ended it with no call back",
         );
         check(
             "an_armed_sigterm_is_absorbed_and_a_second_ends_it",

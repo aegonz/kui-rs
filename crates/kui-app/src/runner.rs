@@ -518,8 +518,10 @@ where
 ///
 /// While it runs, `SIGINT` and `SIGTERM` (each still at its default
 /// action: one the process handles or ignores is left alone, and one the
-/// app takes back during the run is its own from then on) take the quit
-/// route ([`ExitReason::Signal`]), and a second one, of either kind, ends
+/// app takes back during the run is its own from then on: a handler of its
+/// own, `SIG_IGN`, or a library's, such as `tokio::signal` or
+/// `signal-hook`, which then end the run themselves, as KUI no longer
+/// counts the signal) take the quit route ([`ExitReason::Signal`]), and a second one, of either kind, ends
 /// the process at once, even with the main thread blocked. Once the exit
 /// hook's phase has begun, a first `SIGINT` does too, while a first
 /// `SIGTERM` is absorbed: a supervisor's polite request keeps its grace
@@ -848,6 +850,12 @@ impl Ending {
     /// outside KUI called AppKit's `terminate:`: AppKit closed the window
     /// first (read as a close), and ends the process as the exit hook
     /// returns. Returns whether it was AppKit's.
+    ///
+    /// A `terminate:` that lands in the run-loop turn after KUI's `exit()`
+    /// (the flag set, the loop not yet returned: winit stops at the turn's
+    /// end) reads KUI's route, not `Terminated`, and a hook panic then
+    /// unwinds into AppKit's call, which aborts. The window is one turn
+    /// wide and needs a foreign `terminate:` and a hook panic both.
     fn loop_ends(&mut self, by_kui: bool) -> bool {
         if !by_kui {
             self.record(ExitReason::Terminated);
@@ -937,8 +945,8 @@ fn drain_budget(exit_by: Option<Instant>, now: Instant) -> Duration {
 ///
 /// A panic in the hook still stops the worker, then goes on unwinding;
 /// inside AppKit's `terminate:` (`terminating`) it is logged instead, as
-/// unwinding out of AppKit's call is not defined and the process ends as
-/// this returns.
+/// an unwind into AppKit's call (winit's `extern "C"` method) aborts the
+/// process, and the process ends as this returns anyway.
 fn end_run(
     host: &ProcessExecutor,
     hook: Option<ExitHook>,
@@ -3299,11 +3307,13 @@ mod tests {
         )
     }
 
-    /// Why the run ends: the first route recorded wins (a quit asked
+    /// Why the run ends: among the routes of the lowest rank (a closed
+    /// window, a quit, a signal) the first recorded wins (a quit asked
     /// while the closed window ends is still a closed window), a death
-    /// overrides any, and an exit no route recorded is AppKit's
-    /// `terminate:`. A UI thread detached at the bound or panicked leaves
-    /// an unclean close; a panic is also a death.
+    /// overrides every route ([`rank`]'s precedence, the next test), and an
+    /// exit no route recorded is AppKit's `terminate:`. A UI thread
+    /// detached at the bound or panicked leaves an unclean close; a panic
+    /// is also a death.
     #[test]
     fn the_first_route_names_the_exit_and_a_death_overrides_it() {
         let ending = Ending::default();
@@ -3339,11 +3349,11 @@ mod tests {
     fn a_death_then_a_terminate_then_the_system_override_the_first_route() {
         let ranked = [ExitReason::Died, ExitReason::Terminated, ExitReason::System];
         for (i, &high) in ranked.iter().enumerate() {
-            for low in ranked[i + 1..]
-                .iter()
-                .copied()
-                .chain([ExitReason::WindowClosed, ExitReason::Quit])
-            {
+            for low in ranked[i + 1..].iter().copied().chain([
+                ExitReason::WindowClosed,
+                ExitReason::Quit,
+                ExitReason::Signal,
+            ]) {
                 for order in [[high, low], [low, high]] {
                     let mut ending = Ending::default();
                     ending.record(order[0]);
@@ -3364,6 +3374,15 @@ mod tests {
             ending.record(order[0]);
             ending.record(order[1]);
             assert_eq!(ending.reason(), ExitReason::NotOpened, "{order:?}");
+        }
+        for order in [
+            [ExitReason::Died, ExitReason::NotOpened],
+            [ExitReason::NotOpened, ExitReason::Died],
+        ] {
+            let mut ending = Ending::default();
+            ending.record(order[0]);
+            ending.record(order[1]);
+            assert_eq!(ending.reason(), ExitReason::Died, "{order:?}");
         }
     }
 

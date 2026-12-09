@@ -22,8 +22,11 @@
 //!   handles (another library's handler) or ignores (`nohup`, a background
 //!   job) is left alone and not watched.
 //! - **Taken back.** A signal whose handler the app replaced during the
-//!   watch (its own handler, or `SIG_IGN`) is the app's from then on: the
-//!   watch no longer counts it or calls back.
+//!   watch (its own handler, `SIG_IGN`, or a library's: `tokio::signal`
+//!   and `signal-hook` install one for the rest of the process, chained to
+//!   the watch's handler, which does nothing) is the app's from then on:
+//!   the watch no longer counts it or calls back, and the app ends the run
+//!   itself.
 //! - **The drop** puts each action back, whole (handler, mask and flags),
 //!   unless something replaced the handler since, then stops the sources.
 //! - The sources see the signals sent to the process (Ctrl-C, `kill`); one
@@ -170,6 +173,9 @@ mod mac {
     /// way, and the callback.
     struct Shared {
         seen: AtomicUsize,
+        /// Stored with `Release` by `arm`, read with `Acquire` by each
+        /// event: a formal order on a cold path (the signal's own system
+        /// calls order it in practice).
         armed: AtomicBool,
         on_signal: Box<dyn Fn() + Send + Sync>,
     }
@@ -274,7 +280,7 @@ mod mac {
         }
 
         pub(super) fn arm(&self) {
-            self.shared.armed.store(true, Ordering::Relaxed);
+            self.shared.armed.store(true, Ordering::Release);
         }
     }
 
@@ -353,7 +359,7 @@ mod mac {
         let count = unsafe { dispatch_source_get_data(context.source) }.max(1);
         let shared = &context.shared;
         let before = shared.seen.fetch_add(count, Ordering::Relaxed);
-        let armed = shared.armed.load(Ordering::Relaxed);
+        let armed = shared.armed.load(Ordering::Acquire);
         if before + count > 1 || (armed && context.signal == SIGINT) {
             die(context.signal);
         }

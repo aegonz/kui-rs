@@ -43,8 +43,8 @@ impl MemoryKeychain {
     ///
     /// The check's `Invalid`.
     pub fn run(&self, op: &KeychainOp) -> Result<HostReply, HostError> {
+        op.check()?;
         let item = op.item();
-        item.check()?;
         let key = (
             item.service
                 .as_deref()
@@ -156,18 +156,21 @@ mod tests {
         assert_eq!(keychain.len(), 1);
     }
 
-    /// The request's check runs first; a request of another service is
-    /// not the keychain's.
+    /// The request's check runs first (an empty secret is refused, as the
+    /// system host refuses it, F-749); a request of another service is not
+    /// the keychain's.
     #[test]
     fn it_checks_first_and_answers_only_the_keychain() {
         let keychain = MemoryKeychain::new();
         let log = Log::default();
         keychain.answer(job(&log, ReadSecret::new("")));
+        keychain.answer(job(&log, StoreSecret::new("user", "")));
         keychain.answer(job(&log, kui_types::host::Activate));
         assert_eq!(
             *log.lock().unwrap(),
             [
                 Err(HostError::Invalid("the Keychain account is empty")),
+                Err(HostError::Invalid("the Keychain secret is empty")),
                 Err(HostError::Unsupported),
             ]
         );
