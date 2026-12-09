@@ -1,4 +1,4 @@
-//! The open and save panels, headless (host-seam note §4 (e), B5): a view's
+//! The open and save panels, headless (host-seam note §4 (e)): a view's
 //! `HostCall` for a panel in a harness window whose requests go to the
 //! fake host.
 //!
@@ -368,8 +368,8 @@ fn a_panels_cancel_reaches_the_host_at_once() {
 }
 
 /// While a panel shows and after its answer, an idle window runs no frame
-/// and wakes no main thread; steady frames after the answer (a tick the
-/// view reads) allocate nothing.
+/// and wakes no main thread; steady frames (a tick the view reads), with
+/// the panel up and after its answer, allocate nothing.
 #[test]
 fn an_idle_window_with_a_panel_up_does_nothing() {
     let mut w = Window::new();
@@ -380,6 +380,15 @@ fn an_idle_window_with_a_panel_up_does_nothing() {
     assert_eq!(wakes, 1, "the request's one wake");
     assert_eq!(w.h.steps(8).frames, 0, "no frame while the panel shows");
     assert_eq!(w.h.host().main_wakes(), wakes);
+    let st = w.st;
+    let mut n = 0_u64;
+    w.h.assert_no_allocs(120, |h| {
+        n += 1;
+        h.edit(|lease| lease.update(st, |s, marks| s.tick.set(marks, n)));
+    });
+    assert!(w.picked().is_pending(), "the panel was still up");
+    assert_eq!(w.h.steps(8).frames, 0, "idle with it up");
+    assert_eq!(w.h.host().main_wakes(), wakes, "and no wake");
     assert!(
         w.h.host()
             .answer(ticket, HostReply::Paths(paths(&["/tmp/a"])))
@@ -387,8 +396,6 @@ fn an_idle_window_with_a_panel_up_does_nothing() {
     w.h.step();
     assert_eq!(w.h.steps(8).frames, 0, "idle after the answer");
     assert_eq!(w.h.host().main_wakes(), wakes, "none after it");
-    let st = w.st;
-    let mut n = 0_u64;
     w.h.assert_no_allocs(120, |h| {
         n += 1;
         h.edit(|lease| lease.update(st, |s, marks| s.tick.set(marks, n)));

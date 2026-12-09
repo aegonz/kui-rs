@@ -12,7 +12,7 @@
 //! AppKit (the text view's `NSTextInputContext` symbols) and Carbon (secure
 //! input), so the list held all three as found when the check landed.
 //! Security joined with the Keychain seam (B6, `app/services/keychain.rs`),
-//! UniformTypeIdentifiers with the panels (B5, `app/services/panels.rs`:
+//! UniformTypeIdentifiers with the panels (`app/services/panels.rs`:
 //! the `UTType` class, looked up at run time).
 
 use std::collections::BTreeSet;

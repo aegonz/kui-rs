@@ -166,6 +166,63 @@ fn a_cancel_racing_a_pop_removes_or_follows_its_request() {
     });
 }
 
+/// A panel's cancel (marked to wake) races the consumer's pass over its
+/// request. When the pass took the request first (its panel shows), the
+/// cancel is queued and either owes the wake or lands before the pass's
+/// empty pop, so the consumer always pops it; a lost wake would leave the
+/// panel up, and the parked consumer shows it as a deadlock. When the
+/// cancel took the request out first, nothing runs and no wake is owed.
+#[test]
+fn a_panels_cancel_reaches_a_parked_consumer_once_its_request_left() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let queue = Arc::new(JobQueue::default());
+        let job = request(&answers);
+        let ticket = job.ticket;
+        assert!(queue.push(job), "the request's wake");
+        let consumer = {
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || {
+                let mut showed = false;
+                loop {
+                    while let Some(job) = queue.pop() {
+                        if job.ticket == ticket {
+                            // The panel shows; its answer waits.
+                            showed = true;
+                            let mut job = job;
+                            job.forget();
+                        } else if matches!(job.request, HostRequest::Cancel { .. }) {
+                            return (showed, true);
+                        }
+                    }
+                    if !showed {
+                        // The cancel took the request out: nothing showed.
+                        return (false, false);
+                    }
+                    thread::park();
+                }
+            })
+        };
+        let owed = queue.push(HostJob::new(
+            HostRequest::Cancel {
+                ticket,
+                on: Executor::Main,
+                wakes: true,
+            },
+            None,
+        ));
+        if owed {
+            consumer.thread().unpark();
+        }
+        let (showed, cancelled) = consumer.join().expect("consumer");
+        assert_eq!(showed, cancelled, "a panel that showed got its cancel");
+        if !showed {
+            assert!(!owed, "a cancel that removed its request owes no wake");
+        }
+        assert!(answers.lock().unwrap().is_empty(), "nothing answered");
+    });
+}
+
 /// The worker's park protocol (`src/app/host_worker.rs`'s `serve`): the
 /// worker pops, and parks when it found nothing; a push unparks it only on
 /// the latch's edge. However the push falls around the worker's pop and

@@ -12,8 +12,8 @@
 //! file `KUI_PANELS_RECORD` names, appended to one line per step: `t_ms`
 //! (since the process started), `unix_ms`, `frames` (the window's presents
 //! so far) and what happened: `start pid=<pid> arm=<arm>`, `setup`,
-//! `open answered n=<picks>`, `save answered some=<bool>`, `<panel> failed
-//! <error>`, `grid ...`, `close pending=<bool>`. Each answer line carries
+//! `superseded`, `open answered n=<picks>`, `save answered some=<bool>`,
+//! `<panel> failed <error>`, `grid ...`, `close pending=<bool>`. Each answer line carries
 //! `show_us=<µs>` (the main thread's time for the latest panel shown: its
 //! make and show) and `first_show_us=<µs>` (the run's first panel, apart:
 //! the named exception, AppKit loading the panel service). The paths
@@ -25,11 +25,15 @@
 //! **The arms** (window runs, announced first, screen unlocked; the
 //! manager runs them, 10 to 15 s each, with the cue in the panel's own
 //! text):
-//! 1. **pick** (the default): the open sheet attaches to the window, its
-//!    text the cue ("pick any file"). Pick a file: the record holds `open
-//!    answered n=1`. The save sheet follows: click Save (the name is
-//!    `kui-panels-check.txt`; nothing is written): `save answered
-//!    some=true`. Then quit (⌘Q).
+//! 1. **pick** (the default): an open sheet attaches to the window, its
+//!    text saying to wait; after one second a second open request
+//!    supersedes it (`superseded`): the first sheet goes and the second
+//!    attaches, its text the cue ("pick any file"). Pick a file: the record
+//!    holds `open answered n=1`, and no answer for the first. The save
+//!    sheet follows at once, asked from the open's answer: click Save (the
+//!    name is `kui-panels-check.txt`; nothing is written): `save answered
+//!    some=true` (`save failed busy` would mean a sheet asked as another
+//!    goes was refused). Then quit (⌘Q).
 //! 2. **close**: the open sheet's text says to quit without picking. Quit
 //!    (⌘Q, or `kill -TERM <pid>` from the `start` line, unattended): the
 //!    sheet goes with the window, and the record holds no `open answered`
@@ -62,8 +66,13 @@ use kui_frame::timings::FrameTimings;
 use kui_records::Paint;
 use kui_types::{Color, Size};
 
-/// The open sheet's text in the pick arm: the cue.
+/// The first open sheet's text in the pick arm: a second open request
+/// supersedes it.
+const WAIT_CUE: &str = "KUI panels check: wait; this sheet is replaced in one second";
+/// The second open sheet's text in the pick arm: the cue.
 const PICK_CUE: &str = "KUI panels check: pick any file";
+/// The feed tick at which the pick arm supersedes its first sheet: 1 s.
+const SUPERSEDE_TICK: u64 = 240;
 /// The open sheet's text in the close arm: the cue.
 const CLOSE_CUE: &str = "KUI panels check: quit now (Command-Q); do not pick";
 /// The save sheet's name.
@@ -179,6 +188,8 @@ kui_core::state! {
         tick: Local<u64>,
         /// The pick arm shows the save sheet after the open one.
         then_save: Untracked<bool>,
+        /// The pick arm supersedes its first open sheet.
+        supersede: Untracked<bool>,
         counts: Untracked<Arc<WindowCounts>>,
         grid: Untracked<Arc<Mutex<Grid>>>,
     }
@@ -292,6 +303,7 @@ fn main() -> ExitCode {
             save: Untracked::new(save),
             tick: cx.local(0),
             then_save: Untracked::new(!close_arm),
+            supersede: Untracked::new(!close_arm),
             counts: Untracked::new(Arc::clone(&counts)),
             grid: Untracked::new(Arc::clone(&grid)),
         });
@@ -302,6 +314,14 @@ fn main() -> ExitCode {
             st,
             |check: &mut Check, marks, tick: &mut u64| {
                 check.tick.set(marks, *tick);
+                if *tick >= SUPERSEDE_TICK && std::mem::take(check.supersede.get_mut()) {
+                    let frames = check.counts.get_mut().frames();
+                    let panel = OpenPanel::files().titled(PICK_CUE);
+                    match check.open.get_mut().start(&mut check.picked, marks, panel) {
+                        Ok(_) => record(frames, "superseded"),
+                        Err(refused) => record(frames, &format!("supersede refused {refused:?}")),
+                    }
+                }
             },
         );
         let probe_counts = Arc::clone(&counts);
@@ -315,7 +335,7 @@ fn main() -> ExitCode {
                     .frame(timings, &probe_counts);
             })),
         });
-        let panel = OpenPanel::files().titled(if close_arm { CLOSE_CUE } else { PICK_CUE });
+        let panel = OpenPanel::files().titled(if close_arm { CLOSE_CUE } else { WAIT_CUE });
         let started = cx.update(st, |check, marks| {
             check
                 .open
