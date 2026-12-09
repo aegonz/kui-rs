@@ -382,8 +382,8 @@ fn the_launch_modes_work_for_a_headless_probe() {
     let cdhash = printed_cdhash(&output, &app);
     let signed = format!("signed: CDHash {cdhash}\n");
     let launched = format!(
-        "launched: CDHash {cdhash} (codesign -d on the app's pid after reading 1), the same as \
-         signed\n"
+        "launched: CDHash {cdhash} (codesign -d and --verify on the app's pid after reading 1), \
+         the same as signed\n"
     );
     for line in [
         "no role pin",
