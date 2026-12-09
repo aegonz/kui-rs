@@ -21,9 +21,11 @@
 //! - **CBDT** ([`Cblc`]): KUI reads the strikes, their bit depths and the
 //!   image format of the glyph's index subtable before swash decodes
 //!   anything. A 32-bit strike draws PNG images (formats 17-19) only; a
-//!   1-8-bit strike draws coverage from its raw formats (1, 2, 5, 6, 7);
-//!   anything else, and an index subtable of format 4 (swash's search of
-//!   it does not end), fails, counted.
+//!   1-8-bit strike draws coverage from its raw formats (1, 2, 6, 7, and 5
+//!   when its size is its bitmap's); anything else, and an index subtable
+//!   of format 4 (swash's search of it does not end) or 5, fails, counted.
+//!   One glyph's search reads one walk of the table at most, however its
+//!   strikes share their index arrays.
 //! - **The box** ([`place`]): one function for the raster and for the ink
 //!   box, rounded, never truncated. Apple Color Emoji's images (origin
 //!   offsets 0) are centre-anchored as CoreText draws them: side
@@ -36,13 +38,15 @@
 //!   after its decode and before it is resampled (a PNG's header can name
 //!   any size, and swash allocates it to decode: F-772 reads it first).
 //!   KUI's readers clamp every count and offset to their table, so a
-//!   malformed table costs at most a walk of its own bytes. These bounds
+//!   malformed table costs at most two walks of its own bytes a glyph. These bounds
 //!   hold for faces classed [`ColorClass::Bitmap`], the only faces whose
 //!   bitmaps draw: swash's colour bitmap path is never asked, so a COLR
 //!   face's bitmaps draw nothing (its glyphs draw from COLR or outlines).
 //!   swash's own reads of the CBDT data KUI hands it (the glyph's
 //!   location, a PNG's header, a raw bitmap's bytes) are not bounded here
-//!   (F-772).
+//!   (F-772): a PNG's declared size is allocated before KUI's check, a raw
+//!   bitmap shorter than its metrics, or one of no width in a 1, 2 or
+//!   4-bit strike (formats 1, 6), panics, and its sizes wrap in u32.
 
 use swash::FontRef;
 use swash::tag_from_bytes;
@@ -341,14 +345,15 @@ impl<'a> Sbix<'a> {
 pub(crate) enum CbdtImage {
     /// A PNG (image formats 17-19) in a 32-bit strike: colour.
     Png,
-    /// A raw bitmap (formats 1, 2, 5, 6, 7) in a 1, 2, 4 or 8-bit strike:
-    /// coverage.
+    /// A raw bitmap (formats 1, 2, 6, 7, and 5 with its size checked) in
+    /// a 1, 2, 4 or 8-bit strike: coverage.
     Coverage,
     /// What KUI does not hand swash: a raw 32-bit bitmap (premultiplied
     /// BGRA, which swash reads as straight RGBA or overruns), a PNG in a
-    /// coverage strike, a composite, another bit depth, or an index
-    /// subtable of format 4 (swash's search of it does not end) or of an
-    /// unknown format.
+    /// coverage strike, a composite, another bit depth, a format 5 bitmap
+    /// whose index subtable's size is not its bitmap's (swash's decode
+    /// panics on it), or an index subtable of format 4 (swash's search of
+    /// it does not end), of format 5 (swash reads none) or unknown.
     Other,
 }
 
@@ -391,10 +396,19 @@ impl<'a> Cblc<'a> {
         Some((u16::from(record[45]), record[46]))
     }
 
+    /// The subtable array entries one glyph's search may read across all
+    /// its strikes ([`Self::image`]): one walk of the table. Strikes whose
+    /// arrays are their own never need more; strikes that share one array
+    /// would otherwise cost the strikes times its entries.
+    pub(crate) fn walk_budget(&self) -> usize {
+        self.table.len() / 8
+    }
+
     /// What strike `index` holds for `glyph`, from the first index
     /// subtable whose range holds it (the one swash reads); `None` when
-    /// none does.
-    pub(crate) fn image(&self, index: usize, glyph: u16) -> Option<CbdtImage> {
+    /// none does, or when `budget` ([`Self::walk_budget`], spent one
+    /// array entry at a time) runs out first.
+    pub(crate) fn image(&self, index: usize, glyph: u16, budget: &mut usize) -> Option<CbdtImage> {
         let record = self.size_record(index)?;
         if glyph < u16_at(record, 40)? || glyph > u16_at(record, 42)? {
             return None;
@@ -403,6 +417,7 @@ impl<'a> Cblc<'a> {
         let room = self.table.len().saturating_sub(array) / 8;
         let count = (u32_at(record, 8)? as usize).min(room);
         for entry in 0..count {
+            *budget = budget.checked_sub(1)?;
             let at = array.checked_add(entry * 8)?;
             if glyph < u16_at(self.table, at)? {
                 return None;
@@ -413,13 +428,34 @@ impl<'a> Cblc<'a> {
             let header = array.checked_add(u32_at(self.table, at + 4)? as usize)?;
             let index_format = u16_at(self.table, header)?;
             let image_format = u16_at(self.table, header.checked_add(2)?)?;
-            return Some(match (index_format, record[46], image_format) {
-                (1 | 2 | 3 | 5, 32, 17..=19) => CbdtImage::Png,
-                (1 | 2 | 3 | 5, 1 | 2 | 4 | 8, 1 | 2 | 5 | 6 | 7) => CbdtImage::Coverage,
+            let depth = record[46];
+            return Some(match (index_format, depth, image_format) {
+                (1..=3, 32, 17..=19) => CbdtImage::Png,
+                (1..=3, 1 | 2 | 4 | 8, 1 | 2 | 6 | 7) => CbdtImage::Coverage,
+                // Format 5 has no size of its own: swash reads the index
+                // subtable's, and its decode panics unless that is the
+                // bitmap's (w × h × depth bits, whole bytes).
+                (2, 1 | 2 | 4 | 8, 5) if self.sized_bitmap(header, depth) => CbdtImage::Coverage,
                 _ => CbdtImage::Other,
             });
         }
         None
+    }
+
+    /// Whether the index subtable of format 2 at `header` gives its
+    /// bitmaps (`depth` bits a pixel, bit-aligned) the size their metrics
+    /// need: its image size, then big metrics (height, width).
+    fn sized_bitmap(&self, header: usize, depth: u8) -> bool {
+        let read = || {
+            let size = u32_at(self.table, header.checked_add(8)?)?;
+            let height = *self.table.get(header.checked_add(12)?)?;
+            let width = *self.table.get(header.checked_add(13)?)?;
+            Some((
+                size,
+                u64::from(width) * u64::from(height) * u64::from(depth),
+            ))
+        };
+        read().is_some_and(|(size, bits)| u64::from(size) == bits.div_ceil(8))
     }
 }
 
@@ -704,7 +740,7 @@ pub(crate) mod tests {
 
     /// KUI hands swash a PNG from a 32-bit strike and a raw bitmap from a
     /// 1-8-bit one; a raw 32-bit bitmap, a PNG in a coverage strike, a
-    /// composite, another depth and an index subtable of format 4 or of
+    /// composite, another depth and an index subtable of format 4, 5 or of
     /// no known format are images KUI does not draw. The subtable read is
     /// the first whose range holds the glyph; a glyph outside the
     /// strike's range, or between subtables, has none.
@@ -717,7 +753,7 @@ pub(crate) mod tests {
                 &[
                     (1, 3, 1, 17),
                     (4, 4, 2, 18),
-                    (5, 5, 5, 19),
+                    (5, 5, 3, 19),
                     (6, 6, 1, 1),
                     (7, 7, 1, 5),
                     (8, 8, 1, 6),
@@ -727,7 +763,11 @@ pub(crate) mod tests {
                     (12, 13, 1, 17),
                 ],
             ),
-            (16, 8, &[(1, 2, 3, 5), (3, 3, 1, 17), (4, 4, 1, 1)]),
+            (
+                16,
+                8,
+                &[(1, 2, 3, 7), (3, 3, 1, 17), (4, 4, 1, 1), (5, 5, 5, 1)],
+            ),
             (16, 4, &[(1, 1, 1, 2)]),
             (16, 16, &[(1, 1, 1, 1)]),
         ]);
@@ -736,7 +776,7 @@ pub(crate) mod tests {
         assert_eq!(cblc.strike(0), Some((109, 32)));
         assert_eq!(cblc.strike(1), Some((16, 8)));
         assert_eq!(cblc.strike(4), None);
-        let image = |strike: usize, glyph: u16| cblc.image(strike, glyph);
+        let image = |strike: usize, glyph: u16| cblc.image(strike, glyph, &mut cblc.walk_budget());
         for glyph in [1, 2, 3, 4, 5, 13] {
             assert_eq!(image(0, glyph), Some(CbdtImage::Png), "glyph {glyph}");
         }
@@ -757,15 +797,73 @@ pub(crate) mod tests {
         );
         assert_eq!(image(0, 0), None, "before the strike's range");
         assert_eq!(image(0, 14), None, "past the strike's range");
-        assert_eq!(image(1, 1), Some(CbdtImage::Coverage), "8-bit format 5");
+        assert_eq!(image(1, 1), Some(CbdtImage::Coverage), "8-bit format 7");
         assert_eq!(
             image(1, 3),
             Some(CbdtImage::Other),
             "a PNG in a coverage strike"
         );
         assert_eq!(image(1, 4), Some(CbdtImage::Coverage));
+        assert_eq!(image(1, 5), Some(CbdtImage::Other), "index format 5");
         assert_eq!(image(2, 1), Some(CbdtImage::Coverage), "4-bit format 2");
         assert_eq!(image(3, 1), Some(CbdtImage::Other), "16 bits");
+    }
+
+    /// An index subtable of format 2 over image format 5: drawn only when
+    /// its image size is its bitmaps' (w × h × depth bits, whole bytes),
+    /// short or long; swash's decode panics on any other.
+    #[test]
+    fn a_format_5_bitmap_is_drawn_only_at_its_size() {
+        let format_2 = |depth: u8, size: Option<u32>, [w, h]: [u8; 2]| {
+            let mut table = cblc_of(&[(20, depth, &[(1, 1, 2, 5)])]);
+            if let Some(size) = size {
+                table.extend_from_slice(&size.to_be_bytes());
+                table.extend_from_slice(&[h, w, 0, 0, 0, 0, 0, 0]);
+            }
+            let cblc = Cblc { table: &table };
+            cblc.image(0, 1, &mut cblc.walk_budget())
+        };
+        let (coverage, other) = (Some(CbdtImage::Coverage), Some(CbdtImage::Other));
+        assert_eq!(format_2(8, Some(4), [2, 2]), coverage);
+        assert_eq!(format_2(8, Some(3), [2, 2]), other, "short");
+        assert_eq!(format_2(8, Some(5), [2, 2]), other, "long");
+        assert_eq!(format_2(1, Some(2), [3, 3]), coverage, "9 bits: 2 bytes");
+        assert_eq!(format_2(1, Some(1), [3, 3]), other);
+        assert_eq!(format_2(4, Some(3), [5, 1]), coverage, "20 bits: 3 bytes");
+        assert_eq!(format_2(8, None, [2, 2]), other, "no size to read");
+    }
+
+    /// Strikes that share one index array cost one walk of the table, not
+    /// one a strike: the budget runs out on the third strike here, and a
+    /// glyph search with none left finds nothing.
+    #[test]
+    fn strikes_sharing_an_array_cost_one_walk() {
+        let entries: Vec<_> = (0..50).map(|n| (n, n, 1, 17)).collect();
+        let one = cblc_of(&[(20, 32, &entries)]);
+        let strikes = 3;
+        let array = 8 + 48 * strikes;
+        let mut bytes = one[..8].to_vec();
+        bytes[4..8].copy_from_slice(&(strikes as u32).to_be_bytes());
+        for _ in 0..strikes {
+            let mut record = one[8..56].to_vec();
+            record[0..4].copy_from_slice(&(array as u32).to_be_bytes());
+            // A range past every subtable: each search walks all 50.
+            record[42..44].copy_from_slice(&60u16.to_be_bytes());
+            bytes.extend_from_slice(&record);
+        }
+        bytes.extend_from_slice(&one[56..]);
+        let cblc = Cblc { table: &bytes };
+        let mut budget = cblc.walk_budget();
+        assert!(budget < 3 * 50, "{budget}");
+        for strike in 0..strikes {
+            assert_eq!(cblc.image(strike, 55, &mut budget), None);
+        }
+        assert_eq!(budget, 0, "the third strike's walk stops at the budget");
+        assert_eq!(cblc.image(0, 49, &mut budget), None, "none left");
+        assert_eq!(
+            cblc.image(0, 49, &mut cblc.walk_budget()),
+            Some(CbdtImage::Png)
+        );
     }
 
     /// A malformed CBLC costs at most a walk of its own bytes: its counts
@@ -782,15 +880,16 @@ pub(crate) mod tests {
         // The subtable count runs to u32::MAX: the walk stops at the table.
         bytes[8 + 8..8 + 12].copy_from_slice(&u32::MAX.to_be_bytes());
         let cblc = Cblc { table: &bytes };
-        assert_eq!(cblc.image(0, 4), Some(CbdtImage::Png));
-        assert_eq!(cblc.image(0, 5), None);
+        let image = |cblc: &Cblc<'_>, glyph| cblc.image(0, glyph, &mut cblc.walk_budget());
+        assert_eq!(image(&cblc, 4), Some(CbdtImage::Png));
+        assert_eq!(image(&cblc, 5), None);
         for len in 0..=bytes.len() {
             let cut = Cblc {
                 table: &bytes[..len],
             };
             for glyph in 0..6 {
-                if let Some(image) = cut.image(0, glyph) {
-                    assert_eq!(cblc.image(0, glyph), Some(image), "{len}");
+                if let Some(found) = image(&cut, glyph) {
+                    assert_eq!(image(&cblc, glyph), Some(found), "{len}");
                 }
             }
             let _ = (cut.strike_count(), cut.strike(0), cut.strike(usize::MAX));
