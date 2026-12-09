@@ -569,18 +569,21 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     // hidden-check counter fit padding in the default build and take 8 B
     // under the mutants feature (3432 -> 3440). The window's host outbox
     // handle takes 8 B in both (host-seam note B1a: 3416 -> 3424, 3440 ->
-    // 3448).
+    // 3448). The read edges' two arenas each keep 32 classes' first free
+    // span inline (their free lists link through the free spans, so a
+    // release or a first read never allocates), and the free heads' list
+    // becomes one index (3424 -> 3616, 3448 -> 3632).
     #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
-        3424,
-        "Phases size must stay pinned at 3424 B"
+        3616,
+        "Phases size must stay pinned at 3616 B"
     );
     #[cfg(all(feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
-        3448,
-        "Phases size under mutants feature must stay pinned at 3448 B"
+        3632,
+        "Phases size under mutants feature must stay pinned at 3632 B"
     );
 }
 

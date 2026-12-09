@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use super::super::*;
-use super::{Edges, NodeTable, Span, Visits};
+use super::{Edges, Link, NONE, NodeTable, Span, Visits};
 use crate::cells::Local;
 use crate::handle::Handle;
 use crate::node::{MountSpec, NodeId, NodeKind};
@@ -96,11 +96,9 @@ impl List {
         self.edges.check(&self.table).expect("the edges agree");
     }
 
-    /// The arenas' and the columns' lengths, and the room of the free
-    /// lists and the free heads: what a step would allocate to grow.
-    fn storage(&self) -> [usize; 8] {
-        let room =
-            |free: &Vec<(Vec<u32>, u32)>| -> usize { free.iter().map(|(f, _)| f.capacity()).sum() };
+    /// The arenas' and the columns' lengths: what a step would allocate
+    /// to grow (the free lists live in the arenas and the heads).
+    fn storage(&self) -> [usize; 5] {
         let e = &self.edges;
         [
             e.fwd.items.len(),
@@ -108,9 +106,6 @@ impl List {
             e.heads.len(),
             e.head_of.len(),
             e.revs.len(),
-            room(&e.fwd.free),
-            room(&e.rev.free),
-            e.free_heads.capacity(),
         ]
     }
 }
@@ -259,28 +254,37 @@ fn the_check_finds_a_span_or_a_head_leaked_or_freed_twice() {
             .rev
             .free
             .iter()
-            .position(|(free, _)| !free.is_empty())
+            .position(|&first| first != NONE)
             .expect("a free reverse span")
     };
     let error = |list: &List| list.edges.check(&list.table).expect_err("caught");
 
     let mut leak = left();
     let c = class(&leak);
-    leak.edges.rev.free[c].0.pop();
-    assert!(error(&leak).starts_with("reverse class"), "a span leaked");
+    assert_eq!(leak.edges.rev.take(c as u8).map(|_| ()), Some(()));
+    assert!(error(&leak).starts_with("reverse:"), "a span leaked");
 
     let mut twice = left();
     let c = class(&twice);
-    let start = twice.edges.rev.free[c].0[0];
-    twice.edges.rev.free[c].0.push(start);
+    let start = twice.edges.rev.free[c];
+    twice.edges.rev.items[start as usize].set_next(start);
     assert!(
         error(&twice).starts_with("reverse class"),
         "a span freed twice"
     );
 
     let mut head = left();
-    head.edges.free_heads.pop();
+    let free = head.edges.free_head;
+    head.edges.free_head = head.edges.heads[free as usize][0].start;
     assert!(error(&head).contains("heads in use"), "a head leaked");
+
+    let mut head_twice = left();
+    let free = head_twice.edges.free_head;
+    head_twice.edges.heads[free as usize][0].start = free;
+    assert!(
+        error(&head_twice).contains("heads in use"),
+        "a head freed twice"
+    );
 }
 
 crate::state! {
