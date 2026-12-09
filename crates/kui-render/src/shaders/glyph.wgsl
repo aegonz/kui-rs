@@ -141,6 +141,8 @@ fn vs_ordered(
 }
 
 // Corner `vertex` of glyph `record`'s strip, clipped to its row's box.
+// `glyph_vertex_color` repeats it for the colour pipeline: change the two
+// together.
 fn glyph_vertex(vertex: u32, record: u32) -> GlyphOut {
     let glyph = kui_glyphs[record];
     let index = glyph.slot & SLOT_REF_INDEX_MASK;
@@ -306,7 +308,9 @@ fn vs_ordered_color(
 }
 
 // `glyph_vertex` for the colour pipeline: an RGBA entry draws too, its
-// block checked at four bytes a texel, its colour the paint's alpha.
+// block checked at four bytes a texel, its colour the paint's alpha. A
+// copy, so the plain pipeline's code stays as it was measured: change the
+// two together.
 fn glyph_vertex_color(vertex: u32, record: u32) -> GlyphOut {
     let glyph = kui_glyphs[record];
     let index = glyph.slot & SLOT_REF_INDEX_MASK;

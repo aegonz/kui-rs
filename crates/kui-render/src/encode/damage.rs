@@ -306,8 +306,8 @@ impl Damage {
         }
     }
 
-    /// Split the damage lists' buckets between the quad pipelines by
-    /// `split` from the next frame on.
+    /// Split the damage lists' buckets between the slim and full pipelines
+    /// by `split` from the next frame on.
     #[cfg(feature = "testing")]
     pub(crate) fn set_split(&mut self, split: super::Split) {
         self.lists.set_split(split);

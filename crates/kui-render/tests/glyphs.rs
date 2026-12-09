@@ -624,6 +624,15 @@ fn a_full_heap_draws_nothing_for_what_did_not_fit_and_counts_it() {
 
 #[test]
 fn spare_slots_draw_nothing_through_the_glyph_kind() {
+    // Through both glyph pipelines' `vs_ordered` entry points.
+    for flags in [kui_records::Run::SLIM, 0] {
+        spare_slots_draw_nothing(flags);
+    }
+}
+
+/// [`spare_slots_draw_nothing_through_the_glyph_kind`], every glyph run
+/// pushed with `flags`.
+fn spare_slots_draw_nothing(flags: u8) {
     // The glyph slab is full, one translucent glyph a grid cell, so its
     // last slot holds a live record: a spare slot read as a record (an
     // index past the slab reads the last) draws it again and changes
@@ -668,7 +677,7 @@ fn spare_slots_draw_nothing_through_the_glyph_kind() {
         let mut segment = delta.begin_segment(header(cell));
         segment.push(quads);
         segment
-            .push_with_bounds(&glyphs, scene.bounds(&glyphs), 1.0)
+            .push_with_bounds_flagged(&glyphs, scene.bounds(&glyphs), 1.0, flags)
             .expect("one row");
         segment.finish();
     };
@@ -716,7 +725,7 @@ fn spare_slots_draw_nothing_through_the_glyph_kind() {
     let counters = layered.counters();
     assert!(
         spare > FRAMES / 2 && counters.encode.order_patches > 0,
-        "{spare} frames with spare slots; {:?}",
+        "class {flags}: {spare} frames with spare slots; {:?}",
         counters.encode
     );
     let store = counters.store;
@@ -857,17 +866,187 @@ fn an_rgba_slot_draws_on_the_colour_pipeline_and_nothing_on_the_plain_one() {
     }
 }
 
-/// RGBA glyphs of random texels against the oracle: [`OracleTolerance::EXACT`]
-/// but for an edge pixel one linear level off. At the 1.5x zoom one edge
-/// pixel of 4,308 read that (2026-12-08: a stored byte 2 off in a dark
-/// channel). The oracle decoding with the shader's own `pow` formula read
-/// the same, so it is not the sRGB decode; a pixel centre on a texel edge
-/// at that zoom, or overlapping translucent blends each rounded to the
-/// target's bytes, are the likely causes. The other seven cases read 0.
-const RGBA_EXACT: OracleTolerance = OracleTolerance {
+/// The 1.5x zoom's RGBA case against the oracle: [`OracleTolerance::EXACT`]
+/// but for an edge pixel one linear level off. One edge pixel of 4,308
+/// read that (2026-12-08: a stored byte 2 off in a dark channel, where the
+/// sRGB encode is steepest). The oracle decoding with the shader's own
+/// `pow` formula read the same, so it is not the sRGB decode; a pixel
+/// centre on a texel edge at that zoom, or overlapping translucent blends
+/// each rounded to the target's bytes, are the likely causes. The other
+/// seven cases are held to `EXACT`.
+const ZOOM_RGBA: OracleTolerance = OracleTolerance {
     edge: 1,
     ..OracleTolerance::EXACT
 };
+
+#[test]
+fn a_label_that_gains_and_loses_a_colour_glyph_draws_as_a_fresh_window() {
+    // One label of six turns its run's class on frames that change nothing
+    // else (an emoji typed into it, deleted, typed again), each drawn with
+    // `render` in its damaged rects: the store moves its entry between the
+    // plain and the colour pipeline in place, and each frame is a fresh
+    // window's, and the oracle's.
+    let shared = common::shared();
+    let mut rng = Rng(0xf11b);
+    let mut scene = GlyphScene::new(128, 64, 1.0, common::root_row(1.0, 0.0, 0.0));
+    let label = |scene: &mut GlyphScene, rng: &mut Rng, k: usize, emoji: bool| {
+        let (x, y) = (4.0 + 40.0 * (k % 3) as f32, 24.0 + 30.0 * (k / 3) as f32);
+        (0..3)
+            .map(|n| {
+                let raster = if emoji && n == 1 {
+                    Raster::random_rgba(rng, 8, 10, [0, -10])
+                } else {
+                    Raster::random(rng, 8, 10, [0, -10])
+                };
+                let slot = scene.add(raster, 1);
+                GlyphRec::new([x + 10.0 * n as f32, y], slot, Paint::slot(2), row(0))
+            })
+            .collect::<Vec<_>>()
+    };
+    for k in 0..6 {
+        let glyphs = label(&mut scene, &mut rng, k, false);
+        scene.segments.push(Run::Glyphs(glyphs));
+    }
+    let plain = label(&mut scene, &mut rng, 4, false);
+    let colour = label(&mut scene, &mut rng, 4, true);
+    scene.fill(&shared);
+    let mut window = WindowRenderer::new(&shared, scene.config());
+    let target = RetainedTarget::new(&shared, scene.width, scene.height);
+    window.apply(&scene.full());
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    for (frame, emoji) in [true, false, true].into_iter().enumerate() {
+        scene.segments[4] = if emoji {
+            Run::Colour(colour.clone())
+        } else {
+            Run::Glyphs(plain.clone())
+        };
+        let mut delta = FrameDelta::new();
+        scene.write_segment(&mut delta, 4);
+        window.apply(&delta);
+        let report = window.render(&target);
+        assert!(
+            matches!(report.outcome, Outcome::Damaged(_)),
+            "frame {frame}: {report:?}"
+        );
+        assert_eq!(
+            report.color_draws > 0,
+            emoji,
+            "frame {frame}: the label's draw: {report:?}"
+        );
+        let image = read_image(&shared, &target);
+        let fresh = scene.render_on(&shared);
+        assert_eq!(
+            differing(image.as_raw(), fresh.as_raw()),
+            0,
+            "frame {frame}: a fresh window's"
+        );
+        let oracle = scene.oracle().compare(&image, OracleTolerance::EXACT);
+        assert!(oracle.passed, "frame {frame}: {oracle}");
+    }
+}
+
+#[test]
+fn a_full_heap_of_rgba_rasters_draws_what_fit_in_its_own_colour() {
+    // A 256-byte heap: two 8 × 4 RGBA rasters (128 bytes each) a window
+    // shows fill it, so a third is refused as `AtlasFull` and draws
+    // nothing; the two draw in their own colours.
+    let shared = common::device(&DeviceOptions {
+        glyph_heap_bytes: 256,
+        ..DeviceOptions::default()
+    });
+    let mut scene = GlyphScene::new(64, 16, 1.0, common::root_row(1.0, 0.0, 0.0));
+    let colours = [[230, 40, 20, 255], [20, 160, 60, 255], [40, 60, 230, 255]];
+    let slots = colours.map(|texel| scene.add(Raster::rgba(8, 4, [0, -4], texel), 1));
+    let at = |k: usize| [4.0 + 20.0 * k as f32, 10.0];
+    let glyphs = (0..3)
+        .map(|k| GlyphRec::new(at(k), slots[k], Paint::slot(1), row(0)))
+        .collect();
+    scene.segments.push(Run::Colour(glyphs));
+    let fill = |n: usize| shared.fill_glyph(scene.key(n), &scene.rasters[n].raster());
+    assert_eq!((fill(0), fill(1)), (Ok(()), Ok(())));
+    // A window pins the two, so CLOCK cannot evict them for the third.
+    let mut holder = WindowRenderer::new(&shared, scene.config());
+    let mut pin = FrameDelta::new();
+    pin.flags.insert(DeltaFlags::FULL);
+    pin.write_row(common::root_prop(), scene.rows[0]);
+    for (n, &slot) in slots.iter().enumerate().take(2) {
+        pin.assign_slot(slot, scene.key(n)).expect("a slot");
+    }
+    holder.apply(&pin);
+    assert_eq!(fill(2), Err(GlyphUnplaced::AtlasFull));
+    let mut window = WindowRenderer::new(&shared, scene.config());
+    window.apply(&scene.full());
+    let target = RetainedTarget::new(&shared, scene.width, scene.height);
+    let report = window.render_full(&target);
+    assert_eq!(report.color_draws, 1, "{report:?}");
+    let image = read_image(&shared, &target);
+    let pixel = |k: usize| image.get_pixel(8 + 20 * k as u32, 8).0;
+    assert_eq!([pixel(0), pixel(1)], [colours[0], colours[1]]);
+    assert_eq!(pixel(2), [0; 4], "the refused raster draws nothing");
+    let glyphs = window.counters().glyphs;
+    assert_eq!((glyphs.resident, glyphs.unplaced), (2, 1), "{glyphs:?}");
+    let stats = shared.glyph_atlas_stats();
+    assert_eq!(
+        (stats.color_resident, stats.heap_used, stats.atlas_full),
+        (2, 256, 1),
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn more_shown_rgba_rasters_than_the_budget_all_draw() {
+    // A 64-byte RGBA budget and the default heap: twelve 6 × 6 RGBA rasters
+    // (144 bytes each, 1,728 in all) a window shows are all placed and all
+    // draw. The budget orders evictions and never refuses: one more past
+    // it, with free heap, is placed too.
+    let shared = common::device(&DeviceOptions {
+        rgba_budget_bytes: Some(64),
+        ..DeviceOptions::default()
+    });
+    let mut scene = GlyphScene::new(200, 16, 1.0, common::root_row(1.0, 0.0, 0.0));
+    let glyphs = (0..12u8)
+        .map(|n| {
+            let texel = [20 + 18 * n, 200 - 12 * n, 90, 255];
+            let slot = scene.add(Raster::rgba(6, 6, [0, -6], texel), 1);
+            GlyphRec::new(
+                [4.0 + 16.0 * f32::from(n), 12.0],
+                slot,
+                Paint::slot(1),
+                row(0),
+            )
+        })
+        .collect();
+    scene.segments.push(Run::Colour(glyphs));
+    let (image, report) = scene.draw_on(&shared, |_| {});
+    assert_eq!(report.color_draws, 1, "{report:?}");
+    let stats = shared.glyph_atlas_stats();
+    assert_eq!(
+        (
+            stats.color_resident,
+            stats.color_bytes,
+            stats.evicted,
+            stats.atlas_full
+        ),
+        (12, 1_728, 0, 0),
+        "{stats:?}"
+    );
+    for n in 0..12u32 {
+        let lit = (4 + 16 * n..10 + 16 * n)
+            .flat_map(|x| (6..12).map(move |y| (x, y)))
+            .filter(|&(x, y)| image.get_pixel(x, y).0[3] == 255)
+            .count();
+        assert_eq!(lit, 36, "raster {n} draws its box");
+    }
+    let report = scene.oracle().compare(&image, OracleTolerance::EXACT);
+    assert!(report.passed, "{report}");
+    let extra = Raster::rgba(6, 6, [0, -6], [10, 10, 10, 255]);
+    assert_eq!(
+        shared.fill_glyph(key(scene.tag, 999), &extra.raster()),
+        Ok(())
+    );
+    let stats = shared.glyph_atlas_stats();
+    assert_eq!((stats.color_resident, stats.evicted), (13, 0), "{stats:?}");
+}
 
 #[test]
 fn rgba_glyphs_match_the_oracle_at_1x_2x_and_transformed() {
@@ -905,7 +1084,12 @@ fn rgba_glyphs_match_the_oracle_at_1x_2x_and_transformed() {
         let name = format!("RGBA, {name}");
         let (image, report) = scene.draw_on(&common::shared(), |_| {});
         assert!(report.color_draws > 0, "{name}: {report:?}");
-        let oracle = scene.oracle().compare(&image, RGBA_EXACT);
+        let tolerance = if name.ends_with("zoom at 2x") {
+            ZOOM_RGBA
+        } else {
+            OracleTolerance::EXACT
+        };
+        let oracle = scene.oracle().compare(&image, tolerance);
         println!("{name}: {oracle}");
         if !oracle.passed {
             failed.push(format!("{name}: {oracle}"));
@@ -2587,10 +2771,11 @@ fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
         let slot = SlotRef::new(i % 64, generation).unwrap();
         let mut segment = delta.begin_segment(header(0));
         segment
-            .push_with_bounds(
+            .push_with_bounds_flagged(
                 &[GlyphRec::new([0.0, 0.0], slot, white, row(0))],
                 [0.0, 0.0, f32::from(W), f32::from(H)],
                 1.0,
+                kui_records::Run::SLIM,
             )
             .unwrap();
         segment.finish();
@@ -2660,7 +2845,7 @@ fn a_glyph_runs_stored_bounds_are_what_it_damages() {
         let mut delta = FrameDelta::new();
         let mut segment = delta.begin_segment(header(0));
         segment
-            .push_with_bounds(&[glyph(origin)], bounds, 1.0)
+            .push_with_bounds_flagged(&[glyph(origin)], bounds, 1.0, scene.glyph_flags)
             .expect("one row");
         segment.finish();
         window.apply(&delta);
