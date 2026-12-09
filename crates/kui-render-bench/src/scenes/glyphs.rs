@@ -618,7 +618,7 @@ impl Emoji {
 }
 
 /// The glyph labels on the root row, every [`EMOJI_EVERY`]th one's first
-/// glyph an RGBA raster (one of [`EMOJI`], in turn).
+/// glyph an RGBA raster (one of eight, in turn).
 ///
 /// An emoji label's run is pushed without `Run::SLIM`. The phases and the
 /// rewritten labels are [`GlyphLabels`]'s; a rewritten emoji label keeps
