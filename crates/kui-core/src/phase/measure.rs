@@ -1509,8 +1509,10 @@ mod growth_tests {
         }
         // The first resize listed every tile.
         assert_eq!(rounds[0][0][0].0, 65, "touched: the tiles and the column");
-        // The adds' re-test reserved the refit list: two a leaf.
-        assert!(grown[7].1 >= 128, "refits: {:?}", grown[7]);
+        // The adds' re-test reserved the refit list: two a leaf of the
+        // index's capacity, 64 (the index is built at 33 tiles), exactly, so
+        // room that follows the leaves instead fails.
+        assert_eq!(grown[7].1, 128, "refits: {:?}", grown[7]);
         for (list, (&(_, capacity), &(_, held))) in reserved.iter().zip(&grown).enumerate() {
             if list != 7 {
                 assert_eq!(
