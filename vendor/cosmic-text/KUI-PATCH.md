@@ -31,8 +31,8 @@
   KUI's own: no upstream issue asks for it, and upstream chose one fallback
   face for Basic shaping on purpose, to keep it cheap (PR 498, merged
   2026-04-04, in 0.19.0).
-- Three changes, each its own commit after the plain copy's, so `git show`
-  of each is exactly that change: F-321, F-688 and F-713, below.
+- Four changes, each its own commit after the plain copy's, so `git show`
+  of each is exactly that change: F-321, F-688, F-713 and F-772, below.
 
 ## The change (F-321)
 
@@ -220,19 +220,36 @@ it scans every match key and opens every monospaced face (Advanced shaping
 pays the same; KUI never asks for `Family::Monospace`). KUI's product code
 shapes nothing with Basic shaping today.
 
+## The change (F-772): no colour bitmap source
+
+cosmic-text's own rasterizer (`swash_image`, `src/swash.rs`) asks swash for
+a glyph's colour outline, then its colour bitmap (`Source::ColorBitmap`,
+best-fit strike), then its outline. swash's colour bitmap reader trusts a
+font's sbix, CBLC and CBDT data: a malformed table can make it allocate
+what a PNG header names, panic, or search an index that never ends. KUI
+reads and decodes colour bitmaps itself (kui-text's `color_glyph.rs` and
+`color_png.rs`) and asks swash for none, so this copy does not either: the
+`Source::ColorBitmap` entry, and the `StrikeWith` import only it used, are
+gone. kui-text's product code never calls `swash_image`; only its tests
+reach it, and a bitmap-only glyph there now draws its outline, or nothing.
+
+One file differs for this change, `src/swash.rs`.
+
 ## Checking the copy
 
 To check the tree against the registry:
 `diff -r ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0 vendor/cosmic-text`
-lists only `.cargo-ok`, the three folders left out, this file and the three
-files the changes name: `src/shape.rs`, `src/font/system.rs` and
-`src/font/fallback/mod.rs`.
+lists only `.cargo-ok`, the three folders left out, this file and the four
+files the changes name: `src/shape.rs`, `src/font/system.rs`,
+`src/font/fallback/mod.rs` and `src/swash.rs`.
 
 ## When to remove it
 
 Delete `vendor/cosmic-text` and its `[patch.crates-io]` entry when a
-cosmic-text release ships an equivalent of all three changes, or of the
-first two once KUI stops using Basic shaping. For F-713: Basic shaping
+cosmic-text release ships an equivalent of the first three changes, or of
+the first two once KUI stops using Basic shaping. F-772's change needs no
+release: it only keeps swash's colour bitmap reader out of a path kui-text
+never takes outside its tests, and kui-text's source guard keeps that so. For F-713: Basic shaping
 walks the fallback list for a missing character; kui-text's
 `basic_fallback` tests must still pass on the release. For F-688: the
 asked family's nearest face wins over a fallback family (issue 241, PR 551);

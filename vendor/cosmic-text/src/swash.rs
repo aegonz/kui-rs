@@ -7,7 +7,7 @@ use core_maths::CoreFloat;
 
 use core::fmt;
 use swash::scale::{image::Content, ScaleContext};
-use swash::scale::{Render, Source, StrikeWith};
+use swash::scale::{Render, Source};
 use swash::zeno::{Format, Vector};
 
 use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
@@ -58,8 +58,6 @@ fn swash_image(
     Render::new(&[
         // Color outline with the first palette
         Source::ColorOutline(0),
-        // Color bitmap with best fit selection mode
-        Source::ColorBitmap(StrikeWith::BestFit),
         // Standard scalable outline
         Source::Outline,
     ])

@@ -258,7 +258,8 @@ bytes = "1.10"
 #   where cosmic-text keeps 6. And a family asked at a weight it lacks draws
 #   its nearest face, not a fallback family (F-688, CSS Fonts 4 §5.2). And
 #   Basic shaping looks a missing character up down the fallback list
-#   Advanced shaping walks (F-713).
+#   Advanced shaping walks (F-713). And its own rasterizer asks swash for no
+#   colour bitmap (F-772).
 [patch.crates-io]
 wgpu-core = { path = "vendor/wgpu-core" }
 cosmic-text = { path = "vendor/cosmic-text" }
