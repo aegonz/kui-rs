@@ -184,8 +184,11 @@
 //!    path left is dropped: it tested that path. The lowest floor the
 //!    window read on the new path when it was last there comes back with
 //!    it, once that path's startup probes and their confirmation had run
-//!    and no skip was draining; a path not yet read on the grid starts
-//!    with startup probes, as a new grid does.
+//!    and no skip was draining, or, with no confirmation out, once the
+//!    ladder had set it (a skip draining or not: its rechecks read it);
+//!    left sooner, the path keeps no other lowest than the one the window
+//!    stood on. A path not yet read on the grid starts with startup probes,
+//!    as a new grid does.
 //!
 //!    After idle. A frame planned more than (drawables + floor) refreshes
 //!    after the previous target has no queue in front of it: every frame
@@ -1463,7 +1466,10 @@ impl Pacer {
     /// The floor's side of a move to `path` (rule 4). The path left keeps
     /// its lowest floor once its startup probes and their confirmation
     /// have run and no skip is draining (a probe's reading still to come
-    /// could lower it), bar a recheck of that floor. The frames in flight
+    /// could lower it), bar a recheck of that floor; a lowest the ladder
+    /// set, once no confirmation is out, draining or not. Left sooner, it
+    /// keeps no older lowest than the one the window stands on (F-708
+    /// mid-drain: an older, lower one came back with it). The frames in flight
     /// are marked as its own, so no floor reads them; the floor starts
     /// again at the first frame planned on `path`, and so do the probes. A
     /// probe due on the path left (startup, ladder, confirming or a
@@ -1477,14 +1483,18 @@ impl Pacer {
     #[cold]
     #[inline(never)]
     fn leave_path(&mut self, path: PacePath) {
-        // A recheck due tests a lowest floor already settled.
+        // A recheck due tests a lowest floor already settled, and a lowest
+        // the ladder set is settled with a skip draining: its rechecks read
+        // it again (F-708 mid-drain).
         let settled = self.confirm_at.is_none()
-            && self.judge_from.is_none()
-            && (self.skip_due == 0 || self.recheck_due);
-        if let Some(base) = self.base.filter(|_| settled)
-            && let Ok(base) = i8::try_from(base)
-        {
-            self.keep_path_base(self.path, base, self.recheck_gap_ns.is_some());
+            && (self.recheck_gap_ns.is_some()
+                || (self.judge_from.is_none() && (self.skip_due == 0 || self.recheck_due)));
+        let base = self.base.and_then(|base| i8::try_from(base).ok());
+        match base {
+            Some(base) if settled => {
+                self.keep_path_base(self.path, base, self.recheck_gap_ns.is_some());
+            }
+            _ => self.forget_path_base(self.path, base),
         }
         for lead in self.in_flight_leads() {
             lead.left_path = true;
@@ -1556,6 +1566,17 @@ impl Pacer {
                 next
             });
         self.path_bases[slot] = Some((path, base, rechecked));
+    }
+
+    /// Forget `path`'s kept lowest floor unless it is `base`: a path left
+    /// before its lowest settled keeps no older one the window has not
+    /// stood on since (F-708 mid-drain).
+    fn forget_path_base(&mut self, path: PacePath, base: Option<i8>) {
+        for kept in &mut self.path_bases {
+            if kept.is_some_and(|(kept, lowest, _)| kept == path && Some(lowest) != base) {
+                *kept = None;
+            }
+        }
     }
 
     /// The leads of the frames in flight: the next plan's, the started
@@ -8213,6 +8234,42 @@ mod tests {
                 sim.pacer.counts().startup_probes > startup,
                 "case {case}: the desktop starts again"
             );
+        }
+    }
+
+    /// F-708 mid-drain (F-691 (b) release check): a path left while a
+    /// reading's skip drains keeps a lowest floor the ladder set (its
+    /// rechecks read it again), in place of the older, lower one it kept
+    /// before. A lowest the startup probes set is not kept then; an older
+    /// lowest other than it goes, one equal to it stays.
+    #[test]
+    fn a_path_left_mid_drain_keeps_a_ladder_set_lowest() {
+        let full = PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        };
+        // Set by the ladder, the path's older lowest, its slot after.
+        for (ladder, older, after) in [
+            (true, 1, Some((PacePath::WINDOWED, 2, true))),
+            (false, 1, None),
+            (false, 2, Some((PacePath::WINDOWED, 2, false))),
+        ] {
+            let case = format!("ladder {ladder}, older {older}");
+            let mut sim = dell_path();
+            while sim.now < BASE + 2_000 * MS {
+                sim.run(1);
+            }
+            assert_eq!((sim.pacer.base, sim.pacer.confirm_at), (Some(2), None));
+            sim.pacer.path_bases = [None; PATH_BASES];
+            sim.pacer.path_bases[0] = Some((PacePath::WINDOWED, older, false));
+            sim.pacer.recheck_gap_ns = ladder.then_some(RECHECK_FIRST_GAP_NS);
+            // A late reading's skip, draining.
+            sim.pacer.skip_due = 1;
+            sim.pacer.judge_from = sim.pacer.last_target_ns;
+            assert!(sim.pacer.judge_from.is_some());
+            sim.pacer.set_path(full);
+            let kept: Vec<_> = sim.pacer.path_bases.iter().flatten().copied().collect();
+            assert_eq!(kept, Vec::from_iter(after), "{case}");
         }
     }
 
