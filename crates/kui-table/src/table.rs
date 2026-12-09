@@ -262,7 +262,9 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     /// Action fired when the table itself changes the selection (pointer or
     /// key). It fires on a change only: a press on the row that is already
     /// selected fires nothing (an app that acts on every press reads
-    /// [`Self::on_activate`] or its row actions instead).
+    /// [`Self::on_activate`] or its row actions instead). A press binds the
+    /// row its slot last painted, as `Enter` does: a press on a slot whose
+    /// row a `set_rows` changed since the last frame selects nothing.
     #[must_use]
     pub fn on_pick<P2: TableAction<Picked>>(self, on_pick: P2) -> Table<S, R, P2, A, RA> {
         Table {
@@ -1168,18 +1170,19 @@ where
         // count changes with every new total, and Measure reads only
         // whether the footer shows.
 
-        // First two children are SelectionNode and HoverNode; the hover is
-        // measured to every slot's box whatever the count, so a count change
-        // measures, places and paints it not.
+        // First two children are SelectionNode and HoverNode, measured to
+        // every slot's box whatever the count, so a count change measures,
+        // places and paints neither.
+        let slots_h = f32::from(rows.slots) * rows.row_h;
+        let nodes_c = Constraints::tight(Size::new(size.width, slots_h));
         let Some(selection) = cx.first_child() else {
             return size;
         };
-        let _ = cx.measure(selection, Constraints::tight(size));
+        let _ = cx.measure(selection, nodes_c);
         let Some(hover) = cx.next_sibling(selection) else {
             return size;
         };
-        let slots_h = f32::from(rows.slots) * rows.row_h;
-        let _ = cx.measure(hover, Constraints::tight(Size::new(size.width, slots_h)));
+        let _ = cx.measure(hover, nodes_c);
 
         // Remaining children are SlotRow[0..slots]: measure strictly `0..count`
         // so slots `>= count` stay unmeasured, paint nothing, and take 0 hits.
@@ -1331,8 +1334,10 @@ impl<S: State> Widget for SelectionNode<S> {
 ///
 /// Draws `Part::Row` (`WidgetState::Selected`) over `TableState.sel_rect`
 /// independent of keyboard focus, with zero chassis rows and one reserve per
-/// table. Reads only `sel_rect` in `Paint`, so moving the selection repaints
-/// this node alone (a slot reads no look).
+/// table: the one selected slot's record is reserved at mount, so a selection
+/// never grows the delta (the contract's MT-14 test 11 holds by
+/// construction). Reads only `sel_rect` in `Paint`, so moving the selection
+/// repaints this node alone (a slot reads no look).
 pub struct SelectionBody<S>(PhantomData<fn(&S)>);
 
 impl<S: State> Body for SelectionBody<S> {
@@ -1352,8 +1357,8 @@ impl<S: State> Body for SelectionBody<S> {
         if sel.slot == u16::MAX {
             return;
         }
-        let y0 = row_y(sel.slot, props.row_h);
-        let y1 = y0 + props.row_h;
+        // The slot's snapped span, as Rows places the slot.
+        let [y0, y1] = slot_span(sel.slot, props.row_h, cx.scale());
         if y0 >= size.height || y1 <= 0.0 {
             return;
         }
@@ -1877,11 +1882,14 @@ where
         let stamp = cx.stamp();
         let mut picked: Option<Cursor> = None;
         let mut hit_key = NO_KEY;
+        let last_key = self.last_key;
         cx.update(table_lens.state(), |s, marks| {
             let st = table_lens.get_mut(s);
             st.set_pointer_slot(slot);
             let key = st.slot_key_current(slot, 0);
-            if key == NO_KEY {
+            // The press binds the row the slot last painted, as `Enter`
+            // does: a key a `set_rows` put here since is not on glass yet.
+            if key == NO_KEY || key != last_key {
                 return;
             }
             hit_key = key;

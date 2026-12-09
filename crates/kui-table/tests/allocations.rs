@@ -21,16 +21,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
-use kui_core::input::{Input, Pending, Point, Stamp, WheelPhase};
+use kui_core::input::{
+    Button as PointerButton, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text,
+    WheelPhase,
+};
 use kui_core::layout::Align;
 use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
-    BUILD, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
+    Action, ActionCx, BUILD, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, Rd, StateId,
+    TextConfig, lane,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, KindId, QuadRec};
 use kui_table::{
-    Cell, Col, Level, RowAction, RowInk, RowKey, Slot, Source, Table, TableState, Tone,
+    Cell, Col, Cursor, Level, NavKeys, Picked, RowAction, RowInk, RowKey, Slot, Source, Table,
+    TableState, Tone,
 };
 use kui_text::{DeclaredStyles, StyleId, TextStyle};
 use kui_widgets::feel::Finish;
@@ -80,7 +85,15 @@ kui_core::state! {
     struct ShelfState {
         table: TableState,
         rows: Box<[Local<ProductRow>]>,
+        /// The last `on_pick`'s cursor (a `Copy` cell nothing reads).
+        picked: Local<Cursor>,
     }
+}
+
+fn on_pick(cx: &mut ActionCx<'_>, st: StateId<ShelfState>, (): (), picked: Picked) {
+    cx.update(st, |s, marks| {
+        let _ = s.picked.set(marks, picked.cursor);
+    });
 }
 
 static WORDS: [&str; 3] = ["LIVE", "WAIT", "DONE"];
@@ -200,20 +213,30 @@ fn ink_fn(_rd: &Rd<'_, lane::Paint>, _state: &ShelfState, row: &ProductRow) -> R
 
 #[derive(PartialEq)]
 struct Screen {
+    state: StateId<ShelfState>,
     source: Source<ShelfState, ProductRow>,
     figures: StyleId,
     text: StyleId,
     actions: &'static [RowAction],
+    /// Take the arrow keys and fire `on_pick`.
+    keyed: bool,
 }
 
 impl Component for Screen {
     fn view(&self, ui: &mut Ui<'_>) {
-        ui.add(
-            Table::new(&COLS, self.source, cell_fn, ink_fn)
-                .words(&WORDS)
-                .row_actions(self.actions)
-                .styles(self.figures, self.text),
-        );
+        let table = Table::new(&COLS, self.source, cell_fn, ink_fn)
+            .words(&WORDS)
+            .row_actions(self.actions)
+            .styles(self.figures, self.text);
+        if self.keyed {
+            ui.add(
+                table
+                    .keys(NavKeys::ARROWS)
+                    .on_pick(Action::new(self.state, (), on_pick)),
+            );
+        } else {
+            ui.add(table);
+        }
     }
 }
 
@@ -231,6 +254,17 @@ fn setup_with(
     initial: impl IntoIterator<Item = Slot>,
     viewport: (u32, u32),
     actions: &'static [RowAction],
+) -> (Phases, StateId<ShelfState>, FrameDelta) {
+    setup_screen(total_keys, slots, initial, viewport, actions, false)
+}
+
+fn setup_screen(
+    total_keys: usize,
+    slots: u16,
+    initial: impl IntoIterator<Item = Slot>,
+    viewport: (u32, u32),
+    actions: &'static [RowAction],
+    keyed: bool,
 ) -> (Phases, StateId<ShelfState>, FrameDelta) {
     let fonts = Arc::new(kui_text::testing::plex_sans());
     let base = TextStyle::default().font_size(12.0).line_height(1.25);
@@ -254,6 +288,7 @@ fn setup_with(
             rows: (0..total_keys as i64)
                 .map(|i| cx.local(ProductRow::new(i)))
                 .collect(),
+            picked: cx.local(Cursor::default()),
         });
         lease.update(st, |s: &mut ShelfState, marks: &mut Marks| {
             s.table.set_rows(marks, initial, total_keys as u32);
@@ -262,10 +297,12 @@ fn setup_with(
     };
     let source = Source::new(ShelfState::table(state), row_at);
     let mut phases = unrooted.root(themes.root(Screen {
+        state,
         source,
         figures,
         text,
         actions,
+        keyed,
     }));
     let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     phases.frame(true, &mut delta);
@@ -949,4 +986,123 @@ fn arrow_1000_allocates_zero_with_positive_control() {
         (0, 0),
         "1,000 select + reveal arrow moves must allocate 0: {counts:?}"
     );
+}
+
+/// Press and release `key` on the focused node.
+fn press_key(phases: &mut Phases, pending: &mut Pending, key: NamedKey, at: Instant) {
+    for (pressed, t) in [(true, at), (false, at + Duration::from_millis(4))] {
+        pending.push(Input::Key {
+            key: Key::Named(key),
+            scancode: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text: Text::EMPTY,
+            command: None,
+            stamp: Stamp::at(t),
+        });
+        phases.dispatch(pending, t);
+    }
+}
+
+/// Key-driven arrows on a focused table allocate nothing (release finding
+/// M16): 1,000 `ArrowDown`/`ArrowUp` presses, each with its release, walk
+/// keys 12 to 38 and back on a 64-row table in a 10-row viewport, each
+/// firing an `on_pick` that writes a `Copy` cell; each frame runs 0
+/// Build/Measure/Place and one Paint, the selection node's.
+#[test]
+fn key_driven_arrows_with_on_pick_allocate_zero_with_positive_control() {
+    let (mut phases, state, mut delta) =
+        setup_screen(64, 64, (0..64_u32).map(Slot::row), (960, 220), &[], true);
+    let t0 = Instant::now();
+    let mut pending = Pending::new();
+    // Click row 5: focuses the table and selects key 5.
+    let at = Point::new(100.0, 130.0);
+    pending.push(Input::Move {
+        at,
+        stamp: Stamp::at(t0),
+    });
+    pending.push(Input::Down {
+        button: PointerButton::Primary,
+        at,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(t0),
+    });
+    phases.dispatch(&mut pending, t0);
+    pending.push(Input::Up {
+        button: PointerButton::Primary,
+        at,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(t0 + Duration::from_millis(5)),
+    });
+    phases.dispatch(&mut pending, t0 + Duration::from_millis(5));
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    // Warm up: walk to key 38 and back to 12, so the reveal scrolls both ways.
+    let mut ts = t0 + Duration::from_millis(100);
+    for key in std::iter::repeat_n(NamedKey::ArrowDown, 33)
+        .chain(std::iter::repeat_n(NamedKey::ArrowUp, 26))
+    {
+        ts += Duration::from_millis(8);
+        press_key(&mut phases, &mut pending, key, ts);
+        delta.reset();
+        phases.frame(false, &mut delta);
+    }
+    let cursor = |phases: &mut Phases| {
+        let lease = phases.lease();
+        let shelf = lease.state(state).expect("shelf");
+        (shelf.table.cursor(&lease), *shelf.picked.get(&lease))
+    };
+    let at_12 = Cursor {
+        key: Some(12),
+        band: 0,
+    };
+    assert_eq!(cursor(&mut phases), (at_12, at_12));
+
+    // Positive control.
+    let ctrl_start = Snapshot::now();
+    let planted = black_box(Box::new(16_u64));
+    let ctrl = Snapshot::now().since(ctrl_start).region(0);
+    drop(planted);
+    assert_eq!(ctrl.allocs, 1, "positive control must count 1 allocation");
+
+    let mut cur = 12_u32;
+    let mut dir = 1_i32;
+    let start = Snapshot::now();
+    for _ in 0..1_000_u32 {
+        if cur >= 38 {
+            dir = -1;
+        } else if cur <= 12 {
+            dir = 1;
+        }
+        cur = cur.saturating_add_signed(dir);
+        let key = if dir > 0 {
+            NamedKey::ArrowDown
+        } else {
+            NamedKey::ArrowUp
+        };
+        ts += Duration::from_millis(8);
+        let before = phases.visits();
+        press_key(&mut phases, &mut pending, key, ts);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let v = phases.visits().since(before);
+        assert_eq!(
+            (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)),
+            (0, 0, 0, 1),
+            "a key-driven arrow must run 0 B/M/P and strictly 1 Paint (Selection)"
+        );
+    }
+    let counts = Snapshot::now().since(start).region(0);
+    assert_eq!(
+        (counts.allocs, counts.alloc_bytes),
+        (0, 0),
+        "1,000 key-driven arrows with on_pick must allocate 0: {counts:?}"
+    );
+    let want = Cursor {
+        key: Some(cur),
+        band: 0,
+    };
+    assert_eq!(cursor(&mut phases), (want, want));
 }
