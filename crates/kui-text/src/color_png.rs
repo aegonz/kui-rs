@@ -5,9 +5,11 @@
 //! An image is drawn only when its header and its decode agree: the
 //! header's size is the size KUI places and allocates for, and a decode
 //! that gives any other size, depth or channel layout fails. png reads the
-//! image's rows only, so deflate data past them costs nothing; it checks
-//! every chunk's CRC, so a damaged image fails where swash's decoder drew
-//! it (ruled, F-772 M-3).
+//! image's rows only, so deflate data past them costs nothing. Where
+//! swash's decoder drew a damaged image, png fails it: a bad CRC on a
+//! critical chunk (`IHDR`, `PLTE`, `IDAT`, `IEND`), or no `IEND`. An
+//! ancillary chunk with a bad CRC is dropped, as libpng drops it, so a
+//! damaged `tRNS` draws opaque.
 
 use crate::color_glyph::MAX_SIDE;
 
@@ -65,19 +67,21 @@ impl PngHeader {
     }
 }
 
-/// Decode the PNG `bytes`, whose header [`PngHeader::read`] gave as
-/// `header`, into `out`: `header.size` texels of straight-alpha sRGB RGBA,
-/// 8 bits a channel, rows top to bottom. Every colour type and depth the
-/// spec allows comes out so (palette, transparency, grey and 16 bits
-/// expanded or cut to it, interlacing undone; an APNG gives its default
-/// image). Returns `false` when the image fails to decode, or decodes to
-/// any other size; `out` then holds nothing to draw.
-pub(crate) fn decode(bytes: &[u8], header: PngHeader, out: &mut Vec<u8>) -> bool {
-    let decoded = decode_into(bytes, header, out).is_some();
-    if !decoded {
+/// Decode the PNG `bytes` into `out`: its header's size in texels of
+/// straight-alpha sRGB RGBA, 8 bits a channel, rows top to bottom, and
+/// that size. The header is read first ([`PngHeader::read`]), so nothing
+/// past its bounds is allocated. Every colour type and depth the spec
+/// allows comes out so (palette, transparency, grey and 16 bits expanded
+/// or cut to it, interlacing undone; an APNG gives its default image).
+/// `None` when the header is refused, or the image fails to decode or
+/// decodes to any other size; `out` then holds nothing to draw.
+pub(crate) fn decode(bytes: &[u8], out: &mut Vec<u8>) -> Option<[u32; 2]> {
+    let header = PngHeader::read(bytes);
+    let decoded = header.and_then(|header| decode_into(bytes, header, out));
+    if decoded.is_none() {
         out.clear();
     }
-    decoded
+    decoded.and(header).map(|header| header.size)
 }
 
 fn decode_into(bytes: &[u8], header: PngHeader, out: &mut Vec<u8>) -> Option<()> {

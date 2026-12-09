@@ -462,11 +462,11 @@ fn a_colr_face_s_bitmaps_draw_nothing() {
 
 /// One CBLC strike of [`cbdt_tables`]: ppem, bit depth, the glyph it holds
 /// alone, its image format and image (metrics and data, as CBDT holds it).
-type CbdtStrike = (u8, u8, char, u16, Vec<u8>);
+pub(super) type CbdtStrike = (u8, u8, char, u16, Vec<u8>);
 
 /// CBLC and CBDT tables over Tuffy's glyphs: each strike one index
 /// subtable of format 1 over its glyph.
-fn cbdt_tables(strikes: &[CbdtStrike]) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn cbdt_tables(strikes: &[CbdtStrike]) -> (Vec<u8>, Vec<u8>) {
     let mut cbdt = vec![0, 3, 0, 0];
     let mut cblc = Vec::new();
     cblc.extend_from_slice(&3u16.to_be_bytes());
@@ -502,7 +502,7 @@ fn cbdt_tables(strikes: &[CbdtStrike]) -> (Vec<u8>, Vec<u8>) {
 
 /// A CBDT image of `w` × `h` with small metrics: bearings x 1, y 3 (y up),
 /// then `data` (format 1: bytes; format 17: a PNG's length and the PNG).
-fn small_image(format: u16, w: u8, h: u8, data: &[u8]) -> Vec<u8> {
+pub(super) fn small_image(format: u16, w: u8, h: u8, data: &[u8]) -> Vec<u8> {
     let mut image = vec![h, w, 1, 3, w];
     if format == 17 {
         image.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -846,7 +846,7 @@ mod apple {
     /// Every `png ` record of every Apple Color Emoji strike decodes, by
     /// KUI's decoder, to the bytes swash's decoder gives it (31,707 PNGs on
     /// macOS 27: RGBA, grey with alpha and a palette). Re-run on any `png`
-    /// bump in Cargo.lock (F-772, acceptance 2).
+    /// bump in Cargo.lock (F-772).
     #[test]
     #[ignore = "every PNG: run on a png bump"]
     fn every_apple_png_decodes_as_swash_decodes_it() {
@@ -875,10 +875,8 @@ mod apple {
                     origin: [0, 0],
                     png: body,
                 });
-                let decoded = bytes.is_some_and(|bytes| {
-                    crate::color_png::decode(bytes, crate::color_png::PngHeader { size }, &mut ours)
-                });
-                assert!(decoded, "strike {ppem}, glyph {glyph}");
+                let decoded = bytes.and_then(|bytes| crate::color_png::decode(bytes, &mut ours));
+                assert_eq!(decoded, Some(size), "strike {ppem}, glyph {glyph}");
                 assert!(scaler.scale_color_bitmap_into(
                     glyph,
                     StrikeWith::Index(index as u32),
@@ -1089,13 +1087,31 @@ mod apple {
     /// Every Apple Color Emoji raster, hashed: every glyph some strike
     /// holds at 13 and 26 px, and every eighth one at each strike's own
     /// size, through `rasterize_key` (answer, placement and texels). The
-    /// sum was recorded at 1.13b B3's head (87846fe89), when swash decoded
-    /// every PNG, so the decoder KUI uses now must give the same bytes
-    /// (F-772, acceptance 2). Changed one texel, the sum changes.
+    /// sum was recorded at 87846fe89, when swash still decoded every PNG,
+    /// so the decoder KUI uses now must give the same bytes (F-772).
+    /// Changed one texel, the sum changes. The sum is of one version of
+    /// the font, named by its `sbix` length and `head` checksum: another
+    /// version skips the test, saying so (the ignored all-PNG test below
+    /// then stays the oracle).
     #[test]
     fn every_apple_raster_hashes_as_recorded() {
         const RECORDED: u64 = 0x11ac_019a_0ae5_2012;
+        const FONT: (usize, u32) = (191_134_508, 0x3efc_8fd7);
         let apple = Apple::new();
+        let swash = apple.font.as_swash();
+        let font = (
+            swash
+                .table(swash::tag_from_bytes(b"sbix"))
+                .map_or(0, <[u8]>::len),
+            swash
+                .table(swash::tag_from_bytes(b"head"))
+                .and_then(|head| head.get(8..12))
+                .map_or(0, |bytes| u32::from_be_bytes(bytes.try_into().unwrap())),
+        );
+        if font != FONT {
+            eprintln!("Apple Color Emoji is not the font the sum was recorded on: {font:?}");
+            return;
+        }
         let sbix = apple.sbix();
         let strikes: Vec<(u16, usize)> = (0..sbix.strike_count())
             .map(|index| sbix.strike(index).unwrap())
