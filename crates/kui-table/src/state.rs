@@ -26,8 +26,12 @@ pub const NO_KEY: RowKey = u32::MAX;
 /// build on the number.
 pub const MAX_SLOTS: u16 = 1_024;
 
-/// What one table cell displays: `Copy` and stack-resident so ticks allocate
-/// nothing.
+/// What one table cell displays: `Copy` and stack-resident.
+///
+/// A tick that draws [`Self::Num`], [`Self::Word`], [`Self::Dash`] or
+/// [`Self::Empty`] shapes and allocates nothing in Paint. [`Self::Text`] is
+/// the exception: a string the window's shape cache has not seen is shaped,
+/// and allocates, in the Paint that first draws it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Cell {
     /// Formatted numeric figure (zero-shape, zero-allocation numeric path).
@@ -35,6 +39,14 @@ pub enum Cell {
     /// Index into the table's static word table, pre-shaped at mount.
     Word(u8, Tone),
     /// Event-rate inline text (ellipsizes at the column track's edge).
+    ///
+    /// Each new string costs one shape, with its allocations, in the slot's
+    /// Paint; a string seen before is a shape-cache hit. Use it for values
+    /// that change at event rate (a status line, a label typed by the user),
+    /// not for values that tick: a ticking value in the numeric alphabet (a
+    /// clock, a count, a code of digits) draws through [`Self::Num`] with
+    /// [`Num::from_buf`], which never shapes, and a value from a short fixed
+    /// list draws through [`Self::Word`].
     Text(InlineText<24>, Tone),
     /// Missing value (`"—"` in muted-dim stale ink).
     Dash,
@@ -279,6 +291,12 @@ kui_core::state! {
 impl TableState {
     /// Allocate state for up to `slots` mounted rows (at most [`MAX_SLOTS`],
     /// `1,024`) of `row_h` logical points each.
+    ///
+    /// Mount about as many slots as can be seen: every mounted slot is a
+    /// node that repaints on its own row's ticks whether it is in view or
+    /// not, so slots far past the viewport cost Paint and buy nothing. This
+    /// holds until the virtual list and virtual table mount only the rows
+    /// in view.
     ///
     /// # Panics
     ///
@@ -641,4 +659,19 @@ impl<S: State> ScrollAt for TableScroll<S> {
 #[must_use]
 pub(crate) fn row_y(slot: u16, row_h: f32) -> f32 {
     f32::from(slot) * row_h
+}
+
+/// Slot `slot`'s span `[y0, y1]` within `Rows`, both ends snapped to whole
+/// device pixels at `scale`: slot boxes measured and placed on these spans
+/// tile `Rows` with no gap and no overlap whatever `row_h * scale` is (a
+/// row height of 20.4 points at 1x gives 20- and 21-pixel slots).
+#[inline]
+#[must_use]
+pub(crate) fn slot_span(slot: u16, row_h: f32, scale: f32) -> [f32; 2] {
+    // `slot < MAX_SLOTS`, so `slot + 1` cannot overflow; slot `i`'s bottom
+    // and slot `i + 1`'s top are one product, so they snap alike.
+    [
+        kui_core::layout::snap(row_y(slot, row_h), scale),
+        kui_core::layout::snap(row_y(slot.saturating_add(1), row_h), scale),
+    ]
 }

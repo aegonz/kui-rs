@@ -9,7 +9,7 @@ use kui_app::testing::{Env, Harness};
 use kui_core::cells::Local;
 use kui_core::input::{Input, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::{Align, Align2, Constraints, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
     BUILD, Body, BuildCx, Config, MEASURE, Marks, MeasureCx, PAINT, PLACE, PROPS, PaintCx, Phases,
@@ -668,7 +668,15 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
             !resized.contains(&table_node) && !resized.contains(&head_node),
             "{label}: Table and Head must never resize on append: {resized:?}"
         );
-        // Only Rows + 1 slot (slot 6) paint (plus ScrollBar if overflow changed); Head paints 0.
+        // Only Rows, 1 slot (slot 6) and the ScrollBar paint: the bar's
+        // Paint reads the placed extent, which a new content height
+        // rewrites, so it repaints on every count change, overflowing or
+        // not. Head paints 0.
+        assert_eq!(
+            v.lane(PAINT),
+            3,
+            "{label}: append paints Rows, slot 6 and the scrollbar, nothing else"
+        );
         let painted_slots: Vec<NodeId> = delta
             .segments()
             .iter()
@@ -2190,5 +2198,229 @@ fn the_timing_checks_tick_holds_its_asserts() {
     );
     for _ in 0..8 {
         assert_eq!(load.step(), 50);
+    }
+}
+
+/// A column wider than 48 characters stops where its table is built: a
+/// track is sized from that many figure zeros, and a figure holds at most
+/// 48 bytes (G20).
+#[test]
+#[should_panic(expected = "at most 48 characters a column")]
+fn a_column_over_48_characters_stops_where_it_is_built() {
+    static WIDE: [Col; 1] = [Col {
+        chars: 49,
+        ..NARROW
+    }];
+    let _ = table_over(&WIDE);
+}
+
+/// The control: a 48-character column builds.
+#[test]
+fn a_column_of_48_characters_builds() {
+    static WIDE: [Col; 1] = [Col {
+        chars: 48,
+        ..NARROW
+    }];
+    let _ = table_over(&WIDE);
+}
+
+/// A 20-point-row table over `COLS` with its figures and text styles
+/// declared as given, mounted and laid out (G13's checks run in its first
+/// Measure).
+fn mount_with_styles(figures: TextStyle, text: TextStyle) {
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let mut declared = DeclaredStyles::new();
+    let figures = declared.declare(&figures);
+    let text = declared.declare(&text);
+    let config = Config {
+        nodes: 512,
+        rows: 64,
+        text: Some(TextConfig::new(fonts, declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(600, 400, 1.0);
+    let (themes, state) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 4, 20.0),
+            rows: (0..4_i64)
+                .map(|i| cx.local(Product::new(1000 + i * 5, "BOX")))
+                .collect(),
+            link_live: cx.local(true),
+            parent_bump: cx.local(0),
+        });
+        lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
+            s.table.set_rows(marks, (0..4_u32).map(Slot::row), 4);
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(TableScreen {
+        source: Source::new(Shelf::table(state), shelf_row),
+        figures,
+        text,
+        cols: &COLS,
+        scrollbar: true,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+}
+
+fn style_12() -> TextStyle {
+    TextStyle::default().font_size(12.0).line_height(1.25)
+}
+
+/// G13's control: the stack's own styles (numeric single-line figures,
+/// single-line text) mount.
+#[test]
+fn numeric_figures_and_single_line_text_mount() {
+    mount_with_styles(style_12().numeric().single_line(), style_12().single_line());
+}
+
+/// G13: a text style that can wrap (`max_lines` 0, the default) would draw
+/// over the next row, so a debug build stops at the first Measure.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "text style must be single-line")]
+fn a_wrapping_text_style_stops_a_debug_build() {
+    mount_with_styles(style_12().numeric().single_line(), style_12());
+}
+
+/// G13: a figures style that is not numeric would shape (and allocate) in
+/// a tick's Paint, so a debug build stops at the first Measure.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "figures style must be numeric")]
+fn a_figures_style_that_is_not_numeric_stops_a_debug_build() {
+    mount_with_styles(style_12().single_line(), style_12().single_line());
+}
+
+/// G13: an underlined figures style breaks the numeric glyph runs, so a
+/// debug build stops at the first Measure.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "figures style must be numeric")]
+fn a_decorated_figures_style_stops_a_debug_build() {
+    let mut figures = style_12().numeric().single_line();
+    figures.decoration = kui_text::TextDecoration::UNDERLINE;
+    mount_with_styles(figures, style_12().single_line());
+}
+
+/// G12: at a row height whose device height is fractional (20.4 points at
+/// 1x), the slot boxes still tile `Rows`: each starts where the last ends
+/// (no 1-pixel dead strip, no overlap), every one is 20 or 21 pixels, and
+/// together they span the rows' snapped height.
+#[test]
+fn slot_boxes_tile_at_a_fractional_row_height() {
+    let (phases, _state, _, _, _delta) = mount_shelf(
+        32,
+        16,
+        20.4,
+        (0..10_u32).map(Slot::row),
+        (500, 400),
+        &kui_widgets::probe::THEME,
+    );
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+    let rects: Vec<[f32; 4]> = slots[..10]
+        .iter()
+        .map(|&n| phases.rect(n).expect("slot rect"))
+        .collect();
+    assert_eq!(rects[0][1], 0.0);
+    for pair in rects.windows(2) {
+        assert_eq!(
+            pair[0][1] + pair[0][3],
+            pair[1][1],
+            "slot boxes must tile: {pair:?}"
+        );
+    }
+    for r in &rects {
+        assert!(r[3] == 20.0 || r[3] == 21.0, "slot height {}", r[3]);
+    }
+    assert_eq!(rects[9][1] + rects[9][3], 204.0);
+}
+
+/// G3: flipping `.alerts()` on a mounted table remounts its slots (the flag
+/// decides their mount-fixed `WAKES` bit) instead of rebinding them, which
+/// stopped a debug build and dropped the alert wake in release.
+#[test]
+fn flipping_alerts_on_a_mounted_table_remounts_its_slots_with_wakes() {
+    #[derive(PartialEq)]
+    struct AlertsParent {
+        state: StateId<Shelf>,
+        figures: StyleId,
+        text: StyleId,
+    }
+    impl Component for AlertsParent {
+        fn view(&self, ui: &mut Ui<'_>) {
+            let alerts = *ui.read(&ui.state(self.state).parent_bump) % 2 == 1;
+            let source = Source::new(Shelf::table(self.state), shelf_row);
+            ui.add(
+                Table::new(&COLS, source, shelf_cell, shelf_ink)
+                    .words(&WORDS)
+                    .styles(self.figures, self.text)
+                    .alerts(alerts),
+            );
+        }
+    }
+
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(500, 300, 1.0);
+    let (themes, state) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 6, 20.0),
+            rows: (0..8_i64)
+                .map(|i| cx.local(Product::new(1000 + i * 5, "TAG")))
+                .collect(),
+            link_live: cx.local(true),
+            parent_bump: cx.local(0),
+        });
+        lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 8);
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(AlertsParent {
+        state,
+        figures: styles.figures,
+        text: styles.text,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let wakes = |phases: &Phases| -> Vec<bool> {
+        nodes_of::<SlotRowBody<Shelf, Product>>(phases)
+            .into_iter()
+            .map(|n| {
+                phases
+                    .nodes()
+                    .node(n)
+                    .expect("slot node")
+                    .flags()
+                    .contains(NodeFlags::WAKES)
+            })
+            .collect()
+    };
+    assert_eq!(wakes(&phases), vec![false; 6]);
+
+    for (bump, on) in [(1_u32, true), (2, false)] {
+        phases.lease().update(state, |s, marks| {
+            s.parent_bump.set(marks, bump);
+        });
+        delta.reset();
+        phases.frame(false, &mut delta);
+        assert_eq!(wakes(&phases), vec![on; 6], "alerts {on}");
     }
 }

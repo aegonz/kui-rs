@@ -4,12 +4,20 @@
 use kui_core::layout::Align;
 use kui_core::numeric::{MAX_NUM_BYTES, Num, NumBuf};
 use kui_core::phase::MeasureCx;
-use kui_text::StyleId;
+use kui_text::{StyleId, TextDecoration, TextShaping};
 
 use crate::state::Col;
 
 /// Maximum columns supported inline with zero heap allocation per row.
 pub(crate) const MAX_COLS: usize = 32;
+
+/// Maximum [`Col::chars`]: a track is sized from that many figure zeros,
+/// and a formatted figure holds at most [`MAX_NUM_BYTES`] bytes.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "MAX_NUM_BYTES (48) fits a u8"
+)]
+pub(crate) const MAX_CHARS: u8 = MAX_NUM_BYTES as u8;
 
 /// Horizontal padding on each side of a column cell, in logical points.
 pub(crate) const CELL_PAD_X: f32 = 6.0;
@@ -131,12 +139,25 @@ impl LineFit {
 }
 
 /// Stop a debug build when a style's line is taller than the height `fit`
-/// draws it in. Release builds skip the probes.
+/// draws it in, or when a style breaks what the table draws with it: the
+/// text style must be single-line (a row draws one line, so a wrapping
+/// style would draw over the next row), and the figures style numeric,
+/// single-line and undecorated (so a tick draws from the numeric table and
+/// never shapes or allocates in Paint). Release builds skip the probes.
 fn check_line_fit(cx: &mut MeasureCx<'_>, figures: StyleId, text: StyleId, fit: LineFit) {
     if !cfg!(debug_assertions) {
         return;
     }
     if fit.figures != 0.0 {
+        assert!(
+            cx.text_style(figures).is_none_or(|s| {
+                s.shape.shaping == TextShaping::Numeric
+                    && s.shape.max_lines == 1
+                    && s.decoration == TextDecoration::NONE
+            }),
+            "table figures style must be numeric, single-line and undecorated \
+             (`TextStyle::numeric().single_line()`)"
+        );
         let line = cx.numeric(Num::uint(0), figures).size.height;
         assert!(
             line <= fit.figures,
@@ -145,6 +166,10 @@ fn check_line_fit(cx: &mut MeasureCx<'_>, figures: StyleId, text: StyleId, fit: 
         );
     }
     if fit.text != 0.0 {
+        assert!(
+            cx.text_style(text).is_none_or(|s| s.shape.max_lines == 1),
+            "table text style must be single-line (`TextStyle::single_line()`)"
+        );
         let line = cx.text_within(DASH, text, f32::INFINITY).size.height;
         assert!(
             line <= fit.text,

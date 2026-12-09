@@ -8,7 +8,12 @@
 //!   so ingest applies, reducers, and input handlers call the same writers.
 //! - **Fixed columns and pooled slots:** one [`SlotRowBody`] node per mounted
 //!   slot (`<= 1,024`). A live tick repaints strictly the changed live slots
-//!   with zero Build, Measure, Place, Props, or heap allocations.
+//!   with zero Build, Measure, Place, Props, or heap allocations (a
+//!   [`Cell::Text`] string the window has not shaped before is the one
+//!   exception: it shapes, once, in the Paint that first draws it).
+//! - **Mount about as many slots as can be seen:** a mounted slot repaints
+//!   on its row's ticks whether it is in view or not, until the virtual list
+//!   and virtual table mount only the rows in view.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::must_use_candidate)]
