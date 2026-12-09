@@ -993,6 +993,7 @@ fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
 #[allow(clippy::too_many_lines)]
 fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
     const CAP: u16 = 16;
+    const VISIBLE: usize = 5;
     let (mut phases, st, _, mut delta) = mount_keyed(
         64,
         CAP,
@@ -1143,10 +1144,11 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
 
         /// A cursor or pivot writer ran 0 B/M/P, marked no row cell and
         /// exactly the looks whose expected value changed, ran the port's and
-        /// its bar's 2 Props whenever the top row moved (`rows_at_top`, before
-        /// and after), and repainted the selection node once if its rect moved
-        /// plus the head once if the offset left or reached 0; a slot reads
-        /// no look, so none repaints.
+        /// its bar's 2 Props exactly when the top row moved (`rows_at_top`,
+        /// before and after), and repainted the selection node once if its
+        /// rect moved plus the head once if the offset left or reached 0; a
+        /// slot reads no look, so none repaints. `reveals` says the writer
+        /// reveals the cursor (`select`, `nav`; not `set_pivot`).
         #[allow(clippy::too_many_arguments)]
         fn check_writes(
             &self,
@@ -1157,6 +1159,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
             revs: &[(u32, u32)],
             prev_rect: Option<(u16, u8)>,
             rows_at_top: (Option<usize>, Option<usize>),
+            reveals: bool,
             lanes: [u64; 5],
         ) {
             let [build, measure, place, props, paint] = lanes;
@@ -1174,13 +1177,31 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 "step {step}: marked looks differ from changed looks"
             );
             let (before, after) = rows_at_top;
-            // A moved top row runs the port's and its bar's Props; a reveal
-            // that rewrites an offset stored past the end runs them with the
-            // top row unchanged.
-            assert!(
-                props == 2 || (props == 0 && before == after),
-                "step {step}: {props} Props for a top row {before:?} -> {after:?}"
-            );
+            if !self.slots.is_empty() {
+                assert!(
+                    before.is_some() && after.is_some(),
+                    "step {step}: no slot at the viewport's top ({before:?} -> {after:?})"
+                );
+            }
+            // A moved top row runs the port's and its bar's Props. One known
+            // waste: kui-widgets' `reveal_y` stores the offset unclamped, so
+            // revealing either of the last 2 rows rewrites an offset past the
+            // end and runs them with the top row unchanged; allowed only
+            // there.
+            let at_end = after.is_some_and(|top| top + VISIBLE >= self.slots.len());
+            let scrolled = 2 * u64::from(before != after);
+            if reveals {
+                assert!(
+                    props == scrolled || (at_end && before == after && props == 2),
+                    "step {step}: {props} Props for a top row {before:?} -> {after:?}"
+                );
+            } else {
+                assert_eq!(
+                    (props, before),
+                    (0, after),
+                    "step {step}: a writer that does not reveal scrolled"
+                );
+            }
             let moved = u64::from(prev_rect != self.sel_rect());
             let head = u64::from((before == Some(0)) != (after == Some(0)));
             assert_eq!(
@@ -1394,6 +1415,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     &revs,
                     prev_rect,
                     rows_at_top,
+                    true,
                     lanes,
                 );
             }
@@ -1437,6 +1459,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     &revs,
                     prev_rect,
                     rows_at_top,
+                    true,
                     lanes,
                 );
             }
@@ -1481,6 +1504,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     &revs,
                     prev_rect,
                     rows_at_top,
+                    false,
                     lanes,
                 );
             }
@@ -2423,8 +2447,8 @@ fn scroll_port_sync_at_start_after_noop_pre_mount_reveal() {
 }
 
 /// The timing check's arrow holds its own asserts (0 Build, Measure and
-/// Place, Props only for a scroll, one Paint and segment) over a full walk
-/// down and back.
+/// Place, Props exactly when the reveal scrolls, one Paint and segment) over
+/// a full walk down and back.
 #[test]
 fn the_timing_checks_arrow_holds_its_asserts() {
     let mut load = kui_table::ab::ArrowLoad::new(
