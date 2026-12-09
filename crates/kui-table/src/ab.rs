@@ -1,6 +1,6 @@
-//! The table's tick: the timing check's `table/` frames (kui-render-bench's
-//! `ab`) and the perfcheck rows `table/tick_256x50*`, one definition for
-//! both. Not API.
+//! The table's tick and arrow: the timing check's `table/` frames
+//! (kui-render-bench's `ab`) and the perfcheck rows `table/tick_256x50*` and
+//! `table/arrow`, one definition for both. Not API.
 //!
 //! [`TickLoad`] mounts a 50-slot table over 256 keyed 128-byte product rows
 //! in 8 fixed numeric columns, built as its [`Arm`] says. Each
@@ -13,6 +13,15 @@
 //! every row's `units`, kept within four digits (1,000 to 9,999), so a long
 //! run draws the same glyph counts as a short one.
 //!
+//! [`ArrowLoad`] mounts a 64-slot table over keys 0 to 63, 10 rows shown.
+//! Each [`ArrowLoad::step`] selects the next key from code, as an arrow key
+//! does, walking keys 12 to 38 and back, so the 2-row reveal scrolls by one
+//! row at each end and the offset never reaches 0 (the head stays still).
+//! Each step asserts 0 Build, Measure and Place visits, the port's and its
+//! bar's Props exactly on the steps whose reveal scrolls (the walk's top row
+//! is computed apart), and one Paint and one segment, the selection node's
+//! (a slot reads no look), so a step that did less stops the run.
+//!
 //! The caller brings the theme and the fonts, so the table reaches no theme
 //! crate and no test font of its own (kui-core's dependency gate).
 
@@ -21,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
 use kui_core::layout::Align;
+use kui_core::node::NodeId;
 use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
     BUILD, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
@@ -471,14 +481,40 @@ const ARROW_KEYS: u16 = 64;
 /// The lowest and highest keys its cursor walks: away from both ends, so
 /// the offset never reaches 0 and the head never repaints.
 const ARROW_WALK: (u32, u32) = (12, 38);
+/// The rows its viewport shows.
+const ARROW_ROWS: u32 = 10;
+/// The reveal's margin, in rows.
+const ARROW_MARGIN: u32 = 2;
 
 /// The table's arrow, mounted and settled (see the module doc).
 pub struct ArrowLoad {
     phases: Phases,
     delta: FrameDelta,
     state: StateId<ShelfState>,
+    /// The selection node: the one node each step repaints.
+    selection: NodeId,
     key: u32,
     down: bool,
+    /// The top shown row, as the 2-row reveal must leave it.
+    top: u32,
+}
+
+/// The first node in `phases` whose body is a `B`, depth first.
+fn find_body<B: kui_core::phase::Body>(phases: &Phases) -> Option<NodeId> {
+    let nodes = phases.nodes();
+    let mut stack = vec![phases.root()];
+    while let Some(node) = stack.pop() {
+        if phases.body::<B>(node).is_some() {
+            return Some(node);
+        }
+        stack.extend(
+            nodes
+                .children(node)
+                .into_iter()
+                .flat_map(|kids| kids.iter()),
+        );
+    }
+    None
 }
 
 impl ArrowLoad {
@@ -493,12 +529,17 @@ impl ArrowLoad {
         let slots = (0..u32::from(ARROW_KEYS)).map(Slot::row);
         // The head and 10 rows of 20 points.
         let (phases, delta, state) = mount(theme, fonts, Arm::Plain, ARROW_KEYS, slots, (960, 220));
+        let selection = find_body::<crate::table::SelectionBody<ShelfState>>(&phases)
+            .expect("the table mounts its selection node");
         let mut load = Self {
             phases,
             delta,
             state,
+            selection,
             key: 20,
             down: true,
+            // Key 20 revealed from the top: 2 rows below it.
+            top: 20 + ARROW_MARGIN + 1 - ARROW_ROWS,
         };
         load.select();
         load.delta.reset();
@@ -519,9 +560,9 @@ impl ArrowLoad {
     ///
     /// # Panics
     ///
-    /// If the frame ran any Build, Measure or Place visit, Props other than
-    /// none or the port's and its bar's (2), or did not repaint exactly the
-    /// selection node into one segment.
+    /// If the frame ran any Build, Measure or Place visit, other than the
+    /// port's and its bar's Props (2) exactly when the reveal scrolls, or did
+    /// not repaint exactly the selection node into one segment.
     #[inline]
     pub fn step(&mut self) -> u64 {
         if self.key >= ARROW_WALK.1 {
@@ -535,6 +576,13 @@ impl ArrowLoad {
             self.key - 1
         };
         self.select();
+        // The reveal keeps the selected row 2 rows inside the viewport.
+        let top = self.top.clamp(
+            self.key + ARROW_MARGIN + 1 - ARROW_ROWS,
+            self.key - ARROW_MARGIN,
+        );
+        let props = if top == self.top { 0 } else { 2 };
+        self.top = top;
 
         let before = self.phases.visits();
         self.delta.reset();
@@ -543,18 +591,19 @@ impl ArrowLoad {
         assert_eq!(v.lane(BUILD), 0, "arrow must run 0 Build");
         assert_eq!(v.lane(MEASURE), 0, "arrow must run 0 Measure");
         assert_eq!(v.lane(PLACE), 0, "arrow must run 0 Place");
-        assert!(
-            matches!(v.lane(PROPS), 0 | 2),
-            "arrow must run Props only for a scroll (port and bar)"
+        assert_eq!(
+            v.lane(PROPS),
+            props,
+            "arrow must run the port's and its bar's Props exactly when it scrolls"
         );
         assert_eq!(
             v.lane(PAINT),
             1,
             "arrow must repaint only the selection node"
         );
-        assert_eq!(
-            self.delta.segments().len(),
-            1,
+        let segments = self.delta.segments();
+        assert!(
+            segments.len() == 1 && segments[0].id.index() == self.selection.index(),
             "arrow must emit only the selection node's segment"
         );
         v.lane(PAINT)
