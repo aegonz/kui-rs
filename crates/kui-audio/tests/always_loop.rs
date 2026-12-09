@@ -141,6 +141,110 @@ fn always_loop_keeps_playing_hidden_with_zero_stops_and_bounded_control_wakes() 
 }
 
 // ---------------------------------------------------------------------------
+// SleepingIsAllowed is written at a start and when it changes, not at every
+// running wake; a start that fails writes nothing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sleeping_is_allowed_is_written_on_change_not_at_every_running_wake() {
+    let (audio, mut src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    let tx = audio.tx();
+    let id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert_eq!(src.last_sleeping_allowed(), Some(false));
+    let writes_at_start = src.sleeping_allowed_writes();
+    let wakes_start = audio.control_wakes();
+    // About 5 idle_tails of running wakes, a callback every 10 ms.
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(10));
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = src.drive_callback(t, t, true);
+    }
+    let wakes = audio.control_wakes() - wakes_start;
+    assert!(wakes >= 3, "the control thread woke while running: {wakes}");
+    assert_eq!(
+        src.sleeping_allowed_writes(),
+        writes_at_start,
+        "no write while the value holds, over {wakes} running wakes"
+    );
+
+    // The loop stops: a change, so the next running wake writes 1 (and the
+    // idle stop that follows writes 1 again).
+    tx.stop_loop(id);
+    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let _ = src.drive_callback(t, t, true);
+    assert!(
+        wait_sleeping_allowed(&src, true, Duration::from_secs(1)),
+        "SleepingIsAllowed returns to 1 once always_live clears"
+    );
+}
+
+#[test]
+fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
+    let (audio, mut src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    audio.hold_warm(true);
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(wait_sleeping_allowed(&src, true, Duration::from_secs(1)));
+    let (starts, stops) = (audio.stats().starts, audio.stats().stops);
+    let writes = src.sleeping_allowed_writes();
+
+    // The output already runs, so no start writes the 0: a running wake does.
+    let tx = audio.tx();
+    let id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    for _ in 0..30 {
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = src.drive_callback(t, t, true);
+        if src.last_sleeping_allowed() == Some(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(src.last_sleeping_allowed(), Some(false));
+    assert_eq!(src.sleeping_allowed_writes(), writes + 1);
+
+    // The loop stops; the output stays held warm, so a running wake writes 1.
+    tx.stop_loop(id);
+    for _ in 0..30 {
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = src.drive_callback(t, t, true);
+        if src.last_sleeping_allowed() == Some(true) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(src.last_sleeping_allowed(), Some(true));
+    assert_eq!(src.sleeping_allowed_writes(), writes + 2);
+    assert_eq!(
+        (audio.stats().starts, audio.stats().stops),
+        (starts, stops),
+        "the output ran throughout, so the writes were the running wakes'"
+    );
+}
+
+#[test]
+fn a_failed_start_leaves_sleeping_is_allowed_unwritten() {
+    let (audio, src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    src.set_start_fails(true);
+    let tx = audio.tx();
+    let _id = tx
+        .start_loop(ALARM_A, Scope::Always)
+        .expect("Always start answers Ok; the unit's start fails later");
+    assert!(
+        src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)),
+        "a failed start leaves the output in NoOutput"
+    );
+    assert_eq!(
+        src.last_sleeping_allowed(),
+        None,
+        "no SleepingIsAllowed = 0 is left behind by a start that failed"
+    );
+    assert_eq!(src.sleeping_allowed_writes(), 0);
+}
+
+// ---------------------------------------------------------------------------
 // AU-3 test 2: Plain App loop still parks beside live Always loop; after Always
 // stops, output stops after idle_tail and takes 0 callbacks & 0 wakes
 // ---------------------------------------------------------------------------
