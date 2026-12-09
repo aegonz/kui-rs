@@ -128,9 +128,10 @@ impl JobQueue {
         }
         let wakes = job.owes_wake();
         let removed = job.queue_into(&mut waiting.jobs);
-        // A cancel that took its request out was not queued: nothing to
-        // wake for.
-        let owed = wakes && removed.is_none() && !self.queued.swap(true, Ordering::SeqCst);
+        // A cancel that took its request out finds the latch that request
+        // set (only an empty pop or a take clears it, under this lock), so
+        // it owes no wake: nothing of it was queued.
+        let owed = wakes && !self.queued.swap(true, Ordering::SeqCst);
         drop(waiting);
         drop(removed);
         owed
