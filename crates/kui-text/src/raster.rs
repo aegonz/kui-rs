@@ -16,9 +16,9 @@ use swash::zeno::{self, Angle, Command, Fill, Format, PathData, Transform, Vecto
 use crate::GlyphKey;
 use crate::color_glyph::{
     APPLE_COLOR_EMOJI, APPLE_EMOJI_SIDE_EM, Anchor, CbdtImage, Cblc, ColorClass, MAX_SIDE,
-    Resolved, Sbix, choose_strike, drawable, place,
+    Resolved, Sbix, choose_strike, drawable, place, sbix_offset,
 };
-use crate::color_png::{self, PngHeader};
+use crate::color_png;
 use crate::resample::{KEEP_TEXELS, Resampler};
 
 /// A face of the font library at the weight it draws, as a style
@@ -232,7 +232,8 @@ struct BitmapFace {
     /// rasterizer handed faces of two libraries never reads one's facts
     /// for the other's (a fontdb id is unique only in its database).
     key: swash::CacheKey,
-    /// Its images are sbix PNGs (else CBDT bitmaps).
+    /// Its images are sbix PNGs (else CBDT bitmaps), by swash's rule
+    /// ([`sbix_offset`]).
     sbix: bool,
     /// Apple Color Emoji: centre-anchored images ([`Anchor::Centre`]).
     apple: bool,
@@ -305,7 +306,7 @@ impl ColorBitmaps {
             .is_some_and(|name| name.chars().eq(APPLE_COLOR_EMOJI.chars()));
         let face = BitmapFace {
             key: swash.key,
-            sbix: Sbix::of(&swash).is_some(),
+            sbix: sbix_offset(&swash) != 0,
             apple,
         };
         self.face = Some(face);
@@ -336,7 +337,11 @@ impl ColorBitmaps {
         };
         let drawn = anchor.drawn_side(size);
         if face.sbix {
-            let sbix = Sbix::of(swash)?;
+            // An sbix table KUI cannot read (past the file, or no `maxp`)
+            // fails: CBDT is never read in its place.
+            let Some(sbix) = Sbix::of(swash) else {
+                return Some(Err(ColorFailed));
+            };
             // A strike of ppem 0 has no scale to draw at: it holds
             // nothing.
             let holding = (0..sbix.strike_count()).filter_map(|index| {
@@ -658,12 +663,11 @@ impl GlyphRasterizer {
             // sbix: KUI's own decode of the PNG the record names, to the
             // size its header gave (the record's).
             Some(record) => {
-                let decoded_ok = Sbix::of(&swash)
+                let decoded_size = Sbix::of(&swash)
                     .and_then(|sbix| sbix.png(&record))
-                    .is_some_and(|bytes| {
-                        color_png::decode(bytes, PngHeader { size: record.size }, &mut decoded.data)
-                    });
-                (record.size, decoded_ok.then_some(record.origin))
+                    .and_then(|bytes| color_png::decode(bytes, &mut decoded.data));
+                let origin = (decoded_size == Some(record.size)).then_some(record.origin);
+                (record.size, origin)
             }
             // CBDT: swash's decode, until F-772's second part. Its
             // placement at scale 1 is the bitmap's own bearings (top y

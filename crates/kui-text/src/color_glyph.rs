@@ -48,20 +48,16 @@
 //!   swash's colour bitmap path is never asked, so a COLR face's bitmaps
 //!   draw nothing (its glyphs draw from COLR or outlines).
 //!
+//! KUI picks sbix or CBDT by swash's own rule ([`sbix_offset`]), so swash
+//! never decodes a table KUI did not read: an sbix table KUI cannot read
+//! fails, counted, and is never read as CBDT.
+//!
 //! **The limit until F-772's second part.** swash locates and decodes CBDT
 //! images, and its reads of them are not bounded here: a PNG's declared
 //! size is allocated before KUI's check, a 16-bit PNG panics, a raw bitmap
-//! shorter than its metrics, or one of no width in a 1, 2 or 4-bit strike
-//! (formats 1, 6), panics, and its sizes wrap in u32. swash also picks its
-//! colour bitmap table by another rule than KUI's, so on a face whose
-//! table directory is malformed it decodes what KUI never read: an sbix
-//! table whose directory entry runs past the file, or a face with no
-//! `maxp`, is CBDT to KUI and sbix to swash, which then decodes the
-//! glyph's sbix record unchecked; an sbix entry at offset 0 is sbix to KUI
-//! and CBDT to swash, which then searches a CBLC index KUI never checked
-//! (a format 4 one never ends). Each needs a table directory no real font
-//! has; faces a library loads only through its gates (no user-installed
-//! face, no third-party colour font) until then.
+//! of no width in a 1, 2 or 4-bit strike (formats 1, 6) panics, and its
+//! sizes wrap in u32. Faces a library loads only through its gates (no
+//! user-installed face, no third-party colour font) until then.
 
 use swash::FontRef;
 use swash::tag_from_bytes;
@@ -245,6 +241,36 @@ pub(crate) struct Resolved {
     /// Where the PNG's bytes are in the table (start, end): the image
     /// glyph's record's.
     pub(crate) png: [usize; 2],
+}
+
+/// Where `face`'s table directory says its `sbix` table starts, 0 for
+/// none: swash's own reading, a binary search of the directory that leaves
+/// the table's length unchecked. swash decodes a face's colour bitmaps
+/// from sbix exactly when this is not 0, and from CBDT otherwise; KUI
+/// picks by the same rule, so the two never read different tables (an
+/// sbix entry past the file is sbix to both, and fails; one at offset 0 is
+/// CBDT to both).
+pub(crate) fn sbix_offset(face: &FontRef<'_>) -> u32 {
+    let directory = |face: &FontRef<'_>| -> Option<u32> {
+        let base = face.offset as usize;
+        let tag = u32::from_be_bytes(*b"sbix");
+        let (mut low, mut high) = (0, usize::from(u16_at(face.data, base.checked_add(4)?)?));
+        while low < high {
+            let middle = (low + high) / 2;
+            let record = base.checked_add(12)?.checked_add(middle.checked_mul(16)?)?;
+            match tag.cmp(&u32_at(face.data, record)?) {
+                std::cmp::Ordering::Less => high = middle,
+                std::cmp::Ordering::Greater => low = middle + 1,
+                std::cmp::Ordering::Equal => {
+                    let start = u32_at(face.data, record + 8)?;
+                    start.checked_add(u32_at(face.data, record + 12)?)?;
+                    return Some(start);
+                }
+            }
+        }
+        None
+    };
+    directory(face).unwrap_or(0)
 }
 
 /// A face's sbix table, read raw.

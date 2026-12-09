@@ -302,7 +302,9 @@ pub(crate) mod tests {
     /// It is here rather than in `tests/alloc.rs` because [`GlyphBounds`]
     /// is crate-private. Bytes are counted where they are allocated and
     /// freed, so a thread's held bytes can go below what it started with
-    /// when it frees another's.
+    /// when it frees another's. A `realloc` counts only the change in
+    /// size: one that moves holds both blocks for a moment, which the peak
+    /// misses by at most the old block.
     struct Counting;
 
     thread_local! {

@@ -1,20 +1,24 @@
 //! F-772's malformed-font corpus for colour bitmap glyphs, sbix part
 //! (CBDT joins with F-772's second part). Each case is Tuffy with an sbix
-//! table whose one 20 ppem strike holds the case's records, run on its own
-//! thread through every KUI entry point that reads them (shaping, which
-//! measures the glyph's ink box; [`GlyphRasterizer::rasterize_key`];
-//! [`GlyphRasterizer::ink_box`]). A case is bounded in wall time (a hang),
-//! in its thread's CPU time (work) and in the bytes it holds at its peak
-//! (memory), each read from after the face is built, and held to an
-//! outcome written down before KUI decoded a PNG of its own (the F-772
-//! design, §5). A panic is reported by the case's name, as a panic.
+//! table whose 20 ppem strike holds the case's records, run on its own
+//! thread: the face is built and the glyph shaped first, then the glyph
+//! goes through the two KUI entry points that read its record, the
+//! worker's [`GlyphRasterizer::rasterize_key`] and the shaping thread's
+//! [`GlyphRasterizer::ink_box`]. Those two calls are bounded in wall time
+//! (a hang), in the thread's CPU time (work) and in the bytes it holds at
+//! its peak (memory), and held to an outcome written down in F-772's
+//! design before KUI decoded a PNG of its own; where png does otherwise,
+//! the case says so. A panic is reported by the case's name, as a
+//! panic.
 
 use std::sync::mpsc;
 use std::time::Duration;
 
 use swash::scale::image::Content;
 
-use super::color_tests::{font_file, tables_of, texels, tuffy_glyph, tuffy_sbix};
+use super::color_tests::{
+    cbdt_tables, font_file, small_image, tables_of, texels, tuffy_glyph, tuffy_sbix,
+};
 use super::*;
 use crate::color_glyph::tests::record;
 use crate::library::tests::{TUFFY, bundled};
@@ -209,8 +213,10 @@ const CPU: Duration = Duration::from_secs(1);
 
 /// The bytes a case may hold at its peak: one refused before its decode,
 /// and any other (a 1024 px image decoded and placed; the design's 48 MiB,
-/// from [`crate::color_glyph::MAX_SIDE`]).
-const REFUSING: u64 = 64 << 10;
+/// from [`crate::color_glyph::MAX_SIDE`]). A refusal holds 256 bytes; one
+/// that reached png's header read would hold about 20 KB, so 4 KiB (the
+/// design had 64 KiB) tells the two apart.
+const REFUSING: u64 = 4 << 10;
 const DRAWING: u64 = 48 << 20;
 
 /// What a case's thread measures, from [`Meter::arm`] to [`Meter::stop`].
@@ -242,7 +248,8 @@ impl Meter {
     }
 }
 
-/// This thread's CPU time, where the platform gives it.
+/// This thread's CPU time, where the platform gives it: on macOS, the
+/// one platform kui-text depends on libc for.
 #[cfg(target_os = "macos")]
 fn thread_cpu() -> Option<Duration> {
     let mut now = libc::timespec {
@@ -399,8 +406,12 @@ enum Expect {
     /// Refused before anything is decoded: failed, counted, no box, at a
     /// refusal's peak.
     Refused,
-    /// No bitmap: its outline draws (coverage).
+    /// No bitmap: its outline draws (coverage, with a box).
     Outline,
+    /// No bitmap and no outline: nothing draws, and it has no box.
+    Nothing,
+    /// A CBDT coverage bitmap draws in this box.
+    Mask([i32; 4]),
     /// No bitmap: its COLR layer draws (Tuffy's `A` in R 200 G 100 B 50
     /// at alpha 128).
     Colr,
@@ -435,7 +446,21 @@ fn check(wrong: &mut Vec<String>, name: &str, file: Vec<u8>, ask: Ask, expect: E
         }
         Expect::FailsDecoding => value.answer == Err(ColorFailed) && value.ink.is_some(),
         Expect::Refused => value.answer == Err(ColorFailed) && value.ink.is_none(),
-        Expect::Outline => value.answer.is_ok() && !value.colour && value.ink == value.placed,
+        Expect::Outline => {
+            value.answer == Ok(true)
+                && !value.colour
+                && value.placed.is_some()
+                && value.ink == value.placed
+        }
+        Expect::Nothing => {
+            value.answer == Ok(false) && value.placed.is_none() && value.ink.is_none()
+        }
+        Expect::Mask(placed) => {
+            value.answer == Ok(true)
+                && !value.colour
+                && value.placed == Some(*placed)
+                && value.ink == value.placed
+        }
         Expect::Colr => {
             let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
             value.answer == Ok(true)
@@ -520,11 +545,11 @@ fn narrow(rows: &[&[u8]]) -> Vec<Vec<u8>> {
     rows.iter().map(|row| row.to_vec()).collect()
 }
 
-/// Case 3: every colour type at 8 and 16 bits (and grey under 8) draws,
+/// Every colour type at 8 and 16 bits (and grey under 8) draws,
 /// to exact texels: 16 bits keep their high byte, grey is copied to each
 /// colour channel, a tRNS colour is clear, and no alpha is opaque.
 #[test]
-fn case_3_every_depth_and_colour_type_draws() {
+fn every_depth_and_colour_type_draws() {
     let trns = |key: u16| vec![chunk(b"tRNS", &key.to_be_bytes())];
     let rgb_trns = vec![chunk(b"tRNS", &wide([10, 20, 30]))];
     let grey = |v: u8, a: u8| [v, v, v, a];
@@ -608,12 +633,12 @@ fn ihdr_raw(size: [u32; 2], rest: [u8; 5]) -> Vec<u8> {
     data
 }
 
-/// Case 4 and every header KUI refuses: a size past [`MAX_SIDE`] (with a
+/// Every header KUI refuses: a size past [`MAX_SIDE`] (with a
 /// row of data), none, and what the PNG spec does not define, refused
 /// before anything is decoded, at a refusal's peak. A 1024 px header over
 /// one row of data passes the header and fails its decode, bounded.
 #[test]
-fn case_4_a_header_kui_refuses_is_never_decoded() {
+fn a_header_kui_refuses_is_never_decoded() {
     let one_row = |w: u32| zlib_stored(&vec![0; 1 + 4 * w as usize]);
     let with_row = |size: [u32; 2]| file(ihdr(size, 8, 6, 0), &[chunk(b"IDAT", &one_row(size[0]))]);
     let header = |data: Vec<u8>| file(chunk(b"IHDR", &data), &[]);
@@ -643,6 +668,16 @@ fn case_4_a_header_kui_refuses_is_never_decoded() {
             Expect::Refused,
         ));
     }
+    // Past MAX_SIDE in a strike of 2000 ppem: drawn at 20 px its box is
+    // 20 px, so only the header's own bound refuses it.
+    let mut big_strike = tuffy_sbix(&[('A', record([0, 0], b"png ", &with_row([2000, 2000])))]);
+    big_strike[12..14].copy_from_slice(&2000_u16.to_be_bytes());
+    cases.push((
+        "2000 square in a 2000 ppem strike",
+        face_of(big_strike),
+        Ask::Char('A'),
+        Expect::Refused,
+    ));
     let mut short = header(ihdr_raw([4, 4], [8, 6, 0, 0, 0]));
     short[11] = 12;
     cases.push(png_case("IHDR of 12 bytes", short, Expect::Refused));
@@ -652,12 +687,12 @@ fn case_4_a_header_kui_refuses_is_never_decoded() {
     check_all(cases);
 }
 
-/// Case 5, a characterization of png: a 1 × 1 RGBA PNG whose one IDAT
+/// A characterization of png: a 1 × 1 RGBA PNG whose one IDAT
 /// inflates to 128 MiB. png inflates the rows it needs and stops, so it
 /// draws its one clear texel, bounded; no KUI line can be broken to fail
 /// this, it pins what png does.
 #[test]
-fn case_5_an_idat_bomb_is_bounded() {
+fn an_idat_bomb_is_bounded() {
     check_all(vec![png_case(
         "IDAT bomb",
         file(
@@ -668,12 +703,12 @@ fn case_5_an_idat_bomb_is_bounded() {
     )]);
 }
 
-/// Case 12: malformed sbix records. A record past the table's end, one
+/// Malformed sbix records. A record past the table's end, one
 /// under its 8-byte header and a glyph past `maxp` are no record (the
 /// outline draws); a `dupe` of a `dupe`, a `flip` of a `flip`, a `jpg `
 /// and a PNG whose signature is wrong are refused before any decode.
 #[test]
-fn case_12_malformed_sbix_records() {
+fn malformed_sbix_records() {
     let png = rgba8(4, 3, tile);
     let glyph = |ch| tuffy_glyph(ch).to_be_bytes();
     let mut past_end = tuffy_sbix(&[('A', record([0, 0], b"png ", &png))]);
@@ -697,7 +732,7 @@ fn case_12_malformed_sbix_records() {
             "glyph past maxp",
             face(&[('A', record([0, 0], b"png ", &png))]),
             Ask::PastMaxp,
-            Expect::Outline,
+            Expect::Nothing,
         ),
         (
             "dupe of a dupe",
@@ -783,12 +818,12 @@ fn apng(frames: u32, chunks: Vec<Vec<u8>>) -> Vec<u8> {
     file(ihdr([4, 3], 8, 6, 0), &all)
 }
 
-/// Case 13, damaged streams: cut in its IDAT, a header alone, no image
+/// Damaged PNG streams: cut in its IDAT, a header alone, no image
 /// data, an empty IDAT and a bad CRC fail, counted, at their decode; so
 /// does an APNG whose first frame is smaller than its header (png refuses
 /// its frame bounds before KUI's own size check could).
 #[test]
-fn case_13_a_damaged_png_fails_at_its_decode() {
+fn a_damaged_png_fails_at_its_decode() {
     let whole = rgba8(4, 3, tile);
     let idat = rgba8_zlib(4, 3, tile);
     // Signature, IHDR, then IDAT's length and tag: its data starts at 41.
@@ -800,6 +835,10 @@ fn case_13_a_damaged_png_fails_at_its_decode() {
         1,
         vec![fctl(0, [2, 2]), chunk(b"IDAT", &rgba8_zlib(2, 2, tile))],
     );
+    let mut plte = chunk(b"PLTE", &[255, 0, 0, 0, 255, 0]);
+    *plte.last_mut().unwrap() ^= 1;
+    let bad_plte = png_of([2, 1], 8, 3, &[plte], &narrow(&[&[0, 1]]));
+    let no_iend = rgba8(4, 3, tile)[..41 + idat.len() + 4].to_vec();
     check_all(vec![
         png_case("cut in its IDAT", cut, Expect::FailsDecoding),
         png_case(
@@ -815,16 +854,16 @@ fn case_13_a_damaged_png_fails_at_its_decode() {
         ),
         png_case("a bad CRC", bad_crc, Expect::FailsDecoding),
         png_case("APNG, small first frame", small, Expect::FailsDecoding),
+        png_case("a PLTE with a bad CRC", bad_plte, Expect::FailsDecoding),
+        png_case("no IEND", no_iend, Expect::FailsDecoding),
     ]);
 }
 
-/// Case 13, streams that draw: data split across IDATs mid-row, Adam7
+/// PNG streams that draw: data split across IDATs mid-row, Adam7
 /// interlacing (one pixel wide too), an APNG's default image (in its
-/// animation or apart), a palette with tRNS; an iCCP or zTXt bomb is
-/// skipped, bounded. An index past the palette draws opaque black, as png
-/// defines it.
+/// animation or apart); an iCCP or zTXt bomb is skipped, bounded.
 #[test]
-fn case_13_png_streams_that_draw() {
+fn png_streams_that_draw() {
     let idat = rgba8_zlib(4, 3, tile);
     let split = file(
         ihdr([4, 3], 8, 6, 0),
@@ -849,15 +888,6 @@ fn case_13_png_streams_that_draw() {
             chunk(b"fdAT", &fdat),
         ],
     );
-    let plte = chunk(b"PLTE", &[255, 0, 0, 0, 255, 0, 0, 0, 255]);
-    let palette = png_of(
-        [4, 1],
-        8,
-        3,
-        &[plte.clone(), chunk(b"tRNS", &[0, 128])],
-        &narrow(&[&[0, 1, 2, 1]]),
-    );
-    let past_plte = png_of([2, 1], 8, 3, &[plte], &narrow(&[&[0, 5]]));
     let with = |before: Vec<u8>| file(ihdr([4, 3], 8, 6, 0), &[before, chunk(b"IDAT", &idat)]);
     check_all(vec![
         png_case(
@@ -882,28 +912,6 @@ fn case_13_png_streams_that_draw() {
             Expect::Draws(4, 3, tiles(4, 3)),
         ),
         png_case(
-            "palette tRNS",
-            palette,
-            Expect::Draws(
-                4,
-                1,
-                vec![
-                    [255, 0, 0, 0],
-                    [0, 255, 0, 128],
-                    [0, 0, 255, 255],
-                    [0, 255, 0, 128],
-                ],
-            ),
-        ),
-        // The design (§5, case 13) registered a failure here; png 0.18
-        // draws an index past PLTE as opaque black (its palette table's
-        // default entry), so this pins what png does.
-        png_case(
-            "palette index past PLTE",
-            past_plte,
-            Expect::Draws(2, 1, vec![[255, 0, 0, 255], [0, 0, 0, 255]]),
-        ),
-        png_case(
             "iCCP bomb",
             with(bomb_chunk(b"iCCP", b"icc")),
             Expect::Draws(4, 3, tiles(4, 3)),
@@ -916,10 +924,69 @@ fn case_13_png_streams_that_draw() {
     ]);
 }
 
-/// Case 16: a face with COLR, CPAL and sbix draws its COLR layers and
+/// Palette PNGs: a tRNS makes its entries clear or translucent. Where png
+/// reads past damage, as libpng does, the case pins it: an index past the
+/// palette draws opaque black, and a tRNS with a bad CRC, or longer than
+/// the palette, is dropped (the image draws opaque).
+#[test]
+fn palette_pngs_draw_as_png_reads_them() {
+    let plte = chunk(b"PLTE", &[255, 0, 0, 0, 255, 0, 0, 0, 255]);
+    let indices = narrow(&[&[0, 1, 2, 1]]);
+    let with = |trns: Vec<u8>| png_of([4, 1], 8, 3, &[plte.clone(), trns], &indices);
+    let mut bad_trns = chunk(b"tRNS", &[0, 128]);
+    *bad_trns.last_mut().unwrap() ^= 1;
+    let opaque = vec![
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [0, 255, 0, 255],
+    ];
+    check_all(vec![
+        png_case(
+            "palette tRNS",
+            with(chunk(b"tRNS", &[0, 128])),
+            Expect::Draws(
+                4,
+                1,
+                vec![
+                    [255, 0, 0, 0],
+                    [0, 255, 0, 128],
+                    [0, 0, 255, 255],
+                    [0, 255, 0, 128],
+                ],
+            ),
+        ),
+        // F-772's design registered a failure here; png 0.18 draws an
+        // index past PLTE as opaque black (its palette table's default
+        // entry), so this pins what png does.
+        png_case(
+            "palette index past PLTE",
+            png_of(
+                [2, 1],
+                8,
+                3,
+                std::slice::from_ref(&plte),
+                &narrow(&[&[0, 5]]),
+            ),
+            Expect::Draws(2, 1, vec![[255, 0, 0, 255], [0, 0, 0, 255]]),
+        ),
+        png_case(
+            "a tRNS with a bad CRC",
+            with(bad_trns),
+            Expect::Draws(4, 1, opaque.clone()),
+        ),
+        png_case(
+            "a tRNS past the palette",
+            with(chunk(b"tRNS", &[0, 128, 0, 0])),
+            Expect::Draws(4, 1, opaque),
+        ),
+    ]);
+}
+
+/// A face with COLR, CPAL and sbix draws its COLR layers and
 /// outlines, never its bitmaps, however malformed.
 #[test]
-fn case_16_a_colr_face_never_draws_its_bitmaps() {
+fn a_colr_face_never_draws_its_bitmaps() {
     let hybrid = || {
         let mut tables = tables_of(&super::color_tests::tuffy_with_colr());
         tables.push((
@@ -960,6 +1027,98 @@ fn an_sbix_strike_of_ppem_0_holds_nothing() {
         Ask::Char('A'),
         Expect::Outline,
     )]);
+}
+
+/// An sbix table of two strikes over `records`: the first of ppem
+/// `first`, the second of 20 ppem.
+fn two_strikes(first: u16, records: &[(char, Vec<u8>)]) -> Vec<u8> {
+    let one = tuffy_sbix(records);
+    // One strike's bytes: everything after the 12-byte header and offset.
+    let strike = &one[12..];
+    let mut sbix = one[..4].to_vec();
+    sbix.extend_from_slice(&2_u32.to_be_bytes());
+    let at = 16 + strike.len() as u32;
+    sbix.extend_from_slice(&16_u32.to_be_bytes());
+    sbix.extend_from_slice(&at.to_be_bytes());
+    sbix.extend_from_slice(strike);
+    sbix.extend_from_slice(strike);
+    sbix[16..18].copy_from_slice(&first.to_be_bytes());
+    sbix
+}
+
+/// A strike of ppem 0 beside one of 20: the glyph draws from the 20.
+#[test]
+fn a_strike_of_ppem_0_beside_a_real_one_is_passed_over() {
+    let records = [('A', record([0, 0], b"png ", &rgba8(4, 3, tile)))];
+    check_all(vec![(
+        "ppem 0, then 20",
+        face_of(two_strikes(0, &records)),
+        Ask::Char('A'),
+        Expect::Draws(4, 3, tiles(4, 3)),
+    )]);
+}
+
+/// Tuffy with a valid CBDT strike over `A` (an 8-bit 4 × 4 ramp at 20
+/// ppem, box `[1, -3, 5, 1]`) and an sbix table over `A` holding a 16-bit
+/// PNG (which panicked swash's decoder) whose table directory entry
+/// `patch` rewrites, as `(offset, length)`.
+fn two_tables(patch: impl Fn(u32, u32) -> (u32, u32), maxp: bool) -> Vec<u8> {
+    let ramp: Vec<u8> = [0, 85, 170, 255].repeat(4);
+    let (cblc, cbdt) = cbdt_tables(&[(20, 8, 'A', 1, small_image(1, 4, 4, &ramp))]);
+    let mut tables: Vec<_> = tables_of(TUFFY)
+        .into_iter()
+        .filter(|(tag, _)| maxp || tag != b"maxp")
+        .collect();
+    tables.push((*b"CBLC", cblc));
+    tables.push((*b"CBDT", cbdt));
+    tables.push((
+        *b"sbix",
+        tuffy_sbix(&[('A', record([0, 0], b"png ", &rgba16(4, 4, |_, _| [0; 4])))]),
+    ));
+    let mut file = font_file(&tables);
+    let count = usize::from(u16::from_be_bytes([file[4], file[5]]));
+    let entry = (0..count)
+        .map(|n| 12 + 16 * n)
+        .find(|&at| &file[at..at + 4] == b"sbix")
+        .expect("an sbix entry");
+    let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let (offset, length) = patch(word(entry + 8), word(entry + 12));
+    file[entry + 8..entry + 12].copy_from_slice(&offset.to_be_bytes());
+    file[entry + 12..entry + 16].copy_from_slice(&length.to_be_bytes());
+    file
+}
+
+/// Faces where KUI's reading of the table directory and swash's could
+/// differ, over a valid CBDT strike: KUI picks sbix or CBDT by swash's own
+/// rule, so swash decodes only what KUI located. An sbix entry that runs
+/// past the file, or one beside no `maxp`, is sbix to both and fails,
+/// counted (swash's CBDT is never asked); one at offset 0 is CBDT to both,
+/// and the CBDT strike KUI checked draws.
+#[test]
+fn kui_and_swash_read_the_same_colour_table() {
+    let past_file = two_tables(|offset, _| (offset, u32::MAX - offset), true);
+    let no_maxp = two_tables(|offset, length| (offset, length), false);
+    let at_zero = two_tables(|_, length| (0, length), true);
+    check_all(vec![
+        (
+            "sbix past the file",
+            past_file,
+            Ask::Char('A'),
+            Expect::Refused,
+        ),
+        (
+            "sbix with no maxp",
+            no_maxp,
+            Ask::Char('A'),
+            Expect::Refused,
+        ),
+        (
+            "sbix at offset 0",
+            at_zero,
+            Ask::Char('A'),
+            Expect::Mask([1, -3, 5, 1]),
+        ),
+    ]);
 }
 
 /// The controls: swash's own route over the same records trips the
