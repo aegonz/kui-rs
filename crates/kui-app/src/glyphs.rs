@@ -4,9 +4,11 @@
 //!
 //! - **The source** ([`TextSource`]): a key's words go back to kui-text's
 //!   [`GlyphKey`], which the library's [`RasterFaces`] rasters on the
-//!   worker's thread. Coverage is copied into the worker's scratch; a
-//!   colour glyph, a face the table does not hold and a raster past what a
-//!   raster holds are refused as kui-render's [`Raster`] names them.
+//!   worker's thread. Coverage, or a colour glyph's RGBA texels (straight
+//!   alpha, sRGB-encoded), are copied into the worker's scratch; a colour
+//!   glyph kui-text could not draw, a face the table does not hold and a
+//!   raster past what a raster holds are refused as kui-render's
+//!   [`Raster`] names them.
 //! - **The worker** ([`GlyphWorker::start`]): one `kui-raster` thread per
 //!   device, at user-interactive QoS (a frame may wait on it), started as
 //!   the window opens, and stopped and joined as it closes (off the frame
@@ -28,7 +30,7 @@ use kui_core::phase::Phases;
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_records::GlyphKeyBits;
 use kui_render::{DeviceShared, Raster, RasterOut, RasterSource, RasterStop};
-use kui_text::{FontLibrary, GlyphKey, GlyphRasterizer, RasterFaces, RasterImage};
+use kui_text::{FontLibrary, GlyphKey, GlyphRasterizer, RasterError, RasterFaces, RasterImage};
 
 use crate::drawing::Drawing;
 
@@ -60,9 +62,9 @@ impl RasterSource for TextSource {
             .faces
             .rasterize(key, &mut self.rasterizer, &mut self.image)
         {
+            Err(RasterError::ColorFailed) => Raster::ColorFailed,
             Err(_) => Raster::UnknownFace,
             Ok(false) => Raster::Empty,
-            Ok(true) if self.image.is_color() => Raster::Color,
             Ok(true) => {
                 let ([w, h], [x, y]) = (self.image.size(), self.image.offset());
                 if w == 0 || h == 0 {
@@ -77,9 +79,11 @@ impl RasterSource for TextSource {
                     return Raster::TooLarge;
                 };
                 out.pixels.extend_from_slice(self.image.pixels());
-                Raster::Coverage {
-                    size: [w, h],
-                    bearing: [x, y],
+                let (size, bearing) = ([w, h], [x, y]);
+                if self.image.is_color() {
+                    Raster::Rgba { size, bearing }
+                } else {
+                    Raster::Coverage { size, bearing }
                 }
             }
         }
@@ -238,5 +242,43 @@ mod tests {
         );
         let other = keys(&plex_sans(), "g")[0];
         assert_eq!(source.rasterize(bits(other), &mut out), Raster::UnknownFace);
+    }
+
+    /// A colour glyph (Apple Color Emoji, by fallback) comes out RGBA:
+    /// kui-text's straight-alpha sRGB texels, four bytes each, at its size
+    /// and bearing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_source_rasters_an_emoji_as_rgba() {
+        let fonts = kui_text::FontLibrary::builder()
+            .system_fonts(kui_text::SystemFonts::Curated)
+            .app_family("Apple Color Emoji")
+            .font_data(kui_text::testing::PLEX_SANS)
+            .default_family(PLEX_SANS_FAMILY)
+            .build();
+        let [grin] = keys(&fonts, "\u{1F600}")[..] else {
+            panic!("one glyph");
+        };
+        let mut source = TextSource::new(&fonts);
+        let mut out = RasterOut::default();
+        let (mut rasterizer, mut image) = (GlyphRasterizer::new(), RasterImage::new());
+        assert_eq!(
+            fonts
+                .raster_faces()
+                .rasterize(grin, &mut rasterizer, &mut image),
+            Ok(true)
+        );
+        assert!(image.is_color());
+        let ([w, h], [x, y]) = (image.size(), image.offset());
+        assert_eq!(
+            source.rasterize(bits(grin), &mut out),
+            Raster::Rgba {
+                size: [w as u16, h as u16],
+                bearing: [x as i16, y as i16],
+            }
+        );
+        assert_eq!((w, h), (48, 48), "1 em at 24 points and scale 2");
+        assert_eq!(out.pixels.len(), 48 * 48 * 4);
+        assert_eq!(out.pixels, image.pixels());
     }
 }

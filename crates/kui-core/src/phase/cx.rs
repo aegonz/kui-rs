@@ -3331,17 +3331,15 @@ impl GlyphPush {
                 ];
                 GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
             });
-        // Every run slim until the shape knows its colour faces (1.13b B3):
-        // until then kui-text puts no RGBA raster in the heap, so no text
-        // glyph needs the colour pipeline.
-        scratch.push_glyph_run(
-            row,
-            bounds,
-            AA_PAD_PX + SNAP_PAD_PX,
-            count,
-            glyphs,
-            Run::SLIM,
-        );
+        // A shape with a glyph from a colour face may raster RGBA: its run
+        // draws on the colour glyph pipeline. Any other is slim, on the
+        // plain one (1.13b B2's price of an emoji layer).
+        let class = if shaped.has_color_faces() {
+            0
+        } else {
+            Run::SLIM
+        };
+        scratch.push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, count, glyphs, class);
     }
 }
 

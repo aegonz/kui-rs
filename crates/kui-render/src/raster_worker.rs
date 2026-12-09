@@ -22,10 +22,11 @@
 //!   bytes per texel (so a turned or zoomed glyph's filtered edge falls to
 //!   0 inside its box), then into a fresh heap block under the atlas's
 //!   writer lock, fenced, and is marked resident.
-//!   An empty raster (a space) is resident at once. A colour glyph, an
-//!   unknown face, malformed coverage or a source that panics (where
-//!   panics unwind: the workspace's release profile aborts) leave the key
-//!   unplaced for good, counted by reason: its slots draw nothing.
+//!   An empty raster (a space) is resident at once. A colour glyph the
+//!   source could not draw, an unknown face, malformed texels, a raster
+//!   past the heap or a source that panics (where panics unwind: the
+//!   workspace's release profile aborts) leave the key unplaced for good,
+//!   counted by reason: its slots draw nothing.
 //! - **Windows** waiting on a raster are told as it is done
 //!   (`crate::atlas`'s waits). After each chunk the worker calls the
 //!   waker of every window that registered for a raster the chunk
@@ -76,8 +77,9 @@ pub enum Raster {
     },
     /// The glyph draws nothing (a space, or a face with no image for it).
     Empty,
-    /// A colour glyph: not drawn yet, counted.
-    Color,
+    /// A colour glyph the source could not draw: counted, drawn as
+    /// nothing.
+    ColorFailed,
     /// The key names a face the source does not know, or whose font did
     /// not open.
     UnknownFace,
@@ -222,7 +224,7 @@ impl RasterWorker {
                     pixels: &[],
                 },
             ),
-            Raster::Color => Err(GlyphUnplaced::Color),
+            Raster::ColorFailed => Err(GlyphUnplaced::ColorFailed),
             Raster::UnknownFace => Err(GlyphUnplaced::UnknownFace),
             Raster::TooLarge => Err(GlyphUnplaced::TooLarge),
             Raster::Coverage { size, bearing } | Raster::Rgba { size, bearing } => {
@@ -237,7 +239,13 @@ impl RasterWorker {
                     format,
                     pixels: &out.pixels,
                 };
-                pad(&raster, padded).and_then(|raster| self.fill(key, &raster))
+                // A raster past the whole heap is refused before it is
+                // copied into the pad (4 bytes a texel for RGBA).
+                if padded_bytes(&raster) > self.shared.atlas.heap_bytes() {
+                    Err(GlyphUnplaced::TooLarge)
+                } else {
+                    pad(&raster, padded).and_then(|raster| self.fill(key, &raster))
+                }
             }
         };
         // `fill` counts its own refusals; a refusal before it is counted
@@ -264,6 +272,16 @@ pub fn pad_raster<'a>(
     padded: &'a mut Vec<u8>,
 ) -> Result<GlyphRaster<'a>, GlyphUnplaced> {
     pad(raster, padded)
+}
+
+/// The bytes `raster` holds once padded ([`pad`]): (w + 2) × (h + 2)
+/// texels at its format's bytes per texel; 0 for an empty raster.
+fn padded_bytes(raster: &GlyphRaster<'_>) -> u64 {
+    let [w, h] = raster.size.map(u64::from);
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    (w + 2) * (h + 2) * u64::from(raster.format.bytes_per_texel())
 }
 
 /// `raster`, w × h texels at `bearing`, with one empty (all-zero) texel on

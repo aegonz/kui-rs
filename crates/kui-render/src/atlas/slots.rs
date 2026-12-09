@@ -901,7 +901,7 @@ mod tests {
         atlas
             .lock()
             .unwrap()
-            .fail(key(6), super::super::GlyphUnplaced::Color);
+            .fail(key(6), super::super::GlyphUnplaced::ColorFailed);
         assert!(table.wants_landing());
         assert_eq!(step(&mut table, &FrameDelta::new(), &atlas), 0);
         let counted = table.stats();
@@ -972,7 +972,7 @@ mod tests {
         atlas
             .lock()
             .unwrap()
-            .fail(key(9), super::super::GlyphUnplaced::Color);
+            .fail(key(9), super::super::GlyphUnplaced::ColorFailed);
         step(&mut table, &FrameDelta::new(), &atlas);
         table.take_whole();
         fill(&atlas, 10);

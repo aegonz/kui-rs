@@ -19,6 +19,10 @@ pub enum RasterError {
     /// The face is in the table but its font did not open (a font file
     /// gone or unreadable since the library was built).
     FaceFailed,
+    /// A colour glyph KUI cannot draw: an sbix record of a graphic type it
+    /// does not read, a `dupe` or `flip` past one level, or an image that
+    /// does not decode to its header's size.
+    ColorFailed,
 }
 
 impl std::fmt::Display for RasterError {
@@ -27,6 +31,7 @@ impl std::fmt::Display for RasterError {
             Self::OtherLibrary => "the glyph key is another font library's",
             Self::UnknownFace => "the glyph key names a face past its face table",
             Self::FaceFailed => "the glyph key's face did not open",
+            Self::ColorFailed => "the colour glyph's image could not be drawn",
         })
     }
 }
@@ -114,9 +119,12 @@ impl RasterFaces {
     /// whole-pixel position ([`crate::GlyphRun::located`]) plus
     /// [`RasterImage::offset`].
     ///
+    /// A colour glyph comes out RGBA ([`RasterImage::is_color`]).
+    ///
     /// # Errors
     ///
-    /// As [`Self::font`]'s.
+    /// As [`Self::font`]'s, and [`RasterError::ColorFailed`] for a colour
+    /// glyph KUI cannot draw.
     pub fn rasterize(
         &mut self,
         key: GlyphKey,
@@ -124,7 +132,9 @@ impl RasterFaces {
         out: &mut RasterImage,
     ) -> Result<bool, RasterError> {
         let font = self.font(key)?;
-        Ok(rasterizer.rasterize_key(font, key, out))
+        rasterizer
+            .rasterize_key(font, key, out)
+            .map_err(|crate::raster::ColorFailed| RasterError::ColorFailed)
     }
 }
 
