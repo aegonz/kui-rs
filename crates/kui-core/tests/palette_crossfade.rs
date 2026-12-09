@@ -4,7 +4,8 @@
 //! interpolation with clamped overshoot, C0 mid-flight retargeting, instant
 //! `set_palette` cancellation, `MotionMode::Off` immediate snap, unsampled
 //! `Phases::frame()` snap, >8 concurrent blocks + middle-split 0-alloc proof,
-//! and pinned `size_of::<Phases>()`).
+//! pinned `size_of::<Phases>()`, and the pinned room a default window is made
+//! with).
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use kui_core::phase::{
     Action, ActionCx, BUILD, Config, DemandClass, MEASURE, PAINT, PLACE, PROPS, Phases, StateId,
     Untracked,
 };
-use kui_counters::alloc::{Counting, Snapshot};
+use kui_counters::alloc::{Counting, Counts, REGIONS, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
 
 #[global_allocator]
@@ -581,6 +582,40 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
         3448,
         "Phases size under mutants feature must stay pinned at 3448 B"
     );
+}
+
+/// What making a window with `Config::default()` allocates, pinned (F-747).
+/// A window reserves much of its frames' room from its declared node count
+/// when it is made (F-519's Props asks and F-742's refit, deferred and
+/// per-node lists among them), and no frame, timing row or allocation row
+/// sees that, so each such reservation changes this figure and names its
+/// cost in the change that makes it. The second window is counted, so the
+/// process's and the thread's one-time setup stays out. Pinned in a debug
+/// build (a debug build adds fields to some elements), with the default
+/// features and with `mutants` alone, as `size_of::<Phases>()` is: the floor
+/// runs this binary on kui-core alone in both.
+#[test]
+fn a_default_window_is_made_with_a_pinned_room() {
+    drop(Phases::new(Config::default(), || {}, ()));
+    let before = Snapshot::now();
+    let phases = Phases::new(Config::default(), || {}, ());
+    let since = Snapshot::now().since(before);
+    drop(phases);
+    let made = (0..REGIONS).fold(Counts::ZERO, |sum, region| sum.plus(since.region(region)));
+    let room = (made.allocs, made.alloc_bytes, made.dealloc_bytes);
+    #[cfg(all(debug_assertions, not(any(feature = "mutants", feature = "counters"))))]
+    assert_eq!(
+        room,
+        (85, 2_673_516, 0),
+        "Phases::new(Config::default()): allocations, bytes allocated, bytes freed"
+    );
+    #[cfg(all(debug_assertions, feature = "mutants", not(feature = "counters")))]
+    assert_eq!(
+        room,
+        (85, 2_788_212, 0),
+        "Phases::new(Config::default()) under mutants: allocations, bytes allocated, bytes freed"
+    );
+    let _ = room;
 }
 
 /// Drive frames the way a host does, only when the core asks, and return how

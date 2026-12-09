@@ -1013,7 +1013,11 @@ impl Body for Tile {
 /// queue), and the re-test refits the column's hit index, built by the
 /// adds' re-test (`Hits::refitted`); the crossing's re-test refits the
 /// tiles' moves too. Warm rounds then read the same. No pointer is in the
-/// window, so the re-test runs no hit test.
+/// window, so the re-test runs no hit test. The 64 tiles mount before the
+/// first frame, whose layout defers every tile's first read list, so the
+/// crossing reuses room that layout grew: the crossing's deferred lists
+/// (`commits`, `tails`) are held by kui-core's `growth_tests` and
+/// kui-dashboard's frame test instead (F-747).
 #[test]
 fn the_first_resize_and_crossing_of_64_painting_tiles_allocate_nothing() {
     let config = Config::default();
