@@ -19,7 +19,9 @@ use crate::state::{
     Cell, CellFn, Col, InkFn, Level, NO_KEY, Source, TableScroll, TableState, row_y,
 };
 use crate::tokens::{Role, role_token};
-use crate::tracks::{DASH, TrackCache, compute_tracks, mark_text, preshape_words};
+use crate::tracks::{
+    DASH, LineFit, MAX_COLS, TrackCache, compute_tracks, mark_text, preshape_words,
+};
 
 /// A reactive painted table with fixed columns, a sticky header, a nested
 /// scroll state, and pooled per-slot nodes (MT-D3 §3.2, §3.3).
@@ -77,6 +79,11 @@ impl<S, R> fmt::Debug for Table<S, R> {
 impl<S, R> Table<S, R> {
     /// Construct a table over fixed `cols`, reading rows from `source`,
     /// formatting cells with `cell`, and classifying row ink with `ink`.
+    ///
+    /// # Panics
+    ///
+    /// If `cols` holds more than 32 columns (at compile time when the table
+    /// is built in a constant).
     #[must_use]
     pub const fn new(
         cols: &'static [Col],
@@ -84,6 +91,10 @@ impl<S, R> Table<S, R> {
         cell: CellFn<R>,
         ink: InkFn<S, R>,
     ) -> Self {
+        assert!(
+            cols.len() <= MAX_COLS,
+            "kui-table supports at most 32 columns"
+        );
         Self {
             cols,
             source,
@@ -179,7 +190,6 @@ impl<S: State, R: Send + 'static> Body for TableBody<S, R> {
             figures: table.figures,
             text: table.text,
             head_h,
-            row_h,
         });
         ui.scroll(TableScroll(table.source.table))
             .vertical()
@@ -263,7 +273,6 @@ struct TableHeadNode<S> {
     figures: StyleId,
     text: StyleId,
     head_h: f32,
-    row_h: f32,
 }
 
 impl<S> Clone for TableHeadNode<S> {
@@ -281,7 +290,6 @@ impl<S> PartialEq for TableHeadNode<S> {
             && self.figures == other.figures
             && self.text == other.text
             && self.head_h.to_bits() == other.head_h.to_bits()
-            && self.row_h.to_bits() == other.row_h.to_bits()
     }
 }
 
@@ -327,7 +335,8 @@ impl<S: State> Widget for TableHeadNode<S> {
 /// Paints a flat header background fill (`Token::StickyBg` via the role map)
 /// and column titles, and draws [`Part::TableHead`]'s shadow recipe only while
 /// (`!ScrollState::at_start()[1]`). Never reads any row or `count`, so data
-/// ticks and reorders skip it completely.
+/// ticks and reorders skip it completely. A hidden (zero-height) header
+/// draws nothing and reads no scroll state.
 pub struct TableHeadBody<S> {
     tracks: StdCell<TrackCache>,
     _marker: PhantomData<fn(&S)>,
@@ -337,10 +346,19 @@ impl<S: State> Body for TableHeadBody<S> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let head = rd.widget::<TableHeadNode<S>>();
         // The header draws its titles in its own height, not a row's (F-644).
-        let tracks = compute_tracks(cx, head.cols, head.figures, head.text, head.head_h);
-        for (col, track) in head.cols.iter().zip(tracks.as_slice()) {
-            if !col.title.is_empty() {
-                let _ = cx.text_within(col.title, head.text, track.inner_w);
+        let tracks = compute_tracks(
+            cx,
+            head.cols,
+            head.figures,
+            head.text,
+            LineFit::head(head.head_h),
+        );
+        // A hidden (zero-height) header paints nothing, so shapes no title.
+        if head.head_h != 0.0 {
+            for (col, track) in head.cols.iter().zip(tracks.as_slice()) {
+                if !col.title.is_empty() {
+                    let _ = cx.text_within(col.title, head.text, track.inner_w);
+                }
             }
         }
         self.tracks.set(tracks);
@@ -349,9 +367,12 @@ impl<S: State> Body for TableHeadBody<S> {
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let size = cx.size();
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
         let head = rd.widget::<TableHeadNode<S>>();
         let look = head.look;
-        let size = cx.size();
 
         // Flat head background token (no recipe read at offset 0).
         cx.fill_rect(
@@ -489,7 +510,13 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
         let rows = rd.widget::<RowsNode<S, R>>();
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.count_local());
-        let tracks = compute_tracks(cx, rows.cols, rows.figures, rows.text, rows.row_h);
+        let tracks = compute_tracks(
+            cx,
+            rows.cols,
+            rows.figures,
+            rows.text,
+            LineFit::row(rows.row_h),
+        );
         preshape_words(cx, &tracks, rows.words, rows.text);
 
         let c = cx.constraints();
@@ -665,7 +692,13 @@ impl<S, R> SlotRowBody<S, R> {
 impl<S: State, R: Send + 'static> Body for SlotRowBody<S, R> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let props = rd.widget::<SlotRow<S, R>>();
-        let tracks = compute_tracks(cx, props.cols, props.figures, props.text, props.row_h);
+        let tracks = compute_tracks(
+            cx,
+            props.cols,
+            props.figures,
+            props.text,
+            LineFit::row(props.row_h),
+        );
         self.tracks.set(tracks);
         cx.constraints()
             .constrain(Size::new(tracks.total_width, props.row_h))

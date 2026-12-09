@@ -7,7 +7,7 @@
 //!   window state (slots, looks, cursor, and nested [`kui_widgets::ScrollState`]),
 //!   so ingest applies, reducers, and input handlers call the same writers.
 //! - **Fixed columns and pooled slots:** one [`SlotRowBody`] node per mounted
-//!   slot (`<= 1,024`). A live tick repaints strictly the changed visible slots
+//!   slot (`<= 1,024`). A live tick repaints strictly the changed live slots
 //!   with zero Build, Measure, Place, Props, or heap allocations.
 
 #![forbid(unsafe_code)]
@@ -15,6 +15,7 @@
 
 // The table's tick, shared by the timing check's `table/` frames
 // (kui-render-bench) and the perfcheck bench. Not API.
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod ab;
 mod state;

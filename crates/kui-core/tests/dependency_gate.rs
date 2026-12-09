@@ -37,6 +37,12 @@
 //!   widgets and the core's closure ([`DASHBOARD_ALLOWED`]), no theme crate
 //!   (it names no look) and no GPU or window crate; neither the widgets nor
 //!   the core reach it.
+//! - **The table** (`kui-table`): its closure reaches the widgets and the
+//!   core's closure ([`TABLE_ALLOWED`]) and nothing above the widgets, no
+//!   GPU or window crate, and no `kui-time` by a direct edge (the clock
+//!   comes only through the widgets); the widgets do not reach it, and
+//!   neither do the core or the host. Its timing frames (`ab`) stay behind
+//!   its `testing` feature, as the widgets' do.
 //! - **The window proofs** (`kui-proofs`, F-397): an unpublishable
 //!   workspace crate with normal dependencies only (zero dev-dependencies)
 //!   that builds on-screen window proofs (`theme_switch`) against
@@ -759,6 +765,19 @@ fn table_offences(graph: &Graph) -> Vec<String> {
     found
 }
 
+/// kui-table's timing frames (`ab`) build only for its own tests and for
+/// what asks for its `testing` feature (the benches), as kui-widgets' do.
+#[test]
+fn the_table_keeps_its_timing_frames_behind_testing() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lib_src = std::fs::read_to_string(root.join("crates/kui-table/src/lib.rs"))
+        .expect("read kui-table's lib.rs");
+    assert!(
+        verify_testing_gated_mod(&lib_src, "pub mod ab;"),
+        "pub mod ab; in kui-table/src/lib.rs must stay gated by #[cfg(any(test, feature = \"testing\"))]"
+    );
+}
+
 #[test]
 fn the_table_reaches_the_widgets_and_nothing_above_them() {
     let graph = graph();
@@ -975,6 +994,7 @@ fn only_kui_time_names_jiff() {
 /// no `kui-time` and no Jiff: kui-app's edge is optional, and only the
 /// facade's `clock` turns it on (MT-8).
 #[test]
+#[allow(clippy::too_many_lines)]
 fn the_facade_depends_on_exactly_the_crates_it_joins() {
     let graph = graph();
     let listed: BTreeSet<String> = FACADE_DIRECT.iter().map(|&n| n.to_owned()).collect();
@@ -1032,7 +1052,7 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     let with_default = tree_for(&[]);
     assert_eq!(
         with_default, default_listed,
-        "control: kui default features must include kui-theme-rubber, and no kui-tokio or kui-audio"
+        "control: kui default features must include kui-theme-rubber, and no kui-tokio, kui-audio or kui-table"
     );
     let mut default_plus_tokio = default_listed.clone();
     default_plus_tokio.insert("kui-tokio".to_owned());

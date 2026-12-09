@@ -1735,7 +1735,8 @@ fn rebuilding_parent_with_equal_source_rebinds_nothing() {
 }
 
 /// MT-12 test 13: a nested `ScrollState` addressed through `ScrollAt` scrolls
-/// by wheel and flips `at_start` only when the clamped offset crosses 0.
+/// by wheel and by `set_offset`, and flips `at_start` only when the clamped
+/// offset crosses 0.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn nested_scroll_state_scrolls_by_wheel_and_tracks_at_start() {
@@ -1904,6 +1905,32 @@ fn nested_scroll_state_scrolls_by_wheel_and_tracks_at_start() {
             .unwrap()
             .last_at_start
     );
+
+    // Content back to 400 at offset 0: no crossing, no paint.
+    ScrollState::set_offset(&mut phases.lease(), lens, 0.0, 0.0);
+    phases.lease().update(st, |s, marks| {
+        s.content_h.set(marks, 400.0);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(phases.body::<StartWatcherBody>(watcher).unwrap().paints, 3);
+
+    // `set_offset` (a programmatic scroll, no wheel) flips `at_start` itself:
+    // 0 -> 50 crosses (one paint), 50 -> 70 does not, 70 -> 0 crosses back.
+    let set_offset = |phases: &mut Phases, y: f32, delta: &mut FrameDelta| {
+        ScrollState::set_offset(&mut phases.lease(), lens, 0.0, y);
+        delta.reset();
+        phases.frame(false, delta);
+    };
+    set_offset(&mut phases, 50.0, &mut delta);
+    let body = phases.body::<StartWatcherBody>(watcher).unwrap();
+    assert_eq!((body.paints, body.last_at_start), (4, false));
+    set_offset(&mut phases, 70.0, &mut delta);
+    let body = phases.body::<StartWatcherBody>(watcher).unwrap();
+    assert_eq!((body.paints, body.last_at_start), (4, false));
+    set_offset(&mut phases, 0.0, &mut delta);
+    let body = phases.body::<StartWatcherBody>(watcher).unwrap();
+    assert_eq!((body.paints, body.last_at_start), (5, true));
 }
 
 #[test]
@@ -1915,6 +1942,7 @@ fn table_state_refuses_over_max_slots() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 #[should_panic(expected = "duplicate RowKey")]
 fn set_rows_stops_debug_build_on_duplicate_key() {
     let mut phases = Phases::new(Config::default(), || {}, ());
@@ -1962,14 +1990,38 @@ impl Component for HeadScreen {
     }
 }
 
-/// A 20-point-row table whose header is `head_h` tall, mounted and laid out:
-/// the phases and the header node's rect.
-fn mount_head(head_h: f32) -> (Phases, [f32; 4]) {
-    let styles = make_styles();
+/// What [`mount_head`] saw: the header node's rect, and the glyphs and
+/// quads its segment holds after the first frame.
+struct HeadMount {
+    rect: [f32; 4],
+    glyphs: usize,
+    quads: usize,
+}
+
+/// A 20-point-row table whose header is `head_h` tall, its figures and text
+/// styles at `figures_pt` and `text_pt` (line height 1.25), mounted and laid
+/// out.
+fn mount_head_styled(head_h: f32, figures_pt: f32, text_pt: f32) -> HeadMount {
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let mut declared = DeclaredStyles::new();
+    let figures = declared.declare(
+        &TextStyle::default()
+            .font_size(figures_pt)
+            .line_height(1.25)
+            .numeric()
+            .single_line(),
+    );
+    let text = declared.declare(
+        &TextStyle::default()
+            .font_size(text_pt)
+            .line_height(1.25)
+            .single_line()
+            .overflow(TextOverflow::Ellipsis),
+    );
     let config = Config {
         nodes: 512,
         rows: 64,
-        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        text: Some(TextConfig::new(fonts, declared)),
         ..Config::default()
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
@@ -1993,32 +2045,122 @@ fn mount_head(head_h: f32) -> (Phases, [f32; 4]) {
     let source = Source::new(Shelf::table(state), shelf_row);
     let mut phases = unrooted.root(themes.root(HeadScreen {
         source,
-        figures: styles.figures,
-        text: styles.text,
+        figures,
+        text,
         head_h,
     }));
     let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     phases.frame(true, &mut delta);
     let head = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
-    let rect = phases.rect(head).expect("header rect");
-    (phases, rect)
+    HeadMount {
+        rect: phases.rect(head).expect("header rect"),
+        glyphs: segment_glyphs(&delta, head).len(),
+        quads: segment_quads(&delta, head).len(),
+    }
+}
+
+/// [`mount_head_styled`] with both styles at 12 points (a 15-point line).
+fn mount_head(head_h: f32) -> HeadMount {
+    mount_head_styled(head_h, 12.0, 12.0)
 }
 
 /// F-644: the header checks its titles' line height (15 points here) against
 /// its own height, not a row's (20): an 8-point header stops a debug build.
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "exceeds its line height (8)")]
+#[should_panic(expected = "exceeds the height it is drawn in (8)")]
 fn a_header_shorter_than_its_text_stops_a_debug_build() {
     let _ = mount_head(8.0);
 }
 
 /// F-644's controls: a zero header (hidden) and headers at or above the text's
-/// line height mount, each measured at its own height.
+/// line height mount, each measured at its own height. The hidden one draws
+/// nothing (no title glyph, no fill); the shown ones draw their titles.
 #[test]
 fn a_zero_or_fitting_header_height_mounts_at_its_own_height() {
     for head_h in [0.0_f32, 16.0, 40.0] {
-        let (_phases, rect) = mount_head(head_h);
-        assert_eq!(rect[3], head_h, "header height {head_h}");
+        let head = mount_head(head_h);
+        assert_eq!(head.rect[3], head_h, "header height {head_h}");
+        if head_h == 0.0 {
+            assert_eq!(
+                (head.glyphs, head.quads),
+                (0, 0),
+                "a hidden header draws nothing"
+            );
+        } else {
+            assert!(
+                head.glyphs > 0 && head.quads > 0,
+                "a {head_h}-point header draws its fill and titles: {} glyphs, {} quads",
+                head.glyphs,
+                head.quads
+            );
+        }
+    }
+}
+
+/// The header draws no figure, so a figures style taller than the header
+/// (18.75-point line in a 16-point header) mounts while its titles fit
+/// (13.75-point line); the rows (20 points) hold both styles.
+#[test]
+fn a_header_is_not_checked_against_the_figures_style() {
+    let head = mount_head_styled(16.0, 15.0, 11.0);
+    assert_eq!(head.rect[3], 16.0);
+    assert!(head.glyphs > 0, "the header draws its titles");
+}
+
+/// One narrow column, repeated to build tables at and past the column cap.
+const NARROW: Col = Col {
+    id: 0,
+    title: "",
+    chars: 1,
+    align: Align::Min,
+    priority: 0,
+};
+static COLS_32: [Col; 32] = [NARROW; 32];
+static COLS_33: [Col; 33] = [NARROW; 33];
+
+/// Build a [`Table`] over `cols` (never mounted).
+fn table_over(cols: &'static [Col]) -> Table<Shelf, Product> {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut lease = phases.lease();
+    let state = lease.insert_state(|cx| Shelf {
+        table: TableState::new(cx, 1, 20.0),
+        rows: Box::new([cx.local(Product::new(1000, "BOX"))]),
+        link_live: cx.local(true),
+        parent_bump: cx.local(0),
+    });
+    Table::new(
+        cols,
+        Source::new(Shelf::table(state), shelf_row),
+        shelf_cell,
+        shelf_ink,
+    )
+}
+
+/// A table over 33 columns stops where it is built, before any frame
+/// measures it.
+#[test]
+#[should_panic(expected = "at most 32 columns")]
+fn a_table_over_32_columns_stops_where_it_is_built() {
+    let _ = table_over(&COLS_33);
+}
+
+/// The control: 32 columns build.
+#[test]
+fn a_table_of_32_columns_builds() {
+    let _ = table_over(&COLS_32);
+}
+
+/// The timing check's tick (`ab::TickLoad`, under Soft Rubber) holds its own
+/// asserts each step: 0 Build, Measure, Place and Props, 50 slot Paints into
+/// 50 segments, and its glyph floor.
+#[test]
+fn the_timing_checks_tick_holds_its_asserts() {
+    let mut load = kui_table::ab::TickLoad::new(
+        &kui_theme_rubber::THEME,
+        Arc::new(kui_text::testing::plex_sans()),
+    );
+    for _ in 0..8 {
+        assert_eq!(load.step(), 50);
     }
 }

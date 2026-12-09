@@ -13,12 +13,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Expose the `ab` module (the table's tick) for the perfcheck bench and
+# `kui-render-bench`; omitted from default and release builds.
+testing = []
+
 # Strictly core closure + kui-widgets (MT-D3 §3.1; never kui-actions or kui-time directly).
 [dependencies]
 kui-core.workspace = true
 kui-records.workspace = true
 kui-text.workspace = true
-kui-types.workspace = true
 kui-widgets.workspace = true
 
 [dev-dependencies]
@@ -27,8 +31,9 @@ kui-app = { workspace = true, features = ["testing"] }
 kui-counters.workspace = true
 kui-perf-schema.workspace = true
 kui-text = { workspace = true, features = ["testing"] }
+# Expose `ab` (the table's tick) to the bench.
+kui-table = { path = ".", features = ["testing"] }
 kui-theme-rubber.workspace = true
-kui-theme-trough.workspace = true
 kui-widgets = { workspace = true, features = ["testing"] }
 
 # Table tick perfcheck row: `table/tick_256x50` (MT-D3 §3.10).
