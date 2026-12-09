@@ -430,9 +430,10 @@ fn window_text(
     Snapshot::now().since(before).allocs()
 }
 
-/// Struck prices ticking and underlined names painting again, their
-/// underline pieces as their shape keeps them: nothing allocates (no
-/// list, no buffer a call).
+/// Struck prices and numeric amounts ticking (the amounts' underlines cut
+/// at the comma from held band extents) and underlined names painting
+/// again, their underline pieces as their shape keeps them: nothing
+/// allocates (no list, no buffer a call).
 #[test]
 fn decorated_text_floor() {
     let allocs = decorated_text(120, ab::DecoratedTextLoad::frame);

@@ -100,7 +100,8 @@ impl GlyphBounds {
 
     /// Empty maps of `capacity` keys and `band_capacity` extents at most,
     /// so that no miss pays for their growth: the keys' allocated whole
-    /// now, the extents' at the first cut pass ([`Self::underline_cuts`]).
+    /// now, the extents' at the first cut pass, a shape's or a numeric
+    /// figure's ([`Self::hold_band_extents`]).
     pub(crate) fn with_capacities(capacity: usize, band_capacity: usize) -> Self {
         let (capacity, band_capacity) = (capacity.max(1), band_capacity.max(1));
         Self {
@@ -196,36 +197,16 @@ impl GlyphBounds {
         pad: f32,
         faces: &[(u16, RasterFont)],
     ) -> Box<[[f32; 2]]> {
-        if self.bands.capacity() == 0 {
-            self.bands.reserve(self.band_capacity);
-        }
+        self.hold_band_extents();
         let mut list = std::mem::take(&mut self.cuts);
         list.clear();
         for run in shaped.displayed_runs() {
             let start = list.len();
             let baseline = run.baseline() as f32;
-            let (top, bottom) = (baseline + band[0], baseline + band[1]);
-            for (key, [x, y]) in run.located() {
-                let held = match self.boxes.get(&key) {
-                    Some(held) => *held,
-                    None => self.measure(key, faces),
-                };
-                let Some([_, ink_top, _, ink_bottom]) = held else {
-                    continue;
-                };
-                if (y + ink_bottom + 1) as f32 <= top || (y + ink_top - 1) as f32 >= bottom {
-                    continue;
-                }
-                // The rows in the outline's frame: up from the glyph's own
-                // baseline row.
-                let (x, y) = (x as f32, y as f32);
-                let band = (key, (y - bottom).to_bits(), (y - top).to_bits());
-                let held = match self.bands.get(&band) {
-                    Some(held) => *held,
-                    None => self.measure_band(band, faces),
-                };
-                if let Some([x0, x1]) = held {
-                    list.push([x + x0 - pad, x + x1 + pad]);
+            let rows = [baseline + band[0], baseline + band[1]];
+            for (key, at) in run.located() {
+                if let Some(cut) = self.cut(key, at, rows, pad, faces) {
+                    list.push(cut);
                 }
             }
             merge_run(&mut list, start);
@@ -237,6 +218,49 @@ impl GlyphBounds {
         let cuts = Box::from(list.as_slice());
         self.cuts = list;
         cuts
+    }
+
+    /// Allocate the extents' map whole, on the first cut pass: an engine
+    /// that never underlines pays nothing for it.
+    pub(crate) fn hold_band_extents(&mut self) {
+        if self.bands.capacity() == 0 {
+            self.bands.reserve(self.band_capacity);
+        }
+    }
+
+    /// The cut one glyph makes in an underline's `rows` (`[top, bottom)`,
+    /// device rows down from the text's top): the glyph `key` at its
+    /// whole-pixel position `[x, y]` cuts the x-extent of its outline
+    /// within them, widened by `pad` on each side, when its box, grown by a
+    /// pixel up and down, reaches them ([`Self::underline_pieces`]). Held
+    /// boxes and extents cost a hash lookup each; a miss measures and
+    /// keeps.
+    #[inline]
+    pub(crate) fn cut(
+        &mut self,
+        key: GlyphKey,
+        [x, y]: [i32; 2],
+        [top, bottom]: [f32; 2],
+        pad: f32,
+        faces: &[(u16, RasterFont)],
+    ) -> Option<[f32; 2]> {
+        let held = match self.boxes.get(&key) {
+            Some(held) => *held,
+            None => self.measure(key, faces),
+        };
+        let [_, ink_top, _, ink_bottom] = held?;
+        if (y + ink_bottom + 1) as f32 <= top || (y + ink_top - 1) as f32 >= bottom {
+            return None;
+        }
+        // The rows in the outline's frame: up from the glyph's own
+        // baseline row.
+        let (x, y) = (x as f32, y as f32);
+        let band = (key, (y - bottom).to_bits(), (y - top).to_bits());
+        let held = match self.bands.get(&band) {
+            Some(held) => *held,
+            None => self.measure_band(band, faces),
+        };
+        held.map(|[x0, x1]| [x + x0 - pad, x + x1 + pad])
     }
 
     /// Measure `key` and keep its box, clearing the map first when it is

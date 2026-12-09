@@ -453,18 +453,26 @@ pub fn underline_pieces(
 /// Sort and merge the cuts `list` holds past `start` (one displayed run's,
 /// one per glyph).
 pub(crate) fn merge_run(list: &mut Vec<[f32; 2]>, start: usize) {
-    list[start..].sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-    let mut kept = start;
-    for at in start..list.len() {
-        let cut = list[at];
-        if kept > start && cut[0] <= list[kept - 1][1] {
-            list[kept - 1][1] = list[kept - 1][1].max(cut[1]);
+    let kept = merge_cuts(&mut list[start..]);
+    list.truncate(start + kept);
+}
+
+/// Sort `cuts` (one per glyph) by their left ends and merge the ones that
+/// touch or overlap, in place: the merged cuts are the first ones, and
+/// their count is returned. Allocates nothing.
+pub(crate) fn merge_cuts(cuts: &mut [[f32; 2]]) -> usize {
+    cuts.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut kept = 0;
+    for at in 0..cuts.len() {
+        let cut = cuts[at];
+        if kept > 0 && cut[0] <= cuts[kept - 1][1] {
+            cuts[kept - 1][1] = cuts[kept - 1][1].max(cut[1]);
         } else {
-            list[kept] = cut;
+            cuts[kept] = cut;
             kept += 1;
         }
     }
-    list.truncate(kept);
+    kept
 }
 
 /// End a run's cuts or pieces in `list` with [`RUN_END`].
@@ -1200,6 +1208,106 @@ mod engine_tests {
         let ellipsized = engine.shape_style("a long label cut short", &cut, Some(60), 1.0);
         let [_, x1] = ellipsized.displayed_runs()[0].extent().unwrap();
         assert!(x1 <= 60.0 && x1 > 40.0, "{x1}");
+    }
+
+    /// `text`'s underline cuts drawn from `id`'s landed numeric table at
+    /// `scale`, placed as the table places it (no 1x pitch snap: that is
+    /// the window's), into a list of `room`.
+    fn numeric_cuts(
+        engine: &mut TextEngine,
+        text: &str,
+        id: crate::StyleId,
+        style: &TextStyle,
+        scale: f32,
+        room: usize,
+    ) -> Vec<[f32; 2]> {
+        let table = *engine.numeric(id).expect("a landed table");
+        let size = style.font_size * scale;
+        let mut placed = [crate::GlyphPlace::default(); 48];
+        let placed = &mut placed[..text.len()];
+        table.place(text.as_bytes(), size, placed).expect("placed");
+        let line_y = table.baseline(size, size * style.shape.line_height);
+        let mut out = vec![[0.0; 2]; room];
+        engine
+            .numeric_underline_cuts(id, placed, size, scale, line_y, &mut out)
+            .to_vec()
+    }
+
+    /// A figure drawn from its numeric table cuts its underline where the
+    /// same text shaped does, to the bit: the same glyphs at the same
+    /// positions, and the same extents, held by key and rows. The comma
+    /// and the brackets cut; the digits do not; commas close together cut
+    /// once. Held, a figure's cuts cost
+    /// no cut pass and no allocation. A list too short for every cut keeps
+    /// the first glyphs' cuts; a style with no table, or one unknown, cuts
+    /// nothing.
+    #[test]
+    fn a_numeric_figure_cuts_where_its_shape_does() {
+        let library = library();
+        let mut engine = TextEngine::new(&library);
+        let styles: Vec<TextStyle> = [9.0, 13.0, 14.0, 20.0, 40.0]
+            .map(|size| plex(size).numeric().max_lines(1).underline())
+            .to_vec();
+        let specs: Vec<crate::FontSpec> = styles.iter().map(crate::FontSpec::of).collect();
+        engine.prewarm(&specs);
+        let ids: Vec<crate::StyleId> = styles.iter().map(|style| engine.style(style)).collect();
+        // The load-proof wait (F-419, F-510): no wall-clock bound.
+        crate::numeric::table::wait_for_worker(
+            &library,
+            || {
+                engine.drain_numeric();
+                ids.iter()
+                    .all(|&id| engine.numeric(id).is_some())
+                    .then_some(())
+            },
+            "no numeric table landed",
+        );
+        for (style, &id) in styles.iter().zip(&ids) {
+            for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+                for text in [
+                    "1,234.56",
+                    "(9,876.50)",
+                    "-0.42%",
+                    "+12:34",
+                    "1,000,000",
+                    "1,,,000",
+                ] {
+                    let numeric = numeric_cuts(&mut engine, text, id, style, scale, 48);
+                    let shaped = cuts(&mut engine, text, style, scale);
+                    let at = format!("{text:?} at {} pt, {scale}x", style.font_size);
+                    assert_eq!(numeric, shaped[0], "{at}");
+                    let commas = text.matches(',').count();
+                    assert!(numeric.len() >= commas.min(1), "anchor: {at} cuts");
+                    let pad = engine.decoration_geometry(id).unwrap().underline.thickness * scale;
+                    let right = numeric.last().map_or(0.0, |cut| cut[1]);
+                    assert_well_formed(&numeric, [0.0, right], pad);
+                }
+            }
+        }
+        // Held: the figures above cut again from the held extents.
+        let (style, id) = (&styles[1], ids[1]);
+        let measured = engine.bands_measured();
+        let first = numeric_cuts(&mut engine, "(1,234.56)", id, style, 2.0, 48);
+        assert_eq!(first.len(), 3, "the brackets and the comma: {first:?}");
+        assert_eq!(engine.bands_measured(), measured, "held extents");
+        // Short of room: the first glyphs' cuts, sorted.
+        let short = numeric_cuts(&mut engine, "(1,234.56)", id, style, 2.0, 1);
+        assert_eq!(short.len(), 1);
+        assert!(
+            short[0][0] <= first[0][0] + 1e-3,
+            "{short:?} against {first:?}"
+        );
+        // No table, or no style: no cut.
+        let plain = engine.style(&plex(13.0).max_lines(1).underline());
+        let placed = [crate::GlyphPlace::default(); 3];
+        let mut out = [[0.0; 2]; 8];
+        for id in [plain, crate::StyleId::at(999)] {
+            assert!(
+                engine
+                    .numeric_underline_cuts(id, &placed, 13.0, 1.0, 12.0, &mut out)
+                    .is_empty()
+            );
+        }
     }
 
     /// A colour glyph cuts nothing: an underlined "a😀gy" cuts as "agy"
