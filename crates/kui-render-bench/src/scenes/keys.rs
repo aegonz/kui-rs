@@ -392,6 +392,7 @@ fn raster_slots(fonts: &FontLibrary, delta: &FrameDelta) -> Vec<Raster> {
             .expect("the bundled face");
         let ([w, h], [x, y]) = (image.size(), image.offset());
         if drawn && w > 0 && h > 0 {
+            assert!(!image.is_color(), "the bundled face draws coverage only");
             rasters.push(Raster {
                 key: assign.key,
                 size: [
@@ -524,7 +525,8 @@ impl SceneGrid for KeyScene {
                     &GlyphRaster {
                         size: raster.size,
                         bearing: raster.bearing,
-                        coverage: &raster.coverage,
+                        format: kui_records::SlotFormat::Coverage,
+                        pixels: &raster.coverage,
                     },
                 )
                 .expect("the glyph heap holds the labels' glyphs");
