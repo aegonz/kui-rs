@@ -32,7 +32,11 @@
 //! **No thread.** When the OS refuses the thread, every job queued answers
 //! `Unsupported` where the thread was to be made (the pusher's thread, or
 //! the main executor's pass for a frame-path push): running it there would
-//! block a frame.
+//! block a frame. Each answer runs inside a catch of its own
+//! (`host_seam::answer_each`, F-748), as the drain's do on the exiting
+//! main thread: a panicking sink neither stops the answers after it nor
+//! unwinds out of the pass (whose run-loop callback would abort) or the
+//! exit's steps.
 //!
 //! **At exit, the drain** ([`HostWorker::stop`], B6): the queue is sealed,
 //! so every later push answers `Closed`, and the thread serves what is
@@ -57,7 +61,7 @@ use kui_types::host::{HostError, HostJob};
 use kui_types::{FramePath, wake_defer};
 use parking_lot::Mutex;
 
-use crate::app::host_seam::RunWorker;
+use crate::app::host_seam::{RunWorker, answer_each};
 use crate::app::job_queue::JobQueue;
 
 /// The worker's queue and thread. Any thread pushes; one thread runs.
@@ -66,6 +70,9 @@ pub(crate) struct HostWorker {
     /// The thread, made for the first job; `None` when the OS refused it,
     /// or when the run ended before any job came.
     thread: OnceLock<Option<Running>>,
+    /// Tests: the OS refuses the thread ([`Self::refusing`]).
+    #[cfg(test)]
+    refused: bool,
 }
 
 /// What the worker's thread shares with its pushers.
@@ -125,6 +132,17 @@ impl HostWorker {
                 parks: std::sync::atomic::AtomicU32::new(0),
             }),
             thread: OnceLock::new(),
+            #[cfg(test)]
+            refused: false,
+        }
+    }
+
+    /// A worker whose thread the OS refuses (tests).
+    #[cfg(test)]
+    pub(crate) fn refusing(run: RunWorker) -> Self {
+        Self {
+            refused: true,
+            ..Self::new(run)
         }
     }
 
@@ -183,6 +201,11 @@ impl HostWorker {
 
     /// The thread, parked; `None` (logged) when the OS refuses it.
     fn spawn(&self) -> Option<Running> {
+        #[cfg(test)]
+        if self.refused {
+            tracing::warn!("no host worker thread (refused by a test)");
+            return None;
+        }
         let shared = Arc::clone(&self.shared);
         let (ended, end) = mpsc::channel::<()>();
         let spawned = thread::Builder::new()
@@ -225,13 +248,13 @@ impl HostWorker {
         self.shared.parks.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// No thread: every job queued answers `Unsupported`, here.
+    /// No thread: every job queued answers `Unsupported`, here (the
+    /// pusher's thread, or the main executor's pass), each inside a catch
+    /// ([`answer_each`]).
     fn refuse_queued(&self) {
         let mut jobs = Vec::new();
         self.shared.queue.take(&mut jobs);
-        for job in jobs {
-            job.answer(Err(HostError::Unsupported));
-        }
+        answer_each(jobs, HostError::Unsupported);
     }
 
     /// A run that ended without a stop (the executor dropped): close the
@@ -255,7 +278,9 @@ impl HostWorker {
     /// and wait up to `within` while it serves what is queued and ends.
     /// Past `within`, close the queue: what still waits answers `Lost`
     /// here, and the thread ends after its current job, detached. Returns
-    /// whether it ended in time (or there was no thread).
+    /// whether it ended in time (or there was no thread). The answers it
+    /// makes on the caller's thread (the exiting main thread) run each
+    /// inside a catch ([`answer_each`]).
     pub(crate) fn stop(&self, within: Duration) -> bool {
         let waiting = self.shared.queue.seal();
         // Joins a racing push's init; makes the thread only for a request.
@@ -267,11 +292,7 @@ impl HostWorker {
             // `Unsupported`), or no request came (an inert cancel drops).
             let mut rest = Vec::new();
             self.shared.queue.close(&mut rest);
-            for job in rest {
-                if !job.is_cancel() {
-                    job.answer(Err(HostError::Unsupported));
-                }
-            }
+            answer_each(rest, HostError::Unsupported);
             return true;
         };
         running.waker.wake_by_ref();
@@ -282,7 +303,7 @@ impl HostWorker {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut rest = Vec::new();
                 let left = self.shared.queue.close(&mut rest);
-                drop(rest);
+                answer_each(rest, HostError::Lost);
                 running.waker.wake_by_ref();
                 tracing::warn!(
                     ?within,
@@ -858,6 +879,90 @@ mod tests {
         assert!(!worker.has_thread(), "nor did the stop");
         assert!(answers(&log).is_empty(), "both were cancelled");
         assert!(threads.lock().unwrap().is_empty());
+    }
+
+    /// A sink that panics as it answers: app code (a future's waker).
+    struct Boom;
+
+    impl ReplySink for Boom {
+        fn reply(self: Box<Self>, _: Result<HostReply, HostError>) {
+            panic!("a planted panic in a reply sink");
+        }
+    }
+
+    fn boom() -> HostJob {
+        let mut job = HostJob::new(OpenUrl::web("https://boom.example").into(), None);
+        job.reply = Some(Box::new(Boom));
+        job
+    }
+
+    /// A refused thread: two frame-path requests, a panicking sink's first,
+    /// queued with no thread.
+    fn refused_with_two_queued(log: &Log) -> (HostWorker, Ticket) {
+        let worker = HostWorker::refusing(Box::new(|job: HostJob| {
+            job.answer(Ok(HostReply::Done));
+        }));
+        let after = job(log);
+        let ticket = after.ticket;
+        {
+            let _frame = FramePath::Ui.enter();
+            assert!(worker.push(boom()), "owes the main executor");
+            assert!(!worker.push(after));
+        }
+        (worker, ticket)
+    }
+
+    /// F-748, the drain past its bound: a panicking sink among the jobs
+    /// still queued stops neither the stop nor the `Lost` answers after it.
+    #[test]
+    fn past_the_bound_a_panicking_sink_leaves_the_rest_answered_lost() {
+        let log = Log::default();
+        let gate = gate();
+        let started = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (worker, _threads) = recording_counted(Some(Arc::clone(&gate)), Arc::clone(&started));
+        let running = job(&log);
+        let tr = running.ticket;
+        push(&worker, running);
+        assert!(wait_for(|| started.load(Ordering::SeqCst) == 1));
+        let after = job(&log);
+        let ta = after.ticket;
+        push(&worker, boom());
+        push(&worker, after);
+        assert!(!worker.stop(Duration::from_millis(20)), "still blocked");
+        assert_eq!(answers(&log), [(ta, Err(HostError::Lost))]);
+        open(&gate);
+        assert!(wait_for(|| answers(&log).len() == 2));
+        assert_eq!(answers(&log)[1], (tr, Ok(())));
+    }
+
+    /// F-748, the drain with no thread (the OS refused it at the stop): a
+    /// panicking sink stops neither the stop nor the `Unsupported` answers
+    /// after it.
+    #[test]
+    fn a_stop_with_no_thread_answers_past_a_panicking_sink() {
+        let log = Log::default();
+        let (worker, ticket) = refused_with_two_queued(&log);
+        assert!(worker.stop(Duration::ZERO), "no thread to wait for");
+        assert!(!worker.has_thread());
+        assert_eq!(answers(&log), [(ticket, Err(HostError::Unsupported))]);
+    }
+
+    /// F-748, a refused thread on the main executor's pass: a panicking
+    /// sink among the `Unsupported` answers does not unwind out of the
+    /// pass (whose run-loop callback would abort), and the answers after it
+    /// still go. A later push off the frame path is refused at once.
+    #[test]
+    fn a_refused_thread_answers_the_pass_past_a_panicking_sink() {
+        let log = Log::default();
+        let (worker, ticket) = refused_with_two_queued(&log);
+        worker.make_owed_thread();
+        assert!(!worker.has_thread(), "refused");
+        assert_eq!(answers(&log), [(ticket, Err(HostError::Unsupported))]);
+        let late = job(&log);
+        let tl = late.ticket;
+        push(&worker, late);
+        assert_eq!(answers(&log)[1], (tl, Err(HostError::Unsupported)));
+        assert!(worker.stop(Duration::ZERO));
     }
 
     /// A sink nobody wants any more: its requester has gone.
