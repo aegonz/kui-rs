@@ -35,7 +35,8 @@
 //! panel service, tens to hundreds of milliseconds: rule 3's named
 //! exception (host-seam note §3.1). Each show's main-thread time is kept
 //! for the window check's record ([`panel_show_times`], the first one
-//! apart) and logged at debug.
+//! apart) and logged at debug; so is how each panel was ended
+//! ([`panel_ends`]).
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -86,6 +87,86 @@ fn keep_show_time(micros: u64) -> bool {
     first
 }
 
+/// How the live-sheet table's panels were ended, for the window check's
+/// record (host-seam note §4 (e), risk 5).
+///
+/// Counts since the process started, read from any thread. Each end is
+/// rare (a close, a cancel), so each count is a relaxed add off every
+/// frame path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelEnds {
+    /// Sheets a window's close answered `Lost` and ended before the window
+    /// hid (`ProcessExecutor::end_sheets` while the close had not begun).
+    pub at_close: u64,
+    /// Sheets `end_sheets` answered and ended only once the window had
+    /// hidden for its close: the end came after the hide.
+    pub after_hide: u64,
+    /// Sheets a window's removal answered `Lost` and ended: no close had
+    /// (`ProcessExecutor::remove`'s backstop).
+    pub at_removal: u64,
+    /// Panels the table ended: a cancel, a close, a removal, the stop.
+    pub ended: u64,
+    /// Ended panels whose completion has run since (it answers nothing).
+    /// `ended - settled` panels have not ended in AppKit yet: one that
+    /// stays is a sheet showing that nobody waits for.
+    pub settled: u64,
+    /// Sheets an end found queued behind another sheet (begun, not yet
+    /// shown).
+    pub queued: u64,
+    /// Of those, the ones `cancel:` left queued, which the end then ended
+    /// with `endSheet:returnCode:` and `orderOut:`.
+    pub queued_left: u64,
+}
+
+static AT_CLOSE: AtomicU64 = AtomicU64::new(0);
+static AFTER_HIDE: AtomicU64 = AtomicU64::new(0);
+static AT_REMOVAL: AtomicU64 = AtomicU64::new(0);
+static ENDED: AtomicU64 = AtomicU64::new(0);
+static SETTLED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static QUEUED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static QUEUED_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// The table's ends so far ([`PanelEnds`]): relaxed loads.
+#[must_use]
+pub fn panel_ends() -> PanelEnds {
+    #[cfg(target_os = "macos")]
+    let (queued, queued_left) = (
+        QUEUED.load(Ordering::Relaxed),
+        QUEUED_LEFT.load(Ordering::Relaxed),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (queued, queued_left) = (0, 0);
+    PanelEnds {
+        at_close: AT_CLOSE.load(Ordering::Relaxed),
+        after_hide: AFTER_HIDE.load(Ordering::Relaxed),
+        at_removal: AT_REMOVAL.load(Ordering::Relaxed),
+        ended: ENDED.load(Ordering::Relaxed),
+        settled: SETTLED.load(Ordering::Relaxed),
+        queued,
+        queued_left,
+    }
+}
+
+/// Count `n` sheets a window's close ended: before it hid, or (`hidden`)
+/// after.
+pub(crate) fn count_close(n: usize, hidden: bool) {
+    let count = if hidden { &AFTER_HIDE } else { &AT_CLOSE };
+    add(count, n);
+}
+
+/// Count `n` sheets a window's removal ended.
+pub(crate) fn count_removal(n: usize) {
+    add(&AT_REMOVAL, n);
+}
+
+fn add(count: &AtomicU64, n: usize) {
+    if n > 0 {
+        count.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+}
+
 /// How a panel ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -117,10 +198,11 @@ pub(crate) trait Panels {
     ///
     /// # Errors
     ///
-    /// `NoWindow` when the parent's window has gone or is hidden for its
-    /// close (not minimized, and the app is not hidden); `Invalid` for a
-    /// type that names no file type; `Unsupported` where there are no
-    /// panels. (`Busy` is the table's, not the maker's.)
+    /// `NoWindow` when the parent's window has gone, its close has begun
+    /// ([`MainWindow::closing`], even while the app is hidden), or it is
+    /// out of sight for any other reason than a minimize or the app's
+    /// hiding; `Invalid` for a type that names no file type; `Unsupported`
+    /// where there are no panels. (`Busy` is the table's, not the maker's.)
     fn make(
         &self,
         request: &HostRequest,
@@ -209,8 +291,10 @@ impl Sheets {
             }
         });
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| panel.begin(done))) {
-            // It never showed: its entry answers `Lost` as it drops.
+            // It never showed: its entry answers `Lost` as it drops. Counted
+            // as ended, so a completion that runs anyway settles it.
             drop(self.take(ticket));
+            add(&ENDED, 1);
             drop_payload(payload);
             tracing::error!(?ticket, "a panel's show panicked; it answered Lost");
             return;
@@ -229,6 +313,7 @@ impl Sheets {
     pub(crate) fn finish(&self, ticket: Ticket, outcome: Outcome) {
         guarded("a panel's completion", || {
             let Some(Live { job, panel, .. }) = self.take(ticket) else {
+                add(&SETTLED, 1);
                 return;
             };
             let result = reply(&job.request, outcome);
@@ -246,6 +331,7 @@ impl Sheets {
         };
         job.forget();
         drop(job);
+        add(&ENDED, 1);
         guarded("a cancelled panel's end", || panel.end());
         true
     }
@@ -303,6 +389,7 @@ impl Sheets {
             });
             panels.push(panel);
         }
+        add(&ENDED, count);
         for panel in panels {
             guarded("a closed panel's end", || panel.end());
         }
@@ -392,17 +479,17 @@ mod appkit {
                 Some(parent) => {
                     let window = parent.window().ok_or(HostError::NoWindow)?;
                     let ns_window = ns_window(&window, mtm).ok_or(HostError::NoWindow)?;
-                    // A window hidden for its close (the runner hides it
-                    // as the close begins, its UI thread still running)
-                    // takes no new sheet: it would show on no window. A
-                    // minimized window, or one the app's hiding (⌘H)
-                    // ordered out, takes one: it shows when they come
-                    // back. A sheet AppKit still shows (one this table has
-                    // just ended, as it animates out, or another
-                    // component's) is no refusal: AppKit queues a sheet
-                    // begun while one is attached. `Busy` is the table's.
-                    let hidden_app = NSApplication::sharedApplication(mtm).isHidden();
-                    if !ns_window.isVisible() && !ns_window.isMiniaturized() && !hidden_app {
+                    // A sheet AppKit still shows (one this table has just
+                    // ended, as it animates out, or another component's)
+                    // is no refusal: AppKit queues a sheet begun while one
+                    // is attached. `Busy` is the table's.
+                    let takes = takes_sheet(
+                        ns_window.isVisible(),
+                        ns_window.isMiniaturized(),
+                        NSApplication::sharedApplication(mtm).isHidden(),
+                        parent.closing(),
+                    );
+                    if !takes {
                         return Err(HostError::NoWindow);
                     }
                     Some(ns_window)
@@ -415,6 +502,26 @@ mod appkit {
             };
             Ok(Rc::new(AppKitPanel { kind, sheet_on }))
         }
+    }
+
+    /// Whether a window takes a new sheet. Never once its close has begun
+    /// (`closing`: the runner hides it then, its UI thread still running,
+    /// and the sheet would show on no window), even while the app is
+    /// hidden. Otherwise while it is `visible`, or out of sight only for a
+    /// while: `miniaturized`, or ordered out by the app's hiding (⌘H,
+    /// `app_hidden`); the sheet shows when the window comes back. A window
+    /// out of sight for any other reason takes none.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "pure rule-table inputs: the window's and the app's flags"
+    )]
+    pub(super) const fn takes_sheet(
+        visible: bool,
+        miniaturized: bool,
+        app_hidden: bool,
+        closing: bool,
+    ) -> bool {
+        !closing && (visible || miniaturized || app_hidden)
     }
 
     /// The panel, of its kind (an open panel's picks are its `URLs`).
@@ -466,10 +573,46 @@ mod appkit {
             }
         }
 
+        /// `cancel:`, as the user's Cancel. A sheet still queued behind
+        /// another (begun while one was attached: a replaced sheet's, as
+        /// it animates out) is in its window's `sheets` but not yet shown,
+        /// and AppKit documents ending such a sheet only through its
+        /// window (`endSheet:returnCode:`), not `cancel:`. So when `cancel:`
+        /// leaves it queued, the end asks the window, then orders the
+        /// panel out: otherwise it would show later with no entry, a sheet
+        /// nobody waits for. A sheet shown is ended by `cancel:` alone.
         fn end(&self) {
+            let panel = self.kind.panel();
+            let queued = self
+                .sheet_on
+                .as_deref()
+                .filter(|window| queued_on(window, panel));
             // SAFETY: `cancel:` takes any sender; nil is the usual one.
-            unsafe { self.kind.panel().cancel(None) };
+            unsafe { panel.cancel(None) };
+            let Some(window) = queued else {
+                return;
+            };
+            super::add(&super::QUEUED, 1);
+            if queued_on(window, panel) {
+                super::add(&super::QUEUED_LEFT, 1);
+                tracing::debug!("cancel: left a queued sheet queued; its window ends it");
+                window.endSheet_returnCode(panel, NSModalResponseCancel);
+                panel.orderOut(None);
+            }
         }
+    }
+
+    /// Whether `sheet` waits in `window`'s sheet queue: among its sheets
+    /// (shown ones first, then queued ones), and not on screen while its
+    /// window is. (A sheet shown on a window out of sight, minimized or
+    /// hidden with the app, is not on screen either: it is not queued.)
+    fn queued_on(window: &NSWindow, sheet: &NSWindow) -> bool {
+        window.isVisible()
+            && !sheet.isVisible()
+            && window
+                .sheets()
+                .iter()
+                .any(|queued| std::ptr::eq(Retained::as_ptr(&queued), sheet))
     }
 
     /// How the panel ended, from its response: the picks for OK.
@@ -665,6 +808,54 @@ mod appkit {
                 Err(HostError::Invalid("a type names no file type")),
                 "a compound extension names no type"
             );
+        }
+
+        /// A window takes a sheet while visible, minimized or hidden with
+        /// the app; never once its close has begun, whatever else holds:
+        /// a quit from the Dock while the app is hidden answers
+        /// `NoWindow`, not a sheet on a window going away.
+        #[test]
+        fn a_closing_window_takes_no_sheet_even_while_the_app_is_hidden() {
+            // (visible, miniaturized, app hidden, closing) -> takes
+            let rows = [
+                ((true, false, false, false), true, "visible"),
+                ((false, true, false, false), true, "minimized"),
+                (
+                    (false, false, true, false),
+                    true,
+                    "ordered out by the app's hiding",
+                ),
+                (
+                    (false, true, true, false),
+                    true,
+                    "minimized, the app hidden",
+                ),
+                (
+                    (false, false, false, false),
+                    false,
+                    "out of sight for another reason",
+                ),
+                ((true, false, false, true), false, "closing, still visible"),
+                ((false, false, false, true), false, "hidden for its close"),
+                (
+                    (false, false, true, true),
+                    false,
+                    "hidden for its close, the app hidden",
+                ),
+                ((false, true, false, true), false, "closing while minimized"),
+                (
+                    (false, true, true, true),
+                    false,
+                    "closing, minimized, the app hidden",
+                ),
+            ];
+            for ((visible, miniaturized, app_hidden, closing), takes, row) in rows {
+                assert_eq!(
+                    takes_sheet(visible, miniaturized, app_hidden, closing),
+                    takes,
+                    "{row}"
+                );
+            }
         }
     }
 }
@@ -988,7 +1179,9 @@ mod tests {
     }
 
     /// A cancel of a showing panel takes it out unanswered and ends it; a
-    /// cancel of a ticket not showing does nothing.
+    /// cancel of a ticket not showing does nothing. The end is counted, and
+    /// so is its completion as it runs ([`panel_ends`]; other tests count
+    /// too, so only a rise is checked).
     #[test]
     fn a_cancel_ends_its_panel_unanswered() {
         let (sheets, held, log) = rig();
@@ -997,9 +1190,16 @@ mod tests {
         sheets.show(first, None);
         assert!(!sheets.cancel(Ticket::next()), "not showing");
         assert_eq!(held.ended(), 0);
+        let before = panel_ends();
         assert!(sheets.cancel(ticket));
         assert_eq!(held.ended(), 1);
+        let ended = panel_ends();
+        assert!(ended.ended > before.ended, "the end counted");
         held.complete(0, Outcome::Cancelled);
+        assert!(
+            panel_ends().settled > ended.settled,
+            "its completion counted"
+        );
         assert!(log_of(&log).is_empty(), "its requester had gone");
         assert!(!sheets.cancel(ticket), "once");
     }
@@ -1089,8 +1289,9 @@ mod tests {
         }
     }
 
-    /// A window the executor serves, its cell routed through the seam.
-    struct Served(Arc<HostCallCell>);
+    /// A window the executor serves, its cell routed through the seam, and
+    /// whether its close has begun.
+    struct Served(Arc<HostCallCell>, bool);
 
     impl MainWindow for Served {
         fn cell(&self) -> &HostCallCell {
@@ -1098,6 +1299,10 @@ mod tests {
         }
 
         fn make_calls(&self) {}
+
+        fn closing(&self) -> bool {
+            self.1
+        }
     }
 
     /// An executor whose panels are held stand-ins; any other main job
@@ -1117,11 +1322,15 @@ mod tests {
     }
 
     fn served(executor: &ProcessExecutor) -> Arc<HostCallCell> {
+        served_as(executor, false)
+    }
+
+    fn served_as(executor: &ProcessExecutor, closing: bool) -> Arc<HostCallCell> {
         let cell = Arc::new(
             HostCallCell::new(WindowId::next(), Arc::new(Quiet))
                 .with_route(Arc::clone(executor.seam()) as Arc<dyn JobRoute>),
         );
-        executor.add(Rc::new(Served(Arc::clone(&cell))));
+        executor.add(Rc::new(Served(Arc::clone(&cell), closing)));
         cell
     }
 
@@ -1187,9 +1396,13 @@ mod tests {
     /// stop does the same for a free-standing panel; their completions,
     /// run after, answer nothing more. A panel for a window that has left
     /// the executor answers `NoWindow`; a window removed with its sheet
-    /// still up (no close ended it) answers it `Lost` too.
+    /// still up (no close ended it) answers it `Lost` too. Each end is
+    /// counted by when it came ([`panel_ends`]): a close's before the
+    /// window hid, a close's after it, a removal's. (Only this test ends
+    /// sheets through the executor, so its counts are its own.)
     #[test]
     fn a_close_and_the_stop_answer_lost() {
+        let before = panel_ends();
         let (executor, held, _wakes) = executor();
         let cell = served(&executor);
         let log = Log::default();
@@ -1231,6 +1444,23 @@ mod tests {
         held.complete(2, Outcome::Cancelled);
         assert_eq!(held.ended(), 3);
         assert_eq!(executor.sheets_showing(), 0);
+        // A close that ends its sheets only once its window has hidden
+        // counts apart (the stand-in makes a sheet on any window; refusing
+        // a closing one is `takes_sheet`'s).
+        let hidden = served_as(&executor, true);
+        hidden.hand_off(&mut vec![job(&log, OpenPanel::files(), None)]);
+        executor.drain();
+        assert_eq!(executor.end_sheets(hidden.host_id()), 1);
+        let after = panel_ends();
+        assert_eq!(
+            (
+                after.at_close - before.at_close,
+                after.after_hide - before.after_hide,
+                after.at_removal - before.at_removal,
+            ),
+            (1, 1, 1),
+            "one close before its hide, one after, one removal"
+        );
     }
 
     /// The table dropped with panels showing (the executor gone): each

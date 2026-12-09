@@ -991,6 +991,8 @@ struct MainJobs {
     window: Weak<Window>,
     calls: Arc<HostCallCell>,
     clipboard: Option<Arc<dyn ClipboardService>>,
+    /// Set as the window's close begins (`Open::close_begun`).
+    close_begun: Rc<Cell<bool>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1013,6 +1015,12 @@ impl MainWindow for MainJobs {
     /// reference is the main thread's, briefly (D4).
     fn window(&self) -> Option<Arc<Window>> {
         self.window.upgrade()
+    }
+
+    /// The close has begun: the window is hidden, or hides now, and takes
+    /// no new sheet.
+    fn closing(&self) -> bool {
+        self.close_begun.get()
     }
 }
 
@@ -1054,6 +1062,10 @@ struct Open {
     /// The close asked the loop to end: the main thread gives up waiting
     /// for the UI thread at this instant.
     closing: Option<Instant>,
+    /// Set as the close begins, before the window hides: from then on a
+    /// panel asked for it answers `NoWindow` (the process executor reads
+    /// it through its `MainWindow`).
+    close_begun: Rc<Cell<bool>>,
     /// The host calls the window writes (its cursor, background, beep and
     /// copies).
     calls: Arc<HostCallCell>,
@@ -1682,11 +1694,13 @@ impl App {
         // The process executor serves the window before its UI thread
         // starts, so the thread's first hand-off finds it (a pass that ran
         // before the add would skip the window; `add` covers that too).
+        let close_begun = Rc::new(Cell::new(false));
         #[cfg(target_os = "macos")]
         self.host.add(Rc::new(MainJobs {
             window: Arc::downgrade(&window),
             calls: Arc::clone(&calls),
             clipboard: self.clipboard.clone(),
+            close_begun: Rc::clone(&close_begun),
         }));
         let spawned = window_loop.spawn(UiThread {
             name: format!("kui-ui-{}", u64::from(window.id())),
@@ -1723,6 +1737,7 @@ impl App {
             _preferences: preferences,
             scale,
             closing: None,
+            close_begun,
             calls,
             clipboard: self.clipboard.clone(),
             _glyphs: glyphs,
@@ -1900,8 +1915,10 @@ fn begin_close<W: ?Sized>(
 
 impl Open {
     /// The close button, the menu's Quit or the OS's quit request: end the
-    /// run ([`begin_close`]).
+    /// run ([`begin_close`]). The window takes no new sheet from here on
+    /// (`close_begun`), even while the app is hidden.
     fn request_close(&mut self) {
+        self.close_begun.set(true);
         begin_close(
             &mut self.closing,
             &self.thread,
