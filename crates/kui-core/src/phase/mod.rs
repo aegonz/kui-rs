@@ -119,6 +119,7 @@ mod host;
 mod list;
 mod measure;
 mod memo;
+mod overlay;
 mod reconcile;
 mod state;
 mod text;
@@ -147,6 +148,8 @@ pub use measure::LayoutMutant;
 pub use memo::Memo;
 #[cfg(feature = "mutants")]
 pub use memo::MemoMutant;
+#[cfg(feature = "mutants")]
+pub use overlay::PopupMutant;
 #[cfg(feature = "mutants")]
 pub use reconcile::ReconcileMutant;
 pub use reconcile::{AlwaysRebuild, Kids, Named};
@@ -6503,6 +6506,8 @@ mod command_tests;
 mod commands_tests;
 #[cfg(all(test, not(loom)))]
 mod cursor_tests;
+#[cfg(all(test, not(loom)))]
+mod deadline_tests;
 #[cfg(all(test, not(loom)))]
 mod dispatch_tests;
 #[cfg(all(test, not(loom)))]

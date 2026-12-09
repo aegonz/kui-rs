@@ -165,6 +165,7 @@ fn short(event: &Event<'_>) -> String {
             repeat: true,
         } => format!("command {command:?} {text:?} repeat"),
         Event::Modifiers { modifiers } => format!("modifiers {modifiers:?}"),
+        Event::Deadline { .. } => "deadline".to_owned(),
     }
 }
 

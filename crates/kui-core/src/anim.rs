@@ -1592,6 +1592,9 @@ pub(crate) struct AnimTable {
     effective_mode: MotionMode,
     /// Window occluded (minimized, hidden, another Space, or fully covered).
     occluded: bool,
+    /// How many times `occluded` went from false to true, wrapping
+    /// ([`crate::phase::Phases::covered_epoch`]).
+    covered_epoch: u32,
     /// True after an unsampled [`crate::phase::Phases::frame`] hid loops so
     /// untimed hosts never wedge `wants_frame() == true` (N2b).
     unsampled_hidden: bool,
@@ -1666,6 +1669,7 @@ impl AnimTable {
             app_mode: MotionMode::Full,
             effective_mode: MotionMode::Full,
             occluded: false,
+            covered_epoch: 0,
             unsampled_hidden: false,
             ambient_idle_timeout: None,
             last_user_input: None,
@@ -1881,6 +1885,10 @@ impl AnimTable {
 
     pub(crate) const fn is_occluded(&self) -> bool {
         self.occluded
+    }
+
+    pub(crate) const fn covered_epoch(&self) -> u32 {
+        self.covered_epoch
     }
 
     pub(crate) const fn is_unsampled_hidden(&self) -> bool {
@@ -2300,6 +2308,9 @@ impl AnimTable {
             return false;
         }
         self.occluded = occluded;
+        if occluded {
+            self.covered_epoch = self.covered_epoch.wrapping_add(1);
+        }
         if occluded && self.pending_count > 0 {
             // A covered window draws no start frame: staged one-shots land on
             // their end value at the next frame (review S3).
