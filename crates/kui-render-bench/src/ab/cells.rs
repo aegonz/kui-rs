@@ -43,7 +43,9 @@
 //!   frames after 60; advisory), or that cut resize stepping 397 device
 //!   pixels a frame, to a width far from the last and not seen before
 //!   (`_cut_jump_`: every frame cuts every note; 240 frames after 60;
-//!   advisory); then Build to Props.
+//!   advisory), or with each note bold in a family with no bold face, so
+//!   its glyphs are keyed at the weight the face draws, not the one asked
+//!   (`_bold_`; 240 frames after 60; advisory); then Build to Props.
 //! - `core/layout_text_tofu_resize_1k` and
 //!   `core/layout_text_tofu_basic_resize_1k` (F-741): the resize, over
 //!   IBM Plex Sans and the curated host fonts, each note holding U+27F3
@@ -220,16 +222,24 @@ const TEXT_CUT: &str = "core/layout_text_resize_cut_1k";
 const TEXT_CUT_JUMP: &str = "core/layout_text_resize_cut_jump_1k";
 /// A text window's constructor.
 type MakeText = fn(Arc<FontLibrary>) -> TextLoad;
+/// The resize with its notes bold in a family with no bold face.
+const TEXT_BOLD: &str = "core/layout_text_resize_bold_1k";
 /// A text window's library.
 type Fonts = fn() -> FontLibrary;
 /// The resizes built by a constructor: name, window and library. The cut
-/// resizes over IBM Plex Sans alone, then the resizes whose notes hold
-/// characters the fonts lack (F-741), over the curated host fonts too.
+/// resizes and the bold one over IBM Plex Sans alone, then the resizes
+/// whose notes hold characters the fonts lack (F-741), over the curated
+/// host fonts too.
 const TEXT_MADE: &[(&str, MakeText, Fonts)] = &[
     (TEXT_CUT, TextLoad::resize_cut, kui_text::testing::plex_sans),
     (
         TEXT_CUT_JUMP,
         TextLoad::resize_cut_jump,
+        kui_text::testing::plex_sans,
+    ),
+    (
+        TEXT_BOLD,
+        TextLoad::resize_bold,
         kui_text::testing::plex_sans,
     ),
     (
@@ -355,9 +365,10 @@ pub const NAMES: &[&str] = &[
     TEXT[2].0,
     TEXT_MADE[0].0,
     TEXT_MADE[1].0,
-    TEXT_DECORATED,
     TEXT_MADE[2].0,
+    TEXT_DECORATED,
     TEXT_MADE[3].0,
+    TEXT_MADE[4].0,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -592,7 +603,8 @@ fn text(name: &str, advisory: bool, step: TextStep) -> WorkloadRun {
 
 /// A [`TEXT_MADE`] row: `core/layout_text_resize_cut_1k` and
 /// `core/layout_text_resize_cut_jump_1k` (the resize with each note on one
-/// line), `core/layout_text_tofu_resize_1k` and
+/// line), `core/layout_text_resize_bold_1k` (the resize with each note
+/// bold), `core/layout_text_tofu_resize_1k` and
 /// `core/layout_text_tofu_basic_resize_1k` (the resize with each note
 /// holding characters the fonts lack): `make`'s window over `fonts`, 240
 /// frames after 60, since its frames shape notes.
@@ -682,8 +694,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CHAINS, FRESH, HITS, LAYOUT, LOOPS, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_CUT,
-        TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, WAKES,
+        CHAINS, FRESH, HITS, LAYOUT, LOOPS, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_BOLD,
+        TEXT_CUT, TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, WAKES,
     };
 
     /// Every row of every workload table is listed in [`NAMES`] exactly
@@ -708,20 +720,28 @@ mod tests {
         }
     }
 
-    /// Each cut resize's name runs its own window: the cut row steps one
-    /// device pixel a frame and the jump row 397, so their first frame
-    /// after the window's own reads 801 and 1,197 pixels wide.
+    /// Each of these resizes' names runs its own window: the cut and bold
+    /// rows step one device pixel a frame and the jump row 397, so their
+    /// first frame after the window's own reads 801, 1,197 and 801 pixels
+    /// wide.
     #[test]
-    fn each_cut_resize_runs_its_own_window() {
+    fn each_shaping_resize_runs_its_own_window() {
         let fonts = Arc::new(kui_text::testing::plex_sans());
         let mut widths = Vec::new();
-        for &(name, make, _) in &TEXT_MADE[..2] {
+        for &(name, make, _) in &TEXT_MADE[..3] {
             assert!(NAMES.contains(&name), "{name} is listed");
             let mut load = make(Arc::clone(&fonts));
             load.frame(1);
             widths.push((name, load.phases().viewport().width));
         }
-        assert_eq!(widths, [(TEXT_CUT, 801.0), (TEXT_CUT_JUMP, 1_197.0)]);
+        assert_eq!(
+            widths,
+            [
+                (TEXT_CUT, 801.0),
+                (TEXT_CUT_JUMP, 1_197.0),
+                (TEXT_BOLD, 801.0)
+            ]
+        );
     }
 
     /// `core/layout_boxed_1k`: 1,000 leaves with node-level `BoxProps::width(120)`

@@ -830,6 +830,8 @@ enum Notes {
     Cut,
     /// Wrapped, each holding [`TOFU`], shaped with the given shaping.
     Tofu(TextShaping),
+    /// Wrapped, each asking a bold weight.
+    Bold,
 }
 
 /// Which `core/layout_text_*` workload a [`TextLoad`] runs.
@@ -871,7 +873,9 @@ pub enum TextStep {
 /// `TOFU` (a wrapped note's symbol and unassigned code point), over a
 /// library with host fonts, under each shaping: what a
 /// wrapping label holding a character the fonts lack costs a live resize
-/// (F-741). Then the frame runs Build to Props. A label draws its
+/// (F-741). [`TextLoad::resize_bold`] is the resize with its notes asking
+/// a bold weight the family does not have, so each note's glyphs are keyed
+/// at the weight the face draws. Then the frame runs Build to Props. A label draws its
 /// text, so it declares a segment, as a program's label does; the column
 /// draws nothing and declares none, so it never paints.
 pub struct TextLoad {
@@ -963,6 +967,22 @@ impl TextLoad {
         Self::with_notes(TextStep::Resize, fonts, Notes::Tofu(TextShaping::Basic), 1)
     }
 
+    /// `core/layout_text_resize_bold_1k`'s window: [`TextStep::Resize`]'s,
+    /// its notes bold, after its first frame. In a family with no bold face
+    /// (the timing check's IBM Plex Sans is its Regular alone) a bold note
+    /// draws the nearest face, at that face's own weight, and the text
+    /// engine keys each of its glyphs at the weight drawn, not the one
+    /// asked: what a resize costs a label whose face draws another weight
+    /// than it asks. A constructor, like [`Self::resize_cut`].
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn resize_bold(fonts: Arc<FontLibrary>) -> Self {
+        Self::with_notes(TextStep::Resize, fonts, Notes::Bold, 1)
+    }
+
     /// The window, its notes set as `notes` says, resizing `stride` device
     /// pixels a frame.
     fn with_notes(step: TextStep, fonts: Arc<FontLibrary>, notes: Notes, stride: u64) -> Self {
@@ -974,6 +994,7 @@ impl TextLoad {
             Notes::Cut => (Shows::Note, line),
             Notes::Tofu(TextShaping::Advanced) => (Shows::TofuNote, wrap),
             Notes::Tofu(shaping) => (Shows::TofuNote, styles.declare(&base.shaping(shaping))),
+            Notes::Bold => (Shows::Note, styles.declare(&base.bold())),
         };
         let config = Config {
             nodes: 2 + LABELS,
@@ -4295,6 +4316,29 @@ mod tests {
                 wraps.frame(k) > wraps.line(),
                 "frame {k}: the control wraps"
             );
+            let visits = load.phases().visits().since(before);
+            assert_eq!(visits.lane(MEASURE), 2 + LABELS as u64, "frame {k}");
+            assert_eq!(visits.lane(PAINT), 1 + LABELS as u64, "frame {k}");
+            assert_eq!(load.shapes(), (shapes + notes, 0), "frame {k}");
+        }
+    }
+
+    /// A bold resize frame runs the resize's Measures and Paints and shapes
+    /// each note once at the new width, as the resize does. The family has
+    /// no bold face, so the notes draw its Regular, and each wraps to the
+    /// resize's own height at every width: the same face, its glyphs keyed
+    /// at the weight drawn.
+    #[test]
+    fn a_bold_resize_frame_shapes_each_note_in_the_regular_face() {
+        let mut load = TextLoad::resize_bold(fonts());
+        let mut regular = TextLoad::new(TextStep::Resize, fonts());
+        let notes = (LABELS / NOTE_EVERY) as u64;
+        for k in [1, 2, 3, 4, 1_023] {
+            let (shapes, _) = load.shapes();
+            let before = load.phases().visits();
+            let note = load.frame(k);
+            assert!(note > load.line(), "frame {k}: the note wraps");
+            assert_eq!(note, regular.frame(k), "frame {k}: the Regular's height");
             let visits = load.phases().visits().since(before);
             assert_eq!(visits.lane(MEASURE), 2 + LABELS as u64, "frame {k}");
             assert_eq!(visits.lane(PAINT), 1 + LABELS as u64, "frame {k}");
