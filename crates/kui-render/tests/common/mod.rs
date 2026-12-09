@@ -595,6 +595,71 @@ impl Rng {
     }
 }
 
+/// The frame as a window shows it, as an RGBA image: `target` composited
+/// with `window`'s overlay band onto a fresh drawable, read back.
+pub fn read_composited(
+    shared: &DeviceShared,
+    window: &mut WindowRenderer,
+    target: &RetainedTarget,
+) -> RgbaImage {
+    let (width, height) = target.size();
+    let device = shared.device();
+    let onto = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("composited drawable"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: RetainedTarget::FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let row_bytes = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("composited readback"),
+        size: u64::from(row_bytes) * u64::from(height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    window.composite(&mut encoder, target, &onto);
+    let index = shared
+        .submit(encoder.finish())
+        .expect("a live device submits");
+    let _band = window.note_band_submission(index);
+    let mut copy = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    copy.copy_texture_to_buffer(
+        onto.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        onto.size(),
+    );
+    let index = shared.submit(copy.finish()).expect("a live device submits");
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    shared
+        .wait(&index, std::time::Duration::from_secs(10))
+        .expect("the drawable's readback completes");
+    let data = slice.get_mapped_range().expect("mapped readback");
+    let pixels = data
+        .chunks(row_bytes as usize)
+        .take(height as usize)
+        .flat_map(|line| line[..(width * 4) as usize].iter().copied())
+        .collect();
+    RgbaImage::from_raw(width, height, to_rgba(pixels)).expect("width x height pixels")
+}
+
 /// The target's pixels as an RGBA image.
 pub fn read_image(shared: &DeviceShared, target: &RetainedTarget) -> RgbaImage {
     let (width, height) = target.size();

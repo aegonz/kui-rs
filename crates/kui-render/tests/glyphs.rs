@@ -140,6 +140,10 @@ struct GlyphScene {
     /// The class each glyph run is pushed with: `kui_records::Run::SLIM`
     /// (the plain glyph pipeline, text's), or 0 (the colour pipeline).
     glyph_flags: u8,
+    /// Segments from this index on go in the overlay band
+    /// ([`Layer::Overlay`]), drawn after the composite: last, as the
+    /// oracle draws them. `usize::MAX`: none.
+    overlay_from: usize,
 }
 
 #[derive(Clone)]
@@ -189,6 +193,7 @@ impl GlyphScene {
             slots: Vec::new(),
             segments: Vec::new(),
             glyph_flags: kui_records::Run::SLIM,
+            overlay_from: usize::MAX,
         }
     }
 
@@ -237,7 +242,11 @@ impl GlyphScene {
     }
 
     fn write_segment(&self, delta: &mut FrameDelta, index: usize) {
-        let mut segment = delta.begin_segment(header(index));
+        let mut header = header(index);
+        if index >= self.overlay_from {
+            header.layer = Layer::Overlay;
+        }
+        let mut segment = delta.begin_segment(header);
         match &self.segments[index] {
             Run::Glyphs(glyphs) => {
                 segment
@@ -351,7 +360,13 @@ impl GlyphScene {
         let target = RetainedTarget::new(shared, self.width, self.height);
         window.apply(&self.full());
         let report = window.render_full(&target);
-        (read_image(shared, &target), report)
+        let image = if self.overlay_from < self.segments.len() {
+            assert!(window.has_band(), "the overlay band holds its segments");
+            common::read_composited(shared, &mut window, &target)
+        } else {
+            read_image(shared, &target)
+        };
+        (image, report)
     }
 
     /// Every `every`th raster from the first made RGBA of random colour
@@ -1077,12 +1092,32 @@ fn rgba_glyphs_match_the_oracle_at_1x_2x_and_transformed() {
             "a quarter turn",
         ),
     ];
+    //
+    // One more RGBA glyph sits in the overlay band, drawn after the
+    // composite through the colour pipeline's direct entry; and the frame
+    // drawn per run, and with every run direct, is the layered frame pixel
+    // for pixel (an emoji in a long segment or the overlay band draws
+    // through that entry).
+    let shared = common::shared();
     let mut failed = Vec::new();
     for (scale, root, name) in cases {
         let mut scene = scattered(0x5eed_00c0, scale, root, 40);
         scene.colourize(0xc0_1005, 2);
+        let mut rng = Rng(0x000e_71a7);
+        let slot = scene.add(Raster::random_rgba(&mut rng, 11, 9, [-5, -8]), 7);
+        let centre = [
+            scene.width as f32 / scale / 2.0,
+            scene.height as f32 / scale / 2.0,
+        ];
+        scene.overlay_from = scene.segments.len();
+        scene.segments.push(Run::Colour(vec![GlyphRec::new(
+            centre,
+            slot,
+            Paint::slot(1),
+            row(0),
+        )]));
         let name = format!("RGBA, {name}");
-        let (image, report) = scene.draw_on(&common::shared(), |_| {});
+        let (image, report) = scene.draw_on(&shared, |_| {});
         assert!(report.color_draws > 0, "{name}: {report:?}");
         let tolerance = if name.ends_with("zoom at 2x") {
             ZOOM_RGBA
@@ -1093,6 +1128,16 @@ fn rgba_glyphs_match_the_oracle_at_1x_2x_and_transformed() {
         println!("{name}: {oracle}");
         if !oracle.passed {
             failed.push(format!("{name}: {oracle}"));
+        }
+        let per_run = scene
+            .draw_on(&shared, |window| window.set_encode_mode(EncodeMode::PerRun))
+            .0;
+        let direct = scene.draw_on(&shared, |window| window.set_direct_min(1)).0;
+        for (how, other) in [("per run", per_run), ("every run direct", direct)] {
+            let differ = differing(image.as_raw(), other.as_raw());
+            if differ != 0 {
+                failed.push(format!("{name}, {how}: {differ} pixels differ"));
+            }
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");

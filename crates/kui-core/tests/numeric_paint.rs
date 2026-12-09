@@ -16,8 +16,8 @@ use kui_core::phase::{
 use kui_core::slots::At;
 use kui_core::{Num, NumBuf};
 use kui_records::{
-    AA_PAD_PX, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, Paint, Record, SNAP_PAD_PX, SlotRef,
-    flags,
+    AA_PAD_PX, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, Paint, Record, Run, SNAP_PAD_PX,
+    SlotRef, flags,
 };
 use kui_text::{
     DeclaredStyles, FontLibrary, GlyphKey, GlyphRasterizer, RasterImage, StyleId, SystemFonts,
@@ -265,6 +265,9 @@ fn segment_glyphs(delta: &FrameDelta, node: NodeId) -> Option<(Vec<GlyphRec>, [f
     let runs = delta.runs_of(seg);
     assert_eq!(runs.len(), 1, "expected single glyph run");
     let run = &runs[0];
+    // The numeric verb's table holds one face's figures, never a colour
+    // face's: its runs draw on the plain glyph pipeline (1.13b B2/B3).
+    assert_ne!(run.flags & Run::SLIM, 0, "a numeric run is slim");
     let glyphs = delta.run_records::<GlyphRec>(run)?.to_vec();
     Some((glyphs, run.bounds, run.pad))
 }
@@ -622,6 +625,13 @@ fn ticking_prices_shape_nothing_keep_stable_bounds_and_cut_off_equals() {
     assert!(!frame.shown, "equal numeric value must cut off");
     assert_eq!(phases.paint_stats().writes, writes_before);
     assert_eq!(phases.recheck_paint(), []);
+
+    // A FULL replay republishes the run with its class: still slim.
+    let mut replay = FrameDelta::new();
+    phases.replay(&mut replay);
+    assert!(replay.flags.contains(DeltaFlags::FULL));
+    let (glyphs, bounds, _) = segment_glyphs(&replay, leaf).expect("the replayed segment");
+    assert_eq!((glyphs.len(), Some(bounds)), (6, first_bounds));
 }
 
 /// Real `GlyphRasterizer` check: every rasterized pixel of every numeric glyph

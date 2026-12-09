@@ -13,7 +13,7 @@ use kui_core::phase::{
 };
 use kui_core::slots::At;
 use kui_records::{
-    AA_PAD_PX, DeltaCapacity, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, KindId, Paint,
+    AA_PAD_PX, DeltaCapacity, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, KindId, Paint, Run,
     SNAP_PAD_PX, SlotRef, flags,
 };
 use kui_text::{
@@ -321,6 +321,10 @@ fn text_and_text_str_emit_identical_snapped_glyphs_cutoff_and_numeric_diff() {
     assert_eq!(runs_a[0].kind, KindId::Glyph);
     assert_eq!(runs_a[0].pad, AA_PAD_PX + SNAP_PAD_PX);
     assert_eq!(runs_a[0].count, 4);
+    // Plain text (no colour face) draws on the plain glyph pipeline.
+    for runs in [&runs_a, &runs_b] {
+        assert_ne!(runs[0].flags & Run::SLIM, 0, "a plain text run is slim");
+    }
     assert_eq!(glyphs_a.len(), 4);
     assert_eq!(glyphs_b.len(), 4);
     // Same text, style, and slots (only y base differs by leaf height).
@@ -386,6 +390,73 @@ fn text_and_text_str_emit_identical_snapped_glyphs_cutoff_and_numeric_diff() {
     let mut replayed_tracker = SlotTracker::default();
     replayed_tracker.apply(&replay);
     assert_eq!(replayed_tracker.slots, tracker.slots);
+    // The replay keeps each run's class.
+    for node in [n_str, n_args] {
+        let (runs, _) = segment_glyphs(&replay, node).expect("a replayed segment");
+        assert_eq!(runs.len(), 1);
+        assert_ne!(runs[0].flags & Run::SLIM, 0, "a replayed plain run is slim");
+    }
+}
+
+/// Text with a glyph from a colour face (Apple Color Emoji, by fallback
+/// from IBM Plex Sans) may raster RGBA: its run is full, for the colour
+/// glyph pipeline, also after a FULL replay; plain text beside it stays
+/// slim.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_run_with_a_colour_face_is_full_and_plain_text_slim() {
+    let library = Arc::new(
+        FontLibrary::builder()
+            .system_fonts(kui_text::SystemFonts::Curated)
+            .app_family("Apple Color Emoji")
+            .font_data(kui_text::testing::PLEX_SANS)
+            .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+            .build(),
+    );
+    let mut styles = DeclaredStyles::new();
+    let style = styles.declare(&TextStyle::default().font_size(14.0));
+    let cfg = Config {
+        nodes: 8,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(library, styles));
+    let mut phases = Phases::new(cfg, || {}, Flex::column());
+    phases.set_viewport(400, 200, 2.0);
+    let root = phases.root();
+    let emoji = phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            seg_spec(false),
+            TextLeaf::new("a\u{1F600}b", style),
+        )
+        .unwrap();
+    let plain = phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            seg_spec(false),
+            TextLeaf::new("ab", style),
+        )
+        .unwrap();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let mut replay = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut replay);
+    assert!(replay.flags.contains(DeltaFlags::FULL));
+    for (what, delta) in [("recorded", &delta), ("replayed", &replay)] {
+        let (runs, glyphs) = segment_glyphs(delta, emoji).expect("the emoji segment");
+        assert_eq!((runs.len(), glyphs.len()), (1, 3), "{what}");
+        assert_eq!(
+            runs[0].flags & Run::SLIM,
+            0,
+            "{what}: a colour face's run is full"
+        );
+        let (runs, _) = segment_glyphs(delta, plain).expect("the plain segment");
+        assert_ne!(runs[0].flags & Run::SLIM, 0, "{what}: plain text is slim");
+    }
 }
 
 #[test]

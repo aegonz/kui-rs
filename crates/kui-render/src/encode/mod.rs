@@ -102,9 +102,12 @@ pub const DIRECT_MIN: u32 = 4096;
 /// a glyph), +0.4 % turned and +5.7 % for the labels over quads (a quiet
 /// window, 8 rounds, 2026-12-08). That is the price plain text pays inside
 /// an emoji layer: a plain block there stays in the colour draw unless it
-/// holds `SLIM_MIN` records. At about 0.45 µs a cut, glyphs would break
-/// even near 26 records, so a per-kind minimum is the follow-up that
-/// `render/glyphs_emoji_tick` measures.
+/// holds `SLIM_MIN` records. At about 0.45 µs a cut, glyphs break even
+/// near 26 records on the snapped root row (17.6 ns saved a glyph) but only
+/// near 690 to 1,381 on a turned or zoomed row (+0.4 %: 0.3 to 0.7 ns a
+/// glyph), where 1,024 is already near the best. So a per-kind minimum (the
+/// follow-up, F-761) measures a turned or zoomed emoji row as well as
+/// `render/glyphs_emoji_tick`, which is root-row and snapped only.
 pub const SLIM_MIN: u32 = 1024;
 
 /// Regions of the order ring.
