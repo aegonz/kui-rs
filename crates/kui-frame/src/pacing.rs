@@ -122,7 +122,9 @@
 //!    the path. While the floor then stands above the lowest one the path
 //!    has read, a judged reading at the floor skips one target
 //!    [`PROBE_FIRST_GAP`] after the floor got there (each floor change
-//!    starts this ladder again), then twice that later. A path that came
+//!    starts this ladder again; a probe already due then, its frame waiting
+//!    for its start, runs at the new floor and counts as its first), then
+//!    twice that later. A path that came
 //!    back shows at once (the floor is the lowest reading). When
 //!    [`LADDER_PROBES`] probes in a row change nothing, the floor is the
 //!    path's lowest from then on (F-758): a lowest read too low (the DELL's
@@ -166,7 +168,8 @@
 //!    or above, or a frame after idle, ends the run unread. A path that
 //!    came back costs two readings' wait; a lone early landing after a skip
 //!    or probe, nothing. A frame after idle, or after a target the stream
-//!    itself left empty, is not guarded: its landing is read as it comes.
+//!    itself left empty with no skip or probe due, is not guarded: its
+//!    landing is read as it comes.
 //!
 //!    The lowest floor is the window's path's (F-708). Full screen is
 //!    another surface, often a refresh shallower than the desktop: with one
@@ -409,7 +412,8 @@ pub const PROBE_FIRST_GAP: Duration = Duration::from_millis(250);
 /// Probes in a row that change nothing before a floor is the path's lowest.
 ///
 /// They test a floor above the path's lowest (rule 4 in the module docs):
-/// [`PROBE_FIRST_GAP`] after the floor got there, then twice that later.
+/// [`PROBE_FIRST_GAP`] after the floor got there, then twice that later. A
+/// probe already due when the floor got there runs at it and is the first.
 pub const LADDER_PROBES: u32 = 2;
 
 /// The wait before the first recheck of a lowest floor the ladder set.
@@ -2530,7 +2534,7 @@ impl Pacer {
             return None;
         }
         self.moves_in_row += 1;
-        // A skip a reading asked for after this frame was planned is taken
+        // A skip a reading asked for after this frame started is taken
         // here, whole, from the frame's own target: unlike `decide`, the
         // move does not count the refreshes that target leaves empty.
         let due = self.skip_due;
@@ -3045,7 +3049,9 @@ impl Pacer {
     }
 
     /// The probe ladder starts again: the floor moved (rule 4). A
-    /// recheck's wait runs on.
+    /// recheck's wait runs on, and so does a probe already due (its frame
+    /// waiting for its start, F-509): it runs at the new floor, and its
+    /// start doubles the gap from here, the new floor's first rung.
     const fn restart_ladder(&mut self) {
         self.probe_at = None;
         self.probe_gap_ns = PROBE_FIRST_GAP_NS;
@@ -5912,8 +5918,10 @@ mod tests {
     }
 
     /// The ladder starts again at each floor change, before the reading
-    /// that moved the floor is judged (rule 4): a probe due on the floor
-    /// below goes with it. Floor 2's second probe falls due 30 ms after
+    /// that moved the floor is judged (rule 4): the floor below's timed
+    /// probe goes with it (one already due runs at the new floor:
+    /// [`a_floor_change_in_a_probe_plans_wait_keeps_the_probe`]). Floor 2's
+    /// second probe falls due 30 ms after
     /// the path goes a refresh deeper; floor 3's first probe comes
     /// [`PROBE_FIRST_GAP`] after the rise, not at the rise.
     #[test]
@@ -7917,7 +7925,8 @@ mod tests {
     /// before the probe while that start is on time, at the old path's
     /// lead, and where a plan from the clock does once it passed; never
     /// later than the clock's plan, led on the new path. A startup probe's
-    /// frame changed at once is on the next refresh.
+    /// frame changed at once is on the next refresh. A recheck's path
+    /// keeps its lowest floor, as rechecked.
     fn a_path_change_in_the_skips_wait(name: &str, sim: &Sim, path: PacePath, kept: bool) {
         let mut waiting = sim.pacer.clone();
         let t = waiting.grid().period_ns();
@@ -7942,6 +7951,17 @@ mod tests {
             let case = format!("{name}, {} us before its start", (held.start_ns - at) / US);
             let mut pacer = waiting.clone();
             pacer.set_path(path);
+            if name.starts_with("recheck") {
+                // A recheck tests a lowest floor already settled: the path
+                // left keeps it, as rechecked, while the recheck's plan
+                // waits too (F-691 (b) on F-509).
+                assert!(
+                    pacer
+                        .path_bases
+                        .contains(&Some((PacePath::WINDOWED, 2, true))),
+                    "{case}: kept as rechecked"
+                );
+            }
             let mut fresh = pacer.clone();
             fresh.plan = None;
             let clock = by_hand(&mut fresh, at, None).target_ns;
