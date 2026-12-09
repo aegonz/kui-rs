@@ -628,8 +628,9 @@ impl TableState {
     /// In debug builds, panics if the same non-[`NO_KEY`] row key appears twice
     /// across the live slots. A release build does not check: the selection,
     /// [`Self::slot_of`] and [`Self::nav`] resolve a duplicated key to its
-    /// first slot (a step onto a later copy is a [`NavOutcome::Edge`]), and
-    /// the insert anchor holds the copy nearest where it was.
+    /// first slot (a step onto a later copy of the cursor's own key is a
+    /// [`NavOutcome::Edge`]), and the insert anchor holds the copy nearest
+    /// where it was.
     pub fn set_rows(
         &mut self,
         marks: &mut Marks,
