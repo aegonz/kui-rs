@@ -16,11 +16,11 @@ use kui_widgets::{
 
 use crate::kinds;
 use crate::state::{
-    Cell, CellFn, Col, InkFn, Level, NO_KEY, Source, TableScroll, TableState, row_y,
+    Cell, CellFn, Col, InkFn, Level, NO_KEY, Source, TableScroll, TableState, slot_span,
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
-    DASH, LineFit, MAX_COLS, TrackCache, compute_tracks, mark_text, preshape_words,
+    DASH, LineFit, MAX_CHARS, MAX_COLS, TrackCache, compute_tracks, mark_text, preshape_words,
 };
 
 /// A reactive painted table with fixed columns, a sticky header, a nested
@@ -80,10 +80,14 @@ impl<S, R> Table<S, R> {
     /// Construct a table over fixed `cols`, reading rows from `source`,
     /// formatting cells with `cell`, and classifying row ink with `ink`.
     ///
+    /// Both text styles default to `StyleId::at(0)`, the window's first
+    /// declared style: name the table's own with [`Self::styles`].
+    ///
     /// # Panics
     ///
-    /// If `cols` holds more than 32 columns (at compile time when the table
-    /// is built in a constant).
+    /// If `cols` holds more than 32 columns, or a column's
+    /// [`Col::chars`] is over 48 (at compile time when the table is built in
+    /// a constant).
     #[must_use]
     pub const fn new(
         cols: &'static [Col],
@@ -95,6 +99,14 @@ impl<S, R> Table<S, R> {
             cols.len() <= MAX_COLS,
             "kui-table supports at most 32 columns"
         );
+        let mut idx = 0;
+        while idx < cols.len() {
+            assert!(
+                cols[idx].chars <= MAX_CHARS,
+                "kui-table supports at most 48 characters a column (Col::chars)"
+            );
+            idx += 1;
+        }
         Self {
             cols,
             source,
@@ -118,6 +130,13 @@ impl<S, R> Table<S, R> {
 
     /// Declared text styles for numeric figures (`figures`) and labels/words/text
     /// (`text`).
+    ///
+    /// `text` must be single-line (`max_lines(1)`): a row draws one line, so
+    /// a wrapping style would draw over the next row. `figures` must be
+    /// numeric ([`kui_text::TextShaping::Numeric`]), single-line and
+    /// undecorated, so a tick draws its figures from the numeric table
+    /// without shaping or allocating in Paint. A debug build stops at the
+    /// first Measure when either does not hold.
     #[must_use]
     pub const fn styles(mut self, figures: StyleId, text: StyleId) -> Self {
         self.figures = figures;
@@ -133,6 +152,9 @@ impl<S, R> Table<S, R> {
     }
 
     /// Opt in to row alert wakes (`NodeFlags::WAKES` on slot nodes, default `false`).
+    ///
+    /// The flag is fixed when a slot mounts, so changing it on a mounted
+    /// table remounts every slot (one Build, Measure and Paint each).
     #[must_use]
     pub const fn alerts(mut self, enabled: bool) -> Self {
         self.alerts = enabled;
@@ -310,11 +332,18 @@ impl<S: State> Widget for TableHeadNode<S> {
                 }
             })
             .sum();
+        // A title cut with an ellipsis draws up to 2 glyphs more than its
+        // bytes (the three dots replace at least one character).
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cols.len() <= MAX_COLS (32)"
+        )]
+        let ellipsis_glyphs = 2 * self.cols.len() as u32;
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: RecordReserve::NONE
                 .records(KindId::Quad, 1 + Part::TableHead.cap())
-                .glyph_run(title_bytes),
+                .glyph_run(title_bytes + ellipsis_glyphs),
             ..MountSpec::new(kinds::HEAD).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -501,7 +530,9 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
                     row_h: rows.row_h,
                     alerts: rows.alerts,
                 }
-                .key(u64::from(slot)),
+                // The alerts flag decides the mount-fixed WAKES bit, so it
+                // is part of the key: flipping it remounts the slot.
+                .key(u64::from(slot) | (u64::from(rows.alerts) << 16)),
             );
         }
     }
@@ -529,15 +560,17 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
         let size = c.constrain(Size::new(width, height));
 
         // Measure strictly live slots `0..count`; slots `>= count` stay
-        // unmeasured so they paint nothing and take zero pointer hits.
-        let slot_c = Constraints::tight(Size::new(size.width, rows.row_h));
+        // unmeasured so they paint nothing and take zero pointer hits. Each
+        // slot takes its snapped span, so the boxes tile on the device grid.
+        let scale = cx.scale();
         let mut child = cx.first_child();
         let mut idx = 0_u16;
         while let Some(node) = child {
             if idx >= count {
                 break;
             }
-            let _ = cx.measure(node, slot_c);
+            let [y0, y1] = slot_span(idx, rows.row_h, scale);
+            let _ = cx.measure(node, Constraints::tight(Size::new(size.width, y1 - y0)));
             idx += 1;
             child = cx.next_sibling(node);
         }
@@ -548,13 +581,14 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
         let rows = rd.widget::<RowsNode<S, R>>();
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.count_local());
+        let scale = cx.scale();
         let mut child = cx.first_child();
         let mut idx = 0_u16;
         while let Some(node) = child {
             if idx >= count {
                 break;
             }
-            cx.place(node, 0.0, row_y(idx, rows.row_h));
+            cx.place(node, 0.0, slot_span(idx, rows.row_h, scale)[0]);
             idx += 1;
             child = cx.next_sibling(node);
         }
@@ -569,10 +603,11 @@ impl<S: State, R: Send + 'static> Body for RowsBody<S, R> {
         let base_fill = look.paint(role_token(Role::RowBase));
         let alt_fill = look.paint(role_token(Role::RowAlt));
 
+        let scale = cx.scale();
         for idx in 0..count {
-            let y0 = row_y(idx, rows.row_h);
+            let [y0, y1] = slot_span(idx, rows.row_h, scale);
             let fill = if idx % 2 == 0 { base_fill } else { alt_fill };
-            cx.fill_rect([0.0, y0, width, y0 + rows.row_h], fill);
+            cx.fill_rect([0.0, y0, width, y1], fill);
         }
     }
 }
