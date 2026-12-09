@@ -592,6 +592,8 @@ struct FakeHalState {
     last_sleeping_allowed: Option<bool>,
     applied_rates: Vec<u32>,
     on_resample: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    /// `start_unit` fails (as `AudioOutputUnitStart` can).
+    start_fails: bool,
 }
 
 struct FakeHalShared {
@@ -741,6 +743,15 @@ impl HalClient for FakeHal {
     }
 
     fn start_unit(&mut self) -> Result<(), ()> {
+        let fails = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start_fails;
+        if fails {
+            return Err(());
+        }
         self.shared.gate.mark_started();
         Ok(())
     }
@@ -801,6 +812,7 @@ impl FakePropertySource {
                     last_sleeping_allowed: None,
                     applied_rates: Vec::new(),
                     on_resample: None,
+                    start_fails: false,
                 }),
                 signals: ListenerSignals::new(Arc::clone(&shared)),
                 gate: FakeShared::new(config, &fake_cfg),
@@ -875,6 +887,15 @@ impl FakePropertySource {
             }
         }
         self.hal_shared.signals.on_property_flag(FLAG_RATE_CHANGED);
+    }
+
+    /// Makes every later `start_unit` fail (`true`) or succeed (`false`).
+    pub fn set_start_fails(&self, fails: bool) {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start_fails = fails;
     }
 
     /// Notifies `kAudioHardwarePropertyServiceRestarted`.

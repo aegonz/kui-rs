@@ -135,6 +135,10 @@ pub(crate) struct HalBackend<H: HalClient> {
     format_applied: bool,
     device_lost: bool,
     pending_events: VecDeque<DeviceEvent>,
+    /// The `SleepingIsAllowed` value this backend wrote last; `None` before
+    /// the first write and after a service restart (the daemon's copy is
+    /// gone), so the next running wake writes it again.
+    sleeping_allowed: Option<bool>,
 }
 
 impl<H: HalClient> HalBackend<H> {
@@ -192,6 +196,7 @@ impl<H: HalClient> HalBackend<H> {
                 format_applied,
                 device_lost,
                 pending_events: VecDeque::new(),
+                sleeping_allowed: None,
             },
         )
     }
@@ -214,6 +219,7 @@ impl<H: HalClient> HalBackend<H> {
         if re_register_system {
             self.hal.register_system_listeners();
             self.format_applied = false;
+            self.sleeping_allowed = None;
         }
         if let Some(old_dev) = self.current_device.take() {
             self.hal.detach_device_listeners(old_dev);
@@ -280,6 +286,12 @@ impl<H: HalClient> HalBackend<H> {
             }
         }
         state_transition
+    }
+
+    /// Writes `SleepingIsAllowed` = `allowed` and notes it.
+    fn write_sleeping_allowed(&mut self, allowed: bool) {
+        self.hal.set_sleeping_is_allowed(allowed);
+        self.sleeping_allowed = Some(allowed);
     }
 
     fn drain_hardware_flags(&mut self) {
@@ -357,11 +369,6 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     }
 
     fn start(&mut self) -> Result<(), ()> {
-        // MT-D5 §2.10: `kAudioHardwarePropertySleepingIsAllowed` is 0 while
-        // `always_live` (holds off idle sleep for an audible hidden alarm) and
-        // 1 otherwise; `stop` writes 1 again once the IO has stopped.
-        let sleeping_allowed = !self.shared.protocol.is_always_live();
-        self.hal.set_sleeping_is_allowed(sleeping_allowed);
         let client_rate = self.client_format_rate();
         if !self.format_applied {
             if self.hal.apply_stream_format(client_rate).is_err() {
@@ -381,6 +388,12 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
             self.format_applied = false;
             return Err(());
         }
+        // MT-D5 §2.10: `kAudioHardwarePropertySleepingIsAllowed` is 0 while
+        // `always_live` (holds off idle sleep for an audible hidden alarm) and
+        // 1 otherwise, written at each start (never relying on the default),
+        // and only once the unit runs: a failed start leaves it as it was.
+        // `stop` writes 1 again once the IO has stopped.
+        self.write_sleeping_allowed(!self.shared.protocol.is_always_live());
         // MT-D5 §2.9: read UI-sound setting after `AudioOutputUnitStart` returns.
         let ui_on = self.hal.read_ui_sounds();
         self.shared
@@ -396,7 +409,7 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
         // The property is process-wide: once this unit's IO has stopped (idle,
         // a lost device, a restart or the drop), hand back 1 so other audio in
         // the process is not held awake. The next start writes it again.
-        self.hal.set_sleeping_is_allowed(true);
+        self.write_sleeping_allowed(true);
     }
 
     fn dispose(&mut self) {
@@ -419,12 +432,15 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     }
 
     fn on_running_wake(&mut self, proto: &Protocol) {
-        // MT-D5 §2.9–§2.10: refresh `SleepingIsAllowed` (`0` while
-        // `always_live`, `1` otherwise) and the UI-sound setting on each
-        // control wake while running.
+        // MT-D5 §2.9–§2.10: on each control wake while running, bring
+        // `SleepingIsAllowed` up to date (`0` while `always_live`, `1`
+        // otherwise), written only when it changed since this backend's last
+        // write or after a service restart, and re-read the UI-sound setting.
         self.hal.sync_overloads();
         let sleeping_allowed = !proto.is_always_live();
-        self.hal.set_sleeping_is_allowed(sleeping_allowed);
+        if self.sleeping_allowed != Some(sleeping_allowed) {
+            self.write_sleeping_allowed(sleeping_allowed);
+        }
         let ui_on = self.hal.read_ui_sounds();
         proto.ui_sound_enabled.store(ui_on, Ordering::Relaxed);
     }
