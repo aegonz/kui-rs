@@ -1676,6 +1676,7 @@ dependencies = [
  "kui-table",
  "kui-text",
  "kui-theme-rubber",
+ "kui-types",
  "kui-widgets",
 ]
 

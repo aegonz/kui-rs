@@ -31,17 +31,34 @@ mod table;
 mod tokens;
 mod tracks;
 
-/// Node kinds reserved for `kui-table` (`48..=63`), alongside `kui-widgets`
-/// (`0..=31`) and `kui-dashboard` (`32..=47`).
+/// The node kinds kui-table mounts: the table catalog
+/// ([`CatalogId::TABLE`]). The list is checked in const: no duplicate, and
+/// every kind in the catalog.
+///
+/// [`CatalogId::TABLE`]: kui_core::node::CatalogId::TABLE
 pub(crate) mod kinds {
-    use kui_core::node::NodeKind;
+    use kui_core::node::{CatalogId, NodeKind};
+    use kui_types::catalog::{distinct, within};
 
-    pub(crate) const TABLE: NodeKind = NodeKind::new(48);
-    pub(crate) const HEAD: NodeKind = NodeKind::new(49);
-    pub(crate) const ROWS: NodeKind = NodeKind::new(50);
-    pub(crate) const SLOT_ROW: NodeKind = NodeKind::new(51);
-    pub(crate) const HOVER: NodeKind = NodeKind::new(52);
-    pub(crate) const SELECTION: NodeKind = NodeKind::new(53);
+    /// The table catalog's kind `local`.
+    const fn table(local: u8) -> NodeKind {
+        NodeKind::of(CatalogId::TABLE, local)
+    }
+
+    pub(crate) const TABLE: NodeKind = table(0);
+    pub(crate) const HEAD: NodeKind = table(1);
+    pub(crate) const ROWS: NodeKind = table(2);
+    pub(crate) const SLOT_ROW: NodeKind = table(3);
+    pub(crate) const HOVER: NodeKind = table(4);
+    pub(crate) const SELECTION: NodeKind = table(5);
+
+    /// Every kind kui-table numbers.
+    pub(crate) const ALL: &[NodeKind] = &[TABLE, HEAD, ROWS, SLOT_ROW, HOVER, SELECTION];
+    const _: () = assert!(distinct(ALL), "two table kinds share a number");
+    const _: () = assert!(
+        within(ALL, CatalogId::TABLE, 0, 0xFF),
+        "a table kind is outside the table catalog"
+    );
 }
 
 pub use kui_widgets::Tone;

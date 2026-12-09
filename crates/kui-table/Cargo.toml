@@ -21,6 +21,8 @@ testing = []
 # Strictly core closure + kui-widgets (MT-D3 §3.1; never kui-actions or kui-time directly).
 [dependencies]
 kui-core.workspace = true
+# The const checks on its node kinds (`catalog::distinct`, `within`).
+kui-types.workspace = true
 kui-records.workspace = true
 kui-text.workspace = true
 kui-widgets.workspace = true
