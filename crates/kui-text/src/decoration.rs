@@ -1341,6 +1341,10 @@ mod engine_tests {
                 .to_vec();
         assert_eq!(engine.numeric_cuts_held(), held + 1, "another size");
         assert!(larger[2][1] > first[2][1], "{larger:?} against {first:?}");
+        // The same glyphs at another scale (another band and pad): held
+        // apart too.
+        engine.numeric_underline_cuts(id, text, &placed, size * 1.5, 3.0, line_y, &mut out);
+        assert_eq!(engine.numeric_cuts_held(), held + 2, "another scale");
         // Short of room: the first glyphs' cuts, sorted.
         let short = numeric_cuts(&mut engine, "(1,234.56)", id, style, 2.0, 1);
         assert_eq!(short.len(), 1);
