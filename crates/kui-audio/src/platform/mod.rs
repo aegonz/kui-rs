@@ -478,6 +478,19 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
         self.hal.now_ns()
     }
 
+    fn start_retry_ready(&mut self) -> bool {
+        // A failed start sets `device_lost` and keeps `current_device`; a
+        // lost or absent device clears it (`rebind_device`).
+        self.device_lost
+            && self
+                .current_device
+                .is_some_and(|dev| self.hal.device_is_alive(dev))
+    }
+
+    fn retry_start(&mut self) {
+        let _ = self.rebind_device(false);
+    }
+
     fn buffer_period(&self) -> Duration {
         let rate = u128::from(self.device_rate.max(1));
         let frames = u128::from(self.current_buffer_frames.max(1));

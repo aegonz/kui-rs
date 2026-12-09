@@ -600,6 +600,10 @@ struct FakeHalState {
     on_resample: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     /// `start_unit` fails (as `AudioOutputUnitStart` can).
     start_fails: bool,
+    /// The next this many `start_unit` calls fail.
+    start_fails_next: u32,
+    /// `start_unit` calls, failed or not.
+    start_calls: usize,
 }
 
 struct FakeHalShared {
@@ -762,14 +766,20 @@ impl HalClient for FakeHal {
     }
 
     fn start_unit(&mut self) -> Result<(), ()> {
-        let fails = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .start_fails;
-        if fails {
-            return Err(());
+        {
+            let mut st = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.start_calls += 1;
+            if st.start_fails_next > 0 {
+                st.start_fails_next -= 1;
+                return Err(());
+            }
+            if st.start_fails {
+                return Err(());
+            }
         }
         self.shared.gate.mark_started();
         Ok(())
@@ -835,6 +845,8 @@ impl FakePropertySource {
                     applied_rates: Vec::new(),
                     on_resample: None,
                     start_fails: false,
+                    start_fails_next: 0,
+                    start_calls: 0,
                 }),
                 signals: ListenerSignals::new(Arc::clone(&shared)),
                 gate: FakeShared::new(config, &fake_cfg),
@@ -918,6 +930,25 @@ impl FakePropertySource {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .start_fails = fails;
+    }
+
+    /// Makes the next `n` unit starts fail, with no device event (the device
+    /// stays present and alive).
+    pub fn fail_next_starts(&self, n: u32) {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start_fails_next = n;
+    }
+
+    /// How many unit starts the backend has tried, failed or not.
+    pub fn start_calls(&self) -> usize {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start_calls
     }
 
     /// Makes every later `SleepingIsAllowed` write fail (`true`: counted, not

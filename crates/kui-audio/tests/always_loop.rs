@@ -369,6 +369,135 @@ fn a_failed_start_leaves_sleeping_is_allowed_unwritten() {
     assert_eq!(src.sleeping_allowed_writes(), 0);
 }
 
+/// Polls `cond` every 2 ms until it holds or `timeout` passes.
+fn wait_for(timeout: Duration, cond: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    cond()
+}
+
+/// A unit start that fails while an `Always` loop is live, on a device that
+/// stays present and alive and sends no event, is retried after 100, 200
+/// and 400 ms, and the alarm then runs with SleepingIsAllowed = 0 written
+/// once (F-768).
+#[test]
+fn a_failed_start_on_a_present_device_is_retried_until_the_alarm_runs() {
+    let (audio, src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    src.fail_next_starts(3);
+    let tx = audio.tx();
+    let from = Instant::now();
+    let _id = tx
+        .start_loop(ALARM_A, Scope::Always)
+        .expect("Always start answers Ok; the unit's start fails later");
+    assert!(
+        src.wait_until_state(RunState::Running, Duration::from_secs(3)),
+        "the retries reach a start that lands ({} starts tried)",
+        src.start_calls()
+    );
+    let took = from.elapsed();
+    assert_eq!(
+        src.start_calls(),
+        4,
+        "three failed starts, then one that landed"
+    );
+    assert!(
+        took >= Duration::from_millis(700),
+        "the retries waited 100 + 200 + 400 ms: {took:?}"
+    );
+    assert_eq!(src.last_sleeping_allowed(), Some(false));
+    assert_eq!(
+        src.sleeping_allowed_writes(),
+        1,
+        "only the start that landed writes"
+    );
+}
+
+/// The retries stop once nothing live is wanted: after the `Always` loop
+/// stops, the thread parks with no timeout (no start, no wake). A new
+/// `Always` start in `NoOutput` wakes it and the retry starts the unit
+/// (F-768).
+#[test]
+fn failed_start_retries_stop_with_the_loop_and_a_new_start_wakes_them() {
+    let (audio, src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    src.set_start_fails(true);
+    let tx = audio.tx();
+    let id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    assert!(
+        wait_for(Duration::from_secs(2), || src.start_calls() >= 3),
+        "the failed start is retried: {} starts",
+        src.start_calls()
+    );
+    tx.stop_loop(id);
+    // The retry due next (at most the 1 s cap away) sees nothing wanted.
+    std::thread::sleep(Duration::from_millis(1050));
+    let (calls, wakes) = (src.start_calls(), audio.control_wakes());
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(src.start_calls(), calls, "no retry once the loop stopped");
+    assert_eq!(audio.control_wakes(), wakes, "and no wake");
+    assert_eq!(audio.run_state(), RunState::NoOutput);
+
+    src.set_start_fails(false);
+    let _id = tx.start_loop(ALARM_B, Scope::Always).expect("start Always");
+    assert!(
+        src.wait_until_state(RunState::Running, Duration::from_secs(1)),
+        "a new Always start wakes the parked thread, which retries"
+    );
+}
+
+/// `hold_warm` is a live want too: its failed start is retried, the retries
+/// stop when it is released, and setting it again in `NoOutput` wakes them
+/// (F-768).
+#[test]
+fn failed_start_retries_follow_hold_warm() {
+    let (audio, src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    src.set_start_fails(true);
+    audio.hold_warm(true);
+    assert!(
+        wait_for(Duration::from_secs(2), || src.start_calls() >= 3),
+        "the failed start is retried: {} starts",
+        src.start_calls()
+    );
+    audio.hold_warm(false);
+    std::thread::sleep(Duration::from_millis(1050));
+    let (calls, wakes) = (src.start_calls(), audio.control_wakes());
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(src.start_calls(), calls, "no retry once hold_warm is off");
+    assert_eq!(audio.control_wakes(), wakes, "and no wake");
+
+    src.set_start_fails(false);
+    audio.hold_warm(true);
+    assert!(
+        src.wait_until_state(RunState::Running, Duration::from_secs(1)),
+        "hold_warm(true) wakes the parked thread, which retries"
+    );
+}
+
+/// With no device, `NoOutput` parks with no timeout even while an `Always`
+/// loop is live: only a device notification wakes it (F-768).
+#[test]
+fn a_lost_device_parks_no_output_without_retries() {
+    let (audio, src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    let tx = audio.tx();
+    let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    src.set_device_alive(10, false);
+    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    std::thread::sleep(Duration::from_millis(50));
+    let (calls, wakes) = (src.start_calls(), audio.control_wakes());
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(src.start_calls(), calls, "no start with no device");
+    assert_eq!(audio.control_wakes(), wakes, "no wake with no device");
+}
+
 // ---------------------------------------------------------------------------
 // AU-3 test 2: Plain App loop still parks beside live Always loop; after Always
 // stops, output stops after idle_tail and takes 0 callbacks & 0 wakes
@@ -807,7 +936,8 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
         "SleepingIsAllowed must return to 1 (true) once always_live clears"
     );
 
-    // 4. Arm 2: start Always loop DURING `NoOutput` -> answers Ok (does not wake)
+    // 4. Arm 2: start Always loop DURING `NoOutput` -> answers Ok, wakes the
+    // control thread once (F-768: with no device it parks again, no retry)
     // and mixes in the first callback after device returns!
     src.set_device_alive(10, false);
     assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
@@ -821,8 +951,8 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
     std::thread::sleep(Duration::from_millis(25));
     assert_eq!(
         audio.control_wakes(),
-        wakes_before,
-        "Always start during NoOutput must not unpark control"
+        wakes_before + 1,
+        "an Always start during NoOutput wakes control once; with no device it parks again"
     );
 
     src.set_device_alive(10, true);
