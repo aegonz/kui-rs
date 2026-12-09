@@ -15,6 +15,7 @@ pub mod composite;
 pub mod empty;
 pub mod fx;
 pub mod glyphs;
+pub mod keys;
 pub mod lines;
 pub mod list;
 pub mod neumorphic;

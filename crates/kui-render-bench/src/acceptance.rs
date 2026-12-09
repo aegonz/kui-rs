@@ -20,6 +20,7 @@ use kui_render::{
 use crate::counters::Snapshot as AllocSnapshot;
 use crate::scenes::board::CellBoard;
 use crate::scenes::glyphs::{EmojiLabels, GlyphLabels, GlyphStyle, MixedLabels};
+use crate::scenes::keys::{KeyScene, KeyStep};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{FLUSH_FAMILY, ListRows, ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
@@ -793,15 +794,17 @@ fn load_average() -> Option<f64> {
 /// It runs every scene and phase paced (sleeping, then spinning) and back
 /// to back, one line each on stdout. `--frames=N` sets the measured frames
 /// per phase (default 480); `--family=NAME` runs only that family's scenes
-/// (`quads`, `rrect`, `lines`, `glyphs`, `ui/list` or `ui/list_flush`), or
-/// `damage` runs the damage family alone (`damage_main`). With the
+/// (`quads`, `rrect`, `lines`, `glyphs`, `ui/list`, `ui/list_flush` or
+/// `keys`), or `damage` runs the damage family alone (`damage_main`). With the
 /// `metrics` feature the list scenes also run each phase paced (sleeping,
 /// then spinning) with the per-run reference renderer, and a summary
 /// follows (`list_summary`). The flush rows and their reference
 /// (`ui/list_flush`, 2,000 rows at scale 2 and at 1) run spinning only, and
 /// their summary follows (`flush_summary`). The glyph labels, their
 /// quad equivalents and the mixed labels (quad and glyph in turn) run
-/// spinning only, and the labels' summary follows (`glyph_summary`).
+/// spinning only, and the labels' summary follows (`glyph_summary`). The
+/// key boards (F-580) run spinning only, drawn with `render` (what
+/// changed).
 pub fn main(args: impl Iterator<Item = String>) -> i32 {
     let (mut frames, mut family) = (480, None);
     for arg in args {
@@ -835,7 +838,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         damage_main(&shared, frames);
         return 0;
     }
-    let grids: [MakeGrid; 17] = [
+    let grids: [MakeGrid; 23] = [
         || Box::new(QuadGrid::new(GridSize::K1)),
         || Box::new(QuadGrid::new(GridSize::K145)),
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -853,6 +856,12 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[1])),
         || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[2])),
         || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[3])),
+        || Box::new(KeyScene::new(KeyStep::Hover, 1_000)),
+        || Box::new(KeyScene::new(KeyStep::Hover, 10_000)),
+        || Box::new(KeyScene::new(KeyStep::Press, 1_000)),
+        || Box::new(KeyScene::new(KeyStep::Press, 10_000)),
+        || Box::new(KeyScene::new(KeyStep::HoverPlain, 1_000)),
+        || Box::new(KeyScene::new(KeyStep::HoverPlain, 10_000)),
     ];
     let (mut lists, mut flush, mut glyphs) = (Vec::new(), Vec::new(), Vec::new());
     for grid in grids {
@@ -866,14 +875,17 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         let list = grid.family() == LIST;
         let flushed = grid.family() == FLUSH_FAMILY;
         let glyph = grid.family() == GLYPHS;
+        let keys = grid.family() == KEYS;
         let mut run = SceneRun::with_grid(&shared, grid, GPU_TIMING_FRAMES);
+        // The keys draw what changed, as a window does (F-580).
+        run.set_damaged(keys);
         let (written, uploaded) = run.setup_bytes;
         println!(
             "{} scene={} phase=full written_bytes={written} uploaded_bytes={uploaded}",
             run.grid.family(),
             run.grid.size_name()
         );
-        let pacings: &[Pacing] = if flushed || glyph {
+        let pacings: &[Pacing] = if flushed || glyph || keys {
             &[Pacing::PacedSpin]
         } else {
             &[Pacing::Paced, Pacing::PacedSpin, Pacing::BackToBack]
@@ -915,6 +927,10 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
 
 /// The glyph scenes' family.
 const GLYPHS: &str = "glyphs";
+
+/// The key board scenes' family (F-580): hovered, pressed, and the plain
+/// hover control, at 1,000 and 10,000 keys, drawn with `render`.
+const KEYS: &str = "keys";
 
 /// The glyph scenes' summary: per phase, the GPU p50 of the labels drawn
 /// as glyphs and as their quads, on the root row (the normal path) and on
