@@ -8,14 +8,17 @@
 //! the data worker in one order. Nobody holds it long: a writer for at most
 //! a page of 1,024 rows, the worker for a batch of 256 keys. The lock is
 //! not fair (a writer that lets it go takes it straight back), so the UI
-//! thread's blocking calls ([`RowSlots::assign`], [`RowSlots::free`], the
-//! drain's hand-back) raise a flag before they lock, and writers and the
-//! worker stand aside while it is up: the UI thread waits for the page or
-//! batch in hand (and one more from a writer that read the flag just
-//! before it rose), not for a whole bulk call. The drain itself never
-//! waits: it tries the lock, and a held lock defers it to a later frame
-//! (a writer writing page after page, or the worker taking a large burst,
-//! can defer it for the whole run).
+//! ends' blocking calls ([`RowSlots::assign`], [`RowSlots::free`], the
+//! drain's hand-back, the feed's drop) count themselves in before they
+//! lock, and writers and the worker stand aside while any is counted: the
+//! UI thread waits for the page or batch in hand, and at most one more
+//! from each writer (and the worker) that passed its check before the
+//! count rose, not for a whole bulk call. The writers' calls do not count
+//! in, so one made on the UI thread ([`RowTableTx::get`] included) can
+//! still wait for another writer's whole bulk call. The drain itself
+//! never waits: it tries the lock, and a held lock defers it to a later
+//! frame (a writer writing page after page, or the worker taking a large
+//! burst, can defer it for the whole run).
 //!
 //! - **Keys** are dense `u32`s handed out by [`RowTableTx::insert`]. A
 //!   removed key keeps its last value until the UI thread frees it
@@ -26,10 +29,12 @@
 //! - **Storage grows in chunks** of 1,024 keys, each allocated and its
 //!   pages written outside the lock: the hint's chunks and a first spare
 //!   with the table, then a spare made ahead on a writer's thread, or the
-//!   chunks an [`RowTableTx::extend`] needs before its pages' locks. So a
-//!   growth holds the lock for an allocation or a page fault only when two
-//!   writers' growths meet and one finds no chunk made. The chunk list is
-//!   reserved for the table's `max` keys.
+//!   chunks an [`RowTableTx::extend`] page needs before its lock (topped up
+//!   if another writer grew the table meanwhile). So a growth holds the
+//!   lock for an allocation or a page fault only when inserts cross chunks
+//!   faster than the spare is made again. The UI ends' copy buffers and
+//!   the worker's bit sets are written with the table too. The chunk list
+//!   is reserved for the table's `max` keys.
 //! - **A write marks whoever shows or mirrors its key, and nobody else.**
 //!   An equal write marks nothing. Otherwise the key is set dirty for the
 //!   worker (a bit set sized for `max`, waking the worker on the first
@@ -55,7 +60,7 @@
 //! lists and the drain's copies are sized for the pool. `tests/loom_cells.rs`
 //! models the hand-offs.
 
-use crate::cells::sync::{Arc, AtomicBool, Condvar, Mutex, MutexGuard, Ordering, yield_now};
+use crate::cells::sync::{Arc, AtomicU64, Condvar, Mutex, MutexGuard, Ordering, yield_now};
 use crate::cells::{CellId, Changes, Feed, Mark};
 use crate::inbox::{Budget, Drained};
 
@@ -106,7 +111,9 @@ pub struct Capacity {
     pub max: u32,
     /// Keys whose storage is allocated with the table, its pages written
     /// then (memory the table holds from the start), so no first write of
-    /// theirs faults a page under the lock.
+    /// theirs faults a page under the lock. [`RowTable::new`] pays those
+    /// writes on its thread: about a millisecond per 100,000 keys of
+    /// 128-byte rows, so make a table with a large hint off the UI thread.
     pub hint: u32,
 }
 
@@ -156,14 +163,19 @@ struct Bits {
 }
 
 impl Bits {
+    /// Its words' pages are written here, so a first set under a lock
+    /// faults none.
     fn new(bits: u32) -> Self {
         let words = (bits as usize).div_ceil(64);
-        Self {
+        let mut set = Self {
             words: vec![0; words].into_boxed_slice(),
             summary: vec![0; words.div_ceil(64)].into_boxed_slice(),
             count: 0,
             low: 0,
-        }
+        };
+        touch_zeroed(&mut set.words);
+        touch_zeroed(&mut set.summary);
+        set
     }
 
     /// Set bit `index`; whether it was clear.
@@ -215,6 +227,9 @@ struct Table<R> {
     spare: Option<Vec<Entry<R>>>,
     /// The worker's dirty keys, its writers' half.
     worker: Bits,
+    /// Chunks `hand_out` allocated under the lock (tests read it).
+    #[cfg(test)]
+    grown_under_lock: u32,
     worker_waiting: bool,
     nudged: bool,
     /// Each slot's key, [`NO_ROW`] if none.
@@ -296,15 +311,27 @@ impl<R: Copy> Table<R> {
         if chunk == self.chunks.len() {
             // A cold path: `fresh`, else the spare, else (two writers'
             // growths meeting) an allocation under the lock.
-            let new = fresh
-                .pop()
-                .or_else(|| self.spare.take())
-                .unwrap_or_else(|| Vec::with_capacity(CHUNK as usize));
-            self.chunks.push(new);
+            let new = fresh.pop().or_else(|| self.spare.take());
+            #[cfg(test)]
+            {
+                self.grown_under_lock += u32::from(new.is_none());
+            }
+            self.chunks
+                .push(new.unwrap_or_else(|| Vec::with_capacity(CHUNK as usize)));
         }
         self.chunks[chunk].push(entry);
         self.next += 1;
         Some(key)
+    }
+
+    /// How many chunks `rows` new keys would grow into past the table's
+    /// chunks, its spare and `held` chunks a writer made: free keys go
+    /// first, then keys from `next` on, as `hand_out` takes them.
+    fn chunks_short(&self, rows: u32, held: usize) -> u64 {
+        let past_free = rows.saturating_sub(self.free_len);
+        let end = (u64::from(self.next) + u64::from(past_free)).div_ceil(u64::from(CHUNK));
+        let have = self.chunks.len() as u64 + u64::from(self.spare.is_some()) + held as u64;
+        end.saturating_sub(have)
     }
 
     /// Whether the table could grow by another chunk with no spare made.
@@ -327,33 +354,65 @@ impl<R: Copy> Table<R> {
     }
 }
 
-/// A chunk for [`CHUNK`] keys whose pages are written here, outside the
-/// lock, so the growth that takes it faults no page under the lock. It
-/// writes a zeroed entry every 4 KiB and the last one, which reaches every
-/// page, and needs no row to write.
-fn touched_chunk<R>() -> Vec<Entry<R>> {
-    let mut chunk: Vec<Entry<R>> = Vec::with_capacity(CHUNK as usize);
-    let spare = chunk.spare_capacity_mut();
-    let step = (4_096 / size_of::<Entry<R>>()).max(1);
-    for entry in spare.iter_mut().step_by(step) {
-        *entry = std::mem::MaybeUninit::zeroed();
+/// The bytes between two writes that reach every page: the smallest page
+/// KUI runs on (Apple Silicon's are 16 KiB, so there it writes four times
+/// what it needs, a few dozen small writes a chunk).
+const PAGE_BYTES: usize = 4_096;
+
+/// Write the pages of `vec`'s spare capacity, so a later push faults none:
+/// a zeroed element every [`PAGE_BYTES`] and the last one, which reaches
+/// every page. Each value written is opaque to the compiler, which could
+/// otherwise fold zeroes written right after an allocation into a zeroed
+/// allocation that writes no page.
+fn touch<T>(vec: &mut Vec<T>) {
+    if size_of::<T>() == 0 {
+        return;
+    }
+    let step = (PAGE_BYTES / size_of::<T>()).max(1);
+    let spare = vec.spare_capacity_mut();
+    for slot in spare.iter_mut().step_by(step) {
+        *slot = std::hint::black_box(std::mem::MaybeUninit::zeroed());
     }
     if let Some(last) = spare.last_mut() {
-        *last = std::mem::MaybeUninit::zeroed();
+        *last = std::hint::black_box(std::mem::MaybeUninit::zeroed());
     }
-    // The writes are the point: keep them.
-    std::hint::black_box(chunk.as_mut_ptr());
+    std::hint::black_box(vec.as_mut_ptr());
+}
+
+/// Write the pages of a zeroed allocation (a zero written as an opaque
+/// value, so it is not dropped as already there).
+fn touch_zeroed(words: &mut [u64]) {
+    for word in words.iter_mut().step_by(PAGE_BYTES / size_of::<u64>()) {
+        *word = std::hint::black_box(0);
+    }
+}
+
+/// A chunk for [`CHUNK`] keys whose pages are written here, outside the
+/// lock, so the growth that takes it faults no page under the lock.
+fn touched_chunk<R>() -> Vec<Entry<R>> {
+    let mut chunk = Vec::with_capacity(CHUNK as usize);
+    touch(&mut chunk);
+    #[cfg(all(test, not(loom)))]
+    tests::CHUNKS_MADE.with(|made| made.set(made.get() + 1));
     chunk
+}
+
+/// A vector for `len` items, its pages written.
+fn touched_vec<T>(len: usize) -> Vec<T> {
+    let mut vec = Vec::with_capacity(len);
+    touch(&mut vec);
+    vec
 }
 
 struct Shared<R> {
     table: Mutex<Table<R>>,
     /// The worker's wait.
     wake: Condvar,
-    /// The UI thread waits for the lock ([`Shared::lock_ui`]): writers and
-    /// the worker stand aside until it has it. A hint only (the lock
-    /// orders the data): a stale read lets one more page in.
-    ui_waits: AtomicBool,
+    /// The UI ends' calls waiting for the lock ([`Shared::lock_ui`]):
+    /// writers and the worker stand aside while it is not zero. A count, so
+    /// two UI ends on two threads cannot clear each other's wait; a hint
+    /// only (the lock orders the data): a stale read lets one more page in.
+    ui_waiting: AtomicU64,
     max: u32,
     pool: u32,
     /// The window's change set and the table's id there. The id's lifetime
@@ -363,24 +422,26 @@ struct Shared<R> {
 }
 
 impl<R> Shared<R> {
-    /// A writer's or the worker's lock: first stand aside while the UI
-    /// thread waits for it, since the lock is not fair and a writer
-    /// between two pages would take it straight back. Whoever holds the
-    /// lock meanwhile holds it for a page or a batch, and the UI thread
-    /// lowers the flag once it has the lock, so the wait ends.
+    /// A writer's or the worker's lock: first stand aside while a UI end
+    /// waits for it, since the lock is not fair and a writer between two
+    /// pages would take it straight back. Whoever holds the lock meanwhile
+    /// holds it for a page or a batch, and a UI end counts itself out once
+    /// it has the lock, so the spin ends (it has no cap: nothing holds the
+    /// lock while it spins, and nothing panics between a count's in and
+    /// out).
     fn lock(&self) -> MutexGuard<'_, Table<R>> {
-        while self.ui_waits.load(Ordering::Acquire) {
+        while self.ui_waiting.load(Ordering::Acquire) != 0 {
             yield_now();
         }
         self.lock_now()
     }
 
-    /// The UI thread's blocking lock: the flag is up while it waits, so it
-    /// waits for the page or batch in hand, not for a whole bulk call.
+    /// A UI end's blocking lock: counted in while it waits, so it waits
+    /// for the page or batch in hand, not for a whole bulk call.
     fn lock_ui(&self) -> MutexGuard<'_, Table<R>> {
-        self.ui_waits.store(true, Ordering::Release);
+        self.ui_waiting.fetch_add(1, Ordering::Release);
         let table = self.lock_now();
-        self.ui_waits.store(false, Ordering::Release);
+        self.ui_waiting.fetch_sub(1, Ordering::Release);
         table
     }
 
@@ -461,15 +522,18 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             reserved: 0,
             spare: None,
             worker: Bits::new(capacity.max),
+            #[cfg(test)]
+            grown_under_lock: 0,
             worker_waiting: false,
             nudged: false,
             slots: vec![NO_ROW; pool as usize].into_boxed_slice(),
             dirty_bits: vec![0; (pool as usize).div_ceil(64)].into_boxed_slice(),
-            dirty: Vec::with_capacity(pool as usize),
+            dirty: touched_vec(pool as usize),
             marked: false,
             closed: false,
             worker_gone: false,
         };
+        touch_zeroed(&mut table.dirty_bits);
         if table.wants_spare(capacity.max) {
             table.spare = Some(touched_chunk());
         }
@@ -477,7 +541,7 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
         let shared = Arc::new(Shared {
             table: Mutex::new(table),
             wake: Condvar::new(),
-            ui_waits: AtomicBool::new(false),
+            ui_waiting: AtomicU64::new(0),
             max: capacity.max,
             pool,
             changes: changes.clone(),
@@ -489,13 +553,13 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             },
             feed: RowFeed {
                 shared: Arc::clone(&shared),
-                staged: Vec::with_capacity(pool as usize),
+                staged: touched_vec(pool as usize),
                 mark,
             },
             slots: RowSlots {
                 shared: Arc::clone(&shared),
                 keys: vec![NO_ROW; pool as usize].into_boxed_slice(),
-                staged: Vec::with_capacity(pool as usize),
+                staged: touched_vec(pool as usize),
                 staged_at: vec![NO_ROW; pool as usize].into_boxed_slice(),
             },
             worker: RowWorker {
@@ -542,12 +606,14 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     }
 
     /// Add each of `rows` under a new key, pushed to `keys` in order, a
-    /// page of 1,024 rows per lock (F-128's lesson: one lock a page, not a
-    /// row), standing aside between pages while the UI thread waits for the
-    /// lock. The room for every row is reserved under the first lock, so a
-    /// concurrent writer cannot take it; the chunks it may need are
-    /// allocated, and their pages written, before the pages' locks. Other
-    /// writers' keys may land between two pages.
+    /// page of 1,024 rows per lock (one lock a page, not a row, nor one for
+    /// the whole call), standing aside between pages while a UI end waits
+    /// for the lock. The room for every row is reserved under the first
+    /// lock, so a concurrent writer cannot take it; the chunks it needs are
+    /// allocated, and their pages written, before the pages' locks, and a
+    /// page whose chunks another writer's growth used meanwhile is topped
+    /// up outside the lock first. Other writers' keys may land between two
+    /// pages.
     ///
     /// # Errors
     ///
@@ -571,14 +637,8 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 return Err(RowError::Full);
             }
             table.reserved += count;
-            // Every extend in progress takes free keys first, then keys
-            // from `next` on: count their room too, so two extends at once
-            // both have their chunks (one made twice is dropped outside
-            // the lock).
-            let past_free = table.reserved.saturating_sub(table.free_len);
-            let keys = (u64::from(table.next) + u64::from(past_free)).div_ceil(u64::from(CHUNK));
-            let have = table.chunks.len() as u64 + u64::from(table.spare.is_some());
-            keys.saturating_sub(have)
+            // This call's own rows: another extend makes its own chunks.
+            table.chunks_short(count, 0)
         };
         if rows.is_empty() {
             return Ok(());
@@ -589,9 +649,21 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         let mut spare = false;
         for page in rows.chunks(PAGE) {
             let mut table = self.shared.lock();
-            if table.closed {
-                table.reserved -= left;
-                return Err(RowError::Closed);
+            // Another writer may have grown the table since the chunks were
+            // made: top this page's up outside the lock and look again (a
+            // page spans at most two chunks), so no page allocates under it.
+            loop {
+                if table.closed {
+                    table.reserved -= left;
+                    return Err(RowError::Closed);
+                }
+                let short = table.chunks_short(page.len() as u32, fresh.len());
+                if short == 0 {
+                    break;
+                }
+                drop(table);
+                fresh.extend((0..short).map(|_| touched_chunk()));
+                table = self.shared.lock();
             }
             // The page is the lock's bound: this guards the loop's shape.
             debug_assert!(page.len() <= PAGE, "a page past {PAGE} rows");
@@ -730,7 +802,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         }
     }
 
-    /// `key`'s row, if it is live (a copy, under the lock).
+    /// `key`'s row, if it is live (a copy, under the lock). A writer's
+    /// call: on the UI thread it can wait for another writer's whole bulk
+    /// call.
     #[must_use]
     pub fn get(&self, key: u32) -> Option<R> {
         let table = self.shared.lock();
@@ -738,6 +812,12 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             .entry(key)
             .filter(|e| e.state == State::Live)
             .map(|e| e.row)
+    }
+
+    /// Chunks the table allocated under its lock.
+    #[cfg(test)]
+    pub(crate) fn grown_under_lock(&self) -> u32 {
+        self.shared.lock_now().grown_under_lock
     }
 
     /// Wake the worker's [`RowWorker::wait`] with no rows changed: its
@@ -1186,7 +1266,7 @@ impl<R> std::fmt::Debug for RowTable<R> {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -1668,9 +1748,9 @@ mod tests {
         );
     }
 
-    /// Storage grows past the hint in chunks, a page under one lock; the
-    /// worker takes thousands of keys in batches; a page with no room is
-    /// refused whole.
+    /// Storage grows past the hint in chunks, made outside the lock, a page
+    /// under one lock; the worker takes thousands of keys in batches; a
+    /// page with no room is refused whole.
     #[test]
     fn storage_grows_and_the_worker_takes_in_batches() {
         let (changes, _) = counted();
@@ -1688,6 +1768,11 @@ mod tests {
             tx.insert((k, 2)).unwrap();
         }
         assert_eq!(keys.len(), 3_000);
+        assert_eq!(
+            tx.grown_under_lock(),
+            0,
+            "every chunk made outside the lock"
+        );
         let seen = take(&mut worker);
         assert_eq!(seen.len(), 4_000);
         assert!(seen.iter().enumerate().all(|(i, &(k, _))| k as usize == i));
@@ -1727,36 +1812,30 @@ mod tests {
         assert_eq!(tx.insert((6, 6)), Err(RowError::Full));
     }
 
-    /// The UI thread's blocking lock beside a writer that pages without a
-    /// break: the writer stands aside while `assign` waits, so a page or two
-    /// pass, not the whole bulk write (the lock alone is not fair, and lets
-    /// a writer take it back page after page). Counted, not timed: a row's
-    /// `==` counts the pairs the writer compares while `assign` runs; the
-    /// median of 41 assigns is read, so one preempted between its two
-    /// counts does not decide.
-    #[test]
-    fn an_assign_beside_a_paging_writer_waits_a_page_or_two() {
-        static COMPARED: AtomicUsize = AtomicUsize::new(0);
-        #[derive(Clone, Copy, Debug)]
-        struct Counted(u64);
-        impl PartialEq for Counted {
-            fn eq(&self, other: &Self) -> bool {
-                COMPARED.fetch_add(1, Ordering::Relaxed);
-                self.0 == other.0
-            }
-        }
+    /// The pairs a paging writer compares while each of 41 UI-end calls
+    /// waits, sorted: the writer pages `upsert_all` over 16 pages without a
+    /// break, and a row's `==` counts what it compares. `call` gets the
+    /// slots, the writer's first two keys and the call's index; 41 keys
+    /// past the writer's are removed and taken, for `free`.
+    fn pairs_past_a_paging_writer(
+        mut call: impl FnMut(&mut RowSlots<Counted>, [u32; 2], &[u32], usize),
+    ) -> Vec<usize> {
         const KEYS: u32 = 16 * PAGE as u32;
         let (changes, _) = counted();
         let RowTable {
             tx,
             feed: _feed,
             mut slots,
-            worker: _worker,
-        } = RowTable::<Counted>::new(&changes, Capacity::new(KEYS, KEYS), 2);
+            mut worker,
+        } = RowTable::<Counted>::new(&changes, Capacity::new(KEYS + 41, KEYS + 41), 2);
         let mut keys = Vec::new();
-        tx.extend(&vec![Counted(0); KEYS as usize], &mut keys)
+        tx.extend(&vec![Counted(0); KEYS as usize + 41], &mut keys)
             .unwrap();
+        let removed = keys.split_off(KEYS as usize);
+        tx.remove_all(&removed).unwrap();
+        worker.take(|_, _| {});
         let stop = Arc::new(AtomicBool::new(false));
+        let start = COMPARED.load(Ordering::Relaxed);
         let writer = {
             let (stop, keys) = (Arc::clone(&stop), keys.clone());
             std::thread::spawn(move || {
@@ -1770,24 +1849,99 @@ mod tests {
                 }
             })
         };
-        while COMPARED.load(Ordering::Relaxed) == 0 {
+        while COMPARED.load(Ordering::Relaxed) == start {
             std::thread::yield_now();
         }
         let mut passed = Vec::new();
         for i in 0..41 {
             std::thread::sleep(std::time::Duration::from_micros(200));
             let before = COMPARED.load(Ordering::Relaxed);
-            slots.assign(&[(0, keys[i % 2])], |_, _| {}).unwrap();
+            call(&mut slots, [keys[0], keys[1]], &removed, i);
             passed.push(COMPARED.load(Ordering::Relaxed) - before);
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
         passed.sort_unstable();
+        passed
+    }
+
+    static COMPARED: AtomicUsize = AtomicUsize::new(0);
+
+    /// A row whose `==` counts in [`COMPARED`].
+    #[derive(Clone, Copy, Debug)]
+    struct Counted(u64);
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            COMPARED.fetch_add(1, Ordering::Relaxed);
+            self.0 == other.0
+        }
+    }
+
+    /// The UI ends' blocking locks beside one writer that pages without a
+    /// break: the writer stands aside while `assign` or `free` waits, so a
+    /// page or two pass, not the whole bulk write (the lock alone is not
+    /// fair, and lets a writer take it back page after page). Counted, not
+    /// timed; the median of 41 calls is read, so one preempted between its
+    /// two counts does not decide.
+    #[test]
+    fn a_ui_call_beside_a_paging_writer_waits_a_page_or_two() {
+        let passed = pairs_past_a_paging_writer(|slots, two, _, i| {
+            slots.assign(&[(0, two[i % 2])], |_, _| {}).unwrap();
+        });
         let median = passed[passed.len() / 2];
-        assert!(
-            median <= 2 * PAGE,
-            "{median} rows passed while the median assign waited: {passed:?}"
-        );
+        assert!(median <= 2 * PAGE, "assign: {median} pairs: {passed:?}");
+        let passed = pairs_past_a_paging_writer(|slots, _, removed, i| {
+            slots.free(&[removed[i]]).unwrap();
+        });
+        let median = passed[passed.len() / 2];
+        assert!(median <= 2 * PAGE, "free: {median} pairs: {passed:?}");
+    }
+
+    thread_local! {
+        /// Chunks `touched_chunk` made on this thread.
+        pub(super) static CHUNKS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// An extend makes the chunks its own rows need, not those of another
+    /// extend in progress: beside a loader that extends 64 pages at a time,
+    /// a one-row extend makes at most its own chunk, its top-up and its
+    /// spare.
+    #[test]
+    fn an_extend_makes_only_its_own_chunks() {
+        const PAGES: u32 = 64;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            worker: _worker,
+            ..
+        } = table(&changes, 8 * PAGES * PAGE as u32, 2);
+        let loading = Arc::new(AtomicBool::new(true));
+        let loader = {
+            let (tx, loading) = (tx.clone(), Arc::clone(&loading));
+            std::thread::spawn(move || {
+                let rows: Vec<Row> = (0..PAGES * PAGE as u32).map(|k| (k, 0)).collect();
+                let mut keys = Vec::with_capacity(rows.len());
+                for _ in 0..4 {
+                    keys.clear();
+                    tx.extend(&rows, &mut keys).unwrap();
+                }
+                loading.store(false, Ordering::Relaxed);
+            })
+        };
+        let (mut most, mut inside) = (0, 0);
+        let mut keys = Vec::with_capacity(1);
+        while loading.load(Ordering::Relaxed) {
+            let made = CHUNKS_MADE.with(std::cell::Cell::get);
+            tx.extend(&[(0, 1)], &mut keys).unwrap();
+            most = most.max(CHUNKS_MADE.with(std::cell::Cell::get) - made);
+            inside += usize::from(loading.load(Ordering::Relaxed));
+            keys.clear();
+        }
+        loader.join().unwrap();
+        assert!(inside > 0, "no small extend ran beside the loader");
+        assert!(most <= 3, "a one-row extend made {most} chunks");
     }
 
     /// The worker's wait returns at once when keys are dirty or a nudge
