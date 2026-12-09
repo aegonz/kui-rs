@@ -27,7 +27,8 @@ use kui_records::{
 use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextStyle};
 use kui_widgets::dashboard;
 use kui_widgets::feel::{
-    Corners, Fill, GradientAngle, Layer, MOTIONS, Press, Recipe, StateLook, Transition,
+    CatalogLook, Corners, Fill, GradientAngle, Layer, MOTIONS, PartRow, Press, Recipe, StateLook,
+    Transition,
 };
 use kui_widgets::{
     ActionBay, ActionBayState, ActionPad, Button, ButtonBody, Component, Feel, Finish, Hint, Hold,
@@ -274,14 +275,27 @@ static KEY_A: Recipe = {
     Recipe { states, ..base }
 };
 
+/// The probe's dashboard rows with `pad` for the action pad.
+const fn with_pad_row(pad: PartRow) -> [Option<PartRow>; 4] {
+    let probe = kui_widgets::probe::DASHBOARD.rows();
+    let mut rows = [probe[0], probe[1], probe[2], probe[3]];
+    rows[dashboard::ACTION_PAD.id().local() as usize] = Some(pad);
+    rows
+}
+
+static DASHBOARD_A_ROWS: [Option<PartRow>; 4] = with_pad_row(PartRow::of([
+    &PAD_A_NEUTRAL,
+    &PAD_A_NEUTRAL,
+    &PAD_A_POS,
+    &PAD_A_NEG,
+    &PAD_A_NEUTRAL,
+]));
+static DASHBOARD_A: CatalogLook = CatalogLook::new(&dashboard::CATALOG, &DASHBOARD_A_ROWS);
+
 static PROBE_FEEL_A: Feel = kui_widgets::probe::FEEL
     .derive("action-probe-a")
     .part(Part::KEY, &KEY_A)
-    .with(dashboard::ACTION_PAD, Finish::Neutral, &PAD_A_NEUTRAL)
-    .with(dashboard::ACTION_PAD, Finish::Primary, &PAD_A_NEUTRAL)
-    .with(dashboard::ACTION_PAD, Finish::Positive, &PAD_A_POS)
-    .with(dashboard::ACTION_PAD, Finish::Negative, &PAD_A_NEG)
-    .with(dashboard::ACTION_PAD, Finish::Warning, &PAD_A_NEUTRAL);
+    .with_catalog(&DASHBOARD_A);
 
 /// Probe feel B: gradient faces, radius 13, seam 2 pt, distinct Selected/Blocked/Refused
 /// (fills cap 5 in Refused so hold-on-refused proves exact cap + 1 + ring reserve fit!).
@@ -424,14 +438,15 @@ static PAD_B_NEG: Recipe = {
     Recipe { states, ..base }
 };
 
+static DASHBOARD_B_ROWS: [Option<PartRow>; 4] = with_pad_row(PartRow::of([
+    &PAD_B_POS, &PAD_B_POS, &PAD_B_POS, &PAD_B_NEG, &PAD_B_POS,
+]));
+static DASHBOARD_B: CatalogLook = CatalogLook::new(&dashboard::CATALOG, &DASHBOARD_B_ROWS);
+
 static PROBE_FEEL_B: Feel = kui_widgets::probe::FEEL
     .derive("action-probe-b")
     .part(Part::KEY, &KEY_A)
-    .with(dashboard::ACTION_PAD, Finish::Neutral, &PAD_B_POS)
-    .with(dashboard::ACTION_PAD, Finish::Primary, &PAD_B_POS)
-    .with(dashboard::ACTION_PAD, Finish::Positive, &PAD_B_POS)
-    .with(dashboard::ACTION_PAD, Finish::Negative, &PAD_B_NEG)
-    .with(dashboard::ACTION_PAD, Finish::Warning, &PAD_B_POS);
+    .with_catalog(&DASHBOARD_B);
 
 const _: () = assert!(PROBE_FEEL_A.fits(), "PROBE_FEEL_A fits part caps");
 const _: () = assert!(PROBE_FEEL_B.fits(), "PROBE_FEEL_B fits part caps");
@@ -652,7 +667,7 @@ fn button_staged_and_blocked_toggle_blocked_zero_bmp_and_blocked_press_reaches_h
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(320, 240, 1.0);
-    let themes = THEME_A.install(&mut unrooted.lease());
+    let themes = THEME_A.install_with(&mut unrooted.lease(), &[&kui_widgets::dashboard::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| ControlState {
         btn_staged: cx.local(false),
         btn_blocked: cx.local(false),
@@ -927,7 +942,7 @@ fn setup_form(
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(width, height, 1.0);
-    let themes = theme.install(&mut unrooted.lease());
+    let themes = theme.install_with(&mut unrooted.lease(), &[&kui_widgets::dashboard::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| Form {
         bay: ActionBayState::new(cx),
         holds: Holds::new(cx, 2),
@@ -1347,7 +1362,7 @@ fn key_hold_progress_on_button_runs_under_reduce_motion_and_fires_once() {
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(200, 80, 1.0);
-    let themes = THEME_A.install(&mut unrooted.lease());
+    let themes = THEME_A.install_with(&mut unrooted.lease(), &[&kui_widgets::dashboard::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| HoldBtnState {
         holds: Holds::new(cx, 1),
         fires: cx.local(0),
@@ -1435,7 +1450,7 @@ fn disabling_button_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(200, 80, 1.0);
-    let themes = THEME_A.install(&mut unrooted.lease());
+    let themes = THEME_A.install_with(&mut unrooted.lease(), &[&kui_widgets::dashboard::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| DisBtnState {
         holds: Holds::new(cx, 1),
         enabled: cx.local(true),

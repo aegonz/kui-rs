@@ -43,7 +43,8 @@ pub use kui_core::paint::{CornerRadii, GradientAngle, QuadRadii, ShadowShape};
 use kui_core::phase::PaintCx;
 use kui_records::{KindId, PropId};
 
-use crate::catalog::{PartId, PartSpec, Shape, local};
+use crate::catalog::{Catalog, PartId, PartSpec, Shape, WIDGET_PARTS};
+use crate::fx::EffectSet;
 use crate::look::Look;
 use crate::theme::Token;
 
@@ -51,12 +52,13 @@ use crate::theme::Token;
 /// its [`PartSpec`], the static facts every method here reads.
 ///
 /// Parts compare and hash by [`PartId`]. Catalog 0's parts are the
-/// constants below and the dashboard's four in [`crate::dashboard`].
+/// constants here ([`crate::catalog::WIDGET_PARTS`]); other catalogs'
+/// are their own constants, such as the dashboard catalog's in
+/// [`crate::dashboard`].
 ///
 /// A part constant is not a pattern: compare with `==` ([`Self::is`] in
 /// `const` code), or read a fact from the spec ([`Self::shape`],
-/// [`Self::ring`]). A part's row in a feel's tables is its local index,
-/// `part.id().local()`.
+/// [`Self::ring`]).
 #[derive(Clone, Copy)]
 pub struct Part {
     id: PartId,
@@ -84,75 +86,33 @@ impl fmt::Debug for Part {
 }
 
 /// How many catalog-0 parts there are.
-pub const PARTS: usize = 26;
+pub const PARTS: usize = crate::catalog::local::COUNT;
+
+/// Catalog 0's parts in local-index order, at one address.
+pub(crate) static ALL_PARTS: [Part; PARTS] = {
+    let mut out = [Part::KEY; PARTS];
+    let mut i = 0;
+    while i < PARTS {
+        out[i] = Part::of(&WIDGET_PARTS[i]);
+        i += 1;
+    }
+    out
+};
 
 impl Part {
-    /// A standalone key: a button.
-    pub const KEY: Self = Self::widget(local::KEY);
-    /// The focus ring around a standalone control: drawn when the control
-    /// has focus by the keyboard.
-    pub const FOCUS_RING: Self = Self::widget(local::FOCUS_RING);
-    /// The focus ring around a text field: drawn when the field has focus.
-    pub const FIELD_RING: Self = Self::widget(local::FIELD_RING);
-    /// Depth-0 base surface (`Token::Bg`, no shadows).
-    pub const BASE: Self = Self::widget(local::BASE);
-    /// Depth-−2 sunken surface (`Token::Bay`, `PressRim`, inner shadows).
-    pub const SUNKEN: Self = Self::widget(local::SUNKEN);
-    /// Depth-+1 raised slab surface (outer drop/lift, `RaiseHi`→`RaiseLo`, `RaiseRim`).
-    pub const RAISED: Self = Self::widget(local::RAISED);
-    /// Depth-+2 floating panel surface (deep/tight drop, `FloatHi`→`FloatLo`, `FloatRim`).
-    pub const FLOAT: Self = Self::widget(local::FLOAT);
-    /// Generic table row hover/pressed/selected look (table-owned node).
-    pub const ROW: Self = Self::widget(local::ROW);
-    /// Table row edge mark whose finishes are roles: `Neutral` is the tint
-    /// mark, `Primary` is the pivot edge, and `Warning` is the stale edge.
-    pub const ROW_MARK: Self = Self::widget(local::ROW_MARK);
-    /// Sticky table header scrolled shadow strip.
-    pub const TABLE_HEAD: Self = Self::widget(local::TABLE_HEAD);
-    /// Compact key used for table row actions (table-owned, no chassis rows)
-    /// or standalone steppers (`Part::MICRO_KEY.chassis()`, 2 rows + `FOCUS_RING`).
-    pub const MICRO_KEY: Self = Self::widget(local::MICRO_KEY);
-    /// In-row segmented group cushion (table-owned).
-    pub const SEGMENT_GROUP_IN_ROW: Self = Self::widget(local::SEGMENT_GROUP_IN_ROW);
-    /// Standalone segmented group cushion.
-    pub const SEGMENT_GROUP: Self = Self::widget(local::SEGMENT_GROUP);
-    /// Segment inside a segmented group (positioned, flush `SEGMENT_RING`).
-    pub const GROUP_SEGMENT: Self = Self::widget(local::GROUP_SEGMENT);
-    /// Flush focus ring drawn inside a segment or pad (`grow <= 0`, instant).
-    pub const SEGMENT_RING: Self = Self::widget(local::SEGMENT_RING);
-    /// Compact keycap hint badge (`Idle`, `Disabled`).
-    pub const HINT: Self = Self::widget(local::HINT);
-    /// Windowed segment strip cushion ([`Variant::Strip`](crate::Variant::Strip)).
-    pub const STRIP: Self = Self::widget(local::STRIP);
-    /// Segment inside a windowed strip (positioned, flush `SEGMENT_RING`).
-    pub const STRIP_SEGMENT: Self = Self::widget(local::STRIP_SEGMENT);
-    /// A windowed strip's page key (`‹` / `›`, standalone cushion with `FOCUS_RING`).
-    pub const STRIP_KEY: Self = Self::widget(local::STRIP_KEY);
-    /// Status chip pill (toned in all five finishes).
-    pub const CHIP: Self = Self::widget(local::CHIP);
-    /// Status LED indicator (pip + glow, toned in all five finishes).
-    pub const LED: Self = Self::widget(local::LED);
-    /// Outcome readout well: what a confirm will do (refusable;
-    /// `Positive`/`Negative` tone one edge).
-    pub const READOUT: Self = Self::widget(local::READOUT);
+    /// Every catalog-0 part, in local-index order: a reference to one
+    /// static, so a use copies no array.
+    pub const ALL: &'static [Self; PARTS] = &ALL_PARTS;
 
-    /// Every catalog-0 part, in local-index order.
-    pub const ALL: [Self; PARTS] = {
-        let mut out = [Self::KEY; PARTS];
-        let mut i = 0;
-        while i < PARTS {
-            out[i] = Self::widget(i as u8);
-            i += 1;
-        }
-        out
-    };
-
-    /// The part whose spec is `spec`. Crate-private while every part is a
-    /// catalog-0 part: a feel's tables hold catalog 0's parts only, by
-    /// local index ([`Self::index`]).
+    /// The part whose spec is `spec`, in any catalog.
     #[must_use]
-    pub(crate) const fn of(spec: &'static PartSpec) -> Self {
+    pub const fn of(spec: &'static PartSpec) -> Self {
         Self { id: spec.id, spec }
+    }
+
+    /// Catalog 0's part at local index `local`.
+    pub(crate) const fn widget(local: u8) -> Self {
+        Self::of(&WIDGET_PARTS[local as usize])
     }
 
     /// The part's id.
@@ -167,9 +127,10 @@ impl Part {
         self.spec
     }
 
-    /// The part's row in a feel's catalog-0 table: its local index.
-    pub(crate) const fn index(self) -> usize {
-        self.id.local() as usize
+    /// Whether the part is a catalog-0 part, whose rows the feel holds by
+    /// local index.
+    const fn in_widgets(self) -> bool {
+        self.id.catalog().get() == 0
     }
 
     /// Whether `self` and `other` are the same part (`==` for const code).
@@ -196,10 +157,50 @@ impl Part {
     #[must_use]
     pub const fn ring(self) -> Option<Self> {
         match self.spec.ring {
-            // A catalog-0 ring part (`widget_rings_are_ring_parts`), so its
-            // local index finds it. A3's catalogs resolve other catalogs' ids.
+            // A catalog-0 ring part (checked by `Catalog::new`).
             Some(ring) => Some(Self::widget(ring.local())),
             None => None,
+        }
+    }
+
+    /// The catalog-0 part whose row this part draws when a feel gives it
+    /// none, in the same finish (its recipes, never its effects, and this
+    /// part's own room); `None` for a required part.
+    #[must_use]
+    pub const fn fallback(self) -> Option<Self> {
+        match self.spec.fallback {
+            // A catalog-0 part (checked by `Catalog::new`).
+            Some(fallback) => Some(Self::widget(fallback.local())),
+            None => None,
+        }
+    }
+
+    /// Whether every feel must give this part a row: it has no fallback.
+    #[must_use]
+    pub const fn required(self) -> bool {
+        self.spec.required()
+    }
+
+    /// The part's own room, which sizes it when its row is lent.
+    #[must_use]
+    pub const fn room(self) -> &'static Layout {
+        self.spec.room
+    }
+
+    /// What draws for this part where no row can exist (an unregistered
+    /// catalog in a release build, or a sealed feel that does not style a
+    /// required part): its fallback, or else the kernel part of its shape,
+    /// [`Self::BASE`] for a box and [`Self::FOCUS_RING`] for a ring.
+    /// `None` for a required flush ring, which draws nothing.
+    #[must_use]
+    pub const fn stand_in(self) -> Option<Self> {
+        match self.fallback() {
+            Some(fallback) => Some(fallback),
+            None => match self.spec.shape {
+                Shape::Box => Some(Self::BASE),
+                Shape::Ring => Some(Self::FOCUS_RING),
+                Shape::FlushRing => None,
+            },
         }
     }
 
@@ -238,7 +239,9 @@ impl Part {
     /// ring's cap in their base reserve, mount as segment roots
     /// (`segment.root = true`), and own 2 chassis rows (`row(0)` affine for
     /// `press.scale` / release return, `row(1)` opacity for destination-state
-    /// `Fade` transitions and the label ink's cross-fade).
+    /// `Fade` transitions and the label ink's cross-fade). The facts are the
+    /// part's own, whatever row it draws: a part with no rows draws a lent
+    /// recipe with no motion.
     #[must_use]
     pub const fn chassis(self) -> ChassisSpec {
         let (quads, root) = match self.ring() {
@@ -370,7 +373,7 @@ const _: () = {
     let mut i = 0;
     while i < PARTS {
         assert!(
-            Part::ALL[i].index() == i,
+            Part::ALL[i].id().local() as usize == i,
             "Part::ALL is in local-index order"
         );
         i += 1;
@@ -846,6 +849,155 @@ impl Recipe {
     }
 }
 
+/// One part's row in a feel: its recipe and its cue effect set in each
+/// finish, by [`Finish`].
+#[derive(Debug, Clone, Copy)]
+pub struct PartRow {
+    /// Its recipes, by finish.
+    pub recipes: [&'static Recipe; FINISHES],
+    /// Its cue and ambient effect sets, by finish.
+    pub fx: [&'static EffectSet; FINISHES],
+}
+
+impl PartRow {
+    /// The row of `recipes`, with no effects.
+    #[must_use]
+    pub const fn of(recipes: [&'static Recipe; FINISHES]) -> Self {
+        Self {
+            recipes,
+            fx: [&EffectSet::NONE; FINISHES],
+        }
+    }
+
+    /// The row of `recipe` in every finish, with no effects.
+    #[must_use]
+    pub const fn all(recipe: &'static Recipe) -> Self {
+        Self::of([recipe; FINISHES])
+    }
+
+    /// This row with effect sets `fx`, by finish.
+    #[must_use]
+    pub const fn with_fx(self, fx: [&'static EffectSet; FINISHES]) -> Self {
+        Self { fx, ..self }
+    }
+}
+
+/// The seven kernel rows every feel gives, by type: [`Feel::new`] takes
+/// them, so a feel without a kernel part does not compile.
+#[derive(Debug, Clone, Copy)]
+pub struct Kernel {
+    /// [`Part::KEY`]'s row.
+    pub key: PartRow,
+    /// [`Part::FOCUS_RING`]'s row.
+    pub focus_ring: PartRow,
+    /// [`Part::FIELD_RING`]'s row.
+    pub field_ring: PartRow,
+    /// [`Part::BASE`]'s row.
+    pub base: PartRow,
+    /// [`Part::SUNKEN`]'s row.
+    pub sunken: PartRow,
+    /// [`Part::RAISED`]'s row.
+    pub raised: PartRow,
+    /// [`Part::FLOAT`]'s row.
+    pub float: PartRow,
+}
+
+/// A feel's look for another catalog's parts.
+///
+/// It holds the catalog, and a row for each of its parts by local index
+/// (`None`, or a list shorter than the catalog's, lends the fallback's
+/// row). A theme crate keeps one per catalog it styles and adds it with
+/// [`Feel::with_catalog`].
+#[derive(Debug)]
+pub struct CatalogLook {
+    catalog: &'static Catalog,
+    rows: &'static [Option<PartRow>],
+}
+
+impl CatalogLook {
+    /// The look of `catalog` giving `rows`, by local index.
+    ///
+    /// # Panics
+    ///
+    /// At compile time in a `static`: for catalog 0, whose rows are the
+    /// feel's own, or for more rows than the catalog has parts.
+    #[must_use]
+    pub const fn new(catalog: &'static Catalog, rows: &'static [Option<PartRow>]) -> Self {
+        assert!(
+            catalog.id().get() != 0,
+            "catalog 0's rows are the feel's own: give them with Feel::new, row and part"
+        );
+        assert!(
+            rows.len() <= catalog.parts().len(),
+            "a catalog look gives at most one row per part of its catalog"
+        );
+        Self { catalog, rows }
+    }
+
+    /// The catalog it styles.
+    #[must_use]
+    pub const fn catalog(&self) -> &'static Catalog {
+        self.catalog
+    }
+
+    /// Its rows, by local index.
+    #[must_use]
+    pub const fn rows(&self) -> &'static [Option<PartRow>] {
+        self.rows
+    }
+
+    /// Its row for local index `local`, if it gives one.
+    const fn row(&self, local: usize) -> Option<&'static PartRow> {
+        if local < self.rows.len() {
+            match &self.rows[local] {
+                Some(row) => Some(row),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// The most catalog looks one feel holds.
+pub const CATALOG_LOOKS: usize = 8;
+
+/// No catalog look, in [`Feel`]'s catalog map.
+const NO_LOOK: u8 = u8::MAX;
+
+/// Where a resolved row comes from ([`Feel::resolve`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowSource {
+    /// The feel's own row for the part.
+    Own,
+    /// The part's fallback's row, lent: its recipes, no effects, and the
+    /// part's own room.
+    Lent,
+    /// No row can exist: a required part the feel does not style. The
+    /// kernel part of its shape stands in (nothing for a flush ring).
+    StandIn,
+}
+
+/// The row a feel draws for a part ([`Feel::resolve`]): a pure function of
+/// the feel and the part.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Resolved {
+    /// Its recipes, by finish.
+    pub(crate) recipes: [&'static Recipe; FINISHES],
+    /// Its effect sets, by finish: none for a lent or stood-in row.
+    pub(crate) fx: [&'static EffectSet; FINISHES],
+    /// Its room: the row's own layout, or the part's room when lent.
+    pub(crate) layout: &'static Layout,
+    /// Where it comes from.
+    pub(crate) source: RowSource,
+}
+
+/// The recipe that draws nothing: a required flush ring's stand-in.
+pub(crate) static EMPTY: Recipe = Recipe::flat(&[], Token::Clear);
+
+/// No effect in any finish: a lent row's.
+const NO_FX: [&EffectSet; FINISHES] = [&EffectSet::NONE; FINISHES];
+
 /// A feel: a recipe for each part and finish.
 ///
 /// An app derives from a theme crate's feel (such as from `kui-theme-rubber`)
@@ -865,67 +1017,252 @@ impl Recipe {
 /// assert!(SQUARE.fits());
 /// ```
 ///
-/// Its table is private: feels built with [`Feel::derive`] inherit any newly
-/// added part from their base feel without source changes, while theme crates
-/// constructing via [`Feel::new`] supply the complete part table.
+/// **Rows.** [`Feel::new`] takes the seven kernel rows ([`Kernel`]); the
+/// other catalog-0 parts' rows come through [`Self::row`], [`Self::part`]
+/// and [`Self::with`], and other catalogs' through [`Self::with_catalog`].
+/// A part the feel gives no row draws its fallback's ([`Part::fallback`]),
+/// resolved in const each time a builder changes a row, so a feel built
+/// with [`Feel::derive`] follows its base for every part it does not
+/// change. A catalog-0 part with no fallback is required:
+/// [`Self::fits`] refuses a feel without it.
 #[derive(Debug)]
 pub struct Feel {
     /// Its name.
     pub name: &'static str,
+    /// Catalog 0's recipes, by local index then finish: the feel's own
+    /// rows, and each other part's fallback's (resolved).
     recipes: [[&'static Recipe; FINISHES]; PARTS],
-    fx: [[&'static crate::fx::EffectSet; FINISHES]; PARTS],
+    /// Catalog 0's rooms: an own row's layout, or a lent part's room.
+    layouts: [&'static Layout; PARTS],
+    /// Catalog 0's effect sets: the feel's own, never lent.
+    fx: [[&'static EffectSet; FINISHES]; PARTS],
+    /// Which catalog-0 parts have a row of the feel's own, one bit each.
+    own: u64,
+    /// The other catalogs' looks it holds.
+    looks: [Option<&'static CatalogLook>; CATALOG_LOOKS],
+    /// Catalog id to index into `looks`, or [`NO_LOOK`].
+    look_of: [u8; 256],
+    /// Whether the catalog looks' effects play ([`Self::no_fx`] clears it).
+    looks_fx: bool,
     scroll: ScrollMetrics,
     still: bool,
     has_ambient: bool,
 }
 
-const fn table_has_ambient(fx: &[[&'static crate::fx::EffectSet; FINISHES]; PARTS]) -> bool {
+const _: () = assert!(PARTS <= 64, "a feel marks its own catalog-0 rows in a u64");
+
+const fn table_has_ambient(fx: &[[&'static EffectSet; FINISHES]; PARTS]) -> bool {
     let mut p = 0;
     while p < PARTS {
-        let mut f = 0;
-        while f < FINISHES {
-            if fx[p][f].has_ambient() {
-                return true;
-            }
-            f += 1;
+        if row_has_ambient(&fx[p]) {
+            return true;
         }
         p += 1;
     }
     false
 }
 
+const fn row_has_ambient(fx: &[&'static EffectSet; FINISHES]) -> bool {
+    let mut f = 0;
+    while f < FINISHES {
+        if fx[f].has_ambient() {
+            return true;
+        }
+        f += 1;
+    }
+    false
+}
+
+const fn looks_have_ambient(looks: &[Option<&'static CatalogLook>; CATALOG_LOOKS]) -> bool {
+    let mut l = 0;
+    while l < CATALOG_LOOKS {
+        if let Some(look) = looks[l] {
+            let mut i = 0;
+            while i < look.rows.len() {
+                if let Some(row) = &look.rows[i]
+                    && row_has_ambient(&row.fx)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+        l += 1;
+    }
+    false
+}
+
 impl Feel {
-    /// Construct a feel from a complete part/finish recipe table and scrollbar
-    /// metrics.
+    /// A feel named `name` with the kernel's rows and scrollbar metrics
+    /// `scroll`. Every other catalog-0 part draws its fallback's row until
+    /// a builder gives it one; a required one must be given
+    /// ([`Self::fits`]).
     ///
     /// Theme crates should assert `const _: () = assert!(FEEL.fits());` at
     /// compile time so every recipe stays within its part's cap and finishes
     /// share one layout.
     #[must_use]
-    pub const fn new(
-        name: &'static str,
-        recipes: [[&'static Recipe; FINISHES]; PARTS],
-        scroll: ScrollMetrics,
-    ) -> Self {
-        Self {
+    pub const fn new(name: &'static str, kernel: Kernel, scroll: ScrollMetrics) -> Self {
+        let mut feel = Self {
             name,
-            recipes,
-            fx: [[&crate::fx::EffectSet::NONE; FINISHES]; PARTS],
+            recipes: [[&EMPTY; FINISHES]; PARTS],
+            layouts: [&Layout::NONE; PARTS],
+            fx: [NO_FX; PARTS],
+            own: 0,
+            looks: [None; CATALOG_LOOKS],
+            look_of: [NO_LOOK; 256],
+            looks_fx: true,
             scroll,
             still: false,
             has_ambient: false,
+        };
+        let rows = [
+            (Part::KEY, kernel.key),
+            (Part::FOCUS_RING, kernel.focus_ring),
+            (Part::FIELD_RING, kernel.field_ring),
+            (Part::BASE, kernel.base),
+            (Part::SUNKEN, kernel.sunken),
+            (Part::RAISED, kernel.raised),
+            (Part::FLOAT, kernel.float),
+        ];
+        let mut i = 0;
+        while i < rows.len() {
+            let (part, row) = rows[i];
+            let p = part.id().local() as usize;
+            feel.recipes[p] = row.recipes;
+            feel.fx[p] = row.fx;
+            feel.own |= 1 << p;
+            i += 1;
         }
-    }
-    /// Part `part`'s recipe in finish `finish`.
-    #[must_use]
-    pub const fn recipe(&self, part: Part, finish: Finish) -> &'static Recipe {
-        self.recipes[part.index()][finish as usize]
+        feel.resolved()
     }
 
-    /// Part `part`'s cue effect set in finish `finish`.
+    /// This feel with catalog 0's lent rows and rooms resolved again, and
+    /// whether it declares ambient effects. Each fallback is an earlier
+    /// part, so one pass in order resolves chains.
+    const fn resolved(mut self) -> Self {
+        let mut p = 0;
+        while p < PARTS {
+            let spec = &WIDGET_PARTS[p];
+            if self.own & (1 << p) != 0 {
+                self.layouts[p] = self.recipes[p][0].layout;
+            } else {
+                self.recipes[p] = match spec.fallback {
+                    Some(fallback) => self.recipes[fallback.local() as usize],
+                    None => self.stand_in_recipes(Part::widget(p as u8)),
+                };
+                self.layouts[p] = spec.room;
+            }
+            p += 1;
+        }
+        self.has_ambient = self.ambient_declared();
+        self
+    }
+
+    /// Whether any row of this feel declares an ambient effect that plays.
+    const fn ambient_declared(&self) -> bool {
+        !self.still
+            && (table_has_ambient(&self.fx) || (self.looks_fx && looks_have_ambient(&self.looks)))
+    }
+
+    /// The recipes of `part`'s stand-in ([`Part::stand_in`]) in this feel's
+    /// catalog 0, or the empty recipe.
+    const fn stand_in_recipes(&self, part: Part) -> [&'static Recipe; FINISHES] {
+        match part.stand_in() {
+            Some(stand_in) => self.recipes[stand_in.id().local() as usize],
+            None => [&EMPTY; FINISHES],
+        }
+    }
+
+    /// The row this feel draws for `part` (the fallback rule, ADR-055
+    /// decision 12): its own row; else its fallback's recipes in the same
+    /// finish, with no effects and the part's own room; else, for a
+    /// required part it does not style, the kernel part of its shape. O(1):
+    /// catalog 0 reads its resolved table, another catalog its look by the
+    /// catalog map.
     #[must_use]
-    pub const fn effect_set(&self, part: Part, finish: Finish) -> &'static crate::fx::EffectSet {
-        self.fx[part.index()][finish as usize]
+    pub(crate) const fn resolve(&self, part: Part) -> Resolved {
+        let local = part.id().local() as usize;
+        if part.in_widgets() {
+            let own = self.own & (1 << local) != 0;
+            return Resolved {
+                recipes: self.recipes[local],
+                fx: self.fx[local],
+                layout: self.layouts[local],
+                source: if own {
+                    RowSource::Own
+                } else if part.required() {
+                    RowSource::StandIn
+                } else {
+                    RowSource::Lent
+                },
+            };
+        }
+        let at = self.look_of[part.id().catalog().get() as usize];
+        if at != NO_LOOK
+            && let Some(look) = self.looks[at as usize]
+            && let Some(row) = look.row(local)
+        {
+            return Resolved {
+                recipes: row.recipes,
+                fx: if self.looks_fx { row.fx } else { NO_FX },
+                layout: row.recipes[0].layout,
+                source: RowSource::Own,
+            };
+        }
+        match part.fallback() {
+            Some(fallback) => Resolved {
+                recipes: self.recipes[fallback.id().local() as usize],
+                fx: NO_FX,
+                layout: part.room(),
+                source: RowSource::Lent,
+            },
+            None => Resolved {
+                recipes: self.stand_in_recipes(part),
+                fx: NO_FX,
+                layout: part.room(),
+                source: RowSource::StandIn,
+            },
+        }
+    }
+
+    /// Part `part`'s recipe in finish `finish` ([`Self::resolve`]).
+    #[must_use]
+    pub const fn recipe(&self, part: Part, finish: Finish) -> &'static Recipe {
+        if part.in_widgets() {
+            self.recipes[part.id().local() as usize][finish as usize]
+        } else {
+            self.resolve(part).recipes[finish as usize]
+        }
+    }
+
+    /// Part `part`'s room: its row's layout, or its own room when its row
+    /// is lent ([`Part::room`]).
+    #[must_use]
+    pub const fn layout(&self, part: Part) -> &'static Layout {
+        if part.in_widgets() {
+            self.layouts[part.id().local() as usize]
+        } else {
+            self.resolve(part).layout
+        }
+    }
+
+    /// Part `part`'s cue effect set in finish `finish`: none for a part
+    /// whose row is lent.
+    #[must_use]
+    pub const fn effect_set(&self, part: Part, finish: Finish) -> &'static EffectSet {
+        if part.in_widgets() {
+            self.fx[part.id().local() as usize][finish as usize]
+        } else {
+            self.resolve(part).fx[finish as usize]
+        }
+    }
+
+    /// Whether this feel gives `part` a row of its own (`false` when it
+    /// draws its fallback's, or a stand-in).
+    #[must_use]
+    pub const fn styles(&self, part: Part) -> bool {
+        matches!(self.resolve(part).source, RowSource::Own)
     }
 
     /// Part `part`'s active ambient effect in finish `finish`, or `None` when
@@ -935,7 +1272,7 @@ impl Feel {
         if self.still {
             return None;
         }
-        self.fx[part.index()][finish as usize].ambient_effect()
+        self.effect_set(part, finish).ambient_effect()
     }
 
     /// Whether [`Self::still`] cleared transitions, cue effects and ambient
@@ -946,38 +1283,55 @@ impl Feel {
     }
 
     /// Compile-time idle guarantee (§5 #2, §7.3 #4): `true` iff no
-    /// `(Part, Finish)` in this feel declares an active ambient effect.
+    /// `(Part, Finish)` in this feel, its catalog looks' included, declares
+    /// an active ambient effect.
     #[must_use]
     pub const fn idles(&self) -> bool {
         !self.has_ambient
     }
 
     /// Whether `self` and `other` have identical ambient effect bindings in
-    /// every `(Part, Finish)` slot (O(1) when both idle).
+    /// every `(Part, Finish)` slot, catalog looks' parts included (O(1)
+    /// when both idle).
     pub(crate) fn same_ambient(&self, other: &Self) -> bool {
         if self.idles() && other.idles() {
             return true;
         }
-        for &part in &Part::ALL {
-            for &finish in &Finish::ALL {
-                let equal = match (self.ambient(part, finish), other.ambient(part, finish)) {
+        let same = |part: Part| {
+            Finish::ALL.iter().all(|&finish| {
+                match (self.ambient(part, finish), other.ambient(part, finish)) {
                     (None, None) => true,
                     (Some(lhs), Some(rhs)) => std::ptr::eq(lhs, rhs),
                     _ => false,
-                };
-                if !equal {
-                    return false;
                 }
-            }
-        }
-        true
+            })
+        };
+        Part::ALL.iter().all(|&part| same(part))
+            && self
+                .looks
+                .iter()
+                .chain(&other.looks)
+                .flatten()
+                .all(|look| look.catalog.parts().iter().map(Part::of).all(same))
     }
 
-    /// Every recipe row in `(Part, Finish)` table order.
+    /// Catalog 0's resolved recipes, by local index then finish.
     #[inline]
     #[must_use]
-    pub(crate) const fn recipe_rows(&self) -> &[[&'static Recipe; FINISHES]; PARTS] {
+    pub(crate) const fn widget_rows(&self) -> &[[&'static Recipe; FINISHES]; PARTS] {
         &self.recipes
+    }
+
+    /// Catalog 0's resolved rooms, by local index.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn widget_layouts(&self) -> &[&'static Layout; PARTS] {
+        &self.layouts
+    }
+
+    /// The catalog looks it holds.
+    pub fn catalog_looks(&self) -> impl Iterator<Item = &'static CatalogLook> + '_ {
+        self.looks.iter().flatten().copied()
     }
 
     /// Scrollbar geometry metrics for this feel.
@@ -986,16 +1340,22 @@ impl Feel {
         self.scroll
     }
 
-    /// A feel named `name` with this one's recipes, effects, stillness, and
-    /// scrollbar metrics, to change with [`Self::with`], [`Self::part`],
-    /// [`Self::fx`], [`Self::fx_from`], [`Self::no_fx`], [`Self::still`], and
+    /// A feel named `name` with this one's rows, catalog looks, effects,
+    /// stillness, and scrollbar metrics, to change with [`Self::with`],
+    /// [`Self::part`], [`Self::row`], [`Self::with_catalog`], [`Self::fx`],
+    /// [`Self::fx_from`], [`Self::no_fx`], [`Self::still`], and
     /// [`Self::with_scroll_metrics`].
     #[must_use]
     pub const fn derive(&self, name: &'static str) -> Self {
         Self {
             name,
             recipes: self.recipes,
+            layouts: self.layouts,
             fx: self.fx,
+            own: self.own,
+            looks: self.looks,
+            look_of: self.look_of,
+            looks_fx: self.looks_fx,
             scroll: self.scroll,
             still: self.still,
             has_ambient: self.has_ambient,
@@ -1009,46 +1369,107 @@ impl Feel {
         self
     }
 
-    /// This feel with `recipe` for part `part` in finish `finish`.
+    /// Catalog-0 part `part`'s local index.
+    ///
+    /// # Panics
+    ///
+    /// For another catalog's part: its rows come through a catalog look
+    /// ([`Self::with_catalog`]).
+    const fn widget_index(part: Part) -> usize {
+        assert!(
+            part.in_widgets(),
+            "a feel's own rows are catalog 0's: give another catalog's through Feel::with_catalog"
+        );
+        part.id().local() as usize
+    }
+
+    /// This feel with `recipe` for catalog-0 part `part` in finish
+    /// `finish`; a part whose row was lent takes the lent recipes in its
+    /// other finishes.
     #[must_use]
     pub const fn with(mut self, part: Part, finish: Finish, recipe: &'static Recipe) -> Self {
-        self.recipes[part.index()][finish as usize] = recipe;
-        self
+        let p = Self::widget_index(part);
+        self.recipes[p][finish as usize] = recipe;
+        self.own |= 1 << p;
+        self.resolved()
     }
 
-    /// This feel with `recipe` for part `part` in every finish.
+    /// This feel with `recipe` for catalog-0 part `part` in every finish.
     #[must_use]
     pub const fn part(mut self, part: Part, recipe: &'static Recipe) -> Self {
-        self.recipes[part.index()] = [recipe; FINISHES];
-        self
+        let p = Self::widget_index(part);
+        self.recipes[p] = [recipe; FINISHES];
+        self.own |= 1 << p;
+        self.resolved()
     }
 
-    /// This feel with cue effect set `set` for part `part` in finish `finish`.
+    /// This feel with `row` for catalog-0 part `part`: its recipes and its
+    /// effect sets.
     #[must_use]
-    pub const fn fx(
-        mut self,
-        part: Part,
-        finish: Finish,
-        set: &'static crate::fx::EffectSet,
-    ) -> Self {
-        self.fx[part.index()][finish as usize] = set;
-        self.has_ambient = !self.still && table_has_ambient(&self.fx);
+    pub const fn row(mut self, part: Part, row: PartRow) -> Self {
+        let p = Self::widget_index(part);
+        self.recipes[p] = row.recipes;
+        self.fx[p] = row.fx;
+        self.own |= 1 << p;
+        self.resolved()
+    }
+
+    /// This feel with `look` for its catalog's parts, replacing a look it
+    /// held for that catalog. A catalog look's ambient effects count in
+    /// [`Self::idles`] and in a feel switch's `Props` pass like catalog 0's.
+    ///
+    /// # Panics
+    ///
+    /// At compile time in a `static`, when the feel holds
+    /// [`CATALOG_LOOKS`] looks of other catalogs already.
+    #[must_use]
+    pub const fn with_catalog(mut self, look: &'static CatalogLook) -> Self {
+        let c = look.catalog.id().get() as usize;
+        let at = if self.look_of[c] == NO_LOOK {
+            let mut free = 0;
+            while free < CATALOG_LOOKS && self.looks[free].is_some() {
+                free += 1;
+            }
+            assert!(
+                free < CATALOG_LOOKS,
+                "a feel holds at most CATALOG_LOOKS catalog looks"
+            );
+            free
+        } else {
+            self.look_of[c] as usize
+        };
+        self.looks[at] = Some(look);
+        self.look_of[c] = at as u8;
+        self.has_ambient = self.ambient_declared();
         self
     }
 
-    /// This feel with its entire effect table copied from `other`.
+    /// This feel with cue effect set `set` for catalog-0 part `part` in
+    /// finish `finish` (a catalog look carries its parts' effects).
+    #[must_use]
+    pub const fn fx(mut self, part: Part, finish: Finish, set: &'static EffectSet) -> Self {
+        let p = Self::widget_index(part);
+        self.fx[p][finish as usize] = set;
+        self.has_ambient = self.ambient_declared();
+        self
+    }
+
+    /// This feel with catalog 0's effect table copied from `other`, and
+    /// whether its catalog looks' effects play.
     #[must_use]
     pub const fn fx_from(mut self, other: &Self) -> Self {
         self.fx = other.fx;
-        self.has_ambient = !self.still && table_has_ambient(&self.fx);
+        self.looks_fx = other.looks_fx;
+        self.has_ambient = self.ambient_declared();
         self
     }
 
     /// This feel with all cue and ambient effects cleared to
-    /// [`crate::fx::EffectSet::NONE`].
+    /// [`EffectSet::NONE`], its catalog looks' included.
     #[must_use]
     pub const fn no_fx(mut self) -> Self {
-        self.fx = [[&crate::fx::EffectSet::NONE; FINISHES]; PARTS];
+        self.fx = [NO_FX; PARTS];
+        self.looks_fx = false;
         self.has_ambient = false;
         self
     }
@@ -1071,12 +1492,44 @@ impl Feel {
     /// positive `seam_w` appear only on positioned parts (with `seam_w > 0`
     /// whenever a [`Layer::Seam`] is present), every refusable part
     /// ([`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD),
-    /// [`Part::READOUT`]) has a [`State::Refused`] look distinct from every other state in drawn layers or border in every
-    /// finish, every transition stays within [`MOTION_MS`], press parameters
-    /// are finite and positive, every cue effect stays within the `WFX1`
-    /// budgets, and scrollbar metrics are finite and positive. A feel that
-    /// does not is refused: a `const` / `static` feel asserted with `fits()`
+    /// [`Part::READOUT`]) has a [`State::Refused`] look distinct from every
+    /// other state in drawn layers or border in every finish, every
+    /// transition stays within [`MOTION_MS`], press parameters are finite
+    /// and positive, every cue effect stays within the `WFX1` budgets, and
+    /// scrollbar metrics are finite and positive. Its catalog looks' rows
+    /// are checked against their catalogs' specs the same way. Every
+    /// required catalog-0 part has a row of the feel's own. A feel that does
+    /// not fit is refused: a `const` / `static` feel asserted with `fits()`
     /// does not compile, and [`crate::Theme::install`] stops on an app's.
+    ///
+    /// A feel that lacks a required catalog-0 part does not fit, so a
+    /// theme crate without one does not build (the error code is not
+    /// checked; the passing twin is the type's example):
+    ///
+    /// ```compile_fail
+    /// use kui_widgets::feel::{Kernel, PartRow};
+    /// # use kui_widgets::probe::{FEEL as PROBE, SCROLL_METRICS};
+    /// use kui_widgets::{Feel, Finish, Part};
+    ///
+    /// const fn row(part: Part) -> PartRow {
+    ///     PartRow::of([PROBE.recipe(part, Finish::Neutral); 5])
+    /// }
+    /// // A kernel and no CHIP, a required part.
+    /// static BARE: Feel = Feel::new(
+    ///     "Bare",
+    ///     Kernel {
+    ///         key: row(Part::KEY),
+    ///         focus_ring: row(Part::FOCUS_RING),
+    ///         field_ring: row(Part::FIELD_RING),
+    ///         base: row(Part::BASE),
+    ///         sunken: row(Part::SUNKEN),
+    ///         raised: row(Part::RAISED),
+    ///         float: row(Part::FLOAT),
+    ///     },
+    ///     SCROLL_METRICS,
+    /// );
+    /// const _: () = assert!(BARE.fits());
+    /// ```
     #[must_use]
     pub const fn fits(&self) -> bool {
         if !(self.scroll.thickness.is_finite()
@@ -1090,26 +1543,72 @@ impl Feel {
         }
         let mut p = 0;
         while p < PARTS {
-            let part = Part::ALL[p];
-            let first = self.recipes[p][0].layout;
+            let part = Part::widget(p as u8);
+            let own = self.own & (1 << p) != 0;
+            if part.required() && !own {
+                return false;
+            }
+            // A lent row is its fallback's, checked at the fallback's own
+            // index; the declaration rules keep it within this part.
+            if own && !row_fits(part, &self.recipes[p]) {
+                return false;
+            }
             let mut f = 0;
             while f < FINISHES {
-                let recipe = self.recipes[p][f];
-                if recipe.most_layers() > part.cap() as usize
-                    || !same_layout(recipe.layout, first)
-                    || !recipe_layers_fit(part, recipe)
-                    || (part.refusable() && !refused_distinct(recipe))
-                    || !recipe_motion_fits(recipe)
-                    || !self.fx[p][f].fits_part(part)
-                {
+                if !self.fx[p][f].fits_part(part) {
                     return false;
                 }
                 f += 1;
             }
             p += 1;
         }
+        let mut l = 0;
+        while l < CATALOG_LOOKS {
+            if let Some(look) = self.looks[l] {
+                let parts = look.catalog.parts();
+                let mut i = 0;
+                while i < look.rows.len() {
+                    if let Some(row) = &look.rows[i] {
+                        let part = Part::of(&parts[i]);
+                        if !row_fits(part, &row.recipes) {
+                            return false;
+                        }
+                        let mut f = 0;
+                        while f < FINISHES {
+                            if !row.fx[f].fits_part(part) {
+                                return false;
+                            }
+                            f += 1;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            l += 1;
+        }
         true
     }
+}
+
+/// Whether `recipes`, a row of `part`'s, keep the part's rules: within its
+/// cap, one layout across finishes, its shape's layers, a distinct refused
+/// look if it is refusable, and bounded motion.
+const fn row_fits(part: Part, recipes: &[&'static Recipe; FINISHES]) -> bool {
+    let first = recipes[0].layout;
+    let mut f = 0;
+    while f < FINISHES {
+        let recipe = recipes[f];
+        if recipe.most_layers() > part.cap() as usize
+            || !same_layout(recipe.layout, first)
+            || !recipe_layers_fit(part, recipe)
+            || (part.refusable() && !refused_distinct(recipe))
+            || !recipe_motion_fits(recipe)
+        {
+            return false;
+        }
+        f += 1;
+    }
+    true
 }
 
 /// Whether `recipe`'s transitions stay within [`MOTION_MS`] with finite Bézier

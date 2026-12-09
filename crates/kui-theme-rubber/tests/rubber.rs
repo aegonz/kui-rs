@@ -16,6 +16,16 @@ use kui_widgets::{
     WidgetProps, paint_part,
 };
 
+/// Every part the feel styles: catalog 0's, then the dashboard catalog's
+/// (registered with each window here).
+fn every_part() -> Vec<Part> {
+    Part::ALL
+        .iter()
+        .copied()
+        .chain(dashboard::CATALOG.parts().iter().map(Part::of))
+        .collect()
+}
+
 #[test]
 fn opaque_tokens_are_opaque_entries() {
     let chrome = DARK_TITANIUM.entries();
@@ -234,7 +244,7 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(320, 200, 1.0);
-    let themes = THEME.install(&mut unrooted.lease());
+    let themes = THEME.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
     let mut phases = unrooted.root(themes.root(Panel));
     let mut delta = FrameDelta::new();
     let frame = phases.frame(true, &mut delta);
@@ -380,7 +390,7 @@ fn rubber_tactile_release_motion_eases_within_160ms_and_settles() {
     let t0 = Instant::now();
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(200, 100, 1.0);
-    let themes = THEME.install(&mut unrooted.lease());
+    let themes = THEME.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
     let mut phases = unrooted.root(themes.root(OneKey));
     let mut delta = FrameDelta::new();
     phases.frame_sampled(true, t0, &mut delta);
@@ -675,7 +685,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
     // Paint all 26 parts × 5 finishes × 7 states (plus positions on positioned parts)
     // and verify zero literal colors anywhere in Soft Rubber's emitted records.
     let mut items = Vec::new();
-    for part in Part::ALL {
+    for &part in &every_part() {
         for finish in Finish::ALL {
             for state in State::ALL {
                 if part.positioned() {
@@ -810,7 +820,7 @@ fn paint_rubber_swatches(swatches: &[RubberSwatch]) -> FrameDelta {
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(1200, (rows as u32 * 36 + 64).max(128), 1.0);
-    let themes = THEME.install(&mut unrooted.lease());
+    let themes = THEME.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
     let mut phases = unrooted.root(themes.root(RubberSwatchGrid(swatches.to_vec())));
     let mut delta = FrameDelta::with_capacity(DeltaCapacity {
         arena_bytes: 2 << 20,
@@ -912,7 +922,7 @@ fn rubber_refused_records_differ_from_every_other_state_when_drawn() {
 /// differs from `Neutral`'s.
 #[test]
 fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
-    for &part in &Part::ALL[7..] {
+    for &part in &every_part()[7..] {
         for finish in Finish::ALL {
             let r = RUBBER.recipe(part, finish);
             assert_eq!(
@@ -937,7 +947,7 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
         }
     }
 
-    for part in Part::ALL {
+    for &part in &every_part() {
         let neutral = RUBBER.recipe(part, Finish::Neutral);
         let neutral_idle = neutral.look(State::Idle);
         for finish in Finish::ALL {

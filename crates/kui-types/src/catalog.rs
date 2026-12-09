@@ -1,21 +1,24 @@
 //! Catalogs: one byte of namespace for what a crate numbers, and the node
 //! kinds numbered in them.
 //!
-//! A catalog ([`CatalogId`]) is a numbered namespace, most often one
-//! crate's. It names node kinds, and later parts, colour roles and icon
-//! sets. A node kind is `catalog << 8 | local` ([`NodeKind::of`]), so kinds
-//! in different catalogs never collide; two crates that share one (the
-//! dashboard catalog) split its local numbers. Inside one crate a const
-//! check over the crate's list of kinds catches a duplicate ([`distinct`]),
-//! and a second one keeps the list inside its catalog and its share of the
-//! local numbers ([`within`]).
+//! A catalog ([`CatalogId`]) is a numbered namespace with one owner: the
+//! crate that declares its kinds and parts. It names node kinds, parts,
+//! and later colour roles and icon sets. A node kind is
+//! `catalog << 8 | local` ([`NodeKind::of`]), so kinds in different
+//! catalogs never collide. One owner per id: two crates never split one id
+//! into per-crate shares of its local numbers, and a catalog's kinds are a
+//! sparse list of `(local, name)` pairs, not a dense table. Inside its
+//! crate a const check over the list of kinds catches a duplicate
+//! ([`distinct`]), and a second one keeps the list inside its catalog and
+//! the local numbers it declares ([`within`]). Only listed kinds are
+//! checked: a kind packed by hand elsewhere ([`NodeKind::of`]) is not.
 //!
 //! The ids are handed out by range:
 //!
 //! | Ids | Owner |
 //! |---|---|
 //! | `0x00` | kui-widgets ([`CatalogId::WIDGETS`]) |
-//! | `0x01` | the dashboard catalog ([`CatalogId::DASHBOARD`]): kui-dashboard below local `0x80`, kui-widgets' action pad family from `0x80` |
+//! | `0x01` | kui-widgets' dashboard catalog ([`CatalogId::DASHBOARD`]); kui-dashboard's kinds still sit in it below local `0x80` until they move to a catalog of their own |
 //! | `0x02` | kui-table ([`CatalogId::TABLE`]) |
 //! | `0x03` | kui-chart ([`CatalogId::CHART`]) |
 //! | `0x05` | kui-icons ([`CatalogId::ICONS`], icon sets only) |
@@ -36,10 +39,11 @@ pub struct CatalogId(u8);
 impl CatalogId {
     /// kui-widgets: its controls' kinds.
     pub const WIDGETS: Self = Self(0x00);
-    /// The dashboard catalog: kinds for dense panels. kui-dashboard's own
-    /// kinds take the locals below `0x80`; kui-widgets' action pad family
-    /// takes those from `0x80`. Each crate's const check holds it to its
-    /// half ([`within`]).
+    /// The dashboard catalog: parts and kinds for dense panels, owned by
+    /// kui-widgets (its action bay and pad family, kinds from `0x80`). One
+    /// owner per id: kui-dashboard's own kinds still sit below `0x80` here
+    /// until they move to a catalog of their own, and no other crate takes
+    /// a share of it.
     pub const DASHBOARD: Self = Self(0x01);
     /// kui-table.
     pub const TABLE: Self = Self(0x02);
@@ -96,6 +100,11 @@ impl CatalogId {
 ///
 /// The crate that mounts the node numbers it. The node table stores it and
 /// never reads it; tests select nodes by it and debug output prints it.
+///
+/// Kind `0x0000` is shared: it is kui-widgets' container kind and also
+/// the default ([`NodeKind::default`]) of every node mounted without one
+/// (a component, a spacer, a plain child, a placeholder root, a band
+/// slot), so a node of kind `0x0000` is not always a container.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeKind(u16);
 
@@ -133,13 +142,24 @@ impl NodeKind {
 }
 
 /// Whether no two of `kinds` are equal. A crate checks its list of kinds
-/// with it in a const, so a duplicate fails the build:
+/// with it in a const, so a duplicate fails the build (stable rustdoc does
+/// not check the error code; the passing twin follows):
 ///
 /// ```compile_fail,E0080
 /// use kui_types::catalog::{CatalogId, NodeKind, distinct};
 ///
 /// const A: NodeKind = NodeKind::of(CatalogId::TEST, 1);
 /// const B: NodeKind = NodeKind::of(CatalogId::TEST, 1);
+/// const _: () = assert!(distinct(&[A, B]));
+/// ```
+///
+/// The same check over two numbers builds:
+///
+/// ```
+/// use kui_types::catalog::{CatalogId, NodeKind, distinct};
+///
+/// const A: NodeKind = NodeKind::of(CatalogId::TEST, 1);
+/// const B: NodeKind = NodeKind::of(CatalogId::TEST, 2);
 /// const _: () = assert!(distinct(&[A, B]));
 /// ```
 ///
@@ -162,14 +182,26 @@ pub const fn distinct(kinds: &[NodeKind]) -> bool {
 }
 
 /// Whether every one of `kinds` is in `catalog` with a local number from
-/// `first` to `last`, both included: a crate's check that its kinds stay in
-/// its catalog and in its share of it.
+/// `first` to `last`, both included.
+///
+/// It is a crate's check that its kinds stay in its own catalog and in
+/// the local numbers it declares (stable rustdoc does not check the error
+/// code; the passing twin follows).
 ///
 /// ```compile_fail,E0080
 /// use kui_types::catalog::{CatalogId, NodeKind, within};
 ///
 /// const A: NodeKind = NodeKind::of(CatalogId::TEST, 1);
 /// const _: () = assert!(within(&[A], CatalogId::WIDGETS, 0, 0xFF));
+/// ```
+///
+/// The same kind checked against its own catalog builds:
+///
+/// ```
+/// use kui_types::catalog::{CatalogId, NodeKind, within};
+///
+/// const A: NodeKind = NodeKind::of(CatalogId::TEST, 1);
+/// const _: () = assert!(within(&[A], CatalogId::TEST, 0, 0xFF));
 /// ```
 #[must_use]
 pub const fn within(kinds: &[NodeKind], catalog: CatalogId, first: u8, last: u8) -> bool {
@@ -182,6 +214,82 @@ pub const fn within(kinds: &[NodeKind], catalog: CatalogId, first: u8, last: u8)
         i += 1;
     }
     true
+}
+
+/// Declares a crate's node kinds in one catalog from one list.
+///
+/// It makes a constant per kind, `ALL` (every kind, in order) and `NAMES`
+/// (each kind's local number and name, a sparse list for debug output).
+/// The const checks run over the list the constants come from, so no
+/// constant escapes them: no two kinds share a number ([`distinct`]), and
+/// every kind is in the catalog and the declared local numbers
+/// ([`within`]). Only listed kinds are checked: a kind packed by hand
+/// elsewhere is not.
+///
+/// ```
+/// mod kinds {
+///     use kui_types::catalog::CatalogId;
+///
+///     kui_types::kinds! {
+///         pub(crate) catalog CatalogId::app(7), locals 0..=0x7F;
+///         /// A gauge.
+///         GAUGE = 0;
+///         NEEDLE = 1;
+///     }
+/// }
+/// assert_eq!(kinds::NEEDLE.local(), 1);
+/// assert_eq!(kinds::ALL.len(), 2);
+/// assert_eq!(kinds::NAMES, &[(0, "GAUGE"), (1, "NEEDLE")]);
+/// ```
+///
+/// The same list with two kinds on one number does not build (the error
+/// code is not checked; the passing twin is the example above):
+///
+/// ```compile_fail
+/// mod kinds {
+///     use kui_types::catalog::CatalogId;
+///
+///     kui_types::kinds! {
+///         pub(crate) catalog CatalogId::app(7), locals 0..=0x7F;
+///         GAUGE = 0;
+///         NEEDLE = 0;
+///     }
+/// }
+/// ```
+#[macro_export]
+macro_rules! kinds {
+    (
+        $vis:vis catalog $catalog:expr, locals $first:literal ..= $last:literal;
+        $( $(#[$meta:meta])* $name:ident = $local:literal; )*
+    ) => {
+        $(
+            $(#[$meta])*
+            $vis const $name: $crate::catalog::NodeKind =
+                $crate::catalog::NodeKind::of($catalog, $local);
+        )*
+
+        /// Every kind of the list, in order: what the const checks read.
+        $vis const ALL: &[$crate::catalog::NodeKind] = &[$($name),*];
+
+        /// Each kind's local number and name, in order, for debug output.
+        #[allow(dead_code, reason = "a catalog's debug output reads it; not every list has one")]
+        $vis const NAMES: &[(u8, &str)] = &[$(($local, ::core::stringify!($name))),*];
+
+        const _: () = {
+            ::core::assert!(
+                ALL.len() == [$(::core::stringify!($name)),*].len(),
+                "every kind constant of the list is in ALL"
+            );
+            ::core::assert!(
+                $crate::catalog::distinct(ALL),
+                "two kinds of the list share a number"
+            );
+            ::core::assert!(
+                $crate::catalog::within(ALL, $catalog, $first, $last),
+                "a kind of the list is outside its catalog or its declared locals"
+            );
+        };
+    };
 }
 
 #[cfg(test)]
@@ -256,14 +364,38 @@ mod tests {
     }
 
     /// `within` refuses a kind of another catalog and a local number on
-    /// either side of the share, and takes both ends.
+    /// either side of the declared locals, and takes both ends.
     #[test]
-    fn within_holds_a_list_to_its_catalog_and_share() {
+    fn within_holds_a_list_to_its_catalog_and_locals() {
         let lo = NodeKind::of(CatalogId::DASHBOARD, 0x80);
         let hi = NodeKind::of(CatalogId::DASHBOARD, 0xFF);
         assert!(within(&[lo, hi], CatalogId::DASHBOARD, 0x80, 0xFF));
         assert!(!within(&[lo], CatalogId::DASHBOARD, 0x81, 0xFF));
         assert!(!within(&[hi], CatalogId::DASHBOARD, 0x80, 0xFE));
         assert!(!within(&[lo], CatalogId::WIDGETS, 0, 0xFF));
+    }
+
+    mod listed {
+        use crate::catalog::CatalogId;
+
+        crate::kinds! {
+            pub(super) catalog CatalogId::TEST, locals 10..=20;
+            FIRST = 10;
+            SECOND = 12;
+            LAST = 20;
+        }
+    }
+
+    /// `kinds!` lists every constant it declares, first to last, in `ALL`
+    /// and in `NAMES`, with the constant's own number and name.
+    #[test]
+    fn kinds_lists_every_constant_it_declares() {
+        use listed::{ALL, FIRST, LAST, NAMES, SECOND};
+
+        assert_eq!(ALL, &[FIRST, SECOND, LAST]);
+        assert_eq!(NAMES, &[(10, "FIRST"), (12, "SECOND"), (20, "LAST")]);
+        for (kind, &(local, _)) in ALL.iter().zip(NAMES) {
+            assert_eq!(*kind, NodeKind::of(CatalogId::TEST, local));
+        }
     }
 }

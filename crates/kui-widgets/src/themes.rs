@@ -2,6 +2,7 @@
 //! scopes, and the switches between them (ADR-055). The overview is on
 //! [`Themes`], which the crate exports.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use kui_core::anim::{Curve, MotionMode};
@@ -9,7 +10,8 @@ use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId, Untracked};
 use kui_records::{PaletteEntry, PaletteRangeError};
 use kui_types::Color;
 
-use crate::feel::Feel;
+use crate::catalog::{Catalog, WIDGETS};
+use crate::feel::{Feel, Part};
 use crate::look::{Look, Scope, Theme};
 use crate::theme::{
     ACCENT_TOKENS, APP_SLOTS, AccentBlock, CHROME_TOKENS, ChromeBlock, FIXED_SLOTS, Palette, Scheme,
@@ -165,6 +167,9 @@ struct Registry {
     scheme_entries: Vec<[PaletteEntry; CHROME_TOKENS]>,
     palettes: Vec<Palette>,
     feels: Vec<&'static Feel>,
+    /// The registered catalogs, catalog 0 first, frozen at install: each
+    /// scope's cells cover them.
+    catalogs: Arc<[&'static Catalog]>,
     scheme: SchemeId,
     palette: PaletteId,
     feel: FeelId,
@@ -414,9 +419,17 @@ impl Themes {
     /// matching the prototype's `180ms ease` transition).
     pub const SCHEME_FADE: Duration = Duration::from_millis(180);
 
-    /// Install `theme` ([`Theme::install`]).
-    pub(crate) fn install(theme: &Theme, lease: &mut Lease<'_>) -> Self {
-        assert_fits(theme.feel());
+    /// Install `theme` with catalog 0 and `catalogs` registered
+    /// ([`Theme::install_with`]).
+    pub(crate) fn install(
+        theme: &Theme,
+        lease: &mut Lease<'_>,
+        catalogs: &[&'static Catalog],
+    ) -> Self {
+        let catalogs = register(catalogs);
+        let feel = theme.feel();
+        assert_fits(feel);
+        assert_covers(feel, &catalogs);
         let scheme = theme.scheme();
         let scheme_entries = scheme.entries();
         let palette = theme.palette();
@@ -426,13 +439,13 @@ impl Themes {
             AccentBlock::AMBIENT.base(),
             &palette.entries(&scheme),
         );
-        let feel = theme.feel();
-        let root = lease.insert_state(|cx| Scope::new(cx, feel));
+        let root = lease.insert_state(|cx| Scope::new(cx, feel, Arc::clone(&catalogs)));
         let reg = Registry {
             schemes: vec![scheme],
             scheme_entries: vec![scheme_entries],
             palettes: vec![palette],
             feels: vec![feel],
+            catalogs,
             scheme: SchemeId::INSTALLED,
             palette: PaletteId::INSTALLED,
             feel: FeelId::INSTALLED,
@@ -474,11 +487,13 @@ impl Themes {
     ///
     /// # Panics
     ///
-    /// When `feel` does not fit ([`Feel::fits`]), or the window's themes
-    /// were removed.
+    /// When `feel` does not fit ([`Feel::fits`]), lacks a required part of
+    /// a registered catalog, holds a look of another catalog under a
+    /// registered one's id, or the window's themes were removed.
     pub fn add_feel(self, w: &mut impl ThemeWrite, feel: &'static Feel) -> FeelId {
         assert_fits(feel);
         self.with(w, |reg| {
+            assert_covers(feel, &reg.catalogs);
             let found = reg.feels.iter().position(|&f| std::ptr::eq(f, feel));
             let index = found.unwrap_or_else(|| {
                 reg.feels.push(feel);
@@ -760,11 +775,12 @@ impl Themes {
     /// For a feel id not registered, or when the window's themes were
     /// removed.
     pub fn add_scope(self, lease: &mut Lease<'_>, feel: Option<FeelId>) -> Look {
-        let held = self.with(lease, |reg| {
+        let (held, catalogs) = self.with(lease, |reg| {
             let id = feel.unwrap_or(reg.feel);
-            *reg.feels.get(usize::from(id.0)).expect("a registered feel")
+            let held = *reg.feels.get(usize::from(id.0)).expect("a registered feel");
+            (held, Arc::clone(&reg.catalogs))
         });
-        let id = lease.insert_state(|cx| Scope::new(cx, held));
+        let id = lease.insert_state(|cx| Scope::new(cx, held, catalogs));
         self.with(lease, |reg| reg.scopes.push(Scoped { id, feel }));
         Look::of(id)
     }
@@ -1082,11 +1098,69 @@ fn assert_fits(feel: &Feel) {
     assert!(
         feel.fits(),
         "the feel {:?} draws past a part's cap, splits a part's layout across its finishes, \
-         gives a ring part a non-ring or growing SegmentRing layer, uses a zero-width ring or \
-         non-finite geometry, puts a seam on an unpositioned part or with zero seam_w, or leaves \
-         a refusable part's Refused look equal to another state",
+         gives a ring part a non-ring or growing SEGMENT_RING layer, lacks a required part, uses \
+         a zero-width ring or non-finite geometry, puts a seam on an unpositioned part or with \
+         zero seam_w, or leaves a refusable part's Refused look equal to another state",
         feel.name
     );
+}
+
+/// The window's catalog list: catalog 0, then `catalogs` in order, each
+/// static once.
+///
+/// # Panics
+///
+/// When two different catalogs share an id (catalog 0's included): a
+/// part's cells would be another's.
+fn register(catalogs: &[&'static Catalog]) -> Arc<[&'static Catalog]> {
+    let mut list: Vec<&'static Catalog> = Vec::with_capacity(catalogs.len() + 1);
+    list.push(&WIDGETS);
+    for &catalog in catalogs {
+        match list.iter().find(|have| have.id() == catalog.id()) {
+            Some(have) if std::ptr::eq(*have, catalog) => {}
+            Some(have) => panic!(
+                "catalogs {:?} and {:?} share id 0x{:02X}: one owner per catalog id",
+                have.name(),
+                catalog.name(),
+                catalog.id().get()
+            ),
+            None => list.push(catalog),
+        }
+    }
+    list.into()
+}
+
+/// Stops on a feel that lacks a required part of a registered catalog
+/// other than 0 (catalog 0's is [`Feel::fits`]'s), or holds a look whose
+/// catalog is not the registered catalog of that id.
+fn assert_covers(feel: &Feel, catalogs: &[&'static Catalog]) {
+    for look in feel.catalog_looks() {
+        let theirs = look.catalog();
+        if let Some(ours) = catalogs.iter().find(|c| c.id() == theirs.id()) {
+            assert!(
+                std::ptr::eq(*ours, theirs),
+                "the feel {:?} styles catalog {:?} (0x{:02X}), but the window registers catalog \
+                 {:?} under that id",
+                feel.name,
+                theirs.name(),
+                theirs.id().get(),
+                ours.name()
+            );
+        }
+    }
+    for catalog in catalogs.iter().skip(1) {
+        for spec in catalog.parts() {
+            let part = Part::of(spec);
+            assert!(
+                !part.required() || feel.styles(part),
+                "the feel {:?} has no row for {part:?}, a required part of catalog {:?} \
+                 (0x{:02X}): give it with Feel::with_catalog",
+                feel.name,
+                catalog.name(),
+                catalog.id().get()
+            );
+        }
+    }
 }
 
 /// Write `entries` into the slots from `base`.

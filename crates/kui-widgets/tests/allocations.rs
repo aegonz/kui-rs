@@ -24,9 +24,12 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::ab::{
-    BuilderLoad, FeelSwitchPartsLoad, KEYS, RebindLoad, RebindStep, ThemeLoad, ThemeStep,
+    BuilderLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, KEYS, RebindLoad,
+    RebindStep, ThemeLoad, ThemeStep,
 };
-use kui_widgets::feel::Recipe;
+use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+use kui_widgets::dashboard;
+use kui_widgets::feel::{CatalogLook, PartRow, Recipe};
 use kui_widgets::theme::{Scheme, Srgb};
 use kui_widgets::{
     Button, Component, Feel, FeelId, Finish, Lay, Look, Mute, PaletteId, Part, Root, SchemeId,
@@ -191,6 +194,83 @@ static SQUARE: Feel =
         .derive("square")
         .with(Part::KEY, Finish::Neutral, &SQUARE_KEY);
 
+/// An app catalog: a key the switch's feel styles, and a part that lends
+/// KEY's row.
+static APP_SPECS: [PartSpec; 2] = [
+    PartSpec::new(5, &room::KEY)
+        .interactive(Part::FOCUS_RING.id())
+        .falls_back_to(Part::KEY.id())
+        .named("APP_KEY", PartId::of(kui_core::node::CatalogId::app(0), 0)),
+    PartSpec::new(5, &room::COMPACT)
+        .falls_back_to(Part::KEY.id())
+        .named("APP_LENT", PartId::of(kui_core::node::CatalogId::app(0), 1)),
+];
+static APP: Catalog = Catalog::new(kui_core::node::CatalogId::app(0), "app", &[], &APP_SPECS);
+static APP_ROWS: [Option<PartRow>; 1] = [Some(PartRow::all(&SQUARE_KEY))];
+static APP_LOOK: CatalogLook = CatalogLook::new(&APP, &APP_ROWS);
+/// [`SQUARE`], styling the app catalog's key too.
+static SQUARE_APP: Feel = SQUARE.derive("square app").with_catalog(&APP_LOOK);
+
+/// Five keys.
+#[derive(PartialEq)]
+struct FiveKeys;
+
+impl Component for FiveKeys {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().show(|ui| {
+            for i in 0..5_u64 {
+                ui.add(Button::new(()).key(i));
+            }
+        });
+    }
+}
+
+/// Switch the window's feel to `to` and run the frame: the Paint visits.
+fn flip(phases: &mut Phases, delta: &mut FrameDelta, themes: Themes, to: FeelId) -> u64 {
+    assert!(
+        themes.set_feel(&mut phases.lease(), to),
+        "each flip switches"
+    );
+    let before = phases.visits();
+    phases.frame(false, delta);
+    delta.reset();
+    phases.visits().since(before).lane(PAINT)
+}
+
+/// A feel switch writes the changed cells of every registered catalog
+/// (catalog 0, the dashboard catalog and an app catalog) and allocates
+/// nothing once warm, with the frame after each switch.
+#[test]
+fn feel_switch_zero_alloc() {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(256, 256, 1.0);
+    let (themes, square) = {
+        let mut lease = unrooted.lease();
+        let themes =
+            kui_widgets::probe::THEME.install_with(&mut lease, &[&dashboard::CATALOG, &APP]);
+        let square = themes.add_feel(&mut lease, &SQUARE_APP);
+        (themes, square)
+    };
+    let mut phases = unrooted.root(themes.root(FiveKeys));
+    let mut delta = FrameDelta::new();
+    phases.frame(true, &mut delta);
+    delta.reset();
+    for _ in 0..4 {
+        flip(&mut phases, &mut delta, themes, square);
+        flip(&mut phases, &mut delta, themes, FeelId::INSTALLED);
+    }
+    let (allocs, painted) = allocations(|| {
+        (0..4)
+            .map(|_| {
+                flip(&mut phases, &mut delta, themes, square)
+                    + flip(&mut phases, &mut delta, themes, FeelId::INSTALLED)
+            })
+            .sum::<u64>()
+    });
+    assert_eq!(allocs, 0, "warm switches across three catalogs");
+    assert_eq!(painted, 4 * 2 * 5, "every key repaints each way");
+}
+
 /// What [`switches`] switches between.
 #[derive(Clone, Copy)]
 struct Registered {
@@ -288,6 +368,15 @@ fn the_widgets_rows_allocate_nothing() {
     let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
     assert_eq!(allocs, 0, "the builder's equal re-run");
     assert!(folded > 0);
+    for arm in [DeclaredArm::Key, DeclaredArm::Styled, DeclaredArm::Lent] {
+        let mut load = DeclaredPartPaintLoad::new(arm);
+        for _ in 0..8 {
+            load.frame();
+        }
+        let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
+        assert_eq!(allocs, 0, "declared_part_paint {arm:?}");
+        assert!(folded > 0, "declared_part_paint {arm:?} repainted");
+    }
 }
 
 /// The perfcheck's `widgets/rebind_1k_buttons` rows (`kui_widgets::ab`)

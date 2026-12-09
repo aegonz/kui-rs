@@ -13,15 +13,12 @@ mod kernel;
 mod scheme;
 mod widgets;
 
+pub use dashboard::DASHBOARD;
 pub use scheme::{DARK_TITANIUM, PERSIMMON, accent_row};
 
-use kui_widgets::feel::{FINISHES, ScrollMetrics};
-use kui_widgets::{Feel, Theme};
+use kui_widgets::feel::{Kernel, PartRow, ScrollMetrics};
+use kui_widgets::{Feel, Part, Theme};
 
-use crate::dashboard::{
-    RUBBER_ACTION_BAY, RUBBER_ACTION_PAD, RUBBER_ACTION_PAD_NEG, RUBBER_ACTION_PAD_POS,
-    RUBBER_ACTION_PAD_WARN, RUBBER_CENTER_CELL, RUBBER_HALF_ROW,
-};
 use crate::kernel::{
     FIELD_RING, FOCUS_RING, RUBBER_BAY, RUBBER_DECK, RUBBER_DOME, RUBBER_FLOAT, RUBBER_KEY,
     RUBBER_NEGATIVE, RUBBER_POSITIVE, RUBBER_RAISED,
@@ -54,84 +51,93 @@ pub const RUBBER_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
 /// Amber) finishes.
 pub static RUBBER: Feel = Feel::new(
     "Soft Rubber",
-    [
-        [
+    Kernel {
+        key: PartRow::of([
             &RUBBER_KEY,
             &RUBBER_DOME,
             &RUBBER_POSITIVE,
             &RUBBER_NEGATIVE,
             &RUBBER_KEY,
-        ],
-        [&FOCUS_RING; FINISHES],
-        [&FIELD_RING; FINISHES],
-        [&RUBBER_DECK; FINISHES],
-        [&RUBBER_BAY; FINISHES],
-        [&RUBBER_RAISED; FINISHES],
-        [&RUBBER_FLOAT; FINISHES],
-        [&RUBBER_ROW; FINISHES],
-        [&RUBBER_HALF_ROW; FINISHES],
-        [&RUBBER_CENTER_CELL; FINISHES],
-        [
-            &RUBBER_MARK_TINT,
-            &RUBBER_MARK_PIVOT,
-            &RUBBER_MARK_TINT,
-            &RUBBER_MARK_TINT,
-            &RUBBER_MARK_STALE,
-        ],
-        [&RUBBER_TABLE_HEAD; FINISHES],
-        [&RUBBER_MICRO_KEY; FINISHES],
-        [&RUBBER_SEG_GROUP_IN_ROW; FINISHES],
-        [&RUBBER_SEG_GROUP; FINISHES],
-        [
-            &RUBBER_GROUP_SEG,
-            &RUBBER_GROUP_SEG,
-            &RUBBER_GROUP_SEG_POS,
-            &RUBBER_GROUP_SEG_NEG,
-            &RUBBER_GROUP_SEG_WARN,
-        ],
-        [&RUBBER_SEGMENT_RING; FINISHES],
-        [&RUBBER_HINT; FINISHES],
-        [&RUBBER_STRIP; FINISHES],
-        [
-            &RUBBER_STRIP_SEG,
-            &RUBBER_STRIP_SEG,
-            &RUBBER_STRIP_SEG_POS,
-            &RUBBER_STRIP_SEG_NEG,
-            &RUBBER_STRIP_SEG_WARN,
-        ],
-        [&RUBBER_STRIP_KEY; FINISHES],
-        [&RUBBER_ACTION_BAY; FINISHES],
-        [
-            &RUBBER_ACTION_PAD,
-            &RUBBER_ACTION_PAD,
-            &RUBBER_ACTION_PAD_POS,
-            &RUBBER_ACTION_PAD_NEG,
-            &RUBBER_ACTION_PAD_WARN,
-        ],
-        [
-            &RUBBER_CHIP,
-            &RUBBER_CHIP_PRIMARY,
-            &RUBBER_CHIP_POS,
-            &RUBBER_CHIP_NEG,
-            &RUBBER_CHIP_WARN,
-        ],
-        [
-            &RUBBER_LED,
-            &RUBBER_LED_PRIMARY,
-            &RUBBER_LED_POS,
-            &RUBBER_LED_NEG,
-            &RUBBER_LED_WARN,
-        ],
-        [
-            &RUBBER_READOUT,
-            &RUBBER_READOUT,
-            &RUBBER_READOUT_POS,
-            &RUBBER_READOUT_NEG,
-            &RUBBER_READOUT,
-        ],
-    ],
+        ]),
+        focus_ring: PartRow::all(&FOCUS_RING),
+        field_ring: PartRow::all(&FIELD_RING),
+        base: PartRow::all(&RUBBER_DECK),
+        sunken: PartRow::all(&RUBBER_BAY),
+        raised: PartRow::all(&RUBBER_RAISED),
+        float: PartRow::all(&RUBBER_FLOAT),
+    },
     RUBBER_SCROLL_METRICS,
-);
+)
+.part(Part::ROW, &RUBBER_ROW)
+.row(
+    Part::ROW_MARK,
+    PartRow::of([
+        &RUBBER_MARK_TINT,
+        &RUBBER_MARK_PIVOT,
+        &RUBBER_MARK_TINT,
+        &RUBBER_MARK_TINT,
+        &RUBBER_MARK_STALE,
+    ]),
+)
+.part(Part::TABLE_HEAD, &RUBBER_TABLE_HEAD)
+.part(Part::MICRO_KEY, &RUBBER_MICRO_KEY)
+.part(Part::SEGMENT_GROUP_IN_ROW, &RUBBER_SEG_GROUP_IN_ROW)
+.part(Part::SEGMENT_GROUP, &RUBBER_SEG_GROUP)
+.row(
+    Part::GROUP_SEGMENT,
+    PartRow::of([
+        &RUBBER_GROUP_SEG,
+        &RUBBER_GROUP_SEG,
+        &RUBBER_GROUP_SEG_POS,
+        &RUBBER_GROUP_SEG_NEG,
+        &RUBBER_GROUP_SEG_WARN,
+    ]),
+)
+.part(Part::SEGMENT_RING, &RUBBER_SEGMENT_RING)
+.part(Part::HINT, &RUBBER_HINT)
+.part(Part::STRIP, &RUBBER_STRIP)
+.row(
+    Part::STRIP_SEGMENT,
+    PartRow::of([
+        &RUBBER_STRIP_SEG,
+        &RUBBER_STRIP_SEG,
+        &RUBBER_STRIP_SEG_POS,
+        &RUBBER_STRIP_SEG_NEG,
+        &RUBBER_STRIP_SEG_WARN,
+    ]),
+)
+.part(Part::STRIP_KEY, &RUBBER_STRIP_KEY)
+.row(
+    Part::CHIP,
+    PartRow::of([
+        &RUBBER_CHIP,
+        &RUBBER_CHIP_PRIMARY,
+        &RUBBER_CHIP_POS,
+        &RUBBER_CHIP_NEG,
+        &RUBBER_CHIP_WARN,
+    ]),
+)
+.row(
+    Part::LED,
+    PartRow::of([
+        &RUBBER_LED,
+        &RUBBER_LED_PRIMARY,
+        &RUBBER_LED_POS,
+        &RUBBER_LED_NEG,
+        &RUBBER_LED_WARN,
+    ]),
+)
+.row(
+    Part::READOUT,
+    PartRow::of([
+        &RUBBER_READOUT,
+        &RUBBER_READOUT,
+        &RUBBER_READOUT_POS,
+        &RUBBER_READOUT_NEG,
+        &RUBBER_READOUT,
+    ]),
+)
+.with_catalog(&DASHBOARD);
 
 /// Compile-time budget check: Soft Rubber stays within `kui-widgets`'s part caps.
 const _: () = assert!(RUBBER.fits(), "RUBBER stays within its parts' caps");

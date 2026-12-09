@@ -146,7 +146,8 @@ fn find_pads(phases: &Phases) -> (NodeId, NodeId) {
 fn setup_rubber() -> (Phases, StateId<RubberForm>, NodeId, NodeId) {
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(280, 100, 1.0);
-    let themes = kui::theme_rubber::THEME.install(&mut unrooted.lease());
+    let themes = kui::theme_rubber::THEME
+        .install_with(&mut unrooted.lease(), &[&kui::widgets::dashboard::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| RubberForm {
         bay: ActionBayState::new(cx),
         holds: Holds::new(cx, 2),

@@ -16,6 +16,11 @@
 //!   through the builder: a root component's view names 10,000 keyed
 //!   leaves with `Ui::key(..).add`, all equal, so what the builder adds
 //!   over `kids.child` is measured.
+//! - `widgets/declared_part_paint_1k` and its `_styled` and `_lent` arms:
+//!   1,000 tiles repainted by one cell flip, painting `KEY`, an app
+//!   catalog's part the feel styles, and one whose row `KEY` lends. The
+//!   arms stay within +1.00 % instructions of the `KEY` row: a part read
+//!   is the same loads in any registered catalog.
 //!
 //! The frames are `kui_widgets::ab`'s, as the `core/` workloads' are
 //! kui-core's (base's copy of this file is built against head's crates),
@@ -26,8 +31,8 @@
 use std::hint::black_box;
 
 use kui_widgets::ab::{
-    BuilderLoad, FeelSwitchPartsLoad, ReleaseEaseLoad, SchemeFadeLoad, SchemeFadeStep, ThemeLoad,
-    ThemeStep,
+    BuilderLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, ReleaseEaseLoad,
+    SchemeFadeLoad, SchemeFadeStep, ThemeLoad, ThemeStep,
 };
 
 use super::cells::measure;
@@ -52,10 +57,18 @@ const SCHEME_FADE_START: &str = "widgets/scheme_fade_start_1k";
 /// Mid-flight sampled scheme cross-fade frame across 5 blocks (`WT2 S5`).
 const SCHEME_FADE_FRAME: &str = "widgets/scheme_fade_frame_1k";
 
-/// Every [`Part`](kui_widgets::feel::Part) (all 26 parts × 5 finishes + 4
+/// Every [`Part`](kui_widgets::feel::Part) of catalog 0 and the dashboard
+/// catalog (all 26 parts × 5 finishes + 4
 /// positions × 2 axes on positioned parts) switching feel with 0
 /// allocations (`MT-D6 §11` item 11).
 const FEEL_SWITCH_PARTS: &str = "widgets/feel_switch_parts";
+
+/// A part read in each registered catalog: name and arm.
+const DECLARED: &[(&str, DeclaredArm)] = &[
+    ("widgets/declared_part_paint_1k", DeclaredArm::Key),
+    ("widgets/declared_part_paint_1k_styled", DeclaredArm::Styled),
+    ("widgets/declared_part_paint_1k_lent", DeclaredArm::Lent),
+];
 
 /// The workloads, in report order: a slice, as [`super::cells::NAMES`]
 /// explains.
@@ -68,6 +81,9 @@ pub const NAMES: &[&str] = &[
     SCHEME_FADE_START,
     SCHEME_FADE_FRAME,
     FEEL_SWITCH_PARTS,
+    DECLARED[0].0,
+    DECLARED[1].0,
+    DECLARED[2].0,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -103,6 +119,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             black_box(load.frame());
         });
     }
+    if let Some(&(_, arm)) = DECLARED.iter().find(|workload| workload.0 == name) {
+        let mut load = DeclaredPartPaintLoad::new(arm);
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
     if name == FEEL_SWITCH_PARTS {
         let mut load = FeelSwitchPartsLoad::new();
         return measure(name, advisory, |_| {
@@ -134,13 +156,17 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
 
 #[cfg(test)]
 mod tests {
-    use super::{NAMES, THEMES};
+    use super::{DECLARED, NAMES, THEMES};
 
-    /// Every theme row is listed in [`NAMES`] exactly once, as `cells`'
-    /// tables are.
+    /// Every theme and declared-part row is listed in [`NAMES`] exactly
+    /// once, as `cells`' tables are.
     #[test]
     fn every_theme_row_is_listed_once() {
-        for &(name, _) in THEMES {
+        for name in THEMES
+            .iter()
+            .map(|w| w.0)
+            .chain(DECLARED.iter().map(|w| w.0))
+        {
             let listed = NAMES.iter().filter(|&&listed| listed == name).count();
             assert_eq!(listed, 1, "{name} is listed {listed} times in NAMES");
         }

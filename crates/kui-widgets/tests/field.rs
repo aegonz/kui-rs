@@ -3825,7 +3825,7 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
     assert_eq!(
         seg_bytes(&mut phases),
         seg_bytes(&mut fresh),
-        "incremental FieldRing feel switch must match fresh build byte-for-byte"
+        "incremental FIELD_RING feel switch must match fresh build byte-for-byte"
     );
 }
 

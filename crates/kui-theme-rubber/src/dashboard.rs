@@ -1,11 +1,13 @@
 //! Soft Rubber's recipes for the dashboard's dense-panel parts: the half row,
 //! the center cell, the action bay and the action pads.
-//! They are still catalog-0 parts; the dashboard catalog takes them later.
+//! They are the dashboard catalog's parts ([`kui_widgets::dashboard::CATALOG`]):
+//! [`DASHBOARD`] is Soft Rubber's look of that catalog.
 
 use kui_widgets::Token;
+use kui_widgets::dashboard::CATALOG;
 use kui_widgets::feel::{
-    Corners, Fill, GradientAngle, Layer, Layout, MOTIONS, Press, Recipe, Shade, StateLook,
-    Transition,
+    CatalogLook, Corners, Fill, GradientAngle, Layer, Layout, MOTIONS, PartRow, Press, Recipe,
+    Shade, StateLook, Transition,
 };
 
 use crate::kernel::KEY_LAYOUT;
@@ -228,3 +230,23 @@ pub(crate) static RUBBER_ACTION_PAD: Recipe = pad_recipe(PAD_PAL_NEUTRAL, &PAD_N
 pub(crate) static RUBBER_ACTION_PAD_POS: Recipe = pad_recipe(SMOKED_POS, &PAD_POS_LAYERS);
 pub(crate) static RUBBER_ACTION_PAD_NEG: Recipe = pad_recipe(SMOKED_NEG, &PAD_NEG_LAYERS);
 pub(crate) static RUBBER_ACTION_PAD_WARN: Recipe = pad_recipe(SMOKED_WARN, &PAD_WARN_LAYERS);
+
+/// Soft Rubber's rows for the dashboard catalog, by local index: the half row, the
+/// center cell, the action bay and the action pad.
+static DASHBOARD_ROWS: [Option<PartRow>; 4] = [
+    Some(PartRow::all(&RUBBER_HALF_ROW)),
+    Some(PartRow::all(&RUBBER_CENTER_CELL)),
+    Some(PartRow::all(&RUBBER_ACTION_BAY)),
+    Some(PartRow::of([
+        &RUBBER_ACTION_PAD,
+        &RUBBER_ACTION_PAD,
+        &RUBBER_ACTION_PAD_POS,
+        &RUBBER_ACTION_PAD_NEG,
+        &RUBBER_ACTION_PAD_WARN,
+    ])),
+];
+
+/// Soft Rubber's look of the dashboard catalog ([`kui_widgets::dashboard::CATALOG`]),
+/// which [`crate::RUBBER`] holds. An app that registers the catalog draws its
+/// parts in it.
+pub static DASHBOARD: CatalogLook = CatalogLook::new(&CATALOG, &DASHBOARD_ROWS);

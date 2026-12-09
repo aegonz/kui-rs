@@ -2187,9 +2187,8 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
 
 /// Read the active feel's `Part::SUNKEN` insets untracked for event hit-testing.
 fn bay_insets(lease: &Lease<'_>, look: crate::Look) -> EdgeInsets {
-    look.feel_untracked(lease).map_or(EdgeInsets::ZERO, |feel| {
-        feel.recipe(Part::SUNKEN, Finish::Neutral).layout.insets
-    })
+    look.feel_untracked(lease)
+        .map_or(EdgeInsets::ZERO, |feel| feel.layout(Part::SUNKEN).insets)
 }
 
 /// Inner content clip rect `[x0, y0, x1, y1]` in node-local logical points,
