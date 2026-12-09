@@ -1230,7 +1230,9 @@ pub struct Pacer {
     /// the offset follows (onto the slots, the offset goes to 0).
     glass: GlassClock,
     /// Targets to skip, due until a frame's start takes them
-    /// ([`Pacer::take_due`]); a plan is aimed past them meanwhile, counted
+    /// ([`Pacer::take_due`]), a frame moved on its acquire spends them
+    /// ([`Pacer::on_acquired`], rule 7), or a path change drops a probe's
+    /// ([`Pacer::set_path`]); a plan is aimed past them meanwhile, counted
     /// from the next target after the newest started frame's.
     skip_due: u64,
     /// After a skip, readings are judged again from the frame with this
@@ -1839,8 +1841,10 @@ impl Pacer {
     /// The plan of a plain frame (no present deadline) deciding at
     /// `now_ns`: the one held, or one made now, with a skip or rise check
     /// due solved in as [`Self::present_plan_of`] solves them
-    /// ([`Self::plain_moved`], F-508). No write but `plan_at`'s: a skip's,
-    /// probe's and check's are taken when the frame starts
+    /// ([`Self::plain_moved`], F-508). No write but `plan_at`'s, and the
+    /// reserve's warm schedule when a held plan whose check went is led
+    /// again ([`Self::off_ceiling`]): a skip's, probe's and check's are
+    /// taken when the frame starts
     /// ([`Self::take_due`]), so a plan a present deadline drops, or a late
     /// wake plans again, leaves them due (F-509).
     #[inline]
@@ -1872,8 +1876,10 @@ impl Pacer {
     /// [`Self::plain_plan`]'s skip and ceiling, for `plan` (`checking`: a
     /// rise check is due), solved as [`Self::present_plan_of`] solves them
     /// (F-508). Solved again at every decide, it gives a held plan the same
-    /// answer, so the plan moves once. Out of line: a steady frame has
-    /// neither.
+    /// answer while the grid's phase moves less than half a refresh between
+    /// decides, so the plan moves once: the count rounds at T/2, so after a
+    /// half-refresh re-anchor a held plan can take one refresh more or less
+    /// ([`Self::need`]). Out of line: a steady frame has neither.
     #[inline(never)]
     fn plain_moved(&mut self, mut plan: Plan, now_ns: u64, work_ns: u64, checking: bool) -> Plan {
         if !plan.after_idle && self.skip_due > 0 {
@@ -2153,7 +2159,14 @@ impl Pacer {
 
     /// When a frame deciding at `now_ns` with a lead of `m` can reach the
     /// glass: `now + work + m`, and more than half a period after the
-    /// previous target.
+    /// previous target. The half counts from that target, not from the
+    /// grid: when the grid's anchor sits half a refresh off it (the adaptive
+    /// panel's half-refresh steps, a display change), the next target flips
+    /// a whole refresh on a nanosecond, and a skip of one then drains to
+    /// last + 3T/2 or to last + 5T/2, the second past the floor-0 edge:
+    /// after idle, its skip dropped. At most once a rest; step 2's trace
+    /// logs the anchor's phase against the previous target to rule on it
+    /// (F-508 council Q2).
     fn need(&self, now_ns: u64, work_ns: u64, m: i64) -> u64 {
         let need = add_signed(now_ns.saturating_add(work_ns), m);
         self.last_target_ns
@@ -2434,6 +2447,8 @@ impl Pacer {
     /// edge's frame after idle, once a rest at most. It stays three eighths
     /// short of the adaptive panel's half-refresh steps, which stay after
     /// idle: half a refresh's tolerance would flip those on nanoseconds.
+    /// Counted from the previous target, as [`Self::need`]'s half-refresh
+    /// guard is, with the flip that guard leaves (F-508 council Q2).
     fn idle_edge_ns(&self, last: u64, floor: Option<i64>) -> u64 {
         last.saturating_add(self.queue_ns(floor))
             .saturating_add(self.grid.period_ns() / 8)
@@ -9013,11 +9028,14 @@ mod tests {
             "the anchor on the targets' refreshes"
         );
         // A cold lead is held, no shorter than the warm one (F-508 C-2);
-        // the warm one is planned from the GPU prediction. The idle rows
-        // are led at the cold lead itself (F-710's first check, finding 6).
+        // the warm one is planned from the GPU prediction. On this window
+        // the two are the same length, so the idle rows tell themselves
+        // apart by the held lead (F-710's first check, finding 6; F-508
+        // council F3).
         let (warm, lead) = sim.pacer.lead_of(false);
         let (cold, cold_lead) = sim.pacer.lead_of(true);
-        assert!(!lead.held && cold_lead.held && cold >= warm);
+        assert!(!lead.held && cold_lead.held);
+        assert_eq!(cold, warm, "the held lead tells the rows apart");
         // The anchor `late` past the targets' refreshes: the grid's
         // targets move with it.
         for (late, idle) in [
@@ -9142,7 +9160,10 @@ mod tests {
     /// stays, with no repeat. A nanosecond or an eighth of a refresh late,
     /// that refresh is not after idle: the frame is led warm, the skip
     /// spent and judged from it. An eighth and a nanosecond late, it is:
-    /// led as after idle (no shorter than warm, held) and the skip dropped.
+    /// led as after idle (held) and the skip dropped. On this window the
+    /// cold lead is the warm one, so the held lead is what tells the rows
+    /// apart; the reach-back test carries a cold lead shorter than warm
+    /// (F-508 council F3).
     #[test]
     fn a_skip_on_a_late_anchor_meets_the_edge_with_its_tolerance() {
         let mut sim = Sim::gpu_end(PANEL, 0, 0, MS, 3_000 * US).with_drawables(1_100 * US);
@@ -9156,6 +9177,7 @@ mod tests {
         let (warm, lead) = sim.pacer.lead_of(false);
         let (cold, cold_lead) = sim.pacer.lead_of(true);
         assert!(!lead.held && cold_lead.held);
+        assert_eq!(cold, warm, "the held lead tells the rows apart");
         for (late, idle) in [(1, false), (t / 8, false), (t / 8 + 1, true)] {
             let edge = last + 2 * t + late;
             for own in [last + t + late, edge] {
@@ -9171,8 +9193,11 @@ mod tests {
                     let deadline = present.then(|| pacer.glass_on(own, floor) - t / 3);
                     let dropped = pacer.counts().dropped_after_idle;
                     let start = by_hand(&mut pacer, now, deadline);
-                    assert_eq!((start.target_ns, start.lead_held), (edge, idle), "{case}");
-                    assert_eq!(start.reserve_ns, if idle { cold } else { warm }, "{case}");
+                    assert_eq!(
+                        (start.target_ns, start.lead_held, start.reserve_ns),
+                        (edge, idle, warm),
+                        "{case}"
+                    );
                     let pending = pacer.pending.expect("started");
                     assert_eq!(pending.after_idle, idle, "{case}");
                     assert_eq!(
