@@ -972,14 +972,17 @@ impl<'w> SetupCx<'w> {
     /// Register it here, in setup: what the window's setup registered by
     /// its end decides whether the app takes app events at all. A link
     /// that launched the app waited for that point and is handled before
-    /// the window shows; with no handler by then, the launch's events and
-    /// every later one are dropped (with one warning).
+    /// the window's first frame; with no handler by then, the launch's
+    /// events and every later one are dropped (with a warning).
     ///
     /// **A link is untrusted input:** any app or web page can open one.
     /// Check what it carries (an OAuth `state` value) and accept only the
-    /// paths you expect. The OS's limits: at most 32 events wait at once,
-    /// a URL over 64 KiB is dropped, and a file list keeps its first 4,096
-    /// paths (kui-host's `app_events`).
+    /// paths you expect. The route's limits: at most
+    /// [`EVENT_BOUND`](kui_host::app::app_events::EVENT_BOUND) events wait
+    /// at once, a URL over
+    /// [`MAX_URL_BYTES`](kui_host::app::app_events::MAX_URL_BYTES) is
+    /// dropped, and a file list keeps its first
+    /// [`MAX_FILES`](kui_host::app::app_events::MAX_FILES) paths.
     pub fn on_app_event(
         &mut self,
         handler: impl FnMut(&mut AppEventCx<'_>, &AppEvent) + Send + 'static,

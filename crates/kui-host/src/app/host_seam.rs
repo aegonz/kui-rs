@@ -199,7 +199,7 @@ pub type RunWorker = Box<dyn Fn(HostJob) + Send + Sync>;
 ///
 /// **The app event route** ([`Self::app_events`], host-seam note §3.4)
 /// signals the same wake; each round of a pass moves its waiting events to
-/// the owner window's sink, first.
+/// the owner window's sink, last.
 pub struct ProcessExecutor {
     seam: Arc<HostSeam>,
     /// The app event route's main-thread side.
@@ -391,9 +391,9 @@ impl ProcessExecutor {
     }
 
     /// One pass (the source's callback): the worker's thread, if a
-    /// frame-path request owed it; the app events waiting, to the owner's
-    /// sink; then each window's jobs, each after the
-    /// calls the window owes, then the process queue's, in order; all of it
+    /// frame-path request owed it; then each window's jobs, each after the
+    /// calls the window owes, then the process queue's, in order, then the
+    /// app events waiting, to the owner's sink; all of it
     /// again while a nested callback asked (a frame-path worker request
     /// whose signal a nested loop took gets its thread then). A queue whose
     /// latch is clear costs one load. Allocates nothing (but the one time
@@ -420,8 +420,6 @@ impl ProcessExecutor {
             // frame; in each round, as a nested callback may have taken
             // its signal.
             self.seam.worker.make_owed_thread();
-            // One load while no app event waits.
-            self.app_events.pump();
             let mut at = 0;
             while let Some(window) = self.window_at(at) {
                 at += 1;
@@ -433,6 +431,8 @@ impl ProcessExecutor {
             if self.seam.process.is_queued() {
                 left |= self.visit(|| self.seam.process.pop(), || {});
             }
+            // One load while no app event waits.
+            self.app_events.pump();
             if !self.again.get() {
                 break;
             }
@@ -2505,10 +2505,10 @@ mod seam_tests {
 
     /// The app event route rides the executor's wake: an event after the
     /// owner is ready signals once, and the executor's pass hands it to
-    /// the owner's sink, in order and before the window jobs of the same
-    /// pass; one route for a launch's events (flushed at `ready`) and a
-    /// running app's. A pass with none waiting delivers nothing, and the
-    /// executor's drop closes the route.
+    /// the owner's sink, in order and after the window jobs of the same
+    /// pass (host-seam note §3.2); one route for a launch's events (flushed
+    /// at `ready`) and a running app's. A pass with none waiting delivers
+    /// nothing, and the executor's drop closes the route.
     #[test]
     fn a_pass_delivers_the_app_events_to_the_owner() {
         use crate::app::app_events::AppEvent;
@@ -2537,9 +2537,9 @@ mod seam_tests {
         assert_eq!(
             log_of(&log)[1..],
             [
+                "open https://example.com/",
                 "event OpenUrl(\"kuiproof://ping\")",
-                "event OpenFiles([\"/a.csv\"])",
-                "open https://example.com/"
+                "event OpenFiles([\"/a.csv\"])"
             ]
         );
         executor.drain();

@@ -10,10 +10,12 @@
 //! - a GetURL event and an open-documents event reach the route through the
 //!   install made before the app finishes launching; they wait for the
 //!   owner's `ready`, then arrive in order, the URL as sent and each file
-//!   as its path; the reply carries no error;
+//!   as its path (a space kept, an accented letter decomposed); the reply
+//!   carries no error;
 //! - after AppKit's `finishLaunching`, which sets its own open-documents
 //!   handler over the one installed before it, both still reach the route
 //!   (the install's launch observer sets it again), at the executor's pass;
+//!   a single file not in a list is one file;
 //! - an event with no direct object, a URL over the limit, and a list
 //!   longer than the limit (cut to it) are handled as the route's rules
 //!   say;
@@ -37,7 +39,7 @@ fn main() {
 mod mac {
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -115,6 +117,22 @@ mod mac {
         event
     }
 
+    /// `path` as a file URL descriptor.
+    fn file_descriptor(path: &Path) -> Retained<AnyObject> {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        // SAFETY: Foundation's class method: a file URL in, a descriptor
+        // out (macOS 10.11).
+        unsafe { msg_send![class!(NSAppleEventDescriptor), descriptorWithFileURL: &*url] }
+    }
+
+    /// An open-documents event whose direct object is one file, not a
+    /// list.
+    fn open_document(path: &Path) -> Retained<AnyObject> {
+        let event = apple_event(b"aevt", b"odoc");
+        set_direct(&event, &file_descriptor(path));
+        event
+    }
+
     /// An open-documents event listing `paths` as file URLs.
     fn open_documents(paths: &[PathBuf]) -> Retained<AnyObject> {
         let event = apple_event(b"aevt", b"odoc");
@@ -122,13 +140,11 @@ mod mac {
         let list: Retained<AnyObject> =
             unsafe { msg_send![class!(NSAppleEventDescriptor), listDescriptor] };
         for path in paths {
-            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-            // SAFETY: Foundation's methods with their signatures: a file
-            // URL in, a descriptor out (macOS 10.11); a descriptor and an
-            // `NSInteger` index in (0: the end of the list), nothing out.
+            let item = file_descriptor(path);
+            // SAFETY: the list's method, with its signature: a descriptor
+            // and an `NSInteger` index in (0: the end of the list), nothing
+            // out.
             unsafe {
-                let item: Retained<AnyObject> =
-                    msg_send![class!(NSAppleEventDescriptor), descriptorWithFileURL: &*url];
                 let () = msg_send![&*list, insertDescriptor: &*item, atIndex: 0_isize];
             }
         }
@@ -204,26 +220,32 @@ mod mac {
         // No Dock icon, no menu bar of its own: the app never runs.
         app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
         autoreleasepool(|_| the_events_reach_the_route(&app));
-        println!("test app_events::the_events_reach_the_route ... ok");
-        println!("test app_events::they_still_do_after_finish_launching ... ok");
-        println!("test app_events::the_limits_hold ... ok");
         autoreleasepool(|_| one_at_a_time());
         println!("test app_events::one_at_a_time ... ok");
         println!("test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
     }
 
+    /// Three checks in order on one install (`finishLaunching` runs once
+    /// per process): each prints its line as it passes.
     fn the_events_reach_the_route(app: &NSApplication) {
         let (executor, wakes) = executor();
         let installed = executor
             .app_events()
             .install()
             .expect("installed on the main thread");
+        // A space (percent-encoded in the URL) comes back as given; a
+        // precomposed "é" comes back decomposed, as the file system calls
+        // take it.
         let files = [
-            PathBuf::from("/tmp/kui app events/first.csv"),
+            PathBuf::from("/tmp/kui app events/caf\u{e9} first.csv"),
+            PathBuf::from("/tmp/second.txt"),
+        ];
+        let received = [
+            PathBuf::from("/tmp/kui app events/cafe\u{301} first.csv"),
             PathBuf::from("/tmp/second.txt"),
         ];
         // Before the app finishes launching, as a link that launches it
-        // comes (B3's probe: before `applicationDidFinishLaunching:`).
+        // comes (before `applicationDidFinishLaunching:`).
         assert_eq!(
             dispatch(&get_url(Some("kuiproof://launch?n=2"))),
             (0, false),
@@ -245,15 +267,17 @@ mod mac {
             taken(&seen),
             [
                 AppEvent::OpenUrl("kuiproof://launch?n=2".to_owned()),
-                AppEvent::OpenFiles(files.to_vec()),
+                AppEvent::OpenFiles(received.to_vec()),
             ],
             "at ready, in arrival order"
         );
+        println!("test app_events::the_events_reach_the_route ... ok");
 
         // AppKit sets its own open-documents handler as it finishes
-        // launching; the install's observer sets the route's again.
+        // launching; the install's observer sets the route's again. A
+        // single file, not in a list, is one file.
         app.finishLaunching();
-        assert_eq!(dispatch(&open_documents(&files[1..])), (0, false));
+        assert_eq!(dispatch(&open_document(&files[0])), (0, false));
         assert_eq!(dispatch(&get_url(Some("kuiproof://running"))), (0, false));
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "one wake for both");
         assert!(taken(&seen).is_empty(), "they wait for the pass");
@@ -261,11 +285,12 @@ mod mac {
         assert_eq!(
             taken(&seen),
             [
-                AppEvent::OpenFiles(files[1..].to_vec()),
+                AppEvent::OpenFiles(received[..1].to_vec()),
                 AppEvent::OpenUrl("kuiproof://running".to_owned()),
             ],
             "after finishLaunching, both still reach the route"
         );
+        println!("test app_events::they_still_do_after_finish_launching ... ok");
 
         // The limits: no direct object is nothing; a URL over the limit is
         // dropped, one at it kept; a long list keeps its first paths.
@@ -289,6 +314,7 @@ mod mac {
             ]
         );
         assert_eq!(executor.app_events().dropped(), 0);
+        println!("test app_events::the_limits_hold ... ok");
         drop(installed);
     }
 
