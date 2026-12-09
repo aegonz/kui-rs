@@ -1,9 +1,9 @@
 //! Text decorations drawn by the paint verbs: the line records a decorated
 //! style's text adds before its glyph run (the underline's pieces, then
 //! the strike; count, row, paint, cap, flags and where they hang), a
-//! wrapped and a right-to-left label's lines, the numeric path's solid
-//! lines, the recheck pass, one cut list for labels on even and odd rows,
-//! and `PaintCx::decoration`.
+//! wrapped and a right-to-left label's lines, the recheck pass, one cut
+//! list for labels on even and odd rows, and `PaintCx::decoration`. The
+//! numeric path's lines are `numeric_decoration.rs`'s.
 
 use std::sync::{Arc, OnceLock};
 
@@ -488,61 +488,6 @@ fn even_and_odd_rows_share_one_cut_list() {
         );
         assert_eq!([a.ab[0], a.ab[2]], [b.ab[0], b.ab[2]]);
     }
-}
-
-/// A figure drawn from its numeric table draws its decoration solid: the
-/// comma that cuts the shaped underline cuts nothing here. Its lines go
-/// before its glyphs, the underline first, as a shaped run's do.
-#[test]
-fn a_numeric_figure_draws_its_decoration_solid() {
-    let style = plex(14.0)
-        .max_lines(1)
-        .overflow(TextOverflow::Visible)
-        .shaping(TextShaping::Numeric)
-        .underline()
-        .strikethrough();
-    let (mut phases, ids) = window(&[style], 1.0);
-    let text = "1,234.56";
-    {
-        let engine = phases.text_mut().unwrap();
-        kui_text::testing::wait_for_numeric_worker(
-            &library(),
-            || {
-                engine.drain_numeric();
-                engine.numeric(ids[0]).map(|_| ())
-            },
-            "numeric table did not land",
-        );
-        let shaped = engine.decorated(text, ids[0], None, 1.0, None).unwrap();
-        let [x0, x1] = shaped.shaped.displayed_runs()[0].extent().unwrap();
-        let pieces = shaped.underline.unwrap().runs().next().unwrap();
-        let drawn: f32 = pieces.iter().map(|[a, b]| b - a).sum();
-        assert!(drawn < x1 - x0 - 1.0, "anchor: the shaped comma cuts");
-    }
-    let node = mount(&mut phases, Label::new(text, ids[0]));
-    let mut delta = FrameDelta::with_capacity(CAP);
-    let shapes = phases.text_mut().unwrap().shape_invocations();
-    phases.frame(true, &mut delta);
-    assert_eq!(
-        phases.text_mut().unwrap().shape_invocations(),
-        shapes,
-        "anchor: drawn from the table"
-    );
-    let (runs, glyphs, lines) = records(&delta, node);
-    assert_eq!(
-        runs.iter().map(|run| run.kind).collect::<Vec<_>>(),
-        [KindId::Line, KindId::Glyph],
-        "the lines before the glyphs"
-    );
-    assert_eq!(lines.len(), 2, "one solid underline, one strike");
-    let baseline = glyphs[0].origin[1];
-    assert!(lines[0].ab[1] > baseline, "the underline first: {lines:?}");
-    assert!(lines[1].ab[1] < baseline, "then the strike: {lines:?}");
-    for line in &lines {
-        assert_decoration_line(line, &glyphs[0], Paint::slot(3));
-        assert_eq!(line.ab[0], glyphs[0].origin[0].floor());
-    }
-    assert_eq!(phases.recheck_paint(), []);
 }
 
 /// `PaintCx::decoration`: one line each, solid, dashed or dotted (the

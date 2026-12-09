@@ -2691,10 +2691,11 @@ impl PaintCx<'_> {
         // decorated figures keep to the layers their glyphs take.
         let line_y = positions[0][1];
         if DECORATED && decoration.underline {
-            self.decorate_numeric(style, false, origin_px, info.width_px, line_y, paint);
+            let figure = (&placed[..info.len], info.device_size, info.line_y);
+            self.decorate_numeric(style, Some(figure), origin_px, info.width_px, line_y, paint);
         }
         if DECORATED && decoration.strikethrough {
-            self.decorate_numeric(style, true, origin_px, info.width_px, line_y, paint);
+            self.decorate_numeric(style, None, origin_px, info.width_px, line_y, paint);
         }
         // Digits never come from a colour face: the plain glyph pipeline.
         self.scratch.push_glyph_run(
@@ -2955,39 +2956,48 @@ impl PaintCx<'_> {
         place.push(self.scratch, slots, lines.shaped);
     }
 
-    /// Draw a numeric figure's underline, or its strike when `strike`,
-    /// solid: across `x` (whole device pixels from the node's origin row)
-    /// on the glyphs' `baseline` row.
+    /// Draw a numeric figure's underline, or its strike when `underline`
+    /// is `None`, across `width` device pixels from `origin` (whole device
+    /// pixels from the node's origin row) on the glyphs' `line_y` row.
+    ///
+    /// The underline skips ink as a shaped run's does: `underline` is the
+    /// figure's placed glyphs with the device size and line they were
+    /// placed at, and each glyph whose outline reaches the underline's
+    /// band cuts it ([`kui_text::TextEngine::numeric_underline_cuts`]), so
+    /// it draws one piece between each two cuts. The cuts go in a list on
+    /// the stack: a paint whose extents are held allocates nothing. The
+    /// strike is drawn whole.
     #[cold]
     #[inline(never)]
     fn decorate_numeric(
         &mut self,
         style: StyleId,
-        strike: bool,
+        underline: Option<(&[GlyphPlace], f32, f32)>,
         origin: [i32; 2],
         width: f32,
         line_y: i32,
         paint: Paint,
     ) {
         let left = origin[0] as f32;
-        let x = [left, left + width];
-        let baseline = origin[1] + line_y;
         let (scale, row) = (self.scale, self.row);
-        let Some(geometry) = self
-            .text
-            .as_deref_mut()
-            .and_then(|wt| wt.engine.decoration_geometry(style))
-        else {
+        let baseline = (origin[1] + line_y) as f32 / scale;
+        let Some(wt) = self.text.as_deref_mut() else {
             return;
         };
-        let x = [x[0] / scale, x[1] / scale];
-        let baseline = baseline as f32 / scale;
-        let line = if strike {
-            geometry.strike
-        } else {
-            geometry.underline
+        let Some(geometry) = wt.engine.decoration_geometry(style) else {
+            return;
         };
-        *self.scratch.slot() = decoration_record(line, x, baseline, paint, row);
+        let Some((placed, size, at_y)) = underline else {
+            let x = [left / scale, (left + width) / scale];
+            *self.scratch.slot() = decoration_record(geometry.strike, x, baseline, paint, row);
+            return;
+        };
+        let mut list = [[0.0_f32; 2]; MAX_NUM_BYTES];
+        let cuts = (wt.engine).numeric_underline_cuts(style, placed, size, scale, at_y, &mut list);
+        for [x0, x1] in kui_text::underline_pieces([0.0, width], cuts) {
+            let x = [(left + x0) / scale, (left + x1) / scale];
+            *self.scratch.slot() = decoration_record(geometry.underline, x, baseline, paint, row);
+        }
     }
 
     /// Draw one decoration `line` of `style` across `x` (local points), hung

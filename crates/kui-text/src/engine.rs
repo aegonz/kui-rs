@@ -30,7 +30,7 @@ use cosmic_text::fallback::FontFallbackIter;
 use cosmic_text::{Buffer, CacheKeyFlags, FontSystem as CosmicFontSystem};
 
 use crate::color_glyph::ColorClass;
-use crate::decoration::{DecorationGeometry, DecorationMetrics, UnderlinePieces};
+use crate::decoration::{DecorationGeometry, DecorationMetrics, UnderlinePieces, merge_cuts};
 use crate::face_table::FaceTable;
 use crate::family::FontFamily;
 use crate::glyph_bounds::GlyphBounds;
@@ -38,7 +38,7 @@ use crate::glyph_key::NO_FACE;
 use crate::library::{FamilyStatus, FontLibrary, family_status};
 use crate::match_ledger::FontMatchLedger;
 use crate::numeric::table::NumericTables;
-use crate::numeric::{NumericFace, NumericKey};
+use crate::numeric::{GlyphPlace, NumericFace, NumericKey};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{DrawnWeight, FaceKey, RasterFont};
 use crate::shape_cache::{CutsFor, ShapeCache, ShapeHandle, Slot};
@@ -956,6 +956,68 @@ impl TextEngine {
         self.cut_passes += 1;
     }
 
+    /// The underline cuts of a numeric figure: the glyphs `placed` from
+    /// `id`'s landed numeric table at `size` device pixels and `scale`, on
+    /// the line whose baseline is `line_y` (as [`NumericFace::place`] and
+    /// [`NumericFace::locate`] took them), cut the style's underline as a
+    /// shaped run's glyphs do ([`Self::decorated`]): each one's outline
+    /// within the underline's band, widened by the stroke's device
+    /// thickness, in device pixels from the figure's left. They are written
+    /// to the start of `out`, sorted and merged, and returned; a glyph past
+    /// `out`'s length cuts nothing.
+    ///
+    /// The extents are the shaped path's, held by glyph key and rows, so a
+    /// figure cuts where the same glyphs shaped would: worked out from the
+    /// outlines once per glyph, size and band, at the first underlined
+    /// paint. A held extent costs a hash lookup and no allocation. A style
+    /// with no landed table, no underline geometry or an unknown id cuts
+    /// nothing. The table's face is open: a table lands for a style
+    /// prewarm declared, which shaped its sample in that face.
+    pub fn numeric_underline_cuts<'o>(
+        &mut self,
+        id: StyleId,
+        placed: &[GlyphPlace],
+        size: f32,
+        scale: f32,
+        line_y: f32,
+        out: &'o mut [[f32; 2]],
+    ) -> &'o [[f32; 2]] {
+        self.owner.check();
+        let Some((_, NumericStatus::Ready(table))) = self.numeric_status(id) else {
+            return &out[..0];
+        };
+        let table = *table;
+        let Some(geometry) = self.decoration_geometry(id) else {
+            return &out[..0];
+        };
+        debug_assert!(
+            (self.faces)
+                .binary_search_by_key(&table.face_index(), |(held, _)| *held)
+                .is_ok(),
+            "{id:?}'s numeric face is open"
+        );
+        let band = geometry.underline.band(scale);
+        let pad = geometry.underline.thickness * scale;
+        // The row the glyphs and the line hang from, truncated as a shaped
+        // run's is ([`GlyphRun::baseline`]).
+        let baseline = line_y as i32 as f32;
+        let rows = [baseline + band[0], baseline + band[1]];
+        self.bounds.hold_band_extents();
+        let mut len = 0;
+        for glyph in placed {
+            if len == out.len() {
+                break;
+            }
+            let (key, at) = table.locate(glyph, size, scale, line_y);
+            if let Some(cut) = self.bounds.cut(key, at, rows, pad, &self.faces) {
+                out[len] = cut;
+                len += 1;
+            }
+        }
+        let kept = merge_cuts(&mut out[..len]);
+        &out[..kept]
+    }
+
     /// Underline piece lists made ([`Self::decorated`]): one per shape, on
     /// its first underlined call, and again after its slot took another
     /// shape.
@@ -995,6 +1057,12 @@ impl TextEngine {
     #[cfg(test)]
     pub(crate) fn geometry_room(&self) -> usize {
         self.geometry.capacity()
+    }
+
+    /// The underline band extents measured from outlines so far.
+    #[cfg(test)]
+    pub(crate) const fn bands_measured(&self) -> u64 {
+        self.bounds.bands_measured
     }
 
     /// The room the shape cache keeps for underline cuts, in slots.

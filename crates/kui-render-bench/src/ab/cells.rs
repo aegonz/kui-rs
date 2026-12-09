@@ -53,15 +53,18 @@
 //!   shaped with Advanced or Basic shaping, so each note's shape walks the
 //!   fallback faces at each new width (240 frames after 60; advisory).
 //! - `core/layout_text_decorated_1k`: the tick window with its hundred
-//!   prices struck through and a hundred names underlined (with
-//!   descenders, so the underline is cut), those 200 labels drawing their
-//!   text. Per frame the prices tick a cent (Measure and Paint; each is
-//!   written, its glyph run and one line record) and the names paint again
-//!   at the same text (their underline pieces as their shape keeps them,
-//!   made once from its ink cuts; nothing written); then Build to Props.
-//! - `core/layout_text_paint_1k` (F-738): the same window with those 200
-//!   labels' styles undecorated, so they paint plain shaped text: the path
-//!   every label's repaint takes, which no other gating row paints.
+//!   prices struck through, a hundred names underlined (with descenders,
+//!   so the underline is cut) and a hundred amounts past a thousand drawn
+//!   from their numeric table, fifty struck and fifty underlined (cut at
+//!   the comma), those 300 labels drawing their text. Per frame the prices
+//!   and amounts tick a cent (Measure and Paint; each is written, its
+//!   glyph run and its line records) and the names paint again at the
+//!   same text (their underline pieces as their shape keeps them, made
+//!   once from its ink cuts; nothing written); then Build to Props.
+//! - `core/layout_text_paint_1k` (F-738): the same window with its 200
+//!   shaped labels' styles undecorated and its amounts plain names, so
+//!   they paint plain shaped text: the path every label's repaint takes,
+//!   which no other gating row paints.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
 //!   frame, one pointer move into another tile, its dispatch (the hit

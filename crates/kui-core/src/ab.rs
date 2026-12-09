@@ -1113,6 +1113,11 @@ impl TextLoad {
 /// from the third (100 labels, none a price's or a note's).
 const UNDERLINED_AT: usize = 3;
 
+/// `core/layout_text_decorated_1k`'s amounts, drawn from their numeric
+/// table: every tenth label from the seventh (100 labels, none a price's,
+/// a name's or a note's), struck and underlined by turns.
+const AMOUNT_AT: usize = 6;
+
 /// What a [`DecoratedLabel`] shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decorated {
@@ -1122,6 +1127,17 @@ enum Decorated {
     /// Its name, with descenders, underlined: the tick read in Paint
     /// alone, so it paints again each frame at the same size and text.
     Display,
+    /// Its amount, a figure past a thousand drawn from its numeric table
+    /// (`try_emit_numeric::<true>`), struck through or underlined (its
+    /// comma cuts the underline) by its style: the tick's cents plus its
+    /// index, read in Measure and Paint.
+    Amount,
+}
+
+/// `cents` as an amount past a thousand, "1,1NN.NN".
+fn amount(cents: u64) -> (u64, u64, u64) {
+    let cents = 100_000 + cents;
+    (cents / 100_000, cents / 100 % 1_000, cents % 100)
 }
 
 /// One of `core/layout_text_decorated_1k`'s decorated labels: it measures
@@ -1142,6 +1158,11 @@ impl Body for DecoratedLabel {
                 cx.text_args(format_args!("{}.{:02}", cents / 100, cents % 100), style)
             }
             Decorated::Display => cx.text_args(format_args!("Display {index}"), style),
+            Decorated::Amount => {
+                let cents = *rd.local(&rd.state(self.tick).cents) + u64::from(index);
+                let (thousands, units, cents) = amount(cents);
+                cx.text_args(format_args!("{thousands},{units:03}.{cents:02}"), style)
+            }
         };
         size.size
     }
@@ -1167,6 +1188,16 @@ impl Body for DecoratedLabel {
                 Align2::LEFT_TOP,
                 paint,
             ),
+            Decorated::Amount => {
+                let (thousands, units, cents) = amount(cents + u64::from(index));
+                cx.text(
+                    [0.0, 0.0],
+                    format_args!("{thousands},{units:03}.{cents:02}"),
+                    style,
+                    Align2::LEFT_TOP,
+                    paint,
+                );
+            }
         }
     }
 }
@@ -1184,22 +1215,27 @@ pub struct DecoratedFrame {
 
 /// `core/layout_text_decorated_1k`'s window and frame (1.13b).
 ///
-/// [`TextLoad`]'s tick window, its hundred prices struck through and a
+/// [`TextLoad`]'s tick window, its hundred prices struck through, a
 /// hundred of its names underlined ("Display" and their number: `p` and
-/// `y` reach below the underline, so each has cuts), and those 200 labels
-/// draw their text. Each frame the prices tick a cent, as
-/// [`TextStep::Tick`]'s do, and the names paint again at the same text:
-/// the struck prices run Measure and Paint and are written, each a glyph
-/// run and one line record; the names run Paint, draw their underline
-/// pieces as their shape keeps them and their glyphs, and equal what
-/// is stored, so nothing of theirs is written. Warm, every shape is a
-/// cache hit and no cut is made. The other 800 labels draw nothing, as in
+/// `y` reach below the underline, so each has cuts), and a hundred of its
+/// labels amounts past a thousand drawn from their numeric table, fifty
+/// struck through and fifty underlined (cut at the comma, F-689); those
+/// 300 labels draw their text. Each frame the prices and amounts tick a
+/// cent, as [`TextStep::Tick`]'s do, and the names paint again at the
+/// same text: the struck prices run Measure and Paint and are written,
+/// each a glyph run and one line record; the amounts the same from their
+/// table, with no shape, a struck one with one line record, an
+/// underlined one with its two pieces; the names run Paint, draw their
+/// underline pieces as their shape keeps them and their glyphs, and
+/// equal what is stored, so nothing of theirs is written. Warm, every
+/// shape is a cache hit, no cut is made, and every amount's band extents
+/// are held. The other 700 labels draw nothing, as in
 /// [`TextLoad`].
 pub struct DecoratedTextLoad {
     phases: Phases,
     delta: FrameDelta,
     tick: StateId<Tick>,
-    /// The 200 decorated labels, prices and names by turns.
+    /// The 300 decorated labels: a price, a name and an amount by turns.
     decorated: Vec<NodeId>,
 }
 
@@ -1215,9 +1251,10 @@ impl DecoratedTextLoad {
     }
 
     /// `core/layout_text_paint_1k`'s window (F-738): the same window with
-    /// its 200 labels' styles undecorated, so they paint plain shaped text,
-    /// the path every label's repaint takes: the same labels, their glyphs
-    /// alone.
+    /// its 200 shaped labels' styles undecorated, so they paint plain
+    /// shaped text, the path every label's repaint takes: the same labels,
+    /// their glyphs alone. Its amounts' labels are plain names (no numeric
+    /// table), so the row times shaped text only.
     ///
     /// # Panics
     ///
@@ -1232,13 +1269,20 @@ impl DecoratedTextLoad {
         let base = TextStyle::default().font_size(13.0);
         let line = styles.declare(&base.max_lines(1));
         let wrap = styles.declare(&base);
-        let (struck, underlined) = if lines {
+        // The plain twin keeps F-738's window: its prices and names
+        // undecorated, and no amounts (those labels plain names).
+        let (struck, underlined, amounts) = if lines {
+            let figure = base.max_lines(1).shaping(kui_text::TextShaping::Numeric);
             (
                 styles.declare(&base.max_lines(1).strikethrough()),
                 styles.declare(&base.max_lines(1).underline()),
+                Some((
+                    styles.declare(&figure.strikethrough()),
+                    styles.declare(&figure.underline()),
+                )),
             )
         } else {
-            (line, line)
+            (line, line, None)
         };
         let config = Config {
             nodes: 2 + LABELS,
@@ -1247,16 +1291,36 @@ impl DecoratedTextLoad {
         .with_text(TextConfig::new(fonts, styles));
         let mut phases = Phases::new(config, || {}, ());
         phases.set_viewport(800, 600, 1.0);
+        // The amounts' table, landed before the first frame, so every
+        // frame draws them from it (as `ChainTickLoad` waits for its own).
+        if let Some((settled, owed)) = amounts {
+            let engine = phases.text_mut().expect("window has text");
+            let mut ticks = 0_u32;
+            while engine.numeric(settled).is_none() || engine.numeric(owed).is_none() {
+                engine.drain_numeric();
+                ticks += 1;
+                assert!(
+                    ticks < CHAIN_TABLE_TICKS,
+                    "numeric table did not land for DecoratedTextLoad"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
         let spec = MountSpec::new(NodeKind::new(1));
         let label_spec = spec.segment(SegmentSpec::default());
         // A price draws six glyphs and its strike; a name eleven glyphs
-        // and its underline in up to four pieces.
+        // and its underline in up to four pieces; an amount eight glyphs
+        // and its strike or its underline in two pieces.
         let price_spec = MountSpec {
             reserve: RecordReserve::NONE.glyph_run(8).records(KindId::Line, 1),
             ..label_spec
         };
         let display_spec = MountSpec {
             reserve: RecordReserve::NONE.records(KindId::Line, 4).glyph_run(12),
+            ..label_spec
+        };
+        let amount_spec = MountSpec {
+            reserve: RecordReserve::NONE.records(KindId::Line, 2).glyph_run(8),
             ..label_spec
         };
         let (tick, decorated) = {
@@ -1268,12 +1332,21 @@ impl DecoratedTextLoad {
             let column = lease
                 .mount(Some(root), At::End, spec, Flex::column())
                 .expect("a mount");
-            let mut decorated = Vec::with_capacity(2 * LABELS / TICK_EVERY);
+            let mut decorated = Vec::with_capacity(3 * LABELS / TICK_EVERY);
             for index in 0..LABELS {
                 let shows = if index.is_multiple_of(TICK_EVERY) {
                     Some((Decorated::Price, struck, price_spec))
                 } else if index % TICK_EVERY == UNDERLINED_AT {
                     Some((Decorated::Display, underlined, display_spec))
+                } else if index % TICK_EVERY == AMOUNT_AT
+                    && let Some((settled, owed)) = amounts
+                {
+                    let style = if (index / TICK_EVERY).is_multiple_of(2) {
+                        settled
+                    } else {
+                        owed
+                    };
+                    Some((Decorated::Amount, style, amount_spec))
                 } else {
                     None
                 };
@@ -1387,6 +1460,12 @@ impl DecoratedTextLoad {
     #[must_use]
     pub fn display(&self) -> NodeId {
         self.decorated[1]
+    }
+
+    /// The first struck amount and the first underlined one (tests).
+    #[must_use]
+    pub fn amounts(&self) -> [NodeId; 2] {
+        [self.decorated[2], self.decorated[5]]
     }
 
     /// The line records the decorated labels hold: what a frame that
@@ -4772,11 +4851,13 @@ mod tests {
 
     /// `core/layout_text_decorated_1k`, warm: the hundred struck prices
     /// run Measure and Paint and are written, each its glyph run and one
-    /// line record; the hundred underlined names run Paint and equal what
-    /// is stored (their underline pieces first, cut at the descenders,
-    /// then their glyphs). Nothing is shaped, no cut is made, and the
-    /// store does not grow: no page, no chunk moved, no paint past its
-    /// reserve, no scratch growth.
+    /// line record; the hundred amounts the same from their numeric table,
+    /// a struck one with one line record and an underlined one with two
+    /// (cut at the comma); the hundred underlined names run Paint and
+    /// equal what is stored (their underline pieces first, cut at the
+    /// descenders, then their glyphs). Nothing is shaped, no cut list or
+    /// band extent is made, and the store does not grow: no page, no chunk
+    /// moved, no paint past its reserve, no scratch growth.
     #[test]
     fn a_decorated_tick_frame_strikes_the_prices_and_keeps_the_underlines() {
         let mut load = DecoratedTextLoad::new(fonts());
@@ -4784,6 +4865,7 @@ mod tests {
             load.frame(k);
         }
         let prices = (LABELS / TICK_EVERY) as u64;
+        let amounts = prices;
         let shapes = load.shapes();
         let stats = load.phases().paint_stats();
         for k in 1..=6 {
@@ -4792,20 +4874,31 @@ mod tests {
             let visits = load.phases().visits().since(before);
             assert_eq!(
                 (visits.lane(MEASURE), visits.lane(PLACE), visits.lane(PAINT)),
-                (prices, 0, 2 * prices),
+                (prices + amounts, 0, 2 * prices + amounts),
                 "frame {k}: {visits:?}"
             );
             assert_eq!(
                 frame,
                 DecoratedFrame {
-                    segments: prices,
-                    runs: 2 * prices,
-                    lines: prices,
+                    segments: prices + amounts,
+                    runs: 2 * (prices + amounts),
+                    lines: prices + amounts / 2 + 2 * (amounts / 2),
                 },
                 "frame {k}"
             );
         }
         assert_eq!(load.shapes(), shapes, "warm: no shape, no cut");
+        for (amount, lines) in load.amounts().into_iter().zip([1, 2]) {
+            let kinds: Vec<KindId> = (load.phases().stored_segment(amount))
+                .expect("a painting node")
+                .records
+                .iter()
+                .map(|(kind, _)| *kind)
+                .collect();
+            let mut expected = vec![KindId::Line; lines];
+            expected.extend([KindId::Glyph; 8]);
+            assert_eq!(kinds, expected, "the lines, then the glyphs");
+        }
         let after = load.phases().paint_stats();
         assert_eq!(
             (
@@ -4832,19 +4925,28 @@ mod tests {
             .take_while(|&&kind| kind == KindId::Line)
             .count();
         assert!(pieces >= 2, "the underline is cut: {kinds:?}");
-        // Recorded a frame: a strike a price and each name's pieces, about
-        // 100 x (1 + mean cuts) + 100.
+        // Recorded a frame: a strike a price, each name's pieces (about
+        // 100 x (1 + mean cuts)) and the amounts' 150.
         let recorded = load.recorded_lines();
-        assert!(recorded >= prices + 2 * prices, "{recorded} line records");
+        let amount_lines = amounts / 2 + 2 * (amounts / 2);
+        assert!(
+            recorded >= prices + 2 * prices + amount_lines,
+            "{recorded} line records"
+        );
         eprintln!(
             "core/layout_text_decorated_1k: {recorded} line records a frame, {:.2} underline pieces \
              a name",
-            (recorded - prices) as f64 / prices as f64
+            (recorded - prices - amount_lines) as f64 / prices as f64
         );
         assert!(
             kinds[pieces..].iter().all(|&kind| kind == KindId::Glyph),
             "{kinds:?}"
         );
+        // The amounts are drawn from their table: at cents no frame showed
+        // before, the prices are shaped and the amounts are not.
+        let (made, _, _) = load.shapes();
+        load.frame_unseen(1);
+        assert_eq!(load.shapes().0, made + prices, "a shape a price alone");
     }
 
     /// A resize frame commits every label under the new width: the column

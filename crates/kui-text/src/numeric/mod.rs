@@ -399,6 +399,12 @@ impl NumericFace {
         (GlyphKey::of(self.tag, self.index, &key), [x, y])
     }
 
+    /// The index of the face in its library's face table that its glyph
+    /// keys carry: [`crate::glyph_key::NO_FACE`] on the worker's copy.
+    pub(crate) const fn face_index(&self) -> u16 {
+        self.index
+    }
+
     /// The baseline of a placed line from its top, for text at `size`
     /// pixels in lines `line_height` pixels tall: cosmic-text's `line_y`
     /// (`cosmic-text-0.19.0/src/buffer.rs`, `LayoutRunIter::next`) for a
