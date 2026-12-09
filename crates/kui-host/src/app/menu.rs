@@ -196,9 +196,10 @@ impl ItemTag {
 /// parentheses ("Buy (B)", [`Item::hint`]). The hint is never the item's
 /// key equivalent.
 pub fn shown_title(item: &Item) -> Cow<'static, str> {
+    let title = item.title();
     match item.hint_text() {
-        Some(hint) => Cow::Owned(format!("{} ({hint})", item.title())),
-        None => Cow::Borrowed(item.title()),
+        Some(hint) => Cow::Owned(format!("{title} ({hint})")),
+        None => Cow::Borrowed(title),
     }
 }
 
@@ -478,20 +479,29 @@ mod mac {
     }
 
     /// The app's name, as its menu shows it: the bundle's names, then the
-    /// process's, each read checked ([`utf8_of`]; one with no UTF-8 form is
-    /// passed over, as an empty one is).
+    /// process's ([`first_name`]).
     fn app_name() -> String {
         let bundle = NSBundle::mainBundle();
-        ["CFBundleDisplayName", "CFBundleName"]
+        let names = ["CFBundleDisplayName", "CFBundleName"]
             .into_iter()
             .filter_map(|key| bundle.objectForInfoDictionaryKey(&NSString::from_str(key)))
-            .filter_map(|value| value.downcast::<NSString>().ok())
+            .filter_map(|value| value.downcast::<NSString>().ok());
+        first_name(names, || NSProcessInfo::processInfo().processName())
+    }
+
+    /// The first of `names` with more than white space, else `process`'s
+    /// name (asked only then), each read checked ([`utf8_of`]): a name with
+    /// no UTF-8 form is passed over, as an empty one is, and a process name
+    /// with none is empty.
+    pub(super) fn first_name(
+        names: impl IntoIterator<Item = Retained<NSString>>,
+        process: impl FnOnce() -> Retained<NSString>,
+    ) -> String {
+        names
+            .into_iter()
             .filter_map(|name| utf8_of(&name, str::to_owned))
             .find(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| {
-                utf8_of(&NSProcessInfo::processInfo().processName(), str::to_owned)
-                    .unwrap_or_default()
-            })
+            .unwrap_or_else(|| utf8_of(&process(), str::to_owned).unwrap_or_default())
     }
 
     /// An item titled `title` that sends `action` along the responder chain
@@ -904,6 +914,34 @@ mod tests {
         );
         let plain = key_equivalent(Shortcut::char('z', Modifiers::PRIMARY));
         assert_eq!(plain, Some(('z', Modifiers::PRIMARY)), "the control");
+    }
+
+    /// The app's name reads each name checked (F-754): one with no UTF-8
+    /// form (a lone surrogate) is passed over for the next, as one of white
+    /// space is; the process's name is asked only when no name reads, and
+    /// one with no UTF-8 form is empty. The unchecked conversion sliced the
+    /// name's NULL `UTF8String`: an abort.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_app_s_name_passes_over_one_with_no_utf8_form() {
+        use objc2_06::rc::Retained;
+        use objc2_foundation_03::NSString;
+
+        use super::mac::first_name;
+        use crate::ns_string::of_units;
+        use crate::ns_string::testing::assert_lone;
+
+        let lone = of_units(&[0xD800]);
+        assert_lone(Some(&lone), "the name");
+        let named = |name: &str| NSString::from_str(name);
+        let unasked = || -> Retained<NSString> { unreachable!("the process's name asked") };
+        assert_eq!(first_name([named("Real"), lone.clone()], unasked), "Real");
+        assert_eq!(
+            first_name([lone.clone(), named(" "), named("Real")], unasked),
+            "Real"
+        );
+        assert_eq!(first_name([lone.clone()], || named("process")), "process");
+        assert_eq!(first_name(std::iter::empty(), || lone.clone()), "");
     }
 
     /// The primary modifier is Command, Alt Option and Meta Control.

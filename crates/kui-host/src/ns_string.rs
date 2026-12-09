@@ -2,6 +2,12 @@
 //! check objc2's conversions skip (F-754); text input's text, read lossy
 //! from its UTF-16; and an NSString made unit for unit from UTF-16.
 //!
+//! objc2's unchecked reads cannot come back unnoticed (F-767): clippy
+//! refuses `NSString::to_str` and `UTF8String` outside this module
+//! (`disallowed-methods` in the workspace's clippy.toml), and the floor's
+//! grep gate `ns-string` refuses `to_string` and formatting on an AppKit
+//! or Foundation string getter in kui-host's source and examples.
+//!
 //! objc2's `to_str`, and the `Display` behind `to_string`, slice the
 //! string's `UTF8String` by its UTF-8 length and never look at the
 //! pointer. A string with no UTF-8 form (a lone UTF-16 surrogate, which an
@@ -11,9 +17,9 @@
 //! behaviour. Its UTF-8 length (`lengthOfBytesUsingEncoding:`) is 0 then,
 //! so [`utf8_of`] reads a length of 0 as no text and never converts it.
 //!
-//! Every NSString kui-host turns into Rust text goes through it, except
-//! those it made itself from Rust text (a Metal buffer's label, a URL it
-//! parsed from one), which always have a UTF-8 form, and text input's,
+//! Every NSString kui-host turns into Rust text goes through it, those it
+//! made itself from Rust text too (a Metal buffer's label, a URL it parsed
+//! from one: F-767 left the gates no exception to keep), but text input's,
 //! which [`lossy_of`] reads: there a lone surrogate becomes U+FFFD, one
 //! UTF-16 unit as it was, so the text keeps the input method's indices.
 //!
@@ -29,11 +35,16 @@ use std::ptr::NonNull;
 
 use objc2_06::AnyThread;
 use objc2_06::rc::{Retained, autoreleasepool};
-use objc2_foundation_03::{NSRange, NSString};
+use objc2_core_foundation_03::{CFIndex, CFRange, CFString};
+use objc2_foundation_03::NSString;
 
 /// The UTF-16 units [`lossy_of`] reads on the stack: a composition or a
 /// committed string is a few characters; a longer one is read on the heap.
 const STACK_UNITS: usize = 64;
+
+// The release check's floor (F-767): a string of up to 64 units reads with
+// no allocation; `lossy_of`'s tests read one of 64.
+const _: () = assert!(STACK_UNITS >= 64, "a 64-unit string reads on the stack");
 
 /// `read` run on `string`'s UTF-8, in an autorelease pool that ends before
 /// this returns (a UTF-8 copy Foundation makes for the read ends with it).
@@ -41,6 +52,10 @@ const STACK_UNITS: usize = 64;
 /// empty string, or one with no UTF-8 form, whose `UTF8String` is NULL.
 /// One lone surrogate anywhere makes the whole string's length 0, not that
 /// of the part that converts: such a string reads as no text.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one use of objc2's unchecked read, once the UTF-8 length is not 0"
+)]
 pub(crate) fn utf8_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> Option<R> {
     // The UTF-8 length itself, not `is_empty`, whose meaning objc2 may
     // change (its own note says a UTF-8 length of 0 is not always empty).
@@ -83,13 +98,21 @@ pub(crate) fn lossy_copy(string: &NSString) -> Retained<NSString> {
 /// surrogate as U+FFFD, and the string's length in UTF-16 units: the
 /// text's own UTF-16 length is that length too (U+FFFD is one unit, as the
 /// surrogate was), so ranges AppKit gives in the string's units hold in the
-/// text. The units are copied with `getCharacters:range:` into a stack
-/// buffer of [`STACK_UNITS`] (into the heap past it) and decoded there:
-/// no `UTF8String`, no autorelease pool, and no allocation of its own for
-/// a string of up to [`STACK_UNITS`] units (a debug build's objc2 allocates
-/// to check the message's types against the method's).
+/// text.
+///
+/// The string is read as the CFString it is bridged to (F-767): its length
+/// and units by CoreFoundation's C calls, which objc2 does not check
+/// against a method's types, so a debug build allocates nothing for them
+/// either. The units go into a stack buffer of [`STACK_UNITS`] (the heap
+/// past it); their ASCII start is narrowed to bytes as it is, and only the
+/// rest decoded. No `UTF8String`, no autorelease pool, and no allocation
+/// of its own for a string of up to [`STACK_UNITS`] units; past them, the
+/// units and the text, the text's reserve its exact UTF-8 length (at most
+/// one byte over a unit of a surrogate pair).
 pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R, usize) {
-    let len = string.length();
+    let string: &CFString = string.as_ref();
+    // A length is never negative.
+    let len = usize::try_from(string.length()).unwrap_or(0);
     if len <= STACK_UNITS {
         let mut units = [0; STACK_UNITS];
         let units = &mut units[..len];
@@ -98,8 +121,8 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
         // At most 3 bytes a unit: a unit alone is at most 3 bytes of UTF-8
         // (U+FFFD is 3), a pair 4.
         let mut bytes = [0; 3 * STACK_UNITS];
-        let mut end = 0;
-        for character in chars_of(units) {
+        let mut end = narrow_ascii(units, &mut bytes);
+        for character in chars_of(&units[end..]) {
             end += character.encode_utf8(&mut bytes[end..]).len();
         }
         let text = str::from_utf8(&bytes[..end]);
@@ -109,8 +132,14 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
         let mut units = vec![0; len];
         // SAFETY: as above.
         unsafe { copy_units(string, &mut units) };
-        let mut text = String::with_capacity(3 * len);
-        text.extend(chars_of(&units));
+        let ascii = ascii_prefix(&units);
+        let rest = &units[ascii..];
+        let mut bytes = Vec::with_capacity(ascii + utf8_bound(rest));
+        bytes.extend(units[..ascii].iter().map(|&unit| unit as u8));
+        let text = String::from_utf8(bytes);
+        debug_assert!(text.is_ok(), "ASCII is UTF-8");
+        let mut text = text.unwrap_or_default();
+        text.extend(chars_of(rest));
         (read(&text), len)
     }
 }
@@ -120,18 +149,62 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
 /// # Safety
 ///
 /// `units` is no longer than `string` at the call: a range past its end
-/// makes Foundation raise, through the Rust frames between.
-unsafe fn copy_units(string: &NSString, units: &mut [u16]) {
-    let range = NSRange::new(0, units.len());
-    // SAFETY: `getCharacters:range:` writes the range's units into a live
+/// makes Foundation raise (CoreFoundation hands an Objective-C string's
+/// read to its `getCharacters:range:`), through the Rust frames between.
+unsafe fn copy_units(string: &CFString, units: &mut [u16]) {
+    // A slice of `u16` is at most `isize::MAX` bytes long, so its length
+    // fits a `CFIndex`.
+    let range = CFRange::new(0, CFIndex::try_from(units.len()).unwrap_or(0));
+    // SAFETY: `CFStringGetCharacters` writes the range's units into a live
     // buffer of as many (the range is the buffer's length, so it writes
     // nothing past it). The range lies inside the string by the caller's
     // promise: the caller reads the length just before, on this thread,
     // with nothing run between, and a string AppKit hands a text input
     // client is not changed by another thread during the call.
-    unsafe {
-        string.getCharacters_range(NonNull::from(units).cast(), range);
+    unsafe { string.characters(range, units.as_mut_ptr()) };
+}
+
+/// How many of `units`' first units are ASCII (below 0x80): sixteen at a
+/// time while they all are, then one at a time.
+fn ascii_prefix(units: &[u16]) -> usize {
+    const LANES: usize = 16;
+    let mut at = 0;
+    for lanes in units.chunks_exact(LANES) {
+        if lanes.iter().fold(0, |any, &unit| any | unit) >= 0x80 {
+            break;
+        }
+        at += LANES;
     }
+    let rest = &units[at..];
+    at + rest
+        .iter()
+        .position(|&unit| unit >= 0x80)
+        .unwrap_or(rest.len())
+}
+
+/// `units`' ASCII start ([`ascii_prefix`]) into `bytes` as it is, one byte
+/// a unit; how many. `bytes` is at least as long as `units`.
+fn narrow_ascii(units: &[u16], bytes: &mut [u8]) -> usize {
+    let ascii = ascii_prefix(units);
+    for (byte, &unit) in bytes.iter_mut().zip(&units[..ascii]) {
+        *byte = unit as u8;
+    }
+    ascii
+}
+
+/// The UTF-8 length of the text `units` decode to, or at most one byte a
+/// unit over it: 1 a unit below 0x80, 2 below 0x800, 3 for any other
+/// (one of a pair, whose character is 4 bytes, is 1 over; a lone
+/// surrogate's U+FFFD is 3).
+fn utf8_bound(units: &[u16]) -> usize {
+    units
+        .iter()
+        .map(|&unit| match unit {
+            0..0x80 => 1,
+            0x80..0x800 => 2,
+            _ => 3,
+        })
+        .sum()
 }
 
 /// The characters `units` decode to, each lone surrogate as U+FFFD.
@@ -223,6 +296,19 @@ pub(crate) mod testing {
             ]
         };
         event.expect("a key event")
+    }
+
+    /// Asserts that `string`, as read back from the AppKit or Foundation
+    /// object a test put it in, is one lone surrogate still: one UTF-16
+    /// unit and no UTF-8 length. A test that logs it empty would pass with
+    /// the check gone if the object had dropped it to empty instead.
+    pub(crate) fn assert_lone(string: Option<&NSString>, what: &str) {
+        let string = string.unwrap_or_else(|| panic!("{what}: no string"));
+        assert_eq!(
+            (string.length(), string.len()),
+            (1, 0),
+            "{what}: a lone surrogate still"
+        );
     }
 
     /// The events at `level` and above `run` raised on this thread, each
@@ -361,6 +447,72 @@ mod tests {
             lossy_of(&mutable, str::to_owned),
             ("a mutable string, é".to_owned(), 19)
         );
+    }
+
+    /// Text with an ASCII start, which the read narrows as it is, then
+    /// anything (U+0080, the first unit past ASCII, a two-byte and a
+    /// three-byte character, a pair, a lone surrogate, ASCII again) reads
+    /// as std's lossy decode of the same units, on the stack and on the
+    /// heap, the start ending inside and at each edge of the 16-unit runs
+    /// the ASCII scan takes. On the heap it allocates twice, the units and
+    /// the text, the text reserved whole (no third allocation to grow it).
+    #[test]
+    fn an_ascii_start_reads_as_it_is_and_the_rest_decoded() {
+        let tail: Vec<u16> = "\u{80}é水\u{1F600}z"
+            .encode_utf16()
+            .chain([0xDC00, 0x7A])
+            .collect();
+        for ascii in [0, 1, 15, 16, 17, 31, 32, 33, 59, 64, 70, 200] {
+            for rest in [&[][..], &tail] {
+                let mut units: Vec<u16> = (0..ascii)
+                    .map(|at| u16::from(b'a' + (at % 26) as u8))
+                    .collect();
+                units.extend(rest);
+                let expected = String::from_utf16_lossy(&units);
+                let string = super::of_units(&units);
+                let before = crate::alloc_counter::thread_snapshot();
+                let read = lossy_of(&string, str::len);
+                let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+                let what = format!("{ascii} ASCII units, then {} more", rest.len());
+                assert_eq!(read, (expected.len(), units.len()), "{what}");
+                assert_eq!(
+                    lossy(&units),
+                    (expected, units.len(), units.len()),
+                    "{what}"
+                );
+                let heap = if units.len() > STACK_UNITS { 2 } else { 0 };
+                assert_eq!(delta.allocs, heap, "{what}: {delta:?}");
+            }
+        }
+    }
+
+    /// A string of up to 64 units reads with no allocation, in a debug
+    /// build too (CoreFoundation's C calls, which objc2 does not check
+    /// against a method's types; F-767): one ASCII character, 40, 64 CJK
+    /// units (the byte buffer's whole 192), 63 then a lone surrogate. One
+    /// of 65 is read on the heap: the control, so the count sees one.
+    #[test]
+    fn a_string_of_up_to_64_units_reads_with_no_allocation() {
+        let mut lone: Vec<u16> = "é".encode_utf16().cycle().take(63).collect();
+        lone.push(0xD800);
+        for (what, string, len) in [
+            ("1 ASCII", NSString::from_str("a"), 1),
+            ("40 ASCII", NSString::from_str(&"a".repeat(40)), 40),
+            ("64 CJK", NSString::from_str(&"水".repeat(64)), 64),
+            ("63 and a lone surrogate", units(&lone), 64),
+        ] {
+            let before = crate::alloc_counter::thread_snapshot();
+            let read = lossy_of(&string, str::len);
+            let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+            assert!(delta.is_zero(), "{what}: {delta:?}");
+            assert_eq!(read.1, len, "{what}");
+        }
+        let past = NSString::from_str(&"a".repeat(STACK_UNITS + 1));
+        let before = crate::alloc_counter::thread_snapshot();
+        let read = lossy_of(&past, str::len);
+        let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert_eq!(read, (65, 65));
+        assert!(!delta.is_zero(), "65 units are read on the heap");
     }
 
     /// A string with a lone surrogate, alone or among text that converts,

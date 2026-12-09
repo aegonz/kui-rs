@@ -1055,7 +1055,10 @@ mod metal {
                 .buffers()
                 .iter()
                 .map(|buffer| BufferTimes {
-                    label: autoreleasepool(|_| buffer.label().map(|label| label.to_string())),
+                    // Read checked, as every NSString kui-host reads.
+                    label: buffer
+                        .label()
+                        .and_then(|label| crate::ns_string::utf8_of(&label, str::to_owned)),
                     times: (buffer.status() == MTLCommandBufferStatus::Completed).then(|| {
                         (
                             secs_to_host_ns(buffer.GPUStartTime()),

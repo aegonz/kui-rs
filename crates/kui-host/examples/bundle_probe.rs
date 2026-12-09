@@ -147,6 +147,19 @@ mod mac {
         }
     }
 
+    /// `text` from its UTF-16 units, each lone surrogate as U+FFFD. An
+    /// Apple Event may carry one, and objc2's conversion (`to_string`)
+    /// slices the NULL `UTF8String` of a string with no UTF-8 form: an
+    /// abort in a dev build (kui-host reads its own through
+    /// `ns_string::utf8_of`, which an example cannot call). The strings
+    /// here are short: one message a unit is cheap.
+    fn lossy(text: &objc2_foundation_03::NSString) -> String {
+        let units: Vec<u16> = (0..text.length())
+            .map(|at| text.characterAtIndex(at))
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
     /// Question 1: does a launch URL reach a handler installed from
     /// WillFinishLaunching (or directly), and once?
     mod url {
@@ -164,7 +177,7 @@ mod mac {
         use winit::platform::macos::EventLoopBuilderExtMacOS as _;
         use winit::window::WindowId;
 
-        use super::{AtomicUsize, Ordering, flag, log};
+        use super::{AtomicUsize, Ordering, flag, log, lossy};
 
         /// `kInternetEventClass` and `kAEGetURL`, both `'GURL'`.
         const GET_URL: u32 = u32::from_be_bytes(*b"GURL");
@@ -257,7 +270,7 @@ mod mac {
             };
             // SAFETY: `stringValue` returns an NSString or nil.
             let text: Option<Retained<NSString>> = unsafe { msg_send![&*descriptor, stringValue] };
-            text.map_or_else(|| "<not a string>".to_owned(), |text| text.to_string())
+            text.map_or_else(|| "<not a string>".to_owned(), |text| lossy(&text))
         }
 
         /// Quits `stay` after launching; logs winit's start.
@@ -356,7 +369,7 @@ mod mac {
         use objc2_06::{class, msg_send};
         use objc2_foundation_03::NSString;
 
-        use super::{Duration, log};
+        use super::{Duration, log, lossy};
 
         /// The service of every probe item (host-seam note §4 (f)'s
         /// real-bundle check uses the same).
@@ -433,7 +446,7 @@ mod mac {
             let message = unsafe { SecCopyErrorMessageString(status, std::ptr::null()) };
             // SAFETY: a +1 object, now owned by the `Retained`.
             let message = unsafe { Retained::from_raw(message.cast::<NSString>()) };
-            let message = message.map_or_else(String::new, |m| m.to_string());
+            let message = message.map_or_else(String::new, |message| lossy(&message));
             format!("OSStatus {status} ({message})")
         }
 
@@ -590,7 +603,7 @@ mod mac {
                 .map_err(|e| format!("connecting to {address}: {e}"))?;
             stream
                 .set_read_timeout(Some(TIMEOUT))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("timing reads from {address}: {e}"))?;
             write!(
                 stream,
                 "GET / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: kui-bundle-probe\r\nConnection: close\r\n\r\n"

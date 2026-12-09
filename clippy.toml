@@ -10,3 +10,16 @@
 ## `#[allow(clippy::too_many_lines)]` with a rustdoc rationale (no
 ## silent allows).
 too-many-lines-threshold = 120
+
+## objc2's unchecked NSString reads (F-754, F-767). For a string with no
+## UTF-8 form (a lone UTF-16 surrogate) `UTF8String` is NULL, and `to_str`
+## slices it: an abort in a dev build, undefined behaviour in a release
+## one. kui-host's `ns_string::utf8_of` is the one checked use; anything
+## else reads through it (or `ns_string::lossy_of` for text input). The
+## `Display` behind `to_string` and `Debug` read the same way and are not
+## methods clippy can name: the floor's grep gate `ns-string` covers
+## them.
+disallowed-methods = [
+    { path = "objc2_foundation::NSString::to_str", reason = "unchecked for a string with no UTF-8 form: read it with kui-host's ns_string::utf8_of" },
+    { path = "objc2_foundation::NSString::UTF8String", reason = "NULL for a string with no UTF-8 form: read it with kui-host's ns_string::utf8_of" },
+]

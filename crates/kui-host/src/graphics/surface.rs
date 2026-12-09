@@ -1527,7 +1527,9 @@ mod tests {
                             kui_frame::vsync::macos::host_time::secs_to_host_ns(
                                 buffer.GPUEndTime(),
                             ),
-                            buffer.label().map(|label| label.to_string()),
+                            buffer
+                                .label()
+                                .and_then(|label| crate::ns_string::utf8_of(&label, str::to_owned)),
                         )
                     })
                     .max()
