@@ -571,17 +571,17 @@ fn real_device_timing_counts_only_on_built_in_or_a_pinned_wired_output() {
     use kui_audio::testing::MacosOutput;
     let output = |transport: &str| MacosOutput {
         id: 1,
-        name: "Desk".to_owned(),
+        name: "Wired".to_owned(),
         transport: transport.to_owned(),
         latency: OutputLatency::default(),
     };
     assert!(output("bltn").counts_with_pin(None));
     assert!(!output("usb ").counts_with_pin(None));
-    assert!(output("usb ").counts_with_pin(Some("Desk")));
+    assert!(output("usb ").counts_with_pin(Some("Wired")));
     assert!(!output("usb ").counts_with_pin(Some("Other")));
     for wireless in ["blue", "blea", "airp"] {
         assert!(
-            !output(wireless).counts_with_pin(Some("Desk")),
+            !output(wireless).counts_with_pin(Some("Wired")),
             "{wireless}"
         );
     }
