@@ -154,6 +154,15 @@ pub(crate) trait AudioBackend: Send {
     fn never_outputs(&self) -> bool {
         false
     }
+    /// Whether a start that failed can be retried (F-768): the output device
+    /// is still present and alive. `false` (the default, and when no device
+    /// exists) leaves `NoOutput` parked until a device notification.
+    fn start_retry_ready(&mut self) -> bool {
+        false
+    }
+    /// Retries a failed start's device: binds the default output again,
+    /// which queues [`DeviceEvent::Returned`] once it takes the format.
+    fn retry_start(&mut self) {}
 }
 
 /// State shared across `Audio`, every `SoundTx`, every `WindowSlot` and the IO
@@ -412,7 +421,8 @@ impl Audio {
     }
 
     /// Keeps the output running while idle; `true` on a stopped output starts
-    /// it. Process-wide; newest write wins.
+    /// it, and on a `NoOutput` one whose start failed on a device still
+    /// present retries the start (F-768). Process-wide; newest write wins.
     pub fn hold_warm(&self, warm: bool) {
         self.shared.protocol.set_hold_warm(warm);
     }
@@ -494,8 +504,10 @@ impl SoundTx {
     ///   live, or `Err(Sent::NoOutput)` in `NoOutput`/`Closed`.
     /// - `Scope::Always`: fails with `Err(Sent::Busy)` (counted
     ///   `always_refused`) while one is live, before the bank is looked up;
-    ///   allowed during `NoOutput` (it claims and pushes without waking, so it
-    ///   sounds once a device returns) and refused with `Err(Sent::NoOutput)`
+    ///   allowed during `NoOutput` (it claims, pushes and wakes the control
+    ///   thread: a start that failed on a device still present is retried
+    ///   with a backoff of 100 ms doubling to 1 s; with no device it sounds
+    ///   once one returns) and refused with `Err(Sent::NoOutput)`
     ///   when `Closed` or on the no-output stub ([`Audio::open_stub`], and
     ///   [`Audio::open`] where no output unit exists), which has no device to
     ///   return. While a real device stays absent, each start waits in the
@@ -812,6 +824,52 @@ fn run_unit_restart(
         idle.on_stopped();
     }
     false
+}
+
+/// The first wait before a start that failed on a present, alive device is
+/// retried (F-768); each retry doubles it, up to [`START_RETRY_CAP_NS`].
+const START_RETRY_FIRST_NS: u64 = 100_000_000;
+/// The longest wait between two start retries.
+const START_RETRY_CAP_NS: u64 = 1_000_000_000;
+
+/// Backoff of the retries of a failed start (F-768), reset whenever the
+/// state is not `NoOutput` or nothing live is wanted.
+#[derive(Default)]
+struct StartRetry {
+    /// Retries made since the reset.
+    tries: u32,
+    /// When the next retry is due, in `now_ns`'s domain.
+    due_ns: Option<u64>,
+}
+
+impl StartRetry {
+    fn wait_ns(&self) -> u64 {
+        (START_RETRY_FIRST_NS << self.tries.min(4)).min(START_RETRY_CAP_NS)
+    }
+}
+
+/// `NoOutput`'s step. A start that failed while a loop is live or
+/// `hold_warm` is on, on a device that is still present and alive, is
+/// retried after a backoff (100 ms, doubling, capped at 1 s; F-768).
+/// Otherwise the thread parks until a device notification, a send that can
+/// sound, or the drop wakes it.
+fn no_output_step(proto: &Protocol, backend: &mut dyn AudioBackend, retry: &mut StartRetry) {
+    if !proto.live_wanted() || !backend.start_retry_ready() {
+        *retry = StartRetry::default();
+        park_control(proto, None);
+        return;
+    }
+    let now = backend.now_ns();
+    let wait = retry.wait_ns();
+    let due = *retry.due_ns.get_or_insert(now.saturating_add(wait));
+    if now < due {
+        park_control(proto, Some(Duration::from_nanos(due - now)));
+        return;
+    }
+    retry.tries = retry.tries.saturating_add(1);
+    retry.due_ns = None;
+    // The device event it queues starts the unit at the loop's top.
+    backend.retry_start();
 }
 
 #[inline]
@@ -1209,6 +1267,7 @@ fn run_control_thread(
     let mut rate_state = RateSwapState::default();
     let mut last_device_event_ns = 0_u64;
     let mut deferred_events: VecDeque<DeviceEvent> = VecDeque::new();
+    let mut start_retry = StartRetry::default();
 
     loop {
         if handle_device_events(
@@ -1243,9 +1302,13 @@ fn run_control_thread(
 
         banks.reclaim_retired(proto);
 
-        match proto.load_state() {
+        let state = proto.load_state();
+        if state != RunState::NoOutput {
+            start_retry = StartRetry::default();
+        }
+        match state {
             RunState::Closed => break,
-            RunState::NoOutput => park_control(proto, None),
+            RunState::NoOutput => no_output_step(proto, &mut *backend, &mut start_retry),
             RunState::Stopped => {
                 if proto.wanted() {
                     if try_start_unit(&shared, &mut *backend, &mut started, &mut idle)
@@ -1299,4 +1362,28 @@ fn run_control_thread(
         backend.dispose();
     });
     banks.reclaim_retired(proto);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{START_RETRY_CAP_NS, StartRetry};
+
+    #[test]
+    fn start_retry_waits_double_from_100_ms_up_to_a_1_s_cap() {
+        let wait_ms = |tries| {
+            StartRetry {
+                tries,
+                due_ns: None,
+            }
+            .wait_ns()
+                / 1_000_000
+        };
+        let waits: Vec<u64> = (0..8).map(wait_ms).collect();
+        assert_eq!(waits, [100, 200, 400, 800, 1000, 1000, 1000, 1000]);
+        let last = StartRetry {
+            tries: u32::MAX,
+            due_ns: None,
+        };
+        assert_eq!(last.wait_ns(), START_RETRY_CAP_NS);
+    }
 }

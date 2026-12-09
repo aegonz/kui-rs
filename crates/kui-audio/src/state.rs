@@ -511,6 +511,15 @@ impl Protocol {
         self.visible_mask.0.load(Ordering::Acquire) != 0 && self.any_app_loop_live()
     }
 
+    /// The terms of [`Self::wanted`] that keep sounding: visible app loops,
+    /// `always_live` or `hold_warm`. A failed start is retried only for these
+    /// (F-768): a stop pushes nothing, so a stopped loop's start can wait in
+    /// the ring while no device drains it.
+    #[inline]
+    pub(crate) fn live_wanted(&self) -> bool {
+        self.loops_wanted() || self.is_always_live() || self.hold_warm.0.load(Ordering::Acquire)
+    }
+
     /// The start check (MT-D5 §2.4): ring non-empty, visible app loops,
     /// `always_live`, or `hold_warm`.
     #[inline]
@@ -624,7 +633,9 @@ impl Protocol {
 
     /// Pushes a claimed `Scope::Always` loop command into the ring, releasing
     /// the claim via CAS if the ring is `Full` or state became `Closed`. Does
-    /// not unpark when state reads `Running` or `NoOutput` (MT-D5 §2.4, §2.8).
+    /// not unpark when state reads `Running` (MT-D5 §2.4, §2.8); in
+    /// `NoOutput` it does, so a start that failed on a device still present
+    /// is retried (F-768).
     pub(crate) fn push_always_loop_claimed(
         &self,
         id: LoopId,
@@ -646,7 +657,7 @@ impl Protocol {
             self.release_loop_slot(id);
             return Err(Sent::NoOutput);
         }
-        if !matches!(post, RunState::Running | RunState::NoOutput) {
+        if post != RunState::Running {
             self.unpark_control();
         }
         self.stats.queued.fetch_add(1, Ordering::Relaxed);
@@ -817,16 +828,14 @@ impl Protocol {
         self.slot_allocated.fetch_and(mask, Ordering::Release);
     }
 
-    /// Sets process-wide `hold_warm`; `true` wakes a stopped/stopping output.
+    /// Sets process-wide `hold_warm`; `true` wakes a stopped or stopping
+    /// output, and a `NoOutput` one so a failed start is retried (F-768).
     pub(crate) fn set_hold_warm(&self, warm: bool) {
         self.hold_warm.0.store(warm, Ordering::Release);
         if warm {
             fence(Ordering::SeqCst);
             let st = self.load_state();
-            if !matches!(
-                st,
-                RunState::Running | RunState::NoOutput | RunState::Closed
-            ) {
+            if !matches!(st, RunState::Running | RunState::Closed) {
                 self.unpark_control();
             }
         }
