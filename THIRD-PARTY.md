@@ -13,7 +13,7 @@ change KUI made, and the upstream issue or pull request for each change.
 
 | Path | Upstream | Version | License |
 |---|---|---|---|
-| [`vendor/wgpu-core`](vendor/wgpu-core) | [gfx-rs/wgpu](https://github.com/gfx-rs/wgpu) | 30.0.2 | MIT OR Apache-2.0 ([`LICENSE.MIT`](vendor/wgpu-core/LICENSE.MIT), [`LICENSE.APACHE`](vendor/wgpu-core/LICENSE.APACHE)) |
+| [`vendor/wgpu-core`](vendor/wgpu-core) | [gfx-rs/wgpu](https://github.com/gfx-rs/wgpu) | 31.0.1 | MIT OR Apache-2.0 ([`LICENSE.MIT`](vendor/wgpu-core/LICENSE.MIT), [`LICENSE.APACHE`](vendor/wgpu-core/LICENSE.APACHE)) |
 | [`vendor/cosmic-text`](vendor/cosmic-text) | [pop-os/cosmic-text](https://github.com/pop-os/cosmic-text) | 0.19.0 | MIT OR Apache-2.0 ([`LICENSE-MIT`](vendor/cosmic-text/LICENSE-MIT), [`LICENSE-APACHE`](vendor/cosmic-text/LICENSE-APACHE)) |
 
 ## Fonts

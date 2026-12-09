@@ -365,7 +365,7 @@ when to remove it. The plain copy and each change are separate commits, so
 
 | Crate | Change | Where it comes from | What it gives KUI |
 |---|---|---|---|
-| `wgpu-core` 30.0.2 | Re-read the fence before an assert in `Device::maintain` | Upstream fix [gfx-rs/wgpu#9958](https://github.com/gfx-rs/wgpu/pull/9958), applied unchanged; released in wgpu 31 | Two threads polling one device no longer panic. |
+| `wgpu-core` 31.0.1 | Re-read the fence before an assert in `Device::maintain` | Upstream fix [gfx-rs/wgpu#9958](https://github.com/gfx-rs/wgpu/pull/9958), applied unchanged until it shipped in wgpu 31.0.0; 31.0.1 no longer carries it | Two threads polling one device no longer panic. |
 | | Hand the submitting thread its frame's Metal command buffers | KUI's own, Metal only | Each frame's real GPU end time, read from Metal without committing an extra buffer. |
 | | Skip the redundant surface transition at present | Upstream pull request [gfx-rs/wgpu#11101](https://github.com/gfx-rs/wgpu/pull/11101), in review, for [#9937](https://github.com/gfx-rs/wgpu/issues/9937) | `present` stops submitting an empty command buffer: 15 allocations become 0, and its time roughly halves in KUI's probe. |
 | `cosmic-text` 0.19.0 | Let the font system's owner size the shape-plan cache, and count plan builds | KUI's own, requested upstream in [pop-os/cosmic-text#556](https://github.com/pop-os/cosmic-text/issues/556) | With the fixed 6 slots, a frame that shapes text in four font faces rebuilt all 8 of its plans every frame, about 51 % more work. KUI keeps 64. |
