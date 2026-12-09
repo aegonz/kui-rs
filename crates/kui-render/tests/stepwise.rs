@@ -491,7 +491,10 @@ fn list_reports(rows: u32, flat: bool) -> (Vec<FrameReport>, Vec<FrameReport>) {
 
 /// The work of a frame that layered: footprints, offsets, entries walked
 /// and group visits.
-fn work(report: &FrameReport) -> (u32, u32, u32, u32) {
+type Work = (u32, u32, u32, u32);
+
+/// A frame's [`Work`].
+fn work(report: &FrameReport) -> Work {
     (
         report.footprint_writes,
         report.layer_writes,
@@ -663,7 +666,11 @@ struct Board {
     order: Vec<u64>,
     generations: Vec<u32>,
     live: Vec<bool>,
+    /// The content's scroll, its viewport's right edge, and the hairs'
+    /// row's offset across.
     scroll: f32,
+    view: f32,
+    hairs: f32,
 }
 
 /// The hairs' segments come after the keys'.
@@ -683,6 +690,8 @@ impl Board {
             generations: vec![0; keys],
             live: vec![true; keys],
             scroll: 0.0,
+            view: 156.0,
+            hairs: 0.0,
         }
     }
 
@@ -793,8 +802,16 @@ impl Board {
 
     fn write_scroll(&self, delta: &mut FrameDelta) {
         let mut scroll = RowLocal::new(row(0), RowKind::Scroll).with_translation(0.0, self.scroll);
-        scroll.params = [4.0, 4.0, 156.0, 116.0];
+        scroll.params = [4.0, 4.0, self.view, 116.0];
         Self::write_row(delta, 1, scroll);
+    }
+
+    fn write_hairs_row(&self, delta: &mut FrameDelta) {
+        Self::write_row(
+            delta,
+            2,
+            RowLocal::new(row(0), RowKind::Affine).with_translation(self.hairs, 1.0),
+        );
     }
 
     fn write_key_rows(&self, delta: &mut FrameDelta, index: usize) {
@@ -817,11 +834,7 @@ impl Board {
         delta.flags.insert(DeltaFlags::FULL);
         Self::write_row(&mut delta, 0, common::root_row(1.0, 0.0, 0.0));
         self.write_scroll(&mut delta);
-        Self::write_row(
-            &mut delta,
-            2,
-            RowLocal::new(row(0), RowKind::Affine).with_translation(0.0, 1.0),
-        );
+        self.write_hairs_row(&mut delta);
         for index in 0..self.keys {
             self.write_key_rows(&mut delta, index);
             if self.live[index] {
@@ -843,33 +856,48 @@ impl Board {
     }
 
     /// One frame of random edits: mostly a key or a chassis moved, a key
-    /// reshaped in place, the content scrolled, a colour changed; now and
-    /// then a structural change (a rim added or dropped, a key removed or
-    /// back, a new order key).
+    /// reshaped in place, the content scrolled or its viewport resized,
+    /// the hairs' row moved (the last two change the entry of a container
+    /// with several groups); now and then a structural change (a rim added
+    /// or dropped, a key removed or back, a new order key, a reset).
     fn edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
         delta.reset();
         let index = rng.below(self.keys as u64) as usize;
         match rng.below(100) {
-            0..30 => {
+            0..28 => {
                 self.at[index][0] = (self.at[index][0] + Self::step(rng)).clamp(-10.0, 150.0);
                 self.at[index][1] = (self.at[index][1] + Self::step(rng)).clamp(-10.0, 110.0);
                 self.write_key_rows(delta, index);
             }
-            30..45 => {
+            28..42 => {
                 self.chassis[index][0] =
                     (self.chassis[index][0] + Self::step(rng)).clamp(-6.0, 12.0);
                 self.chassis[index][1] =
                     (self.chassis[index][1] + Self::step(rng)).clamp(-6.0, 12.0);
                 self.write_key_rows(delta, index);
             }
-            45..70 if self.live[index] => {
+            42..64 if self.live[index] => {
                 // The same runs, new boxes: in place.
                 self.face[index] = [8.0 + rng.unit() * 14.0, 6.0 + rng.unit() * 10.0];
                 self.write_key(delta, index);
             }
-            70..75 => {
+            64..68 => {
                 self.scroll = (self.scroll + Self::step(rng)).clamp(-20.0, 20.0);
                 self.write_scroll(delta);
+            }
+            68..71 => {
+                self.view = (self.view + Self::step(rng)).clamp(100.0, 160.0);
+                self.write_scroll(delta);
+            }
+            71..75 => {
+                // Over the content, or right of it: the hairs' groups
+                // then stop overlapping the content's in the root group.
+                self.hairs = if self.hairs > 80.0 {
+                    rng.unit() * 20.0
+                } else {
+                    160.0 + rng.unit() * 20.0
+                };
+                self.write_hairs_row(delta);
             }
             75..80 => {
                 // Two keys moved in one frame.
@@ -897,6 +925,7 @@ impl Board {
                 self.order[index] = rng.below(2 * self.keys as u64 + 2);
                 self.write_key(delta, index);
             }
+            88 => *delta = self.full(),
             _ => {}
         }
     }
@@ -906,9 +935,9 @@ impl Board {
 /// and one layering everything again every frame, fed the same frames (an
 /// eighth of them two deltas before one render): the same layers every
 /// frame and the same pixels every [`CHECK_EVERY`] frames. The changes
-/// alone must drive a third of the frames that layer at least, each
-/// visiting under a tenth of the groups (the positive control that the
-/// work lists, not a walk over every group, drive them).
+/// alone must drive half the frames that layer at least, each visiting
+/// under a tenth of the groups (the positive control that the work lists,
+/// not a walk over every group, drive them; 358 of 509 when written).
 #[test]
 fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
     let shared = common::shared();
@@ -956,13 +985,15 @@ fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
         }
     }
     eprintln!("{light} of {layered} layering frames visited under a tenth of the groups");
-    assert!(light * 3 > layered, "{light} of {layered}");
+    assert!(light * 2 > layered, "{light} of {layered}");
 }
 
-/// The group visits of 12 frames of each edit that layers from what
+/// The work ([`work`]) of 12 frames of each edit that layers from what
 /// changed (a key moved, a chassis moved, a key's face reshaped in place),
-/// on a board of `keys` keys, after a structural frame's.
-fn board_visits(keys: usize) -> (u32, Vec<u32>) {
+/// on a board of `keys` keys; before them, the group visits of the
+/// structural frame and of the first frame after it that changes a
+/// container's entry (key 50 moved: the chain's walk).
+fn board_work(keys: usize) -> ([u32; 2], Vec<Work>) {
     let shared = common::shared();
     let mut board = Board::grid(keys);
     let mut window = WindowRenderer::new(&shared, board.config());
@@ -970,7 +1001,11 @@ fn board_visits(keys: usize) -> (u32, Vec<u32>) {
     window.apply(&board.full());
     let structural = window.render_full(&target).groups_visited;
     let mut delta = FrameDelta::new();
-    let mut visits = Vec::new();
+    board.at[50][1] += 1.5;
+    board.write_key_rows(&mut delta, 50);
+    window.apply(&delta);
+    let first = window.render_full(&target).groups_visited;
+    let mut frames = Vec::new();
     for frame in 0..36 {
         delta.reset();
         let index = (frame * 7) % 40;
@@ -989,25 +1024,35 @@ fn board_visits(keys: usize) -> (u32, Vec<u32>) {
             }
         }
         window.apply(&delta);
-        visits.push(window.render_full(&target).groups_visited);
+        frames.push(work(&window.render_full(&target)));
     }
-    (structural, visits)
+    ([structural, first], frames)
 }
 
-/// A key moved, a chassis moved or a face reshaped visits the same groups
-/// on a board of 100 keys and of 1,000: the incremental layering's work
-/// follows what changed, not how many groups the window holds. A
-/// structural frame visits every group twice (layers and bases: the
-/// counter counts), and every edit visits at least its own key's group
-/// and the content's (the positive control).
+/// A key moved, a chassis moved or a face reshaped does the same work and
+/// visits the same groups on a board of 100 keys and of 1,000: the
+/// incremental layering's work follows what changed, not how many groups
+/// the window holds. A structural frame visits every group twice (layers
+/// and bases: the counter counts), the first container entry change after
+/// it every group once more (the chain's walk, counted), and every edit
+/// visits at least its own key's group and the content's (the positive
+/// control).
 #[test]
 fn a_key_edit_visits_the_same_groups_on_a_board_ten_times_larger() {
-    let (small_whole, small) = board_visits(100);
-    let (large_whole, large) = board_visits(1_000);
-    assert!(
-        small_whole >= 2 * 100 && large_whole >= 2 * 1_000,
-        "{small_whole} {large_whole}"
-    );
+    let ([small_whole, small_first], small) = board_work(100);
+    let ([large_whole, large_first], large) = board_work(1_000);
+    for (keys, whole, first) in [
+        (100, small_whole, small_first),
+        (1_000, large_whole, large_first),
+    ] {
+        assert!(whole >= 2 * keys, "{keys} keys: {whole}");
+        assert!(first >= whole / 2, "{keys} keys: {first} after {whole}");
+    }
     assert_eq!(small, large);
-    assert!(large.iter().all(|&v| (2..=16).contains(&v)), "{large:?}");
+    assert!(
+        large
+            .iter()
+            .all(|&(_, _, _, visits)| (2..=16).contains(&visits)),
+        "{large:?}"
+    );
 }
