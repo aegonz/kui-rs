@@ -45,6 +45,17 @@ pub(crate) static SWITCH: Feel = RUBBER
     .part(Part::Key, &SWITCH_KEY)
     .with(Part::Key, Finish::Primary, &SWITCH_DOME)
     .part(Part::FocusRing, &SWITCH_RING);
+/// `widgets/feel_override_1k`'s other feel: Soft Rubber with one override,
+/// the Primary key's dome.
+///
+/// It is harness code, not the gate's, so the gate names no part and builds
+/// against a head that renames them (1.2 A2). Public: a gate from before
+/// this move builds its own override, and measured against this tree it
+/// would leave a crate-private feel unread.
+pub static OVERRIDE: Feel =
+    RUBBER
+        .derive("bench override")
+        .with(Part::Key, Finish::Primary, &SWITCH_DOME);
 pub(crate) const NIGHT: Scheme = DARK_TITANIUM
     .derive("bench night")
     .with(Token::Bg, Srgb::hex(0x20_24_2a))
