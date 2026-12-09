@@ -739,7 +739,10 @@ mod mac {
 
         /// The view's focus: a field in `mode` (none for `Disabled`), with
         /// one unit selected when `selected`, taken as the view takes a
-        /// snapshot.
+        /// snapshot. The snapshot answers every text input the view sent
+        /// (`seq`), as the UI thread's does once it has dispatched them, so
+        /// no input a check sent stays in flight over a later check's field
+        /// (the second arm's pass runs every check again).
         fn focus(&mut self, mode: ImeMode, selected: bool) {
             let text = (mode != ImeMode::Disabled).then(|| {
                 let mut local = ImeSnapshotLocal::empty(Rect::ZERO);
@@ -753,6 +756,7 @@ mod mac {
             self.tx.store(ImeSnapshot {
                 owner: u64::from(text.is_some()),
                 text,
+                seq: TOLD.get(),
                 ..ImeSnapshot::NONE
             });
             self.view.sync();
@@ -1050,7 +1054,10 @@ mod mac {
     fn the_views_offer_takes_the_latest_snapshot_first(t: &mut Fixture) {
         t.focus(ImeMode::Text, false);
         assert!(!t.offer(t.keys.delete), "Remove greyed in a field");
-        t.tx.store(ImeSnapshot::NONE);
+        t.tx.store(ImeSnapshot {
+            seq: TOLD.get(),
+            ..ImeSnapshot::NONE
+        });
         assert!(t.offer(t.keys.delete), "the offer took the snapshot");
         assert_eq!(sent(), [(Command::App(REMOVE), true)]);
         assert_eq!(took().len(), 1, "the press told");
