@@ -133,17 +133,24 @@ fn sample(
             "every sampled frame is drawn in its damaged rects"
         );
     }
-    let counts = if untagged && region == AllocRegion::Own {
-        counters::sum(total.region(AllocRegion::None), total.region(region))
-    } else {
-        total.region(region)
-    };
+    let counts = counts_in(&total, region, untagged);
     AllocTotals {
         iters: SAMPLE_FRAMES,
         allocs: counts.allocs,
         deallocs: counts.deallocs,
         alloc_bytes: counts.alloc_bytes,
         dealloc_bytes: counts.dealloc_bytes,
+    }
+}
+
+/// `region`'s counts in `total`. With `untagged`, the `own` region counts
+/// [`AllocRegion::None`] too: a scene whose frames are a window's phases
+/// runs them untagged.
+fn counts_in(total: &AllocSnapshot, region: AllocRegion, untagged: bool) -> counters::Totals {
+    if untagged && region == AllocRegion::Own {
+        counters::sum(total.region(AllocRegion::None), total.region(region))
+    } else {
+        total.region(region)
     }
 }
 
@@ -278,11 +285,7 @@ fn fx_row(
                     run.frame();
                 }
                 let total = AllocSnapshot::now().since(start);
-                let counts = if region == AllocRegion::Own {
-                    counters::sum(total.region(AllocRegion::None), total.region(region))
-                } else {
-                    total.region(region)
-                };
+                let counts = counts_in(&total, region, true);
                 let totals = AllocTotals {
                     iters: SAMPLE_FRAMES,
                     allocs: counts.allocs,
@@ -423,7 +426,7 @@ fn render_alloc(c: &mut Criterion) {
                 grid,
                 Phase::Tick,
                 region,
-                Drawn::Damaged,
+                Drawn::InRects,
                 true,
             );
         }

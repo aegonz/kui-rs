@@ -161,6 +161,12 @@ pub struct PhaseReport {
     pub load: Option<f64>,
     /// Blocks moved to a new size class.
     pub moves: u64,
+    /// The store's painter-order sorts over the phase.
+    pub sorts: u64,
+    /// The store's painter-list walks over the phase: a segment whose run
+    /// count changed, or one added or removed. A kept run on another row
+    /// re-groups the layering without one.
+    pub rebuilds: u64,
     /// The store's structural passes per changed segment, in µs; only with
     /// the `metrics` feature.
     pub structure_us: Option<Spread>,
@@ -247,6 +253,8 @@ impl PhaseReport {
         self.ring_waits = now.ring_waits - was.ring_waits;
         self.ring_wait_us = now.ring_wait_us - was.ring_wait_us;
         self.moves = after.store.moves - before.store.moves;
+        self.sorts = after.store.sorts - before.store.sorts;
+        self.rebuilds = after.store.rebuilds - before.store.rebuilds;
         let (was, now) = (&before.encode, &after.encode);
         self.order_relayouts = now.order_relayouts - was.order_relayouts;
         self.order_patch_fallbacks = now.order_patch_fallbacks - was.order_patch_fallbacks;
@@ -282,7 +290,8 @@ impl PhaseReport {
              apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
              late_frames={} upload_waits={} upload_wait_us={} ring_waits={} ring_wait_us={} \
              gpu_ms={gpu} gpu_invalid={} \
-             load={load} moves={} structure_us_per_change={structure} draw_list_us={draw_list} \
+             load={load} moves={} sorts={} rebuilds={} structure_us_per_change={structure} \
+             draw_list_us={draw_list} \
              encode_us={encode} render_us={} submit_us={submit} ordered_instances={} \
              lists_built={} lists_patched={} \
              order_relayouts={} order_patch_fallbacks={} ring_grows={} order_bytes={} \
@@ -315,6 +324,8 @@ impl PhaseReport {
             self.ring_wait_us,
             self.gpu_invalid,
             self.moves,
+            self.sorts,
+            self.rebuilds,
             self.render_us,
             self.ordered_instances,
             self.lists_built,
@@ -571,6 +582,8 @@ impl SceneRun {
             gpu_invalid: 0,
             load: None,
             moves: 0,
+            sorts: 0,
+            rebuilds: 0,
             structure_us: None,
             draw_list_us: None,
             encode_us: None,

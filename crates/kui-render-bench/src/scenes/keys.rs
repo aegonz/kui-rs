@@ -12,25 +12,32 @@
 //! - [`KeyStep::Hover`]: the pointer moves onto the next of [`PATH`]
 //!   Positive keys near the top. The key it enters and the one it leaves
 //!   change their label's ink (Soft Rubber's Positive hover ink), which
-//!   eases as a cross-fade: the new ink's label rides the key's fade row
-//!   until the ease settles, then returns to the key's own row.
+//!   eases as a cross-fade: while it runs the key paints its label twice,
+//!   the old ink on the key's own row and the new ink on its fade row, so
+//!   the key's segment gains a run, and loses it when the fade settles.
+//!   The store re-walks its painter list for a segment whose run count
+//!   changed.
 //! - [`KeyStep::Press`]: the pointer releases the last key, moves onto the
 //!   next of [`PATH`] Neutral keys and presses it. A press scales the key:
-//!   its records move onto the key's press row, and back once the release
-//!   ease settles.
+//!   its runs move onto the key's press row, as many as before, and back
+//!   once the release ease settles. The store re-groups the layering for a
+//!   kept run on another row.
 //! - [`KeyStep::HoverPlain`], the control (acceptance only): the pointer
 //!   moves over Neutral keys, whose hover changes the face but not the
-//!   ink, so the hover repaints and moves no record between rows.
+//!   ink, so the hover repaints and every run keeps its row. No ease runs
+//!   either, so the control is matched on the input path, not on the
+//!   keys easing behind the pointer.
 //!
 //! The path is long enough that a key's ease (110 ms, about 14 frames)
-//! settles before the pointer comes back to it, so every tick moves
-//! records between rows on both sizes the same way: one key's runs onto a
-//! motion row and another's back. Each tick asserts that (a run of a
-//! written segment on another row, or of another kind, than its last
-//! write), and the control asserts that no run moves: a tick that did
-//! less stops the run instead of reading as faster. The asserts fold each
-//! written segment's runs into one word, kept per segment in a table made
-//! with the board, so they allocate nothing.
+//! settles before the pointer comes back to it, so every tick changes the
+//! runs on both sizes the same way: one key's as its ease starts, another's
+//! as its ease settles. Each tick asserts the change its step makes (hover:
+//! a written segment with another run count than its last write; press: a
+//! segment with as many runs, one on another row; the control: neither),
+//! so a tick that did less, or took the other path, stops the run instead
+//! of reading as faster. Each written segment's run count and its runs'
+//! rows and kinds, folded into one word, are kept per segment in a table
+//! made with the board, so the asserts allocate nothing.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,13 +71,14 @@ const TICK: Duration = Duration::from_nanos(8_333_333);
 /// What a tick does to the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyStep {
-    /// The pointer moves onto the next Positive key: two ink cross-fades.
+    /// The pointer moves onto the next Positive key: two ink cross-fades,
+    /// each a label run added while it runs.
     Hover,
     /// The last key released, the next Neutral key pressed: a press scale
-    /// and a release ease.
+    /// and a release ease, each the key's runs on another row.
     Press,
     /// The control: the pointer moves onto the next Neutral key, whose
-    /// hover moves no record between rows.
+    /// hover keeps every run on its row.
     HoverPlain,
 }
 
@@ -138,8 +146,11 @@ pub struct KeyBoard {
     count: usize,
     phases: Phases,
     pending: Pending,
-    /// Node-owned rows the first frame's `Props` wrote (the scroll row and
-    /// each key's motion rows), replayed with [`Phases::replay`].
+    /// Node-owned rows the first frame wrote (the scroll row and each
+    /// key's motion rows). [`Phases::replay`] does not write them, so
+    /// [`SceneGrid::full`] writes these beside it: the first frame's values,
+    /// which a key in mid-ease at the FULL frame holds until its next
+    /// write, a tick later, inside the run's warm-up.
     initial_rows: Vec<RowWrite>,
     /// The labels' glyphs, for [`SceneGrid::prepare`].
     rasters: Vec<Raster>,
@@ -150,8 +161,8 @@ pub struct KeyBoard {
     /// The key the pointer pressed last ([`KeyStep::Press`]).
     held: Option<Point>,
     now: Instant,
-    /// Per segment index, its last write's runs folded ([`fold`]).
-    shapes: Vec<u64>,
+    /// Per segment index, its last write's run count and runs ([`Shape`]).
+    shapes: Vec<Shape>,
     /// What the FULL frame holds: quads, glyphs, segments, rows.
     sizes: [usize; 4],
 }
@@ -206,9 +217,9 @@ impl KeyBoard {
             full.segments().len(),
             full.segments().len() + initial_rows.len(),
         ];
-        let mut shapes = vec![0; 4 * count + 256];
+        let mut shapes = vec![Shape::default(); 4 * count + 256];
         for write in full.segments() {
-            shapes[write.id.index() as usize] = fold(&full, write);
+            shapes[write.id.index() as usize] = Shape::of(&full, write);
         }
         let wanted = |i: usize| match step {
             KeyStep::Hover => positive(i),
@@ -266,8 +277,8 @@ impl KeyBoard {
     ///
     /// # Panics
     ///
-    /// When the tick wrote no segment, or moved no run between rows (the
-    /// control: moved one).
+    /// When the tick wrote no segment, or did not change the runs as its
+    /// step does (see the module docs).
     pub fn tick(&mut self, delta: &mut FrameDelta) {
         delta.reset();
         self.now += TICK;
@@ -297,21 +308,35 @@ impl KeyBoard {
         }
         self.phases.dispatch(&mut self.pending, self.now);
         self.phases.frame_sampled(false, self.now, delta);
-        let mut moved = 0;
+        let (mut recounted, mut rerowed) = (0, 0);
         for write in delta.segments() {
-            let shape = fold(delta, write);
+            let shape = Shape::of(delta, write);
             let last = self
                 .shapes
                 .get_mut(write.id.index() as usize)
                 .expect("a segment index the table was made for");
-            moved += usize::from(*last != shape);
+            if last.runs != shape.runs {
+                recounted += 1;
+            } else if last.rows != shape.rows {
+                rerowed += 1;
+            }
             *last = shape;
         }
         assert!(!delta.segments().is_empty(), "the tick repaints its keys");
-        if self.step == KeyStep::HoverPlain {
-            assert_eq!(moved, 0, "a plain hover moves no run between rows");
-        } else {
-            assert!(moved > 0, "the tick moves a key's runs between rows");
+        match self.step {
+            KeyStep::Hover => assert!(
+                recounted > 0,
+                "a hover's cross-fade adds or drops a label run ({rerowed} re-rowed)"
+            ),
+            KeyStep::Press => assert!(
+                rerowed > 0 && recounted == 0,
+                "a press moves runs to another row and keeps their count \
+                 ({rerowed} re-rowed, {recounted} recounted)"
+            ),
+            KeyStep::HoverPlain => assert!(
+                rerowed == 0 && recounted == 0,
+                "a plain hover keeps every run ({rerowed} re-rowed, {recounted} recounted)"
+            ),
         }
     }
 }
@@ -393,17 +418,29 @@ fn runs_of_kind(delta: &FrameDelta, kind: KindId) -> usize {
         .sum()
 }
 
-/// `write`'s runs, their rows and kinds in order, folded into one word: a
-/// run moved to another row, or of another kind, or a run more or less,
-/// folds to another word (the store's re-layering triggers).
-fn fold(delta: &FrameDelta, write: &SegmentWrite) -> u64 {
-    delta
-        .runs_of(write)
-        .iter()
-        .fold(write.run_count.into(), |h, run| {
+/// A segment write's runs, as the store tells its two re-layering
+/// triggers apart: another run count (the painter list re-walked), or as
+/// many runs with one on another row or of another kind (the layering
+/// re-grouped).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    /// The write's run count.
+    runs: u32,
+    /// Its runs' rows and kinds in order, folded into one word.
+    rows: u64,
+}
+
+impl Shape {
+    fn of(delta: &FrameDelta, write: &SegmentWrite) -> Self {
+        let rows = delta.runs_of(write).iter().fold(0, |h: u64, run| {
             h.wrapping_mul(0x0100_0000_01b3)
                 ^ ((u64::from(run.row) << 8) | u64::from(run.kind as u8))
-        })
+        });
+        Self {
+            runs: write.run_count,
+            rows,
+        }
+    }
 }
 
 /// The board as a renderer scene.
@@ -429,11 +466,12 @@ impl SceneGrid for KeyScene {
     fn size_name(&self) -> &'static str {
         match (self.board.step, self.board.count) {
             (KeyStep::Hover, 1_000) => "hover_1k",
-            (KeyStep::Hover, _) => "hover_10k",
+            (KeyStep::Hover, 10_000) => "hover_10k",
             (KeyStep::Press, 1_000) => "press_1k",
-            (KeyStep::Press, _) => "press_10k",
+            (KeyStep::Press, 10_000) => "press_10k",
             (KeyStep::HoverPlain, 1_000) => "hover_plain_1k",
-            (KeyStep::HoverPlain, _) => "hover_plain_10k",
+            (KeyStep::HoverPlain, 10_000) => "hover_plain_10k",
+            (_, count) => panic!("the key rows are 1,000 or 10,000 keys, not {count}"),
         }
     }
 
@@ -496,11 +534,12 @@ impl SceneGrid for KeyScene {
 mod tests {
     use super::*;
 
-    /// Each step's tick moves runs between rows on both sizes, and the
-    /// control moves none (the asserts in [`KeyBoard::tick`]), over two
-    /// laps of the path.
+    /// Each step's tick changes the runs as its step does, and the control
+    /// changes none (the asserts in [`KeyBoard::tick`]), over two laps of
+    /// the path on the 1,000-key board; the 10,000-key boards run under the
+    /// same asserts in `tests/ab.rs`.
     #[test]
-    fn every_tick_moves_runs_and_the_control_moves_none() {
+    fn every_tick_changes_runs_as_its_step_does() {
         for step in [KeyStep::Hover, KeyStep::Press, KeyStep::HoverPlain] {
             let mut board = KeyBoard::new(step, 1_000);
             let mut delta = FrameDelta::new();
