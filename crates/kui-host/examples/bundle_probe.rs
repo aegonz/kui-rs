@@ -603,7 +603,7 @@ mod mac {
                 .map_err(|e| format!("connecting to {address}: {e}"))?;
             stream
                 .set_read_timeout(Some(TIMEOUT))
-                .map_err(|e| format!("timing reads from {address}: {e}"))?;
+                .map_err(|e| format!("setting the read timeout for {address}: {e}"))?;
             write!(
                 stream,
                 "GET / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: kui-bundle-probe\r\nConnection: close\r\n\r\n"
