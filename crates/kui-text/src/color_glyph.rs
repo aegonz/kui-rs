@@ -48,9 +48,15 @@
 //!   swash's colour bitmap path is never asked, so a COLR face's bitmaps
 //!   draw nothing (its glyphs draw from COLR or outlines).
 //!
-//! KUI picks sbix or CBDT by swash's own rule ([`sbix_offset`]), so swash
-//! never decodes a table KUI did not read: an sbix table KUI cannot read
-//! fails, counted, and is never read as CBDT.
+//! KUI picks sbix or CBDT by swash's own rule ([`reads_as_sbix`]: an
+//! `sbix` entry in the table directory, or `CBLC` and `CBDT` at one
+//! offset), so swash never decodes a table KUI did not read. When that
+//! rule says sbix and KUI cannot read the `sbix` table (one past the file,
+//! a face with no `maxp`, or `CBLC` and `CBDT` at one offset and no
+//! `sbix`), every glyph of the face fails, counted, outline-only glyphs
+//! included, and CBDT is never read in its place. A face whose only colour
+//! table is an `sbix` entry past the file is not a bitmap face at all
+//! ([`ColorClass::None`]): its outlines draw.
 //!
 //! **The limit until F-772's second part.** swash locates and decodes CBDT
 //! images, and its reads of them are not bounded here: a PNG's declared
@@ -243,17 +249,31 @@ pub(crate) struct Resolved {
     pub(crate) png: [usize; 2],
 }
 
+/// Whether swash reads `face`'s colour bitmaps as sbix: its table
+/// directory has an `sbix` entry ([`sbix_offset`] is not 0), or, with
+/// none, `CBLC` and `CBDT` start at one offset (swash reads that offset as
+/// an sbix table). Otherwise swash reads CBLC and CBDT. KUI picks by the
+/// same rule, so the two never read different tables: an sbix entry past
+/// the file is sbix to both, and fails; one at offset 0 is none to both.
+pub(crate) fn reads_as_sbix(face: &FontRef<'_>) -> bool {
+    let cblc = table_offset(face, b"CBLC");
+    sbix_offset(face) != 0 || (cblc != 0 && cblc == table_offset(face, b"CBDT"))
+}
+
 /// Where `face`'s table directory says its `sbix` table starts, 0 for
-/// none: swash's own reading, a binary search of the directory that leaves
-/// the table's length unchecked. swash decodes a face's colour bitmaps
-/// from sbix exactly when this is not 0, and from CBDT otherwise; KUI
-/// picks by the same rule, so the two never read different tables (an
-/// sbix entry past the file is sbix to both, and fails; one at offset 0 is
-/// CBDT to both).
+/// none ([`table_offset`]).
 pub(crate) fn sbix_offset(face: &FontRef<'_>) -> u32 {
+    table_offset(face, b"sbix")
+}
+
+/// Where `face`'s table directory says its table `tag` starts, 0 for none:
+/// swash's own reading (`table_offset`), a binary search of the directory
+/// that leaves the table's length unchecked against the file (an entry
+/// whose offset and length overflow `u32` is none).
+pub(crate) fn table_offset(face: &FontRef<'_>, tag: &[u8; 4]) -> u32 {
     let directory = |face: &FontRef<'_>| -> Option<u32> {
         let base = face.offset as usize;
-        let tag = u32::from_be_bytes(*b"sbix");
+        let tag = u32::from_be_bytes(*tag);
         let (mut low, mut high) = (0, usize::from(u16_at(face.data, base.checked_add(4)?)?));
         while low < high {
             let middle = (low + high) / 2;
@@ -724,13 +744,14 @@ pub(crate) mod tests {
     }
 
     /// Records too short for what they name are records KUI does not
-    /// draw: a PNG under its signature and header's 29 bytes, a `dupe` or
-    /// `flip` without its glyph; one under the 8-byte record header is none.
+    /// draw: a PNG under its signature and header's 29 bytes (28 is one
+    /// short), a `dupe` or `flip` without its glyph; one under the 8-byte
+    /// record header is none.
     #[test]
     fn a_short_record_is_one_kui_does_not_draw() {
         let full = png_header(4, 4, 8);
         let bytes = table_of(&[
-            record([0, 0], b"png ", &full[..24]),
+            record([0, 0], b"png ", &full[..28]),
             record([0, 0], b"png ", &full[..16]),
             record([0, 0], b"dupe", &[0]),
             record([0, 0], b"flip", &[]),

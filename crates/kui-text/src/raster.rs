@@ -16,7 +16,7 @@ use swash::zeno::{self, Angle, Command, Fill, Format, PathData, Transform, Vecto
 use crate::GlyphKey;
 use crate::color_glyph::{
     APPLE_COLOR_EMOJI, APPLE_EMOJI_SIDE_EM, Anchor, CbdtImage, Cblc, ColorClass, MAX_SIDE,
-    Resolved, Sbix, choose_strike, drawable, place, sbix_offset,
+    Resolved, Sbix, choose_strike, drawable, place, reads_as_sbix,
 };
 use crate::color_png;
 use crate::resample::{KEEP_TEXELS, Resampler};
@@ -233,7 +233,7 @@ struct BitmapFace {
     /// for the other's (a fontdb id is unique only in its database).
     key: swash::CacheKey,
     /// Its images are sbix PNGs (else CBDT bitmaps), by swash's rule
-    /// ([`sbix_offset`]).
+    /// ([`reads_as_sbix`]).
     sbix: bool,
     /// Apple Color Emoji: centre-anchored images ([`Anchor::Centre`]).
     apple: bool,
@@ -306,7 +306,7 @@ impl ColorBitmaps {
             .is_some_and(|name| name.chars().eq(APPLE_COLOR_EMOJI.chars()));
         let face = BitmapFace {
             key: swash.key,
-            sbix: sbix_offset(&swash) != 0,
+            sbix: reads_as_sbix(&swash),
             apple,
         };
         self.face = Some(face);
@@ -337,8 +337,10 @@ impl ColorBitmaps {
         };
         let drawn = anchor.drawn_side(size);
         if face.sbix {
-            // An sbix table KUI cannot read (past the file, or no `maxp`)
-            // fails: CBDT is never read in its place.
+            // An sbix table KUI cannot read (past the file, no `maxp`, or
+            // CBLC and CBDT at one offset and no sbix) fails every glyph
+            // of the face, outline-only ones too: CBDT is never read in
+            // its place.
             let Some(sbix) = Sbix::of(swash) else {
                 return Some(Err(ColorFailed));
             };
@@ -570,7 +572,10 @@ impl GlyphRasterizer {
     /// [`ColorFailed`]. Any other glyph is swash's, as cosmic-text draws
     /// it, a colour outline un-premultiplied, but never from swash's own
     /// colour bitmap path: a glyph no strike holds is drawn from its
-    /// outline, if it has one, and a COLR face's bitmaps draw nothing.
+    /// outline, if it has one, and a COLR face's bitmaps draw nothing. One
+    /// exception: in a face swash reads as sbix whose `sbix` table KUI
+    /// cannot read, every glyph is [`ColorFailed`], outline-only ones too
+    /// (the face is malformed; [`crate::color_glyph`]).
     ///
     /// # Errors
     ///
