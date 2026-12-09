@@ -6,15 +6,16 @@
 //! merge at every push, and the waker a full non-blocking push leaves),
 //! the latest map, the row table (a slot assigned while its row is
 //! written, two writers beside the UI thread and the worker, the worker's
-//! wait, a removal racing the worker's take, a free racing it, the
-//! drain's hand-back racing a writer, a drain that finds the lock held,
-//! and an insert between two pages of an extend), a later window's
-//! subscription
-//! to a cell made for several (the pairing per cell shape, and the
-//! slots' reuse across a writer, a last drop and a drain), and a window's
-//! host outbox (`src/host/outbox.rs`) as the producer of the hand-off's
-//! take: a cancel removes its request still queued or follows it, and a
-//! close racing a push answers every job once. loom
+//! wait and a write waking it, a removal racing the worker's take, a free
+//! racing it, the drain's hand-back racing a writer, a drain that finds
+//! the lock held, an insert between two pages of an extend, an extend the
+//! close meets, two extends at once, an extend whose chunks another
+//! extend's growth used, and an assign beside a paging writer), a later
+//! window's subscription to a cell made for several (the pairing per cell
+//! shape, and the slots' reuse across a writer, a last drop and a drain),
+//! and a window's host outbox (`src/host/outbox.rs`) as the producer of
+//! the hand-off's take: a cancel removes its request still queued or
+//! follows it, and a close racing a push answers every job once. loom
 //! runs each model under every interleaving up to the preemption bound,
 //! including the older stores a load may read, and reports a write to a
 //! `loom::cell::UnsafeCell` that overlaps a live read with no
@@ -1537,11 +1538,13 @@ fn an_extend_the_close_meets_keeps_the_pages_it_added() {
 }
 
 /// Two extends at once, each of two pages (1,025 rows). With room for
-/// 2,050 keys both get their room, whole, their pages interleaving, with
-/// distinct keys holding their writer's rows; with room for 2,049, exactly
-/// one does and the other adds nothing. So the room counts both
-/// reservations, once each.
-fn two_extends_at_once(max: u32) {
+/// 2,050 keys both get their room, whole, with distinct keys holding their
+/// writer's rows, and the table is full after; with room for 2,049,
+/// exactly one does, the other adds nothing, and the last 1,024 keys are
+/// still there to extend by. So the room counts both reservations, once
+/// each, and gives them back. Returns whether a writer's keys were not one
+/// dense range (the two extends' pages interleaved).
+fn two_extends_at_once(max: u32) -> bool {
     let (changes, _) = counted_changes();
     let RowTable {
         tx,
@@ -1561,8 +1564,10 @@ fn two_extends_at_once(max: u32) {
         .collect();
     let mut seen = vec![0_u32; max as usize];
     let mut added = 0;
+    let mut interleaved = false;
     for loader in loaders {
         let (row, result, keys) = loader.join().expect("loader");
+        interleaved |= keys.windows(2).any(|pair| pair[1] != pair[0] + 1);
         match result {
             Ok(()) => assert_eq!(keys.len(), 1_025),
             Err(RowError::Full) => assert!(keys.is_empty(), "a refused extend adds nothing"),
@@ -1581,16 +1586,84 @@ fn two_extends_at_once(max: u32) {
     }
     let expected = if max >= 2_050 { 2_050 } else { 1_025 };
     assert_eq!(added, expected, "room for {max}");
+    let mut rest = Vec::new();
+    if max >= 2_050 {
+        assert_eq!(tx.insert(9), Err(RowError::Full), "the room given back");
+    } else {
+        tx.extend(&[9; 1_024], &mut rest)
+            .expect("the room given back");
+    }
+    interleaved
 }
 
 #[test]
 fn two_extends_at_once_share_the_room_whole() {
-    model_counted("row table two extends, room for both", || {
-        two_extends_at_once(2_050);
+    // Positive control: some interleaving interleaves the two extends'
+    // pages.
+    let interleaved = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&interleaved);
+    model_counted("row table two extends, room for both", move || {
+        if two_extends_at_once(2_050) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     });
+    assert!(
+        interleaved.load(Ordering::Relaxed) > 0,
+        "no interleaving interleaved the pages"
+    );
     model_counted("row table two extends, room for one", || {
         two_extends_at_once(2_049);
     });
+}
+
+/// An extend whose chunks another extend's growth used. A table holds
+/// 1,023 keys, so one key is left in its first chunk, and a spare is made.
+/// One writer extends by 1,025 rows (its keys need the spare alone), while
+/// another extends by one: if that one's key is the last of the first
+/// chunk, the long extend's second page grows into a chunk it did not
+/// make. Its page tops the chunk up outside the lock, so no interleaving
+/// allocates a chunk under the lock.
+#[test]
+fn an_extend_whose_chunks_another_used_grows_none_under_the_lock() {
+    // Positive control: some interleaving has the short extend take the
+    // first chunk's last key.
+    let first = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&first);
+    model_counted("row table extend top-up", move || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            feed: _feed,
+            slots: _slots,
+            worker: _worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(4_096, 1_024), 1);
+        let mut keys = Vec::new();
+        tx.extend(&[0; 1_023], &mut keys).expect("room");
+        let long = {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut keys = Vec::new();
+                tx.extend(&[1; 1_025], &mut keys).expect("room");
+            })
+        };
+        let short = {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut keys = Vec::new();
+                tx.extend(&[2], &mut keys).expect("room");
+                keys[0]
+            })
+        };
+        long.join().expect("long");
+        if short.join().expect("short") == 1_023 {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        assert_eq!(tx.grown_under_lock(), 0, "a chunk allocated under the lock");
+    });
+    assert!(
+        first.load(Ordering::Relaxed) > 0,
+        "the short extend never took the first chunk's last key"
+    );
 }
 
 /// The UI thread's flagged lock beside a writer between pages. A writer
