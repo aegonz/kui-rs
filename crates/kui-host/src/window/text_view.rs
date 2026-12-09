@@ -3336,16 +3336,28 @@ mod tests {
         assert!(!set.contains(200), "past the codes");
     }
 
-    /// AppKit's strings as text with their UTF-16 lengths: a plain and an
-    /// attributed string, short (inline, with no allocation of its own) and
-    /// long, and
-    /// anything else as no text. A string with no UTF-8 form (a lone
-    /// surrogate, F-754), plain or attributed, reads lossy: U+FFFD in the
-    /// surrogate's place, one unit as it was, so the text's UTF-16 length
-    /// is AppKit's.
+    /// AppKit's strings as text with their UTF-16 lengths: a string with
+    /// no UTF-8 form (a lone surrogate, F-754), plain or attributed, reads
+    /// lossy, U+FFFD in the surrogate's place, one unit as it was, so the
+    /// text's UTF-16 length is AppKit's (checked first, before anything
+    /// else can fail); a plain and an attributed string, short (inline,
+    /// with no allocation of its own) and long; anything else as no text.
     #[test]
     fn appkit_strings_become_text() {
         use objc2_foundation_03::NSObject;
+        let unpaired = of_units(&[0x61, 0xD800]);
+        let lossy = (KeyText::new("a\u{FFFD}"), 2);
+        assert_eq!(
+            string_of(unpaired.as_ref()),
+            lossy,
+            "a lone surrogate as U+FFFD"
+        );
+        let attributed = NSAttributedString::from_nsstring(&unpaired);
+        assert_eq!(
+            string_of(attributed.as_ref()),
+            lossy,
+            "a lone surrogate as U+FFFD"
+        );
         let short = NSString::from_str("añb");
         let long = NSString::from_str("a composition longer than 23 bytes, é");
         let attributed = NSAttributedString::from_nsstring(&long);
@@ -3377,11 +3389,6 @@ mod tests {
         assert_eq!(len, 37);
         let other = NSObject::new();
         assert_eq!(string_of(other.as_ref()), (KeyText::default(), 0));
-        let unpaired = of_units(&[0x61, 0xD800]);
-        let lossy = (KeyText::new("a\u{FFFD}"), 2);
-        assert_eq!(string_of(unpaired.as_ref()), lossy);
-        let attributed = NSAttributedString::from_nsstring(&unpaired);
-        assert_eq!(string_of(attributed.as_ref()), lossy);
     }
 
     /// The pass line reads a key-down's strings checked (F-754): one whose
