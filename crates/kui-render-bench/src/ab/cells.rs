@@ -417,6 +417,10 @@ pub const NAMES: &[&str] = &[
 /// # Panics
 ///
 /// For a name not in [`NAMES`].
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per workload row, in report order"
+)]
 pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if name == NAMES[0] {
         return cell_store(name, advisory);
