@@ -21,10 +21,12 @@
 //!   `round(k × size)`, centre x half the advance after the pen, centre y
 //!   0.375 em above the baseline, top-left on a whole pixel. Other faces
 //!   use their origin offsets with k = 1.
-//! - **Bounds** ([`MAX_SIDE`]): a strike image, or a drawn box, past
-//!   [`MAX_SIDE`] pixels on a side fails, counted, before anything is
-//!   decoded or allocated; the reader clamps every count and offset to the
-//!   table, so a malformed table costs at most a walk of its own bytes.
+//! - **Bounds** ([`MAX_SIDE`]): an sbix image, or the box it draws into,
+//!   past [`MAX_SIDE`] pixels on a side fails, counted, before it is
+//!   decoded (both sizes come from the record); a CBDT bitmap (at most 255
+//!   px a side by its format) before it is resampled. The reader clamps
+//!   every count and offset to the table, so a malformed table costs at
+//!   most a walk of its own bytes.
 
 use swash::FontRef;
 use swash::tag_from_bytes;
@@ -77,7 +79,8 @@ pub(crate) const APPLE_EMOJI_CENTRE_EM: f32 = 0.375;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Anchor {
     /// Centred half the advance after the pen and `centre_em` above the
-    /// baseline, `side_em` ems on its longer side.
+    /// baseline; an image the strike's size is `round(side_em × size)`
+    /// px a side ([`Anchor::drawn_side`]).
     Centre { side_em: f32, centre_em: f32 },
     /// By the record's origin offsets: its bottom-left corner, in strike
     /// pixels, from the pen on the baseline (y up).
@@ -166,7 +169,11 @@ pub(crate) fn place(
 /// draws. `None` for a larger one, a counted failure.
 pub(crate) fn drawable(bounds: [i32; 4]) -> Option<[u32; 2]> {
     let [left, top, right, bottom] = bounds.map(i64::from);
-    let side = |from: i64, to: i64| u32::try_from(to - from).ok().filter(|&v| v <= MAX_SIDE);
+    let side = |from: i64, to: i64| {
+        u32::try_from(to - from)
+            .ok()
+            .filter(|v| (1..=MAX_SIDE).contains(v))
+    };
     Some([side(left, right)?, side(top, bottom)?])
 }
 
@@ -205,11 +212,13 @@ pub(crate) struct Sbix<'a> {
 }
 
 fn u16_at(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
+    let bytes = data.get(at..at.checked_add(2)?)?;
+    Some(u16::from_be_bytes(bytes.try_into().ok()?))
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    let bytes = data.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes(bytes.try_into().ok()?))
 }
 
 impl<'a> Sbix<'a> {
@@ -247,7 +256,10 @@ impl<'a> Sbix<'a> {
             return None;
         }
         let at = strike.checked_add(4 + usize::from(glyph) * 4)?;
-        let (start, end) = (u32_at(self.table, at)?, u32_at(self.table, at + 4)?);
+        let (start, end) = (
+            u32_at(self.table, at)?,
+            u32_at(self.table, at.checked_add(4)?)?,
+        );
         if end <= start {
             return None;
         }
@@ -486,6 +498,7 @@ pub(crate) mod tests {
         assert_eq!(drawable([0, 0, 1, max + 1]), None);
         assert_eq!(drawable([i32::MIN, 0, i32::MAX, 1]), None);
         assert_eq!(drawable([1, 0, 0, 1]), None, "inside out");
+        assert_eq!(drawable([0, 0, 0, 1]), None, "no width");
     }
 
     /// A malformed table costs at most a walk of its own bytes: the strike
