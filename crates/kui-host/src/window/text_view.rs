@@ -294,7 +294,7 @@ use crate::app::menu_chords::{self, Gate, Gated, Pass};
 use crate::input::{
     ImeReplace, KeyNote, KeyNotes, KeyText, KeyTime, Modifiers, TextFrom, TextInputEvent,
 };
-use crate::ns_string::{of_units, utf8_of};
+use crate::ns_string::{lossy_of, of_units, utf8_of};
 use crate::window::main_wake::MainWakeSource;
 use crate::window::menu_actions::{self, Act, ActState, ItemState, MenuAction, OfferState};
 use crate::window::secure_input::SecureInput;
@@ -2965,25 +2965,19 @@ fn utf16_range(range: NSRange) -> Utf16Range {
 }
 
 /// The text AppKit gave, an NSString or an NSAttributedString, and its
-/// length in UTF-16 units. Copied straight from the string's UTF-8: no Rust
-/// allocation up to 23 bytes, one past them. Foundation may make a
-/// temporary buffer for a string it does not store as ASCII or UTF-8 (a
-/// CJK composition). A string with no UTF-8 form (a lone surrogate, which
-/// an input method may send) is no text, read checked ([`utf8_of`]); its
-/// length stays AppKit's, since the input method's ranges count it. So
-/// such a composition reaches the field as an empty mark, which ends the
-/// field's composition, while the view keeps AppKit's length as marked
-/// (`markedRange` answers it until AppKit unmarks or inserts); and an
-/// insert of such a string inserts nothing, the text that converts too.
+/// length in UTF-16 units, read lossy ([`lossy_of`]): a lone surrogate,
+/// which an input method may send, becomes U+FFFD, one unit as it was, so
+/// the text's UTF-16 length is AppKit's and the input method's ranges
+/// (the marked text's, the selection's, the replacement's) hold in it. No
+/// `UTF8String`, no autorelease pool, and no allocation up to 23 bytes (one
+/// past them; more past 64 units), but for a debug build's check of the
+/// message's types.
 fn string_of(string: &AnyObject) -> (KeyText, usize) {
-    let copy = |string: &NSString| {
-        let text = utf8_of(string, |text| KeyText::new(text)).unwrap_or_default();
-        (text, string.length())
-    };
+    let read = |string: &NSString| lossy_of(string, |text| KeyText::new(text));
     if let Some(attributed) = string.downcast_ref::<NSAttributedString>() {
-        copy(&attributed.string())
+        read(&attributed.string())
     } else if let Some(string) = string.downcast_ref::<NSString>() {
-        copy(string)
+        read(string)
     } else {
         (KeyText::default(), 0)
     }
@@ -3343,24 +3337,40 @@ mod tests {
     }
 
     /// AppKit's strings as text with their UTF-16 lengths: a plain and an
-    /// attributed string, short (inline, with no allocation) and long, and
+    /// attributed string, short (inline, with no allocation of its own) and
+    /// long, and
     /// anything else as no text. A string with no UTF-8 form (a lone
-    /// surrogate, F-754), plain or attributed, is no text with its UTF-16
-    /// length.
+    /// surrogate, F-754), plain or attributed, reads lossy: U+FFFD in the
+    /// surrogate's place, one unit as it was, so the text's UTF-16 length
+    /// is AppKit's.
     #[test]
     fn appkit_strings_become_text() {
         use objc2_foundation_03::NSObject;
         let short = NSString::from_str("añb");
         let long = NSString::from_str("a composition longer than 23 bytes, é");
         let attributed = NSAttributedString::from_nsstring(&long);
-        // A debug build's first autorelease pool on a thread grows objc2's
-        // list of pools once.
-        let _ = string_of(short.as_ref());
+        // A debug build's objc2 checks a message's types against the
+        // method's, and for `getCharacters:range:` that allocates (a release
+        // build does not check): the read may allocate that, nothing more.
+        let check = {
+            let mut units = [0; 3];
+            let before = crate::alloc_counter::thread_snapshot();
+            // SAFETY: NSString's method, which writes the range's 3 units
+            // into a live buffer of 3.
+            unsafe {
+                short.getCharacters_range(
+                    std::ptr::NonNull::from(&mut units).cast(),
+                    NSRange::new(0, 3),
+                );
+            }
+            crate::alloc_counter::thread_snapshot().delta_since(before)
+        };
+        assert!(cfg!(debug_assertions) || check.is_zero(), "{check:?}");
         let before = crate::alloc_counter::thread_snapshot();
         let (text, len) = string_of(short.as_ref());
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert_eq!((text.as_str(), len), ("añb", 3));
-        assert!(delta.is_zero(), "a short text allocated: {delta:?}");
+        assert_eq!(delta, check, "a short text allocated more than the check");
         assert!(!text.is_heap_allocated());
         let (text, len) = string_of(attributed.as_ref());
         assert_eq!(text.as_str(), "a composition longer than 23 bytes, é");
@@ -3368,9 +3378,10 @@ mod tests {
         let other = NSObject::new();
         assert_eq!(string_of(other.as_ref()), (KeyText::default(), 0));
         let unpaired = of_units(&[0x61, 0xD800]);
-        assert_eq!(string_of(unpaired.as_ref()), (KeyText::default(), 2));
+        let lossy = (KeyText::new("a\u{FFFD}"), 2);
+        assert_eq!(string_of(unpaired.as_ref()), lossy);
         let attributed = NSAttributedString::from_nsstring(&unpaired);
-        assert_eq!(string_of(attributed.as_ref()), (KeyText::default(), 2));
+        assert_eq!(string_of(attributed.as_ref()), lossy);
     }
 
     /// The pass line reads a key-down's strings checked (F-754): one whose
