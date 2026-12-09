@@ -839,41 +839,69 @@ const START_RETRY_CAP_NS: u64 = 1_000_000_000;
 const START_RETRY_IDLE_TRIES: u32 = 5;
 
 /// Backoff of the retries of a failed start (F-768), reset whenever the
-/// state is not `NoOutput`.
+/// state is not `NoOutput` and when a start the retries did not make has
+/// failed.
 #[derive(Default)]
 struct StartRetry {
     /// Retries made since the reset.
     tries: u32,
     /// When the next retry is due, in `now_ns`'s domain.
     due_ns: Option<u64>,
-    /// The thread last parked with no timeout, so no start has just failed:
-    /// a live want that wakes it retries at once, then backs off afresh.
+    /// The last step parked with no timeout (no device, or the idle budget
+    /// spent): no start has failed since, so the next try runs at once.
     parked: bool,
+    /// `Protocol::start_epoch` at the last step: every start bumps it.
+    epoch: u64,
+    /// The last step asked for a retry, so a start since then is its own.
+    asked: bool,
+    /// `live_wanted()` at the last step: a live want that appears (an alarm,
+    /// `hold_warm`, a window shown) retries at once.
+    live: bool,
 }
 
 impl StartRetry {
     fn wait_ns(&self) -> u64 {
         (START_RETRY_FIRST_NS << self.tries.min(4)).min(START_RETRY_CAP_NS)
     }
+
+    /// A fresh backoff that has seen `epoch` and `live`.
+    fn fresh(epoch: u64, live: bool) -> Self {
+        Self {
+            epoch,
+            live,
+            ..Self::default()
+        }
+    }
 }
 
 /// `NoOutput`'s step (F-768). A start that failed on a device that is still
 /// present and alive is retried after a backoff (100 ms, doubling, capped
 /// at 1 s): for as long as a loop is live or `hold_warm` is on, and
-/// otherwise for [`START_RETRY_IDLE_TRIES`]. Then, or with no device, the
-/// thread parks until a device notification, a live want or the drop wakes
-/// it.
+/// otherwise for [`START_RETRY_IDLE_TRIES`]. A start made elsewhere that
+/// fails (a device that came back) earns fresh tries; a live want that
+/// appears, or a wake after a park with no timeout, retries at once. With no
+/// device, or the budget spent, the thread parks until a device
+/// notification, a live want or the drop wakes it.
 fn no_output_step(proto: &Protocol, backend: &mut dyn AudioBackend, retry: &mut StartRetry) {
+    let epoch = proto.start_epoch.load(Ordering::Relaxed);
+    let live = proto.live_wanted();
+    if epoch != retry.epoch && !retry.asked {
+        // A start the retries did not make has just failed, with `live` as
+        // it is: 100 ms to the first try, and fresh tries.
+        *retry = StartRetry::fresh(epoch, live);
+    }
+    retry.epoch = epoch;
+    retry.asked = false;
+    let appeared = live && !retry.live;
+    retry.live = live;
     if !backend.start_retry_ready() {
-        // A device that appears later earns its own tries.
         *retry = StartRetry {
             parked: true,
-            ..StartRetry::default()
+            ..StartRetry::fresh(epoch, live)
         };
         park_control(proto, None);
         return;
     }
-    let live = proto.live_wanted();
     if !live && retry.tries >= START_RETRY_IDLE_TRIES {
         // Kept spent: a wake with nothing live wanted parks again.
         retry.due_ns = None;
@@ -881,9 +909,11 @@ fn no_output_step(proto: &Protocol, backend: &mut dyn AudioBackend, retry: &mut 
         park_control(proto, None);
         return;
     }
-    if retry.parked {
-        // No start has just failed: try at once, then back off from 100 ms.
-        *retry = StartRetry::default();
+    if retry.parked || appeared {
+        // No start has failed since the park, or an alarm just arrived: try
+        // now, uncounted, then back off afresh.
+        *retry = StartRetry::fresh(epoch, live);
+        retry.asked = true;
         backend.retry_start();
         return;
     }
@@ -896,6 +926,7 @@ fn no_output_step(proto: &Protocol, backend: &mut dyn AudioBackend, retry: &mut 
     }
     retry.tries = retry.tries.saturating_add(1);
     retry.due_ns = None;
+    retry.asked = true;
     // The device event it queues starts the unit at the loop's top.
     backend.retry_start();
 }
@@ -1466,12 +1497,25 @@ mod tests {
     fn step(proto: &Protocol, backend: &mut StepBackend, retry: &mut StartRetry) -> bool {
         thread::current().unpark();
         let wakes = proto.control_wakes.load(Ordering::Relaxed);
+        let retries = backend.retries;
         no_output_step(proto, backend, retry);
+        if backend.retries != retries {
+            // The retry's device event starts the unit at the loop's top,
+            // and that start fails.
+            failed_start(proto);
+        }
         // Drop a token the step left unused.
         thread::park_timeout(Duration::ZERO);
         proto.control_wakes.load(Ordering::Relaxed) != wakes
     }
 
+    /// A start fails: the loop's own (at `Stopped`), a device return's, or a
+    /// retry's.
+    fn failed_start(proto: &Protocol) {
+        proto.start_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// `NoOutput` just after a failed start.
     fn no_output() -> (Protocol, StepBackend, StartRetry) {
         let proto = Protocol::new(4, RunState::NoOutput);
         let backend = StepBackend {
@@ -1479,6 +1523,7 @@ mod tests {
             ready: true,
             retries: 0,
         };
+        failed_start(&proto);
         (proto, backend, StartRetry::default())
     }
 
@@ -1537,5 +1582,70 @@ mod tests {
         backend.ready = true;
         assert!(!step(&proto, &mut backend, &mut retry), "a device: at once");
         assert_eq!(backend.retries, 1);
+    }
+
+    #[test]
+    fn a_device_return_whose_start_fails_waits_100_ms_not_at_once() {
+        let (proto, mut backend, mut retry) = no_output();
+        proto.set_hold_warm(true);
+        backend.ready = false;
+        assert!(step(&proto, &mut backend, &mut retry), "no device: parks");
+        // The device returns; its notification's start fails.
+        backend.ready = true;
+        failed_start(&proto);
+        assert!(
+            step(&proto, &mut backend, &mut retry),
+            "no second start now"
+        );
+        assert_eq!(backend.retries, 0);
+        backend.now_ns += 100 * MS;
+        assert!(!step(&proto, &mut backend, &mut retry), "100 ms on");
+        assert_eq!(backend.retries, 1);
+    }
+
+    #[test]
+    fn a_start_that_fails_elsewhere_after_the_budget_is_spent_earns_fresh_tries() {
+        let (proto, mut backend, mut retry) = no_output();
+        for _ in 0..START_RETRY_IDLE_TRIES {
+            step(&proto, &mut backend, &mut retry);
+            backend.now_ns += START_RETRY_CAP_NS;
+            step(&proto, &mut backend, &mut retry);
+        }
+        backend.now_ns += START_RETRY_CAP_NS;
+        assert!(step(&proto, &mut backend, &mut retry), "spent: parks");
+        // A device change's start fails, minutes later.
+        backend.now_ns += 60_000 * MS;
+        failed_start(&proto);
+        for _ in 0..START_RETRY_IDLE_TRIES {
+            assert!(step(&proto, &mut backend, &mut retry), "waits first");
+            backend.now_ns += START_RETRY_CAP_NS;
+            assert!(!step(&proto, &mut backend, &mut retry), "then retries");
+        }
+        assert_eq!(backend.retries, 2 * START_RETRY_IDLE_TRIES);
+        backend.now_ns += START_RETRY_CAP_NS;
+        assert!(step(&proto, &mut backend, &mut retry), "spent again");
+        assert_eq!(backend.retries, 2 * START_RETRY_IDLE_TRIES);
+    }
+
+    #[test]
+    fn a_live_want_that_appears_during_the_idle_retries_retries_at_once() {
+        let (proto, mut backend, mut retry) = no_output();
+        step(&proto, &mut backend, &mut retry);
+        backend.now_ns += 100 * MS;
+        assert!(!step(&proto, &mut backend, &mut retry));
+        assert!(step(&proto, &mut backend, &mut retry), "200 ms armed");
+        backend.now_ns += 50 * MS;
+        proto.set_hold_warm(true);
+        assert!(
+            !step(&proto, &mut backend, &mut retry),
+            "the alarm: at once"
+        );
+        assert_eq!(backend.retries, 2);
+        assert!(step(&proto, &mut backend, &mut retry), "afresh: 100 ms");
+        backend.now_ns += 99 * MS;
+        assert!(step(&proto, &mut backend, &mut retry));
+        backend.now_ns += MS;
+        assert!(!step(&proto, &mut backend, &mut retry));
+        assert_eq!(backend.retries, 3);
     }
 }
