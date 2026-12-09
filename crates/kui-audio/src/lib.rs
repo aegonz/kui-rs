@@ -203,6 +203,13 @@ impl Shared {
 
 /// Owner of the audio subsystem and its control thread (MT-D5 §2.3).
 ///
+/// Open one per process. `kAudioHardwarePropertySleepingIsAllowed` is
+/// process-wide and each `Audio` writes its own value (0 while its
+/// [`Scope::Always`] loop is live, 1 otherwise) at a start, at a stop, and
+/// at a running wake that wants a value other than its last write: a second
+/// `Audio`'s start or stop writes 1 over a live alarm's 0, and the 1 stays
+/// until the first one's output stops or restarts (F-765).
+///
 /// Dropping `Audio` stores [`RunState::Closed`], unparks the control thread,
 /// stops and disposes of the output unit, counts any commands left in the ring
 /// as `no_output`, and joins the control thread.
@@ -371,7 +378,8 @@ impl Audio {
     ///
     /// Never silences [`Source::App`] alerts (MT-D5 §2.9, §5 AU-1c test 6).
     /// On macOS, the control thread also refreshes this from
-    /// `com.apple.sound.uiaudio.enabled` at each start and running wake.
+    /// `com.apple.sound.uiaudio.enabled` at each start and, while running,
+    /// at most every 2 s.
     pub fn set_ui_sounds(&self, enabled: bool) {
         self.shared
             .protocol

@@ -55,7 +55,11 @@ pub enum Scope {
     /// at a time, in a slot and a voice of its own (MT-D5 §2.8, D12).
     ///
     /// While one is live the output keeps running and the process holds off
-    /// idle sleep (`kAudioHardwarePropertySleepingIsAllowed` is 0). Dropping
+    /// idle sleep (`kAudioHardwarePropertySleepingIsAllowed` is 0). kui-audio
+    /// writes the property at a start, at a stop, and at a running wake whose
+    /// wanted value differs from its last write that landed, so a 1 another
+    /// part of the process writes while the loop plays stays until the
+    /// output stops or restarts ([`crate::Audio`]: one per process). Dropping
     /// its `LoopId` does not stop it: an app that opens `Audio` itself calls
     /// `stop_loops(Scope::Always)` right after its run loop returns, before it
     /// saves.

@@ -46,6 +46,14 @@ pub const fn interpret_ui_sound_pref(raw: Option<UiSoundPref>) -> bool {
     }
 }
 
+/// How often a running output re-reads the UI-sound setting (MT-D5 §2.9,
+/// F-765): at a start, then at the first running wake this long after the
+/// last read. The setting is a checkbox the user changes by hand, and the
+/// read is a CoreFoundation preferences lookup, the dearest step of a wake;
+/// the control thread wakes about twice a second while running (the 500 ms
+/// stall check), so this cuts the reads to one every 2 s.
+pub(crate) const UI_SOUND_REREAD_NS: u64 = 2_000_000_000;
+
 /// Lock-free signal block shared with hardware property listeners (and
 /// `FakePropertySource`).
 pub(crate) struct ListenerSignals {
@@ -108,8 +116,14 @@ pub(crate) trait HalClient: Send {
     fn register_system_listeners(&mut self);
     fn attach_device_listeners(&mut self, device: u32);
     fn detach_device_listeners(&mut self, device: u32);
-    fn set_sleeping_is_allowed(&mut self, allowed: bool);
+    /// Writes `kAudioHardwarePropertySleepingIsAllowed`; `true` when the
+    /// write landed (an `OSStatus` of 0).
+    fn set_sleeping_is_allowed(&mut self, allowed: bool) -> bool;
     fn read_ui_sounds(&self) -> bool;
+    /// [`UI_SOUND_REREAD_NS`]; a test's fake shortens it.
+    fn ui_sound_reread_ns(&self) -> u64 {
+        UI_SOUND_REREAD_NS
+    }
     fn apply_stream_format(&mut self, sample_rate: u32) -> Result<(), ()>;
     fn start_unit(&mut self) -> Result<(), ()>;
     fn stop_unit(&mut self);
@@ -136,9 +150,12 @@ pub(crate) struct HalBackend<H: HalClient> {
     device_lost: bool,
     pending_events: VecDeque<DeviceEvent>,
     /// The `SleepingIsAllowed` value this backend wrote last; `None` before
-    /// the first write and after a service restart (the daemon's copy is
-    /// gone), so the next running wake writes it again.
+    /// the first write, after a write that failed, and after a service
+    /// restart (the daemon's copy is gone), so the next running wake writes
+    /// it again.
     sleeping_allowed: Option<bool>,
+    /// `now_ns` at the last UI-sound read ([`UI_SOUND_REREAD_NS`]).
+    ui_sounds_read_ns: u64,
 }
 
 impl<H: HalClient> HalBackend<H> {
@@ -197,6 +214,7 @@ impl<H: HalClient> HalBackend<H> {
                 device_lost,
                 pending_events: VecDeque::new(),
                 sleeping_allowed: None,
+                ui_sounds_read_ns: 0,
             },
         )
     }
@@ -288,10 +306,21 @@ impl<H: HalClient> HalBackend<H> {
         state_transition
     }
 
-    /// Writes `SleepingIsAllowed` = `allowed` and notes it.
+    /// Writes `SleepingIsAllowed` = `allowed` and notes it if it landed: a
+    /// write the HAL refused is tried again at the next running wake.
     fn write_sleeping_allowed(&mut self, allowed: bool) {
-        self.hal.set_sleeping_is_allowed(allowed);
-        self.sleeping_allowed = Some(allowed);
+        let landed = self.hal.set_sleeping_is_allowed(allowed);
+        self.sleeping_allowed = landed.then_some(allowed);
+    }
+
+    /// Reads the UI-sound setting into the protocol and notes when.
+    fn read_ui_sounds(&mut self) {
+        let ui_on = self.hal.read_ui_sounds();
+        self.shared
+            .protocol
+            .ui_sound_enabled
+            .store(ui_on, Ordering::Relaxed);
+        self.ui_sounds_read_ns = self.hal.now_ns();
     }
 
     fn drain_hardware_flags(&mut self) {
@@ -395,11 +424,7 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
         // `stop` writes 1 again once the IO has stopped.
         self.write_sleeping_allowed(!self.shared.protocol.is_always_live());
         // MT-D5 §2.9: read UI-sound setting after `AudioOutputUnitStart` returns.
-        let ui_on = self.hal.read_ui_sounds();
-        self.shared
-            .protocol
-            .ui_sound_enabled
-            .store(ui_on, Ordering::Relaxed);
+        self.read_ui_sounds();
         Ok(())
     }
 
@@ -434,15 +459,19 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     fn on_running_wake(&mut self, proto: &Protocol) {
         // MT-D5 §2.9–§2.10: on each control wake while running, bring
         // `SleepingIsAllowed` up to date (`0` while `always_live`, `1`
-        // otherwise), written only when it changed since this backend's last
-        // write or after a service restart, and re-read the UI-sound setting.
+        // otherwise), written only when it differs from this backend's last
+        // write that landed (none after a failed write or a service restart),
+        // and re-read the UI-sound setting once `UI_SOUND_REREAD_NS` has
+        // passed since the last read.
         self.hal.sync_overloads();
         let sleeping_allowed = !proto.is_always_live();
         if self.sleeping_allowed != Some(sleeping_allowed) {
             self.write_sleeping_allowed(sleeping_allowed);
         }
-        let ui_on = self.hal.read_ui_sounds();
-        proto.ui_sound_enabled.store(ui_on, Ordering::Relaxed);
+        let since_read = self.hal.now_ns().saturating_sub(self.ui_sounds_read_ns);
+        if since_read >= self.hal.ui_sound_reread_ns() {
+            self.read_ui_sounds();
+        }
     }
 
     fn now_ns(&self) -> u64 {
