@@ -21,7 +21,7 @@ use kui_records::FrameDelta;
 use crate::catalog::{Catalog, PartId, PartSpec, Shape, room};
 use crate::dashboard;
 use crate::feel::{
-    CatalogLook, Corners, EMPTY, FINISHES, Feel, Finish, Layout, Part, PartRow, Recipe,
+    CatalogLook, Corners, EMPTY, FINISHES, Feel, Finish, Kernel, Layout, Part, PartRow, Recipe,
 };
 use crate::fx::{Ambient, AmbientKind, Anchor, Blend, EffectSet, Emitter, Sprite, States};
 use crate::look::{Look, RELEASE_UNREGISTERED, Theme, WidgetProps, unregistered_reads};
@@ -51,9 +51,9 @@ static APP: Catalog = Catalog::new(APP_ID, "app", &[], &APP_SPECS);
 /// Another catalog under the app catalog's id.
 static APP_TWIN: Catalog = Catalog::new(APP_ID, "app twin", &[], &APP_SPECS);
 
-const STYLED: Part = Part::of(&APP_SPECS[0]);
-const LENT: Part = Part::of(&APP_SPECS[1]);
-const WELL: Part = Part::of(&APP_SPECS[2]);
+const STYLED: Part = APP.at(0);
+const LENT: Part = APP.at(1);
+const WELL: Part = APP.at(2);
 
 /// A catalog of required parts, one of each shape.
 static REQUIRED_SPECS: [PartSpec; 3] = [
@@ -67,9 +67,9 @@ static REQUIRED_SPECS: [PartSpec; 3] = [
 ];
 static REQUIRED: Catalog = Catalog::new(REQUIRED_ID, "required", &[], &REQUIRED_SPECS);
 
-const REQUIRED_BOX: Part = Part::of(&REQUIRED_SPECS[0]);
-const REQUIRED_RING: Part = Part::of(&REQUIRED_SPECS[1]);
-const REQUIRED_FLUSH: Part = Part::of(&REQUIRED_SPECS[2]);
+const REQUIRED_BOX: Part = REQUIRED.at(0);
+const REQUIRED_RING: Part = REQUIRED.at(1);
+const REQUIRED_FLUSH: Part = REQUIRED.at(2);
 
 /// The probe key with other corners: the styled part's recipe.
 static STYLED_KEY: Recipe = Recipe {
@@ -156,8 +156,29 @@ static REQUIRED_ROWS: [Option<PartRow>; 3] = [
 static REQUIRED_LOOK: CatalogLook = CatalogLook::new(&REQUIRED, &REQUIRED_ROWS);
 static COVERING: Feel = probe::FEEL.derive("covering").with_catalog(&REQUIRED_LOOK);
 
+/// The app catalog's lent part given KEY's recipes as its own row, so
+/// its layout is KEY's, not its room; the key as before.
+static LENT_OWN_ROWS: [Option<PartRow>; 2] = [
+    Some(PartRow::all(&STYLED_KEY)),
+    Some(PartRow::of([
+        probe::FEEL.recipe(Part::KEY, Finish::ALL[0]),
+        probe::FEEL.recipe(Part::KEY, Finish::ALL[1]),
+        probe::FEEL.recipe(Part::KEY, Finish::ALL[2]),
+        probe::FEEL.recipe(Part::KEY, Finish::ALL[3]),
+        probe::FEEL.recipe(Part::KEY, Finish::ALL[4]),
+    ])),
+];
+static LENT_OWN_LOOK: CatalogLook = CatalogLook::new(&APP, &LENT_OWN_ROWS);
+static STYLING_LENT: Feel = probe::FEEL
+    .derive("styling lent")
+    .with_catalog(&LENT_OWN_LOOK);
+
+/// A look of the twin catalog, which shares the app catalog's id.
+static TWIN_LOOK: CatalogLook = CatalogLook::new(&APP_TWIN, &APP_ROWS);
+static TWIN_STYLING: Feel = probe::FEEL.derive("twin").with_catalog(&TWIN_LOOK);
+
 const _: () = assert!(STYLING.fits() && STYLING_2.fits() && AMBIENT.fits() && GLOW.fits());
-const _: () = assert!(COVERING.fits());
+const _: () = assert!(COVERING.fits() && STYLING_LENT.fits() && TWIN_STYLING.fits());
 
 /// What a reader was given in Paint: its part, the finish, the recipe and
 /// the layout.
@@ -629,6 +650,19 @@ fn catalog_ambient_breaks_idles() {
         "a catalog look carries its parts' effects: catalog 0's table is copied, the look's \
          drift stays"
     );
+    assert_eq!(
+        *AMBIENT.effect_set(STYLED, Finish::Primary),
+        DRIFT_FX,
+        "control: the look's drift"
+    );
+    let quiet = AMBIENT.derive("no fx").no_fx();
+    for finish in Finish::ALL {
+        assert_eq!(
+            *quiet.effect_set(STYLED, finish),
+            EffectSet::NONE,
+            "{finish:?}: no_fx turns the look's effects off too"
+        );
+    }
 }
 
 /// A switch that changes only an app part's ambient effect asks one full
@@ -646,4 +680,240 @@ fn catalog_ambient_switch_props_pass() {
     let ambient = w.switch(&AMBIENT);
     assert_eq!(ambient.lane(PAINT), 0, "no recipe changed");
     assert!(ambient.lane(PROPS) > 0, "the ambient switch runs Props");
+    assert!(
+        STYLING.same_ambient(&STYLING_SAME),
+        "control: no effects either side"
+    );
+    assert!(
+        !probe::FEEL.same_ambient(&AMBIENT) && !AMBIENT.same_ambient(&probe::FEEL),
+        "a look's drift on one side only differs"
+    );
+}
+
+/// The probe's row for catalog-0 part `part`.
+fn probe_row(part: Part) -> PartRow {
+    PartRow::of(std::array::from_fn(|f| {
+        probe::FEEL.recipe(part, Finish::ALL[f])
+    }))
+}
+
+/// The probe's kernel rows.
+fn probe_kernel() -> Kernel {
+    Kernel {
+        key: probe_row(Part::KEY),
+        focus_ring: probe_row(Part::FOCUS_RING),
+        field_ring: probe_row(Part::FIELD_RING),
+        base: probe_row(Part::BASE),
+        sunken: probe_row(Part::SUNKEN),
+        raised: probe_row(Part::RAISED),
+        float: probe_row(Part::FLOAT),
+    }
+}
+
+/// A feel of the probe's kernel and its catalog-0 required rows alone:
+/// every other catalog-0 part lends its fallback's row. Its KEY drifts in
+/// Primary.
+fn bare() -> Feel {
+    let mut feel = Feel::new("bare", probe_kernel(), probe::SCROLL_METRICS);
+    for &part in Part::ALL {
+        if part.required() {
+            feel = feel.row(part, probe_row(part));
+        }
+    }
+    feel.fx(Part::KEY, Finish::Primary, &DRIFT_FX)
+}
+
+/// Catalog 0's lent rows: each part the feel does not style draws its
+/// fallback's recipe in each finish, with no effects, in its own room; a
+/// new fallback row moves it along; a feel switch and a sealed look read
+/// the same.
+#[test]
+fn catalog0_lent_row_follows_the_rule() {
+    let bare: &'static Feel = Box::leak(Box::new(bare()));
+    assert!(bare.fits(), "the kernel and the required rows fit");
+    assert!(
+        !Feel::new("kernel", probe_kernel(), probe::SCROLL_METRICS).fits(),
+        "control: a kernel alone lacks catalog 0's other required parts"
+    );
+    let lent: Vec<Part> = Part::ALL
+        .iter()
+        .copied()
+        .filter(|p| !p.required())
+        .collect();
+    assert_eq!(lent.len(), 7, "control: catalog 0's parts with a fallback");
+    assert_eq!(
+        *bare.effect_set(Part::KEY, Finish::Primary),
+        DRIFT_FX,
+        "control: KEY's Primary drifts"
+    );
+    assert!(
+        !ptr::eq(Part::MICRO_KEY.room(), bare.layout(Part::KEY)),
+        "control: MICRO_KEY's room is not KEY's layout"
+    );
+    for &part in &lent {
+        let fallback = part.fallback().expect("a lent part has a fallback");
+        assert!(!bare.styles(part), "{part:?} is lent");
+        assert!(
+            ptr::eq(bare.layout(part), part.room()),
+            "{part:?} keeps its room"
+        );
+        for finish in Finish::ALL {
+            assert!(
+                ptr::eq(bare.recipe(part, finish), bare.recipe(fallback, finish)),
+                "{part:?} {finish:?} draws {fallback:?}'s"
+            );
+            assert_eq!(
+                *bare.effect_set(part, finish),
+                EffectSet::NONE,
+                "{part:?} {finish:?} lends no effect"
+            );
+        }
+    }
+    // Another feel's effects for a part this feel lends stay out.
+    let other = bare.derive("other").row(
+        Part::MICRO_KEY,
+        probe_row(Part::MICRO_KEY).with_fx([&DRIFT_FX; FINISHES]),
+    );
+    assert_eq!(
+        *other.effect_set(Part::MICRO_KEY, Finish::Primary),
+        DRIFT_FX
+    );
+    let copied = bare.derive("copied").fx_from(&other);
+    for finish in Finish::ALL {
+        assert_eq!(
+            *copied.effect_set(Part::MICRO_KEY, finish),
+            EffectSet::NONE,
+            "{finish:?}: fx_from brings no effect to a lent part"
+        );
+    }
+    // A new KEY row moves the parts that lend it.
+    let moved: &'static Feel = Box::leak(Box::new(
+        bare.derive("moved")
+            .row(Part::KEY, PartRow::all(&STYLED_KEY)),
+    ));
+    for finish in Finish::ALL {
+        for part in [Part::MICRO_KEY, Part::STRIP_KEY] {
+            assert!(ptr::eq(moved.recipe(part, finish), &raw const STYLED_KEY));
+        }
+    }
+    let mut w = Window::new(bare, &[], Board::of(&lent));
+    for (part, finish, recipe, layout) in seen() {
+        assert!(
+            ptr::eq(recipe, bare.recipe(part, finish)),
+            "{part:?} {finish:?}'s cell"
+        );
+        assert!(ptr::eq(layout, part.room()), "{part:?}'s layout cell");
+    }
+    let visits = w.switch(moved);
+    assert_eq!(visits.lane(PAINT), 2, "MICRO_KEY and STRIP_KEY repaint");
+    assert_eq!(visits.lane(MEASURE), 0, "their rooms stay");
+    for (part, _, recipe, _) in seen() {
+        assert!(part.is(Part::MICRO_KEY) || part.is(Part::STRIP_KEY));
+        assert!(
+            ptr::eq(recipe, &raw const STYLED_KEY),
+            "{part:?} reads KEY's new row"
+        );
+    }
+    let _sealed = Window::new(
+        &probe::FEEL,
+        &[],
+        Board {
+            parts: lent.clone(),
+            sealed: Some(Look::sealed(bare)),
+        },
+    );
+    for (part, finish, recipe, layout) in seen() {
+        assert!(
+            ptr::eq(recipe, bare.recipe(part, finish)),
+            "sealed {part:?} {finish:?}"
+        );
+        assert!(ptr::eq(layout, part.room()), "sealed {part:?}'s room");
+    }
+}
+
+/// One finish of a lent row cannot be given: it would freeze the others
+/// and take the fallback's room.
+#[test]
+#[should_panic(expected = "Feel::with changes one finish of a row the feel gives")]
+fn with_on_a_lent_part_panics() {
+    let _ = bare().with(Part::MICRO_KEY, Finish::Primary, &STYLED_KEY);
+}
+
+/// Nor can a lent row's effects.
+#[test]
+#[should_panic(expected = "a lent row carries none")]
+fn fx_on_a_lent_part_panics() {
+    let _ = bare().fx(Part::MICRO_KEY, Finish::Primary, &DRIFT_FX);
+}
+
+/// A switch that changes an app part's layout (its own row's to its
+/// room's, here the other way) re-runs its Measure; the same rows do not.
+#[test]
+fn feel_switch_remeasures_declared_part() {
+    let mut w = Window::new(&STYLING, &[&APP], Board::of(&[STYLED, LENT]));
+    let _ = seen();
+    MEASURED.with_borrow_mut(Vec::clear);
+    let same = w.switch(&STYLING_SAME);
+    assert_eq!(
+        same.lane(MEASURE),
+        0,
+        "control: the same rows measure nothing"
+    );
+    let own = w.switch(&STYLING_LENT);
+    assert!(
+        own.lane(MEASURE) > 0,
+        "LENT measures again (and its column)"
+    );
+    let measured = MEASURED.with_borrow_mut(std::mem::take);
+    let key = probe::FEEL.layout(Part::KEY).min;
+    assert_eq!(measured, [(LENT, key)], "at its own row's layout");
+    assert_ne!(LENT.room().min, key, "control: its room differs");
+}
+
+/// A sealed feel that lacks a required part of a registered catalog stops
+/// a debug build when the part is drawn.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "has no row for required part REQUIRED_BOX")]
+fn sealed_required_part_debug_panics() {
+    let _w = Window::new(
+        &COVERING,
+        &[&REQUIRED],
+        Board {
+            parts: vec![REQUIRED_BOX],
+            sealed: Some(Look::sealed(&probe::FEEL)),
+        },
+    );
+}
+
+/// A release build draws the stand-in there, in the part's room, and
+/// counts the read.
+#[test]
+fn sealed_required_part_release_draws_kernel() {
+    RELEASE_UNREGISTERED.set(true);
+    let before = unregistered_reads();
+    let _w = Window::new(
+        &COVERING,
+        &[&REQUIRED],
+        Board {
+            parts: vec![REQUIRED_BOX],
+            sealed: Some(Look::sealed(&probe::FEEL)),
+        },
+    );
+    RELEASE_UNREGISTERED.set(false);
+    let seen = seen();
+    assert_eq!(seen.len(), FINISHES);
+    for (part, finish, recipe, layout) in seen {
+        assert!(ptr::eq(recipe, probe::FEEL.recipe(Part::BASE, finish)));
+        assert!(ptr::eq(layout, part.room()));
+    }
+    assert!(unregistered_reads() > before, "the reads are counted");
+}
+
+/// A feel that styles another catalog under a registered catalog's id
+/// stops the install.
+#[test]
+#[should_panic(expected = "but the window registers catalog \"app\" under that id")]
+fn a_look_of_another_catalog_under_a_registered_id_panics() {
+    let _w = Window::new(&TWIN_STYLING, &[&APP], Board::of(&[]));
 }

@@ -37,8 +37,10 @@ declare_parts! {
 }
 
 /// The dashboard catalog: its parts and the action pad family's kinds.
+///
 /// kui-widgets owns the id; kui-dashboard's own kinds still number below
-/// local `0x80` in it until they move to an id of their own.
+/// local `0x80` in it until they move to an id of their own, and its kind
+/// names leave them out.
 pub static CATALOG: Catalog = Catalog::new(
     CatalogId::DASHBOARD,
     "dashboard",

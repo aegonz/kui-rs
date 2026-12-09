@@ -371,6 +371,15 @@ pub mod theme {
     };
 }
 
+/// What an app names to declare its own parts and give them looks: its
+/// catalog and part specs ([`App::catalog`] registers the catalog), and a
+/// feel's kernel, rows and catalog looks (kui-widgets).
+pub mod catalog {
+    pub use kui_types::catalog::CatalogId;
+    pub use kui_widgets::catalog::{Catalog, PartId, PartSpec, Shape, room};
+    pub use kui_widgets::feel::{CatalogLook, Kernel, PartRow};
+}
+
 /// What an app names to declare its menu bar ([`App::menu_bar`]), for
 /// `use kui::menu::*` where it declares it (kui-types).
 ///
