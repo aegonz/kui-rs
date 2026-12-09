@@ -411,6 +411,10 @@ impl TextBuffer {
 /// Its glyphs carry `flags` as cache-key flags. They move no glyph, so an
 /// ellipsis search's probes carry the flags of the shape they search for:
 /// the first probe is kept as the shape when the whole text fits.
+///
+/// The text takes one `Attrs`, with no spans, so every glyph of the shape
+/// asks the style's one weight: the engine's `note_faces` reads it once
+/// per shape (F-712).
 fn shape_into(
     buffer: &mut Buffer,
     font_system: &mut CosmicFontSystem,

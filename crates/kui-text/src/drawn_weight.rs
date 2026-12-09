@@ -160,6 +160,41 @@ fn a_static_colour_fallback_face_keys_each_glyph_once() {
     }
 }
 
+/// One shape that changes face keys each glyph at its own face's drawn
+/// weight, the face's rule worked out again at each change, either way: in
+/// a bold `.SF NS` label `A` keys 700 (a variable face, within its axis)
+/// and `👍` falls back to Apple Color Emoji, a static face, keyed at its
+/// own weight.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_shape_that_changes_face_keys_each_glyph_at_its_face_s_weight() {
+    let library = FontLibrary::builder().default_family(".SF NS").build();
+    let mut engine = TextEngine::new(&library);
+    let bold = TextStyle::default().bold();
+    let drawn = located(&mut engine, "A\u{1F44D}A\u{1F44D}", &bold);
+    let (table, _) = library.face_table();
+    let glyphs: Vec<(bool, u16, u16)> = (drawn.iter())
+        .map(|(key, _)| {
+            let face = (table.id_of(key.face_index()))
+                .and_then(|id| library.db.face(id))
+                .expect("a library face");
+            let emoji = (face.families.iter()).any(|(name, _)| name == "Apple Color Emoji");
+            (emoji, key.weight(), face.weight.0)
+        })
+        .collect();
+    assert_eq!(glyphs.len(), 4, "{glyphs:?}");
+    for (at, (emoji, key, own)) in glyphs.iter().enumerate() {
+        if at % 2 == 0 {
+            assert!(!emoji, "{glyphs:?}");
+            assert_eq!(*key, 700, "{glyphs:?}");
+        } else {
+            assert!(emoji, "{glyphs:?}");
+            assert_eq!(key, own, "{glyphs:?}");
+            assert_ne!(*key, 700, "{glyphs:?}");
+        }
+    }
+}
+
 /// The system UI face, `.SF NS`, has a `wght` axis: each asked weight keys
 /// its own instance, as before.
 #[cfg(target_os = "macos")]

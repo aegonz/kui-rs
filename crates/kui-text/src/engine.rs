@@ -231,42 +231,6 @@ impl DebugOwner {
     }
 }
 
-/// The face [`TextEngine::note_faces`] saw last and the weight its glyph
-/// asked for: what the next glyph of that face at that weight takes.
-#[derive(Clone, Copy)]
-struct NotedFace {
-    /// The face's font-database id.
-    id: fontdb::ID,
-    /// The weight its glyph asked for.
-    asked: fontdb::Weight,
-    /// Its index in the library's face table, or [`NO_FACE`].
-    index: u16,
-    /// The weight it draws, when the engine holds it (else its glyphs
-    /// keep the asked weight).
-    drawn: Option<DrawnWeight>,
-    /// The weight its glyphs key at, when that is not the asked one.
-    rewrite: Option<fontdb::Weight>,
-}
-
-impl NotedFace {
-    /// Face `id` at `index`, which draws `drawn`, asked for `asked`.
-    fn new(id: fontdb::ID, asked: fontdb::Weight, index: u16, drawn: Option<DrawnWeight>) -> Self {
-        let rewrite = drawn.map(|drawn| drawn.at(asked)).filter(|at| *at != asked);
-        Self {
-            id,
-            asked,
-            index,
-            drawn,
-            rewrite,
-        }
-    }
-
-    /// The same face asked for `asked`.
-    fn asking(self, asked: fontdb::Weight) -> Self {
-        Self::new(self.id, asked, self.index, self.drawn)
-    }
-}
-
 /// Three-state status of a registered style's background [`NumericFace`] table
 /// ([`TextEngine::numeric_status`]).
 #[derive(Clone, Copy, Debug)]
@@ -1375,38 +1339,56 @@ impl TextEngine {
     /// ([`DrawnWeight`]), so a static face asked for two weights keys its
     /// glyphs once (F-712); and open the faces it drew with that the engine
     /// had not seen, for ink boxes. A shape's work, once: one table lookup
-    /// and one weight rule per change of face along the glyphs, and the
-    /// weight drawn once per face and asked weight; a glyph whose face
-    /// draws the weight it asked for is left as cosmic-text keyed it.
+    /// and one weight rule per change of face along the glyphs; a glyph
+    /// whose face draws the weight it asked for is left as cosmic-text
+    /// keyed it.
+    ///
+    /// One shape asks one weight: kui shapes a text with one `Attrs` (the
+    /// single `set_text` in `text_buffer::shape_into`, no spans), and
+    /// cosmic-text gives every glyph its span's weight, a fallback face's
+    /// included. So the weight is read once per shape, and the face last
+    /// seen, keyed on its id and that weight, is compared by its id alone.
     fn note_faces(&mut self, shaped: &mut ShapedText) {
-        let mut last: Option<NotedFace> = None;
+        let asked = shaped
+            .glyph_runs
+            .iter()
+            .find_map(|run| run.glyphs.first())
+            .map_or(fontdb::Weight::NORMAL, |glyph| glyph.layout().font_weight);
+        // The face last seen, its index, and the weight its glyphs key at
+        // when that is not the asked one.
+        let mut last: Option<fontdb::ID> = None;
+        let (mut index, mut rewrite) = (NO_FACE, None);
         for run in &mut shaped.glyph_runs {
             run.tag = self.tag;
             for glyph in &mut run.glyphs {
-                let (id, weight) = (glyph.layout().font_id, glyph.layout().font_weight);
-                let noted = match last {
-                    Some(noted) if noted.id == id && noted.asked == weight => noted,
-                    _ => {
-                        let noted = match last {
-                            Some(noted) if noted.id == id => noted.asking(weight),
-                            _ => self.note_face(id, weight),
-                        };
-                        last = Some(noted);
-                        noted
-                    }
-                };
-                glyph.set_face(noted.index);
-                if let Some(drawn) = noted.rewrite {
-                    glyph.set_weight(drawn);
+                let id = glyph.layout().font_id;
+                debug_assert_eq!(
+                    glyph.layout().font_weight,
+                    asked,
+                    "one shape asks one weight"
+                );
+                if last != Some(id) {
+                    (index, rewrite) = self.note_face(id, asked);
+                    last = Some(id);
+                }
+                glyph.set_face(index);
+                if let Some(weight) = rewrite {
+                    glyph.set_weight(weight);
                 }
             }
         }
     }
 
     /// Face `id`, first seen along a shape's glyphs asked for `weight`: its
-    /// index in the face table, opened for ink boxes if the engine had not
-    /// seen it, and the weight it draws.
-    fn note_face(&mut self, id: fontdb::ID, weight: fontdb::Weight) -> NotedFace {
+    /// index in the face table, or [`NO_FACE`], opened for ink boxes if the
+    /// engine had not seen it; and the weight its glyphs key at
+    /// ([`DrawnWeight::at`]) when that is not `weight` (`None` when the
+    /// face draws `weight`, or the engine does not hold it).
+    fn note_face(
+        &mut self,
+        id: fontdb::ID,
+        weight: fontdb::Weight,
+    ) -> (u16, Option<fontdb::Weight>) {
         let index = self.table.index_of(id);
         debug_assert!(index.is_some(), "a face the library's table holds");
         let index = index.unwrap_or(NO_FACE);
@@ -1421,8 +1403,10 @@ impl TextEngine {
                 }),
             }
         };
-        let drawn = at.map(|at| DrawnWeight::of(self.faces[at].1.as_swash(), id, self.fonts.db()));
-        NotedFace::new(id, weight, index, drawn)
+        let rewrite = at
+            .map(|at| DrawnWeight::of(self.faces[at].1.as_swash(), id, self.fonts.db()).at(weight))
+            .filter(|drawn| *drawn != weight);
+        (index, rewrite)
     }
 
     /// Report a missing `family` once per engine, naming the face its first
