@@ -82,8 +82,9 @@
 //!   are timed apart (`log_micros`) and left out of its part and of the
 //!   whole (each line made to take 2 ms);
 //! - text with no UTF-8 form (a lone UTF-16 surrogate, F-754) reaches a
-//!   field as no text through `insertText:`, plain or attributed, and
-//!   `setMarkedText:`, which keeps AppKit's UTF-16 index; a key-down whose
+//!   field through `insertText:`, plain or attributed, and
+//!   `setMarkedText:` with U+FFFD in the surrogate's place, one unit as it
+//!   was, so the mark's length and selection stay AppKit's; a key-down whose
 //!   strings have none is searched and logs them empty in the view's
 //!   search and dispatch lines, and an item titled with none logs its
 //!   title empty;
@@ -816,8 +817,8 @@ mod mac {
         ),
         // Before a delegate that reads a key-down's strings is set.
         (
-            "text_with_no_utf8_form_reaches_the_field_empty",
-            text_with_no_utf8_form_reaches_the_field_empty,
+            "text_with_no_utf8_form_reaches_the_field_lossy",
+            text_with_no_utf8_form_reaches_the_field_lossy,
         ),
         (
             "a_key_with_no_utf8_form_logs_its_strings_empty",
@@ -1642,28 +1643,37 @@ mod mac {
     }
 
     /// Text with no UTF-8 form (a lone UTF-16 surrogate, which an input
-    /// method may send; F-754) reaches the field as no text: `insertText:`
-    /// with U+D800, plain and inside an attributed string, sends an insert
-    /// of no text, and `setMarkedText:` a mark of no text whose selection
-    /// keeps AppKit's UTF-16 index. The unchecked conversion sliced the
-    /// string's NULL `UTF8String`: an abort.
-    fn text_with_no_utf8_form_reaches_the_field_empty(t: &mut Fixture) {
+    /// method may send; F-754) reaches the field lossy: `insertText:` with
+    /// U+D800, plain and inside an attributed string, inserts U+FFFD, and
+    /// with `a`, U+D800, `b` inserts `a`, U+FFFD, `b`; `setMarkedText:`
+    /// with U+D800 marks U+FFFD, its selection AppKit's, and the view's
+    /// marked range is one unit long, as AppKit counts the string, until
+    /// `unmarkText`. The unchecked conversion sliced the string's NULL
+    /// `UTF8String` (an abort); the checked one dropped the text, and the
+    /// mark's length then disagreed with the field's.
+    fn text_with_no_utf8_form_reaches_the_field_lossy(t: &mut Fixture) {
         t.focus(ImeMode::Text, false);
         let lone = lone();
-        let attributed = NSAttributedString::from_nsstring(&lone);
         let view: &AnyObject = &t.view;
         let nowhere = NSRange::new(NSNotFound as usize, 0);
-        for string in [
-            Retained::into_super(lone.clone()),
-            Retained::into_super(attributed),
+        for (string, expected) in [
+            (Retained::into_super(lone.clone()), "\u{FFFD}"),
+            (
+                Retained::into_super(NSAttributedString::from_nsstring(&lone)),
+                "\u{FFFD}",
+            ),
+            (
+                Retained::into_super(units(&[0x61, 0xD800, 0x62])),
+                "a\u{FFFD}b",
+            ),
         ] {
             // SAFETY: NSTextInputClient's method, with its signature: a
             // string or an attributed string and a range in, nothing out.
             let () = unsafe { msg_send![view, insertText: &*string, replacementRange: nowhere] };
             let input = INPUT.take();
             assert!(
-                matches!(&input, Some(TextInputEvent::Insert { text, .. }) if text.is_empty()),
-                "an insert of no text: {input:?}"
+                matches!(&input, Some(TextInputEvent::Insert { text, .. }) if text == expected),
+                "an insert of {expected:?}: {input:?}"
             );
         }
         // SAFETY: NSTextInputClient's method, with its signature: a string
@@ -1681,13 +1691,24 @@ mod mac {
             matches!(
                 &input,
                 Some(TextInputEvent::Mark { text, selected, .. })
-                    if text.is_empty() && *selected == Utf16Range::new(1, 1)
+                    if text == "\u{FFFD}" && *selected == Utf16Range::new(1, 1)
             ),
-            "a mark of no text, its selection AppKit's: {input:?}"
+            "a mark of U+FFFD, its selection AppKit's: {input:?}"
+        );
+        // SAFETY: NSTextInputClient's methods: nothing in, a `BOOL` or a
+        // range out.
+        let (has, marked): (bool, NSRange) =
+            unsafe { (msg_send![view, hasMarkedText], msg_send![view, markedRange]) };
+        assert!(
+            has && marked.length == 1,
+            "one unit marked: {has} {marked:?}"
         );
         // SAFETY: NSTextInputClient's method: nothing in, nothing out.
         let () = unsafe { msg_send![view, unmarkText] };
         assert_eq!(INPUT.take(), Some(TextInputEvent::Unmark));
+        // SAFETY: as above.
+        let has: bool = unsafe { msg_send![view, hasMarkedText] };
+        assert!(!has, "nothing marked after unmarkText");
     }
 
     /// A key-down whose strings have no UTF-8 form (each a lone surrogate,
@@ -1739,11 +1760,19 @@ mod mac {
 
     /// One lone UTF-16 surrogate, U+D800: a string with no UTF-8 form.
     fn lone() -> Retained<NSString> {
-        let unit: [u16; 1] = [0xD800];
+        units(&[0xD800])
+    }
+
+    /// `units` as an NSString, unit for unit: a lone surrogate stays one.
+    fn units(units: &[u16]) -> Retained<NSString> {
         // SAFETY: NSString's initializer on a fresh allocation, which
-        // copies one UTF-16 unit from a live array.
+        // copies `units.len()` UTF-16 units from a live slice.
         unsafe {
-            NSString::initWithCharacters_length(NSString::alloc(), NonNull::from(&unit).cast(), 1)
+            NSString::initWithCharacters_length(
+                NSString::alloc(),
+                NonNull::from(units).cast(),
+                units.len(),
+            )
         }
     }
 

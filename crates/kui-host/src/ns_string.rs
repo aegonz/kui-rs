@@ -1,6 +1,6 @@
 //! NSStrings to and from Rust text: an NSString's UTF-8, read with the
-//! check objc2's conversions skip (F-754), and an NSString made unit for
-//! unit from UTF-16.
+//! check objc2's conversions skip (F-754); text input's text, read lossy
+//! from its UTF-16; and an NSString made unit for unit from UTF-16.
 //!
 //! objc2's `to_str`, and the `Display` behind `to_string`, slice the
 //! string's `UTF8String` by its UTF-8 length and never look at the
@@ -13,13 +13,19 @@
 //!
 //! Every NSString kui-host turns into Rust text goes through it, except
 //! those it made itself from Rust text (a Metal buffer's label, a URL it
-//! parsed from one), which always have a UTF-8 form.
+//! parsed from one), which always have a UTF-8 form, and text input's,
+//! which [`lossy_of`] reads: there a lone surrogate becomes U+FFFD, one
+//! UTF-16 unit as it was, so the text keeps the input method's indices.
 
 use std::ptr::NonNull;
 
 use objc2_06::AnyThread;
 use objc2_06::rc::{Retained, autoreleasepool};
-use objc2_foundation_03::NSString;
+use objc2_foundation_03::{NSRange, NSString};
+
+/// The UTF-16 units [`lossy_of`] reads on the stack: a composition or a
+/// committed string is a few characters; a longer one is read on the heap.
+const STACK_UNITS: usize = 64;
 
 /// `read` run on `string`'s UTF-8, in an autorelease pool that ends before
 /// this returns (a UTF-8 copy Foundation makes for the read ends with it).
@@ -47,6 +53,57 @@ pub(crate) fn utf8_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> Opt
         // borrow).
         read(unsafe { string.to_str(pool) })
     }))
+}
+
+/// `read` run on `string`'s text, decoded from its UTF-16 with each lone
+/// surrogate as U+FFFD, and the string's length in UTF-16 units: the
+/// text's own UTF-16 length is that length too (U+FFFD is one unit, as the
+/// surrogate was), so ranges AppKit gives in the string's units hold in the
+/// text. The units are copied with `getCharacters:range:` into a stack
+/// buffer of [`STACK_UNITS`] (into the heap past it) and decoded there:
+/// no `UTF8String`, no autorelease pool, and no allocation of its own for
+/// a string of up to [`STACK_UNITS`] units (a debug build's objc2 allocates
+/// to check the message's types against the method's).
+pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R, usize) {
+    let len = string.length();
+    if len <= STACK_UNITS {
+        let mut units = [0; STACK_UNITS];
+        let units = &mut units[..len];
+        copy_units(string, units);
+        // At most 3 bytes a unit: a unit alone is at most 3 bytes of UTF-8
+        // (U+FFFD is 3), a pair 4.
+        let mut bytes = [0; 3 * STACK_UNITS];
+        let mut end = 0;
+        for character in chars_of(units) {
+            end += character.encode_utf8(&mut bytes[end..]).len();
+        }
+        // Whole characters only: always UTF-8.
+        let text = str::from_utf8(&bytes[..end]).unwrap_or_default();
+        (read(text), len)
+    } else {
+        let mut units = vec![0; len];
+        copy_units(string, &mut units);
+        let text: String = chars_of(&units).collect();
+        (read(&text), len)
+    }
+}
+
+/// `string`'s UTF-16 units into `units`, which is as long as the string.
+fn copy_units(string: &NSString, units: &mut [u16]) {
+    let range = NSRange::new(0, units.len());
+    // SAFETY: `getCharacters:range:` writes the range's units, the whole
+    // string's (`units` is as long as its `length`, and the caller holds it
+    // borrowed on this thread, so it does not change), into a live buffer
+    // that holds them all.
+    unsafe {
+        string.getCharacters_range(NonNull::from(units).cast(), range);
+    }
+}
+
+/// The characters `units` decode to, each lone surrogate as U+FFFD.
+fn chars_of(units: &[u16]) -> impl Iterator<Item = char> + '_ {
+    char::decode_utf16(units.iter().copied())
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
 }
 
 /// `units` as an NSString, unit for unit, with no Rust string between: a
@@ -169,7 +226,65 @@ pub(crate) mod testing {
 mod tests {
     use objc2_foundation_03::{NSMutableString, NSString};
 
-    use super::{of_units as units, utf8_of};
+    use super::{STACK_UNITS, lossy_of, of_units as units, utf8_of};
+
+    /// `units` read lossy: its text, the text's UTF-16 length and the
+    /// string's own.
+    fn lossy(units: &[u16]) -> (String, usize, usize) {
+        let (text, len) = lossy_of(&super::of_units(units), str::to_owned);
+        let text_units = text.encode_utf16().count();
+        (text, text_units, len)
+    }
+
+    /// Text input's read puts U+FFFD for each lone surrogate, high or low,
+    /// alone or among text, and keeps the rest: the text's UTF-16 length is
+    /// the string's. A valid pair stays one character; an empty string is
+    /// empty.
+    #[test]
+    fn a_lone_surrogate_reads_lossy_as_one_unit() {
+        let cases: [(&[u16], &str); 8] = [
+            (&[0xD800], "\u{FFFD}"),
+            (&[0xDC00], "\u{FFFD}"),
+            (&[0x61, 0xD800, 0x62], "a\u{FFFD}b"),
+            (&[0xD800, 0x61], "\u{FFFD}a"),
+            (&[0xDC00, 0xD800], "\u{FFFD}\u{FFFD}"),
+            (&[0x61, 0xD83D, 0xDE00], "a\u{1F600}"),
+            (&[0x61, 0xF1, 0x62], "añb"),
+            (&[], ""),
+        ];
+        for (units, expected) in cases {
+            assert_eq!(
+                lossy(units),
+                (expected.to_owned(), units.len(), units.len()),
+                "{units:x?}"
+            );
+        }
+        let (pair, _, _) = lossy(&[0xD83D, 0xDE00]);
+        assert_eq!(pair.chars().count(), 1, "a valid pair is one character");
+    }
+
+    /// Strings just under, at and past the stack buffer's length (read on
+    /// the heap) read as std's lossy decode of the same units, each ending
+    /// in a pair and a lone surrogate; a mutable string too.
+    #[test]
+    fn a_string_past_the_stack_buffer_reads_lossy_too() {
+        for len in [
+            STACK_UNITS - 1,
+            STACK_UNITS,
+            STACK_UNITS + 1,
+            4 * STACK_UNITS + 3,
+        ] {
+            let mut units: Vec<u16> = "é水".encode_utf16().cycle().take(len - 3).collect();
+            units.extend([0xD83D, 0xDE00, 0xDC00]);
+            let expected = String::from_utf16_lossy(&units);
+            assert_eq!(lossy(&units), (expected, len, len), "{len} units");
+        }
+        let mutable = NSMutableString::from_str("a mutable string, é");
+        assert_eq!(
+            lossy_of(&mutable, str::to_owned),
+            ("a mutable string, é".to_owned(), 19)
+        );
+    }
 
     /// A string with a lone surrogate, alone or among text that converts,
     /// high or low, has UTF-8 length 0 and reads as none, `read` not run:
