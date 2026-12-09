@@ -258,14 +258,15 @@ impl HostWorker {
     }
 
     /// A run that ended without a stop (the executor dropped): close the
-    /// queue (what waits answers `Lost` here, and a later push `Closed`),
-    /// which ends the thread after its current job, and wake it, waiting
-    /// for nothing. A thread a racing push is still making is waited out,
-    /// then woken; with none made, none will be.
+    /// queue (what waits answers `Lost` here, each inside a catch,
+    /// [`answer_each`], and a later push `Closed`), which ends the thread
+    /// after its current job, and wake it, waiting for nothing. A thread a
+    /// racing push is still making is waited out, then woken; with none
+    /// made, none will be.
     pub(crate) fn begin_stop(&self) {
         let mut queued = Vec::new();
         self.shared.queue.close(&mut queued);
-        drop(queued);
+        answer_each(queued, HostError::Lost);
         if let Some(running) = self.thread.get_or_init(|| None) {
             running.waker.wake_by_ref();
         }
@@ -910,6 +911,42 @@ mod tests {
             assert!(!worker.push(after));
         }
         (worker, ticket)
+    }
+
+    /// Whether the thread was made and has ended (tests).
+    fn ended(worker: &HostWorker) -> bool {
+        worker
+            .thread
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|running| {
+                running
+                    .end
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|(handle, _)| handle.is_finished())
+            })
+    }
+
+    /// F-748, the executor dropped without a stop (`begin_stop`, from its
+    /// `Drop`): a panicking sink among the jobs still queued stops neither
+    /// the `Lost` answers after it nor the wake that ends a parked thread.
+    #[test]
+    fn begin_stop_answers_past_a_panicking_sink_and_still_wakes() {
+        let log = Log::default();
+        let (worker, _threads) = recording(None);
+        push(&worker, job(&log));
+        assert!(wait_for(|| worker.parks() >= 1), "made, and parked");
+        let after = job(&log);
+        let ta = after.ticket;
+        // The pushes' unparks are held to the scope's end: only the stop's
+        // own wake reaches the parked thread.
+        let _scope = wake_defer::scope();
+        push(&worker, boom());
+        push(&worker, after);
+        worker.begin_stop();
+        assert_eq!(answers(&log)[1..], [(ta, Err(HostError::Lost))]);
+        assert!(wait_for(|| ended(&worker)), "woken, it found the close");
     }
 
     /// F-748, the drain past its bound: a panicking sink among the jobs

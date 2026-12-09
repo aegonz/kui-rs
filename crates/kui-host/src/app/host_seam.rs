@@ -605,14 +605,20 @@ pub(crate) fn drop_payload(payload: Box<dyn std::any::Any + Send>) {
 /// Answer each of `jobs` `error`, in order, each inside a `catch_unwind`
 /// of its own (F-748): the batches the main thread answers at exit (the
 /// main queues' `Lost`, the worker's drain past its bound and with no
-/// thread) and a refused worker thread's `Unsupported` (in the process
-/// executor's pass, too). A reply sink is app code (a future's waker): a
-/// panic in one is logged and its payload dropped ([`drop_payload`]), and
-/// the answers after it still go, with no unwind out of the exit's steps
-/// (the exit hook still runs; nothing unwinds into AppKit's `terminate:`,
-/// nor out of a run-loop callback, which aborts). A cancel drops,
-/// answering nothing (it carries no sink). Nothing more than the answers
-/// themselves while none panics.
+/// thread, and the worker's close when the executor drops without a stop)
+/// and a refused worker thread's `Unsupported` (in the process executor's
+/// pass, too). A reply sink is app code (a future's waker): a panic in one
+/// is logged and its payload dropped ([`drop_payload`]), and the answers
+/// after it still go, with no unwind out of the exit's steps (the exit
+/// hook still runs; nothing unwinds into AppKit's `terminate:`, nor out of
+/// a run-loop callback, which aborts). A cancel drops, answering nothing
+/// (KUI's cancels carry no sink). Nothing more than the answers themselves
+/// while none panics.
+///
+/// This guards builds that unwind (dev, tests, an app built with
+/// unwinding). In a `panic = "abort"` build (KUI's release profile) a
+/// panicking sink ends the process where it is, and the catch compiles to
+/// nothing.
 pub(crate) fn answer_each(jobs: Vec<HostJob>, error: HostError) {
     for job in jobs {
         let ticket = job.ticket;
@@ -2206,6 +2212,34 @@ mod seam_tests {
         fn reply(self: Box<Self>, _: Result<HostReply, HostError>) {
             panic!("a planted panic in a reply sink");
         }
+    }
+
+    /// A sink that panics with a [`PanicsOnDrop`] payload (F-723's).
+    struct PayloadPanics;
+
+    impl ReplySink for PayloadPanics {
+        fn reply(self: Box<Self>, _: Result<HostReply, HostError>) {
+            std::panic::panic_any(PanicsOnDrop);
+        }
+    }
+
+    /// F-748: a caught answer's payload drops inside a catch of its own
+    /// (`drop_payload`), so a payload whose drop panics still unwinds
+    /// nothing out of the batch, and the answers after it go.
+    #[test]
+    fn a_payload_that_panics_on_drop_stays_inside_the_batch() {
+        let answered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        answer_each(
+            vec![
+                HostJob::new(Activate.into(), Some(Box::new(PayloadPanics))),
+                HostJob::new(
+                    Activate.into(),
+                    Some(Box::new(Recorded(Arc::clone(&answered)))),
+                ),
+            ],
+            HostError::Lost,
+        );
+        assert_eq!(*answered.lock().unwrap(), [Err(HostError::Lost)]);
     }
 
     /// F-748, the main queues' close at exit, before the exit hook: a
