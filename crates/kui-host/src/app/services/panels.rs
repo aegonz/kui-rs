@@ -107,8 +107,10 @@ pub struct PanelEnds {
     /// Panels the table ended: a cancel, a close, a removal, the stop.
     pub ended: u64,
     /// Ended panels whose completion has run since (it answers nothing).
-    /// `ended - settled` panels have not ended in AppKit yet: one that
-    /// stays is a sheet showing that nobody waits for.
+    /// `ended - settled` panels have had no completion yet: one that stays
+    /// is likely a sheet nobody waits for. A completion that ran does not
+    /// prove the sheet left AppKit: AppKit may run it with the sheet still
+    /// on screen, or still queued (`queued_left` then counts it).
     pub settled: u64,
     /// Sheets an end found queued behind another sheet (begun, not yet
     /// shown).
@@ -575,12 +577,13 @@ mod appkit {
 
         /// `cancel:`, as the user's Cancel. A sheet still queued behind
         /// another (begun while one was attached: a replaced sheet's, as
-        /// it animates out) is in its window's `sheets` but not yet shown,
-        /// and AppKit documents ending such a sheet only through its
-        /// window (`endSheet:returnCode:`), not `cancel:`. So when `cancel:`
-        /// leaves it queued, the end asks the window, then orders the
-        /// panel out: otherwise it would show later with no entry, a sheet
-        /// nobody waits for. A sheet shown is ended by `cancel:` alone.
+        /// it animates out) is in its window's `sheets` but not yet shown.
+        /// AppKit's headers describe the queue on the window, and say
+        /// nothing of `cancel:` ending a queued sheet. So when `cancel:`
+        /// leaves it queued, the end asks the window
+        /// (`endSheet:returnCode:`), then orders the panel out: otherwise
+        /// it could show later with no entry, a sheet nobody waits for. A
+        /// sheet shown is ended by `cancel:` alone.
         fn end(&self) {
             let panel = self.kind.panel();
             let queued = self
