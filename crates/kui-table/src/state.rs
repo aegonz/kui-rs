@@ -605,7 +605,10 @@ impl TableState {
         // over the slot the offset moved by, and the hover goes with it. A
         // slot past `count`, or one that shows no key in the hover's band,
         // has no hover; a slot under a resting pointer that shows a key
-        // again has one.
+        // again has one. A clamp that moves the offset by part of a row
+        // shifts them by the nearest whole row, which can be one off until
+        // the next pointer event (the pointer's place in its row is not
+        // kept).
         let shifted = |slot: u16| {
             u16::try_from(i32::from(slot) + moved_rows)
                 .ok()

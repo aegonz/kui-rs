@@ -11,7 +11,7 @@ use kui_core::input::{
     Button as PointerButton, Input, Modifiers, Pending, Point, Stamp, WheelPhase,
 };
 use kui_core::layout::{Align, Axis, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PROPS, PaintCx,
@@ -2442,8 +2442,8 @@ fn hovered_keys_follow_the_rows_level_and_key_under_a_still_pointer() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round (release check I2-I4, M8, M15, M18, M23; gap check G1, G2, G4-G7,
-// G9), 2026-12-09.
+// Offsets at the rows' end, anchors, the head cell, the scrollbar's gutter,
+// and presses.
 // ---------------------------------------------------------------------------
 
 type ShelfSlot = SlotRowBody<
@@ -2512,9 +2512,9 @@ fn hover_y(phases: &Phases, delta: &FrameDelta) -> Option<f32> {
     Some(first)
 }
 
-/// Release check I2: an offset stored past the rows' end is never kept for
-/// growth to release. A shrink pulls it back to the end the table shows, so
-/// the regrow that follows (a data tick) leaves the table where it was.
+/// An offset stored past the rows' end is never kept for growth to release. A
+/// shrink pulls it back to the end the table shows, so the regrow that follows
+/// (a data tick) leaves the table where it was.
 #[test]
 fn a_shrink_then_a_regrow_leaves_the_table_where_it_showed() {
     let (mut phases, st, _, _, mut delta) = mount_interactive(
@@ -2553,9 +2553,9 @@ fn a_shrink_then_a_regrow_leaves_the_table_where_it_showed() {
     );
 }
 
-/// Release check I3 (short table): an anchored insert into a table that
-/// cannot scroll moves nothing, so the pointer and its hover stay on the
-/// slot under the pointer; no offset is stored for later growth to release.
+/// An anchored insert into a table that cannot scroll moves nothing, so the
+/// pointer and its hover stay on the slot under the pointer; no offset is
+/// stored for later growth to release.
 #[test]
 fn an_anchored_insert_into_a_short_table_keeps_the_hover_under_the_pointer() {
     let (mut phases, st, _, _, mut delta) = mount_interactive(
@@ -2601,9 +2601,9 @@ fn an_anchored_insert_into_a_short_table_keeps_the_hover_under_the_pointer() {
     );
 }
 
-/// Release check I3 (full table at its end): an anchored insert that would
-/// scroll past the end scrolls to the end only, and the pointer and its
-/// hover move by the rows the port really scrolled (none here).
+/// At the end of a full table, an anchored insert that would scroll past the
+/// end scrolls to the end only, and the pointer and its hover move by the rows
+/// the port really scrolled (none here).
 #[test]
 fn an_anchored_insert_at_the_end_moves_the_hover_by_the_rows_scrolled() {
     let (mut phases, st, _, _, mut delta) = mount_interactive(
@@ -2651,8 +2651,8 @@ fn an_anchored_insert_at_the_end_moves_the_hover_by_the_rows_scrolled() {
     assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[5]));
 }
 
-/// Gap check G7 (release builds, where a duplicated key is not stopped):
-/// the anchor holds the copy nearest where it was, not the first.
+/// In release builds (where a duplicated key is not stopped) the anchor
+/// holds the copy nearest where it was, not the first.
 #[cfg(not(debug_assertions))]
 #[test]
 fn a_duplicated_anchor_key_holds_the_nearest_copy() {
@@ -2683,89 +2683,6 @@ fn a_duplicated_anchor_key_holds_the_nearest_copy() {
         Some(slots[6]),
         "the anchor holds the copy of key 5 nearest slot 5"
     );
-}
-
-/// `ScrollState::reveal_y` stores no offset past the content's end, and a
-/// reveal that needs no scroll pulls back one stored past it.
-#[test]
-fn a_reveal_stores_no_offset_past_the_end() {
-    kui_core::state! {
-        struct ScrollApp {
-            scroll: ScrollState,
-        }
-    }
-    #[derive(Clone, Copy, PartialEq)]
-    struct Box400;
-    struct Box400Body;
-    impl Body for Box400Body {
-        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-            cx.constraints().constrain(Size::new(200.0, 400.0))
-        }
-    }
-    impl Widget for Box400 {
-        type Body = Box400Body;
-        fn spec(&self) -> MountSpec {
-            MountSpec::new(NodeKind::new(226))
-        }
-        fn make() -> Box400Body {
-            Box400Body
-        }
-    }
-    #[derive(PartialEq)]
-    struct Screen(kui_core::phase::Lens<ScrollApp, ScrollState>);
-    impl Component for Screen {
-        fn view(&self, ui: &mut Ui<'_>) {
-            ui.scroll(self.0).vertical().show(|ui| {
-                ui.add(Box400);
-            });
-        }
-    }
-
-    let mut u = Phases::unrooted(Config::default(), || {}, |_| {});
-    u.set_viewport(200, 100, 1.0);
-    let (themes, st) = {
-        let mut lease = u.lease();
-        let themes = kui_widgets::probe::THEME.install(&mut lease);
-        let st = lease.insert_state(|cx| ScrollApp {
-            scroll: ScrollState::new(cx),
-        });
-        (themes, st)
-    };
-    let mut phases = u.root(themes.root(Screen(ScrollApp::scroll(st))));
-    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
-    phases.frame(true, &mut delta);
-    let stored = |phases: &mut Phases| {
-        let mut y = f32::NAN;
-        phases.lease().update(st, |s, _| y = s.scroll.stored_y());
-        y
-    };
-
-    // The last 20 points with a 40-point margin: 400 + 40 - 100 = 340 is
-    // past the end at 300, so 300 is stored.
-    phases.lease().update(st, |s, marks| {
-        s.scroll.reveal_y(marks, [380.0, 400.0], 40.0);
-    });
-    assert_eq!(stored(&mut phases), 300.0);
-
-    // A span below the content (not laid out yet) may scroll to show it.
-    phases.lease().update(st, |s, marks| {
-        s.scroll.reveal_y(marks, [500.0, 520.0], 0.0);
-    });
-    assert_eq!(stored(&mut phases), 420.0);
-
-    // Stored past the end, a reveal of a span in view pulls it back.
-    phases.lease().update(st, |s, marks| {
-        s.scroll.set_offset_in(marks, 0.0, 999.0);
-        s.scroll.reveal_y(marks, [300.0, 320.0], 0.0);
-    });
-    assert_eq!(stored(&mut phases), 300.0);
-
-    // Against a content height the caller names (rows written this frame):
-    // 200 points of content in 100 end at 100.
-    phases.lease().update(st, |s, marks| {
-        s.scroll.reveal_y_within(marks, [180.0, 200.0], 10.0, 200.0);
-    });
-    assert_eq!(stored(&mut phases), 100.0);
 }
 
 /// Columns whose first (the head cell's) drops first.
@@ -2845,9 +2762,9 @@ fn mount_cols(
     (phases, table, slots, delta)
 }
 
-/// Release check I4: the head cell is column 0's. While a tier hides column
-/// 0, a row with a head draws its own figure in the first visible column,
-/// as a row without one does, and a keyless row with a head draws nothing.
+/// The head cell is column 0's. While a tier hides column 0, a row with a head
+/// draws its own figure in the first visible column, as a row without one does,
+/// and a keyless row with a head draws nothing.
 #[test]
 fn a_tier_that_hides_column_0_hides_the_head_cell() {
     let head = Cell::Text(InlineText::from_str_truncating("HD"), Tone::Plain);
@@ -2884,9 +2801,9 @@ fn a_tier_that_hides_column_0_hides_the_head_cell() {
     );
 }
 
-/// Gap check G1: with its scrollbar, the action keys end left of the bar
-/// (`x1 <= W - inset - thickness`), and a press on the shown bar reaches no
-/// row; with the bar not shown (rows fit), a press there selects the row.
+/// With its scrollbar, the action keys end left of the bar (`x1 <= W - inset -
+/// thickness`), and a press on the shown bar reaches no row; with the bar not
+/// shown (rows fit), a press there selects the row.
 #[test]
 fn the_rail_keeps_clear_of_the_scrollbar_and_its_presses() {
     // Probe metrics: inset 2, thickness 6, so the bar's zone is [392, 400].
@@ -2951,10 +2868,10 @@ fn the_rail_keeps_clear_of_the_scrollbar_and_its_presses() {
     assert_eq!(shelf.table.cursor(&lease).key, Some(1));
 }
 
-/// Gap check G6: below one column and the rail, the rail stays inside the
-/// row (every glyph starts inside the width), and the column is cut to the
-/// room left of the rail: its figures, or its overflow mark, start left of
-/// the rail's leading pad.
+/// Below one column and the rail, the rail stays inside the row (every glyph
+/// starts inside the width), and the column is cut to the room left of the
+/// rail: its figures, or its overflow mark, start left of the rail's leading
+/// pad.
 #[test]
 fn below_one_column_and_the_rail_the_tracks_stay_inside_the_row() {
     // One 6-character column and ACTIONS: the rail is 6 + 36 + 4 + 24 + 24
@@ -3078,23 +2995,23 @@ fn set_gate(phases: &mut Phases, gate: StateId<Gate>, shown: u8, delta: &mut Fra
     phases.frame(false, delta);
 }
 
-/// Gap check G2: an unmounted table gets no `Leave`, so its pointer slot
-/// and hover stay in the state; the next mount's first Place drops them.
-/// The remounted table draws no hover the pointer is not over, and an
-/// insert with the pointer elsewhere shows the new rows at the top.
-#[test]
-fn a_remounted_table_forgets_the_pointer_of_its_last_mount() {
+/// Hover slot 1 of shelf A, take A off the table (`away`: 1 swaps the
+/// mounted table to shelf B, 2 unmounts it), move the pointer to where the
+/// head is, and show A again. A got no `Leave` while it was not shown, so
+/// its pointer slot and hover stayed in its state; the first Place that
+/// shows it again drops them. It draws no hover the pointer is not over,
+/// and an insert with the pointer elsewhere shows the new rows at the top.
+fn a_table_shown_again_forgets_its_old_pointer(away: u8) {
     let (mut phases, gate, [a, _], mut delta) = mount_gated();
     let now = Instant::now();
     move_to(&mut phases, Point::new(50.0, 50.0), now, &mut delta);
     assert_eq!(
         hover_y(&phases, &delta),
         Some(20.0),
-        "positive control: slot 1 is hovered"
+        "away {away}: positive control: slot 1 is hovered"
     );
 
-    // Unmount; the pointer moves to where the head will be; remount.
-    set_gate(&mut phases, gate, 2, &mut delta);
+    set_gate(&mut phases, gate, away, &mut delta);
     move_to(
         &mut phases,
         Point::new(50.0, 10.0),
@@ -3102,10 +3019,12 @@ fn a_remounted_table_forgets_the_pointer_of_its_last_mount() {
         &mut delta,
     );
     set_gate(&mut phases, gate, 0, &mut delta);
+    delta.reset();
+    phases.replay(&mut delta);
     assert_eq!(
         hover_y(&phases, &delta),
         None,
-        "the remounted table draws no hover"
+        "away {away}: A draws no hover"
     );
 
     // Two rows above at offset 0, the pointer over the head: no anchor.
@@ -3115,13 +3034,27 @@ fn a_remounted_table_forgets_the_pointer_of_its_last_mount() {
     assert_eq!(
         phases.hit(Point::new(50.0, 30.0)),
         Some(slots[0]),
-        "the new top row shows: the table is at offset 0"
+        "away {away}: the new top row shows: the table is at offset 0"
     );
 }
 
-/// Gap check G5: a click binds the table it was made on. Two clicks on one
-/// slot with the table's source swapped between them activate nothing; a
-/// third, on the new source's row, does.
+/// An unmounted table gets no `Leave`; remounted, it forgets the pointer
+/// of its last mount.
+#[test]
+fn a_remounted_table_forgets_the_pointer_of_its_last_mount() {
+    a_table_shown_again_forgets_its_old_pointer(2);
+}
+
+/// A source swapped away gets no `Leave` either; swapped back on the same
+/// mount, it forgets the pointer it had.
+#[test]
+fn a_source_swapped_back_forgets_the_pointer_it_had() {
+    a_table_shown_again_forgets_its_old_pointer(1);
+}
+
+/// A click binds the table it was made on. Two clicks on one slot with the
+/// table's source swapped between them activate nothing; a third, on the new
+/// source's row, does.
 #[test]
 fn a_source_swap_between_two_clicks_activates_nothing() {
     let (mut phases, gate, [a, b], mut delta) = mount_gated();
@@ -3154,9 +3087,9 @@ fn a_source_swap_between_two_clicks_activates_nothing() {
     );
 }
 
-/// Gap check G4: a double click cannot start on a blank row, whether the
-/// row turns live between the clicks (one key) or another key's live row
-/// takes the slot (two keys).
+/// A double click cannot start on a blank row, whether the row turns live
+/// between the clicks (one key) or another key's live row takes the slot (two
+/// keys).
 #[test]
 fn a_double_click_cannot_start_on_a_blank_row() {
     let (mut phases, st, _, _, mut delta) = mount_interactive(
@@ -3238,10 +3171,10 @@ fn button(phases: &mut Phases, down: bool, button: PointerButton, at: Point, now
     phases.dispatch(&mut pending, now);
 }
 
-/// Gap check G9 (under Soft Rubber, whose pressed row and keys draw
-/// otherwise than hovered ones): the pressed look is the hover rect's bit. A primary press
-/// made while another button is held gets no click, and the row it left
-/// draws hovered, not pressed, under a pointer moving with no button down.
+/// Under Soft Rubber, whose pressed row and keys draw otherwise than hovered
+/// ones, the pressed look is the hover rect's bit. A primary press made while
+/// another button is held gets no click, and the row it left draws hovered, not
+/// pressed, under a pointer moving with no button down.
 #[test]
 fn a_press_that_gets_no_click_leaves_no_pressed_look() {
     let (mut phases, _, _, _, mut delta) = mount_interactive(
@@ -3276,11 +3209,11 @@ fn a_press_that_gets_no_click_leaves_no_pressed_look() {
     );
 }
 
-/// Release check M18 (under Soft Rubber, whose pressed keys draw otherwise
-/// than idle ones): while a key is pressed, only that key draws pressed,
-/// and only under the pointer. A press on key 20 that moves (inside the
-/// drag slop) onto key 21, flush beside it, draws as a press on the row's
-/// body does: the row pressed, every key idle.
+/// Under Soft Rubber, whose pressed keys draw otherwise than idle ones, while a
+/// key is pressed, only that key draws pressed, and only under the pointer. A
+/// press on key 20 that moves (inside the drag slop) onto key 21, flush beside
+/// it, draws as a press on the row's body does: the row pressed, every key
+/// idle.
 #[test]
 fn a_pressed_key_alone_draws_pressed() {
     let pressed_at = |down: Point, then: Point| {
@@ -3309,11 +3242,10 @@ fn a_pressed_key_alone_draws_pressed() {
     assert_eq!(onto_21, on_body, "the key beside it does not draw pressed");
 }
 
-/// Release check M23 (MT-13 test 2 case (c), anchored): on a table
-/// scrolled to 40, a press on a micro key or on a row body (the second of
-/// a double click), then three rows inserted above, moves the pressed row
-/// three slots down under the pointer: the release fires nothing, and the
-/// key selected at the down stays selected.
+/// MT-13 test 2 case (c), anchored: on a table scrolled to 40, a press on a
+/// micro key or on a row body (the second of a double click), then three rows
+/// inserted above, moves the pressed row three slots down under the pointer:
+/// the release fires nothing, and the key selected at the down stays selected.
 #[test]
 fn an_anchored_insert_between_down_and_up_fires_nothing() {
     for x in [318.0_f32, 20.0] {
@@ -3363,4 +3295,142 @@ fn an_anchored_insert_between_down_and_up_fires_nothing() {
         assert!(shelf.hits.get(&lease).is_empty(), "x {x}: no RowHit");
         assert_eq!(shelf.table.cursor(&lease).key, Some(2), "x {x}");
     }
+}
+
+/// Two anchored `set_rows` in one update, each inserting two rows above a
+/// table scrolled to its end, keep the old top row at the top: the second
+/// reads the offset the first stored, against the first's rows, not the
+/// extent the port last placed.
+#[test]
+fn two_anchored_set_rows_in_one_update_keep_the_top_row() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        20,
+        20,
+        (0..10_u32).map(Slot::row),
+        (400, 120),
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    let ten: Vec<u32> = (0..10).collect();
+    write_rows(&mut phases, st, &ten, 10, &mut delta);
+    let slots = nodes_of::<ShelfSlot>(&phases);
+    wheel(
+        &mut phases,
+        Point::new(50.0, 10.0),
+        -1_000.0,
+        Instant::now(),
+        &mut delta,
+    );
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[5]),
+        "positive control: key 5 at the top"
+    );
+    phases.lease().update(st, |s, marks| {
+        let first: Vec<u32> = [10, 11].into_iter().chain(0..10).collect();
+        s.table
+            .set_rows(marks, first.into_iter().map(Slot::row), 12);
+        let second: Vec<u32> = [12, 13, 10, 11].into_iter().chain(0..10).collect();
+        s.table
+            .set_rows(marks, second.into_iter().map(Slot::row), 14);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[9]),
+        "key 5 (now slot 9) stays at the top"
+    );
+}
+
+/// A long press ends the press it started on. With a `GESTURES` node on
+/// the hover chain, a press held 500 ms on key 20 fires a long press: no
+/// key draws pressed after it, and the release fires no `RowAct`. Control:
+/// with no `GESTURES` node, the same held press draws the key pressed and
+/// its release fires it.
+#[test]
+fn a_long_press_ends_the_press_it_started_on() {
+    let run = |gestures: bool| {
+        let (mut phases, st, _, _, mut delta) = mount_interactive(
+            10,
+            6,
+            (0..6_u32).map(Slot::row),
+            (400, 200),
+            &kui_theme_rubber::THEME,
+            &ACTIONS,
+        );
+        // Row 1 (y 50); key 20 ("A") spans [340, 364].
+        let at = Point::new(352.0, 50.0);
+        let slot = phases.hit(at).expect("a slot under key 20");
+        if gestures {
+            let flags = phases.nodes().node(slot).expect("slot node").flags();
+            phases
+                .lease()
+                .set_flags(slot, flags | NodeFlags::GESTURES)
+                .expect("slot flags");
+        }
+        let t0 = Instant::now();
+        move_to(&mut phases, at, t0, &mut delta);
+        let idle = held_hover_quads(&mut phases, &mut delta);
+        button(&mut phases, true, PointerButton::Primary, at, t0);
+        // Past the long press's deadline: it fires first (when armed).
+        let held = t0 + Duration::from_millis(600);
+        move_to(&mut phases, at, held, &mut delta);
+        let after_hold = held_hover_quads(&mut phases, &mut delta);
+        button(&mut phases, false, PointerButton::Primary, at, held);
+        let lease = phases.lease();
+        let acts = lease.state(st).expect("shelf").acts.get(&lease).len();
+        (after_hold == idle, acts)
+    };
+    assert_eq!(
+        run(false),
+        (false, 1),
+        "positive control: the held key draws pressed, and its release fires it"
+    );
+    assert_eq!(
+        run(true),
+        (true, 0),
+        "after a long press no key draws pressed and the release fires nothing"
+    );
+}
+
+/// Nine row actions: one more than a slot has key tracks.
+static NINE_ACTIONS: [RowAction; 9] = [
+    RowAction::new(1, "1"),
+    RowAction::new(2, "2"),
+    RowAction::new(3, "3"),
+    RowAction::new(4, "4"),
+    RowAction::new(5, "5"),
+    RowAction::new(6, "6"),
+    RowAction::new(7, "7"),
+    RowAction::new(8, "8"),
+    RowAction::new(9, "9"),
+];
+
+/// A ninth row action stops where its table is built: a slot holds at
+/// most 8 key tracks.
+#[test]
+#[should_panic(expected = "at most 8 row actions (Table::row_actions)")]
+fn a_ninth_row_action_stops_where_the_table_is_built() {
+    let _ = mount_interactive(
+        4,
+        4,
+        (0..4_u32).map(Slot::row),
+        (600, 120),
+        &kui_widgets::probe::THEME,
+        &NINE_ACTIONS,
+    );
+}
+
+/// The control: eight row actions build and mount.
+#[test]
+fn eight_row_actions_mount() {
+    let _ = mount_interactive(
+        4,
+        4,
+        (0..4_u32).map(Slot::row),
+        (600, 120),
+        &kui_widgets::probe::THEME,
+        &NINE_ACTIONS[..8],
+    );
 }

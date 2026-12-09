@@ -3027,3 +3027,86 @@ fn a_scale_only_change_re_snaps_the_scroll_row_and_child_offset_together() {
     // 10.5 pt at 1.25x is 13.125 px -> 13 px = 10.4 pt.
     window.assert_agree(1.25, -13.0 / 1.25, "1.5x -> 1.25x");
 }
+
+/// `ScrollState::reveal_y` stores no offset past the content's end, and a
+/// reveal that needs no scroll pulls back one stored past it.
+#[test]
+fn a_reveal_stores_no_offset_past_the_end() {
+    kui_core::state! {
+        struct ScrollApp {
+            scroll: ScrollState,
+        }
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    struct Box400;
+    struct Box400Body;
+    impl Body for Box400Body {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(200.0, 400.0))
+        }
+    }
+    impl Widget for Box400 {
+        type Body = Box400Body;
+        fn spec(&self) -> MountSpec {
+            MountSpec::new(NodeKind::new(226))
+        }
+        fn make() -> Box400Body {
+            Box400Body
+        }
+    }
+    #[derive(PartialEq)]
+    struct Screen(kui_core::phase::Lens<ScrollApp, ScrollState>);
+    impl Component for Screen {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.scroll(self.0).vertical().show(|ui| {
+                ui.add(Box400);
+            });
+        }
+    }
+
+    let mut u = Phases::unrooted(Config::default(), || {}, |_| {});
+    u.set_viewport(200, 100, 1.0);
+    let (themes, st) = {
+        let mut lease = u.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| ScrollApp {
+            scroll: ScrollState::new(cx),
+        });
+        (themes, st)
+    };
+    let mut phases = u.root(themes.root(Screen(ScrollApp::scroll(st))));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    let stored = |phases: &mut Phases| {
+        let mut y = f32::NAN;
+        phases.lease().update(st, |s, _| y = s.scroll.stored_y());
+        y
+    };
+
+    // The last 20 points with a 40-point margin: 400 + 40 - 100 = 340 is
+    // past the end at 300, so 300 is stored.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y(marks, [380.0, 400.0], 40.0);
+    });
+    assert_eq!(stored(&mut phases), 300.0);
+
+    // A span below the content (not laid out yet) may scroll to show it.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y(marks, [500.0, 520.0], 0.0);
+    });
+    assert_eq!(stored(&mut phases), 420.0);
+
+    // Stored past the end, a reveal of a span in view pulls it back.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.set_offset_in(marks, 0.0, 999.0);
+        s.scroll.reveal_y(marks, [300.0, 320.0], 0.0);
+    });
+    assert_eq!(stored(&mut phases), 300.0);
+
+    // Against a content height the caller names (rows written this frame):
+    // 200 points of content in 100 end at 100.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y_within(marks, [180.0, 200.0], 10.0, 200.0);
+    });
+    assert_eq!(stored(&mut phases), 100.0);
+}
