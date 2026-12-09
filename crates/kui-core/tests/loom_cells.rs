@@ -4,7 +4,9 @@
 //! cell rows, the window's changed bits ([`Changes`]) and the exposure
 //! that clears a waker's cover flag (`Changes::uncover`), the inbox (its
 //! merge at every push, and the waker a full non-blocking push leaves),
-//! the latest map, a later window's subscription
+//! the latest map, the row table (a slot assigned while its row is
+//! written, two writers beside the UI thread and the worker, the worker's
+//! wait), a later window's subscription
 //! to a cell made for several (the pairing per cell shape, and the
 //! slots' reuse across a writer, a last drop and a drain), and a window's
 //! host outbox (`src/host/outbox.rs`) as the producer of the hand-off's
@@ -40,6 +42,7 @@ mod cells {
     pub(crate) mod changed;
     pub(crate) mod latest;
     pub(crate) mod marks;
+    pub(crate) mod row_table;
     pub(crate) mod seqlock;
     pub(crate) mod shared;
     pub(crate) mod sync;
@@ -63,6 +66,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cells::Changes;
 use cells::latest::Latest;
+use cells::row_table::{Capacity, RowTable};
 use cells::shared::Shared;
 use inbox::{Budget, Closed, Inbox, Never, Tail, TryPushError};
 use kui_types::host::{
@@ -1124,5 +1128,121 @@ fn host_outbox_close_racing_a_push_answers_each_job_once() {
             (true, true) => assert_eq!(answers, [(1, Ok(HostReply::Done))]),
             (true, false) => assert_eq!(answers, [(1, Err(HostError::Closed))]),
         }
+    });
+}
+
+/// Test 21 of the 1.5 note (`realize_reads_newest`). A writer writes a
+/// row twice while the UI thread shows it in a slot (the window moving
+/// onto it) and drains once if the table is reported. Once the writer is
+/// done, the slot shows the last row or the table's bit is set (the wake
+/// that brings it was not lost), and a last drain ends on the last row:
+/// the slot's key and its copy are taken under one lock, so a write lands
+/// in the copy or sees the slot.
+#[test]
+fn a_slot_assigned_while_its_row_is_written_never_misses_the_newest() {
+    model_counted("row table assign", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            worker: _worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
+        let key = tx.insert(0).expect("room");
+        let writer = thread::spawn(move || {
+            tx.upsert(key, 1).expect("open");
+            tx.upsert(key, 2).expect("open");
+            tx
+        });
+        let mut shown = u32::MAX;
+        slots
+            .assign(&[(0, key)], |_, row| shown = *row)
+            .expect("known");
+        if changes.take(|_| {}) {
+            feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
+        }
+        let _tx = writer.join().expect("writer");
+        assert!(
+            shown == 2 || changes.take(|_| {}),
+            "the slot shows {shown} with no wake to follow"
+        );
+        feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
+        assert_eq!(shown, 2);
+    });
+}
+
+/// Test 22 of the 1.5 note (`two_writers_one_key`). Two writers write one
+/// shown key while the UI thread drains and the worker takes, once each,
+/// racing them. Once both are done: the slot shows the table's row or a
+/// wake waits for it, and after a last drain and take, the slot, the
+/// worker's mirror and the table hold one row: each write marks the slot
+/// and the worker in the lock that stores it.
+#[test]
+fn two_writers_leave_the_slot_and_the_worker_on_one_row() {
+    model_counted("row table two writers", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            mut worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
+        let key = tx.insert(0).expect("room");
+        let (mut shown, mut mirror) = (u32::MAX, u32::MAX);
+        slots
+            .assign(&[(0, key)], |_, row| shown = *row)
+            .expect("known");
+        let writers: Vec<_> = (1..=2)
+            .map(|value| {
+                let tx = tx.clone();
+                thread::spawn(move || tx.upsert(key, value).expect("open"))
+            })
+            .collect();
+        worker.take(|_, row| mirror = *row.expect("live"));
+        if changes.take(|_| {}) {
+            feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
+        }
+        for writer in writers {
+            writer.join().expect("writer");
+        }
+        let last = tx.get(key).expect("live");
+        assert!(
+            shown == last || changes.take(|_| {}),
+            "the slot shows {shown}, the table {last}, with no wake"
+        );
+        feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
+        worker.take(|_, row| mirror = *row.expect("live"));
+        assert_eq!((shown, mirror), (last, last));
+    });
+}
+
+/// The worker's wait across threads. The worker waits and takes until the
+/// table closes, while the UI thread writes a row, nudges and then drops
+/// the table's drain. The worker never sleeps through a write, a nudge or
+/// the close (loom fails a model in which every thread blocks), and its
+/// mirror ends on the last row.
+#[test]
+fn the_workers_wait_never_sleeps_through_a_write_or_the_close() {
+    model_counted("row table wait", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            feed,
+            slots: _slots,
+            mut worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
+        let key = tx.insert(0).expect("room");
+        let reader = thread::spawn(move || {
+            let mut mirror = u32::MAX;
+            while worker.wait() {
+                worker.take(|_, row| mirror = *row.expect("live"));
+            }
+            worker.take(|_, row| mirror = *row.expect("live"));
+            mirror
+        });
+        tx.upsert(key, 1).expect("open");
+        tx.nudge();
+        drop(feed);
+        assert_eq!(reader.join().expect("worker"), 1);
     });
 }
