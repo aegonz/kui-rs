@@ -140,22 +140,26 @@
 //!
 //!    After idle. A frame planned more than (drawables + floor) refreshes
 //!    after the previous target has no queue in front of it: every frame
-//!    before it reached the glass long ago. A skip or probe still due then
-//!    is dropped, not applied to it (it would only show the frame a refresh
-//!    later; a probe dropped so tested nothing and does not double the gap
-//!    to the next), and its reading does not count toward the floor-rise
-//!    rule (a frame after idle can land deeper than a steady one for
-//!    reasons no queue explains). A rest of more than [`FLOOR_SPAN`] keeps
-//!    the floor read before it, as if read with the first reading after
-//!    it: alone in the span, that reading would be the floor, and a burst
-//!    whose first frame landed a refresh deeper would run a refresh late
-//!    until the first probe, [`PROBE_FIRST_GAP`] later. Judged against the
-//!    kept floor, it skips, and the burst drains. The floor is kept across
-//!    every such rest, so while frames stay more than [`FLOOR_SPAN`] apart
-//!    it is the lowest reading since the last burst; a burst's own readings
-//!    replace it within [`FLOOR_SPAN`], and a path that went deeper becomes
-//!    the floor by the floor-rise rule (four skipped targets, with the
-//!    check's).
+//!    before it reached the glass long ago. Counted in whole refreshes,
+//!    with an eighth of a refresh's tolerance: a target the grid puts just
+//!    past the edge's refresh, by a presented time's jitter or by the phase
+//!    the grid drifted through during a rest, is still on it; the adaptive
+//!    panel's half-refresh steps stay past it. A skip or probe still due
+//!    then is dropped, not applied to it (it would only show the frame a
+//!    refresh later; a probe dropped so tested nothing and does not double
+//!    the gap to the next), and its reading does not count toward the
+//!    floor-rise rule (a frame after idle can land deeper than a steady one
+//!    for reasons no queue explains). A rest of more than [`FLOOR_SPAN`]
+//!    keeps the floor read before it, as if read with the first reading
+//!    after it: alone in the span, that reading would be the floor, and a
+//!    burst whose first frame landed a refresh deeper would run a refresh
+//!    late until the first probe, [`PROBE_FIRST_GAP`] later. Judged against
+//!    the kept floor, it skips, and the burst drains. The floor is kept
+//!    across every such rest, so while frames stay more than [`FLOOR_SPAN`]
+//!    apart it is the lowest reading since the last burst; a burst's own
+//!    readings replace it within [`FLOOR_SPAN`], and a path that went
+//!    deeper becomes the floor by the floor-rise rule (four skipped
+//!    targets, with the check's).
 //! 5. **The lead is planned from the frame's predicted GPU end** (ADR-050,
 //!    [`PacePlan::GpuEnd`], the default). The present call returns before
 //!    the GPU is done, so a fixed lead serves one GPU cost. The host gives
@@ -798,8 +802,10 @@ struct Plan {
     call_ns: u64,
     reserve_ns: i64,
     on_grid: bool,
-    /// More than (drawables + floor) refreshes after the previous target:
-    /// no queue is in front of it (rule 4).
+    /// Past the after-idle edge ([`Pacer::idle_edge_ns`]): more than
+    /// (drawables + floor) whole refreshes after the previous target, with
+    /// an eighth of a refresh's tolerance, so no queue is in front of it
+    /// (rule 4).
     after_idle: bool,
     lead: Lead,
     /// Planned again after a late wake: woken late again, it is planned
@@ -2016,7 +2022,7 @@ impl Pacer {
         let reaches = |target_ns: u64| self.glass_on(target_ns, floor) >= present_ns;
         let mut low = first_ns;
         if let Some(last) = self.last_target_ns {
-            let edge = last.saturating_add(self.queue_ns(floor));
+            let edge = self.idle_edge_ns(last, floor);
             while low <= edge {
                 if reaches(low) {
                     return low;
@@ -2121,9 +2127,10 @@ impl Pacer {
         (lead_ns.saturating_add(rise).min(ceiling).max(lead_ns), lead)
     }
 
-    /// Whether a frame aimed at `target_ns` comes after idle: more than
-    /// (drawables + floor) refreshes after the previous target, so every
-    /// frame before it has reached the glass (rule 4).
+    /// Whether a frame aimed at `target_ns` comes after idle: past
+    /// [`Self::idle_edge_ns`], more than (drawables + floor) whole
+    /// refreshes after the previous target with an eighth of a refresh's
+    /// tolerance, so every frame before it has reached the glass (rule 4).
     fn after_idle(&self, target_ns: u64) -> bool {
         self.after_idle_on(target_ns, self.window.floor())
     }
@@ -2131,7 +2138,24 @@ impl Pacer {
     /// [`Self::after_idle`] on the floor `floor`.
     fn after_idle_on(&self, target_ns: u64, floor: Option<i64>) -> bool {
         self.last_target_ns
-            .is_some_and(|last| target_ns > last.saturating_add(self.queue_ns(floor)))
+            .is_some_and(|last| target_ns > self.idle_edge_ns(last, floor))
+    }
+
+    /// The after-idle edge after the target `last` on the floor `floor`:
+    /// (drawables + floor) refreshes on, with an eighth of a refresh's
+    /// tolerance (F-710). Targets lie on the grid, so a target on the edge's
+    /// refresh can sit a little past it for two reasons: the grid
+    /// re-anchors on each presented time, whose jitter reaches about 22 us
+    /// on the panel's run-2 traces, and after a rest the first reading moves
+    /// the grid onto the display's true phase while the previous target
+    /// stays on the phase the grid drifted to. An eighth (1.04 ms at
+    /// 120 Hz) holds both with room; a drift past it still classes the
+    /// edge's frame after idle, once a rest at most. It stays three eighths
+    /// short of the adaptive panel's half-refresh steps, which stay after
+    /// idle: half a refresh's tolerance would flip those on nanoseconds.
+    fn idle_edge_ns(&self, last: u64, floor: Option<i64>) -> u64 {
+        last.saturating_add(self.queue_ns(floor))
+            .saturating_add(self.grid.period_ns() / 8)
     }
 
     /// The deepest queue in front of a frame on the floor `floor`: drawables
@@ -7589,6 +7613,147 @@ mod tests {
             (edge + t, true, cold),
             "present"
         );
+    }
+
+    /// F-710: at floor 0 with two drawables, a frame on the queue's last
+    /// refresh (the previous target + 2 T) is not after idle when the
+    /// grid's anchor came a nanosecond late (a presented time's jitter): it
+    /// is planned there, led warm, not cold, as a plain frame and as a
+    /// present deadline's. The edge holds an eighth of a refresh's
+    /// tolerance; targets further past it stay after idle, led cold, as
+    /// before: a fifth of a refresh (clearly off the edge's refresh) and
+    /// about half (the adaptive panel's half-refresh steps).
+    #[test]
+    fn a_target_a_nanosecond_past_the_queue_is_not_after_idle() {
+        let mut sim = Sim::gpu_end(PANEL, 0, 0, MS, 3_000 * US).with_drawables(1_100 * US);
+        sim.run(200);
+        let floor = sim.pacer.floor();
+        assert_eq!((floor, PANEL.drawables()), (Some(0), 2));
+        let t = sim.pacer.grid().period_ns();
+        let last = sim.pacer.last_target_ns.expect("a frame");
+        assert_eq!(sim.pacer.queue_ns(floor), 2 * t);
+        let edge = last + 2 * t;
+        let anchor = sim.pacer.grid().anchor_ns().expect("an anchor");
+        assert_eq!(
+            (last - anchor) % t,
+            0,
+            "the anchor on the targets' refreshes"
+        );
+        // A cold lead is held at the start; the warm one is planned from
+        // the GPU prediction.
+        let (warm, lead) = sim.pacer.lead_of(false);
+        assert!(!lead.held && sim.pacer.lead_of(true).1.held);
+        // The anchor `late` past the targets' refreshes: the grid's
+        // targets move with it.
+        for (late, idle) in [
+            (1, false),
+            (t / 8, false),
+            (t / 8 + 1, true),
+            (t / 5, true),
+            (t / 2 - 1, true),
+            (t / 2, true),
+            (t / 2 + 1, true),
+        ] {
+            let mut pacer = sim.pacer.clone();
+            pacer.grid.observe(anchor + late);
+            let target = edge + late;
+            // Deciding where the first refresh the frame can make is the
+            // one on the edge.
+            let now = add_signed(target - t / 2 - WORK, -warm);
+            assert!(now > sim.now);
+            let mut decided = pacer.clone();
+            let _ = decided.decide(now, WORK);
+            let plan = decided.plan.expect("a plan, held");
+            assert_eq!(
+                (
+                    plan.target_ns,
+                    plan.after_idle,
+                    plan.reserve_ns,
+                    plan.lead.held
+                ),
+                (target, idle, warm, idle),
+                "plain, {late} ns late"
+            );
+            let at = pacer.glass_on(target, floor);
+            let (plan, _) = pacer.present_plan_of(now, WORK, at);
+            assert_eq!(
+                (
+                    plan.target_ns,
+                    plan.after_idle,
+                    plan.reserve_ns,
+                    plan.lead.held
+                ),
+                (target, idle, warm, idle),
+                "present, {late} ns late"
+            );
+        }
+    }
+
+    /// F-710: the present solve walks up to the after-idle edge with its
+    /// tolerance. On the DELL at floor 1 (three drawables), mid-slew from
+    /// above, with the grid's anchor a nanosecond late, a deadline between
+    /// the edge's glass and the next target's takes the edge's target, as
+    /// on an exact grid.
+    #[test]
+    fn a_late_anchor_keeps_a_mid_slew_deadline_on_the_edge() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        let last = sim.pacer.last_target_ns.expect("a frame");
+        let floor = sim.pacer.floor();
+        assert_eq!((floor, DELL.drawables()), (Some(1), 3));
+        let anchor = sim.pacer.grid().anchor_ns().expect("an anchor");
+        assert_eq!((last - anchor) % t, 0);
+        sim.pacer.grid.observe(anchor + 1);
+        sim.pacer.glass.offset_ns = 3 * t;
+        sim.pacer.glass.glass_ns = last + 3 * t;
+        let edge = last + 4 * t + 1;
+        let idle = last + 4 * t + t / 8;
+        assert!(!sim.pacer.after_idle(idle) && sim.pacer.after_idle(idle + 1));
+        let (on, past) = (
+            sim.pacer.glass_on(edge, floor),
+            sim.pacer.glass_on(edge + t, floor),
+        );
+        assert!(on > past, "the glass goes back across the edge");
+        let at = past + (on - past) / 2;
+        let (plan, _) = sim.pacer.present_plan_of(sim.now, WORK, at);
+        assert_eq!((plan.target_ns, plan.after_idle), (edge, false));
+    }
+
+    /// F-710: at floor 0, a present deadline's skip of one refresh that
+    /// drains onto the queue's last refresh, a nanosecond past it on a late
+    /// anchor, is taken there: the frame is led warm, judged from, and the
+    /// skip is not dropped as after idle.
+    #[test]
+    fn a_skip_onto_the_edge_on_a_late_anchor_is_taken() {
+        let mut sim = Sim::gpu_end(PANEL, 0, 0, MS, 3_000 * US).with_drawables(1_100 * US);
+        sim.run(200);
+        let floor = sim.pacer.floor();
+        assert_eq!(floor, Some(0));
+        let t = sim.pacer.grid().period_ns();
+        let last = sim.pacer.last_target_ns.expect("a frame");
+        let anchor = sim.pacer.grid().anchor_ns().expect("an anchor");
+        assert_eq!((last - anchor) % t, 0);
+        let mut pacer = sim.pacer.clone();
+        pacer.grid.observe(anchor + 1);
+        pacer.skip_due = 1;
+        let edge = last + 2 * t + 1;
+        // A deadline the next target would make.
+        let at = pacer.glass_on(last + t + 1, floor) - t / 3;
+        let dropped = pacer.counts().dropped_after_idle;
+        let start_ns = pacer
+            .present_start(sim.now, WORK, at)
+            .expect("a start")
+            .max(sim.now);
+        let PaceDecision::Start(start) = pacer.decide_for(start_ns, WORK, Some(at)) else {
+            panic!("the frame starts at its start")
+        };
+        assert_eq!((start.target_ns, start.lead_held), (edge, false));
+        assert_eq!(
+            (pacer.counts().dropped_after_idle, pacer.skip_due),
+            (dropped, 0)
+        );
+        assert_eq!(pacer.judge_from, Some(edge));
     }
 
     /// F-446 (Neon, F-446 council): a skip due that moves a present
