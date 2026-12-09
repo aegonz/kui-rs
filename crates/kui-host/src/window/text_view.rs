@@ -669,11 +669,11 @@ macro_rules! forward {
 }
 
 /// Forward the key event `$event` to winit's view's `$sel` as winit can
-/// read it ([`readable_key`]): itself, a copy, or, when no copy could be
-/// made, not at all.
+/// read it, `$readable` ([`readable_key`]): itself, a copy, or, when no
+/// copy could be made, not at all.
 macro_rules! forward_key {
-    ($view:expr, $sel:ident : $event:expr) => {
-        match readable_key($event) {
+    ($view:expr, $sel:ident : $event:expr, $readable:expr) => {
+        match $readable {
             Readable::Itself => forward!($view, $sel: $event),
             Readable::Copy(copy) => forward!($view, $sel: &*copy),
             Readable::Unreadable => {}
@@ -884,10 +884,15 @@ define_class!(
                     None => (false, None),
                 },
                 |note| {
-                    if let Some(note) = note {
+                    // A key that cannot go to winit leaves no note for
+                    // the next one.
+                    let readable = readable_key(event);
+                    if let Some(note) = note
+                        && !matches!(readable, Readable::Unreadable)
+                    {
                         self.ivars().notes.push(note);
                     }
-                    forward_key!(self, keyDown: event);
+                    forward_key!(self, keyDown: event, readable);
                 },
             );
         }
@@ -898,7 +903,7 @@ define_class!(
             if stopped.remove(event.keyCode()) {
                 self.ivars().stopped.set(stopped);
             } else {
-                forward_key!(self, keyUp: event);
+                forward_key!(self, keyUp: event, readable_key(event));
             }
         }
 
@@ -3652,6 +3657,29 @@ mod tests {
             assert_eq!(strings, read.map(|text| Some(text.to_owned())));
             assert_eq!(fields(&copy), fields(&key), "{read:?}");
         }
+    }
+
+    /// A key whose strings read goes to winit as itself with no allocation
+    /// of kui-host's (F-769): the check is message sends. A debug build's
+    /// objc2 allocates in its type check, so the count runs in release
+    /// builds.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "objc2's debug type check allocates")]
+    fn a_readable_key_goes_to_winit_with_no_allocation() {
+        let key = crate::ns_string::testing::key_down(&NSString::from_str("a"));
+        let before = crate::alloc_counter::thread_snapshot();
+        drop(std::hint::black_box(Box::new(0_u64)));
+        let planted = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert_eq!(planted.allocs, 1, "the counter counts");
+        let before = crate::alloc_counter::thread_snapshot();
+        for _ in 0..64 {
+            assert!(matches!(
+                std::hint::black_box(readable_key(&key)),
+                Readable::Itself
+            ));
+        }
+        let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert!(delta.is_zero(), "{delta:?}");
     }
 
     /// The pass line reads a key-down's strings checked (F-754): one whose

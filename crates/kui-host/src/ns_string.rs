@@ -173,12 +173,6 @@ pub(crate) mod testing {
     /// A Command key-down whose two strings (its characters, and those with
     /// no modifiers but Shift) are `chars`.
     pub(crate) fn key_down(chars: &NSString) -> Retained<NSEvent> {
-        key_with(chars, chars)
-    }
-
-    /// A Command key-down whose characters are `typed` and whose characters
-    /// with no modifiers but Shift are `ignoring`.
-    pub(crate) fn key_with(typed: &NSString, ignoring: &NSString) -> Retained<NSEvent> {
         // SAFETY: NSEvent's class factory, with its signature: a key-down's
         // type (10), a point, flags, a time, a window number, a nil
         // context, two strings, a `BOOL` and a key code in, an event out.
@@ -191,10 +185,41 @@ pub(crate) mod testing {
                 timestamp: 0.0f64,
                 windowNumber: 0isize,
                 context: std::ptr::null::<AnyObject>(),
-                characters: typed,
-                charactersIgnoringModifiers: ignoring,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
                 isARepeat: false,
                 keyCode: 0u16
+            ]
+        };
+        event.expect("a key event")
+    }
+
+    /// A held key's repeated key-down whose characters are `typed` and
+    /// whose characters with no modifiers but Shift are `ignoring`, its
+    /// other fields none of their defaults: a place, Command and left
+    /// Shift (its device bit too), a time, a window number and a key code
+    /// that are not 0.
+    pub(crate) fn key_with(typed: &NSString, ignoring: &NSString) -> Retained<NSEvent> {
+        // The device-dependent bit of the left Shift key (IOKit's
+        // NX_DEVICELSHIFTKEYMASK), which winit reads to tell left from
+        // right.
+        let flags = NSEventModifierFlags(
+            (NSEventModifierFlags::Command | NSEventModifierFlags::Shift).0 | 0x2,
+        );
+        // SAFETY: as [`key_down`]'s.
+        let event: Option<Retained<NSEvent>> = unsafe {
+            msg_send![
+                NSEvent::class(),
+                keyEventWithType: 10usize,
+                location: NSPoint::new(4.5, 6.0),
+                modifierFlags: flags,
+                timestamp: 7.25f64,
+                windowNumber: 3isize,
+                context: std::ptr::null::<AnyObject>(),
+                characters: typed,
+                charactersIgnoringModifiers: ignoring,
+                isARepeat: true,
+                keyCode: 38u16
             ]
         };
         event.expect("a key event")
