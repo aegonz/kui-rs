@@ -1343,6 +1343,12 @@ impl TextEngine {
     /// whose face draws the weight it asked for is left as cosmic-text
     /// keyed it.
     ///
+    /// The weights are set by a second pass ([`Self::rewrite_weights`]),
+    /// run only when a face of the shape draws another weight, so a shape
+    /// whose faces all draw the asked one pays the loop it paid before
+    /// F-712: a weight branch in this loop doubled the instructions a glyph
+    /// takes in the release build (register copies around it).
+    ///
     /// One shape asks one weight: kui shapes a text with one `Attrs` (the
     /// single `set_text` in `text_buffer::shape_into`, no spans), and
     /// cosmic-text gives every glyph its span's weight, a fallback face's
@@ -1354,10 +1360,10 @@ impl TextEngine {
             .iter()
             .find_map(|run| run.glyphs.first())
             .map_or(fontdb::Weight::NORMAL, |glyph| glyph.layout().font_weight);
-        // The face last seen, its index, and the weight its glyphs key at
-        // when that is not the asked one.
-        let mut last: Option<fontdb::ID> = None;
-        let (mut index, mut rewrite) = (NO_FACE, None);
+        // The face last seen and its index, and whether a face of the
+        // shape draws a weight other than the asked one.
+        let mut last: Option<(fontdb::ID, u16)> = None;
+        let mut rewrites = false;
         for run in &mut shaped.glyph_runs {
             run.tag = self.tag;
             for glyph in &mut run.glyphs {
@@ -1367,11 +1373,43 @@ impl TextEngine {
                     asked,
                     "one shape asks one weight"
                 );
-                if last != Some(id) {
-                    (index, rewrite) = self.note_face(id, asked);
-                    last = Some(id);
-                }
+                let index = match last {
+                    Some((seen, index)) if seen == id => index,
+                    _ => {
+                        let (index, rewrite) = self.note_face(id, asked);
+                        rewrites |= rewrite.is_some();
+                        last = Some((id, index));
+                        index
+                    }
+                };
                 glyph.set_face(index);
+            }
+        }
+        if rewrites {
+            self.rewrite_weights(shaped, asked);
+        }
+    }
+
+    /// The second pass of [`Self::note_faces`], for a shape one of whose
+    /// faces draws a weight other than the asked one, `asked`: key each
+    /// glyph at the weight its face draws, worked out again at each change
+    /// of face (the face is open by now, so that is the table lookup and
+    /// the weight rule).
+    #[cold]
+    #[inline(never)]
+    fn rewrite_weights(&mut self, shaped: &mut ShapedText, asked: fontdb::Weight) {
+        let mut last: Option<(fontdb::ID, Option<fontdb::Weight>)> = None;
+        for run in &mut shaped.glyph_runs {
+            for glyph in &mut run.glyphs {
+                let id = glyph.layout().font_id;
+                let rewrite = match last {
+                    Some((seen, rewrite)) if seen == id => rewrite,
+                    _ => {
+                        let (_, rewrite) = self.note_face(id, asked);
+                        last = Some((id, rewrite));
+                        rewrite
+                    }
+                };
                 if let Some(weight) = rewrite {
                     glyph.set_weight(weight);
                 }
