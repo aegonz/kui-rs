@@ -94,9 +94,13 @@
 //!    take. A probe due on a frame after idle counts as run: no queue
 //!    stands in front of that frame, so the floor it reads is the path's,
 //!    and a stream of such frames (a chart throttled to 30 Hz) would
-//!    otherwise hold the descent for as long as it lasts. And when the
-//!    floor moves, the reserve forgets its phase and the leads it read at
-//!    the old depth ([`ReserveController::floor_moved`]).
+//!    otherwise hold the descent for as long as it lasts. A probe counts
+//!    as run when its frame starts, not when it is planned (F-509): a
+//!    floor change read during a probe plan's wait does not take that
+//!    probe back, since its frame is read at the new floor, as a present
+//!    deadline's frame always was. And when the floor moves, the reserve
+//!    forgets its phase and the leads it read at the old depth
+//!    ([`ReserveController::floor_moved`]).
 //!
 //!    The probe. Presented times cannot tell a deeper path from a queue: a
 //!    frame queued behind a late one lands as late as a deeper path would
@@ -201,7 +205,16 @@
 //!    apart it is the lowest reading since the last burst; a burst's own
 //!    readings replace it within [`FLOOR_SPAN`], and a path that went
 //!    deeper becomes the floor by the floor-rise rule (four skipped
-//!    targets, with the check's).
+//!    targets, with the check's). A skip is counted from the next target
+//!    after the newest started frame's, so the refreshes a frame's own
+//!    target already leaves empty count as skipped, on the plain and
+//!    present-deadline paths (F-508); a frame moved on its acquire (rule 7)
+//!    takes the skip whole, from its own target. And a rise check whose
+//!    call at the ceiling, no longer on time, would move its frame past the
+//!    edge is dropped instead: the frame keeps its own target and lead. A
+//!    stream decided that late at every frame arms the check and drops it
+//!    again and again: none is left due, and a deeper path becomes the
+//!    floor only through the [`FLOOR_SPAN`] window.
 //! 5. **The lead is planned from the frame's predicted GPU end** (ADR-050,
 //!    [`PacePlan::GpuEnd`], the default). The present call returns before
 //!    the GPU is done, so a fixed lead serves one GPU cost. The host gives
@@ -219,9 +232,12 @@
 //!    display or path change they start again), and after idle: on the DELL
 //!    a burst's first frame after a 2 s rest took the GPU 2.4 ms at the
 //!    p90 against 0.79 ms in steady frames (the 2026-11-20 and -21 window
-//!    runs). The judge reads the GPU end of each frame from its G-time,
-//!    which in every steady frame of those runs was known before its
-//!    reading; a late frame whose G-time is unknown at its reading, or ran
+//!    runs). So a frame after idle whose G-time is predicted is led no
+//!    shorter than its warm lead (F-508): on a window whose E + g_hat is
+//!    above the start, the start alone would miss the latch. The judge
+//!    reads the GPU end of each frame from its G-time, which in every
+//!    steady frame of those runs was known before its reading; a late
+//!    frame whose G-time is unknown at its reading, or ran
 //!    [`crate::GPU_MISS_EXCESS`] past its prediction, is a GPU miss
 //!    ([`Landing::GpuMiss`]): it moves nothing, and is not the display's for
 //!    the floor-rise rule.
@@ -888,6 +904,11 @@ struct Plan {
     /// Planned again after a late wake: woken late again, it is planned
     /// from the wake and starts at once.
     replanned: bool,
+    /// A rise check was due, and its call at the ceiling would have moved
+    /// this frame past the after-idle edge, where the check is dropped: the
+    /// frame keeps its own target and lead, and its start drops the check
+    /// ([`Pacer::take_due`], F-508).
+    drops_check: bool,
 }
 
 /// A floor rise waiting on its check (rule 4): the third judged reading at
@@ -1198,7 +1219,9 @@ pub struct Pacer {
     /// glass. [`Pacer::follow`] keeps them: a new grid resets only the floor
     /// the offset follows (onto the slots, the offset goes to 0).
     glass: GlassClock,
-    /// Targets to skip, not yet applied to a plan.
+    /// Targets to skip, due until a frame's start takes them
+    /// ([`Pacer::take_due`]); a plan is aimed past them meanwhile, counted
+    /// from the next target after the newest started frame's.
     skip_due: u64,
     /// After a skip, readings are judged again from the frame with this
     /// target (the first planned after it) on.
@@ -1268,7 +1291,7 @@ pub struct Pacer {
     check: Option<RiseCheck>,
     /// A lead a kept check suspects, waiting for its confirmation (rule 4).
     suspect: Option<Suspect>,
-    /// A probe was applied since the floor last moved: while the floor
+    /// A probe's frame started since the floor last moved: while the floor
     /// stands above `base`, the reserve steps down again only then (rule 4).
     floor_probed: bool,
     /// Boxed, as is `gpu`: the two hold about 5 KB that an unpaced loop
@@ -1680,10 +1703,7 @@ impl Pacer {
             return PaceDecision::WaitForPresent;
         }
         let (mut plan, waited) = match present_ns {
-            None => match self.plan {
-                Some(plan) => (plan, 0),
-                None => (self.plan_at(now_ns, work_ns), 0),
-            },
+            None => (self.plain_plan(now_ns, work_ns), 0),
             Some(present_ns) => {
                 self.plan = None;
                 let (plan, _) = self.present_plan_of(now_ns, work_ns, present_ns);
@@ -1694,72 +1714,14 @@ impl Pacer {
                 self.present_plan(now_ns, work_ns, present_ns)
             }
         };
-        if self.skip_due > 0 && plan.after_idle {
-            // Every frame before this one reached the glass long ago: no
-            // queue is left for the skip or probe to drain. Nor is one left
-            // for the probe to find: the floor a frame after idle reads has
-            // no queue in it, so the probe due counts as run. The frames
-            // before this one are still read as queued: an unread one can
-            // land after it starts (a skip that moved a present deadline's
-            // frame past the edge starts it a refresh or so after it).
-            self.counts.dropped_after_idle += self.skip_due;
-            self.skip_due = 0;
-            self.judge_from = Some(plan.target_ns);
-            self.floor_probed |= self.probe_due;
-            self.probe_due = false;
-            self.confirm_due = false;
-            self.startup_due = false;
-            self.recheck_due = false;
-        }
-        if plan.after_idle && self.check.is_some_and(|check| !check.planned) {
-            // Nor does it say what the path is for a stream of frames: the
-            // rise check is dropped, and the rise read again.
-            self.check = None;
-        }
-        if self.skip_due > 0 {
-            if std::mem::take(&mut self.probe_due) {
-                self.probe_gap_ns = (self.probe_gap_ns * 2).min(LADDER_DONE_GAP_NS);
-                self.floor_probed = true;
-            }
-            if std::mem::take(&mut self.confirm_due) {
-                self.confirm_at = None;
-            }
-            if std::mem::take(&mut self.recheck_due) {
-                self.recheck_gap_ns = self
-                    .recheck_gap_ns
-                    .map(|gap| (gap * 2).min(RECHECK_MAX_GAP_NS));
-            }
-            self.startup_due = false;
-            // A reading above the floor, or a probe: this frame aims that
-            // many refreshes later, so the queue drains; readings are
-            // judged again from this frame on. A present deadline's solve
-            // has aimed it that far already (`waited >= skip_due`), so its
-            // shift is 0: the subtraction only guards it.
-            let shift = self.skip_due.saturating_sub(waited) * self.grid.period_ns();
-            plan.target_ns += shift;
-            plan.start_ns += shift;
-            plan.call_ns += shift;
-            self.skip_due = 0;
-            self.judge_from = Some(plan.target_ns);
-        }
-        // The rise check's frame is called at the ceiling, on the target
-        // its skip gave it. Once: a plan already at the ceiling waits for
-        // its start, and a late wake re-plans it below.
-        let checking = self.check.is_some_and(|check| !check.planned);
-        if checking && !plan.lead.check {
-            plan = self.at_ceiling(plan, now_ns, work_ns);
-        } else if !checking && plan.lead.check {
-            // Its check was dropped while it waited (a floor change, a new
-            // plan or path): led again, on its target.
-            plan = self.off_ceiling(plan, work_ns);
-        }
         // A present deadline's start was solved above, with its skip and
         // ceiling: it is due, and holds no plan past this decide.
         debug_assert!(
             present_ns.is_none()
                 || (now_ns >= plan.start_ns
-                    && self.pending.is_none_or(|pending| now_ns >= pending.call_ns)),
-            "a present deadline's frame starts at its solved start"
+                    && self.pending.is_none_or(|pending| now_ns >= pending.call_ns)
+                    && (plan.after_idle || waited >= self.skip_due)),
+            "a present deadline's frame starts at its solved start, its skip solved in"
         );
         self.plan = Some(plan);
         if now_ns < plan.start_ns {
@@ -1783,19 +1745,14 @@ impl Pacer {
             // no more than the ceiling (3/4 T) longer, so its start is not
             // past. Were it reached, it is solved again and starts at once.
             debug_assert!(present_ns.is_none(), "a present deadline's late wake");
-            self.counts.replans += 1;
             let again = plan.replanned;
             plan = match present_ns {
-                Some(present_ns) => self.present_plan(now_ns, work_ns, present_ns).0,
-                None => self.plan_at(now_ns, work_ns),
+                Some(present_ns) => {
+                    self.counts.replans += 1;
+                    self.present_plan(now_ns, work_ns, present_ns).0
+                }
+                None => self.plain_replan(now_ns, work_ns),
             };
-            if checking && plan.after_idle {
-                // Planned again after idle, it would say nothing of a
-                // stream's path: the check is dropped, as above.
-                self.check = None;
-            } else if checking {
-                plan = self.at_ceiling(plan, now_ns, work_ns);
-            }
             plan.replanned = true;
             self.plan = Some(plan);
             // A present deadline's holds no plan: it starts at once.
@@ -1804,8 +1761,11 @@ impl Pacer {
             }
         }
         self.plan = None;
+        self.take_due(&plan);
         self.last_target_ns = Some(plan.target_ns);
-        if checking && let Some(check) = self.check.as_mut() {
+        if plan.lead.check
+            && let Some(check) = self.check.as_mut()
+        {
             check.planned = true;
         }
         // The floor as of the start, not of the plan: a reading in the
@@ -1858,6 +1818,157 @@ impl Pacer {
             margin_ns: pending.lead.margin_ns,
             gpu_predicted_ns: pending.lead.gpu_predicted_ns,
             lead_held: pending.lead.held,
+        }
+    }
+
+    /// The plan of a plain frame (no present deadline) deciding at
+    /// `now_ns`: the one held, or one made now, with a skip or rise check
+    /// due solved in as [`Self::present_plan_of`] solves them
+    /// ([`Self::plain_moved`], F-508). No write but `plan_at`'s: a skip's,
+    /// probe's and check's are taken when the frame starts
+    /// ([`Self::take_due`]), so a plan a present deadline drops, or a late
+    /// wake plans again, leaves them due (F-509).
+    #[inline]
+    fn plain_plan(&mut self, now_ns: u64, work_ns: u64) -> Plan {
+        let plan = match self.plan {
+            Some(plan) => plan,
+            None => self.plan_at(now_ns, work_ns),
+        };
+        let checking = self.check.is_some_and(|check| !check.planned);
+        if self.skip_due > 0 || checking || plan.lead.check {
+            return self.plain_moved(plan, now_ns, work_ns, checking);
+        }
+        plan
+    }
+
+    /// A plain frame woken past its start's tolerance, planned again from
+    /// the wake (rule 1), with a skip or check due solved in.
+    #[inline]
+    fn plain_replan(&mut self, now_ns: u64, work_ns: u64) -> Plan {
+        self.counts.replans += 1;
+        let replan = self.plan_at(now_ns, work_ns);
+        let checking = self.check.is_some_and(|check| !check.planned);
+        if self.skip_due > 0 || checking {
+            return self.plain_moved(replan, now_ns, work_ns, checking);
+        }
+        replan
+    }
+
+    /// [`Self::plain_plan`]'s skip and ceiling, for `plan` (`checking`: a
+    /// rise check is due), solved as [`Self::present_plan_of`] solves them
+    /// (F-508). Solved again at every decide, it gives a held plan the same
+    /// answer, so the plan moves once. Out of line: a steady frame has
+    /// neither.
+    #[inline(never)]
+    fn plain_moved(&mut self, mut plan: Plan, now_ns: u64, work_ns: u64, checking: bool) -> Plan {
+        if !plan.after_idle && self.skip_due > 0 {
+            // A reading above the floor, or a probe: the frame aims at
+            // least that many refreshes past the next target after the
+            // newest started frame's, so the queue drains; the refreshes
+            // its own target leaves empty count as skipped. Counted to the
+            // nearest refresh, and moved by whole ones: a held plan's
+            // target was found on the grid as it stood then, and readings
+            // move its phase by microseconds. An exact half keeps the plan.
+            let period = self.grid.period_ns().max(1);
+            let next = self.last_target_ns.map_or(plan.target_ns, |last| {
+                self.grid.target_for(last + period / 2 + 1)
+            });
+            let empty = (plan.target_ns + period / 2).saturating_sub(next) / period;
+            let shift = self.skip_due.saturating_sub(empty).saturating_mul(period);
+            if shift > 0 {
+                plan.target_ns += shift;
+                plan.start_ns += shift;
+                plan.call_ns += shift;
+                if self.after_idle(plan.target_ns) {
+                    plan = self.led_after_idle(plan, work_ns);
+                }
+            }
+        }
+        // The rise check's frame is called at the ceiling, on the target
+        // its skip gave it. Once: a plan already at the ceiling waits for
+        // its start, and a late wake plans it again. Not after idle, which
+        // drops the check; nor when the ceiling's call, no longer on time,
+        // would move the frame past the edge: it keeps its own target and
+        // lead, and its start drops the check, which the move would only
+        // have dropped a refresh later.
+        if checking && !plan.after_idle && !plan.lead.check {
+            let checked = self.at_ceiling(plan, now_ns, work_ns);
+            if self.after_idle(checked.target_ns) {
+                plan.drops_check = true;
+            } else {
+                // A held plan that dropped the check at an earlier decide
+                // (a longer work estimate made its ceiling late) is the
+                // check's frame once its ceiling is on time.
+                plan = Plan {
+                    drops_check: false,
+                    ..checked
+                };
+            }
+        } else if !checking && plan.lead.check {
+            // Its check was dropped while it waited (a floor change, a new
+            // plan or path): led again, on its target.
+            plan = self.off_ceiling(plan, work_ns);
+        }
+        plan
+    }
+
+    /// `plan`, moved past the after-idle edge by its skip, led there as
+    /// [`Self::plan_at`] leads a frame after idle, as
+    /// [`Self::present_plan_of`] leads a present deadline's (F-508).
+    fn led_after_idle(&self, plan: Plan, work_ns: u64) -> Plan {
+        Plan {
+            replanned: plan.replanned,
+            ..self.plan_led(plan.target_ns, work_ns)
+        }
+    }
+
+    /// What a frame takes when it starts (rule 4): a skip due is spent,
+    /// dropped as after idle when the frame comes after idle (no queue is
+    /// left for it or a probe to drain, nor for a probe to find: the probe
+    /// due counts as run), and readings are judged again from the frame
+    /// on; the frames before it are still read as queued. A rise check due
+    /// is dropped after idle: such a frame says nothing of the path a
+    /// stream takes; so is one the frame's plan drops
+    /// ([`Plan::drops_check`]). Taken at the start, not when the frame is
+    /// planned, so a plain plan dropped for a present deadline or planned
+    /// again leaves them due (F-509), as a present deadline's wait does.
+    #[inline]
+    fn take_due(&mut self, plan: &Plan) {
+        if self.skip_due > 0 || self.check.is_some() {
+            self.take_due_now(plan);
+        }
+    }
+
+    /// [`Self::take_due`]'s writes. Out of line: a steady frame has none.
+    #[inline(never)]
+    fn take_due_now(&mut self, plan: &Plan) {
+        if self.skip_due > 0 {
+            if plan.after_idle {
+                self.counts.dropped_after_idle += self.skip_due;
+                self.floor_probed |= self.probe_due;
+            } else {
+                if self.probe_due {
+                    self.probe_gap_ns = (self.probe_gap_ns * 2).min(LADDER_DONE_GAP_NS);
+                    self.floor_probed = true;
+                }
+                if self.confirm_due {
+                    self.confirm_at = None;
+                }
+                if self.recheck_due {
+                    self.recheck_gap_ns = self
+                        .recheck_gap_ns
+                        .map(|gap| (gap * 2).min(RECHECK_MAX_GAP_NS));
+                }
+            }
+            self.probe_due = false;
+            self.confirm_due = false;
+            self.startup_due = false;
+            self.recheck_due = false;
+            self.skip_due = 0;
+            self.judge_from = Some(plan.target_ns);
+        }
+        if (plan.after_idle || plan.drops_check) && self.check.is_some_and(|check| !check.planned) {
+            self.check = None;
         }
     }
 
@@ -1953,7 +2064,9 @@ impl Pacer {
     /// grid at or after `now + work + m`, and more than half a period after
     /// the previous target (`target_k + T` on the grid as it stands). m is
     /// the plan's call lead (rule 5); a frame planned after idle is planned
-    /// again cold, at the GPU-end plan's start (the one-sided plan's m).
+    /// again cold: at the GPU-end plan's start, or its warm lead when that
+    /// is longer (F-508), and at the one-sided plan's m, without its G-time
+    /// rise.
     #[inline]
     fn plan_at(&mut self, now_ns: u64, work_ns: u64) -> Plan {
         let plan = self.plan_with(now_ns, work_ns, false);
@@ -1976,6 +2089,8 @@ impl Pacer {
     /// reaches back across the after-idle edge, onto a target a warm-led
     /// frame cannot make and whose queue is not empty; then the warm
     /// plan's target (the first after idle the frame can make), led cold.
+    /// Only the one-sided plan's cold lead can be the shorter: the GPU-end
+    /// plan's is never shorter than its warm one (F-508).
     fn cold_after_idle(&self, warm: Plan, cold: Plan, work_ns: u64) -> Plan {
         if cold.after_idle {
             cold
@@ -2032,6 +2147,7 @@ impl Pacer {
             after_idle: self.after_idle(target_ns),
             lead,
             replanned: false,
+            drops_check: false,
         }
     }
 
@@ -2045,8 +2161,10 @@ impl Pacer {
     /// refreshes its own target leaves empty count as skipped), and a
     /// rise check due calls it at the ceiling (on the next target when
     /// that call is no longer on time). Both are taken here, so the frame
-    /// is led as the target it lands on: one they move past the after-idle
-    /// edge is led cold, as after idle, which drops them (rule 4).
+    /// is led as the target it lands on: one a skip moves past the
+    /// after-idle edge is led as after idle, which drops the skip (rule 4);
+    /// a ceiling that would move it past the edge is not taken, and the
+    /// frame's start drops the check ([`Plan::drops_check`]).
     ///
     /// Returns it with the refreshes it leaves empty after the newest
     /// started frame's target (the first target after it counts none):
@@ -2084,11 +2202,11 @@ impl Pacer {
         };
         if !plan.after_idle && self.check.is_some_and(|check| !check.planned) {
             let checked = self.at_ceiling(plan, now_ns, work_ns);
-            plan = if self.after_idle(checked.target_ns) {
-                self.plan_led(self.present_target(checked.target_ns, present_ns), work_ns)
+            if self.after_idle(checked.target_ns) {
+                plan.drops_check = true;
             } else {
-                checked
-            };
+                plan = checked;
+            }
         }
         (plan, waited)
     }
@@ -2208,7 +2326,9 @@ impl Pacer {
         self.lead_from(scheduled, cold)
     }
 
-    /// The call lead and its plan from the reserve's `scheduled`.
+    /// The call lead and its plan from the reserve's `scheduled`. The
+    /// one-sided plan's cold frame drops its G-time rise; F-539 removes
+    /// that drop.
     #[inline]
     fn lead_from(&self, scheduled: Option<Scheduled>, cold: bool) -> (i64, Lead) {
         let Some(Scheduled {
@@ -2287,7 +2407,9 @@ impl Pacer {
     /// more than [`crate::PACED_CALL_SLACK`] after the planned call, the
     /// frame moves to the first target whose call is still ahead of the
     /// acquire (the next one, unless the acquire came later still), or
-    /// further when a skip is due, and is called there, unless the
+    /// the skip's whole count of targets past its own when a skip is due
+    /// (the refreshes its target leaves empty are not counted, as
+    /// [`Self::decide`] counts them), and is called there, unless the
     /// [`MOVES_IN_A_ROW`] frames before it were moved. Returns the moved
     /// plan, which the host holds the call to; `None` when the frame keeps
     /// its plan. Its glass moves with its target, and the next frame's
@@ -2319,7 +2441,8 @@ impl Pacer {
         }
         self.moves_in_row += 1;
         // A skip a reading asked for after this frame was planned is taken
-        // here, whole, as `decide` takes one.
+        // here, whole, from the frame's own target: unlike `decide`, the
+        // move does not count the refreshes that target leaves empty.
         let due = self.skip_due;
         let targets = ((acquired_ns - pending.call_ns) / period + 1).max(due);
         pending.target_ns += targets * period;
@@ -2884,6 +3007,12 @@ mod tests {
     const BASE: u64 = 1_000 * MS;
     /// A frame's work from its start to its present call.
     const WORK: u64 = MS;
+    /// The most decides a test frame may take before it starts: a pacer
+    /// stuck on a skip or check fails the test instead of hanging it
+    /// (F-508 council T-F5).
+    const DECIDE_BUDGET: u32 = 1_000;
+    /// The GPU-end plan's cold start, [`PACED_RESERVE_START`], signed.
+    const COLD_START: i64 = PACED_RESERVE_START.as_nanos() as i64;
 
     /// A pacer on the call-lead plan: the plan these tests were written for
     /// (before ADR-050). The GPU-end plan's tests use [`Pacer::new`].
@@ -3217,10 +3346,18 @@ mod tests {
 
         /// Run `count` more frames, or fewer if `stop` stops it. With a
         /// present deadline, each wait is checked to write nothing (but the
-        /// plan it drops) and to be the start the pure solve gives.
+        /// plan it drops) and to be the start the pure solve gives. A frame
+        /// that takes more than [`DECIDE_BUDGET`] decides fails the test.
         fn run(&mut self, count: u64) {
             let end = self.frames + count;
+            let mut decides = 0;
             while self.frames < end && !self.stopped {
+                decides += 1;
+                assert!(
+                    decides <= DECIDE_BUDGET,
+                    "no frame started in {DECIDE_BUDGET} decides, at {}",
+                    self.now
+                );
                 let before = self.present.map(|_| {
                     let mut pacer = self.pacer.clone();
                     pacer.plan = None;
@@ -3228,6 +3365,7 @@ mod tests {
                 });
                 match self.pacer.decide_for(self.now, WORK, self.present) {
                     PaceDecision::Start(start) => {
+                        decides = 0;
                         self.present_before = before;
                         let id = self.frames;
                         self.frames += 1;
@@ -3862,7 +4000,22 @@ mod tests {
         sim.stop = None;
         sim.stopped = false;
         let counts = sim.pacer.counts();
-        sim.after_idle(75 * MS);
+        // Asked 75 ms on, at a target's warm start: its call at the ceiling
+        // is past, so only the after-idle rule keeps the frame on that
+        // target, the one plan_at aims at (F-508 council T-F2).
+        sim.deliver(sim.now + 60 * MS);
+        let (m, _) = sim.pacer.lead_of(false);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        assert!(ceiling - m > i64::try_from(PACE_MAX_SPIN_NS.max(WORK / 2)).expect("ns"));
+        let target = sim.pacer.grid.target_for(sim.now + 15 * MS);
+        let asked = add_signed(target - WORK, -m);
+        sim.deliver(asked);
+        assert!(sim.pacer.check.is_some_and(|check| !check.planned));
+        let plan = sim.pacer.plan_at_of(asked, WORK);
+        assert_eq!((plan.target_ns, plan.after_idle), (target, true));
+        sim.run(1);
+        let start = sim.starts.last().expect("the frame after idle");
+        assert_eq!(start.target_ns, target, "not moved for the check");
         sim.deliver(sim.now + 75 * MS);
         let after = sim.pacer.counts();
         assert!(sim.pacer.check.is_none());
@@ -3901,7 +4054,11 @@ mod tests {
     /// planned: the path went a refresh deeper after 300 frames, and the
     /// sim stopped on the reading that armed the check.
     fn with_a_check() -> Sim {
-        let mut sim = dell(600 * US);
+        with_a_check_on(dell(600 * US))
+    }
+
+    /// [`with_a_check`] on `sim`.
+    fn with_a_check_on(mut sim: Sim) -> Sim {
         sim.run(300);
         sim.deadline += DELL.period_ns;
         sim.stop = Some(|pacer| pacer.check.is_some_and(|check| !check.planned));
@@ -3913,15 +4070,20 @@ mod tests {
     }
 
     /// Decide by hand from the sim's clock, waking on time, until a frame
-    /// starts: the clock is then at its start.
+    /// starts: the clock is then at its start. More than
+    /// [`DECIDE_BUDGET`] decides fails the test.
     fn start_by_hand(sim: &mut Sim) -> PaceStart {
-        loop {
+        for _ in 0..DECIDE_BUDGET {
             match sim.pacer.decide(sim.now, WORK) {
                 PaceDecision::Start(start) => return start,
                 PaceDecision::WaitUntil(at) => sim.now = at,
                 other => panic!("{other:?} at {}", sim.now),
             }
         }
+        panic!(
+            "no frame started in {DECIDE_BUDGET} decides, at {}",
+            sim.now
+        );
     }
 
     /// Start the check's frame by hand and make its present call at its
@@ -3980,8 +4142,17 @@ mod tests {
             panic!("a wait for the check's frame");
         };
         assert!(sim.pacer.plan.is_some_and(|plan| plan.lead.check));
-        sim.now = at + 100 * MS;
+        // Woken 100 ms late, at a target's warm start: its call at the
+        // ceiling is past, so only the after-idle rule keeps the frame on
+        // the first target the wake can reach (F-508 council T-F2).
+        let (m, _) = sim.pacer.lead_of(false);
+        assert!(ceiling - m > i64::try_from(PACE_MAX_SPIN_NS.max(WORK / 2)).expect("ns"));
+        let target = sim.pacer.grid.target_for(at + 100 * MS);
+        sim.now = add_signed(target - WORK, -m);
+        let reachable = sim.pacer.plan_at_of(sim.now, WORK);
+        assert_eq!((reachable.target_ns, reachable.after_idle), (target, true));
         let start = start_by_hand(&mut sim);
+        assert_eq!(start.target_ns, target, "the first target the wake reaches");
         assert!(sim.pacer.check.is_none());
         assert!(!sim.pacer.pending.expect("started").lead.check);
         assert!(start.reserve_ns < ceiling, "{start:?}");
@@ -7201,8 +7372,9 @@ mod tests {
 
     /// A frame after idle is planned cold, at the 1.5 ms start, and moves
     /// nothing: a burst's first frame after a rest takes the GPU longer. The
-    /// next frame is warm again. The call-lead plan has no cold frame (the
-    /// positive control).
+    /// next frame is warm again. A heavy window's is led no shorter than
+    /// its warm lead. The call-lead plan has no cold frame (the positive
+    /// control).
     #[test]
     fn a_frame_after_idle_is_planned_cold() {
         let mut sim = Sim::gpu_end(PANEL, 1, 0, MS, 1_400 * US);
@@ -7216,6 +7388,18 @@ mod tests {
         sim.run(2);
         let next = sim.starts.last().expect("a frame");
         assert_eq!((next.reserve_ns, next.lead_held), (signed_us(1_450), false));
+
+        // A heavy window's (E + g_hat 3.05 ms, past the start) is led no
+        // shorter than its warm lead, held: after a rest the GPU takes
+        // longer, not shorter (F-508 council C-2).
+        let mut heavy = Sim::gpu_end(PANEL, 1, 0, MS, 3_000 * US);
+        heavy.pacer.set_fixed_lead(Some(signed_us(50)));
+        heavy.run(200);
+        let (_, idle) = heavy.after_idle(500 * MS);
+        assert_eq!(
+            (idle.reserve_ns, idle.lead_held, idle.margin_ns),
+            (signed_us(3_050), true, Some(signed_us(50)))
+        );
 
         let mut control = Sim::gpu_end(PANEL, 1, 0, MS, 1_400 * US);
         control.pacer.set_plan(PacePlan::Call);
@@ -8236,9 +8420,17 @@ mod tests {
                         let case = format!("{name} rest {rest} {tenths}/10 ahead {ahead}");
                         let mut sim = Sim::new(display, depth, 250 * US as i64, MS);
                         sim.run(200);
-                        while sim.pacer.skip_due > 0 || sim.pacer.check.is_some() {
+                        // Settled, within a bound (F-508 council T-F5).
+                        for _ in 0..64 {
+                            if sim.pacer.skip_due == 0 && sim.pacer.check.is_none() {
+                                break;
+                            }
                             sim.run(1);
                         }
+                        assert!(
+                            sim.pacer.skip_due == 0 && sim.pacer.check.is_none(),
+                            "{case}: the skip and check settle"
+                        );
                         let last = *sim.starts.last().expect("a frame");
                         assert_eq!(last.glass_ns - last.target_ns, depth * t, "{case}");
                         if rest {
@@ -8454,15 +8646,17 @@ mod tests {
     }
 
     /// Decide `pacer` by hand from `now`, waking on time, until a frame
-    /// starts, for a present deadline or (`None`) as a plain frame.
+    /// starts, for a present deadline or (`None`) as a plain frame. More
+    /// than [`DECIDE_BUDGET`] decides fails the test.
     fn by_hand(pacer: &mut Pacer, mut now: u64, present: Option<u64>) -> PaceStart {
-        loop {
+        for _ in 0..DECIDE_BUDGET {
             match pacer.decide_for(now, WORK, present) {
                 PaceDecision::Start(start) => return start,
                 PaceDecision::WaitUntil(at) => now = at,
                 other => panic!("{other:?} at {now}"),
             }
         }
+        panic!("no frame started in {DECIDE_BUDGET} decides, at {now}");
     }
 
     /// F-446: a present deadline's frame on a target starts as a plain
@@ -8571,20 +8765,26 @@ mod tests {
         assert_eq!(second.target_ns, first.target_ns + t);
     }
 
-    /// A frame whose warm lead misses the target on the after-idle edge is
-    /// after idle: led cold on the first target past the edge. A cold lead
-    /// shorter than the warm one (a 3 ms GPU time against 1.5 ms) never
-    /// takes it back onto the edge's target, whose queue is not empty
-    /// (Neon, F-446 council). A plain frame's plan and a present deadline's
-    /// both.
+    /// F-446: a frame planned between the warm and cold starts of the
+    /// target on the after-idle edge (its warm lead aims past the edge, its
+    /// cold lead back onto it) is a frame after idle: led cold on the first
+    /// target past the edge. A cold lead shorter than the warm one never
+    /// takes it back onto the edge's target, whose queue is not empty (Neon,
+    /// F-446 council). A plain frame's plan and a present deadline's both.
+    /// The one-sided plan's cold lead drops its G-time rise (here 3 ms over
+    /// a 1 ms baseline); the GPU-end plan's is no shorter than its warm one
+    /// once the G-time is predicted (F-508 council C-2).
     #[test]
     fn a_cold_lead_never_reaches_back_across_the_after_idle_edge() {
         let t = PANEL.period_ns;
-        let mut sim = Sim::gpu_end(PANEL, 2, 0, MS, 3_000 * US);
-        sim.run(200);
+        let mut sim = Sim::gpu_end(PANEL, 2, 0, MS, 1_000 * US);
+        sim.pacer.set_plan(PacePlan::OneSided);
+        sim.pacer.set_fixed_lead(Some(signed_us(1_000)));
+        sim.gpu.push((300, 4_000 * US));
+        sim.run(1_200);
         let warm = sim.starts.last().expect("a frame").reserve_ns;
         let (cold, _) = sim.pacer.lead_of(true);
-        assert!(warm > cold + signed_us(1_000), "warm {warm} cold {cold}");
+        assert_eq!((warm, cold), (signed_us(4_000), signed_us(1_000)));
         let floor = sim.pacer.floor();
         let edge = sim.pacer.last_target_ns.expect("a frame") + sim.pacer.queue_ns(floor);
         assert!(!sim.pacer.after_idle(edge) && sim.pacer.after_idle(edge + t));
@@ -8751,8 +8951,9 @@ mod tests {
 
     /// F-446 (Neon, F-446 council): a skip due that moves a present
     /// deadline's frame past the after-idle edge (a floor of 0, so a skip
-    /// of the drawables' count crosses it) leads it as after idle, cold,
-    /// in the solve the wait parks on: woken, the frame starts there, with
+    /// of the drawables' count crosses it) leads it as after idle (no
+    /// shorter than its warm lead, F-508 council C-2), in the solve the
+    /// wait parks on: woken, the frame starts there, with
     /// the skip dropped as after idle (rule 4). Mid-slew from above, where
     /// the glass goes back across the edge, the target the skip drains to
     /// is searched again, so the glass still reaches the deadline (Neon,
@@ -8764,8 +8965,7 @@ mod tests {
             let mut sim = Sim::gpu_end(DELL, 0, 0, MS, 3_000 * US);
             sim.run(200);
             assert_eq!(sim.pacer.floor(), Some(0));
-            let (cold, _) = sim.pacer.lead_of(true);
-            assert!(sim.starts.last().expect("a frame").reserve_ns > cold + signed_us(1_000));
+            assert!(sim.starts.last().expect("a frame").reserve_ns > COLD_START + signed_us(1_000));
             let newest = sim.pacer.last_target_ns.expect("a frame");
             let next = newest + t;
             let drawables = u64::from(DELL.drawables());
@@ -8819,14 +9019,15 @@ mod tests {
         }
     }
 
-    /// F-446 (Neon, F-446 council): a rise check due whose call at the
-    /// ceiling is no longer on time for the target on the after-idle edge
-    /// moves the frame to the next target, past the edge: the solve leads
-    /// it there as after idle (which drops the check, rule 4), so the wait
-    /// parks on the start it wakes to; mid-slew from above, on the target
-    /// after it whose glass reaches the deadline.
+    /// F-446 (Neon, F-446 council), F-508 council C-3: a rise check due
+    /// whose call at the ceiling is no longer on time for the target on the
+    /// after-idle edge would move the frame past the edge, where its start
+    /// drops the check (rule 4): a refresh for nothing. The solve keeps the
+    /// frame's own target and lead, and its start drops the check; the wait
+    /// parks on the start it wakes to, mid-slew from above too, where the
+    /// glass goes back across the edge.
     #[test]
-    fn a_ceiling_past_the_after_idle_edge_is_solved_as_after_idle() {
+    fn a_present_deadlines_ceiling_past_the_after_idle_edge_drops_the_check() {
         let t = DELL.period_ns;
         for slew in [false, true] {
             let mut sim = with_a_check();
@@ -8843,17 +9044,14 @@ mod tests {
             );
             sim.deliver(now);
             assert!(sim.pacer.check.is_some_and(|check| !check.planned));
-            // Mid-slew from above, the glass goes back across the edge: the
-            // target the ceiling moves to is searched again (Neon, F-446
-            // round 2).
-            let (at, target) = if slew {
+            let at = if slew {
                 sim.pacer.glass.offset_ns = 4 * t;
                 sim.pacer.glass.glass_ns = newest + 4 * t;
                 let at = sim.pacer.glass_on(edge + t, floor) + t / 3;
                 assert!(sim.pacer.glass_on(edge, floor) >= at, "the glass goes back");
-                (at, edge + 2 * t)
+                at
             } else {
-                (sim.pacer.glass_on(edge, floor), edge + t)
+                sim.pacer.glass_on(edge, floor)
             };
             let waits = sim.present_waits;
             let start = present_frame(&mut sim, at);
@@ -8861,9 +9059,764 @@ mod tests {
                 sim.present_waits - waits <= 1,
                 "slew {slew}: woken to its start"
             );
-            assert_eq!(start.target_ns, target, "slew {slew}");
-            assert_ne!(start.reserve_ns, ceiling, "slew {slew}: led as after idle");
+            assert_eq!(
+                (start.target_ns, start.reserve_ns),
+                (edge, m),
+                "slew {slew}: its own target and lead"
+            );
             assert!(start.glass_ns >= at, "slew {slew}");
+            let pending = sim.pacer.pending.expect("started");
+            assert!(!pending.after_idle && !pending.lead.check, "slew {slew}");
+            assert!(
+                sim.pacer.check.is_none(),
+                "slew {slew}: the check is dropped"
+            );
         }
+    }
+
+    /// F-508 (Fable R2-1, F-446 round 2): a plain frame whose skip moves it
+    /// past the after-idle edge (a floor of 0, so a skip of the drawables'
+    /// count crosses it) is a frame after idle, as a present deadline's
+    /// frame is: led as after idle on that target, with the skip dropped as
+    /// after idle (rule 4), and readings judged from it on. Its G-time
+    /// predicted (3 ms), it is led no shorter than its warm lead, held, not
+    /// at the 1.5 ms cold start, so it lands at the floor and asks no skip
+    /// of the next frame (F-508 council C-2). A present deadline's frame
+    /// there too.
+    #[test]
+    fn a_plain_frames_skip_past_the_after_idle_edge_is_led_as_after_idle() {
+        skip_past_the_after_idle_edge_is_led_as_after_idle(false);
+    }
+
+    /// The present-deadline twin of
+    /// `a_plain_frames_skip_past_the_after_idle_edge_is_led_as_after_idle`
+    /// (F-508 council C-2).
+    #[test]
+    fn a_present_deadlines_skip_past_the_after_idle_edge_is_led_no_shorter_than_warm() {
+        skip_past_the_after_idle_edge_is_led_as_after_idle(true);
+    }
+
+    /// A skip past the after-idle edge on a heavy window, for plain demand
+    /// or a `present` deadline: led as after idle, no shorter than warm.
+    fn skip_past_the_after_idle_edge_is_led_as_after_idle(present: bool) {
+        let t = DELL.period_ns;
+        let case = format!("present {present}");
+        let mut sim = Sim::gpu_end(DELL, 0, 0, MS, 3_000 * US);
+        sim.run(200);
+        assert_eq!(sim.pacer.floor(), Some(0));
+        let (warm, _) = sim.pacer.lead_of(false);
+        assert!(warm > COLD_START + signed_us(1_000), "warm {warm}");
+        let newest = sim.pacer.last_target_ns.expect("a frame");
+        let next = newest + t;
+        let drawables = u64::from(DELL.drawables());
+        let edge = newest + drawables * t;
+        assert_eq!(sim.pacer.plan_at_of(sim.now, WORK).target_ns, next);
+        sim.pacer.skip_due = drawables;
+        let dropped = sim.pacer.counts().dropped_after_idle;
+        let start = if present {
+            let at = sim.pacer.glass_on(next, sim.pacer.floor()) - t / 3;
+            present_frame(&mut sim, at)
+        } else {
+            sim.run(1);
+            *sim.starts.last().expect("a frame")
+        };
+        let id = sim.starts.len() - 1;
+        assert_eq!(start.target_ns, edge + t, "{case}");
+        assert!(
+            sim.pacer.pending.is_some_and(|pending| pending.after_idle),
+            "{case}"
+        );
+        assert_eq!(
+            (start.reserve_ns, start.lead_held),
+            (warm, true),
+            "{case}: led as after idle, no shorter than warm"
+        );
+        assert_eq!(
+            sim.pacer.lead_of(true).0,
+            warm,
+            "{case}: a cold lead no shorter than warm"
+        );
+        assert_eq!(
+            sim.pacer.counts().dropped_after_idle,
+            dropped + drawables,
+            "{case}: the skip is dropped as after idle"
+        );
+        assert_eq!(sim.pacer.skip_due, 0, "{case}");
+        assert_eq!(sim.pacer.judge_from, Some(start.target_ns), "{case}");
+        // It and the next frame land at the floor: no skip follows.
+        sim.run(1);
+        sim.deliver(sim.now + 3 * t);
+        let after = sim.starts[id + 1];
+        assert_eq!(after.target_ns, start.target_ns + t, "{case}");
+        assert_eq!(
+            (sim.frame_glass[id], sim.frame_glass[id + 1]),
+            (Some(start.target_ns), Some(after.target_ns)),
+            "{case}: on the glass at the floor"
+        );
+        assert_eq!(sim.last_late(2), [0, 0], "{case}");
+        assert_eq!(sim.pacer.skip_due, 0, "{case}: no follow-on skip");
+    }
+
+    /// F-508 (council C-1): a plain frame's skip is solved as a present
+    /// deadline's: it aims at least that many refreshes past the next target
+    /// after the newest started frame's, and the refreshes its own target
+    /// leaves empty count as skipped. With two due, demand decided for the
+    /// next target aims two later, decided a refresh late one later, and two
+    /// or three late (on the after-idle edge) at its own target. In each the
+    /// skip is spent, none of it dropped as after idle, and readings are
+    /// judged from the frame on.
+    #[test]
+    fn a_plain_frames_skip_counts_the_refreshes_its_target_leaves_empty() {
+        let t = DELL.period_ns;
+        for (late, shift) in [(0, 2), (1, 1), (2, 0), (3, 0)] {
+            let mut sim = dell(600 * US);
+            sim.run(200);
+            sim.deliver(sim.now + late * t);
+            assert!(sim.pacer.skip_due == 0 && sim.pacer.check.is_none());
+            let next = sim.pacer.last_target_ns.expect("a frame") + t;
+            let own = sim.pacer.plan_at_of(sim.now, WORK).target_ns;
+            assert_eq!(own, next + late * t, "late {late}");
+            sim.pacer.skip_due = 2;
+            let dropped = sim.pacer.counts().dropped_after_idle;
+            sim.run(1);
+            let start = sim.starts.last().expect("a frame");
+            assert_eq!(start.target_ns, own + shift * t, "late {late}");
+            assert_eq!(
+                sim.pacer.counts().dropped_after_idle,
+                dropped,
+                "late {late}"
+            );
+            assert_eq!(sim.pacer.skip_due, 0, "late {late}");
+            assert_eq!(sim.pacer.judge_from, Some(start.target_ns), "late {late}");
+        }
+    }
+
+    /// F-508 (council C-1, round 2): a held plain plan's skip is solved again
+    /// at each decide, counted to the nearest refresh and moved by whole
+    /// ones. A reading that moves the grid's phase in the wait leaves the
+    /// held target a fraction of a refresh off the drained one (the next
+    /// target after the newest started frame's, on the moved grid, plus the
+    /// skip): 0.4 T short of it, or exactly half a refresh, the plan does
+    /// not move; 0.6 T short, it moves one refresh; and a real skip of j
+    /// refreshes moves it j, with a phase move or without.
+    #[test]
+    fn a_held_plain_plans_skip_moves_by_whole_refreshes() {
+        // (refreshes the held target leaves empty, the phase move and the
+        // drained target's lead on the held one in tenths of a refresh, the
+        // skip, the move in refreshes)
+        for (late, phase, gap, skip, shift) in [
+            (2_i64, 4_i64, 4_i64, 2_i64, 0_u64),
+            (2, 5, 5, 2, 0),
+            (1, -4, 6, 2, 1),
+            (0, 0, 10, 1, 1),
+            (0, 0, 20, 2, 2),
+            (0, 4, 24, 2, 2),
+            (0, -4, 16, 2, 2),
+        ] {
+            let case = format!("{gap}/10 T short, skip {skip}");
+            assert_eq!(10 * (skip - late) + phase, gap, "{case}");
+            let mut sim = dell(600 * US);
+            sim.run(200);
+            let t = sim.pacer.grid.period_ns();
+            // The exact half, on the DELL's even period.
+            assert!(phase != 5 || t == 6_057_708, "{case}: {t}");
+            sim.deliver(sim.now + late.unsigned_abs() * t);
+            assert!(sim.pacer.skip_due == 0 && sim.pacer.check.is_none());
+            let PaceDecision::WaitUntil(_) = sim.pacer.decide(sim.now, WORK) else {
+                panic!("{case}: the plan waits for its start");
+            };
+            let held = sim.pacer.plan.expect("held");
+            let newest = sim.pacer.last_target_ns.expect("a frame");
+            assert_eq!(held.target_ns, newest + (1 + late.unsigned_abs()) * t);
+            // The newest presented time, a refresh on and `phase` off it.
+            let phase_ns = phase * i64::try_from(t).expect("ns") / 10;
+            let anchor = sim.pacer.grid.anchor_ns().expect("anchored");
+            sim.pacer.grid.observe(add_signed(anchor + t, phase_ns));
+            assert_eq!(
+                sim.pacer.grid.target_for(newest + t / 2 + 1),
+                add_signed(newest + t, phase_ns),
+                "{case}: the next target moved with the phase"
+            );
+            sim.pacer.skip_due = skip.unsigned_abs();
+            let PaceDecision::WaitUntil(_) = sim.pacer.decide(sim.now, WORK) else {
+                panic!("{case}: the plan waits for its start");
+            };
+            let moved = sim.pacer.plan.expect("held");
+            assert_eq!(
+                moved.target_ns,
+                held.target_ns + shift * t,
+                "{case}: moved by whole refreshes"
+            );
+            assert_eq!(
+                (moved.start_ns, moved.call_ns),
+                (held.start_ns + shift * t, held.call_ns + shift * t),
+                "{case}"
+            );
+            assert!(!moved.after_idle, "{case}");
+        }
+    }
+
+    /// F-508 (council C-1): plain demand spaced exactly at the after-idle
+    /// edge, (drawables + floor) refreshes apart (55 Hz on the DELL at a
+    /// floor of 0, 41 Hz at 1; 40 Hz on the panel at 1, 30 Hz at 2), takes
+    /// the confirming probe once: the probe's frame keeps its own target,
+    /// whose empty refreshes count as skipped. It is never moved past the
+    /// edge, led as after idle, its probe dropped and taken again a quarter
+    /// second later: no frame leaves the stream's cadence.
+    #[test]
+    fn a_plain_stream_on_the_after_idle_edge_takes_the_confirming_probe_once() {
+        for (name, display, depth) in [
+            ("DELL", DELL, 0),
+            ("DELL", DELL, 1),
+            ("panel", PANEL, 1),
+            ("panel", PANEL, 2),
+        ] {
+            let t = display.period_ns;
+            let case = format!("{name} floor {depth}");
+            let mut sim = Sim::new(display, depth, 250 * US as i64, 600 * US);
+            sim.stop = Some(|pacer| pacer.confirm_at.is_some());
+            sim.run(100);
+            assert!(sim.stopped, "{case}: the startup probes ran");
+            sim.stop = None;
+            sim.stopped = false;
+            let queue = u64::from(display.drawables()) + depth;
+            // Asked so that each frame's plan aims `queue` refreshes past
+            // the previous target: on the edge.
+            let gap = (queue - 1) * t + t / 2 - WORK;
+            // From the stream's first frame: the startup stopped at a
+            // reading, not at a start.
+            let from = sim.starts.len();
+            let before = sim.pacer.counts();
+            for _ in 0..100 {
+                sim.after_idle(gap);
+            }
+            let counts = sim.pacer.counts();
+            let gaps = sim.target_gaps(from);
+            assert_eq!(sim.pacer.floor(), Some(depth as i64), "{case}");
+            assert!(gaps.iter().all(|&gap| gap == queue), "{case}: {gaps:?}");
+            assert_eq!(
+                counts.probes,
+                before.probes + 1,
+                "{case}: the confirm, once: {counts:?}"
+            );
+            assert_eq!(
+                counts.dropped_after_idle, before.dropped_after_idle,
+                "{case}: {counts:?}"
+            );
+            assert!(sim.pacer.confirm_at.is_none(), "{case}: confirmed");
+        }
+    }
+
+    /// F-508, council C-3: a plain frame with a rise check due, whose call
+    /// at the ceiling is no longer on time for its target on the after-idle
+    /// edge, is not moved past the edge, where its start would drop the
+    /// check (rule 4) a refresh later for nothing: it keeps its own target
+    /// and lead, and its start drops the check, as a present deadline's
+    /// does. On the call-lead plan, and on the GPU-end plan, whose warm lead
+    /// (E + g_hat, a light window's) is not its cold one (council T-F4).
+    #[test]
+    fn a_plain_frames_ceiling_past_the_after_idle_edge_drops_the_check() {
+        ceiling_past_the_after_idle_edge_drops_the_check("call", &mut with_a_check());
+    }
+
+    /// `a_plain_frames_ceiling_past_the_after_idle_edge_drops_the_check` on
+    /// the GPU-end plan, whose warm lead is not its cold one (council T-F4).
+    #[test]
+    fn a_plain_frames_ceiling_past_the_after_idle_edge_drops_the_check_on_the_gpu_end() {
+        let gpu_end = Sim::gpu_end(DELL, 1, 250 * US as i64, 600 * US, 300 * US);
+        ceiling_past_the_after_idle_edge_drops_the_check("GPU end", &mut with_a_check_on(gpu_end));
+    }
+
+    /// A plain frame's ceiling past the after-idle edge, on `sim` (`name`
+    /// its plan): it keeps its own target and lead, and drops the check.
+    fn ceiling_past_the_after_idle_edge_drops_the_check(name: &str, sim: &mut Sim) {
+        let floor = sim.pacer.floor();
+        let newest = sim.pacer.last_target_ns.expect("a frame");
+        let edge = newest + sim.pacer.queue_ns(floor);
+        let (m, _) = sim.pacer.lead_of(false);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        // The edge's warm start: its call at the ceiling is past.
+        let now = add_signed(edge - WORK, -m);
+        assert!(
+            now > sim.now
+                && ceiling - m > i64::try_from(PACE_MAX_SPIN_NS.max(WORK / 2)).expect("ns"),
+            "{name}"
+        );
+        sim.deliver(now);
+        sim.now = now;
+        // A plan made at `now`, for the edge's own target, with no skip
+        // due: the ceiling alone would move it.
+        sim.pacer.plan = None;
+        sim.pacer.skip_due = 0;
+        sim.pacer.probe_due = false;
+        sim.pacer.confirm_due = false;
+        assert!(
+            sim.pacer.check.is_some_and(|check| !check.planned),
+            "{name}"
+        );
+        assert_eq!(sim.pacer.plan_at_of(now, WORK).target_ns, edge, "{name}");
+        if sim.pacer.plan_kind == PacePlan::GpuEnd {
+            assert_ne!(sim.pacer.lead_of(true).0, m, "{name}: cold is not warm");
+        }
+        let start = start_by_hand(sim);
+        assert_eq!(
+            (start.target_ns, start.reserve_ns),
+            (edge, m),
+            "{name}: its own target and lead"
+        );
+        let pending = sim.pacer.pending.expect("started");
+        assert!(!pending.after_idle && !pending.lead.check, "{name}");
+        assert!(sim.pacer.check.is_none(), "{name}: the check is dropped");
+    }
+
+    /// F-508 (council T-F3): a plain frame with a rise check due, whose call
+    /// at the ceiling is no longer on time for its target a refresh before
+    /// the after-idle edge, moves onto the edge, which is not after idle:
+    /// it is the check's frame there, called at the ceiling.
+    #[test]
+    fn a_plain_frames_ceiling_onto_the_after_idle_edge_is_the_checks_frame() {
+        let t = DELL.period_ns;
+        let mut sim = with_a_check();
+        let floor = sim.pacer.floor();
+        let newest = sim.pacer.last_target_ns.expect("a frame");
+        let edge = newest + sim.pacer.queue_ns(floor);
+        assert!(!sim.pacer.after_idle(edge) && sim.pacer.after_idle(edge + t));
+        let (m, _) = sim.pacer.lead_of(false);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        // The warm start of the target before the edge: its call at the
+        // ceiling is past.
+        let now = add_signed(edge - t - WORK, -m);
+        assert!(
+            now > sim.now
+                && ceiling - m > i64::try_from(PACE_MAX_SPIN_NS.max(WORK / 2)).expect("ns")
+        );
+        sim.deliver(now);
+        sim.now = now;
+        sim.pacer.plan = None;
+        sim.pacer.skip_due = 0;
+        sim.pacer.probe_due = false;
+        sim.pacer.confirm_due = false;
+        assert!(sim.pacer.check.is_some_and(|check| !check.planned));
+        assert_eq!(sim.pacer.plan_at_of(now, WORK).target_ns, edge - t);
+        let start = start_by_hand(&mut sim);
+        assert_eq!((start.target_ns, start.reserve_ns), (edge, ceiling));
+        assert!(start.lead_held);
+        let pending = sim.pacer.pending.expect("started");
+        assert!(!pending.after_idle && pending.lead.check);
+        assert!(sim.pacer.check.is_some_and(|check| check.planned));
+    }
+
+    /// F-508 (Fable round 2, F1): a held plan that kept its own target on
+    /// the after-idle edge, its ceiling call late for the work estimate it
+    /// was planned with, is solved again at each decide: decided again with
+    /// a shorter estimate, for which that call is on time, it is the check's
+    /// frame there, called at the ceiling, and its start keeps the check.
+    #[test]
+    fn a_held_plans_check_drop_is_solved_again_at_each_decide() {
+        let mut sim = with_a_check();
+        let floor = sim.pacer.floor();
+        let newest = sim.pacer.last_target_ns.expect("a frame");
+        let edge = newest + sim.pacer.queue_ns(floor);
+        let (m, _) = sim.pacer.lead_of(false);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        let short = WORK / 5;
+        // 0.3 ms before the edge's call at the ceiling: late for it with a
+        // 1 ms build (half of it the tolerance), on time with a 0.2 ms one.
+        let call = add_signed(edge, -ceiling);
+        let now = call - 300 * US;
+        assert!(now > sim.now && ceiling > m + i64::try_from(WORK).expect("ns"));
+        sim.deliver(now);
+        sim.now = now;
+        sim.pacer.plan = None;
+        sim.pacer.skip_due = 0;
+        sim.pacer.probe_due = false;
+        sim.pacer.confirm_due = false;
+        assert!(sim.pacer.check.is_some_and(|check| !check.planned));
+        let PaceDecision::WaitUntil(_) = sim.pacer.decide(now, WORK) else {
+            panic!("the plan waits for its start");
+        };
+        let held = sim.pacer.plan.expect("held");
+        assert_eq!((held.target_ns, held.reserve_ns), (edge, m), "its own");
+        assert!(!held.lead.check);
+        let PaceDecision::WaitUntil(at) = sim.pacer.decide(now, short) else {
+            panic!("the check's frame waits for its start");
+        };
+        let checked = sim.pacer.plan.expect("held");
+        assert_eq!((checked.target_ns, checked.reserve_ns), (edge, ceiling));
+        assert!(checked.lead.check);
+        let PaceDecision::Start(start) = sim.pacer.decide(at, short) else {
+            panic!("the check's frame starts");
+        };
+        assert_eq!((start.target_ns, start.reserve_ns), (edge, ceiling));
+        assert!(sim.pacer.pending.is_some_and(|pending| pending.lead.check));
+        assert!(
+            sim.pacer.check.is_some_and(|check| check.planned),
+            "the check is kept"
+        );
+    }
+
+    /// F-508 (round 2, Fable FB-4): a held plan led as after idle, one
+    /// refresh past the edge, whose wait reads a floor rise that moves the
+    /// edge out onto its target, with a rise check due (set by hand, as the
+    /// rise's readings at the new floor would arm it). The plan is held as
+    /// it was solved: its after-idle flag stands, so it is not the check's
+    /// frame. It starts on its own target and lead, and its start drops the
+    /// check (rule 4), where a frame called at the ceiling would be called
+    /// early for a check its start drops.
+    #[test]
+    fn a_held_after_idle_plan_a_floor_rise_puts_on_the_edge_keeps_its_lead() {
+        let t = DELL.period_ns;
+        let mut sim = with_a_check();
+        assert_eq!(sim.pacer.plan_kind, PacePlan::Call);
+        let floor = sim.pacer.floor().expect("a floor");
+        let newest = sim.pacer.last_target_ns.expect("a frame");
+        let edge = newest + sim.pacer.queue_ns(Some(floor));
+        let (m, _) = sim.pacer.lead_of(false);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        assert!(ceiling > m, "the ceiling call is the earlier");
+        // Just past the edge's warm start: the first target it reaches is a
+        // refresh past the edge, whose call at the ceiling is still ahead.
+        let now = add_signed(edge - WORK, -m) + US;
+        assert!(now > sim.now);
+        sim.now = now;
+        sim.pacer.plan = None;
+        sim.pacer.skip_due = 0;
+        sim.pacer.probe_due = false;
+        sim.pacer.confirm_due = false;
+        let PaceDecision::WaitUntil(start_ns) = sim.pacer.decide(now, WORK) else {
+            panic!("the plan waits for its start");
+        };
+        let held = sim.pacer.plan.expect("held");
+        assert_eq!(held.target_ns, edge + t);
+        assert!(held.after_idle && !held.lead.check);
+        assert_eq!(held.reserve_ns, m);
+        // The oldest frame in flight, read in the wait a refresh deeper as
+        // the window's readings at the floor age out: the floor rises, and
+        // the edge moves out onto the held target.
+        let (_, id, glass) = sim.queue.pop_front().expect("a frame in flight");
+        let presented = glass.expect("its glass") + t;
+        sim.pacer.window.clear();
+        sim.pacer.window.push(presented - FLOOR_SPAN_NS - MS, floor);
+        sim.pacer.window.push(presented - 10 * MS, floor + 1);
+        let reading = sim
+            .pacer
+            .on_reading(id, Some(presented))
+            .expect("a reading");
+        assert_eq!(reading.floor, floor + 1);
+        assert_eq!(
+            newest + sim.pacer.queue_ns(sim.pacer.floor()),
+            held.target_ns,
+            "the held target is on the new edge"
+        );
+        sim.pacer.check = Some(RiseCheck {
+            level: floor + 2,
+            step_from_ns: None,
+            floor: floor + 1,
+            planned: false,
+        });
+        assert!(start_ns > now);
+        let start = start_by_hand(&mut sim);
+        assert_eq!(
+            (start.target_ns, start.reserve_ns),
+            (held.target_ns, m),
+            "its own target and lead, not the ceiling"
+        );
+        let pending = sim.pacer.pending.expect("started");
+        assert!(!pending.lead.check);
+        assert!(sim.pacer.check.is_none(), "the check is dropped");
+    }
+
+    /// F-509 (Fable F7, F-446): a plain plan held with a skip due, which a
+    /// present deadline then replaces (an `Either` the loop decided plain
+    /// until a reading moved the deadline's solve below its start, or
+    /// ordinary demand that leaves a present deadline alone), leaves the
+    /// skip due: the plan's wait takes nothing, and the deadline's frame
+    /// takes the skip whole and is judged from on.
+    #[test]
+    fn a_held_plain_plan_a_present_deadline_replaces_leaves_its_skip_due() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        let first = first_feasible(&sim);
+        sim.pacer.skip_due = 2;
+        let judged = sim.pacer.judge_from;
+        let PaceDecision::WaitUntil(start_ns) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("the plain plan waits for its start");
+        };
+        let held = sim.pacer.plan.expect("held");
+        assert_eq!((held.target_ns, held.start_ns), (first + 2 * t, start_ns));
+        assert_eq!(
+            (sim.pacer.skip_due, sim.pacer.judge_from),
+            (2, judged),
+            "the plan's wait takes nothing"
+        );
+        // The same plan at the next decide: no second shift.
+        assert_eq!(
+            sim.pacer.decide(sim.now, WORK),
+            PaceDecision::WaitUntil(start_ns)
+        );
+        // A deadline the first target reaches: its frame aims two later.
+        let at = sim.pacer.glass_on(first, sim.pacer.floor()) - t / 3;
+        let start = present_frame(&mut sim, at);
+        assert_eq!(start.target_ns, first + 2 * t, "the skip whole");
+        assert_eq!(sim.pacer.skip_due, 0);
+        assert_eq!(sim.pacer.judge_from, Some(start.target_ns));
+    }
+
+    /// F-509: a plain plan held for its skip and woken late is planned
+    /// again from the wake, on the first target it can make, which lies
+    /// past the one its skip aimed at, so the drain stands: the skip is
+    /// not shifted in again, and that frame takes it, once.
+    #[test]
+    fn a_held_plain_plans_skip_is_taken_once_by_its_late_replan() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        let first = first_feasible(&sim);
+        sim.pacer.skip_due = 2;
+        let counts = sim.pacer.counts();
+        let PaceDecision::WaitUntil(start_ns) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("the plain plan waits for its start");
+        };
+        // Woken half a refresh late: planned again from the wake, on the
+        // next target, it waits for its new start, and the next decide
+        // holds it.
+        sim.now = start_ns + t / 2;
+        let again = sim.pacer.plan_at_of(sim.now, WORK).target_ns;
+        assert!(again > first + 2 * t, "past the skip's target");
+        assert!(matches!(
+            sim.pacer.clone().decide(sim.now, WORK),
+            PaceDecision::WaitUntil(_)
+        ));
+        let start = start_by_hand(&mut sim);
+        assert_eq!(start.target_ns, again, "no second shift");
+        assert_eq!(sim.pacer.counts().replans, counts.replans + 1);
+        assert_eq!(
+            sim.pacer.counts().dropped_after_idle,
+            counts.dropped_after_idle
+        );
+        assert_eq!(sim.pacer.skip_due, 0);
+        assert_eq!(sim.pacer.judge_from, Some(start.target_ns));
+
+        // A skip read in a replan's wait that moves it past the after-idle
+        // edge (a floor of 0, so a skip of the drawables' count crosses it)
+        // leads it there as after idle, still planned again: woken late
+        // again, it starts at once (council T-F6).
+        let mut sim = Sim::new(DELL, 0, 250 * US as i64, 600 * US);
+        sim.run(200);
+        assert_eq!((sim.pacer.floor(), sim.pacer.skip_due), (Some(0), 0));
+        let newest = sim.pacer.last_target_ns.expect("a frame");
+        let PaceDecision::WaitUntil(start_ns) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("the plain plan waits for its start");
+        };
+        let replans = sim.pacer.counts().replans;
+        sim.now = start_ns + t / 2;
+        let PaceDecision::WaitUntil(_) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("planned again, it waits for its new start");
+        };
+        assert!(
+            sim.pacer
+                .plan
+                .is_some_and(|plan| plan.replanned && !plan.after_idle)
+        );
+        sim.pacer.skip_due = u64::from(DELL.drawables());
+        let PaceDecision::WaitUntil(moved_ns) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("moved, it waits for its start");
+        };
+        let moved = sim.pacer.plan.expect("held");
+        assert!(moved.after_idle && moved.replanned, "{moved:?}");
+        assert!(moved.target_ns > newest + sim.pacer.queue_ns(Some(0)));
+        sim.now = moved_ns + t / 2;
+        assert!(
+            matches!(sim.pacer.decide(sim.now, WORK), PaceDecision::Start(_)),
+            "planned again, it starts at once"
+        );
+        assert_eq!(sim.pacer.counts().replans, replans + 2);
+    }
+
+    /// F-508: a skip that comes due while a plain plan waits (a reading
+    /// judged in its wait) shifts the held plan at the next decide; past
+    /// the after-idle edge it is led there as after idle (no shorter than
+    /// its warm lead, council C-2) and the skip is dropped as after idle,
+    /// as for a plan made with the skip already due.
+    #[test]
+    fn a_held_plain_plans_late_skip_past_the_after_idle_edge_is_led_as_after_idle() {
+        let t = DELL.period_ns;
+        let mut sim = Sim::gpu_end(DELL, 0, 0, MS, 3_000 * US);
+        sim.run(200);
+        assert_eq!(sim.pacer.floor(), Some(0));
+        let newest = sim.pacer.last_target_ns.expect("a frame");
+        let drawables = u64::from(DELL.drawables());
+        let edge = newest + drawables * t;
+        assert_eq!(sim.pacer.skip_due, 0);
+        let PaceDecision::WaitUntil(_) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("the plain plan waits for its start");
+        };
+        let held = sim.pacer.plan.expect("held");
+        assert!(!held.after_idle);
+        assert_eq!(held.target_ns, newest + t);
+        assert!(held.reserve_ns > COLD_START + signed_us(1_000), "led warm");
+        sim.pacer.skip_due = drawables;
+        let dropped = sim.pacer.counts().dropped_after_idle;
+        let start = start_by_hand(&mut sim);
+        assert_eq!(start.target_ns, edge + t);
+        assert!(sim.pacer.pending.is_some_and(|pending| pending.after_idle));
+        assert_eq!(
+            (start.reserve_ns, start.lead_held),
+            (held.reserve_ns, true),
+            "led as after idle, no shorter than warm"
+        );
+        assert_eq!(
+            sim.pacer.counts().dropped_after_idle,
+            dropped + drawables,
+            "the skip is dropped as after idle"
+        );
+        assert_eq!(sim.pacer.skip_due, 0);
+        assert_eq!(sim.pacer.judge_from, Some(start.target_ns));
+    }
+
+    /// F-508, council C-3: a plain plan at the ceiling for a rise check,
+    /// woken so late that its plan from the wake aims at the after-idle
+    /// edge's target, whose call at the ceiling is past: the replan keeps
+    /// that target and its own lead, not moved past the edge, where its
+    /// start would drop the check a refresh later for nothing; its start
+    /// drops the check.
+    #[test]
+    fn a_late_replans_ceiling_past_the_after_idle_edge_drops_the_check() {
+        let mut sim = with_a_check();
+        sim.pacer.plan = None;
+        sim.pacer.skip_due = 0;
+        sim.pacer.probe_due = false;
+        sim.pacer.confirm_due = false;
+        let PaceDecision::WaitUntil(_) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("the check's plan waits for its start");
+        };
+        let held = sim.pacer.plan.expect("held");
+        assert!(held.lead.check, "at the ceiling");
+        let floor = sim.pacer.floor();
+        let newest = sim.pacer.last_target_ns.expect("a frame");
+        let edge = newest + sim.pacer.queue_ns(floor);
+        let (m, _) = sim.pacer.lead_of(false);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        let tolerance = (WORK / 2).max(PACE_MAX_SPIN_NS);
+        // Woken at the edge's warm start: past the held plan's start, and
+        // the edge's call at the ceiling is past too.
+        let now = add_signed(edge - WORK, -m);
+        assert!(
+            now > held.start_ns + tolerance && ceiling - m > i64::try_from(tolerance).expect("ns")
+        );
+        sim.deliver(now);
+        sim.now = now;
+        assert_eq!(sim.pacer.floor(), floor);
+        assert!(sim.pacer.check.is_some_and(|check| !check.planned));
+        assert_eq!(sim.pacer.plan_at_of(now, WORK).target_ns, edge);
+        let replans = sim.pacer.counts().replans;
+        let start = start_by_hand(&mut sim);
+        assert_eq!(sim.pacer.counts().replans, replans + 1, "planned again");
+        assert_eq!(
+            (start.target_ns, start.reserve_ns),
+            (edge, m),
+            "its own target and lead"
+        );
+        let pending = sim.pacer.pending.expect("started");
+        assert!(!pending.after_idle && !pending.lead.check);
+        assert!(sim.pacer.check.is_none(), "the check is dropped");
+    }
+
+    /// F-509: while a held plain plan waits with its skip due, the skip
+    /// stays due, so a reading in the wait is read as queued, as it was
+    /// when the plan took the skip: it lands off and moves no rise, skip,
+    /// judging or reserve, and the plan stands.
+    #[test]
+    fn a_reading_in_a_held_plain_plans_wait_is_read_as_queued() {
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.pacer.skip_due = 2;
+        let judged = sim.pacer.judge_from;
+        let PaceDecision::WaitUntil(start_ns) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("the plain plan waits for its start");
+        };
+        let &(due, _, _) = sim.queue.front().expect("a frame in flight");
+        assert!(due < start_ns, "read in the wait");
+        let (m, _) = sim.pacer.lead_of(false);
+        let rise = (sim.pacer.rise, sim.pacer.rise_readings);
+        let readings = sim.readings.len();
+        sim.deliver(due);
+        assert!(sim.readings.len() > readings, "read");
+        assert!(
+            sim.readings[readings..]
+                .iter()
+                .all(|reading| reading.landing == Landing::Off),
+            "read as queued"
+        );
+        assert_eq!(
+            (sim.pacer.skip_due, sim.pacer.judge_from),
+            (2, judged),
+            "the skip stays due"
+        );
+        assert_eq!((sim.pacer.rise, sim.pacer.rise_readings), rise);
+        assert_eq!(sim.pacer.lead_of(false).0, m);
+        assert_eq!(
+            sim.pacer.decide(sim.now, WORK),
+            PaceDecision::WaitUntil(start_ns),
+            "the plan stands"
+        );
+    }
+
+    /// F-509, the rule it changes: a probe counts as run when its frame
+    /// starts, not when it is planned. A floor change read in a probe
+    /// plan's wait (here a rise to 2, above the grid's lowest, read on an
+    /// in-flight frame's reading) keeps the probe due, and the probe's
+    /// frame, started at the new floor, marks it probed: its own reading
+    /// there leaves m's descent free. The change no longer takes the probe
+    /// back, as for a present deadline (F-508 council T-F1).
+    #[test]
+    fn a_floor_change_in_a_probe_plans_wait_keeps_the_probe() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        assert_eq!((sim.pacer.base, sim.pacer.floor()), (Some(1), Some(1)));
+        sim.pacer.skip_due = 1;
+        sim.pacer.probe_due = true;
+        sim.pacer.floor_probed = false;
+        let gap = sim.pacer.probe_gap_ns;
+        let PaceDecision::WaitUntil(start_ns) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("the probe's plan waits for its start");
+        };
+        assert!(!sim.pacer.plan.expect("held").after_idle);
+        // The oldest frame in flight, read in the wait a refresh deeper as
+        // the window's readings at the floor age out: the floor rises.
+        let (due, id, glass) = sim.queue.pop_front().expect("a frame in flight");
+        assert!(due < start_ns, "read in the wait");
+        let presented = glass.expect("its glass") + t;
+        sim.pacer.window.clear();
+        sim.pacer.window.push(presented - FLOOR_SPAN_NS - MS, 1);
+        sim.pacer.window.push(presented - 10 * MS, 2);
+        let changes = sim.pacer.counts().floor_changes;
+        sim.now = due;
+        let reading = sim
+            .pacer
+            .on_reading(id, Some(presented))
+            .expect("a reading");
+        assert_eq!((reading.late, reading.floor), (2, 2));
+        assert_eq!(sim.pacer.counts().floor_changes, changes + 1);
+        assert!(
+            sim.pacer.probe_due && !sim.pacer.floor_probed,
+            "the probe stays due"
+        );
+        let start = start_by_hand(&mut sim);
+        assert!(sim.pacer.floor_probed, "the probe ran, at the new floor");
+        assert!(!sim.pacer.probe_due);
+        assert_eq!(sim.pacer.probe_gap_ns, (gap * 2).min(LADDER_DONE_GAP_NS));
+        // Its own reading, at the new floor: the descent is free.
+        let frame = sim.frames + 1_000;
+        sim.pacer
+            .on_present_called(frame, start.call_ns - 100 * US, start.call_ns + 20 * US);
+        let reading = sim
+            .pacer
+            .on_reading(frame, Some(start.target_ns + 2 * t))
+            .expect("a reading");
+        assert_eq!((reading.late, reading.floor), (2, 2));
+        assert!(!sim.pacer.reserve().descent_held(), "m may descend");
     }
 }

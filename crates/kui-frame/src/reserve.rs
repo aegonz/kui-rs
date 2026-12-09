@@ -184,7 +184,10 @@
 //!   deep. A frame planned with no prediction (fewer than
 //!   [`crate::GPU_KNOWN_MIN`] G-times known), after idle, or before the
 //!   phase is learned (at the ceiling) is cold: it is planned at that start
-//!   (at the ceiling) and moves nothing. E is kept per key, as m is.
+//!   (at the ceiling) and moves nothing. A frame after idle whose G-time is
+//!   predicted is planned no shorter than its warm lead E + g_hat: after a
+//!   rest the GPU takes longer, not shorter (F-508). E is kept per key, as
+//!   m is.
 //! - **The bounds** are on the call: m' within [[`PACED_RESERVE_MIN`],
 //!   3/4 T]. A frame whose m' was held at a bound is not E's to judge when
 //!   on time: no clean count. Late, a frame held at the ceiling (called
@@ -782,16 +785,20 @@ impl ReserveEntry {
             };
             return (scheduled, None);
         }
-        let warm = gpu.filter(|_| self.learned && !cold);
-        let Some(GpuPrediction {
-            predicted_ns: g,
-            recent_median_ns,
-        }) = warm
-        else {
-            let lead_ns = if self.learned {
+        let predicted = gpu.filter(|_| self.learned);
+        let Some(warm) = predicted.filter(|_| !cold) else {
+            let start = if self.learned {
                 self.within_call_bounds(signed_nanos(PACED_RESERVE_START)).0
             } else {
                 self.ceiling_ns
+            };
+            // A frame after idle takes more GPU than a warm one, not less
+            // (rule 5's reason for the cold start): with its G-time
+            // predicted, it is led no shorter than a warm frame would be
+            // (F-508 council C-2). Still held: it moves nothing.
+            let lead_ns = match predicted {
+                Some(prediction) => start.max(self.warm_scheduled(prediction, fixed).lead_ns),
+                None => start,
             };
             let scheduled = Scheduled {
                 lead_ns,
@@ -801,6 +808,22 @@ impl ReserveEntry {
             };
             return (scheduled, None);
         };
+        (
+            self.warm_scheduled(warm, fixed),
+            Some(warm.recent_median_ns),
+        )
+    }
+
+    /// The warm end-lead plan for a frame whose G-time is predicted as
+    /// `prediction`: E + g_hat within the call bounds, E being `fixed` or
+    /// the key's own (anchored from the prediction's recent median when
+    /// it is not yet).
+    #[inline]
+    fn warm_scheduled(&self, prediction: GpuPrediction, fixed: Option<i64>) -> Scheduled {
+        let GpuPrediction {
+            predicted_ns: g,
+            recent_median_ns,
+        } = prediction;
         let reserve_ns = if self.anchored {
             self.reserve_ns
         } else {
@@ -809,13 +832,12 @@ impl ReserveEntry {
         let margin = fixed.unwrap_or(reserve_ns);
         let want = margin.saturating_add(signed(g));
         let (lead_ns, held) = self.within_call_bounds(want);
-        let scheduled = Scheduled {
+        Scheduled {
             lead_ns,
             margin_ns: Some(margin),
             held,
             held_at_minimum: lead_ns > want,
-        };
-        (scheduled, Some(recent_median_ns))
+        }
     }
 
     /// The E a key's first warm plan anchors: [`PACED_RESERVE_START`] less
@@ -1358,7 +1380,8 @@ impl ReserveController {
     ///   nothing, and ignores `gpu` and `cold`.
     /// - An end-lead key's ([`Self::follow_end_lead`]) is its ceiling before
     ///   the phase is learned; [`PACED_RESERVE_START`] within the bounds
-    ///   with no prediction or `cold`; else E + g_hat within the bounds,
+    ///   with no prediction; `cold`, that start or the warm lead below,
+    ///   whichever is longer, held; else E + g_hat within the bounds,
     ///   E being `fixed` (a measurement arm's) or the key's own, which its
     ///   first such frame anchors at [`PACED_RESERVE_START`] less the
     ///   prediction's recent median. The ceiling and the start are held
@@ -1511,6 +1534,12 @@ impl ReserveController {
     /// nothing and does not count toward the next step down.
     pub const fn hold_descent(&mut self, held: bool) {
         self.descent_held = held;
+    }
+
+    /// Test only: whether every step down is held ([`Self::hold_descent`]).
+    #[cfg(test)]
+    pub(crate) const fn descent_held(&self) -> bool {
+        self.descent_held
     }
 
     /// The floor in force.
@@ -3223,6 +3252,34 @@ mod tests {
                 .map(|plan| plan.margin_ns),
             Some(Some(signed(100 * US))),
             "cold, with E anchored"
+        );
+        // Cold with a prediction: the start, or the warm lead when that is
+        // longer (F-508 council C-2), held either way.
+        let cold_of = |c: &mut ReserveController, g_us: u64| {
+            let plan = c
+                .schedule(Some(prediction(g_us * US)), true, None)
+                .expect("a key");
+            (
+                plan.lead_ns / 1_000,
+                plan.margin_ns.map(|e| e / 1_000),
+                plan.held,
+                plan.held_at_minimum,
+            )
+        };
+        assert_eq!(
+            cold_of(&mut controller, 1_000),
+            (1_500, Some(100), true, false),
+            "a light window: the start"
+        );
+        assert_eq!(
+            cold_of(&mut controller, 3_000),
+            (3_100, Some(100), true, false),
+            "a heavy window: no shorter than warm"
+        );
+        assert_eq!(
+            cold_of(&mut controller, 7_000),
+            (6_249, Some(100), true, false),
+            "within 3/4 T"
         );
         assert!(controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120)));
         assert_eq!(controller.reserve_ns(), Some(signed(100 * US)));
