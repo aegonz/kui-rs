@@ -566,6 +566,10 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             changes: changes.clone(),
             id: mark.id(),
         });
+        // std's mutex is allocated on its first lock (on macOS): take it
+        // once here, so not the UI thread's first drain or assign.
+        #[cfg(not(loom))]
+        drop(shared.lock_now());
         Self {
             tx: RowTableTx {
                 shared: Arc::clone(&shared),
@@ -1940,10 +1944,10 @@ mod tests {
 
     /// An extend makes the chunks its own rows need, not those of another
     /// extend in progress. The other extend is its reservation alone (64
-    /// pages reserved, as between two of its pages), so no thread races: a
-    /// one-row extend beside it makes at most two chunks, its page's (made
-    /// up front or as a top-up, never both: one chunk in hand covers a
-    /// one-row page) and a spare.
+    /// pages reserved, as between two of its pages), so no thread races.
+    /// Three one-row extends from one key short of a chunk: the first fits
+    /// its chunk and makes none, the second takes the spare and makes the
+    /// next spare, the third fits and makes none.
     #[test]
     fn an_extend_makes_only_its_own_chunks() {
         const PAGES: u32 = 64;
@@ -1959,14 +1963,15 @@ mod tests {
         // next chunk and past it.
         tx.extend(&vec![(0, 0); PAGE - 1], &mut keys).unwrap();
         tx.shared.lock_now().reserved += PAGES * PAGE as u32;
-        let mut most = 0;
-        for _ in 0..3 {
-            let made = CHUNKS_MADE.with(std::cell::Cell::get);
-            tx.extend(&[(0, 1)], &mut keys).unwrap();
-            most = most.max(CHUNKS_MADE.with(std::cell::Cell::get) - made);
-        }
+        let made: Vec<usize> = (0..3)
+            .map(|_| {
+                let before = CHUNKS_MADE.with(std::cell::Cell::get);
+                tx.extend(&[(0, 1)], &mut keys).unwrap();
+                CHUNKS_MADE.with(std::cell::Cell::get) - before
+            })
+            .collect();
         tx.shared.lock_now().reserved -= PAGES * PAGE as u32;
-        assert!(most <= 2, "a one-row extend made {most} chunks");
+        assert_eq!(made, [0, 1, 0], "chunks each one-row extend made");
         assert_eq!(tx.grown_under_lock(), 0, "a chunk allocated under the lock");
     }
 
@@ -2074,7 +2079,12 @@ mod tests {
                 })
             })
             .collect();
+        let start = std::time::Instant::now();
         while tx.shared.ui_waiting.load(Ordering::Acquire) < 2 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "the two waiters never counted in"
+            );
             std::thread::yield_now();
         }
         drop(held);
