@@ -20,7 +20,7 @@
 //! - **A mirror** is taken of the output, row by row, so a mirrored
 //!   resample is exactly the resample mirrored.
 //! - **Warm, it allocates nothing:** a [`Resampler`] keeps its scratch, up
-//!   to [`KEEP_TEXELS`] texels a buffer; a larger image's scratch is
+//!   to 65,536 texels (256 × 256) a buffer; a larger image's scratch is
 //!   given back after it.
 
 use std::cmp::Ordering;
@@ -44,7 +44,7 @@ fn decode_table() -> &'static [f32; 256] {
 /// The scratch a [`Resampler`] keeps between images, in texels a buffer
 /// (16 bytes each): enough for a 256 × 256 image, past Apple Color
 /// Emoji's largest strike (160 px).
-pub const KEEP_TEXELS: usize = 256 * 256;
+pub(crate) const KEEP_TEXELS: usize = 256 * 256;
 
 /// Steps of [`encode_table`] over linear light 0 to 1.
 const ENCODE_STEPS: usize = 4096;

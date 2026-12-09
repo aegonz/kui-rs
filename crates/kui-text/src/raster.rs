@@ -576,6 +576,22 @@ impl GlyphRasterizer {
             Ok(found) => found,
             Err(failed) => return Some(Err(failed)),
         };
+        let advance = advance_of(&swash, key.glyph_id, size);
+        // An sbix record gives both sizes: a box past the bound fails
+        // before its PNG is decoded.
+        if let Some(record) = found.record {
+            let bounds = place(
+                found.anchor,
+                size,
+                advance,
+                found.ppem,
+                record.size,
+                record.origin,
+            );
+            if drawable(bounds).is_none() {
+                return Some(Err(ColorFailed));
+            }
+        }
         let image_glyph = found
             .record
             .map_or(key.glyph_id, |record| record.image_glyph);
@@ -606,7 +622,6 @@ impl GlyphRasterizer {
         let Some(origin) = origin.filter(|_| decoded_ok && image[0] > 0 && image[1] > 0) else {
             return Some(Err(ColorFailed));
         };
-        let advance = advance_of(&swash, key.glyph_id, size);
         let bounds = place(found.anchor, size, advance, found.ppem, image, origin);
         let Some(to) = drawable(bounds) else {
             return Some(Err(ColorFailed));
