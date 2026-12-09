@@ -1,6 +1,6 @@
 //! A row table's growth faults no page under its lock. The hint's chunks
 //! have their pages written when the table is made, so an extend into them
-//! faults none, for rows of any size. (Zeroes written right after an
+//! faults none, for rows small and large. (Zeroes written right after an
 //! allocation can be folded by the compiler into a zeroed allocation that
 //! writes no page; then every page would fault under the extend's locks.)
 //! One test in its own binary, since the count is the process's: macOS's
@@ -26,26 +26,26 @@ fn faults() -> i64 {
     usage[8]
 }
 
-/// The faults of extending a table, made with every key hinted, by 8,192
-/// rows of `row`. The rows and the keys' buffer are written before the
-/// count (rows of zeroes would come from a zeroed allocation, whose pages
-/// fault when the extend reads them: `row` is not zero).
-fn faults_of_a_hinted_extend<R: Copy + PartialEq + Send>(row: R) -> i64 {
-    const KEYS: u32 = 8 * 1_024;
+/// The faults of extending a table, made with its `keys` keys hinted, by
+/// `keys` rows of `row`. The rows and the key buffer are written before
+/// the count (rows of zeroes would come from a zeroed allocation, whose
+/// pages fault when the extend reads them: `row` and the keys are not
+/// zero).
+fn faults_of_a_hinted_extend<R: Copy + PartialEq + Send>(keys: u32, row: R) -> i64 {
     let changes = Changes::new(8, || {});
     let RowTable {
         tx,
         feed: _feed,
         slots: _slots,
         worker: _worker,
-    } = RowTable::new(&changes, Capacity::new(KEYS, KEYS), 2);
-    let rows = vec![row; KEYS as usize];
-    let mut keys = vec![0; KEYS as usize];
-    keys.clear();
+    } = RowTable::new(&changes, Capacity::new(keys, keys), 2);
+    let rows = vec![row; keys as usize];
+    let mut out = vec![u32::MAX; keys as usize];
+    out.clear();
     let before = faults();
-    tx.extend(&rows, &mut keys).expect("room");
+    tx.extend(&rows, &mut out).expect("room");
     let after = faults();
-    assert_eq!(keys.len(), KEYS as usize);
+    assert_eq!(out.len(), keys as usize);
     after - before
 }
 
@@ -58,14 +58,25 @@ fn an_extend_into_the_hint_faults_no_page() {
     std::hint::black_box(&fresh);
     let control = faults() - before;
     assert!(control >= 16, "a fresh megabyte faulted {control} pages");
-    // Entries of 24, 136 and 4,104 bytes: a write every 4 KiB, and one
-    // every entry.
+    // Entries of 24, 136 and 4,104 bytes, each case's chunks over a
+    // megabyte (64 pages of 16 KiB): a write every 4 KiB, and one every
+    // entry.
     let found = [
-        ("16-byte rows", faults_of_a_hinted_extend((1_u64, 1_u64))),
-        ("128-byte rows", faults_of_a_hinted_extend([1_u64; 16])),
-        ("4,096-byte rows", faults_of_a_hinted_extend([1_u8; 4_096])),
+        (
+            "16-byte rows",
+            faults_of_a_hinted_extend(64 * 1_024, (1_u64, 1_u64)),
+        ),
+        (
+            "128-byte rows",
+            faults_of_a_hinted_extend(8 * 1_024, [1_u64; 16]),
+        ),
+        (
+            "4,096-byte rows",
+            faults_of_a_hinted_extend(1_024, [1_u8; 4_096]),
+        ),
     ];
+    eprintln!("faults: {found:?}");
     for (rows, faults) in found {
-        assert!(faults < 16, "{rows}: {faults} faults ({found:?})");
+        assert!(faults <= 2, "{rows}: {faults} faults ({found:?})");
     }
 }

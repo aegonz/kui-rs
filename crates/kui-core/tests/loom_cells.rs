@@ -10,19 +10,19 @@
 //! racing it, the drain's hand-back racing a writer, a drain that finds
 //! the lock held, an insert between two pages of an extend, an extend the
 //! close meets, two extends at once, an extend whose chunks another
-//! extend's growth used, and an assign beside a paging writer), a later
-//! window's subscription to a cell made for several (the pairing per cell
-//! shape, and the slots' reuse across a writer, a last drop and a drain),
-//! and a window's host outbox (`src/host/outbox.rs`) as the producer of
-//! the hand-off's take: a cancel removes its request still queued or
-//! follows it, and a close racing a push answers every job once. loom
-//! runs each model under every interleaving up to the preemption bound,
-//! including the older stores a load may read, and reports a write to a
-//! `loom::cell::UnsafeCell` that overlaps a live read with no
-//! happens-before edge, so a slot recycled while it is still read fails a
-//! model. Its limits (loom's README): `SeqCst` is treated as `AcqRel`, and
-//! load buffering is not explored. These sources use no `SeqCst` and no
-//! fence.
+//! extend's growth used, the close meeting its top-up, and an assign
+//! beside a paging writer), a later window's subscription to a cell made
+//! for several (the pairing per cell shape, and the slots' reuse across a
+//! writer, a last drop and a drain), and a window's host outbox
+//! (`src/host/outbox.rs`) as the producer of the hand-off's take: a cancel
+//! removes its request still queued or follows it, and a close racing a
+//! push answers every job once. loom runs each model under every
+//! interleaving up to the preemption bound, including the older stores a
+//! load may read, and reports a write to a `loom::cell::UnsafeCell` that
+//! overlaps a live read with no happens-before edge, so a slot recycled
+//! while it is still read fails a model. Its limits (loom's README):
+//! `SeqCst` is treated as `AcqRel`, and load buffering is not explored.
+//! These sources use no `SeqCst` and no fence.
 //!
 //! The crate compiles only under `cfg(loom)`. It includes the shipped
 //! sources by path, in the library's module layout, so `cfg(all(test,
@@ -1539,11 +1539,12 @@ fn an_extend_the_close_meets_keeps_the_pages_it_added() {
 
 /// Two extends at once, each of two pages (1,025 rows). With room for
 /// 2,050 keys both get their room, whole, with distinct keys holding their
-/// writer's rows, and the table is full after; with room for 2,049,
-/// exactly one does, the other adds nothing, and the last 1,024 keys are
-/// still there to extend by. So the room counts both reservations, once
-/// each, and gives them back. Returns whether a writer's keys were not one
-/// dense range (the two extends' pages interleaved).
+/// writer's rows; with room for 2,049, exactly one does, the other adds
+/// nothing, and the last 1,024 keys are still there to extend by. So the
+/// room counts both reservations, once each, and gives them back (none is
+/// left reserved), and no chunk is allocated under the lock. Returns
+/// whether a writer's keys were not one dense range (the two extends'
+/// pages interleaved).
 fn two_extends_at_once(max: u32) -> bool {
     let (changes, _) = counted_changes();
     let RowTable {
@@ -1586,10 +1587,10 @@ fn two_extends_at_once(max: u32) -> bool {
     }
     let expected = if max >= 2_050 { 2_050 } else { 1_025 };
     assert_eq!(added, expected, "room for {max}");
-    let mut rest = Vec::new();
-    if max >= 2_050 {
-        assert_eq!(tx.insert(9), Err(RowError::Full), "the room given back");
-    } else {
+    assert_eq!(tx.reserved(), 0, "the room given back");
+    assert_eq!(tx.grown_under_lock(), 0, "a chunk allocated under the lock");
+    if max < 2_050 {
+        let mut rest = Vec::new();
         tx.extend(&[9; 1_024], &mut rest)
             .expect("the room given back");
     }
@@ -1663,6 +1664,56 @@ fn an_extend_whose_chunks_another_used_grows_none_under_the_lock() {
     assert!(
         first.load(Ordering::Relaxed) > 0,
         "the short extend never took the first chunk's last key"
+    );
+}
+
+/// The close meets an extend's top-up. The table holds 1,023 keys and a
+/// spare; a writer extends by 1,025 rows while the UI thread extends by
+/// one (taking key 1,023 first in some orders, so the long extend's
+/// second page tops up outside the lock) and then drops the feed. The
+/// page's look after its top-up sees the close: no row is handed out
+/// after it.
+#[test]
+fn the_close_meeting_a_top_up_stops_the_extend() {
+    // Positive control: some interleaving closes between the pages after
+    // the short extend took key 1,023.
+    let topped = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&topped);
+    model_counted("row table close meets top-up", move || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            feed,
+            slots: _slots,
+            worker: _worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(4_096, 1_024), 1);
+        let mut keys = Vec::new();
+        tx.extend(&[0; 1_023], &mut keys).expect("room");
+        let long = {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut keys = Vec::new();
+                let result = tx.extend(&[1; 1_025], &mut keys);
+                (result, keys.len())
+            })
+        };
+        let mut short = Vec::new();
+        let _ = tx.extend(&[2], &mut short);
+        drop(feed);
+        let (result, added) = long.join().expect("long");
+        if result == Err(RowError::Closed) && added == 1_024 && short.first() == Some(&1_023) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        assert_eq!(
+            tx.handed_closed(),
+            0,
+            "rows handed out after the close ({result:?}, {added})"
+        );
+        assert_eq!(tx.reserved(), 0, "the room given back");
+    });
+    assert!(
+        topped.load(Ordering::Relaxed) > 0,
+        "no interleaving closed between the pages after a top-up"
     );
 }
 
