@@ -26,9 +26,11 @@
 //! window's phases record about 3,000 quads in 1,000 segments, which the
 //! renderer applies and draws); then 1,000 and 10,000 labelled keys in a
 //! scroll port, a pointer hovering the next key each frame or pressing it
-//! (`render/key_{hover,press}_{1k,10k}`, F-580: each frame moves a key's
-//! runs onto a motion row and another's back, so the store re-layers, drawn
-//! with `render`); then the two floors (F-320): an empty
+//! (`render/key_{hover,press}_{1k,10k}`, F-580: each frame a key's ease
+//! starts and another's settles, a hover's cross-fade adding or dropping a
+//! label run and a press moving a key's runs to its press row, either of
+//! which makes the store re-layer the window; drawn with `render`, each
+//! frame in its damaged rects); then the two floors (F-320): an empty
 //! scene drawn whole, a frame's fixed cost, and the composite alone onto
 //! a drawable, nothing drawn into the target. Both are mostly wgpu's, so
 //! a wgpu or vendored-patch bump shows its cost on their rows. Then the
@@ -195,25 +197,25 @@ const RUNS: &[(&str, MakeGrid, Phase, Drawn)] = &[
         "render/key_hover_1k",
         || Box::new(KeyScene::new(KeyStep::Hover, 1_000)),
         Phase::Tick,
-        Drawn::Damaged,
+        Drawn::InRects,
     ),
     (
         "render/key_hover_10k",
         || Box::new(KeyScene::new(KeyStep::Hover, 10_000)),
         Phase::Tick,
-        Drawn::Damaged,
+        Drawn::InRects,
     ),
     (
         "render/key_press_1k",
         || Box::new(KeyScene::new(KeyStep::Press, 1_000)),
         Phase::Tick,
-        Drawn::Damaged,
+        Drawn::InRects,
     ),
     (
         "render/key_press_10k",
         || Box::new(KeyScene::new(KeyStep::Press, 10_000)),
         Phase::Tick,
-        Drawn::Damaged,
+        Drawn::InRects,
     ),
     (
         "render/empty_full",
