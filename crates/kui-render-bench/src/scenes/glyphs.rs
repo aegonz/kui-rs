@@ -24,6 +24,13 @@
 //! filter), and each glyph's ink box (its raster before the border) as
 //! one flat quad on either row (snapped on the root row).
 //!
+//! [`EmojiLabels`] are the labels on the root row with every tenth label's
+//! first glyph an RGBA raster, an emoji's stand-in: 200 colour runs spread
+//! among 1,800 plain ones, too close for the list split to cut a plain
+//! block out (9 labels, 72 records, under `SLIM_MIN`), so the bucket draws
+//! on the colour glyph pipeline. It is what plain text pays inside an emoji
+//! layer, and whether glyphs need their own split minimum.
+//!
 //! [`MixedLabels`] (its GPU time read in the acceptance run's glyph family,
 //! outside its summary) stacks the two kinds: the
 //! same labels on the root row, each glyph over a quad that also covers
@@ -36,7 +43,7 @@
 
 use kui_records::{
     AA_PAD_PX, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, Layer, Paint, PaletteEntry, PropId,
-    QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, SlotRef, flags,
+    QuadRec, RowIndex, RowKind, RowLocal, Run, SegmentHeader, SegmentId, SlotRef, flags,
 };
 use kui_render::{DeviceShared, GlyphRaster, RasterOut, RasterSource, WindowConfig, pad_raster};
 
@@ -306,8 +313,9 @@ impl GlyphLabels {
                 ];
                 GlyphRec::new(origin, slot(n), paint, row).with_common_flags(snap)
             });
+            // Coverage rasters only: the plain glyph pipeline, as text.
             segment
-                .push_with_bounds(&glyphs, bounds, AA_PAD_PX)
+                .push_with_bounds_flagged(&glyphs, bounds, AA_PAD_PX, Run::SLIM)
                 .expect("one row");
         } else {
             let quads: [QuadRec; GLYPHS] = std::array::from_fn(|k| {
@@ -488,7 +496,7 @@ impl MixedLabels {
             ];
             debug_assert!(Self::holds(every, labels.rasters[n].rect(origin)));
             segment
-                .push_with_bounds(&[glyph], every, AA_PAD_PX)
+                .push_with_bounds_flagged(&[glyph], every, AA_PAD_PX, Run::SLIM)
                 .expect("one row");
         }
         segment.finish();
@@ -550,5 +558,197 @@ impl SceneGrid for MixedLabels {
 
     fn prepare(&self, shared: &DeviceShared) {
         self.labels.prepare(shared);
+    }
+}
+
+/// Labels whose first glyph is an RGBA raster: one in [`EMOJI_EVERY`].
+pub const EMOJI_EVERY: usize = 10;
+/// RGBA rasters, in the slots after the coverage ones.
+const EMOJI: usize = 8;
+
+/// One synthetic RGBA raster (straight alpha, sRGB-encoded): a disc 14
+/// device pixels across, opaque inside, its edge texels part covered, in
+/// two colours by halves; inside every coverage raster's box.
+#[derive(Debug, Clone)]
+struct Emoji {
+    size: [u16; 2],
+    bearing: [i16; 2],
+    pixels: Vec<u8>,
+}
+
+impl Emoji {
+    fn new(n: usize) -> Self {
+        const SIDE: usize = 14;
+        let (top, bottom) = (
+            quads::color(n as u64 * 7919 + 1),
+            quads::color(n as u64 * 104_729 + 5),
+        );
+        let pixels = (0..SIDE * SIDE)
+            .flat_map(|texel| {
+                let (x, y) = (texel % SIDE, texel / SIDE);
+                let centre = SIDE as f32 / 2.0;
+                let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
+                let inside = (centre - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                let color = if y < SIDE / 2 { top } else { bottom };
+                [color.r, color.g, color.b, (inside * 255.0).round() as u8]
+            })
+            .collect();
+        let raster = Self {
+            size: [SIDE as u16; 2],
+            bearing: [1, -12],
+            pixels,
+        };
+        let mut padded = Vec::new();
+        let placed = pad_raster(&raster.as_glyph(), &mut padded).expect("a glyph-sized raster");
+        Self {
+            size: placed.size,
+            bearing: placed.bearing,
+            pixels: placed.pixels.to_vec(),
+        }
+    }
+
+    fn as_glyph(&self) -> GlyphRaster<'_> {
+        GlyphRaster {
+            size: self.size,
+            bearing: self.bearing,
+            format: kui_records::SlotFormat::Rgba8,
+            pixels: &self.pixels,
+        }
+    }
+}
+
+/// The glyph labels on the root row, every [`EMOJI_EVERY`]th one's first
+/// glyph an RGBA raster (one of [`EMOJI`], in turn).
+///
+/// An emoji label's run is pushed without `Run::SLIM`. The phases and the
+/// rewritten labels are [`GlyphLabels`]'s; a rewritten emoji label keeps
+/// its emoji. A type of its own for the reason [`MixedLabels`] is.
+#[derive(Debug, Clone)]
+pub struct EmojiLabels {
+    /// The labels, in [`GlyphStyle::Glyphs`].
+    labels: GlyphLabels,
+    /// The RGBA rasters as the heap holds them, border included.
+    emoji: Vec<Emoji>,
+}
+
+impl Default for EmojiLabels {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EmojiLabels {
+    /// The scene's size name in the acceptance run's rows.
+    pub const SIZE_NAME: &'static str = "2k_emoji";
+
+    /// The 2,000 labels, 200 of them with an emoji.
+    pub fn new() -> Self {
+        Self {
+            labels: GlyphLabels::new(GlyphStyle::Glyphs),
+            emoji: (0..EMOJI).map(Emoji::new).collect(),
+        }
+    }
+
+    /// Write label `index` as its own segment, as [`GlyphLabels`] writes
+    /// it; an emoji label's run with its emoji first and no class.
+    fn write(&self, delta: &mut FrameDelta, index: usize) {
+        let labels = &self.labels;
+        let header = SegmentHeader {
+            id: SegmentId::new(index as u32, 0).expect("a label index fits"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: index as u64 * 16,
+            clip_group: 0,
+        };
+        let paint = Paint::slot((index % PALETTE) as u16);
+        let emoji = index
+            .is_multiple_of(EMOJI_EVERY)
+            .then_some(index / EMOJI_EVERY % EMOJI);
+        let mut segment = delta.begin_segment(header);
+        let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let glyphs: [GlyphRec; GLYPHS] = std::array::from_fn(|k| {
+            let origin = GlyphLabels::origin(index, k);
+            let (n, rect) = match emoji {
+                Some(e) if k == 0 => (RASTERS + e, RASTERS_BOX),
+                _ => {
+                    let n = usize::from(labels.labels[index][k]);
+                    let [x, y] = origin;
+                    let b = labels.rasters[n].rect(origin);
+                    (n, [b[0] - x, b[1] - y, b[2] - x, b[3] - y])
+                }
+            };
+            bounds = [
+                bounds[0].min(origin[0] + rect[0]),
+                bounds[1].min(origin[1] + rect[1]),
+                bounds[2].max(origin[0] + rect[2]),
+                bounds[3].max(origin[1] + rect[3]),
+            ];
+            GlyphRec::new(origin, slot(n), paint, RowIndex::ZERO).with_common_flags(flags::SNAP)
+        });
+        let class = if emoji.is_some() { 0 } else { Run::SLIM };
+        segment
+            .push_with_bounds_flagged(&glyphs, bounds, AA_PAD_PX, class)
+            .expect("one row");
+        segment.finish();
+    }
+}
+
+impl SceneGrid for EmojiLabels {
+    fn family(&self) -> &'static str {
+        "glyphs"
+    }
+
+    fn size_name(&self) -> &'static str {
+        Self::SIZE_NAME
+    }
+
+    fn records(&self) -> usize {
+        LABELS * GLYPHS
+    }
+
+    fn config(&self) -> WindowConfig {
+        self.labels.config()
+    }
+
+    fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        for index in 0..LABELS {
+            self.write(&mut delta, index);
+        }
+        quads::write_root_and_palette(&mut delta, &self.labels.palette);
+        for n in 0..RASTERS + EMOJI {
+            delta.assign_slot(slot(n), key(n)).expect("a glyph slot");
+        }
+        delta
+    }
+
+    /// Only the tick phase writes anything; every other is static.
+    fn next(&mut self, phase: Phase, delta: &mut FrameDelta) {
+        delta.reset();
+        if phase == Phase::Tick {
+            for _ in 0..TICK_LABELS {
+                let labels = &mut self.labels;
+                let index = (quads::step(&mut labels.rng) % LABELS as u64) as usize;
+                for k in 0..GLYPHS {
+                    labels.labels[index][k] = (quads::step(&mut labels.rng) % RASTERS as u64) as u8;
+                }
+                self.write(delta, index);
+            }
+        }
+    }
+
+    fn phases(&self) -> &'static [Phase] {
+        self.labels.phases()
+    }
+
+    /// The coverage rasters as [`GlyphLabels`] puts them, then the emoji.
+    fn prepare(&self, shared: &DeviceShared) {
+        self.labels.prepare(shared);
+        for (e, raster) in self.emoji.iter().enumerate() {
+            shared
+                .fill_glyph(key(RASTERS + e), &raster.as_glyph())
+                .expect("the glyph heap holds the scene's emoji");
+        }
     }
 }

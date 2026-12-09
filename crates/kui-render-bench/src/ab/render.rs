@@ -19,7 +19,9 @@
 //! not: their 100 scattered rewrites cover most of the target); then the
 //! 2,000 glyph labels ticking (200 labels rewritten a frame), on the root
 //! row and on a turned one, and the same labels with a quad under each
-//! glyph, the kinds stacked in turn (a pass that switches between them);
+//! glyph, the kinds stacked in turn (a pass that switches between them),
+//! and with every tenth label's first glyph an RGBA raster (its runs on
+//! the colour glyph pipeline, and the plain ones beside them);
 //! then 1,000 keys switching feel each frame (`render/feel_switch_1k`: the
 //! window's phases record about 3,000 quads in 1,000 segments, which the
 //! renderer applies and draws); then the two floors (F-320): an empty
@@ -47,7 +49,7 @@ use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
 use crate::scenes::composite::{BandTick, BurstTick, CompositeOnly};
 use crate::scenes::empty::EmptyScene;
-use crate::scenes::glyphs::{GlyphLabels, GlyphStyle, MixedLabels};
+use crate::scenes::glyphs::{EmojiLabels, GlyphLabels, GlyphStyle, MixedLabels};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
@@ -157,6 +159,12 @@ const RUNS: &[(&str, MakeGrid, Phase, Drawn)] = &[
     (
         "render/mixed_quads_glyphs_tick",
         || Box::new(MixedLabels::new()),
+        Phase::Tick,
+        Drawn::Whole,
+    ),
+    (
+        "render/glyphs_emoji_tick",
+        || Box::new(EmojiLabels::new()),
         Phase::Tick,
         Drawn::Whole,
     ),
@@ -666,6 +674,7 @@ mod tests {
                 "render/glyphs_tick",
                 "render/glyphs_turned_tick",
                 "render/mixed_quads_glyphs_tick",
+                "render/glyphs_emoji_tick",
                 "render/feel_switch_1k",
                 "render/scroll_keys_100",
                 "render/scroll_keys_1k",

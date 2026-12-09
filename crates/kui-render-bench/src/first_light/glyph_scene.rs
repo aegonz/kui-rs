@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use kui_records::{
     AA_PAD_PX, DeltaCapacity, DeltaFlags, FrameDelta, GLYPH_SLOTS, GlyphKeyBits, GlyphRec, Layer,
-    Paint, PropId, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, SlotRef, flags,
+    Paint, PropId, RowIndex, RowKind, RowLocal, Run, SegmentHeader, SegmentId, SlotRef, flags,
 };
 use kui_render::WindowConfig;
 use kui_text::testing::PLEX_SANS_FAMILY;
@@ -203,7 +203,7 @@ fn line(
     let right = glyphs.last().map_or(0.0, |glyph| glyph.1[0] + 2.0 * pt);
     let bounds = [0.0, baseline - 2.0 * pt, right, baseline + pt];
     segment
-        .push_with_bounds(records, bounds, AA_PAD_PX)
+        .push_with_bounds_flagged(records, bounds, AA_PAD_PX, Run::SLIM)
         .expect("one row");
     segment.finish();
 }
