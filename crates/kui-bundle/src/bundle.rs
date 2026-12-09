@@ -17,6 +17,9 @@ use crate::template;
 /// macOS's own tools, by absolute path so `PATH` cannot swap one.
 pub const CODESIGN: &str = "/usr/bin/codesign";
 pub const PLUTIL: &str = "/usr/bin/plutil";
+/// LaunchServices' registration tool.
+pub const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/\
+                              LaunchServices.framework/Support/lsregister";
 const SIPS: &str = "/usr/bin/sips";
 const ICONUTIL: &str = "/usr/bin/iconutil";
 
@@ -56,6 +59,7 @@ pub fn bundle(options: &Options) -> Result<Built, Error> {
     lay_out(&app, &executable, &facts)?;
     sign(&app, &options.sign)?;
     verify(&app)?;
+    register(&app)?;
     Ok(Built { app, facts })
 }
 
@@ -431,6 +435,39 @@ fn sign(app: &Path, identity: &str) -> Result<(), Error> {
     .map(drop)
 }
 
+/// Registers the signed bundle with LaunchServices (`lsregister -f`, on
+/// every run), so its URL schemes and document types work at once: a link
+/// to a scheme of a bundle LaunchServices has never seen fails (-10814,
+/// B3's probe), and `-f` registers it even when its version is unchanged.
+fn register(app: &Path) -> Result<(), Error> {
+    run("lsregister -f", Command::new(LSREGISTER).arg("-f").arg(app)).map(drop)
+}
+
+/// Whether `app` is in a temporary folder, where macOS binds no URL scheme
+/// to an app.
+///
+/// The folders are `/tmp`, `/var/folders` and `temp` (the process's
+/// `$TMPDIR`). LaunchServices binds no scheme there even to a registered
+/// app (B3's probe; F-680): its links never open it. Each path is read as
+/// given and with its links resolved (`/tmp` is `/private/tmp`).
+pub fn in_temporary_folder(app: &Path, temp: &Path) -> bool {
+    let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut folders = vec![
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/folders"),
+        PathBuf::from("/private/var/folders"),
+    ];
+    if temp.is_absolute() && temp != Path::new("/") {
+        folders.push(temp.to_path_buf());
+        folders.push(resolved(temp));
+    }
+    let app_resolved = resolved(app);
+    folders
+        .iter()
+        .any(|folder| app.starts_with(folder) || app_resolved.starts_with(folder))
+}
+
 /// The two checks every bundle passes before the tool reports it.
 fn verify(app: &Path) -> Result<(), Error> {
     run(
@@ -446,4 +483,43 @@ fn verify(app: &Path) -> Result<(), Error> {
             .arg(app.join("Contents").join("Info.plist")),
     )
     .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::in_temporary_folder;
+
+    /// The system's temporary folders, through their links or not, and the
+    /// process's own (`$TMPDIR`), are temporary; a build folder elsewhere
+    /// is not, nor is every path when `$TMPDIR` is unset or the root.
+    #[test]
+    fn the_temporary_folders_are_named() {
+        let none = Path::new("");
+        for app in [
+            "/tmp/x/target/debug/bundle/A.app",
+            "/private/tmp/A.app",
+            "/var/folders/ab/cd/T/A.app",
+            "/private/var/folders/ab/cd/T/A.app",
+        ] {
+            assert!(in_temporary_folder(Path::new(app), none), "{app}");
+        }
+        let temp = Path::new("/scratch/own-temp");
+        assert!(in_temporary_folder(
+            Path::new("/scratch/own-temp/b/A.app"),
+            temp
+        ));
+        for app in [
+            "/Users/someone/projects/app/target/debug/bundle/A.app",
+            "/tmpfiles/A.app",
+            "/scratch/own-temporary/A.app",
+        ] {
+            assert!(!in_temporary_folder(Path::new(app), temp), "{app}");
+            assert!(
+                !in_temporary_folder(Path::new(app), Path::new("/")),
+                "{app}"
+            );
+        }
+    }
 }
