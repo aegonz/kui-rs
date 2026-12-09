@@ -6,7 +6,10 @@
 //! merge at every push, and the waker a full non-blocking push leaves),
 //! the latest map, the row table (a slot assigned while its row is
 //! written, two writers beside the UI thread and the worker, the worker's
-//! wait), a later window's subscription
+//! wait, a removal racing the worker's take, a free racing it, the
+//! drain's hand-back racing a writer, a drain that finds the lock held,
+//! and an insert between two pages of an extend), a later window's
+//! subscription
 //! to a cell made for several (the pairing per cell shape, and the
 //! slots' reuse across a writer, a last drop and a drain), and a window's
 //! host outbox (`src/host/outbox.rs`) as the producer of the hand-off's
@@ -66,7 +69,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cells::Changes;
 use cells::latest::Latest;
-use cells::row_table::{Capacity, RowTable};
+use cells::row_table::{Capacity, RowError, RowTable};
 use cells::shared::Shared;
 use inbox::{Budget, Closed, Inbox, Never, Tail, TryPushError};
 use kui_types::host::{
@@ -1131,7 +1134,7 @@ fn host_outbox_close_racing_a_push_answers_each_job_once() {
     });
 }
 
-/// Test 21 of the 1.5 note (`realize_reads_newest`). A writer writes a
+/// A writer writes a
 /// row twice while the UI thread shows it in a slot (the window moving
 /// onto it) and drains once if the table is reported. Once the writer is
 /// done, the slot shows the last row or the table's bit is set (the wake
@@ -1171,7 +1174,7 @@ fn a_slot_assigned_while_its_row_is_written_never_misses_the_newest() {
     });
 }
 
-/// Test 22 of the 1.5 note (`two_writers_one_key`). Two writers write one
+/// Two writers write one
 /// shown key while the UI thread drains and the worker takes, once each,
 /// racing them. Once both are done: the slot shows the table's row or a
 /// wake waits for it, and after a last drain and take, the slot, the
@@ -1244,5 +1247,218 @@ fn the_workers_wait_never_sleeps_through_a_write_or_the_close() {
         tx.nudge();
         drop(feed);
         assert_eq!(reader.join().expect("worker"), 1);
+    });
+}
+
+/// A removal racing the worker's take. The worker took a key live; a
+/// writer writes it and removes it while the worker takes twice. The UI
+/// thread frees the key once the worker reported it, and the worker takes
+/// once more after. The removal reaches the worker exactly once, as
+/// `None` (the batch's copy moves it on from removed), and a bit the
+/// removal left behind reports nothing, whether the key is dropped or
+/// already free.
+#[test]
+fn a_removal_racing_the_workers_take_is_reported_once() {
+    model_counted("row table removal", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut slots,
+            mut worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
+        let key = tx.insert(0).expect("room");
+        worker.take(|_, _| {});
+        let writer = thread::spawn(move || {
+            tx.upsert(key, 1).expect("open");
+            tx.remove(key).expect("live");
+            tx
+        });
+        let mut nones = 0;
+        for _ in 0..2 {
+            worker.take(|_, row| nones += usize::from(row.is_none()));
+        }
+        let _tx = writer.join().expect("writer");
+        let freed = nones == 1;
+        if freed {
+            slots.free(&[key]).expect("taken");
+        }
+        worker.take(|_, row| nones += usize::from(row.is_none()));
+        assert_eq!(nones, 1, "the removal reached the worker {nones} times");
+        if !freed {
+            slots.free(&[key]).expect("taken");
+        }
+    });
+}
+
+/// The UI thread frees a taken removal and the key is handed out again
+/// while the worker takes. The worker never sees the old removal again:
+/// it gets the key's new row, once, in this take or the next.
+#[test]
+fn a_free_racing_the_workers_take_reports_only_the_new_row() {
+    model_counted("row table free", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut slots,
+            mut worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
+        let key = tx.insert(0).expect("room");
+        tx.remove(key).expect("live");
+        worker.take(|_, row| assert!(row.is_none()));
+        let ui = thread::spawn(move || {
+            slots.free(&[key]).expect("taken");
+            assert_eq!(tx.insert(5), Ok(key), "the freed key again");
+            (slots, tx)
+        });
+        let mut seen = Vec::new();
+        worker.take(|k, row| seen.push((k, row.copied())));
+        let _ends = ui.join().expect("ui");
+        worker.take(|k, row| seen.push((k, row.copied())));
+        assert_eq!(seen, [(key, Some(5))]);
+    });
+}
+
+/// The drain's hand-back racing a writer. Two shown slots are dirty; the
+/// UI thread drains with a budget of one while a writer writes the second
+/// slot's key. Once the writer is done, the slots show the table's rows or
+/// the table's bit is set (the hand-back and the write both keep the
+/// wake), and a last drain ends on the table's rows.
+#[test]
+fn the_hand_back_racing_a_writer_keeps_the_newest_and_its_wake() {
+    model_counted("row table hand-back", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            worker: _worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(2, 2), 2);
+        let a = tx.insert(0).expect("room");
+        let b = tx.insert(0).expect("room");
+        let mut shown = [u32::MAX; 2];
+        slots
+            .assign(&[(0, a), (1, b)], |slot, row| shown[slot as usize] = *row)
+            .expect("known");
+        tx.upsert(a, 1).expect("open");
+        tx.upsert(b, 1).expect("open");
+        changes.take(|_| {});
+        let writer = thread::spawn(move || {
+            tx.upsert(b, 2).expect("open");
+            tx
+        });
+        feed.drain(Budget::events(1), |slot, row| shown[slot as usize] = *row);
+        let _tx = writer.join().expect("writer");
+        assert!(
+            shown == [1, 2] || changes.take(|_| {}),
+            "the slots show {shown:?} with no wake to follow"
+        );
+        feed.drain(Budget::UNLIMITED, |slot, row| shown[slot as usize] = *row);
+        assert_eq!(shown, [1, 2]);
+    });
+}
+
+/// A row (its value, and whether a write of it yields) whose `==` yields
+/// to the scheduler when the new row says so. A writer compares rows under
+/// the table's lock, so loom runs another thread while that write holds
+/// the lock; with no loom operation inside the lock it never would, and a
+/// `try_lock` would never miss. Rows compare by value.
+#[derive(Clone, Copy, Debug)]
+struct Yielding(u32, bool);
+
+impl PartialEq for Yielding {
+    fn eq(&self, other: &Self) -> bool {
+        if self.1 || other.1 {
+            thread::yield_now();
+        }
+        self.0 == other.0
+    }
+}
+
+/// A drain that finds the lock held. A writer writes a shown row twice
+/// while the UI thread drains twice, each time the table is reported;
+/// a drain that meets the writer's lock applies nothing and marks the
+/// table again. Once the writer is done, the slot shows the last row or
+/// the table's bit is set, and a last drain ends on the last row. The
+/// second write yields inside its lock, so some interleaving's drain does
+/// find the lock held.
+#[test]
+fn a_drain_that_finds_the_lock_held_keeps_its_wake() {
+    // Positive control: some interleaving's drain does find the lock held
+    // (it applies nothing and reports one slot left).
+    let misses = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&misses);
+    model_counted("row table try drain", move || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            worker: _worker,
+        } = RowTable::<Yielding>::new(&changes, Capacity::new(1, 1), 1);
+        let key = tx.insert(Yielding(0, false)).expect("room");
+        let mut shown = u32::MAX;
+        slots
+            .assign(&[(0, key)], |_, row| shown = row.0)
+            .expect("known");
+        let writer = thread::spawn(move || {
+            tx.upsert(key, Yielding(1, false)).expect("open");
+            tx.upsert(key, Yielding(2, true)).expect("open");
+            tx
+        });
+        for _ in 0..2 {
+            if changes.take(|_| {}) {
+                let drained = feed.drain(Budget::UNLIMITED, |_, row| shown = row.0);
+                if drained.applied == 0 && drained.left == 1 {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let _tx = writer.join().expect("writer");
+        assert!(
+            shown == 2 || changes.take(|_| {}),
+            "the slot shows {shown} with no wake to follow"
+        );
+        feed.drain(Budget::UNLIMITED, |_, row| shown = row.0);
+        assert_eq!(shown, 2);
+    });
+    assert!(
+        misses.load(Ordering::Relaxed) > 0,
+        "no interleaving found the lock held"
+    );
+}
+
+/// An insert between two pages of an extend. A writer extends a table by
+/// two pages (1,025 rows) while another inserts one row, and the table
+/// has room for 1,025 keys: the extend reserves its room under its first
+/// lock, so exactly one of the two gets the room, whole, and the extend
+/// never finds its second page short.
+#[test]
+fn an_insert_between_two_pages_cannot_take_the_extends_room() {
+    model_counted("row table extend room", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            feed: _feed,
+            worker: _worker,
+            ..
+        } = RowTable::<u32>::new(&changes, Capacity::new(1_025, 1_025), 1);
+        let loader = {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let rows = vec![1; 1_025];
+                let mut keys = Vec::new();
+                let result = tx.extend(&rows, &mut keys);
+                (result, keys.len())
+            })
+        };
+        let inserted = tx.insert(9);
+        let (extended, added) = loader.join().expect("loader");
+        match (inserted, extended) {
+            (Ok(_), Err(RowError::Full)) => assert_eq!(added, 0, "a refused extend adds nothing"),
+            (Err(RowError::Full), Ok(())) => assert_eq!(added, 1_025),
+            other => panic!("the room went to both or neither: {other:?}"),
+        }
     });
 }

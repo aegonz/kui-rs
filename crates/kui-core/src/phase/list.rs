@@ -1,4 +1,4 @@
-//! The lease's method for lists and tables at any size (1.5): a row
+//! The lease's method for lists and tables at any size: a row
 //! table's drain owned by a state.
 //!
 //! A [`RowTable`](crate::cells::RowTable) keeps its rows off the UI

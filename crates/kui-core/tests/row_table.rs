@@ -1,8 +1,8 @@
-//! A row table shown by a window (lists and tables at any size, 1.5,
-//! PR D-1): the frame's ingest brings each shown slot's newest row into
-//! the state's slot cells, a write to a row no slot shows wakes no window
-//! and runs no frame, and the UI thread's side allocates nothing once
-//! warm, even for rows it never showed before.
+//! A row table shown by a window (lists and tables at any size): the
+//! frame's ingest brings each shown slot's newest row into the state's slot
+//! cells, a write to a row no slot shows wakes no window and runs no frame,
+//! and the UI thread's side allocates nothing once warm, even for rows it
+//! never showed before.
 //!
 //! The allocation counts come from `kui-counters`' allocator, for the
 //! measuring thread; the positive control plants one allocation and sees
@@ -192,8 +192,8 @@ fn the_counter_counts_a_planted_allocation() {
 
 /// A shown slot's cell follows its row through the frame's ingest, each
 /// frame with the row's newest value, whether or not its slot is drawn
-/// where the user sees it (test 24 of the 1.5 note, a watched row: a slot
-/// the table never places stays current all the same).
+/// where the user sees it (a watched row: a slot the table never places
+/// stays current all the same).
 #[test]
 fn a_shown_slot_follows_its_row_through_the_ingest() {
     let mut w = Window::new(config(), 1_000, 4, 1_000);
@@ -211,8 +211,7 @@ fn a_shown_slot_follows_its_row_through_the_ingest() {
     assert_eq!(w.paints(), paints, "nothing changed, nothing painted");
 }
 
-/// Test 23 of the 1.5 note (`out_of_view_tick_wakes_nothing`): writes to
-/// rows no slot shows wake no window, leave no frame owed and paint
+/// Writes to rows no slot shows wake no window, leave no frame owed and paint
 /// nothing; shown later, a row comes with its newest value.
 #[test]
 fn a_write_out_of_view_wakes_nothing_and_shows_fresh_later() {
