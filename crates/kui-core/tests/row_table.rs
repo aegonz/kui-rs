@@ -303,6 +303,35 @@ fn jumps_to_rows_never_shown_allocate_nothing() {
     assert_eq!(w.seen()[39], (last + 39, 0));
 }
 
+/// A table's lock is set up with the table (std's macOS mutex allocates
+/// on its first lock), so the UI thread's first drain, or first assign, on
+/// a new table allocates nothing.
+#[test]
+fn a_new_tables_first_drain_or_assign_allocates_nothing() {
+    let phases = Phases::new(config(), || {}, ());
+    let new = || RowTable::<Row>::new(phases.changes(), Capacity::new(8, 8), 2);
+    // Every end kept: the worker's drop locks.
+    let RowTable {
+        tx: _tx,
+        mut feed,
+        slots: _slots,
+        worker: _worker,
+    } = new();
+    let drained = allocations(|| {
+        feed.drain(Budget::UNLIMITED, |_, _| {});
+    });
+    let RowTable {
+        tx: _tx2,
+        feed: _feed2,
+        mut slots,
+        worker: _worker2,
+    } = new();
+    let assigned = allocations(|| {
+        slots.assign(&[(0, NO_ROW)], |_, _| {}).expect("no key");
+    });
+    assert_eq!((drained, assigned), (0, 0));
+}
+
 /// A row table given to a removed state, or another window's, is refused.
 #[test]
 #[should_panic(expected = "which was removed")]

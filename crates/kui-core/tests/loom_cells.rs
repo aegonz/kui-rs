@@ -1676,7 +1676,9 @@ fn an_extend_whose_chunks_another_used_grows_none_under_the_lock() {
 #[test]
 fn the_close_meeting_a_top_up_stops_the_extend() {
     // Positive control: some interleaving closes between the pages after
-    // the short extend took key 1,023.
+    // the short extend took key 1,023 (the top-up window itself is shown
+    // by a copy that checks the close only before the top-up, which this
+    // model fails).
     let topped = std::sync::Arc::new(AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&topped);
     model_counted("row table close meets top-up", move || {
@@ -1713,7 +1715,7 @@ fn the_close_meeting_a_top_up_stops_the_extend() {
     });
     assert!(
         topped.load(Ordering::Relaxed) > 0,
-        "no interleaving closed between the pages after a top-up"
+        "no interleaving closed between the pages after the short extend took key 1,023"
     );
 }
 

@@ -30,22 +30,24 @@ fn faults() -> i64 {
 /// `keys` rows of `row`. The rows and the key buffer are written before
 /// the count (rows of zeroes would come from a zeroed allocation, whose
 /// pages fault when the extend reads them: `row` and the keys are not
-/// zero).
-fn faults_of_a_hinted_extend<R: Copy + PartialEq + Send>(keys: u32, row: R) -> i64 {
+/// zero). The table, rows and keys go to `kept`, so a later case's chunks
+/// do not reuse their pages (written already, they would hide a chunk
+/// whose pages `new` did not write).
+fn faults_of_a_hinted_extend<R: Copy + PartialEq + Send + 'static>(
+    keys: u32,
+    row: R,
+    kept: &mut Vec<Box<dyn std::any::Any>>,
+) -> i64 {
     let changes = Changes::new(8, || {});
-    let RowTable {
-        tx,
-        feed: _feed,
-        slots: _slots,
-        worker: _worker,
-    } = RowTable::new(&changes, Capacity::new(keys, keys), 2);
+    let table = RowTable::new(&changes, Capacity::new(keys, keys), 2);
     let rows = vec![row; keys as usize];
     let mut out = vec![u32::MAX; keys as usize];
     out.clear();
     let before = faults();
-    tx.extend(&rows, &mut out).expect("room");
+    table.tx.extend(&rows, &mut out).expect("room");
     let after = faults();
     assert_eq!(out.len(), keys as usize);
+    kept.push(Box::new((changes, table, rows, out)));
     after - before
 }
 
@@ -61,18 +63,19 @@ fn an_extend_into_the_hint_faults_no_page() {
     // Entries of 24, 136 and 4,104 bytes, each case's chunks over a
     // megabyte (64 pages of 16 KiB): a write every 4 KiB, and one every
     // entry.
+    let mut kept = Vec::new();
     let found = [
         (
             "16-byte rows",
-            faults_of_a_hinted_extend(64 * 1_024, (1_u64, 1_u64)),
+            faults_of_a_hinted_extend(64 * 1_024, (1_u64, 1_u64), &mut kept),
         ),
         (
             "128-byte rows",
-            faults_of_a_hinted_extend(8 * 1_024, [1_u64; 16]),
+            faults_of_a_hinted_extend(8 * 1_024, [1_u64; 16], &mut kept),
         ),
         (
             "4,096-byte rows",
-            faults_of_a_hinted_extend(1_024, [1_u8; 4_096]),
+            faults_of_a_hinted_extend(1_024, [1_u8; 4_096], &mut kept),
         ),
     ];
     eprintln!("faults: {found:?}");
