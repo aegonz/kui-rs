@@ -109,8 +109,9 @@ impl Resampler {
 
     /// `src` (`from` = w × h texels), mirrored left to right when `flip`,
     /// resampled to `to` = w × h texels into `dst` (cleared first). Every
-    /// size must be at least 1 and `src` must hold w × h × 4 bytes, or
-    /// `dst` is left empty and `false` returned.
+    /// size must be at least 1, `src` must hold w × h × 4 bytes and every
+    /// buffer's size must fit in memory, or `dst` is left empty and
+    /// `false` returned.
     #[must_use]
     pub fn resample(
         &mut self,
@@ -123,7 +124,15 @@ impl Resampler {
         dst.clear();
         let [sw, sh] = from.map(|v| v as usize);
         let [dw, dh] = to.map(|v| v as usize);
-        if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() != sw * sh * 4 {
+        // Every buffer's size, checked (its texels are 16 bytes at most): a
+        // wrapped product would pass the length check against a short
+        // `src`.
+        let fits = [(sw, sh), (dw, sh), (dw, dh)].into_iter().all(|(w, h)| {
+            w.checked_mul(h)
+                .and_then(|texels| texels.checked_mul(size_of::<[f32; 4]>()))
+                .is_some_and(|bytes| isize::try_from(bytes).is_ok())
+        });
+        if sw == 0 || sh == 0 || dw == 0 || dh == 0 || !fits || src.len() != sw * sh * 4 {
             return false;
         }
         if from == to {
@@ -391,6 +400,31 @@ mod tests {
         assert_eq!(alpha, [0, 64, 191, 255]);
     }
 
+    /// The vertical pass alone, the cases above stood on end: a column
+    /// weighs by overlap down, interpolates up and averages in light, as a
+    /// row does across. A pass that read its column with the wrong stride
+    /// would mix texels of other columns or rows.
+    #[test]
+    fn the_vertical_pass_alone_is_the_horizontal_one_transposed() {
+        let column = [[0, 0, 0, 255], [0, 0, 0, 0], [0, 0, 0, 255]];
+        let alphas = |out: Vec<[u8; 4]>| out.iter().map(|t| t[3]).collect::<Vec<_>>();
+        let third = (2.0_f32 / 3.0 * 255.0).round() as u8;
+        assert_eq!(alphas(run(&column, [1, 3], false, [1, 2])), [third; 2]);
+        let column = [[0, 0, 0, 0], [0, 0, 0, 255]];
+        assert_eq!(
+            alphas(run(&column, [1, 2], false, [1, 4])),
+            [0, 64, 191, 255]
+        );
+        let column = [[0, 0, 0, 255], [255, 255, 255, 255]];
+        assert_eq!(run(&column, [1, 2], false, [1, 1]), [[188, 188, 188, 255]]);
+        // Two columns down at once: each keeps its own colour.
+        let two = [RED, [0, 0, 255, 255], CLEAR, CLEAR];
+        assert_eq!(
+            run(&two, [2, 2], false, [2, 1]),
+            [[255, 0, 0, 128], [0, 0, 255, 128]]
+        );
+    }
+
     /// A resampled flip is exactly the resampled image mirrored.
     #[test]
     fn a_flip_is_the_mirror_of_the_resample() {
@@ -412,6 +446,12 @@ mod tests {
         assert!(!resampler.resample(&[0; 4], [1, 1], false, [0, 1], &mut out));
         assert!(out.is_empty());
         assert!(!resampler.resample(&[0; 3], [1, 1], false, [1, 1], &mut out));
+        // Sizes whose products wrap are refused, not passed against a
+        // short `src`: 2^31 × 2^31 × 4 wraps to 0 on 64 bits.
+        let wide = 1_u32 << 31;
+        assert!(!resampler.resample(&[], [wide, wide], false, [1, 1], &mut out));
+        assert!(!resampler.resample(&[0; 4], [1, 1], false, [u32::MAX, u32::MAX], &mut out));
+        assert!(out.is_empty());
     }
 
     /// Every byte survives decode then encode, so a filter of weight 1

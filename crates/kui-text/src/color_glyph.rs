@@ -1,8 +1,9 @@
 //! Colour bitmap glyphs (sbix, CBDT): which strike draws a glyph, what an
 //! sbix record holds, and where the image goes.
 //!
-//! swash decodes the PNGs, at the strike's own size so it never resizes;
-//! KUI does the rest, for swash's sbix path truncates sizes, cuts origin
+//! swash decodes the images (PNGs, and a coverage strike's raw bitmaps),
+//! at the strike's own size so it never resizes; KUI does the rest, for
+//! swash's own path asks no bound, truncates sizes, cuts origin
 //! offsets to 8 bits, reads no `flip` record (108 Apple Color Emoji glyphs
 //! a strike) and resizes on straight alpha with a ringing filter:
 //!
@@ -10,11 +11,19 @@
 //!   at or above the drawn side, `round(k × size)`, so 26.5 px picks 32,
 //!   not 26; else the largest that holds it. Strikes hold different glyph
 //!   sets, so each is asked.
-//! - **The record** ([`Sbix::resolve`]): `png `, or `dupe` and `flip`
-//!   naming a `png ` glyph one level deep (`flip` mirrors it); anything
-//!   else fails, counted ([`crate::RasterError::ColorFailed`]). The PNG's
-//!   size comes from its own header; the origin offsets are 16 bits. A
-//!   `dupe` or `flip` record is placed by its own origin offsets.
+//! - **The record** ([`Sbix::resolve`]): `png ` (8 bits a channel), or
+//!   `dupe` and `flip` naming a `png ` glyph one level deep (`flip`
+//!   mirrors it); anything else fails, counted
+//!   ([`crate::RasterError::ColorFailed`]). The PNG's size comes from its
+//!   own header; the origin offsets are 16 bits. A `dupe` record is placed
+//!   by its target's origin offsets (as swash and other readers place it),
+//!   a `flip` by its own (no reference reader reads `flip`).
+//! - **CBDT** ([`Cblc`]): KUI reads the strikes, their bit depths and the
+//!   image format of the glyph's index subtable before swash decodes
+//!   anything. A 32-bit strike draws PNG images (formats 17-19) only; a
+//!   1-8-bit strike draws coverage from its raw formats (1, 2, 5, 6, 7);
+//!   anything else, and an index subtable of format 4 (swash's search of
+//!   it does not end), fails, counted.
 //! - **The box** ([`place`]): one function for the raster and for the ink
 //!   box, rounded, never truncated. Apple Color Emoji's images (origin
 //!   offsets 0) are centre-anchored as CoreText draws them: side
@@ -23,10 +32,17 @@
 //!   use their origin offsets with k = 1.
 //! - **Bounds** ([`MAX_SIDE`]): an sbix image, or the box it draws into,
 //!   past [`MAX_SIDE`] pixels on a side fails, counted, before it is
-//!   decoded (both sizes come from the record); a CBDT bitmap (at most 255
-//!   px a side by its format) before it is resampled. The reader clamps
-//!   every count and offset to the table, so a malformed table costs at
-//!   most a walk of its own bytes.
+//!   decoded (both sizes come from the record); a CBDT image, or its box,
+//!   after its decode and before it is resampled (a PNG's header can name
+//!   any size, and swash allocates it to decode: F-772 reads it first).
+//!   KUI's readers clamp every count and offset to their table, so a
+//!   malformed table costs at most a walk of its own bytes. These bounds
+//!   hold for faces classed [`ColorClass::Bitmap`], the only faces whose
+//!   bitmaps draw: swash's colour bitmap path is never asked, so a COLR
+//!   face's bitmaps draw nothing (its glyphs draw from COLR or outlines).
+//!   swash's own reads of the CBDT data KUI hands it (the glyph's
+//!   location, a PNG's header, a raw bitmap's bytes) are not bounded here
+//!   (F-772).
 
 use swash::FontRef;
 use swash::tag_from_bytes;
@@ -187,7 +203,8 @@ pub(crate) enum Record {
     /// The image of the glyph named, mirrored left to right.
     Flip(u16),
     /// A graphic type KUI does not read, a PNG too short for its header,
-    /// or one of no pixels or past [`MAX_SIDE`] on a side.
+    /// one of no pixels or past [`MAX_SIDE`] on a side, or one of other
+    /// than 8 bits a channel.
     Other,
 }
 
@@ -200,7 +217,8 @@ pub(crate) struct Resolved {
     pub(crate) flip: bool,
     /// The PNG's width and height, strike pixels.
     pub(crate) size: [u32; 2],
-    /// The glyph's own record's origin offsets, strike pixels (y up).
+    /// The origin offsets it is placed by, strike pixels (y up): the
+    /// glyph's own record's, a `dupe`'s target's.
     pub(crate) origin: [i16; 2],
 }
 
@@ -269,8 +287,9 @@ impl<'a> Sbix<'a> {
         let origin = [u16_at(data, 0)? as i16, u16_at(data, 2)? as i16];
         let body = data.get(8..).unwrap_or(&[]);
         let record = match data.get(4..8)? {
-            b"png " => match (u32_at(body, 16), u32_at(body, 20)) {
-                (Some(w), Some(h))
+            // swash's decoder overruns a row of 16-bit samples: 8 only.
+            b"png " => match (u32_at(body, 16), u32_at(body, 20), body.get(24)) {
+                (Some(w), Some(h), Some(8))
                     if (1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h) =>
                 {
                     Record::Png { size: [w, h] }
@@ -306,14 +325,101 @@ impl<'a> Sbix<'a> {
             Record::Other => return Err(()),
         };
         match self.record(strike, image_glyph) {
-            Some((_, Record::Png { size })) => Ok(Some(Resolved {
+            Some((target, Record::Png { size })) => Ok(Some(Resolved {
                 image_glyph,
                 flip,
                 size,
-                origin,
+                origin: if flip { origin } else { target },
             })),
             _ => Err(()),
         }
+    }
+}
+
+/// What a CBDT strike holds for a glyph, as its CBLC index subtable says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CbdtImage {
+    /// A PNG (image formats 17-19) in a 32-bit strike: colour.
+    Png,
+    /// A raw bitmap (formats 1, 2, 5, 6, 7) in a 1, 2, 4 or 8-bit strike:
+    /// coverage.
+    Coverage,
+    /// What KUI does not hand swash: a raw 32-bit bitmap (premultiplied
+    /// BGRA, which swash reads as straight RGBA or overruns), a PNG in a
+    /// coverage strike, a composite, another bit depth, or an index
+    /// subtable of format 4 (swash's search of it does not end) or of an
+    /// unknown format.
+    Other,
+}
+
+/// A face's CBLC table (its CBDT beside it), read raw: the strikes, and
+/// which index subtable holds a glyph. swash finds the glyph's data and
+/// decodes it; KUI reads only the headers that say whether it may.
+#[derive(Clone, Copy)]
+pub(crate) struct Cblc<'a> {
+    table: &'a [u8],
+}
+
+impl<'a> Cblc<'a> {
+    /// `face`'s CBLC table, when it has CBDT beside it.
+    pub(crate) fn of(face: &FontRef<'a>) -> Option<Self> {
+        face.table(tag_from_bytes(b"CBDT"))?;
+        Some(Self {
+            table: face.table(tag_from_bytes(b"CBLC"))?,
+        })
+    }
+
+    /// How many strikes it has: its count, clamped to the 48-byte size
+    /// records the table has room for.
+    pub(crate) fn strike_count(&self) -> usize {
+        let room = self.table.len().saturating_sub(8) / 48;
+        u32_at(self.table, 4).map_or(0, |n| (n as usize).min(room))
+    }
+
+    /// Strike `index`'s size record; `None` past [`Self::strike_count`].
+    fn size_record(&self, index: usize) -> Option<&'a [u8]> {
+        if index >= self.strike_count() {
+            return None;
+        }
+        let at = index.checked_mul(48)?.checked_add(8)?;
+        self.table.get(at..at.checked_add(48)?)
+    }
+
+    /// Strike `index`'s ppem (y, as swash reads it) and bit depth.
+    pub(crate) fn strike(&self, index: usize) -> Option<(u16, u8)> {
+        let record = self.size_record(index)?;
+        Some((u16::from(record[45]), record[46]))
+    }
+
+    /// What strike `index` holds for `glyph`, from the first index
+    /// subtable whose range holds it (the one swash reads); `None` when
+    /// none does.
+    pub(crate) fn image(&self, index: usize, glyph: u16) -> Option<CbdtImage> {
+        let record = self.size_record(index)?;
+        if glyph < u16_at(record, 40)? || glyph > u16_at(record, 42)? {
+            return None;
+        }
+        let array = u32_at(record, 0)? as usize;
+        let room = self.table.len().saturating_sub(array) / 8;
+        let count = (u32_at(record, 8)? as usize).min(room);
+        for entry in 0..count {
+            let at = array.checked_add(entry * 8)?;
+            if glyph < u16_at(self.table, at)? {
+                return None;
+            }
+            if glyph > u16_at(self.table, at + 2)? {
+                continue;
+            }
+            let header = array.checked_add(u32_at(self.table, at + 4)? as usize)?;
+            let index_format = u16_at(self.table, header)?;
+            let image_format = u16_at(self.table, header.checked_add(2)?)?;
+            return Some(match (index_format, record[46], image_format) {
+                (1 | 2 | 3 | 5, 32, 17..=19) => CbdtImage::Png,
+                (1 | 2 | 3 | 5, 1 | 2 | 4 | 8, 1 | 2 | 5 | 6 | 7) => CbdtImage::Coverage,
+                _ => CbdtImage::Other,
+            });
+        }
+        None
     }
 }
 
@@ -384,40 +490,42 @@ pub(crate) mod tests {
         assert_eq!(far[0], 300, "an offset past 8 bits");
     }
 
-    /// An sbix table of one 20 ppem strike over four glyphs: 0 has no
-    /// record, 1 a PNG of 18 × 19 at (300, -4), 2 a `flip` of 1, 3 a
-    /// `dupe` of 2 (a second level), and a fifth glyph past `maxp`.
-    pub(crate) fn table() -> Vec<u8> {
-        let png = |w: u32, h: u32| {
-            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-            bytes.extend_from_slice(&w.to_be_bytes());
-            bytes.extend_from_slice(&h.to_be_bytes());
-            bytes
-        };
-        let record = |origin: [i16; 2], tag: &[u8; 4], body: &[u8]| {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&origin[0].to_be_bytes());
-            bytes.extend_from_slice(&origin[1].to_be_bytes());
-            bytes.extend_from_slice(tag);
-            bytes.extend_from_slice(body);
-            bytes
-        };
-        let records = [
-            Vec::new(),
-            record([300, -4], b"png ", &png(18, 19)),
-            record([0, 0], b"flip", &1u16.to_be_bytes()),
-            record([0, 0], b"dupe", &2u16.to_be_bytes()),
-        ];
+    /// The glyphs [`table`] has records for; glyph `TABLE_GLYPHS` is past
+    /// `maxp`.
+    pub(crate) const TABLE_GLYPHS: u16 = 7;
+
+    /// A PNG's signature and header: `w` by `h`, `depth` bits a channel,
+    /// RGBA.
+    pub(crate) fn png_header(w: u32, h: u32, depth: u8) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&[depth, 6, 0, 0, 0]);
+        bytes
+    }
+
+    /// An sbix record: origin offsets, graphic type, body.
+    pub(crate) fn record(origin: [i16; 2], tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&origin[0].to_be_bytes());
+        bytes.extend_from_slice(&origin[1].to_be_bytes());
+        bytes.extend_from_slice(tag);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// An sbix table of one 20 ppem strike over `records`, one a glyph.
+    pub(crate) fn table_of(records: &[Vec<u8>]) -> Vec<u8> {
         let mut strike = Vec::new();
         strike.extend_from_slice(&20u16.to_be_bytes());
         strike.extend_from_slice(&72u16.to_be_bytes());
         let mut at = 4 + 4 * (records.len() as u32 + 1);
-        for record in &records {
+        for record in records {
             strike.extend_from_slice(&at.to_be_bytes());
             at += record.len() as u32;
         }
         strike.extend_from_slice(&at.to_be_bytes());
-        for record in &records {
+        for record in records {
             strike.extend_from_slice(record);
         }
         let mut sbix = Vec::new();
@@ -429,13 +537,33 @@ pub(crate) mod tests {
         sbix
     }
 
+    /// An sbix table of one 20 ppem strike over [`TABLE_GLYPHS`] glyphs:
+    /// 0 has no record, 1 a PNG of 18 × 19 at (300, -4), 2 a `flip` of 1,
+    /// 3 a `dupe` of 2 (a second level), 4 a `dupe` of 1 with its own
+    /// origin (5, 5), 5 a 16-bit PNG, 6 a `jpg `.
+    pub(crate) fn table() -> Vec<u8> {
+        table_of(&[
+            Vec::new(),
+            record([300, -4], b"png ", &png_header(18, 19, 8)),
+            record([0, 0], b"flip", &1u16.to_be_bytes()),
+            record([0, 0], b"dupe", &2u16.to_be_bytes()),
+            record([5, 5], b"dupe", &1u16.to_be_bytes()),
+            record([0, 0], b"png ", &png_header(4, 4, 16)),
+            record([0, 0], b"jpg ", &[0xff, 0xd8, 0xff]),
+        ])
+    }
+
+    pub(crate) fn sbix(bytes: &[u8]) -> Sbix<'_> {
+        Sbix {
+            table: bytes,
+            glyphs: TABLE_GLYPHS,
+        }
+    }
+
     #[test]
     fn the_reader_follows_one_level_and_reads_the_png_header() {
         let bytes = table();
-        let sbix = Sbix {
-            table: &bytes,
-            glyphs: 4,
-        };
+        let sbix = sbix(&bytes);
         assert_eq!(sbix.strike_count(), 1);
         let (ppem, strike) = sbix.strike(0).expect("a strike");
         assert_eq!(ppem, 20);
@@ -454,14 +582,219 @@ pub(crate) mod tests {
                 origin: [0, 0],
                 ..png
             })),
-            "a flip of a PNG"
+            "a flip of a PNG, placed by its own origin"
         );
         assert_eq!(
             sbix.resolve(strike, 3),
             Err(()),
             "a dupe of a flip: two levels"
         );
-        assert_eq!(sbix.resolve(strike, 4), Ok(None), "past maxp");
+        assert_eq!(
+            sbix.resolve(strike, 4),
+            Ok(Some(png)),
+            "a dupe, placed by its target's origin, not its own (5, 5)"
+        );
+        assert_eq!(sbix.resolve(strike, 5), Err(()), "16 bits a channel");
+        assert_eq!(
+            sbix.resolve(strike, 6),
+            Err(()),
+            "a graphic type KUI does not read"
+        );
+        assert_eq!(sbix.resolve(strike, TABLE_GLYPHS), Ok(None), "past maxp");
+    }
+
+    /// Every prefix of the table reads without a panic, and finds nothing
+    /// the whole table does not: a truncated table is a smaller one.
+    #[test]
+    fn a_truncated_table_reads_without_a_panic() {
+        let bytes = table();
+        let whole = sbix(&bytes);
+        let (_, strike) = whole.strike(0).expect("a strike");
+        for len in 0..=bytes.len() {
+            let cut = sbix(&bytes[..len]);
+            let _ = cut.strike_count();
+            for glyph in 0..=TABLE_GLYPHS {
+                if let Ok(Some(found)) = cut.resolve(strike, glyph) {
+                    assert_eq!(whole.resolve(strike, glyph), Ok(Some(found)), "{len}");
+                }
+                let _ = cut.strike(usize::from(glyph));
+            }
+        }
+    }
+
+    /// Records too short for what they name are records KUI does not
+    /// draw: a PNG under its header's 25 bytes, a `dupe` or `flip` without
+    /// its glyph; one under the 8-byte record header is none.
+    #[test]
+    fn a_short_record_is_one_kui_does_not_draw() {
+        let full = png_header(4, 4, 8);
+        let bytes = table_of(&[
+            record([0, 0], b"png ", &full[..24]),
+            record([0, 0], b"png ", &full[..16]),
+            record([0, 0], b"dupe", &[0]),
+            record([0, 0], b"flip", &[]),
+            vec![0; 7],
+        ]);
+        let sbix = Sbix {
+            table: &bytes,
+            glyphs: 5,
+        };
+        let (_, strike) = sbix.strike(0).expect("a strike");
+        for glyph in 0..4 {
+            assert_eq!(sbix.resolve(strike, glyph), Err(()), "glyph {glyph}");
+        }
+        assert_eq!(sbix.record(strike, 4), None, "under the record header");
+    }
+
+    /// The header's height is bounded as its width is.
+    #[test]
+    fn a_png_is_bounded_by_its_height_too() {
+        for (height, drawn) in [(MAX_SIDE, true), (MAX_SIDE + 1, false), (0, false)] {
+            let bytes = table_of(&[record([0, 0], b"png ", &png_header(4, height, 8))]);
+            let sbix = Sbix {
+                table: &bytes,
+                glyphs: 1,
+            };
+            let (_, strike) = sbix.strike(0).expect("a strike");
+            assert_eq!(sbix.resolve(strike, 0).is_ok(), drawn, "{height} px high");
+        }
+    }
+
+    /// One CBLC strike: ppem, bit depth, and its index subtables, each
+    /// `(first, last, index format, image format)`.
+    pub(crate) type CblcStrike<'a> = (u8, u8, &'a [(u16, u16, u16, u16)]);
+
+    /// A CBLC table of `strikes`, the subtable arrays after the size
+    /// records.
+    pub(crate) fn cblc_of(strikes: &[CblcStrike<'_>]) -> Vec<u8> {
+        let mut table = Vec::new();
+        table.extend_from_slice(&3u16.to_be_bytes());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(strikes.len() as u32).to_be_bytes());
+        let mut arrays = Vec::new();
+        let mut at = 8 + 48 * strikes.len();
+        for &(ppem, depth, subtables) in strikes {
+            let start = subtables.iter().map(|s| s.0).min().unwrap_or(0);
+            let end = subtables.iter().map(|s| s.1).max().unwrap_or(0);
+            table.extend_from_slice(&(at as u32).to_be_bytes());
+            table.extend_from_slice(&0u32.to_be_bytes());
+            table.extend_from_slice(&(subtables.len() as u32).to_be_bytes());
+            table.extend_from_slice(&[0; 28]);
+            table.extend_from_slice(&start.to_be_bytes());
+            table.extend_from_slice(&end.to_be_bytes());
+            table.extend_from_slice(&[ppem, ppem, depth, 1]);
+            let mut array = Vec::new();
+            let headers = 8 * subtables.len();
+            for (n, &(first, last, _, _)) in subtables.iter().enumerate() {
+                array.extend_from_slice(&first.to_be_bytes());
+                array.extend_from_slice(&last.to_be_bytes());
+                array.extend_from_slice(&((headers + 8 * n) as u32).to_be_bytes());
+            }
+            for &(_, _, index, image) in subtables {
+                array.extend_from_slice(&index.to_be_bytes());
+                array.extend_from_slice(&image.to_be_bytes());
+                array.extend_from_slice(&0u32.to_be_bytes());
+            }
+            at += array.len();
+            arrays.extend_from_slice(&array);
+        }
+        table.extend_from_slice(&arrays);
+        table
+    }
+
+    /// KUI hands swash a PNG from a 32-bit strike and a raw bitmap from a
+    /// 1-8-bit one; a raw 32-bit bitmap, a PNG in a coverage strike, a
+    /// composite, another depth and an index subtable of format 4 or of
+    /// no known format are images KUI does not draw. The subtable read is
+    /// the first whose range holds the glyph; a glyph outside the
+    /// strike's range, or between subtables, has none.
+    #[test]
+    fn the_cblc_reader_names_what_kui_hands_swash() {
+        let bytes = cblc_of(&[
+            (
+                109,
+                32,
+                &[
+                    (1, 3, 1, 17),
+                    (4, 4, 2, 18),
+                    (5, 5, 5, 19),
+                    (6, 6, 1, 1),
+                    (7, 7, 1, 5),
+                    (8, 8, 1, 6),
+                    (9, 9, 4, 17),
+                    (10, 10, 1, 8),
+                    (12, 12, 6, 17),
+                    (12, 13, 1, 17),
+                ],
+            ),
+            (16, 8, &[(1, 2, 3, 5), (3, 3, 1, 17), (4, 4, 1, 1)]),
+            (16, 4, &[(1, 1, 1, 2)]),
+            (16, 16, &[(1, 1, 1, 1)]),
+        ]);
+        let cblc = Cblc { table: &bytes };
+        assert_eq!(cblc.strike_count(), 4);
+        assert_eq!(cblc.strike(0), Some((109, 32)));
+        assert_eq!(cblc.strike(1), Some((16, 8)));
+        assert_eq!(cblc.strike(4), None);
+        let image = |strike: usize, glyph: u16| cblc.image(strike, glyph);
+        for glyph in [1, 2, 3, 4, 5, 13] {
+            assert_eq!(image(0, glyph), Some(CbdtImage::Png), "glyph {glyph}");
+        }
+        for glyph in [6, 7, 8] {
+            assert_eq!(
+                image(0, glyph),
+                Some(CbdtImage::Other),
+                "raw 32-bit {glyph}"
+            );
+        }
+        assert_eq!(image(0, 9), Some(CbdtImage::Other), "index format 4");
+        assert_eq!(image(0, 10), Some(CbdtImage::Other), "a composite");
+        assert_eq!(image(0, 11), None, "between subtables");
+        assert_eq!(
+            image(0, 12),
+            Some(CbdtImage::Other),
+            "the first subtable that holds it: format 6"
+        );
+        assert_eq!(image(0, 0), None, "before the strike's range");
+        assert_eq!(image(0, 14), None, "past the strike's range");
+        assert_eq!(image(1, 1), Some(CbdtImage::Coverage), "8-bit format 5");
+        assert_eq!(
+            image(1, 3),
+            Some(CbdtImage::Other),
+            "a PNG in a coverage strike"
+        );
+        assert_eq!(image(1, 4), Some(CbdtImage::Coverage));
+        assert_eq!(image(2, 1), Some(CbdtImage::Coverage), "4-bit format 2");
+        assert_eq!(image(3, 1), Some(CbdtImage::Other), "16 bits");
+    }
+
+    /// A malformed CBLC costs at most a walk of its own bytes: its counts
+    /// are clamped to the room the table has, and every prefix reads
+    /// without a panic and finds nothing the whole table does not.
+    #[test]
+    fn a_malformed_cblc_is_bounded() {
+        let mut bytes = cblc_of(&[(20, 32, &[(1, 3, 1, 17), (4, 4, 1, 17)])]);
+        bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(
+            Cblc { table: &bytes }.strike_count(),
+            (bytes.len() - 8) / 48
+        );
+        // The subtable count runs to u32::MAX: the walk stops at the table.
+        bytes[8 + 8..8 + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        let cblc = Cblc { table: &bytes };
+        assert_eq!(cblc.image(0, 4), Some(CbdtImage::Png));
+        assert_eq!(cblc.image(0, 5), None);
+        for len in 0..=bytes.len() {
+            let cut = Cblc {
+                table: &bytes[..len],
+            };
+            for glyph in 0..6 {
+                if let Some(image) = cut.image(0, glyph) {
+                    assert_eq!(cblc.image(0, glyph), Some(image), "{len}");
+                }
+            }
+            let _ = (cut.strike_count(), cut.strike(0), cut.strike(usize::MAX));
+        }
     }
 
     /// A centre-anchored image the strike's size on a side is the drawn
@@ -509,10 +842,7 @@ pub(crate) mod tests {
     fn a_malformed_table_is_bounded() {
         let mut bytes = table();
         bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
-        let sbix = Sbix {
-            table: &bytes,
-            glyphs: 4,
-        };
+        let sbix = sbix(&bytes);
         assert_eq!(sbix.strike_count(), (bytes.len() - 8) / 4);
         assert_eq!(sbix.strike(usize::MAX), None);
         assert_eq!(sbix.record(usize::MAX - 2, 1), None);
@@ -521,21 +851,15 @@ pub(crate) mod tests {
         let mut long = bytes.clone();
         let end = strike + 4 + 2 * 4;
         long[end..end + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-        let sbix = Sbix {
-            table: &long,
-            glyphs: 4,
-        };
+        let sbix = super::tests::sbix(&long);
         assert_eq!(sbix.record(strike, 1), None);
         // Glyph 1's PNG header: 18 x 19, then past the largest side, then 0.
-        let ihdr = strike + 4 + 5 * 4 + 8 + 16;
+        let ihdr = strike + 4 + (usize::from(TABLE_GLYPHS) + 1) * 4 + 8 + 16;
         assert_eq!(&bytes[ihdr..ihdr + 4], &18_u32.to_be_bytes());
         for (width, drawn) in [(MAX_SIDE, true), (MAX_SIDE + 1, false), (0, false)] {
             let mut sized = bytes.clone();
             sized[ihdr..ihdr + 4].copy_from_slice(&width.to_be_bytes());
-            let sbix = Sbix {
-                table: &sized,
-                glyphs: 4,
-            };
+            let sbix = super::tests::sbix(&sized);
             assert_eq!(
                 sbix.resolve(strike, 1).is_ok(),
                 drawn,
