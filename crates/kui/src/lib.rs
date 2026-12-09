@@ -85,7 +85,7 @@
 //!     _: (Memo<u32>, ActionCx<'_>, FontLibrary, FontLibraryBuilder, App, Setup<'_, '_>),
 //!     _: (StyleId, TextStyle, TextOverflow, FontWeight, SystemFonts, Paint, Color, Point, Size),
 //!     _: (RunError, Viewport, Track, Lens<Counter, Local<u32>>, LensAt<Counter, Local<u32>>, Theme, Root<Bar>),
-//!     _: (AppearanceCx<'_>, SystemAppearance, SystemColorScheme),
+//!     _: (AppearanceCx<'_>, SystemAppearance, SystemColorScheme, AppEvent, AppEventCx<'_>),
 //!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText, Finish),
 //!     _: (Keymap, KeymapRow, KeymapState, KeymapStatus, Legend, ModText, Tone),
 //!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
@@ -308,10 +308,14 @@ pub use kui_app::testing;
 /// What an app names: `use kui::prelude::*`.
 pub mod prelude {
     // The app: its window on a theme, what its root closure works with,
-    // why it failed to run, the window's size in pixels, and the OS
-    // appearance its handlers read (this crate, kui-app).
+    // why it failed to run, the window's size in pixels, the OS
+    // appearance its handlers read, and the OS's app events (a link with
+    // one of its schemes, files to open) and what their handlers work with
+    // (this crate, kui-app).
     pub use crate::bootstrap::{App, Setup};
-    pub use kui_app::{AppearanceCx, RunError, SystemAppearance, SystemColorScheme, Viewport};
+    pub use kui_app::{
+        AppEvent, AppEventCx, AppearanceCx, RunError, SystemAppearance, SystemColorScheme, Viewport,
+    };
     // Whether the process stays out of App Nap (kui-host's, through
     // kui-app).
     pub use kui_app::ProcessActivity;

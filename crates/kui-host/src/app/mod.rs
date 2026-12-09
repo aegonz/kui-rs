@@ -7,7 +7,9 @@
 //! the main thread), the host seam's executors ([`host_seam`]; with
 //! `testing`, its fake host and the Keychain's fake), the clipboard, the menu bar ([`menu`]) and
 //! the chords its live menu holds ([`menu_chords`]), the OS's quit
-//! requests ([`quit`]) and the quit signals ([`signals`]), the event
+//! requests ([`quit`]) and the quit signals ([`signals`]), the app event
+//! route (links with the app's URL schemes and opened files:
+//! [`app_events`]), the event
 //! clock, the input translator ([`translate`]), the text client's
 //! snapshot slot ([`ime_slot`]) and its
 //! answers on the main thread ([`ime_overlay`]), and vsync-source
@@ -17,6 +19,7 @@
 
 #[cfg(target_os = "macos")]
 pub(crate) mod alert;
+pub mod app_events;
 pub mod clipboard;
 #[doc(hidden)]
 pub mod event_clock;

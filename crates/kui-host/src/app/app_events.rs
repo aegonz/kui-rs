@@ -1,0 +1,997 @@
+//! The app event route (host-seam note §3.4): links with one of the app's
+//! URL schemes, and files opened from the Finder or dropped on its Dock
+//! icon, sent to the app's owner window.
+//!
+//! macOS sends both as Apple Events: the GetURL event (`'GURL'`/`'GURL'`)
+//! for a link, the open-documents event (`'aevt'`/`'odoc'`) for files. A
+//! never-released target, `KuiAppEventTarget` ([`AppEvents::install`]),
+//! turns each into an [`AppEvent`] and appends it to the route
+//! ([`AppEventRoute`]) under its lock, then signals the process executor's
+//! wake. The executor's pass ([`super::host_seam::ProcessExecutor`]) moves
+//! the events, in arrival order, into the owner window's sink: the runner
+//! sends each down the window's channel as `WindowEvent::App`, and the UI
+//! thread runs the app's handlers there, in order with its input.
+//!
+//! **The launch buffer.** A link that launches the app arrives while it is
+//! still launching, before any window exists (B3's probe: about 1 ms
+//! before `applicationDidFinishLaunching:`). Until the owner's setup has run
+//! ([`AppEvents::ready`]) the route holds what arrives, in order, up to
+//! [`EVENT_BOUND`] events: the next is dropped and counted
+//! ([`AppEvents::dropped`]), with one warning. The runner calls `ready`
+//! before the window shows, so its first frame already reflects them. No
+//! handler by then: the held events are dropped with one warning, and so
+//! is every later one. After the exit has begun ([`AppEvents::close`]) an
+//! event is dropped with a warning.
+//!
+//! **Limits**, at launch and after: a URL over [`MAX_URL_BYTES`] is
+//! dropped (a sign-in callback can carry tokens, so 8 KiB was tight), and
+//! an open-documents list keeps its first [`MAX_FILES`] paths; each with a
+//! warning. The same bound of [`EVENT_BOUND`] events waiting for the
+//! executor's pass holds after `ready`.
+//!
+//! **Security.** Any app or web page can open a custom-scheme URL. The
+//! route passes the string as data and never parses it: an app checks an
+//! OAuth `state` value and accepts only the paths it expects.
+//!
+//! **When the target is installed** ([`AppEvents::install`], directly
+//! before the event loop runs). AppKit leaves the GetURL handler alone, so
+//! the direct install catches a launch link (B3's probe, arm 1). AppKit
+//! sets its own open-documents handler as it finishes launching, over any
+//! set before (B4's check: after `finishLaunching` an open-documents event
+//! no longer reached a handler installed before it); an
+//! observer of `NSApplicationWillFinishLaunchingNotification`, which AppKit
+//! posts after that install and before it handles the launch's events,
+//! sets the open-documents handler again (the real launch is a window
+//! check: kui-proofs' `url_echo`). winit's application delegate is not
+//! touched.
+//!
+//! **Cost.** Nothing idle and nothing on the frame path. Per event: one
+//! lock, one string or path list (each event owns them: one allocation per
+//! string; events are rare), one wake; on the executor's pass one atomic
+//! load while none waits, and per event a send down the window's channel.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use parking_lot::Mutex;
+
+use crate::app::ime_slot::ImeWake;
+
+/// What the OS asks of the app as a whole, sent to its owner window
+/// ([`AppEvents`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppEvent {
+    /// A link with one of the app's URL schemes (the GetURL Apple Event),
+    /// as the OS gave it. **Untrusted input:** any app or web page can open
+    /// it; check what it carries (an OAuth `state`) before acting on it.
+    OpenUrl(String),
+    /// Files opened from the Finder or dropped on the app's Dock icon (the
+    /// open-documents Apple Event), at most [`MAX_FILES`].
+    OpenFiles(Vec<PathBuf>),
+}
+
+/// The most events the route holds for the owner window: before its setup
+/// has run (the launch buffer), and after, until the process executor's
+/// pass. A launch brings one or two.
+pub const EVENT_BOUND: usize = 32;
+
+/// The longest URL an [`AppEvent::OpenUrl`] carries, in UTF-8 bytes
+/// (64 KiB); a longer one is dropped.
+pub const MAX_URL_BYTES: usize = 64 * 1024;
+
+/// The most paths an [`AppEvent::OpenFiles`] carries; the rest of a longer
+/// list are dropped.
+pub const MAX_FILES: usize = 4096;
+
+/// What the owner window does with each event, on the main thread: the
+/// runner sends it down the window's channel.
+pub type AppEventSink = Box<dyn FnMut(AppEvent)>;
+
+/// Where the route stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The owner's setup has not run: events wait (the launch buffer).
+    Launching,
+    /// The owner takes app events: each waits for the executor's pass.
+    Ready,
+    /// The owner registered no handler: events are dropped.
+    NoTaker,
+    /// The exit has begun: events are dropped with a warning.
+    Closed,
+}
+
+/// The route's state, under its lock.
+#[derive(Debug)]
+struct State {
+    phase: Phase,
+    /// The events waiting, in arrival order: the launch buffer before
+    /// `ready`, the pass's after.
+    events: VecDeque<AppEvent>,
+    /// Events dropped at the bound.
+    dropped: u64,
+    /// The bound's warning was logged (once per run).
+    warned_full: bool,
+}
+
+/// The route's shared part.
+struct Shared {
+    state: Mutex<State>,
+    /// Events wait for the executor's pass: set on the first push after a
+    /// take, under the lock, so one wake covers a burst; the pass reads it
+    /// without the lock.
+    queued: AtomicBool,
+    /// The process executor's wake.
+    wake: Arc<dyn ImeWake>,
+}
+
+/// The route's thread-safe side, where the Apple Event target appends: on
+/// the main thread for an event from another process, on the sending
+/// thread for one the process sends itself.
+#[derive(Clone)]
+pub struct AppEventRoute {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for AppEventRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.shared.state.lock();
+        f.debug_struct("AppEventRoute")
+            .field("phase", &state.phase)
+            .field("waiting", &state.events.len())
+            .field("dropped", &state.dropped)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppEventRoute {
+    fn new(wake: Arc<dyn ImeWake>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    phase: Phase::Launching,
+                    events: VecDeque::new(),
+                    dropped: 0,
+                    warned_full: false,
+                }),
+                queued: AtomicBool::new(false),
+                wake,
+            }),
+        }
+    }
+
+    /// Any thread: append `event` (within the limits), or drop it as the
+    /// route's phase says. Once the owner takes app events, the first
+    /// event after a pass signals the process executor.
+    pub(crate) fn push(&self, event: AppEvent) {
+        let Some(event) = limited(event) else {
+            return;
+        };
+        let mut state = self.shared.state.lock();
+        match state.phase {
+            Phase::Closed => {
+                drop(state);
+                tracing::warn!(
+                    event = kind(&event),
+                    "an app event arrived after the exit began: dropped"
+                );
+                return;
+            }
+            Phase::NoTaker => {
+                drop(state);
+                tracing::warn!(
+                    event = kind(&event),
+                    "an app event dropped: the app takes no app events (no `on_app_event` handler)"
+                );
+                return;
+            }
+            Phase::Launching | Phase::Ready => {}
+        }
+        if state.events.len() >= EVENT_BOUND {
+            state.dropped += 1;
+            let first = !std::mem::replace(&mut state.warned_full, true);
+            drop(state);
+            if first {
+                tracing::warn!(
+                    bound = EVENT_BOUND,
+                    event = kind(&event),
+                    "app events past the bound are dropped and counted (logged once)"
+                );
+            }
+            return;
+        }
+        state.events.push_back(event);
+        let wake = state.phase == Phase::Ready && !self.shared.queued.swap(true, Ordering::Release);
+        drop(state);
+        if wake {
+            self.shared.wake.wake();
+        }
+    }
+}
+
+/// `event` within the route's limits, or `None` (logged) when it has
+/// nothing left to carry.
+fn limited(event: AppEvent) -> Option<AppEvent> {
+    match event {
+        AppEvent::OpenUrl(url) if url.len() > MAX_URL_BYTES => {
+            tracing::warn!(
+                bytes = url.len(),
+                limit = MAX_URL_BYTES,
+                "an app event's URL is over the limit: dropped"
+            );
+            None
+        }
+        AppEvent::OpenFiles(paths) if paths.is_empty() => {
+            tracing::debug!("an open-documents event with no files: dropped");
+            None
+        }
+        AppEvent::OpenFiles(mut paths) if paths.len() > MAX_FILES => {
+            tracing::warn!(
+                listed = paths.len(),
+                kept = MAX_FILES,
+                "an open-documents event lists more files than the limit: the first are kept"
+            );
+            paths.truncate(MAX_FILES);
+            Some(AppEvent::OpenFiles(paths))
+        }
+        event => Some(event),
+    }
+}
+
+/// `event`'s kind, for a log line that must not carry the URL (it may hold
+/// a token).
+const fn kind(event: &AppEvent) -> &'static str {
+    match event {
+        AppEvent::OpenUrl(_) => "open url",
+        AppEvent::OpenFiles(_) => "open files",
+    }
+}
+
+/// The route's main-thread side, held by the process executor
+/// ([`super::host_seam::ProcessExecutor::app_events`]): the owner's sink,
+/// and the pass that feeds it.
+pub struct AppEvents {
+    route: AppEventRoute,
+    /// The owner window's sink, from [`Self::ready`] to [`Self::close`].
+    sink: RefCell<Option<AppEventSink>>,
+    /// The pass's take, swapped with the waiting events so both keep their
+    /// room.
+    taken: RefCell<VecDeque<AppEvent>>,
+}
+
+impl std::fmt::Debug for AppEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppEvents")
+            .field("route", &self.route)
+            .field("sink", &self.sink.try_borrow().map(|sink| sink.is_some()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppEvents {
+    /// A route that signals `wake` (the process executor's) once the owner
+    /// takes app events.
+    pub(crate) fn new(wake: Arc<dyn ImeWake>) -> Self {
+        Self {
+            route: AppEventRoute::new(wake),
+            sink: RefCell::new(None),
+            taken: RefCell::new(VecDeque::new()),
+        }
+    }
+
+    /// The route's thread-safe side.
+    #[must_use]
+    pub fn route(&self) -> &AppEventRoute {
+        &self.route
+    }
+
+    /// The owner window's setup has run (on the main thread, before the
+    /// window shows): with a `sink` (its setup registered a handler), the
+    /// events held so far go to it now, in arrival order, and later ones at
+    /// the executor's passes; with none, they are dropped with one warning,
+    /// and so is every later one. Only the first call counts, and none
+    /// after [`Self::close`].
+    pub fn ready(&self, sink: Option<AppEventSink>) {
+        let (held, dropped) = {
+            let mut state = self.route.shared.state.lock();
+            if state.phase != Phase::Launching {
+                return;
+            }
+            state.phase = if sink.is_some() {
+                Phase::Ready
+            } else {
+                Phase::NoTaker
+            };
+            (std::mem::take(&mut state.events), state.dropped)
+        };
+        let Some(mut sink) = sink else {
+            if !held.is_empty() || dropped > 0 {
+                tracing::warn!(
+                    held = held.len(),
+                    dropped,
+                    "the app takes no app events (no `on_app_event` handler by the end of its \
+                     setup): the launch's app events are dropped, and so are later ones"
+                );
+            }
+            return;
+        };
+        for event in held {
+            deliver(&mut sink, event);
+        }
+        if let Ok(mut slot) = self.sink.try_borrow_mut() {
+            *slot = Some(sink);
+        }
+    }
+
+    /// The exit has begun (on the main thread): events still waiting are
+    /// dropped (with a warning), so is every later one, and the sink drops
+    /// here. Idempotent.
+    pub fn close(&self) {
+        let waiting = {
+            let mut state = self.route.shared.state.lock();
+            if state.phase == Phase::Closed {
+                return;
+            }
+            state.phase = Phase::Closed;
+            self.route.shared.queued.store(false, Ordering::Relaxed);
+            std::mem::take(&mut state.events)
+        };
+        if !waiting.is_empty() {
+            tracing::warn!(
+                waiting = waiting.len(),
+                "app events not yet delivered when the exit began: dropped"
+            );
+        }
+        drop(waiting);
+        let sink = self
+            .sink
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        drop(sink);
+    }
+
+    /// The events dropped at the bound so far ([`EVENT_BOUND`]).
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.route.shared.state.lock().dropped
+    }
+
+    /// The process executor's pass (main thread): the events waiting go to
+    /// the sink, in arrival order. One atomic load while none waits.
+    pub(crate) fn pump(&self) {
+        if !self.route.shared.queued.load(Ordering::Acquire) {
+            return;
+        }
+        let (Ok(mut taken), Ok(mut sink)) =
+            (self.taken.try_borrow_mut(), self.sink.try_borrow_mut())
+        else {
+            // A pass inside the sink (it cannot run one): the outer pass
+            // delivers.
+            return;
+        };
+        {
+            let mut state = self.route.shared.state.lock();
+            self.route.shared.queued.store(false, Ordering::Relaxed);
+            std::mem::swap(&mut state.events, &mut *taken);
+        }
+        for event in taken.drain(..) {
+            match sink.as_mut() {
+                Some(sink) => deliver(sink, event),
+                None => drop(event),
+            }
+        }
+    }
+}
+
+/// Hand `event` to `sink`. A panic in it is caught and logged: it runs in
+/// the executor's run-loop callback or the runner's setup, where an unwind
+/// would abort; the event is lost.
+fn deliver(sink: &mut AppEventSink, event: AppEvent) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| sink(event))) {
+        tracing::error!("the app event sink panicked; the event is lost");
+        // Its drop could panic too.
+        std::mem::forget(payload);
+    }
+}
+
+/// The route's hold on the app's Apple Events while it lives
+/// ([`AppEvents::install`]). Dropping it, on the main thread, removes the
+/// handlers and the launch observer.
+pub struct InstalledAppEvents {
+    #[cfg(target_os = "macos")]
+    _mac: mac::Installed,
+}
+
+impl std::fmt::Debug for InstalledAppEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstalledAppEvents").finish_non_exhaustive()
+    }
+}
+
+impl AppEvents {
+    /// Send the GetURL and open-documents Apple Events to this route while
+    /// the returned guard lives. Call it on the main thread directly before
+    /// the event loop runs, so a link that launches the app is caught; the
+    /// install also sets the open-documents handler again as AppKit
+    /// finishes launching (module doc).
+    ///
+    /// `None` off the main thread, off macOS (the OS sends no such events
+    /// here), and while another route is installed: the events are the
+    /// process's, so one route holds them at a time.
+    #[must_use]
+    pub fn install(&self) -> Option<InstalledAppEvents> {
+        #[cfg(target_os = "macos")]
+        {
+            mac::Installed::new(self.route.clone()).map(|mac| InstalledAppEvents { _mac: mac })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::PathBuf;
+    use std::ptr::NonNull;
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+    use block2_06::RcBlock;
+    use objc2_06::rc::{Retained, autoreleasepool};
+    use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+    use objc2_06::{AnyThread, MainThreadMarker, define_class, msg_send, sel};
+    use objc2_app_kit_03::NSApplicationWillFinishLaunchingNotification;
+    use objc2_foundation_03::{
+        NSAppleEventManager, NSNotification, NSNotificationCenter, NSObject, NSString, NSURL,
+    };
+
+    use super::{AppEvent, AppEventRoute, MAX_FILES, MAX_URL_BYTES};
+
+    /// `kInternetEventClass` and `kAEGetURL`, both `'GURL'`.
+    pub(super) const GET_URL: (u32, u32) =
+        (u32::from_be_bytes(*b"GURL"), u32::from_be_bytes(*b"GURL"));
+    /// `kCoreEventClass` `'aevt'` and `kAEOpenDocuments` `'odoc'`.
+    pub(super) const OPEN_DOCUMENTS: (u32, u32) =
+        (u32::from_be_bytes(*b"aevt"), u32::from_be_bytes(*b"odoc"));
+    /// `keyDirectObject`, `'----'`: the URL string, or the list of files.
+    const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+
+    /// The live route, if one is installed: set by its install, taken by its
+    /// drop. A handler clones it under the lock and pushes after.
+    static ACTIVE: Mutex<Option<AppEventRoute>> = Mutex::new(None);
+
+    /// [`ACTIVE`], locked; a poisoned lock is taken as it is (nothing
+    /// under it can be left half written).
+    fn active() -> MutexGuard<'static, Option<AppEventRoute>> {
+        ACTIVE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements. The target has
+        // no state: its two methods read the event they are given, keep
+        // nothing of it, and push to the live route.
+        #[unsafe(super(NSObject))]
+        #[name = "KuiAppEventTarget"]
+        pub(super) struct AppEventTarget;
+
+        unsafe impl NSObjectProtocol for AppEventTarget {}
+
+        impl AppEventTarget {
+            /// The GetURL Apple Event. The reply is left as it is: no error.
+            #[unsafe(method(handleGetURLEvent:withReplyEvent:))]
+            fn get_url(&self, event: Option<&AnyObject>, _reply: Option<&AnyObject>) {
+                receive(event, read_url);
+            }
+
+            /// The open-documents Apple Event. The reply is left as it is.
+            #[unsafe(method(handleOpenDocumentsEvent:withReplyEvent:))]
+            fn open_documents(&self, event: Option<&AnyObject>, _reply: Option<&AnyObject>) {
+                receive(event, read_files);
+            }
+        }
+    );
+
+    /// Read `event` with `read` and push what it holds to the live route,
+    /// if any, inside an autorelease pool (a self-sent event runs on the
+    /// sending thread, which may have none). A panic is caught and logged:
+    /// unwinding on through the Apple Event Manager's frames is not
+    /// defined. Its payload is never dropped (its drop could panic).
+    fn receive(event: Option<&AnyObject>, read: fn(&AnyObject) -> Option<AppEvent>) {
+        let Some(route) = active().clone() else {
+            return;
+        };
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            autoreleasepool(|_| {
+                if let Some(event) = event.and_then(read) {
+                    route.push(event);
+                }
+            });
+        }));
+        if let Err(payload) = caught {
+            std::mem::forget(payload);
+            tracing::error!("reading an app's Apple Event panicked; the event is lost");
+        }
+    }
+
+    /// The event's direct object, if it has one.
+    fn direct_object(event: &AnyObject) -> Option<Retained<AnyObject>> {
+        // SAFETY: AppKit passes the event as an `NSAppleEventDescriptor`,
+        // which answers this selector: a keyword (an `AEKeyword`, `u32`)
+        // in, a descriptor or nil out. A caller that passed something else
+        // is refused by the check.
+        unsafe {
+            let responds: bool =
+                msg_send![event, respondsToSelector: sel!(paramDescriptorForKeyword:)];
+            if !responds {
+                return None;
+            }
+            msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT]
+        }
+    }
+
+    /// The GetURL event's URL: its direct object's string, at most
+    /// [`MAX_URL_BYTES`] (a longer one is dropped here, before it is
+    /// copied).
+    fn read_url(event: &AnyObject) -> Option<AppEvent> {
+        let direct = direct_object(event)?;
+        // SAFETY: a descriptor's `stringValue`: no argument, a string or
+        // nil (coerced from the descriptor's text).
+        let string: Option<Retained<NSString>> = unsafe { msg_send![&*direct, stringValue] };
+        let string = string?;
+        let bytes = string.len();
+        if bytes > MAX_URL_BYTES {
+            tracing::warn!(
+                bytes,
+                limit = MAX_URL_BYTES,
+                "an app event's URL is over the limit: dropped"
+            );
+            return None;
+        }
+        Some(AppEvent::OpenUrl(string.to_string()))
+    }
+
+    /// The open-documents event's files: each item of its direct object's
+    /// list as a file URL, and its path. At most
+    /// [`MAX_FILES`] and one more are read, so the route can say the list
+    /// was longer; a single descriptor (not a list) is one file.
+    fn read_files(event: &AnyObject) -> Option<AppEvent> {
+        let direct = direct_object(event)?;
+        // SAFETY: a descriptor's `numberOfItems`: no argument, an
+        // `NSInteger` (0 for a descriptor that is not a list).
+        let count: isize = unsafe { msg_send![&*direct, numberOfItems] };
+        let mut paths = Vec::new();
+        if count <= 0 {
+            paths.extend(file_path(&direct));
+        } else {
+            let read = count.min(MAX_FILES as isize + 1);
+            for index in 1..=read {
+                // SAFETY: `descriptorAtIndex:` takes a 1-based
+                // `NSInteger` within `numberOfItems`, and returns a
+                // descriptor or nil.
+                let item: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*direct, descriptorAtIndex: index] };
+                if let Some(item) = item {
+                    paths.extend(file_path(&item));
+                }
+            }
+        }
+        Some(AppEvent::OpenFiles(paths))
+    }
+
+    /// `item` as a file URL's path, spelled as the URL holds it (a name's
+    /// Unicode form as stored: `fileSystemRepresentation` would decompose
+    /// it); `None` when it is not a file (a coercion that fails).
+    fn file_path(item: &AnyObject) -> Option<PathBuf> {
+        // SAFETY: a descriptor's `fileURLValue` (macOS 10.11): no argument,
+        // a file URL or nil (coerced from an alias or a file URL).
+        let url: Option<Retained<NSURL>> = unsafe { msg_send![item, fileURLValue] };
+        // SAFETY: a URL's `path`: no argument, a string or nil.
+        let path: Option<Retained<NSString>> = unsafe { msg_send![&*url?, path] };
+        Some(PathBuf::from(path?.to_string()))
+    }
+
+    /// The process's one target, made on the first install and never
+    /// released.
+    struct Immortal(Retained<AppEventTarget>);
+
+    // SAFETY: the target has no state, and its methods read only `ACTIVE`,
+    // under its lock; NSObject's reference count is atomic. It is never
+    // released, so the manager's unretained references to it hold on every
+    // thread for the process's life.
+    unsafe impl Send for Immortal {}
+    // SAFETY: as above.
+    unsafe impl Sync for Immortal {}
+
+    static TARGET: OnceLock<Immortal> = OnceLock::new();
+
+    impl AppEventTarget {
+        /// The process's target.
+        pub(super) fn shared() -> &'static Self {
+            &TARGET
+                .get_or_init(|| {
+                    let this = Self::alloc().set_ivars(());
+                    // SAFETY: NSObject's initializer on a fresh allocation.
+                    Immortal(unsafe { msg_send![super(this), init] })
+                })
+                .0
+        }
+
+        /// Handle the GetURL event.
+        fn register_get_url(&self) {
+            self.register(sel!(handleGetURLEvent:withReplyEvent:), GET_URL);
+        }
+
+        /// Handle the open-documents event, in AppKit's place.
+        fn register_open_documents(&self) {
+            self.register(
+                sel!(handleOpenDocumentsEvent:withReplyEvent:),
+                OPEN_DOCUMENTS,
+            );
+        }
+
+        fn register(&self, selector: objc2_06::runtime::Sel, (class, id): (u32, u32)) {
+            let manager = NSAppleEventManager::sharedAppleEventManager();
+            // SAFETY: the handler is this object, which implements the
+            // selector with the handler signature (two descriptors, no
+            // return); the class and id are `AEEventClass` and `AEEventID`
+            // (`FourCharCode`, a `u32`). The manager does not retain the
+            // handler, which is never released.
+            unsafe {
+                let _: () = msg_send![
+                    &*manager,
+                    setEventHandler: self,
+                    andSelector: selector,
+                    forEventClass: class,
+                    andEventID: id
+                ];
+            }
+        }
+
+        /// Remove the handlers [`Self::register_get_url`] and
+        /// [`Self::register_open_documents`] set.
+        fn unregister() {
+            let manager = NSAppleEventManager::sharedAppleEventManager();
+            for (class, id) in [GET_URL, OPEN_DOCUMENTS] {
+                // SAFETY: the class and id are `FourCharCode`s, as above.
+                unsafe {
+                    let _: () = msg_send![
+                        &*manager,
+                        removeEventHandlerForEventClass: class,
+                        andEventID: id
+                    ];
+                }
+            }
+        }
+    }
+
+    /// The live route's hold on the events. Its drop removes the handlers
+    /// and the observer, and drops the route's clone.
+    pub(super) struct Installed {
+        /// The launch observer's token.
+        observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+        /// The thread it was made on, which also keeps it there.
+        _main: MainThreadMarker,
+    }
+
+    impl Installed {
+        pub(super) fn new(route: AppEventRoute) -> Option<Self> {
+            let main = MainThreadMarker::new()?;
+            {
+                let mut active = active();
+                if active.is_some() {
+                    return None;
+                }
+                *active = Some(route);
+            }
+            let target = AppEventTarget::shared();
+            target.register_get_url();
+            target.register_open_documents();
+            let observer = observe_launch();
+            Some(Self {
+                observer,
+                _main: main,
+            })
+        }
+    }
+
+    /// Observe `NSApplicationWillFinishLaunchingNotification`, which AppKit
+    /// posts after it has set its own open-documents handler and before it
+    /// handles the launch's events: set ours again then (module doc). It
+    /// runs where the notification posts (the main thread, once per
+    /// process); a later post would only set the same handler again.
+    fn observe_launch() -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+        let block = RcBlock::new(|_: NonNull<NSNotification>| {
+            if active().is_some() {
+                AppEventTarget::shared().register_open_documents();
+            }
+        });
+        let center = NSNotificationCenter::defaultCenter();
+        // SAFETY: AppKit's immutable notification name; with no queue the
+        // block runs where the notification posts; it captures nothing, and
+        // the center copies it.
+        unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSApplicationWillFinishLaunchingNotification),
+                None,
+                None,
+                &block,
+            )
+        }
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            let center = NSNotificationCenter::defaultCenter();
+            // SAFETY: the token this center returned.
+            unsafe { center.removeObserver(self.observer.as_ref()) };
+            AppEventTarget::unregister();
+            // Taken under the lock and dropped after it.
+            let route = active().take();
+            drop(route);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    /// Counts the wakes the route sends.
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+
+    impl ImeWake for Wakes {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Wakes {
+        fn count(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    type Seen = std::rc::Rc<RefCell<Vec<AppEvent>>>;
+
+    fn route() -> (AppEvents, Arc<Wakes>) {
+        let wakes = Arc::new(Wakes::default());
+        (
+            AppEvents::new(Arc::clone(&wakes) as Arc<dyn ImeWake>),
+            wakes,
+        )
+    }
+
+    fn sink(seen: &Seen) -> AppEventSink {
+        let seen = std::rc::Rc::clone(seen);
+        Box::new(move |event| seen.borrow_mut().push(event))
+    }
+
+    fn url(n: usize) -> AppEvent {
+        AppEvent::OpenUrl(format!("kuiproof://n/{n}"))
+    }
+
+    /// Before `ready` the route holds what arrives, in order, and wakes no
+    /// one; `ready` hands it over at once, in order; after it each event
+    /// waits for a pass, and a burst wakes once.
+    #[test]
+    fn the_launch_buffer_keeps_order_and_ready_flushes_it() {
+        let (events, wakes) = route();
+        let seen = Seen::default();
+        events.route().push(url(1));
+        events
+            .route()
+            .push(AppEvent::OpenFiles(vec![PathBuf::from("/a/b.csv")]));
+        events.route().push(url(2));
+        events.pump();
+        assert_eq!(wakes.count(), 0, "nothing to deliver before ready");
+        assert!(seen.borrow().is_empty());
+
+        events.ready(Some(sink(&seen)));
+        assert_eq!(
+            *seen.borrow(),
+            [
+                url(1),
+                AppEvent::OpenFiles(vec![PathBuf::from("/a/b.csv")]),
+                url(2)
+            ],
+            "flushed at ready, in arrival order, with no pass"
+        );
+        assert_eq!(wakes.count(), 0, "ready flushes on its own thread");
+
+        events.route().push(url(3));
+        events.route().push(url(4));
+        assert_eq!(wakes.count(), 1, "one wake for a burst");
+        assert_eq!(
+            seen.borrow().len(),
+            3,
+            "after ready, an event waits for the pass"
+        );
+        events.pump();
+        assert_eq!(seen.borrow()[3..], [url(3), url(4)]);
+        events.route().push(url(5));
+        assert_eq!(wakes.count(), 2, "the next event after a pass wakes again");
+        events.pump();
+        events.pump();
+        assert_eq!(
+            seen.borrow().len(),
+            6,
+            "a pass with none waiting delivers nothing"
+        );
+        assert_eq!(events.dropped(), 0);
+    }
+
+    /// The launch buffer holds [`EVENT_BOUND`] events: the next ones are
+    /// dropped and counted, the held ones keep their order; the same bound
+    /// holds for events waiting for a pass after `ready`.
+    #[test]
+    fn the_bound_drops_and_counts_the_rest() {
+        let (events, _) = route();
+        let seen = Seen::default();
+        for n in 0..EVENT_BOUND + 3 {
+            events.route().push(url(n));
+        }
+        assert_eq!(events.dropped(), 3, "the 33rd and after are counted");
+        events.ready(Some(sink(&seen)));
+        let expected: Vec<_> = (0..EVENT_BOUND).map(url).collect();
+        assert_eq!(*seen.borrow(), expected, "the first 32, in order");
+
+        for n in 0..=EVENT_BOUND {
+            events.route().push(url(100 + n));
+        }
+        assert_eq!(events.dropped(), 4, "the same bound before a pass");
+        events.pump();
+        assert_eq!(seen.borrow().len(), 2 * EVENT_BOUND);
+        events.route().push(url(200));
+        events.pump();
+        assert_eq!(
+            seen.borrow().last(),
+            Some(&url(200)),
+            "room again after the pass"
+        );
+    }
+
+    /// A URL over [`MAX_URL_BYTES`] is dropped (one at the limit is kept);
+    /// a file list keeps its first [`MAX_FILES`] paths; an empty one is
+    /// dropped; the same before and after `ready`.
+    #[test]
+    fn the_length_caps_hold_at_launch_and_after() {
+        let (events, _) = route();
+        let seen = Seen::default();
+        let at_limit = format!("kuiproof://{}", "a".repeat(MAX_URL_BYTES - 11));
+        assert_eq!(at_limit.len(), MAX_URL_BYTES);
+        let over = format!("{at_limit}b");
+        let many: Vec<PathBuf> = (0..MAX_FILES + 5)
+            .map(|n| PathBuf::from(format!("/f/{n}")))
+            .collect();
+        for _ in 0..2 {
+            events.route().push(AppEvent::OpenUrl(over.clone()));
+            events.route().push(AppEvent::OpenUrl(at_limit.clone()));
+            events.route().push(AppEvent::OpenFiles(many.clone()));
+            events.route().push(AppEvent::OpenFiles(Vec::new()));
+            if seen.borrow().is_empty() {
+                events.ready(Some(sink(&seen)));
+            } else {
+                events.pump();
+            }
+        }
+        let kept = AppEvent::OpenFiles(many[..MAX_FILES].to_vec());
+        assert_eq!(
+            *seen.borrow(),
+            [
+                AppEvent::OpenUrl(at_limit.clone()),
+                kept.clone(),
+                AppEvent::OpenUrl(at_limit),
+                kept
+            ]
+        );
+        assert_eq!(events.dropped(), 0, "a cap is not the bound");
+    }
+
+    /// No handler by the end of setup: the held events and every later one
+    /// are dropped, and nothing wakes; `ready` counts once.
+    #[test]
+    fn no_handler_drops_the_held_events_and_later_ones() {
+        let (events, wakes) = route();
+        let seen = Seen::default();
+        events.route().push(url(1));
+        events.ready(None);
+        events.route().push(url(2));
+        events.ready(Some(sink(&seen)));
+        events.pump();
+        assert!(seen.borrow().is_empty(), "a later ready changes nothing");
+        assert_eq!(wakes.count(), 0);
+    }
+
+    /// After the exit has begun: what waits is dropped, later events are
+    /// dropped and wake no one, the sink is dropped, and `ready` does
+    /// nothing; a close before `ready` drops the launch buffer.
+    #[test]
+    fn after_close_events_are_dropped_and_the_sink_goes() {
+        let (events, wakes) = route();
+        let seen = Seen::default();
+        events.ready(Some(sink(&seen)));
+        events.route().push(url(1));
+        assert_eq!(wakes.count(), 1);
+        events.close();
+        assert_eq!(
+            std::rc::Rc::strong_count(&seen),
+            1,
+            "the sink dropped at close"
+        );
+        events.route().push(url(2));
+        events.pump();
+        assert!(seen.borrow().is_empty(), "the waiting event was dropped");
+        assert_eq!(wakes.count(), 1, "no wake after close");
+        events.close();
+
+        let (early, wakes) = route();
+        early.route().push(url(3));
+        early.close();
+        early.ready(Some(sink(&seen)));
+        early.pump();
+        assert!(seen.borrow().is_empty(), "closed before ready");
+        assert_eq!(wakes.count(), 0);
+    }
+
+    /// A panicking sink loses its event, and the pass goes on to the next.
+    #[test]
+    fn a_panicking_sink_loses_one_event_only() {
+        let (events, _) = route();
+        let seen = Seen::default();
+        let into = std::rc::Rc::clone(&seen);
+        events.ready(Some(Box::new(move |event| {
+            assert!(event != url(1), "the planted panic");
+            into.borrow_mut().push(event);
+        })));
+        events.route().push(url(1));
+        events.route().push(url(2));
+        events.pump();
+        assert_eq!(*seen.borrow(), [url(2)]);
+    }
+
+    /// The route is shared across threads; the events cross them.
+    #[test]
+    fn the_route_is_send_and_sync() {
+        fn shared<T: Send + Sync>() {}
+        fn sent<T: Send>() {}
+        shared::<AppEventRoute>();
+        sent::<AppEvent>();
+    }
+
+    /// The target answers the two handler selectors, and no other of
+    /// AppKit's; the codes are AppKit's four-character codes, big-endian.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_target_answers_the_two_events() {
+        use objc2_06::runtime::NSObjectProtocol as _;
+        use objc2_06::sel;
+
+        let target = mac::AppEventTarget::shared();
+        assert!(target.respondsToSelector(sel!(handleGetURLEvent:withReplyEvent:)));
+        assert!(target.respondsToSelector(sel!(handleOpenDocumentsEvent:withReplyEvent:)));
+        assert!(!target.respondsToSelector(sel!(handleQuitEvent:withReplyEvent:)));
+        assert_eq!(mac::GET_URL, (0x4755_524c, 0x4755_524c));
+        assert_eq!(mac::OPEN_DOCUMENTS, (0x6165_7674, 0x6f64_6f63));
+    }
+
+    /// Off the main thread there is no install. (A thread of its own:
+    /// libtest runs a test on the main thread when it runs one at a time.)
+    #[test]
+    fn the_install_needs_the_main_thread() {
+        let off_main = std::thread::spawn(|| {
+            let (events, _) = route();
+            events.install().is_none()
+        });
+        assert!(off_main.join().expect("the thread ran"));
+    }
+}

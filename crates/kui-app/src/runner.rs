@@ -59,6 +59,16 @@
 //!   through the window's host calls at the end of the UI-thread step that
 //!   wrote them, a covered window's too, and the menu reads them as it
 //!   opens and as it matches a chord.
+//! - **App events** (macOS). The process executor's app event route
+//!   (kui-host's `app_events`) takes the GetURL and open-documents Apple
+//!   Events from directly before the event loop runs: a link with one of
+//!   the app's URL schemes, or files to open. What arrives before the
+//!   window's setup has run waits; once it has, and before the window
+//!   shows, the waiting events go down the window's channel as
+//!   `WindowEvent::App`, and later ones at the executor's passes, so the
+//!   UI thread runs the window's handlers ([`SetupCx::on_app_event`]) in
+//!   order with its input. A full channel keeps them in the outbox. With no
+//!   handler, and once the run is ending, they are dropped.
 //! - **Close and quit.** The close button, the app menu's Quit (⌘Q), the
 //!   OS's quit request (the Dock's Quit, the app switcher's ⌘Q, a logout,
 //!   a restart or a shutdown: kui-host's [`QuitRequests`]) and a first
@@ -95,6 +105,7 @@
 //!   and is up to three sends;
 //! - per move of the window, per un-occlusion and per scale change, a read
 //!   of its display;
+//! - per app event, a send (the executor's pass);
 //! - per main-thread wake while the window is full screen, and per resize,
 //!   one read of winit's full-screen state;
 //! - per turn and per window event, one atomic load for the host calls,
@@ -112,6 +123,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::phase::{Body, Config};
 use kui_frame::link_thread::LinkThread;
+use kui_host::app::app_events::AppEventSink;
 use kui_host::app::clipboard::{ClipboardService, SystemClipboardService};
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
@@ -650,11 +662,25 @@ where
         open: None,
         result: Ok(()),
     };
+    // The app event route's Apple Events (a link with one of the app's
+    // schemes, files to open), directly before the loop runs, so a link
+    // that launches the app is caught; it waits for the window's setup
+    // (host-seam note §3.4, kui-host's `app_events`). Off macOS nothing is
+    // installed.
+    let app_events = app.host.app_events().install();
+    if app_events.is_none() && cfg!(target_os = "macos") {
+        tracing::warn!(
+            "app events not installed (another run holds them): links with the app's schemes \
+             and opened files do not reach it"
+        );
+    }
     let ran = event_loop
         .run_app(&mut app)
         .map_err(|error| RunError::EventLoop(Box::new(error)));
-    // The signals' earlier actions come back once the loop has run.
+    // The signals' earlier actions come back once the loop has run, and the
+    // app events go back to having no handler.
     drop(app.signals.take());
+    drop(app_events);
     ran?;
     app.result
 }
@@ -1526,6 +1552,7 @@ impl App {
         // The core moves to its UI thread next: the main thread is done with
         // the text engine, and the UI thread's first use takes it over.
         core.phases_mut().release_text();
+        let takes_app_events = core.takes_app_events();
         let proxy = self.proxy.clone();
         let died = self.proxy.clone();
         let window_loop = make_window_loop(WindowLoopParts {
@@ -1570,6 +1597,18 @@ impl App {
         let preferences = SystemPreferencesObserver::new(move || {
             let _ = proxy.send_event(Notice::SystemPreferences);
         });
+        // The window's setup has run, so the route knows whether the app
+        // takes app events: the ones held since launch go down the channel
+        // now, before the window shows, so its first frame reflects them,
+        // and later ones at the process executor's passes; a full channel
+        // keeps them in the outbox. With no handler they are dropped.
+        let sink = takes_app_events.then(|| {
+            let outbox = Rc::clone(&outbox);
+            Box::new(move |event| {
+                let _ = outbox.send(HostEvent::App(event));
+            }) as AppEventSink
+        });
+        self.host.app_events().ready(sink);
         window.set_visible(true);
         window.focus_window();
         let mut open = Open {
@@ -1601,6 +1640,8 @@ impl App {
     /// detach it, let the window go ([`end`]), and exit. The exit's budget
     /// ends where the close's bound does ([`App::exit_by`]).
     fn close(&mut self, event_loop: &ActiveEventLoop, wait: Duration) {
+        // The exit has begun: app events from here on are dropped.
+        self.host.app_events().close();
         if let Some(open) = self.open.take() {
             let by = open.closing.unwrap_or_else(|| Instant::now() + wait);
             self.exit_by.get_or_insert(by);
@@ -1917,6 +1958,7 @@ impl ApplicationHandler<Notice> for App {
             open,
             clock,
             ending,
+            host,
             ..
         } = self;
         let Some(open) = open else {
@@ -1938,6 +1980,7 @@ impl ApplicationHandler<Notice> for App {
         // only `Destroyed`. Either ends the run.
         if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
             ending.record(ExitReason::WindowClosed);
+            host.app_events().close();
             open.request_close();
         }
     }
@@ -1982,6 +2025,7 @@ impl ApplicationHandler<Notice> for App {
             }
             Notice::Quit(reason) => {
                 self.ending.record(reason);
+                self.host.app_events().close();
                 match &mut self.open {
                     Some(open) => open.request_close(),
                     None => event_loop.exit(),

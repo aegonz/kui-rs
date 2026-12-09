@@ -20,6 +20,10 @@ workspace = true
 id = "dev.kui.reference"
 name = "KUI Reference"
 category = "public.app-category.developer-tools"
+# Its links (the app event route, host-seam note §4 (d)): a sign-in
+# callback such as `kuiref://signed-in?state=..` reaches the app's
+# `on_app_event` handler, a launch's included.
+url_schemes = ["kuiref"]
 
 # `kui` is its one KUI dependency, normal and dev (M1 exit 1, kui-core's
 # `tests/dependency_gate.rs`).

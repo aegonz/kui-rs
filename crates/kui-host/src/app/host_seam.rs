@@ -37,6 +37,7 @@ use kui_types::host::{
 };
 use parking_lot::Mutex;
 
+use crate::app::app_events::AppEvents;
 use crate::app::host_calls::{HostCallCell, JobRoute, RUNAWAY_HAND_OFF};
 use crate::app::host_worker::HostWorker;
 use crate::app::ime_slot::ImeWake;
@@ -195,8 +196,14 @@ pub type RunWorker = Box<dyn Fn(HostJob) + Send + Sync>;
 /// **The worker's thread** is made by this executor's pass when the first
 /// worker request came from a frame-path thread, so no frame pays for it
 /// (B6).
+///
+/// **The app event route** ([`Self::app_events`], host-seam note §3.4)
+/// signals the same wake; each round of a pass moves its waiting events to
+/// the owner window's sink, first.
 pub struct ProcessExecutor {
     seam: Arc<HostSeam>,
+    /// The app event route's main-thread side.
+    app_events: AppEvents,
     windows: RefCell<Vec<Rc<dyn MainWindow>>>,
     run: RunMain,
     /// A pass is running (a callback inside it only sets `again`).
@@ -293,6 +300,7 @@ impl ProcessExecutor {
         #[cfg(target_os = "macos")] source: Option<crate::window::main_wake::MainWakeSource>,
     ) -> Self {
         Self {
+            app_events: AppEvents::new(Arc::clone(&wake)),
             seam: Arc::new(HostSeam::new(wake, worker)),
             windows: RefCell::new(Vec::new()),
             run,
@@ -308,6 +316,14 @@ impl ProcessExecutor {
     /// The seam: a window cell's route ([`HostCallCell::with_route`]).
     pub fn seam(&self) -> &Arc<HostSeam> {
         &self.seam
+    }
+
+    /// The app event route (host-seam note §3.4): the runner installs its
+    /// Apple Event target, tells it when the owner window is ready, and
+    /// closes it as the exit begins; this executor's passes deliver.
+    #[must_use]
+    pub fn app_events(&self) -> &AppEvents {
+        &self.app_events
     }
 
     /// A handle for code that is not a view ([`HostHandle`]).
@@ -375,7 +391,8 @@ impl ProcessExecutor {
     }
 
     /// One pass (the source's callback): the worker's thread, if a
-    /// frame-path request owed it; then each window's jobs, each after the
+    /// frame-path request owed it; the app events waiting, to the owner's
+    /// sink; then each window's jobs, each after the
     /// calls the window owes, then the process queue's, in order; all of it
     /// again while a nested callback asked (a frame-path worker request
     /// whose signal a nested loop took gets its thread then). A queue whose
@@ -403,6 +420,8 @@ impl ProcessExecutor {
             // frame; in each round, as a nested callback may have taken
             // its signal.
             self.seam.worker.make_owed_thread();
+            // One load while no app event waits.
+            self.app_events.pump();
             let mut at = 0;
             while let Some(window) = self.window_at(at) {
                 at += 1;
@@ -539,6 +558,7 @@ impl Drop for ProcessExecutor {
     /// loop error), so a later request answers `Closed`. The worker is
     /// asked to end, not waited for. After a stop, this does nothing more.
     fn drop(&mut self) {
+        self.app_events.close();
         self.close_main();
         self.seam.worker.begin_stop();
     }
@@ -2481,5 +2501,53 @@ mod seam_tests {
         assert!(!executor.seam().process.is_queued(), "nothing queued");
         assert!(!executor.seam().worker.has_thread());
         assert!(executor.stop(Duration::ZERO));
+    }
+
+    /// The app event route rides the executor's wake: an event after the
+    /// owner is ready signals once, and the executor's pass hands it to
+    /// the owner's sink, in order and before the window jobs of the same
+    /// pass; one route for a launch's events (flushed at `ready`) and a
+    /// running app's. A pass with none waiting delivers nothing, and the
+    /// executor's drop closes the route.
+    #[test]
+    fn a_pass_delivers_the_app_events_to_the_owner() {
+        use crate::app::app_events::AppEvent;
+
+        let log = Log::default();
+        let (executor, wakes) = executor(&log);
+        let cell = window(&executor, &log);
+        let route = executor.app_events().route().clone();
+        route.push(AppEvent::OpenUrl("kuiproof://launch".to_owned()));
+        assert_eq!(wakes.count(), 0, "held until the owner is ready");
+        let into = Rc::clone(&log);
+        executor.app_events().ready(Some(Box::new(move |event| {
+            into.borrow_mut().push(format!("event {event:?}"));
+        })));
+        assert_eq!(
+            log_of(&log),
+            ["event OpenUrl(\"kuiproof://launch\")"],
+            "the launch's event at ready"
+        );
+
+        route.push(AppEvent::OpenUrl("kuiproof://ping".to_owned()));
+        route.push(AppEvent::OpenFiles(vec!["/a.csv".into()]));
+        cell.hand_off(&mut vec![open("https://example.com/")]);
+        assert_eq!(wakes.count(), 2, "the route's one wake, and the jobs'");
+        executor.drain();
+        assert_eq!(
+            log_of(&log)[1..],
+            [
+                "event OpenUrl(\"kuiproof://ping\")",
+                "event OpenFiles([\"/a.csv\"])",
+                "open https://example.com/"
+            ]
+        );
+        executor.drain();
+        assert_eq!(log_of(&log).len(), 4, "nothing waits: nothing delivered");
+
+        drop(executor);
+        route.push(AppEvent::OpenUrl("kuiproof://late".to_owned()));
+        assert_eq!(log_of(&log).len(), 4, "closed with the executor");
+        assert_eq!(wakes.count(), 2, "and wakes no one");
     }
 }

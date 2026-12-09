@@ -16,6 +16,7 @@ use kui_core::visits::Visits;
 use kui_frame::PaceCounts;
 use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome, timing_epoch};
 use kui_frame::{ControlFlow, PaceReading, PaceStart, Pacer, SlotOutcome, SystemClock};
+use kui_host::app::app_events::AppEvent;
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::ime_slot::ImeSlotTx;
 use kui_host::app::wake::{WakeReason, WakeSlot};
@@ -160,6 +161,9 @@ pub struct CoreWindow {
     /// The app's close handlers, in registration order, run once as the
     /// loop ends ([`SetupCx::on_close`]).
     on_close: Vec<CloseHandler>,
+    /// The app's handlers for an app event, composed in registration order
+    /// ([`SetupCx::on_app_event`]).
+    on_app_event: Option<AppEventHandler>,
     /// The window's background colour as the host shows it (`F-219`), kept
     /// so an unchanged one makes no call.
     background: Option<Color>,
@@ -708,6 +712,24 @@ type AppearanceHandler = Box<dyn FnMut(&mut AppearanceCx<'_>) + Send>;
 /// An app's handler for the window's close ([`SetupCx::on_close`]).
 type CloseHandler = Box<dyn FnOnce(&mut Lease<'_>) + Send>;
 
+/// An app's handler for an app event ([`SetupCx::on_app_event`]).
+type AppEventHandler = Box<dyn FnMut(&mut AppEventCx<'_>, &AppEvent) + Send>;
+
+/// Add `handler` after those `slot` holds, as [`compose_appearance`]
+/// does.
+fn compose_app_event(
+    slot: &mut Option<AppEventHandler>,
+    mut handler: impl FnMut(&mut AppEventCx<'_>, &AppEvent) + Send + 'static,
+) {
+    *slot = Some(match slot.take() {
+        Some(mut first) => Box::new(move |cx, event| {
+            first(cx, event);
+            handler(cx, event);
+        }),
+        None => Box::new(handler),
+    });
+}
+
 /// Add `handler` after those `slot` holds: every handler registered runs,
 /// in registration order, so a helper never replaces the app's own.
 fn compose_appearance(
@@ -792,6 +814,38 @@ impl<'w> AppearanceCx<'w> {
     }
 }
 
+/// What an app's handler for an app event works with
+/// ([`SetupCx::on_app_event`]): the owner window's [`Lease`] (by
+/// [`Deref`] / [`DerefMut`]).
+///
+/// It runs on the UI thread, in order with the window's input: a link that
+/// arrives after a click is handled after it. A covered window runs it
+/// too, with no frame until it shows.
+pub struct AppEventCx<'w> {
+    lease: Lease<'w>,
+}
+
+impl<'w> Deref for AppEventCx<'w> {
+    type Target = Lease<'w>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lease
+    }
+}
+
+impl DerefMut for AppEventCx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.lease
+    }
+}
+
+impl<'w> AppEventCx<'w> {
+    /// The window's lease, for a helper that takes one.
+    pub const fn lease(&mut self) -> &mut Lease<'w> {
+        &mut self.lease
+    }
+}
+
 /// What a window's setup closure works with before the first frame: its
 /// [`Lease`] (via [`Deref`] / [`DerefMut`]) and its first [`Viewport`].
 ///
@@ -808,6 +862,7 @@ pub struct SetupCx<'w> {
     appearance: SystemAppearance,
     on_appearance: Option<AppearanceHandler>,
     on_close: Vec<CloseHandler>,
+    on_app_event: Option<AppEventHandler>,
     background: Option<Color>,
     #[cfg(feature = "metrics")]
     counts: Arc<WindowCounts>,
@@ -907,6 +962,31 @@ impl<'w> SetupCx<'w> {
         self.on_close.push(Box::new(handler));
     }
 
+    /// Run `handler` on the UI thread for each app event the OS sends: a
+    /// link with one of the app's URL schemes ([`AppEvent::OpenUrl`]),
+    /// files opened from the Finder or dropped on the Dock icon
+    /// ([`AppEvent::OpenFiles`]). Handlers compose: each one registered
+    /// runs, in registration order. The app's one window takes them (the
+    /// owner window).
+    ///
+    /// Register it here, in setup: what the window's setup registered by
+    /// its end decides whether the app takes app events at all. A link
+    /// that launched the app waited for that point and is handled before
+    /// the window shows; with no handler by then, the launch's events and
+    /// every later one are dropped (with one warning).
+    ///
+    /// **A link is untrusted input:** any app or web page can open one.
+    /// Check what it carries (an OAuth `state` value) and accept only the
+    /// paths you expect. The OS's limits: at most 32 events wait at once,
+    /// a URL over 64 KiB is dropped, and a file list keeps its first 4,096
+    /// paths (kui-host's `app_events`).
+    pub fn on_app_event(
+        &mut self,
+        handler: impl FnMut(&mut AppEventCx<'_>, &AppEvent) + Send + 'static,
+    ) {
+        compose_app_event(&mut self.on_app_event, handler);
+    }
+
     /// The window's counts, to read from another thread (`metrics`).
     #[cfg(feature = "metrics")]
     pub fn counts(&self) -> Arc<WindowCounts> {
@@ -996,13 +1076,14 @@ impl CoreWindow {
         unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
         unrooted.set_motion_cap(os_motion_cap(appearance));
         #[cfg(feature = "metrics")]
-        let (body, on_appearance, on_close, setup_background, timings, probe) = {
+        let (body, on_appearance, on_close, on_app_event, setup_background, timings, probe) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
                 on_appearance: None,
                 on_close: Vec::new(),
+                on_app_event: None,
                 background: None,
                 counts: Arc::clone(&counts),
                 timings: None,
@@ -1013,23 +1094,31 @@ impl CoreWindow {
                 body,
                 cx.on_appearance,
                 cx.on_close,
+                cx.on_app_event,
                 cx.background,
                 cx.timings,
                 cx.probe,
             )
         };
         #[cfg(not(feature = "metrics"))]
-        let (body, on_appearance, on_close, setup_background) = {
+        let (body, on_appearance, on_close, on_app_event, setup_background) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
                 on_appearance: None,
                 on_close: Vec::new(),
+                on_app_event: None,
                 background: None,
             };
             let body = root(&mut cx);
-            (body, cx.on_appearance, cx.on_close, cx.background)
+            (
+                body,
+                cx.on_appearance,
+                cx.on_close,
+                cx.on_app_event,
+                cx.background,
+            )
         };
         let mut phases = unrooted.root(body);
         phases.set_wall_source(Box::new(SystemWall::new(Arc::new(SystemClock))));
@@ -1062,6 +1151,7 @@ impl CoreWindow {
             appearance,
             on_appearance,
             on_close,
+            on_app_event,
             background: None,
             pending_surface_background: None,
             clear_background: None,
@@ -1288,6 +1378,30 @@ impl CoreWindow {
                 handler(cx);
             }
         });
+    }
+
+    /// Whether the window's setup registered a handler for app events
+    /// ([`SetupCx::on_app_event`]): the runner reads it once setup has run,
+    /// before the window shows, to tell the app event route whether the
+    /// app takes them.
+    pub const fn takes_app_events(&self) -> bool {
+        self.on_app_event.is_some()
+    }
+
+    /// Run the app's handlers for an app event, in registration order.
+    #[cold]
+    #[inline(never)]
+    fn notify_app_event(&mut self, event: &AppEvent) {
+        let Some(mut handler) = self.on_app_event.take() else {
+            return;
+        };
+        handler(
+            &mut AppEventCx {
+                lease: self.phases.lease(),
+            },
+            event,
+        );
+        self.on_app_event = Some(handler);
     }
 
     /// Run the app's appearance handlers on the new appearance, then
@@ -1951,6 +2065,19 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                 self.phases.set_motion_cap(os_motion_cap(self.appearance));
                 self.notify_appearance(false);
                 return self.appearance_frame();
+            }
+            // In order with input: the input that came before it is
+            // dispatched first (it would wait for the frame's produce
+            // point, after the handlers). Then a frame only for what they
+            // left the phases; covered, the loop takes none (the window
+            // shows it when it uncovers). What a handler started leaves at
+            // the iteration's hand-off.
+            WindowEvent::App(event) => {
+                if !self.pending.is_empty() {
+                    self.dispatch(now);
+                }
+                self.notify_app_event(event);
+                return self.phases.wants_frame();
             }
             _ => {}
         }

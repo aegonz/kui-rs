@@ -13,6 +13,19 @@ publish = false
 [lints]
 workspace = true
 
+# The dev bundle (`cargo kui-bundle -p kui-proofs --example url_echo`; the
+# keys are in crates/kui-bundle/README.md). The app event route's
+# real-bundle check claims the `kuiproof` scheme and CSV files as an example
+# of its own (`dev.kui.proofs.url-echo`), so no other proof claims them.
+[package.metadata.kui.bundle]
+id = "dev.kui.proofs"
+
+[package.metadata.kui.bundle.examples.url_echo]
+url_schemes = ["kuiproof"]
+document_types = [
+    { name = "CSV file", content_types = ["public.comma-separated-values-text"] },
+]
+
 # Normal dependencies only — zero `[dev-dependencies]` — so `cargo run` and
 # `cargo test` on `-p kui-proofs` never activate `kui-core/mutants`,
 # `kui-app/testing`, `kui-render/testing`, or `kui-host/testing`.
