@@ -105,7 +105,7 @@ pub(crate) fn lossy_copy(string: &NSString) -> Retained<NSString> {
 /// to (F-767): objc2 checks a message's types against its method's in a
 /// debug build, and for `getCharacters:range:` that allocated; it does not
 /// check a C call. The length stays a message, which costs no allocation
-/// and, in a release build, about a nanosecond less than CoreFoundation's
+/// and, in a release build, up to a nanosecond less than CoreFoundation's
 /// call on an Objective-C string. Their ASCII start is narrowed to bytes as
 /// it is, and only the rest decoded. No `UTF8String`, no autorelease pool,
 /// and no allocation of its own for a string of up to [`STACK_UNITS`]
@@ -121,19 +121,29 @@ pub(crate) fn lossy_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> (R
         // At most 3 bytes a unit: a unit alone is at most 3 bytes of UTF-8
         // (U+FFFD is 3), a pair 4.
         let mut bytes = [0; 3 * STACK_UNITS];
-        // The ASCII start one unit at a time: a keystroke's text is most
-        // often one character, where the 16-unit runs the heap's scan
-        // takes cost more than they save.
+        // A keystroke's text is most often one character, so each step
+        // here is one measured against the plain decode of one: text that
+        // starts past ASCII is decoded whole; an ASCII start is narrowed one
+        // unit at a time (the heap's 16-unit runs cost more than they save
+        // here), and a rest decoded only if there is one.
         let mut end = 0;
-        for (byte, &unit) in bytes.iter_mut().zip(&*units) {
-            if unit >= 0x80 {
-                break;
+        if units.first().is_some_and(|&unit| unit >= 0x80) {
+            for character in chars_of(units) {
+                end += character.encode_utf8(&mut bytes[end..]).len();
             }
-            *byte = unit as u8;
-            end += 1;
-        }
-        for character in chars_of(&units[end..]) {
-            end += character.encode_utf8(&mut bytes[end..]).len();
+        } else {
+            for (byte, &unit) in bytes.iter_mut().zip(&*units) {
+                if unit >= 0x80 {
+                    break;
+                }
+                *byte = unit as u8;
+                end += 1;
+            }
+            if end < len {
+                for character in chars_of(&units[end..]) {
+                    end += character.encode_utf8(&mut bytes[end..]).len();
+                }
+            }
         }
         let text = str::from_utf8(&bytes[..end]);
         debug_assert!(text.is_ok(), "whole characters are UTF-8");
