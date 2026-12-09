@@ -851,40 +851,14 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         damage_main(&shared, frames);
         return 0;
     }
-    let grids: [MakeGrid; 23] = [
-        || Box::new(QuadGrid::new(GridSize::K1)),
-        || Box::new(QuadGrid::new(GridSize::K145)),
-        || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
-        || Box::new(LineGrid::new()),
-        || Box::new(GlyphLabels::new(GlyphStyle::Glyphs)),
-        || Box::new(GlyphLabels::new(GlyphStyle::TurnedGlyphs)),
-        || Box::new(GlyphLabels::new(GlyphStyle::Quads)),
-        || Box::new(GlyphLabels::new(GlyphStyle::TurnedQuads)),
-        || Box::new(MixedLabels::new()),
-        || Box::new(EmojiLabels::new()),
-        || Box::new(ListScene::new(ListSize::Rows2k)),
-        || Box::new(ListScene::new(ListSize::Rows200)),
-        || Box::new(ListScene::new(ListSize::Rows20k)),
-        || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[0])),
-        || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[1])),
-        || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[2])),
-        || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[3])),
-        || Box::new(KeyScene::new(KeyStep::Hover, 1_000)),
-        || Box::new(KeyScene::new(KeyStep::Hover, 10_000)),
-        || Box::new(KeyScene::new(KeyStep::Press, 1_000)),
-        || Box::new(KeyScene::new(KeyStep::Press, 10_000)),
-        || Box::new(KeyScene::new(KeyStep::HoverPlain, 1_000)),
-        || Box::new(KeyScene::new(KeyStep::HoverPlain, 10_000)),
-    ];
+    let grids = scenes();
     let (mut lists, mut flush, mut glyphs) = (Vec::new(), Vec::new(), Vec::new());
-    for grid in grids {
-        let grid = grid();
-        if family
-            .as_deref()
-            .is_some_and(|family| family != grid.family())
-        {
+    for (name, grid) in grids {
+        if family.as_deref().is_some_and(|family| family != name) {
             continue;
         }
+        let grid = grid();
+        assert_eq!(grid.family(), name, "a scene listed under its own family");
         let list = grid.family() == LIST;
         let flushed = grid.family() == FLUSH_FAMILY;
         let glyph = grid.family() == GLYPHS;
@@ -937,6 +911,60 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
     glyph_summary(&glyphs);
     0
 }
+
+/// Each scene beside its family, so a filtered run builds only the scenes
+/// it measures (the key boards take a while to build).
+fn scenes() -> [(&'static str, MakeGrid); 23] {
+    let scenes: [(&'static str, MakeGrid); 23] = [
+        (QuadStyle::Flat.name(), || {
+            Box::new(QuadGrid::new(GridSize::K1))
+        }),
+        (QuadStyle::Flat.name(), || {
+            Box::new(QuadGrid::new(GridSize::K145))
+        }),
+        (QuadStyle::Rounded.name(), || {
+            Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded))
+        }),
+        (LINES, || Box::new(LineGrid::new())),
+        (GLYPHS, || Box::new(GlyphLabels::new(GlyphStyle::Glyphs))),
+        (GLYPHS, || {
+            Box::new(GlyphLabels::new(GlyphStyle::TurnedGlyphs))
+        }),
+        (GLYPHS, || Box::new(GlyphLabels::new(GlyphStyle::Quads))),
+        (GLYPHS, || {
+            Box::new(GlyphLabels::new(GlyphStyle::TurnedQuads))
+        }),
+        (GLYPHS, || Box::new(MixedLabels::new())),
+        (GLYPHS, || Box::new(EmojiLabels::new())),
+        (LIST, || Box::new(ListScene::new(ListSize::Rows2k))),
+        (LIST, || Box::new(ListScene::new(ListSize::Rows200))),
+        (LIST, || Box::new(ListScene::new(ListSize::Rows20k))),
+        (FLUSH_FAMILY, || {
+            Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[0]))
+        }),
+        (FLUSH_FAMILY, || {
+            Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[1]))
+        }),
+        (FLUSH_FAMILY, || {
+            Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[2]))
+        }),
+        (FLUSH_FAMILY, || {
+            Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[3]))
+        }),
+        (KEYS, || Box::new(KeyScene::new(KeyStep::Hover, 1_000))),
+        (KEYS, || Box::new(KeyScene::new(KeyStep::Hover, 10_000))),
+        (KEYS, || Box::new(KeyScene::new(KeyStep::Press, 1_000))),
+        (KEYS, || Box::new(KeyScene::new(KeyStep::Press, 10_000))),
+        (KEYS, || Box::new(KeyScene::new(KeyStep::HoverPlain, 1_000))),
+        (KEYS, || {
+            Box::new(KeyScene::new(KeyStep::HoverPlain, 10_000))
+        }),
+    ];
+    scenes
+}
+
+/// The line grid's family.
+const LINES: &str = "lines";
 
 /// The glyph scenes' family.
 const GLYPHS: &str = "glyphs";

@@ -55,6 +55,10 @@ fn check(runs: &[WorkloadRun], names: &[&str]) {
     }
 }
 
+/// Every render row once, in this process. The two 10,000-key boards
+/// (F-580) are most of its time: each builds its board and draws 300
+/// frames of a 10,000-key window at the test profile's opt-level, about
+/// 30 to 45 s of the run (13.5 s before them), and the floor runs it twice.
 #[test]
 fn a_render_run_reports_what_the_names_list() {
     let _gpu = GPU
