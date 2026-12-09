@@ -296,6 +296,10 @@ pub struct PadExtents {
 
 /// Action pad descriptor added to an [`ActionBay`] via [`ActionBay::pad`].
 ///
+/// Its parts are the dashboard catalog's: register
+/// [`dashboard::CATALOG`](crate::dashboard::CATALOG) with the window
+/// (`kui::App::catalog`, or [`crate::Theme::install_with`]).
+///
 /// Defaults to `.keys(false)` (`Enter` and `Space` ignored when focused, while
 /// staying focusable so Tab draws flush [`Part::SEGMENT_RING`] and pointer or
 /// accessible presses fire `on_press`).
@@ -1027,7 +1031,9 @@ where
 ///
 /// Lays out pads in a contiguous horizontal row at normal widths, stacking
 /// vertically into [`Axis::Column`] at narrow widths and re-masking every pad's
-/// corners and seam via [`ActionBayState`].
+/// corners and seam via [`ActionBayState`]. Register
+/// [`dashboard::CATALOG`](crate::dashboard::CATALOG) with the window first,
+/// as for [`ActionPad`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionBay<St = StateId<ActionBayState>, Pads = ()> {
     store: St,

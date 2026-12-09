@@ -13,7 +13,7 @@
 use std::fmt;
 use std::ops::{BitOr, BitOrAssign, Deref};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kui_core::cells::Local;
 use kui_core::phase::{
@@ -148,15 +148,24 @@ kui_core::state! {
     }
 }
 
-/// Reads of a part whose catalog no scope registered, in a build that
-/// draws its stand-in ([`Scope::recipe`]).
+/// Reads of a part whose catalog no scope registered, or that a sealed
+/// feel cannot style, in a build that draws its stand-in
+/// ([`Scope::recipe`]).
 static UNREGISTERED_READS: AtomicU64 = AtomicU64::new(0);
 
-/// How many times a scope read a part of an unregistered catalog.
+/// Whether the first unregistered read was logged.
+static UNREGISTERED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the first sealed stand-in read was logged.
+static SEALED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// How many times a scope read a part of an unregistered catalog, or a
+/// sealed feel a required part it does not style.
 ///
 /// Such a read draws the part's fallback or stand-in. A debug build stops
 /// at the first instead; a release build counts them here and logs the
-/// first.
+/// first of each kind. Only the drawing falls back: the part's effects and
+/// press motion still follow the held feel's row for it.
 #[must_use]
 pub fn unregistered_reads() -> u64 {
     UNREGISTERED_READS.load(Ordering::Relaxed)
@@ -186,10 +195,12 @@ fn unregistered(part: Part) {
     let catalog = part.id().catalog().get();
     assert!(
         !stops_on_unregistered(),
-        "part {part:?} of catalog 0x{catalog:02X} is drawn, but its catalog is not registered: \
-         add it with `App::catalog` (or `Theme::install_with`)"
+        "part {part:?} of catalog 0x{catalog:02X} is drawn, but its catalog is not registered \
+         (or a registered catalog of another owner holds that id): add it with `App::catalog` \
+         (or `Theme::install_with`)"
     );
-    if UNREGISTERED_READS.fetch_add(1, Ordering::Relaxed) == 0 {
+    UNREGISTERED_READS.fetch_add(1, Ordering::Relaxed);
+    if !UNREGISTERED_LOGGED.swap(true, Ordering::Relaxed) {
         eprintln!(
             "kui-widgets: part {part:?} of catalog 0x{catalog:02X} is drawn, but its catalog is \
              not registered; it draws its fallback (`App::catalog` registers it)"
@@ -401,7 +412,7 @@ fn unregistered_layout(part: Part) -> &'static Layout {
 #[inline]
 fn sealed_recipe(feel: &'static Feel, part: Part, finish: Finish) -> &'static Recipe {
     if part.id().catalog().get() == 0 {
-        feel.recipe(part, finish)
+        feel.widget_rows()[part.id().local() as usize][finish as usize]
     } else {
         sealed_row(feel, part).recipes[finish as usize]
     }
@@ -411,7 +422,7 @@ fn sealed_recipe(feel: &'static Feel, part: Part, finish: Finish) -> &'static Re
 #[inline]
 fn sealed_layout(feel: &'static Feel, part: Part) -> &'static Layout {
     if part.id().catalog().get() == 0 {
-        feel.layout(part)
+        feel.widget_layouts()[part.id().local() as usize]
     } else {
         sealed_row(feel, part).layout
     }
@@ -441,7 +452,8 @@ fn sealed_stand_in(feel: &'static Feel, part: Part) {
          Feel::with_catalog",
         feel.name
     );
-    if UNREGISTERED_READS.fetch_add(1, Ordering::Relaxed) == 0 {
+    UNREGISTERED_READS.fetch_add(1, Ordering::Relaxed);
+    if !SEALED_LOGGED.swap(true, Ordering::Relaxed) {
         eprintln!(
             "kui-widgets: sealed feel {:?} has no row for required part {part:?}; it draws a \
              stand-in",

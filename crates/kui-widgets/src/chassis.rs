@@ -798,10 +798,12 @@ pub(crate) fn react_with(
         let feel = target.look.try_feel_untracked(lease);
         // A part with no rows draws statically, whatever recipe it draws
         // (a lent one too): motion needs the part's own rows.
-        let recipe = spec
-            .pinned
-            .or_else(|| feel.map(|f| f.recipe(target.part, target.finish)))
-            .filter(|_| target.part.spec().rows > 0);
+        let recipe = if target.part.spec().rows == 0 {
+            None
+        } else {
+            spec.pinned
+                .or_else(|| feel.map(|f| f.recipe(target.part, target.finish)))
+        };
         let ring = feel.and_then(|f| target.part.ring().map(|r| f.recipe(r, target.finish)));
         (feel, recipe, ring)
     };

@@ -11,10 +11,10 @@
 use std::sync::Mutex;
 
 use kui::body::{Body, CatalogId, MountSpec, NodeKind, PaintCx, Rd, Widget, WidgetProps, lane};
+use kui::catalog::{Catalog, PartId, PartSpec, room};
 use kui::core::node::SegmentSpec;
 use kui::prelude::*;
 use kui::testing::{Env, Harness, shared_font_library};
-use kui::widgets::catalog::{Catalog, PartId, PartSpec, room};
 use kui::widgets::dashboard;
 use kui::widgets::feel::Recipe;
 use kui::widgets::{Finish, Part};

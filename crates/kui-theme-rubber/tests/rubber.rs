@@ -22,7 +22,7 @@ fn every_part() -> Vec<Part> {
     Part::ALL
         .iter()
         .copied()
-        .chain(dashboard::CATALOG.parts().iter().map(Part::of))
+        .chain(dashboard::CATALOG.iter())
         .collect()
 }
 

@@ -104,9 +104,11 @@ impl Part {
     /// static, so a use copies no array.
     pub const ALL: &'static [Self; PARTS] = &ALL_PARTS;
 
-    /// The part whose spec is `spec`, in any catalog.
+    /// The part whose spec is `spec`, in any catalog. Apps take their
+    /// parts from their catalog ([`crate::Catalog::at`]), so every part
+    /// comes from a spec list that passed the catalog's checks.
     #[must_use]
-    pub const fn of(spec: &'static PartSpec) -> Self {
+    pub(crate) const fn of(spec: &'static PartSpec) -> Self {
         Self { id: spec.id, spec }
     }
 
@@ -920,7 +922,40 @@ impl CatalogLook {
     /// # Panics
     ///
     /// At compile time in a `static`: for catalog 0, whose rows are the
-    /// feel's own, or for more rows than the catalog has parts.
+    /// feel's own, for more rows than the catalog has parts, or for a
+    /// required part of the catalog without a row.
+    ///
+    /// ```
+    /// use kui_core::node::CatalogId;
+    /// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+    /// use kui_widgets::feel::{CatalogLook, PartRow};
+    /// use kui_widgets::{Recipe, Token};
+    ///
+    /// const GAUGES: CatalogId = CatalogId::app(3);
+    /// static PARTS: [PartSpec; 1] = [PartSpec::new(4, &room::WELL)
+    ///     .named("DIAL", PartId::of(GAUGES, 0))];
+    /// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+    /// static FACE: Recipe = Recipe::flat(&[], Token::Clear);
+    /// static ROWS: [Option<PartRow>; 1] = [Some(PartRow::all(&FACE))];
+    /// static LOOK: CatalogLook = CatalogLook::new(&CATALOG, &ROWS);
+    /// assert_eq!(LOOK.rows().len(), 1);
+    /// ```
+    ///
+    /// The same look without the row for `DIAL`, a required part, does not
+    /// build (the error code is not checked; the passing twin is above):
+    ///
+    /// ```compile_fail
+    /// use kui_core::node::CatalogId;
+    /// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+    /// use kui_widgets::feel::{CatalogLook, PartRow};
+    ///
+    /// const GAUGES: CatalogId = CatalogId::app(3);
+    /// static PARTS: [PartSpec; 1] = [PartSpec::new(4, &room::WELL)
+    ///     .named("DIAL", PartId::of(GAUGES, 0))];
+    /// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+    /// static ROWS: [Option<PartRow>; 1] = [None];
+    /// static LOOK: CatalogLook = CatalogLook::new(&CATALOG, &ROWS);
+    /// ```
     #[must_use]
     pub const fn new(catalog: &'static Catalog, rows: &'static [Option<PartRow>]) -> Self {
         assert!(
@@ -930,6 +965,10 @@ impl CatalogLook {
         assert!(
             rows.len() <= catalog.parts().len(),
             "a catalog look gives at most one row per part of its catalog"
+        );
+        assert!(
+            covers_required(catalog, rows),
+            "a catalog look gives a row to every required part of its catalog"
         );
         Self { catalog, rows }
     }
@@ -957,6 +996,19 @@ impl CatalogLook {
             None
         }
     }
+}
+
+/// Whether `rows` gives every required part of `catalog` a row.
+const fn covers_required(catalog: &Catalog, rows: &[Option<PartRow>]) -> bool {
+    let parts = catalog.parts();
+    let mut i = 0;
+    while i < parts.len() {
+        if parts[i].required() && (i >= rows.len() || rows[i].is_none()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The most catalog looks one feel holds.
@@ -1137,9 +1189,10 @@ impl Feel {
         feel.resolved()
     }
 
-    /// This feel with catalog 0's lent rows and rooms resolved again, and
-    /// whether it declares ambient effects. Each fallback is an earlier
-    /// part, so one pass in order resolves chains.
+    /// This feel with catalog 0's lent rows resolved again (the
+    /// fallback's recipes, no effects, the part's own room), and whether
+    /// it declares ambient effects. Each fallback is an earlier part, so
+    /// one pass in order resolves chains.
     const fn resolved(mut self) -> Self {
         let mut p = 0;
         while p < PARTS {
@@ -1151,6 +1204,7 @@ impl Feel {
                     Some(fallback) => self.recipes[fallback.local() as usize],
                     None => self.stand_in_recipes(Part::widget(p as u8)),
                 };
+                self.fx[p] = NO_FX;
                 self.layouts[p] = spec.room;
             }
             p += 1;
@@ -1384,13 +1438,23 @@ impl Feel {
     }
 
     /// This feel with `recipe` for catalog-0 part `part` in finish
-    /// `finish`; a part whose row was lent takes the lent recipes in its
-    /// other finishes.
+    /// `finish`, in a row the feel gives.
+    ///
+    /// # Panics
+    ///
+    /// When the feel lends `part` its fallback's row (at compile time in a
+    /// `static`): one finish of a lent row would freeze the others and take
+    /// the fallback's room. Give the part a whole row first, with
+    /// [`Self::row`] or [`Self::part`].
     #[must_use]
     pub const fn with(mut self, part: Part, finish: Finish, recipe: &'static Recipe) -> Self {
         let p = Self::widget_index(part);
+        assert!(
+            self.own & (1 << p) != 0,
+            "Feel::with changes one finish of a row the feel gives: give a lent part a whole row \
+             with Feel::row or Feel::part first"
+        );
         self.recipes[p][finish as usize] = recipe;
-        self.own |= 1 << p;
         self.resolved()
     }
 
@@ -1416,7 +1480,8 @@ impl Feel {
 
     /// This feel with `look` for its catalog's parts, replacing a look it
     /// held for that catalog. A catalog look's ambient effects count in
-    /// [`Self::idles`] and in a feel switch's `Props` pass like catalog 0's.
+    /// [`Self::idles`] and in a feel switch's `Props` pass like catalog 0's;
+    /// after [`Self::no_fx`] its effects stay off.
     ///
     /// # Panics
     ///
@@ -1445,27 +1510,39 @@ impl Feel {
     }
 
     /// This feel with cue effect set `set` for catalog-0 part `part` in
-    /// finish `finish` (a catalog look carries its parts' effects).
+    /// finish `finish`, in a row the feel gives (a catalog look carries
+    /// its parts' effects).
+    ///
+    /// # Panics
+    ///
+    /// When the feel lends `part` its fallback's row (at compile time in a
+    /// `static`): a lent row carries no effects.
     #[must_use]
     pub const fn fx(mut self, part: Part, finish: Finish, set: &'static EffectSet) -> Self {
         let p = Self::widget_index(part);
+        assert!(
+            self.own & (1 << p) != 0,
+            "Feel::fx gives effects to a row the feel gives: a lent row carries none"
+        );
         self.fx[p][finish as usize] = set;
         self.has_ambient = self.ambient_declared();
         self
     }
 
-    /// This feel with catalog 0's effect table copied from `other`, and
-    /// whether its catalog looks' effects play.
+    /// This feel's recipes with `other`'s effects: catalog 0's effect
+    /// table, for the parts this feel gives a row (a part it lends keeps
+    /// none), and whether catalog looks' effects play. Its catalog looks
+    /// keep their own effects, since a look carries its parts' effects.
     #[must_use]
     pub const fn fx_from(mut self, other: &Self) -> Self {
         self.fx = other.fx;
         self.looks_fx = other.looks_fx;
-        self.has_ambient = self.ambient_declared();
-        self
+        self.resolved()
     }
 
     /// This feel with all cue and ambient effects cleared to
-    /// [`EffectSet::NONE`], its catalog looks' included.
+    /// [`EffectSet::NONE`], its catalog looks' included, and the looks a
+    /// later [`Self::with_catalog`] adds (one switch covers every look).
     #[must_use]
     pub const fn no_fx(mut self) -> Self {
         self.fx = [NO_FX; PARTS];

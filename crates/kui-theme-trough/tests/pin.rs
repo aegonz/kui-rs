@@ -1,9 +1,10 @@
 //! The shipped looks, pinned: a hash of the Debug output of every
-//! `(part, finish)` recipe and every part's layout of Soft Rubber, CNC
-//! Trough and the probe feel, in `Part::ALL` order and then the dashboard
-//! catalog's, with their scroll metrics, schemes and palettes (FNV-1a, 64
-//! bits). A changed value anywhere is a reviewed edit of [`PIN`], as a
-//! changed part fact is of `kui-widgets`' facts list.
+//! `(part, finish)` recipe and effect set and every part's layout of Soft
+//! Rubber, CNC Trough and the probe feel, in `Part::ALL` order and then the
+//! dashboard catalog's, with their scroll metrics and stillness, schemes
+//! and palettes (FNV-1a, 64 bits). A changed value anywhere is a reviewed
+//! edit of [`PIN`], as a changed part fact is of `kui-widgets`' facts list;
+//! a failing run writes the text it hashed beside the test's other output.
 
 use std::fmt::Write as _;
 
@@ -14,7 +15,7 @@ use kui_theme_trough::{
 use kui_widgets::{Feel, Finish, Part, dashboard, probe};
 
 /// The hash of [`dump`]'s text.
-const PIN: u64 = 0x806C_CC29_0274_08A6;
+const PIN: u64 = 0x69EA_8DD0_0D7E_2CF5;
 
 /// FNV-1a, 64 bits.
 const fn fnv1a(bytes: &[u8]) -> u64 {
@@ -28,13 +29,17 @@ const fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Every pinned value's Debug output, one per line.
-fn dump() -> String {
-    let parts: Vec<Part> = Part::ALL
+/// Every pinned part: catalog 0's, then the dashboard catalog's.
+fn parts() -> Vec<Part> {
+    Part::ALL
         .iter()
         .copied()
-        .chain(dashboard::CATALOG.parts().iter().map(Part::of))
-        .collect();
+        .chain(dashboard::CATALOG.iter())
+        .collect()
+}
+
+/// Every pinned value's Debug output, one per line.
+fn dump() -> String {
     let feels: [(&str, &Feel); 3] = [
         ("RUBBER", &RUBBER),
         ("TROUGH", &TROUGH),
@@ -42,19 +47,20 @@ fn dump() -> String {
     ];
     let mut out = String::new();
     for (name, feel) in feels {
-        for &part in &parts {
+        for part in parts() {
             for finish in Finish::ALL {
-                writeln!(
-                    out,
-                    "{name} {part:?} {finish:?} {:?}",
-                    feel.recipe(part, finish)
-                )
-                .expect("a String takes every write");
+                let recipe = feel.recipe(part, finish);
+                let fx = feel.effect_set(part, finish);
+                writeln!(out, "{name} {part:?} {finish:?} {recipe:?}")
+                    .expect("a String takes every write");
+                writeln!(out, "{name} {part:?} {finish:?} fx {fx:?}")
+                    .expect("a String takes every write");
             }
             writeln!(out, "{name} {part:?} layout {:?}", feel.layout(part))
                 .expect("a String takes every write");
         }
-        writeln!(out, "{name} scroll {:?}", feel.scroll_metrics())
+        let (scroll, still) = (feel.scroll_metrics(), feel.is_still());
+        writeln!(out, "{name} scroll {scroll:?} still {still}")
             .expect("a String takes every write");
     }
     for scheme in [DARK_TITANIUM, CERAMIC_FIELD, MACHINED_DARK, probe::SCHEME] {
@@ -77,10 +83,20 @@ fn dump() -> String {
 #[test]
 fn shipped_looks_are_pinned() {
     let dump = dump();
-    assert_eq!(dump.lines().count(), 3 * (26 * 6 + 1) + 4 + 7);
-    let hash = fnv1a(dump.as_bytes());
-    assert!(
-        hash == PIN,
-        "a shipped look changed (hash 0x{hash:016X}): review the change, then re-pin"
+    let per_part = 2 * Finish::ALL.len() + 1;
+    assert_eq!(
+        dump.lines().count(),
+        3 * (parts().len() * per_part + 1) + 4 + 7,
+        "every part, finish, scheme and palette is in the text"
     );
+    let hash = fnv1a(dump.as_bytes());
+    if hash != PIN {
+        let at = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("shipped-looks.txt");
+        std::fs::write(&at, &dump).expect("the test's output directory takes the text");
+        panic!(
+            "a shipped look changed (hash 0x{hash:016X}; its text is at {}): review the change, \
+             then re-pin",
+            at.display()
+        );
+    }
 }

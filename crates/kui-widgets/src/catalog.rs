@@ -21,9 +21,11 @@
 //! carries no effect), and the room is always the part's own. A part with
 //! no chassis rows draws no motion. [`Catalog::new`] checks every fallback
 //! in const: it is a catalog-0 part (an earlier one for a catalog-0 part),
-//! the part's cap covers the fallback's, the shapes match, a positioned or
-//! refusable part falls back to one too, a part with rows to a part with
-//! rows, and the part's toned finishes are the fallback's.
+//! the part's cap covers the fallback's, the shapes match, a part is
+//! positioned exactly when its fallback is, a refusable part falls back to
+//! a refusable one, a part with rows to a part with rows, and the part's
+//! toned finishes are the fallback's. A required part's cap covers its
+//! stand-in's (the kernel part of its shape).
 
 use std::fmt;
 
@@ -463,12 +465,16 @@ pub static WIDGETS: Catalog = Catalog::new(
 ///
 /// It is registered with a window at start-up (`kui::App::catalog`,
 /// [`crate::Theme::install_with`]). Catalog 0 ([`WIDGETS`]) is always
-/// registered; two catalogs with one id stop the install.
+/// registered; two catalogs with one id stop the install. Declare it as a
+/// `static`: a window tells catalogs apart by address. A part of an
+/// unregistered catalog whose id a registered one holds reads the
+/// registered catalog's cells, so an id has one owner ([`CatalogId`]).
 ///
 /// [`Self::new`] checks the parts in const, so a `static` catalog that
 /// breaks a rule does not compile: each spec sits at its own index in the
 /// catalog, an interactive part takes a catalog-0 ring part and two rows,
-/// and every fallback keeps the rule in the module docs.
+/// and every fallback keeps the rule in the module docs. An app names its
+/// parts with [`Self::at`].
 ///
 /// ```
 /// use kui_core::node::CatalogId;
@@ -480,7 +486,9 @@ pub static WIDGETS: Catalog = Catalog::new(
 ///     .falls_back_to(Part::SUNKEN.id())
 ///     .named("DIAL", PartId::of(GAUGES, 0))];
 /// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
-/// assert_eq!(CATALOG.part(0).map(Part::fallback), Some(Some(Part::SUNKEN)));
+/// const DIAL: Part = CATALOG.at(0);
+/// assert_eq!(DIAL.fallback(), Some(Part::SUNKEN));
+/// assert_eq!(CATALOG.part(1), None);
 /// ```
 ///
 /// A part whose cap is below its fallback's does not build (the error
@@ -527,6 +535,45 @@ pub static WIDGETS: Catalog = Catalog::new(
 ///     .named("KNOB", PartId::of(GAUGES, 0))];
 /// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
 /// assert_eq!(CATALOG.part(0).map(Part::cap), Some(5));
+/// ```
+///
+/// A plain box that falls back to a positioned part (whose recipes carry
+/// seams) does not build (passing twin: the `DIAL` example):
+///
+/// ```compile_fail
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::Part;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(5, &room::WELL)
+///     .falls_back_to(Part::GROUP_SEGMENT.id())
+///     .named("DIAL", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// ```
+///
+/// Nor does a required box with no quad for its stand-in, `BASE` (passing
+/// twin: the same part with cap 1):
+///
+/// ```compile_fail
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(0, &room::WELL)
+///     .named("DIAL", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// ```
+///
+/// ```
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(1, &room::WELL)
+///     .named("DIAL", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// assert!(CATALOG.at(0).required());
 /// ```
 #[derive(Debug)]
 pub struct Catalog {
@@ -576,7 +623,7 @@ impl Catalog {
         assert!(
             fallbacks_keep_shape(parts),
             "a part falls back to a part of its shape (box, ring, flush ring), a positioned part \
-             to a positioned one and a refusable part to a refusable one"
+             to a positioned one and only to one, and a refusable part to a refusable one"
         );
         assert!(
             fallbacks_keep_rows(parts),
@@ -585,6 +632,10 @@ impl Catalog {
         assert!(
             fallbacks_keep_tones(parts),
             "a part's toned finishes are toned in its fallback"
+        );
+        assert!(
+            stand_in_caps_fit(parts),
+            "a required part's cap covers its stand-in's (BASE for a box, FOCUS_RING for a ring)"
         );
         assert!(
             kind_names_distinct(kinds),
@@ -620,6 +671,26 @@ impl Catalog {
     #[must_use]
     pub const fn parts(&self) -> &'static [PartSpec] {
         self.parts
+    }
+
+    /// Its part at local index `local`: how an app names its parts, as
+    /// constants (`const DIAL: Part = GAUGES.at(0);`), so every part comes
+    /// from a catalog whose specs passed its checks.
+    ///
+    /// # Panics
+    ///
+    /// When the catalog has no part `local` (at compile time in a `const`).
+    #[must_use]
+    pub const fn at(&self, local: u8) -> Part {
+        match self.part(local) {
+            Some(part) => part,
+            None => panic!("the catalog has no part at that local index"),
+        }
+    }
+
+    /// Its parts, by local index.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Part> + 'static {
+        self.parts.iter().map(Part::of)
     }
 
     /// Its part at local index `local`, if it has one.
@@ -739,15 +810,35 @@ const fn fallback_caps_fit(parts: &'static [PartSpec]) -> bool {
 }
 
 /// Whether each part falls back to a part of its shape, a positioned part
-/// to a positioned one and a refusable part to a refusable one.
+/// to a positioned one and a plain part to a plain one (a positioned
+/// recipe draws seams), and a refusable part to a refusable one.
 const fn fallbacks_keep_shape(parts: &'static [PartSpec]) -> bool {
     let mut i = 0;
     while i < parts.len() {
         if let Some((spec, target)) = fallback_pair(parts, i)
             && (!spec.shape.is(target.shape)
-                || (spec.positioned && !target.positioned)
+                || spec.positioned != target.positioned
                 || (spec.refusable && !target.refusable))
         {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether each required part's cap covers its stand-in's
+/// ([`Part::stand_in`]), which a release build draws where no row exists.
+const fn stand_in_caps_fit(parts: &'static [PartSpec]) -> bool {
+    let mut i = 0;
+    while i < parts.len() {
+        let spec = &parts[i];
+        let need = match spec.shape {
+            Shape::Box => WIDGET_PARTS[local::BASE.local() as usize].cap,
+            Shape::Ring => WIDGET_PARTS[local::FOCUS_RING.local() as usize].cap,
+            Shape::FlushRing => 0,
+        };
+        if spec.required() && spec.cap < need {
             return false;
         }
         i += 1;
