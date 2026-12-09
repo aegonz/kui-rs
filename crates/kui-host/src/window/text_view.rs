@@ -267,7 +267,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
-use objc2_06::rc::{Retained, Weak, autoreleasepool};
+use objc2_06::rc::{Retained, Weak};
 use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2_06::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
@@ -295,6 +295,7 @@ use crate::app::menu_chords::{self, Gate, Gated, Pass};
 use crate::input::{
     ImeReplace, KeyNote, KeyNotes, KeyText, KeyTime, Modifiers, TextFrom, TextInputEvent,
 };
+use crate::ns_string::utf8_of;
 use crate::window::main_wake::MainWakeSource;
 use crate::window::menu_actions::{self, Act, ActState, ItemState, MenuAction, OfferState};
 use crate::window::secure_input::SecureInput;
@@ -1423,7 +1424,7 @@ impl TextView {
         }
         let chars = event
             .charactersIgnoringModifiers()
-            .map(|chars| chars.to_string())
+            .and_then(|chars| utf8_of(&chars, str::to_owned))
             .unwrap_or_default();
         let unlogged = declined.entry + declined.logged;
         tracing::debug!(
@@ -1542,7 +1543,7 @@ impl TextView {
         if probe.action.is_none() {
             let item = sender
                 .and_then(AnyObject::downcast_ref::<NSMenuItem>)
-                .map(|item| item.title().to_string());
+                .map(|item| utf8_of(&item.title(), str::to_owned).unwrap_or_default());
             probe.action = Some(ActionStamp {
                 at,
                 end,
@@ -2704,7 +2705,7 @@ fn search_menu(
     } = probe.take().unwrap_or_default();
     let chars = event
         .charactersIgnoringModifiers()
-        .map(|chars| chars.to_string())
+        .and_then(|chars| utf8_of(&chars, str::to_owned))
         .unwrap_or_default();
     tracing::debug!(
         micros = micros(start, end),
@@ -2759,7 +2760,9 @@ fn passed_by(event: &NSEvent, why: Pass, start: Option<f64>, logging: &Cell<f64>
     let at = uptime();
     let micros = micros(start, at);
     let text = |chars: Option<Retained<NSString>>| {
-        chars.map(|chars| chars.to_string()).unwrap_or_default()
+        chars
+            .and_then(|chars| utf8_of(&chars, str::to_owned))
+            .unwrap_or_default()
     };
     let chars = text(event.charactersIgnoringModifiers());
     let typed = text(event.characters());
@@ -2982,13 +2985,12 @@ fn utf16_range(range: NSRange) -> Utf16Range {
 /// length in UTF-16 units. Copied straight from the string's UTF-8: no Rust
 /// allocation up to 23 bytes, one past them. Foundation may make a
 /// temporary buffer for a string it does not store as ASCII or UTF-8 (a
-/// CJK composition).
+/// CJK composition). A string with no UTF-8 form (a lone surrogate, which
+/// an input method may send) is no text, read checked ([`utf8_of`]); its
+/// length stays AppKit's, since the input method's ranges count it.
 fn string_of(string: &AnyObject) -> (KeyText, usize) {
     let copy = |string: &NSString| {
-        let text = autoreleasepool(|pool| {
-            // SAFETY: the str is copied before the pool ends.
-            KeyText::new(unsafe { string.to_str(pool) })
-        });
+        let text = utf8_of(string, |text| KeyText::new(text)).unwrap_or_default();
         (text, string.length())
     };
     if let Some(attributed) = string.downcast_ref::<NSAttributedString>() {
@@ -3355,7 +3357,9 @@ mod tests {
 
     /// AppKit's strings as text with their UTF-16 lengths: a plain and an
     /// attributed string, short (inline, with no allocation) and long, and
-    /// anything else as no text.
+    /// anything else as no text. A string with no UTF-8 form (a lone
+    /// surrogate, F-754), plain or attributed, is no text with its UTF-16
+    /// length.
     #[test]
     fn appkit_strings_become_text() {
         use objc2_foundation_03::NSObject;
@@ -3376,6 +3380,33 @@ mod tests {
         assert_eq!(len, 37);
         let other = NSObject::new();
         assert_eq!(string_of(other.as_ref()), (KeyText::default(), 0));
+        let unpaired = ns_string_of_units(&[0x61, 0xD800]);
+        assert_eq!(string_of(unpaired.as_ref()), (KeyText::default(), 2));
+        let attributed = NSAttributedString::from_nsstring(&unpaired);
+        assert_eq!(string_of(attributed.as_ref()), (KeyText::default(), 2));
+    }
+
+    /// The pass line reads a key-down's strings checked (F-754): one whose
+    /// strings have no UTF-8 form (each a lone surrogate) logs both empty.
+    /// The unchecked conversion sliced their NULL `UTF8String`: an abort.
+    /// The gate never passes such a key-down by (a lone surrogate is a
+    /// foreign unit: searched), so the line is written directly; the
+    /// search and dispatch lines are fed one through the view in kui-host's
+    /// `tests/menu_view.rs`.
+    #[test]
+    fn the_pass_line_logs_strings_with_no_utf8_form_empty() {
+        use crate::ns_string::testing::{empty, key_down, logged, of_units};
+
+        let event = key_down(&of_units(&[0xD800]));
+        let logging = Cell::new(0.0);
+        let lines = logged(tracing::Level::DEBUG, || {
+            passed_by(&event, Pass::Unheld, Some(uptime()), &logging);
+        });
+        assert_eq!(lines.len(), 1, "one pass line: {lines:?}");
+        assert!(
+            empty(&lines[0], "chars") && empty(&lines[0], "typed"),
+            "{lines:?}"
+        );
     }
 
     /// A substring whose range cuts a surrogate pair keeps the half it

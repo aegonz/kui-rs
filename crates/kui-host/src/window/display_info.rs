@@ -134,6 +134,8 @@ impl DisplayInfo {
         use objc2_app_kit_03::NSScreen;
         use winit::platform::macos::MonitorHandleExtMacOS;
 
+        use crate::ns_string::utf8_of;
+
         // NSScreen methods are MainThreadOnly. We must be on the main thread
         // to call them. MainThreadMarker::new() returns None when called off
         // the main thread, giving us a safe fallback.
@@ -168,7 +170,9 @@ impl DisplayInfo {
             .filter(|&hz| hz > 0)
             .and_then(|hz| hz.checked_mul(1_000));
 
-        let monitor_name = Some(screen.localizedName().to_string());
+        // Read checked: a name with no UTF-8 form is empty.
+        let monitor_name =
+            Some(utf8_of(&screen.localizedName(), str::to_owned).unwrap_or_default());
 
         // On the main thread (`_mtm` above). Both are macOS 12+
         // (NSScreen.h:105-120), as `maximumFramesPerSecond` above is. A

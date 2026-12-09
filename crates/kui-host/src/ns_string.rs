@@ -1,0 +1,204 @@
+//! An NSString's UTF-8, read with the check objc2's conversions skip
+//! (F-754).
+//!
+//! objc2's `to_str`, and the `Display` behind `to_string`, slice the
+//! string's `UTF8String` by its UTF-8 length and never look at the
+//! pointer. A string with no UTF-8 form (a lone UTF-16 surrogate, which an
+//! input method, a keyboard layout, a posted key event or an Apple Event
+//! can carry) has a NULL `UTF8String`, and the slice is then made from
+//! NULL: a dev build aborts on it, a release build has undefined
+//! behaviour. Its UTF-8 length (`lengthOfBytesUsingEncoding:`) is 0 then,
+//! so [`utf8_of`] reads a length of 0 as no text and never converts it.
+//!
+//! Every NSString kui-host turns into Rust text goes through it, except
+//! those it made itself from Rust text (a Metal buffer's label, a URL it
+//! parsed from one), which always have a UTF-8 form.
+
+use objc2_06::rc::autoreleasepool;
+use objc2_foundation_03::NSString;
+
+/// `read` run on `string`'s UTF-8, in an autorelease pool that ends before
+/// this returns (a UTF-8 copy Foundation makes for the read ends with it).
+/// `None`, with `read` not run, when the string's UTF-8 length is 0: an
+/// empty string, or one with no UTF-8 form, whose `UTF8String` is NULL.
+/// One lone surrogate anywhere makes the whole string's length 0, not that
+/// of the part that converts: such a string reads as no text.
+pub(crate) fn utf8_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> Option<R> {
+    // The UTF-8 length itself, not `is_empty`, whose meaning objc2 may
+    // change (its own note says a UTF-8 length of 0 is not always empty).
+    let bytes = string.len();
+    if bytes == 0 {
+        return None;
+    }
+    Some(autoreleasepool(|pool| {
+        // SAFETY: the string has a UTF-8 form (its UTF-8 length is not 0),
+        // so `UTF8String` is not NULL; and the str does not outlive the
+        // pool: `read` borrows it for the call only (its result cannot
+        // hold the borrow).
+        read(unsafe { string.to_str(pool) })
+    }))
+}
+
+/// What the tests that feed a string with no UTF-8 form to a site share:
+/// the string, a key-down carrying it, and the events a call logs.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::fmt::Write as _;
+    use std::sync::{Arc, Mutex};
+
+    use objc2_06::rc::Retained;
+    use objc2_06::runtime::AnyObject;
+    use objc2_06::{AnyThread, ClassType, msg_send};
+    use objc2_app_kit_03::{NSEvent, NSEventModifierFlags};
+    use objc2_foundation_03::{NSPoint, NSString};
+
+    /// `units` as an NSString, unit for unit: a lone surrogate stays one.
+    pub(crate) fn of_units(units: &[u16]) -> Retained<NSString> {
+        // SAFETY: NSString's initializer on a fresh allocation, which
+        // copies `units.len()` UTF-16 units from a live slice.
+        unsafe {
+            NSString::initWithCharacters_length(
+                NSString::alloc(),
+                std::ptr::NonNull::from(units).cast(),
+                units.len(),
+            )
+        }
+    }
+
+    /// A Command key-down whose two strings (its characters, and those with
+    /// no modifiers but Shift) are `chars`.
+    pub(crate) fn key_down(chars: &NSString) -> Retained<NSEvent> {
+        // SAFETY: NSEvent's class factory, with its signature: a key-down's
+        // type (10), a point, flags, a time, a window number, a nil
+        // context, two strings, a `BOOL` and a key code in, an event out.
+        let event: Option<Retained<NSEvent>> = unsafe {
+            msg_send![
+                NSEvent::class(),
+                keyEventWithType: 10usize,
+                location: NSPoint::new(0.0, 0.0),
+                modifierFlags: NSEventModifierFlags::Command,
+                timestamp: 0.0f64,
+                windowNumber: 0isize,
+                context: std::ptr::null::<AnyObject>(),
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: false,
+                keyCode: 0u16
+            ]
+        };
+        event.expect("a key event")
+    }
+
+    /// The events at `level` and above `run` raised on this thread, each
+    /// as its fields, ` name=value` apiece.
+    pub(crate) fn logged(level: tracing::Level, run: impl FnOnce()) -> Vec<String> {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let keep = Keep {
+            level,
+            lines: Arc::clone(&lines),
+        };
+        tracing::subscriber::with_default(keep, run);
+        std::mem::take(&mut *lines.lock().expect("no panic held it"))
+    }
+
+    /// Whether the line `line` holds the field `name` empty.
+    pub(crate) fn empty(line: &str, name: &str) -> bool {
+        let field = format!("{name}=");
+        line.split(' ').any(|word| word == field)
+    }
+
+    /// A subscriber that keeps each event's fields, for [`logged`].
+    struct Keep {
+        level: tracing::Level,
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for Keep {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= self.level
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(&mut Fields(&mut line));
+            self.lines.lock().expect("no panic held it").push(line);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// An event's fields, written ` name=value` apiece.
+    struct Fields<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            let _ = write!(self.0, " {}={value}", field.name());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_foundation_03::{NSMutableString, NSString};
+
+    use super::testing::of_units as units;
+    use super::utf8_of;
+
+    /// A string with a lone surrogate, alone or among text that converts,
+    /// high or low, has UTF-8 length 0 and reads as none, `read` not run:
+    /// the case whose `UTF8String` is NULL.
+    #[test]
+    fn a_string_with_no_utf8_form_reads_as_none() {
+        for lone in [
+            &[0xD800][..],
+            &[0xDC00],
+            &[0x61, 0xD800, 0x62],
+            &[0xD800, 0x61],
+            &[0x61, 0xDC00],
+            &[0xDC00, 0xD800],
+        ] {
+            let string = units(lone);
+            assert_eq!(string.length(), lone.len(), "{lone:x?}: its UTF-16 units");
+            assert_eq!(string.len(), 0, "{lone:x?}: no UTF-8 length");
+            assert_eq!(
+                utf8_of(&string, |_| unreachable!("read for {lone:x?}")),
+                None::<()>
+            );
+        }
+    }
+
+    /// An empty string reads as none; text that converts reads whole, a
+    /// surrogate pair as its one character, a mutable string's too (which
+    /// Foundation copies into the pool for the read).
+    #[test]
+    fn text_reads_whole_and_empty_reads_as_none() {
+        assert_eq!(utf8_of(&NSString::new(), str::to_owned), None);
+        assert_eq!(
+            utf8_of(&NSString::from_str("añb"), str::to_owned).as_deref(),
+            Some("añb")
+        );
+        assert_eq!(
+            utf8_of(&units(&[0x61, 0xD83D, 0xDE00]), str::to_owned).as_deref(),
+            Some("a\u{1F600}")
+        );
+        let mutable = NSMutableString::from_str("a composition longer than 23 bytes, é");
+        assert_eq!(
+            utf8_of(&mutable, str::len),
+            Some("a composition longer than 23 bytes, é".len())
+        );
+    }
+}

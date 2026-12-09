@@ -642,6 +642,7 @@ mod mac {
     use super::{
         ChordMods, ChordTable, Gate, Gated, Holder, ItemTag, Mode, decide, fixed_keys, mode,
     };
+    use crate::ns_string::utf8_of;
     use crate::window::menu_actions::types_in_text;
 
     /// The table, for the menu it walked.
@@ -842,11 +843,14 @@ mod mac {
     }
 
     /// Warn, in shadow mode, that the main menu's search took `event`, a
-    /// key-down the skip would have lost.
+    /// key-down the skip would have lost. Its strings are read checked
+    /// ([`utf8_of`]): one with no UTF-8 form is logged empty.
     #[cold]
-    fn shadow_hit(event: &NSEvent) {
+    pub(super) fn shadow_hit(event: &NSEvent) {
         let text = |chars: Option<Retained<NSString>>| {
-            chars.map(|chars| chars.to_string()).unwrap_or_default()
+            chars
+                .and_then(|chars| utf8_of(&chars, str::to_owned))
+                .unwrap_or_default()
         };
         tracing::warn!(
             chars = text(event.charactersIgnoringModifiers()).as_str(),
@@ -1439,5 +1443,26 @@ mod tests {
         assert!(Mode::Table.prefilters() && !Mode::Table.marks());
         assert!(Mode::Skip.prefilters() && Mode::Skip.marks());
         assert!(Mode::Shadow.prefilters() && Mode::Shadow.marks());
+    }
+
+    /// The shadow warning reads a key-down's strings checked (F-754): a
+    /// key-down whose strings have no UTF-8 form (each a lone surrogate,
+    /// which a keyboard layout or a posted event can type) is warned
+    /// about with both empty. The unchecked conversion sliced their NULL
+    /// `UTF8String`: an abort. The real path never warns about such a
+    /// key-down (a skipped key-down has a fixed key in both strings), so
+    /// the warning is called directly.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_shadow_warning_logs_strings_with_no_utf8_form_empty() {
+        use crate::ns_string::testing::{empty, key_down, logged, of_units};
+
+        let event = key_down(&of_units(&[0xD800]));
+        let lines = logged(tracing::Level::WARN, || super::mac::shadow_hit(&event));
+        assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+        assert!(
+            empty(&lines[0], "chars") && empty(&lines[0], "typed"),
+            "{lines:?}"
+        );
     }
 }
