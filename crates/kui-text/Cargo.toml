@@ -37,6 +37,11 @@ swash = "0.2.10"
 # and AAT tables (`numeric/walk.rs`). The version harfrust and skrifa
 # already pull in, with no feature of its own.
 read-fonts = { version = "0.37", default-features = false }
+# Colour bitmap glyphs' PNGs (sbix; CBDT in F-772's second part): a
+# decoder with no unsafe code of its own, fuzzed, that reads only an
+# image's rows and checks its chunks (F-772). The version arboard's image
+# already pulls in on Linux and Windows; it has no default features.
+png = "0.18"
 parking_lot.workspace = true
 rustc-hash.workspace = true
 tracing.workspace = true

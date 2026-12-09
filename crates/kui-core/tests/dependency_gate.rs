@@ -356,6 +356,8 @@ const LEAF_DIRECT: &[(&str, &[&str])] = &[
             "kui-types",
             "libc",
             "parking_lot",
+            // Colour bitmap glyphs' PNGs (F-772).
+            "png",
             "read-fonts",
             "rustc-hash",
             "swash",

@@ -269,7 +269,7 @@ fn union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
@@ -296,43 +296,59 @@ mod tests {
         }
     }
 
-    /// Counts this thread's allocations, so a lookup can be held to none.
+    /// Counts this thread's allocations, so a lookup can be held to none,
+    /// and the bytes it holds and their peak, so a colour glyph's decode
+    /// can be held to a bound (F-772's corpus, `raster/color_corpus.rs`).
     /// It is here rather than in `tests/alloc.rs` because [`GlyphBounds`]
-    /// is crate-private.
+    /// is crate-private. Bytes are counted where they are allocated and
+    /// freed, so a thread's held bytes can go below what it started with
+    /// when it frees another's.
     struct Counting;
 
     thread_local! {
         static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+        static HELD: Cell<i64> = const { Cell::new(0) };
+        static PEAK: Cell<i64> = const { Cell::new(0) };
     }
 
-    fn note_allocation() {
+    /// A change of `bytes` in what this thread holds, and an allocation
+    /// when `counted`.
+    fn note(bytes: i64, counted: bool) {
         // `try_with`: the allocator also runs while thread-locals are torn
         // down.
-        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        if counted {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        }
+        let _ = HELD.try_with(|held| {
+            let now = held.get() + bytes;
+            held.set(now);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
     }
 
-    // SAFETY: every call forwards to `System` unchanged; the counter only
-    // reads a const-initialized thread-local, which never allocates.
+    // SAFETY: every call forwards to `System` unchanged; the counters only
+    // read const-initialized thread-locals, which never allocate.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            note_allocation();
+            note(layout.size() as i64, true);
             // SAFETY: the caller's contract is passed through.
             unsafe { System.alloc(layout) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            note_allocation();
+            note(layout.size() as i64, true);
             // SAFETY: the caller's contract is passed through.
             unsafe { System.alloc_zeroed(layout) }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            note_allocation();
+            note(new_size as i64 - layout.size() as i64, true);
             // SAFETY: the caller's contract is passed through.
             unsafe { System.realloc(ptr, layout, new_size) }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            note(-(layout.size() as i64), false);
             // SAFETY: the caller's contract is passed through.
             unsafe { System.dealloc(ptr, layout) }
         }
@@ -343,6 +359,20 @@ mod tests {
 
     fn allocations() -> u64 {
         ALLOCATIONS.with(Cell::get)
+    }
+
+    /// Start a peak: the bytes this thread holds now, which the peak
+    /// starts from.
+    pub(crate) fn arm_peak() -> i64 {
+        let held = HELD.with(Cell::get);
+        PEAK.with(|peak| peak.set(held));
+        held
+    }
+
+    /// The most bytes this thread has held above `base` since
+    /// [`arm_peak`] gave it.
+    pub(crate) fn peak_since(base: i64) -> u64 {
+        PEAK.with(Cell::get).saturating_sub(base).max(0) as u64
     }
 
     /// Composites, accents, descenders, bars and braces, and the ASCII

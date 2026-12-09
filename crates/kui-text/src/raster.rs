@@ -18,6 +18,7 @@ use crate::color_glyph::{
     APPLE_COLOR_EMOJI, APPLE_EMOJI_SIDE_EM, Anchor, CbdtImage, Cblc, ColorClass, MAX_SIDE,
     Resolved, Sbix, choose_strike, drawable, place,
 };
+use crate::color_png::{self, PngHeader};
 use crate::resample::{KEEP_TEXELS, Resampler};
 
 /// A face of the font library at the weight it draws, as a style
@@ -336,9 +337,13 @@ impl ColorBitmaps {
         let drawn = anchor.drawn_side(size);
         if face.sbix {
             let sbix = Sbix::of(swash)?;
+            // A strike of ppem 0 has no scale to draw at: it holds
+            // nothing.
             let holding = (0..sbix.strike_count()).filter_map(|index| {
                 let (ppem, offset) = sbix.strike(index)?;
-                sbix.record(offset, glyph).map(|_| (index, ppem))
+                (ppem != 0)
+                    .then(|| sbix.record(offset, glyph).map(|_| (index, ppem)))
+                    .flatten()
             });
             let index = choose_strike(holding, drawn)?;
             let (ppem, offset) = sbix.strike(index)?;
@@ -637,9 +642,6 @@ impl GlyphRasterizer {
                 return Some(Err(ColorFailed));
             }
         }
-        let image_glyph = found
-            .record
-            .map_or(key.glyph_id, |record| record.image_glyph);
         let ColorBitmaps {
             decoded,
             resampler,
@@ -647,37 +649,53 @@ impl GlyphRasterizer {
             ..
         } = &mut self.color;
         decoded.clear();
-        let mut scaler = self
-            .context
-            .builder(swash)
-            .size(f32::from(found.ppem))
-            .hint(false)
-            .build();
         let content = if found.coverage {
             Content::Mask
         } else {
             Content::Color
         };
-        let decoded_ok =
-            scaler.scale_color_bitmap_into(image_glyph, StrikeWith::Index(found.strike), decoded)
-                && decoded.content == content;
-        let image = [decoded.placement.width, decoded.placement.height];
-        let origin = match found.record {
-            Some(record) => (record.size == image).then_some(record.origin),
-            // CBDT: swash's placement at scale 1 is the bitmap's own
-            // bearings (top y up); its bottom-left is the origin.
+        let (image, origin) = match found.record {
+            // sbix: KUI's own decode of the PNG the record names, to the
+            // size its header gave (the record's).
+            Some(record) => {
+                let decoded_ok = Sbix::of(&swash)
+                    .and_then(|sbix| sbix.png(&record))
+                    .is_some_and(|bytes| {
+                        color_png::decode(bytes, PngHeader { size: record.size }, &mut decoded.data)
+                    });
+                (record.size, decoded_ok.then_some(record.origin))
+            }
+            // CBDT: swash's decode, until F-772's second part. Its
+            // placement at scale 1 is the bitmap's own bearings (top y
+            // up); its bottom-left is the origin.
             None => {
+                let mut scaler = self
+                    .context
+                    .builder(swash)
+                    .size(f32::from(found.ppem))
+                    .hint(false)
+                    .build();
+                let decoded_ok = scaler.scale_color_bitmap_into(
+                    key.glyph_id,
+                    StrikeWith::Index(found.strike),
+                    decoded,
+                ) && decoded.content == content;
                 let bottom = decoded.placement.top - decoded.placement.height as i32;
-                i16::try_from(decoded.placement.left)
+                let origin = i16::try_from(decoded.placement.left)
                     .ok()
                     .zip(i16::try_from(bottom).ok())
-                    .map(<[i16; 2]>::from)
+                    .map(<[i16; 2]>::from);
+                (
+                    [decoded.placement.width, decoded.placement.height],
+                    origin.filter(|_| decoded_ok),
+                )
             }
         };
         // A CBDT image's size comes from its decode (a PNG's header can
-        // name any): bounded here, before the resample.
+        // name any): bounded here, before the resample. An sbix image's
+        // was bounded when its record was read.
         let sized = image.iter().all(|side| (1..=MAX_SIDE).contains(side));
-        let Some(origin) = origin.filter(|_| decoded_ok && sized) else {
+        let Some(origin) = origin.filter(|_| sized) else {
             return Some(Err(ColorFailed));
         };
         let bounds = place(found.anchor, size, advance, found.ppem, image, origin);
@@ -1316,5 +1334,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod color_corpus;
 #[cfg(test)]
 pub(crate) mod color_tests;
