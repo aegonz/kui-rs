@@ -32,7 +32,12 @@
 //! each frame a window's phases sampled at a planned time one 120 Hz
 //! refresh on, the band stamped and published, the delta applied and
 //! rendered, and the target and band composited. Their `own` rows count
-//! the phases' allocations (untagged) with the renderer's own.
+//! the phases' allocations (untagged) with the renderer's own. Then the key
+//! boards (F-580), `render/key_{hover,press}_{1k,10k}/<backend>/{own,wgpu}`:
+//! 1,000 or 10,000 labelled keys in a scroll port, each frame a pointer
+//! hovering the next key or pressing it (a key's runs onto a motion row and
+//! another's back), drawn with `render`; their `own` rows count the
+//! phases' allocations too.
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
@@ -59,6 +64,7 @@ use kui_render_bench::scenes::composite::CompositeOnly;
 use kui_render_bench::scenes::empty::EmptyScene;
 use kui_render_bench::scenes::fx::{FxKind, FxTick};
 use kui_render_bench::scenes::glyphs::{GlyphLabels, GlyphStyle};
+use kui_render_bench::scenes::keys::{KeyScene, KeyStep};
 use kui_render_bench::scenes::lines::LineGrid;
 use kui_render_bench::scenes::list::{ListScene, ListSize, ListStyle};
 use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
@@ -96,8 +102,16 @@ fn shared() -> &'static Arc<DeviceShared> {
 }
 
 /// The region's counts over [`SAMPLE_FRAMES`] fenced frames of `phase`;
-/// drawn [`Drawn::InRects`], each of them must be drawn in its rects.
-fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion, drawn: Drawn) -> AllocTotals {
+/// drawn [`Drawn::InRects`], each of them must be drawn in its rects. With
+/// `untagged`, the `own` region counts [`AllocRegion::None`] too: a scene
+/// whose frames are a window's phases runs them untagged.
+fn sample(
+    run: &mut SceneRun,
+    phase: Phase,
+    region: AllocRegion,
+    drawn: Drawn,
+    untagged: bool,
+) -> AllocTotals {
     for _ in 0..WARMUP_FRAMES {
         run.wait();
         run.frame(phase);
@@ -119,7 +133,11 @@ fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion, drawn: Drawn) -
             "every sampled frame is drawn in its damaged rects"
         );
     }
-    let counts = total.region(region);
+    let counts = if untagged && region == AllocRegion::Own {
+        counters::sum(total.region(AllocRegion::None), total.region(region))
+    } else {
+        total.region(region)
+    };
     AllocTotals {
         iters: SAMPLE_FRAMES,
         allocs: counts.allocs,
@@ -139,6 +157,20 @@ fn row(
     region: AllocRegion,
     drawn: Drawn,
 ) {
+    counted_row(group, id, grid, phase, region, drawn, false);
+}
+
+/// [`row`], whose `own` region counts the untagged allocations too when
+/// `untagged` (a scene whose frames run a window's phases).
+fn counted_row(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    id: &str,
+    grid: MakeGrid,
+    phase: Phase,
+    region: AllocRegion,
+    drawn: Drawn,
+    untagged: bool,
+) {
     let full_id = format!("render/{id}");
     // Made on the first call: listing the rows builds nothing.
     let mut run: Option<SceneRun> = None;
@@ -148,7 +180,7 @@ fn row(
             empty => {
                 let mut run = SceneRun::with_grid(shared(), grid(), 0);
                 run.set_damaged(drawn != Drawn::Whole);
-                let totals = sample(&mut run, phase, region, drawn);
+                let totals = sample(&mut run, phase, region, drawn, untagged);
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line(&full_id, &totals)
@@ -366,6 +398,34 @@ fn render_alloc(c: &mut Criterion) {
     for kind in FxKind::ALL {
         for (region, name) in REGIONS {
             fx_row(&mut group, kind, region, name);
+        }
+    }
+    let keys: [(&str, MakeGrid); 4] = [
+        ("key_hover_1k", || {
+            Box::new(KeyScene::new(KeyStep::Hover, 1_000))
+        }),
+        ("key_hover_10k", || {
+            Box::new(KeyScene::new(KeyStep::Hover, 10_000))
+        }),
+        ("key_press_1k", || {
+            Box::new(KeyScene::new(KeyStep::Press, 1_000))
+        }),
+        ("key_press_10k", || {
+            Box::new(KeyScene::new(KeyStep::Press, 10_000))
+        }),
+    ];
+    for (family, grid) in keys {
+        for (region, name) in REGIONS {
+            let id = format!("{family}/{BACKEND}/{name}");
+            counted_row(
+                &mut group,
+                &id,
+                grid,
+                Phase::Tick,
+                region,
+                Drawn::Damaged,
+                true,
+            );
         }
     }
     group.finish();
