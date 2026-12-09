@@ -10,8 +10,9 @@
 //! vocabulary: an editing key's command and the UTF-16 ranges the host's
 //! text system counts in, the keys with a name ([`NamedKey`]), which key
 //! events and shortcuts share, and the menu bar's: the commands a menu
-//! sends and the bar an app declares ([`Menu`], [`check_bar`]), and the
-//! catalogs that namespace node kinds ([`catalog`]). It also
+//! sends and the bar an app declares ([`Menu`], [`check_bar`]), the
+//! catalogs that namespace node kinds ([`catalog`]), and the retained
+//! scroll layer's ring ([`SCROLL_LAYER_RING_PT`]). It also
 //! holds `wake_defer`, the UI thread's held task wakes (the host's loop and
 //! kui-tokio only; hidden from the docs). Layout policy is the core's
 //! (`kui-core`), not this crate's. It never depends on another KUI crate,
@@ -48,3 +49,12 @@ pub use sound::{Clip, Sound, SoundBank, Source};
 pub use srgb8::srgb8_to_linear;
 pub use subpixel::{SUBPIXEL_BINS, subpixel_split};
 pub use text_edit::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};
+
+/// How far past each edge of its viewport, in points, the retained scroll
+/// layer keeps content drawn.
+///
+/// A scroll can show any of that ring before the next frame builds, so a
+/// list keeps its rows realized at least this far past the viewport. It is
+/// 0 while the renderer keeps no such layer; the change that adds one
+/// raises it.
+pub const SCROLL_LAYER_RING_PT: f32 = 0.0;
