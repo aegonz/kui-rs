@@ -616,6 +616,76 @@
         }
       }
     },
+    "core/layout_text_tofu_basic_resize_1k": {
+      "wall_ns_median": 642627,
+      "alloc": {
+        "measured": {
+          "iters": 240,
+          "allocs": 48001,
+          "deallocs": 33601,
+          "alloc_bytes": 96259760,
+          "dealloc_bytes": 5622880
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "da39d884832539a572a09585144446d492e23722",
+          "git_dirty": true,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.2.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "manager-f741-2026-12-08"
+          },
+          "captured_at_unix_s": 1796777330,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
+    "core/layout_text_tofu_resize_1k": {
+      "wall_ns_median": 2412394,
+      "alloc": {
+        "measured": {
+          "iters": 240,
+          "allocs": 3835201,
+          "deallocs": 3820801,
+          "alloc_bytes": 1094333360,
+          "dealloc_bytes": 1003907680
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "da39d884832539a572a09585144446d492e23722",
+          "git_dirty": true,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.2.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "manager-f741-2026-12-08"
+          },
+          "captured_at_unix_s": 1796777330,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
     "core/loop_move_all": {
       "wall_ns_median": 1586,
       "alloc": {
