@@ -513,6 +513,57 @@ mod apple {
         }
     }
 
+    /// In a line that mixes faces only the bitmap face's glyphs go on
+    /// whole pixels: the text around the emoji keeps its subpixel bins.
+    #[test]
+    fn only_the_bitmap_face_s_glyphs_are_snapped() {
+        let mut apple = Apple::new();
+        let shaped = apple
+            .engine
+            .shape_style(
+                "aaaa😀aaaa😀aaaa",
+                &TextStyle::default().font_size(13.3),
+                None,
+                1.0,
+            )
+            .clone();
+        let (mut emoji, mut plain_bins) = (0, Vec::new());
+        for run in shaped.glyph_runs() {
+            for (glyph, (key, [x, _])) in run.glyphs().iter().zip(run.located()) {
+                let layout = glyph.layout();
+                let pen = layout.font_size.mul_add(layout.x_offset, layout.x);
+                if key.face_index() == apple.grin.face_index() {
+                    emoji += 1;
+                    assert_eq!((key.x_bin(), x), (0, layout.x.round() as i32));
+                } else {
+                    let (whole, bin) = SubpixelBin::new(pen);
+                    assert_eq!((key.x_bin(), x), (bin as u32, whole), "{pen}");
+                    plain_bins.push(bin as u8);
+                }
+            }
+        }
+        assert_eq!(emoji, 2);
+        plain_bins.sort_unstable();
+        plain_bins.dedup();
+        assert!(plain_bins.len() >= 2, "anchor: {plain_bins:?}");
+    }
+
+    /// Only the displayed lines mark a shape as having colour faces: an
+    /// emoji on a line `max_lines` hides leaves it on the plain pipeline.
+    #[test]
+    fn a_hidden_line_s_emoji_leaves_the_shape_plain() {
+        let mut apple = Apple::new();
+        for (lines, colour) in [(1, false), (2, true)] {
+            let shaped = apple
+                .engine
+                .shape_style("ab\n😀", &TextStyle::default().max_lines(lines), None, 1.0)
+                .clone();
+            assert_eq!(shaped.glyph_runs().len(), 2, "anchor: both lines shaped");
+            assert_eq!(shaped.displayed_runs().len(), lines as usize);
+            assert_eq!(shaped.has_color_faces(), colour, "{lines} lines");
+        }
+    }
+
     /// A `flip` glyph draws its named glyph mirrored, pixel for pixel: at
     /// a strike's size (copied), down from one and up from one.
     #[test]
