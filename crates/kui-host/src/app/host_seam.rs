@@ -18,8 +18,8 @@
 //!   not a view: a task awaits the answer, runtime-free.
 //!
 //! With `testing`, this module also holds the `FakeHost`, which takes the
-//! place of both executors in tests, and the Keychain's fake
-//! (`MemoryKeychain`).
+//! place of both executors in tests, the Keychain's fake
+//! (`MemoryKeychain`) and the panels' (`ScriptedPanels`).
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -42,10 +42,16 @@ use crate::app::host_calls::{HostCallCell, JobRoute, RUNAWAY_HAND_OFF};
 use crate::app::host_worker::HostWorker;
 use crate::app::ime_slot::ImeWake;
 use crate::app::job_queue::JobQueue;
+use crate::app::services::panels::{NoPanels, Panels, Sheets};
 use crate::window::WindowId;
 
 #[cfg(any(test, feature = "testing"))]
 pub use crate::app::memory_keychain::MemoryKeychain;
+#[cfg(any(test, feature = "testing"))]
+pub use crate::app::scripted_panels::ScriptedPanels;
+/// The panels' main-thread times, for a window check's record.
+#[doc(hidden)]
+pub use crate::app::services::panels::{PanelShowTimes, panel_show_times};
 #[cfg(any(test, feature = "testing"))]
 pub use fake::{FakeHost, Seen};
 
@@ -151,6 +157,12 @@ pub trait MainWindow {
     /// Make the host calls the window owes, on its window
     /// (`make_owed_host_calls`); nothing when its window is gone.
     fn make_calls(&self);
+    /// The window a panel shows on as a sheet; `None` once it has gone
+    /// (the panel then answers `NoWindow`), and for a window with no
+    /// system window (tests).
+    fn window(&self) -> Option<Arc<winit::window::Window>> {
+        None
+    }
 }
 
 /// What runs one main job: the system services in an app, a recorder in
@@ -167,8 +179,11 @@ pub const PASS_LIMIT: usize = RUNAWAY_HAND_OFF;
 /// (`Lost`).
 pub type RunWorker = Box<dyn Fn(HostJob) + Send + Sync>;
 
-/// The process executor (host-seam note §3.2, "The main executor"): runs
-/// every main job, on the main thread, in its own source's callback.
+/// The process executor (host-seam note §3.2, "The main executor").
+///
+/// It runs every main job, on the main thread, in its own source's
+/// callback, and keeps the live-sheet table (§4 (e)): the open and save
+/// panels showing.
 ///
 /// **One pass** ([`Self::drain`]): for each window whose job latch is set,
 /// pop its jobs one at a time, and for each make the host calls the window
@@ -206,12 +221,21 @@ pub type RunWorker = Box<dyn Fn(HostJob) + Send + Sync>;
 /// **The app event route** ([`Self::app_events`], host-seam note §3.4)
 /// signals the same wake; each round of a pass moves its waiting events to
 /// the owner window's sink, last.
+///
+/// **Panels** (host-seam note §4 (e)): a panel request shows its panel as
+/// a sheet on the asking window (free-standing from a handle) and enters
+/// the live-sheet table, from which its completion answers. A cancel of a
+/// panel showing closes it, unanswered. A window that closes, and the run
+/// that ends, answer their panels `Lost` first, then end them
+/// ([`Self::end_sheets`], [`Self::stop_main`]).
 pub struct ProcessExecutor {
     seam: Arc<HostSeam>,
     /// The app event route's main-thread side.
     app_events: AppEvents,
     windows: RefCell<Vec<Rc<dyn MainWindow>>>,
     run: RunMain,
+    /// The live-sheet table.
+    sheets: Rc<Sheets>,
     /// A pass is running (a callback inside it sets `again` and makes an
     /// owed worker thread; see Re-entry).
     draining: Cell<bool>,
@@ -242,18 +266,25 @@ impl ProcessExecutor {
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn system() -> Rc<Self> {
-        Self::on_this_thread(
+        Self::on_this_thread_with(
             Box::new(crate::app::services::run_main),
             Box::new(crate::app::services::run_worker),
+            Box::new(crate::app::services::panels::AppKitPanels),
         )
     }
 
     /// An executor whose run-loop source sits on this thread's run loop, in
     /// its common modes; its callback runs [`Self::drain`]. Main jobs run
-    /// with `run`, worker jobs with `worker`.
+    /// with `run`, worker jobs with `worker`; a panel request answers
+    /// `Unsupported` (the system executor shows AppKit's).
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn on_this_thread(run: RunMain, worker: RunWorker) -> Rc<Self> {
+        Self::on_this_thread_with(run, worker, Box::new(NoPanels))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn on_this_thread_with(run: RunMain, worker: RunWorker, panels: Box<dyn Panels>) -> Rc<Self> {
         Rc::new_cyclic(|this: &Weak<Self>| {
             let this = this.clone();
             // The callback holds the executor weakly: the executor owns the
@@ -264,7 +295,7 @@ impl ProcessExecutor {
                 }
             });
             let wake: Arc<dyn ImeWake> = source.wake();
-            Self::make(wake, run, worker, Some(source))
+            Self::make(wake, run, worker, panels, Some(source))
         })
     }
 
@@ -278,6 +309,7 @@ impl ProcessExecutor {
             Arc::new(NoWake),
             Box::new(|job: HostJob| drop(job)),
             Box::new(|job: HostJob| drop(job)),
+            Box::new(NoPanels),
             #[cfg(target_os = "macos")]
             None,
         );
@@ -288,13 +320,25 @@ impl ProcessExecutor {
     }
 
     /// An executor woken through `wake`, whose passes the caller runs
-    /// ([`Self::drain`]): for headless tests.
+    /// ([`Self::drain`]): for headless tests. A panel request answers
+    /// `Unsupported`.
     #[must_use]
     pub fn with_wake(wake: Arc<dyn ImeWake>, run: RunMain, worker: RunWorker) -> Rc<Self> {
+        Self::with_panels(wake, run, worker, Box::new(NoPanels))
+    }
+
+    /// [`Self::with_wake`] whose panels `panels` makes.
+    pub(crate) fn with_panels(
+        wake: Arc<dyn ImeWake>,
+        run: RunMain,
+        worker: RunWorker,
+        panels: Box<dyn Panels>,
+    ) -> Rc<Self> {
         Rc::new(Self::make(
             wake,
             run,
             worker,
+            panels,
             #[cfg(target_os = "macos")]
             None,
         ))
@@ -304,6 +348,7 @@ impl ProcessExecutor {
         wake: Arc<dyn ImeWake>,
         run: RunMain,
         worker: RunWorker,
+        panels: Box<dyn Panels>,
         #[cfg(target_os = "macos")] source: Option<crate::window::main_wake::MainWakeSource>,
     ) -> Self {
         Self {
@@ -311,6 +356,7 @@ impl ProcessExecutor {
             seam: Arc::new(HostSeam::new(wake, worker)),
             windows: RefCell::new(Vec::new()),
             run,
+            sheets: Sheets::new(panels),
             draining: Cell::new(false),
             again: Cell::new(false),
             #[cfg(test)]
@@ -508,14 +554,20 @@ impl ProcessExecutor {
     }
 
     /// Run one job, timed at debug level; a job nobody wants any more
-    /// drops unrun ([`wanted`]).
+    /// drops unrun ([`wanted`]). A panel request shows its panel
+    /// ([`Self::show_panel`]); a cancel of a panel showing closes it;
+    /// every other job runs with `run`.
     fn run_one(&self, job: HostJob) {
         let Some(job) = wanted(job) else {
             return;
         };
         let ticket = job.ticket;
         let timed = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
-        (self.run)(job);
+        match job.request {
+            HostRequest::OpenPanel(_) | HostRequest::SavePanel(_) => self.show_panel(job),
+            HostRequest::Cancel { ticket, .. } if self.sheets.cancel(ticket) => {}
+            _ => (self.run)(job),
+        }
         if let Some(start) = timed {
             tracing::debug!(
                 ?ticket,
@@ -525,6 +577,44 @@ impl ProcessExecutor {
         }
     }
 
+    /// Show `job`'s panel: a sheet on its window, found by its host id
+    /// (`NoWindow` once that window has left the executor), or
+    /// free-standing for a request from a handle.
+    fn show_panel(&self, job: HostJob) {
+        let parent = match job.window {
+            None => None,
+            Some(host_id) => {
+                let found = self
+                    .windows
+                    .borrow()
+                    .iter()
+                    .find(|window| window.cell().host_id() == host_id)
+                    .map(Rc::clone);
+                let Some(found) = found else {
+                    crate::app::services::answer(job, Err(HostError::NoWindow));
+                    return;
+                };
+                Some(found)
+            }
+        };
+        self.sheets.show(job, parent.as_deref());
+    }
+
+    /// The window of host id `window` closes: before it hides, its panels
+    /// answer `Lost`, then end (a sheet's end runs its completion as a
+    /// user's Cancel, which then answers nothing). Returns how many ended.
+    /// Main thread, outside the executor's pass (a close in winit's
+    /// handler): ending a sheet runs no nested loop.
+    pub fn end_sheets(&self, window: u64) -> usize {
+        self.sheets.end_window(window)
+    }
+
+    /// How many panels show (tests).
+    #[cfg(test)]
+    pub(crate) fn sheets_showing(&self) -> usize {
+        self.sheets.len()
+    }
+
     /// At exit: [`Self::stop_main`], then [`Self::stop_worker`]. Returns
     /// whether the worker drained and ended in time.
     pub fn stop(&self, within: Duration) -> bool {
@@ -532,14 +622,16 @@ impl ProcessExecutor {
         self.stop_worker(within)
     }
 
-    /// At exit, once the windows have closed: close the process queue and
-    /// every window's field, so a main request made from now on answers
-    /// `Closed` (a [`HostHandle`]'s, an exit hook's, a detached UI
-    /// thread's hand-off) and none waits for a pass that will not come
-    /// (the main thread is the one exiting); answer `Lost` to every main
-    /// job still queued (into closed inboxes, on this thread). The worker
-    /// keeps serving, for an exit hook's worker requests.
+    /// At exit, once the windows have closed: the panels still showing
+    /// (a free-standing one's) answer `Lost` and end; then close the
+    /// process queue and every window's field, so a main request made from
+    /// now on answers `Closed` (a [`HostHandle`]'s, an exit hook's, a
+    /// detached UI thread's hand-off) and none waits for a pass that will
+    /// not come (the main thread is the one exiting); answer `Lost` to
+    /// every main job still queued (into closed inboxes, on this thread).
+    /// The worker keeps serving, for an exit hook's worker requests.
     pub fn stop_main(&self) {
+        self.sheets.end_all();
         self.close_main();
     }
 
@@ -572,10 +664,12 @@ impl ProcessExecutor {
 impl Drop for ProcessExecutor {
     /// The seam outlives its executor in every [`HostHandle`]: close it
     /// even when the run ended without [`ProcessExecutor::stop`] (an event
-    /// loop error), so a later request answers `Closed`. The worker is
-    /// asked to end, not waited for. After a stop, this does nothing more.
+    /// loop error), so a later request answers `Closed`; panels still
+    /// showing answer `Lost` and end. The worker is asked to end, not
+    /// waited for. After a stop, this does nothing more.
     fn drop(&mut self) {
         self.app_events.close();
+        self.sheets.end_all();
         self.close_main();
         self.seam.worker.begin_stop();
     }
@@ -667,11 +761,13 @@ impl HostHandle {
         let sink: Box<dyn ReplySink> = Box::new(FutureSink::<A::Answer>(Arc::clone(&slot)));
         let job = HostJob::new(HostRequest::from_ask(request), Some(sink));
         let (ticket, on) = (job.ticket, job.executor());
+        let wakes = job.request.ends_while_running();
         self.seam.submit(job);
         HostFuture {
             slot,
             ticket,
             on,
+            wakes,
             seam: Some(Arc::clone(&self.seam)),
         }
     }
@@ -762,6 +858,8 @@ pub struct HostFuture<T> {
     slot: Arc<Mutex<Slot<T>>>,
     ticket: Ticket,
     on: Executor,
+    /// Its cancel wakes the executor (a panel, which a cancel closes).
+    wakes: bool,
     /// Where its cancel goes; `None` once it gave its answer.
     seam: Option<Arc<HostSeam>>,
 }
@@ -825,6 +923,7 @@ impl<T> Drop for HostFuture<T> {
             HostRequest::Cancel {
                 ticket: self.ticket,
                 on: self.on,
+                wakes: self.wakes,
             },
             None,
         ));
@@ -849,6 +948,7 @@ mod fake {
 
     use crate::app::host_calls::{HostCallCell, JobRoute};
     use crate::app::memory_keychain::MemoryKeychain;
+    use crate::app::scripted_panels::ScriptedPanels;
 
     /// What the fake host saw, in arrival order ([`FakeHost::seen`]).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -895,8 +995,9 @@ mod fake {
     /// **Run in order** ([`Self::running`]): it runs each request as it
     /// arrives instead, as an executor runs a batch, keeps it
     /// ([`Self::with_ran`]) and answers it: `Done` for an open URL, a
-    /// reveal and an activate (a recording opener), and a Keychain request
-    /// from its memory keychain ([`Self::keychain`]). A request a cancel
+    /// reveal and an activate (a recording opener), a Keychain request
+    /// from its memory keychain ([`Self::keychain`]), and a panel from its
+    /// scripted panels ([`Self::panels`]: the next pick, or a Cancel). A request a cancel
     /// removed before it left its window never reaches it, so a test reads
     /// what the OS would have been asked to do.
     ///
@@ -907,9 +1008,6 @@ mod fake {
     /// is not, as on the system host, where they are separate threads (a
     /// hand-off passes its worker jobs on before it wakes the main
     /// executor).
-    ///
-    /// Each later service's own fake (scripted panels) joins it with that
-    /// service's PR.
     #[derive(Debug, Default)]
     pub struct FakeHost {
         inner: Mutex<Inner>,
@@ -919,6 +1017,8 @@ mod fake {
         main_wakes: AtomicU32,
         /// The Keychain the running mode answers from.
         keychain: MemoryKeychain,
+        /// The picks the running mode answers panels with.
+        panels: ScriptedPanels,
     }
 
     #[derive(Debug, Default)]
@@ -962,6 +1062,13 @@ mod fake {
         /// from: a test seeds items in it, or reads what was stored.
         pub fn keychain(&self) -> &MemoryKeychain {
             &self.keychain
+        }
+
+        /// The scripted panels its running mode answers open and save
+        /// panels from: a test scripts the next picks, or a Cancel; with
+        /// none scripted a panel answers as a Cancel.
+        pub fn panels(&self) -> &ScriptedPanels {
+            &self.panels
         }
 
         /// The main executor's wakes it received as a window's route: one
@@ -1009,6 +1116,9 @@ mod fake {
                             let mut job = job;
                             let reply = match &job.request {
                                 HostRequest::Keychain(op) => self.keychain.run(op),
+                                HostRequest::OpenPanel(_) | HostRequest::SavePanel(_) => {
+                                    self.panels.run(&job.request)
+                                }
                                 _ => Ok(HostReply::Done),
                             };
                             answered.extend(job.reply.take().map(|sink| (sink, reply)));
@@ -1153,13 +1263,7 @@ mod fake {
         }
 
         fn cancel(job: &HostJob) -> HostJob {
-            HostJob::new(
-                HostRequest::Cancel {
-                    ticket: job.ticket,
-                    on: job.executor(),
-                },
-                None,
-            )
+            HostJob::new(job.request.cancel_of(job.ticket), None)
         }
 
         /// Requests are held until answered, failed or dropped; each
@@ -1414,13 +1518,7 @@ mod seam_tests {
     }
 
     fn cancel(job: &HostJob) -> HostJob {
-        HostJob::new(
-            HostRequest::Cancel {
-                ticket: job.ticket,
-                on: job.executor(),
-            },
-            None,
-        )
+        HostJob::new(job.request.cancel_of(job.ticket), None)
     }
 
     fn log_of(log: &Log) -> Vec<String> {
@@ -1596,6 +1694,7 @@ mod seam_tests {
             HostRequest::Cancel {
                 ticket: Ticket::next(),
                 on: Executor::Worker,
+                wakes: false,
             },
             Some(Box::new(Answer(tx))),
         );
@@ -1641,6 +1740,7 @@ mod seam_tests {
             HostRequest::Cancel {
                 ticket: Ticket::next(),
                 on: Executor::Worker,
+                wakes: false,
             },
             Some(Box::new(Answer(tx))),
         );
@@ -1984,6 +2084,7 @@ mod seam_tests {
             slot: Arc::clone(&slot),
             ticket: Ticket::next(),
             on: Executor::Main,
+            wakes: false,
             seam: None,
         };
         assert!(poll(&mut future, &task).is_pending());
@@ -2153,6 +2254,7 @@ mod seam_tests {
                 HostRequest::Cancel {
                     ticket: Ticket::next(),
                     on: Executor::Worker,
+                    wakes: false,
                 },
                 Some(Box::new(Answer(tx))),
             ),

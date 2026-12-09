@@ -311,9 +311,10 @@ impl HostCallCell {
     /// in order: stamp each with the window's host id; a main job goes
     /// into the job field ([`HostJob::queue_into`]: a cancel whose request
     /// still waits there removes it; once the field is closed, the job
-    /// answers `Closed`), a worker job to the worker. When the field gained
-    /// a job that is not a cancel and was clean, wake the process executor
-    /// once.
+    /// answers `Closed`), a worker job to the worker. When the field was
+    /// clean and gained a job that owes a wake (not a cancel, or a panel's
+    /// cancel that found its request already taken: its panel may show),
+    /// wake the process executor once.
     /// `jobs` keeps its capacity. Never waits for the host: each lock is
     /// held for one push.
     pub fn hand_off(&self, jobs: &mut Vec<HostJob>) {

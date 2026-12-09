@@ -10,6 +10,7 @@
 mod keychain;
 #[cfg(target_os = "macos")]
 mod open_url;
+pub(crate) mod panels;
 
 use kui_types::host::{HostError, HostJob, HostReply, HostRequest};
 
@@ -28,7 +29,9 @@ pub(crate) fn answer(job: HostJob, result: Result<HostReply, HostError>) {
 
 /// The process executor's services: one main job, on the main thread. A
 /// cancel that reaches it names a request already run or running, which
-/// cannot be taken back (an open URL handed to LaunchServices).
+/// cannot be taken back (an open URL handed to LaunchServices). The
+/// panels are the executor's own (`panels`, its live-sheet table), and
+/// never come here.
 pub(crate) fn run_main(job: HostJob) {
     if matches!(job.request, HostRequest::Cancel { .. }) {
         return;
@@ -124,6 +127,7 @@ mod tests {
         let cancel = |on| HostRequest::Cancel {
             ticket: kui_types::host::Ticket::next(),
             on,
+            wakes: false,
         };
         run_main(job(&log, cancel(Executor::Main)));
         run_worker(job(&log, cancel(Executor::Worker)));

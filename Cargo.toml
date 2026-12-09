@@ -164,6 +164,12 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     # edge to it.
     "block2",
     "NSRunningApplication",
+    # The host seam's open and save panels (kui-host
+    # `app/services/panels.rs`), shown as sheets; their types are `UTType`s
+    # made at run time (no `objc2-uniform-type-identifiers` edge).
+    "NSPanel",
+    "NSOpenPanel",
+    "NSSavePanel",
 ] }
 objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", default-features = false, features = [
     "std",

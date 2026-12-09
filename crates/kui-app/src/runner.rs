@@ -1008,6 +1008,12 @@ impl MainWindow for MainJobs {
             make_owed_host_calls([(&*self.calls, &target)]);
         }
     }
+
+    /// The window a panel shows on as a sheet, while it lives. The
+    /// reference is the main thread's, briefly (D4).
+    fn window(&self) -> Option<Arc<Window>> {
+        self.window.upgrade()
+    }
 }
 
 /// The system pasteboard, or `None` (logged) when there is none: a Paste
@@ -1753,6 +1759,9 @@ impl App {
                 outbox,
                 ..
             } = open;
+            // A close that no request began (the UI thread ended or died):
+            // its panels too, before a detached thread's window hides.
+            end_sheets(&self.host, &calls);
             let exit = close_window(thread, window, wait, &mut self.ending, |window: &Window| {
                 window.set_visible(false);
             });
@@ -1777,6 +1786,18 @@ impl App {
             }
         }
         event_loop.exit();
+    }
+}
+
+/// Before the window hides (host-seam note §4 (e)): its panels answer
+/// `Lost`, then end, so a sheet is never left on a hidden window, nor a
+/// requester told "nothing picked" by the end's Cancel. Ending a sheet runs
+/// no nested loop, so it may run in winit's handler; a second call finds
+/// nothing.
+fn end_sheets(host: &ProcessExecutor, calls: &HostCallCell) {
+    let ended = host.end_sheets(calls.host_id());
+    if ended > 0 {
+        tracing::debug!(ended, "the closing window's panels answered Lost and ended");
     }
 }
 
@@ -2080,6 +2101,7 @@ impl ApplicationHandler<Notice> for App {
         if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
             ending.record(ExitReason::WindowClosed);
             host.app_events().close();
+            end_sheets(host, &open.calls);
             open.request_close();
         }
     }
@@ -2126,7 +2148,10 @@ impl ApplicationHandler<Notice> for App {
                 self.ending.record(reason);
                 self.host.app_events().close();
                 match &mut self.open {
-                    Some(open) => open.request_close(),
+                    Some(open) => {
+                        end_sheets(&self.host, &open.calls);
+                        open.request_close();
+                    }
                     None => event_loop.exit(),
                 }
             }

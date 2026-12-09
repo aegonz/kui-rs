@@ -42,6 +42,8 @@ pub mod menu_titles;
 pub mod pace_wait;
 pub mod quit;
 pub mod rest_drawables;
+#[cfg(any(test, feature = "testing"))]
+mod scripted_panels;
 mod services;
 pub mod signals;
 #[cfg(any(test, feature = "testing"))]

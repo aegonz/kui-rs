@@ -66,8 +66,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use kui_types::host::{
-    Activate, Ask, Executor, FromReply, HostError, HostJob, HostReply, HostRequest, OpenUrl,
-    ReplySink, Reveal, Ticket,
+    Activate, Ask, Executor, FromReply, HostError, HostJob, HostReply, HostRequest, OpenPanel,
+    OpenUrl, ReplySink, Reveal, SavePanel, Ticket,
 };
 pub use outbox::HostOutbox;
 
@@ -125,6 +125,8 @@ struct Sent {
     req: ReqId,
     ticket: Ticket,
     on: Executor,
+    /// Its cancel wakes the executor ([`HostRequest::ends_while_running`]).
+    wakes: bool,
 }
 
 /// A view's end of a host request: no lock held across app code, no wait.
@@ -233,6 +235,7 @@ impl<T: FromReply> HostCall<T> {
         );
         let req = ReqId::new(self.stamped + 1);
         let on = request.executor();
+        let wakes = request.ends_while_running();
         let ticket = Ticket::next();
         // The superseded request: only while the remote still waits for it
         // and no answer to it has come.
@@ -261,7 +264,12 @@ impl<T: FromReply> HostCall<T> {
             return Err(HostRefused::Closed);
         }
         self.stamped += 1;
-        self.last = Some(Sent { req, ticket, on });
+        self.last = Some(Sent {
+            req,
+            ticket,
+            on,
+            wakes,
+        });
         remote.edit(marks, |remote| remote.begin(req));
         Ok(req)
     }
@@ -331,14 +339,16 @@ impl<T> fmt::Debug for HostCall<T> {
     }
 }
 
-/// A cancel of `sent`'s work, to its executor. Nobody waits for it. Taken
-/// in by [`HostJob::queue_into`], which removes `sent` instead while it
-/// still waits.
+/// A cancel of `sent`'s work, to its executor, which it wakes when the
+/// executor can end that work (a panel showing). Nobody waits for it.
+/// Taken in by [`HostJob::queue_into`], which removes `sent` instead while
+/// it still waits.
 fn cancel_job(sent: Sent) -> HostJob {
     HostJob::new(
         HostRequest::Cancel {
             ticket: sent.ticket,
             on: sent.on,
+            wakes: sent.wakes,
         },
         None,
     )
@@ -423,6 +433,8 @@ const fn failure(error: HostError) -> Failure<HostError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
     use crate::cells::Changes;
     use crate::inbox::{Budget, Inbox};
 
@@ -480,7 +492,8 @@ mod tests {
     fn cancels(jobs: &[HostJob]) -> Vec<Ticket> {
         jobs.iter()
             .filter_map(|job| match job.request {
-                HostRequest::Cancel { ticket, on } => {
+                HostRequest::Cancel { ticket, on, wakes } => {
+                    assert!(!wakes, "an open URL cannot be ended once it runs");
                     assert_eq!(on, Executor::Main);
                     Some(ticket)
                 }
@@ -704,6 +717,49 @@ mod tests {
         let (_inbox, replies) = Inbox::new(&Changes::new(64, || {}), 1, Newer);
         drop(HostCall::<()>::new(Arc::clone(&outbox), replies));
         assert!(!outbox.is_waiting(), "a call that never sent is silent");
+    }
+
+    /// A panel's cancel wakes its executor, which can close the panel as
+    /// it shows; every way the call ends it (a superseding start, a cancel,
+    /// the call's drop) marks it so.
+    #[test]
+    fn a_panels_cancels_wake_its_executor() {
+        let changes = Changes::new(64, || {});
+        let outbox = Arc::new(HostOutbox::new());
+        let (_inbox, replies) = Inbox::new(&changes, 1, Newer);
+        let mut call = HostCall::<Vec<PathBuf>>::new(Arc::clone(&outbox), replies);
+        let mut remote = Local::tracked(Remote::Idle, 7);
+        let mut marks = Marks::new();
+        let take = || {
+            let mut jobs = Vec::new();
+            outbox.take_into(&mut jobs);
+            jobs
+        };
+        let waking = |jobs: &[HostJob]| -> Vec<(Ticket, bool)> {
+            jobs.iter()
+                .filter_map(|job| match job.request {
+                    HostRequest::Cancel { ticket, on, wakes } => {
+                        assert_eq!(on, Executor::Main);
+                        Some((ticket, wakes))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        call.start(&mut remote, &mut marks, OpenPanel::files())
+            .unwrap();
+        let first = take();
+        call.start(&mut remote, &mut marks, OpenPanel::files())
+            .unwrap();
+        let second = take();
+        assert_eq!(waking(&second), [(first[0].ticket, true)], "superseded");
+        call.cancel(&mut remote, &mut marks).unwrap();
+        assert_eq!(waking(&take()), [(second[1].ticket, true)], "cancelled");
+        call.start(&mut remote, &mut marks, OpenPanel::folders())
+            .unwrap();
+        let third = take();
+        drop(call);
+        assert_eq!(waking(&take()), [(third[0].ticket, true)], "dropped");
     }
 
     /// A call cancels only what is unanswered: once its request has an
