@@ -1045,6 +1045,74 @@ mod apple {
         assert!(flips > 100, "anchor: {flips} flip records");
     }
 
+    /// Every Apple Color Emoji raster, hashed: every glyph some strike
+    /// holds at 13 and 26 px, and every eighth one at each strike's own
+    /// size, through `rasterize_key` (answer, placement and texels). The
+    /// sum was recorded at 1.13b B3's head (87846fe89), when swash decoded
+    /// every PNG, so the decoder KUI uses now must give the same bytes
+    /// (F-772, acceptance 2). Changed one texel, the sum changes.
+    #[test]
+    fn every_apple_raster_hashes_as_recorded() {
+        const RECORDED: u64 = 0x11ac_019a_0ae5_2012;
+        let apple = Apple::new();
+        let sbix = apple.sbix();
+        let strikes: Vec<(u16, usize)> = (0..sbix.strike_count())
+            .map(|index| sbix.strike(index).unwrap())
+            .collect();
+        let mut rasterizer = GlyphRasterizer::new();
+        let mut out = RasterImage::new();
+        let mut hash = Fnv::default();
+        let mut rasters = 0;
+        for glyph in 0..sbix.glyph_count() {
+            if !strikes
+                .iter()
+                .any(|&(_, offset)| sbix.record(offset, glyph).is_some())
+            {
+                continue;
+            }
+            let own = strikes.iter().map(|&(ppem, _)| f32::from(ppem));
+            let sizes: Vec<f32> = if glyph % 8 == 0 {
+                [13.0, 26.0].into_iter().chain(own).collect()
+            } else {
+                vec![13.0, 26.0]
+            };
+            for size in sizes {
+                let drawn = rasterizer.rasterize_key(&apple.font, apple.key(glyph, size), &mut out);
+                let placement = out.0.placement;
+                hash.write(&glyph.to_le_bytes());
+                hash.write(&size.to_bits().to_le_bytes());
+                hash.write(&[u8::from(drawn == Ok(true)), u8::from(drawn.is_err())]);
+                for value in [placement.left, placement.top] {
+                    hash.write(&value.to_le_bytes());
+                }
+                for value in [placement.width, placement.height] {
+                    hash.write(&value.to_le_bytes());
+                }
+                hash.write(&out.0.data);
+                rasters += 1;
+            }
+        }
+        assert!(rasters > 9_000, "anchor: {rasters} rasters");
+        assert_eq!(hash.0, RECORDED, "{rasters} rasters hash {:#018x}", hash.0);
+    }
+
+    /// FNV-1a, 64 bits: a sum that is the same on every run and toolchain.
+    struct Fnv(u64);
+
+    impl Default for Fnv {
+        fn default() -> Self {
+            Self(0xcbf2_9ce4_8422_2325)
+        }
+    }
+
+    impl Fnv {
+        fn write(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+
     /// What a colour raster costs, warm: 😀-range glyphs decoded and
     /// resampled at 13 and 26 px, and copied at a strike's size. Timed,
     /// so ignored by default; run in release:
