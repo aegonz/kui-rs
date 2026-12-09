@@ -1718,8 +1718,8 @@ impl CoreWindow {
         self.send_host_calls();
     }
 
-    /// The first frame at the input's next deadline (an armed long press),
-    /// or none.
+    /// The first frame at the input's next deadline (an armed long press
+    /// or a node's deadline), or none.
     fn input_wake(&self) -> ControlFlow {
         self.phases
             .next_deadline()
@@ -2111,8 +2111,8 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// never one a refresh early that shows nothing, and a display, rate or
     /// grid change while it waits moves it with no word to the core. Else,
     /// or as well, the first frame at the input's next deadline (an armed
-    /// long press, which that frame's dispatch fires), whichever comes
-    /// first, or none: an idle window asks for nothing.
+    /// long press or a node's deadline, which that frame's dispatch fires),
+    /// whichever comes first, or none: an idle window asks for nothing.
     ///
     /// The hover chain is kept here too, after a frame with no present (a
     /// clean build) and after a flags change that asks for no frame, so a
