@@ -3586,7 +3586,7 @@ mod tests {
         let short = NSString::from_str("añb");
         let long = NSString::from_str("a composition longer than 23 bytes, é");
         let attributed = NSAttributedString::from_nsstring(&long);
-        // The units are read by CoreFoundation's C calls, which objc2 does
+        // The units are copied by CoreFoundation's C call, which objc2 does
         // not check against a method's types (F-767): no allocation in a
         // debug build either.
         let before = crate::alloc_counter::thread_snapshot();
