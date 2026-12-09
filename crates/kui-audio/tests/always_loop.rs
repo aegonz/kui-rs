@@ -1685,7 +1685,7 @@ fn always_rate_swap_scales_position_and_drops_a_loop_whose_bank_is_gone() {
 mod macos_always_hardware {
     use std::time::{Duration, Instant};
 
-    use kui_audio::testing::macos_timing_snapshot;
+    use kui_audio::testing::{MacosOutputWatch, macos_timing_snapshot};
     use kui_audio::{Audio, AudioConfig, RunState, Scope, Source};
 
     use super::{ALARM_A, load_always_bank};
@@ -1704,6 +1704,7 @@ mod macos_always_hardware {
     #[test]
     #[ignore = "real macOS AUHAL Scope::Always hidden playback + stop_loops proof (gain 0.0)"]
     fn macos_real_device_always_loop_hidden_stays_running_and_stops_on_stop_loops() {
+        let watch = MacosOutputWatch::start("au3a_always_hidden");
         let audio = Audio::open(AudioConfig {
             frames: 128,
             idle_tail: Duration::from_millis(120),
@@ -1727,6 +1728,10 @@ mod macos_always_hardware {
         // Stay running across > 3 idle_tails (400 ms) with zero windows open.
         std::thread::sleep(Duration::from_millis(400));
         let cb_running = macos_timing_snapshot(&audio).callbacks;
+        // A device change stops and restarts the output: no result.
+        if watch.report_change() {
+            return;
+        }
         assert_eq!(audio.run_state(), RunState::Running);
         assert_eq!(audio.stats().stops, 0);
         assert!(
@@ -1736,8 +1741,12 @@ mod macos_always_hardware {
 
         // Stop via `stop_loops(Scope::Always)` -> must stop after `idle_tail`.
         tx.stop_loops(Scope::Always);
+        let stopped = wait_state(&audio, RunState::Stopped, Duration::from_secs(2));
+        if watch.report_change() {
+            return;
+        }
         assert!(
-            wait_state(&audio, RunState::Stopped, Duration::from_secs(2)),
+            stopped,
             "real AUHAL output must stop after stop_loops(Scope::Always)"
         );
         let cb_stopped = macos_timing_snapshot(&audio).callbacks;

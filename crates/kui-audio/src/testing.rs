@@ -1213,3 +1213,166 @@ pub fn macos_probe_stop_barrier(
 pub fn macos_builtin_output_latency() -> Option<crate::OutputLatency> {
     crate::platform::macos::read_builtin_output_latency()
 }
+
+/// The default output device as a real-device proof records it before it
+/// measures (F-766).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacosOutput {
+    /// The device's `AudioObjectID`.
+    pub id: u32,
+    /// Its name (`kAudioObjectPropertyName`); empty when it has none.
+    pub name: String,
+    /// `kAudioDevicePropertyTransportType` as four characters: `bltn` built
+    /// in, `usb `, `blue` or `blea` Bluetooth, `airp` AirPlay.
+    pub transport: String,
+    /// Its latency terms at its nominal rate and buffer size (`unit_ns` 0).
+    pub latency: crate::OutputLatency,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosOutput {
+    /// Whether latency and host-time reads on this output count (F-766):
+    /// the built-in output, or a wired one whose name `KUI_AUDIO_PINNED_OUTPUT`
+    /// gives. Bluetooth adds 150-250 ms of output latency and may switch
+    /// devices mid-run (ear detection); AirPlay adds more.
+    pub fn counts_for_timing(&self) -> bool {
+        self.counts_with_pin(std::env::var("KUI_AUDIO_PINNED_OUTPUT").ok().as_deref())
+    }
+
+    /// [`Self::counts_for_timing`] with the pinned name given.
+    pub fn counts_with_pin(&self, pinned: Option<&str>) -> bool {
+        if self.transport == "bltn" {
+            return true;
+        }
+        let wireless = matches!(self.transport.as_str(), "blue" | "blea" | "airp");
+        !wireless && pinned.is_some_and(|name| name == self.name)
+    }
+
+    /// One log line: the name, transport, latency terms and whether timing
+    /// reads count.
+    pub fn line(&self) -> String {
+        let l = &self.latency;
+        format!(
+            "name={:?} transport={:?} id={} sample_rate={} buffer_frames={} device_ns={} stream_ns={} safety_offset_ns={} out_latency_ns={} timing_counts={}",
+            self.name,
+            self.transport,
+            self.id,
+            l.sample_rate,
+            l.buffer_frames,
+            l.device_ns,
+            l.stream_ns,
+            l.safety_offset_ns,
+            l.out_latency_ns,
+            self.counts_for_timing()
+        )
+    }
+}
+
+/// Reads the default output device (F-766); `None` with no default output.
+#[cfg(target_os = "macos")]
+pub fn macos_default_output() -> Option<MacosOutput> {
+    let (id, name, transport, latency) = crate::platform::macos::read_default_output()?;
+    let transport = transport
+        .to_be_bytes()
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                char::from(b)
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    Some(MacosOutput {
+        id,
+        name,
+        transport,
+        latency,
+    })
+}
+
+/// Watches the default output while a real-device proof runs (F-766).
+///
+/// A thread of its own reads the default output's id every 50 ms, so a proof
+/// that sees the device change reports it rather than failing as a stall or a
+/// clock jump. Dropping it stops the thread.
+#[cfg(target_os = "macos")]
+pub struct MacosOutputWatch {
+    first: Option<MacosOutput>,
+    /// The default output's id differed from `first`'s at a read.
+    changed: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosOutputWatch {
+    /// Reads the default output, prints `AUDIO_PROOF_OUTPUT proof=<proof>`
+    /// with [`MacosOutput::line`], and starts watching.
+    pub fn start(proof: &str) -> Self {
+        let first = macos_default_output();
+        match &first {
+            Some(output) => println!("AUDIO_PROOF_OUTPUT proof={proof} {}", output.line()),
+            None => println!("AUDIO_PROOF_OUTPUT proof={proof} none"),
+        }
+        let first_id = first.as_ref().map(|output| output.id);
+        let changed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, stopped) = (Arc::clone(&changed), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                if crate::platform::macos::read_default_output_id() != first_id {
+                    seen.store(true, Ordering::Release);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        Self {
+            first,
+            changed,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The default output at the start.
+    pub fn output(&self) -> Option<&MacosOutput> {
+        self.first.as_ref()
+    }
+
+    /// Whether latency and host-time reads count on the output the proof
+    /// started on ([`MacosOutput::counts_for_timing`]).
+    pub fn counts_for_timing(&self) -> bool {
+        self.first
+            .as_ref()
+            .is_some_and(MacosOutput::counts_for_timing)
+    }
+
+    /// If the default output changed since the start, prints
+    /// `AUDIO_PROOF_DEVICE_CHANGED` naming both and returns `true`: the
+    /// proof stops there and reports, rather than failing.
+    pub fn report_change(&self) -> bool {
+        if !self.changed.load(Ordering::Acquire) {
+            return false;
+        }
+        let from = self
+            .first
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), MacosOutput::line);
+        let to = macos_default_output().map_or_else(|| "none".to_owned(), |output| output.line());
+        println!("AUDIO_PROOF_DEVICE_CHANGED from=[{from}] to=[{to}]: not a result");
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosOutputWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
