@@ -7682,20 +7682,46 @@ mod tests {
     /// probes and rechecks alike; the ladder's gap, its due time and the
     /// probed mark start again. A recheck tests a lowest floor already
     /// settled: the path left keeps it. A skip a late reading asked for
-    /// drains a queue in front, whatever the path: it is kept.
+    /// drains a queue in front, whatever the path: it is kept. So is one
+    /// asked for after a startup probe was spent by its frame's start, or
+    /// dropped by a frame after idle: neither leaves the skip marked a
+    /// startup probe (F-508 on F-710, gap check finding 4).
     #[test]
     fn a_probe_due_at_a_path_change_is_dropped() {
         let full = PacePath {
             full_screen: true,
             ..PacePath::WINDOWED
         };
-        let deeper = |sim: &mut Sim| {
+        fn deeper(sim: &mut Sim) {
             sim.run(400);
             sim.deadline += DELL.period_ns;
-        };
+        }
+        // A startup probe due, then its skip taken by the next frame's
+        // start (`rest` false) or dropped by a frame after idle.
+        fn startup_spent(sim: &mut Sim, rest: bool) {
+            sim.stop = Some(|pacer| pacer.startup_due);
+            sim.run(20_000);
+            assert!(sim.stopped, "a startup probe due (rest {rest})");
+            sim.stop = None;
+            sim.stopped = false;
+            let dropped = sim.pacer.counts().dropped_after_idle;
+            if rest {
+                let (_, start) = sim.after_idle(500 * MS);
+                assert!(sim.pacer.pending.is_some_and(|p| p.after_idle), "{start:?}");
+                assert!(sim.pacer.counts().dropped_after_idle > dropped);
+            } else {
+                sim.run(1);
+                assert_eq!(sim.pacer.counts().dropped_after_idle, dropped);
+            }
+            assert_eq!(
+                (sim.pacer.skip_due, sim.pacer.startup_due),
+                (0, false),
+                "rest {rest}: spent"
+            );
+        }
         // Its name, the run before it, and when the run stops.
         type Case = (&'static str, fn(&mut Sim), fn(&Pacer) -> bool);
-        let cases: [Case; 5] = [
+        let cases: [Case; 7] = [
             ("startup", |_| {}, |pacer| pacer.startup_due),
             ("confirming", |_| {}, |pacer| pacer.confirm_due),
             ("ladder", deeper, |pacer| {
@@ -7709,6 +7735,22 @@ mod tests {
                     && !pacer.startup_due
                     && !pacer.recheck_due
             }),
+            (
+                "drain after a startup probe's start",
+                |sim| {
+                    startup_spent(sim, false);
+                    deeper(sim);
+                },
+                |pacer| pacer.skip_due > 0 && !pacer.probe_due && !pacer.confirm_due,
+            ),
+            (
+                "drain after a startup probe dropped after idle",
+                |sim| {
+                    startup_spent(sim, true);
+                    deeper(sim);
+                },
+                |pacer| pacer.skip_due > 0 && !pacer.probe_due && !pacer.confirm_due,
+            ),
         ];
         for (name, setup, due) in cases {
             let mut sim = dell(600 * US);
@@ -7721,7 +7763,7 @@ mod tests {
             let skip = sim.pacer.skip_due;
             let dropped = sim.pacer.counts().dropped_after_idle;
             sim.pacer.set_path(full);
-            let kept = name == "drain";
+            let kept = name.starts_with("drain");
             assert_eq!(
                 (sim.pacer.skip_due, sim.pacer.counts().dropped_after_idle),
                 if kept {
@@ -8786,26 +8828,40 @@ mod tests {
         let (cold, _) = sim.pacer.lead_of(true);
         assert_eq!((warm, cold), (signed_us(4_000), signed_us(1_000)));
         let floor = sim.pacer.floor();
-        let edge = sim.pacer.last_target_ns.expect("a frame") + sim.pacer.queue_ns(floor);
-        assert!(!sim.pacer.after_idle(edge) && sim.pacer.after_idle(edge + t));
-        // Between the edge's warm and cold starts.
-        let now = add_signed(edge - WORK, -(warm + cold) / 2);
-        assert!(now > sim.now);
-        let mut decided = sim.pacer.clone();
-        let _ = decided.decide(now, WORK);
-        let plan = decided.plan.expect("a plan, held");
-        assert_eq!(
-            (plan.target_ns, plan.after_idle, plan.reserve_ns),
-            (edge + t, true, cold),
-            "plain"
-        );
-        let at = sim.pacer.glass_on(edge, floor);
-        let (plan, _) = sim.pacer.present_plan_of(now, WORK, at);
-        assert_eq!(
-            (plan.target_ns, plan.after_idle, plan.reserve_ns),
-            (edge + t, true, cold),
-            "present"
-        );
+        let last = sim.pacer.last_target_ns.expect("a frame");
+        let anchor = sim.pacer.grid().anchor_ns().expect("an anchor");
+        assert_eq!((last - anchor) % t, 0);
+        // On the exact grid, and on one whose anchor came a nanosecond or
+        // an eighth of a refresh late, where the edge's refresh is still
+        // not after idle (F-710): the reach-back row is led at the cold
+        // lead itself (F-710 gap check r2-2).
+        for late in [0, 1, t / 8] {
+            let mut pacer = sim.pacer.clone();
+            if late > 0 {
+                pacer.grid.observe(anchor + late);
+            }
+            let edge = last + pacer.queue_ns(floor) + late;
+            assert!(!pacer.after_idle(edge) && pacer.after_idle(edge + t));
+            let (cold, _) = pacer.lead_of(true);
+            // Between the edge's warm and cold starts.
+            let now = add_signed(edge - WORK, -(warm + cold) / 2);
+            assert!(now > sim.now);
+            let mut decided = pacer.clone();
+            let _ = decided.decide(now, WORK);
+            let plan = decided.plan.expect("a plan, held");
+            assert_eq!(
+                (plan.target_ns, plan.after_idle, plan.reserve_ns),
+                (edge + t, true, cold),
+                "plain, {late} ns late"
+            );
+            let at = pacer.glass_on(edge, floor);
+            let (plan, _) = pacer.present_plan_of(now, WORK, at);
+            assert_eq!(
+                (plan.target_ns, plan.after_idle, plan.reserve_ns),
+                (edge + t, true, cold),
+                "present, {late} ns late"
+            );
+        }
     }
 
     /// F-710: at floor 0 with two drawables, a frame on the queue's last
@@ -8832,10 +8888,12 @@ mod tests {
             0,
             "the anchor on the targets' refreshes"
         );
-        // A cold lead is held at the start; the warm one is planned from
-        // the GPU prediction.
+        // A cold lead is held, no shorter than the warm one (F-508 C-2);
+        // the warm one is planned from the GPU prediction. The idle rows
+        // are led at the cold lead itself (F-710's first check, finding 6).
         let (warm, lead) = sim.pacer.lead_of(false);
-        assert!(!lead.held && sim.pacer.lead_of(true).1.held);
+        let (cold, cold_lead) = sim.pacer.lead_of(true);
+        assert!(!lead.held && cold_lead.held && cold >= warm);
         // The anchor `late` past the targets' refreshes: the grid's
         // targets move with it.
         for (late, idle) in [
@@ -8864,7 +8922,7 @@ mod tests {
                     plan.reserve_ns,
                     plan.lead.held
                 ),
-                (target, idle, warm, idle),
+                (target, idle, if idle { cold } else { warm }, idle),
                 "plain, {late} ns late"
             );
             let at = pacer.glass_on(target, floor);
@@ -8876,7 +8934,7 @@ mod tests {
                     plan.reserve_ns,
                     plan.lead.held
                 ),
-                (target, idle, warm, idle),
+                (target, idle, if idle { cold } else { warm }, idle),
                 "present, {late} ns late"
             );
         }
@@ -8947,6 +9005,61 @@ mod tests {
             (dropped, 0)
         );
         assert_eq!(pacer.judge_from, Some(edge));
+    }
+
+    /// F-508 on F-710 (the F-710 gap check's findings 2 and 3): at floor 0
+    /// with two drawables, on a grid whose anchor came `late` past the
+    /// targets' refreshes, a skip of one counts the refreshes the frame's
+    /// own target leaves empty after the newest started frame's (C-1), and
+    /// the target it drains to is tested against the after-idle edge with
+    /// F-710's tolerance, as a plain frame and as a present deadline's. A
+    /// frame aimed at the next target moves onto the queue's last refresh;
+    /// a frame already aimed there leaves the refresh before it empty and
+    /// stays, with no repeat. A nanosecond or an eighth of a refresh late,
+    /// that refresh is not after idle: the frame is led warm, the skip
+    /// spent and judged from it. An eighth and a nanosecond late, it is:
+    /// led as after idle (no shorter than warm, held) and the skip dropped.
+    #[test]
+    fn a_skip_on_a_late_anchor_meets_the_edge_with_its_tolerance() {
+        let mut sim = Sim::gpu_end(PANEL, 0, 0, MS, 3_000 * US).with_drawables(1_100 * US);
+        sim.run(200);
+        let floor = sim.pacer.floor();
+        assert_eq!((floor, PANEL.drawables()), (Some(0), 2));
+        let t = sim.pacer.grid().period_ns();
+        let last = sim.pacer.last_target_ns.expect("a frame");
+        let anchor = sim.pacer.grid().anchor_ns().expect("an anchor");
+        assert_eq!((last - anchor) % t, 0);
+        let (warm, lead) = sim.pacer.lead_of(false);
+        let (cold, cold_lead) = sim.pacer.lead_of(true);
+        assert!(!lead.held && cold_lead.held);
+        for (late, idle) in [(1, false), (t / 8, false), (t / 8 + 1, true)] {
+            let edge = last + 2 * t + late;
+            for own in [last + t + late, edge] {
+                for present in [false, true] {
+                    let case = format!("{late} ns late, own +{}, present {present}", own - last);
+                    let mut pacer = sim.pacer.clone();
+                    pacer.grid.observe(anchor + late);
+                    pacer.skip_due = 1;
+                    // Deciding where the first refresh the frame can make is
+                    // its own target.
+                    let now = add_signed(own - t / 2 - WORK, -warm);
+                    assert!(now > sim.now, "{case}");
+                    let deadline = present.then(|| pacer.glass_on(own, floor) - t / 3);
+                    let dropped = pacer.counts().dropped_after_idle;
+                    let start = by_hand(&mut pacer, now, deadline);
+                    assert_eq!((start.target_ns, start.lead_held), (edge, idle), "{case}");
+                    assert_eq!(start.reserve_ns, if idle { cold } else { warm }, "{case}");
+                    let pending = pacer.pending.expect("started");
+                    assert_eq!(pending.after_idle, idle, "{case}");
+                    assert_eq!(
+                        (pacer.counts().dropped_after_idle, pacer.skip_due),
+                        (dropped + u64::from(idle), 0),
+                        "{case}"
+                    );
+                    assert_eq!(pacer.judge_from, Some(edge), "{case}");
+                }
+            }
+        }
     }
 
     /// F-446 (Neon, F-446 council): a skip due that moves a present
@@ -9404,6 +9517,59 @@ mod tests {
         let pending = sim.pacer.pending.expect("started");
         assert!(!pending.after_idle && pending.lead.check);
         assert!(sim.pacer.check.is_some_and(|check| check.planned));
+    }
+
+    /// F-508 on F-710 (F-710's first check, finding 5a): with a rise check
+    /// due, a frame aimed at the queue's last refresh on a grid whose
+    /// anchor came `late`, its call at the ceiling on time, meets the
+    /// after-idle edge with F-710's tolerance at the ceiling rule, as a
+    /// plain frame and as a present deadline's. A nanosecond or an eighth
+    /// of a refresh late it is the check's frame there, called at the
+    /// ceiling, and its start keeps the check; an eighth and a nanosecond
+    /// late it is after idle, led off the ceiling, and its start drops the
+    /// check.
+    #[test]
+    fn a_check_on_the_edge_on_a_late_anchor_meets_the_edges_tolerance() {
+        let t = DELL.period_ns;
+        let sim = with_a_check();
+        let floor = sim.pacer.floor();
+        let last = sim.pacer.last_target_ns.expect("a frame");
+        let anchor = sim.pacer.grid().anchor_ns().expect("an anchor");
+        assert_eq!((last - anchor) % t, 0);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        for (late, idle) in [(1, false), (t / 8, false), (t / 8 + 1, true)] {
+            for present in [false, true] {
+                let case = format!("{late} ns late, present {present}");
+                let mut pacer = sim.pacer.clone();
+                pacer.grid.observe(anchor + late);
+                pacer.plan = None;
+                pacer.skip_due = 0;
+                pacer.probe_due = false;
+                pacer.confirm_due = false;
+                assert!(pacer.check.is_some_and(|check| !check.planned));
+                let target = last + pacer.queue_ns(floor) + late;
+                // A tenth of a millisecond before the ceiling's call less
+                // the work: on time for it.
+                let now = add_signed(target, -ceiling) - WORK - 100 * US;
+                assert!(now > sim.now, "{case}");
+                assert_eq!(pacer.plan_at_of(now, WORK).target_ns, target, "{case}");
+                let deadline = present.then(|| pacer.glass_on(target, floor) - t / 3);
+                let start = by_hand(&mut pacer, now, deadline);
+                assert_eq!(start.target_ns, target, "{case}");
+                assert_eq!(start.reserve_ns == ceiling, !idle, "{case}: {start:?}");
+                let pending = pacer.pending.expect("started");
+                assert_eq!(
+                    (pending.after_idle, pending.lead.check),
+                    (idle, !idle),
+                    "{case}"
+                );
+                assert_eq!(
+                    pacer.check.map(|check| check.planned),
+                    (!idle).then_some(true),
+                    "{case}: the check kept by its frame, or dropped"
+                );
+            }
+        }
     }
 
     /// F-508 (Fable round 2, F1): a held plan that kept its own target on
