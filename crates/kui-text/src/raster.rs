@@ -15,10 +15,10 @@ use swash::zeno::{self, Angle, Command, Fill, Format, PathData, Transform, Vecto
 
 use crate::GlyphKey;
 use crate::color_glyph::{
-    APPLE_COLOR_EMOJI, APPLE_EMOJI_SIDE_EM, Anchor, ColorClass, Resolved, Sbix, choose_strike,
-    drawable, place,
+    APPLE_COLOR_EMOJI, APPLE_EMOJI_SIDE_EM, Anchor, CbdtImage, Cblc, ColorClass, MAX_SIDE,
+    Resolved, Sbix, choose_strike, drawable, place,
 };
-use crate::resample::Resampler;
+use crate::resample::{KEEP_TEXELS, Resampler};
 
 /// A face of the font library at the weight it draws, as a style
 /// resolves it ([`crate::StylePrewarm::face`]).
@@ -200,29 +200,24 @@ pub(crate) fn unpremultiply(pixels: &mut [u8]) {
 }
 
 /// Render the glyph `key` names with `scaler` into `out`, as cosmic-text
-/// does; returns whether the face has an image for it. A colour outline
-/// glyph comes out un-premultiplied ([`straighten`]).
+/// does, but for colour bitmaps: returns whether the face has an image for
+/// it. A colour outline glyph comes out premultiplied, as swash composites
+/// it ([`straighten`] makes it straight). swash's own colour bitmap path
+/// is not offered: a colour bitmap face's glyphs are KUI's
+/// ([`GlyphRasterizer::bitmap`]), and what KUI's readers do not draw is
+/// not handed to swash's unbounded one.
 fn render(scaler: &mut Scaler<'_>, key: &CacheKey, out: &mut RasterImage) -> bool {
     // `render_into` resizes the pixels without zeroing what an earlier
     // glyph left; a fresh image (`get_image_uncached`) starts at zero.
     out.0.clear();
-    let drawn = Render::new(&[
-        Source::ColorOutline(0),
-        Source::ColorBitmap(StrikeWith::BestFit),
-        Source::Outline,
-    ])
-    .format(Format::Alpha)
-    .offset(offset_of(key))
-    .transform(skew_of(key))
-    .render_into(scaler, key.glyph_id, &mut out.0);
-    if drawn {
-        straighten(&mut out.0);
-    }
-    drawn
+    Render::new(&[Source::ColorOutline(0), Source::Outline])
+        .format(Format::Alpha)
+        .offset(offset_of(key))
+        .transform(skew_of(key))
+        .render_into(scaler, key.glyph_id, &mut out.0)
 }
 
-/// Un-premultiply `image` if it is swash's colour outline composite; a
-/// colour bitmap swash decoded (a face with both) is straight already.
+/// Un-premultiply `image` if it is swash's colour outline composite.
 fn straighten(image: &mut SwashImage) {
     if matches!(image.source, Source::ColorOutline(_)) && image.content == Content::Color {
         unpremultiply(&mut image.data);
@@ -232,7 +227,10 @@ fn straighten(image: &mut SwashImage) {
 /// What the rasterizer knows of the bitmap face it last drew from.
 #[derive(Clone, Copy, Debug)]
 struct BitmapFace {
-    id: fontdb::ID,
+    /// swash's key for the loaded face: unique to it in the process, so a
+    /// rasterizer handed faces of two libraries never reads one's facts
+    /// for the other's (a fontdb id is unique only in its database).
+    key: swash::CacheKey,
     /// Its images are sbix PNGs (else CBDT bitmaps).
     sbix: bool,
     /// Apple Color Emoji: centre-anchored images ([`Anchor::Centre`]).
@@ -249,6 +247,8 @@ struct Found {
     /// with its decode.
     record: Option<Resolved>,
     anchor: Anchor,
+    /// A raw bitmap of a 1-8-bit CBDT strike: drawn as coverage.
+    coverage: bool,
 }
 
 /// The colour bitmap path's state: the last face's facts, a decoded image
@@ -259,24 +259,34 @@ struct ColorBitmaps {
     face: Option<BitmapFace>,
     decoded: SwashImage,
     resampler: Resampler,
+    /// A coverage bitmap as RGBA (white, its coverage the alpha), for the
+    /// resampler.
+    mask: Vec<u8>,
     /// k for Apple Color Emoji, when a test sets one other than
     /// [`APPLE_EMOJI_SIDE_EM`].
     #[cfg(test)]
     side_em: Option<f32>,
-    /// The colour class of the face last asked ([`Self::class`]).
-    class: Option<(fontdb::ID, ColorClass)>,
+    /// The colour class of the face last asked ([`Self::class`]), by
+    /// swash's key for it (as [`BitmapFace::key`]).
+    class: Option<(swash::CacheKey, ColorClass)>,
 }
+
+/// The bytes a rasterizer keeps between glyphs in each of its decoded and
+/// coverage images: an RGBA image of the resampler's kept size
+/// ([`KEEP_TEXELS`]), past Apple Color Emoji's largest strike. A larger
+/// image gives the rest back once drawn.
+const KEEP_IMAGE_BYTES: usize = KEEP_TEXELS * 4;
 
 impl ColorBitmaps {
     /// `font`'s colour class, read from its tables once while it is the
     /// face asked.
     fn class(&mut self, font: &RasterFont) -> ColorClass {
-        let id = font.0.id();
+        let swash = font.as_swash();
         match self.class {
-            Some((held, class)) if held == id => class,
+            Some((held, class)) if held == swash.key => class,
             _ => {
-                let class = ColorClass::of(&font.as_swash());
-                self.class = Some((id, class));
+                let class = ColorClass::of(&swash);
+                self.class = Some((swash.key, class));
                 class
             }
         }
@@ -284,17 +294,16 @@ impl ColorBitmaps {
 
     /// `font`'s facts, read once while it is the face drawn from.
     fn face(&mut self, font: &RasterFont) -> BitmapFace {
-        let id = font.0.id();
-        if let Some(face) = self.face.filter(|face| face.id == id) {
+        let swash = font.as_swash();
+        if let Some(face) = self.face.filter(|face| face.key == swash.key) {
             return face;
         }
-        let swash = font.as_swash();
         let apple = swash
             .localized_strings()
             .find_by_id(swash::StringId::Family, None)
             .is_some_and(|name| name.chars().eq(APPLE_COLOR_EMOJI.chars()));
         let face = BitmapFace {
-            id,
+            key: swash.key,
             sbix: Sbix::of(&swash).is_some(),
             apple,
         };
@@ -304,7 +313,9 @@ impl ColorBitmaps {
 
     /// The strike that draws `glyph` at `size` px, and what it holds:
     /// `None` when no strike holds the glyph, `Err` when the one chosen
-    /// holds a record KUI does not draw.
+    /// holds a record or image KUI does not draw. Both tables are read by
+    /// KUI's clamped readers ([`Sbix`], [`Cblc`]), so a strike count past
+    /// the table costs a walk of the table at most.
     fn find(
         &self,
         face: BitmapFace,
@@ -342,23 +353,30 @@ impl ColorBitmaps {
                         Anchor::Origin
                     },
                     record: Some(record),
+                    coverage: false,
                 }),
                 Ok(None) | Err(()) => Err(ColorFailed),
             })
         } else {
-            let holding = swash
-                .color_strikes()
-                .enumerate()
-                .filter(|(_, strike)| strike.contains(glyph))
-                .map(|(index, strike)| (index, strike.ppem()));
+            let cblc = Cblc::of(swash)?;
+            let holding = (0..cblc.strike_count()).filter_map(|index| {
+                cblc.image(index, glyph)?;
+                Some((index, cblc.strike(index)?.0))
+            });
             let index = choose_strike(holding, drawn)?;
-            let ppem = swash.color_strikes().nth(index)?.ppem();
-            Some(Ok(Found {
+            let (ppem, _) = cblc.strike(index)?;
+            let found = |coverage| Found {
                 strike: index as u32,
                 ppem,
                 record: None,
                 anchor: Anchor::Origin,
-            }))
+                coverage,
+            };
+            Some(match cblc.image(index, glyph)? {
+                CbdtImage::Png => Ok(found(false)),
+                CbdtImage::Coverage => Ok(found(true)),
+                CbdtImage::Other => Err(ColorFailed),
+            })
         }
     }
 }
@@ -535,9 +553,12 @@ impl GlyphRasterizer {
     /// `font` must be the face `key` names.
     ///
     /// A glyph of a colour bitmap face (sbix, CBDT) that some strike holds
-    /// is drawn by KUI ([`Self::bitmap`]), straight-alpha sRGB RGBA; one it
-    /// cannot draw is [`ColorFailed`]. Any other glyph is swash's, as
-    /// cosmic-text draws it, a colour outline un-premultiplied.
+    /// is drawn by KUI ([`Self::bitmap`]), straight-alpha sRGB RGBA (a
+    /// 1-8-bit CBDT strike's as coverage); one it cannot draw is
+    /// [`ColorFailed`]. Any other glyph is swash's, as cosmic-text draws
+    /// it, a colour outline un-premultiplied, but never from swash's own
+    /// colour bitmap path: a glyph no strike holds is drawn from its
+    /// outline, if it has one, and a COLR face's bitmaps draw nothing.
     ///
     /// # Errors
     ///
@@ -555,14 +576,36 @@ impl GlyphRasterizer {
             return drawn;
         }
         let mut scaler = scaler_for(&mut self.context, font, &key);
-        Ok(render(&mut scaler, &key, out))
+        let drawn = render(&mut scaler, &key, out);
+        if drawn {
+            straighten(&mut out.0);
+        }
+        Ok(drawn)
     }
 
     /// Draw `key`'s colour bitmap glyph into `out` at its box
     /// ([`place`]): its strike's PNG (or CBDT bitmap) decoded at the
     /// strike's own size, then resampled (mirrored for a `flip` record) to
-    /// the box. `None` when no strike holds the glyph.
+    /// the box; a raw bitmap of a 1-8-bit CBDT strike as coverage, through
+    /// the same resample. `None` when no strike holds the glyph.
     fn bitmap(
+        &mut self,
+        font: &RasterFont,
+        key: &CacheKey,
+        out: &mut RasterImage,
+    ) -> Option<Result<bool, ColorFailed>> {
+        let drawn = self.draw_bitmap(font, key, out);
+        for bytes in [&mut self.color.decoded.data, &mut self.color.mask] {
+            if bytes.capacity() > KEEP_IMAGE_BYTES {
+                bytes.clear();
+                bytes.shrink_to(KEEP_IMAGE_BYTES);
+            }
+        }
+        drawn
+    }
+
+    /// [`Self::bitmap`]'s drawing, its buffers left as they grew.
+    fn draw_bitmap(
         &mut self,
         font: &RasterFont,
         key: &CacheKey,
@@ -595,7 +638,12 @@ impl GlyphRasterizer {
         let image_glyph = found
             .record
             .map_or(key.glyph_id, |record| record.image_glyph);
-        let decoded = &mut self.color.decoded;
+        let ColorBitmaps {
+            decoded,
+            resampler,
+            mask,
+            ..
+        } = &mut self.color;
         decoded.clear();
         let mut scaler = self
             .context
@@ -603,9 +651,14 @@ impl GlyphRasterizer {
             .size(f32::from(found.ppem))
             .hint(false)
             .build();
+        let content = if found.coverage {
+            Content::Mask
+        } else {
+            Content::Color
+        };
         let decoded_ok =
             scaler.scale_color_bitmap_into(image_glyph, StrikeWith::Index(found.strike), decoded)
-                && decoded.content == Content::Color;
+                && decoded.content == content;
         let image = [decoded.placement.width, decoded.placement.height];
         let origin = match found.record {
             Some(record) => (record.size == image).then_some(record.origin),
@@ -619,7 +672,10 @@ impl GlyphRasterizer {
                     .map(<[i16; 2]>::from)
             }
         };
-        let Some(origin) = origin.filter(|_| decoded_ok && image[0] > 0 && image[1] > 0) else {
+        // A CBDT image's size comes from its decode (a PNG's header can
+        // name any): bounded here, before the resample.
+        let sized = image.iter().all(|side| (1..=MAX_SIDE).contains(side));
+        let Some(origin) = origin.filter(|_| decoded_ok && sized) else {
             return Some(Err(ColorFailed));
         };
         let bounds = place(found.anchor, size, advance, found.ppem, image, origin);
@@ -628,12 +684,29 @@ impl GlyphRasterizer {
         };
         let [left, top, ..] = bounds;
         let flip = found.record.is_some_and(|record| record.flip);
-        if !self
-            .color
-            .resampler
-            .resample(&decoded.data, image, flip, to, &mut out.0.data)
-        {
+        let pixels: &[u8] = if found.coverage {
+            // Coverage resamples as white whose alpha is the coverage.
+            if decoded.data.len() as u64 != u64::from(image[0]) * u64::from(image[1]) {
+                return Some(Err(ColorFailed));
+            }
+            mask.clear();
+            for &coverage in &decoded.data {
+                mask.extend_from_slice(&[255, 255, 255, coverage]);
+            }
+            mask
+        } else {
+            &decoded.data
+        };
+        if !resampler.resample(pixels, image, flip, to, &mut out.0.data) {
             return Some(Err(ColorFailed));
+        }
+        if found.coverage {
+            // Back to one byte a pixel: the alpha.
+            let texels = out.0.data.len() / 4;
+            for at in 0..texels {
+                out.0.data[at] = out.0.data[at * 4 + 3];
+            }
+            out.0.data.truncate(texels);
         }
         out.0.placement = swash::zeno::Placement {
             left,
@@ -641,7 +714,7 @@ impl GlyphRasterizer {
             width: to[0],
             height: to[1],
         };
-        out.0.content = Content::Color;
+        out.0.content = content;
         out.0.source = Source::ColorBitmap(StrikeWith::Index(found.strike));
         Some(Ok(true))
     }
@@ -702,6 +775,7 @@ impl GlyphRasterizer {
         }
         let mut scaler = scaler_for(&mut self.context, font, &key);
         if class == ColorClass::Outline {
+            // The box only: drawn, not straightened.
             return if render(&mut scaler, &key, &mut self.image) {
                 box_of(self.image.0.placement)
             } else {

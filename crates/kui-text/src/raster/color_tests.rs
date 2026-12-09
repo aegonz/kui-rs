@@ -7,6 +7,7 @@ use swash::scale::StrikeWith;
 use swash::scale::image::Content;
 
 use super::*;
+use crate::color_glyph::tests::{png_header, record, table_of};
 use crate::library::tests::{TUFFY, bundled};
 use crate::{FontLibrary, TextEngine, TextStyle};
 
@@ -149,8 +150,8 @@ fn colr_without_cpal_is_plain() {
     assert_eq!(ColorClass::of(&swash), ColorClass::None);
 }
 
-/// Only swash's colour outline composite is premultiplied: a colour
-/// bitmap it decoded (from a face with both) is handed on as it came.
+/// Only swash's colour outline composite is premultiplied: an image from
+/// any other source is handed on as it came.
 #[test]
 fn only_a_colour_outline_is_un_premultiplied() {
     let premultiplied = vec![100, 50, 25, 128];
@@ -159,7 +160,7 @@ fn only_a_colour_outline_is_un_premultiplied() {
     image.data.clone_from(&premultiplied);
     image.source = Source::ColorBitmap(StrikeWith::BestFit);
     straighten(&mut image);
-    assert_eq!(image.data, premultiplied, "a decoded bitmap is straight");
+    assert_eq!(image.data, premultiplied, "not a colour outline");
     image.source = Source::ColorOutline(0);
     straighten(&mut image);
     assert_eq!(image.data, [199, 100, 50, 128]);
@@ -183,7 +184,7 @@ fn unpremultiply_divides_by_alpha() {
 #[test]
 fn an_sbix_record_past_one_level_fails() {
     let mut maxp = 0x0000_5000_u32.to_be_bytes().to_vec();
-    maxp.extend_from_slice(&4_u16.to_be_bytes());
+    maxp.extend_from_slice(&crate::color_glyph::tests::TABLE_GLYPHS.to_be_bytes());
     let file = font_file(&[
         (*b"maxp", maxp),
         (*b"sbix", crate::color_glyph::tests::table()),
@@ -191,7 +192,7 @@ fn an_sbix_record_past_one_level_fails() {
     let swash = FontRef::from_index(&file, 0).expect("the file reads");
     assert_eq!(ColorClass::of(&swash), ColorClass::Bitmap);
     let face = BitmapFace {
-        id: fontdb::ID::dummy(),
+        key: swash.key,
         sbix: true,
         apple: false,
     };
@@ -214,6 +215,371 @@ fn an_sbix_record_past_one_level_fails() {
         panic!("a PNG is found");
     };
     assert_eq!(png.record.map(|record| record.origin), Some([300, -4]));
+    // Apple's face centres an image whose origin offsets are 0 and places
+    // any other by its offsets.
+    let apple = BitmapFace {
+        apple: true,
+        ..face
+    };
+    let found = |glyph| match bitmaps.find(apple, &swash, glyph, 20.0) {
+        Some(Ok(found)) => found.anchor,
+        _ => panic!("glyph {glyph} is found"),
+    };
+    assert_eq!(found(1), Anchor::Origin, "origin (300, -4)");
+    assert_eq!(
+        found(2),
+        Anchor::apple(APPLE_EMOJI_SIDE_EM),
+        "a flip, origin (0, 0)"
+    );
+}
+
+/// A PNG of `w` × `h` texels, `texel(x, y)` each, 8 bits a channel RGBA,
+/// stored (not compressed). Its CRCs are zero: no reader KUI uses checks
+/// them.
+fn png(w: u32, h: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            raw.extend_from_slice(&texel(x, y));
+        }
+    }
+    let len = u16::try_from(raw.len()).expect("one stored block");
+    let mut zlib = vec![0x78, 0x01, 0x01];
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut file = png_header(w, h, 8);
+    file.extend_from_slice(&[0; 4]);
+    file.extend_from_slice(&(zlib.len() as u32).to_be_bytes());
+    file.extend_from_slice(b"IDAT");
+    file.extend_from_slice(&zlib);
+    file.extend_from_slice(&[0; 4]);
+    file.extend_from_slice(&0_u32.to_be_bytes());
+    file.extend_from_slice(b"IEND");
+    file.extend_from_slice(&[0; 4]);
+    file
+}
+
+/// Tuffy's glyph for `ch`.
+fn tuffy_glyph(ch: char) -> u16 {
+    FontRef::from_index(TUFFY, 0)
+        .expect("Tuffy reads")
+        .charmap()
+        .map(ch)
+}
+
+/// An sbix table over Tuffy's glyphs, one 20 ppem strike: `records` by
+/// character, every other glyph without one.
+fn tuffy_sbix(records: &[(char, Vec<u8>)]) -> Vec<u8> {
+    let count = FontRef::from_index(TUFFY, 0)
+        .expect("Tuffy reads")
+        .metrics(&[])
+        .glyph_count;
+    let mut by_glyph = vec![Vec::new(); usize::from(count)];
+    for (ch, record) in records {
+        by_glyph[usize::from(tuffy_glyph(*ch))].clone_from(record);
+    }
+    table_of(&by_glyph)
+}
+
+/// Opaque red in the left half, opaque blue in the right.
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+fn red_blue(w: u32, h: u32) -> Vec<u8> {
+    png(w, h, |x, _| if x < w / 2 { RED } else { BLUE })
+}
+
+/// What drawing `ch` at `size` px in the only face of `library` gives:
+/// the rasterizer's answer, its ink box and its image.
+fn draw(
+    library: &FontLibrary,
+    ch: char,
+    size: f32,
+) -> (Result<bool, ColorFailed>, Option<[i32; 4]>, RasterImage) {
+    let mut engine = TextEngine::new(library);
+    let shaped = engine
+        .shape_style(
+            &ch.to_string(),
+            &TextStyle::default().font_size(size),
+            None,
+            1.0,
+        )
+        .clone();
+    let (key, _) = shaped.glyph_runs()[0].located().next().expect("a glyph");
+    let font = engine.font_of(key).expect("the face").clone();
+    let mut rasterizer = GlyphRasterizer::new();
+    let mut out = RasterImage::new();
+    let drawn = rasterizer.rasterize_key(&font, key, &mut out);
+    (drawn, rasterizer.ink_box(&font, key), out)
+}
+
+/// The image's texels, four bytes each.
+fn texels(out: &RasterImage) -> Vec<[u8; 4]> {
+    out.0
+        .data
+        .chunks_exact(4)
+        .map(|t| [t[0], t[1], t[2], t[3]])
+        .collect()
+}
+
+/// A synthetic sbix face (Tuffy with one 20 ppem strike) through the
+/// rasterizer's own entry points, on every platform. A PNG draws at its
+/// strike's size as decoded, and at half by the resampler; a `flip`
+/// mirrors it, placed by its own origin; a `dupe` is placed by its
+/// target's. A header-only PNG fails, counted, at its decode but has its
+/// box (the box needs none); a `jpg `, a `dupe` of a `flip` and a 16-bit
+/// PNG fail and have none. A glyph with no record draws its outline.
+#[test]
+fn an_sbix_face_draws_through_the_rasterizer() {
+    let file = font_file(&{
+        let mut tables = tables_of(TUFFY);
+        tables.push((
+            *b"sbix",
+            tuffy_sbix(&[
+                ('A', record([2, -2], b"png ", &red_blue(4, 4))),
+                ('B', record([0, 0], b"png ", &png_header(4, 4, 8))),
+                ('C', record([0, 0], b"jpg ", &[0xff, 0xd8, 0xff])),
+                (
+                    'D',
+                    record([0, 0], b"dupe", &tuffy_glyph('F').to_be_bytes()),
+                ),
+                ('E', record([0, 0], b"png ", &png_header(4, 4, 16))),
+                (
+                    'F',
+                    record([0, 0], b"flip", &tuffy_glyph('A').to_be_bytes()),
+                ),
+                (
+                    'G',
+                    record([5, 5], b"dupe", &tuffy_glyph('A').to_be_bytes()),
+                ),
+            ]),
+        ));
+        tables
+    });
+    let library = bundled().font_data(file).default_family("Tuffy").build();
+    let shaped = TextEngine::new(&library)
+        .shape_style("A", &TextStyle::default(), None, 1.0)
+        .clone();
+    assert!(shaped.has_color_faces());
+
+    let (drawn, ink, out) = draw(&library, 'A', 20.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(out.0.content, Content::Color);
+    assert_eq!(ink, Some([2, -2, 6, 2]), "by its origin (2, -2)");
+    assert_eq!(ink, box_of(out.0.placement));
+    assert_eq!(texels(&out), [RED, RED, BLUE, BLUE].repeat(4));
+
+    let (drawn, ink, out) = draw(&library, 'A', 10.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(ink, Some([1, -1, 3, 1]));
+    assert_eq!(ink, box_of(out.0.placement));
+    assert_eq!(texels(&out), [RED, BLUE].repeat(2), "resampled to half");
+
+    let (drawn, ink, out) = draw(&library, 'F', 20.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(ink, Some([0, -4, 4, 0]), "a flip, by its own origin");
+    assert_eq!(texels(&out), [BLUE, BLUE, RED, RED].repeat(4));
+
+    let (drawn, ink, out) = draw(&library, 'G', 20.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(ink, Some([2, -2, 6, 2]), "a dupe, by its target's origin");
+    assert_eq!(texels(&out), [RED, RED, BLUE, BLUE].repeat(4));
+
+    let (drawn, ink, out) = draw(&library, 'B', 20.0);
+    assert_eq!(drawn, Err(ColorFailed), "a PNG that does not decode");
+    assert!(out.0.data.is_empty());
+    assert_eq!(ink, Some([0, -4, 4, 0]), "its box, from the record");
+
+    for ch in ['C', 'D', 'E'] {
+        let (drawn, ink, _) = draw(&library, ch, 20.0);
+        assert_eq!((drawn, ink), (Err(ColorFailed), None), "{ch}");
+    }
+
+    let (drawn, ink, out) = draw(&library, 'H', 20.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(out.0.content, Content::Mask, "no record: its outline");
+    assert!(matches!(out.0.source, Source::Outline));
+    assert_eq!(ink, box_of(out.0.placement));
+}
+
+/// One rasterizer handed faces of two libraries keeps their facts apart:
+/// the two faces share a fontdb id (each the first in its own database),
+/// so facts keyed by it would draw the sbix face's `A` as the plain one's
+/// outline.
+#[test]
+fn a_rasterizer_keeps_two_libraries_faces_apart() {
+    let mut tables = tables_of(TUFFY);
+    tables.push((
+        *b"sbix",
+        tuffy_sbix(&[('A', record([0, 0], b"png ", &red_blue(4, 4)))]),
+    ));
+    let plain = crate::library::tests::tuffy();
+    let sbix = bundled()
+        .font_data(font_file(&tables))
+        .default_family("Tuffy")
+        .build();
+    let mut rasterizer = GlyphRasterizer::new();
+    let mut out = RasterImage::new();
+    let mut ids = Vec::new();
+    for (library, content) in [(&plain, Content::Mask), (&sbix, Content::Color)] {
+        let mut engine = TextEngine::new(library);
+        let shaped = engine
+            .shape_style("A", &TextStyle::default().font_size(20.0), None, 1.0)
+            .clone();
+        let (key, _) = shaped.glyph_runs()[0].located().next().expect("a glyph");
+        let font = engine.font_of(key).expect("the face").clone();
+        ids.push(font.0.id());
+        assert_eq!(rasterizer.rasterize_key(&font, key, &mut out), Ok(true));
+        assert_eq!(out.0.content, content);
+    }
+    assert_eq!(ids[0], ids[1], "the same fontdb id");
+}
+
+/// A face with colour outlines and an sbix strike draws its glyphs from
+/// COLR or their outlines, never its bitmaps: swash's colour bitmap path
+/// is not asked (the COLR and bitmap hybrid limit).
+#[test]
+fn a_colr_face_s_bitmaps_draw_nothing() {
+    let mut tables = tables_of(&tuffy_with_colr());
+    tables.push((
+        *b"sbix",
+        tuffy_sbix(&[('B', record([0, 0], b"png ", &red_blue(4, 4)))]),
+    ));
+    let library = bundled()
+        .font_data(font_file(&tables))
+        .default_family("Tuffy")
+        .build();
+    let (drawn, ink, out) = draw(&library, 'B', 20.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(out.0.content, Content::Mask);
+    assert!(
+        matches!(out.0.source, Source::Outline),
+        "its outline, not its PNG"
+    );
+    assert_eq!(ink, box_of(out.0.placement));
+    let (drawn, _, out) = draw(&library, 'A', 20.0);
+    assert_eq!(drawn, Ok(true));
+    assert!(matches!(out.0.source, Source::ColorOutline(0)));
+}
+
+/// One CBLC strike of [`cbdt_tables`]: ppem, bit depth, the glyph it holds
+/// alone, its image format and image (metrics and data, as CBDT holds it).
+type CbdtStrike = (u8, u8, char, u16, Vec<u8>);
+
+/// CBLC and CBDT tables over Tuffy's glyphs: each strike one index
+/// subtable of format 1 over its glyph.
+fn cbdt_tables(strikes: &[CbdtStrike]) -> (Vec<u8>, Vec<u8>) {
+    let mut cbdt = vec![0, 3, 0, 0];
+    let mut cblc = Vec::new();
+    cblc.extend_from_slice(&3u16.to_be_bytes());
+    cblc.extend_from_slice(&0u16.to_be_bytes());
+    cblc.extend_from_slice(&(strikes.len() as u32).to_be_bytes());
+    let mut arrays = Vec::new();
+    let mut at = 8 + 48 * strikes.len();
+    for (ppem, depth, ch, format, image) in strikes {
+        let glyph = tuffy_glyph(*ch);
+        let mut array = Vec::new();
+        array.extend_from_slice(&glyph.to_be_bytes());
+        array.extend_from_slice(&glyph.to_be_bytes());
+        array.extend_from_slice(&8u32.to_be_bytes());
+        array.extend_from_slice(&1u16.to_be_bytes());
+        array.extend_from_slice(&format.to_be_bytes());
+        array.extend_from_slice(&(cbdt.len() as u32).to_be_bytes());
+        array.extend_from_slice(&0u32.to_be_bytes());
+        array.extend_from_slice(&(image.len() as u32).to_be_bytes());
+        cblc.extend_from_slice(&(at as u32).to_be_bytes());
+        cblc.extend_from_slice(&(array.len() as u32).to_be_bytes());
+        cblc.extend_from_slice(&1u32.to_be_bytes());
+        cblc.extend_from_slice(&[0; 28]);
+        cblc.extend_from_slice(&glyph.to_be_bytes());
+        cblc.extend_from_slice(&glyph.to_be_bytes());
+        cblc.extend_from_slice(&[*ppem, *ppem, *depth, 1]);
+        at += array.len();
+        arrays.extend_from_slice(&array);
+        cbdt.extend_from_slice(image);
+    }
+    cblc.extend_from_slice(&arrays);
+    (cblc, cbdt)
+}
+
+/// A CBDT image of `w` × `h` with small metrics: bearings x 1, y 3 (y up),
+/// then `data` (format 1: bytes; format 17: a PNG's length and the PNG).
+fn small_image(format: u16, w: u8, h: u8, data: &[u8]) -> Vec<u8> {
+    let mut image = vec![h, w, 1, 3, w];
+    if format == 17 {
+        image.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    }
+    image.extend_from_slice(data);
+    image
+}
+
+/// A synthetic CBDT face (Tuffy with CBLC and CBDT) through the
+/// rasterizer: an 8-bit strike's raw bitmap draws as coverage, as swash
+/// drew it before KUI's path, at its size and at half; a 32-bit strike's
+/// PNG draws in colour; a raw bitmap in a 32-bit strike and a PNG in an
+/// 8-bit one fail, counted, with no box. A PNG past [`MAX_SIDE`] fails
+/// after its decode even where its box would be drawable.
+#[test]
+fn a_cbdt_face_draws_through_the_rasterizer() {
+    let ramp: Vec<u8> = [0, 85, 170, 255].repeat(4);
+    let (cblc, cbdt) = cbdt_tables(&[
+        (20, 8, 'A', 1, small_image(1, 4, 4, &ramp)),
+        (20, 32, 'B', 1, small_image(1, 2, 2, &[255; 16])),
+        (20, 32, 'C', 17, small_image(17, 4, 4, &red_blue(4, 4))),
+        (20, 8, 'D', 17, small_image(17, 4, 4, &red_blue(4, 4))),
+        (
+            20,
+            32,
+            'E',
+            17,
+            small_image(17, 255, 1, &red_blue(MAX_SIDE + 1, 1)),
+        ),
+    ]);
+    let mut tables = tables_of(TUFFY);
+    tables.push((*b"CBLC", cblc));
+    tables.push((*b"CBDT", cbdt));
+    let library = bundled()
+        .font_data(font_file(&tables))
+        .default_family("Tuffy")
+        .build();
+
+    let (drawn, ink, out) = draw(&library, 'A', 20.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(out.0.content, Content::Mask, "coverage");
+    assert_eq!(out.0.data, ramp);
+    // Bearings x 1, y 3 (y up): the box's top-left is (1, -3).
+    assert_eq!(ink, Some([1, -3, 5, 1]));
+    assert_eq!(ink, box_of(out.0.placement));
+
+    let (drawn, ink, out) = draw(&library, 'A', 10.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(out.0.content, Content::Mask);
+    assert_eq!(ink, box_of(out.0.placement));
+    assert_eq!(out.0.data.len(), 4);
+    for (got, want) in out.0.data.iter().zip([43, 213, 43, 213]) {
+        assert!(got.abs_diff(want) <= 1, "{:?}", out.0.data);
+    }
+
+    let (drawn, ink, out) = draw(&library, 'C', 20.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(out.0.content, Content::Color);
+    assert_eq!(ink, Some([1, -3, 5, 1]));
+    assert_eq!(texels(&out), [RED, RED, BLUE, BLUE].repeat(4));
+
+    for ch in ['B', 'D'] {
+        let (drawn, ink, _) = draw(&library, ch, 20.0);
+        assert_eq!((drawn, ink), (Err(ColorFailed), None), "{ch}");
+    }
+    // 1025 × 1 at 20 ppem drawn at 10 px is a box of 513 × 1.
+    let (drawn, ink, _) = draw(&library, 'E', 10.0);
+    assert_eq!((drawn, ink), (Err(ColorFailed), None), "past MAX_SIDE");
 }
 
 #[cfg(target_os = "macos")]
