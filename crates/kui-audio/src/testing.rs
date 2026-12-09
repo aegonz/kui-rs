@@ -588,8 +588,14 @@ struct FakeHalState {
     device_detaches: BTreeMap<u32, usize>,
     buffer_requests: BTreeMap<u32, usize>,
     latency_reads: BTreeMap<u32, usize>,
+    /// `set_sleeping_is_allowed` calls, landed or not.
     sleeping_writes: usize,
     last_sleeping_allowed: Option<bool>,
+    /// `set_sleeping_is_allowed` fails (the HAL refuses the write).
+    sleeping_write_fails: bool,
+    ui_sound_reads: usize,
+    /// `HalClient::ui_sound_reread_ns`; `None` keeps the product's.
+    ui_sound_reread_ns: Option<u64>,
     applied_rates: Vec<u32>,
     on_resample: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     /// `start_unit` fails (as `AudioOutputUnitStart` can).
@@ -708,24 +714,37 @@ impl HalClient for FakeHal {
         *st.device_detaches.entry(device).or_insert(0) += 1;
     }
 
-    fn set_sleeping_is_allowed(&mut self, allowed: bool) {
+    fn set_sleeping_is_allowed(&mut self, allowed: bool) -> bool {
         let mut st = self
             .shared
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.sleeping_writes += 1;
+        if st.sleeping_write_fails {
+            return false;
+        }
         st.last_sleeping_allowed = Some(allowed);
+        true
     }
 
     fn read_ui_sounds(&self) -> bool {
-        let pref = self
+        let mut st = self
             .shared
             .state
             .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.ui_sound_reads += 1;
+        interpret_ui_sound_pref(st.ui_sounds_pref)
+    }
+
+    fn ui_sound_reread_ns(&self) -> u64 {
+        self.shared
+            .state
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ui_sounds_pref;
-        interpret_ui_sound_pref(pref)
+            .ui_sound_reread_ns
+            .unwrap_or(crate::platform::UI_SOUND_REREAD_NS)
     }
 
     fn apply_stream_format(&mut self, sample_rate: u32) -> Result<(), ()> {
@@ -810,6 +829,9 @@ impl FakePropertySource {
                     latency_reads: BTreeMap::new(),
                     sleeping_writes: 0,
                     last_sleeping_allowed: None,
+                    sleeping_write_fails: false,
+                    ui_sound_reads: 0,
+                    ui_sound_reread_ns: None,
                     applied_rates: Vec::new(),
                     on_resample: None,
                     start_fails: false,
@@ -896,6 +918,35 @@ impl FakePropertySource {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .start_fails = fails;
+    }
+
+    /// Makes every later `SleepingIsAllowed` write fail (`true`: counted, not
+    /// landed) or land (`false`).
+    pub fn set_sleeping_write_fails(&self, fails: bool) {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sleeping_write_fails = fails;
+    }
+
+    /// Sets how long a running output waits between UI-sound reads (the
+    /// product's is 2 s).
+    pub fn set_ui_sound_reread(&self, every: Duration) {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ui_sound_reread_ns = Some(u64::try_from(every.as_nanos()).unwrap_or(u64::MAX));
+    }
+
+    /// How many times the backend has read the UI-sound setting.
+    pub fn ui_sound_reads(&self) -> usize {
+        self.hal_shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ui_sound_reads
     }
 
     /// Notifies `kAudioHardwarePropertyServiceRestarted`.
@@ -1000,6 +1051,8 @@ impl FakePropertySource {
             .unwrap_or(0)
     }
 
+    /// How many `SleepingIsAllowed` writes the backend has made, landed or
+    /// not.
     pub fn sleeping_allowed_writes(&self) -> usize {
         self.hal_shared
             .state

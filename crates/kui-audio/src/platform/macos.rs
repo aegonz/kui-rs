@@ -1391,22 +1391,23 @@ impl HalClient for MacosHal {
         }
     }
 
-    fn set_sleeping_is_allowed(&mut self, allowed: bool) {
+    fn set_sleeping_is_allowed(&mut self, allowed: bool) -> bool {
         let val: u32 = u32::from(allowed);
         let addr = prop_addr(
             K_AUDIO_HARDWARE_PROPERTY_SLEEPING_IS_ALLOWED,
             K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
         );
-        unsafe {
-            let _ = AudioObjectSetPropertyData(
+        let status = unsafe {
+            AudioObjectSetPropertyData(
                 K_AUDIO_OBJECT_SYSTEM_OBJECT,
                 &raw const addr,
                 0,
                 ptr::null(),
                 core::mem::size_of::<u32>() as u32,
                 (&raw const val).cast(),
-            );
-        }
+            )
+        };
+        status == 0
     }
 
     fn read_ui_sounds(&self) -> bool {

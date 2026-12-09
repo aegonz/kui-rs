@@ -75,7 +75,8 @@ fn load_secondary_bank(audio: &Audio) {
 
 // ---------------------------------------------------------------------------
 // AU-3 test 1: Always loop keeps playing hidden (mask == 0), stops == 0,
-// control wakes at most once per idle_tail
+// control wakes once per idle_tail or every 500 ms for the stall check,
+// whichever comes first
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -154,6 +155,11 @@ fn sleeping_is_allowed_is_written_on_change_not_at_every_running_wake() {
     assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
     assert_eq!(src.last_sleeping_allowed(), Some(false));
     let writes_at_start = src.sleeping_allowed_writes();
+    assert_eq!(
+        writes_at_start, 1,
+        "the start writes once, its wake not again"
+    );
+    let stalls = audio.stats().stall_restarts;
     let wakes_start = audio.control_wakes();
     // About 5 idle_tails of running wakes, a callback every 10 ms.
     for _ in 0..40 {
@@ -163,6 +169,11 @@ fn sleeping_is_allowed_is_written_on_change_not_at_every_running_wake() {
     }
     let wakes = audio.control_wakes() - wakes_start;
     assert!(wakes >= 3, "the control thread woke while running: {wakes}");
+    assert_eq!(
+        audio.stats().stall_restarts,
+        stalls,
+        "a stall restart ran (this thread was starved for 500 ms): its stop and start write too"
+    );
     assert_eq!(
         src.sleeping_allowed_writes(),
         writes_at_start,
@@ -188,7 +199,9 @@ fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
     assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
     assert!(wait_sleeping_allowed(&src, true, Duration::from_secs(1)));
     let (starts, stops) = (audio.stats().starts, audio.stats().stops);
+    let stalls = audio.stats().stall_restarts;
     let writes = src.sleeping_allowed_writes();
+    assert_eq!(writes, 1, "the start writes once, its wake not again");
 
     // The output already runs, so no start writes the 0: a running wake does.
     let tx = audio.tx();
@@ -201,6 +214,11 @@ fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(
+        audio.stats().stall_restarts,
+        stalls,
+        "a stall restart ran (this thread was starved for 500 ms): its stop and start write too"
+    );
     assert_eq!(src.last_sleeping_allowed(), Some(false));
     assert_eq!(src.sleeping_allowed_writes(), writes + 1);
 
@@ -214,12 +232,119 @@ fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(
+        audio.stats().stall_restarts,
+        stalls,
+        "a stall restart ran (this thread was starved for 500 ms): its stop and start write too"
+    );
     assert_eq!(src.last_sleeping_allowed(), Some(true));
     assert_eq!(src.sleeping_allowed_writes(), writes + 2);
     assert_eq!(
         (audio.stats().starts, audio.stats().stops),
         (starts, stops),
         "the output ran throughout, so the writes were the running wakes'"
+    );
+}
+
+/// A `SleepingIsAllowed` write the HAL refuses is not taken as written: the
+/// next running wake tries it again, and once one lands the wakes stop
+/// writing (F-765).
+#[test]
+fn a_refused_sleeping_write_is_tried_again_at_the_next_running_wake_then_not() {
+    let (audio, mut src) = open_property_source(Duration::from_millis(80));
+    load_always_bank(&audio);
+    audio.hold_warm(true);
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(wait_sleeping_allowed(&src, true, Duration::from_secs(1)));
+    let stalls = audio.stats().stall_restarts;
+
+    // The alarm starts while every write fails: each running wake tries.
+    src.set_sleeping_write_fails(true);
+    let tx = audio.tx();
+    let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
+    let refused_from = src.sleeping_allowed_writes();
+    let wakes_from = audio.control_wakes();
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(10));
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = src.drive_callback(t, t, true);
+    }
+    let tries = src.sleeping_allowed_writes() - refused_from;
+    let wakes = audio.control_wakes() - wakes_from;
+    assert!(tries >= 2, "{tries} tries over {wakes} running wakes");
+    assert_eq!(src.last_sleeping_allowed(), Some(true), "none landed");
+
+    // Writes land again: the next wake's lands, and later wakes write nothing.
+    src.set_sleeping_write_fails(false);
+    assert!(
+        wait_sleeping_allowed(&src, false, Duration::from_secs(1)),
+        "the 0 lands at a running wake"
+    );
+    let landed = src.sleeping_allowed_writes();
+    let wakes_from = audio.control_wakes();
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(10));
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = src.drive_callback(t, t, true);
+    }
+    assert!(audio.control_wakes() - wakes_from >= 2, "the thread woke");
+    assert_eq!(
+        audio.stats().stall_restarts,
+        stalls,
+        "a stall restart ran (this thread was starved for 500 ms): its stop and start write too"
+    );
+    assert_eq!(
+        src.sleeping_allowed_writes(),
+        landed,
+        "no write once it landed"
+    );
+}
+
+/// A running output reads the UI-sound setting at its start, then at most
+/// once a reread period, not at every wake; a changed setting shows within
+/// one period and one wake (F-765).
+#[test]
+fn a_running_output_rereads_the_ui_sound_setting_once_a_period() {
+    let (audio, mut src) = open_property_source(Duration::from_millis(40));
+    src.set_ui_sound_reread(Duration::from_millis(250));
+    load_always_bank(&audio);
+    audio.hold_warm(true);
+    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(audio.ui_sounds_enabled());
+    let stalls = audio.stats().stall_restarts;
+    let reads_from = src.ui_sound_reads();
+    let wakes_from = audio.control_wakes();
+    let from = Instant::now();
+    for _ in 0..80 {
+        std::thread::sleep(Duration::from_millis(10));
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = src.drive_callback(t, t, true);
+    }
+    let elapsed = from.elapsed();
+    let reads = src.ui_sound_reads() - reads_from;
+    let wakes = audio.control_wakes() - wakes_from;
+    let periods = (elapsed.as_millis() / 250) as usize;
+    assert_eq!(
+        audio.stats().stall_restarts,
+        stalls,
+        "a stall restart ran (this thread was starved for 500 ms): its start reads too"
+    );
+    assert!(wakes >= 8, "{wakes} wakes in {elapsed:?}");
+    assert!(
+        (1..=periods + 1).contains(&reads),
+        "{reads} reads in {elapsed:?} at one a 250 ms period ({wakes} wakes)"
+    );
+
+    src.set_ui_sounds_pref(Some(kui_audio::testing::UiSoundPref::Bool(false)));
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while audio.ui_sounds_enabled() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let _ = src.drive_callback(t, t, true);
+    }
+    assert!(
+        !audio.ui_sounds_enabled(),
+        "the change shows within a period"
     );
 }
 
