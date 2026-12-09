@@ -577,14 +577,14 @@ impl Encoder {
         // moved ancestor (including an entry-less `Scroll`/`Clip` viewport)
         // changes any retained descendant's resolved affine, opacity, or
         // clip_box, `Rows::resolve` includes that descendant in `moved` too
-        // with `!layering.row_entries(desc).is_empty()`. Conversely, if no row
+        // with an entry in `layering.row_entries(desc)`. Conversely, if no row
         // in `moved` owns a retained entry, no retained run's resolved row
         // changed (e.g. an overlay-only clip/affine row moved), so the
         // retained target is pixel-identical and skips `group_hulls()` work.
         if store.has_band_segments()
             && !moved
                 .iter()
-                .any(|&row| !layering.row_entries(row).is_empty())
+                .any(|&row| layering.row_entries(row).next().is_some())
         {
             return Ok(());
         }
@@ -636,7 +636,7 @@ impl Encoder {
             if Self::held(damage, rows, row) {
                 continue;
             }
-            for &p in layering.row_entries(row) {
+            for p in layering.row_entries(row) {
                 let Some(entry) = painter.get(p as usize) else {
                     continue;
                 };
