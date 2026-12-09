@@ -2059,6 +2059,18 @@ mod mac {
             let has: bool = unsafe { msg_send![view, hasMarkedText] };
             assert!(!has, "nothing marked after unmarkText");
         }
+        // The UI side catches up: the view holds none of these inputs past
+        // a snapshot stamped with the last, so a later check's field has
+        // its own selection (F-767).
+        t.focus(ImeMode::Text, true);
+        let view: &AnyObject = &t.view;
+        // SAFETY: NSTextInputClient's method: nothing in, a range out.
+        let selected: NSRange = unsafe { msg_send![view, selectedRange] };
+        assert_eq!(
+            (selected.location, selected.length),
+            (0, 1),
+            "the field's own selection"
+        );
     }
 
     /// A key-down whose strings have no UTF-8 form (each a lone surrogate,
@@ -2078,9 +2090,14 @@ mod mac {
         assert_eq!(sent().len(), 1);
         assert_eq!(took().len(), 1);
         let lone = lone();
+        let key = strung_ns(&lone, &lone, j, NSEventModifierFlags::Command);
+        assert_lone(key.characters().as_deref(), "the key-down's characters");
+        assert_lone(
+            key.charactersIgnoringModifiers().as_deref(),
+            "its characters with no modifiers",
+        );
         let before = menu_searches();
         let lines = captured(tracing::Level::DEBUG, || {
-            let key = strung_ns(&lone, &lone, j, NSEventModifierFlags::Command);
             assert!(!t.dispatch(&key), "declined");
         });
         assert_eq!(menu_searches(), before + 1, "searched by the view");
@@ -2097,6 +2114,7 @@ mod mac {
         );
         let (_, keep) = keep_item(&t.main);
         keep.setTitle(&lone);
+        assert_lone(Some(&keep.title()), "Keep's title");
         let taken = captured(tracing::Level::DEBUG, || {
             assert!(t.offer(k), "Cmd-K taken");
         });
@@ -2260,6 +2278,19 @@ mod mac {
     /// One lone UTF-16 surrogate, U+D800: a string with no UTF-8 form.
     fn lone() -> Retained<NSString> {
         units(&[0xD800])
+    }
+
+    /// Asserts that `string`, as read back from the AppKit object a check
+    /// put it in, is one lone surrogate still: one UTF-16 unit and no UTF-8
+    /// length. A check that logs it empty would pass with the view's check
+    /// gone if the object had dropped it to empty instead.
+    fn assert_lone(string: Option<&NSString>, what: &str) {
+        let string = string.unwrap_or_else(|| panic!("{what}: no string"));
+        assert_eq!(
+            (string.length(), string.len()),
+            (1, 0),
+            "{what}: a lone surrogate still"
+        );
     }
 
     /// `units` as an NSString, unit for unit: a lone surrogate stays one.

@@ -3191,10 +3191,12 @@ fn utf16_range(range: NSRange) -> Utf16Range {
 /// length in UTF-16 units, read lossy ([`lossy_of`]): a lone surrogate,
 /// which an input method may send, becomes U+FFFD, one unit as it was, so
 /// the text's UTF-16 length is AppKit's and the input method's ranges
-/// (the marked text's, the selection's, the replacement's) hold in it. No
-/// `UTF8String`, no autorelease pool, and no allocation up to 23 bytes (one
-/// past them; more past 64 units), but for a debug build's check of the
-/// message's types.
+/// (the marked text's, the selection's, the replacement's) hold in it. Each
+/// call is read on its own: a surrogate pair an input method split across
+/// two `insertText:` calls commits two U+FFFD, not its character (no state
+/// is kept between calls to join the halves). No `UTF8String`, no
+/// autorelease pool, and no allocation up to 23 bytes (one past them; more
+/// past 64 units).
 fn string_of(string: &AnyObject) -> (KeyText, usize) {
     let read = |string: &NSString| lossy_of(string, |text| KeyText::new(text));
     if let Some(attributed) = string.downcast_ref::<NSAttributedString>() {
@@ -3584,28 +3586,14 @@ mod tests {
         let short = NSString::from_str("añb");
         let long = NSString::from_str("a composition longer than 23 bytes, é");
         let attributed = NSAttributedString::from_nsstring(&long);
-        // A debug build's objc2 checks a message's types against the
-        // method's, and for `getCharacters:range:` that allocates (a release
-        // build does not check): the read may allocate that, nothing more.
-        let check = {
-            let mut units = [0; 3];
-            let before = crate::alloc_counter::thread_snapshot();
-            // SAFETY: NSString's method, which writes the range's 3 units
-            // into a live buffer of 3.
-            unsafe {
-                short.getCharacters_range(
-                    std::ptr::NonNull::from(&mut units).cast(),
-                    NSRange::new(0, 3),
-                );
-            }
-            crate::alloc_counter::thread_snapshot().delta_since(before)
-        };
-        assert!(cfg!(debug_assertions) || check.is_zero(), "{check:?}");
+        // The units are read by CoreFoundation's C calls, which objc2 does
+        // not check against a method's types (F-767): no allocation in a
+        // debug build either.
         let before = crate::alloc_counter::thread_snapshot();
         let (text, len) = string_of(short.as_ref());
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert_eq!((text.as_str(), len), ("añb", 3));
-        assert_eq!(delta, check, "a short text allocated more than the check");
+        assert!(delta.is_zero(), "a short text allocated: {delta:?}");
         assert!(!text.is_heap_allocated());
         let (text, len) = string_of(attributed.as_ref());
         assert_eq!(text.as_str(), "a composition longer than 23 bytes, é");
@@ -3691,10 +3679,16 @@ mod tests {
     /// search and dispatch lines are fed one through the view in kui-host's
     /// `tests/menu_view.rs`.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug events compiled out")]
     fn the_pass_line_logs_strings_with_no_utf8_form_empty() {
-        use crate::ns_string::testing::{empty, key_down, logged};
+        use crate::ns_string::testing::{assert_lone, empty, key_down, logged};
 
         let event = key_down(&of_units(&[0xD800]));
+        assert_lone(event.characters().as_deref(), "the key-down's characters");
+        assert_lone(
+            event.charactersIgnoringModifiers().as_deref(),
+            "its characters with no modifiers",
+        );
         let logging = Cell::new(0.0);
         let lines = logged(tracing::Level::DEBUG, || {
             passed_by(&event, Pass::Unheld, Some(uptime()), &logging);

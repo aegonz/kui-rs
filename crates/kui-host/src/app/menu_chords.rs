@@ -1677,9 +1677,14 @@ mod tests {
     #[test]
     fn the_shadow_warning_logs_strings_with_no_utf8_form_empty() {
         use crate::ns_string::of_units;
-        use crate::ns_string::testing::{empty, key_down, logged};
+        use crate::ns_string::testing::{assert_lone, empty, key_down, logged};
 
         let event = key_down(&of_units(&[0xD800]));
+        assert_lone(event.characters().as_deref(), "the key-down's characters");
+        assert_lone(
+            event.charactersIgnoringModifiers().as_deref(),
+            "its characters with no modifiers",
+        );
         let lines = logged(tracing::Level::WARN, || super::mac::shadow_hit(&event));
         assert_eq!(lines.len(), 1, "one warning: {lines:?}");
         assert!(

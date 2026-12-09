@@ -69,8 +69,10 @@ fn parse(open: &OpenUrl) -> Result<Retained<NSURL>, HostError> {
     let string = NSString::from_str(&open.url);
     let url = NSURL::URLWithString_encodingInvalidCharacters(&string, false)
         .ok_or(HostError::Invalid("the URL does not parse"))?;
-    let scheme = url.scheme().map(|scheme| scheme.to_string());
-    let Some(scheme) = scheme.filter(|scheme| !scheme.is_empty()) else {
+    let Some(scheme) = url
+        .scheme()
+        .and_then(|scheme| utf8_of(&scheme, str::to_owned))
+    else {
         return Err(HostError::Invalid("the URL has no scheme"));
     };
     if open.only_web {
@@ -194,7 +196,9 @@ mod tests {
     fn the_parse_refuses_what_foundation_would_encode() {
         let ok = parse(&OpenUrl::web("https://a.example/path?q=1#top")).expect("parses");
         assert_eq!(
-            ok.host().map(|host| host.to_string()).as_deref(),
+            ok.host()
+                .and_then(|host| utf8_of(&host, str::to_owned))
+                .as_deref(),
             Some("a.example")
         );
         assert!(parse(&OpenUrl::any("app-scheme:done?state=1")).is_ok());
@@ -256,12 +260,14 @@ mod tests {
     /// F-754) is its code, its domain logged empty. The unchecked
     /// conversion sliced the domain's NULL `UTF8String`: an abort.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug events compiled out")]
     fn an_open_error_s_domain_with_no_utf8_form_is_logged_empty() {
         use crate::ns_string::of_units;
-        use crate::ns_string::testing::{empty, logged};
+        use crate::ns_string::testing::{assert_lone, empty, logged};
 
         let _turn = FAILURE_LINE.lock();
         let error = NSError::new(7, &of_units(&[0xD800]));
+        assert_lone(Some(&error.domain()), "the error's domain");
         let mut answer = None;
         let lines = logged(tracing::Level::DEBUG, || answer = Some(failure(&error)));
         assert_eq!(answer, Some(HostError::Os(7)));
