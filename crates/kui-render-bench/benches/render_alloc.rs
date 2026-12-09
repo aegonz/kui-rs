@@ -37,7 +37,7 @@
 //! 1,000 or 10,000 labelled keys in a scroll port, each frame a pointer
 //! hovering the next key or pressing it (a key's runs onto a motion row and
 //! another's back), drawn with `render`; their `own` rows count the
-//! phases' allocations too.
+//! phases' allocations too, and they warm for two laps of the path.
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
@@ -64,7 +64,7 @@ use kui_render_bench::scenes::composite::CompositeOnly;
 use kui_render_bench::scenes::empty::EmptyScene;
 use kui_render_bench::scenes::fx::{FxKind, FxTick};
 use kui_render_bench::scenes::glyphs::{GlyphLabels, GlyphStyle};
-use kui_render_bench::scenes::keys::{KeyScene, KeyStep};
+use kui_render_bench::scenes::keys::{KeyScene, KeyStep, PATH};
 use kui_render_bench::scenes::lines::LineGrid;
 use kui_render_bench::scenes::list::{ListScene, ListSize, ListStyle};
 use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
@@ -81,6 +81,13 @@ const BACKEND: &str = if cfg!(target_os = "macos") {
 };
 /// Fenced frames before the sample.
 const WARMUP_FRAMES: u32 = 8;
+/// Fenced frames before a key board's sample: two laps of its path. Each
+/// hover re-cuts the layering's groups, so a group's bounds tree holds a
+/// different group from frame to frame and grows to the largest it is
+/// given; after a lap every tree has seen the path's largest, and a frame
+/// allocates nothing (the renderer's `own` region, in `BoundsTree::build`,
+/// read 20 allocations in 64 frames after 8 warm-up frames, 0 after 16).
+const KEY_WARMUP_FRAMES: u32 = 2 * PATH as u32;
 /// Fenced frames in the allocation sample.
 const SAMPLE_FRAMES: u64 = 64;
 
@@ -101,18 +108,38 @@ fn shared() -> &'static Arc<DeviceShared> {
     })
 }
 
-/// The region's counts over [`SAMPLE_FRAMES`] fenced frames of `phase`;
-/// drawn [`Drawn::InRects`], each of them must be drawn in its rects. With
-/// `untagged`, the `own` region counts [`AllocRegion::None`] too: a scene
-/// whose frames are a window's phases runs them untagged.
+/// How a row samples: the fenced frames before its sample, and whether
+/// its `own` region counts [`AllocRegion::None`] too (a scene whose frames
+/// are a window's phases runs them untagged).
+#[derive(Debug, Clone, Copy)]
+struct Sampling {
+    warmup: u32,
+    untagged: bool,
+}
+
+/// A renderer scene's rows.
+const SCENE: Sampling = Sampling {
+    warmup: WARMUP_FRAMES,
+    untagged: false,
+};
+
+/// A key board's rows ([`KEY_WARMUP_FRAMES`]).
+const KEY_BOARD: Sampling = Sampling {
+    warmup: KEY_WARMUP_FRAMES,
+    untagged: true,
+};
+
+/// The region's counts over [`SAMPLE_FRAMES`] fenced frames of `phase`,
+/// after `sampling`'s warm-up; drawn [`Drawn::InRects`], each of them must
+/// be drawn in its rects.
 fn sample(
     run: &mut SceneRun,
     phase: Phase,
     region: AllocRegion,
     drawn: Drawn,
-    untagged: bool,
+    sampling: Sampling,
 ) -> AllocTotals {
-    for _ in 0..WARMUP_FRAMES {
+    for _ in 0..sampling.warmup {
         run.wait();
         run.frame(phase);
     }
@@ -133,7 +160,7 @@ fn sample(
             "every sampled frame is drawn in its damaged rects"
         );
     }
-    let counts = counts_in(&total, region, untagged);
+    let counts = counts_in(&total, region, sampling.untagged);
     AllocTotals {
         iters: SAMPLE_FRAMES,
         allocs: counts.allocs,
@@ -164,11 +191,10 @@ fn row(
     region: AllocRegion,
     drawn: Drawn,
 ) {
-    counted_row(group, id, grid, phase, region, drawn, false);
+    counted_row(group, id, grid, phase, region, drawn, SCENE);
 }
 
-/// [`row`], whose `own` region counts the untagged allocations too when
-/// `untagged` (a scene whose frames run a window's phases).
+/// [`row`], sampled as `sampling` says.
 fn counted_row(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
     id: &str,
@@ -176,7 +202,7 @@ fn counted_row(
     phase: Phase,
     region: AllocRegion,
     drawn: Drawn,
-    untagged: bool,
+    sampling: Sampling,
 ) {
     let full_id = format!("render/{id}");
     // Made on the first call: listing the rows builds nothing.
@@ -187,7 +213,7 @@ fn counted_row(
             empty => {
                 let mut run = SceneRun::with_grid(shared(), grid(), 0);
                 run.set_damaged(drawn != Drawn::Whole);
-                let totals = sample(&mut run, phase, region, drawn, untagged);
+                let totals = sample(&mut run, phase, region, drawn, sampling);
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line(&full_id, &totals)
@@ -427,7 +453,7 @@ fn render_alloc(c: &mut Criterion) {
                 Phase::Tick,
                 region,
                 Drawn::InRects,
-                true,
+                KEY_BOARD,
             );
         }
     }

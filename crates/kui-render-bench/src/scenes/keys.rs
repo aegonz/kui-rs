@@ -253,8 +253,10 @@ impl KeyBoard {
             sizes,
         };
         // Past the first visit of every key of the path, so every measured
-        // tick is a steady one: the eases of the keys behind the pointer
-        // run and settle as they will in the sample.
+        // tick is a steady one for the board: the eases of the keys behind
+        // the pointer run and settle as they will in the sample. The
+        // renderer that draws the ticks warms on its own (the allocation
+        // bench gives these rows two laps).
         let mut warm = FrameDelta::with_capacity(DeltaCapacity::STARTING);
         for _ in 0..2 * PATH {
             board.tick(&mut warm);
@@ -536,12 +538,19 @@ mod tests {
 
     /// Each step's tick changes the runs as its step does, and the control
     /// changes none (the asserts in [`KeyBoard::tick`]), over two laps of
-    /// the path on the 1,000-key board; the 10,000-key boards run under the
-    /// same asserts in `tests/ab.rs`.
+    /// the path on the 1,000-key board, and on the 10,000-key board for the
+    /// control (the hover and press 10,000-key boards run under the same
+    /// asserts in `tests/ab.rs`; the control has no A/B row).
     #[test]
     fn every_tick_changes_runs_as_its_step_does() {
-        for step in [KeyStep::Hover, KeyStep::Press, KeyStep::HoverPlain] {
-            let mut board = KeyBoard::new(step, 1_000);
+        let boards = [
+            (KeyStep::Hover, 1_000),
+            (KeyStep::Press, 1_000),
+            (KeyStep::HoverPlain, 1_000),
+            (KeyStep::HoverPlain, 10_000),
+        ];
+        for (step, count) in boards {
+            let mut board = KeyBoard::new(step, count);
             let mut delta = FrameDelta::new();
             for _ in 0..2 * PATH {
                 board.tick(&mut delta);
