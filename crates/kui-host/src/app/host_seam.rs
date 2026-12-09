@@ -49,9 +49,9 @@ use crate::window::WindowId;
 pub use crate::app::memory_keychain::MemoryKeychain;
 #[cfg(any(test, feature = "testing"))]
 pub use crate::app::scripted_panels::ScriptedPanels;
-/// The panels' main-thread times, for a window check's record.
+/// The panels' main-thread times and ends, for a window check's record.
 #[doc(hidden)]
-pub use crate::app::services::panels::{PanelShowTimes, panel_show_times};
+pub use crate::app::services::panels::{PanelEnds, PanelShowTimes, panel_ends, panel_show_times};
 #[cfg(any(test, feature = "testing"))]
 pub use fake::{FakeHost, Seen};
 
@@ -93,8 +93,10 @@ impl HostSeam {
     /// process executor at once on its queue's clean-to-dirty edge; a
     /// worker job wakes the worker through `wake_defer` (or, the first one
     /// from a frame-path thread, the process executor, which makes the
-    /// worker's thread). A cancel whose request has left the queue wakes
-    /// neither (`JobQueue::push`).
+    /// worker's thread). A cancel whose request has left the queue owes
+    /// no wake (`JobQueue::push`), except a panel's (`Cancel`'s `wakes`):
+    /// its panel may show, and the process executor closes it, so that
+    /// cancel wakes the process executor like a request.
     fn submit(&self, job: HostJob) {
         if self.unsupported {
             job.answer(Err(HostError::Unsupported));
@@ -162,6 +164,14 @@ pub trait MainWindow {
     /// system window (tests).
     fn window(&self) -> Option<Arc<winit::window::Window>> {
         None
+    }
+    /// Whether the window's close has begun: the runner hides it then, its
+    /// UI thread still running. A panel asked for it from then on answers
+    /// `NoWindow`, even while the app is hidden (host-seam note §4 (e)),
+    /// and a close that ends its sheets only now counts as after the hide
+    /// (`panel_ends`).
+    fn closing(&self) -> bool {
+        false
     }
 }
 
@@ -423,6 +433,7 @@ impl ProcessExecutor {
         };
         let ended = self.sheets.end_window(window.cell().host_id());
         if ended > 0 {
+            crate::app::services::panels::count_removal(ended);
             tracing::warn!(ended, "a removed window's panels ended at its removal");
         }
         // A pass running now (this is a job's nested loop) moved past an
@@ -609,9 +620,19 @@ impl ProcessExecutor {
     /// answer `Lost`, then end (a sheet's end runs its completion as a
     /// user's Cancel, which then answers nothing). Returns how many ended.
     /// Main thread, outside the executor's pass (a close in winit's
-    /// handler): ending a sheet runs no nested loop.
+    /// handler): ending a sheet runs no nested loop. Each end is counted
+    /// (`panel_ends`), apart when the window's close had already begun
+    /// ([`MainWindow::closing`]): the window hid with its sheet up.
     pub fn end_sheets(&self, window: u64) -> usize {
-        self.sheets.end_window(window)
+        let hidden = self
+            .windows
+            .borrow()
+            .iter()
+            .find(|served| served.cell().host_id() == window)
+            .is_some_and(|served| served.closing());
+        let ended = self.sheets.end_window(window);
+        crate::app::services::panels::count_close(ended, hidden);
+        ended
     }
 
     /// How many panels show (tests).
@@ -993,7 +1014,9 @@ mod fake {
     /// ([`Self::take`]). A cancel takes the job it names out unanswered. A
     /// cancel whose request had left the window owes no wake, as on the
     /// system host (`JobQueue`), so as a route it reaches the fake with the
-    /// window's next request. A request its own check refuses
+    /// window's next request; a panel's cancel owes the wake (`Cancel`'s
+    /// `wakes`: its panel may show), as there, and reaches it at once. A
+    /// request its own check refuses
     /// ([`HostRequest::check`]) is answered that error at once, as the
     /// system host answers it.
     ///
@@ -1078,7 +1101,8 @@ mod fake {
 
         /// The main executor's wakes it received as a window's route: one
         /// per clean-to-dirty edge of the window's job latch (a cancel whose
-        /// request had left the window owes none).
+        /// request had left the window owes none, but a panel's cancel,
+        /// whose panel may show, owes one).
         pub fn main_wakes(&self) -> u32 {
             self.main_wakes.load(Ordering::Relaxed)
         }

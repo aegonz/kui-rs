@@ -1,89 +1,241 @@
 //! The open and save panels' window check (host-seam note §4 (e)): a window
-//! that shows an open sheet as it opens and writes what happens, with the
-//! times, the window's frame count and the panel's main-thread time, to a
-//! record file.
+//! that shows open sheets (or free-standing panels) and writes what
+//! happens, with the times, the window's frame count, the panel's
+//! main-thread time and how the panels were ended, to a record file. It
+//! ends with a `verdict` line: `pass` (exit 0), `fail` (exit 1), or `eye`
+//! (exit 2: the twice arm, when only the owner's eye can decide).
 //!
 //! ```text
 //! cargo run -p kui-proofs --release --example panels_check
+//! KUI_PANELS_ARM=twice cargo run -p kui-proofs --release --example panels_check
 //! KUI_PANELS_ARM=close cargo run -p kui-proofs --release --example panels_check
+//! KUI_PANELS_ARM=idle  cargo run -p kui-proofs --release --example panels_check
+//! KUI_PANELS_ARM=free  cargo run -p kui-proofs --release --example panels_check
 //! ```
 //!
 //! The record is `panels_check.record.txt` beside the executable, or the
 //! file `KUI_PANELS_RECORD` names, appended to one line per step: `t_ms`
 //! (since the process started), `unix_ms`, `frames` (the window's presents
 //! so far) and what happened: `start pid=<pid> arm=<arm>`, `setup`,
-//! `superseded`, `open answered n=<picks>`, `save answered some=<bool>`,
-//! `<panel> failed <error>`, `grid ...`, `close pending=<bool>`. Each answer line carries
-//! `show_us=<µs>` (the main thread's time for the latest panel shown: its
-//! make and show) and `first_show_us=<µs>` (the run's first panel, apart:
-//! the named exception, AppKit loading the panel service). The paths
-//! picked are not written; their count is.
+//! `replaced <n>`, `open answered n=<picks>`, `save answered some=<bool>`,
+//! `<panel> failed <error>`, `grid ...`, `idle ...`, `free ...`,
+//! `close pending=<bool>`, `exit ...`, `ends ...`, `verdict pass|fail|eye`.
+//! Each answer line carries `show_us=<µs>` (the main thread's time for the
+//! latest panel shown: its make and show) and `first_show_us=<µs>` (the
+//! run's first panel, apart: the named exception, AppKit loading the panel
+//! service). The paths picked are not written; their count is.
 //!
-//! A feed thread changes what the window paints at 240 Hz, so frames run
-//! at the display's rate throughout; the window is otherwise idle.
+//! **`ends`** (kui-host's `panel_ends`, read on the main thread after the
+//! run, and at the twice arm's orphan read): `at_close` (sheets a close
+//! answered `Lost` and ended before the window hid), `after_hide` (ended by
+//! a close only once the window had hidden), `at_removal` (ended by the
+//! removal's backstop), `ended`, `settled` (ended panels whose completion
+//! has run since; `unsettled = ended - settled`), `queued` (sheets an end
+//! found queued behind another) and `queued_left` (of those, ones
+//! `cancel:` left queued, which the end ended through their window).
+//!
+//! The pick, twice and close arms feed the window at 240 Hz (a bar moves),
+//! so frames run at the display's rate throughout; the idle and free arms
+//! have no feed.
 //!
 //! **The arms** (window runs, announced first, screen unlocked; the
-//! manager runs them, 10 to 15 s each, with the cue in the panel's own
-//! text):
+//! manager runs them, 10 to 60 s each, with the cue in the panel's own
+//! text; `target/b5/WINDOW-RUN.md` has the owner's lines):
 //! 1. **pick** (the default): an open sheet attaches to the window, its
-//!    text saying to wait; after one second a second open request
-//!    supersedes it (`superseded`): the first sheet goes and the second
-//!    attaches, its text the cue ("pick any file"). Pick a file: the record
-//!    holds `open answered n=1`, and no answer for the first. The save
-//!    sheet follows at once, asked from the open's answer: click Save (the
-//!    name is `kui-panels-check.txt`; nothing is written): `save answered
-//!    some=true` (`save failed busy` would mean a sheet asked as another
-//!    goes was refused). Then quit (⌘Q).
-//! 2. **close**: the open sheet's text says to quit without picking. Quit
+//!    text saying to wait; after one second a second open request replaces
+//!    it (`replaced 1`): the first sheet goes and the second attaches, its
+//!    text the cue ("pick any file"). Pick a file: `open answered n=1`, and
+//!    no answer for the first. The save sheet follows at once, asked from
+//!    the open's answer: click Save (the name is `kui-panels-check.txt`;
+//!    nothing is written): `save answered some=true` (`save failed busy`
+//!    would mean a sheet asked as another goes was refused). Then quit
+//!    (⌘Q). Passes when both answered.
+//! 2. **twice**: as pick, but the sheet is replaced twice inside the first
+//!    one's dismissal (ticks 240 and 250, 42 ms apart): the middle sheet is
+//!    begun while the first animates out, so AppKit queues it, and it is
+//!    ended while still queued. Its text says `ORPHAN`: it must never show.
+//!    One second after the second replace, `twice ends ...` reads the
+//!    ends: `unsettled=0` passes; an unsettled count no larger than
+//!    `queued` is a queued sheet that left AppKit's queue without its
+//!    completion, or an orphan, which only the eye tells apart (`verdict
+//!    eye`, exit 2: passes only if no ORPHAN sheet showed); more unsettled
+//!    than queued fails (a sheet shows that nobody waits for). Pick a file
+//!    in the last sheet, then quit. `queued` says whether the queued case
+//!    came up, and `queued_left` whether `cancel:` alone left it queued.
+//! 3. **close**: the open sheet's text says to quit without picking. Quit
 //!    (⌘Q, or `kill -TERM <pid>` from the `start` line, unattended): the
-//!    sheet goes with the window, and the record holds no `open answered`
-//!    line (its answer is `Lost`, never "nothing picked": `open failed
-//!    lost` if the window applied it before it closed, else `close
-//!    pending=true`).
+//!    sheet goes with the window. Fails unless the close answered it
+//!    `Lost` and ended it before the window hid (`at_close=1
+//!    after_hide=0 at_removal=0`), and the window never saw a pick
+//!    (`open answered`).
+//! 4. **idle**: no feed: the window is idle while the sheet is up. Keep the
+//!    pointer on the sheet, wait about five seconds, then pick a file. From
+//!    setup + 1 s (`idle read from`, after the sheet's attach) until the
+//!    answer is applied, the window may present at most
+//!    [`IDLE_FRAMES_ALLOWED`] frames and wake at most [`IDLE_WAKES_ALLOWED`]
+//!    times (pre-registered: the answer's own wake, the key-window change
+//!    back as the sheet ends with its cursor and modifier events, and one
+//!    late attach event; a steady stream from a sheet would be at least 60
+//!    a second). `idle frames=<n> wakes=<n> ms=<n> within=<bool>`; fails
+//!    when over, or when the answer came before the read began.
+//! 5. **free**: a free-standing panel from the app scope's host handle
+//!    (`run_scoped`, `LaunchCx::host`), asked from a plain thread: pick a
+//!    file (`free open answered n=1`); a second free panel follows, its
+//!    text saying to quit without picking: quit (⌘Q, or `kill -TERM`).
+//!    The exit hook reads that panel's future: passes when it answered
+//!    `Lost` (the stop ended it) and the first answered a pick.
 //!
-//! **The unattended read** (bar 6, "pacing back on time"): after each
-//! sheet ends, the `grid` line reads the next 2 s of frame records:
-//! `frames=<n> period_us=<µs> off_grid=<m>`, where `off_grid` counts the
-//! frames whose target is not one period after the one before: 0 when the
-//! pacer is back on its grid.
+//! **The unattended read** (bar 6, "pacing back on time"): in the feed
+//! arms, a `grid` line reads 2 s of frame records after each phase: `show`
+//! (from setup: the first sheet's show), `replace` (each replacement),
+//! `ended` (each answer): `grid phase=<p> done=<bool> frames=<n>
+//! period_us=<µs> off_grid=<m>`, where `off_grid` counts the frames whose
+//! target is not one period after the one before: 0 when the pacer is on
+//! its grid. A read the next phase cuts short is written first, with
+//! `done=false`: a quick answer erases no read.
 
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kui_app::{FrameProbe, SetupCx, WindowCounts, WindowOptions, run};
+use kui_app::{ExitCx, FrameProbe, LaunchCx, SetupCx, WindowCounts, WindowOptions, run_scoped};
 use kui_core::cells::Local;
 use kui_core::host::{HostCall, HostError, OpenPanel, SavePanel};
 use kui_core::inbox::{Inbox, Tail};
 use kui_core::phase::{Body, Marks, PaintCx, Rd, StateId, Untracked, lane};
 use kui_core::remote::{Remote, Reply};
 use kui_frame::timings::FrameTimings;
+use kui_host::app::host_seam::{HostFuture, HostHandle, panel_ends, panel_show_times};
 use kui_records::Paint;
 use kui_types::{Color, Size};
 
-/// The first open sheet's text in the pick arm: a second open request
-/// supersedes it.
+/// The first open sheet's text in the pick and twice arms: replaced.
 const WAIT_CUE: &str = "KUI panels check: wait; this sheet is replaced in one second";
-/// The second open sheet's text in the pick arm: the cue.
+/// The twice arm's middle sheet, ended while AppKit still queues it.
+const ORPHAN_CUE: &str =
+    "KUI panels check: ORPHAN. If you can read this, say so, then press Cancel";
+/// The last open sheet's text in the pick and twice arms: the cue.
 const PICK_CUE: &str = "KUI panels check: pick any file";
-/// The feed tick at which the pick arm supersedes its first sheet: 1 s.
-const SUPERSEDE_TICK: u64 = 240;
 /// The open sheet's text in the close arm: the cue.
 const CLOSE_CUE: &str = "KUI panels check: quit now (Command-Q); do not pick";
+/// The open sheet's text in the idle arm: the cue.
+const IDLE_CUE: &str =
+    "KUI panels check: keep the pointer on this sheet, wait five seconds, then pick any file";
+/// The free arm's first panel: the cue.
+const FREE_PICK_CUE: &str = "KUI panels check (free panel): pick any file";
+/// The free arm's second panel: the cue.
+const FREE_QUIT_CUE: &str = "KUI panels check (free panel): quit now (Command-Q); do not pick";
 /// The save sheet's name.
 const SAVE_NAME: &str = "kui-panels-check.txt";
-/// How long the grid read lasts after a sheet ends.
+/// The feed tick of the first replacement (pick and twice arms): 1 s.
+const REPLACE_TICK: u64 = 240;
+/// The twice arm's second replacement: 42 ms later, inside the first
+/// sheet's dismissal (about 250 ms).
+const SECOND_REPLACE_TICK: u64 = 250;
+/// The twice arm's orphan read: 1 s after the second replacement.
+const ORPHAN_READ_TICK: u64 = SECOND_REPLACE_TICK + 240;
+/// How long a grid read lasts.
 const GRID_NS: u64 = 2_000_000_000;
 /// The feed's period: 240 Hz.
 const FEED: Duration = Duration::from_micros(4_167);
+/// The free arm asks its first panel this long after setup, once the
+/// window has opened in front.
+const FREE_AFTER: Duration = Duration::from_millis(500);
+/// The idle arm's read starts this long after setup, past the sheet's
+/// attach.
+const IDLE_FROM: Duration = Duration::from_secs(1);
+/// The idle arm's pre-registered allowance: frames presented from
+/// setup + 1 s until the answer is applied.
+const IDLE_FRAMES_ALLOWED: u64 = 2;
+/// The idle arm's pre-registered allowance: the window loop's wakes from
+/// setup + 1 s until the answer is applied.
+const IDLE_WAKES_ALLOWED: u64 = 6;
 
 /// When the process started.
 static STARTED: OnceLock<Instant> = OnceLock::new();
+/// The window's counts, once it is set up (the record's `frames`).
+static COUNTS: OnceLock<Arc<WindowCounts>> = OnceLock::new();
+/// The idle arm's read start: when, and the frames and wakes then.
+static IDLE_READ: OnceLock<(Instant, u64, u64)> = OnceLock::new();
+/// What the arm saw that its verdict needs.
+static MARKS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// Why the arm failed, as it happened.
+static FAILS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The arm this run checks (`KUI_PANELS_ARM`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    Pick,
+    Twice,
+    Close,
+    Idle,
+    Free,
+}
+
+impl Arm {
+    fn from_env() -> Self {
+        match std::env::var("KUI_PANELS_ARM").as_deref() {
+            Ok("twice") => Self::Twice,
+            Ok("close") => Self::Close,
+            Ok("idle") => Self::Idle,
+            Ok("free") => Self::Free,
+            _ => Self::Pick,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Twice => "twice",
+            Self::Close => "close",
+            Self::Idle => "idle",
+            Self::Free => "free",
+        }
+    }
+
+    /// A feed moves the bar at 240 Hz.
+    const fn fed(self) -> bool {
+        matches!(self, Self::Pick | Self::Twice | Self::Close)
+    }
+
+    /// The sheet asked at setup, if any.
+    const fn first_cue(self) -> Option<&'static str> {
+        match self {
+            Self::Pick | Self::Twice => Some(WAIT_CUE),
+            Self::Close => Some(CLOSE_CUE),
+            Self::Idle => Some(IDLE_CUE),
+            Self::Free => None,
+        }
+    }
+
+    /// The replacements: at which tick, with which text.
+    const fn replacements(self) -> &'static [(u64, &'static str)] {
+        match self {
+            Self::Pick => &[(REPLACE_TICK, PICK_CUE)],
+            Self::Twice => &[(REPLACE_TICK, ORPHAN_CUE), (SECOND_REPLACE_TICK, PICK_CUE)],
+            Self::Close | Self::Idle | Self::Free => &[],
+        }
+    }
+
+    /// The marks a pass needs.
+    const fn needs(self) -> &'static [&'static str] {
+        match self {
+            Self::Pick => &["open-ready", "save-ready"],
+            Self::Twice => &["open-ready"],
+            Self::Close => &[],
+            Self::Idle => &["idle-within"],
+            Self::Free => &["free-picked", "free-quit-lost"],
+        }
+    }
+}
 
 /// The record file.
 fn record_path() -> PathBuf {
@@ -98,11 +250,12 @@ fn record_path() -> PathBuf {
 
 /// Append one line to the record (and stderr): the times, the frame count
 /// and `what`.
-fn record(frames: u64, what: &str) {
+fn record(what: &str) {
     let t_ms = STARTED.get().map_or(0, |at| at.elapsed().as_millis());
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
+    let frames = COUNTS.get().map_or(0, |counts| counts.frames());
     let line = format!("t_ms={t_ms} unix_ms={unix_ms} frames={frames} {what}");
     eprintln!("panels_check: {line}");
     if let Ok(mut file) = OpenOptions::new()
@@ -114,25 +267,58 @@ fn record(frames: u64, what: &str) {
     }
 }
 
+/// Note `what` for the verdict.
+fn mark(what: &'static str) {
+    MARKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(what);
+}
+
+/// Fail the arm: record why.
+fn fail(why: String) {
+    record(&format!("fail {why}"));
+    FAILS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(why);
+}
+
 /// The panel times kui-host keeps: `show_us` and `first_show_us`.
 fn show_times() -> String {
-    let times = kui_host::app::host_seam::panel_show_times();
+    let times = panel_show_times();
     format!(
         "show_us={} first_show_us={}",
         times.latest_us, times.first_us
     )
 }
 
+/// How the panels were ended so far (kui-host's `panel_ends`).
+fn ends() -> String {
+    let ends = panel_ends();
+    format!(
+        "at_close={} after_hide={} at_removal={} ended={} settled={} unsettled={} queued={} queued_left={}",
+        ends.at_close,
+        ends.after_hide,
+        ends.at_removal,
+        ends.ended,
+        ends.settled,
+        ends.ended.saturating_sub(ends.settled),
+        ends.queued,
+        ends.queued_left
+    )
+}
+
 /// An error's record word.
-fn word(error: &kui_core::remote::Failure<HostError>) -> String {
+fn word(error: &impl std::fmt::Debug) -> String {
     format!("{error:?}").to_lowercase()
 }
 
-/// The 2 s grid read after a sheet ends, fed by the frame records.
+/// A grid read of 2 s of frame records, fed by the frame probe.
 #[derive(Default)]
 struct Grid {
-    /// A sheet ended: read from the next frame on.
-    armed: bool,
+    /// What the read follows; `None` while not reading.
+    phase: Option<&'static str>,
     /// The read's first target, and the last one seen.
     from: Option<u64>,
     last: u64,
@@ -142,9 +328,36 @@ struct Grid {
 }
 
 impl Grid {
+    /// Start a read for `phase` at the next frame. A read in progress is
+    /// written first, cut short (`done=false`): a quick answer erases none.
+    fn arm(&mut self, phase: &'static str) {
+        self.write(false);
+        *self = Self {
+            phase: Some(phase),
+            ..Self::default()
+        };
+    }
+
+    /// Write the read in progress, cut short (the window closes).
+    fn finish(&mut self) {
+        self.write(false);
+        *self = Self::default();
+    }
+
+    fn write(&self, done: bool) {
+        if let Some(phase) = self.phase {
+            record(&format!(
+                "grid phase={phase} done={done} frames={} period_us={} off_grid={}",
+                self.frames,
+                self.period / 1_000,
+                self.off_grid
+            ));
+        }
+    }
+
     /// One presented frame's record; the read's line once 2 s have passed.
-    fn frame(&mut self, timings: &FrameTimings, counts: &WindowCounts) {
-        if !self.armed || timings.link_target == 0 {
+    fn frame(&mut self, timings: &FrameTimings) {
+        if self.phase.is_none() || timings.link_target == 0 {
             return;
         }
         let target = timings.link_target;
@@ -164,15 +377,7 @@ impl Grid {
         self.last = target;
         self.frames += 1;
         if target.saturating_sub(from) >= GRID_NS {
-            record(
-                counts.frames(),
-                &format!(
-                    "grid frames={} period_us={} off_grid={}",
-                    self.frames,
-                    period / 1_000,
-                    self.off_grid
-                ),
-            );
+            self.write(true);
             *self = Self::default();
         }
     }
@@ -186,72 +391,151 @@ kui_core::state! {
         saved: Local<Remote<Option<PathBuf>, HostError>>,
         save: Untracked<HostCall<Option<PathBuf>>>,
         tick: Local<u64>,
+        arm: Untracked<Arm>,
         /// The pick arm shows the save sheet after the open one.
         then_save: Untracked<bool>,
-        /// The pick arm supersedes its first open sheet.
-        supersede: Untracked<bool>,
-        counts: Untracked<Arc<WindowCounts>>,
+        /// The replacements made so far.
+        replaced: Untracked<usize>,
+        /// The twice arm's orphan read is still to come.
+        orphan_read: Untracked<bool>,
         grid: Untracked<Arc<Mutex<Grid>>>,
     }
 }
 
-/// A sheet ended: the grid read starts at the next frame.
-fn sheet_ended(check: &mut Check) {
-    let mut grid = check
-        .grid
-        .get_mut()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *grid = Grid {
-        armed: true,
-        ..Grid::default()
+/// Start a grid read for `phase` (the feed arms only).
+fn arm_grid(check: &mut Check, phase: &'static str) {
+    if check.arm.get_mut().fed() {
+        check
+            .grid
+            .get_mut()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .arm(phase);
+    }
+}
+
+/// The idle arm's read, as the answer is applied.
+fn idle_read() {
+    let Some(&(from, frames, wakes)) = IDLE_READ.get() else {
+        fail("idle: the answer came before the read began (pick later)".to_owned());
+        return;
     };
+    let Some(counts) = COUNTS.get() else {
+        return;
+    };
+    let frames = counts.frames().saturating_sub(frames);
+    let wakes = counts.wakes().saturating_sub(wakes);
+    let within = frames <= IDLE_FRAMES_ALLOWED && wakes <= IDLE_WAKES_ALLOWED;
+    record(&format!(
+        "idle frames={frames} wakes={wakes} ms={} allowed_frames={IDLE_FRAMES_ALLOWED} \
+         allowed_wakes={IDLE_WAKES_ALLOWED} within={within}",
+        from.elapsed().as_millis()
+    ));
+    if within {
+        mark("idle-within");
+    } else {
+        fail(format!(
+            "idle: {frames} frames and {wakes} wakes with a sheet up, over the allowance"
+        ));
+    }
 }
 
 fn on_open(check: &mut Check, marks: &mut Marks, reply: &mut Reply<Vec<PathBuf>, HostError>) {
     reply.apply(&mut check.picked, marks);
-    let frames = check.counts.get_mut().frames();
+    let arm = *check.arm.get_mut();
     match check.picked.current() {
         Remote::Ready { value, .. } => {
-            record(
-                frames,
-                &format!("open answered n={} {}", value.len(), show_times()),
-            );
+            record(&format!("open answered n={} {}", value.len(), show_times()));
+            mark("open-ready");
+            if arm == Arm::Close {
+                fail("close: the sheet answered a pick, not Lost".to_owned());
+            }
         }
         Remote::Failed { error, .. } => {
-            record(
-                frames,
-                &format!("open failed {} {}", word(error), show_times()),
-            );
+            record(&format!("open failed {} {}", word(error), show_times()));
         }
         Remote::Idle | Remote::Pending { .. } => return,
     }
-    sheet_ended(check);
+    match arm {
+        Arm::Idle => idle_read(),
+        Arm::Twice => record(&format!("twice answered ends {}", ends())),
+        Arm::Pick | Arm::Close | Arm::Free => {}
+    }
+    arm_grid(check, "ended");
     if std::mem::take(check.then_save.get_mut()) {
         let save = SavePanel::new().named(SAVE_NAME);
         if let Err(refused) = check.save.get_mut().start(&mut check.saved, marks, save) {
-            record(frames, &format!("save refused {refused:?}"));
+            record(&format!("save refused {refused:?}"));
         }
     }
 }
 
 fn on_save(check: &mut Check, marks: &mut Marks, reply: &mut Reply<Option<PathBuf>, HostError>) {
     reply.apply(&mut check.saved, marks);
-    let frames = check.counts.get_mut().frames();
     match check.saved.current() {
-        Remote::Ready { value, .. } => record(
-            frames,
-            &format!("save answered some={} {}", value.is_some(), show_times()),
-        ),
+        Remote::Ready { value, .. } => {
+            record(&format!(
+                "save answered some={} {}",
+                value.is_some(),
+                show_times()
+            ));
+            mark("save-ready");
+        }
         Remote::Failed { error, .. } => {
-            record(
-                frames,
-                &format!("save failed {} {}", word(error), show_times()),
-            );
+            record(&format!("save failed {} {}", word(error), show_times()));
         }
         Remote::Idle | Remote::Pending { .. } => return,
     }
-    sheet_ended(check);
+    arm_grid(check, "ended");
+}
+
+/// A feed tick: the bar moves; the replacements and the twice arm's orphan
+/// read come at their ticks, one per step (a replacement's request reaches
+/// the host before the next one starts).
+fn on_tick(check: &mut Check, marks: &mut Marks, tick: &mut u64) {
+    let tick = *tick;
+    check.tick.set(marks, tick);
+    let arm = *check.arm.get_mut();
+    let done = *check.replaced.get_mut();
+    if let Some(&(at, cue)) = arm.replacements().get(done)
+        && tick >= at
+    {
+        *check.replaced.get_mut() = done + 1;
+        let panel = OpenPanel::files().titled(cue);
+        match check.open.get_mut().start(&mut check.picked, marks, panel) {
+            Ok(_) => record(&format!("replaced {} tick={tick}", done + 1)),
+            Err(refused) => record(&format!("replace {} refused {refused:?}", done + 1)),
+        }
+        arm_grid(check, "replace");
+        return;
+    }
+    if arm == Arm::Twice && tick >= ORPHAN_READ_TICK && std::mem::take(check.orphan_read.get_mut())
+    {
+        let read = panel_ends();
+        record(&format!("twice ends tick={tick} {}", ends()));
+        if read.queued == 0 {
+            record("twice: no sheet was queued as it ended (the case did not come up)");
+        }
+        let unsettled = read.ended.saturating_sub(read.settled);
+        if unsettled == 0 {
+            mark("no-orphan");
+        } else if unsettled <= read.queued {
+            // A sheet ended while queued may leave AppKit's queue without
+            // its completion running: only the eye tells that from an
+            // orphan.
+            mark("orphan-unknown");
+            record(&format!(
+                "twice: {unsettled} queued sheet(s) ended without a completion: an orphan only \
+                 if the ORPHAN text showed (the owner's eye decides)"
+            ));
+        } else {
+            fail(format!(
+                "twice: {unsettled} ended panel(s) had not ended in AppKit 1 s on, more than \
+                 the {} queued: a sheet still shows that nobody waits for",
+                read.queued
+            ));
+        }
+    }
 }
 
 /// A bar that follows the feed, so each tick paints.
@@ -270,88 +554,201 @@ impl Body for Bar {
     }
 }
 
-fn main() -> ExitCode {
-    let _ = STARTED.set(Instant::now());
-    let close_arm = std::env::var("KUI_PANELS_ARM").is_ok_and(|arm| arm == "close");
-    let arm = if close_arm { "close" } else { "pick" };
-    record(0, &format!("start pid={} arm={arm}", std::process::id()));
-    let options = WindowOptions {
-        title: "kui: panels check".to_owned(),
-        size: Size::new(640.0, 420.0),
-        background: Color::rgb(24, 24, 28),
-        ..WindowOptions::default()
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let feed_stop = Arc::clone(&stop);
-    let ran = run(options, move |cx: &mut SetupCx<'_>| {
-        let counts = cx.counts();
-        let grid = Arc::new(Mutex::new(Grid::default()));
-        let (open, open_replies) = cx.host_call::<Vec<PathBuf>>();
-        let (save, save_replies) = cx.host_call::<Option<PathBuf>>();
-        let (feed_inbox, feed) = Inbox::new(
-            cx.changes(),
-            8,
-            Tail(|tail: &mut u64, new: &mut u64| {
-                *tail = *new;
-                true
-            }),
-        );
-        let st = cx.insert_state(|cx| Check {
-            picked: cx.local(Remote::Idle),
-            open: Untracked::new(open),
-            saved: cx.local(Remote::Idle),
-            save: Untracked::new(save),
-            tick: cx.local(0),
-            then_save: Untracked::new(!close_arm),
-            supersede: Untracked::new(!close_arm),
-            counts: Untracked::new(Arc::clone(&counts)),
-            grid: Untracked::new(Arc::clone(&grid)),
-        });
-        cx.own_inbox(open_replies, st, on_open);
-        cx.own_inbox(save_replies, st, on_save);
-        cx.own_inbox(
-            feed_inbox,
-            st,
-            |check: &mut Check, marks, tick: &mut u64| {
-                check.tick.set(marks, *tick);
-                if *tick >= SUPERSEDE_TICK && std::mem::take(check.supersede.get_mut()) {
-                    let frames = check.counts.get_mut().frames();
-                    let panel = OpenPanel::files().titled(PICK_CUE);
-                    match check.open.get_mut().start(&mut check.picked, marks, panel) {
-                        Ok(_) => record(frames, "superseded"),
-                        Err(refused) => record(frames, &format!("supersede refused {refused:?}")),
-                    }
-                }
-            },
-        );
-        let probe_counts = Arc::clone(&counts);
-        cx.set_frame_probe(FrameProbe {
-            before: Box::new(|_, _, _, _, _| {}),
-            after: Box::new(|_, _, _| {}),
-            presented: None,
-            timings: Some(Box::new(move |timings: &FrameTimings| {
-                grid.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .frame(timings, &probe_counts);
-            })),
-        });
-        let panel = OpenPanel::files().titled(if close_arm { CLOSE_CUE } else { WAIT_CUE });
+/// The app scope: the host handle, and the free arm's second panel, up at
+/// quit, whose answer the exit hook reads.
+struct Scope {
+    host: HostHandle,
+    quit_panel: Mutex<Option<HostFuture<Vec<PathBuf>>>>,
+}
+
+/// Wakes the thread that waits ([`block_on`]).
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Wait on this (plain) thread for `future`.
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        thread::park();
+    }
+}
+
+/// The free arm's thread: a free-standing panel to pick from, then one to
+/// quit with, its future left in the scope for the exit hook. The first is
+/// asked once the window has opened and taken focus, so it shows in front.
+fn free_panels(scope: &Scope) {
+    thread::sleep(FREE_AFTER);
+    match block_on(scope.host.request(OpenPanel::files().titled(FREE_PICK_CUE))) {
+        Ok(paths) => {
+            record(&format!(
+                "free open answered n={} {}",
+                paths.len(),
+                show_times()
+            ));
+            mark("free-picked");
+        }
+        Err(error) => {
+            record(&format!(
+                "free open failed {} {}",
+                word(&error),
+                show_times()
+            ));
+            return;
+        }
+    }
+    let quit = scope.host.request(OpenPanel::files().titled(FREE_QUIT_CUE));
+    *scope
+        .quit_panel
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(quit);
+    record("free quit panel asked");
+}
+
+/// The exit hook: why the run ends, and the free arm's second panel's
+/// answer (the stop answered it before the hook ran).
+fn on_exit(scope: &Scope, cx: &mut ExitCx<'_>) {
+    record(&format!(
+        "exit reason={:?} clean={}",
+        cx.reason(),
+        cx.closed_cleanly()
+    ));
+    let quit = scope
+        .quit_panel
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(quit) = quit {
+        match cx.wait(quit, Duration::from_millis(100)) {
+            Some(Err(HostError::Lost)) => {
+                record("free quit answered lost");
+                mark("free-quit-lost");
+            }
+            Some(Ok(paths)) => record(&format!("free quit answered n={}", paths.len())),
+            Some(Err(error)) => record(&format!("free quit failed {}", word(&error))),
+            None => record("free quit unanswered"),
+        }
+    }
+}
+
+/// The arm's verdict, from what it saw and how the panels were ended.
+fn verdict(arm: Arm) -> ExitCode {
+    let read = panel_ends();
+    record(&format!("ends {}", ends()));
+    let marks = MARKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut fails = FAILS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    for need in arm.needs() {
+        if !marks.contains(need) {
+            fails.push(format!("missing {need}"));
+        }
+    }
+    if arm == Arm::Close && (read.at_close, read.after_hide, read.at_removal) != (1, 0, 0) {
+        fails.push(format!(
+            "close: the sheet must answer Lost and end before the window hides \
+             (at_close=1 after_hide=0 at_removal=0; got {} {} {})",
+            read.at_close, read.after_hide, read.at_removal
+        ));
+    }
+    if arm == Arm::Twice && !marks.contains(&"no-orphan") && !marks.contains(&"orphan-unknown") {
+        fails.push("missing the orphan read (quit before it)".to_owned());
+    }
+    if fails.is_empty() && marks.contains(&"orphan-unknown") {
+        record(&format!(
+            "verdict eye arm={}: passes only if no ORPHAN sheet showed",
+            arm.name()
+        ));
+        ExitCode::from(2)
+    } else if fails.is_empty() {
+        record(&format!("verdict pass arm={}", arm.name()));
+        ExitCode::SUCCESS
+    } else {
+        record(&format!(
+            "verdict fail arm={} {}",
+            arm.name(),
+            fails.join("; ")
+        ));
+        ExitCode::FAILURE
+    }
+}
+
+/// The window's setup: the panels' calls, the feed (the feed arms), the
+/// frame probe's grid, the first sheet, the close handler, and the idle
+/// and free arms' threads.
+fn setup(cx: &mut SetupCx<'_>, scope: &Arc<Scope>, arm: Arm, feed_stop: Arc<AtomicBool>) -> Bar {
+    let counts = cx.counts();
+    let _ = COUNTS.set(Arc::clone(&counts));
+    let grid = Arc::new(Mutex::new(Grid::default()));
+    let (open, open_replies) = cx.host_call::<Vec<PathBuf>>();
+    let (save, save_replies) = cx.host_call::<Option<PathBuf>>();
+    let (feed_inbox, feed) = Inbox::new(
+        cx.changes(),
+        8,
+        Tail(|tail: &mut u64, new: &mut u64| {
+            *tail = *new;
+            true
+        }),
+    );
+    let st = cx.insert_state(|cx| Check {
+        picked: cx.local(Remote::Idle),
+        open: Untracked::new(open),
+        saved: cx.local(Remote::Idle),
+        save: Untracked::new(save),
+        tick: cx.local(0),
+        arm: Untracked::new(arm),
+        then_save: Untracked::new(arm == Arm::Pick),
+        replaced: Untracked::new(0),
+        orphan_read: Untracked::new(arm == Arm::Twice),
+        grid: Untracked::new(Arc::clone(&grid)),
+    });
+    cx.own_inbox(open_replies, st, on_open);
+    cx.own_inbox(save_replies, st, on_save);
+    cx.own_inbox(feed_inbox, st, on_tick);
+    let probe_grid = Arc::clone(&grid);
+    cx.set_frame_probe(FrameProbe {
+        before: Box::new(|_, _, _, _, _| {}),
+        after: Box::new(|_, _, _| {}),
+        presented: None,
+        timings: Some(Box::new(move |timings: &FrameTimings| {
+            probe_grid
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .frame(timings);
+        })),
+    });
+    if let Some(cue) = arm.first_cue() {
+        let panel = OpenPanel::files().titled(cue);
         let started = cx.update(st, |check, marks| {
+            arm_grid(check, "show");
             check
                 .open
                 .get_mut()
                 .try_start(&mut check.picked, marks, panel)
         });
         if let Some(Err(refused)) = started {
-            record(counts.frames(), &format!("open refused {refused:?}"));
+            record(&format!("open refused {refused:?}"));
         }
-        let close_counts = Arc::clone(&counts);
-        cx.on_close(move |lease| {
-            let pending = lease
-                .state(st)
-                .is_some_and(|check| check.picked.get(lease).is_pending());
-            record(close_counts.frames(), &format!("close pending={pending}"));
+    }
+    cx.on_close(move |lease| {
+        let (pending, ready) = lease.state(st).map_or((false, false), |check| {
+            let picked = check.picked.get(lease);
+            (picked.is_pending(), matches!(picked, Remote::Ready { .. }))
         });
+        grid.lock().unwrap_or_else(PoisonError::into_inner).finish();
+        record(&format!(
+            "close pending={pending} ready={ready} {}",
+            show_times()
+        ));
+    });
+    if arm.fed() {
         thread::Builder::new()
             .name("panels-feed".to_owned())
             .spawn(move || {
@@ -365,14 +762,62 @@ fn main() -> ExitCode {
                 }
             })
             .expect("the feed thread");
-        record(counts.frames(), "setup");
-        Bar { st }
-    });
+    } else {
+        drop(feed);
+    }
+    if arm == Arm::Idle {
+        let counts = Arc::clone(&counts);
+        thread::Builder::new()
+            .name("panels-idle".to_owned())
+            .spawn(move || {
+                thread::sleep(IDLE_FROM);
+                let (frames, wakes) = (counts.frames(), counts.wakes());
+                let _ = IDLE_READ.set((Instant::now(), frames, wakes));
+                record(&format!("idle read from frames={frames} wakes={wakes}"));
+            })
+            .expect("the idle thread");
+    }
+    if arm == Arm::Free {
+        let scope = Arc::clone(scope);
+        thread::Builder::new()
+            .name("panels-free".to_owned())
+            .spawn(move || free_panels(&scope))
+            .expect("the free thread");
+    }
+    record("setup");
+    Bar { st }
+}
+
+fn main() -> ExitCode {
+    let _ = STARTED.set(Instant::now());
+    let arm = Arm::from_env();
+    record(&format!(
+        "start pid={} arm={}",
+        std::process::id(),
+        arm.name()
+    ));
+    let options = WindowOptions {
+        title: "kui: panels check".to_owned(),
+        size: Size::new(640.0, 420.0),
+        background: Color::rgb(24, 24, 28),
+        ..WindowOptions::default()
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let feed_stop = Arc::clone(&stop);
+    let ran = run_scoped(
+        options,
+        |launch: &mut LaunchCx<'_>| Scope {
+            host: launch.host().clone(),
+            quit_panel: Mutex::new(None),
+        },
+        move |cx: &mut SetupCx<'_>, scope: &Arc<Scope>| setup(cx, scope, arm, feed_stop),
+        |scope: Arc<Scope>, cx: &mut ExitCx<'_>| on_exit(&scope, cx),
+    );
     stop.store(true, Ordering::Relaxed);
     match ran {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => verdict(arm),
         Err(error) => {
-            record(0, &format!("error {error}"));
+            record(&format!("error {error}"));
             ExitCode::FAILURE
         }
     }
