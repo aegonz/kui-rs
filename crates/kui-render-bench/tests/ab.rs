@@ -80,6 +80,7 @@ fn a_render_run_reports_what_the_names_list() {
             "render/glyphs_tick",
             "render/glyphs_turned_tick",
             "render/mixed_quads_glyphs_tick",
+            "render/glyphs_emoji_tick",
             "render/feel_switch_1k",
             "render/scroll_keys_100",
             "render/scroll_keys_1k",
@@ -162,7 +163,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
          render/list_flush_2k_resize\nrender/rrect_damaged_tick\nrender/lines_damaged_tick\n\
          render/list_2k_damaged_row\nrender/glyphs_tick\nrender/glyphs_turned_tick\n\
-         render/mixed_quads_glyphs_tick\nrender/feel_switch_1k\n\
+         render/mixed_quads_glyphs_tick\nrender/glyphs_emoji_tick\nrender/feel_switch_1k\n\
          render/scroll_keys_100\nrender/scroll_keys_1k\n\
          render/empty_full\n\
          render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
