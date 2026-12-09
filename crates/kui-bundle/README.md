@@ -20,7 +20,9 @@ signs it, and checks it with `codesign --verify --strict` and `plutil -lint`;
 either check failing fails the run. Then it registers the bundle with
 LaunchServices (`lsregister -f`), so its URL schemes and document types work at
 once: a link to a scheme of a bundle LaunchServices has never seen fails with
--10814. `--help` lists the flags.
+-10814. Stderr names the signature's code hash (`kui-bundle: CDHash <hex>`,
+read with `codesign -d`): a run that changed nothing signs to the same one,
+so equal hashes say two runs made the same code. `--help` lists the flags.
 
 **Not in a temporary folder** (F-680): macOS binds no URL scheme to an app in
 `/tmp`, `/var/folders` or `$TMPDIR`, even registered (`lsregister -dump` lists
@@ -175,8 +177,10 @@ it.
     reading. A timed run that wants few readings is better served by a long
     interval (one reading after warm-up, the next after the timed window)
     than by 0, which reads once, about 90 ms after the launch.
-  - `<Name>.launch.txt` beside the bundle holds a line per reading, the
-    verdict, and the first, the last and any failing reading whole. It is
+  - `<Name>.launch.txt` beside the bundle holds the signed CDHash, the
+    running code's (`codesign -d` on the app's pid, after the first reading),
+    whether the two are the same, a line per reading, the verdict, and the
+    first, the last and any failing reading whole. It is
     written after every reading with a provisional verdict (`RUNNING`, or the
     `FAIL` at once), so a tool that is killed part way leaves what it read; a
     failing reading is also printed on stderr. A reading that cannot be taken
@@ -195,20 +199,20 @@ it.
 
 **Now: development, ad hoc.** `codesign --force --sign -` signs with no
 identity. The bundle runs on the machine that built it; Gatekeeper refuses it
-elsewhere. An ad hoc signature names the code by its hash, which changes on
-every build that changes the binary, so the Keychain is expected to ask again
-for each rebuild's access to an item it made (`kui-host`'s `bundle_probe`
-example reads it). The Local Network grant is not keyed by the hash: it
-follows the bundle id and survives ad hoc rebuilds. When
+elsewhere. An ad hoc signature names the code by its hash (the CDHash the tool
+prints), which changes on every build that changes the bundle and stays the same
+when nothing changed (ad hoc signing hashes the contents only), so the Keychain
+is expected to ask again for each changed rebuild's access to an item it made
+(`kui-host`'s `bundle_probe` example reads it). The Local Network grant is not
+keyed by the hash: it follows the bundle id and survives ad hoc rebuilds. When
 checking it, use a LAN host that is not the default gateway (requests to the
-gateway need no grant, so a router check proves nothing); until the user
-answers the prompt, every connect fails at once with os error 65 (`No route to
-host`), a "not allowed yet" rather than a dead host. To keep the Keychain's
-access across rebuilds, sign with a
-stable identity: an Apple Development one if you have it, or a self-signed
-code-signing certificate made once in Keychain Access (Certificate Assistant,
-Create a Certificate: identity type Self Signed Root, certificate type Code
-Signing):
+gateway need no grant, so a router check proves nothing); until the user answers
+the prompt, every connect fails at once with os error 65 (`No route to host`), a
+"not allowed yet" rather than a dead host. To keep the Keychain's access across
+rebuilds, sign with a stable identity: an Apple Development one if you have it,
+or a self-signed code-signing certificate made once in Keychain Access
+(Certificate Assistant, Create a Certificate: identity type Self Signed Root,
+certificate type Code Signing):
 
 ```sh
 security find-identity -v -p codesigning           # the identities you have

@@ -43,9 +43,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::Error;
 use crate::args::Open;
 use crate::bundle::Built;
+use crate::{Error, signature};
 
 const OPEN: &str = "/usr/bin/open";
 const CAFFEINATE: &str = "/usr/bin/caffeinate";
@@ -405,6 +405,10 @@ struct Run {
     app_pid: Option<u32>,
     appeared_after: Option<Duration>,
     readings: Vec<Reading>,
+    /// The running code's CDHash, read from the app's pid once the first
+    /// reading is in (`codesign -d`); the error's text when it could not
+    /// be read. `None` before that.
+    launched_cdhash: Option<Result<String, String>>,
     /// Why the search or the readings stopped early, if one did.
     failure: Option<String>,
     /// `None` while `open` still waits.
@@ -486,6 +490,8 @@ fn provisional(run: &Run, control: u32) -> String {
 /// The proof record's fixed facts.
 struct Header<'a> {
     app: &'a Path,
+    /// The bundle's CDHash, as signed.
+    signed_cdhash: &'a str,
     started: u64,
     control: u32,
     every: Option<Duration>,
@@ -500,10 +506,13 @@ struct Header<'a> {
 ///
 /// `every` is the time between readings; zero takes the first reading
 /// only. The app's output goes to the `--stdout` and `--stderr` files, or to
-/// `<Name>.stdout.txt` and `<Name>.stderr.txt` beside the record. Returns
-/// the record's path when the verdict is a pass.
+/// `<Name>.stdout.txt` and `<Name>.stderr.txt` beside the record.
+/// `signed_cdhash` is the bundle's CDHash as signed; the record sets the
+/// running code's beside it. Returns the record's path when the verdict is
+/// a pass.
 pub fn prove(
     built: &Built,
+    signed_cdhash: &str,
     how: &Open,
     every: Duration,
     env: &[(String, String)],
@@ -560,6 +569,7 @@ pub fn prove(
     let control = caffeinate.0.id();
     let header = Header {
         app: &app,
+        signed_cdhash,
         started,
         control,
         every,
@@ -737,6 +747,12 @@ fn watch(
             };
             let alive = reading.app_alive_after();
             run.readings.push(reading);
+            if run.launched_cdhash.is_none() {
+                // After the first reading, so it does not delay it (about
+                // 15-20 ms); the record names the code it judged.
+                run.launched_cdhash =
+                    Some(signature::cdhash(pid.to_string()).map_err(|e| e.to_string()));
+            }
             on_progress(&run);
             let Some(every) = every.filter(|_| alive) else {
                 break;
@@ -774,11 +790,28 @@ fn yes_no(flag: bool) -> &'static str {
     if flag { "yes" } else { "no" }
 }
 
+/// The record's line naming the running code: its CDHash and whether it is
+/// the one signed, or why it was not read; none before the first reading.
+fn launched_line(run: &Run, signed_cdhash: &str) -> Option<String> {
+    Some(match run.launched_cdhash.as_ref()? {
+        Ok(hash) => format!(
+            "launched: CDHash {hash} (codesign -d on the app's pid after reading 1), {}",
+            if hash == signed_cdhash {
+                "the same as signed"
+            } else {
+                "NOT the one signed"
+            }
+        ),
+        Err(why) => format!("launched: CDHash not read: {why}"),
+    })
+}
+
 fn record_text(header: &Header<'_>, run: &Run, verdict_line: &str) -> String {
     let control = header.control;
     let mut out = String::new();
     let _ = writeln!(out, "kui-bundle launch record (F-559 proof launch)");
     let _ = writeln!(out, "app: {}", header.app.display());
+    let _ = writeln!(out, "signed: CDHash {}", header.signed_cdhash);
     let _ = writeln!(out, "started (unix seconds): {}", header.started);
     let _ = writeln!(
         out,
@@ -804,6 +837,9 @@ fn record_text(header: &Header<'_>, run: &Run, verdict_line: &str) -> String {
         _ => {
             let _ = writeln!(out, "app pid: not seen");
         }
+    }
+    if let Some(line) = launched_line(run, header.signed_cdhash) {
+        let _ = writeln!(out, "{line}");
     }
     match &run.open {
         Some(end) => {
@@ -1043,6 +1079,7 @@ Kernel Assertions: 0x100=MAGICWAKE
             app_pid,
             appeared_after: app_pid.map(|_| Duration::from_millis(80)),
             readings,
+            launched_cdhash: None,
             failure: None,
             open: Some(OpenEnd {
                 ok: open_ok,
@@ -1246,8 +1283,11 @@ Kernel Assertions: 0x100=MAGICWAKE
         running.open = None;
         let env = [("PROBE_TOKEN".to_owned(), "hidden-value".to_owned())];
         let args = ["a b".to_owned()];
+        let signed = "5349f15f7202503288577c1c530d17c83d969362";
+        running.launched_cdhash = Some(Ok(signed.to_owned()));
         let header = Header {
             app: Path::new("/b/A.app"),
+            signed_cdhash: signed,
             started: 1,
             control: 2301,
             every: Some(Duration::from_secs(5)),
@@ -1263,6 +1303,24 @@ Kernel Assertions: 0x100=MAGICWAKE
         assert!(text.contains("open exit: still waiting for the app"));
         assert!(text.contains("verdict: FAIL: ") && text.contains("reading at 5090 ms"));
         assert!(text.contains("the app's priority, `ps -o pri,nice`, is read after each reading"));
+        assert!(text.contains(&format!("signed: CDHash {signed}\n")));
+        assert!(text.contains(&format!(
+            "launched: CDHash {signed} (codesign -d on the app's pid after reading 1), the same \
+             as signed\n"
+        )));
+        // Another hash is named as not the one signed; one not read says
+        // why; before the first reading there is no line.
+        running.launched_cdhash = Some(Ok("1b0ea3e27fb70399a5f15776aec9e556651f751c".to_owned()));
+        let text_other = record_text(&header, &running, "x");
+        assert!(text_other.contains(
+            "launched: CDHash 1b0ea3e27fb70399a5f15776aec9e556651f751c (codesign -d on the app's \
+             pid after reading 1), NOT the one signed"
+        ));
+        running.launched_cdhash = Some(Err("codesign -d 1234 failed: gone".to_owned()));
+        let text_unread = record_text(&header, &running, "x");
+        assert!(text_unread.contains("launched: CDHash not read: codesign -d 1234 failed: gone\n"));
+        running.launched_cdhash = None;
+        assert!(!record_text(&header, &running, "x").contains("launched:"));
         for (number, at, whole) in [
             (1, 90, true),
             (2, 5090, true),
@@ -1314,6 +1372,9 @@ Kernel Assertions: 0x100=MAGICWAKE
         assert_eq!(run.readings.len(), 1, "{run:?}");
         assert_eq!(calls, 1);
         assert!(run.open.as_ref().is_some_and(|end| end.ok), "{run:?}");
+        // The running code's CDHash, read after the first reading.
+        let hash = run.launched_cdhash.expect("read after reading 1");
+        assert_eq!(hash.map(|h| h.len()), Ok(40));
     }
 
     /// A launch whose `open` returns at once, cleanly or with an error,
