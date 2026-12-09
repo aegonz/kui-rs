@@ -113,6 +113,10 @@ pub struct PhaseReport {
     pub frames: u32,
     /// Draw calls in the last frame.
     pub draws: u32,
+    /// Of `draws`, those by the colour glyph pipeline (glyph runs not
+    /// flagged `Run::SLIM`, and slim ones drawn with them), in the last
+    /// frame.
+    pub color_draws: u32,
     /// Instances drawn in the last frame.
     pub instances: u32,
     /// Record bytes the deltas carried.
@@ -284,7 +288,7 @@ impl PhaseReport {
              order_mismatches={} footprint_writes={} layer_writes={} entries_walked={} \
              live_bytes={} high_water_bytes={} peak_held_bytes={} render={} partial_frames={} \
              identical_frames={} full_frames={} overflow_frames={} large_frames={} \
-             damage_px_per_partial={}",
+             damage_px_per_partial={} color_draws={}",
             self.family,
             self.scene,
             self.phase.name(),
@@ -332,6 +336,7 @@ impl PhaseReport {
             self.overflow_frames,
             self.large_frames,
             self.damage_pixels / self.partial_frames.max(1),
+            self.color_draws,
         )
     }
 }
@@ -545,6 +550,7 @@ impl SceneRun {
             route: self.window.route().name(),
             frames,
             draws: 0,
+            color_draws: 0,
             instances: 0,
             written_bytes: 0,
             uploaded_bytes: 0,
@@ -658,6 +664,7 @@ impl SceneRun {
             report.poll_allocs += frame.poll_allocs;
             report.written_bytes += frame.written;
             report.draws = frame.draws;
+            report.color_draws = frame.report.color_draws;
             report.instances = frame.instances;
             let drawn = frame.report;
             report.ordered_instances = drawn.ordered_instances;

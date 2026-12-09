@@ -18,7 +18,7 @@ use kui_render_bench::acceptance::{Pacing, SceneRun, WARMUP};
 use kui_render_bench::counters::{self, Counting, Snapshot};
 use kui_render_bench::scenes::SceneGrid;
 use kui_render_bench::scenes::glyphs::{
-    GLYPHS, GlyphLabels, GlyphStyle, LABELS, MixedLabels, RASTERS, TICK_LABELS,
+    EmojiLabels, GLYPHS, GlyphLabels, GlyphStyle, LABELS, MixedLabels, RASTERS, TICK_LABELS,
 };
 use kui_render_bench::scenes::quads::{Phase, TARGET};
 
@@ -89,6 +89,37 @@ fn steady_glyph_frames_allocate_nothing_and_take_no_atlas_lock() {
             "{style:?}: {glyphs:?}"
         );
     }
+}
+
+/// The emoji labels (`render/glyphs_emoji_tick`'s scene) draw on the
+/// colour glyph pipeline: every frame's glyphs in [`EMOJI_COLOR_DRAWS`]
+/// colour draws (no plain stretch between two emoji labels reaches the
+/// split minimum), 16,000 instances, no allocation, and the 64 coverage
+/// and 8 RGBA rasters resident. Should the scene's class or its emoji
+/// move it off the colour pipeline, this fails before F-761 reads the
+/// row.
+#[test]
+fn emoji_labels_draw_on_the_colour_pipeline() {
+    const EMOJI_COLOR_DRAWS: u32 = 1;
+    let mut run = SceneRun::with_grid(&shared(), Box::new(EmojiLabels::new()), 0);
+    for phase in [Phase::Static, Phase::Tick] {
+        let report = run.phase(phase, Pacing::BackToBack, 500);
+        eprintln!("{}", report.line());
+        assert_eq!(report.own_allocs, 0, "{}", report.line());
+        assert_eq!(
+            report.instances,
+            (LABELS * GLYPHS) as u32,
+            "{}",
+            report.line()
+        );
+        assert_eq!(report.color_draws, EMOJI_COLOR_DRAWS, "{}", report.line());
+    }
+    let glyphs = run.window().counters().glyphs;
+    assert_eq!(
+        (glyphs.resident, glyphs.pending, glyphs.unplaced),
+        (RASTERS as u64 + 8, 0, 0),
+        "{glyphs:?}"
+    );
 }
 
 /// The mixed labels: each glyph over a quad that also covers the glyph
