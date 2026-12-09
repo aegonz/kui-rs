@@ -1891,14 +1891,17 @@ fn host_event(
     }
 }
 
-/// Start ending the run, once: hide the window with `hide`, ask its UI
-/// thread to end, and set `closing` to the instant the main thread gives up
-/// waiting for it, [`UI_THREAD_EXIT_TIMEOUT`] after `now()`. The UI thread's
-/// exit notice then ends the run, or `about_to_wait` does at that instant.
-/// Whether this call started it: a close or a quit asked again while the
-/// run is ending changes nothing and reads no clock.
+/// Start ending the run, once: mark `begun` (from then on the window takes
+/// no new sheet: `MainWindow::closing`), then hide the window with `hide`,
+/// ask its UI thread to end, and set `closing` to the instant the main
+/// thread gives up waiting for it, [`UI_THREAD_EXIT_TIMEOUT`] after
+/// `now()`. The UI thread's exit notice then ends the run, or
+/// `about_to_wait` does at that instant. Whether this call started it: a
+/// close or a quit asked again while the run is ending changes nothing and
+/// reads no clock.
 fn begin_close<W: ?Sized>(
     closing: &mut Option<Instant>,
+    begun: &Cell<bool>,
     thread: &UiThreadHandle,
     window: &W,
     hide: impl FnOnce(&W),
@@ -1907,6 +1910,7 @@ fn begin_close<W: ?Sized>(
     if closing.is_some() {
         return false;
     }
+    begun.set(true);
     hide(window);
     thread.request_shutdown();
     *closing = Some(now() + UI_THREAD_EXIT_TIMEOUT);
@@ -1916,11 +1920,11 @@ fn begin_close<W: ?Sized>(
 impl Open {
     /// The close button, the menu's Quit or the OS's quit request: end the
     /// run ([`begin_close`]). The window takes no new sheet from here on
-    /// (`close_begun`), even while the app is hidden.
+    /// (`close_begun`, set before the hide), even while the app is hidden.
     fn request_close(&mut self) {
-        self.close_begun.set(true);
         begin_close(
             &mut self.closing,
+            &self.close_begun,
             &self.thread,
             &*self.window,
             |window: &Window| window.set_visible(false),
@@ -3141,10 +3145,10 @@ mod tests {
     }
 
     /// The close button, the menu's Quit and the OS's quit request all
-    /// start one close: the window hidden, the UI thread asked to end
-    /// (and it ends), and the instant the main thread gives up set. Asked
-    /// again while the run ends (a second ⌘Q, a quit after the close
-    /// button), nothing changes. The join then finds the thread ended and
+    /// start one close: the window marked closing before it hides (it takes
+    /// no new sheet), hidden, the UI thread asked to end (and it ends), and
+    /// the instant the main thread gives up set. Asked again while the run
+    /// ends (a second ⌘Q, a quit after the close button), nothing changes. The join then finds the thread ended and
     /// the window drops on the main thread, as after any close.
     #[test]
     fn a_close_or_a_quit_starts_one_close_that_ends_the_ui_thread() {
@@ -3172,15 +3176,29 @@ mod tests {
         let (dropped_tx, dropped) = mpsc::channel();
         let window = Arc::new(DropProbe(dropped_tx));
         let hides = Cell::new(0);
-        let hide = |_: &DropProbe| hides.set(hides.get() + 1);
+        let begun = Cell::new(false);
+        let hide = |_: &DropProbe| {
+            assert!(begun.get(), "marked closing before the hide");
+            hides.set(hides.get() + 1);
+        };
         let (mut closing, now) = (None, Instant::now());
-        assert!(begin_close(&mut closing, &handle, &*window, hide, || now));
+        let started = begin_close(&mut closing, &begun, &handle, &*window, hide, || now);
+        assert!(started);
         assert_eq!(closing, Some(now + UI_THREAD_EXIT_TIMEOUT));
         assert_eq!(hides.get(), 1, "hidden at once");
+        assert!(begun.get(), "marked closing");
         let again = || unreachable!("a close asked again reads no clock");
-        assert!(!begin_close(&mut closing, &handle, &*window, hide, again));
+        assert!(!begin_close(
+            &mut closing,
+            &begun,
+            &handle,
+            &*window,
+            hide,
+            again
+        ));
         assert_eq!(closing, Some(now + UI_THREAD_EXIT_TIMEOUT), "kept");
         assert_eq!(hides.get(), 1, "hidden once");
+        assert!(begun.get(), "still marked closing");
         ended
             .recv_timeout(Duration::from_secs(2))
             .expect("the UI thread ended at the shutdown");
