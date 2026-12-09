@@ -523,6 +523,13 @@ pub enum WindowEvent {
         scheme: SystemColorScheme,
     },
 
+    /// The OS asked the app something as a whole: a link with one of its
+    /// URL schemes, or files to open (the app event route,
+    /// [`crate::app::app_events`]). Sent to the owner window only, in order
+    /// with its input; never dropped by a full channel (it waits in the
+    /// window's outbox).
+    App(crate::app::app_events::AppEvent),
+
     /// The operating-system motion or power preference changed (`F-219`).
     SystemPreferencesChanged {
         /// Whether OS "Reduce Motion" is enabled.
@@ -637,6 +644,7 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::DisplayChanged { .. }
         | WindowEvent::PresentationChanged { .. }
         | WindowEvent::ThemeChanged { .. }
+        | WindowEvent::App(_)
         | WindowEvent::SystemPreferencesChanged { .. } => None,
     }
 }

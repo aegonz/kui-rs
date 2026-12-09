@@ -16,7 +16,9 @@
 //! makes the window's host calls, and the window loop on the window's own
 //! UI thread. [`run_scoped`] adds an app scope, made before the window,
 //! and an exit hook that gets it as the run ends ([`LaunchCx`],
-//! [`ExitCx`]).
+//! [`ExitCx`]). The OS's app events (a link with one of the app's URL
+//! schemes, files to open) reach the window's handlers
+//! ([`SetupCx::on_app_event`], [`AppEvent`]), a launch's included.
 //!
 //! With the `testing` feature, the `testing` module steps a `CoreWindow`
 //! headless through kui-host's real window loop on a scripted clock, at
@@ -47,6 +49,7 @@ mod window;
 
 pub use drawing::{Drawable, Drawing};
 pub use kui_core::anim::MotionMode;
+pub use kui_host::app::app_events::AppEvent;
 pub use kui_host::app::host_calls::ProcessActivity;
 #[cfg(feature = "metrics")]
 pub use kui_host::metrics::window_timings::WindowTimings;
@@ -59,7 +62,8 @@ pub use window::{
     AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, FrameRecordFn, PacedFn, WindowCounts,
 };
 pub use window::{
-    AppearanceCx, CoreWindow, RESYNC_ASKS, SetupCx, Viewport, delta_capacity, renderer_config,
+    AppEventCx, AppearanceCx, CoreWindow, RESYNC_ASKS, SetupCx, Viewport, delta_capacity,
+    renderer_config,
 };
 
 #[cfg(feature = "testing")]
