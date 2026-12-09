@@ -359,7 +359,8 @@ pub(crate) mod tests {
     #[global_allocator]
     static GLOBAL: Counting = Counting;
 
-    fn allocations() -> u64 {
+    /// The allocations this thread has made.
+    pub(crate) fn allocations() -> u64 {
         ALLOCATIONS.with(Cell::get)
     }
 

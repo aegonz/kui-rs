@@ -33,9 +33,42 @@ pub(crate) const HEADER_LEN: usize = 29;
 /// keep no ICC profile and no text, so a malformed one costs nothing to
 /// skip. Not charged: an `eXIf` chunk, which png cannot skip and keeps a
 /// copy of (up to this limit again), and its inflater tables and unfilter
-/// lines (about 128 KiB). png holds about 2.3 MiB at most beyond the image
-/// KUI hands it.
-const DECODER_LIMIT: usize = 1 << 20;
+/// lines (about 128 KiB). png holds about 1.2 MiB at most beyond the image
+/// KUI hands it. Half [`LONGEST`], so an `eXIf` in a PNG KUI reads can
+/// still pass it.
+const DECODER_LIMIT: usize = 512 << 10;
+
+/// The bytes past its stored rows a PNG may take ([`longest`]): its other
+/// chunks (an ICC profile, text) and their headers.
+const ROOM: u64 = 64 << 10;
+
+/// The most bytes any PNG may take ([`longest`]): about 20 times Apple
+/// Color Emoji's longest (53,185 bytes, at 160 ppem). A stated limit: a
+/// PNG past about 495 px a side must compress to fit (4 to 1 at 1024 px),
+/// and Apple's art compresses about 2 to 1.
+const LONGEST: u64 = 1 << 20;
+
+/// The most bytes a PNG of `size` pixels at `bits` a pixel may take: its
+/// rows as png reads them (a filter byte, then the packed samples), stored
+/// with no compression, plus deflate's block headers (5 bytes in 64 KiB),
+/// interlacing's extra rows and filter bytes (under 16 a row) and
+/// [`ROOM`]; and never past [`LONGEST`]. A PNG longer than that is
+/// refused, counted, though the format allows it: an encoder of fixed
+/// Huffman codes only can pass its rows stored by an eighth, other chunks
+/// can pass 64 KiB, and an APNG's other frames count. No colour font
+/// KUI knows comes near: Apple Color Emoji's PNGs take at most 31% of
+/// their cap, Noto Color Emoji's 11%. A stream longer than its image
+/// needs costs png's inflater work with no image to show for it: empty
+/// dynamic-code blocks, its worst, cost about 150 ms a MiB (optimized, on
+/// Apple silicon; a MiB of real image data inflates in about a
+/// millisecond). So a PNG costs about 150 ms at most to decode, on the
+/// raster worker, at each size it is drawn at; a 160 px RGBA one, whose
+/// cap is 171,056 bytes, about 25 ms.
+fn longest([w, h]: [u32; 2], bits: u64) -> u64 {
+    let (w, h) = (u64::from(w), u64::from(h));
+    let rows = h * (1 + (w * bits).div_ceil(8));
+    (rows + rows / 256 + 16 * h + ROOM).min(LONGEST)
+}
 
 /// What a PNG's header says, read with no decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,11 +78,13 @@ pub(crate) struct PngHeader {
 }
 
 impl PngHeader {
-    /// The header of the PNG `bytes` starts with: its signature, then an
-    /// `IHDR` chunk of 13 bytes whose sides are 1 to [`MAX_SIDE`] pixels,
-    /// whose bit depth its colour type allows, and whose compression,
-    /// filter and interlace methods are ones the PNG spec defines. `None`
-    /// for anything else, a counted failure where it is drawn.
+    /// The header of the PNG `bytes`, which start with its signature, then
+    /// an `IHDR` chunk of 13 bytes whose sides are 1 to [`MAX_SIDE`]
+    /// pixels, whose bit depth its colour type allows, and whose
+    /// compression, filter and interlace methods are ones the PNG spec
+    /// defines; and which are no longer than such an image's rows stored
+    /// ([`longest`]). `None` for anything else, a counted failure where it
+    /// is drawn.
     pub(crate) fn read(bytes: &[u8]) -> Option<Self> {
         let head: &[u8; HEADER_LEN] = bytes.get(..HEADER_LEN)?.try_into().ok()?;
         let word =
@@ -60,21 +95,26 @@ impl PngHeader {
         let size = [word(16), word(20)];
         let [depth, colour, compression, filter, interlace] =
             [head[24], head[25], head[26], head[27], head[28]];
-        let allowed = match colour {
+        let (allowed, channels) = match colour {
             // Grey.
-            0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+            0 => (matches!(depth, 1 | 2 | 4 | 8 | 16), 1),
             // Palette.
-            3 => matches!(depth, 1 | 2 | 4 | 8),
+            3 => (matches!(depth, 1 | 2 | 4 | 8), 1),
             // RGB, grey with alpha, RGBA.
-            2 | 4 | 6 => matches!(depth, 8 | 16),
-            _ => false,
+            2 => (matches!(depth, 8 | 16), 3),
+            4 => (matches!(depth, 8 | 16), 2),
+            6 => (matches!(depth, 8 | 16), 4),
+            _ => (false, 0),
         };
         (size.iter().all(|side| (1..=MAX_SIDE).contains(side))
             && allowed
             && compression == 0
             && filter == 0
-            && interlace <= 1)
-            .then_some(Self { size })
+            && interlace <= 1
+            // Last: `longest` needs sides of at most MAX_SIDE, checked
+            // first, to stay inside u64.
+            && bytes.len() as u64 <= longest(size, u64::from(depth) * channels))
+        .then_some(Self { size })
     }
 }
 
@@ -184,6 +224,33 @@ mod tests {
     use super::*;
 
     const HEADER: PngHeader = PngHeader { size: [3, 2] };
+
+    /// A PNG's longest: its rows stored (a filter byte and the packed
+    /// samples each), deflate's block headers, interlacing's room and 64
+    /// KiB, at most 1 MiB; its header past it is refused.
+    #[test]
+    fn a_png_is_no_longer_than_its_rows_stored() {
+        // 2 × 1 RGBA: one row of 1 + 8 bytes.
+        assert_eq!(longest([2, 1], 32), 9 + 16 + (64 << 10));
+        // 3 × 2 at 1 bit: rows of 1 + 1 bytes.
+        assert_eq!(longest([3, 2], 1), 4 + 32 + (64 << 10));
+        // 160 × 160 RGBA: Apple Color Emoji's largest strike.
+        assert_eq!(
+            longest([160; 2], 32),
+            160 * 641 + 400 + 16 * 160 + (64 << 10)
+        );
+        assert_eq!(longest([160; 2], 32), 171_056);
+        // Past 1 MiB, the cap is 1 MiB.
+        assert_eq!(longest([400; 2], 32), 714_837);
+        assert_eq!(longest([600; 2], 32), 1 << 20);
+        assert_eq!(longest([MAX_SIDE; 2], 64), 1 << 20);
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+        png.resize(usize::try_from(longest([2, 1], 32)).unwrap(), 0);
+        assert_eq!(PngHeader::read(&png), Some(PngHeader { size: [2, 1] }));
+        png.push(0);
+        assert_eq!(PngHeader::read(&png), None, "a byte past");
+    }
 
     /// What png read of a 3 × 2 image of `colour` with `palette`.
     fn info(colour: png::ColorType, palette: Option<&[u8]>) -> png::Info<'_> {

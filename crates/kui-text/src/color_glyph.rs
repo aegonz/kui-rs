@@ -1,69 +1,66 @@
-//! Colour bitmap glyphs (sbix, CBDT): which strike draws a glyph, what an
-//! sbix record holds, and where the image goes.
+//! Colour bitmap glyphs (sbix, CBDT): which strike draws a glyph, where
+//! its image is, and where the image goes.
 //!
-//! KUI reads and decodes an sbix glyph's image itself: its record
-//! ([`Sbix`]), its PNG's header and its decode ([`crate::color_png`]), at
-//! the strike's own size. swash still decodes a CBDT glyph's image (a PNG,
-//! or a coverage strike's raw bitmap), at the strike's own size, until
-//! F-772's second part. KUI does the rest, for swash's own path asks no
-//! bound, truncates sizes, cuts origin offsets to 8 bits, reads no `flip`
-//! record (108 Apple Color Emoji glyphs a strike) and resizes on straight
-//! alpha with a ringing filter:
+//! KUI reads and decodes a colour bitmap glyph's image itself, at its
+//! strike's own size: it locates the image ([`Sbix`], [`Cblc`]), reads its
+//! size with no decode (a PNG's header, [`PngHeader::read`], or a raw
+//! bitmap's metrics), then decodes it ([`crate::color_png`], or [`unpack`]
+//! for raw CBDT coverage). swash's colour bitmap path is never asked: it
+//! asks no bound, truncates sizes, cuts origin offsets to 8 bits, reads no
+//! `flip` record (108 Apple Color Emoji glyphs a strike), allocates what a
+//! PNG header names, panics on some malformed tables, and resizes on
+//! straight alpha with a ringing filter. KUI does the rest:
 //!
 //! - **The strike** ([`choose_strike`]): the smallest that holds the glyph
 //!   at or above the drawn side, `round(k × size)`, so 26.5 px picks 32,
 //!   not 26; else the largest that holds it. Strikes hold different glyph
-//!   sets, so each is asked. An sbix strike of ppem 0 holds nothing: it
-//!   has no scale to draw at.
-//! - **The record** ([`Sbix::resolve`]): `png ` with a header the PNG
-//!   spec allows ([`PngHeader::read`]: any colour type and bit depth,
-//!   interlaced or not), or `dupe` and `flip` naming a `png ` glyph one
-//!   level deep (`flip` mirrors it); anything else fails, counted
-//!   ([`crate::RasterError::ColorFailed`]). The PNG's size comes from its
-//!   own header, and its decode must give that size; the origin offsets
-//!   are 16 bits. A `dupe` record is placed by its target's origin offsets
-//!   (as swash and other readers place it), a `flip` by its own (no
-//!   reference reader reads `flip`).
-//! - **CBDT** ([`Cblc`]): KUI reads the strikes, their bit depths and the
-//!   image format of the glyph's index subtable before swash decodes
-//!   anything. A 32-bit strike draws PNG images (formats 17-19) only; a
-//!   1-8-bit strike draws coverage from its raw formats (1, 2, 6, 7, and 5
-//!   when its size is its bitmap's); anything else, and an index subtable
-//!   of format 4 (swash's search of it does not end) or 5, fails, counted.
+//!   sets, so each is asked. A strike of ppem 0 holds nothing: it has no
+//!   scale to draw at.
+//! - **sbix** ([`Sbix::resolve`]): `png ` with a header the PNG spec
+//!   allows (any colour type and bit depth, interlaced or not), or `dupe`
+//!   and `flip` naming a `png ` glyph one level deep (`flip` mirrors it);
+//!   anything else fails, counted ([`crate::RasterError::ColorFailed`]).
+//!   The origin offsets are 16 bits. A `dupe` record is placed by its
+//!   target's origin offsets (as swash and other readers place it), a
+//!   `flip` by its own (no reference reader reads `flip`).
+//! - **CBDT** ([`Cblc::locate`], [`CbdtBitmap::read`]): index subtables of
+//!   formats 1-5, every offset sum checked; equal (or falling) offsets, a
+//!   size of 0, or a glyph a sparse subtable lacks are an empty slot, which
+//!   holds nothing. A 32-bit strike draws PNG images (formats 17-19), a
+//!   1-8-bit strike coverage from its raw formats (1, 2, 6, 7, and 5 when
+//!   its index subtable's size is its bitmap's), each record read inside
+//!   its slot and inside CBDT; anything else fails, counted. A PNG's size
+//!   is its header's, whatever its metrics say; its bearings are its
+//!   metrics' (format 19's its index subtable's, else 0), and small
+//!   metrics a strike's flags call vertical leave them to the index
+//!   subtable's big metrics, else 0, as swash places them. A raw bitmap
+//!   with a side of 0 is a glyph with no image.
 //!   One glyph's search reads one walk of the table at most, however its
 //!   strikes share their index arrays.
 //! - **The box** ([`place`]): one function for the raster and for the ink
-//!   box, rounded, never truncated. Apple Color Emoji's images (origin
-//!   offsets 0) are centre-anchored as CoreText draws them: side
-//!   `round(k × size)`, centre x half the advance after the pen, centre y
-//!   0.375 em above the baseline, top-left on a whole pixel. Other faces
-//!   use their origin offsets with k = 1.
-//! - **Bounds** ([`MAX_SIDE`]): an sbix image, or the box it draws into,
-//!   past [`MAX_SIDE`] pixels on a side fails, counted, before it is
-//!   decoded (both sizes come from the record); a CBDT image, or its box,
-//!   after its decode and before it is resampled. KUI's readers clamp
-//!   every count and offset to their table, so a malformed table costs at
-//!   most two walks of its own bytes a glyph. These bounds hold for faces
-//!   classed [`ColorClass::Bitmap`], the only faces whose bitmaps draw:
-//!   swash's colour bitmap path is never asked, so a COLR face's bitmaps
-//!   draw nothing (its glyphs draw from COLR or outlines).
+//!   box, rounded, never truncated, from the image's size and origin with
+//!   no decode. Apple Color Emoji's images (origin offsets 0) are
+//!   centre-anchored as CoreText draws them: side `round(k × size)`,
+//!   centre x half the advance after the pen, centre y 0.375 em above the
+//!   baseline, top-left on a whole pixel. Other faces use their origin
+//!   offsets with k = 1.
+//! - **Bounds** ([`MAX_SIDE`]): an image, or the box it draws into, past
+//!   [`MAX_SIDE`] pixels on a side fails, counted, before it is decoded; a
+//!   decode must then give the size its header or metrics gave. KUI's
+//!   readers clamp every count and offset to their table, so a malformed
+//!   table costs at most two walks of its own bytes a glyph. These bounds
+//!   hold for faces classed [`ColorClass::Bitmap`], the only faces whose
+//!   bitmaps draw: a COLR face's bitmaps draw nothing (its glyphs draw from
+//!   COLR or outlines).
 //!
 //! KUI picks sbix or CBDT by swash's own rule ([`reads_as_sbix`]: an
 //! `sbix` entry in the table directory, or `CBLC` and `CBDT` at one
-//! offset), so swash never decodes a table KUI did not read. When that
-//! rule says sbix and KUI cannot read the `sbix` table (one past the file,
-//! a face with no `maxp`, or `CBLC` and `CBDT` at one offset and no
-//! `sbix`), every glyph of the face fails, counted, outline-only glyphs
-//! included, and CBDT is never read in its place. A face whose only colour
-//! table is an `sbix` entry past the file is not a bitmap face at all
-//! ([`ColorClass::None`]): its outlines draw.
-//!
-//! **The limit until F-772's second part.** swash locates and decodes CBDT
-//! images, and its reads of them are not bounded here: a PNG's declared
-//! size is allocated before KUI's check, a 16-bit PNG panics, a raw bitmap
-//! of no width in a 1, 2 or 4-bit strike (formats 1, 6) panics, and its
-//! sizes wrap in u32. Faces a library loads only through its gates (no
-//! user-installed face, no third-party colour font) until then.
+//! offset), and reads either table itself. When that rule says sbix and
+//! KUI cannot read the `sbix` table (one past the file, a face with no
+//! `maxp`, or `CBLC` and `CBDT` at one offset and no `sbix`), the face
+//! holds no bitmap: its glyphs draw from their outlines, and CBDT is never
+//! read in its place. A face whose only colour table is an `sbix` entry
+//! past the file is not a bitmap face at all ([`ColorClass::None`]).
 
 use swash::FontRef;
 use swash::tag_from_bytes;
@@ -413,38 +410,245 @@ impl<'a> Sbix<'a> {
     }
 }
 
-/// What a CBDT strike holds for a glyph, as its CBLC index subtable says.
+/// What a CBDT strike holds for a glyph, as its CBLC index subtable says
+/// ([`Cblc::locate`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CbdtImage {
     /// A PNG (image formats 17-19) in a 32-bit strike: colour.
-    Png,
+    Png(CbdtRecord),
     /// A raw bitmap (formats 1, 2, 6, 7, and 5 with its size checked) in
     /// a 1, 2, 4 or 8-bit strike: coverage.
-    Coverage,
-    /// What KUI does not hand swash: a raw 32-bit bitmap (premultiplied
-    /// BGRA, which swash reads as straight RGBA or overruns), a PNG in a
-    /// coverage strike, a composite, another bit depth, a format 5 bitmap
-    /// whose index subtable's size is not its bitmap's (swash's decode
-    /// panics on it), or an index subtable of format 4 (swash's search of
-    /// it does not end), of format 5 (swash reads none) or unknown.
+    Coverage(CbdtRecord),
+    /// What KUI does not draw: a raw 32-bit bitmap (premultiplied BGRA), a
+    /// PNG in a coverage strike, a composite (formats 8 and 9) or formats
+    /// 3 and 4, another bit depth, a format 5 bitmap with no metrics in its
+    /// index subtable or whose size there is not its bitmap's, or an index
+    /// subtable that cannot be read or is of an unknown format.
     Other,
 }
 
-/// A face's CBLC table (its CBDT beside it), read raw: the strikes, and
-/// which index subtable holds a glyph. swash finds the glyph's data and
-/// decodes it; KUI reads only the headers that say whether it may.
+/// Where one glyph's image record is in CBDT, as its index subtable
+/// locates it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CbdtRecord {
+    /// The image format (1, 2, 5, 6, 7, 17, 18 or 19).
+    pub(crate) format: u16,
+    /// The record's bytes in CBDT (start, end): its slot, from the index
+    /// subtable's offsets or its one size. Not yet checked against CBDT.
+    pub(crate) bytes: [usize; 2],
+    /// The index subtable's big metrics (index formats 2 and 5), which
+    /// place an image of format 5 or 19.
+    pub(crate) metrics: Option<BitmapMetrics>,
+}
+
+/// A CBDT bitmap's size and its horizontal bearings (x right, y up from
+/// the baseline to its top), in strike pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct BitmapMetrics {
+    pub(crate) size: [u32; 2],
+    pub(crate) bearing: [i16; 2],
+}
+
+impl BitmapMetrics {
+    /// The small (5-byte) or big (8-byte) metrics at `at`: height, width,
+    /// then the horizontal bearings. Small metrics in a strike whose flags
+    /// say they are vertical give no horizontal bearings: `vertical` is
+    /// the bearings to take instead, as swash places them.
+    fn read(data: &[u8], at: usize, big: bool, vertical: Option<[i16; 2]>) -> Option<Self> {
+        let metrics = data.get(at..at.checked_add(if big { 8 } else { 5 })?)?;
+        let bearing = if let Some(bearing) = vertical.filter(|_| !big) {
+            bearing
+        } else {
+            [
+                i16::from(metrics[2].cast_signed()),
+                i16::from(metrics[3].cast_signed()),
+            ]
+        };
+        Some(Self {
+            size: [u32::from(metrics[1]), u32::from(metrics[0])],
+            bearing,
+        })
+    }
+}
+
+/// How a raw CBDT bitmap's pixels are packed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawBits {
+    /// Bits a pixel: 1, 2, 4 or 8.
+    pub(crate) depth: u8,
+    /// Rows run on with no padding (formats 2, 5 and 7), else each row
+    /// starts on a byte (formats 1 and 6).
+    pub(crate) bit_aligned: bool,
+}
+
+impl RawBits {
+    /// The bytes a bitmap of `size` takes: `ceil(w × depth / 8) × h`
+    /// byte-aligned, `ceil(w × h × depth / 8)` bit-aligned (saturating,
+    /// past any table, for sizes no metrics give).
+    pub(crate) fn len(self, [w, h]: [u32; 2]) -> u64 {
+        let (w, h, depth) = (u64::from(w), u64::from(h), u64::from(self.depth));
+        if self.bit_aligned {
+            w.saturating_mul(h).saturating_mul(depth).div_ceil(8)
+        } else {
+            w.saturating_mul(depth).div_ceil(8).saturating_mul(h)
+        }
+    }
+}
+
+/// A CBDT glyph's image, read from its record with no decode: what the
+/// raster and the ink box both place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CbdtBitmap {
+    /// Its size in pixels: a PNG's from its header (whatever its metrics
+    /// say), a raw bitmap's from its metrics. A raw bitmap with a side of
+    /// 0 is a glyph with no image.
+    pub(crate) size: [u32; 2],
+    /// Its bottom-left corner, strike pixels (y up).
+    pub(crate) origin: [i16; 2],
+    /// Its PNG, or exactly the raw bits its size needs, in CBDT (start,
+    /// end).
+    pub(crate) data: [usize; 2],
+    /// `None` for a PNG; how a raw bitmap is packed.
+    pub(crate) raw: Option<RawBits>,
+}
+
+impl CbdtBitmap {
+    /// The image `record` holds in the CBDT table `cbdt`, in a strike of
+    /// `depth` bits whose flags say its small metrics are `vertical`:
+    /// - formats 1 and 2 (small metrics), 6 and 7 (big metrics): the raw
+    ///   bits after the metrics; format 5: the record is the bits, placed
+    ///   by the index subtable's metrics;
+    /// - formats 17 (small metrics), 18 (big) and 19 (none: the index
+    ///   subtable's big metrics, else bearings 0): a u32 length, then the
+    ///   PNG.
+    ///
+    /// Small metrics a strike's flags call vertical leave the horizontal
+    /// bearings to the index subtable's big metrics, else 0, as swash
+    /// places them (it reads them into its vertical metrics and keeps the
+    /// horizontal ones it located).
+    ///
+    /// `None`, a glyph that fails, when the record is not inside CBDT, its
+    /// metrics, length or PNG are not inside the record, a raw bitmap's
+    /// bits are fewer than its size needs, or [`PngHeader::read`] refuses
+    /// the PNG's header.
+    pub(crate) fn read(cbdt: &[u8], record: CbdtRecord, depth: u8, vertical: bool) -> Option<Self> {
+        let [start, end] = record.bytes;
+        let slot = cbdt.get(start..end)?;
+        let located = record.metrics.unwrap_or_default().bearing;
+        let vertical = vertical.then_some(located);
+        let (metrics, body) = match record.format {
+            1 | 2 | 17 => (BitmapMetrics::read(slot, 0, false, vertical)?, 5),
+            6 | 7 | 18 => (BitmapMetrics::read(slot, 0, true, None)?, 8),
+            5 => (record.metrics?, 0),
+            19 => (record.metrics.unwrap_or_default(), 0),
+            _ => return None,
+        };
+        let origin_of = |height: u32| {
+            let bottom = i32::from(metrics.bearing[1]) - i32::try_from(height).ok()?;
+            Some([metrics.bearing[0], i16::try_from(bottom).ok()?])
+        };
+        if matches!(record.format, 17..=19) {
+            let length = u32_at(slot, body)? as usize;
+            let from = body.checked_add(4)?;
+            let to = from.checked_add(length)?;
+            let size = PngHeader::read(slot.get(from..to)?)?.size;
+            return Some(Self {
+                size,
+                origin: origin_of(size[1])?,
+                data: [start.checked_add(from)?, start.checked_add(to)?],
+                raw: None,
+            });
+        }
+        let raw = RawBits {
+            depth,
+            bit_aligned: matches!(record.format, 2 | 5 | 7),
+        };
+        let to = body.checked_add(usize::try_from(raw.len(metrics.size)).ok()?)?;
+        slot.get(body..to)?;
+        Some(Self {
+            size: metrics.size,
+            origin: origin_of(metrics.size[1])?,
+            data: [start.checked_add(body)?, start.checked_add(to)?],
+            raw: Some(raw),
+        })
+    }
+}
+
+/// Unpack the raw bitmap `bits` of `size` into `out`, one coverage byte a
+/// pixel, rows top to bottom, each pixel's bits most significant first: 1,
+/// 2 and 4-bit coverage scaled to 0-255 (× 255, × 85, × 17). `false`, with
+/// `out` cleared, when `bits` is shorter than [`RawBits::len`] or the
+/// depth is not 1, 2, 4 or 8. A side of 0 unpacks to nothing.
+pub(crate) fn unpack(bits: &[u8], size: [u32; 2], raw: RawBits, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if !matches!(raw.depth, 1 | 2 | 4 | 8) || (bits.len() as u64) < raw.len(size) {
+        return false;
+    }
+    let [w, h] = size.map(|side| side as usize);
+    let depth = usize::from(raw.depth);
+    let row_bits = if raw.bit_aligned {
+        w * depth
+    } else {
+        (w * depth).next_multiple_of(8)
+    };
+    let mask = (1_u16 << depth) - 1;
+    let scale = 255 / mask;
+    out.reserve(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let bit = y * row_bits + x * depth;
+            // A pixel never straddles a byte (the depth divides 8); its
+            // bits end `shift` above the byte's least significant: 6, 4,
+            // 2, 0 across a 2-bit byte.
+            let shift = 8 - depth - bit % 8;
+            let value = (u16::from(bits[bit / 8]) >> shift) & mask;
+            out.push((value * scale) as u8);
+        }
+    }
+    true
+}
+
+/// Where an index subtable puts one glyph's image record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// No image: an end offset at or before the start (an empty slot), a
+    /// size of 0, or a glyph a sparse subtable (formats 4 and 5) lacks.
+    Empty,
+    /// The record's bytes in CBDT (start, end), and the subtable's big
+    /// metrics if it has them.
+    Record([usize; 2], Option<BitmapMetrics>),
+}
+
+/// A face's CBLC table and its CBDT beside it, read raw: the strikes,
+/// where an index subtable puts a glyph's image record, and the image it
+/// holds.
 #[derive(Clone, Copy)]
 pub(crate) struct Cblc<'a> {
     table: &'a [u8],
+    cbdt: &'a [u8],
 }
 
 impl<'a> Cblc<'a> {
     /// `face`'s CBLC table, when it has CBDT beside it.
     pub(crate) fn of(face: &FontRef<'a>) -> Option<Self> {
-        face.table(tag_from_bytes(b"CBDT"))?;
         Some(Self {
+            cbdt: face.table(tag_from_bytes(b"CBDT"))?,
             table: face.table(tag_from_bytes(b"CBLC"))?,
         })
+    }
+
+    /// The image `record` (located in strike `index`) holds, read with no
+    /// decode ([`CbdtBitmap::read`]).
+    pub(crate) fn read(&self, index: usize, record: CbdtRecord) -> Option<CbdtBitmap> {
+        let (_, depth, vertical) = self.strike(index)?;
+        CbdtBitmap::read(self.cbdt, record, depth, vertical)
+    }
+
+    /// `bitmap`'s PNG or raw bits, as [`Self::read`] read it from this
+    /// face's CBDT.
+    pub(crate) fn data(&self, bitmap: &CbdtBitmap) -> Option<&'a [u8]> {
+        let [start, end] = bitmap.data;
+        self.cbdt.get(start..end)
     }
 
     /// How many strikes it has: its count, clamped to the 48-byte size
@@ -463,14 +667,15 @@ impl<'a> Cblc<'a> {
         self.table.get(at..at.checked_add(48)?)
     }
 
-    /// Strike `index`'s ppem (y, as swash reads it) and bit depth.
-    pub(crate) fn strike(&self, index: usize) -> Option<(u16, u8)> {
+    /// Strike `index`'s ppem (y, as swash reads it), its bit depth, and
+    /// whether its flags say its small metrics are vertical.
+    pub(crate) fn strike(&self, index: usize) -> Option<(u16, u8, bool)> {
         let record = self.size_record(index)?;
-        Some((u16::from(record[45]), record[46]))
+        Some((u16::from(record[45]), record[46], record[47] & 2 != 0))
     }
 
     /// The subtable array entries one glyph's search may read across all
-    /// its strikes ([`Self::image`]): one walk of the table. Strikes whose
+    /// its strikes ([`Self::locate`]): one walk of the table. Strikes whose
     /// arrays are their own never need more; strikes that share one array
     /// would otherwise cost the strikes times its entries.
     pub(crate) fn walk_budget(&self) -> usize {
@@ -478,12 +683,14 @@ impl<'a> Cblc<'a> {
     }
 
     /// What strike `index` holds for `glyph`, from the first index
-    /// subtable whose range holds it (the one swash reads); `None` when
-    /// none does, or when `budget` ([`Self::walk_budget`], spent one
-    /// array entry at a time) runs out first.
-    pub(crate) fn image(&self, index: usize, glyph: u16, budget: &mut usize) -> Option<CbdtImage> {
+    /// subtable whose range holds it (the one swash reads). `None` when the
+    /// strike holds nothing for it: its ppem is 0 (no scale to draw at),
+    /// no subtable's range holds it, its slot is empty ([`Slot::Empty`]),
+    /// or `budget` ([`Self::walk_budget`], spent one array entry at a time)
+    /// runs out first. Every offset sum is checked.
+    pub(crate) fn locate(&self, index: usize, glyph: u16, budget: &mut usize) -> Option<CbdtImage> {
         let record = self.size_record(index)?;
-        if glyph < u16_at(record, 40)? || glyph > u16_at(record, 42)? {
+        if record[45] == 0 || glyph < u16_at(record, 40)? || glyph > u16_at(record, 42)? {
             return None;
         }
         let array = u32_at(record, 0)? as usize;
@@ -492,44 +699,159 @@ impl<'a> Cblc<'a> {
         for entry in 0..count {
             *budget = budget.checked_sub(1)?;
             let at = array.checked_add(entry * 8)?;
-            if glyph < u16_at(self.table, at)? {
+            let first = u16_at(self.table, at)?;
+            if glyph < first {
                 return None;
             }
             if glyph > u16_at(self.table, at + 2)? {
                 continue;
             }
-            let header = array.checked_add(u32_at(self.table, at + 4)? as usize)?;
-            let index_format = u16_at(self.table, header)?;
-            let image_format = u16_at(self.table, header.checked_add(2)?)?;
+            let Some((format, slot)) = self.subtable(array, at, glyph - first, glyph) else {
+                return Some(CbdtImage::Other);
+            };
+            let Slot::Record(bytes, metrics) = slot else {
+                return None;
+            };
+            let found = CbdtRecord {
+                format,
+                bytes,
+                metrics,
+            };
             let depth = record[46];
-            return Some(match (index_format, depth, image_format) {
-                (1..=3, 32, 17..=19) => CbdtImage::Png,
-                (1..=3, 1 | 2 | 4 | 8, 1 | 2 | 6 | 7) => CbdtImage::Coverage,
-                // Format 5 has no size of its own: swash reads the index
-                // subtable's, and its decode panics unless that is the
-                // bitmap's (w × h × depth bits, whole bytes).
-                (2, 1 | 2 | 4 | 8, 5) if self.sized_bitmap(header, depth) => CbdtImage::Coverage,
+            return Some(match (depth, format) {
+                (32, 17..=19) => CbdtImage::Png(found),
+                (1 | 2 | 4 | 8, 1 | 2 | 6 | 7) => CbdtImage::Coverage(found),
+                // Format 5 has no size of its own: its index subtable's must
+                // be its bitmap's (w × h × depth bits, whole bytes).
+                (1 | 2 | 4 | 8, 5)
+                    if metrics.is_some_and(|metrics| {
+                        let raw = RawBits {
+                            depth,
+                            bit_aligned: true,
+                        };
+                        raw.len(metrics.size) == (bytes[1] - bytes[0]) as u64
+                    }) =>
+                {
+                    CbdtImage::Coverage(found)
+                }
                 _ => CbdtImage::Other,
             });
         }
         None
     }
 
-    /// Whether the index subtable of format 2 at `header` gives its
-    /// bitmaps (`depth` bits a pixel, bit-aligned) the size their metrics
-    /// need: its image size, then big metrics (height, width).
-    fn sized_bitmap(&self, header: usize, depth: u8) -> bool {
-        let read = || {
-            let size = u32_at(self.table, header.checked_add(8)?)?;
-            let height = *self.table.get(header.checked_add(12)?)?;
-            let width = *self.table.get(header.checked_add(13)?)?;
-            Some((
-                size,
-                u64::from(width) * u64::from(height) * u64::from(depth),
-            ))
+    /// The image format, and the slot of the glyph `nth` after the first
+    /// (`glyph` itself), in the index subtable the array entry at `entry`
+    /// names (its offset from the array at `array`). `None` when that
+    /// subtable cannot be read or is of an unknown format.
+    fn subtable(&self, array: usize, entry: usize, nth: u16, glyph: u16) -> Option<(u16, Slot)> {
+        let t = self.table;
+        let header = array.checked_add(u32_at(t, entry.checked_add(4)?)? as usize)?;
+        let index_format = u16_at(t, header)?;
+        let image_format = u16_at(t, header.checked_add(2)?)?;
+        let image_data = u32_at(t, header.checked_add(4)?)? as usize;
+        let body = header.checked_add(8)?;
+        let nth = usize::from(nth);
+        // A slot from two offsets past the image data's start: empty when
+        // the end is not past the start.
+        let span = |start: usize, end: usize, metrics| {
+            Some(if end > start {
+                Slot::Record(
+                    [image_data.checked_add(start)?, image_data.checked_add(end)?],
+                    metrics,
+                )
+            } else {
+                Slot::Empty
+            })
         };
-        read().is_some_and(|(size, bits)| u64::from(size) == bits.div_ceil(8))
+        let slot = match index_format {
+            // u32 offsets, then u16 offsets: the next glyph's offset ends
+            // the slot.
+            1 => {
+                let at = body.checked_add(nth.checked_mul(4)?)?;
+                span(
+                    u32_at(t, at)? as usize,
+                    u32_at(t, at.checked_add(4)?)? as usize,
+                    None,
+                )?
+            }
+            3 => {
+                let at = body.checked_add(nth.checked_mul(2)?)?;
+                span(
+                    usize::from(u16_at(t, at)?),
+                    usize::from(u16_at(t, at.checked_add(2)?)?),
+                    None,
+                )?
+            }
+            // One size and big metrics for every glyph of the range.
+            2 => {
+                let size = u32_at(t, body)? as usize;
+                let metrics = BitmapMetrics::read(t, body.checked_add(4)?, true, None)?;
+                let start = size.checked_mul(nth)?;
+                span(start, start.checked_add(size)?, Some(metrics))?
+            }
+            // numGlyphs + 1 (glyph, u16 offset) pairs, sorted: the next
+            // pair's offset ends the slot.
+            4 => {
+                let pairs = body.checked_add(4)?;
+                let room = (t.len().saturating_sub(pairs) / 4).saturating_sub(1);
+                let glyphs = (u32_at(t, body)? as usize).min(room);
+                match search(glyphs, glyph, |at| {
+                    u16_at(t, pairs.checked_add(at.checked_mul(4)?)?)
+                })? {
+                    Ok(at) => {
+                        let pair = pairs.checked_add(at * 4)?;
+                        span(
+                            usize::from(u16_at(t, pair.checked_add(2)?)?),
+                            usize::from(u16_at(t, pair.checked_add(6)?)?),
+                            None,
+                        )?
+                    }
+                    Err(_) => Slot::Empty,
+                }
+            }
+            // One size and big metrics, then the sorted glyph ids it holds.
+            5 => {
+                let size = u32_at(t, body)? as usize;
+                let metrics = BitmapMetrics::read(t, body.checked_add(4)?, true, None)?;
+                let ids = body.checked_add(16)?;
+                let room = t.len().saturating_sub(ids) / 2;
+                let glyphs = (u32_at(t, body.checked_add(12)?)? as usize).min(room);
+                match search(glyphs, glyph, |at| {
+                    u16_at(t, ids.checked_add(at.checked_mul(2)?)?)
+                })? {
+                    Ok(at) => {
+                        let start = size.checked_mul(at)?;
+                        span(start, start.checked_add(size)?, Some(metrics))?
+                    }
+                    Err(_) => Slot::Empty,
+                }
+            }
+            _ => return None,
+        };
+        Some((image_format, slot))
     }
+}
+
+/// Binary search for `glyph` among the first `count` sorted glyph ids
+/// `id_at` reads, as [`slice::binary_search`] answers: `Ok(index)` when
+/// found, `Err(index)` where it would be when not; `None` when an id
+/// cannot be read. At most 33 reads, however the ids are ordered.
+fn search(
+    count: usize,
+    glyph: u16,
+    id_at: impl Fn(usize) -> Option<u16>,
+) -> Option<Result<usize, usize>> {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        match id_at(middle)?.cmp(&glyph) {
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Greater => high = middle,
+            std::cmp::Ordering::Equal => return Some(Ok(middle)),
+        }
+    }
+    Some(Err(low))
 }
 
 #[cfg(test)]
@@ -782,206 +1104,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// One CBLC strike: ppem, bit depth, and its index subtables, each
-    /// `(first, last, index format, image format)`.
-    pub(crate) type CblcStrike<'a> = (u8, u8, &'a [(u16, u16, u16, u16)]);
-
-    /// A CBLC table of `strikes`, the subtable arrays after the size
-    /// records.
-    pub(crate) fn cblc_of(strikes: &[CblcStrike<'_>]) -> Vec<u8> {
-        let mut table = Vec::new();
-        table.extend_from_slice(&3u16.to_be_bytes());
-        table.extend_from_slice(&0u16.to_be_bytes());
-        table.extend_from_slice(&(strikes.len() as u32).to_be_bytes());
-        let mut arrays = Vec::new();
-        let mut at = 8 + 48 * strikes.len();
-        for &(ppem, depth, subtables) in strikes {
-            let start = subtables.iter().map(|s| s.0).min().unwrap_or(0);
-            let end = subtables.iter().map(|s| s.1).max().unwrap_or(0);
-            table.extend_from_slice(&(at as u32).to_be_bytes());
-            table.extend_from_slice(&0u32.to_be_bytes());
-            table.extend_from_slice(&(subtables.len() as u32).to_be_bytes());
-            table.extend_from_slice(&[0; 28]);
-            table.extend_from_slice(&start.to_be_bytes());
-            table.extend_from_slice(&end.to_be_bytes());
-            table.extend_from_slice(&[ppem, ppem, depth, 1]);
-            let mut array = Vec::new();
-            let headers = 8 * subtables.len();
-            for (n, &(first, last, _, _)) in subtables.iter().enumerate() {
-                array.extend_from_slice(&first.to_be_bytes());
-                array.extend_from_slice(&last.to_be_bytes());
-                array.extend_from_slice(&((headers + 8 * n) as u32).to_be_bytes());
-            }
-            for &(_, _, index, image) in subtables {
-                array.extend_from_slice(&index.to_be_bytes());
-                array.extend_from_slice(&image.to_be_bytes());
-                array.extend_from_slice(&0u32.to_be_bytes());
-            }
-            at += array.len();
-            arrays.extend_from_slice(&array);
-        }
-        table.extend_from_slice(&arrays);
-        table
-    }
-
-    /// KUI hands swash a PNG from a 32-bit strike and a raw bitmap from a
-    /// 1-8-bit one; a raw 32-bit bitmap, a PNG in a coverage strike, a
-    /// composite, another depth and an index subtable of format 4, 5 or of
-    /// no known format are images KUI does not draw. The subtable read is
-    /// the first whose range holds the glyph; a glyph outside the
-    /// strike's range, or between subtables, has none.
-    #[test]
-    fn the_cblc_reader_names_what_kui_hands_swash() {
-        let bytes = cblc_of(&[
-            (
-                109,
-                32,
-                &[
-                    (1, 3, 1, 17),
-                    (4, 4, 2, 18),
-                    (5, 5, 3, 19),
-                    (6, 6, 1, 1),
-                    (7, 7, 1, 5),
-                    (8, 8, 1, 6),
-                    (9, 9, 4, 17),
-                    (10, 10, 1, 8),
-                    (12, 12, 6, 17),
-                    (12, 13, 1, 17),
-                ],
-            ),
-            (
-                16,
-                8,
-                &[(1, 2, 3, 7), (3, 3, 1, 17), (4, 4, 1, 1), (5, 5, 5, 1)],
-            ),
-            (16, 4, &[(1, 1, 1, 2)]),
-            (16, 16, &[(1, 1, 1, 1)]),
-        ]);
-        let cblc = Cblc { table: &bytes };
-        assert_eq!(cblc.strike_count(), 4);
-        assert_eq!(cblc.strike(0), Some((109, 32)));
-        assert_eq!(cblc.strike(1), Some((16, 8)));
-        assert_eq!(cblc.strike(4), None);
-        let image = |strike: usize, glyph: u16| cblc.image(strike, glyph, &mut cblc.walk_budget());
-        for glyph in [1, 2, 3, 4, 5, 13] {
-            assert_eq!(image(0, glyph), Some(CbdtImage::Png), "glyph {glyph}");
-        }
-        for glyph in [6, 7, 8] {
-            assert_eq!(
-                image(0, glyph),
-                Some(CbdtImage::Other),
-                "raw 32-bit {glyph}"
-            );
-        }
-        assert_eq!(image(0, 9), Some(CbdtImage::Other), "index format 4");
-        assert_eq!(image(0, 10), Some(CbdtImage::Other), "a composite");
-        assert_eq!(image(0, 11), None, "between subtables");
-        assert_eq!(
-            image(0, 12),
-            Some(CbdtImage::Other),
-            "the first subtable that holds it: format 6"
-        );
-        assert_eq!(image(0, 0), None, "before the strike's range");
-        assert_eq!(image(0, 14), None, "past the strike's range");
-        assert_eq!(image(1, 1), Some(CbdtImage::Coverage), "8-bit format 7");
-        assert_eq!(
-            image(1, 3),
-            Some(CbdtImage::Other),
-            "a PNG in a coverage strike"
-        );
-        assert_eq!(image(1, 4), Some(CbdtImage::Coverage));
-        assert_eq!(image(1, 5), Some(CbdtImage::Other), "index format 5");
-        assert_eq!(image(2, 1), Some(CbdtImage::Coverage), "4-bit format 2");
-        assert_eq!(image(3, 1), Some(CbdtImage::Other), "16 bits");
-    }
-
-    /// An index subtable of format 2 over image format 5: drawn only when
-    /// its image size is its bitmaps' (w × h × depth bits, whole bytes),
-    /// short or long; swash's decode panics on any other.
-    #[test]
-    fn a_format_5_bitmap_is_drawn_only_at_its_size() {
-        let format_2 = |depth: u8, size: Option<u32>, [w, h]: [u8; 2]| {
-            let mut table = cblc_of(&[(20, depth, &[(1, 1, 2, 5)])]);
-            if let Some(size) = size {
-                table.extend_from_slice(&size.to_be_bytes());
-                table.extend_from_slice(&[h, w, 0, 0, 0, 0, 0, 0]);
-            }
-            let cblc = Cblc { table: &table };
-            cblc.image(0, 1, &mut cblc.walk_budget())
-        };
-        let (coverage, other) = (Some(CbdtImage::Coverage), Some(CbdtImage::Other));
-        assert_eq!(format_2(8, Some(4), [2, 2]), coverage);
-        assert_eq!(format_2(8, Some(3), [2, 2]), other, "short");
-        assert_eq!(format_2(8, Some(5), [2, 2]), other, "long");
-        assert_eq!(format_2(1, Some(2), [3, 3]), coverage, "9 bits: 2 bytes");
-        assert_eq!(format_2(1, Some(1), [3, 3]), other);
-        assert_eq!(format_2(4, Some(3), [5, 1]), coverage, "20 bits: 3 bytes");
-        assert_eq!(format_2(8, None, [2, 2]), other, "no size to read");
-    }
-
-    /// Strikes that share one index array cost one walk of the table, not
-    /// one a strike: the budget runs out on the third strike here, and a
-    /// glyph search with none left finds nothing.
-    #[test]
-    fn strikes_sharing_an_array_cost_one_walk() {
-        let entries: Vec<_> = (0..50).map(|n| (n, n, 1, 17)).collect();
-        let one = cblc_of(&[(20, 32, &entries)]);
-        let strikes = 3;
-        let array = 8 + 48 * strikes;
-        let mut bytes = one[..8].to_vec();
-        bytes[4..8].copy_from_slice(&(strikes as u32).to_be_bytes());
-        for _ in 0..strikes {
-            let mut record = one[8..56].to_vec();
-            record[0..4].copy_from_slice(&(array as u32).to_be_bytes());
-            // A range past every subtable: each search walks all 50.
-            record[42..44].copy_from_slice(&60u16.to_be_bytes());
-            bytes.extend_from_slice(&record);
-        }
-        bytes.extend_from_slice(&one[56..]);
-        let cblc = Cblc { table: &bytes };
-        let mut budget = cblc.walk_budget();
-        assert!(budget < 3 * 50, "{budget}");
-        for strike in 0..strikes {
-            assert_eq!(cblc.image(strike, 55, &mut budget), None);
-        }
-        assert_eq!(budget, 0, "the third strike's walk stops at the budget");
-        assert_eq!(cblc.image(0, 49, &mut budget), None, "none left");
-        assert_eq!(
-            cblc.image(0, 49, &mut cblc.walk_budget()),
-            Some(CbdtImage::Png)
-        );
-    }
-
-    /// A malformed CBLC costs at most a walk of its own bytes: its counts
-    /// are clamped to the room the table has, and every prefix reads
-    /// without a panic and finds nothing the whole table does not.
-    #[test]
-    fn a_malformed_cblc_is_bounded() {
-        let mut bytes = cblc_of(&[(20, 32, &[(1, 3, 1, 17), (4, 4, 1, 17)])]);
-        bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert_eq!(
-            Cblc { table: &bytes }.strike_count(),
-            (bytes.len() - 8) / 48
-        );
-        // The subtable count runs to u32::MAX: the walk stops at the table.
-        bytes[8 + 8..8 + 12].copy_from_slice(&u32::MAX.to_be_bytes());
-        let cblc = Cblc { table: &bytes };
-        let image = |cblc: &Cblc<'_>, glyph| cblc.image(0, glyph, &mut cblc.walk_budget());
-        assert_eq!(image(&cblc, 4), Some(CbdtImage::Png));
-        assert_eq!(image(&cblc, 5), None);
-        for len in 0..=bytes.len() {
-            let cut = Cblc {
-                table: &bytes[..len],
-            };
-            for glyph in 0..6 {
-                if let Some(found) = image(&cut, glyph) {
-                    assert_eq!(image(&cblc, glyph), Some(found), "{len}");
-                }
-            }
-            let _ = (cut.strike_count(), cut.strike(0), cut.strike(usize::MAX));
-        }
-    }
-
     /// A centre-anchored image the strike's size on a side is the drawn
     /// side, `round(k × size)`, at every size from every strike: the
     /// strike is chosen for the side the box gets.
@@ -1053,3 +1175,6 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod cbdt_tests;

@@ -52,6 +52,25 @@ use crate::atlas::{GlyphRaster, GlyphUnplaced, GlyphWaiter};
 /// between two rounds of waker calls.
 pub const CHUNK: usize = 32;
 
+/// The bytes the worker keeps between glyphs in its raster scratch
+/// ([`RasterOut::pixels`]): a 256 × 256 RGBA raster, past Apple Color
+/// Emoji's largest strike (160 px), as kui-text's rasterizer keeps. A
+/// larger raster's buffers give the rest back once it is placed (F-772).
+const KEEP_RASTER_BYTES: usize = 256 * 256 * 4;
+
+/// The bytes the worker keeps between glyphs in its padded copy: the same
+/// raster with its 1-texel border.
+const KEEP_PADDED_BYTES: usize = 258 * 258 * 4;
+
+/// Clear `bytes` and give back their capacity past `keep`, when they grew
+/// past it.
+fn give_back(bytes: &mut Vec<u8>, keep: usize) {
+    if bytes.capacity() > keep {
+        bytes.clear();
+        bytes.shrink_to(keep);
+    }
+}
+
 /// What a [`RasterSource`] made of a glyph key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Raster {
@@ -89,7 +108,8 @@ pub enum Raster {
 }
 
 /// The worker's scratch for one raster: the source writes its texels
-/// here. It keeps its capacity from glyph to glyph.
+/// here. It keeps its capacity from glyph to glyph, up to a 256 × 256
+/// RGBA raster's bytes.
 #[derive(Debug, Default)]
 pub struct RasterOut {
     /// The texels, as [`Raster::Coverage`] or [`Raster::Rgba`] describes
@@ -201,7 +221,9 @@ impl RasterWorker {
     }
 
     /// Raster `key` with `source` and put it in the heap, or leave it
-    /// unplaced: counted either way.
+    /// unplaced: counted either way. Its scratch and padded copy give back
+    /// what a large raster grew past [`KEEP_RASTER_BYTES`] and
+    /// [`KEEP_PADDED_BYTES`].
     fn place<S: RasterSource>(
         &self,
         source: &mut S,
@@ -253,6 +275,8 @@ impl RasterWorker {
         if let Err(reason) = placed {
             self.shared.atlas.fail(key, reason);
         }
+        give_back(&mut out.pixels, KEEP_RASTER_BYTES);
+        give_back(padded, KEEP_PADDED_BYTES);
     }
 
     /// Put `raster` in the heap for `key` (`crate::atlas`'s `fill`).
@@ -460,6 +484,62 @@ mod tests {
             pad_of([1, 1], [i16::MIN, 0], coverage, &[7], &mut padded),
             Err(GlyphUnplaced::TooLarge),
             "a bearing past i16"
+        );
+    }
+
+    /// Rasters every key as an opaque RGBA square of `side` texels.
+    struct Squares {
+        side: u16,
+    }
+
+    impl RasterSource for Squares {
+        fn rasterize(&mut self, _: GlyphKeyBits, out: &mut RasterOut) -> Raster {
+            let texels = usize::from(self.side) * usize::from(self.side);
+            out.pixels.resize(texels * 4, 255);
+            Raster::Rgba {
+                size: [self.side; 2],
+                bearing: [0, 0],
+            }
+        }
+    }
+
+    /// F-772's give-back: once a raster past [`KEEP_RASTER_BYTES`] is
+    /// placed, the worker's scratch holds at most that and its padded copy
+    /// at most [`KEEP_PADDED_BYTES`]; a raster of at most 256 × 256 keeps
+    /// its buffers' capacity for the next glyph, its padded copy included.
+    #[test]
+    fn a_large_raster_s_scratch_is_given_back_once_placed() {
+        let shared = DeviceShared::new(&crate::DeviceOptions::default())
+            .expect("test requires a Metal adapter");
+        let worker = shared.raster_worker().expect("the device's first worker");
+        let key = GlyphKeyBits::from_words([1, 2, 3, 4]);
+        let (mut out, mut padded) = (RasterOut::default(), Vec::new());
+        let place = |side: u16, out: &mut RasterOut, padded: &mut Vec<u8>| {
+            worker.place(&mut Squares { side }, key, out, padded);
+            [out.pixels.capacity(), padded.capacity()]
+        };
+        // 128 × 128 RGBA, 66 KiB padded: kept.
+        let [pixels, pad] = place(128, &mut out, &mut padded);
+        assert!(
+            pixels >= 128 * 128 * 4 && pad >= 130 * 130 * 4,
+            "{pixels}, {pad}"
+        );
+        // 300 × 300 RGBA, 352 KiB: given back.
+        let [pixels, pad] = place(300, &mut out, &mut padded);
+        assert!(
+            pixels <= KEEP_RASTER_BYTES && pad <= KEEP_PADDED_BYTES,
+            "{pixels}, {pad}"
+        );
+        // 256 × 256 RGBA, 258 × 258 padded: kept whole.
+        let [pixels, pad] = place(256, &mut out, &mut padded);
+        assert!(
+            pixels >= 256 * 256 * 4 && pad >= 258 * 258 * 4,
+            "{pixels}, {pad}"
+        );
+        let [pixels, pad] = place(128, &mut out, &mut padded);
+        assert!(
+            pixels >= 128 * 128 * 4 && pad >= 130 * 130 * 4,
+            "{pixels}, {pad}"
         );
     }
 }

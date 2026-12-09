@@ -10,13 +10,13 @@ use cosmic_text::{CacheKey, CacheKeyFlags, SwashImage};
 use swash::FontRef;
 use swash::scale::image::Content;
 use swash::scale::outline::Outline;
-use swash::scale::{Render, ScaleContext, Scaler, Source, StrikeWith};
+use swash::scale::{Render, ScaleContext, Scaler, Source};
 use swash::zeno::{self, Angle, Command, Fill, Format, PathData, Transform, Vector};
 
 use crate::GlyphKey;
 use crate::color_glyph::{
-    APPLE_COLOR_EMOJI, APPLE_EMOJI_SIDE_EM, Anchor, CbdtImage, Cblc, ColorClass, MAX_SIDE,
-    Resolved, Sbix, choose_strike, drawable, place, reads_as_sbix,
+    APPLE_COLOR_EMOJI, APPLE_EMOJI_SIDE_EM, Anchor, CbdtBitmap, CbdtImage, Cblc, ColorClass,
+    Resolved, Sbix, choose_strike, drawable, place, reads_as_sbix, unpack,
 };
 use crate::color_png;
 use crate::resample::{KEEP_TEXELS, Resampler};
@@ -113,7 +113,13 @@ impl RasterFont {
 /// A rasterized glyph: its pixels and where they sit, kept across calls
 /// so a warm rasterizer allocates nothing for its pixels.
 #[derive(Clone, Default)]
-pub struct RasterImage(pub(crate) SwashImage);
+pub struct RasterImage(
+    pub(crate) SwashImage,
+    /// The colour bitmap strike KUI drew it from (sbix or CBDT, by index),
+    /// `None` for any other image: KUI's own label, so no product source
+    /// names swash's colour bitmap source.
+    pub(crate) Option<u32>,
+);
 
 impl RasterImage {
     /// An empty image.
@@ -178,8 +184,10 @@ fn box_of(placement: swash::zeno::Placement) -> Option<[i32; 4]> {
 }
 
 /// A colour glyph KUI could not draw (an sbix record of a type it does not
-/// read, a `dupe` or `flip` past one level, a PNG that does not decode to
-/// its header's size): counted by the raster thread, drawn as nothing.
+/// read, a `dupe` or `flip` past one level, a CBDT record or index
+/// subtable it does not read, a PNG that does not decode to its header's
+/// size, a raw bitmap shorter than its size): counted by the raster
+/// thread, drawn as nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ColorFailed;
 
@@ -242,15 +250,84 @@ struct BitmapFace {
 /// A colour bitmap glyph as found: its strike and what that strike holds.
 #[derive(Clone, Copy, Debug)]
 struct Found {
-    /// The strike's index, as `StrikeWith::Index` takes it, and its ppem.
+    /// The strike's index in its table, and its ppem.
     strike: u32,
     ppem: u16,
-    /// The sbix record followed; `None` for CBDT, whose geometry comes
-    /// with its decode.
-    record: Option<Resolved>,
+    image: FoundImage,
     anchor: Anchor,
+}
+
+/// The image a strike holds for a glyph, read with no decode: its size and
+/// origin are what the raster and the ink box both place.
+#[derive(Clone, Copy, Debug)]
+enum FoundImage {
+    /// The sbix record followed.
+    Sbix(Resolved),
+    /// The CBDT image located: a PNG, or a raw bitmap drawn as coverage.
+    Cbdt(CbdtBitmap),
+}
+
+impl FoundImage {
+    /// Its size in strike pixels; a raw CBDT bitmap's may have a side of 0.
+    const fn size(&self) -> [u32; 2] {
+        match self {
+            Self::Sbix(record) => record.size,
+            Self::Cbdt(bitmap) => bitmap.size,
+        }
+    }
+
+    /// Its bottom-left corner, strike pixels (y up).
+    const fn origin(&self) -> [i16; 2] {
+        match self {
+            Self::Sbix(record) => record.origin,
+            Self::Cbdt(bitmap) => bitmap.origin,
+        }
+    }
+
     /// A raw bitmap of a 1-8-bit CBDT strike: drawn as coverage.
-    coverage: bool,
+    const fn coverage(&self) -> bool {
+        matches!(self, Self::Cbdt(CbdtBitmap { raw: Some(_), .. }))
+    }
+
+    /// A `flip` record: drawn mirrored.
+    const fn flip(&self) -> bool {
+        matches!(self, Self::Sbix(Resolved { flip: true, .. }))
+    }
+}
+
+/// Where a colour bitmap draws: its box (`[left, top, right, bottom]`,
+/// [`place`]'s) and the size [`drawable`] draws it at.
+type Placed = ([i32; 4], [u32; 2]);
+
+impl Found {
+    /// Where its image goes for `glyph` at `size` px in `face`, with no
+    /// decode: the box [`place`] gives it and the size [`drawable`] draws
+    /// it at; the raster and the ink box both read it. `Ok(None)` for a
+    /// raw CBDT bitmap with a side of 0, a glyph with no image (`place`
+    /// would clamp it to a 1-pixel box); `Err` for a box past the bound.
+    fn placed(
+        &self,
+        face: &FontRef<'_>,
+        glyph: u16,
+        size: f32,
+    ) -> Result<Option<Placed>, ColorFailed> {
+        let image = self.image.size();
+        if image.contains(&0) {
+            return Ok(None);
+        }
+        let advance = advance_of(face, glyph, size);
+        let bounds = place(
+            self.anchor,
+            size,
+            advance,
+            self.ppem,
+            image,
+            self.image.origin(),
+        );
+        drawable(bounds)
+            .map(|to| Some((bounds, to)))
+            .ok_or(ColorFailed)
+    }
 }
 
 /// The colour bitmap path's state: the last face's facts, a decoded image
@@ -259,7 +336,9 @@ struct Found {
 #[derive(Default)]
 struct ColorBitmaps {
     face: Option<BitmapFace>,
-    decoded: SwashImage,
+    /// The image decoded at its strike's size: RGBA, or a raw bitmap's
+    /// coverage, a byte a pixel.
+    decoded: Vec<u8>,
     resampler: Resampler,
     /// A coverage bitmap as RGBA (white, its coverage the alpha), for the
     /// resampler.
@@ -274,10 +353,20 @@ struct ColorBitmaps {
 }
 
 /// The bytes a rasterizer keeps between glyphs in each of its decoded and
-/// coverage images: an RGBA image of the resampler's kept size
-/// ([`KEEP_TEXELS`]), past Apple Color Emoji's largest strike. A larger
-/// image gives the rest back once drawn.
+/// coverage images, and in the image it draws into: an RGBA image of the
+/// resampler's kept size ([`KEEP_TEXELS`]), past Apple Color Emoji's
+/// largest strike. A larger image gives the rest back once drawn (the
+/// image drawn into, before the next glyph is).
 const KEEP_IMAGE_BYTES: usize = KEEP_TEXELS * 4;
+
+/// Clear `bytes` and give back their capacity past [`KEEP_IMAGE_BYTES`],
+/// when they grew past it.
+fn give_back(bytes: &mut Vec<u8>) {
+    if bytes.capacity() > KEEP_IMAGE_BYTES {
+        bytes.clear();
+        bytes.shrink_to(KEEP_IMAGE_BYTES);
+    }
+}
 
 impl ColorBitmaps {
     /// `font`'s colour class, read from its tables once while it is the
@@ -314,11 +403,14 @@ impl ColorBitmaps {
     }
 
     /// The strike that draws `glyph` at `size` px, and what it holds:
-    /// `None` when no strike holds the glyph, `Err` when the one chosen
+    /// `None` when no strike holds the glyph (or the face's sbix table
+    /// cannot be read, so none does), `Err` when the one chosen
     /// holds a record or image KUI does not draw. Both tables are read by
     /// KUI's clamped readers ([`Sbix`], [`Cblc`]): a malformed one costs a
     /// few reads a strike (sbix) or two walks of the table in all (CBDT:
-    /// the search, then the chosen strike again).
+    /// the search, then the chosen strike again). Nothing is decoded: the
+    /// image's size and origin come from its record and, for a PNG, its
+    /// header.
     fn find(
         &self,
         face: BitmapFace,
@@ -338,12 +430,9 @@ impl ColorBitmaps {
         let drawn = anchor.drawn_side(size);
         if face.sbix {
             // An sbix table KUI cannot read (past the file, no `maxp`, or
-            // CBLC and CBDT at one offset and no sbix) fails every glyph
-            // of the face, outline-only ones too: CBDT is never read in
-            // its place.
-            let Some(sbix) = Sbix::of(swash) else {
-                return Some(Err(ColorFailed));
-            };
+            // CBLC and CBDT at one offset and no sbix) holds no bitmap: the
+            // glyph draws its outline, and CBDT is never read in its place.
+            let sbix = Sbix::of(swash)?;
             // A strike of ppem 0 has no scale to draw at: it holds
             // nothing.
             let holding = (0..sbix.strike_count()).filter_map(|index| {
@@ -365,39 +454,64 @@ impl ColorBitmaps {
                     } else {
                         Anchor::Origin
                     },
-                    record: Some(record),
-                    coverage: false,
+                    image: FoundImage::Sbix(record),
                 }),
                 Ok(None) | Err(()) => Err(ColorFailed),
             })
         } else {
+            // A strike of ppem 0, and an empty slot, hold nothing
+            // ([`Cblc::locate`]).
             let cblc = Cblc::of(swash)?;
             let mut budget = cblc.walk_budget();
             let holding = (0..cblc.strike_count()).filter_map(|index| {
-                cblc.image(index, glyph, &mut budget)?;
+                cblc.locate(index, glyph, &mut budget)?;
                 Some((index, cblc.strike(index)?.0))
             });
             let index = choose_strike(holding, drawn)?;
-            let (ppem, _) = cblc.strike(index)?;
-            let found = |coverage| Found {
-                strike: index as u32,
-                ppem,
-                record: None,
-                anchor: Anchor::Origin,
-                coverage,
+            let (ppem, ..) = cblc.strike(index)?;
+            let bitmap = match cblc.locate(index, glyph, &mut cblc.walk_budget())? {
+                CbdtImage::Png(record) | CbdtImage::Coverage(record) => cblc.read(index, record),
+                CbdtImage::Other => None,
             };
-            Some(match cblc.image(index, glyph, &mut cblc.walk_budget())? {
-                CbdtImage::Png => Ok(found(false)),
-                CbdtImage::Coverage => Ok(found(true)),
-                CbdtImage::Other => Err(ColorFailed),
-            })
+            Some(
+                bitmap
+                    .map(|bitmap| Found {
+                        strike: index as u32,
+                        ppem,
+                        image: FoundImage::Cbdt(bitmap),
+                        anchor: Anchor::Origin,
+                    })
+                    .ok_or(ColorFailed),
+            )
         }
     }
 }
 
-/// `glyph`'s advance at `size` px in `face`.
+/// `glyph`'s advance at `size` px in the colour bitmap face `face`, from
+/// its `hmtx` through read-fonts, scaled as swash scales it (by `size`
+/// over the units per em, or 1 with none): a glyph past the long metrics
+/// takes the last one's, and a face with none (or no `hhea`, `hmtx` or
+/// `head`) advances 0. swash's own read of a face with no long metrics
+/// underflows (swash PR 136).
 fn advance_of(face: &FontRef<'_>, glyph: u16, size: f32) -> f32 {
-    face.glyph_metrics(&[]).scale(size).advance_width(glyph)
+    use read_fonts::tables::{head::Head, hhea::Hhea, hmtx::Hmtx};
+    use read_fonts::types::GlyphId;
+    use read_fonts::{FontData, FontRead, FontReadWithArgs};
+    let table = |tag: &[u8; 4]| face.table(swash::tag_from_bytes(tag)).map(FontData::new);
+    let read = || {
+        let upem = Head::read(table(b"head")?).ok()?.units_per_em();
+        let long = Hhea::read(table(b"hhea")?).ok()?.number_of_h_metrics();
+        let advance = Hmtx::read_with_args(table(b"hmtx")?, &long)
+            .ok()?
+            .advance(GlyphId::new(u32::from(glyph)))?;
+        let scale = if upem == 0 {
+            1.0
+        } else {
+            size / f32::from(upem)
+        };
+        Some(f32::from(advance) * scale)
+    };
+    read().unwrap_or(0.0)
 }
 
 /// The scale from which glyphs are drawn unhinted, whatever their size
@@ -572,10 +686,13 @@ impl GlyphRasterizer {
     /// [`ColorFailed`]. Any other glyph is swash's, as cosmic-text draws
     /// it, a colour outline un-premultiplied, but never from swash's own
     /// colour bitmap path: a glyph no strike holds is drawn from its
-    /// outline, if it has one, and a COLR face's bitmaps draw nothing. One
-    /// exception: in a face swash reads as sbix whose `sbix` table KUI
-    /// cannot read, every glyph is [`ColorFailed`], outline-only ones too
-    /// (the face is malformed; [`crate::color_glyph`]).
+    /// outline, if it has one (a face swash reads as sbix whose `sbix`
+    /// table KUI cannot read holds none: [`crate::color_glyph`]), and a
+    /// COLR face's bitmaps draw nothing.
+    ///
+    /// `out` keeps its pixels' capacity from glyph to glyph, up to an RGBA
+    /// image of the resampler's kept size: a larger one, the last glyph's
+    /// result, is given back before this glyph is drawn.
     ///
     /// # Errors
     ///
@@ -587,6 +704,8 @@ impl GlyphRasterizer {
         out: &mut RasterImage,
     ) -> Result<bool, ColorFailed> {
         debug_assert_eq!(font.0.id(), key.font_id, "the face the key names");
+        out.1 = None;
+        give_back(&mut out.0.data);
         if self.color.class(font) == ColorClass::Bitmap
             && let Some(drawn) = self.bitmap(font, &key, out)
         {
@@ -612,12 +731,10 @@ impl GlyphRasterizer {
         out: &mut RasterImage,
     ) -> Option<Result<bool, ColorFailed>> {
         let drawn = self.draw_bitmap(font, key, out);
-        for bytes in [&mut self.color.decoded.data, &mut self.color.mask] {
-            if bytes.capacity() > KEEP_IMAGE_BYTES {
-                bytes.clear();
-                bytes.shrink_to(KEEP_IMAGE_BYTES);
-            }
-        }
+        give_back(&mut self.color.decoded);
+        // A guard: a raw bitmap is at most 255 × 255, so its mask stays
+        // within what is kept.
+        give_back(&mut self.color.mask);
         drawn
     }
 
@@ -636,100 +753,57 @@ impl GlyphRasterizer {
             Ok(found) => found,
             Err(failed) => return Some(Err(failed)),
         };
-        let advance = advance_of(&swash, key.glyph_id, size);
-        // An sbix record gives both sizes: a box past the bound fails
-        // before its PNG is decoded.
-        if let Some(record) = found.record {
-            let bounds = place(
-                found.anchor,
-                size,
-                advance,
-                found.ppem,
-                record.size,
-                record.origin,
-            );
-            if drawable(bounds).is_none() {
-                return Some(Err(ColorFailed));
-            }
-        }
+        // A box past the bound fails before anything is decoded.
+        let (bounds, to) = match found.placed(&swash, key.glyph_id, size) {
+            Ok(Some(placed)) => placed,
+            Ok(None) => return Some(Ok(false)),
+            Err(failed) => return Some(Err(failed)),
+        };
+        let image = found.image.size();
         let ColorBitmaps {
             decoded,
             resampler,
             mask,
             ..
         } = &mut self.color;
-        decoded.clear();
-        let content = if found.coverage {
-            Content::Mask
-        } else {
-            Content::Color
-        };
-        let (image, origin) = match found.record {
-            // sbix: KUI's own decode of the PNG the record names, to the
-            // size its header gave (the record's).
-            Some(record) => {
-                let decoded_size = Sbix::of(&swash)
+        // KUI's own decode of the bytes its reader located: a PNG to the
+        // size its header gave, a raw bitmap unpacked to its metrics' size.
+        let decoded_ok = match found.image {
+            FoundImage::Sbix(record) => {
+                Sbix::of(&swash)
                     .and_then(|sbix| sbix.png(&record))
-                    .and_then(|bytes| color_png::decode(bytes, &mut decoded.data));
-                let origin = (decoded_size == Some(record.size)).then_some(record.origin);
-                (record.size, origin)
+                    .and_then(|png| color_png::decode(png, decoded))
+                    == Some(image)
             }
-            // CBDT: swash's decode, until F-772's second part. Its
-            // placement at scale 1 is the bitmap's own bearings (top y
-            // up); its bottom-left is the origin.
-            None => {
-                let mut scaler = self
-                    .context
-                    .builder(swash)
-                    .size(f32::from(found.ppem))
-                    .hint(false)
-                    .build();
-                let decoded_ok = scaler.scale_color_bitmap_into(
-                    key.glyph_id,
-                    StrikeWith::Index(found.strike),
-                    decoded,
-                ) && decoded.content == content;
-                let bottom = decoded.placement.top - decoded.placement.height as i32;
-                let origin = i16::try_from(decoded.placement.left)
-                    .ok()
-                    .zip(i16::try_from(bottom).ok())
-                    .map(<[i16; 2]>::from);
-                (
-                    [decoded.placement.width, decoded.placement.height],
-                    origin.filter(|_| decoded_ok),
-                )
+            FoundImage::Cbdt(bitmap) => {
+                let bytes = Cblc::of(&swash).and_then(|cblc| cblc.data(&bitmap));
+                match (bytes, bitmap.raw) {
+                    (Some(png), None) => color_png::decode(png, decoded) == Some(image),
+                    (Some(bits), Some(raw)) => unpack(bits, image, raw, decoded),
+                    (None, _) => false,
+                }
             }
         };
-        // A CBDT image's size comes from its decode (a PNG's header can
-        // name any): bounded here, before the resample. An sbix image's
-        // was bounded when its record was read.
-        let sized = image.iter().all(|side| (1..=MAX_SIDE).contains(side));
-        let Some(origin) = origin.filter(|_| sized) else {
+        if !decoded_ok {
+            // A failure holds nothing to draw.
+            decoded.clear();
             return Some(Err(ColorFailed));
-        };
-        let bounds = place(found.anchor, size, advance, found.ppem, image, origin);
-        let Some(to) = drawable(bounds) else {
-            return Some(Err(ColorFailed));
-        };
-        let [left, top, ..] = bounds;
-        let flip = found.record.is_some_and(|record| record.flip);
-        let pixels: &[u8] = if found.coverage {
+        }
+        let coverage = found.image.coverage();
+        let pixels: &[u8] = if coverage {
             // Coverage resamples as white whose alpha is the coverage.
-            if decoded.data.len() as u64 != u64::from(image[0]) * u64::from(image[1]) {
-                return Some(Err(ColorFailed));
-            }
             mask.clear();
-            for &coverage in &decoded.data {
+            for &coverage in decoded.iter() {
                 mask.extend_from_slice(&[255, 255, 255, coverage]);
             }
             mask
         } else {
-            &decoded.data
+            decoded
         };
-        if !resampler.resample(pixels, image, flip, to, &mut out.0.data) {
+        if !resampler.resample(pixels, image, found.image.flip(), to, &mut out.0.data) {
             return Some(Err(ColorFailed));
         }
-        if found.coverage {
+        if coverage {
             // Back to one byte a pixel: the alpha.
             let texels = out.0.data.len() / 4;
             for at in 0..texels {
@@ -737,14 +811,19 @@ impl GlyphRasterizer {
             }
             out.0.data.truncate(texels);
         }
+        let [left, top, ..] = bounds;
         out.0.placement = swash::zeno::Placement {
             left,
             top: -top,
             width: to[0],
             height: to[1],
         };
-        out.0.content = content;
-        out.0.source = Source::ColorBitmap(StrikeWith::Index(found.strike));
+        out.0.content = if coverage {
+            Content::Mask
+        } else {
+            Content::Color
+        };
+        out.1 = Some(found.strike);
         Some(Ok(true))
     }
 
@@ -759,19 +838,20 @@ impl GlyphRasterizer {
     /// position, as `[left, top, right, bottom]` (x right, y down from the
     /// baseline, max exclusive; `left` and `top` may be negative): the
     /// placement [`Self::rasterize_key`] gives it, found from the outline
-    /// it rasters (hinted unless its flag says not) without drawing it. An
-    /// sbix glyph's box is [`place`]'s, from its record, with no decode; a
-    /// glyph of another colour face (COLR, CBDT) is drawn to measure it, as
-    /// the outline may not be what it draws.
-    /// `None` when the glyph draws no pixel: a space, or a colour glyph
-    /// that fails by its record or its box. An sbix PNG is not decoded
-    /// here, so one that would fail to decode still has its box.
+    /// it rasters (hinted unless its flag says not) without drawing it. A
+    /// colour bitmap glyph's box (sbix, CBDT) is [`place`]'s, from its
+    /// record and its PNG's header, with no decode; a COLR glyph is drawn
+    /// to measure it, as the outline may not be what it draws.
+    /// `None` when the glyph draws no pixel: a space, a raw CBDT bitmap
+    /// with a side of 0, or a colour glyph that fails by its record or its
+    /// box. A bitmap is not decoded here, so one that would fail to decode
+    /// still has its box.
     ///
     /// `font` must be the face `key` names. A warm rasterizer allocates
-    /// nothing for an unhinted outline glyph, or a hinted one whose face
-    /// and size are among the 8 swash keeps hinting set up for; another
-    /// hinted one sets one up (8 to 20 µs, allocating). A COLR or CBDT
-    /// glyph costs a draw.
+    /// nothing for an unhinted outline glyph, a colour bitmap glyph some
+    /// strike holds, or a hinted outline glyph whose face and size are
+    /// among the 8 swash keeps hinting set up for; another hinted one sets
+    /// one up (8 to 20 µs, allocating). A COLR glyph costs a draw.
     pub(crate) fn ink_box(&mut self, font: &RasterFont, key: GlyphKey) -> Option<[i32; 4]> {
         let key = key.cache_key(font.0.id());
         let class = self.color.class(font);
@@ -780,19 +860,13 @@ impl GlyphRasterizer {
             let swash = font.as_swash();
             let size = f32::from_bits(key.font_size_bits);
             match self.color.find(face, &swash, key.glyph_id, size) {
-                Some(Ok(Found {
-                    ppem,
-                    record: Some(record),
-                    anchor,
-                    ..
-                })) => {
-                    let advance = advance_of(&swash, key.glyph_id, size);
-                    let bounds = place(anchor, size, advance, ppem, record.size, record.origin);
-                    return drawable(bounds).map(|_| bounds);
+                Some(Ok(found)) => {
+                    let placed = found.placed(&swash, key.glyph_id, size);
+                    return placed.ok().flatten().map(|(bounds, _)| bounds);
                 }
                 Some(Err(ColorFailed)) => return None,
-                // CBDT, or no strike holds it: as it rasters.
-                Some(Ok(_)) | None => {}
+                // No strike holds it: its outline, as it rasters.
+                None => {}
             }
             let mut image = std::mem::take(&mut self.image);
             let drawn = self.rasterize(font, key, &mut image);
@@ -1343,6 +1417,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod cbdt_corpus;
 #[cfg(test)]
 mod color_corpus;
 #[cfg(test)]
