@@ -135,9 +135,11 @@ impl<A: ScrollAt> Body for ScrollPortBody<A> {
                 && let Some((span, margin)) = st.pending_reveal.get_mut().take()
             {
                 st.reveal_y(marks, span, margin);
-            } else {
-                st.sync_at_start(marks);
             }
+            // After a reveal too: one that needs no scroll writes no offset,
+            // and a state made at a non-zero offset still has its start-up
+            // flags. It marks only on a crossing.
+            st.sync_at_start(marks);
         });
     }
 

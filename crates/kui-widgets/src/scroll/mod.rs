@@ -242,7 +242,7 @@ impl ScrollState {
     ///
     /// Before the first `ScrollPort::place` (viewport height `<= 0.0`), records
     /// `(span, margin)` as a pending reveal that `ScrollPort::place` applies
-    /// once in its existing update closure on the first frame (MT-D3 §3.6).
+    /// once in its existing update closure on the first frame.
     pub fn reveal_y(&mut self, marks: &mut Marks, span: [f32; 2], margin: f32) {
         let top = sanitize_offset(span[0]);
         let bottom = sanitize_offset(span[1]).max(top);
