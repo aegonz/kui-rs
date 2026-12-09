@@ -702,6 +702,7 @@ mod tests {
         "table/tick_256x50",
         "table/tick_256x50_actions",
         "table/tick_256x50_alerts",
+        "table/arrow",
         "render/rrect_tick",
         "render/lines_tick",
         "render/quads_145k_churn",

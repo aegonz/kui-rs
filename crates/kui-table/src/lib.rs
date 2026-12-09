@@ -47,8 +47,8 @@ pub(crate) mod kinds {
 pub use kui_widgets::Tone;
 pub use state::{
     By, Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Nav, NavKeys, NavOutcome,
-    Picked, Pivot, RowAct, RowAction, RowHit, RowInk, RowKey, Shown, Slot, SlotLook, Source,
-    TableAction, TableState,
+    Picked, Pivot, PivotSide, RowAct, RowAction, RowHit, RowInk, RowKey, Shown, Slot, SlotLook,
+    Source, TableAction, TableState,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use table::{HoverBody, SelectionBody};

@@ -257,6 +257,80 @@ impl Component for TickScreen {
     }
 }
 
+/// Mount a `slot_count`-slot table over the 256 rows, built for `arm`,
+/// under `theme` with `fonts` in a `viewport`, showing `slots`; run its first
+/// frame and wait (up to 10 s) for its figures' numeric table to land, so no
+/// step measures that wait.
+fn mount(
+    theme: &Theme,
+    fonts: Arc<FontLibrary>,
+    arm: Arm,
+    slot_count: u16,
+    slots: impl IntoIterator<Item = Slot>,
+    viewport: (u32, u32),
+) -> (Phases, FrameDelta, StateId<ShelfState>) {
+    let base = TextStyle::default().font_size(12.0).line_height(1.25);
+    let mut declared = DeclaredStyles::new();
+    let figures = declared.declare(&base.numeric().single_line());
+    let text = declared.declare(&base.single_line());
+
+    let config = Config {
+        nodes: 256,
+        rows: 64,
+        text: Some(TextConfig::new(fonts, declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(viewport.0, viewport.1, 1.0);
+    let (themes, state) = {
+        let mut lease = unrooted.lease();
+        let themes = theme.install(&mut lease);
+        let st = lease.insert_state(|cx| ShelfState {
+            table: TableState::new(cx, slot_count, ROW_H),
+            rows: (0..TOTAL_KEYS as i64)
+                .map(|i| cx.local(ProductRow::new(i)))
+                .collect(),
+            link_live: cx.local(true),
+            alert_until: cx.local(FrameInstant::from_input(
+                Instant::now() + Duration::from_hours(1),
+            )),
+        });
+        lease.update(st, |s: &mut ShelfState, marks: &mut Marks| {
+            s.table.set_rows(marks, slots, TOTAL_KEYS as u32);
+        });
+        (themes, st)
+    };
+
+    let source = Source::new(ShelfState::table(state), row_at);
+    let mut phases = unrooted.root(themes.root(TickScreen {
+        source,
+        figures,
+        text,
+        arm,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+
+    // Wait for `figures`' numeric table to land before any step.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let landed = {
+            let engine = phases.text_mut().expect("text engine installed");
+            engine.drain_numeric();
+            engine.numeric(figures).is_some()
+        };
+        if landed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the numeric table did not land");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Settle the waiter's repaint once the numeric table has landed.
+    delta.reset();
+    phases.frame(false, &mut delta);
+    (phases, delta, state)
+}
+
 /// The table's tick, mounted and settled (see the module doc).
 pub struct TickLoad {
     phases: Phases,
@@ -287,68 +361,9 @@ impl TickLoad {
     /// If the numeric table does not land within 10 s.
     #[must_use]
     pub fn with_arm(theme: &Theme, fonts: Arc<FontLibrary>, arm: Arm) -> Self {
-        let base = TextStyle::default().font_size(12.0).line_height(1.25);
-        let mut declared = DeclaredStyles::new();
-        let figures = declared.declare(&base.numeric().single_line());
-        let text = declared.declare(&base.single_line());
-
-        let config = Config {
-            nodes: 256,
-            rows: 64,
-            text: Some(TextConfig::new(fonts, declared)),
-            ..Config::default()
-        };
-        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
-        unrooted.set_viewport(960, 1_100, 1.0);
-        let (themes, state) = {
-            let mut lease = unrooted.lease();
-            let themes = theme.install(&mut lease);
-            let st = lease.insert_state(|cx| ShelfState {
-                table: TableState::new(cx, VISIBLE_SLOTS, ROW_H),
-                rows: (0..TOTAL_KEYS as i64)
-                    .map(|i| cx.local(ProductRow::new(i)))
-                    .collect(),
-                link_live: cx.local(true),
-                alert_until: cx.local(FrameInstant::from_input(
-                    Instant::now() + Duration::from_hours(1),
-                )),
-            });
-            lease.update(st, |s: &mut ShelfState, marks: &mut Marks| {
-                // 50 shown slots spread across the 256 keys (0, 5, 10, ..., 245).
-                let slots = (0..u32::from(VISIBLE_SLOTS)).map(|i| Slot::row(i * 5));
-                s.table.set_rows(marks, slots, TOTAL_KEYS as u32);
-            });
-            (themes, st)
-        };
-
-        let source = Source::new(ShelfState::table(state), row_at);
-        let mut phases = unrooted.root(themes.root(TickScreen {
-            source,
-            figures,
-            text,
-            arm,
-        }));
-        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
-        phases.frame(true, &mut delta);
-
-        // Wait for `figures`' numeric table to land before any step.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let landed = {
-                let engine = phases.text_mut().expect("text engine installed");
-                engine.drain_numeric();
-                engine.numeric(figures).is_some()
-            };
-            if landed {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the numeric table did not land");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        // Settle the waiter's repaint once the numeric table has landed.
-        delta.reset();
-        phases.frame(false, &mut delta);
-
+        // 50 shown slots spread across the 256 keys (0, 5, 10, ..., 245).
+        let slots = (0..u32::from(VISIBLE_SLOTS)).map(|i| Slot::row(i * 5));
+        let (phases, delta, state) = mount(theme, fonts, arm, VISIBLE_SLOTS, slots, (960, 1_100));
         let labels = if arm == Arm::Actions {
             u32::from(VISIBLE_SLOTS) * ACTION_GLYPHS
         } else {
@@ -447,6 +462,101 @@ impl TickLoad {
             .map(|run| run.count)
             .sum();
         assert_eq!(quads, self.quads, "tick must draw its arm's quads");
+        v.lane(PAINT)
+    }
+}
+
+/// The keys [`ArrowLoad`]'s table shows, one a slot.
+const ARROW_KEYS: u16 = 64;
+/// The lowest and highest keys its cursor walks: away from both ends, so
+/// the offset never reaches 0 and the head never repaints.
+const ARROW_WALK: (u32, u32) = (12, 38);
+
+/// The table's arrow, mounted and settled (see the module doc).
+pub struct ArrowLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    state: StateId<ShelfState>,
+    key: u32,
+    down: bool,
+}
+
+impl ArrowLoad {
+    /// Mount the plain table with 64 slots over keys 0 to 63, 10 rows shown,
+    /// under `theme` with `fonts`; select key 20 and settle.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let slots = (0..u32::from(ARROW_KEYS)).map(Slot::row);
+        // The head and 10 rows of 20 points.
+        let (phases, delta, state) = mount(theme, fonts, Arm::Plain, ARROW_KEYS, slots, (960, 220));
+        let mut load = Self {
+            phases,
+            delta,
+            state,
+            key: 20,
+            down: true,
+        };
+        load.select();
+        load.delta.reset();
+        load.phases.frame(false, &mut load.delta);
+        load
+    }
+
+    fn select(&mut self) {
+        let key = self.key;
+        let mut lease = self.phases.lease();
+        lease.update(self.state, |s, marks| {
+            let _ = s.table.select(marks, Some(key), 0);
+        });
+    }
+
+    /// One arrow: select the next key from code, then run the frame. Returns
+    /// the frame's Paint visits (1).
+    ///
+    /// # Panics
+    ///
+    /// If the frame ran any Build, Measure or Place visit, Props other than
+    /// none or the port's and its bar's (2), or did not repaint exactly the
+    /// selection node into one segment.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        if self.key >= ARROW_WALK.1 {
+            self.down = false;
+        } else if self.key <= ARROW_WALK.0 {
+            self.down = true;
+        }
+        self.key = if self.down {
+            self.key + 1
+        } else {
+            self.key - 1
+        };
+        self.select();
+
+        let before = self.phases.visits();
+        self.delta.reset();
+        self.phases.frame(false, &mut self.delta);
+        let v = self.phases.visits().since(before);
+        assert_eq!(v.lane(BUILD), 0, "arrow must run 0 Build");
+        assert_eq!(v.lane(MEASURE), 0, "arrow must run 0 Measure");
+        assert_eq!(v.lane(PLACE), 0, "arrow must run 0 Place");
+        assert!(
+            matches!(v.lane(PROPS), 0 | 2),
+            "arrow must run Props only for a scroll (port and bar)"
+        );
+        assert_eq!(
+            v.lane(PAINT),
+            1,
+            "arrow must repaint only the selection node"
+        );
+        assert_eq!(
+            self.delta.segments().len(),
+            1,
+            "arrow must emit only the selection node's segment"
+        );
         v.lane(PAINT)
     }
 }

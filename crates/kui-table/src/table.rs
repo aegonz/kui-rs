@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 
 use kui_core::input::{Button as PointerButton, Event, Handled, Key, Modifiers, NamedKey, Stamp};
 use kui_core::layout::{Align, Align2, Axis, Constraints, Size};
-use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
+use kui_core::node::{MountSpec, NodeFlags, NodeId, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, BuildCx, EventCx, MeasureCx, PaintCx, PlaceCx, Rd, State, lane};
 use kui_records::KindId;
 use kui_text::StyleId;
@@ -238,6 +238,12 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
 
     /// Whether `Enter` activates the selected row while this table holds
     /// keyboard focus (default `false`, so `Enter` bubbles to confirm/hotkeys).
+    ///
+    /// When enabled, the table takes every unmodified `Enter` (repeats
+    /// included, which fire nothing), so the window's confirm key never sees
+    /// it. It fires [`Self::on_activate`] with `col: 0` only when the cursor's
+    /// row is shown and its slot did not last paint [`Level::Blank`];
+    /// otherwise it fires nothing.
     #[must_use]
     pub const fn enter(mut self, enabled: bool) -> Self {
         self.enter = enabled;
@@ -368,6 +374,7 @@ where
             desired_mask: StdCell::new(0),
             cols_len: StdCell::new(usize::MAX),
             held_keys: 0,
+            rows_node: None,
             _marker: PhantomData,
         }
     }
@@ -441,6 +448,8 @@ pub struct TableBody<S, R, P = (), A = (), RA = ()> {
     desired_mask: StdCell<u32>,
     cols_len: StdCell<usize>,
     held_keys: u16,
+    /// The `Rows` node, as the last Build mounted it.
+    rows_node: Option<NodeId>,
     _marker: TableMarker<S, R, P, A, RA>,
 }
 
@@ -463,6 +472,17 @@ where
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
 {
+    /// Whether the slot `slot` last painted a [`Level::Blank`] row, read from
+    /// its body (one lookup per body, on `Enter` only).
+    fn painted_blank(&self, cx: &mut EventCx<'_>, slot: u16) -> bool {
+        let lease = cx.lease();
+        self.rows_node
+            .and_then(|rows| lease.body::<RowsBody<S, R, P, A, RA>>(rows))
+            .and_then(|rows| rows.slot_node(slot))
+            .and_then(|node| lease.body::<SlotRowBody<S, R, P, A, RA>>(node))
+            .is_some_and(|body| body.last_level == Level::Blank)
+    }
+
     fn handle_key(
         &mut self,
         cx: &mut EventCx<'_>,
@@ -507,11 +527,15 @@ where
             }
             TableKeyAction::Enter => {
                 if !repeat {
-                    let mut hit: Option<(u32, u8)> = None;
+                    let mut hit: Option<(u32, u8, u16)> = None;
                     cx.update(lens.state(), |s, _| {
                         hit = lens.get_mut(s).shown_cursor();
                     });
-                    if let Some((k, band)) = hit {
+                    // A blank row fires nothing, as a pointer press on it
+                    // does: read the level its slot last painted.
+                    if let Some((k, band, slot)) = hit
+                        && !self.painted_blank(cx, slot)
+                    {
                         let stamp = cx.stamp();
                         table.on_activate.fire(
                             cx.lease(),
@@ -566,11 +590,12 @@ where
             head_h,
             scrollbar: table.scrollbar,
         });
+        let mut rows_node = None;
         ui.scroll(TableScroll(table.source.table))
             .vertical()
             .scrollbar(table.scrollbar)
             .show(|ui| {
-                ui.add(RowsNode {
+                rows_node = ui.add(RowsNode {
                     cols: table.cols,
                     col_mask,
                     actions: table.actions,
@@ -590,6 +615,7 @@ where
                     on_action: table.on_action,
                 });
             });
+        self.rows_node = rows_node;
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -972,6 +998,7 @@ where
     fn make() -> RowsBody<S, R, P, A, RA> {
         RowsBody {
             placed_for: None,
+            slot_nodes: Vec::new(),
             _marker: PhantomData,
         }
     }
@@ -1004,7 +1031,7 @@ fn format_more(buf: &mut [u8; 32], more: u32) -> &str {
     std::str::from_utf8(&buf[..len]).expect("ASCII more string")
 }
 
-/// Container holding the table-owned hover node and mounted [`SlotRowBody`]
+/// Container holding the table-owned selection and hover nodes and mounted [`SlotRowBody`]
 /// pool, painting flat row background fills, the empty line, and the `"+N more"`
 /// footer beneath all slots.
 ///
@@ -1018,7 +1045,15 @@ pub struct RowsBody<S, R, P = (), A = (), RA = ()> {
     /// kept from when this mount did not show it (an unmounted or
     /// swapped-away table gets no `Leave`).
     placed_for: Option<kui_core::phase::Lens<S, TableState>>,
+    /// Each slot's node, by slot index, as the last Build mounted them.
+    slot_nodes: Vec<Option<NodeId>>,
     _marker: TableMarker<S, R, P, A, RA>,
+}
+
+impl<S, R, P, A, RA> RowsBody<S, R, P, A, RA> {
+    fn slot_node(&self, slot: u16) -> Option<NodeId> {
+        self.slot_nodes.get(usize::from(slot)).copied().flatten()
+    }
 }
 
 impl<S, R, P, A, RA> Body for RowsBody<S, R, P, A, RA>
@@ -1057,8 +1092,12 @@ where
             .key(u64::MAX - 1),
         );
 
+        // The slot node list keeps its capacity across Builds (a tier
+        // crossing rebuilds): it grows only at the first.
+        self.slot_nodes.clear();
+        self.slot_nodes.reserve(usize::from(rows.slots));
         for slot in 0..rows.slots {
-            ui.add(
+            let node = ui.add(
                 SlotRow {
                     slot,
                     cols: rows.cols,
@@ -1081,6 +1120,7 @@ where
                 // is part of the key: flipping it remounts the slot.
                 .key(u64::from(slot) | (u64::from(rows.alerts) << 16)),
             );
+            self.slot_nodes.push(node);
         }
     }
 
@@ -1838,7 +1878,9 @@ where
             }
             hit_key = key;
             let prev_cur = st.cursor_current();
-            let _ = st.select(marks, Some(key), 0);
+            // The row is under the pointer: no reveal (a click near the
+            // edge must not scroll another row under a still pointer).
+            let _ = st.select_at(marks, Some(key), 0, false);
             let next_cur = st.cursor_current();
             if next_cur != prev_cur {
                 picked = Some(next_cur);

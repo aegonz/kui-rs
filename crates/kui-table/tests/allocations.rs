@@ -906,7 +906,8 @@ fn arrow_1000_allocates_zero_with_positive_control() {
     assert_eq!(ctrl.allocs, 1, "positive control must count 1 allocation");
 
     // 1,000 select + reveal moves staying away from offset 0 (rows 12..=38) so
-    // Head stays still: strictly 0 B/M/P, 3 Paints (2 slots + Selection), 0 allocs.
+    // Head stays still: strictly 0 B/M/P, 1 Paint (Selection; a slot reads no
+    // look), 0 allocs.
     let mut cur = 20_u32;
     let mut dir = 1_i32;
     {
@@ -938,8 +939,8 @@ fn arrow_1000_allocates_zero_with_positive_control() {
         let v = phases.visits().since(before);
         assert_eq!(
             (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)),
-            (0, 0, 0, 3),
-            "arrow move must run 0 B/M/P and strictly 3 Paints (2 slots + Selection)"
+            (0, 0, 0, 1),
+            "arrow move must run 0 B/M/P and strictly 1 Paint (Selection)"
         );
     }
     let counts = Snapshot::now().since(start).region(0);

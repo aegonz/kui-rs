@@ -169,7 +169,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/feel_switch_parts\n\
          widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
          widgets/declared_part_paint_1k_lent\n\
-         table/tick_256x50\ntable/tick_256x50_actions\ntable/tick_256x50_alerts\n\
+         table/tick_256x50\ntable/tick_256x50_actions\ntable/tick_256x50_alerts\ntable/arrow\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
@@ -323,10 +323,12 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
     }
 }
 
-/// The table's ticks (plain, row actions on, alerts on), measured through
-/// the binary as the gate does: warm, 256 applies and a frame that repaints
-/// the 50 shown slots allocate nothing. Each frame asserts its own visits
-/// and segments, so a run that completes did each frame's work.
+/// The table's ticks (plain, row actions on, alerts on) and its arrow,
+/// measured through the binary as the gate does: warm, 256 applies and a
+/// frame that repaints the 50 shown slots, or a selection move and a frame
+/// that repaints the selection node, allocate nothing. Each frame asserts
+/// its own visits and segments, so a run that completes did each frame's
+/// work.
 #[test]
 fn the_table_workload_allocates_nothing_once_warm() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");
@@ -346,7 +348,8 @@ fn the_table_workload_allocates_nothing_once_warm() {
         [
             "table/tick_256x50",
             "table/tick_256x50_actions",
-            "table/tick_256x50_alerts"
+            "table/tick_256x50_alerts",
+            "table/arrow"
         ]
     );
     for run in &runs {
