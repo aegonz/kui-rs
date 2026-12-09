@@ -1085,6 +1085,7 @@ mod mac {
         } else {
             &[Fire::Menu, menu_fire::ROUTE]
         };
+        let mut winit_read = 0;
         let mut passed = 0;
         for (pass, &arm) in arms.iter().enumerate() {
             let last = pass + 1 == arms.len();
@@ -1094,6 +1095,10 @@ mod mac {
                     continue;
                 }
                 autoreleasepool(|_| check(&mut t));
+                let read = WINIT_READ.take();
+                let unread: Vec<_> = read.iter().filter(|key| key.strings.is_none()).collect();
+                assert!(unread.is_empty(), "{name}: winit cannot read {unread:?}");
+                winit_read += read.len();
                 assert!(sent().is_empty(), "{name}: every command read");
                 pasted_after_the_owed_calls(name, 0);
                 assert!(took().is_empty(), "{name}: every press told read");
@@ -1108,6 +1113,10 @@ mod mac {
                 passed += 1;
             }
         }
+        assert!(
+            winit_read > 10,
+            "anchor: the checks forwarded keys to winit"
+        );
         drop(t);
         drop(root);
         println!(
@@ -2117,7 +2126,8 @@ mod mac {
         let (lone, a) = (lone(), NSString::from_str("a"));
         let split = units(&[0x61, 0xDC00, 0x62]);
         let view: &AnyObject = &t.view;
-        let shift = NSEventModifierFlags::Shift;
+        // Shift with its left key's device bit, which winit reads.
+        let shift = NSEventModifierFlags(NSEventModifierFlags::Shift.0 | 0x2);
         let cases: [(&NSString, &NSString, [&str; 2]); 3] = [
             (&lone, &lone, ["\u{FFFD}", "\u{FFFD}"]),
             (&a, &lone, ["a", "\u{FFFD}"]),
@@ -2190,12 +2200,17 @@ mod mac {
     const KEY_DOWN: usize = 10;
     const KEY_UP: usize = 11;
 
+    /// The masks of a key-down (1 << 10) and an application-defined event
+    /// (1 << 15).
+    const KEY_DOWN_OR_APP_DEFINED: u64 = (1 << 10) | (1 << 15);
+
     /// The Escape key's code, the same on every layout.
     const ESCAPE: u16 = 53;
 
-    /// Make `event` the app's current event, as AppKit does: post it and
-    /// take it from the queue (AppKit hands back its own copy, of the same
-    /// type and key code).
+    /// Make `event` (a key-down or an application-defined event) the app's
+    /// current event, as AppKit does: post it and take it from the queue
+    /// (AppKit hands back its own copy, of the same type and fields). The
+    /// app's current event then stays set for the later checks.
     fn make_current(app: &NSApplication, event: &NSEvent) {
         app.postEvent_atStart(event, true);
         // SAFETY: NSApplication's method, with its signature: a mask, a
@@ -2204,7 +2219,7 @@ mod mac {
         let taken: Option<Retained<NSEvent>> = unsafe {
             msg_send![
                 app,
-                nextEventMatchingMask: u64::MAX,
+                nextEventMatchingMask: KEY_DOWN_OR_APP_DEFINED,
                 untilDate: std::ptr::null::<AnyObject>(),
                 inMode: &*NSString::from_str("kCFRunLoopDefaultMode"),
                 dequeue: true
@@ -3471,13 +3486,31 @@ mod mac {
         code: u16,
         flags: NSEventModifierFlags,
     ) -> Retained<NSEvent> {
-        keyed(KEY_DOWN, typed, ignoring, code, flags, false)
+        // SAFETY: NSEvent's class factory, with its signature: a key-down's
+        // type (10), a point, flags, a time, a window number, a nil
+        // context, two strings, a `BOOL` and a key code in, an event out.
+        let event: Option<Retained<NSEvent>> = unsafe {
+            msg_send![
+                NSEvent::class(),
+                keyEventWithType: 10usize,
+                location: objc2_foundation_03::NSPoint::new(0.0, 0.0),
+                modifierFlags: flags,
+                timestamp: 0.0f64,
+                windowNumber: 0isize,
+                context: std::ptr::null::<AnyObject>(),
+                characters: typed,
+                charactersIgnoringModifiers: ignoring,
+                isARepeat: false,
+                keyCode: code
+            ]
+        };
+        event.expect("a key event")
     }
 
     /// A key event of type `kind` ([`KEY_DOWN`], [`KEY_UP`]) of the key
-    /// with `code`, with the strings `typed` and `ignoring` and `flags`; a
-    /// held key's repeat when `repeat`, which also has a time and a window
-    /// number that are not 0, so a copy that lost them shows.
+    /// with `code`, with the strings `typed` and `ignoring` and `flags`, a
+    /// held key's repeat when `repeat`; its place, time and window number
+    /// are not 0, so a copy that lost them shows.
     fn keyed(
         kind: usize,
         typed: &NSString,
@@ -3493,10 +3526,10 @@ mod mac {
             msg_send![
                 NSEvent::class(),
                 keyEventWithType: kind,
-                location: objc2_foundation_03::NSPoint::new(0.0, 0.0),
+                location: objc2_foundation_03::NSPoint::new(4.5, 6.0),
                 modifierFlags: flags,
-                timestamp: if repeat { 7.25f64 } else { 0.0f64 },
-                windowNumber: if repeat { 3isize } else { 0isize },
+                timestamp: 7.25f64,
+                windowNumber: 3isize,
                 context: std::ptr::null::<AnyObject>(),
                 characters: typed,
                 charactersIgnoringModifiers: ignoring,
