@@ -211,10 +211,11 @@
 //!    present-deadline paths (F-508); a frame moved on its acquire (rule 7)
 //!    takes the skip whole, from its own target. And a rise check whose
 //!    call at the ceiling, no longer on time, would move its frame past the
-//!    edge is dropped instead: the frame keeps its own target and lead. A
-//!    stream decided that late at every frame arms the check and drops it
-//!    again and again: none is left due, and a deeper path becomes the
-//!    floor only through the [`FLOOR_SPAN`] window.
+//!    edge is left for the next frame instead: the frame keeps its own
+//!    target and lead. Left once, it is dropped by the next frame it would
+//!    move so: a stream decided that late at every frame arms the check and
+//!    drops it at every second frame, so none stays due, and a deeper path
+//!    becomes the floor only through the [`FLOOR_SPAN`] window.
 //! 5. **The lead is planned from the frame's predicted GPU end** (ADR-050,
 //!    [`PacePlan::GpuEnd`], the default). The present call returns before
 //!    the GPU is done, so a fixed lead serves one GPU cost. The host gives
@@ -906,9 +907,10 @@ struct Plan {
     replanned: bool,
     /// A rise check was due, and its call at the ceiling would have moved
     /// this frame past the after-idle edge, where the check is dropped: the
-    /// frame keeps its own target and lead, and its start drops the check
-    /// ([`Pacer::take_due`], F-508).
-    drops_check: bool,
+    /// frame keeps its own target and lead, and its start leaves the check
+    /// for the next frame, once; a check already left is dropped
+    /// ([`Pacer::take_due`], F-508 council Q1).
+    leaves_check: bool,
 }
 
 /// A floor rise waiting on its check (rule 4): the third judged reading at
@@ -928,6 +930,10 @@ struct RiseCheck {
     floor: i64,
     /// The check's frame is planned.
     planned: bool,
+    /// A frame whose call at the ceiling would have crossed the after-idle
+    /// edge left the check to the next frame ([`Plan::leaves_check`]): the
+    /// next such frame drops it (F-508 council Q1).
+    left: bool,
 }
 
 /// A lead suspected by a kept rise check (rule 4): the check's frame,
@@ -1888,19 +1894,19 @@ impl Pacer {
         // its skip gave it. Once: a plan already at the ceiling waits for
         // its start, and a late wake plans it again. Not after idle, which
         // drops the check; nor when the ceiling's call, no longer on time,
-        // would move the frame past the edge: it keeps its own target and
-        // lead, and its start drops the check, which the move would only
-        // have dropped a refresh later.
+        // would move the frame past the edge, where the move would cost a
+        // refresh and drop the check: the frame keeps its own target and
+        // lead, and its start leaves the check to the next frame, once.
         if checking && !plan.after_idle && !plan.lead.check {
             let checked = self.at_ceiling(plan, now_ns, work_ns);
             if self.after_idle(checked.target_ns) {
-                plan.drops_check = true;
+                plan.leaves_check = true;
             } else {
-                // A held plan that dropped the check at an earlier decide
-                // (a longer work estimate made its ceiling late) is the
+                // A held plan that left the check at an earlier decide (a
+                // longer work estimate made its ceiling late) is the
                 // check's frame once its ceiling is on time.
                 plan = Plan {
-                    drops_check: false,
+                    leaves_check: false,
                     ..checked
                 };
             }
@@ -1928,10 +1934,12 @@ impl Pacer {
     /// due counts as run), and readings are judged again from the frame
     /// on; the frames before it are still read as queued. A rise check due
     /// is dropped after idle: such a frame says nothing of the path a
-    /// stream takes; so is one the frame's plan drops
-    /// ([`Plan::drops_check`]). Taken at the start, not when the frame is
-    /// planned, so a plain plan dropped for a present deadline or planned
-    /// again leaves them due (F-509), as a present deadline's wait does.
+    /// stream takes. One the frame's plan leaves ([`Plan::leaves_check`])
+    /// waits for the next frame, once: left a second time, it is dropped,
+    /// so a stale check never stays due. Taken at the start, not when the
+    /// frame is planned, so a plain plan dropped for a present deadline or
+    /// planned again leaves them due (F-509), as a present deadline's wait
+    /// does.
     #[inline]
     fn take_due(&mut self, plan: &Plan) {
         if self.skip_due > 0 || self.check.is_some() {
@@ -1967,8 +1975,15 @@ impl Pacer {
             self.skip_due = 0;
             self.judge_from = Some(plan.target_ns);
         }
-        if (plan.after_idle || plan.drops_check) && self.check.is_some_and(|check| !check.planned) {
-            self.check = None;
+        if let Some(check) = self.check.filter(|check| !check.planned) {
+            if plan.after_idle || (plan.leaves_check && check.left) {
+                self.check = None;
+            } else if plan.leaves_check {
+                self.check = Some(RiseCheck {
+                    left: true,
+                    ..check
+                });
+            }
         }
     }
 
@@ -2057,6 +2072,7 @@ impl Pacer {
             step_from_ns,
             floor,
             planned: false,
+            left: false,
         })
     }
 
@@ -2147,7 +2163,7 @@ impl Pacer {
             after_idle: self.after_idle(target_ns),
             lead,
             replanned: false,
-            drops_check: false,
+            leaves_check: false,
         }
     }
 
@@ -2164,7 +2180,8 @@ impl Pacer {
     /// is led as the target it lands on: one a skip moves past the
     /// after-idle edge is led as after idle, which drops the skip (rule 4);
     /// a ceiling that would move it past the edge is not taken, and the
-    /// frame's start drops the check ([`Plan::drops_check`]).
+    /// frame's start leaves the check to the next frame, once
+    /// ([`Plan::leaves_check`]).
     ///
     /// Returns it with the refreshes it leaves empty after the newest
     /// started frame's target (the first target after it counts none):
@@ -2209,7 +2226,7 @@ impl Pacer {
         if !plan.after_idle && self.check.is_some_and(|check| !check.planned) {
             let checked = self.at_ceiling(plan, now_ns, work_ns);
             if self.after_idle(checked.target_ns) {
-                plan.drops_check = true;
+                plan.leaves_check = true;
             } else {
                 plan = checked;
             }
@@ -4278,6 +4295,7 @@ mod tests {
             step_from_ns: None,
             floor: 1,
             planned: true,
+            left: false,
         };
         sim.pacer.check = Some(planned);
         let (counts, entry) = (sim.pacer.counts(), dell_entry(&sim).counts());
@@ -9186,15 +9204,16 @@ mod tests {
         }
     }
 
-    /// F-446 (Neon, F-446 council), F-508 council C-3: a rise check due
-    /// whose call at the ceiling is no longer on time for the target on the
-    /// after-idle edge would move the frame past the edge, where its start
-    /// drops the check (rule 4): a refresh for nothing. The solve keeps the
-    /// frame's own target and lead, and its start drops the check; the wait
+    /// F-446 (Neon, F-446 council), F-508 council C-3 and Q1: a rise check
+    /// due whose call at the ceiling is no longer on time for the target on
+    /// the after-idle edge would move the frame past the edge, where its
+    /// start drops the check (rule 4): a refresh for nothing. The solve
+    /// keeps the frame's own target and lead, and its start leaves the check
+    /// to the next frame, once ([`the_left_check_runs_or_goes`]); the wait
     /// parks on the start it wakes to, mid-slew from above too, where the
     /// glass goes back across the edge.
     #[test]
-    fn a_present_deadlines_ceiling_past_the_after_idle_edge_drops_the_check() {
+    fn a_present_deadlines_ceiling_past_the_after_idle_edge_leaves_the_check() {
         let t = DELL.period_ns;
         for slew in [false, true] {
             let mut sim = with_a_check();
@@ -9234,10 +9253,7 @@ mod tests {
             assert!(start.glass_ns >= at, "slew {slew}");
             let pending = sim.pacer.pending.expect("started");
             assert!(!pending.after_idle && !pending.lead.check, "slew {slew}");
-            assert!(
-                sim.pacer.check.is_none(),
-                "slew {slew}: the check is dropped"
-            );
+            the_left_check_runs_or_goes(&format!("slew {slew}"), &sim.pacer, start);
         }
     }
 
@@ -9474,29 +9490,32 @@ mod tests {
         }
     }
 
-    /// F-508, council C-3: a plain frame with a rise check due, whose call
-    /// at the ceiling is no longer on time for its target on the after-idle
-    /// edge, is not moved past the edge, where its start would drop the
-    /// check (rule 4) a refresh later for nothing: it keeps its own target
-    /// and lead, and its start drops the check, as a present deadline's
-    /// does. On the call-lead plan, and on the GPU-end plan, whose warm lead
-    /// (E + g_hat, a light window's) is not its cold one (council T-F4).
+    /// F-508, council C-3 and Q1: a plain frame with a rise check due, whose
+    /// call at the ceiling is no longer on time for its target on the
+    /// after-idle edge, is not moved past the edge, where its start would
+    /// drop the check (rule 4) a refresh later for nothing: it keeps its own
+    /// target and lead, and its start leaves the check to the next frame,
+    /// once, as a present deadline's does
+    /// ([`the_left_check_runs_or_goes`]). On the call-lead plan, and on the
+    /// GPU-end plan, whose warm lead (E + g_hat, a light window's) is not
+    /// its cold one (council T-F4).
     #[test]
-    fn a_plain_frames_ceiling_past_the_after_idle_edge_drops_the_check() {
-        ceiling_past_the_after_idle_edge_drops_the_check("call", &mut with_a_check());
+    fn a_plain_frames_ceiling_past_the_after_idle_edge_leaves_the_check() {
+        ceiling_past_the_after_idle_edge_leaves_the_check("call", &mut with_a_check());
     }
 
-    /// `a_plain_frames_ceiling_past_the_after_idle_edge_drops_the_check` on
+    /// `a_plain_frames_ceiling_past_the_after_idle_edge_leaves_the_check` on
     /// the GPU-end plan, whose warm lead is not its cold one (council T-F4).
     #[test]
-    fn a_plain_frames_ceiling_past_the_after_idle_edge_drops_the_check_on_the_gpu_end() {
+    fn a_plain_frames_ceiling_past_the_after_idle_edge_leaves_the_check_on_the_gpu_end() {
         let gpu_end = Sim::gpu_end(DELL, 1, 250 * US as i64, 600 * US, 300 * US);
-        ceiling_past_the_after_idle_edge_drops_the_check("GPU end", &mut with_a_check_on(gpu_end));
+        ceiling_past_the_after_idle_edge_leaves_the_check("GPU end", &mut with_a_check_on(gpu_end));
     }
 
     /// A plain frame's ceiling past the after-idle edge, on `sim` (`name`
-    /// its plan): it keeps its own target and lead, and drops the check.
-    fn ceiling_past_the_after_idle_edge_drops_the_check(name: &str, sim: &mut Sim) {
+    /// its plan): it keeps its own target and lead, and leaves the check to
+    /// the next frame, once.
+    fn ceiling_past_the_after_idle_edge_leaves_the_check(name: &str, sim: &mut Sim) {
         let floor = sim.pacer.floor();
         let newest = sim.pacer.last_target_ns.expect("a frame");
         let edge = newest + sim.pacer.queue_ns(floor);
@@ -9533,7 +9552,112 @@ mod tests {
         );
         let pending = sim.pacer.pending.expect("started");
         assert!(!pending.after_idle && !pending.lead.check, "{name}");
-        assert!(sim.pacer.check.is_none(), "{name}: the check is dropped");
+        the_left_check_runs_or_goes(name, &sim.pacer, start);
+    }
+
+    /// After a frame on target `start` left its rise check at the after-idle
+    /// edge (F-508 council Q1): the check waits, not planned, marked left.
+    /// The next frame decided on time is the check's frame, called at the
+    /// ceiling on the next target; the next one decided at the warm start of
+    /// the new edge, whose ceiling crosses again, keeps its own target and
+    /// lead, and drops the check: a stale check never stays due.
+    fn the_left_check_runs_or_goes(name: &str, pacer: &Pacer, start: PaceStart) {
+        assert!(
+            pacer
+                .check
+                .is_some_and(|check| !check.planned && check.left),
+            "{name}: left to the next frame"
+        );
+        let t = pacer.grid().period_ns();
+        let ceiling = pacer.reserve().ceiling_ns().expect("a ceiling");
+        let (m, _) = pacer.lead_of(false);
+        let mut called = pacer.clone();
+        if called.pending.is_some_and(|pending| !pending.called) {
+            called.on_present_called(
+                u64::MAX - 1,
+                start.call_ns - 100 * US,
+                start.call_ns + 20 * US,
+            );
+        }
+        let mut on_time = called.clone();
+        let next = by_hand(&mut on_time, start.call_ns + 20 * US, None);
+        assert_eq!(
+            (next.target_ns, next.reserve_ns),
+            (start.target_ns + t, ceiling),
+            "{name}: on time, the check's frame"
+        );
+        assert!(
+            on_time.check.is_some_and(|check| check.planned),
+            "{name}: on time, planned"
+        );
+        let mut again = called;
+        let edge = start.target_ns + again.queue_ns(again.floor());
+        let now = add_signed(edge - WORK, -m);
+        assert_eq!(again.plan_at_of(now, WORK).target_ns, edge, "{name}");
+        let next = by_hand(&mut again, now, None);
+        assert_eq!(
+            (next.target_ns, next.reserve_ns),
+            (edge, m),
+            "{name}: crossing again, its own target and lead"
+        );
+        let pending = again.pending.expect("started");
+        assert!(!pending.after_idle && !pending.lead.check, "{name}");
+        assert!(again.check.is_none(), "{name}: crossing again, dropped");
+    }
+
+    /// F-710 r2-1, F-508 council Q1: on the panel at floor 0 (two
+    /// drawables: the after-idle edge two refreshes on), with the grid's
+    /// anchor late by up to the edge's tolerance, a frame on the edge with a
+    /// rise check due, decided at its warm start so its call at the ceiling
+    /// is past, keeps its own target and lead and leaves the check to the
+    /// next frame ([`the_left_check_runs_or_goes`]); an anchor later still
+    /// makes the frame after idle, which drops the check. Plain and present
+    /// deadline.
+    #[test]
+    fn a_ceiling_past_the_edge_on_a_late_anchor_leaves_the_check_on_the_panel() {
+        let sim = with_a_check_on(Sim::new(PANEL, 0, 250 * US as i64, 600 * US));
+        let floor = sim.pacer.floor();
+        assert_eq!((floor, PANEL.drawables()), (Some(0), 2));
+        let t = sim.pacer.grid().period_ns();
+        let last = sim.pacer.last_target_ns.expect("a frame");
+        let anchor = sim.pacer.grid().anchor_ns().expect("an anchor");
+        assert_eq!((last - anchor) % t, 0);
+        assert_eq!(sim.pacer.queue_ns(floor), 2 * t);
+        let (m, _) = sim.pacer.lead_of(false);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        let tolerance = i64::try_from(PACE_MAX_SPIN_NS.max(WORK / 2)).expect("ns");
+        assert!(ceiling - m > tolerance, "the ceiling's call is past");
+        for (late, idle) in [(1, false), (t / 8, false), (t / 8 + 1, true)] {
+            for present in [false, true] {
+                let case = format!("panel, {late} ns late, present {present}");
+                let mut pacer = sim.pacer.clone();
+                pacer.grid.observe(anchor + late);
+                pacer.plan = None;
+                pacer.skip_due = 0;
+                pacer.probe_due = false;
+                pacer.confirm_due = false;
+                assert!(pacer.check.is_some_and(|check| !check.planned), "{case}");
+                let target = last + 2 * t + late;
+                let now = add_signed(target - WORK, -m);
+                assert!(now > sim.now, "{case}");
+                assert_eq!(pacer.plan_at_of(now, WORK).target_ns, target, "{case}");
+                let deadline = present.then(|| pacer.glass_on(target, floor) - t / 3);
+                let start = by_hand(&mut pacer, now, deadline);
+                assert_eq!(start.target_ns, target, "{case}");
+                let pending = pacer.pending.expect("started");
+                assert_eq!(
+                    (pending.after_idle, pending.lead.check),
+                    (idle, false),
+                    "{case}"
+                );
+                if idle {
+                    assert!(pacer.check.is_none(), "{case}: dropped after idle");
+                } else {
+                    assert_eq!(start.reserve_ns, m, "{case}: its own lead");
+                    the_left_check_runs_or_goes(&case, &pacer, start);
+                }
+            }
+        }
     }
 
     /// F-508 (council T-F3): a plain frame with a rise check due, whose call
@@ -9733,6 +9857,7 @@ mod tests {
             step_from_ns: None,
             floor: floor + 1,
             planned: false,
+            left: false,
         });
         assert!(start_ns > now);
         let start = start_by_hand(&mut sim);
@@ -9895,14 +10020,15 @@ mod tests {
         assert_eq!(sim.pacer.judge_from, Some(start.target_ns));
     }
 
-    /// F-508, council C-3: a plain plan at the ceiling for a rise check,
-    /// woken so late that its plan from the wake aims at the after-idle
-    /// edge's target, whose call at the ceiling is past: the replan keeps
-    /// that target and its own lead, not moved past the edge, where its
-    /// start would drop the check a refresh later for nothing; its start
-    /// drops the check.
+    /// F-508, council C-3 and Q1: a plain plan at the ceiling for a rise
+    /// check, woken so late that its plan from the wake aims at the
+    /// after-idle edge's target, whose call at the ceiling is past: the
+    /// replan keeps that target and its own lead, not moved past the edge,
+    /// where its start would drop the check a refresh later for nothing;
+    /// its start leaves the check to the next frame, once
+    /// ([`the_left_check_runs_or_goes`]).
     #[test]
-    fn a_late_replans_ceiling_past_the_after_idle_edge_drops_the_check() {
+    fn a_late_replans_ceiling_past_the_after_idle_edge_leaves_the_check() {
         let mut sim = with_a_check();
         sim.pacer.plan = None;
         sim.pacer.skip_due = 0;
@@ -9940,7 +10066,7 @@ mod tests {
         );
         let pending = sim.pacer.pending.expect("started");
         assert!(!pending.after_idle && !pending.lead.check);
-        assert!(sim.pacer.check.is_none(), "the check is dropped");
+        the_left_check_runs_or_goes("late replan", &sim.pacer, start);
     }
 
     /// F-509: while a held plain plan waits with its skip due, the skip
