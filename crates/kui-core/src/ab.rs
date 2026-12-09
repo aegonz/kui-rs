@@ -868,7 +868,8 @@ pub enum TextStep {
 /// [`TextLoad::resize_cut_jump`] is that cut resize stepping 397 device
 /// pixels a frame instead of one. [`TextLoad::tofu_resize`] and
 /// [`TextLoad::tofu_basic_resize`] are the resize with each note holding
-/// [`TOFU`], over a library with host fonts, under each shaping: what a
+/// `TOFU` (a wrapped note's symbol and unassigned code point), over a
+/// library with host fonts, under each shaping: what a
 /// wrapping label holding a character the fonts lack costs a live resize
 /// (F-741). Then the frame runs Build to Props. A label draws its
 /// text, so it declares a segment, as a program's label does; the column
