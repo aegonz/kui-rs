@@ -435,7 +435,7 @@ where
 
         // Column priority tiers (MT-D3 §3.4): check whether the set of columns
         // fitting `c.max.width` differs from what `Build` last named.
-        let gutter = Gutter::new(table.scrollbar, table.look.scroll_metrics(rd));
+        let gutter = Gutter::new(table.scrollbar, || table.look.scroll_metrics(rd));
         let desired = select_col_mask(
             cx,
             table.cols,
@@ -643,7 +643,7 @@ impl<S: State> Body for TableHeadBody<S> {
             head.figures,
             head.text,
             LineFit::head(head.head_h),
-            Gutter::new(head.scrollbar, head.look.scroll_metrics(rd)),
+            Gutter::new(head.scrollbar, || head.look.scroll_metrics(rd)),
             c.max.width,
         );
         // A hidden (zero-height) header paints nothing, so shapes no title.
@@ -792,7 +792,7 @@ where
 
     fn make() -> RowsBody<S, R, P, A, RA> {
         RowsBody {
-            placed: false,
+            placed_for: None,
             _marker: PhantomData,
         }
     }
@@ -834,10 +834,11 @@ fn format_more(buf: &mut [u8; 32], more: u32) -> &str {
 /// the footer shows). Slots past `count` are left unmeasured so they paint
 /// nothing and take no pointer hits.
 pub struct RowsBody<S, R, P = (), A = (), RA = ()> {
-    /// Whether this mount has placed its slots yet: the first Place drops
-    /// the pointer slot and the hover a previous mount left in the state
-    /// (an unmounted table gets no `Leave`).
-    placed: bool,
+    /// The table this mount last placed. The first Place, and the first
+    /// after a source swap, drop the pointer slot and the hover that table
+    /// kept from when this mount did not show it (an unmounted or
+    /// swapped-away table gets no `Leave`).
+    placed_for: Option<kui_core::phase::Lens<S, TableState>>,
     _marker: TableMarker<S, R, P, A, RA>,
 }
 
@@ -911,7 +912,7 @@ where
             rows.figures,
             rows.text,
             LineFit::row(rows.row_h),
-            Gutter::new(rows.scrollbar, rows.look.scroll_metrics(rd)),
+            Gutter::new(rows.scrollbar, || rows.look.scroll_metrics(rd)),
             c.max.width,
         );
         preshape_words(cx, &tracks, rows.words, rows.text);
@@ -965,11 +966,14 @@ where
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
-        if !self.placed {
-            // A fresh mount: the pointer slot and hover in the state are a
-            // previous mount's, which got no `Leave` when it went away.
-            self.placed = true;
-            let lens = rows.source.table;
+        let lens = rows.source.table;
+        if self.placed_for != Some(lens) {
+            // A fresh mount or a source swap: the pointer slot and hover in
+            // the state are from when this mount did not show the table,
+            // and got no `Leave` when it went away. A `set_rows` made while
+            // the table was not shown still anchored on them (kui-core has
+            // no unmount event to clear them sooner).
+            self.placed_for = Some(lens);
             cx.update(lens.state(), move |s, marks| {
                 lens.get_mut(s).forget_pointer(marks);
             });
@@ -1155,7 +1159,7 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
             props.figures,
             props.text,
             LineFit::row(props.row_h),
-            Gutter::new(props.scrollbar, props.look.scroll_metrics(rd)),
+            Gutter::new(props.scrollbar, || props.look.scroll_metrics(rd)),
             size.width,
         );
         self.tracks.set(tracks);
@@ -1689,7 +1693,7 @@ where
             props.figures,
             props.text,
             LineFit::row(props.row_h),
-            Gutter::new(props.scrollbar, props.look.scroll_metrics(rd)),
+            Gutter::new(props.scrollbar, || props.look.scroll_metrics(rd)),
             c.max.width,
         );
         self.tracks.set(tracks);

@@ -17,8 +17,8 @@ use kui_core::phase::{
 };
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, Paint, Paint32, QuadRec};
 use kui_table::{
-    Cell, Col, Cursor, Level, MAX_SLOTS, NO_KEY, RowInk, RowKey, RowsBody, Shown, Slot, SlotLook,
-    SlotRowBody, Source, Table, TableBody, TableHeadBody, TableState, Tone,
+    Cell, Col, Cursor, HoverBody, Level, MAX_SLOTS, NO_KEY, RowInk, RowKey, RowsBody, Shown, Slot,
+    SlotLook, SlotRowBody, Source, Table, TableBody, TableHeadBody, TableState, Tone,
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::{
@@ -2433,4 +2433,49 @@ fn flipping_alerts_on_a_mounted_table_remounts_its_slots_with_wakes() {
         );
         assert_eq!(wakes(&phases), vec![on; 6], "alerts {on}");
     }
+}
+
+/// At a fractional row height (20.4 points at 1x) the hover draws over its
+/// slot's snapped box, not the unsnapped row (61.2 to 81.6 for slot 3).
+#[test]
+fn the_hover_covers_its_slots_snapped_box_at_a_fractional_row_height() {
+    let (mut phases, _state, _, _, mut delta) = mount_shelf(
+        32,
+        16,
+        20.4,
+        (0..10_u32).map(Slot::row),
+        (500, 400),
+        &kui_widgets::probe::THEME,
+    );
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+    let hover = nodes_of::<HoverBody<Shelf, Product>>(&phases)[0];
+    let at = (0..400_u16)
+        .map(|y| Point::new(50.0, f32::from(y) + 0.5))
+        .find(|&at| phases.hit(at) == Some(slots[3]))
+        .expect("a point over slot 3");
+    let now = Instant::now();
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at,
+        stamp: Stamp::at(now),
+    });
+    phases.dispatch(&mut pending, now);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let slot = phases.rect(slots[3]).expect("slot rect");
+    let quads = segment_quads(&delta, hover);
+    assert!(!quads.is_empty(), "the hover must paint");
+    let top = quads
+        .iter()
+        .map(|q| q.rect[1])
+        .fold(f32::INFINITY, f32::min);
+    let bottom = quads
+        .iter()
+        .map(|q| q.rect[3])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!(
+        [top, bottom],
+        [slot[1], slot[1] + slot[3]],
+        "the hover must cover slot 3's box {slot:?}"
+    );
 }

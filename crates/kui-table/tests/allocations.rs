@@ -603,12 +603,11 @@ fn level_flips_and_a_first_overflow_mark_allocate_zero() {
     );
 }
 
-/// Release check M15 (contract §10 item 1): with the pointer over a row
-/// that ticks, a tick repaints the 50 slots and the hover node, which reads
-/// the hovered row's level (51 Paints, 50 segments: the hover draws what it
-/// drew); while the hovered row is still, the
-/// other rows' ticks repaint their slots alone, and no hover segment. Both
-/// allocate nothing.
+/// Contract §10 item 1: with the pointer over a row that ticks, a tick repaints
+/// the 50 slots and the hover node, which reads the hovered row's level (51
+/// Paints, 50 segments: the hover draws what it drew); while the hovered row is
+/// still, the other rows' ticks repaint their slots alone, and no hover
+/// segment. Both allocate nothing.
 #[test]
 fn a_tick_of_the_hovered_row_repaints_the_hover_node_too() {
     let (mut phases, state, mut delta) = setup_with(

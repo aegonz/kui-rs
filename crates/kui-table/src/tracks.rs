@@ -49,10 +49,14 @@ pub(crate) struct Gutter {
 
 impl Gutter {
     /// The gutter of a table that shows its scrollbar (`scrollbar`) under
-    /// a look whose bar has metrics `m`.
-    pub(crate) fn new(scrollbar: bool, m: ScrollMetrics) -> Self {
+    /// a look whose bar has the metrics `metrics` returns. They are read only
+    /// with a scrollbar, so a table without one does not re-measure when
+    /// they change. The bar's zone adds its inset and thickness as the bar
+    /// draws them, each a non-negative finite length or none.
+    pub(crate) fn new(scrollbar: bool, metrics: impl FnOnce() -> ScrollMetrics) -> Self {
         if scrollbar {
-            let bar_w = (m.inset + m.thickness).max(0.0);
+            let m = metrics();
+            let bar_w = non_negative(m.inset) + non_negative(m.thickness);
             Self {
                 pad: CELL_PAD_X.max(bar_w + ACT_GAP),
                 bar_w,
@@ -63,6 +67,16 @@ impl Gutter {
                 bar_w: 0.0,
             }
         }
+    }
+}
+
+/// `value` if it is finite and positive, else 0 (as the scrollbar reads its
+/// metrics).
+const fn non_negative(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
     }
 }
 
