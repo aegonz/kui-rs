@@ -931,13 +931,17 @@ impl Layering {
         // depends on it, so a vacated footprint puts no group on the list.
         #[cfg(debug_assertions)]
         for &(container, _) in &self.vacated {
+            let reshaped_there = reshaped.iter().any(|&(start, end)| {
+                (start as usize..end as usize).any(|p| {
+                    if painter[p].slot == BARRIER {
+                        runs[painter[p].run as usize].container == container
+                    } else {
+                        self.groups[self.group_of[p] as usize].container == container
+                    }
+                })
+            });
             debug_assert!(
-                reshaped.iter().any(|&(start, end)| {
-                    (start as usize..end as usize).any(|p| {
-                        painter[p].slot == BARRIER
-                            || self.groups[self.group_of[p] as usize].container == container
-                    })
-                }),
+                reshaped_there,
                 "a footprint vacated without a structural change is a reshaped run's"
             );
         }
