@@ -517,11 +517,8 @@ where
 /// host worker stops (after its current job, detached past the bound).
 ///
 /// While it runs, `SIGINT` and `SIGTERM` (each still at its default
-/// action: one the process handles or ignores is left alone, and one the
-/// app takes back during the run is its own from then on: a handler of its
-/// own, `SIG_IGN`, or a library's, such as `tokio::signal` or
-/// `signal-hook`, which then end the run themselves, as KUI no longer
-/// counts the signal) take the quit route ([`ExitReason::Signal`]), and a second one, of either kind, ends
+/// action: one the process handles or ignores is left alone) take the quit
+/// route ([`ExitReason::Signal`]), and a second one, of either kind, ends
 /// the process at once, even with the main thread blocked. Once the exit
 /// hook's phase has begun, a first `SIGINT` does too, while a first
 /// `SIGTERM` is absorbed: a supervisor's polite request keeps its grace
@@ -530,15 +527,20 @@ where
 /// caught signal can cut short, once, a call another thread is blocked in
 /// (`EINTR`); the standard library and tokio retry.
 ///
+/// A signal the app takes back during the run is its own from then on: a
+/// handler of its own, `SIG_IGN`, or a library's (`tokio::signal`,
+/// `signal-hook`). KUI no longer counts it, and the app ends the run
+/// itself.
+///
 /// What no hook covers: `SIGKILL`, a force quit, a crash, a UI-thread
 /// panic in a `panic = "abort"` build (KUI's release profile), a
 /// main-thread panic inside the event loop's handlers (the window's root
 /// included, which runs as the window opens), and AppKit's `terminate:`
 /// called from inside one of those handlers (hop to the main queue first)
-/// end the process, or unwind out of `run_scoped`, without the hook. `SIGHUP` (the terminal closed)
-/// and `SIGQUIT` keep their default actions. A child process forked
-/// without `exec` keeps the do-nothing handler and no watch, so `SIGINT`
-/// and `SIGTERM` do nothing to it.
+/// end the process, or unwind out of `run_scoped`, without the hook.
+/// `SIGHUP` (the terminal closed) and `SIGQUIT` keep their default
+/// actions. A child process forked without `exec` keeps the do-nothing
+/// handler and no watch, so `SIGINT` and `SIGTERM` do nothing to it.
 ///
 /// # Errors
 ///

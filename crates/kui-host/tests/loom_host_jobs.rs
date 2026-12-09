@@ -8,9 +8,9 @@
 //! `AcqRel`, and load buffering is not explored. The queue's latch changes
 //! only under its lock, so it needs no more than the lock's order.
 //!
-//! The last two models check the host worker's protocol (B6: its thread
-//! made off every frame, its `OnceLock`, its stop) on a stand-in of
-//! `HostWorker` over the real queue (F-749).
+//! The last three models check the host worker's protocol (B6: its thread
+//! made off every frame, its `OnceLock`, `holds_request`, its stop) on a
+//! stand-in of `HostWorker` over the real queue (F-749).
 //!
 //! The crate compiles only under `cfg(loom)`. It includes the shipped
 //! source by path, so `cfg(all(test, loom))` holds in it and it takes
@@ -498,15 +498,21 @@ impl Parker {
 /// step for step, and the thread's `OnceLock` as model 7 has it (`made`,
 /// stored with `Release` once the init is in, read with `Acquire` as
 /// `get`), with a blocking init: a lock held across it, as `get_or_init`
-/// waits out a racing init. The thread parks on a [`Parker`]. The OS never
-/// refuses the thread here.
+/// waits out a racing init. The thread parks on a [`Parker`].
+///
+/// Left out, covered by `host_worker`'s unit tests in sequence only: the
+/// stop's bound (no job blocks here, so its timeout arm, the close racing
+/// the thread's pop, never runs); a thread the OS refuses (`push` finding
+/// it refused and answering what waits `Unsupported`, whose take can race
+/// the stop's close); and `wake_defer`, which only delays a UI thread's
+/// wake to its iteration's end.
 struct Worker {
     queue: Arc<JobQueue>,
     made: AtomicBool,
     slot: loom::sync::Mutex<Option<Option<Made>>>,
     spawns: AtomicU32,
-    /// The jobs the thread ran, for a test that waits for them.
-    ran: Arc<(loom::sync::Mutex<u32>, loom::sync::Condvar)>,
+    /// The tickets of the jobs the thread ran, for a test that waits.
+    ran: Arc<(loom::sync::Mutex<Vec<Ticket>>, loom::sync::Condvar)>,
 }
 
 impl Worker {
@@ -548,9 +554,10 @@ impl Worker {
         let (queue, ran) = (Arc::clone(&self.queue), Arc::clone(&self.ran));
         let parker = Arc::new(Parker::default());
         let park = Arc::clone(&parker);
-        let run = move |job| {
+        let run = move |job: HostJob| {
+            let ticket = job.ticket;
             answer_done(job);
-            *ran.0.lock().unwrap() += 1;
+            ran.0.lock().unwrap().push(ticket);
             ran.1.notify_all();
         };
         let handle = thread::spawn(move || queue.serve(run, || park.park()));
@@ -592,7 +599,9 @@ impl Worker {
             let mut rest = Vec::new();
             self.queue.close(&mut rest);
             for job in rest {
-                job.answer(Err(HostError::Unsupported));
+                if !job.is_cancel() {
+                    job.answer(Err(HostError::Unsupported));
+                }
             }
             return;
         };
@@ -604,6 +613,15 @@ impl Worker {
             .and_then(|m| m.1.take());
         drop(slot);
         join.expect("joined once").join().expect("worker");
+    }
+
+    /// Wait until the thread has run every job `done` asks for.
+    fn wait_ran(&self, done: impl Fn(&[Ticket]) -> bool) {
+        let (ran, turn) = &*self.ran;
+        let mut ran = ran.lock().unwrap();
+        while !done(&ran) {
+            ran = turn.wait(ran).unwrap();
+        }
     }
 }
 
@@ -638,13 +656,7 @@ fn the_worker_protocol_serves_both_first_requests_before_a_stop() {
         if signalled {
             worker.make_owed_thread();
         }
-        {
-            let (ran, turn) = &*worker.ran;
-            let mut ran = ran.lock().unwrap();
-            while *ran < 2 {
-                ran = turn.wait(ran).unwrap();
-            }
-        }
+        worker.wait_ran(|ran| ran.len() == 2);
         worker.stop();
         assert_eq!(worker.spawns.load(Ordering::Relaxed), 1);
         assert!(answers.lock().unwrap().iter().all(|(_, r)| r.is_ok()));
@@ -678,9 +690,51 @@ fn the_worker_protocol_against_a_racing_stop() {
                 .all(|(_, r)| matches!(r, Ok(()) | Err(HostError::Closed))),
             "{answered:?}"
         );
-        let ran = *worker.ran.0.lock().unwrap();
-        let served = answered.iter().filter(|(_, r)| r.is_ok()).count() as u32;
+        let ran = worker.ran.0.lock().unwrap().len();
+        let served = answered.iter().filter(|(_, r)| r.is_ok()).count();
         assert_eq!(ran, served, "every job the thread ran, before its join");
         assert!(worker.spawns.load(Ordering::Relaxed) <= 1);
+    });
+}
+
+/// `holds_request`'s clearing branch racing a push (F-749): a UI thread
+/// asks, cancels, and asks again, all on the frame path, against main's
+/// pass and the pass its signals bring. A cancel that took out the one
+/// request leaves the latch set; the pass's `holds_request` then clears
+/// it, under the queue's lock, so the second request either is seen there
+/// or finds the latch clear and owes its own signal. It is served before
+/// any stop (a request left with the latch set and no signal waits for
+/// ever, a deadlock to loom); the first is served or taken out unanswered;
+/// one thread is made.
+#[test]
+fn a_cancel_then_a_request_against_the_pass_is_served() {
+    loom::model(|| {
+        let answers = Answers::default();
+        let worker = Arc::new(Worker::new());
+        let (first, second) = (request(&answers), request(&answers));
+        let (t1, t2) = (first.ticket, second.ticket);
+        let ui = {
+            let worker = Arc::clone(&worker);
+            thread::spawn(move || {
+                let mut owed = worker.push(first, true);
+                owed |= worker.push(cancel(t1), true);
+                owed | worker.push(second, true)
+            })
+        };
+        worker.make_owed_thread();
+        if ui.join().expect("ui") {
+            worker.make_owed_thread();
+        }
+        worker.wait_ran(|ran| ran.contains(&t2));
+        worker.stop();
+        let answered = answers.lock().unwrap().clone();
+        assert!(answered.contains(&(t2, Ok(()))), "{answered:?}");
+        assert!(
+            answered
+                .iter()
+                .all(|(t, r)| r.is_ok() && [t1, t2].contains(t)),
+            "{answered:?}"
+        );
+        assert_eq!(worker.spawns.load(Ordering::Relaxed), 1);
     });
 }
