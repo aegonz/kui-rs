@@ -911,6 +911,10 @@ struct Plan {
     /// for the next frame, once; a check already left is dropped
     /// ([`Pacer::take_due`], F-508 council Q1).
     leaves_check: bool,
+    /// Moved past its target by a skip due ([`Pacer::plain_moved`]): a path
+    /// change that drops the skip (a probe's) forgets the plan, which then
+    /// aims past refreshes for nothing (F-508 council F2).
+    skip_moved: bool,
 }
 
 /// A floor rise waiting on its check (rule 4): the third judged reading at
@@ -1475,7 +1479,9 @@ impl Pacer {
         }
         self.floor_left = true;
         // With a probe due, the skip due is the probe's alone: the probe
-        // rule runs only with no skip due.
+        // rule runs only with no skip due. A plan held past targets for it
+        // goes with it, so the next frame aims at the next refresh; one
+        // held before it came due is still good (F-508 council F2).
         if std::mem::take(&mut self.probe_due)
             | std::mem::take(&mut self.confirm_due)
             | std::mem::take(&mut self.startup_due)
@@ -1483,6 +1489,9 @@ impl Pacer {
         {
             self.counts.dropped_after_idle += self.skip_due;
             self.skip_due = 0;
+            if self.plan.is_some_and(|plan| plan.skip_moved) {
+                self.plan = None;
+            }
         }
         self.probe_at = None;
         self.probe_gap_ns = PROBE_FIRST_GAP_NS;
@@ -1888,6 +1897,7 @@ impl Pacer {
                 if self.after_idle(plan.target_ns) {
                     plan = self.led_after_idle(plan, work_ns);
                 }
+                plan.skip_moved = true;
             }
         }
         // The rise check's frame is called at the ceiling, on the target
@@ -2164,6 +2174,7 @@ impl Pacer {
             lead,
             replanned: false,
             leaves_check: false,
+            skip_moved: false,
         }
     }
 
@@ -7712,6 +7723,38 @@ mod tests {
         );
     }
 
+    /// `a_probe_due_at_a_path_change_is_dropped`'s path a refresh deeper,
+    /// after 400 frames.
+    fn a_refresh_deeper(sim: &mut Sim) {
+        sim.run(400);
+        sim.deadline += DELL.period_ns;
+    }
+
+    /// `a_probe_due_at_a_path_change_is_dropped`'s startup probe due, then
+    /// its skip taken by the next frame's start (`rest` false) or dropped
+    /// by a frame after idle.
+    fn startup_spent(sim: &mut Sim, rest: bool) {
+        sim.stop = Some(|pacer| pacer.startup_due);
+        sim.run(20_000);
+        assert!(sim.stopped, "a startup probe due (rest {rest})");
+        sim.stop = None;
+        sim.stopped = false;
+        let dropped = sim.pacer.counts().dropped_after_idle;
+        if rest {
+            let (_, start) = sim.after_idle(500 * MS);
+            assert!(sim.pacer.pending.is_some_and(|p| p.after_idle), "{start:?}");
+            assert!(sim.pacer.counts().dropped_after_idle > dropped);
+        } else {
+            sim.run(1);
+            assert_eq!(sim.pacer.counts().dropped_after_idle, dropped);
+        }
+        assert_eq!(
+            (sim.pacer.skip_due, sim.pacer.startup_due),
+            (0, false),
+            "rest {rest}: spent"
+        );
+    }
+
     /// F-708: a probe due when the path changes tested the path left: it
     /// is dropped (counted with the skips dropped after idle), and the next
     /// frame aims at the next refresh. Startup, confirming and ladder
@@ -7721,50 +7764,27 @@ mod tests {
     /// drains a queue in front, whatever the path: it is kept. So is one
     /// asked for after a startup probe was spent by its frame's start, or
     /// dropped by a frame after idle: neither leaves the skip marked a
-    /// startup probe (F-508 on F-710, gap check finding 4).
+    /// startup probe (F-508 on F-710, gap check finding 4). Each also after
+    /// a decide that waits on a plan the skip moved (F-509): a dropped
+    /// probe's move goes with it, and the frame aims where a plan from the
+    /// clock does, the next refresh after a startup probe; a kept skip
+    /// keeps its plan (F-508 council F2).
     #[test]
     fn a_probe_due_at_a_path_change_is_dropped() {
         let full = PacePath {
             full_screen: true,
             ..PacePath::WINDOWED
         };
-        fn deeper(sim: &mut Sim) {
-            sim.run(400);
-            sim.deadline += DELL.period_ns;
-        }
-        // A startup probe due, then its skip taken by the next frame's
-        // start (`rest` false) or dropped by a frame after idle.
-        fn startup_spent(sim: &mut Sim, rest: bool) {
-            sim.stop = Some(|pacer| pacer.startup_due);
-            sim.run(20_000);
-            assert!(sim.stopped, "a startup probe due (rest {rest})");
-            sim.stop = None;
-            sim.stopped = false;
-            let dropped = sim.pacer.counts().dropped_after_idle;
-            if rest {
-                let (_, start) = sim.after_idle(500 * MS);
-                assert!(sim.pacer.pending.is_some_and(|p| p.after_idle), "{start:?}");
-                assert!(sim.pacer.counts().dropped_after_idle > dropped);
-            } else {
-                sim.run(1);
-                assert_eq!(sim.pacer.counts().dropped_after_idle, dropped);
-            }
-            assert_eq!(
-                (sim.pacer.skip_due, sim.pacer.startup_due),
-                (0, false),
-                "rest {rest}: spent"
-            );
-        }
         // Its name, the run before it, and when the run stops.
         type Case = (&'static str, fn(&mut Sim), fn(&Pacer) -> bool);
         let cases: [Case; 7] = [
             ("startup", |_| {}, |pacer| pacer.startup_due),
             ("confirming", |_| {}, |pacer| pacer.confirm_due),
-            ("ladder", deeper, |pacer| {
+            ("ladder", a_refresh_deeper, |pacer| {
                 pacer.probe_due && pacer.probe_gap_ns > PROBE_FIRST_GAP_NS
             }),
-            ("recheck", deeper, |pacer| pacer.recheck_due),
-            ("drain", deeper, |pacer| {
+            ("recheck", a_refresh_deeper, |pacer| pacer.recheck_due),
+            ("drain", a_refresh_deeper, |pacer| {
                 pacer.skip_due > 0
                     && !pacer.probe_due
                     && !pacer.confirm_due
@@ -7775,7 +7795,7 @@ mod tests {
                 "drain after a startup probe's start",
                 |sim| {
                     startup_spent(sim, false);
-                    deeper(sim);
+                    a_refresh_deeper(sim);
                 },
                 |pacer| pacer.skip_due > 0 && !pacer.probe_due && !pacer.confirm_due,
             ),
@@ -7783,12 +7803,15 @@ mod tests {
                 "drain after a startup probe dropped after idle",
                 |sim| {
                     startup_spent(sim, true);
-                    deeper(sim);
+                    a_refresh_deeper(sim);
                 },
                 |pacer| pacer.skip_due > 0 && !pacer.probe_due && !pacer.confirm_due,
             ),
         ];
-        for (name, setup, due) in cases {
+        for ((name, setup, due), wait) in cases
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
             let mut sim = dell(600 * US);
             setup(&mut sim);
             sim.stop = Some(due);
@@ -7796,10 +7819,27 @@ mod tests {
             assert!(sim.stopped, "{name}: due");
             sim.stop = None;
             sim.stopped = false;
+            let name = format!("{name}, wait {wait}");
+            let held = if wait {
+                let PaceDecision::WaitUntil(_) = sim.pacer.decide(sim.now, WORK) else {
+                    panic!("{name}: a plan aimed past the skip waits");
+                };
+                let held = sim.pacer.plan.expect("held");
+                assert!(held.skip_moved, "{name}");
+                Some(held)
+            } else {
+                None
+            };
             let skip = sim.pacer.skip_due;
             let dropped = sim.pacer.counts().dropped_after_idle;
             sim.pacer.set_path(full);
             let kept = name.starts_with("drain");
+            if wait {
+                assert_eq!(sim.pacer.plan.is_some(), kept, "{name}");
+            }
+            let mut fresh = sim.pacer.clone();
+            fresh.plan = None;
+            let from_the_clock = by_hand(&mut fresh, sim.now, None).target_ns;
             assert_eq!(
                 (sim.pacer.skip_due, sim.pacer.counts().dropped_after_idle),
                 if kept {
@@ -7829,7 +7869,7 @@ mod tests {
                     "{name}"
                 );
             }
-            if name == "recheck" {
+            if name.starts_with("recheck") {
                 assert!(
                     sim.pacer
                         .path_bases
@@ -7838,9 +7878,21 @@ mod tests {
             }
             let from = sim.starts.len();
             sim.run(1);
-            let gap = sim.starts[from].target_ns - sim.starts[from - 1].target_ns;
-            let repeats = if kept { skip } else { 0 };
-            assert_eq!(gap, (1 + repeats) * DELL.period_ns, "{name}");
+            let target = sim.starts[from].target_ns;
+            let gap = target - sim.starts[from - 1].target_ns;
+            match held {
+                Some(held) if kept => assert_eq!(target, held.target_ns, "{name}"),
+                Some(_) => {
+                    assert_eq!(target, from_the_clock, "{name}: the move went");
+                    if name.starts_with("startup") {
+                        assert_eq!(gap, DELL.period_ns, "{name}: the next refresh");
+                    }
+                }
+                None => {
+                    let repeats = if kept { skip } else { 0 };
+                    assert_eq!(gap, (1 + repeats) * DELL.period_ns, "{name}");
+                }
+            }
         }
     }
 
