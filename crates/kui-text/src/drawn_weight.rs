@@ -220,6 +220,61 @@ fn a_shape_that_changes_face_keys_each_glyph_at_its_face_s_weight() {
     }
 }
 
+/// Every glyph keys the weight its own face draws at the asked weight
+/// ([`DrawnWeight::at`]), read here from the face its key names, whichever
+/// faces a shape changes between and in whichever order: a static family
+/// (Plex, Tuffy) and a variable one (`.SF NS`), each alone and with a
+/// colour fallback face (Apple Color Emoji) before, after and between its
+/// glyphs, at five weights. Holds for any way `note_faces` orders its work,
+/// so the same shapes key alike under each.
+#[cfg(target_os = "macos")]
+#[test]
+fn every_glyph_keys_the_weight_its_own_face_draws() {
+    let library = FontLibrary::builder()
+        .font_data(TUFFY)
+        .font_data(PLEX)
+        .font_data(PLEX_ITALIC)
+        .default_family(".SF NS")
+        .build();
+    let mut engine = TextEngine::new(&library);
+    let (table, _) = library.face_table();
+    let texts = [
+        SAMPLE,
+        "A\u{1F44D}A",
+        "\u{1F44D}A",
+        "A\u{1F44D}",
+        "\u{1F44D}A\u{1F44D}",
+    ];
+    let (mut rewritten, mut kept) = (0, 0);
+    for family in [None, Some(PLEX_FAMILY), Some("Tuffy")] {
+        for weight in WEIGHTS {
+            let style = family
+                .map_or_else(TextStyle::default, |family| {
+                    TextStyle::default().font_family(family)
+                })
+                .weight(weight);
+            let asked = fontdb::Weight(weight.to_numeric());
+            for text in texts {
+                for (key, _) in located(&mut engine, text, &style) {
+                    let id = table.id_of(key.face_index()).expect("a library face");
+                    let font = engine.font_of(key).expect("a face the engine opened");
+                    let drawn = DrawnWeight::of(font.as_swash(), id, &library.db).at(asked);
+                    assert_eq!(key.weight(), drawn.0, "{family:?} {weight:?} {text:?}");
+                    if drawn == asked {
+                        kept += 1;
+                    } else {
+                        rewritten += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        rewritten > 0 && kept > 0,
+        "{rewritten} glyphs keyed at another weight, {kept} at the asked one"
+    );
+}
+
 /// The system UI face, `.SF NS`, has a `wght` axis: each asked weight keys
 /// its own instance, as before.
 #[cfg(target_os = "macos")]
