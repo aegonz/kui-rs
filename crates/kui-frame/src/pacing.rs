@@ -1464,11 +1464,12 @@ impl Pacer {
     /// again at the first frame planned on `path`, and so do the probes. A
     /// probe due on the path left (startup, ladder, confirming or a
     /// recheck) is dropped, counted with those dropped after idle: it
-    /// tested that path; a plan held past targets
-    /// for its skip moves back by them ([`Plan::skip_moved`]). `path` takes
-    /// back the lowest floor it kept, or with none starts with startup
-    /// probes.
-    /// Rare, and out of line: the loop's steady code stays as it was.
+    /// tested that path; a plan held past targets for its skip moves back
+    /// by them ([`Plan::skip_moved`]), and a wake that finds the moved-back
+    /// start passed counts in `counts.replans` like any late wake. `path`
+    /// takes back the lowest floor it kept, or with none starts with
+    /// startup probes. Rare, and out of line: the loop's steady code stays
+    /// as it was.
     #[cold]
     #[inline(never)]
     fn leave_path(&mut self, path: PacePath) {
@@ -1489,10 +1490,17 @@ impl Pacer {
         // rule runs only with no skip due. A plan held past targets for it
         // moves back (F-508 council F2, round 2): its start, if not yet
         // passed, aims where it did before the probe, at the old path's
-        // lead (as F-708 keeps any held plan); passed, the late wake plans
-        // again from the clock. One the skip led after idle goes (a probe
-        // skips one target, which never reaches the edge: kept for a
-        // deeper skip). One held before the skip came due is still good.
+        // lead (as F-708 keeps any held plan, unless it was at the ceiling
+        // for a check: led again on the new path); passed, the late wake
+        // plans again from the clock, led on the new path: in the wait's
+        // last 3/4 T - m that lands a refresh after the plan kept as it
+        // was would (F-508 council round 3, a follow-up). The move back
+        // uses the period learned now, the move the period then: a few
+        // nanoseconds a refresh, so the target is near, not exact. One the
+        // skip led after idle goes: moved back it would keep a cold lead on
+        // a target no longer after idle (a skip of one reaches the floor-0
+        // edge on an anchor half a refresh off, see `need`). One held
+        // before the skip came due is still good.
         if std::mem::take(&mut self.probe_due)
             | std::mem::take(&mut self.confirm_due)
             | std::mem::take(&mut self.startup_due)
@@ -7954,6 +7962,53 @@ mod tests {
                 assert_eq!(target, newest + t, "{case}: the next refresh");
             }
         }
+    }
+
+    /// F-508 on F-710 (council round 3): on the panel at floor 0 (the
+    /// after-idle edge two refreshes and an eighth on), with the grid's
+    /// anchor half a refresh off the previous target, a startup probe's
+    /// skip of one moves the next frame past the edge: its plan is led
+    /// after idle. A path change while it waits drops the probe and the
+    /// plan with it (moved back, it would keep a cold lead on a target no
+    /// longer after idle): the frame is the clock's.
+    #[test]
+    fn a_probe_skip_led_after_idle_goes_at_a_path_change() {
+        let full = PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        };
+        let mut sim = Sim::new(PANEL, 0, 250 * US as i64, 600 * US);
+        sim.run(400);
+        let mut pacer = sim.pacer.clone();
+        let floor = pacer.floor();
+        assert_eq!((floor, PANEL.drawables()), (Some(0), 2));
+        let t = pacer.grid().period_ns();
+        let last = pacer.last_target_ns.expect("a frame");
+        let anchor = pacer.grid().anchor_ns().expect("an anchor");
+        assert_eq!((last - anchor) % t, 0);
+        pacer.grid.observe(anchor + t / 2);
+        pacer.plan = None;
+        pacer.skip_due = 0;
+        pacer.probe_due = false;
+        pacer.confirm_due = false;
+        pacer.check = None;
+        pacer.startup_probe();
+        let at = sim.now + US;
+        let PaceDecision::WaitUntil(_) = pacer.decide(at, WORK) else {
+            panic!("a plan past the probe's skip waits");
+        };
+        let held = pacer.plan.expect("held");
+        assert_eq!(
+            (held.after_idle, held.skip_moved, held.target_ns),
+            (true, 1, last + 5 * t / 2)
+        );
+        pacer.set_path(full);
+        assert!(pacer.plan.is_none(), "the plan led after idle goes");
+        let mut fresh = pacer.clone();
+        let clock = by_hand(&mut fresh, at, None);
+        let start = by_hand(&mut pacer, at, None);
+        assert_eq!(start.target_ns, clock.target_ns, "the clock's frame");
+        assert_eq!(start.target_ns, last + 3 * t / 2, "the next refresh");
     }
 
     /// F-708: a path keeps its lowest floor only once its startup probes
