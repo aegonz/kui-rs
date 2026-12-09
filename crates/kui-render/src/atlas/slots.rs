@@ -555,6 +555,15 @@ impl SlotTable {
         written * size
     }
 
+    /// Put `entry` in slot `index`'s GPU place, holding no atlas entry:
+    /// the next [`Self::write`] writes it. For tests of the shader's
+    /// checks ([`crate::WindowRenderer::forge_slot_entry`]).
+    #[cfg(feature = "testing")]
+    pub(crate) fn forge(&mut self, index: usize, entry: SlotEntry) {
+        self.shadow[index].gpu = entry;
+        self.mark(index);
+    }
+
     /// Give back every reference the table holds and leave the atlas: the
     /// window is going.
     pub(crate) fn release_all(&mut self, keys: &Mutex<AtlasState>) {

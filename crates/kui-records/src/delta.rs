@@ -201,15 +201,25 @@ impl Run {
     /// The span, in local units, every record of a [`Run::WIDE`] run has on
     /// each axis.
     pub const WIDE_SPAN: f32 = 2.0;
-    /// Every record is a quad that the renderer's slim quad pipeline
-    /// draws: a variant-0 rect without
-    /// [`QUAD_GRADIENT`](crate::flags::QUAD_GRADIENT) (a flat fill, with a
-    /// border or none) or an outer shadow without it. Inset shadows,
-    /// gradients and the reserved variant 3 are full
-    /// ([`QUAD_FULL`](crate::flags::QUAD_FULL)).
+    /// Every record draws with its kind's slim pipeline.
     ///
-    /// A run without the flag is drawn by the full pipeline, which draws
-    /// every quad, so a hand-built run that leaves it 0 is drawn right.
+    /// - A quad run: every record is a quad that the renderer's slim quad
+    ///   pipeline draws, a variant-0 rect without
+    ///   [`QUAD_GRADIENT`](crate::flags::QUAD_GRADIENT) (a flat fill, with
+    ///   a border or none) or an outer shadow without it. Inset shadows,
+    ///   gradients and the reserved variant 3 are full
+    ///   ([`QUAD_FULL`](crate::flags::QUAD_FULL)). The recorder sets it
+    ///   from the records.
+    /// - A glyph run: no glyph comes from a colour face, so every slot it
+    ///   shows is coverage and the plain glyph pipeline draws it. The
+    ///   recorder takes it from the caller
+    ///   ([`SegmentRecorder::push_with_bounds_flagged`]): only the text
+    ///   engine knows a glyph's face. A slim glyph run that shows an RGBA
+    ///   slot anyway draws a blank glyph there, never garbage.
+    ///
+    /// A run without the flag is drawn by its kind's full pipeline (for
+    /// glyphs, the colour pipeline), which draws every record, so a
+    /// hand-built run that leaves it 0 is drawn right.
     pub const SLIM: u8 = 1 << 2;
 
     /// The run's length in bytes.
@@ -1455,6 +1465,40 @@ impl SegmentRecorder<'_> {
         bounds: [f32; 4],
         pad: f32,
     ) -> Result<(), MixedRows> {
+        self.push_with_bounds_flagged(records, bounds, pad, 0)
+    }
+
+    /// [`Self::push_with_bounds`], the run carrying `flags`: of the
+    /// [`Run`] flags only [`Run::SLIM`] means anything for these kinds (a
+    /// glyph run none of whose glyphs comes from a colour face). A run
+    /// that joins the one before it keeps the flags both have.
+    ///
+    /// ```
+    /// # use kui_records::*;
+    /// let row = RowIndex::new(2).unwrap();
+    /// let slot = SlotRef::new(1, 1).unwrap();
+    /// let mut delta = FrameDelta::new();
+    /// let mut segment = delta.begin_segment(SegmentHeader {
+    ///     id: SegmentId::new(0, 0).unwrap(),
+    ///     layer: Layer::Base,
+    ///     root_row: row,
+    ///     order_key: 0,
+    ///     clip_group: 0,
+    /// });
+    /// let glyph = GlyphRec::new([0.0, 10.0], slot, Paint::slot(1), row);
+    /// let bounds = [0.0, 0.0, 8.0, 12.0];
+    /// segment.push_with_bounds_flagged(&[glyph], bounds, 0.0, Run::SLIM).unwrap();
+    /// segment.push_with_bounds_flagged(&[glyph], bounds, 0.0, Run::SLIM).unwrap();
+    /// segment.finish();
+    /// assert_eq!(delta.runs()[0].flags, Run::SLIM, "both slim: the joined run is");
+    /// ```
+    pub fn push_with_bounds_flagged<R: GivenBounds>(
+        &mut self,
+        records: &[R],
+        bounds: [f32; 4],
+        pad: f32,
+        flags: u8,
+    ) -> Result<(), MixedRows> {
         debug_assert!(
             bounds.iter().all(|v| v.is_finite())
                 && bounds[0] <= bounds[2]
@@ -1479,7 +1523,7 @@ impl SegmentRecorder<'_> {
             row,
             pad: pad.max(AA_PAD_PX),
             kind: R::KIND,
-            flags: 0,
+            flags,
         });
         Ok(())
     }
@@ -1856,6 +1900,28 @@ mod tests {
                 .expect("one row")),
             [0]
         );
+        // A glyph run's class comes from the caller; a run that joins
+        // another keeps what both have, so one colour push makes the joined
+        // run full (drawn by the pipeline that draws every glyph).
+        let push = |s: &mut SegmentRecorder<'_>, flags: u8| {
+            s.push_with_bounds_flagged(&[glyph], [0.0, 0.0, 8.0, 8.0], 1.0, flags)
+                .expect("one row");
+        };
+        assert_eq!(flags_of(&|s| push(s, Run::SLIM)), [Run::SLIM]);
+        assert_eq!(
+            flags_of(&|s| {
+                push(s, Run::SLIM);
+                push(s, Run::SLIM);
+            }),
+            [Run::SLIM]
+        );
+        for order in [[Run::SLIM, 0], [0, Run::SLIM]] {
+            assert_eq!(
+                flags_of(&|s| order.iter().for_each(|&flags| push(s, flags))),
+                [0],
+                "{order:?}"
+            );
+        }
     }
 
     #[test]

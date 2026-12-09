@@ -748,6 +748,11 @@ pub struct FrameReport {
     /// Of `draws`, those by the full quad pipeline, which draws inset
     /// shadows and gradients; the other quad draws are by the slim one.
     pub full_draws: u32,
+    /// Of `draws`, those by the colour glyph pipeline, which draws RGBA
+    /// rasters as well as coverage ones: glyph runs not flagged
+    /// `kui_records::Run::SLIM`, and slim ones drawn with them; the other
+    /// glyph draws are by the plain one.
+    pub color_draws: u32,
     /// Instances drawn: on a frame drawn whole, the order lists' spare
     /// slots included (`spare_slots`); on a frame drawn in rects, the
     /// damage lists' (which keep none).
@@ -1942,6 +1947,16 @@ impl WindowRenderer {
         self.uploader.stage_texture(&self.shared, write)
     }
 
+    /// Put `entry` in slot `index`'s place in the GPU slot table, as no
+    /// assignment could (a raster larger than any heap, an offset off a
+    /// word): the next apply writes it, and an assignment of the slot
+    /// replaces it. It holds no atlas entry. For tests of the glyph
+    /// shader's own checks.
+    #[cfg(feature = "testing")]
+    pub fn forge_slot_entry(&mut self, index: u32, entry: kui_records::SlotEntry) {
+        self.slots.forge(index as usize, entry);
+    }
+
     /// Overwrite every slab with garbage and forget it was ever written, as
     /// a loss of the slabs' contents would: the window requests a resync
     /// and draws nothing until a FULL delta rebuilds it. Waits for the GPU.
@@ -2015,12 +2030,13 @@ impl WindowRenderer {
         self.encoder.set_direct_min(direct_min);
     }
 
-    /// How the lists split quads between the slim and the full pipeline:
-    /// a block of consecutive slim runs between full runs of one list
-    /// draws slim when it holds `slim_min` records or more
-    /// ([`crate::SLIM_MIN`] by default); `slim` off draws every quad with
-    /// the full pipeline. The next frame builds its lists again. For tests
-    /// and benches: a record gives the same pixels either way.
+    /// How the lists split quads and glyphs between the slim and the full
+    /// pipeline (for glyphs, the plain and the colour one): a block of
+    /// consecutive slim runs between full runs of one list draws slim when
+    /// it holds `slim_min` records or more ([`crate::SLIM_MIN`] by
+    /// default); `slim` off draws every quad and glyph with the full
+    /// pipeline. The next frame builds its lists again. For tests and
+    /// benches: a record gives the same pixels either way.
     #[cfg(feature = "testing")]
     pub fn set_quad_split(&mut self, slim_min: u32, slim: bool) {
         self.encoder
@@ -2262,6 +2278,7 @@ impl WindowRenderer {
         }
         report.draws = recorded.draws;
         report.full_draws = recorded.full_draws;
+        report.color_draws = recorded.color_draws;
         report.instances = recorded.instances;
         report.effect_barriers = recorded.barriers;
         before_submit();

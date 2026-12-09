@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kui_records::{
     AA_PAD_PX, EmitterRec, FrameDelta, GivenBounds, GlyphRec, GradientAngle, LineRec, Paint,
-    PropId, QuadRadii, QuadRec, RowIndex, SNAP_PAD_PX, SlotRef, flags,
+    PropId, QuadRadii, QuadRec, RowIndex, Run, SNAP_PAD_PX, SlotRef, flags,
 };
 use kui_text::{GlyphPlace, StyleId, TextDecoration, TextOverflow};
 use kui_types::{Align, Align2, CheckedBar};
@@ -2538,8 +2538,15 @@ impl PaintCx<'_> {
         if DECORATED && decoration.strikethrough {
             self.decorate_numeric(style, true, origin_px, info.width_px, line_y, paint);
         }
-        self.scratch
-            .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
+        // Digits never come from a colour face: the plain glyph pipeline.
+        self.scratch.push_glyph_run(
+            row,
+            bounds,
+            AA_PAD_PX + SNAP_PAD_PX,
+            info.len,
+            glyphs,
+            Run::SLIM,
+        );
         text::NumericOutcome::Handled(true)
     }
 
@@ -3324,7 +3331,16 @@ impl GlyphPush {
                 ];
                 GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
             });
-        scratch.push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, count, glyphs);
+        // Every run slim until the shape knows its colour faces (1.13b B3):
+        // the colour pipeline draws nothing an RGBA raster could reach yet.
+        scratch.push_glyph_run(
+            row,
+            bounds,
+            AA_PAD_PX + SNAP_PAD_PX,
+            count,
+            glyphs,
+            Run::SLIM,
+        );
     }
 }
 

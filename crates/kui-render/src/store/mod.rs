@@ -542,7 +542,10 @@ fn entry_of(
     bases: &[Option<u32>; DRAWN.len()],
     offsets: &mut [u32; DRAWN.len()],
 ) -> (u8, u32, u32, bool) {
-    let slim = run.kind != KindId::Quad || run.flags & Run::SLIM != 0;
+    // Quads and glyphs have a slim and a full pipeline each (a glyph run is
+    // slim when none of its glyphs comes from a colour face); the other
+    // kinds have one, drawn as slim.
+    let slim = !matches!(run.kind, KindId::Quad | KindId::Glyph) || run.flags & Run::SLIM != 0;
     match slot(run.kind) {
         Some(slot) => {
             let offset = offsets[slot];

@@ -546,7 +546,7 @@ impl Scratch {
     pub(crate) fn push_given<R: GivenBounds>(&mut self, record: &R, bounds: [f32; 4], pad: f32) {
         const { assert!(R::SIZE % 16 == 0 && align_of::<R>() == 16) };
         let records: &[Block] = bytemuck::cast_slice(std::slice::from_ref(record));
-        let at = self.open_given(R::KIND, record.row(), bounds, pad, records.len());
+        let at = self.open_given(R::KIND, record.row(), bounds, pad, records.len(), 0);
         let end = at + records.len();
         self.blocks[at..end].copy_from_slice(records);
         self.len = end as u32;
@@ -557,7 +557,10 @@ impl Scratch {
 
     /// Append a batch of `count` glyph records in `row` with run `bounds` and
     /// `pad` (floored at [`AA_PAD_PX`]), updating the run header and bounds
-    /// once for the whole call instead of once per glyph.
+    /// once for the whole call instead of once per glyph. `flags` is the
+    /// batch's class: [`Run::SLIM`] when none of its glyphs comes from a
+    /// colour face (the plain glyph pipeline draws it), else 0; a batch
+    /// that joins the open run leaves it the flags both have.
     pub(crate) fn push_glyph_run(
         &mut self,
         row: RowIndex,
@@ -565,13 +568,14 @@ impl Scratch {
         pad: f32,
         count: usize,
         glyphs: impl Iterator<Item = GlyphRec>,
+        flags: u8,
     ) {
         const { assert!(GlyphRec::SIZE == 32 && align_of::<GlyphRec>() == 16) };
         if count == 0 {
             return;
         }
         let per = GlyphRec::SIZE / 16;
-        let at = self.open_given(KindId::Glyph, row.get(), bounds, pad, count * per);
+        let at = self.open_given(KindId::Glyph, row.get(), bounds, pad, count * per, flags);
         let mut written = 0;
         for (place, glyph) in self.blocks[at..at + count * per]
             .chunks_exact_mut(per)
@@ -592,7 +596,8 @@ impl Scratch {
     /// in `row`, drawing within `bounds` grown by `pad` (floored at
     /// [`AA_PAD_PX`], as the delta floors it, so a pad below the fringe or
     /// NaN changes nothing the cutoff sees): the open run when it has the
-    /// kind and the row, its bounds and pad joined, else a new run. Returns
+    /// kind and the row, its bounds and pad joined and its flags ANDed with
+    /// `flags` (the header's word 3), else a new run with `flags`. Returns
     /// where the records go; `len` is left for the caller.
     fn open_given(
         &mut self,
@@ -601,6 +606,7 @@ impl Scratch {
         bounds: [f32; 4],
         pad: f32,
         blocks: usize,
+        flags: u8,
     ) -> usize {
         let pad = pad.max(AA_PAD_PX);
         let joins = matches!(
@@ -617,11 +623,12 @@ impl Scratch {
                 unreachable!("a given run holds its header and bounds blocks")
             };
             header.0[2] = f32::from_bits(header.0[2]).max(pad).to_bits();
+            header.0[3] &= u32::from(flags);
             held.0 = union(held.0.map(f32::from_bits), bounds).map(f32::to_bits);
             return at;
         }
         close(&mut self.blocks[..at], self.open);
-        self.blocks[at] = Block([kind as u32, 0, pad.to_bits(), 0]);
+        self.blocks[at] = Block([kind as u32, 0, pad.to_bits(), u32::from(flags)]);
         self.blocks[at + 1] = Block(bounds.map(f32::to_bits));
         self.open = Some(Open::new(at, kind, row));
         at + 2
@@ -732,11 +739,13 @@ fn kind_of(kind: u32) -> KindId {
 
 /// One stored run: its kind, its bounds and pad as stored (for a kind that
 /// does not carry its extent: the union of the bounds paint gave and the
-/// largest pad, floored at the fringe), and its records' blocks.
+/// largest pad, floored at the fringe), its flags (such a kind's class,
+/// [`Run::SLIM`]; a quad's come from its records) and its records' blocks.
 #[derive(Debug, Clone, Copy)]
 struct StoredRun<'a> {
     kind: KindId,
     given: Option<([f32; 4], f32)>,
+    flags: u8,
     blocks: &'a [Block],
 }
 
@@ -748,10 +757,20 @@ impl StoredRun<'_> {
             (KindId::Quad, None) => recorder.push::<QuadRec>(bytemuck::cast_slice(blocks)),
             (KindId::Line, None) => recorder.push::<LineRec>(bytemuck::cast_slice(blocks)),
             (KindId::Glyph, Some((bounds, pad))) => recorder
-                .push_with_bounds::<GlyphRec>(bytemuck::cast_slice(blocks), bounds, pad)
+                .push_with_bounds_flagged::<GlyphRec>(
+                    bytemuck::cast_slice(blocks),
+                    bounds,
+                    pad,
+                    self.flags,
+                )
                 .expect(ONE_ROW),
             (KindId::SeriesDraw, Some((bounds, pad))) => recorder
-                .push_with_bounds::<SeriesDrawRec>(bytemuck::cast_slice(blocks), bounds, pad)
+                .push_with_bounds_flagged::<SeriesDrawRec>(
+                    bytemuck::cast_slice(blocks),
+                    bounds,
+                    pad,
+                    self.flags,
+                )
                 .expect(ONE_ROW),
             (kind, _) => unreachable!("paint records no {kind:?} run"),
         }
@@ -764,7 +783,7 @@ fn runs(mut blocks: &[Block]) -> impl Iterator<Item = StoredRun<'_>> {
         let [header, rest @ ..] = blocks else {
             return None;
         };
-        let [kind, count, pad, _] = header.0;
+        let [kind, count, pad, flags] = header.0;
         let kind = kind_of(kind);
         let (given, rest) = match kind {
             KindId::Glyph | KindId::SeriesDraw => {
@@ -783,6 +802,7 @@ fn runs(mut blocks: &[Block]) -> impl Iterator<Item = StoredRun<'_>> {
         Some(StoredRun {
             kind,
             given,
+            flags: flags as u8,
             blocks: run,
         })
     })

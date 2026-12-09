@@ -19,7 +19,7 @@ use kui_app::{RunError, SetupCx, WindowOptions, run};
 use kui_core::cells::Latest;
 use kui_core::phase::{Body, Config, PropsCx, Rd, TextConfig, lane};
 use kui_records::{
-    AA_PAD_PX, FrameDelta, GlyphKeyBits, GlyphRec, Layer, Paint, RowIndex, SegmentHeader,
+    AA_PAD_PX, FrameDelta, GlyphKeyBits, GlyphRec, Layer, Paint, RowIndex, Run, SegmentHeader,
     SegmentId, SlotRef, flags,
 };
 use kui_text::{DeclaredStyles, FontLibrary, TextStyle};
@@ -122,8 +122,9 @@ impl Glyphs {
                 GlyphRec::new([x, y], slot, ink, row).with_common_flags(flags::SNAP)
             })
             .collect();
+        // Text with no colour face: the plain glyph pipeline.
         segment
-            .push_with_bounds(&records, bounds, AA_PAD_PX)
+            .push_with_bounds_flagged(&records, bounds, AA_PAD_PX, Run::SLIM)
             .expect("one row");
         segment.finish();
     }

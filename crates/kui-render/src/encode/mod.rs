@@ -232,6 +232,8 @@ pub(crate) struct Recorded {
     pub(crate) draws: u32,
     /// Of `draws`, the full quad pipeline's.
     pub(crate) full_draws: u32,
+    /// Of `draws`, the colour glyph pipeline's.
+    pub(crate) color_draws: u32,
     pub(crate) instances: u32,
     pub(crate) barriers: u32,
     /// Passes that set the slotted group.
@@ -805,8 +807,9 @@ fn draw_items(
         }
         open = Some(first..first + item.count);
         recorded.draws += 1;
-        recorded.full_draws +=
-            u32::from(item.full && DRAWN.get(item.slot as usize) == Some(&KindId::Quad));
+        let kind = DRAWN.get(item.slot as usize);
+        recorded.full_draws += u32::from(item.full && kind == Some(&KindId::Quad));
+        recorded.color_draws += u32::from(item.full && kind == Some(&KindId::Glyph));
     }
     if let Some(draw) = open {
         pass.draw_strips(draw);

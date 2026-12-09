@@ -429,9 +429,6 @@ pub(crate) struct Kinds {
     pub(crate) glyph: KindPipelines,
     /// The colour glyph pipelines: RGBA rasters as well as coverage ones.
     pub(crate) glyph_color: KindPipelines,
-    /// Every glyph run draws with [`Self::glyph_color`]
-    /// ([`crate::DeviceOptions::glyphs_on_color`]: a measurement arm).
-    glyphs_on_color: bool,
     /// Closed-form overlay-band emitter pipeline (`Burst` & `Ring`, `Over` & `Add`).
     pub(crate) emitter: wgpu::RenderPipeline,
     /// The damaged rects' fill.
@@ -439,7 +436,7 @@ pub(crate) struct Kinds {
 }
 
 impl Kinds {
-    pub(crate) fn new(device: &wgpu::Device, glyphs_on_color: bool) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kui window"),
             entries: &ENTRIES,
@@ -478,7 +475,6 @@ impl Kinds {
             line,
             glyph,
             glyph_color,
-            glyphs_on_color,
             emitter,
             fill,
         }
@@ -496,7 +492,8 @@ impl Kinds {
     pub(crate) const SAMPLES_TEXTURES: bool = false;
 
     /// The pipeline that draws the kind in `slot` of [`DRAWN`], through the
-    /// order ring or directly, `full` or slim (quads; the other kinds have
+    /// order ring or directly, `full` or slim (quads: the full or slim quad
+    /// pipeline; glyphs: the colour or plain glyph pipeline; lines have
     /// one), in a pass that has set the slotted group or not (`slotted`).
     pub(crate) fn pipeline(
         &self,
@@ -509,7 +506,7 @@ impl Kinds {
             KindId::Quad if full => &self.quad,
             KindId::Quad => &self.quad_slim,
             KindId::Line => &self.line,
-            KindId::Glyph if self.glyphs_on_color => &self.glyph_color,
+            KindId::Glyph if full => &self.glyph_color,
             KindId::Glyph => &self.glyph,
             kind => unreachable!("{kind:?} is not drawn"),
         };
