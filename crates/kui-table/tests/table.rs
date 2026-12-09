@@ -1512,8 +1512,8 @@ fn selection_survives_row_write_and_reorder() {
     delta.reset();
     phases.frame(false, &mut delta);
     // A slot draws nothing from its look, so it does not read it: the
-    // selection repaints no slot.
-    assert_eq!(phases.visits().since(before).lane(PAINT), 0);
+    // selection repaints the selection node only.
+    assert_eq!(phases.visits().since(before).lane(PAINT), 1);
 
     // Overwrite key 5's row completely.
     phases.lease().update(state, |s, marks| {

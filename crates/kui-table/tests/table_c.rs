@@ -19,9 +19,9 @@ use kui_core::phase::{
 };
 use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
 use kui_table::{
-    By, Cell, Col, Cursor, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked, Pivot, RowHit, RowInk,
-    RowKey, SelectionBody, Shown, Slot, SlotRowBody, Source, Table, TableAction, TableBody,
-    TableState, Tone,
+    By, Cell, Col, Cursor, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked, Pivot, PivotSide,
+    RowHit, RowInk, RowKey, SelectionBody, Shown, Slot, SlotRowBody, Source, Table, TableAction,
+    TableBody, TableState, Tone,
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::{
@@ -78,9 +78,15 @@ fn shelf_cell(row: &Product, col: u8) -> Cell {
 }
 
 #[inline(never)]
-fn shelf_ink(_rd: &Rd<'_, lane::Paint>, _state: &Shelf, _row: &Product) -> RowInk {
+fn shelf_ink(_rd: &Rd<'_, lane::Paint>, _state: &Shelf, row: &Product) -> RowInk {
+    // An amount of 0 paints the row blank (only the blank-row Enter test
+    // sets one).
     RowInk {
-        level: Level::Live,
+        level: if row.amount == 0 {
+            Level::Blank
+        } else {
+            Level::Live
+        },
         alert_until: None,
     }
 }
@@ -409,10 +415,158 @@ fn click_point(phases: &mut Phases, pt: Point, at: Instant) {
     phases.dispatch(&mut pending, at + Duration::from_millis(5));
 }
 
-/// MT-14 test 1: a focused arrow runs 0 B/M/P, 2 slot Paints plus the
-/// selection node's Paint, plus 2 Props (port + scrollbar) only when it scrolls.
+/// The slot body of the tables these tests mount.
+type SlotBody =
+    SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>;
+
+fn press_enter(phases: &mut Phases, at: Instant) {
+    send_key(
+        phases,
+        Key::Named(NamedKey::Enter),
+        true,
+        false,
+        Modifiers::NONE,
+        at,
+    );
+    send_key(
+        phases,
+        Key::Named(NamedKey::Enter),
+        false,
+        false,
+        Modifiers::NONE,
+        at + Duration::from_millis(4),
+    );
+}
+
+fn set_amount(phases: &mut Phases, st: StateId<Shelf>, key: RowKey, amount: i64) {
+    let mut lease = phases.lease();
+    lease.update(st, move |s, marks| {
+        let row = &mut s.rows[key as usize];
+        let next = Product {
+            amount,
+            ..*row.current()
+        };
+        row.set(marks, next);
+    });
+}
+
+/// `Enter` on a selected row whose slot last painted [`Level::Blank`] is
+/// refused, as a pointer press on a blank row is; once the row paints live
+/// again `Enter` activates it (positive control).
 #[test]
-fn focused_arrow_repaints_two_slots_and_selection_node_with_zero_bmp() {
+fn enter_on_a_row_painted_blank_does_not_activate() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        16,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        true,
+        &kui_widgets::probe::THEME,
+    );
+    let t0 = Instant::now();
+    click_point(&mut phases, Point::new(50.0, 50.0), t0); // selects key 1, focuses
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    set_amount(&mut phases, st, 1, 0);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let blank = nodes_of::<SlotBody>(&phases)
+        .into_iter()
+        .filter(|&n| {
+            phases
+                .body::<SlotBody>(n)
+                .is_some_and(|b| b.last_level() == Level::Blank)
+        })
+        .count();
+    assert_eq!(blank, 1, "the selected row's slot paints blank");
+
+    press_enter(&mut phases, t0 + Duration::from_millis(100));
+    {
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert_eq!(shelf.table.cursor(&lease).key, Some(1));
+        assert!(
+            shelf.hits.get(&lease).is_empty(),
+            "Enter on a row painted blank must not activate"
+        );
+    }
+
+    set_amount(&mut phases, st, 1, 100);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let enter_t = t0 + Duration::from_millis(200);
+    press_enter(&mut phases, enter_t);
+    let lease = phases.lease();
+    let shelf = lease.state(st).expect("shelf");
+    let hits = shelf.hits.get(&lease);
+    assert_eq!(hits.len(), 1, "Enter on the live row activates it");
+    assert_eq!((hits[0].key, hits[0].stamp), (1, Stamp::at(enter_t)));
+}
+
+/// A pointer selection does not reveal: a click on the last visible row
+/// leaves the offset where it was, so a double click there activates the row
+/// it pressed. Positive control: `select` of that row from code reveals it
+/// with the 2-row margin.
+#[test]
+fn a_double_click_on_an_edge_row_activates_it_without_scrolling() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        64,
+        64,
+        (0..64_u32).map(Slot::row),
+        (400, 220), // head 20 + scroll viewport 200 (10 visible rows)
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let slot_nodes = nodes_of::<
+        SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases);
+    let t0 = Instant::now();
+    let edge = Point::new(50.0, 20.0 + 9.0 * 20.0 + 10.0); // slot 9, the last visible
+    click_point(&mut phases, edge, t0);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        0,
+        "a click on the edge row must not scroll"
+    );
+    click_point(&mut phases, edge, t0 + Duration::from_millis(120));
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 0);
+    {
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert_eq!(shelf.table.cursor(&lease).key, Some(9));
+        let hits = shelf.hits.get(&lease);
+        assert_eq!(
+            hits.len(),
+            1,
+            "the double click activates the row it pressed"
+        );
+        assert_eq!(hits[0].key, 9);
+    }
+
+    phases.lease().update(st, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(9), 0), Shown::Yes(9));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        2,
+        "select from code reveals the edge row with the 2-row margin"
+    );
+}
+
+/// MT-14 test 1: a focused arrow runs 0 B/M/P and one Paint, the selection
+/// node's (a slot draws no look until the ladder lands, so it reads none),
+/// plus 2 Props (port + scrollbar) only when it scrolls.
+#[test]
+fn focused_arrow_repaints_only_the_selection_node_with_zero_bmp() {
     let (mut phases, st, _, mut delta) = mount_keyed(
         64,
         48,
@@ -468,14 +622,14 @@ fn focused_arrow_repaints_two_slots_and_selection_node_with_zero_bmp() {
             v.lane(PROPS),
             v.lane(PAINT)
         ),
-        (0, 0, 0, 0, 3),
-        "in-view focused arrow must run 0 B/M/P/Props and strictly 3 Paints (2 slots + Selection)"
+        (0, 0, 0, 0, 1),
+        "in-view focused arrow must run 0 B/M/P/Props and strictly 1 Paint (Selection)"
     );
     let painted: Vec<u32> = delta.segments().iter().map(|w| w.id.index()).collect();
     assert_eq!(
         painted,
         vec![sel_node.index()],
-        "Selection must emit its moved rect segment; unchanged SlotRow records are hash-deduplicated after running their 2 slot Paints"
+        "Selection must emit its moved rect segment"
     );
 
     // Jump to slot 10 (already scrolled past 0 so Head does not paint on crossing 0).
@@ -514,8 +668,8 @@ fn focused_arrow_repaints_two_slots_and_selection_node_with_zero_bmp() {
             v.lane(PROPS),
             v.lane(PAINT)
         ),
-        (0, 0, 0, 2, 3),
-        "scrolling focused arrow must run 0 B/M/P, 2 Props (port+bar), and strictly 3 Paints"
+        (0, 0, 0, 2, 1),
+        "scrolling focused arrow must run 0 B/M/P, 2 Props (port+bar), and strictly 1 Paint"
     );
 }
 
@@ -527,6 +681,31 @@ fn top_visible_slot(phases: &mut Phases, slot_nodes: &[NodeId], head_h: f32) -> 
         .iter()
         .position(|&n| n == hit)
         .expect("top hit must be a mounted SlotRow")
+}
+
+/// Each slot's (row cell, look cell) revision.
+fn revisions(phases: &mut Phases, st: StateId<Shelf>, cap: u16) -> Vec<(u32, u32)> {
+    let lease = phases.lease();
+    let t = &lease.state(st).expect("shelf").table;
+    (0..cap)
+        .map(|i| t.revisions_of(&lease, i).expect("slot"))
+        .collect()
+}
+
+/// The slots whose row cell, and whose look cell, were marked since `before`.
+fn marked_since(
+    phases: &mut Phases,
+    st: StateId<Shelf>,
+    before: &[(u32, u32)],
+) -> (Vec<u16>, Vec<u16>) {
+    let cap = u16::try_from(before.len()).expect("cap");
+    let now = revisions(phases, st, cap);
+    let changed = |pick: fn(&(u32, u32)) -> u32| -> Vec<u16> {
+        (0..cap)
+            .filter(|&i| pick(&now[usize::from(i)]) != pick(&before[usize::from(i)]))
+            .collect()
+    };
+    (changed(|r| r.0), changed(|r| r.1))
 }
 
 /// MT-14 test 2: walking `Down` through 64 rows keeps the selected slot 2 rows
@@ -754,8 +933,10 @@ fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
 
 /// MT-14 test 4: property test over random sequences of `set_rows` (insert
 /// above, remove above, reorder, resize, two-band rungs), `select`, `nav`,
-/// and `set_pivot` against a from-scratch oracle. Also verifies `set_rows`
-/// never changes `cursor`, and that NO slot cell is written outside `set_rows`.
+/// and `set_pivot` against a from-scratch oracle with its own `nav`. Also
+/// verifies `set_rows` never changes `cursor`, that no row cell is written
+/// outside `set_rows`, and that the other writers mark exactly the looks
+/// they change.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
@@ -818,7 +999,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
             }
         }
 
-        fn expected_look(&self, idx: u16) -> (Option<u8>, u8, bool, bool) {
+        fn expected_look(&self, idx: u16) -> (Option<u8>, PivotSide, bool, bool) {
             let count = u16::try_from(self.slots.len()).unwrap();
             let sel = if self.find_in_band(self.cursor.key, self.cursor.band) == Some(idx) {
                 Some(self.cursor.band)
@@ -827,15 +1008,121 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
             };
             let p = self.expected_pivot_at();
             let (side, above, below) = if idx >= count || p == u16::MAX {
-                (0, false, false)
+                (PivotSide::None, false, false)
             } else if p == count {
-                (1, false, idx + 1 == count)
+                (PivotSide::Above, false, idx + 1 == count)
             } else if idx < p {
-                (1, false, false)
+                (PivotSide::Above, false, false)
             } else {
-                (2, idx == p, false)
+                (PivotSide::Below, idx == p, false)
             };
             (sel, side, above, below)
+        }
+
+        /// The selected slot and band, as the selection node draws them.
+        fn sel_rect(&self) -> Option<(u16, u8)> {
+            self.find_in_band(self.cursor.key, self.cursor.band)
+                .map(|slot| (slot, self.cursor.band))
+        }
+
+        /// Where `nav(verb)` must go (MT-D3 §3.6), from the slots alone:
+        /// `first_vis` is the first fully visible slot, `page` the page step.
+        fn nav(&self, verb: Nav, first_vis: usize, page: i32) -> NavOutcome {
+            let n = self.slots.len();
+            if n == 0 {
+                return NavOutcome::Empty;
+            }
+            let moved = |key: RowKey, band: usize| {
+                NavOutcome::Moved(Cursor {
+                    key: Some(key),
+                    band: u8::try_from(band).unwrap(),
+                })
+            };
+            let Some(key) = self.cursor.key else {
+                let pref = usize::from(self.cursor.band.min(1));
+                let first = first_vis.min(n - 1);
+                return (first..n)
+                    .chain(0..first)
+                    .find_map(|i| {
+                        let keys = self.slots[i].keys;
+                        [pref, 1 - pref]
+                            .into_iter()
+                            .find(|&b| keys[b] != NO_KEY)
+                            .map(|b| (keys[b], b))
+                    })
+                    .map_or(NavOutcome::Empty, |(k, b)| moved(k, b));
+            };
+            let Some(cur) = self.find_in_band(Some(key), self.cursor.band) else {
+                return NavOutcome::Lost;
+            };
+            let b = usize::from(self.cursor.band);
+            let cur = usize::from(cur);
+            let keyed: Vec<usize> = (0..n)
+                .filter(|&i| self.slots[i].keys[b] != NO_KEY)
+                .collect();
+            let pos = keyed.iter().position(|&i| i == cur).unwrap();
+            let to_slot = |to: usize| (to != pos).then(|| (self.slots[keyed[to]].keys[b], b));
+            let target = match verb {
+                Nav::Left => (b == 1)
+                    .then(|| self.slots[cur].keys[0])
+                    .filter(|&k| k != NO_KEY)
+                    .map(|k| (k, 0)),
+                Nav::Right => (b == 0)
+                    .then(|| self.slots[cur].keys[1])
+                    .filter(|&k| k != NO_KEY)
+                    .map(|k| (k, 1)),
+                Nav::Home => to_slot(0),
+                Nav::End => to_slot(keyed.len() - 1),
+                Nav::Up | Nav::Down | Nav::By(_) | Nav::PageUp | Nav::PageDown => {
+                    let step = match verb {
+                        Nav::Up => -1,
+                        Nav::Down => 1,
+                        Nav::By(d) => i32::from(d),
+                        Nav::PageUp => -page,
+                        _ => page,
+                    };
+                    let last = i32::try_from(keyed.len() - 1).unwrap();
+                    let to = (i32::try_from(pos).unwrap() + step).clamp(0, last);
+                    to_slot(usize::try_from(to).unwrap())
+                }
+            };
+            target.map_or(NavOutcome::Edge, |(k, band)| moved(k, band))
+        }
+
+        /// A cursor or pivot writer ran 0 B/M/P, marked no row cell and
+        /// exactly the looks whose expected value changed, and repainted the
+        /// selection node once if its rect moved (plus the head's edge when
+        /// the reveal scrolled); a slot reads no look, so none repaints.
+        #[allow(clippy::too_many_arguments)]
+        fn check_writes(
+            &self,
+            phases: &mut Phases,
+            st: StateId<Shelf>,
+            step: usize,
+            old_looks: &[(Option<u8>, PivotSide, bool, bool)],
+            revs: &[(u32, u32)],
+            prev_rect: Option<(u16, u8)>,
+            lanes: [u64; 5],
+        ) {
+            let [build, measure, place, props, paint] = lanes;
+            assert_eq!((build, measure, place), (0, 0, 0), "step {step}: B/M/P ran");
+            let (rows, looks) = marked_since(phases, st, revs);
+            assert!(
+                rows.is_empty(),
+                "step {step}: row cells written outside set_rows: {rows:?}"
+            );
+            let changed: Vec<u16> = (0..CAP)
+                .filter(|&i| old_looks[usize::from(i)] != self.expected_look(i))
+                .collect();
+            assert_eq!(
+                looks, changed,
+                "step {step}: marked looks differ from changed looks"
+            );
+            let moved = u64::from(prev_rect != self.sel_rect());
+            assert!(
+                (moved..=moved + u64::from(props > 0)).contains(&paint),
+                "step {step}: {paint} Paints for a selection move of {moved} ({props} Props)"
+            );
         }
 
         fn verify(&self, phases: &mut Phases, st: StateId<Shelf>, step: usize) {
@@ -974,7 +1261,6 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                         rows = next;
                     }
                 }
-                let prev_cursor = oracle.cursor;
                 let total = u32::try_from(rows.len()).unwrap() + (next_u64() % 5) as u32;
                 phases.lease().update(st, |s, marks| {
                     s.table.set_rows(marks, rows.iter().copied(), total);
@@ -983,8 +1269,8 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 phases.frame(false, &mut delta);
 
                 oracle.slots = rows;
-                // `set_rows` NEVER modifies cursor!
-                assert_eq!(oracle.cursor, prev_cursor);
+                // `set_rows` never moves the cursor: this arm leaves the
+                // oracle's as is, and `verify` compares the table's with it.
                 // If pivot key left the rows, pivot clears to None.
                 if let Pivot::Above(pk) = oracle.pivot
                     && oracle.find_any(pk).is_none()
@@ -993,8 +1279,8 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 }
             }
             4..=5 => {
-                // `select`: either same cursor (must paint 0 SlotRows — catches any slot write!),
-                // an existing key, an absent key, or None.
+                // `select`: the same cursor, an existing key, an absent key,
+                // or None.
                 let (key, band) = match next_u64() % 4 {
                     0 => (oracle.cursor.key, oracle.cursor.band),
                     1 => {
@@ -1010,11 +1296,9 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     2 => (Some(55 + (next_u64() % 8) as u32), (next_u64() % 2) as u8),
                     _ => (None, 0),
                 };
-                let same_selection = Cursor {
-                    key: key.filter(|&k| k != NO_KEY),
-                    band,
-                } == oracle.cursor;
-                let prev_slot = oracle.find_in_band(oracle.cursor.key, oracle.cursor.band);
+                let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
+                let prev_rect = oracle.sel_rect();
+                let revs = revisions(&mut phases, st, CAP);
                 let before = phases.visits();
                 let mut shown = Shown::No;
                 phases.lease().update(st, |s, marks| {
@@ -1034,71 +1318,40 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     next_slot.map_or(Shown::No, Shown::Yes),
                     "step {step}: select Shown mismatch"
                 );
-                if same_selection && v.lane(PROPS) == 0 {
-                    assert_eq!(
-                        v.lane(PAINT),
-                        0,
-                        "step {step}: re-selecting same in-view cursor must run 0 Paints (slot cell written outside set_rows?)"
-                    );
-                } else {
-                    let expected_slot_paints = match (prev_slot, next_slot) {
-                        (None, None) => 0_u64,
-                        (Some(a), Some(b)) if a == b => 1,
-                        (Some(_), Some(_)) => 2,
-                        (Some(_), None) | (None, Some(_)) => 1,
-                    };
-                    let sel_paint = u64::from(prev_slot != next_slot || prev_slot.is_some());
-                    assert!(
-                        v.lane(PAINT) <= expected_slot_paints + sel_paint + 1,
-                        "step {step}: select ran too many Paints ({} > {})",
-                        v.lane(PAINT),
-                        expected_slot_paints + sel_paint + 1
-                    );
-                }
+                let lanes = [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|l| v.lane(l));
+                oracle.check_writes(&mut phases, st, step, &old_looks, &revs, prev_rect, lanes);
             }
             6..=7 => {
-                // `nav` with a random verb.
+                // `nav` with a random verb, against the oracle's own `nav`.
                 let verb = verbs[(next_u64() as usize) % verbs.len()];
-                let prev_slot = oracle.find_in_band(oracle.cursor.key, oracle.cursor.band);
+                let first_vis = if oracle.cursor.key.is_none() && !oracle.slots.is_empty() {
+                    top_visible_slot(&mut phases, &slot_nodes, 20.0)
+                } else {
+                    0
+                };
+                // 5 visible rows: a page is 4.
+                let expected = oracle.nav(verb, first_vis, 4);
+                let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
+                let prev_rect = oracle.sel_rect();
+                let revs = revisions(&mut phases, st, CAP);
+                let before = phases.visits();
                 let mut out = NavOutcome::Empty;
                 phases.lease().update(st, |s, marks| {
                     out = s.table.nav(marks, verb);
                 });
                 delta.reset();
                 phases.frame(false, &mut delta);
+                let v = phases.visits().since(before);
 
-                match out {
-                    NavOutcome::Moved(c) => {
-                        oracle.cursor = c;
-                    }
-                    NavOutcome::Edge | NavOutcome::Lost | NavOutcome::Empty => {
-                        // Cursor must not change on Edge/Lost/Empty.
-                        let painted_slots: Vec<usize> = delta
-                            .segments()
-                            .iter()
-                            .filter_map(|w| {
-                                slot_nodes.iter().position(|n| n.index() == w.id.index())
-                            })
-                            .collect();
-                        assert!(
-                            painted_slots.is_empty(),
-                            "step {step}: non-moving nav {out:?} must paint 0 SlotRows: {painted_slots:?}"
-                        );
-                    }
+                assert_eq!(
+                    out, expected,
+                    "step {step}: nav({verb:?}) differs from the oracle"
+                );
+                if let NavOutcome::Moved(c) = out {
+                    oracle.cursor = c;
                 }
-                let next_slot = oracle.find_in_band(oracle.cursor.key, oracle.cursor.band);
-                let painted_slots: Vec<usize> = delta
-                    .segments()
-                    .iter()
-                    .filter_map(|w| slot_nodes.iter().position(|n| n.index() == w.id.index()))
-                    .collect();
-                for &ps in &painted_slots {
-                    let ps_u16 = u16::try_from(ps).unwrap();
-                    assert!(
-                        Some(ps_u16) == prev_slot || Some(ps_u16) == next_slot,
-                        "step {step}: nav painted unrelated slot {ps}"
-                    );
-                }
+                let lanes = [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|l| v.lane(l));
+                oracle.check_writes(&mut phases, st, step, &old_looks, &revs, prev_rect, lanes);
             }
             _ => {
                 // `set_pivot`: None, End, Above(shown key), or Above(unshown key).
@@ -1116,29 +1369,22 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     _ => Pivot::Above(60),
                 };
                 let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
+                let prev_rect = oracle.sel_rect();
+                let revs = revisions(&mut phases, st, CAP);
+                let before = phases.visits();
                 phases.lease().update(st, |s, marks| {
                     s.table.set_pivot(marks, pivot);
                 });
                 delta.reset();
                 phases.frame(false, &mut delta);
+                let v = phases.visits().since(before);
 
                 oracle.pivot = match pivot {
                     Pivot::Above(k) if oracle.find_any(k).is_none() => Pivot::None,
                     other => other,
                 };
-                let painted_slots: Vec<usize> = delta
-                    .segments()
-                    .iter()
-                    .filter_map(|w| slot_nodes.iter().position(|n| n.index() == w.id.index()))
-                    .collect();
-                for &ps in &painted_slots {
-                    let i = u16::try_from(ps).unwrap();
-                    assert_ne!(
-                        old_looks[ps],
-                        oracle.expected_look(i),
-                        "step {step}: set_pivot painted unchanged slot {ps}"
-                    );
-                }
+                let lanes = [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|l| v.lane(l));
+                oracle.check_writes(&mut phases, st, step, &old_looks, &revs, prev_rect, lanes);
             }
         }
         oracle.verify(&mut phases, st, step);
@@ -1944,8 +2190,9 @@ fn selected_look_matches_both_probe_feels_byte_exact_and_persists_on_blur() {
     );
 }
 
-/// Incremental pivot test: `set_pivot` repaints strictly `|b - a| + 1` slots
-/// on a jump and sets `pivot_below` on the last live slot for `Pivot::End`.
+/// Incremental pivot test: `set_pivot` marks strictly the `|b - a| + 1` looks
+/// a jump changes (and no row cell), and sets `pivot_below` on the last live
+/// slot for `Pivot::End`. A plain table draws no pivot, so nothing repaints.
 #[test]
 fn set_pivot_marks_strictly_changed_slots() {
     let (mut phases, st, source, mut delta) = mount_keyed(
@@ -1957,16 +2204,14 @@ fn set_pivot_marks_strictly_changed_slots() {
         false,
         &kui_widgets::probe::THEME,
     );
-    let slot_nodes = nodes_of::<
-        SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
-    >(&phases);
 
     source.set_pivot(&mut phases.lease(), Pivot::Above(3));
     delta.reset();
     phases.frame(false, &mut delta);
 
-    // Jump 3 -> 4 (|4 - 3| + 1 = 2 slots: 3 and 4).
+    // Jump 3 -> 4 (|4 - 3| + 1 = 2 looks: 3 and 4).
     let before = phases.visits();
+    let revs = revisions(&mut phases, st, 12);
     source.set_pivot(&mut phases.lease(), Pivot::Above(4));
     delta.reset();
     phases.frame(false, &mut delta);
@@ -1979,24 +2224,31 @@ fn set_pivot_marks_strictly_changed_slots() {
             v.lane(PROPS),
             v.lane(PAINT)
         ),
-        (0, 0, 0, 0, 2)
+        (0, 0, 0, 0, 0)
+    );
+    assert_eq!(
+        marked_since(&mut phases, st, &revs),
+        (vec![], vec![3, 4]),
+        "a jump 3 -> 4 marks the looks of slots 3 and 4 only"
     );
     {
         let lease = phases.lease();
         let t = &lease.state(st).expect("shelf").table;
-        assert_eq!(t.look_of(&lease, 3).unwrap().pivot_side(), 1);
+        assert_eq!(t.look_of(&lease, 3).unwrap().pivot_side(), PivotSide::Above);
         assert!(!t.look_of(&lease, 3).unwrap().pivot_above());
-        assert_eq!(t.look_of(&lease, 4).unwrap().pivot_side(), 2);
+        assert_eq!(t.look_of(&lease, 4).unwrap().pivot_side(), PivotSide::Below);
         assert!(t.look_of(&lease, 4).unwrap().pivot_above());
     }
-    let _ = slot_nodes;
-
-    // Jump 4 -> 7 (|7 - 4| + 1 = 4 slots: 4, 5, 6, 7).
-    let before = phases.visits();
+    // Jump 4 -> 7 (|7 - 4| + 1 = 4 looks: 4, 5, 6, 7).
+    let revs = revisions(&mut phases, st, 12);
     source.set_pivot(&mut phases.lease(), Pivot::Above(7));
     delta.reset();
     phases.frame(false, &mut delta);
-    assert_eq!(phases.visits().since(before).lane(PAINT), 4);
+    assert_eq!(
+        marked_since(&mut phases, st, &revs),
+        (vec![], vec![4, 5, 6, 7]),
+        "a jump 4 -> 7 marks the looks of slots 4 to 7 only"
+    );
 
     // Pivot::End sets edge_below on slot 11 and pivot_at == 12.
     source.set_pivot(&mut phases.lease(), Pivot::End);
@@ -2070,4 +2322,18 @@ fn scroll_port_sync_at_start_after_noop_pre_mount_reveal() {
         ScrollState::shown_offset(&lease, scroll_id, ScrollAxes::Vertical)[1],
         100.0
     );
+}
+
+/// The timing check's arrow holds its own asserts (0 Build, Measure and
+/// Place, Props only for a scroll, one Paint and segment) over a full walk
+/// down and back.
+#[test]
+fn the_timing_checks_arrow_holds_its_asserts() {
+    let mut load = kui_table::ab::ArrowLoad::new(
+        &kui_theme_rubber::THEME,
+        Arc::new(kui_text::testing::plex_sans()),
+    );
+    for _ in 0..60 {
+        assert_eq!(load.step(), 1);
+    }
 }

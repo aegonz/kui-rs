@@ -178,11 +178,27 @@ impl SlotLook {
         (self.0 & Self::EDGE_BELOW) != 0
     }
 
-    /// Pivot side bits (`0` none, `1` above pivot, `2` below pivot).
+    /// Which side of the pivot line this slot's row sits on.
     #[must_use]
-    pub const fn pivot_side(self) -> u8 {
-        (self.0 & Self::SIDE_MASK) >> 2
+    pub const fn pivot_side(self) -> PivotSide {
+        match (self.0 & Self::SIDE_MASK) >> 2 {
+            1 => PivotSide::Above,
+            2 => PivotSide::Below,
+            _ => PivotSide::None,
+        }
     }
+}
+
+/// Which side of the pivot line a slot's row sits on ([`SlotLook::pivot_side`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PivotSide {
+    /// No pivot is set, or the slot shows no live row.
+    #[default]
+    None,
+    /// The row sits above the pivot line.
+    Above,
+    /// The row sits below the pivot line.
+    Below,
 }
 
 /// What the table-owned hover or selection node draws over: a mounted slot
@@ -218,9 +234,12 @@ pub struct RowHit {
     /// Column id under the pointer at the press down: for a press in the
     /// filler, the action rail's pads or the gap between keys, the nearest
     /// visible column's (there is no "no column" value).
+    /// A key activation (`Enter`, see [`crate::Table::enter`]) has no
+    /// pointer and reports `0`, which is also a real column id: tell the two
+    /// apart by how the app asked for activation, not by `col`.
     pub col: u8,
-    /// Input stamp of the activating press's pointer-down event so an app can
-    /// enforce its own settle window.
+    /// Input stamp of the activating press's pointer-down event (or of the
+    /// `Enter` key down) so an app can enforce its own settle window.
     pub stamp: Stamp,
 }
 
@@ -749,28 +768,31 @@ impl TableState {
         // Re-track the pivot key across `set_rows`: if the pivot key left the
         // live slots, clear the pivot until the app sets one (MT-D3 §3.7, §5).
         let cur_pivot = self.book.get_mut().pivot;
-        let next_pivot = match cur_pivot {
-            Pivot::None => Pivot::None,
-            Pivot::Above(key) => {
-                if self.find_key_any_band(count, key).is_some() {
-                    Pivot::Above(key)
-                } else {
-                    Pivot::None
-                }
-            }
-            Pivot::End => Pivot::End,
-        };
-        self.apply_pivot(marks, old_count, count, next_pivot);
+        let (pivot, pivot_at) = self.resolve_pivot(count, cur_pivot);
+        self.apply_pivot(marks, old_count, count, pivot, pivot_at);
     }
 
     /// Select `(key, band)`, marking only the old and new selected slots'
     /// looks, `cursor`, `band` (when changed), and `sel_rect`, then revealing
-    /// the newly selected slot with a 2-row margin.
+    /// the newly selected slot with a 2-row margin. (A pointer selection
+    /// does not reveal: its row is already under the pointer, and a reveal
+    /// would move another row under it.)
     ///
     /// Returns [`Shown::Yes`] with the slot index if a live slot displays
     /// `key` in `band`, or [`Shown::No`] otherwise (the cursor is still
     /// updated, and no slot is highlighted).
     pub fn select(&mut self, marks: &mut Marks, key: Option<RowKey>, band: u8) -> Shown {
+        self.select_at(marks, key, band, true)
+    }
+
+    /// [`Self::select`], revealing the selected slot only when `reveal`.
+    pub(crate) fn select_at(
+        &mut self,
+        marks: &mut Marks,
+        key: Option<RowKey>,
+        band: u8,
+        reveal: bool,
+    ) -> Shown {
         let normalized = key.filter(|&k| k != NO_KEY);
         self.cursor_cell.set(
             marks,
@@ -785,7 +807,9 @@ impl TableState {
         self.update_selected_slot(marks, new_slot, band);
         match new_slot {
             Some(slot) => {
-                self.reveal_slot(marks, slot);
+                if reveal {
+                    self.reveal_slot(marks, slot);
+                }
                 Shown::Yes(slot)
             }
             None => Shown::No,
@@ -809,7 +833,8 @@ impl TableState {
     /// the slots whose pivot side or edge bits changed.
     pub fn set_pivot(&mut self, marks: &mut Marks, pivot: Pivot) {
         let count = *self.count_cell.current();
-        self.apply_pivot(marks, count, count, pivot);
+        let (pivot, pivot_at) = self.resolve_pivot(count, pivot);
+        self.apply_pivot(marks, count, count, pivot, pivot_at);
     }
 
     /// Evaluate navigation verb `verb` over the mounted slots and current
@@ -913,6 +938,19 @@ impl TableState {
     #[must_use]
     pub fn look_of(&self, lease: &Lease<'_>, slot: u16) -> Option<SlotLook> {
         self.looks.get(usize::from(slot)).map(|c| *c.get(lease))
+    }
+
+    /// Edits so far of `slot`'s row cell and look cell, read untracked (for
+    /// tests: a writer marks only the cells whose value changed).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn revisions_of(&self, lease: &Lease<'_>, slot: u16) -> Option<(u32, u32)> {
+        let i = usize::from(slot);
+        Some((
+            self.slots.get(i)?.revision(lease),
+            self.looks.get(i)?.revision(lease),
+        ))
     }
 
     /// Read the live row count outside the phases.
@@ -1048,14 +1086,14 @@ impl TableState {
         *self.cursor_cell.current()
     }
 
-    /// If the current cursor names a key currently displayed in a live slot,
-    /// return `Some((key, band))`.
-    pub(crate) fn shown_cursor(&mut self) -> Option<(RowKey, u8)> {
+    /// If the current cursor names a key a live slot displays, return
+    /// `Some((key, band, slot))`.
+    pub(crate) fn shown_cursor(&mut self) -> Option<(RowKey, u8, u16)> {
         let cur = *self.cursor_cell.current();
         let count = *self.count_cell.current();
         let key = cur.key?;
-        self.find_key_in_band(count, Some(key), cur.band)
-            .map(|_| (key, cur.band))
+        let slot = self.find_key_in_band(count, Some(key), cur.band)?;
+        Some((key, cur.band, slot))
     }
 
     pub(crate) const fn scroll_ref(&self) -> &ScrollState {
@@ -1287,9 +1325,11 @@ impl TableState {
         last_valid
     }
 
-    fn apply_pivot(&mut self, marks: &mut Marks, old_count: u16, count: u16, pivot: Pivot) {
-        let old_pivot_at = self.book.get_mut().pivot_at;
-        let new_pivot_at = match pivot {
+    /// `pivot` over the first `count` live slots: the pivot to store (an
+    /// `Above` whose key no live slot shows is cleared) and its slot index
+    /// (`u16::MAX` for none). One key scan.
+    fn resolve_pivot(&mut self, count: u16, pivot: Pivot) -> (Pivot, u16) {
+        let at = match pivot {
             Pivot::None => u16::MAX,
             Pivot::Above(key) => self.find_key_any_band(count, key).unwrap_or(u16::MAX),
             Pivot::End => {
@@ -1300,16 +1340,30 @@ impl TableState {
                 }
             }
         };
-        let stored_pivot = match pivot {
-            Pivot::Above(_) if new_pivot_at == u16::MAX => Pivot::None,
-            other => other,
-        };
-        self.book.get_mut().pivot = stored_pivot;
+        match pivot {
+            Pivot::Above(_) if at == u16::MAX => (Pivot::None, u16::MAX),
+            other => (other, at),
+        }
+    }
+
+    /// Store the resolved `pivot` at `new_pivot_at` and rewrite only the
+    /// looks whose pivot bits can change.
+    fn apply_pivot(
+        &mut self,
+        marks: &mut Marks,
+        old_count: u16,
+        count: u16,
+        pivot: Pivot,
+        new_pivot_at: u16,
+    ) {
+        let old_pivot_at = self.book.get_mut().pivot_at;
+        self.book.get_mut().pivot = pivot;
         self.book.get_mut().pivot_at = new_pivot_at;
         self.pivot_at_cell.set(marks, new_pivot_at);
 
+        // No pivot before or after: every look's pivot bits are already 0.
         let max_touch = usize::from(old_count.max(count));
-        if max_touch == 0 {
+        if max_touch == 0 || (old_pivot_at == u16::MAX && new_pivot_at == u16::MAX) {
             return;
         }
 

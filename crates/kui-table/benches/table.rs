@@ -8,9 +8,14 @@
 //!   whose labels each slot draws flat.
 //! - `table/tick_256x50_alerts`: the same tick built with `.alerts(true)`,
 //!   one in five shown rows alerting.
+//! - `table/arrow`: `select` + reveal of the next key on a 64-slot table,
+//!   10 rows shown, 1,000 times a sample. Asserts `B == 0`, `M == 0`,
+//!   `P == 0`, Props only for a scroll, `Paint == 1` (the selection node),
+//!   and exact `0` heap allocations after warm-up.
 //!
-//! The ticks are `kui_table::ab::TickLoad`'s arms, the timing check's
-//! `table/` frames, under Soft Rubber.
+//! The ticks are `kui_table::ab::TickLoad`'s arms and the arrow is
+//! `kui_table::ab::ArrowLoad`, the timing check's `table/` frames, under
+//! Soft Rubber.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -19,7 +24,7 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
-use kui_table::ab::{Arm, TickLoad};
+use kui_table::ab::{Arm, ArrowLoad, TickLoad};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -27,13 +32,13 @@ static ALLOC: Counting = Counting::untagged();
 const WARMUP_ITERS: u64 = 32;
 const SAMPLE_ITERS: u64 = 120;
 
-fn sample_allocs(load: &mut TickLoad) -> AllocTotals {
+fn sample_allocs(mut step: impl FnMut() -> u64) -> AllocTotals {
     for _ in 0..WARMUP_ITERS {
-        black_box(load.step());
+        black_box(step());
     }
     let start = Snapshot::now();
     for _ in 0..SAMPLE_ITERS {
-        black_box(load.step());
+        black_box(step());
     }
     let counts = Snapshot::now().since(start).region(0);
     AllocTotals {
@@ -61,7 +66,7 @@ fn table_benches(c: &mut Criterion) {
                     arm,
                 );
                 let name = format!("table/{id}");
-                let totals = sample_allocs(&mut load);
+                let totals = sample_allocs(|| load.step());
                 assert_eq!(totals.allocs, 0, "{name} must allocate 0: {totals:?}");
                 eprintln!(
                     "{}",
@@ -72,6 +77,23 @@ fn table_benches(c: &mut Criterion) {
             b.iter(|| black_box(load.step()));
         });
     }
+    let mut arrow: Option<ArrowLoad> = None;
+    group.bench_function("arrow", move |b| {
+        let load = arrow.get_or_insert_with(|| {
+            let mut load = ArrowLoad::new(
+                &kui_theme_rubber::THEME,
+                Arc::new(kui_text::testing::plex_sans()),
+            );
+            let totals = sample_allocs(|| load.step());
+            assert_eq!(totals.allocs, 0, "table/arrow must allocate 0: {totals:?}");
+            eprintln!(
+                "{}",
+                kui_perf_schema::format_alloc_totals_line("table/arrow", &totals)
+            );
+            load
+        });
+        b.iter(|| black_box(load.step()));
+    });
     group.finish();
 }
 

@@ -36,7 +36,8 @@ kui-table = { path = ".", features = ["testing"] }
 kui-theme-rubber.workspace = true
 kui-widgets = { workspace = true, features = ["testing"] }
 
-# Table tick perfcheck rows: `table/tick_256x50`, `_actions`, `_alerts`.
+# Table perfcheck rows: `table/tick_256x50`, `_actions`, `_alerts`, and
+# `table/arrow`.
 [[bench]]
 name = "table"
 harness = false
