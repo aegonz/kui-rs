@@ -25,21 +25,13 @@
 
 use std::hint::black_box;
 
-use kui_theme_rubber::RUBBER;
 use kui_widgets::ab::{
     BuilderLoad, FeelSwitchPartsLoad, ReleaseEaseLoad, SchemeFadeLoad, SchemeFadeStep, ThemeLoad,
     ThemeStep,
 };
-use kui_widgets::feel::{Feel, Finish, Part};
 
 use super::cells::measure;
 use super::compare::WorkloadRun;
-
-static OVERRIDE: Feel = RUBBER.derive("bench override").with(
-    Part::Key,
-    Finish::Primary,
-    &crate::scenes::widgets::SWITCH_DOME,
-);
 
 /// The theme workloads: name and step.
 const THEMES: &[(&str, ThemeStep)] = &[
@@ -60,8 +52,9 @@ const SCHEME_FADE_START: &str = "widgets/scheme_fade_start_1k";
 /// Mid-flight sampled scheme cross-fade frame across 5 blocks (`WT2 S5`).
 const SCHEME_FADE_FRAME: &str = "widgets/scheme_fade_frame_1k";
 
-/// Every [`Part`] (all 26 parts × 5 finishes + 4 positions × 2 axes on
-/// positioned parts) switching feel with 0 allocations (`MT-D6 §11` item 11).
+/// Every [`Part`](kui_widgets::feel::Part) (all 26 parts × 5 finishes + 4
+/// positions × 2 axes on positioned parts) switching feel with 0
+/// allocations (`MT-D6 §11` item 11).
 const FEEL_SWITCH_PARTS: &str = "widgets/feel_switch_parts";
 
 /// The workloads, in report order: a slice, as [`super::cells::NAMES`]
@@ -121,7 +114,7 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         .find(|workload| workload.0 == name)
         .unwrap_or_else(|| panic!("no widgets workload is named {name}"));
     let other = if step == ThemeStep::Override {
-        &OVERRIDE
+        &crate::scenes::widgets::OVERRIDE
     } else {
         &crate::scenes::widgets::SWITCH
     };
