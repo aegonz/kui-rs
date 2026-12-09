@@ -1288,8 +1288,13 @@ pub struct Pacer {
     probe_at: Option<u64>,
     probe_gap_ns: u64,
     /// When the lowest floor the ladder set is probed again, guarded, and
-    /// the gap after that one (rule 4); `None` while the lowest floor is
-    /// one the path read.
+    /// the gap after that one (rule 4). `None` until the ladder sets a
+    /// lowest on the path; from then on the rechecks do not end while the
+    /// window stays on the path and the grid, a reading that lowers that
+    /// lowest included (rechecked from the first gap again): the gap
+    /// doubles from [`RECHECK_FIRST_GAP`] to [`RECHECK_MAX_GAP`] and stays,
+    /// a refresh repeated about once a minute while frames run (a standing
+    /// cost, F-691 (b) release check).
     recheck_at: Option<u64>,
     recheck_gap_ns: Option<u64>,
     /// The skip due is a probe of a raised floor: applied, it doubles the
