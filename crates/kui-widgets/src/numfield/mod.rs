@@ -2277,8 +2277,8 @@ fn field_metrics(lease: &Lease<'_>, look: Look) -> (EdgeInsets, Size) {
     look.feel_untracked(lease)
         .map_or((EdgeInsets::ZERO, Size::ZERO), |feel| {
             (
-                feel.recipe(Part::SUNKEN, Finish::Neutral).layout.insets,
-                feel.recipe(Part::MICRO_KEY, Finish::Neutral).layout.min,
+                feel.layout(Part::SUNKEN).insets,
+                feel.layout(Part::MICRO_KEY).min,
             )
         })
 }

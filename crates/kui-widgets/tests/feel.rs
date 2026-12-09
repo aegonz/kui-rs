@@ -26,8 +26,8 @@ use kui_records::{Paint, QuadRec, QuadVariant, Record, RowIndex, flags};
 use kui_widgets::catalog::Shape;
 use kui_widgets::dashboard;
 use kui_widgets::feel::{
-    Corners, Curve, FINISHES, Fill, GradientAngle, Layer, Layout, MOTIONS, PARTS, Position, Press,
-    STATES, Shade, StateLook, Sweep, Transition,
+    CatalogLook, Corners, Curve, FINISHES, Fill, GradientAngle, Kernel, Layer, Layout, MOTIONS,
+    PARTS, PartRow, Position, Press, STATES, Shade, StateLook, Sweep, Transition,
 };
 use kui_widgets::theme::ALL;
 use kui_widgets::{
@@ -151,13 +151,78 @@ const fn table(
     feel
 }
 
+/// How many parts the probes style: catalog 0's and the dashboard
+/// catalog's.
+const PROBED_PARTS: usize = PARTS + 4;
+
+/// Every part the probes style, in the order they were laid out in when
+/// all 26 were catalog 0's (each probe value hangs on its index here).
+static PROBED: [Part; PROBED_PARTS] = [
+    Part::KEY,
+    Part::FOCUS_RING,
+    Part::FIELD_RING,
+    Part::BASE,
+    Part::SUNKEN,
+    Part::RAISED,
+    Part::FLOAT,
+    Part::ROW,
+    dashboard::HALF_ROW,
+    dashboard::CENTER_CELL,
+    Part::ROW_MARK,
+    Part::TABLE_HEAD,
+    Part::MICRO_KEY,
+    Part::SEGMENT_GROUP_IN_ROW,
+    Part::SEGMENT_GROUP,
+    Part::GROUP_SEGMENT,
+    Part::SEGMENT_RING,
+    Part::HINT,
+    Part::STRIP,
+    Part::STRIP_SEGMENT,
+    Part::STRIP_KEY,
+    dashboard::ACTION_BAY,
+    dashboard::ACTION_PAD,
+    Part::CHIP,
+    Part::LED,
+    Part::READOUT,
+];
+
+/// `part`'s index in [`PROBED`].
+const fn probed_index(part: Part) -> usize {
+    let mut i = 0;
+    while i < PROBED_PARTS {
+        if PROBED[i].is(part) {
+            return i;
+        }
+        i += 1;
+    }
+    panic!("a part the probes style")
+}
+
+/// The probe feel with `row` for dashboard part `part`, its other
+/// dashboard rows kept: the look is leaked for the test's life.
+fn with_dashboard_row(name: &'static str, part: Part, row: PartRow) -> Feel {
+    let mut rows = kui_widgets::probe::DASHBOARD.rows().to_vec();
+    rows[usize::from(part.id().local())] = Some(row);
+    let rows: &'static [Option<PartRow>] = Box::leak(rows.into_boxed_slice());
+    let look: &'static CatalogLook =
+        Box::leak(Box::new(CatalogLook::new(&dashboard::CATALOG, rows)));
+    kui_widgets::probe::FEEL.derive(name).with_catalog(look)
+}
+
+/// The probe feel's row for dashboard part `part`.
+fn probe_dashboard_row(part: Part) -> PartRow {
+    kui_widgets::probe::DASHBOARD.rows()[usize::from(part.id().local())]
+        .expect("the probe styles every dashboard part")
+}
+
 struct RingSpec {
     grow: f32,
     width: f32,
     seg_grow: f32,
 }
 
-/// Sentinel layers for any `(part, finish, state)` in a full 26-part probe feel.
+/// Sentinel layers for any `(part, finish, state)` in a probe feel over
+/// every [`PROBED`] part.
 /// Stored in a 5-slot array and sliced to `part.cap()` when building each `StateLook`.
 const fn part_state_layers(
     part: Part,
@@ -250,12 +315,12 @@ const fn build_probe_layers(
     grow: f32,
     width: f32,
     seg_grow: f32,
-) -> [[[[Layer; 5]; STATES]; FINISHES]; PARTS] {
+) -> [[[[Layer; 5]; STATES]; FINISHES]; PROBED_PARTS] {
     let dummy = Layer::Face(Fill::Flat(Token::Bg));
-    let mut out = [[[[dummy; 5]; STATES]; FINISHES]; PARTS];
+    let mut out = [[[[dummy; 5]; STATES]; FINISHES]; PROBED_PARTS];
     let mut p = 0;
-    while p < PARTS {
-        let part = Part::ALL[p];
+    while p < PROBED_PARTS {
+        let part = PROBED[p];
         let mut f = 0;
         while f < FINISHES {
             let s = seeds[f];
@@ -289,12 +354,12 @@ const fn build_probe_recipes(
     seeds: [f32; FINISHES],
     clear: u8,
     layout: &'static Layout,
-    layers: &'static [[[[Layer; 5]; STATES]; FINISHES]; PARTS],
-) -> [[Recipe; FINISHES]; PARTS] {
-    let mut out = [[with_layers(&ONE, &RING_LAYOUT); FINISHES]; PARTS];
+    layers: &'static [[[[Layer; 5]; STATES]; FINISHES]; PROBED_PARTS],
+) -> [[Recipe; FINISHES]; PROBED_PARTS] {
+    let mut out = [[with_layers(&ONE, &RING_LAYOUT); FINISHES]; PROBED_PARTS];
     let mut p = 0;
-    while p < PARTS {
-        let part = Part::ALL[p];
+    while p < PROBED_PARTS {
+        let part = PROBED[p];
         let cap = part.cap() as usize;
         let is_ring = !matches!(part.shape(), Shape::Box);
         let mut f = 0;
@@ -360,21 +425,50 @@ const fn build_probe_recipes(
     out
 }
 
+/// Probe recipes `recipes`' row for `part`.
+const fn probe_row(recipes: &'static [[Recipe; FINISHES]; PROBED_PARTS], part: Part) -> PartRow {
+    let r = &recipes[probed_index(part)];
+    PartRow::of([&r[0], &r[1], &r[2], &r[3], &r[4]])
+}
+
+/// Probe recipes `recipes`' rows for the dashboard catalog, by local index.
+const fn probe_dashboard_rows(
+    recipes: &'static [[Recipe; FINISHES]; PROBED_PARTS],
+) -> [Option<PartRow>; 4] {
+    [
+        Some(probe_row(recipes, dashboard::HALF_ROW)),
+        Some(probe_row(recipes, dashboard::CENTER_CELL)),
+        Some(probe_row(recipes, dashboard::ACTION_BAY)),
+        Some(probe_row(recipes, dashboard::ACTION_PAD)),
+    ]
+}
+
+/// A probe feel: a row of its own for every catalog-0 part, and `look`
+/// for the dashboard catalog's.
 const fn build_probe_feel(
     name: &'static str,
-    recipes: &'static [[Recipe; FINISHES]; PARTS],
+    recipes: &'static [[Recipe; FINISHES]; PROBED_PARTS],
+    look: &'static CatalogLook,
 ) -> Feel {
-    let mut table = [[&recipes[0][0]; FINISHES]; PARTS];
+    let mut feel = Feel::new(
+        name,
+        Kernel {
+            key: probe_row(recipes, Part::KEY),
+            focus_ring: probe_row(recipes, Part::FOCUS_RING),
+            field_ring: probe_row(recipes, Part::FIELD_RING),
+            base: probe_row(recipes, Part::BASE),
+            sunken: probe_row(recipes, Part::SUNKEN),
+            raised: probe_row(recipes, Part::RAISED),
+            float: probe_row(recipes, Part::FLOAT),
+        },
+        kui_widgets::probe::SCROLL_METRICS,
+    );
     let mut p = 0;
     while p < PARTS {
-        let mut f = 0;
-        while f < FINISHES {
-            table[p][f] = &recipes[p][f];
-            f += 1;
-        }
+        feel = feel.row(Part::ALL[p], probe_row(recipes, Part::ALL[p]));
         p += 1;
     }
-    Feel::new(name, table, kui_widgets::probe::SCROLL_METRICS)
+    feel.with_catalog(look)
 }
 
 macro_rules! probe {
@@ -383,11 +477,14 @@ macro_rules! probe {
             use super::*;
 
             pub static LAYOUT: Layout = $layout;
-            static LAYERS: [[[[Layer; 5]; STATES]; FINISHES]; PARTS] =
+            static LAYERS: [[[[Layer; 5]; STATES]; FINISHES]; PROBED_PARTS] =
                 super::build_probe_layers($base, $seeds, $grow, $width, $seg_grow);
-            static RECIPES: [[Recipe; FINISHES]; PARTS] =
+            static RECIPES: [[Recipe; FINISHES]; PROBED_PARTS] =
                 super::build_probe_recipes($base, $seeds, $clear, &LAYOUT, &LAYERS);
-            pub static FEEL: Feel = super::build_probe_feel(stringify!($feel), &RECIPES);
+            static DASHBOARD_ROWS: [Option<PartRow>; 4] = super::probe_dashboard_rows(&RECIPES);
+            static DASHBOARD: CatalogLook = CatalogLook::new(&dashboard::CATALOG, &DASHBOARD_ROWS);
+            pub static FEEL: Feel =
+                super::build_probe_feel(stringify!($feel), &RECIPES, &DASHBOARD);
             const _: () = assert!(FEEL.fits());
         }
     };
@@ -984,7 +1081,7 @@ fn a_derived_feel_keeps_its_base_but_what_it_names() {
         .part(Part::FOCUS_RING, &R1);
     let (base, a, r1): (&Feel, &Recipe, &Recipe) = (&kui_widgets::probe::FEEL, &A, &R1);
     assert_eq!((ONE_KEY.name, RINGS.name), ("one key", "rings"));
-    for part in Part::ALL {
+    for &part in &PROBED {
         for finish in Finish::ALL {
             let (b, k, r) = (
                 base.recipe(part, finish),
@@ -1283,7 +1380,7 @@ fn wt_seam_part_chassis_and_theme_getters() {
     use kui_widgets::{Button, ChassisSpec, FieldState, TextField, Toggle, Widget};
 
     // 1. Part::chassis() owns quads, single-run reserve, rows, and segment.
-    for part in Part::ALL {
+    for &part in &PROBED {
         let spec: ChassisSpec = part.chassis();
         assert_eq!(
             spec.reserve,
@@ -1500,7 +1597,7 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
 // MT-D6 §11 contract tests (1, 2, 5, 7)
 // ---------------------------------------------------------------------------
 
-/// MT-D6 §11 test 1: `Feel::fits` enforces caps for all 26 `Part::ALL` entries,
+/// MT-D6 §11 test 1: `Feel::fits` enforces caps for all 26 probed parts,
 /// `SEGMENT_RING` flush & ring-only rules, positive ring widths, finite geometry,
 /// seam placement / `seam_w` rules, and the `Refused` distinctness rule on
 /// `ACTION_PAD` and `READOUT`.
@@ -1560,8 +1657,9 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         }
     };
 
-    // 1a. Loop over every part in Part::ALL: cap fits, cap + 1 is refused.
-    for part in Part::ALL {
+    // 1a. Loop over every part, the dashboard catalog's through a look:
+    // cap fits, cap + 1 is refused.
+    for &part in &PROBED {
         let cap = part.cap();
         let is_ring = !matches!(part.shape(), Shape::Box);
         let ok_layers: &'static [Layer] = if is_ring {
@@ -1582,12 +1680,21 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         }
         let ok_static: &'static Recipe = Box::leak(Box::new(ok_recipe));
         let over_static: &'static Recipe = Box::leak(Box::new(over_recipe));
-        let ok_feel = kui_widgets::probe::FEEL
-            .derive("cap-ok")
-            .part(part, ok_static);
-        let over_feel = kui_widgets::probe::FEEL
-            .derive("cap-over")
-            .part(part, over_static);
+        let (ok_feel, over_feel) = if part.id().catalog() == dashboard::CATALOG.id() {
+            (
+                with_dashboard_row("cap-ok", part, PartRow::all(ok_static)),
+                with_dashboard_row("cap-over", part, PartRow::all(over_static)),
+            )
+        } else {
+            (
+                kui_widgets::probe::FEEL
+                    .derive("cap-ok")
+                    .part(part, ok_static),
+                kui_widgets::probe::FEEL
+                    .derive("cap-over")
+                    .part(part, over_static),
+            )
+        };
         assert!(ok_feel.fits(), "{part:?} at exact cap={cap} must fit");
         assert!(
             !over_feel.fits(),
@@ -1688,12 +1795,9 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         r.states[State::Refused as usize] = r.states[State::Blocked as usize];
         r
     };
-    assert!(
-        !kui_widgets::probe::FEEL
-            .derive("pad-warn-same")
-            .with(dashboard::ACTION_PAD, Finish::Warning, &PAD_WARN_SAME)
-            .fits()
-    );
+    let mut pad_warn_same = probe_dashboard_row(dashboard::ACTION_PAD);
+    pad_warn_same.recipes[Finish::Warning as usize] = &PAD_WARN_SAME;
+    assert!(!with_dashboard_row("pad-warn-same", dashboard::ACTION_PAD, pad_warn_same).fits());
 
     // (ii) Readout whose Refused differs in ink only.
     static READOUT_INK_ONLY: Recipe = {
@@ -1769,10 +1873,12 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         r
     };
     assert!(
-        !kui_widgets::probe::FEEL
-            .derive("pad-extra-seam")
-            .part(dashboard::ACTION_PAD, &PAD_EXTRA_SEAM)
-            .fits()
+        !with_dashboard_row(
+            "pad-extra-seam",
+            dashboard::ACTION_PAD,
+            PartRow::all(&PAD_EXTRA_SEAM)
+        )
+        .fits()
     );
 
     // Positive controls.
@@ -1857,7 +1963,7 @@ fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
             let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
             let height = (items.len() as f32 * (H + 4.0) + 16.0).ceil() as u32;
             unrooted.set_viewport(200, height.max(64), 1.0);
-            let themes = theme(feel).install(&mut unrooted.lease());
+            let themes = theme(feel).install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
             let look = themes.look();
             let mut phases = unrooted.root(themes.root(Batch(items.to_vec())));
             let mut delta = FrameDelta::new();
@@ -1928,7 +2034,7 @@ fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
         };
 
     // 1. All 26 parts × 5 finishes × 7 states (chunked per part).
-    for part in Part::ALL {
+    for &part in &PROBED {
         let mut items = Vec::new();
         if part.positioned() {
             for finish in Finish::ALL {
@@ -2139,7 +2245,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
             let fixed = SizedBox::fixed(Size::new(60.0, 24.0));
             let scoped = *ui.read(&ui.state(self.0).scoped);
             ui.column().gap(2.0).show(|ui| {
-                for (i, part) in Part::ALL.into_iter().enumerate() {
+                for (i, part) in PROBED.iter().copied().enumerate() {
                     let pos_state = part.positioned().then_some(self.0);
                     ui.sized(fixed).key(i as u64).show(|ui| {
                         ui.add(PartTile { part, pos_state });
@@ -2197,7 +2303,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
     let build = |t: Theme, scoped_feel: &'static Feel, pos: (Position, Axis)| {
         let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
         unrooted.set_viewport(120, 900, 1.0);
-        let themes = t.install(&mut unrooted.lease());
+        let themes = t.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
         let fid = themes.add_feel(&mut unrooted.lease(), scoped_feel);
         let scoped_look = themes.add_scope(&mut unrooted.lease(), Some(fid));
         let st = unrooted.lease().insert_state(|cx| PosModel {
@@ -2247,7 +2353,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
     assert_eq!(v.lane(BUILD), 0);
     assert_eq!(
         v.lane(PAINT),
-        PARTS as u64,
+        PROBED_PARTS as u64,
         "all 26 ambient parts repaint, not scoped"
     );
     delta.reset();

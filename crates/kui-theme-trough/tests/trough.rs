@@ -42,6 +42,16 @@ use kui_widgets::{
     paint_part, probe,
 };
 
+/// Every part the feel styles: catalog 0's, then the dashboard catalog's
+/// (registered with each window here).
+fn every_part() -> Vec<Part> {
+    Part::ALL
+        .iter()
+        .copied()
+        .chain(dashboard::CATALOG.parts().iter().map(Part::of))
+        .collect()
+}
+
 const ALL_PALETTES: [Palette; 5] = [PERSIMMON, GLACIER, PLUM, CLOUD, CYAN];
 
 fn near_rgb(got: [u8; 4], want: [u8; 3], tol: u8) -> bool {
@@ -539,7 +549,7 @@ fn record_swatches(theme: &Theme, swatches: &[Swatch], scale: f32) -> FrameDelta
         (logical_h * scale).ceil() as u32,
         scale,
     );
-    let themes = theme.install(&mut unrooted.lease());
+    let themes = theme.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
     let mut phases = unrooted.root(themes.root(SwatchGrid {
         swatches: swatches.to_vec(),
     }));
@@ -576,7 +586,7 @@ fn assert_no_color_literals(delta: &FrameDelta) {
 #[test]
 fn trough_records_carry_zero_color_literals() {
     let mut swatches = Vec::new();
-    for part in Part::ALL {
+    for &part in &every_part() {
         for finish in Finish::ALL {
             for state in State::ALL {
                 swatches.push(Swatch {
@@ -622,7 +632,7 @@ fn trough_records_carry_zero_color_literals() {
     }
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(320, 480, 1.0);
-    let themes = THEME_LIGHT.install(&mut unrooted.lease());
+    let themes = THEME_LIGHT.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
     let mut phases = unrooted.root(themes.root(AllControls));
     let delta = replay_full(&mut phases);
     assert_no_color_literals(&delta);
@@ -635,7 +645,7 @@ fn assert_idle_finish_gradient_centers(
     scale: f32,
 ) {
     let neutral_idx = 0;
-    let primary_idx = Part::ALL.len() * State::ALL.len();
+    let primary_idx = every_part().len() * State::ALL.len();
     let pos_idx = primary_idx + State::ALL.len();
     let neg_idx = pos_idx + State::ALL.len();
     let center_sample = |row_idx: usize| -> ([u8; 4], f32) {
@@ -694,7 +704,7 @@ fn assert_idle_finish_gradient_centers(
 fn oracle_pixels_across_parts_states_finishes_and_scales() {
     let mut swatches = Vec::new();
     // Cover all parts × states (for Neutral) + all 3 non-neutral key finishes × all states.
-    for part in Part::ALL {
+    for &part in &every_part() {
         for state in State::ALL {
             swatches.push(Swatch {
                 part,
@@ -857,7 +867,7 @@ fn build_switch_window(
 ) -> (Phases, Themes, StateId<SwitchModel>) {
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(240, 420, 1.0);
-    let themes = theme.install(&mut unrooted.lease());
+    let themes = theme.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
     let scoped = scoped_feel.map(|feel| {
         let fid = themes.add_feel(&mut unrooted.lease(), feel);
         themes.add_scope(&mut unrooted.lease(), Some(fid))
@@ -1207,7 +1217,7 @@ fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
 
     for feel in [&RUBBER, &TROUGH] {
         // Test 9 (data): every new part (index >= 7) has instant motion and EffectSet::NONE.
-        for &part in &Part::ALL[7..] {
+        for &part in &every_part()[7..] {
             for finish in Finish::ALL {
                 let r = feel.recipe(part, finish);
                 assert_eq!(
@@ -1240,7 +1250,7 @@ fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
 
         // Test 10 (aliases): non-toned columns are pointer-equal to Neutral;
         // toned columns differ from Neutral in Idle layer or token.
-        for part in Part::ALL {
+        for &part in &every_part() {
             let neutral = feel.recipe(part, Finish::Neutral);
             let neutral_idle = neutral.look(State::Idle);
             for finish in Finish::ALL {
@@ -1405,7 +1415,7 @@ fn render_run_grid(
         (logical_h * scale).ceil() as u32,
         scale,
     );
-    let themes = theme.install(&mut unrooted.lease());
+    let themes = theme.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
     let mut phases = unrooted.root(themes.root(RunGrid {
         swatches: swatches.to_vec(),
         cols,
@@ -1426,7 +1436,7 @@ fn render_run_grid(
 
 fn distinct_matrix_swatches() -> Vec<RunSwatch> {
     let mut out = Vec::new();
-    for part in Part::ALL {
+    for &part in &every_part() {
         for finish in Finish::ALL {
             if finish != Finish::Neutral && !part.toned(finish) {
                 continue;

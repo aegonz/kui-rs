@@ -1,20 +1,36 @@
-//! Parts as data: each [`Part`] is a handle to its [`PartSpec`].
+//! Parts as data, in catalogs: each [`Part`] is a handle to its
+//! [`PartSpec`], and a [`Catalog`] lists one owner's parts and node kinds
+//! under one [`CatalogId`].
 //!
 //! A spec holds the static facts a widget mounts by and a feel is checked
-//! by: the part's cap, its focus ring, its shape and which finishes it
-//! tones. Catalog 0's specs are [`WIDGET_PARTS`], one per part in
-//! local-index order.
+//! by: the part's cap, its focus ring, its shape, which finishes it tones,
+//! its own room, and the catalog-0 part it falls back to when a feel gives
+//! it no row (none for a required part). Catalog 0's specs are
+//! [`WIDGET_PARTS`], declared from one list ([`declare_parts!`]) with their
+//! [`Part`] constants; the dashboard catalog's are in [`crate::dashboard`].
 //!
 //! A part's id names its catalog and its index in that catalog
-//! ([`PartId`]), as a node kind does ([`kui_core::node::NodeKind`]). Every
-//! part is a catalog-0 part for now, the dashboard's four included
-//! ([`crate::dashboard`]).
+//! ([`PartId`]), as a node kind does ([`kui_core::node::NodeKind`]). An app
+//! declares its own catalog with [`PartSpec`]s and [`Catalog::new`], gives
+//! it per-feel looks with [`crate::feel::CatalogLook`], and registers it
+//! at start-up (`kui::App::catalog`, or [`crate::Theme::install_with`]).
+//!
+//! **The fallback rule** (ADR-055, decision 12). A part draws the feel's
+//! row for it. When the feel has none, it draws its fallback's row in the
+//! same finish: the recipes are lent, the effects never are (a lent row
+//! carries no effect), and the room is always the part's own. A part with
+//! no chassis rows draws no motion. [`Catalog::new`] checks every fallback
+//! in const: it is a catalog-0 part (an earlier one for a catalog-0 part),
+//! the part's cap covers the fallback's, the shapes match, a positioned or
+//! refusable part falls back to one too, a part with rows to a part with
+//! rows, and the part's toned finishes are the fallback's.
 
 use std::fmt;
 
+use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::CatalogId;
 
-use crate::feel::{FINISHES, Finish, PARTS, Part};
+use crate::feel::{FINISHES, Finish, Layout, PARTS, Part};
 
 /// A part's id: its catalog and its index in the catalog (its local
 /// index). It packs as catalog `<< 8 |` local ([`Self::get`]).
@@ -61,6 +77,14 @@ pub enum Shape {
     FlushRing,
 }
 
+impl Shape {
+    /// Whether `self` and `other` are the same shape (`==` for const code).
+    #[must_use]
+    pub const fn is(self, other: Self) -> bool {
+        self as u8 == other as u8
+    }
+}
+
 /// A set of [`Finish`]es, one bit each.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FinishSet(u8);
@@ -86,6 +110,12 @@ impl FinishSet {
     pub const fn contains(self, finish: Finish) -> bool {
         self.0 & (1 << finish as u8) != 0
     }
+
+    /// Whether every finish of the set is in `other`.
+    #[must_use]
+    pub const fn within(self, other: Self) -> bool {
+        self.0 & !other.0 == 0
+    }
 }
 
 impl fmt::Debug for FinishSet {
@@ -98,6 +128,9 @@ impl fmt::Debug for FinishSet {
 
 /// A part's static facts. [`Part`] reads every fact from here, so no code
 /// matches on parts.
+///
+/// Build one with [`Self::new`] and the builders below, in a catalog's
+/// list: its id and name come from its place there ([`Self::named`]).
 #[derive(Debug)]
 pub struct PartSpec {
     /// The part's id.
@@ -123,93 +156,165 @@ pub struct PartSpec {
     /// The finishes with a recipe of their own in the shipped feels
     /// ([`Part::toned`]).
     pub toned: FinishSet,
+    /// The part's own room: what its widget pads by and its least size
+    /// when the feel's row for it is lent by its fallback ([`Part::room`]).
+    pub room: &'static Layout,
+    /// The catalog-0 part whose row it draws when a feel gives it none
+    /// ([`Part::fallback`]). `None` for a required part: the kernel, and
+    /// parts no catalog-0 part can stand in for.
+    pub fallback: Option<PartId>,
 }
 
-/// Catalog 0's local indices, in table order.
-pub(crate) mod local {
-    pub(crate) const KEY: u8 = 0;
-    pub(crate) const FOCUS_RING: u8 = 1;
-    pub(crate) const FIELD_RING: u8 = 2;
-    pub(crate) const BASE: u8 = 3;
-    pub(crate) const SUNKEN: u8 = 4;
-    pub(crate) const RAISED: u8 = 5;
-    pub(crate) const FLOAT: u8 = 6;
-    pub(crate) const ROW: u8 = 7;
-    pub(crate) const HALF_ROW: u8 = 8;
-    pub(crate) const CENTER_CELL: u8 = 9;
-    pub(crate) const ROW_MARK: u8 = 10;
-    pub(crate) const TABLE_HEAD: u8 = 11;
-    pub(crate) const MICRO_KEY: u8 = 12;
-    pub(crate) const SEGMENT_GROUP_IN_ROW: u8 = 13;
-    pub(crate) const SEGMENT_GROUP: u8 = 14;
-    pub(crate) const GROUP_SEGMENT: u8 = 15;
-    pub(crate) const SEGMENT_RING: u8 = 16;
-    pub(crate) const HINT: u8 = 17;
-    pub(crate) const STRIP: u8 = 18;
-    pub(crate) const STRIP_SEGMENT: u8 = 19;
-    pub(crate) const STRIP_KEY: u8 = 20;
-    pub(crate) const ACTION_BAY: u8 = 21;
-    pub(crate) const ACTION_PAD: u8 = 22;
-    pub(crate) const CHIP: u8 = 23;
-    pub(crate) const LED: u8 = 24;
-    pub(crate) const READOUT: u8 = 25;
-}
+impl PartSpec {
+    /// A required box part with cap `cap` and room `room`: no ring, rows,
+    /// position, refusal, tone or fallback. Its id and name are set by its
+    /// catalog's list ([`declare_parts!`], [`Self::named`]).
+    #[must_use]
+    pub const fn new(cap: u8, room: &'static Layout) -> Self {
+        Self {
+            id: PartId::of(CatalogId::WIDGETS, 0),
+            name: "",
+            cap,
+            rows: 0,
+            ring: None,
+            shape: Shape::Box,
+            positioned: false,
+            refusable: false,
+            toned: FinishSet::NONE,
+            room,
+            fallback: None,
+        }
+    }
 
-/// A catalog-0 spec with no ring, rows, position, refusal or tone.
-const fn plain(local: u8, name: &'static str, cap: u8) -> PartSpec {
-    PartSpec {
-        id: PartId::of(CatalogId::WIDGETS, local),
-        name,
-        cap,
-        rows: 0,
-        ring: None,
-        shape: Shape::Box,
-        positioned: false,
-        refusable: false,
-        toned: FinishSet::NONE,
+    /// This spec as an interactive part: two chassis rows and focus ring
+    /// `ring`, a catalog-0 ring part.
+    #[must_use]
+    pub const fn interactive(self, ring: PartId) -> Self {
+        Self {
+            rows: 2,
+            ring: Some(ring),
+            ..self
+        }
+    }
+
+    /// This spec with shape `shape`.
+    #[must_use]
+    pub const fn shaped(self, shape: Shape) -> Self {
+        Self { shape, ..self }
+    }
+
+    /// This spec as a positioned part (seams and radii by its place in a
+    /// run).
+    #[must_use]
+    pub const fn positioned(self) -> Self {
+        Self {
+            positioned: true,
+            ..self
+        }
+    }
+
+    /// This spec as a refusable part.
+    #[must_use]
+    pub const fn refusable(self) -> Self {
+        Self {
+            refusable: true,
+            ..self
+        }
+    }
+
+    /// This spec with recipes of their own in `finishes`.
+    #[must_use]
+    pub const fn toned(self, finishes: &[Finish]) -> Self {
+        Self {
+            toned: FinishSet::of(finishes),
+            ..self
+        }
+    }
+
+    /// This spec falling back to catalog-0 part `fallback`: no longer
+    /// required.
+    #[must_use]
+    pub const fn falls_back_to(self, fallback: PartId) -> Self {
+        Self {
+            fallback: Some(fallback),
+            ..self
+        }
+    }
+
+    /// This spec as part `id`, named `name`: what a catalog's list sets.
+    #[must_use]
+    pub const fn named(self, name: &'static str, id: PartId) -> Self {
+        Self { id, name, ..self }
+    }
+
+    /// Whether every feel must give the part a row: it has no fallback.
+    #[must_use]
+    pub const fn required(&self) -> bool {
+        self.fallback.is_none()
     }
 }
 
-/// `spec` as an interactive part: two chassis rows and focus ring `ring`.
-const fn interactive(spec: PartSpec, ring: u8) -> PartSpec {
-    PartSpec {
-        rows: 2,
-        ring: Some(PartId::of(CatalogId::WIDGETS, ring)),
-        ..spec
-    }
+/// Rooms a part spec takes ([`PartSpec::room`]): generic defaults, in
+/// points, that size a part when its row is lent.
+pub mod room {
+    use super::{EdgeInsets, Layout, Size};
+
+    /// No room: rings, flat faces and rows that size from their content.
+    pub static NONE: Layout = Layout::NONE;
+
+    /// A key's: 6 by 12 points of padding, at least 30 points square.
+    pub static KEY: Layout = Layout {
+        insets: EdgeInsets {
+            top: 6.0,
+            right: 12.0,
+            bottom: 6.0,
+            left: 12.0,
+        },
+        min: Size::new(30.0, 30.0),
+    };
+
+    /// A compact control's: 4 by 8 points of padding, at least 24 points
+    /// square.
+    pub static COMPACT: Layout = Layout {
+        insets: EdgeInsets {
+            top: 4.0,
+            right: 8.0,
+            bottom: 4.0,
+            left: 8.0,
+        },
+        min: Size::new(24.0, 24.0),
+    };
+
+    /// A well's: 8 points of padding.
+    pub static WELL: Layout = Layout {
+        insets: EdgeInsets::all(8.0),
+        min: Size::ZERO,
+    };
+
+    /// A panel's: 12 points of padding.
+    pub static PANEL: Layout = Layout {
+        insets: EdgeInsets::all(12.0),
+        min: Size::ZERO,
+    };
+
+    /// A mark's: at least 2 points square.
+    pub static MARK: Layout = Layout {
+        insets: EdgeInsets::ZERO,
+        min: Size::new(2.0, 2.0),
+    };
+
+    /// An indicator light's: at least 8 points square.
+    pub static LED: Layout = Layout {
+        insets: EdgeInsets::ZERO,
+        min: Size::new(8.0, 8.0),
+    };
 }
 
-/// `spec` with its own recipes in `finishes`.
-const fn toned(spec: PartSpec, finishes: &[Finish]) -> PartSpec {
-    PartSpec {
-        toned: FinishSet::of(finishes),
-        ..spec
-    }
-}
-
-/// `spec` as a positioned part (seams and radii by position in a run).
-const fn positioned(spec: PartSpec) -> PartSpec {
-    PartSpec {
-        positioned: true,
-        ..spec
-    }
-}
-
-/// `spec` as a refusable part.
-const fn refusable(spec: PartSpec) -> PartSpec {
-    PartSpec {
-        refusable: true,
-        ..spec
-    }
-}
-
-/// `spec` with shape `shape`.
-const fn shaped(spec: PartSpec, shape: Shape) -> PartSpec {
-    PartSpec { shape, ..spec }
-}
-
-const KEY_TONES: &[Finish] = &[Finish::Primary, Finish::Positive, Finish::Negative];
-const SEGMENT_TONES: &[Finish] = &[Finish::Positive, Finish::Negative, Finish::Warning];
+/// The finishes a key tones.
+pub(crate) const KEY_TONES: &[Finish] = &[Finish::Primary, Finish::Positive, Finish::Negative];
+/// The finishes a segment tones.
+pub(crate) const SEGMENT_TONES: &[Finish] = &[Finish::Positive, Finish::Negative, Finish::Warning];
+/// The finishes a status part tones.
 const STATUS_TONES: &[Finish] = &[
     Finish::Primary,
     Finish::Positive,
@@ -217,74 +322,332 @@ const STATUS_TONES: &[Finish] = &[
     Finish::Warning,
 ];
 
-/// Catalog 0's part specs, by local index.
-pub static WIDGET_PARTS: [PartSpec; PARTS] = {
-    use local as l;
-    [
-        toned(
-            interactive(plain(l::KEY, "KEY", 5), l::FOCUS_RING),
-            KEY_TONES,
-        ),
-        shaped(plain(l::FOCUS_RING, "FOCUS_RING", 1), Shape::Ring),
-        shaped(plain(l::FIELD_RING, "FIELD_RING", 1), Shape::Ring),
-        plain(l::BASE, "BASE", 1),
-        plain(l::SUNKEN, "SUNKEN", 3),
-        plain(l::RAISED, "RAISED", 4),
-        plain(l::FLOAT, "FLOAT", 4),
-        plain(l::ROW, "ROW", 5),
-        plain(l::HALF_ROW, "HALF_ROW", 5),
-        plain(l::CENTER_CELL, "CENTER_CELL", 3),
-        toned(
-            plain(l::ROW_MARK, "ROW_MARK", 1),
-            &[Finish::Primary, Finish::Warning],
-        ),
-        plain(l::TABLE_HEAD, "TABLE_HEAD", 1),
-        interactive(plain(l::MICRO_KEY, "MICRO_KEY", 4), l::FOCUS_RING),
-        plain(l::SEGMENT_GROUP_IN_ROW, "SEGMENT_GROUP_IN_ROW", 5),
-        plain(l::SEGMENT_GROUP, "SEGMENT_GROUP", 5),
-        toned(
-            positioned(interactive(
-                plain(l::GROUP_SEGMENT, "GROUP_SEGMENT", 4),
-                l::SEGMENT_RING,
-            )),
-            SEGMENT_TONES,
-        ),
-        shaped(plain(l::SEGMENT_RING, "SEGMENT_RING", 1), Shape::FlushRing),
-        plain(l::HINT, "HINT", 3),
-        plain(l::STRIP, "STRIP", 5),
-        toned(
-            positioned(interactive(
-                plain(l::STRIP_SEGMENT, "STRIP_SEGMENT", 4),
-                l::SEGMENT_RING,
-            )),
-            SEGMENT_TONES,
-        ),
-        interactive(plain(l::STRIP_KEY, "STRIP_KEY", 4), l::FOCUS_RING),
-        plain(l::ACTION_BAY, "ACTION_BAY", 4),
-        toned(
-            refusable(positioned(interactive(
-                plain(l::ACTION_PAD, "ACTION_PAD", 5),
-                l::SEGMENT_RING,
-            ))),
-            SEGMENT_TONES,
-        ),
-        toned(plain(l::CHIP, "CHIP", 4), STATUS_TONES),
-        toned(plain(l::LED, "LED", 2), STATUS_TONES),
-        toned(
-            refusable(plain(l::READOUT, "READOUT", 5)),
-            &[Finish::Positive, Finish::Negative],
-        ),
-    ]
-};
+/// Declares a catalog's parts from one list: each part's local index (in
+/// a `local` module, numbered in list order, with `local::COUNT`), the
+/// catalog's spec array (each spec named for its constant and placed at its
+/// index), and a [`Part`] constant per part, in `impl Part` (`consts part`)
+/// or in the calling module (`consts free`). A constant cannot point at
+/// another part's spec, and no spec is left without a constant.
+macro_rules! declare_parts {
+    (
+        catalog $catalog:expr;
+        $(#[$smeta:meta])*
+        $svis:vis static $specs:ident;
+        consts $holder:ident;
+        $( $(#[$meta:meta])* $name:ident = $spec:expr; )*
+    ) => {
+        /// The catalog's local indices, in list order.
+        pub(crate) mod local {
+            #[allow(clippy::wildcard_imports, reason = "the list's expressions name the parent's items")]
+            use super::*;
 
-/// Whether every spec in [`WIDGET_PARTS`] is catalog 0's and sits at its
-/// own local index, so a [`Part`]'s local index finds its spec and its
-/// feel row.
-const fn widget_parts_local_matches_index() -> bool {
+            #[allow(non_camel_case_types, clippy::upper_case_acronyms, reason = "one variant per part constant")]
+            #[repr(u8)]
+            enum Index {
+                $($name),*
+            }
+
+            $(
+                pub(crate) const $name: PartId = PartId::of($catalog, Index::$name as u8);
+            )*
+
+            /// How many parts the list declares.
+            pub(crate) const COUNT: usize = [$(Index::$name),*].len();
+        }
+
+        $(#[$smeta])*
+        $svis static $specs: [PartSpec; local::COUNT] = [
+            $( $spec.named(::core::stringify!($name), local::$name) ),*
+        ];
+
+        declare_parts!(@consts $holder $specs; $( $(#[$meta])* $name; )*);
+    };
+    (@consts part $specs:ident; $( $(#[$meta:meta])* $name:ident; )*) => {
+        impl Part {
+            $(
+                $(#[$meta])*
+                pub const $name: Self = Self::of(&$specs[local::$name.local() as usize]);
+            )*
+        }
+    };
+    (@consts free $specs:ident; $( $(#[$meta:meta])* $name:ident; )*) => {
+        $(
+            $(#[$meta])*
+            pub const $name: Part = Part::of(&$specs[local::$name.local() as usize]);
+        )*
+    };
+}
+pub(crate) use declare_parts;
+
+declare_parts! {
+    catalog CatalogId::WIDGETS;
+    /// Catalog 0's part specs, by local index: the kernel's seven, then the
+    /// generic parts. A fallback names an earlier part.
+    pub static WIDGET_PARTS;
+    consts part;
+
+    /// A standalone key: a button.
+    KEY = PartSpec::new(5, &room::KEY)
+        .interactive(local::FOCUS_RING)
+        .toned(KEY_TONES);
+    /// The focus ring around a standalone control: drawn when the control
+    /// has focus by the keyboard.
+    FOCUS_RING = PartSpec::new(1, &room::NONE).shaped(Shape::Ring);
+    /// The focus ring around a text field: drawn when the field has focus.
+    FIELD_RING = PartSpec::new(1, &room::NONE).shaped(Shape::Ring);
+    /// Depth-0 base surface (`Token::Bg`, no shadows).
+    BASE = PartSpec::new(1, &room::NONE);
+    /// Depth-−2 sunken surface (`Token::Bay`, `PressRim`, inner shadows).
+    SUNKEN = PartSpec::new(3, &room::WELL);
+    /// Depth-+1 raised slab surface (outer drop/lift, `RaiseHi`→`RaiseLo`, `RaiseRim`).
+    RAISED = PartSpec::new(4, &room::PANEL);
+    /// Depth-+2 floating panel surface (deep/tight drop, `FloatHi`→`FloatLo`, `FloatRim`).
+    FLOAT = PartSpec::new(4, &room::PANEL);
+    /// Generic table row hover/pressed/selected look (table-owned node).
+    ROW = PartSpec::new(5, &room::NONE);
+    /// Table row edge mark whose finishes are roles: `Neutral` is the tint
+    /// mark, `Primary` is the pivot edge, and `Warning` is the stale edge.
+    ROW_MARK = PartSpec::new(1, &room::MARK).toned(&[Finish::Primary, Finish::Warning]);
+    /// Sticky table header scrolled shadow strip.
+    TABLE_HEAD = PartSpec::new(1, &room::NONE).falls_back_to(local::BASE);
+    /// Compact key used for table row actions (table-owned, no chassis rows)
+    /// or standalone steppers (`Part::MICRO_KEY.chassis()`, 2 rows + `FOCUS_RING`).
+    MICRO_KEY = PartSpec::new(5, &room::COMPACT)
+        .interactive(local::FOCUS_RING)
+        .falls_back_to(local::KEY);
+    /// In-row segmented group cushion (table-owned).
+    SEGMENT_GROUP_IN_ROW = PartSpec::new(5, &room::WELL).falls_back_to(local::SUNKEN);
+    /// Standalone segmented group cushion.
+    SEGMENT_GROUP = PartSpec::new(5, &room::WELL).falls_back_to(local::SUNKEN);
+    /// Segment inside a segmented group (positioned, flush `SEGMENT_RING`).
+    GROUP_SEGMENT = PartSpec::new(4, &room::COMPACT)
+        .interactive(local::SEGMENT_RING)
+        .positioned()
+        .toned(SEGMENT_TONES);
+    /// Flush focus ring drawn inside a segment or pad (`grow <= 0`, instant).
+    SEGMENT_RING = PartSpec::new(1, &room::NONE).shaped(Shape::FlushRing);
+    /// Compact keycap hint badge (`Idle`, `Disabled`).
+    HINT = PartSpec::new(3, &room::COMPACT).falls_back_to(local::SUNKEN);
+    /// Windowed segment strip cushion ([`Variant::Strip`](crate::Variant::Strip)).
+    STRIP = PartSpec::new(5, &room::WELL).falls_back_to(local::SUNKEN);
+    /// Segment inside a windowed strip (positioned, flush `SEGMENT_RING`).
+    STRIP_SEGMENT = PartSpec::new(4, &room::COMPACT)
+        .interactive(local::SEGMENT_RING)
+        .positioned()
+        .toned(SEGMENT_TONES);
+    /// A windowed strip's page key (`‹` / `›`, standalone cushion with `FOCUS_RING`).
+    STRIP_KEY = PartSpec::new(5, &room::COMPACT)
+        .interactive(local::FOCUS_RING)
+        .falls_back_to(local::KEY);
+    /// Status chip pill (toned in all five finishes).
+    CHIP = PartSpec::new(4, &room::COMPACT).toned(STATUS_TONES);
+    /// Status LED indicator (pip + glow, toned in all five finishes).
+    LED = PartSpec::new(2, &room::LED).toned(STATUS_TONES);
+    /// Outcome readout well: what a confirm will do (refusable;
+    /// `Positive`/`Negative` tone one edge).
+    READOUT = PartSpec::new(5, &room::WELL)
+        .refusable()
+        .toned(&[Finish::Positive, Finish::Negative]);
+}
+
+/// Catalog 0: kui-widgets' parts and node kinds. Every window registers it
+/// first.
+pub static WIDGETS: Catalog = Catalog::new(
+    CatalogId::WIDGETS,
+    "widgets",
+    crate::kinds::NAMES,
+    &WIDGET_PARTS,
+);
+
+/// A catalog: one owner's parts and node kinds under one [`CatalogId`].
+///
+/// It is registered with a window at start-up (`kui::App::catalog`,
+/// [`crate::Theme::install_with`]). Catalog 0 ([`WIDGETS`]) is always
+/// registered; two catalogs with one id stop the install.
+///
+/// [`Self::new`] checks the parts in const, so a `static` catalog that
+/// breaks a rule does not compile: each spec sits at its own index in the
+/// catalog, an interactive part takes a catalog-0 ring part and two rows,
+/// and every fallback keeps the rule in the module docs.
+///
+/// ```
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::Part;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(3, &room::WELL)
+///     .falls_back_to(Part::SUNKEN.id())
+///     .named("DIAL", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// assert_eq!(CATALOG.part(0).map(Part::fallback), Some(Some(Part::SUNKEN)));
+/// ```
+///
+/// A part whose cap is below its fallback's does not build (the error
+/// code is not checked; the passing twin is the example above):
+///
+/// ```compile_fail
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::Part;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(2, &room::WELL)
+///     .falls_back_to(Part::SUNKEN.id())
+///     .named("DIAL", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// ```
+///
+/// An interactive part (one with rows) whose fallback has none does not
+/// build either (passing twin: a key that falls back to `KEY`, as
+/// `MICRO_KEY` does):
+///
+/// ```compile_fail
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::Part;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(5, &room::KEY)
+///     .interactive(Part::FOCUS_RING.id())
+///     .falls_back_to(Part::RAISED.id())
+///     .named("KNOB", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// ```
+///
+/// ```
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::Part;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(5, &room::KEY)
+///     .interactive(Part::FOCUS_RING.id())
+///     .falls_back_to(Part::KEY.id())
+///     .named("KNOB", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// assert_eq!(CATALOG.part(0).map(Part::cap), Some(5));
+/// ```
+#[derive(Debug)]
+pub struct Catalog {
+    id: CatalogId,
+    name: &'static str,
+    kinds: &'static [(u8, &'static str)],
+    parts: &'static [PartSpec],
+}
+
+impl Catalog {
+    /// Catalog `id`, named `name`, with node kind names `kinds` (each a
+    /// local number and its name; the crate's `kui_types::kinds!` list's
+    /// `NAMES`) and part specs `parts`, by local index.
+    ///
+    /// # Panics
+    ///
+    /// At compile time in a `static`, when a part breaks a catalog rule
+    /// (the message names it), or two kind names share a number.
+    #[must_use]
+    pub const fn new(
+        id: CatalogId,
+        name: &'static str,
+        kinds: &'static [(u8, &'static str)],
+        parts: &'static [PartSpec],
+    ) -> Self {
+        assert!(
+            parts.len() <= 256,
+            "a catalog holds at most 256 parts (local indices 0-255)"
+        );
+        assert!(
+            specs_at_their_index(id, parts),
+            "each of a catalog's specs is a part of the catalog at its own local index"
+        );
+        assert!(
+            rings_are_ring_parts(parts),
+            "an interactive part's ring is a catalog-0 ring part, and it owns two chassis rows; \
+             a part with no ring owns none"
+        );
+        assert!(
+            fallbacks_in_catalog_0(id, parts),
+            "a fallback is a catalog-0 part, and an earlier one for a catalog-0 part"
+        );
+        assert!(
+            fallback_caps_fit(parts),
+            "a part's cap is at least its fallback's, so the fallback never draws past its reserve"
+        );
+        assert!(
+            fallbacks_keep_shape(parts),
+            "a part falls back to a part of its shape (box, ring, flush ring), a positioned part \
+             to a positioned one and a refusable part to a refusable one"
+        );
+        assert!(
+            fallbacks_keep_rows(parts),
+            "an interactive part (with chassis rows) falls back to an interactive part"
+        );
+        assert!(
+            fallbacks_keep_tones(parts),
+            "a part's toned finishes are toned in its fallback"
+        );
+        assert!(
+            kind_names_distinct(kinds),
+            "two of a catalog's kind names share a local number"
+        );
+        Self {
+            id,
+            name,
+            kinds,
+            parts,
+        }
+    }
+
+    /// Its id.
+    #[must_use]
+    pub const fn id(&self) -> CatalogId {
+        self.id
+    }
+
+    /// Its name, as debug output and install's messages print it.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Its node kinds' names: each a local number and its name.
+    #[must_use]
+    pub const fn kinds(&self) -> &'static [(u8, &'static str)] {
+        self.kinds
+    }
+
+    /// Its part specs, by local index.
+    #[must_use]
+    pub const fn parts(&self) -> &'static [PartSpec] {
+        self.parts
+    }
+
+    /// Its part at local index `local`, if it has one.
+    #[must_use]
+    pub const fn part(&self, local: u8) -> Option<Part> {
+        if (local as usize) < self.parts.len() {
+            Some(Part::of(&self.parts[local as usize]))
+        } else {
+            None
+        }
+    }
+
+    /// The name of its node kind `local`, if it names one.
+    #[must_use]
+    pub fn kind_name(&self, local: u8) -> Option<&'static str> {
+        self.kinds
+            .iter()
+            .find(|&&(at, _)| at == local)
+            .map(|&(_, name)| name)
+    }
+}
+
+/// Whether every spec of `parts` is part `i` of catalog `id` at index `i`,
+/// so a part's local index finds its spec and its rows.
+const fn specs_at_their_index(id: CatalogId, parts: &[PartSpec]) -> bool {
     let mut i = 0;
-    while i < PARTS {
-        let id = WIDGET_PARTS[i].id;
-        if id.get() != PartId::of(CatalogId::WIDGETS, i as u8).get() {
+    while i < parts.len() {
+        if parts[i].id.get() != PartId::of(id, i as u8).get() {
             return false;
         }
         i += 1;
@@ -292,18 +655,52 @@ const fn widget_parts_local_matches_index() -> bool {
     true
 }
 
-/// Whether every spec's ring is a catalog-0 ring part (not a box), so
-/// [`Part::ring`] finds it by its local index.
-const fn widget_rings_are_ring_parts() -> bool {
+/// Catalog 0's spec `id` names, if `id` is a catalog-0 part.
+const fn widget_spec(id: PartId) -> Option<&'static PartSpec> {
+    if id.catalog().get() == CatalogId::WIDGETS.get() && (id.local() as usize) < PARTS {
+        Some(&WIDGET_PARTS[id.local() as usize])
+    } else {
+        None
+    }
+}
+
+/// Whether every ring is a catalog-0 ring part (not a box), and a part
+/// owns two chassis rows exactly when it takes a ring.
+const fn rings_are_ring_parts(parts: &[PartSpec]) -> bool {
     let mut i = 0;
-    while i < PARTS {
-        if let Some(ring) = WIDGET_PARTS[i].ring {
-            let ring_local = ring.local() as usize;
-            let in_widgets = ring.catalog().get() == CatalogId::WIDGETS.get();
-            if !in_widgets
-                || ring_local >= PARTS
-                || matches!(WIDGET_PARTS[ring_local].shape, Shape::Box)
-            {
+    while i < parts.len() {
+        let spec = &parts[i];
+        match spec.ring {
+            Some(ring) => {
+                let ring_part = match widget_spec(ring) {
+                    Some(ring_part) => ring_part,
+                    None => return false,
+                };
+                if ring_part.shape.is(Shape::Box) || spec.rows != 2 {
+                    return false;
+                }
+            }
+            None => {
+                if spec.rows != 0 {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether every fallback is a catalog-0 part, and an earlier one when the
+/// part is itself in catalog 0 (so catalog 0 resolves in one pass).
+const fn fallbacks_in_catalog_0(id: CatalogId, parts: &'static [PartSpec]) -> bool {
+    let mut i = 0;
+    while i < parts.len() {
+        if let Some(fallback) = parts[i].fallback {
+            if widget_spec(fallback).is_none() {
+                return false;
+            }
+            if id.get() == CatalogId::WIDGETS.get() && fallback.local() as usize >= i {
                 return false;
             }
         }
@@ -312,14 +709,28 @@ const fn widget_rings_are_ring_parts() -> bool {
     true
 }
 
-/// Whether a part owns two chassis rows exactly when it takes a ring (an
-/// interactive part), and none otherwise.
-const fn widget_rows_match_rings() -> bool {
+/// Each spec of `parts` with a fallback, and the fallback's spec.
+const fn fallback_pair(
+    parts: &'static [PartSpec],
+    i: usize,
+) -> Option<(&'static PartSpec, &'static PartSpec)> {
+    let spec = &parts[i];
+    match spec.fallback {
+        Some(fallback) => match widget_spec(fallback) {
+            Some(target) => Some((spec, target)),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// Whether each part's cap covers its fallback's.
+const fn fallback_caps_fit(parts: &'static [PartSpec]) -> bool {
     let mut i = 0;
-    while i < PARTS {
-        let spec = &WIDGET_PARTS[i];
-        let rows = if spec.ring.is_some() { 2 } else { 0 };
-        if spec.rows != rows {
+    while i < parts.len() {
+        if let Some((spec, target)) = fallback_pair(parts, i)
+            && spec.cap < target.cap
+        {
             return false;
         }
         i += 1;
@@ -327,43 +738,86 @@ const fn widget_rows_match_rings() -> bool {
     true
 }
 
-const _: () = assert!(
-    widget_parts_local_matches_index(),
-    "WIDGET_PARTS holds catalog 0's specs at their local indices"
-);
-const _: () = assert!(
-    widget_rings_are_ring_parts(),
-    "a part's ring is a catalog-0 ring part"
-);
-const _: () = assert!(
-    widget_rows_match_rings(),
-    "a part owns chassis rows exactly when it takes a ring"
-);
+/// Whether each part falls back to a part of its shape, a positioned part
+/// to a positioned one and a refusable part to a refusable one.
+const fn fallbacks_keep_shape(parts: &'static [PartSpec]) -> bool {
+    let mut i = 0;
+    while i < parts.len() {
+        if let Some((spec, target)) = fallback_pair(parts, i)
+            && (!spec.shape.is(target.shape)
+                || (spec.positioned && !target.positioned)
+                || (spec.refusable && !target.refusable))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether each part with chassis rows falls back to a part with rows.
+const fn fallbacks_keep_rows(parts: &'static [PartSpec]) -> bool {
+    let mut i = 0;
+    while i < parts.len() {
+        if let Some((spec, target)) = fallback_pair(parts, i)
+            && spec.rows > 0
+            && target.rows == 0
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether each part's toned finishes are toned in its fallback.
+const fn fallbacks_keep_tones(parts: &'static [PartSpec]) -> bool {
+    let mut i = 0;
+    while i < parts.len() {
+        if let Some((spec, target)) = fallback_pair(parts, i)
+            && !spec.toned.within(target.toned)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether no two kind names share a local number.
+const fn kind_names_distinct(kinds: &[(u8, &str)]) -> bool {
+    let mut i = 0;
+    while i < kinds.len() {
+        let mut j = i + 1;
+        while j < kinds.len() {
+            if kinds[i].0 == kinds[j].0 {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
 const _: () = assert!(FINISHES <= 8, "a FinishSet holds one bit per finish");
 const _: () = assert!(
     size_of::<Part>() == 2 * size_of::<usize>() && size_of::<Option<Part>>() == size_of::<Part>(),
     "a part is two words: its id and its spec reference (16 bytes on 64-bit targets)"
 );
 
-impl Part {
-    /// Catalog 0's part at local index `local`.
-    pub(crate) const fn widget(local: u8) -> Self {
-        Self::of(&WIDGET_PARTS[local as usize])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
 
-    use super::{WIDGET_PARTS, local};
+    use super::{WIDGET_PARTS, WIDGETS, local};
     use crate::dashboard;
     use crate::feel::{Finish, PARTS, Part};
 
     /// Every catalog-0 part constant, its name and its local index: a third
     /// list beside `local` and [`WIDGET_PARTS`], so a constant pointing at
     /// another part's spec, or a spec named for another part, fails.
-    const NAMED: [(Part, &str, u8); PARTS] = [
+    const NAMED: [(Part, &str, super::PartId); PARTS] = [
         (Part::KEY, "KEY", local::KEY),
         (Part::FOCUS_RING, "FOCUS_RING", local::FOCUS_RING),
         (Part::FIELD_RING, "FIELD_RING", local::FIELD_RING),
@@ -372,8 +826,6 @@ mod tests {
         (Part::RAISED, "RAISED", local::RAISED),
         (Part::FLOAT, "FLOAT", local::FLOAT),
         (Part::ROW, "ROW", local::ROW),
-        (dashboard::HALF_ROW, "HALF_ROW", local::HALF_ROW),
-        (dashboard::CENTER_CELL, "CENTER_CELL", local::CENTER_CELL),
         (Part::ROW_MARK, "ROW_MARK", local::ROW_MARK),
         (Part::TABLE_HEAD, "TABLE_HEAD", local::TABLE_HEAD),
         (Part::MICRO_KEY, "MICRO_KEY", local::MICRO_KEY),
@@ -389,8 +841,6 @@ mod tests {
         (Part::STRIP, "STRIP", local::STRIP),
         (Part::STRIP_SEGMENT, "STRIP_SEGMENT", local::STRIP_SEGMENT),
         (Part::STRIP_KEY, "STRIP_KEY", local::STRIP_KEY),
-        (dashboard::ACTION_BAY, "ACTION_BAY", local::ACTION_BAY),
-        (dashboard::ACTION_PAD, "ACTION_PAD", local::ACTION_PAD),
         (Part::CHIP, "CHIP", local::CHIP),
         (Part::LED, "LED", local::LED),
         (Part::READOUT, "READOUT", local::READOUT),
@@ -399,10 +849,10 @@ mod tests {
     #[test]
     fn each_constant_points_at_its_own_spec() {
         let mut seen = [false; PARTS];
-        for (part, name, local) in NAMED {
-            let i = usize::from(local);
+        for (part, name, id) in NAMED {
+            let i = usize::from(id.local());
             assert_eq!(part.spec().name, name, "{name}'s spec");
-            assert_eq!(part.id().local(), local, "{name}'s local index");
+            assert_eq!(part.id(), id, "{name}'s id");
             assert!(
                 std::ptr::eq(part.spec(), &raw const WIDGET_PARTS[i]),
                 "{name} reads WIDGET_PARTS[{i}]"
@@ -410,48 +860,87 @@ mod tests {
             assert!(!seen[i], "{name} is listed once");
             seen[i] = true;
         }
+        assert_eq!(Part::ALL.len(), PARTS);
+        for (i, part) in Part::ALL.iter().enumerate() {
+            assert!(std::ptr::eq(part.spec(), &raw const WIDGET_PARTS[i]));
+        }
+        assert_eq!(WIDGETS.parts().len(), PARTS);
     }
 
-    /// Each part's facts, as the part enum's match arms gave them before the
-    /// handle (read from that enum and pinned here, so a changed fact is a
-    /// reviewed edit of this list).
+    /// `Part::ALL` is a reference to one static, so a use copies one
+    /// pointer, not the table.
+    #[test]
+    fn part_all_is_one_static() {
+        let all: &'static [Part; PARTS] = Part::ALL;
+        assert!(std::ptr::eq(all, &raw const crate::feel::ALL_PARTS));
+    }
+
+    /// The dashboard catalog's four constants point at its own specs, in
+    /// its own catalog.
+    #[test]
+    fn dashboard_constants_point_at_their_specs() {
+        let named = [
+            (dashboard::HALF_ROW, "HALF_ROW"),
+            (dashboard::CENTER_CELL, "CENTER_CELL"),
+            (dashboard::ACTION_BAY, "ACTION_BAY"),
+            (dashboard::ACTION_PAD, "ACTION_PAD"),
+        ];
+        assert_eq!(dashboard::CATALOG.parts().len(), named.len());
+        for (i, (part, name)) in named.into_iter().enumerate() {
+            assert_eq!(part.spec().name, name);
+            assert_eq!(part.id().catalog(), dashboard::CATALOG.id());
+            assert_eq!(usize::from(part.id().local()), i);
+            assert!(std::ptr::eq(
+                part.spec(),
+                &raw const dashboard::CATALOG.parts()[i]
+            ));
+        }
+    }
+
+    /// Each part's facts, read from the specs and pinned here, so a changed
+    /// fact is a reviewed edit of this list. MICRO_KEY's and STRIP_KEY's
+    /// caps rose from 4 to 5 so they fall back to KEY.
     const FACTS: &str = "\
-KEY: cap 5, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {Primary, Positive, Negative}
-FOCUS_RING: cap 1, rows 0, ring None, Ring, positioned false, refusable false, toned {}
-FIELD_RING: cap 1, rows 0, ring None, Ring, positioned false, refusable false, toned {}
-BASE: cap 1, rows 0, ring None, Box, positioned false, refusable false, toned {}
-SUNKEN: cap 3, rows 0, ring None, Box, positioned false, refusable false, toned {}
-RAISED: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}
-FLOAT: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}
-ROW: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}
-HALF_ROW: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}
-CENTER_CELL: cap 3, rows 0, ring None, Box, positioned false, refusable false, toned {}
-ROW_MARK: cap 1, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Warning}
-TABLE_HEAD: cap 1, rows 0, ring None, Box, positioned false, refusable false, toned {}
-MICRO_KEY: cap 4, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {}
-SEGMENT_GROUP_IN_ROW: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}
-SEGMENT_GROUP: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}
-GROUP_SEGMENT: cap 4, rows 2, ring Some(SEGMENT_RING), Box, positioned true, refusable false, toned {Positive, Negative, Warning}
-SEGMENT_RING: cap 1, rows 0, ring None, FlushRing, positioned false, refusable false, toned {}
-HINT: cap 3, rows 0, ring None, Box, positioned false, refusable false, toned {}
-STRIP: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}
-STRIP_SEGMENT: cap 4, rows 2, ring Some(SEGMENT_RING), Box, positioned true, refusable false, toned {Positive, Negative, Warning}
-STRIP_KEY: cap 4, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {}
-ACTION_BAY: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}
-ACTION_PAD: cap 5, rows 2, ring Some(SEGMENT_RING), Box, positioned true, refusable true, toned {Positive, Negative, Warning}
-CHIP: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Positive, Negative, Warning}
-LED: cap 2, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Positive, Negative, Warning}
-READOUT: cap 5, rows 0, ring None, Box, positioned false, refusable true, toned {Positive, Negative}
+KEY: cap 5, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {Primary, Positive, Negative}, fallback None
+FOCUS_RING: cap 1, rows 0, ring None, Ring, positioned false, refusable false, toned {}, fallback None
+FIELD_RING: cap 1, rows 0, ring None, Ring, positioned false, refusable false, toned {}, fallback None
+BASE: cap 1, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback None
+SUNKEN: cap 3, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback None
+RAISED: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback None
+FLOAT: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback None
+ROW: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback None
+ROW_MARK: cap 1, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Warning}, fallback None
+TABLE_HEAD: cap 1, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(BASE)
+MICRO_KEY: cap 5, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {}, fallback Some(KEY)
+SEGMENT_GROUP_IN_ROW: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(SUNKEN)
+SEGMENT_GROUP: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(SUNKEN)
+GROUP_SEGMENT: cap 4, rows 2, ring Some(SEGMENT_RING), Box, positioned true, refusable false, toned {Positive, Negative, Warning}, fallback None
+SEGMENT_RING: cap 1, rows 0, ring None, FlushRing, positioned false, refusable false, toned {}, fallback None
+HINT: cap 3, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(SUNKEN)
+STRIP: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(SUNKEN)
+STRIP_SEGMENT: cap 4, rows 2, ring Some(SEGMENT_RING), Box, positioned true, refusable false, toned {Positive, Negative, Warning}, fallback None
+STRIP_KEY: cap 5, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {}, fallback Some(KEY)
+CHIP: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Positive, Negative, Warning}, fallback None
+LED: cap 2, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Positive, Negative, Warning}, fallback None
+READOUT: cap 5, rows 0, ring None, Box, positioned false, refusable true, toned {Positive, Negative}, fallback None
+HALF_ROW: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(ROW)
+CENTER_CELL: cap 3, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(SUNKEN)
+ACTION_BAY: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(RAISED)
+ACTION_PAD: cap 5, rows 2, ring Some(SEGMENT_RING), Box, positioned true, refusable true, toned {Positive, Negative, Warning}, fallback None
 ";
 
     #[test]
     fn facts_are_pinned() {
         let mut out = String::new();
-        for part in Part::ALL {
+        let parts = Part::ALL
+            .iter()
+            .copied()
+            .chain(dashboard::CATALOG.parts().iter().map(Part::of));
+        for part in parts {
             let spec = part.spec();
             writeln!(
                 out,
-                "{part:?}: cap {}, rows {}, ring {:?}, {:?}, positioned {}, refusable {}, toned {:?}",
+                "{part:?}: cap {}, rows {}, ring {:?}, {:?}, positioned {}, refusable {}, toned {:?}, fallback {:?}",
                 part.cap(),
                 spec.rows,
                 part.ring(),
@@ -459,14 +948,14 @@ READOUT: cap 5, rows 0, ring None, Box, positioned false, refusable true, toned 
                 part.positioned(),
                 part.refusable(),
                 spec.toned,
+                part.fallback(),
             )
             .expect("a String takes every write");
+            for finish in Finish::ALL {
+                assert_eq!(part.toned(finish), spec.toned.contains(finish));
+            }
+            assert_eq!(part.required(), part.fallback().is_none());
         }
         assert_eq!(out, FACTS);
-        for part in Part::ALL {
-            for finish in Finish::ALL {
-                assert_eq!(part.toned(finish), part.spec().toned.contains(finish));
-            }
-        }
     }
 }

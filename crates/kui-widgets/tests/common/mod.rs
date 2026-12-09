@@ -217,7 +217,8 @@ pub struct Window {
 
 impl Window {
     /// A window of `keys` and `swatches` under `theme`, at `scale`, its
-    /// first frame run.
+    /// first frame run. The dashboard catalog is registered with every
+    /// installed theme, so a swatch of its parts draws its row.
     pub fn new(theme: &Theme, keys: &[Spec], swatches: &[Swatch], scale: f32) -> Self {
         Self::make(theme, true, keys, swatches, scale, |_, _, _| {})
     }
@@ -271,7 +272,7 @@ impl Window {
                 clicks: cx.local(Vec::with_capacity(1024)),
             });
             let themes = install.then(|| {
-                let themes = theme.install(&mut lease);
+                let themes = theme.install_with(&mut lease, &[&kui_widgets::dashboard::CATALOG]);
                 setup(&mut lease, themes, st);
                 themes
             });

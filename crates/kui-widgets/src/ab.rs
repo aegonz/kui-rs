@@ -30,11 +30,12 @@ use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, PresentTime, RowWrite};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
-use crate::catalog::Shape;
+use crate::catalog::{Catalog, PartId, PartSpec, Shape, room};
 use crate::chassis::CH_PRESS;
+use crate::dashboard;
 use crate::feel::{
-    Curve, FINISHES, Feel, Finish, Layer, MOTION_MS, PARTS, Part, PartDraw, Position, Press,
-    Recipe, State, Sweep, Transition, paint_part,
+    CatalogLook, Curve, FINISHES, Feel, Finish, Kernel, Layer, MOTION_MS, PARTS, Part, PartDraw,
+    PartRow, Position, Press, Recipe, State, Sweep, Transition, paint_part,
 };
 use crate::fx::{Ambient, AmbientKind, Anchor, Blend, EffectSet, Emitter, Sprite, States};
 use crate::look::{Theme, WidgetProps};
@@ -1436,12 +1437,59 @@ const ALT_FLUSH_RING: &[Layer] = &[Layer::Ring {
     token: Token::Success,
 }];
 
+/// Every part the board mounts, catalog 0's and the dashboard catalog's,
+/// in the order the board was laid out in when all 26 were catalog 0's.
+static BENCH_PARTS: [Part; BENCH_PART_COUNT] = [
+    Part::KEY,
+    Part::FOCUS_RING,
+    Part::FIELD_RING,
+    Part::BASE,
+    Part::SUNKEN,
+    Part::RAISED,
+    Part::FLOAT,
+    Part::ROW,
+    dashboard::HALF_ROW,
+    dashboard::CENTER_CELL,
+    Part::ROW_MARK,
+    Part::TABLE_HEAD,
+    Part::MICRO_KEY,
+    Part::SEGMENT_GROUP_IN_ROW,
+    Part::SEGMENT_GROUP,
+    Part::GROUP_SEGMENT,
+    Part::SEGMENT_RING,
+    Part::HINT,
+    Part::STRIP,
+    Part::STRIP_SEGMENT,
+    Part::STRIP_KEY,
+    dashboard::ACTION_BAY,
+    dashboard::ACTION_PAD,
+    Part::CHIP,
+    Part::LED,
+    Part::READOUT,
+];
+
+/// How many parts the parts board mounts: catalog 0's and the dashboard
+/// catalog's.
+const BENCH_PART_COUNT: usize = PARTS + 4;
+
+/// `part`'s index in [`BENCH_PARTS`].
+const fn bench_index(part: Part) -> usize {
+    let mut i = 0;
+    while i < BENCH_PART_COUNT {
+        if BENCH_PARTS[i].is(part) {
+            return i;
+        }
+        i += 1;
+    }
+    panic!("a part the parts board mounts")
+}
+
 #[allow(clippy::large_stack_arrays)]
-static PARTS_SWITCH_RECIPES: [[Recipe; FINISHES]; PARTS] = {
-    let mut out = [[*probe::FEEL.recipe(Part::KEY, Finish::Neutral); FINISHES]; PARTS];
+static PARTS_SWITCH_RECIPES: [[Recipe; FINISHES]; BENCH_PART_COUNT] = {
+    let mut out = [[*probe::FEEL.recipe(Part::KEY, Finish::Neutral); FINISHES]; BENCH_PART_COUNT];
     let mut p = 0;
-    while p < PARTS {
-        let part = Part::ALL[p];
+    while p < BENCH_PART_COUNT {
+        let part = BENCH_PARTS[p];
         let mut f = 0;
         while f < FINISHES {
             let mut r = *probe::FEEL.recipe(part, Finish::ALL[f]);
@@ -1479,18 +1527,45 @@ static PARTS_SWITCH_RECIPES: [[Recipe; FINISHES]; PARTS] = {
     out
 };
 
+/// [`PARTS_SWITCH_RECIPES`]' row for `part`.
+const fn bench_row(part: Part) -> PartRow {
+    let i = bench_index(part);
+    let r = &PARTS_SWITCH_RECIPES[i];
+    PartRow::of([&r[0], &r[1], &r[2], &r[3], &r[4]])
+}
+
+/// The parts-switch feel's rows for the dashboard catalog.
+static PARTS_SWITCH_DASHBOARD_ROWS: [Option<PartRow>; 4] = [
+    Some(bench_row(dashboard::HALF_ROW)),
+    Some(bench_row(dashboard::CENTER_CELL)),
+    Some(bench_row(dashboard::ACTION_BAY)),
+    Some(bench_row(dashboard::ACTION_PAD)),
+];
+
+/// The parts-switch feel's look of the dashboard catalog.
+static PARTS_SWITCH_DASHBOARD: CatalogLook =
+    CatalogLook::new(&dashboard::CATALOG, &PARTS_SWITCH_DASHBOARD_ROWS);
+
 static PARTS_SWITCH: Feel = {
-    let mut table = [[&PARTS_SWITCH_RECIPES[0][0]; FINISHES]; PARTS];
+    let mut feel = Feel::new(
+        "bench parts switch",
+        Kernel {
+            key: bench_row(Part::KEY),
+            focus_ring: bench_row(Part::FOCUS_RING),
+            field_ring: bench_row(Part::FIELD_RING),
+            base: bench_row(Part::BASE),
+            sunken: bench_row(Part::SUNKEN),
+            raised: bench_row(Part::RAISED),
+            float: bench_row(Part::FLOAT),
+        },
+        probe::SCROLL_METRICS,
+    );
     let mut p = 0;
     while p < PARTS {
-        let mut f = 0;
-        while f < FINISHES {
-            table[p][f] = &PARTS_SWITCH_RECIPES[p][f];
-            f += 1;
-        }
+        feel = feel.row(Part::ALL[p], bench_row(Part::ALL[p]));
         p += 1;
     }
-    Feel::new("bench parts switch", table, probe::SCROLL_METRICS)
+    feel.with_catalog(&PARTS_SWITCH_DASHBOARD)
 };
 
 const _: () = assert!(PARTS_SWITCH.fits());
@@ -1564,7 +1639,7 @@ impl Component for PartsBoard {
 }
 
 /// `widgets/feel_switch_parts` (`MT-D6 §11` item 11): switches a scope holding
-/// every [`Part`].
+/// every [`Part`] of catalog 0 and the dashboard catalog (registered).
 ///
 /// Mounts all 26 [`Part`]s across all 5 [`Finish`]es (plus all 4 [`Position`]s
 /// × 2 [`Axis`]es on every positioned part = 235 tiles). Every switch frame
@@ -1593,7 +1668,7 @@ impl FeelSwitchPartsLoad {
     #[must_use]
     pub fn with_feels(theme: Theme, other_feel: &'static Feel) -> Self {
         let mut tiles = Vec::with_capacity(235);
-        for part in Part::ALL {
+        for &part in &BENCH_PARTS {
             for finish in Finish::ALL {
                 if part.positioned() {
                     for position in [
@@ -1631,7 +1706,7 @@ impl FeelSwitchPartsLoad {
         unrooted.set_viewport(1_024, 1_024, 1.0);
         let (themes, other) = {
             let mut lease = unrooted.lease();
-            let themes = theme.install(&mut lease);
+            let themes = theme.install_with(&mut lease, &[&dashboard::CATALOG]);
             let other = themes.add_feel(&mut lease, other_feel);
             (themes, other)
         };
@@ -1732,5 +1807,229 @@ impl FeelSwitchPartsLoad {
 impl Default for FeelSwitchPartsLoad {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `widgets/declared_part_paint_1k`: 1,000 bodies repainted by one cell flip,
+// painting KEY, an app catalog's part the feel styles, or one it lends.
+// ---------------------------------------------------------------------------
+
+/// The bench's app catalog.
+const BENCH_CATALOG: CatalogId = CatalogId::app(0);
+
+/// The bench catalog's parts: a key the feel styles, and one it lends
+/// (`KEY`'s row).
+static BENCH_SPECS: [PartSpec; 2] = [
+    PartSpec::new(5, &room::KEY)
+        .interactive(Part::FOCUS_RING.id())
+        .falls_back_to(Part::KEY.id())
+        .named("BENCH_STYLED", PartId::of(BENCH_CATALOG, 0)),
+    PartSpec::new(5, &room::KEY)
+        .interactive(Part::FOCUS_RING.id())
+        .falls_back_to(Part::KEY.id())
+        .named("BENCH_LENT", PartId::of(BENCH_CATALOG, 1)),
+];
+
+/// The bench's app catalog (`0x40`).
+static BENCH: Catalog = Catalog::new(BENCH_CATALOG, "bench", &[], &BENCH_SPECS);
+
+/// The probe feel's look of the bench catalog: the styled part takes a key
+/// recipe of its own (the probe key's, at its own address); the lent part
+/// has no row.
+static BENCH_STYLED_KEY: Recipe = *probe::FEEL.recipe(Part::KEY, Finish::Neutral);
+static BENCH_ROWS: [Option<PartRow>; 1] = [Some(PartRow::all(&BENCH_STYLED_KEY))];
+static BENCH_LOOK: CatalogLook = CatalogLook::new(&BENCH, &BENCH_ROWS);
+static BENCH_FEEL: Feel = probe::FEEL
+    .derive("bench declared")
+    .with_catalog(&BENCH_LOOK);
+
+/// Which part [`DeclaredPartPaintLoad`]'s bodies paint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredArm {
+    /// Catalog 0's [`Part::KEY`]: the baseline arm.
+    Key,
+    /// An app catalog's part the feel styles.
+    Styled,
+    /// An app catalog's part the feel does not style: `KEY`'s row, lent.
+    Lent,
+}
+
+impl DeclaredArm {
+    /// The part the arm paints.
+    #[must_use]
+    pub const fn part(self) -> Part {
+        match self {
+            Self::Key => Part::KEY,
+            Self::Styled => Part::of(&BENCH_SPECS[0]),
+            Self::Lent => Part::of(&BENCH_SPECS[1]),
+        }
+    }
+}
+
+kui_core::state! {
+    /// [`DeclaredPartPaintLoad`]'s state.
+    struct Lit {
+        /// Read in Paint by every tile: its flip repaints them all.
+        on: Local<bool>,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DeclaredTile {
+    part: Part,
+    lit: StateId<Lit>,
+}
+
+struct DeclaredTileBody;
+
+impl Body for DeclaredTileBody {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let t = rd.widget::<DeclaredTile>();
+        let on = *rd.local(&rd.state(t.lit).on);
+        let recipe = t.look.recipe(rd, t.part, Finish::Neutral);
+        let size = cx.size();
+        let state = if on { State::Hover } else { State::Idle };
+        let _ = paint_part(
+            cx,
+            t.look,
+            PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]),
+        );
+    }
+}
+
+impl Widget for DeclaredTile {
+    type Body = DeclaredTileBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            reserve: self.part.chassis().reserve,
+            ..MountSpec::new(NodeKind::of(CatalogId::TEST, 251)).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> DeclaredTileBody {
+        DeclaredTileBody
+    }
+}
+
+#[derive(PartialEq)]
+struct DeclaredBoard {
+    part: Part,
+    lit: StateId<Lit>,
+}
+
+impl Component for DeclaredBoard {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let fixed = SizedBox::fixed(Size::new(48.0, 32.0));
+        let tile = DeclaredTile {
+            part: self.part,
+            lit: self.lit,
+        };
+        ui.column().gap(2.0).show(|ui| {
+            for r in 0..KEYS / ROW {
+                ui.row().gap(2.0).key(r as u64).show(|ui| {
+                    for c in 0..ROW {
+                        ui.sized(fixed).key(c as u64).show(|ui| {
+                            ui.add(tile);
+                        });
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// `widgets/declared_part_paint_1k`: [`KEYS`] tiles painting one part,
+/// all repainted by one cell flip per frame (idle and hover alternate).
+///
+/// The arms paint [`Part::KEY`], an app catalog's part the feel styles,
+/// or one it lends `KEY`'s row to ([`DeclaredArm`]): a part read is the
+/// same loads for each (its catalog's cell slice, a bounds check, the
+/// cell), so the styled and lent arms stay within the noise of the KEY
+/// arm. The bench catalog is registered with the window.
+pub struct DeclaredPartPaintLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    lit: StateId<Lit>,
+    on: bool,
+}
+
+impl DeclaredPartPaintLoad {
+    /// The board painting `arm`'s part, past its first frame.
+    ///
+    /// # Panics
+    ///
+    /// When the first frame did not paint every tile.
+    #[must_use]
+    pub fn new(arm: DeclaredArm) -> Self {
+        let config = Config {
+            nodes: KEYS * 2 + 256,
+            rows: 64,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let (themes, lit) = {
+            let mut lease = unrooted.lease();
+            let theme = Theme::new(probe::SCHEME, probe::PALETTE, &BENCH_FEEL);
+            let themes = theme.install_with(&mut lease, &[&BENCH]);
+            let lit = lease.insert_state(|cx| Lit {
+                on: cx.local(false),
+            });
+            (themes, lit)
+        };
+        let mut phases = unrooted.root(themes.root(DeclaredBoard {
+            part: arm.part(),
+            lit,
+        }));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 512 << 10,
+            segments: KEYS + 64,
+            runs: KEYS * 2 + 128,
+            edits: KEYS + 64,
+            ids: KEYS + 64,
+        });
+        let first = run(&mut phases, &mut delta);
+        assert!(first.lane(PAINT) >= KEYS as u64, "every tile painted");
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            lit,
+            on: false,
+        }
+    }
+
+    /// One frame: the cell flips and every tile repaints in its new state.
+    ///
+    /// # Panics
+    ///
+    /// When a lane other than Paint ran, or a tile did not repaint.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        self.on = !self.on;
+        let on = self.on;
+        self.phases
+            .lease()
+            .update(self.lit, |lit, marks| lit.on.set(marks, on));
+        let visits = run(&mut self.phases, &mut self.delta);
+        assert_eq!(visits.lane(BUILD), 0, "declared_part_paint runs 0 Build");
+        assert_eq!(
+            visits.lane(MEASURE),
+            0,
+            "declared_part_paint runs 0 Measure"
+        );
+        assert_eq!(visits.lane(PLACE), 0, "declared_part_paint runs 0 Place");
+        assert_eq!(
+            visits.lane(PAINT),
+            KEYS as u64,
+            "declared_part_paint repaints every tile"
+        );
+        self.delta.reset();
+        fold(visits)
     }
 }

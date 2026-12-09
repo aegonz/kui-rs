@@ -31,7 +31,7 @@ use kui_dashboard::{
     TileId, TileKind, Tiles,
 };
 use kui_records::{DeltaCapacity, FrameDelta, RowIndex, RowKind};
-use kui_widgets::feel::{FINISHES, PARTS, STATES, StateLook};
+use kui_widgets::feel::{STATES, StateLook};
 use kui_widgets::probe::{FEEL, THEME};
 use kui_widgets::{
     Component, Feel, Finish, Look, Part, Recipe, ScrollAxes, ScrollState, Themes, Token, Ui,
@@ -95,27 +95,10 @@ static TINTED_RAISED: Recipe = {
 };
 
 /// The probe feel with a thicker Raised rim.
-static THICK: Feel = Feel::new("Thick", with_raised(&THICK_RAISED), FEEL.scroll_metrics());
+static THICK: Feel = FEEL.derive("Thick").part(Part::RAISED, &THICK_RAISED);
 
 /// The probe feel with another Raised rim colour.
-static TINTED: Feel = Feel::new("Tinted", with_raised(&TINTED_RAISED), FEEL.scroll_metrics());
-
-/// The probe feel's recipes, with `raised` for every Raised finish.
-const fn with_raised(raised: &'static Recipe) -> [[&'static Recipe; FINISHES]; PARTS] {
-    let mut out = [[raised; FINISHES]; PARTS];
-    let mut p = 0;
-    while p < PARTS {
-        if !Part::ALL[p].is(Part::RAISED) {
-            let mut f = 0;
-            while f < FINISHES {
-                out[p][f] = FEEL.recipe(Part::ALL[p], Finish::ALL[f]);
-                f += 1;
-            }
-        }
-        p += 1;
-    }
-    out
-}
+static TINTED: Feel = FEEL.derive("Tinted").part(Part::RAISED, &TINTED_RAISED);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Bench;

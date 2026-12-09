@@ -13,6 +13,7 @@
 use std::fmt;
 use std::ops::{BitOr, BitOrAssign, Deref};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_core::cells::Local;
 use kui_core::phase::{
@@ -23,7 +24,8 @@ use kui_records::Paint;
 use kui_text::{DeclaredStyles, FontLibrary, TextStyle};
 use kui_types::Color;
 
-use crate::feel::{FINISHES, Feel, Finish, Layout, Part, Recipe, ScrollMetrics};
+use crate::catalog::Catalog;
+use crate::feel::{EMPTY, FINISHES, Feel, Finish, Layout, Part, Recipe, RowSource, ScrollMetrics};
 use crate::theme::{self, AccentBlock, ChromeBlock, Palette, Scheme, Token};
 use crate::themes::Themes;
 
@@ -125,12 +127,14 @@ impl PartialEq for LayoutRef {
 }
 
 kui_core::state! {
-    /// A scope: the recipes and layouts its widgets read, as cells.
+    /// A scope: the recipes and layouts its widgets read, as cells, one
+    /// slice of cells per registered catalog.
     pub struct Scope {
-        /// Each part's recipe in each finish, by `Part` then `Finish`.
-        paint: Box<[Local<RecipeRef>]>,
-        /// Each part's layout, by `Part`.
-        layouts: Box<[Local<LayoutRef>]>,
+        /// Each part's recipe in each finish: by catalog id, then by local
+        /// index and finish. An empty slice is a catalog not registered.
+        paint: [Box<[Local<RecipeRef>]>; 256],
+        /// Each part's layout: by catalog id, then by local index.
+        layouts: [Box<[Local<LayoutRef>]>; 256],
         /// Scrollbar track/thumb geometry metrics for this feel.
         scroll: Local<ScrollMetrics>,
         /// The feel it holds now. `Props` reads it untracked for its
@@ -138,12 +142,67 @@ kui_core::state! {
         /// pass on an ambient or stillness change covers that read and the
         /// flags controls keep from it.
         held_feel: Untracked<&'static Feel>,
+        /// The window's registered catalogs, catalog 0 first: the parts
+        /// [`Scope::hold`] walks.
+        catalogs: Untracked<Arc<[&'static Catalog]>>,
+    }
+}
+
+/// Reads of a part whose catalog no scope registered, in a build that
+/// draws its stand-in ([`Scope::recipe`]).
+static UNREGISTERED_READS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a scope read a part of an unregistered catalog.
+///
+/// Such a read draws the part's fallback or stand-in. A debug build stops
+/// at the first instead; a release build counts them here and logs the
+/// first.
+#[must_use]
+pub fn unregistered_reads() -> u64 {
+    UNREGISTERED_READS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: take the release branch of an unregistered read in a debug
+    /// build.
+    pub(crate) static RELEASE_UNREGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an unregistered read stops (a debug build) or draws a stand-in.
+fn stops_on_unregistered() -> bool {
+    #[cfg(test)]
+    if RELEASE_UNREGISTERED.with(std::cell::Cell::get) {
+        return false;
+    }
+    cfg!(debug_assertions)
+}
+
+/// Note an unregistered read of `part`: stop in a debug build, else count
+/// it and log the first.
+#[cold]
+#[inline(never)]
+fn unregistered(part: Part) {
+    let catalog = part.id().catalog().get();
+    assert!(
+        !stops_on_unregistered(),
+        "part {part:?} of catalog 0x{catalog:02X} is drawn, but its catalog is not registered: \
+         add it with `App::catalog` (or `Theme::install_with`)"
+    );
+    if UNREGISTERED_READS.fetch_add(1, Ordering::Relaxed) == 0 {
+        eprintln!(
+            "kui-widgets: part {part:?} of catalog 0x{catalog:02X} is drawn, but its catalog is \
+             not registered; it draws its fallback (`App::catalog` registers it)"
+        );
     }
 }
 
 impl Scope {
     /// Part `part`'s recipe in finish `finish`, read in `rd`'s lane: a
-    /// feel switch that changes it re-runs that lane.
+    /// feel switch that changes it re-runs that lane. A part of a catalog
+    /// the window did not register stops a debug build; a release build
+    /// draws its stand-in ([`Part::stand_in`]) through catalog 0's cells.
+    #[inline]
     #[must_use]
     pub fn recipe<'f, L: Lane>(
         &'f self,
@@ -151,16 +210,45 @@ impl Scope {
         part: Part,
         finish: Finish,
     ) -> &'static Recipe {
-        rd.local(&self.paint[part.index() * FINISHES + finish as usize])
-            .0
+        let id = part.id();
+        match self.paint[usize::from(id.catalog().get())]
+            .get(usize::from(id.local()) * FINISHES + finish as usize)
+        {
+            Some(cell) => rd.local(cell).0,
+            None => self.unregistered_recipe(rd, part, finish),
+        }
+    }
+
+    /// The recipe of `part`, whose catalog is not registered: its stand-in's
+    /// in catalog 0, or the empty recipe.
+    #[cold]
+    #[inline(never)]
+    fn unregistered_recipe<'f, L: Lane>(
+        &'f self,
+        rd: &Rd<'f, L>,
+        part: Part,
+        finish: Finish,
+    ) -> &'static Recipe {
+        unregistered(part);
+        match part.stand_in() {
+            Some(stand_in) => self.recipe(rd, stand_in, finish),
+            None => &EMPTY,
+        }
     }
 
     /// Part `part`'s layout, read in `rd`'s lane (Measure): equal in value
     /// to the held feel's, not always the same static, since its cell
-    /// keeps an equal layout ([`LayoutRef`]).
+    /// keeps an equal layout ([`LayoutRef`]). A part of a catalog the
+    /// window did not register takes its own room (after the stop or the
+    /// count of [`Self::recipe`]).
+    #[inline]
     #[must_use]
     pub fn layout<'f, L: Lane>(&'f self, rd: &Rd<'f, L>, part: Part) -> &'static Layout {
-        rd.local(&self.layouts[part.index()]).0
+        let id = part.id();
+        match self.layouts[usize::from(id.catalog().get())].get(usize::from(id.local())) {
+            Some(cell) => rd.local(cell).0,
+            None => unregistered_layout(part),
+        }
     }
 
     /// Scrollbar metrics for the held feel, read in `rd`'s lane: a feel switch
@@ -176,50 +264,71 @@ impl Scope {
         self.held_feel.get(lease)
     }
 
-    /// A scope's cells holding `feel`'s recipes and layouts.
-    pub(crate) fn new(cx: &mut StateCx<'_, Self>, feel: &'static Feel) -> Self {
-        let rows = feel.recipe_rows();
+    /// A scope's cells holding `feel`'s rows for every part of
+    /// `catalogs` (catalog 0 first): one slice per catalog, filled from
+    /// [`Feel::resolve`]. Other ids keep empty slices, which allocate
+    /// nothing.
+    pub(crate) fn new(
+        cx: &mut StateCx<'_, Self>,
+        feel: &'static Feel,
+        catalogs: Arc<[&'static Catalog]>,
+    ) -> Self {
+        let mut paint: [Box<[Local<RecipeRef>]>; 256] = std::array::from_fn(|_| Box::default());
+        let mut layouts: [Box<[Local<LayoutRef>]>; 256] = std::array::from_fn(|_| Box::default());
+        for catalog in catalogs.iter() {
+            let c = usize::from(catalog.id().get());
+            paint[c] = catalog
+                .parts()
+                .iter()
+                .flat_map(|spec| feel.resolve(Part::of(spec)).recipes)
+                .map(|recipe| cx.local(RecipeRef(recipe)))
+                .collect();
+            layouts[c] = catalog
+                .parts()
+                .iter()
+                .map(|spec| cx.local(LayoutRef(feel.resolve(Part::of(spec)).layout)))
+                .collect();
+        }
         Self {
-            paint: rows
-                .iter()
-                .flatten()
-                .map(|&recipe| cx.local(RecipeRef(recipe)))
-                .collect(),
-            layouts: rows
-                .iter()
-                .map(|row| cx.local(LayoutRef(row[0].layout)))
-                .collect(),
+            paint,
+            layouts,
             scroll: cx.local(feel.scroll_metrics()),
             held_feel: Untracked::new(feel),
+            catalogs: Untracked::new(catalogs),
         }
     }
 
     /// Hold `feel`: write only the cells whose recipe or layout is another
     /// ([`RecipeRef`], [`LayoutRef`]), each write marking its readers in
     /// the lanes they read it in, so Paint re-runs on the readers of a
-    /// changed recipe and Measure on those of a changed layout alone. When
-    /// the ambient effect table or the stillness differs (§3.5, §4.3), asks
-    /// the next frame for one full `Props` pass
-    /// ([`Marks::request_props_pass`]): in it each control's `Props` reads
-    /// the held feel untracked again and keeps its flags, so a control that
-    /// gains, changes or loses an ambient effect, or whose feel turns still
-    /// or moving, starts, moves, rests or retires it in that frame (review
-    /// B1). A pass, not an edge per control: it costs about 1 % more on the
-    /// switch frame of a 2,000-key scope (`widgets/feel_ambient_switch_2k`),
-    /// where an edge would cost every `Props` run of a moving control
-    /// (`widgets/release_ease_1k`, +1.3 %).
+    /// changed recipe and Measure on those of a changed layout alone.
+    /// Catalog 0's resolved table is walked as it is; every other
+    /// registered catalog's parts through [`Feel::resolve`]. Nothing is
+    /// allocated. When the ambient effect table (catalog looks included)
+    /// or the stillness differs (§3.5, §4.3), asks the next frame for one
+    /// full `Props` pass ([`Marks::request_props_pass`]): in it each
+    /// control's `Props` reads the held feel untracked again and keeps its
+    /// flags, so a control that gains, changes or loses an ambient effect,
+    /// or whose feel turns still or moving, starts, moves, rests or retires
+    /// it in that frame (review B1). A pass, not an edge per control: it
+    /// costs about 1 % more on the switch frame of a 2,000-key scope
+    /// (`widgets/feel_ambient_switch_2k`), where an edge would cost every
+    /// `Props` run of a moving control (`widgets/release_ease_1k`, +1.3 %).
     pub(crate) fn hold(&mut self, marks: &mut Marks, feel: &'static Feel) {
         let prev = *self.held_feel.get_mut();
         if std::ptr::eq(prev, feel) {
             return;
         }
-        let prev_rows = prev.recipe_rows();
-        let next_rows = feel.recipe_rows();
-        for ((cells, prev_row), next_row) in self
-            .paint
+        let Self {
+            paint,
+            layouts,
+            catalogs,
+            ..
+        } = self;
+        for ((cells, prev_row), next_row) in paint[0]
             .chunks_exact_mut(FINISHES)
-            .zip(prev_rows)
-            .zip(next_rows)
+            .zip(prev.widget_rows())
+            .zip(feel.widget_rows())
         {
             for ((cell, &old_r), &new_r) in cells.iter_mut().zip(prev_row).zip(next_row) {
                 if !std::ptr::eq(old_r, new_r) {
@@ -227,12 +336,18 @@ impl Scope {
                 }
             }
         }
-        for ((cell, prev_row), next_row) in self.layouts.iter_mut().zip(prev_rows).zip(next_rows) {
-            let old_l = prev_row[0].layout;
-            let new_l = next_row[0].layout;
+        for ((cell, &old_l), &new_l) in layouts[0]
+            .iter_mut()
+            .zip(prev.widget_layouts())
+            .zip(feel.widget_layouts())
+        {
             if !std::ptr::eq(old_l, new_l) {
                 cell.set(marks, LayoutRef(new_l));
             }
+        }
+        for catalog in catalogs.get_mut().iter().skip(1) {
+            let c = usize::from(catalog.id().get());
+            hold_catalog(marks, catalog, prev, feel, &mut paint[c], &mut layouts[c]);
         }
         let next_scroll = feel.scroll_metrics();
         if prev.scroll_metrics() != next_scroll {
@@ -242,6 +357,96 @@ impl Scope {
             marks.request_props_pass();
         }
         *self.held_feel.get_mut() = feel;
+    }
+}
+
+/// Write `catalog`'s cells that `next` resolves otherwise than `prev`.
+fn hold_catalog(
+    marks: &mut Marks,
+    catalog: &Catalog,
+    prev: &Feel,
+    next: &Feel,
+    paint: &mut [Local<RecipeRef>],
+    layouts: &mut [Local<LayoutRef>],
+) {
+    for ((spec, cells), layout) in catalog
+        .parts()
+        .iter()
+        .zip(paint.chunks_exact_mut(FINISHES))
+        .zip(layouts.iter_mut())
+    {
+        let part = Part::of(spec);
+        let (old, new) = (prev.resolve(part), next.resolve(part));
+        for ((cell, &old_r), &new_r) in cells.iter_mut().zip(&old.recipes).zip(&new.recipes) {
+            if !std::ptr::eq(old_r, new_r) {
+                cell.set(marks, RecipeRef(new_r));
+            }
+        }
+        if !std::ptr::eq(old.layout, new.layout) {
+            layout.set(marks, LayoutRef(new.layout));
+        }
+    }
+}
+
+/// The layout of `part`, whose catalog is not registered: its own room.
+#[cold]
+#[inline(never)]
+fn unregistered_layout(part: Part) -> &'static Layout {
+    unregistered(part);
+    part.room()
+}
+
+/// A sealed feel's recipe for `part` in `finish`: catalog 0's table, or
+/// another catalog's row through the feel's catalog map (no cell, no edge).
+#[inline]
+fn sealed_recipe(feel: &'static Feel, part: Part, finish: Finish) -> &'static Recipe {
+    if part.id().catalog().get() == 0 {
+        feel.recipe(part, finish)
+    } else {
+        sealed_row(feel, part).recipes[finish as usize]
+    }
+}
+
+/// A sealed feel's layout for `part`.
+#[inline]
+fn sealed_layout(feel: &'static Feel, part: Part) -> &'static Layout {
+    if part.id().catalog().get() == 0 {
+        feel.layout(part)
+    } else {
+        sealed_row(feel, part).layout
+    }
+}
+
+/// A sealed feel's row for another catalog's `part`: its look's row, or
+/// its fallback's ([`Feel::resolve`]).
+#[inline]
+fn sealed_row(feel: &'static Feel, part: Part) -> crate::feel::Resolved {
+    let row = feel.resolve(part);
+    if row.source == RowSource::StandIn {
+        sealed_stand_in(feel, part);
+    }
+    row
+}
+
+/// Note a sealed read of required `part`, which `feel` does not style:
+/// stop a debug build (a sealed look never installs, so no install check
+/// sees it); a release build counts it, logs the first and draws the
+/// stand-in.
+#[cold]
+#[inline(never)]
+fn sealed_stand_in(feel: &'static Feel, part: Part) {
+    assert!(
+        !stops_on_unregistered(),
+        "sealed feel {:?} has no row for required part {part:?}: give it with \
+         Feel::with_catalog",
+        feel.name
+    );
+    if UNREGISTERED_READS.fetch_add(1, Ordering::Relaxed) == 0 {
+        eprintln!(
+            "kui-widgets: sealed feel {:?} has no row for required part {part:?}; it draws a \
+             stand-in",
+            feel.name
+        );
     }
 }
 
@@ -387,7 +592,8 @@ impl Look {
         assert!(
             feel.fits(),
             "a sealed feel draws past a part's cap, splits a part's layout across its finishes, \
-             gives a ring part a non-ring or growing SegmentRing layer, uses a zero-width ring or \
+             gives a ring part a non-ring or growing SEGMENT_RING layer, lacks a required part, \
+             uses a zero-width ring or \
              non-finite geometry, puts a seam on an unpositioned part or with zero seam_w, or \
              leaves a refusable part's Refused look equal to another state"
         );
@@ -447,7 +653,7 @@ impl Look {
     pub fn recipe<L: Lane>(self, rd: &Rd<'_, L>, part: Part, finish: Finish) -> &'static Recipe {
         match self.source {
             Source::Scope { id, .. } => rd.state(id).recipe(rd, part, finish),
-            Source::Sealed { feel, .. } => feel.0.recipe(part, finish),
+            Source::Sealed { feel, .. } => sealed_recipe(feel.0, part, finish),
             Source::Bare { .. } => panic_bare_theme(),
         }
     }
@@ -460,7 +666,7 @@ impl Look {
     pub fn layout<L: Lane>(self, rd: &Rd<'_, L>, part: Part) -> &'static Layout {
         match self.source {
             Source::Scope { id, .. } => rd.state(id).layout(rd, part),
-            Source::Sealed { feel, .. } => feel.0.recipe(part, Finish::Neutral).layout,
+            Source::Sealed { feel, .. } => sealed_layout(feel.0, part),
             Source::Bare { .. } => panic_bare_theme(),
         }
     }
@@ -822,20 +1028,35 @@ impl Theme {
         TextConfig::new(fonts, declared)
     }
 
-    /// Install it in a window, once: write the chrome and accent blocks
-    /// into the palette, insert the root scope, and register the scheme,
-    /// palette and feel as the window's first ([`Themes`]). The root's
-    /// look is [`Themes::look`], which [`crate::Root::set_look`] gives the
-    /// window's root; the handle registers more and switches them. A
-    /// second install would make a second registry over the same ambient
-    /// blocks.
+    /// Install it in a window, once, with catalog 0 registered alone
+    /// ([`Self::install_with`]).
     ///
     /// # Panics
     ///
-    /// When the feel does not fit ([`Feel::fits`]): a part over its cap
-    /// would draw past its widgets' reserves on the frame path. Never for
-    /// the built-in blocks, which fit below [`theme::APP_SLOTS`].
+    /// As [`Self::install_with`].
     pub fn install(&self, lease: &mut Lease<'_>) -> Themes {
-        Themes::install(self, lease)
+        Themes::install(self, lease, &[])
+    }
+
+    /// Install it in a window, once, with catalog 0 and `catalogs`
+    /// registered: write the chrome and accent blocks into the palette,
+    /// insert the root scope (its cells cover every registered catalog's
+    /// parts), and register the scheme, palette and feel as the window's
+    /// first ([`Themes`]). The root's look is [`Themes::look`], which
+    /// [`crate::Root::set_look`] gives the window's root; the handle
+    /// registers more and switches them. A second install would make a
+    /// second registry over the same ambient blocks. The catalog list is
+    /// frozen here: a part of a catalog not listed stops a debug build
+    /// when drawn. `kui::App` installs with the app's catalogs
+    /// (`App::catalog`).
+    ///
+    /// # Panics
+    ///
+    /// When the feel does not fit ([`Feel::fits`]), lacks a required part
+    /// of a listed catalog, or two listed catalogs (catalog 0 included)
+    /// share an id. Never for the built-in blocks, which fit below
+    /// [`theme::APP_SLOTS`].
+    pub fn install_with(&self, lease: &mut Lease<'_>, catalogs: &[&'static Catalog]) -> Themes {
+        Themes::install(self, lease, catalogs)
     }
 }

@@ -167,6 +167,8 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/reconcile_10k_equal\nwidgets/release_ease_1k\n\
          widgets/scheme_fade_start_1k\nwidgets/scheme_fade_frame_1k\n\
          widgets/feel_switch_parts\n\
+         widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
+         widgets/declared_part_paint_1k_lent\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
@@ -349,6 +351,9 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "widgets/scheme_fade_start_1k",
             "widgets/scheme_fade_frame_1k",
             "widgets/feel_switch_parts",
+            "widgets/declared_part_paint_1k",
+            "widgets/declared_part_paint_1k_styled",
+            "widgets/declared_part_paint_1k_lent",
         ]
     );
     for run in &runs {

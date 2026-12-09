@@ -131,110 +131,65 @@ mod widget;
 /// Central table of the [`kui_core::node::NodeKind`]s the built-in widgets
 /// mount, so no two widget types collide: catalog 0 ([`CatalogId::WIDGETS`])
 /// here, and the dashboard catalog's action pad family in [`kinds::dashboard`].
-/// Each list is checked in const: no duplicate, and every kind in its
-/// catalog and share ([`kui_types::catalog`]).
+/// kui-widgets owns both catalogs (one owner per id). Each list is one
+/// [`kui_types::kinds!`] list, so every constant is in the const checks: no
+/// duplicate, and every kind in its catalog and declared locals. Only
+/// listed kinds are checked: a kind packed by hand elsewhere is not. Its
+/// `NAMES`, sparse `(local, name)` pairs, are the catalog's kind names
+/// ([`catalog::Catalog::kinds`]). Kind `0x0000` ([`kinds::CONTAINER`]) is
+/// also every unkinded node's default ([`kui_core::node::NodeKind`]).
 ///
 /// [`CatalogId::WIDGETS`]: kui_core::node::CatalogId::WIDGETS
 pub(crate) mod kinds {
-    use kui_core::node::{CatalogId, NodeKind};
-    use kui_types::catalog::{distinct, within};
+    use kui_core::node::CatalogId;
 
-    /// Catalog 0's kind `local`.
-    const fn widget(local: u8) -> NodeKind {
-        NodeKind::of(CatalogId::WIDGETS, local)
+    // 17-19 were the action pad family's before it moved to the dashboard
+    // catalog.
+    kui_types::kinds! {
+        pub(crate) catalog CatalogId::WIDGETS, locals 0..=0xFF;
+        CONTAINER = 0;
+        BUTTON = 1;
+        DIVIDER = 2;
+        SURFACE = 3;
+        LABEL = 4;
+        TOGGLE = 5;
+        SCROLL = 6;
+        TEXT_FIELD = 7;
+        SCROLL_PORT = 8;
+        SCROLL_BAR = 9;
+        CLIP = 10;
+        SURFACE_CLIPPED = 11;
+        SEGMENTED = 12;
+        SEGMENTED_FOCUS = 13;
+        SEGMENTED_ITEM = 14;
+        HINT = 15;
+        STRIP_KEY = 16;
+        LED = 20;
+        CHIP = 21;
+        READOUT = 22;
+        READOUT_HEAD = 23;
+        READOUT_ROW = 24;
+        READOUT_CHIP_ROW = 25;
+        NUM_FIELD = 26;
+        KEYMAP = 27;
+        KEYMAP_ROW = 28;
+        LEGEND = 29;
+        LEGEND_ITEM = 30;
     }
 
-    pub(crate) const CONTAINER: NodeKind = widget(0);
-    pub(crate) const BUTTON: NodeKind = widget(1);
-    pub(crate) const DIVIDER: NodeKind = widget(2);
-    pub(crate) const SURFACE: NodeKind = widget(3);
-    pub(crate) const LABEL: NodeKind = widget(4);
-    pub(crate) const TOGGLE: NodeKind = widget(5);
-    pub(crate) const SCROLL: NodeKind = widget(6);
-    pub(crate) const TEXT_FIELD: NodeKind = widget(7);
-    pub(crate) const SCROLL_PORT: NodeKind = widget(8);
-    pub(crate) const SCROLL_BAR: NodeKind = widget(9);
-    pub(crate) const CLIP: NodeKind = widget(10);
-    pub(crate) const SURFACE_CLIPPED: NodeKind = widget(11);
-    pub(crate) const SEGMENTED: NodeKind = widget(12);
-    pub(crate) const SEGMENTED_FOCUS: NodeKind = widget(13);
-    pub(crate) const SEGMENTED_ITEM: NodeKind = widget(14);
-    pub(crate) const HINT: NodeKind = widget(15);
-    pub(crate) const STRIP_KEY: NodeKind = widget(16);
-    pub(crate) const LED: NodeKind = widget(20);
-    pub(crate) const CHIP: NodeKind = widget(21);
-    pub(crate) const READOUT: NodeKind = widget(22);
-    pub(crate) const READOUT_HEAD: NodeKind = widget(23);
-    pub(crate) const READOUT_ROW: NodeKind = widget(24);
-    pub(crate) const READOUT_CHIP_ROW: NodeKind = widget(25);
-    pub(crate) const NUM_FIELD: NodeKind = widget(26);
-    pub(crate) const KEYMAP: NodeKind = widget(27);
-    pub(crate) const KEYMAP_ROW: NodeKind = widget(28);
-    pub(crate) const LEGEND: NodeKind = widget(29);
-    pub(crate) const LEGEND_ITEM: NodeKind = widget(30);
-
-    /// Every catalog-0 kind, for the const checks. 17-19 were the action
-    /// pad family's before it moved to the dashboard catalog.
-    pub(crate) const ALL: &[NodeKind] = &[
-        CONTAINER,
-        BUTTON,
-        DIVIDER,
-        SURFACE,
-        LABEL,
-        TOGGLE,
-        SCROLL,
-        TEXT_FIELD,
-        SCROLL_PORT,
-        SCROLL_BAR,
-        CLIP,
-        SURFACE_CLIPPED,
-        SEGMENTED,
-        SEGMENTED_FOCUS,
-        SEGMENTED_ITEM,
-        HINT,
-        STRIP_KEY,
-        LED,
-        CHIP,
-        READOUT,
-        READOUT_HEAD,
-        READOUT_ROW,
-        READOUT_CHIP_ROW,
-        NUM_FIELD,
-        KEYMAP,
-        KEYMAP_ROW,
-        LEGEND,
-        LEGEND_ITEM,
-    ];
-    const _: () = assert!(distinct(ALL), "two catalog-0 kinds share a number");
-    const _: () = assert!(
-        within(ALL, CatalogId::WIDGETS, 0, u8::MAX),
-        "a catalog-0 kind is outside catalog 0"
-    );
-
-    /// The dashboard catalog's kinds that kui-widgets mounts: the action
-    /// pad family. kui-widgets takes the catalog's locals from `0x80`;
-    /// kui-dashboard's own kinds take those below
+    /// The dashboard catalog's kinds: the action pad family, from local
+    /// `0x80`. kui-widgets owns the catalog; kui-dashboard's own kinds
+    /// still sit below `0x80` until they move to a catalog of their own
     /// ([`CatalogId::DASHBOARD`]).
     pub(crate) mod dashboard {
-        use kui_core::node::{CatalogId, NodeKind};
-        use kui_types::catalog::{distinct, within};
+        use kui_core::node::CatalogId;
 
-        /// The dashboard catalog's kind `local`.
-        const fn dashboard(local: u8) -> NodeKind {
-            NodeKind::of(CatalogId::DASHBOARD, local)
+        kui_types::kinds! {
+            pub(crate) catalog CatalogId::DASHBOARD, locals 0x80..=0xFF;
+            ACTION_BAY = 0x80;
+            ACTION_PAD = 0x81;
+            ACTION_PAD_HINT = 0x82;
         }
-
-        pub(crate) const ACTION_BAY: NodeKind = dashboard(0x80);
-        pub(crate) const ACTION_PAD: NodeKind = dashboard(0x81);
-        pub(crate) const ACTION_PAD_HINT: NodeKind = dashboard(0x82);
-
-        /// Every kind kui-widgets numbers in the dashboard catalog.
-        pub(crate) const ALL: &[NodeKind] = &[ACTION_BAY, ACTION_PAD, ACTION_PAD_HINT];
-        const _: () = assert!(distinct(ALL), "two action pad kinds share a number");
-        const _: () = assert!(
-            within(ALL, CatalogId::DASHBOARD, 0x80, u8::MAX),
-            "an action pad kind is outside kui-widgets' share of the dashboard catalog"
-        );
     }
 }
 
@@ -248,11 +203,14 @@ pub(crate) const fn non_negative(value: f32) -> f32 {
 }
 
 #[cfg(test)]
+mod registry_tests;
+#[cfg(test)]
 mod tests;
 
 pub use button::{
     Button, ButtonBody, Click, CueTrigger, CueWatch, Interaction, Response, button_state,
 };
+pub use catalog::{Catalog, WIDGETS};
 pub use chassis::{CUES, Cue, Cues};
 pub use chip::{
     Chip, ChipBody, ChipCell, ChipSource, ChipValue, Led, LedBody, ToneCell, ToneSource,
@@ -261,7 +219,10 @@ pub use chip::{
 pub use clip::{Clip, ClipBody};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
-pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Position, Recipe, State, paint_part};
+pub use feel::{
+    CatalogLook, ChassisSpec, Feel, Finish, Kernel, Part, PartDraw, PartRow, Position, Recipe,
+    State, paint_part,
+};
 pub use field::{
     DEFAULT_FIELD_MAX_BYTES, DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldSource,
     FieldState, FieldValue, MIN_FIELD_HEIGHT, TextField, TextFieldBody,
@@ -282,7 +243,10 @@ pub use kui_core::anim::MotionMode;
 pub use label::{DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelSlot, LabelValue};
 #[doc(hidden)]
 pub use label::{LabelCell, LabelLens, LabelSource};
-pub use look::{LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
+pub use look::{
+    LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps,
+    unregistered_reads,
+};
 pub use numfield::{
     DEFAULT_NUM_FIELD_CHARS, NUM_TEXT_CAP, NumCommit, NumError, NumField, NumFieldBody,
     NumFieldSource, NumFieldState, NumFieldValue, NumSelection, NumText, STEPPER_HOLD_DELAY,

@@ -568,11 +568,11 @@ fn tab_arrows_home_end_and_flush_segment_ring() {
     let ring0 = seg0_quads
         .iter()
         .find(|q| q.variant() == Some(QuadVariant::Rect) && q.fill_paint() == Some(Paint::CLEAR))
-        .expect("focused segment draws flush SegmentRing");
+        .expect("focused segment draws flush SEGMENT_RING");
     assert_eq!(
         ring0.rect,
         [0.0, 0.0, seg0_w, seg0_h],
-        "SegmentRing sits flush inside segment 0 (grow == 0)"
+        "SEGMENT_RING sits flush inside segment 0 (grow == 0)"
     );
     assert!(ring0.radii[0] != 0 && ring0.radii[1] != 0);
 
@@ -590,9 +590,13 @@ fn tab_arrows_home_end_and_flush_segment_ring() {
     let ring1 = seg1_quads
         .iter()
         .find(|q| q.variant() == Some(QuadVariant::Rect) && q.fill_paint() == Some(Paint::CLEAR))
-        .expect("seg1 draws flush SegmentRing");
+        .expect("seg1 draws flush SEGMENT_RING");
     assert_eq!(ring1.rect, [0.0, 0.0, w1, seg0_h]);
-    assert_eq!(ring1.radii, [0, 0], "Middle SegmentRing has square corners");
+    assert_eq!(
+        ring1.radii,
+        [0, 0],
+        "Middle SEGMENT_RING has square corners"
+    );
 
     // End -> selects 2; Home -> selects 0; ArrowLeft at 0 stays at 0.
     let _ = send(
@@ -1881,7 +1885,7 @@ fn disable_while_focused_clears_focus_ring_on_blur_with_no_ghost() {
     phases.replay(&mut replay_after);
     assert!(
         !has_segment_ring(&replay_after, seg0) && !has_segment_ring(&replay_after, seg1),
-        "re-enabling after blur-while-disabled must leave 0 ghost SegmentRing"
+        "re-enabling after blur-while-disabled must leave 0 ghost SEGMENT_RING"
     );
 }
 
@@ -1941,7 +1945,7 @@ fn custom_only_segmented_is_focusable_and_activates_custom() {
     phases.replay(&mut replay);
     assert!(
         has_segment_ring(&replay, custom_node),
-        "custom-only segmented must draw flush SegmentRing on custom segment"
+        "custom-only segmented must draw flush SEGMENT_RING on custom segment"
     );
     let _ = send(
         &mut phases,

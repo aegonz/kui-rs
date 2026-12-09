@@ -70,34 +70,25 @@ mod state;
 mod tile;
 mod tiles;
 
-/// The node kinds kui-dashboard mounts: the dashboard catalog's locals
-/// below `0x80` ([`CatalogId::DASHBOARD`]; kui-widgets' action pad family
-/// takes those from `0x80`). The list is checked in const: no duplicate,
-/// and every kind in this share.
+/// The node kinds kui-dashboard mounts. They still sit in the dashboard
+/// catalog ([`CatalogId::DASHBOARD`]), below local `0x80`, until they move
+/// to a catalog of their own: kui-widgets owns that catalog, one owner per
+/// id, and no crate takes a share of another's. The list is checked in
+/// const: no duplicate, and every kind in its declared locals. Only listed
+/// kinds are checked: a kind packed by hand elsewhere is not.
 ///
 /// [`CatalogId::DASHBOARD`]: kui_core::node::CatalogId::DASHBOARD
 pub(crate) mod kinds {
-    use kui_core::node::{CatalogId, NodeKind};
-    use kui_types::catalog::{distinct, within};
+    use kui_core::node::CatalogId;
 
-    /// The dashboard catalog's kind `local`.
-    const fn dashboard(local: u8) -> NodeKind {
-        NodeKind::of(CatalogId::DASHBOARD, local)
+    kui_types::kinds! {
+        pub(crate) catalog CatalogId::DASHBOARD, locals 0..=0x7F;
+        DASHBOARD = 0;
+        GRID = 1;
+        FRAME = 2;
+        GRIP = 3;
+        HANDLE = 4;
     }
-
-    pub(crate) const DASHBOARD: NodeKind = dashboard(0);
-    pub(crate) const GRID: NodeKind = dashboard(1);
-    pub(crate) const FRAME: NodeKind = dashboard(2);
-    pub(crate) const GRIP: NodeKind = dashboard(3);
-    pub(crate) const HANDLE: NodeKind = dashboard(4);
-
-    /// Every kind kui-dashboard numbers.
-    pub(crate) const ALL: &[NodeKind] = &[DASHBOARD, GRID, FRAME, GRIP, HANDLE];
-    const _: () = assert!(distinct(ALL), "two dashboard kinds share a number");
-    const _: () = assert!(
-        within(ALL, CatalogId::DASHBOARD, 0, 0x7F),
-        "a dashboard kind is outside kui-dashboard's share of its catalog"
-    );
 }
 
 pub use dashboard::{Dashboard, DashboardBody};

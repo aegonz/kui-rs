@@ -1,11 +1,17 @@
-//! The probe's action pad, the one dashboard part with a recipe of its own (the
-//! half row and center cell reuse the row's, the action bay the bay's).
+//! The probe's look of the dashboard catalog: the action pad is the one part
+//! with a recipe of its own (the half row and center cell reuse the row's,
+//! the action bay the bay's).
 
-use crate::feel::{Corners, Fill, Layer, MOTIONS, Press, Recipe, Shade, StateLook, Transition};
-use crate::probe::kernel::KEY_LAYOUT;
+use crate::dashboard::CATALOG;
+use crate::feel::{
+    CatalogLook, Corners, Fill, Layer, MOTIONS, PartRow, Press, Recipe, Shade, StateLook,
+    Transition,
+};
+use crate::probe::kernel::{KEY_LAYOUT, PROBE_BAY};
+use crate::probe::widgets::PROBE_ROW;
 use crate::theme::Token;
 
-pub(crate) static PROBE_ACTION_PAD: Recipe = {
+static PROBE_ACTION_PAD: Recipe = {
     let normal = StateLook {
         border: Token::Clear,
         ink: Token::TextStrong,
@@ -43,3 +49,14 @@ pub(crate) static PROBE_ACTION_PAD: Recipe = {
         motion: [Transition::INSTANT; MOTIONS],
     }
 };
+
+/// The probe's rows for the dashboard catalog, by local index.
+static ROWS: [Option<PartRow>; 4] = [
+    Some(PartRow::all(&PROBE_ROW)),
+    Some(PartRow::all(&PROBE_ROW)),
+    Some(PartRow::all(&PROBE_BAY)),
+    Some(PartRow::all(&PROBE_ACTION_PAD)),
+];
+
+/// The probe's look of the dashboard catalog, which [`super::FEEL`] holds.
+pub static DASHBOARD: CatalogLook = CatalogLook::new(&CATALOG, &ROWS);

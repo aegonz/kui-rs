@@ -796,9 +796,12 @@ pub(crate) fn react_with(
     let (feel, recipe, ring_recipe) = {
         let lease = cx.lease();
         let feel = target.look.try_feel_untracked(lease);
+        // A part with no rows draws statically, whatever recipe it draws
+        // (a lent one too): motion needs the part's own rows.
         let recipe = spec
             .pinned
-            .or_else(|| feel.map(|f| f.recipe(target.part, target.finish)));
+            .or_else(|| feel.map(|f| f.recipe(target.part, target.finish)))
+            .filter(|_| target.part.spec().rows > 0);
         let ring = feel.and_then(|f| target.part.ring().map(|r| f.recipe(r, target.finish)));
         (feel, recipe, ring)
     };
@@ -1301,6 +1304,7 @@ mod tests {
     use kui_core::phase::{Body, Config, MeasureCx, Phases, Rd, lane};
     use kui_records::{FrameDelta, QuadRec, QuadVariant};
 
+    use crate::catalog::{Catalog, PartId, PartSpec, room};
     use crate::dashboard;
     use crate::feel::{Curve, MOTIONS, PartDraw, paint_part, paint_part_styled};
     use crate::look::{Theme, WidgetInput, WidgetProps};
@@ -1492,6 +1496,15 @@ mod tests {
         }
     }
 
+    /// An app catalog with one part of no rows that lends KEY's row: its
+    /// recipe presses, but the part has no row to press on.
+    static ROWLESS_SPECS: [PartSpec; 1] = [PartSpec::new(5, &room::KEY)
+        .falls_back_to(Part::KEY.id())
+        .named("ROWLESS", PartId::of(CatalogId::app(0), 0))];
+    static ROWLESS_CATALOG: Catalog =
+        Catalog::new(CatalogId::app(0), "rowless", &[], &ROWLESS_SPECS);
+    const ROWLESS: Part = Part::of(&ROWLESS_SPECS[0]);
+
     fn drive_part(
         feel: &'static Feel,
         part: Part,
@@ -1501,7 +1514,10 @@ mod tests {
         let theme = Theme::new(probe::SCHEME, probe::PALETTE, feel);
         let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
         unrooted.set_viewport(120, 60, 1.0);
-        let themes = theme.install(&mut unrooted.lease());
+        let themes = theme.install_with(
+            &mut unrooted.lease(),
+            &[&crate::dashboard::CATALOG, &ROWLESS_CATALOG],
+        );
         let mut phases = unrooted.root(themes.root(One(part, checked)));
         let mut delta = FrameDelta::new();
         phases.frame_sampled(true, t0, &mut delta);
@@ -1616,11 +1632,11 @@ mod tests {
                         q.variant() == Some(QuadVariant::Rect)
                             && q.fill_paint() == Some(kui_records::Paint::CLEAR)
                     })
-                    .expect("flush SegmentRing drawn");
+                    .expect("flush SEGMENT_RING drawn");
                 assert_eq!(
                     ring.rect,
                     [0.0, 0.0, 80.0, 32.0],
-                    "SegmentRing is flush inside box"
+                    "SEGMENT_RING is flush inside box"
                 );
             }
 
@@ -1629,7 +1645,7 @@ mod tests {
             for part in [Part::MICRO_KEY, Part::STRIP_KEY] {
                 let (focus_anims, focus_wants, _focus_props, press_props, rel_props, quads) =
                     drive_part(feel, part, None);
-                assert_eq!(focus_anims, 1, "{} {part:?} FocusRing CH_FADE", feel.name);
+                assert_eq!(focus_anims, 1, "{} {part:?} FOCUS_RING CH_FADE", feel.name);
                 assert!(focus_wants, "{} {part:?} focus wants_frame", feel.name);
                 let ring = quads
                     .iter()
@@ -1637,10 +1653,10 @@ mod tests {
                         q.variant() == Some(QuadVariant::Rect)
                             && q.fill_paint() == Some(kui_records::Paint::CLEAR)
                     })
-                    .expect("outside FocusRing drawn");
+                    .expect("outside FOCUS_RING drawn");
                 assert!(
                     ring.rect[0] < 0.0 && ring.rect[2] > 80.0,
-                    "FocusRing grows outside box"
+                    "FOCUS_RING grows outside box"
                 );
                 let expect_scale_props =
                     std::ptr::eq(feel, &raw const SCALED_FEEL) && part == Part::MICRO_KEY;
@@ -1651,8 +1667,36 @@ mod tests {
 
             // Positive control: KEY still starts its FOCUS_RING fade.
             let (key_anims, key_wants, ..) = drive_part(feel, Part::KEY, None);
-            assert_eq!(key_anims, 1, "positive control: Key starts FocusRing fade");
+            assert_eq!(
+                key_anims, 1,
+                "positive control: KEY starts its FOCUS_RING fade"
+            );
             assert!(key_wants);
         }
+    }
+
+    /// A part with no rows that lends a pressing recipe draws it statically:
+    /// no press scale, no fade and no `Props`, where KEY under the same feel
+    /// presses (the fallback rule: motion only where the part has rows).
+    #[test]
+    fn rowless_fallback_draws_static() {
+        assert_eq!(ROWLESS.chassis().rows, 0);
+        assert!(std::ptr::eq(
+            SCALED_FEEL.recipe(ROWLESS, Finish::Neutral),
+            &raw const ANIM_KEY
+        ));
+        assert_ne!(
+            ANIM_KEY.press.scale, 1.0,
+            "control: the lent recipe presses"
+        );
+        let (focus_anims, focus_wants, focus_props, press_props, rel_props, _) =
+            drive_part(&SCALED_FEEL, ROWLESS, None);
+        assert_eq!(focus_anims, 0, "no ring to fade");
+        assert!(!focus_wants);
+        assert_eq!(
+            (focus_props, press_props, rel_props),
+            (0, 0, 0),
+            "a part with no rows runs no Props on focus, press or release"
+        );
     }
 }

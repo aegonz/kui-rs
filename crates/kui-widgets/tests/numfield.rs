@@ -1144,7 +1144,7 @@ fn numfield_schedule_change_while_focused_updates_error_ring_and_stepping() {
     assert_eq!(
         rig.ring_paints(),
         vec![slot_of(rig.themes, Token::Accent)],
-        "valid focused field draws Neutral FieldRing"
+        "valid focused field draws Neutral FIELD_RING"
     );
 
     // Switch contract's Steps cell to 0.05/0.10 while still focused!
@@ -1159,7 +1159,7 @@ fn numfield_schedule_change_while_focused_updates_error_ring_and_stepping() {
     assert_eq!(
         rig.ring_paints(),
         vec![slot_of(rig.themes, Token::Danger)],
-        "schedule change immediately flips FieldRing to Finish::Negative"
+        "schedule change immediately flips FIELD_RING to Finish::Negative"
     );
 
     // Enter refuses off-step commit under new schedule.
@@ -1187,7 +1187,7 @@ fn numfield_schedule_change_while_focused_updates_error_ring_and_stepping() {
     assert_eq!(
         rig.ring_paints(),
         vec![slot_of(rig.themes, Token::Accent)],
-        "stepping onto valid grid restores Neutral FieldRing"
+        "stepping onto valid grid restores Neutral FIELD_RING"
     );
 }
 

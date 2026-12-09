@@ -18,7 +18,7 @@ use kui_app::{
 use kui_core::phase::Config;
 use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle};
 use kui_types::{CheckedBar, Size};
-use kui_widgets::{AppRoot, ChromeBlock, Component, SchemeId, Theme, Themes, Token};
+use kui_widgets::{AppRoot, Catalog, ChromeBlock, Component, SchemeId, Theme, Themes, Token};
 
 /// The palette slot an [`App`]'s background follows by default (`F-350`).
 ///
@@ -73,6 +73,8 @@ pub struct App {
     /// The bar [`Self::menu_bar`] set; `None` keeps `config`'s.
     menu_bar: Option<&'static CheckedBar>,
     process_activity: ProcessActivity,
+    /// The catalogs [`Self::catalog`] registered, in order.
+    catalogs: Vec<&'static Catalog>,
 }
 
 impl App {
@@ -103,7 +105,25 @@ impl App {
             styles: Vec::new(),
             config,
             clear_slot: Some(DEFAULT_CLEAR_SLOT),
+            catalogs: Vec::new(),
         }
+    }
+
+    /// Register `catalog`: its parts and kinds, so its widgets draw under
+    /// the theme. Catalog 0 ([`kui_widgets::WIDGETS`]) is always registered;
+    /// register the dashboard catalog ([`kui_widgets::dashboard::CATALOG`])
+    /// to draw its parts, and an app's own catalogs the same way. The list
+    /// is frozen when the window installs its theme: a part of a catalog
+    /// not registered stops a debug build when drawn.
+    ///
+    /// # Panics
+    ///
+    /// When the window opens: if two registered catalogs share an id, or
+    /// the theme's feel lacks a required part of a registered catalog
+    /// ([`Theme::install_with`]).
+    pub fn catalog(mut self, catalog: &'static Catalog) -> Self {
+        self.catalogs.push(catalog);
+        self
     }
 
     /// The window's title.
@@ -247,7 +267,7 @@ impl App {
         cx: &mut SetupCx<'_>,
         root: impl FnOnce(&mut Setup<'_, '_>) -> C,
     ) -> AppRoot<C> {
-        let themes = self.theme.install(cx);
+        let themes = self.theme.install_with(cx, &self.catalogs);
         let component = root(&mut Setup { cx, themes });
         AppRoot::new(themes, component)
     }
