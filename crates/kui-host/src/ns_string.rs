@@ -1,5 +1,6 @@
-//! An NSString's UTF-8, read with the check objc2's conversions skip
-//! (F-754).
+//! NSStrings to and from Rust text: an NSString's UTF-8, read with the
+//! check objc2's conversions skip (F-754), and an NSString made unit for
+//! unit from UTF-16.
 //!
 //! objc2's `to_str`, and the `Display` behind `to_string`, slice the
 //! string's `UTF8String` by its UTF-8 length and never look at the
@@ -14,7 +15,10 @@
 //! those it made itself from Rust text (a Metal buffer's label, a URL it
 //! parsed from one), which always have a UTF-8 form.
 
-use objc2_06::rc::autoreleasepool;
+use std::ptr::NonNull;
+
+use objc2_06::AnyThread;
+use objc2_06::rc::{Retained, autoreleasepool};
 use objc2_foundation_03::NSString;
 
 /// `read` run on `string`'s UTF-8, in an autorelease pool that ends before
@@ -31,16 +35,39 @@ pub(crate) fn utf8_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> Opt
         return None;
     }
     Some(autoreleasepool(|pool| {
-        // SAFETY: the string has a UTF-8 form (its UTF-8 length is not 0),
-        // so `UTF8String` is not NULL; and the str does not outlive the
-        // pool: `read` borrows it for the call only (its result cannot
-        // hold the borrow).
+        // SAFETY: `UTF8String` is not NULL here, on two assumptions. Both
+        // Foundation methods convert by the same strict rule, so a string
+        // whose UTF-8 length is not 0 has a UTF-8 form (not so for an
+        // NSString subclass that overrides one and not the other, or for a
+        // UTF-8 copy Foundation fails to allocate; neither comes from
+        // AppKit). And the string does not change between this length and
+        // the two reads inside `to_str`: the caller holds it borrowed on
+        // this thread for the call. The str does not outlive the pool:
+        // `read` borrows it for the call only (its result cannot hold the
+        // borrow).
         read(unsafe { string.to_str(pool) })
     }))
 }
 
+/// `units` as an NSString, unit for unit, with no Rust string between: a
+/// surrogate pair a range cuts keeps its half, where a Rust string would
+/// turn it into U+FFFD, so the string keeps AppKit's indices (and a test
+/// can make a string with no UTF-8 form).
+pub(crate) fn of_units(units: &[u16]) -> Retained<NSString> {
+    // SAFETY: NSString's initializer on a fresh allocation, which copies
+    // `units.len()` UTF-16 units from a live slice (an empty slice's
+    // pointer is dangling but aligned and non-null, and none is read).
+    unsafe {
+        NSString::initWithCharacters_length(
+            NSString::alloc(),
+            NonNull::from(units).cast(),
+            units.len(),
+        )
+    }
+}
+
 /// What the tests that feed a string with no UTF-8 form to a site share:
-/// the string, a key-down carrying it, and the events a call logs.
+/// a key-down carrying it, and the events a call logs.
 #[cfg(test)]
 pub(crate) mod testing {
     use std::fmt::Write as _;
@@ -48,22 +75,9 @@ pub(crate) mod testing {
 
     use objc2_06::rc::Retained;
     use objc2_06::runtime::AnyObject;
-    use objc2_06::{AnyThread, ClassType, msg_send};
+    use objc2_06::{ClassType, msg_send};
     use objc2_app_kit_03::{NSEvent, NSEventModifierFlags};
     use objc2_foundation_03::{NSPoint, NSString};
-
-    /// `units` as an NSString, unit for unit: a lone surrogate stays one.
-    pub(crate) fn of_units(units: &[u16]) -> Retained<NSString> {
-        // SAFETY: NSString's initializer on a fresh allocation, which
-        // copies `units.len()` UTF-16 units from a live slice.
-        unsafe {
-            NSString::initWithCharacters_length(
-                NSString::alloc(),
-                std::ptr::NonNull::from(units).cast(),
-                units.len(),
-            )
-        }
-    }
 
     /// A Command key-down whose two strings (its characters, and those with
     /// no modifiers but Shift) are `chars`.
@@ -155,8 +169,7 @@ pub(crate) mod testing {
 mod tests {
     use objc2_foundation_03::{NSMutableString, NSString};
 
-    use super::testing::of_units as units;
-    use super::utf8_of;
+    use super::{of_units as units, utf8_of};
 
     /// A string with a lone surrogate, alone or among text that converts,
     /// high or low, has UTF-8 length 0 and reads as none, `read` not run:

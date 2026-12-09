@@ -30,6 +30,8 @@ use objc2_app_kit_03::{
 use objc2_foundation_03::{NSArray, NSError, NSString, NSURL, ns_string};
 use parking_lot::Mutex;
 
+use crate::ns_string::utf8_of;
+
 /// LaunchServices' `kLSApplicationNotFoundErr`: no app opens the URL.
 const APPLICATION_NOT_FOUND: isize = -10814;
 
@@ -112,13 +114,18 @@ fn open_url(url: &NSURL, job: HostJob) {
 /// The host error an open's `NSError` stands for: a LaunchServices status
 /// KUI names (no app, the user declined), its own or one it wraps (up to
 /// [`UNDERLYING_DEPTH`] deep); otherwise its code, with its domain logged
-/// at debug.
+/// at debug (read checked, [`utf8_of`]: one with no UTF-8 form is logged
+/// empty).
 fn failure(error: &NSError) -> HostError {
     if let Some(named) = named_within(error, UNDERLYING_DEPTH) {
         return named;
     }
     let code = error.code();
-    tracing::debug!(domain = %error.domain(), code, "an open failed");
+    tracing::debug!(
+        domain = %utf8_of(&error.domain(), str::to_owned).unwrap_or_default(),
+        code,
+        "an open failed"
+    );
     HostError::Os(code as i64)
 }
 
@@ -235,5 +242,21 @@ mod tests {
         // SAFETY: as above.
         let twice = unsafe { NSError::errorWithDomain_code_userInfo(&cocoa, 4, Some(&outer_info)) };
         assert_eq!(failure(&twice), HostError::NoHandler);
+    }
+
+    /// An open error whose domain has no UTF-8 form (a lone surrogate,
+    /// F-754) is its code, its domain logged empty. The unchecked
+    /// conversion sliced the domain's NULL `UTF8String`: an abort.
+    #[test]
+    fn an_open_error_s_domain_with_no_utf8_form_is_logged_empty() {
+        use crate::ns_string::of_units;
+        use crate::ns_string::testing::{empty, logged};
+
+        let error = NSError::new(7, &of_units(&[0xD800]));
+        let mut answer = None;
+        let lines = logged(tracing::Level::DEBUG, || answer = Some(failure(&error)));
+        assert_eq!(answer, Some(HostError::Os(7)));
+        assert_eq!(lines.len(), 1, "one line: {lines:?}");
+        assert!(empty(&lines[0], "domain"), "{lines:?}");
     }
 }
