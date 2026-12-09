@@ -63,8 +63,8 @@
 //!   (kui-host's `app_events`) takes the GetURL and open-documents Apple
 //!   Events from directly before the event loop runs: a link with one of
 //!   the app's URL schemes, or files to open. What arrives before the
-//!   window's setup has run waits; once it has, and before the window
-//!   shows, the waiting events go down the window's channel as
+//!   window's setup has run waits; once it has, and before its UI thread
+//!   starts, the waiting events go down the window's channel as
 //!   `WindowEvent::App`, and later ones at the executor's passes, so the
 //!   UI thread runs the window's handlers ([`SetupCx::on_app_event`]) in
 //!   order with its input. A full channel keeps them in the outbox. With no
@@ -1567,6 +1567,19 @@ impl App {
             max_drawable_px,
         })
         .with_activity_flags(appearance.reduce_motion, appearance.low_power);
+        // The window's setup has run, so the route knows whether the app
+        // takes app events: the ones held since launch go down the channel
+        // now, before the UI thread starts, so the window handles them
+        // before its first frame; later ones at the process executor's
+        // passes (a full channel keeps them in the outbox). With no handler
+        // they are dropped.
+        let sink = takes_app_events.then(|| {
+            let outbox = Rc::clone(&outbox);
+            Box::new(move |event| {
+                let _ = outbox.send(HostEvent::App(event));
+            }) as AppEventSink
+        });
+        self.host.app_events().ready(sink);
         // The process executor serves the window before its UI thread
         // starts, so the thread's first hand-off finds it (a pass that ran
         // before the add would skip the window; `add` covers that too).
@@ -1597,18 +1610,6 @@ impl App {
         let preferences = SystemPreferencesObserver::new(move || {
             let _ = proxy.send_event(Notice::SystemPreferences);
         });
-        // The window's setup has run, so the route knows whether the app
-        // takes app events: the ones held since launch go down the channel
-        // now, before the window shows, so its first frame reflects them,
-        // and later ones at the process executor's passes; a full channel
-        // keeps them in the outbox. With no handler they are dropped.
-        let sink = takes_app_events.then(|| {
-            let outbox = Rc::clone(&outbox);
-            Box::new(move |event| {
-                let _ = outbox.send(HostEvent::App(event));
-            }) as AppEventSink
-        });
-        self.host.app_events().ready(sink);
         window.set_visible(true);
         window.focus_window();
         let mut open = Open {

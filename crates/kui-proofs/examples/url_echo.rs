@@ -1,4 +1,4 @@
-//! The app event route's real-bundle check (host-seam note §4 (d), B4): a
+//! The app event route's real-bundle check (host-seam note §4 (d)): a
 //! window whose owner handler writes every app event it receives, with its
 //! time and the window's frame count, to a record file.
 //!

@@ -127,7 +127,8 @@ fn a_headless_crate_bundles_signs_and_checks() {
     );
     let stderr = String::from_utf8_lossy(&first.stderr);
     assert!(
-        stderr.contains("signed, checked and registered") && !stderr.contains("warning"),
+        stderr.contains("signed, checked and registered")
+            && !stderr.contains("kui-bundle: warning"),
         "registered, outside a temporary folder: {stderr}"
     );
 

@@ -437,8 +437,8 @@ fn sign(app: &Path, identity: &str) -> Result<(), Error> {
 
 /// Registers the signed bundle with LaunchServices (`lsregister -f`, on
 /// every run), so its URL schemes and document types work at once: a link
-/// to a scheme of a bundle LaunchServices has never seen fails (-10814,
-/// B3's probe), and `-f` registers it even when its version is unchanged.
+/// to a scheme of a bundle LaunchServices has never seen fails (-10814),
+/// and `-f` registers it even when its version is unchanged.
 fn register(app: &Path) -> Result<(), Error> {
     run("lsregister -f", Command::new(LSREGISTER).arg("-f").arg(app)).map(drop)
 }
@@ -448,7 +448,7 @@ fn register(app: &Path) -> Result<(), Error> {
 ///
 /// The folders are `/tmp`, `/var/folders` and `temp` (the process's
 /// `$TMPDIR`). LaunchServices binds no scheme there even to a registered
-/// app (B3's probe; F-680): its links never open it. Each path is read as
+/// app (F-680): its links never open it. Each path is read as
 /// given and with its links resolved (`/tmp` is `/private/tmp`).
 pub fn in_temporary_folder(app: &Path, temp: &Path) -> bool {
     let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

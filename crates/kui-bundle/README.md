@@ -28,6 +28,14 @@ the scheme, and every link still fails with -10814). Build an app whose links
 you test elsewhere (`CARGO_TARGET_DIR`); the tool warns when the bundle is in
 one.
 
+**One copy per scheme.** Every bundle the tool makes is registered, so each
+checkout or build profile that bundles the same app adds a copy that claims
+the same schemes, and LaunchServices picks one of them for a link. To test
+links against one build, name it (`open -a <bundle> '<scheme>://...'`), and
+take the others out with `lsregister -u <other .app>` (`lsregister` is in
+`/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/`);
+a link an app opens itself goes wherever LaunchServices picks.
+
 Inside KUI's workspace `cargo kui-bundle` is an alias for `cargo run --locked
 -p kui-bundle --` (`.cargo/config.toml`), so it always runs the checkout's own
 tool. Anywhere else, install the binary once; it is named `cargo-kui-bundle`,
@@ -186,7 +194,7 @@ elsewhere. An ad hoc signature names the code by its hash, which changes on
 every build that changes the binary, so the Keychain is expected to ask again
 for each rebuild's access to an item it made (`kui-host`'s `bundle_probe`
 example reads it). The Local Network grant is not keyed by the hash: it
-follows the bundle id and survives ad hoc rebuilds (B3's probe, arm 3). When
+follows the bundle id and survives ad hoc rebuilds. When
 checking it, use a LAN host that is not the default gateway (requests to the
 gateway need no grant, so a router check proves nothing); until the user
 answers the prompt, every connect fails at once with os error 65 (`No route to
