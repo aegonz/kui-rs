@@ -1243,6 +1243,28 @@ mod engine_tests {
             .to_vec()
     }
 
+    /// A window that declares an underlined numeric style has room for
+    /// its figures' underline extents before its first paint, so that
+    /// paint does not allocate it; a window that declares none keeps no
+    /// room.
+    #[test]
+    fn a_declared_underlined_figure_has_room_for_its_extents() {
+        let library = library();
+        let room = |styles: &[TextStyle]| {
+            let mut declared = crate::DeclaredStyles::new();
+            for style in styles {
+                declared.declare(style);
+            }
+            TextEngine::prepared(&library, &declared)
+                .0
+                .numeric_cuts_room()
+        };
+        let figure = plex(13.0).numeric().max_lines(1);
+        assert_eq!(room(&[figure.underline()]), 64, "reserved at prewarm");
+        assert_eq!(room(&[figure.strikethrough(), plex(13.0).underline()]), 0);
+        assert_eq!(room(&[figure]), 0);
+    }
+
     /// A figure drawn from its numeric table cuts its underline where the
     /// same text shaped does, to the bit: the same glyphs at the same
     /// positions, and the same extents. The comma and the brackets cut;
@@ -1306,6 +1328,19 @@ mod engine_tests {
         assert_eq!(again, first);
         assert_eq!(engine.bands_measured(), 0, "held with the style");
         assert_eq!(engine.numeric_cuts_held(), held);
+        // Placed at another size on the same line and scale: held apart.
+        let table = *engine.numeric(id).expect("a landed table");
+        let size = style.font_size * 2.0;
+        let line_y = table.baseline(size, size * style.shape.line_height);
+        let text = b"(1,234.56)";
+        let mut placed = [crate::GlyphPlace::default(); 10];
+        table.place(text, size * 1.5, &mut placed).expect("placed");
+        let mut out = [[0.0; 2]; 16];
+        let larger =
+            (engine.numeric_underline_cuts(id, text, &placed, size * 1.5, 2.0, line_y, &mut out))
+                .to_vec();
+        assert_eq!(engine.numeric_cuts_held(), held + 1, "another size");
+        assert!(larger[2][1] > first[2][1], "{larger:?} against {first:?}");
         // Short of room: the first glyphs' cuts, sorted.
         let short = numeric_cuts(&mut engine, "(1,234.56)", id, style, 2.0, 1);
         assert_eq!(short.len(), 1);

@@ -63,8 +63,8 @@
 //!   labels' styles undecorated, so they paint plain shaped text: the path
 //!   every label's repaint takes, which no other gating row paints.
 //! - `core/numeric_decorated_1k`, `core/numeric_decorated_2x_1k`: the tick
-//!   window at scale 1 and 2 with its hundred prices amounts past a
-//!   thousand drawn from their numeric table, fifty struck through and
+//!   window at scale 1 and 2 with its hundred prices made amounts
+//!   past a thousand drawn from their numeric table, fifty struck through and
 //!   fifty underlined in brackets (cut at the brackets and the comma).
 //!   Per frame the amounts tick a cent (Measure and Paint from the table,
 //!   no shape; each is written, its glyph run and its line records); then
@@ -282,7 +282,7 @@ const TEXT_MADE: &[(&str, MakeText, Fonts)] = &[
 const TEXT_DECORATED: &str = "core/layout_text_decorated_1k";
 /// Its undecorated twin: the same 200 labels painting plain shaped text.
 const TEXT_PAINT: &str = "core/layout_text_paint_1k";
-/// The tick with its prices amounts from their numeric table, struck
+/// The tick with its prices made amounts from their numeric table, struck
 /// through and underlined by turns: name and scale.
 const NUMERIC_DECORATED: &[(&str, f32)] = &[
     ("core/numeric_decorated_1k", 1.0),

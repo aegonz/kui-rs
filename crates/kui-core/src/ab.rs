@@ -1486,10 +1486,10 @@ impl Body for AmountLabel {
 /// `core/numeric_decorated_1k`'s and `core/numeric_decorated_2x_1k`'s
 /// window and frame (F-689).
 ///
-/// [`TextLoad`]'s tick window at scale 1 or 2, its hundred prices amounts
-/// past a thousand drawn from their numeric table, fifty settled (struck
-/// through) and fifty owed (underlined, in brackets: the brackets and the
-/// comma cut the underline) by turns. Each frame the amounts tick a cent,
+/// [`TextLoad`]'s tick window at scale 1 or 2, its hundred prices made
+/// amounts past a thousand drawn from their numeric table, fifty settled
+/// (struck through) and fifty owed (underlined, in brackets: the brackets
+/// and the comma cut the underline) by turns. Each frame the amounts tick a cent,
 /// as [`TextStep::Tick`]'s prices do: each runs Measure and Paint from
 /// the table, with no shape, and is written, its glyph run and its line
 /// records (a strike, or the underline's pieces). Warm, every underline's
