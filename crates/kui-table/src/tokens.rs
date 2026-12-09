@@ -1,5 +1,5 @@
 //! One role-to-token mapping function for every row, head, tint, alert, and
-//! cell-ink token read by `kui-table` (MT-D3 §3.11).
+//! cell-ink token read by `kui-table`.
 //!
 //! Keeping every colour-role mapping here lets a future token rename (T1) edit
 //! one file without touching table geometry or slot painting.

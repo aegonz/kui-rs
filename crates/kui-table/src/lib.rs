@@ -1,4 +1,4 @@
-//! Reactive painted table widget for KUI apps (MT-D3).
+//! Reactive painted table widget for KUI apps.
 //!
 //! - **App-owned rows:** each row `R` lives in its own `Local<R>` cell in the
 //!   window state that the app's ingest applies own; [`Table`] never writes a
@@ -36,7 +36,7 @@ pub(crate) mod kinds {
 
 pub use kui_widgets::Tone;
 pub use state::{
-    Cell, CellFn, Col, Cursor, InkFn, Level, Look, MAX_SLOTS, NO_KEY, Pivot, RowInk, RowKey, Shown,
-    Slot, Source, TableState,
+    Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Pivot, RowInk, RowKey, Shown, Slot,
+    SlotLook, Source, TableState,
 };
 pub use table::{RowsBody, SlotRowBody, Table, TableBody, TableHeadBody};

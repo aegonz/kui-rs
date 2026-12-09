@@ -1,5 +1,5 @@
 //! [`Table`] and its four-node painted tree: `Table` -> `Head` + `Scroll` ->
-//! `Rows` -> `SlotRow × n` (MT-D3 §3.3, §3.4, §3.8, §3.11).
+//! `Rows` -> `SlotRow × n`.
 
 use std::cell::Cell as StdCell;
 use std::fmt;
@@ -24,7 +24,7 @@ use crate::tracks::{
 };
 
 /// A reactive painted table with fixed columns, a sticky header, a nested
-/// scroll state, and pooled per-slot nodes (MT-D3 §3.2, §3.3).
+/// scroll state, and pooled per-slot nodes.
 pub struct Table<S, R> {
     cols: &'static [Col],
     source: Source<S, R>,
@@ -673,8 +673,10 @@ impl<S: State, R: Send + 'static> Widget for SlotRow<S, R> {
 ///
 /// `Measure` computes fixed column tracks once per width/style without ever
 /// reading any row cell, `slots[i]`, or `count`. `Paint` reads `slots[i]`,
-/// `looks[i]`, `row(key)`, and `ink`, calling `cell` unless [`Level::Blank`],
-/// with zero heap allocations on ticks.
+/// `row(key)`, and `ink`, calling `cell` unless [`Level::Blank`], with zero
+/// heap allocations on ticks. It does not read the slot's
+/// [`crate::SlotLook`]: no look bit is drawn on a row yet, so a selection
+/// repaints no slot.
 pub struct SlotRowBody<S, R> {
     tracks: StdCell<TrackCache>,
     last_level: Level,
@@ -682,7 +684,9 @@ pub struct SlotRowBody<S, R> {
 }
 
 impl<S, R> SlotRowBody<S, R> {
-    /// The [`Level`] painted on this slot's most recent `Paint`.
+    /// The [`Level`] painted on this slot's most recent `Paint` (for tests).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
     #[must_use]
     pub const fn last_level(&self) -> Level {
         self.last_level
@@ -711,7 +715,6 @@ impl<S: State, R: Send + 'static> Body for SlotRowBody<S, R> {
         let table = props.source.table.get(state);
         let slot_idx = usize::from(props.slot);
         let slot = *rd.local(&table.slots_slice()[slot_idx]);
-        let _row_look = *rd.local(&table.looks_slice()[slot_idx]);
 
         let size = cx.size();
         let anchor_y = 0.5 * size.height;

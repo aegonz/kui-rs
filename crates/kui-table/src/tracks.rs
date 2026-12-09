@@ -1,5 +1,5 @@
 //! Fixed-column track measurement, inline track cache, and numeric overflow
-//! helpers (MT-D3 §3.4).
+//! helpers.
 
 use kui_core::layout::Align;
 use kui_core::numeric::{MAX_NUM_BYTES, Num, NumBuf};
