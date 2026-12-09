@@ -209,7 +209,10 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
         self
     }
 
-    /// Action fired when the table itself changes the selection (pointer or key).
+    /// Action fired when the table itself changes the selection (pointer or
+    /// key). It fires on a change only: a press on the row that is already
+    /// selected fires nothing (an app that acts on every press reads
+    /// [`Self::on_activate`] or its row actions instead).
     #[must_use]
     pub fn on_pick<P2: TableAction<Picked>>(self, on_pick: P2) -> Table<S, R, P2, A, RA> {
         Table {
@@ -232,6 +235,11 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     }
 
     /// Action fired on a same-key double click (`RowHit` carries the down's stamp).
+    ///
+    /// A click fires only when its down and its up land on one slot: a row
+    /// inserted above between them moves the pressed row to another slot
+    /// (the insert anchor keeps it under the pointer) and that press fires
+    /// nothing, here or in [`Self::on_action`].
     #[must_use]
     pub fn on_activate<A2: TableAction<RowHit>>(self, on_activate: A2) -> Table<S, R, P, A2, RA> {
         Table {
@@ -327,7 +335,10 @@ pub struct TableBody<S, R, P = (), A = (), RA = ()> {
 }
 
 impl<S, R, P, A, RA> TableBody<S, R, P, A, RA> {
-    /// Active column bitmask built for the table's current width tier.
+    /// Active column bitmask built for the table's current width tier (for
+    /// tests).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
     #[must_use]
     pub fn active_cols_mask(&self) -> u32 {
         self.built_mask.get()
@@ -788,8 +799,9 @@ fn format_more(buf: &mut [u8; 32], more: u32) -> &str {
 /// pool, painting flat row background fills, the empty line, and the `"+N more"`
 /// footer beneath all slots.
 ///
-/// Only `RowsBody` reads `TableState.count` and `TableState.more` in `Measure`,
-/// `Place`, and `Paint`. Slots past `count` are left unmeasured so they paint
+/// Only `RowsBody` reads the table's row count (in `Measure`, `Place`, and
+/// `Paint`) and its "+N more" count (in `Paint`; `Measure` reads only whether
+/// the footer shows). Slots past `count` are left unmeasured so they paint
 /// nothing and take no pointer hits.
 pub struct RowsBody<S, R, P = (), A = (), RA = ()>(TableMarker<S, R, P, A, RA>);
 
@@ -812,7 +824,8 @@ where
                 cols: rows.cols,
                 col_mask: rows.col_mask,
                 actions: rows.actions,
-                table: rows.source.table,
+                source: rows.source,
+                ink: rows.ink,
                 figures: rows.figures,
                 text: rows.text,
                 row_h: rows.row_h,
@@ -850,7 +863,7 @@ where
         let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.count_local());
-        let more = *rd.local(st.more_local());
+        let has_more = *rd.local(st.has_more_local());
         let c = cx.constraints();
         let tracks = compute_tracks_masked(
             cx,
@@ -869,7 +882,7 @@ where
         } else {
             tracks.total_width
         };
-        let extra_row = u16::from(more > 0 || (count == 0 && !rows.empty_text.is_empty()));
+        let extra_row = u16::from(has_more || (count == 0 && !rows.empty_text.is_empty()));
         let height = f32::from(count.saturating_add(extra_row)) * rows.row_h;
         let size = c.constrain(Size::new(width, height));
 
@@ -880,11 +893,9 @@ where
                 (size.width - 2.0 * CELL_PAD_X).max(0.0),
             );
         }
-        if more > 0 {
-            let mut buf = [0_u8; 32];
-            let s = format_more(&mut buf, more);
-            let _ = cx.text_within(s, rows.text, (size.width - 2.0 * CELL_PAD_X).max(0.0));
-        }
+        // The "+N more" footer is shaped where it is drawn, in Paint: its
+        // count changes with every new total, and Measure reads only
+        // whether the footer shows.
 
         // First child is HoverNode (measured to Rows' full box).
         let Some(hover) = cx.first_child() else {
@@ -984,30 +995,32 @@ where
 // Table-owned hover & row-action recipe node (`Hover`)
 // ---------------------------------------------------------------------------
 
-struct HoverNode<S> {
+struct HoverNode<S, R> {
     cols: &'static [Col],
     col_mask: u32,
     actions: &'static [RowAction],
-    table: kui_core::phase::Lens<S, TableState>,
+    source: Source<S, R>,
+    ink: InkFn<S, R>,
     figures: StyleId,
     text: StyleId,
     row_h: f32,
 }
 
-impl<S> Clone for HoverNode<S> {
+impl<S, R> Clone for HoverNode<S, R> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S> Copy for HoverNode<S> {}
+impl<S, R> Copy for HoverNode<S, R> {}
 
-impl<S> PartialEq for HoverNode<S> {
+impl<S, R> PartialEq for HoverNode<S, R> {
     fn eq(&self, other: &Self) -> bool {
         (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
             && self.col_mask == other.col_mask
             && (std::ptr::eq(self.actions, other.actions) || self.actions == other.actions)
-            && self.table == other.table
+            && self.source == other.source
+            && std::ptr::fn_addr_eq(self.ink, other.ink)
             && self.figures == other.figures
             && self.text == other.text
             && self.row_h.to_bits() == other.row_h.to_bits()
@@ -1039,8 +1052,8 @@ const fn hover_action_quads(actions: &[RowAction]) -> u32 {
     quads
 }
 
-impl<S: State> Widget for HoverNode<S> {
-    type Body = HoverBody<S>;
+impl<S: State, R: Send + 'static> Widget for HoverNode<S, R> {
+    type Body = HoverBody<S, R>;
 
     fn spec(&self) -> MountSpec {
         let quads = Part::Row.cap() + hover_action_quads(self.actions);
@@ -1054,7 +1067,7 @@ impl<S: State> Widget for HoverNode<S> {
         }
     }
 
-    fn make() -> HoverBody<S> {
+    fn make() -> HoverBody<S, R> {
         HoverBody {
             tracks: StdCell::new(TrackCache::EMPTY),
             _marker: PhantomData,
@@ -1062,21 +1075,24 @@ impl<S: State> Widget for HoverNode<S> {
     }
 }
 
-/// Table-owned hover node body.
+/// Table-owned hover node body (public only so tests can find the node).
 ///
 /// Draws `Part::Row` (`Hover` / `Pressed`) over `TableState.hover_rect` plus
 /// `Part::MicroKey` and `Part::SegmentGroupInRow` / `Part::GroupSegment`
-/// recipes for the hovered row's actions, with zero chassis rows. Reads only
-/// `hover_rect` in `Paint` so moving the pointer across slots or action keys
-/// repaints this node alone and zero `SlotRow`s.
-pub struct HoverBody<S> {
+/// recipes for the hovered row's actions, with zero chassis rows. Moving the
+/// pointer across slots or action keys repaints this node alone and zero
+/// `SlotRow`s. A table with row actions also reads the hovered row's ink, to
+/// draw no keys on a blank row: that node then repaints on the hovered row's
+/// ticks too.
+#[doc(hidden)]
+pub struct HoverBody<S, R> {
     tracks: StdCell<TrackCache>,
-    _marker: PhantomData<fn(&S)>,
+    _marker: PhantomData<fn(&S, &R)>,
 }
 
-impl<S: State> Body for HoverBody<S> {
+impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let props = rd.widget::<HoverNode<S>>();
+        let props = rd.widget::<HoverNode<S, R>>();
         let c = cx.constraints();
         let size = c.constrain(c.max);
         let tracks = compute_tracks_masked(
@@ -1098,8 +1114,9 @@ impl<S: State> Body for HoverBody<S> {
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
         }
-        let props = rd.widget::<HoverNode<S>>();
-        let table = rd.field(props.table);
+        let props = rd.widget::<HoverNode<S, R>>();
+        let state = rd.state(props.source.table.state());
+        let table = props.source.table.get(state);
         let hover = *rd.local(table.hover_rect_local());
         if hover.slot == u16::MAX {
             return;
@@ -1124,13 +1141,23 @@ impl<S: State> Body for HoverBody<S> {
             PartDraw::new(row_recipe, row_state, [0.0, y0, size.width, y1]),
         );
 
-        // Draw row-action recipes ONLY on the hovered non-blank row (MT-D3 §3.11:
-        // zero per-cell shadows on non-hovered ticking slots).
-        if hover.blank {
-            return;
-        }
+        // Draw row-action recipes only on the hovered row (zero per-cell
+        // shadows on non-hovered ticking slots), and not while it is blank:
+        // its ink is read now, so a row that turns blank, or stops being
+        // blank, under a still pointer redraws its keys at once.
         let actions = self.tracks.get_mut().actions_slice();
         if actions.is_empty() {
+            return;
+        }
+        let Some(slot_cell) = table.slots_slice().get(usize::from(hover.slot)) else {
+            return;
+        };
+        let key = rd.local(slot_cell).keys[usize::from(hover.band.min(1))];
+        if key == NO_KEY {
+            return;
+        }
+        let row = rd.local((props.source.row)(state, key));
+        if (props.ink)(rd, state, row).level == Level::Blank {
             return;
         }
         let pad_y = if props.row_h >= 6.0 { 1.0 } else { 0.0 };
@@ -1169,7 +1196,7 @@ impl<S: State> Body for HoverBody<S> {
                     } else {
                         Position::Middle
                     };
-                    let state = if hover.action == act.id {
+                    let state = if hover.action == Some(act.id) {
                         if hover.pressed {
                             WidgetState::Pressed
                         } else {
@@ -1189,7 +1216,7 @@ impl<S: State> Body for HoverBody<S> {
             } else {
                 let act = &actions[idx];
                 if act.x1 > act.x0 {
-                    let state = if hover.action == act.id {
+                    let state = if hover.action == Some(act.id) {
                         if hover.pressed {
                             WidgetState::Pressed
                         } else {
@@ -1385,10 +1412,9 @@ where
         table_lens: kui_core::phase::Lens<S, TableState>,
         slot: u16,
         pressed: bool,
-        action: u8,
+        action: Option<u8>,
         update_pointer: bool,
     ) {
-        let is_blank = self.last_level == Level::Blank;
         cx.update(table_lens.state(), |s, marks| {
             let st = table_lens.get_mut(s);
             if update_pointer {
@@ -1403,7 +1429,6 @@ where
                         band: 0,
                         pressed,
                         action,
-                        blank: is_blank,
                     },
                 );
             } else {
@@ -1447,8 +1472,7 @@ where
                     slot,
                     band: 0,
                     pressed: true,
-                    action: action.unwrap_or(u8::MAX),
-                    blank: is_blank,
+                    action,
                 },
             );
         });
@@ -1713,11 +1737,11 @@ where
         match *event {
             Event::Enter => {
                 let pressed = self.pressed.is_some();
-                self.set_slot_hover(cx, table_lens, slot, pressed, u8::MAX, true);
+                self.set_slot_hover(cx, table_lens, slot, pressed, None, true);
                 Handled::No
             }
             Event::Move { at } => {
-                let action = self.tracks.get_mut().action_at(at.x).unwrap_or(u8::MAX);
+                let action = self.tracks.get_mut().action_at(at.x);
                 let pressed = self.pressed.is_some();
                 self.set_slot_hover(cx, table_lens, slot, pressed, action, true);
                 Handled::No
@@ -1750,7 +1774,7 @@ where
                 at,
                 ..
             } => {
-                let action = self.tracks.get_mut().action_at(at.x).unwrap_or(u8::MAX);
+                let action = self.tracks.get_mut().action_at(at.x);
                 self.set_slot_hover(cx, table_lens, slot, false, action, false);
                 Handled::Yes
             }
