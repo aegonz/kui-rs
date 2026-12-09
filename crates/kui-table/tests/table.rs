@@ -17,7 +17,7 @@ use kui_core::phase::{
 };
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, Paint, Paint32, QuadRec};
 use kui_table::{
-    Cell, Col, Cursor, Level, Look, MAX_SLOTS, NO_KEY, RowInk, RowKey, RowsBody, Shown, Slot,
+    Cell, Col, Cursor, Level, MAX_SLOTS, NO_KEY, RowInk, RowKey, RowsBody, Shown, Slot, SlotLook,
     SlotRowBody, Source, Table, TableBody, TableHeadBody, TableState, Tone,
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
@@ -1497,8 +1497,12 @@ fn selection_survives_row_write_and_reorder() {
         source.select(&mut phases.lease(), Some(5), 0),
         Shown::Yes(5)
     );
+    let before = phases.visits();
     delta.reset();
     phases.frame(false, &mut delta);
+    // A slot draws nothing from its look, so it does not read it: the
+    // selection repaints no slot.
+    assert_eq!(phases.visits().since(before).lane(PAINT), 0);
 
     // Overwrite key 5's row completely.
     phases.lease().update(state, |s, marks| {
@@ -1519,7 +1523,7 @@ fn selection_survives_row_write_and_reorder() {
         );
         assert_eq!(st.slot_of(&lease, 5), Some(5));
         assert_eq!(
-            st.look_of(&lease, 5).and_then(Look::selected_band),
+            st.look_of(&lease, 5).and_then(SlotLook::selected_band),
             Some(0),
             "selection look must survive row write"
         );
@@ -1545,8 +1549,14 @@ fn selection_survives_row_write_and_reorder() {
             }
         );
         assert_eq!(st.slot_of(&lease, 5), Some(1));
-        assert_eq!(st.look_of(&lease, 5).and_then(Look::selected_band), None);
-        assert_eq!(st.look_of(&lease, 1).and_then(Look::selected_band), Some(0));
+        assert_eq!(
+            st.look_of(&lease, 5).and_then(SlotLook::selected_band),
+            None
+        );
+        assert_eq!(
+            st.look_of(&lease, 1).and_then(SlotLook::selected_band),
+            Some(0)
+        );
     }
 }
 

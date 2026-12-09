@@ -1,4 +1,4 @@
-//! Table state, data contract types, and writers (MT-D3 §3.2, §3.5).
+//! Table state, data contract types, and writers.
 
 use std::fmt;
 
@@ -18,12 +18,12 @@ pub type RowKey = u32;
 /// Sentinel indicating no row: an unused slot or the missing side of a rung.
 pub const NO_KEY: RowKey = u32::MAX;
 
-/// Maximum mounted slot count accepted by [`TableState::new`] (MT-D3 §3.3).
+/// Maximum mounted slot count accepted by [`TableState::new`].
 ///
 /// The cap is a seam, not a feature: it bounds today's body, which mounts
 /// one node per slot. The virtual list and the virtual table (W5, W6a)
 /// replace that body with one node fed by row blocks, and the cap goes
-/// with it (MT-D3 §3.12, Q7). Do not build on the number.
+/// with it. Do not build on the number.
 pub const MAX_SLOTS: u16 = 1_024;
 
 /// What one table cell displays: `Copy` and stack-resident so ticks allocate
@@ -101,11 +101,11 @@ pub struct Cursor {
 /// One slot's table-owned looks (1 byte), maintained by [`TableState`] writers:
 /// selected band, side of the pivot, and pivot edges above/below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Look(u8);
+pub struct SlotLook(u8);
 
-const _: () = assert!(size_of::<Look>() == 1);
+const _: () = assert!(size_of::<SlotLook>() == 1);
 
-impl Look {
+impl SlotLook {
     /// No selection, no pivot side, no pivot edge.
     pub const NONE: Self = Self(0);
 
@@ -185,7 +185,7 @@ pub enum Shown {
     No,
 }
 
-/// Where the ladder's pivot line sits (MT-D3 §3.2, §3.7).
+/// Where the ladder's pivot line sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Pivot {
     /// No pivot line.
@@ -221,7 +221,7 @@ pub struct RowInk {
     pub alert_until: Option<FrameInstant>,
 }
 
-/// Visual level of a row (MT-D3 §3.8).
+/// Visual level of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Level {
     /// Normal live figures and words tinted by each cell's [`Tone`].
@@ -262,7 +262,7 @@ kui_core::state! {
     /// own so applies, reducers, and handlers call the same writers.
     pub struct TableState {
         slots: Box<[Local<Slot>]>,
-        looks: Box<[Local<Look>]>,
+        looks: Box<[Local<SlotLook>]>,
         count_cell: Local<u16>,
         more_cell: Local<u32>,
         cursor_cell: Local<Cursor>,
@@ -296,7 +296,7 @@ impl TableState {
         );
         let n = usize::from(slots);
         let slot_cells = (0..n).map(|_| cx.local(Slot::EMPTY)).collect();
-        let look_cells = (0..n).map(|_| cx.local(Look::NONE)).collect();
+        let look_cells = (0..n).map(|_| cx.local(SlotLook::NONE)).collect();
         Self {
             slots: slot_cells,
             looks: look_cells,
@@ -439,7 +439,7 @@ impl TableState {
 
     /// Read the selected look of `slot` outside the phases.
     #[must_use]
-    pub fn look_of(&self, lease: &Lease<'_>, slot: u16) -> Option<Look> {
+    pub fn look_of(&self, lease: &Lease<'_>, slot: u16) -> Option<SlotLook> {
         self.looks.get(usize::from(slot)).map(|c| *c.get(lease))
     }
 
@@ -472,10 +472,6 @@ impl TableState {
 
     pub(crate) fn slots_slice(&self) -> &[Local<Slot>] {
         &self.slots
-    }
-
-    pub(crate) fn looks_slice(&self) -> &[Local<Look>] {
-        &self.looks
     }
 
     pub(crate) const fn count_local(&self) -> &Local<u16> {
@@ -601,7 +597,7 @@ impl<S: State, R> Source<S, R> {
 }
 
 /// Crate-private [`ScrollAt`] adapter projecting `TableState.scroll` through a
-/// `Lens<S, TableState>` (MT-D3 §3.6, decision 2).
+/// `Lens<S, TableState>`.
 pub(crate) struct TableScroll<S>(pub(crate) Lens<S, TableState>);
 
 impl<S> Clone for TableScroll<S> {
@@ -640,7 +636,7 @@ impl<S: State> ScrollAt for TableScroll<S> {
 }
 
 /// Logical y offset of `slot` within `Rows`, shared by placement and reveal
-/// math (MT-D3 §3.6).
+/// math.
 #[inline]
 #[must_use]
 pub(crate) fn row_y(slot: u16, row_h: f32) -> f32 {
