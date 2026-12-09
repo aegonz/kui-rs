@@ -263,7 +263,6 @@
 //! and a forward can re-enter the host's handler.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -295,7 +294,7 @@ use crate::app::menu_chords::{self, Gate, Gated, Pass};
 use crate::input::{
     ImeReplace, KeyNote, KeyNotes, KeyText, KeyTime, Modifiers, TextFrom, TextInputEvent,
 };
-use crate::ns_string::utf8_of;
+use crate::ns_string::{of_units, utf8_of};
 use crate::window::main_wake::MainWakeSource;
 use crate::window::menu_actions::{self, Act, ActState, ItemState, MenuAction, OfferState};
 use crate::window::secure_input::SecureInput;
@@ -1869,7 +1868,7 @@ impl TextView {
         let mut overlay = self.ivars().overlay.borrow_mut();
         let font_size = overlay.snapshot().text.as_ref()?.font_size;
         let (units, covered) = overlay.substring(utf16_range(range))?;
-        let string = ns_string_of_units(units);
+        let string = of_units(units);
         set_actual(actual, covered);
         drop(overlay);
         let attributes = self.attributes(font_size);
@@ -2955,22 +2954,6 @@ fn modifiers_of(event: &NSEvent) -> Modifiers {
     }
 }
 
-/// `units` as an NSString, unit for unit, with no Rust string between: a
-/// surrogate pair the range cuts keeps its half, where a Rust string would
-/// turn it into U+FFFD, so the string keeps AppKit's indices.
-fn ns_string_of_units(units: &[u16]) -> Retained<NSString> {
-    // SAFETY: NSString's initializer on a fresh allocation, which copies
-    // `units.len()` UTF-16 units from a live slice (an empty slice's
-    // pointer is dangling but aligned and non-null, and none is read).
-    unsafe {
-        NSString::initWithCharacters_length(
-            NSString::alloc(),
-            NonNull::from(units).cast(),
-            units.len(),
-        )
-    }
-}
-
 /// An NSRange as a UTF-16 range, saturated at `u32::MAX` (an NSNotFound
 /// location then lies past any text, and the buffer clamps it).
 fn utf16_range(range: NSRange) -> Utf16Range {
@@ -2987,7 +2970,11 @@ fn utf16_range(range: NSRange) -> Utf16Range {
 /// temporary buffer for a string it does not store as ASCII or UTF-8 (a
 /// CJK composition). A string with no UTF-8 form (a lone surrogate, which
 /// an input method may send) is no text, read checked ([`utf8_of`]); its
-/// length stays AppKit's, since the input method's ranges count it.
+/// length stays AppKit's, since the input method's ranges count it. So
+/// such a composition reaches the field as an empty mark, which ends the
+/// field's composition, while the view keeps AppKit's length as marked
+/// (`markedRange` answers it until AppKit unmarks or inserts); and an
+/// insert of such a string inserts nothing, the text that converts too.
 fn string_of(string: &AnyObject) -> (KeyText, usize) {
     let copy = |string: &NSString| {
         let text = utf8_of(string, |text| KeyText::new(text)).unwrap_or_default();
@@ -3380,7 +3367,7 @@ mod tests {
         assert_eq!(len, 37);
         let other = NSObject::new();
         assert_eq!(string_of(other.as_ref()), (KeyText::default(), 0));
-        let unpaired = ns_string_of_units(&[0x61, 0xD800]);
+        let unpaired = of_units(&[0x61, 0xD800]);
         assert_eq!(string_of(unpaired.as_ref()), (KeyText::default(), 2));
         let attributed = NSAttributedString::from_nsstring(&unpaired);
         assert_eq!(string_of(attributed.as_ref()), (KeyText::default(), 2));
@@ -3395,7 +3382,7 @@ mod tests {
     /// `tests/menu_view.rs`.
     #[test]
     fn the_pass_line_logs_strings_with_no_utf8_form_empty() {
-        use crate::ns_string::testing::{empty, key_down, logged, of_units};
+        use crate::ns_string::testing::{empty, key_down, logged};
 
         let event = key_down(&of_units(&[0xD800]));
         let logging = Cell::new(0.0);
@@ -3418,7 +3405,7 @@ mod tests {
         let units: Vec<u16> = "a\u{1F600}b".encode_utf16().collect();
         assert_eq!(units.len(), 4, "one pair");
         for cut in [&units[..2], &units[2..], &units[1..3], &units[..0], &[]] {
-            let string = ns_string_of_units(cut);
+            let string = of_units(cut);
             let read: Vec<u16> = (0..string.length())
                 .map(|i| string.characterAtIndex(i))
                 .collect();

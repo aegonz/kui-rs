@@ -1455,7 +1455,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_shadow_warning_logs_strings_with_no_utf8_form_empty() {
-        use crate::ns_string::testing::{empty, key_down, logged, of_units};
+        use crate::ns_string::of_units;
+        use crate::ns_string::testing::{empty, key_down, logged};
 
         let event = key_down(&of_units(&[0xD800]));
         let lines = logged(tracing::Level::WARN, || super::mac::shadow_hit(&event));
