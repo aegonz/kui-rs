@@ -9,6 +9,11 @@ use crate::style::TextOverflow;
 use crate::style::TextStyle;
 use kui_types::Size;
 
+/// The bit of a shaped glyph's `metadata` word, above its 16-bit face
+/// index, that marks a colour bitmap face's glyph
+/// ([`PositionedGlyph::locate`] puts it on a whole pixel).
+const WHOLE_PIXEL: usize = 1 << 16;
+
 /// Pair each glyph of a layout run with its CLUSTER index, in the run's
 /// EMISSION order.
 ///
@@ -92,10 +97,18 @@ impl PositionedGlyph {
         self.glyph.metadata as u16
     }
 
-    /// Set the face's index in its library's face table.
+    /// Set the face's index in its library's face table, and whether the
+    /// face draws colour bitmaps ([`Self::locate`] puts those on whole
+    /// pixels).
     #[inline]
-    pub(crate) const fn set_face(&mut self, face: u16) {
-        self.glyph.metadata = face as usize;
+    pub(crate) const fn set_face(&mut self, face: u16, bitmap: bool) {
+        self.glyph.metadata = face as usize | if bitmap { WHOLE_PIXEL } else { 0 };
+    }
+
+    /// Whether the glyph's face draws colour bitmaps.
+    #[inline]
+    const fn whole_pixel(&self) -> bool {
+        self.glyph.metadata & WHOLE_PIXEL != 0
     }
 
     /// Set the weight its key carries: the weight its face draws
@@ -118,10 +131,23 @@ impl PositionedGlyph {
     /// gives the glyph for a run origin of `(0, line_y)`, its face named
     /// by its index under `tag`. [`GlyphRun::located`] is the public form:
     /// it pairs each glyph with its own run's baseline and tag.
+    ///
+    /// A glyph of a colour bitmap face sits at the nearest whole pixel,
+    /// with x bin 0: its image ignores the subpixel offset (swash offsets
+    /// outlines only), so one raster serves every position, and none is
+    /// drawn up to ¾ px left of its pen (1.13b B3).
     #[inline]
     #[must_use]
     pub(crate) fn locate(&self, line_y: f32, tag: u32) -> (GlyphKey, [i32; 2]) {
-        let physical = self.glyph.physical((0.0, line_y), 1.0);
+        let mut physical = self.glyph.physical((0.0, line_y), 1.0);
+        if self.whole_pixel() {
+            let pen = self
+                .glyph
+                .font_size
+                .mul_add(self.glyph.x_offset, self.glyph.x);
+            physical.x = pen.round() as i32;
+            physical.cache_key.x_bin = cosmic_text::SubpixelBin::Zero;
+        }
         (
             GlyphKey::of(tag, self.face(), &physical.cache_key),
             [physical.x, physical.y],
@@ -263,6 +289,9 @@ pub struct ShapedText {
     /// The box the displayed glyphs raster into ([`Self::ink`]); set by
     /// the engine that made the shape, `None` from a shape made outside one.
     pub(crate) ink: Option<[i32; 4]>,
+    /// Some glyph comes from a colour face ([`Self::has_color_faces`]);
+    /// set by the engine that made the shape.
+    pub(crate) color_faces: bool,
     /// What an engine's shape cache needs to share this shape across widths.
     pub(crate) fit: FitInfo,
 }
@@ -367,6 +396,7 @@ impl ShapedText {
             last_baseline: buffer.last_baseline(),
             displayed,
             ink: None,
+            color_faces: false,
             fit,
         }
     }
@@ -470,6 +500,16 @@ impl ShapedText {
     #[must_use]
     pub const fn ink(&self) -> Option<[i32; 4]> {
         self.ink
+    }
+
+    /// Whether some glyph of the shape comes from a colour face (colour
+    /// bitmaps or colour outlines), so its raster may be RGBA: a text verb
+    /// draws such a shape on the renderer's colour glyph pipeline, any
+    /// other on the plain one. Set by the engine that made the shape; a
+    /// field read.
+    #[must_use]
+    pub const fn has_color_faces(&self) -> bool {
+        self.color_faces
     }
 
     /// The laid-out size, letter spacing included.
@@ -894,6 +934,7 @@ mod tests {
             last_baseline: None,
             displayed: 0,
             ink: None,
+            color_faces: false,
             fit: FitInfo::default(),
         };
         assert!(empty.is_empty());
@@ -909,6 +950,7 @@ mod tests {
             last_baseline: None,
             displayed: 0,
             ink: None,
+            color_faces: false,
             fit: FitInfo::default(),
         };
         assert!(empty_runs.is_empty());
@@ -934,6 +976,7 @@ mod tests {
             last_baseline: None,
             displayed: 0,
             ink: None,
+            color_faces: false,
             fit: FitInfo::default(),
         };
         assert!(!non_empty.is_empty());

@@ -25,6 +25,7 @@
 mod basic_fallback;
 mod buffer_cache;
 mod builder;
+mod color_glyph;
 #[cfg(test)]
 mod counters;
 mod decoration;
@@ -48,6 +49,7 @@ mod prewarm;
 mod qos;
 mod raster;
 mod raster_faces;
+pub mod resample;
 mod separators;
 mod shape_cache;
 mod style;

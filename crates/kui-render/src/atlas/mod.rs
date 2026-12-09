@@ -189,8 +189,9 @@ pub enum GlyphUnplaced {
     Malformed,
     /// The heap could not be written: the device is lost.
     Lost,
-    /// It is a colour glyph: colour rasters are not drawn yet.
-    Color,
+    /// The raster source could not draw a colour glyph (an image it does
+    /// not read, or one that does not decode).
+    ColorFailed,
     /// The raster source knows no face for it, or its face did not open.
     UnknownFace,
     /// The raster source failed on it (it panicked).
@@ -204,7 +205,7 @@ impl std::fmt::Display for GlyphUnplaced {
             Self::TooLarge => "the glyph is larger than the glyph heap",
             Self::Malformed => "the raster is not width x height texels of its format",
             Self::Lost => "the device is lost",
-            Self::Color => "colour glyphs are not drawn yet",
+            Self::ColorFailed => "the raster source could not draw the colour glyph",
             Self::UnknownFace => "the raster source knows no face for the glyph",
             Self::RasterFailed => "the raster source failed on the glyph",
         })
@@ -267,9 +268,9 @@ pub struct AtlasStats {
     pub malformed: u64,
     /// Rasters whose heap write failed (a lost device).
     pub lost: u64,
-    /// Glyphs not placed because the raster source refused them as colour
-    /// glyphs (drawn as nothing).
-    pub color: u64,
+    /// Colour glyphs not placed because the raster source could not draw
+    /// them (drawn as nothing).
+    pub color_failed: u64,
     /// Glyphs not placed because the raster source knew no face for them.
     pub unknown_face: u64,
     /// Glyphs not placed because the raster source panicked on them.
@@ -1162,7 +1163,7 @@ impl AtlasState {
             GlyphUnplaced::TooLarge => &mut self.stats.too_large,
             GlyphUnplaced::Malformed => &mut self.stats.malformed,
             GlyphUnplaced::Lost => &mut self.stats.lost,
-            GlyphUnplaced::Color => &mut self.stats.color,
+            GlyphUnplaced::ColorFailed => &mut self.stats.color_failed,
             GlyphUnplaced::UnknownFace => &mut self.stats.unknown_face,
             GlyphUnplaced::RasterFailed => &mut self.stats.raster_failed,
         };
@@ -1580,6 +1581,12 @@ impl std::fmt::Debug for GlyphAtlas {
 }
 
 impl GlyphAtlas {
+    /// The heap's size in bytes: a raster past it is refused as
+    /// [`GlyphUnplaced::TooLarge`] before the worker pads it.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        self.heap.size()
+    }
+
     /// A heap of `bytes` (rounded down to 16-byte units, within the
     /// device's storage-binding limit, at least one unit) on `route`, with
     /// `rgba_budget` bytes of RGBA blocks before evictions take them first
@@ -2203,7 +2210,7 @@ mod tests {
         let mut state = state(1024);
         let window = state.join(Arc::new(GlyphWaiter::new()));
         for (n, reason) in [
-            GlyphUnplaced::Color,
+            GlyphUnplaced::ColorFailed,
             GlyphUnplaced::UnknownFace,
             GlyphUnplaced::RasterFailed,
             GlyphUnplaced::Malformed,
@@ -2220,7 +2227,7 @@ mod tests {
         let counted = state.stats;
         assert_eq!(
             (
-                counted.color,
+                counted.color_failed,
                 counted.unknown_face,
                 counted.raster_failed,
                 counted.malformed,
@@ -3032,6 +3039,38 @@ mod tests {
         assert_eq!(at, 66 * 16);
         assert!(resident(&state, keys[2]) && !resident(&state, keys[66]));
         assert_eq!(state.stats.color_bytes, 32);
+        state.alloc.check_invariants();
+    }
+
+    /// B1 review finding 3, pinned as it stands: over the budget with every
+    /// RGBA entry released at a submission still in flight, the RGBA sweep
+    /// finds nothing it may take, and plain CLOCK takes the cold coverage
+    /// entry; no poll comes first (the attempt polls only when nothing was
+    /// allocated). On macOS each frame's `begin()` polls the last
+    /// submission, so the window is mostly shut; a poll before the plain
+    /// sweep would be capped once a worker chunk.
+    #[test]
+    fn over_the_budget_with_every_rgba_entry_in_flight_coverage_goes() {
+        // Two RGBA entries of 64 bytes, a budget of 64, one cold coverage
+        // entry of 64: 192 of 256 bytes.
+        let mut state = budgeted(256, 64);
+        state.record_submission(1);
+        let [first, second, plain] = [1, 2, 3].map(|n| key([308, n, 0, 0]));
+        for k in [first, second] {
+            let id = place_raster(&mut state, k, &rgba([4, 4])).0;
+            state.retain(id);
+            state.mark_shown(id);
+            state.release(id);
+            assert_eq!(state.release_submission[id as usize], 1, "in flight");
+        }
+        place_raster(&mut state, plain, &raster([8, 8]));
+        assert_eq!(state.stats.color_bytes, 128, "over the budget");
+        // A 128-byte raster needs 64 more bytes.
+        let (_, at) = place_raster(&mut state, key([308, 9, 0, 0]), &raster([8, 16]));
+        assert_eq!(at, 128, "the coverage block and the free tail");
+        assert!(resident(&state, first) && resident(&state, second));
+        assert!(!resident(&state, plain));
+        assert_eq!((state.stats.evicted, state.stats.color_bytes), (1, 128));
         state.alloc.check_invariants();
     }
 

@@ -299,6 +299,8 @@ struct OwnedRaster {
     generation: u8,
     size: [u16; 2],
     bearing: [i16; 2],
+    /// The raster's format, as kui-text drew it (RGBA for a colour glyph).
+    format: kui_records::SlotFormat,
     coverage: Vec<u8>,
 }
 
@@ -319,6 +321,15 @@ struct OracleMirror {
     segments: BTreeMap<u32, MirrorSeg>,
     rows: BTreeMap<u32, RowLocal>,
     row_gens: BTreeMap<u32, u32>,
+}
+
+/// The slot format of a raster kui-text drew: RGBA for a colour glyph.
+fn format_of(image: &RasterImage) -> kui_records::SlotFormat {
+    if image.is_color() {
+        kui_records::SlotFormat::Rgba8
+    } else {
+        kui_records::SlotFormat::Coverage
+    }
 }
 
 impl OracleMirror {
@@ -353,6 +364,7 @@ impl OracleMirror {
                     generation: 0,
                     size: [0, 0],
                     bearing: [0, 0],
+                    format: kui_records::SlotFormat::Coverage,
                     coverage: Vec::new(),
                 });
             }
@@ -367,6 +379,7 @@ impl OracleMirror {
                 let size = [u16::try_from(w).unwrap(), u16::try_from(h).unwrap()];
                 let bearing = [i16::try_from(bx).unwrap(), i16::try_from(by).unwrap()];
                 let coverage = self.image.pixels().to_vec();
+                let format = format_of(&self.image);
                 if size[0] > 0 && size[1] > 0 {
                     shared
                         .fill_glyph(
@@ -374,7 +387,7 @@ impl OracleMirror {
                             &GlyphRaster {
                                 size,
                                 bearing,
-                                format: kui_records::SlotFormat::Coverage,
+                                format,
                                 pixels: &coverage,
                             },
                         )
@@ -384,6 +397,7 @@ impl OracleMirror {
                     generation: assign.slot.generation(),
                     size,
                     bearing,
+                    format,
                     coverage,
                 };
             } else {
@@ -391,6 +405,7 @@ impl OracleMirror {
                     generation: assign.slot.generation(),
                     size: [0, 0],
                     bearing: [0, 0],
+                    format: kui_records::SlotFormat::Coverage,
                     coverage: Vec::new(),
                 };
             }
@@ -552,7 +567,7 @@ impl OracleMirror {
                 generation: s.generation,
                 size: s.size,
                 bearing: s.bearing,
-                format: kui_records::SlotFormat::Coverage,
+                format: s.format,
                 pixels: &s.coverage,
             })
             .collect();

@@ -373,7 +373,7 @@ mod tests {
         font: &RasterFont,
         key: GlyphKey,
     ) -> Option<[i32; 4]> {
-        if !rasterizer.rasterize_key(font, key, image) {
+        if rasterizer.rasterize_key(font, key, image) != Ok(true) {
             return None;
         }
         let ([x, y], [w, h]) = (image.offset(), image.size().map(|v| v as i32));
@@ -859,7 +859,7 @@ mod tests {
                     let start = Instant::now();
                     for &key in &grouped {
                         let font = fonts.for_key(key).unwrap();
-                        std::hint::black_box(draw.rasterize_key(font, key, &mut image));
+                        let _ = std::hint::black_box(draw.rasterize_key(font, key, &mut image));
                     }
                     start.elapsed().as_nanos() as f64 / grouped.len() as f64
                 })

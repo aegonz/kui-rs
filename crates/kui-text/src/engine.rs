@@ -29,6 +29,7 @@ use std::sync::Arc;
 use cosmic_text::fallback::FontFallbackIter;
 use cosmic_text::{Buffer, CacheKeyFlags, FontSystem as CosmicFontSystem};
 
+use crate::color_glyph::ColorClass;
 use crate::decoration::{DecorationGeometry, DecorationMetrics, UnderlineCuts};
 use crate::face_table::FaceTable;
 use crate::family::FontFamily;
@@ -286,6 +287,10 @@ pub struct TextEngine {
     /// The faces shapes have used, sorted by face index: what ink boxes
     /// are measured with.
     faces: Vec<(u16, RasterFont)>,
+    /// Each of [`Self::faces`]' colour class, at the same position: kept
+    /// beside it rather than in its tuple, so the ink and cut walks keep
+    /// their face slice.
+    face_classes: Vec<ColorClass>,
     /// Each declared spec's face, as prewarm resolved it, and the glyphs
     /// its sample shape drew in that face: the ASCII template's face, and
     /// glyphs it adds to the cmap's ([`Self::prewarm_glyphs`]).
@@ -352,6 +357,7 @@ impl TextEngine {
             style_ellipsis: [None; 4],
             style_ellipsis_next: 0,
             faces: Vec::new(),
+            face_classes: Vec::new(),
             primaries: Vec::new(),
             prewarmed: false,
             declared: 0,
@@ -1299,7 +1305,7 @@ impl TextEngine {
                 let Some(font) = self.fonts.get_font(template.id, template.weight) else {
                     return;
                 };
-                self.faces.insert(at, (template.face, RasterFont(font)));
+                self.insert_face(at, template.face, RasterFont(font));
                 at
             }
         };
@@ -1341,7 +1347,10 @@ impl TextEngine {
     /// had not seen, for ink boxes. A shape's work, once: one table lookup
     /// and one weight rule per change of face along the glyphs; a glyph
     /// whose face draws the weight it asked for is left as cosmic-text
-    /// keyed it.
+    /// keyed it. Each face's colour class (read from its tables when it is
+    /// first held) marks a colour bitmap face's glyphs for whole-pixel
+    /// placement and the shape as one with colour faces
+    /// ([`ShapedText::has_color_faces`]).
     ///
     /// The weights are set by a second pass ([`Self::rewrite_weights`]),
     /// run only when a face of the shape draws another weight, so a shape
@@ -1360,10 +1369,11 @@ impl TextEngine {
             .iter()
             .find_map(|run| run.glyphs.first())
             .map_or(fontdb::Weight::NORMAL, |glyph| glyph.layout().font_weight);
-        // The face last seen and its index, and whether a face of the
-        // shape draws a weight other than the asked one.
-        let mut last: Option<(fontdb::ID, u16)> = None;
-        let mut rewrites = false;
+        // The face last seen, its index and colour class; whether a face
+        // of the shape draws a weight other than the asked one, and
+        // whether one is a colour face.
+        let mut last: Option<(fontdb::ID, u16, ColorClass)> = None;
+        let (mut rewrites, mut color_faces) = (false, false);
         for run in &mut shaped.glyph_runs {
             run.tag = self.tag;
             for glyph in &mut run.glyphs {
@@ -1373,18 +1383,20 @@ impl TextEngine {
                     asked,
                     "one shape asks one weight"
                 );
-                let index = match last {
-                    Some((seen, index)) if seen == id => index,
+                let (index, class) = match last {
+                    Some((seen, index, class)) if seen == id => (index, class),
                     _ => {
-                        let (index, rewrite) = self.note_face(id, asked);
+                        let (index, class, rewrite) = self.note_face(id, asked);
                         rewrites |= rewrite.is_some();
-                        last = Some((id, index));
-                        index
+                        color_faces |= class != ColorClass::None;
+                        last = Some((id, index, class));
+                        (index, class)
                     }
                 };
-                glyph.set_face(index);
+                glyph.set_face(index, class == ColorClass::Bitmap);
             }
         }
+        shaped.color_faces = color_faces;
         if rewrites {
             self.rewrite_weights(shaped, asked);
         }
@@ -1405,7 +1417,7 @@ impl TextEngine {
                 let rewrite = match last {
                     Some((seen, rewrite)) if seen == id => rewrite,
                     _ => {
-                        let (_, rewrite) = self.note_face(id, asked);
+                        let (_, _, rewrite) = self.note_face(id, asked);
                         last = Some((id, rewrite));
                         rewrite
                     }
@@ -1419,14 +1431,15 @@ impl TextEngine {
 
     /// Face `id`, first seen along a shape's glyphs asked for `weight`: its
     /// index in the face table, or [`NO_FACE`], opened for ink boxes if the
-    /// engine had not seen it; and the weight its glyphs key at
+    /// engine had not seen it; its colour class ([`ColorClass::None`] when
+    /// the engine does not hold it); and the weight its glyphs key at
     /// ([`DrawnWeight::at`]) when that is not `weight` (`None` when the
     /// face draws `weight`, or the engine does not hold it).
     fn note_face(
         &mut self,
         id: fontdb::ID,
         weight: fontdb::Weight,
-    ) -> (u16, Option<fontdb::Weight>) {
+    ) -> (u16, ColorClass, Option<fontdb::Weight>) {
         let index = self.table.index_of(id);
         debug_assert!(index.is_some(), "a face the library's table holds");
         let index = index.unwrap_or(NO_FACE);
@@ -1436,15 +1449,25 @@ impl TextEngine {
             match self.faces.binary_search_by_key(&index, |(held, _)| *held) {
                 Ok(at) => Some(at),
                 Err(at) => self.fonts.get_font(id, weight).map(|font| {
-                    self.faces.insert(at, (index, RasterFont(font)));
+                    self.insert_face(at, index, RasterFont(font));
                     at
                 }),
             }
         };
+        let class = at.map_or(ColorClass::None, |at| self.face_classes[at]);
         let rewrite = at
             .map(|at| DrawnWeight::of(self.faces[at].1.as_swash(), id, self.fonts.db()).at(weight))
             .filter(|drawn| *drawn != weight);
-        (index, rewrite)
+        (index, class, rewrite)
+    }
+
+    /// Hold `font`, face `index`, at `at` in [`Self::faces`], with its
+    /// colour class beside it; returns the class.
+    fn insert_face(&mut self, at: usize, index: u16, font: RasterFont) -> ColorClass {
+        let class = ColorClass::of(&font.as_swash());
+        self.faces.insert(at, (index, font));
+        self.face_classes.insert(at, class);
+        class
     }
 
     /// Report a missing `family` once per engine, naming the face its first

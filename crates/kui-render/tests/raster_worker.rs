@@ -99,7 +99,7 @@ impl RasterSource for Fake {
                 }
             }
             EMPTY => Raster::Empty,
-            COLOR => Raster::Color,
+            COLOR => Raster::ColorFailed,
             UNKNOWN => Raster::UnknownFace,
             PANICS => panic!("the fake source fails on purpose"),
             MALFORMED => {
@@ -634,7 +634,7 @@ fn terminal_failures_draw_nothing_and_are_counted_by_reason() {
     let stats = rig.shared.glyph_atlas_stats();
     assert_eq!(
         (
-            stats.color,
+            stats.color_failed,
             stats.unknown_face,
             stats.raster_failed,
             stats.malformed,
