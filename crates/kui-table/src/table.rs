@@ -2030,6 +2030,8 @@ where
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let size = cx.size();
         if size.width <= 0.0 || size.height <= 0.0 {
+            // Nothing drawn: `Enter` has no painted row to activate here.
+            self.last_key = NO_KEY;
             return;
         }
         let props = rd.widget::<SlotRow<S, R, P, A, RA>>();
