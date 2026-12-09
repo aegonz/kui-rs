@@ -10309,7 +10309,10 @@ mod tests {
     /// in-flight frame's reading) keeps the probe due, and the probe's
     /// frame, started at the new floor, marks it probed: its own reading
     /// there leaves m's descent free. The change no longer takes the probe
-    /// back, as for a present deadline (F-508 council T-F1).
+    /// back, as for a present deadline (F-508 council T-F1). The change
+    /// restarts the ladder (F-758), so the probe is the new floor's first:
+    /// a probe one rung up the old floor's ladder leaves the new one a rung
+    /// up, not done.
     #[test]
     fn a_floor_change_in_a_probe_plans_wait_keeps_the_probe() {
         let t = DELL.period_ns;
@@ -10319,7 +10322,7 @@ mod tests {
         sim.pacer.skip_due = 1;
         sim.pacer.probe_due = true;
         sim.pacer.floor_probed = false;
-        let gap = sim.pacer.probe_gap_ns;
+        sim.pacer.probe_gap_ns = 2 * PROBE_FIRST_GAP_NS;
         let PaceDecision::WaitUntil(start_ns) = sim.pacer.decide(sim.now, WORK) else {
             panic!("the probe's plan waits for its start");
         };
@@ -10344,10 +10347,18 @@ mod tests {
             sim.pacer.probe_due && !sim.pacer.floor_probed,
             "the probe stays due"
         );
+        assert_eq!(
+            sim.pacer.probe_gap_ns, PROBE_FIRST_GAP_NS,
+            "the ladder restarted"
+        );
         let start = start_by_hand(&mut sim);
         assert!(sim.pacer.floor_probed, "the probe ran, at the new floor");
         assert!(!sim.pacer.probe_due);
-        assert_eq!(sim.pacer.probe_gap_ns, (gap * 2).min(LADDER_DONE_GAP_NS));
+        assert_eq!(
+            sim.pacer.probe_gap_ns,
+            2 * PROBE_FIRST_GAP_NS,
+            "the new floor's first rung"
+        );
         // Its own reading, at the new floor: the descent is free.
         let frame = sim.frames + 1_000;
         sim.pacer
