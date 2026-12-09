@@ -3,14 +3,14 @@
 //! Not API.
 //!
 //! [`TickLoad`] mounts a 50-slot table over 256 keyed 128-byte product rows
-//! in 8 fixed numeric columns (MT-D3 §3.10). Each [`TickLoad::step`] applies
+//! in 8 fixed numeric columns. Each [`TickLoad::step`] applies
 //! 256 `Local::edit_if` writes that each change their row, then runs the
 //! frame: Paint re-runs on exactly the 50 shown slots and nothing else runs.
 //! Each step asserts that (0 Build, Measure, Place and Props visits, 50
 //! Paint visits, 50 segments written, at least `MIN_GLYPHS` glyphs drawn),
 //! so a step that did less stops the run instead of reading as faster. Each
-//! step adds one to every row's `units`, so the figures drawn are not the
-//! same from step to step: a run's glyph count only rises.
+//! step adds one to every row's `units`, kept within four digits (1,000 to
+//! 9,999), so a long run draws the same glyph counts as a short one.
 //!
 //! The caller brings the theme and the fonts, so the table reaches no theme
 //! crate and no test font of its own (kui-core's dependency gate).
@@ -38,13 +38,11 @@ const VISIBLE_SLOTS: u16 = 50;
 const ROW_H: f32 = 20.0;
 /// The fewest glyphs a tick's frame draws: the digits, signs, points and
 /// percent marks of its 50 slots' 400 figures, read from a run (2,154 and
-/// 2,155 on alternate ticks). A slot that drew fewer cells, an overflow mark
-/// or dashes in place of figures draws fewer. The `units` column grows by
-/// one a tick, so the count only rises over a long run, until that column
-/// passes seven digits (about ten million ticks).
+/// 2,155 by turns, repeating every four ticks). A slot that drew fewer
+/// cells, an overflow mark or dashes in place of figures draws fewer.
 const MIN_GLYPHS: u32 = 2_154;
 
-/// A 128-byte product row (MT-D3 §3.10).
+/// A 128-byte product row.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ProductRow {
@@ -261,8 +259,7 @@ impl TickLoad {
         let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
         phases.frame(true, &mut delta);
 
-        // Wait for `figures`' numeric table to land before any step
-        // (MT-D3 §3.10).
+        // Wait for `figures`' numeric table to land before any step.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let landed = {
@@ -316,7 +313,8 @@ impl TickLoad {
                     r.high = r.low + 10;
                     r.mid = r.low + 5;
                     r.change = (delta - 2) * 10;
-                    r.units = r.units.wrapping_add(1);
+                    // One more a tick, wrapping within four digits.
+                    r.units = 1_000 + (r.units - 999) % 9_000;
                     r.sign = if (tick + k as i64) & 1 == 0 { 1 } else { -1 };
                     ((), true)
                 });

@@ -21,9 +21,9 @@ pub const NO_KEY: RowKey = u32::MAX;
 /// Maximum mounted slot count accepted by [`TableState::new`].
 ///
 /// The cap is a seam, not a feature: it bounds today's body, which mounts
-/// one node per slot. The virtual list and the virtual table (W5, W6a)
-/// replace that body with one node fed by row blocks, and the cap goes
-/// with it. Do not build on the number.
+/// one node per slot. The virtual list and the virtual table replace that
+/// body with one node fed by row blocks, and the cap goes with it. Do not
+/// build on the number.
 pub const MAX_SLOTS: u16 = 1_024;
 
 /// What one table cell displays: `Copy` and stack-resident so ticks allocate
