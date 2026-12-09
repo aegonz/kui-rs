@@ -479,8 +479,9 @@ impl<H: HalClient> AudioBackend for HalBackend<H> {
     }
 
     fn start_retry_ready(&mut self) -> bool {
-        // A failed start sets `device_lost` and keeps `current_device`; a
-        // lost or absent device clears it (`rebind_device`).
+        // A failed start sets `device_lost` and keeps `current_device`. A
+        // device that is gone either cleared it (`rebind_device` found none)
+        // or reads not alive (a `DeviceIsAlive` loss keeps the id).
         self.device_lost
             && self
                 .current_device

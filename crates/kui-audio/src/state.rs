@@ -39,8 +39,8 @@ pub enum Sent {
     Busy,
     /// Sound's bank is not loaded.
     Unknown,
-    /// Output is unavailable (`NoOutput`) or [`crate::Audio`] was dropped
-    /// (`Closed`).
+    /// Output is unavailable (`NoOutput`: no device, or a start that failed
+    /// and is being retried) or [`crate::Audio`] was dropped (`Closed`).
     NoOutput,
 }
 
@@ -802,10 +802,9 @@ impl Protocol {
             fence(Ordering::SeqCst);
             if self.any_app_loop_live() {
                 let st = self.load_state();
-                if !matches!(
-                    st,
-                    RunState::Running | RunState::NoOutput | RunState::Closed
-                ) {
+                // `NoOutput` too: a start that failed on a device still
+                // present is retried for a live loop (F-768).
+                if !matches!(st, RunState::Running | RunState::Closed) {
                     self.unpark_control();
                 }
             }
