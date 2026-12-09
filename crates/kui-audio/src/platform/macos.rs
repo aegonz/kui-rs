@@ -77,6 +77,7 @@ const K_AUDIO_HARDWARE_PROPERTY_SLEEPING_IS_ALLOWED: u32 = fourcc(b"slep");
 const K_AUDIO_HARDWARE_PROPERTY_SERVICE_RESTARTED: u32 = fourcc(b"srst");
 const K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE: u32 = fourcc(b"tran");
 const K_AUDIO_DEVICE_TRANSPORT_TYPE_BUILT_IN: u32 = fourcc(b"bltn");
+const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = fourcc(b"lnam");
 const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = fourcc(b"nsrt");
 const K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE: u32 = fourcc(b"livn");
 const K_AUDIO_DEVICE_PROCESSOR_OVERLOAD: u32 = fourcc(b"over");
@@ -282,6 +283,12 @@ unsafe extern "C" {
     fn CFNumberGetTypeID() -> CFTypeID;
     fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *mut c_void) -> u8;
     fn CFRelease(cf: CFTypeRef);
+    fn CFStringGetCString(
+        the_string: CFStringRef,
+        buffer: *mut core::ffi::c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
 }
 
 unsafe extern "C" {
@@ -1602,54 +1609,138 @@ pub(crate) fn read_builtin_output_latency() -> Option<OutputLatency> {
         if s_status != 0 || s_size < core::mem::size_of::<AudioObjectID>() as u32 {
             continue;
         }
-        let rate = get_prop_f64(
-            dev,
-            prop_addr(
-                K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
-                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            ),
-        )
-        .filter(|&r| r >= 1.0 && r <= f64::from(MAX_SAMPLE_RATE))
-        .map_or(48_000, |r| r.round() as u32);
-        let buffer_frames = get_prop_u32(
-            dev,
-            prop_addr(
-                K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
-                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            ),
-        )
-        .unwrap_or(0);
-        let device_frames = get_prop_u32(
-            dev,
-            prop_addr(
-                K_AUDIO_DEVICE_PROPERTY_LATENCY,
-                K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
-            ),
-        )
-        .unwrap_or(0);
-        let stream_frames = read_output_stream_latency_frames(dev);
-        let safety_frames = get_prop_u32(
-            dev,
-            prop_addr(
-                K_AUDIO_DEVICE_PROPERTY_SAFETY_OFFSET,
-                K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
-            ),
-        )
-        .unwrap_or(0);
-        let device_ns = frames_to_ns(device_frames, rate);
-        let stream_ns = frames_to_ns(stream_frames, rate);
-        let safety_offset_ns = frames_to_ns(safety_frames, rate);
-        return Some(OutputLatency {
-            device_ns,
-            stream_ns,
-            unit_ns: 0,
-            safety_offset_ns,
-            out_latency_ns: device_ns.saturating_add(stream_ns),
-            buffer_frames,
-            sample_rate: rate,
-        });
+        return Some(read_device_latency_terms(dev));
     }
     None
+}
+
+/// Reads `dev`'s output latency terms at its nominal rate and buffer size
+/// (`unit_ns = 0`: no unit is open), without opening or changing anything.
+fn read_device_latency_terms(dev: AudioObjectID) -> OutputLatency {
+    let rate = get_prop_f64(
+        dev,
+        prop_addr(
+            K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        ),
+    )
+    .filter(|&r| r >= 1.0 && r <= f64::from(MAX_SAMPLE_RATE))
+    .map_or(48_000, |r| r.round() as u32);
+    let buffer_frames = get_prop_u32(
+        dev,
+        prop_addr(
+            K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        ),
+    )
+    .unwrap_or(0);
+    let device_frames = get_prop_u32(
+        dev,
+        prop_addr(
+            K_AUDIO_DEVICE_PROPERTY_LATENCY,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        ),
+    )
+    .unwrap_or(0);
+    let stream_frames = read_output_stream_latency_frames(dev);
+    let safety_frames = get_prop_u32(
+        dev,
+        prop_addr(
+            K_AUDIO_DEVICE_PROPERTY_SAFETY_OFFSET,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        ),
+    )
+    .unwrap_or(0);
+    let device_ns = frames_to_ns(device_frames, rate);
+    let stream_ns = frames_to_ns(stream_frames, rate);
+    let safety_offset_ns = frames_to_ns(safety_frames, rate);
+    OutputLatency {
+        device_ns,
+        stream_ns,
+        unit_ns: 0,
+        safety_offset_ns,
+        out_latency_ns: device_ns.saturating_add(stream_ns),
+        buffer_frames,
+        sample_rate: rate,
+    }
+}
+
+/// The default output device's id, name, transport type and latency terms
+/// (F-766: a real-device proof records them before it measures), or `None`
+/// with no default output.
+pub(crate) fn read_default_output() -> Option<(u32, String, u32, OutputLatency)> {
+    let dev = read_default_output_id()?;
+    let transport = get_prop_u32(
+        dev,
+        prop_addr(
+            K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        ),
+    )
+    .unwrap_or(0);
+    Some((
+        dev,
+        read_device_name(dev),
+        transport,
+        read_device_latency_terms(dev),
+    ))
+}
+
+/// The default output device's id, or `None` with no default output.
+pub(crate) fn read_default_output_id() -> Option<u32> {
+    get_prop_u32(
+        K_AUDIO_OBJECT_SYSTEM_OBJECT,
+        prop_addr(
+            K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        ),
+    )
+    .filter(|&id| id != K_AUDIO_OBJECT_UNKNOWN)
+}
+
+/// `dev`'s name (`kAudioObjectPropertyName`), empty when it has none.
+fn read_device_name(dev: AudioObjectID) -> String {
+    let addr = prop_addr(
+        K_AUDIO_OBJECT_PROPERTY_NAME,
+        K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+    );
+    let mut name: CFStringRef = ptr::null();
+    let mut size = core::mem::size_of::<CFStringRef>() as u32;
+    // SAFETY: `name` is one `CFStringRef` and `size` says so; on success the
+    // HAL hands back a retained string, released below.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            dev,
+            &raw const addr,
+            0,
+            ptr::null(),
+            &raw mut size,
+            (&raw mut name).cast(),
+        )
+    };
+    if status != 0 || name.is_null() {
+        return String::new();
+    }
+    let mut buf = [0_u8; 256];
+    // SAFETY: `name` is a live CFString; `buf` is writable for its length,
+    // and CFStringGetCString writes a NUL-terminated string within it or
+    // reports failure.
+    let ok = unsafe {
+        CFStringGetCString(
+            name,
+            buf.as_mut_ptr().cast(),
+            buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    };
+    // SAFETY: the HAL's copy is ours to release.
+    unsafe { CFRelease(name) };
+    if ok == 0 {
+        return String::new();
+    }
+    core::ffi::CStr::from_bytes_until_nul(&buf)
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Runs `cycles` real-hardware `AudioOutputUnitStop` calls while a live-voice

@@ -3,7 +3,11 @@
 //! tests 1–11).
 //!
 //! Real-device tests are `#[ignore]` and run strictly at gain `0.0` with no
-//! windows opened.
+//! windows opened. Each prints the default output first (`AUDIO_PROOF_OUTPUT`:
+//! name, transport, latency terms; F-766). Latency and host-time bounds count
+//! only on the built-in output or a wired one named in
+//! `KUI_AUDIO_PINNED_OUTPUT`; a run that sees the default output change prints
+//! `AUDIO_PROOF_DEVICE_CHANGED` and stops there instead of failing.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -559,6 +563,30 @@ fn stall_restart_under_long_idle_tail_wakes_within_stall_budget() {
     );
 }
 
+/// F-766: latency and host-time reads count on the built-in output, or on a
+/// wired output pinned by name; never on Bluetooth or AirPlay, pinned or not.
+#[cfg(target_os = "macos")]
+#[test]
+fn real_device_timing_counts_only_on_built_in_or_a_pinned_wired_output() {
+    use kui_audio::testing::MacosOutput;
+    let output = |transport: &str| MacosOutput {
+        id: 1,
+        name: "Desk".to_owned(),
+        transport: transport.to_owned(),
+        latency: OutputLatency::default(),
+    };
+    assert!(output("bltn").counts_with_pin(None));
+    assert!(!output("usb ").counts_with_pin(None));
+    assert!(output("usb ").counts_with_pin(Some("Desk")));
+    assert!(!output("usb ").counts_with_pin(Some("Other")));
+    for wireless in ["blue", "blea", "airp"] {
+        assert!(
+            !output(wireless).counts_with_pin(Some("Desk")),
+            "{wireless}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Real-device macOS AUHAL proofs (`#[ignore]`, gain 0.0, zero windows)
 // MT-D5 §5 AU-1c tests 1, 2, 3, 4, 9 and 10
@@ -569,8 +597,8 @@ mod macos_hardware {
     use std::time::{Duration, Instant};
 
     use kui_audio::testing::{
-        enable_macos_timing, macos_builtin_output_latency, macos_probe_stop_barrier,
-        macos_timing_snapshot, reset_macos_timing,
+        MacosOutputWatch, enable_macos_timing, macos_builtin_output_latency,
+        macos_probe_stop_barrier, macos_timing_snapshot, reset_macos_timing,
     };
     use kui_audio::{
         Audio, AudioConfig, PcmClip, RunState, Sent, Source, TRACE_CAPACITY, VoiceTrace,
@@ -598,6 +626,7 @@ mod macos_hardware {
     #[test]
     #[ignore = "real macOS audio hardware proof (gain 0.0)"]
     fn macos_real_device_open_start_place_stop_timing_and_latency_log() {
+        let watch = MacosOutputWatch::start("au1c_open_start_place_stop");
         let audio = Audio::open(AudioConfig {
             frames: 128,
             idle_tail: Duration::from_millis(150),
@@ -652,10 +681,11 @@ mod macos_hardware {
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        assert!(
-            wait_state(&audio, RunState::Stopped, Duration::from_secs(3)),
-            "output must stop after idle_tail"
-        );
+        let stopped = wait_state(&audio, RunState::Stopped, Duration::from_secs(3));
+        if watch.report_change() {
+            return;
+        }
+        assert!(stopped, "output must stop after idle_tail");
 
         let mut traces = [VoiceTrace::default(); TRACE_CAPACITY];
         let n = audio.trace(&mut traces);
@@ -684,6 +714,12 @@ mod macos_hardware {
         );
         assert!(snap.callbacks > 0);
         assert!(snap.timing_samples > 0);
+        if !watch.counts_for_timing() {
+            println!(
+                "AU1C_TIMING_NOT_COUNTED: the lead and entry bounds count only on the built-in output or a pinned wired one"
+            );
+            return;
+        }
         assert!(
             snap.min_lead_ns > 0,
             "expected 0 < buf_hw_ns - entry_ns, got min={}",
@@ -709,6 +745,9 @@ mod macos_hardware {
     #[test]
     #[ignore = "10-second real macOS HostClock stability proof"]
     fn macos_host_clock_pairs_ten_seconds_apart_agree_within_2us() {
+        // Reads no output device; the line keeps every real-device proof's
+        // record alike.
+        let _watch = MacosOutputWatch::start("au1c_host_clock_10s");
         let epoch = timing_epoch();
         let sample_tight = || {
             for _ in 0..32 {
@@ -745,6 +784,7 @@ mod macos_hardware {
     #[test]
     #[ignore = "5-second real macOS idle-stop & cold-start proof (gain 0.0)"]
     fn macos_real_device_idle_stop_five_seconds_and_first_sound_after_idle() {
+        let watch = MacosOutputWatch::start("au1c_idle_5s_first_sound");
         let audio = Audio::open(AudioConfig {
             frames: 128,
             idle_tail: Duration::from_millis(150),
@@ -785,6 +825,10 @@ mod macos_hardware {
             cb_after_idle - cb_before_idle,
             wakes_after_idle - wakes_before_idle
         );
+        // A device change wakes the control thread: no idle result.
+        if watch.report_change() {
+            return;
+        }
         assert_eq!(
             cb_after_idle, cb_before_idle,
             "expected 0 callbacks over 5 s idle"
@@ -806,16 +850,20 @@ mod macos_hardware {
             std::thread::sleep(Duration::from_millis(1));
             snap = macos_timing_snapshot(&audio);
         }
+        if watch.report_change() {
+            return;
+        }
         assert!(
             snap.first_drain_entry_ns > 0,
             "cold push after idle must drain in callback"
         );
         let first_sound_after_idle_ns = snap.first_drain_entry_ns.saturating_sub(push_ns);
         println!(
-            "AU1C_FIRST_SOUND_AFTER_IDLE first_sound_after_idle_ns={} H_lead_ns={} cold_start_ns={}",
+            "AU1C_FIRST_SOUND_AFTER_IDLE first_sound_after_idle_ns={} H_lead_ns={} cold_start_ns={} timing_counts={}",
             first_sound_after_idle_ns,
             snap.first_drain_lead_ns,
-            audio.stats().last_start_ns
+            audio.stats().last_start_ns,
+            watch.counts_for_timing()
         );
     }
 
@@ -825,6 +873,7 @@ mod macos_hardware {
     #[test]
     #[ignore = "300-cycle real macOS AudioOutputUnitStop barrier proof (gain 0.0)"]
     fn macos_real_device_audio_output_unit_stop_barrier_300_cycles() {
+        let watch = MacosOutputWatch::start("au1c_stop_barrier_300");
         let clip = PcmClip::mono(vec![0.25; 48_000]).expect("1s clip");
         let report = macos_probe_stop_barrier(300, 2_000_000, &PLAT_BANK, clip)
             .expect("macOS default output device available");
@@ -837,6 +886,9 @@ mod macos_hardware {
             report.break_reason,
             report.last_os_status
         );
+        if watch.report_change() {
+            return;
+        }
         assert_eq!(report.cycles_completed, 300);
         assert_eq!(
             report.violations, 0,
