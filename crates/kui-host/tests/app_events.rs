@@ -16,9 +16,10 @@
 //!   handler over the one installed before it, both still reach the route
 //!   (the install's launch observer sets it again), at the executor's pass;
 //!   a single file not in a list is one file;
-//! - an event with no direct object, a URL over the limit, and a list
-//!   longer than the limit (cut to it) are handled as the route's rules
-//!   say;
+//! - an event with no direct object, a URL with no UTF-8 form (a lone
+//!   UTF-16 surrogate: handled, nothing delivered), a URL over the limit,
+//!   and a list longer than the limit (cut to it) are handled as the
+//!   route's rules say;
 //! - a second install while one is live is refused; the drop removes both
 //!   handlers, and a later install works again.
 //!
@@ -40,6 +41,7 @@ mod mac {
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
+    use std::ptr::NonNull;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -104,16 +106,46 @@ mod mac {
 
     /// A GetURL event carrying `url`, or nothing.
     fn get_url(url: Option<&str>) -> Retained<AnyObject> {
+        get_url_string(url.map(NSString::from_str).as_deref())
+    }
+
+    /// A GetURL event carrying `string`, or nothing.
+    fn get_url_string(string: Option<&NSString>) -> Retained<AnyObject> {
         let event = apple_event(b"GURL", b"GURL");
-        if let Some(url) = url {
-            let string = NSString::from_str(url);
+        if let Some(string) = string {
             // SAFETY: Foundation's class method: a string in, a text
             // descriptor out.
-            let value: Retained<AnyObject> = unsafe {
-                msg_send![class!(NSAppleEventDescriptor), descriptorWithString: &*string]
-            };
+            let value: Retained<AnyObject> =
+                unsafe { msg_send![class!(NSAppleEventDescriptor), descriptorWithString: string] };
             set_direct(&event, &value);
         }
+        event
+    }
+
+    /// A GetURL event whose string is a lone UTF-16 surrogate, kept as
+    /// the event carries it: one UTF-16 unit, no UTF-8 form (its
+    /// `UTF8String` is NULL).
+    fn get_url_lone_surrogate() -> Retained<AnyObject> {
+        let units = [0xD800_u16];
+        // SAFETY: a pointer to `units.len()` UTF-16 units, copied into the
+        // string.
+        let string = unsafe {
+            NSString::stringWithCharacters_length(NonNull::from(&units).cast(), units.len())
+        };
+        let event = get_url_string(Some(&string));
+        // SAFETY: the descriptor's `paramDescriptorForKeyword:` and
+        // `stringValue`, as the route reads them.
+        let kept: Option<Retained<NSString>> = unsafe {
+            let direct: Retained<AnyObject> =
+                msg_send![&*event, paramDescriptorForKeyword: u32::from_be_bytes(*b"----")];
+            msg_send![&*direct, stringValue]
+        };
+        let kept = kept.expect("the event carries a string");
+        assert_eq!(
+            (kept.length(), kept.len()),
+            (1, 0),
+            "the event keeps the lone surrogate: one UTF-16 unit, no UTF-8 form"
+        );
         event
     }
 
@@ -292,10 +324,12 @@ mod mac {
         );
         println!("test app_events::they_still_do_after_finish_launching ... ok");
 
-        // The limits: no direct object is nothing; a URL over the limit is
+        // The limits: no direct object is nothing, and so is a string with
+        // no UTF-8 form (a lone surrogate); a URL over the limit is
         // dropped, one at it kept; a long list keeps its first paths.
         let at_limit = format!("kuiproof://{}", "a".repeat(MAX_URL_BYTES - 11));
         assert_eq!(dispatch(&get_url(None)), (0, false));
+        assert_eq!(dispatch(&get_url_lone_surrogate()), (0, false));
         assert_eq!(
             dispatch(&get_url(Some(&format!("{at_limit}b")))),
             (0, false)

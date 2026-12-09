@@ -1078,11 +1078,17 @@ where
 
     /// Drain a bounded, coalesced batch of window events. `false` when every
     /// sender dropped (the window closed).
+    ///
+    /// Out of line: an iteration with no `EVENT` bit never comes here, and
+    /// inlined into [`Self::iterate`] the batch's code (every event's
+    /// arms and drop glue, an app event's string and path list among them)
+    /// cost the idle iteration instructions it never runs.
     #[allow(
         clippy::iter_with_drain,
         reason = "`drain(..)` keeps the batch's storage for the next batch; \
                   `into_iter()` would free it and the next batch would allocate"
     )]
+    #[inline(never)]
     fn drain_events(&mut self, now: Instant) -> bool {
         let first = match self.events.try_recv() {
             Ok(event) => event,

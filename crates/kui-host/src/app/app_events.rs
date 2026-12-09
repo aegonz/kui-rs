@@ -70,6 +70,8 @@ pub enum AppEvent {
     /// A link with one of the app's URL schemes (the GetURL Apple Event),
     /// as the OS gave it. **Untrusted input:** any app or web page can open
     /// it; check what it carries (an OAuth `state`) before acting on it.
+    /// **It may carry a sign-in code or token: do not log it** (nor the
+    /// event's `Debug` form, which prints it whole).
     OpenUrl(String),
     /// Files opened from the Finder or dropped on the app's Dock icon (the
     /// open-documents Apple Event), at most [`MAX_FILES`].
@@ -116,6 +118,7 @@ struct State {
     /// Events dropped at the bound.
     dropped: u64,
     /// The bound's warning was logged (once per run).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "read by `push`"))]
     warned_full: bool,
     /// Events dropped in this phase with no taker, or after the exit
     /// began: the first of each is warned of.
@@ -130,6 +133,7 @@ struct Shared {
     /// without the lock.
     queued: AtomicBool,
     /// The process executor's wake.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "read by `push`"))]
     wake: Arc<dyn ImeWake>,
 }
 
@@ -173,6 +177,10 @@ impl AppEventRoute {
     /// Any thread: append `event` (within the limits), or drop it as the
     /// route's phase says. Once the owner takes app events, the first
     /// event after a pass signals the process executor.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "only the macOS Apple Event target pushes")
+    )]
     pub(crate) fn push(&self, event: AppEvent) {
         let Some(event) = limited(event) else {
             return;
@@ -222,6 +230,10 @@ impl AppEventRoute {
 
 /// `event` within the route's limits, or `None` (logged) when it has
 /// nothing left to carry.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "called by `push`")
+)]
 fn limited(event: AppEvent) -> Option<AppEvent> {
     match event {
         AppEvent::OpenUrl(url) if url.len() > MAX_URL_BYTES => {
@@ -251,6 +263,10 @@ fn limited(event: AppEvent) -> Option<AppEvent> {
 
 /// `event`'s kind, for a log line that must not carry the URL (it may hold
 /// a token).
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "called by `push`")
+)]
 const fn kind(event: &AppEvent) -> &'static str {
     match event {
         AppEvent::OpenUrl(_) => "open url",
@@ -554,14 +570,22 @@ mod mac {
 
     /// The GetURL event's URL: its direct object's string, at most
     /// [`MAX_URL_BYTES`] (a longer one is dropped here, before it is
-    /// copied).
+    /// copied). An empty string, or one with no UTF-8 form, is nothing.
     fn read_url(event: &AnyObject) -> Option<AppEvent> {
         let direct = direct_object(event)?;
         // SAFETY: a descriptor's `stringValue`: no argument, a string or
         // nil (coerced from the descriptor's text).
         let string: Option<Retained<NSString>> = unsafe { msg_send![&*direct, stringValue] };
         let string = string?;
+        // Its UTF-8 length, 0 also when it has no UTF-8 form (a lone UTF-16
+        // surrogate, which a raw Apple Event can carry): `UTF8String` is
+        // NULL then, and the conversion below would make a slice from it
+        // unchecked. So it never runs on a length of 0.
         let bytes = string.len();
+        if bytes == 0 {
+            tracing::debug!("an app event's URL is empty or has no UTF-8 form: dropped");
+            return None;
+        }
         if bytes > MAX_URL_BYTES {
             tracing::warn!(
                 bytes,
