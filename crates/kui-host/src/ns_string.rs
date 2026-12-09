@@ -16,6 +16,14 @@
 //! parsed from one), which always have a UTF-8 form, and text input's,
 //! which [`lossy_of`] reads: there a lone surrogate becomes U+FFFD, one
 //! UTF-16 unit as it was, so the text keeps the input method's indices.
+//!
+//! winit converts the strings of the key events it gets itself, unchecked
+//! (objc2 0.5's conversion, the same defect): kui-host's text view hands
+//! it a key whose strings have no UTF-8 form as a copy with them read
+//! lossy ([`has_no_utf8`], [`lossy_copy`]; `window::text_view`, F-769).
+//! A key AppKit sends winit's view itself, while that view holds first
+//! responder, and winit's other reads of AppKit strings (a dragged file's
+//! path, its IME, which KUI keeps off) stay unchecked.
 
 use std::ptr::NonNull;
 
@@ -53,6 +61,22 @@ pub(crate) fn utf8_of<R>(string: &NSString, read: impl FnOnce(&str) -> R) -> Opt
         // borrow).
         read(unsafe { string.to_str(pool) })
     }))
+}
+
+/// Whether `string` has no UTF-8 form: a UTF-8 length of 0 (one lone
+/// surrogate anywhere makes it 0, [`utf8_of`]) with a UTF-16 length that is
+/// not. The UTF-8 length is read first, so a string with text costs one
+/// message send.
+pub(crate) fn has_no_utf8(string: &NSString) -> bool {
+    // The UTF-8 length itself, not `is_empty` ([`utf8_of`]).
+    let bytes = string.len();
+    bytes == 0 && string.length() > 0
+}
+
+/// `string` with each lone surrogate as U+FFFD ([`lossy_of`]), as a new
+/// NSString, which has a UTF-8 form.
+pub(crate) fn lossy_copy(string: &NSString) -> Retained<NSString> {
+    lossy_of(string, NSString::from_str).0
 }
 
 /// `read` run on `string`'s text, decoded from its UTF-16 with each lone
@@ -149,6 +173,12 @@ pub(crate) mod testing {
     /// A Command key-down whose two strings (its characters, and those with
     /// no modifiers but Shift) are `chars`.
     pub(crate) fn key_down(chars: &NSString) -> Retained<NSEvent> {
+        key_with(chars, chars)
+    }
+
+    /// A Command key-down whose characters are `typed` and whose characters
+    /// with no modifiers but Shift are `ignoring`.
+    pub(crate) fn key_with(typed: &NSString, ignoring: &NSString) -> Retained<NSEvent> {
         // SAFETY: NSEvent's class factory, with its signature: a key-down's
         // type (10), a point, flags, a time, a window number, a nil
         // context, two strings, a `BOOL` and a key code in, an event out.
@@ -161,8 +191,8 @@ pub(crate) mod testing {
                 timestamp: 0.0f64,
                 windowNumber: 0isize,
                 context: std::ptr::null::<AnyObject>(),
-                characters: chars,
-                charactersIgnoringModifiers: chars,
+                characters: typed,
+                charactersIgnoringModifiers: ignoring,
                 isARepeat: false,
                 keyCode: 0u16
             ]

@@ -88,6 +88,11 @@
 //!   strings have none is searched and logs them empty in the view's
 //!   search and dispatch lines, and an item titled with none logs its
 //!   title empty;
+//! - a key-down, key-up or Cmd-period whose strings have no UTF-8 form
+//!   reaches winit's view as a copy winit reads with U+FFFD in each lone
+//!   surrogate's place, through winit's own objc2 line as winit 0.30 reads
+//!   it (F-769), its other fields kept; Cmd-period's as a key-down; a key
+//!   whose strings read reaches it uncopied;
 //! - the main menu skips its own search of a key-down the view passed by
 //!   on fixed keys (Cmd-Left and its repeat, Cmd-Right, Cmd-Delete in a
 //!   field): neither the view nor the main menu searches, and the key
@@ -165,7 +170,7 @@ mod mac {
     };
     use objc2_app_kit_03::{
         NSApplication, NSApplicationDidBecomeActiveNotification, NSControlStateValueOff,
-        NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu,
+        NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSMenu,
         NSMenuDidSendActionNotification, NSMenuItem, NSResponder, NSView,
     };
     use objc2_core_graphics_03::{CGEvent, CGEventField, CGEventFlags};
@@ -232,6 +237,8 @@ mod mac {
         static OTHER: Cell<u32> = const { Cell::new(0) };
         /// The key-downs the view forwarded to the root (winit's view).
         static FORWARDED: Cell<u32> = const { Cell::new(0) };
+        /// The keys the view forwarded to the root, as winit reads them.
+        static WINIT_READ: RefCell<Vec<WinitRead>> = const { RefCell::new(Vec::new()) };
         /// [`System`]'s receiver, for the menus that fill themselves.
         static SYSTEM_TARGET: Cell<*mut AnyObject> = const { Cell::new(std::ptr::null_mut()) };
         /// A delay each line [`captured`] keeps waits, so a debug line's
@@ -244,18 +251,113 @@ mod mac {
     define_class!(
         /// The view the text view is installed over, in winit's view's
         /// place: it counts the key-downs forwarded to it (NSView's own
-        /// would beep, having no responder after it).
+        /// would beep, having no responder after it), and reads each key
+        /// forwarded to it as winit does ([`WinitRead`]).
         #[unsafe(super(NSView, NSResponder, NSObject))]
         #[thread_kind = MainThreadOnly]
         struct Root;
 
         impl Root {
             #[unsafe(method(keyDown:))]
-            fn key_down(&self, _event: &NSEvent) {
+            fn key_down(&self, event: &NSEvent) {
                 FORWARDED.set(FORWARDED.get() + 1);
+                WINIT_READ.with_borrow_mut(|read| read.push(WinitRead::of("keyDown:", event)));
+            }
+
+            #[unsafe(method(keyUp:))]
+            fn key_up(&self, event: &NSEvent) {
+                WINIT_READ.with_borrow_mut(|read| read.push(WinitRead::of("keyUp:", event)));
+            }
+
+            /// As winit's: the key is the current event.
+            #[unsafe(method(cancelOperation:))]
+            fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+                let key = NSApplication::sharedApplication(MainThreadMarker::from(self))
+                    .currentEvent()
+                    .expect("winit's reads a current event");
+                WINIT_READ.with_borrow_mut(|read| {
+                    read.push(WinitRead::of("cancelOperation:", &key));
+                });
             }
         }
     );
+
+    /// A key the view forwarded to the root, as winit 0.30 reads it.
+    #[derive(Debug, PartialEq)]
+    struct WinitRead {
+        /// The selector it came in.
+        sel: &'static str,
+        /// The event's address.
+        event: usize,
+        /// Its two strings as winit reads them ([`winit_reads`]); `None`
+        /// when either has no UTF-8 form, where winit's read slices NULL.
+        strings: Option<[String; 2]>,
+        /// The fields winit reads besides: the type, key code, flags,
+        /// repeat, time and window number.
+        fields: (usize, u16, usize, bool, u64, isize),
+    }
+
+    impl WinitRead {
+        fn of(sel: &'static str, event: &NSEvent) -> Self {
+            Self {
+                sel,
+                event: std::ptr::from_ref(event) as usize,
+                strings: winit_reads(event),
+                fields: fields_of(event),
+            }
+        }
+    }
+
+    /// The fields of the key `event` that winit reads besides its strings.
+    fn fields_of(event: &NSEvent) -> (usize, u16, usize, bool, u64, isize) {
+        (
+            event.r#type().0,
+            event.keyCode(),
+            event.modifierFlags().0,
+            event.isARepeat(),
+            event.timestamp().to_bits(),
+            event.windowNumber(),
+        )
+    }
+
+    /// The two strings of the key `event` as winit 0.30 reads them, through
+    /// its own objc2 line (0.5 and AppKit 0.2), with its own expression
+    /// (its `platform_impl/macos/event.rs`, `create_key_event` and
+    /// `get_logical_key_char`); `None`, not read, when either has no UTF-8
+    /// form: there that read slices a NULL `UTF8String` (a dev build
+    /// aborts).
+    fn winit_reads(event: &NSEvent) -> Option<[String; 2]> {
+        let strings = [event.characters(), event.charactersIgnoringModifiers()];
+        // A UTF-8 length of 0 with a UTF-16 length that is not: the
+        // UTF-8 length itself, not `is_empty`.
+        let unreadable = |string: &Option<Retained<NSString>>| {
+            string.as_deref().is_some_and(|string| {
+                let bytes = string.len();
+                bytes == 0 && string.length() > 0
+            })
+        };
+        if strings.iter().any(unreadable) {
+            return None;
+        }
+        // SAFETY: the same Objective-C object as winit's line's type: both
+        // crates' `NSEvent` are a transparent wrapper of the object.
+        let ns_event: &objc2_app_kit_02::NSEvent =
+            unsafe { &*std::ptr::from_ref(event).cast::<objc2_app_kit_02::NSEvent>() };
+        // SAFETY: NSEvent's getters on a key event, as winit calls them.
+        let characters = unsafe { ns_event.characters() }
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        // SAFETY: as above.
+        let ignoring = unsafe { ns_event.charactersIgnoringModifiers() }
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        Some([characters, ignoring])
+    }
+
+    /// The keys the root got since `start`, taken.
+    fn winit_read_since(start: usize) -> Vec<WinitRead> {
+        WINIT_READ.with_borrow_mut(|read| read.split_off(start.min(read.len())))
+    }
 
     define_class!(
         /// The receiver of an item AppKit adds outside the bar, as Enter
@@ -768,7 +870,7 @@ mod mac {
 
     /// The checks, run in this order on one fixture: a constant, since as a
     /// function the list alone is longer than clippy's line cap.
-    const CHECKS: [Check; 42] = [
+    const CHECKS: [Check; 43] = [
         (
             "the_menu_passes_a_greyed_copys_typed_chord_by",
             the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -854,6 +956,10 @@ mod mac {
         (
             "a_key_with_no_utf8_form_logs_its_strings_empty",
             a_key_with_no_utf8_form_logs_its_strings_empty,
+        ),
+        (
+            "a_key_winit_cannot_read_reaches_it_lossy",
+            a_key_winit_cannot_read_reaches_it_lossy,
         ),
         (
             "the_view_s_log_lines_are_left_out_of_its_part",
@@ -1991,6 +2097,149 @@ mod mac {
         let search = search_line(&taken);
         assert!(empty(search, "item"), "{search:?}");
         assert!(search.contains(" chars=k "), "the control: {search:?}");
+    }
+
+    /// A key-down or key-up whose strings have no UTF-8 form (a lone
+    /// surrogate in either, which a keyboard layout or a posted event can
+    /// type) reaches winit's view as a copy winit 0.30 reads with U+FFFD
+    /// in each lone surrogate's place (F-769): read through winit's own
+    /// objc2 line with winit's own expression ([`winit_reads`]), where the
+    /// key as typed would slice NULL (its strings checked here first: the
+    /// read would abort this test). The copy keeps the type, key code,
+    /// flags, repeat, time and window number. Cmd-period's goes to winit's
+    /// `keyDown:` as a copy too (winit's `cancelOperation:` reads the
+    /// current event, which the view cannot replace); one whose strings
+    /// read goes to its `cancelOperation:`. A key whose strings read
+    /// reaches winit uncopied. The current event is left an
+    /// application-defined one, so no later check reads a key-down.
+    fn a_key_winit_cannot_read_reaches_it_lossy(t: &mut Fixture) {
+        t.focus(ImeMode::Disabled, false);
+        let (lone, a) = (lone(), NSString::from_str("a"));
+        let split = units(&[0x61, 0xDC00, 0x62]);
+        let view: &AnyObject = &t.view;
+        let shift = NSEventModifierFlags::Shift;
+        let cases: [(&NSString, &NSString, [&str; 2]); 3] = [
+            (&lone, &lone, ["\u{FFFD}", "\u{FFFD}"]),
+            (&a, &lone, ["a", "\u{FFFD}"]),
+            (&split, &a, ["a\u{FFFD}b", "a"]),
+        ];
+        for (typed, ignoring, read) in cases {
+            for (sel, kind) in [("keyDown:", KEY_DOWN), ("keyUp:", KEY_UP)] {
+                let key = keyed(kind, typed, ignoring, t.keys.j, shift, kind == KEY_DOWN);
+                assert_eq!(winit_reads(&key), None, "anchor: winit cannot read it");
+                let start = WINIT_READ.with_borrow(Vec::len);
+                // SAFETY: the view's responder methods, with their
+                // signature: an event in, nothing out.
+                if kind == KEY_DOWN {
+                    let () = unsafe { msg_send![view, keyDown: &*key] };
+                } else {
+                    let () = unsafe { msg_send![view, keyUp: &*key] };
+                }
+                let got = winit_read_since(start);
+                assert_eq!(got.len(), 1, "{sel} {read:?}: forwarded once: {got:?}");
+                assert_eq!(got[0].sel, sel);
+                assert_ne!(got[0].event, std::ptr::from_ref(&*key) as usize, "a copy");
+                assert_eq!(got[0].strings, Some(read.map(str::to_owned)), "{sel}");
+                assert_eq!(got[0].fields, fields_of(&key), "{sel} {read:?}");
+            }
+        }
+        let key = keyed(KEY_DOWN, &a, &a, t.keys.a, shift, false);
+        let start = WINIT_READ.with_borrow(Vec::len);
+        // SAFETY: as above.
+        let () = unsafe { msg_send![view, keyDown: &*key] };
+        let got = winit_read_since(start);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].event, std::ptr::from_ref(&*key) as usize, "itself");
+        assert_eq!(got[0].strings, Some(["a".to_owned(), "a".to_owned()]));
+        // Cmd-period: the key-down made current as AppKit makes one, by
+        // taking it from the queue.
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().expect("main"));
+        let escape = NSString::from_str("\u{1b}");
+        for (typed, sel, read) in [
+            (&lone, "keyDown:", "\u{FFFD}"),
+            (&escape, "cancelOperation:", "\u{1b}"),
+        ] {
+            let key = keyed(
+                KEY_DOWN,
+                typed,
+                typed,
+                ESCAPE,
+                NSEventModifierFlags::empty(),
+                false,
+            );
+            make_current(&app, &key);
+            let start = WINIT_READ.with_borrow(Vec::len);
+            // SAFETY: NSResponder's action, with its signature: a sender
+            // in, nothing out.
+            let () = unsafe { msg_send![view, cancelOperation: None::<&AnyObject>] };
+            let got = winit_read_since(start);
+            assert_eq!(got.len(), 1, "{sel}: forwarded once: {got:?}");
+            assert_eq!(got[0].sel, sel);
+            assert_eq!(got[0].strings, Some([read.to_owned(), read.to_owned()]));
+            assert_eq!(got[0].fields, fields_of(&key), "{sel}");
+        }
+        make_current(&app, &app_defined());
+        assert!(
+            app.currentEvent()
+                .is_some_and(|event| event.r#type() != NSEventType::KeyDown),
+            "no key-down left current"
+        );
+    }
+
+    /// The key-down and key-up event types.
+    const KEY_DOWN: usize = 10;
+    const KEY_UP: usize = 11;
+
+    /// The Escape key's code, the same on every layout.
+    const ESCAPE: u16 = 53;
+
+    /// Make `event` the app's current event, as AppKit does: post it and
+    /// take it from the queue (AppKit hands back its own copy, of the same
+    /// type and key code).
+    fn make_current(app: &NSApplication, event: &NSEvent) {
+        app.postEvent_atStart(event, true);
+        // SAFETY: NSApplication's method, with its signature: a mask, a
+        // nil date (do not wait), a run-loop mode and a `BOOL` in, an
+        // event out.
+        let taken: Option<Retained<NSEvent>> = unsafe {
+            msg_send![
+                app,
+                nextEventMatchingMask: u64::MAX,
+                untilDate: std::ptr::null::<AnyObject>(),
+                inMode: &*NSString::from_str("kCFRunLoopDefaultMode"),
+                dequeue: true
+            ]
+        };
+        let taken = taken.expect("the posted event");
+        assert_eq!(taken.r#type(), event.r#type(), "the event posted");
+        let current = app.currentEvent().expect("the event taken is current");
+        assert_eq!(
+            std::ptr::from_ref(&*current),
+            std::ptr::from_ref(&*taken),
+            "current"
+        );
+    }
+
+    /// An application-defined event (type 15).
+    fn app_defined() -> Retained<NSEvent> {
+        // SAFETY: NSEvent's class factory, with its signature: the type, a
+        // point, flags, a time, a window number, a nil context, a subtype
+        // and two data words in, an event out.
+        let event: Option<Retained<NSEvent>> = unsafe {
+            msg_send![
+                NSEvent::class(),
+                otherEventWithType: 15usize,
+                location: objc2_foundation_03::NSPoint::new(0.0, 0.0),
+                modifierFlags: NSEventModifierFlags::empty(),
+                timestamp: 0.0f64,
+                windowNumber: 0isize,
+                context: std::ptr::null::<AnyObject>(),
+                subtype: 0i16,
+                data1: 0isize,
+                data2: 0isize
+            ]
+        };
+        event.expect("an application-defined event")
     }
 
     /// One lone UTF-16 surrogate, U+D800: a string with no UTF-8 form.
@@ -3222,21 +3471,36 @@ mod mac {
         code: u16,
         flags: NSEventModifierFlags,
     ) -> Retained<NSEvent> {
-        // SAFETY: NSEvent's class factory, with its signature: a key-down's
-        // type (10), a point, flags, a time, a window number, a nil
+        keyed(KEY_DOWN, typed, ignoring, code, flags, false)
+    }
+
+    /// A key event of type `kind` ([`KEY_DOWN`], [`KEY_UP`]) of the key
+    /// with `code`, with the strings `typed` and `ignoring` and `flags`; a
+    /// held key's repeat when `repeat`, which also has a time and a window
+    /// number that are not 0, so a copy that lost them shows.
+    fn keyed(
+        kind: usize,
+        typed: &NSString,
+        ignoring: &NSString,
+        code: u16,
+        flags: NSEventModifierFlags,
+        repeat: bool,
+    ) -> Retained<NSEvent> {
+        // SAFETY: NSEvent's class factory, with its signature: a key
+        // event's type, a point, flags, a time, a window number, a nil
         // context, two strings, a `BOOL` and a key code in, an event out.
         let event: Option<Retained<NSEvent>> = unsafe {
             msg_send![
                 NSEvent::class(),
-                keyEventWithType: 10usize,
+                keyEventWithType: kind,
                 location: objc2_foundation_03::NSPoint::new(0.0, 0.0),
                 modifierFlags: flags,
-                timestamp: 0.0f64,
-                windowNumber: 0isize,
+                timestamp: if repeat { 7.25f64 } else { 0.0f64 },
+                windowNumber: if repeat { 3isize } else { 0isize },
                 context: std::ptr::null::<AnyObject>(),
                 characters: typed,
                 charactersIgnoringModifiers: ignoring,
-                isARepeat: false,
+                isARepeat: repeat,
                 keyCode: code
             ]
         };

@@ -119,6 +119,13 @@ objc2-core-graphics-03 = { workspace = true, features = [
     "CGEventTypes",
     "CGRemoteOperation",
 ] }
+# winit's own AppKit line (objc2 0.5, AppKit 0.2): `tests/menu_view.rs`
+# reads the keys the text view forwards as winit 0.30 does, through it
+# (F-769). The version winit resolves, with a feature it turns on: no new
+# package.
+objc2-app-kit-02 = { package = "objc2-app-kit", version = "0.2.2", default-features = false, features = [
+    "NSEvent",
+] }
 # The loom models of the text client, its snapshot slot
 # (`tests/loom_ime_slot.rs`) and its protocol between the threads
 # (`tests/loom_ime_protocol.rs`), which only a `RUSTFLAGS="--cfg loom"` build

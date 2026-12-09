@@ -85,6 +85,20 @@
 //! key-down current (by a menu item or an accessibility action), it does
 //! nothing: winit's own handler reads a key code.
 //!
+//! **Key text winit can read** (F-769). winit makes a key's text and
+//! logical key from the event's two strings (`characters`, and
+//! `charactersIgnoringModifiers`) through objc2 0.5's unchecked conversion,
+//! which slices a string's NULL `UTF8String` when it has no UTF-8 form (a
+//! lone UTF-16 surrogate, which a keyboard layout or a posted event can
+//! carry): an abort in a dev build, undefined behaviour in a release one
+//! ([`crate::ns_string`]). So a key-down, key-up or Cmd-period the view
+//! forwards whose strings have no UTF-8 form goes to winit as a copy with
+//! them read lossy, each lone surrogate as U+FFFD ([`readable_key`]); a
+//! Cmd-period's goes as a key-down, since winit's `cancelOperation:` reads
+//! the current event, which the view cannot replace. A key AppKit sends
+//! winit's view itself, while that view holds first responder until the
+//! view takes it back, is still read unchecked.
+//!
 //! **The menu bar** (the rules are [`crate::window::menu_actions`]'s).
 //! AppKit sends the actions of the Edit menu's items (`undo:`, `redo:`,
 //! `cut:`, `copy:`, `paste:`, `selectAll:`), of the app's own items
@@ -253,6 +267,9 @@
 //! - per key-down in `keyDown:`: the mark's thread-local take and one
 //!   `Cell` take (the declined chord's stamp, `None` with debug events
 //!   off);
+//! - per key forwarded to winit (a key-down, a key-up, Cmd-period's
+//!   key-down): its two strings and their UTF-8 lengths, four message
+//!   sends; a copy only for a key whose strings have no UTF-8 form;
 //! - per menu action: the snapshot check, one clock read and one channel
 //!   send, and no read of the current event inside an offer (the offered
 //!   key-down is kept), one outside it; a refusal asks for the alert
@@ -276,7 +293,8 @@ use std::time::Duration;
 use objc2_06::rc::{Retained, Weak};
 use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2_06::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
+    msg_send, sel,
 };
 use objc2_app_kit_03::{
     NSApplication, NSAutoresizingMaskOptions, NSControlStateValueOff, NSControlStateValueOn,
@@ -302,7 +320,7 @@ use crate::app::menu_fire::{self, Fire};
 use crate::input::{
     ImeReplace, KeyNote, KeyNotes, KeyText, KeyTime, Modifiers, TextFrom, TextInputEvent,
 };
-use crate::ns_string::{lossy_of, of_units, utf8_of};
+use crate::ns_string::{has_no_utf8, lossy_copy, lossy_of, of_units, utf8_of};
 use crate::window::main_wake::MainWakeSource;
 use crate::window::menu_actions::{self, Act, ActState, ItemState, MenuAction, OfferState};
 use crate::window::secure_input::SecureInput;
@@ -650,6 +668,84 @@ macro_rules! forward {
     };
 }
 
+/// Forward the key event `$event` to winit's view's `$sel` as winit can
+/// read it ([`readable_key`]): itself, a copy, or, when no copy could be
+/// made, not at all.
+macro_rules! forward_key {
+    ($view:expr, $sel:ident : $event:expr) => {
+        match readable_key($event) {
+            Readable::Itself => forward!($view, $sel: $event),
+            Readable::Copy(copy) => forward!($view, $sel: &*copy),
+            Readable::Unreadable => {}
+        }
+    };
+}
+
+/// A key event as winit can read it ([`readable_key`]).
+enum Readable {
+    /// The event itself: both its strings have a UTF-8 form.
+    Itself,
+    /// A copy with its strings read lossy.
+    Copy(Retained<NSEvent>),
+    /// Its strings have no UTF-8 form and AppKit made no copy (not seen).
+    Unreadable,
+}
+
+/// The key event `event` as winit can read it: itself when both its
+/// strings (`characters`, `charactersIgnoringModifiers`) have a UTF-8 form
+/// or are missing, else a copy whose strings are read lossy, each lone
+/// surrogate as U+FFFD ([`lossy_copy`]). winit reads both through objc2
+/// 0.5's unchecked conversion (module doc, F-769). An ordinary key costs
+/// its two strings and their UTF-8 lengths.
+fn readable_key(event: &NSEvent) -> Readable {
+    let characters = event.characters();
+    let plain = event.charactersIgnoringModifiers();
+    let unreadable =
+        |string: &Option<Retained<NSString>>| string.as_deref().is_some_and(has_no_utf8);
+    if unreadable(&characters) || unreadable(&plain) {
+        lossy_key(event, characters.as_deref(), plain.as_deref())
+    } else {
+        Readable::Itself
+    }
+}
+
+/// A copy of the key event `event` with its strings `characters` and
+/// `plain` read lossy (a missing one empty): the fields winit reads kept
+/// (the type, place, modifier flags, time, window number, repeat and key
+/// code), as winit's own copy for Option as Alt keeps them.
+#[cold]
+#[inline(never)]
+fn lossy_key(event: &NSEvent, characters: Option<&NSString>, plain: Option<&NSString>) -> Readable {
+    let lossy = |string: Option<&NSString>| string.map_or_else(NSString::new, lossy_copy);
+    let (characters, plain) = (lossy(characters), lossy(plain));
+    // SAFETY: NSEvent's class factory, with its signature: a key event's
+    // type, a point, flags, a time, a window number, a nil context, two
+    // strings, a `BOOL` and a key code in, an event out. `event` is a key
+    // event, whose fields these getters read.
+    let copy: Option<Retained<NSEvent>> = unsafe {
+        msg_send![
+            NSEvent::class(),
+            keyEventWithType: event.r#type(),
+            location: event.locationInWindow(),
+            modifierFlags: event.modifierFlags(),
+            timestamp: event.timestamp(),
+            windowNumber: event.windowNumber(),
+            context: std::ptr::null::<AnyObject>(),
+            characters: &*characters,
+            charactersIgnoringModifiers: &*plain,
+            isARepeat: event.isARepeat(),
+            keyCode: event.keyCode()
+        ]
+    };
+    copy.map_or_else(
+        || {
+            tracing::warn!("a key event whose text has no UTF-8 form was not copied; dropped");
+            Readable::Unreadable
+        },
+        Readable::Copy,
+    )
+}
+
 /// A mouse down: offered to the input context first while text is marked.
 macro_rules! mouse_down {
     ($view:expr, $sel:ident : $event:expr) => {
@@ -791,7 +887,7 @@ define_class!(
                     if let Some(note) = note {
                         self.ivars().notes.push(note);
                     }
-                    forward!(self, keyDown: event);
+                    forward_key!(self, keyDown: event);
                 },
             );
         }
@@ -802,7 +898,7 @@ define_class!(
             if stopped.remove(event.keyCode()) {
                 self.ivars().stopped.set(stopped);
             } else {
-                forward!(self, keyUp: event);
+                forward_key!(self, keyUp: event);
             }
         }
 
@@ -845,7 +941,16 @@ define_class!(
                     if !stopped.drops(key.keyCode(), key.isARepeat()) {
                         stopped.remove(key.keyCode());
                         self.ivars().stopped.set(stopped);
-                        forward!(self, cancelOperation: sender);
+                        // winit's `cancelOperation:` reads the current
+                        // event, which the view cannot replace: a key
+                        // whose text winit cannot read goes to its
+                        // `keyDown:` as a copy, which winit reports as the
+                        // same key (its IME is off).
+                        match readable_key(&key) {
+                            Readable::Itself => forward!(self, cancelOperation: sender),
+                            Readable::Copy(copy) => forward!(self, keyDown: &*copy),
+                            Readable::Unreadable => {}
+                        }
                     }
                 }
             }
@@ -3501,6 +3606,52 @@ mod tests {
         assert_eq!(len, 37);
         let other = NSObject::new();
         assert_eq!(string_of(other.as_ref()), (KeyText::default(), 0));
+    }
+
+    /// A key whose strings winit cannot read (either has no UTF-8 form)
+    /// goes to it as a copy with them read lossy, each lone surrogate as
+    /// U+FFFD, its other fields kept; a key whose strings read, empty ones
+    /// (a dead key's) among them, goes as itself (F-769).
+    #[test]
+    fn a_key_winit_cannot_read_goes_to_it_lossy() {
+        use crate::ns_string::testing::key_with;
+        let fields = |event: &NSEvent| {
+            (
+                event.r#type(),
+                event.keyCode(),
+                event.modifierFlags(),
+                event.isARepeat(),
+                event.timestamp().to_bits(),
+                event.windowNumber(),
+                event.locationInWindow(),
+            )
+        };
+        let (a, empty) = (NSString::from_str("a"), NSString::new());
+        for (case, (typed, ignoring)) in [(&a, &a), (&empty, &empty), (&a, &empty)]
+            .into_iter()
+            .enumerate()
+        {
+            let key = key_with(typed, ignoring);
+            assert!(
+                matches!(readable_key(&key), Readable::Itself),
+                "case {case}"
+            );
+        }
+        let (lone, split) = (of_units(&[0xD800]), of_units(&[0x61, 0xDC00, 0x62]));
+        for (typed, ignoring, read) in [
+            (&lone, &lone, ["\u{FFFD}", "\u{FFFD}"]),
+            (&a, &lone, ["a", "\u{FFFD}"]),
+            (&split, &a, ["a\u{FFFD}b", "a"]),
+        ] {
+            let key = key_with(typed, ignoring);
+            let Readable::Copy(copy) = readable_key(&key) else {
+                panic!("{read:?}: a copy");
+            };
+            let strings = [copy.characters(), copy.charactersIgnoringModifiers()]
+                .map(|string| utf8_of(&string.expect("a key's strings"), str::to_owned));
+            assert_eq!(strings, read.map(|text| Some(text.to_owned())));
+            assert_eq!(fields(&copy), fields(&key), "{read:?}");
+        }
     }
 
     /// The pass line reads a key-down's strings checked (F-754): one whose
