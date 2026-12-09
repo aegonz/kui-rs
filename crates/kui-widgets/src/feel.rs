@@ -22,7 +22,7 @@
 //! Two cases still pack at paint: the radii of an inner shadow inside a
 //! drawn border (shrunk by the border's width, a separate field a derived
 //! recipe may change on its own) and a focus ring's grown radii. The first
-//! is not rare: `kui-theme-rubber`'s Primary dome, Bay, Raised and Float
+//! is not rare: `kui-theme-rubber`'s Primary dome, SUNKEN, RAISED and FLOAT
 //! all draw a border with inner shadows, so each of their inner shadows
 //! packs its radii at paint. Only its borderless Neutral key packs none.
 //!
@@ -33,6 +33,9 @@
 //! separate theme crates (such as `kui-theme-rubber` and `kui-theme-trough`)
 //! built on [`Feel::new`].
 
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
 pub use kui_core::layout::{Axis, EdgeInsets, Size};
 use kui_core::node::{RecordReserve, SegmentSpec};
 use kui_core::paint::{Border, Shadow};
@@ -40,175 +43,184 @@ pub use kui_core::paint::{CornerRadii, GradientAngle, QuadRadii, ShadowShape};
 use kui_core::phase::PaintCx;
 use kui_records::{KindId, PropId};
 
+use crate::catalog::{PartId, PartSpec, Shape, local};
 use crate::look::Look;
 use crate::theme::Token;
 
-/// A piece of a control or surface a feel gives a recipe for.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Part {
-    /// A standalone key: a button.
-    Key,
-    /// The focus ring around a standalone control: drawn when the control
-    /// has focus by the keyboard.
-    FocusRing,
-    /// The focus ring around a text field: drawn when the field has focus.
-    FieldRing,
-    /// Depth-0 deck surface (`Token::Bg`, no shadows).
-    Deck,
-    /// Depth-−2 recessed bay surface (`Token::Bay`, `PressRim`, inner shadows).
-    Bay,
-    /// Depth-+1 raised slab surface (outer drop/lift, `RaiseHi`→`RaiseLo`, `RaiseRim`).
-    Raised,
-    /// Depth-+2 floating panel surface (deep/tight drop, `FloatHi`→`FloatLo`, `FloatRim`).
-    Float,
-    /// Generic table row hover/pressed/selected look (table-owned node).
-    Row,
-    /// One half of a two-sided table row: hover/pressed/selected look
-    /// (table-owned node).
-    HalfRow,
-    /// The centre column's cell in a two-sided table row: a flat face,
-    /// sunken with accent ink when selected (table-owned node).
-    CenterCell,
-    /// Table row edge mark whose finishes are roles: `Neutral` is the tint
-    /// mark, `Primary` is the pivot edge, and `Warning` is the stale edge.
-    RowMark,
-    /// Sticky table header scrolled shadow strip.
-    TableHead,
-    /// Compact key used for table row actions (table-owned, no chassis rows)
-    /// or standalone steppers (`Part::MicroKey.chassis()`, 2 rows + `FocusRing`).
-    MicroKey,
-    /// In-row segmented group cushion (table-owned).
-    SegmentGroupInRow,
-    /// Standalone segmented group cushion.
-    SegmentGroup,
-    /// Segment inside a segmented group (positioned, flush `SegmentRing`).
-    GroupSegment,
-    /// Flush focus ring drawn inside a segment or pad (`grow <= 0`, instant).
-    SegmentRing,
-    /// Compact keycap hint badge (`Idle`, `Disabled`).
-    Hint,
-    /// Windowed segment strip cushion ([`Variant::Strip`](crate::Variant::Strip)).
-    Strip,
-    /// Segment inside a windowed strip (positioned, flush `SegmentRing`).
-    StripSegment,
-    /// A windowed strip's page key (`‹` / `›`, standalone cushion with `FocusRing`).
-    StripKey,
-    /// Action pad bay cushion.
-    ActionBay,
-    /// Action pad (positioned, refusable, flush `SegmentRing`).
-    ActionPad,
-    /// Status chip pill (toned in all five finishes).
-    Chip,
-    /// Status LED indicator (pip + glow, toned in all five finishes).
-    Led,
-    /// Outcome readout well: what a confirm will do (refusable;
-    /// `Positive`/`Negative` tone one edge).
-    Readout,
+/// A piece of a control or surface a feel gives a recipe for: a handle to
+/// its [`PartSpec`], the static facts every method here reads.
+///
+/// Parts compare and hash by [`PartId`]. Catalog 0's parts are the
+/// constants below and the dashboard's four in [`crate::dashboard`].
+///
+/// A part constant is not a pattern: compare with `==` ([`Self::is`] in
+/// `const` code), or read a fact from the spec ([`Self::shape`],
+/// [`Self::ring`]). A part's row in a feel's tables is its local index,
+/// `part.id().local()`.
+#[derive(Clone, Copy)]
+pub struct Part {
+    id: PartId,
+    spec: &'static PartSpec,
 }
 
-/// How many parts there are.
+impl PartialEq for Part {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Part {}
+
+impl Hash for Part {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl fmt::Debug for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spec.name)
+    }
+}
+
+/// How many catalog-0 parts there are.
 pub const PARTS: usize = 26;
 
 impl Part {
-    /// Every part, in order.
-    pub const ALL: [Self; PARTS] = [
-        Self::Key,
-        Self::FocusRing,
-        Self::FieldRing,
-        Self::Deck,
-        Self::Bay,
-        Self::Raised,
-        Self::Float,
-        Self::Row,
-        Self::HalfRow,
-        Self::CenterCell,
-        Self::RowMark,
-        Self::TableHead,
-        Self::MicroKey,
-        Self::SegmentGroupInRow,
-        Self::SegmentGroup,
-        Self::GroupSegment,
-        Self::SegmentRing,
-        Self::Hint,
-        Self::Strip,
-        Self::StripSegment,
-        Self::StripKey,
-        Self::ActionBay,
-        Self::ActionPad,
-        Self::Chip,
-        Self::Led,
-        Self::Readout,
-    ];
+    /// A standalone key: a button.
+    pub const KEY: Self = Self::widget(local::KEY);
+    /// The focus ring around a standalone control: drawn when the control
+    /// has focus by the keyboard.
+    pub const FOCUS_RING: Self = Self::widget(local::FOCUS_RING);
+    /// The focus ring around a text field: drawn when the field has focus.
+    pub const FIELD_RING: Self = Self::widget(local::FIELD_RING);
+    /// Depth-0 base surface (`Token::Bg`, no shadows).
+    pub const BASE: Self = Self::widget(local::BASE);
+    /// Depth-−2 sunken surface (`Token::Bay`, `PressRim`, inner shadows).
+    pub const SUNKEN: Self = Self::widget(local::SUNKEN);
+    /// Depth-+1 raised slab surface (outer drop/lift, `RaiseHi`→`RaiseLo`, `RaiseRim`).
+    pub const RAISED: Self = Self::widget(local::RAISED);
+    /// Depth-+2 floating panel surface (deep/tight drop, `FloatHi`→`FloatLo`, `FloatRim`).
+    pub const FLOAT: Self = Self::widget(local::FLOAT);
+    /// Generic table row hover/pressed/selected look (table-owned node).
+    pub const ROW: Self = Self::widget(local::ROW);
+    /// Table row edge mark whose finishes are roles: `Neutral` is the tint
+    /// mark, `Primary` is the pivot edge, and `Warning` is the stale edge.
+    pub const ROW_MARK: Self = Self::widget(local::ROW_MARK);
+    /// Sticky table header scrolled shadow strip.
+    pub const TABLE_HEAD: Self = Self::widget(local::TABLE_HEAD);
+    /// Compact key used for table row actions (table-owned, no chassis rows)
+    /// or standalone steppers (`Part::MICRO_KEY.chassis()`, 2 rows + `FOCUS_RING`).
+    pub const MICRO_KEY: Self = Self::widget(local::MICRO_KEY);
+    /// In-row segmented group cushion (table-owned).
+    pub const SEGMENT_GROUP_IN_ROW: Self = Self::widget(local::SEGMENT_GROUP_IN_ROW);
+    /// Standalone segmented group cushion.
+    pub const SEGMENT_GROUP: Self = Self::widget(local::SEGMENT_GROUP);
+    /// Segment inside a segmented group (positioned, flush `SEGMENT_RING`).
+    pub const GROUP_SEGMENT: Self = Self::widget(local::GROUP_SEGMENT);
+    /// Flush focus ring drawn inside a segment or pad (`grow <= 0`, instant).
+    pub const SEGMENT_RING: Self = Self::widget(local::SEGMENT_RING);
+    /// Compact keycap hint badge (`Idle`, `Disabled`).
+    pub const HINT: Self = Self::widget(local::HINT);
+    /// Windowed segment strip cushion ([`Variant::Strip`](crate::Variant::Strip)).
+    pub const STRIP: Self = Self::widget(local::STRIP);
+    /// Segment inside a windowed strip (positioned, flush `SEGMENT_RING`).
+    pub const STRIP_SEGMENT: Self = Self::widget(local::STRIP_SEGMENT);
+    /// A windowed strip's page key (`‹` / `›`, standalone cushion with `FOCUS_RING`).
+    pub const STRIP_KEY: Self = Self::widget(local::STRIP_KEY);
+    /// Status chip pill (toned in all five finishes).
+    pub const CHIP: Self = Self::widget(local::CHIP);
+    /// Status LED indicator (pip + glow, toned in all five finishes).
+    pub const LED: Self = Self::widget(local::LED);
+    /// Outcome readout well: what a confirm will do (refusable;
+    /// `Positive`/`Negative` tone one edge).
+    pub const READOUT: Self = Self::widget(local::READOUT);
+
+    /// Every catalog-0 part, in local-index order.
+    pub const ALL: [Self; PARTS] = {
+        let mut out = [Self::KEY; PARTS];
+        let mut i = 0;
+        while i < PARTS {
+            out[i] = Self::widget(i as u8);
+            i += 1;
+        }
+        out
+    };
+
+    /// The part whose spec is `spec`. Crate-private while every part is a
+    /// catalog-0 part: a feel's tables hold catalog 0's parts only, by
+    /// local index ([`Self::index`]).
+    #[must_use]
+    pub(crate) const fn of(spec: &'static PartSpec) -> Self {
+        Self { id: spec.id, spec }
+    }
+
+    /// The part's id.
+    #[must_use]
+    pub const fn id(self) -> PartId {
+        self.id
+    }
+
+    /// The part's static facts.
+    #[must_use]
+    pub const fn spec(self) -> &'static PartSpec {
+        self.spec
+    }
+
+    /// The part's row in a feel's catalog-0 table: its local index.
+    pub(crate) const fn index(self) -> usize {
+        self.id.local() as usize
+    }
+
+    /// Whether `self` and `other` are the same part (`==` for const code).
+    #[must_use]
+    pub const fn is(self, other: Self) -> bool {
+        self.id.get() == other.id.get()
+    }
 
     /// The most records a recipe of this part may draw in one state: the
     /// largest list any state of any feel may draw. A widget reserves it at
     /// mount; [`Feel::fits`] refuses a feel over it.
     #[must_use]
     pub const fn cap(self) -> u32 {
-        match self {
-            // Elevated key, table row/half-row, group/strip cushions, refusable pad & readout.
-            Self::Key
-            | Self::Row
-            | Self::HalfRow
-            | Self::SegmentGroupInRow
-            | Self::SegmentGroup
-            | Self::Strip
-            | Self::ActionPad
-            | Self::Readout => 5,
-            // Rings, flat deck, row edge mark, table head shadow strip.
-            Self::FocusRing
-            | Self::FieldRing
-            | Self::SegmentRing
-            | Self::Deck
-            | Self::RowMark
-            | Self::TableHead => 1,
-            // Status LED: pip + glow.
-            Self::Led => 2,
-            // Bay, centre cell, keycap hint.
-            Self::Bay | Self::CenterCell | Self::Hint => 3,
-            // Slabs, micro key, segments, strip page key, action bay, chip.
-            Self::Raised
-            | Self::Float
-            | Self::MicroKey
-            | Self::GroupSegment
-            | Self::StripSegment
-            | Self::StripKey
-            | Self::ActionBay
-            | Self::Chip => 4,
-        }
+        self.spec.cap as u32
     }
 
     /// The focus-ring part drawn for a standalone interactive node of this
     /// part, or `None` when the part takes no focus ring.
     ///
-    /// Every place that resolves a focus ring asks `part.ring()`: `Key`,
-    /// `MicroKey` and `StripKey` take [`Self::FocusRing`], while
-    /// `GroupSegment`, `StripSegment` and `ActionPad` take [`Self::SegmentRing`].
+    /// Every place that resolves a focus ring asks `part.ring()`: `KEY`,
+    /// `MICRO_KEY` and `STRIP_KEY` take [`Self::FOCUS_RING`], while
+    /// `GROUP_SEGMENT`, `STRIP_SEGMENT` and the action pad take
+    /// [`Self::SEGMENT_RING`].
     #[must_use]
     pub const fn ring(self) -> Option<Self> {
-        match self {
-            Self::Key | Self::MicroKey | Self::StripKey => Some(Self::FocusRing),
-            Self::GroupSegment | Self::StripSegment | Self::ActionPad => Some(Self::SegmentRing),
-            _ => None,
+        match self.spec.ring {
+            // A catalog-0 ring part (`widget_rings_are_ring_parts`), so its
+            // local index finds it. A3's catalogs resolve other catalogs' ids.
+            Some(ring) => Some(Self::widget(ring.local())),
+            None => None,
         }
+    }
+
+    /// What this part's recipes draw: a box, a ring, or a flush ring.
+    #[must_use]
+    pub const fn shape(self) -> Shape {
+        self.spec.shape
     }
 
     /// Whether this part participates in a contiguous positioned run
     /// ([`PartDraw::run`], [`Layer::Seam`], non-zero [`Recipe::seam_w`]).
     #[must_use]
     pub const fn positioned(self) -> bool {
-        matches!(
-            self,
-            Self::GroupSegment | Self::StripSegment | Self::ActionPad
-        )
+        self.spec.positioned
     }
 
     /// Whether [`Feel::fits`] requires [`State::Refused`] to differ from
     /// every other state in drawn layers or border in every finish.
     #[must_use]
     pub const fn refusable(self) -> bool {
-        matches!(self, Self::ActionPad | Self::Readout)
+        self.spec.refusable
     }
 
     /// Whether `finish` is a toned (non-neutral) column with its own recipe
@@ -216,22 +228,7 @@ impl Part {
     /// rule). Every other column aliases [`Finish::Neutral`].
     #[must_use]
     pub const fn toned(self, finish: Finish) -> bool {
-        matches!(
-            (self, finish),
-            (
-                Self::Key,
-                Finish::Primary | Finish::Positive | Finish::Negative
-            ) | (Self::RowMark, Finish::Primary | Finish::Warning)
-                | (
-                    Self::GroupSegment | Self::StripSegment | Self::ActionPad,
-                    Finish::Positive | Finish::Negative | Finish::Warning,
-                )
-                | (
-                    Self::Chip | Self::Led,
-                    Finish::Primary | Finish::Positive | Finish::Negative | Finish::Warning,
-                )
-                | (Self::Readout, Finish::Positive | Finish::Negative)
-        )
+        self.spec.toned.contains(finish)
     }
 
     /// Mount facts for a node whose chassis draws this part: its record
@@ -244,14 +241,14 @@ impl Part {
     /// `Fade` transitions and the label ink's cross-fade).
     #[must_use]
     pub const fn chassis(self) -> ChassisSpec {
-        let (quads, rows, root) = match self.ring() {
-            Some(ring) => (self.cap() + ring.cap(), 2, true),
-            None => (self.cap(), 0, false),
+        let (quads, root) = match self.ring() {
+            Some(ring) => (self.cap() + ring.cap(), true),
+            None => (self.cap(), false),
         };
         ChassisSpec {
             quads,
             reserve: RecordReserve::NONE.records(KindId::Quad, quads),
-            rows,
+            rows: self.spec.rows,
             segment: SegmentSpec {
                 overlay: false,
                 root,
@@ -294,20 +291,20 @@ impl ChassisSpec {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Finish {
-    /// The neutral material finish of the feel (or tint mark on [`Part::RowMark`]).
+    /// The neutral material finish of the feel (or tint mark on [`Part::ROW_MARK`]).
     #[default]
     Neutral,
-    /// Role finish: the solid accent dome on a [`Part::Key`] (a form's submit),
-    /// or the pivot edge on [`Part::RowMark`].
+    /// Role finish: the solid accent dome on a [`Part::KEY`] (a form's submit),
+    /// or the pivot edge on [`Part::ROW_MARK`].
     Primary,
     /// The tinted positive finish (accept, confirm, add).
     Positive,
     /// The tinted negative finish (deny, remove, guarded destructive).
     Negative,
     /// The tinted warning finish (caution chips, pads, segments, or a stale
-    /// row's leading edge on [`Part::RowMark`]).
+    /// row's leading edge on [`Part::ROW_MARK`]).
     ///
-    /// Parts without a toned warning face (including [`Part::Key`]) alias
+    /// Parts without a toned warning face (including [`Part::KEY`]) alias
     /// [`Self::Neutral`] by design.
     Warning,
 }
@@ -346,9 +343,10 @@ pub enum State {
     /// The disabled look on a control that still takes the click (an action
     /// pad that flashes its readout).
     Blocked,
-    /// A refusal state on refusable parts ([`Part::ActionPad`], [`Part::Readout`]):
-    /// guaranteed distinct from every other state in drawn layers or border in
-    /// every finish ([`Feel::fits`]).
+    /// A refusal state on refusable parts
+    /// ([`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD),
+    /// [`Part::READOUT`]): guaranteed distinct from every other state in drawn
+    /// layers or border in every finish ([`Feel::fits`]).
     Refused,
 }
 
@@ -371,7 +369,10 @@ impl State {
 const _: () = {
     let mut i = 0;
     while i < PARTS {
-        assert!(Part::ALL[i] as usize == i, "Part::ALL is in enum order");
+        assert!(
+            Part::ALL[i].index() == i,
+            "Part::ALL is in local-index order"
+        );
         i += 1;
     }
     let mut i = 0;
@@ -858,9 +859,9 @@ impl Recipe {
 ///
 /// static SQUARE_KEY: Recipe = Recipe {
 ///     radius: Corners::ZERO,
-///     ..*BASE.recipe(Part::Key, Finish::Neutral)
+///     ..*BASE.recipe(Part::KEY, Finish::Neutral)
 /// };
-/// static SQUARE: Feel = BASE.derive("Square").with(Part::Key, Finish::Neutral, &SQUARE_KEY);
+/// static SQUARE: Feel = BASE.derive("Square").with(Part::KEY, Finish::Neutral, &SQUARE_KEY);
 /// assert!(SQUARE.fits());
 /// ```
 ///
@@ -918,13 +919,13 @@ impl Feel {
     /// Part `part`'s recipe in finish `finish`.
     #[must_use]
     pub const fn recipe(&self, part: Part, finish: Finish) -> &'static Recipe {
-        self.recipes[part as usize][finish as usize]
+        self.recipes[part.index()][finish as usize]
     }
 
     /// Part `part`'s cue effect set in finish `finish`.
     #[must_use]
     pub const fn effect_set(&self, part: Part, finish: Finish) -> &'static crate::fx::EffectSet {
-        self.fx[part as usize][finish as usize]
+        self.fx[part.index()][finish as usize]
     }
 
     /// Part `part`'s active ambient effect in finish `finish`, or `None` when
@@ -934,7 +935,7 @@ impl Feel {
         if self.still {
             return None;
         }
-        self.fx[part as usize][finish as usize].ambient_effect()
+        self.fx[part.index()][finish as usize].ambient_effect()
     }
 
     /// Whether [`Self::still`] cleared transitions, cue effects and ambient
@@ -1011,14 +1012,14 @@ impl Feel {
     /// This feel with `recipe` for part `part` in finish `finish`.
     #[must_use]
     pub const fn with(mut self, part: Part, finish: Finish, recipe: &'static Recipe) -> Self {
-        self.recipes[part as usize][finish as usize] = recipe;
+        self.recipes[part.index()][finish as usize] = recipe;
         self
     }
 
     /// This feel with `recipe` for part `part` in every finish.
     #[must_use]
     pub const fn part(mut self, part: Part, recipe: &'static Recipe) -> Self {
-        self.recipes[part as usize] = [recipe; FINISHES];
+        self.recipes[part.index()] = [recipe; FINISHES];
         self
     }
 
@@ -1030,7 +1031,7 @@ impl Feel {
         finish: Finish,
         set: &'static crate::fx::EffectSet,
     ) -> Self {
-        self.fx[part as usize][finish as usize] = set;
+        self.fx[part.index()][finish as usize] = set;
         self.has_ambient = !self.still && table_has_ambient(&self.fx);
         self
     }
@@ -1064,13 +1065,13 @@ impl Feel {
 
     /// Whether every recipe stays within its part's cap
     /// ([`Part::cap`]), a part's finishes share one layout, every ring part
-    /// ([`Part::FocusRing`], [`Part::FieldRing`], [`Part::SegmentRing`]) draws
-    /// rings only (with `grow <= 0` on [`Part::SegmentRing`]), every ring has
+    /// ([`Part::FOCUS_RING`], [`Part::FIELD_RING`], [`Part::SEGMENT_RING`]) draws
+    /// rings only (with `grow <= 0` on [`Part::SEGMENT_RING`]), every ring has
     /// `width > 0`, all ring, seam and shade geometry is finite, seams and
     /// positive `seam_w` appear only on positioned parts (with `seam_w > 0`
     /// whenever a [`Layer::Seam`] is present), every refusable part
-    /// ([`Part::ActionPad`], [`Part::Readout`]) has a [`State::Refused`] look
-    /// distinct from every other state in drawn layers or border in every
+    /// ([`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD),
+    /// [`Part::READOUT`]) has a [`State::Refused`] look distinct from every other state in drawn layers or border in every
     /// finish, every transition stays within [`MOTION_MS`], press parameters
     /// are finite and positive, every cue effect stays within the `WFX1`
     /// budgets, and scrollbar metrics are finite and positive. A feel that
@@ -1136,7 +1137,7 @@ pub const fn recipe_motion_fits(recipe: &Recipe) -> bool {
 }
 
 /// Whether `recipe`'s layers and seam width satisfy `part`'s structural rules:
-/// finite geometry, ring-only ring parts (`grow <= 0` on `SegmentRing`),
+/// finite geometry, ring-only ring parts (`grow <= 0` on `SEGMENT_RING`),
 /// `width > 0` on every ring, and seams / positive `seam_w` only on positioned
 /// parts (`seam_w > 0` whenever a `Layer::Seam` is present).
 const fn recipe_layers_fit(part: Part, recipe: &Recipe) -> bool {
@@ -1146,8 +1147,8 @@ const fn recipe_layers_fit(part: Part, recipe: &Recipe) -> bool {
     if !part.positioned() && recipe.seam_w > 0.0 {
         return false;
     }
-    let is_ring_part = matches!(part, Part::FocusRing | Part::FieldRing | Part::SegmentRing);
-    let flush_only = matches!(part, Part::SegmentRing);
+    let is_ring_part = !matches!(part.shape(), Shape::Box);
+    let flush_only = matches!(part.shape(), Shape::FlushRing);
     let mut s = 0;
     while s < STATES {
         let layers = recipe.states[s].layers;
@@ -1953,7 +1954,7 @@ mod tests {
         impl Widget for StyledSwatch {
             type Body = StyledBody;
             fn spec(&self) -> MountSpec {
-                let ch = Part::GroupSegment.chassis();
+                let ch = Part::GROUP_SEGMENT.chassis();
                 MountSpec {
                     reserve: ch.reserve,
                     rows: ch.rows,
@@ -2000,7 +2001,7 @@ mod tests {
         assert_eq!(first_row[2].radii_f32(), [0.0; 4]);
         assert_eq!(first_row[3].radii_f32(), [6.0, 0.0, 0.0, 12.0]);
 
-        // Middle in Row (including ring_fade=true): all corners square, including the flush SegmentRing!
+        // Middle in Row (including ring_fade=true): all corners square, including the flush SEGMENT_RING!
         for ring_fade in [false, true] {
             let mid_row = run(Position::Middle, Axis::Row, ring_fade);
             assert_eq!(mid_row.len(), 4);

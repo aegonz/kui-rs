@@ -1,4 +1,4 @@
-//! `Variant::Strip` windowing solver and `Part::StripKey` (`‹` / `›`) page keys
+//! `Variant::Strip` windowing solver and `Part::STRIP_KEY` (`‹` / `›`) page keys
 //! (`MT-20`).
 //!
 //! Overflow is handled strictly by windowing around the active selection with
@@ -84,7 +84,7 @@ pub(crate) struct StripLayout {
 /// [`Variant::Strip`](super::Variant::Strip).
 ///
 /// Mirrors `resolve_group_layout` when all segments fit (hiding `‹`/`›` keys),
-/// and switches to a windowed run flanked by `‹`/`›` [`Part::StripKey`]s when
+/// and switches to a windowed run flanked by `‹`/`›` [`Part::STRIP_KEY`]s when
 /// even the narrowest label tier exceeds `constraints.max.width`.
 #[expect(
     clippy::too_many_arguments,
@@ -309,7 +309,7 @@ pub(crate) fn ensure_pos_visible_in_event<St: SegmentedStore>(
 }
 
 // ---------------------------------------------------------------------------
-// StripPageKey: non-focusable `‹` / `›` page button drawn via Part::StripKey
+// StripPageKey: non-focusable `‹` / `›` page button drawn via Part::STRIP_KEY
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -330,7 +330,7 @@ where
     type Body = StripPageKeyBody<St, Sel>;
 
     fn spec(&self) -> MountSpec {
-        let chassis = Part::StripKey.chassis();
+        let chassis = Part::STRIP_KEY.chassis();
         MountSpec {
             // POINTER + CURSOR only (NO FOCUSABLE: clicking ‹/› pages the
             // window without stealing keyboard focus; wheel returns Handled::No).
@@ -351,7 +351,7 @@ where
     }
 }
 
-/// Body of a `‹` or `›` strip page key themed through [`Part::StripKey`].
+/// Body of a `‹` or `›` strip page key themed through [`Part::STRIP_KEY`].
 ///
 /// Pages the enclosing [`Segmented`](super::Segmented) (`Variant::Strip`)
 /// window without stealing keyboard focus and never captures scroll-wheel
@@ -428,7 +428,7 @@ where
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let themed = rd.widget::<StripPageKey<St, Sel>>();
         let key = &themed.widget;
-        let layout = themed.look.layout(rd, Part::StripKey);
+        let layout = themed.look.layout(rd, Part::STRIP_KEY);
         let measured = cx.text(key.dir.glyph(), key.style);
         let scale = cx.scale();
         let w = ceil_px(
@@ -455,7 +455,7 @@ where
         let themed = rd.widget::<StripPageKey<St, Sel>>();
         let key = &themed.widget;
         let look = themed.look;
-        let recipe = look.recipe(rd, Part::StripKey, Finish::Neutral);
+        let recipe = look.recipe(rd, Part::STRIP_KEY, Finish::Neutral);
         let win = key.store.read_strip_window(rd);
         let disabled = key.dir.is_disabled(win, key.group_enabled);
         if !cx.is_recheck() {
@@ -500,7 +500,7 @@ where
             chassis::ReactSpec {
                 target: chassis::ControlTarget::new(
                     look,
-                    Part::StripKey,
+                    Part::STRIP_KEY,
                     Finish::Neutral,
                     !disabled,
                 ),

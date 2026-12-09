@@ -287,26 +287,26 @@ static OVERLAY_ACTIVATE_ONLY: EffectSet = EffectSet::NONE.on(Cue::Activate, &ALT
 
 static FEEL_FX_A: Feel = PROBE_FEEL
     .derive("Probe Fx A")
-    .fx(Part::Key, Finish::Neutral, &KEY_FX_A)
-    .fx(Part::Key, Finish::Primary, &KEY_FX_A);
+    .fx(Part::KEY, Finish::Neutral, &KEY_FX_A)
+    .fx(Part::KEY, Finish::Primary, &KEY_FX_A);
 
 static FEEL_FX_B: Feel = PROBE_FEEL
     .derive("Probe Fx B")
-    .fx(Part::Key, Finish::Neutral, &KEY_FX_B)
-    .fx(Part::Key, Finish::Primary, &KEY_FX_B);
+    .fx(Part::KEY, Finish::Neutral, &KEY_FX_B)
+    .fx(Part::KEY, Finish::Primary, &KEY_FX_B);
 
 static FEEL_SEALED_FX: Feel =
     PROBE_FEEL
         .derive("Sealed Fx")
-        .fx(Part::Key, Finish::Neutral, &KEY_FX_A);
+        .fx(Part::KEY, Finish::Neutral, &KEY_FX_A);
 
 const _: () = assert!(BURST_SPARKS.fits());
 const _: () = assert!(RING_RIPPLE.fits());
 const _: () = assert!(COMBO_PRESS.fits());
 const _: () = assert!(FILL_BURST.fits());
 const _: () = assert!(KEY_FX_A.fits());
-const _: () = assert!(KEY_FX_A.fits_part(Part::Key));
-const _: () = assert!(CONFIRM_FX.fits_part(Part::Key));
+const _: () = assert!(KEY_FX_A.fits_part(Part::KEY));
+const _: () = assert!(CONFIRM_FX.fits_part(Part::KEY));
 const _: () = assert!(EffectSet::NONE.fits());
 const _: () = assert!(FEEL_FX_A.fits());
 const _: () = assert!(FEEL_FX_B.fits());
@@ -573,17 +573,17 @@ fn compile_time_budgets_and_feel_fx_helpers() {
     assert!(!BAD_SET.fits());
     let bad_feel = PROBE_FEEL
         .derive("Bad")
-        .fx(Part::Key, Finish::Neutral, &BAD_SET);
+        .fx(Part::KEY, Finish::Neutral, &BAD_SET);
     assert!(!bad_feel.fits());
     let stripped = bad_feel.no_fx();
     assert!(stripped.fits());
-    assert!(stripped.effect_set(Part::Key, Finish::Neutral).is_empty());
+    assert!(stripped.effect_set(Part::KEY, Finish::Neutral).is_empty());
 
     let copied = PROBE_FEEL.derive("Copied").fx_from(&FEEL_FX_A);
     assert!(copied.fits());
     assert_eq!(
         copied
-            .effect_set(Part::Key, Finish::Neutral)
+            .effect_set(Part::KEY, Finish::Neutral)
             .get(Cue::PressIn),
         Some(&COMBO_PRESS)
     );

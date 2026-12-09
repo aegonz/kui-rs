@@ -42,11 +42,11 @@ const TEAL: Palette = kui_widgets::probe::PALETTE
 
 static ALT_KEY: Recipe = Recipe {
     radius: kui_widgets::feel::Corners::all(4.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("controls alloc alt")
-    .part(Part::Key, &ALT_KEY);
+    .part(Part::KEY, &ALT_KEY);
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 128 << 10,

@@ -61,12 +61,12 @@ static WIDE_BAY_LAYOUT: Layout = Layout {
 
 static WIDE_BAY: Recipe = Recipe {
     layout: &WIDE_BAY_LAYOUT,
-    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::SUNKEN, Finish::Neutral)
 };
 
 static WIDE_BAY_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("field wide bay")
-    .part(Part::Bay, &WIDE_BAY);
+    .part(Part::SUNKEN, &WIDE_BAY);
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 512 << 10,
@@ -1705,7 +1705,7 @@ fn assert_pointer_clicks_and_drag_at_scale(scale: f32) {
 
     let rect = bounds_of(&phases, f1);
     let insets = kui_widgets::probe::FEEL
-        .recipe(Part::Bay, Finish::Neutral)
+        .recipe(Part::SUNKEN, Finish::Neutral)
         .layout
         .insets;
     let clip_x0 = rect[0] + insets.left;
@@ -2010,7 +2010,7 @@ fn size_boundary_typing_200_chars_triggers_zero_measure_and_place_and_disabled_i
     phases.set_viewport((480.0 * 2.0) as u32, (260.0 * 2.0) as u32, 2.0);
     step_frame(&mut phases, &mut delta, false);
 
-    // Feel switch changing Part::Bay insets also updates inner_row in same frame.
+    // Feel switch changing Part::SUNKEN insets also updates inner_row in same frame.
     let wide_id = themes.add_feel(&mut phases.lease(), &WIDE_BAY_FEEL);
     themes.set_feel(&mut phases.lease(), wide_id);
     let (_, shown) = step_frame(&mut phases, &mut delta, false);
@@ -2198,7 +2198,7 @@ fn assert_clipped_pixels_at_scale(scale: f32) {
     let b = bounds_of(&phases_b, node_b);
     assert_eq!(b, bounds_of(&phases_a, node_a));
     let insets = kui_widgets::probe::FEEL
-        .recipe(Part::Bay, Finish::Neutral)
+        .recipe(Part::SUNKEN, Finish::Neutral)
         .layout
         .insets;
     let left = ((b[0] + insets.left) * scale).round() as u32;
@@ -2853,7 +2853,7 @@ fn stop_cache_reuses_across_paint_and_non_edit_interactions_and_maps_utf8_in_one
         .position(|&b| b as usize == combining_end_byte)
         .expect("combining cluster boundary in stop_bytes");
     let insets = kui_widgets::probe::FEEL
-        .recipe(Part::Bay, Finish::Neutral)
+        .recipe(Part::SUNKEN, Finish::Neutral)
         .layout
         .insets;
     let click_pt = Point::new(rect[0] + insets.left + stops[k] / 2.0, mid_y);
@@ -3028,7 +3028,7 @@ fn degenerate_zero_inner_box_emits_no_inner_records_and_recovers_to_fresh() {
 
     // Collapse field width to insets.left + insets.right so inner_w <= 0.
     let bay_insets = kui_widgets::probe::FEEL
-        .recipe(Part::Bay, Finish::Neutral)
+        .recipe(Part::SUNKEN, Finish::Neutral)
         .layout
         .insets;
     let collapsed_w = bay_insets.left + bay_insets.right;
@@ -3325,7 +3325,7 @@ fn degenerate_zero_inner_height_emits_no_inner_records_and_recovers_to_fresh() {
 
     // Collapse height to insets.top + insets.bottom while keeping width > insets.left + insets.right.
     let bay_insets = kui_widgets::probe::FEEL
-        .recipe(Part::Bay, Finish::Neutral)
+        .recipe(Part::SUNKEN, Finish::Neutral)
         .layout
         .insets;
     let collapsed_h = bay_insets.top + bay_insets.bottom;
@@ -3705,7 +3705,7 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
     }]);
     static WIDE_RING_FEEL: Feel = kui_widgets::probe::FEEL
         .derive("WideFieldRing")
-        .part(Part::FieldRing, &WIDE_FIELD_RING);
+        .part(Part::FIELD_RING, &WIDE_FIELD_RING);
 
     #[derive(PartialEq)]
     struct TwoFieldsScreen {
@@ -3773,7 +3773,7 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
         Some(themes.look().paint(Token::Accent))
     );
 
-    // Switching only `Part::FieldRing` repaints ONLY the focused field (Paint == 1,
+    // Switching only `Part::FIELD_RING` repaints ONLY the focused field (Paint == 1,
     // 0 Paint on the unfocused field, 0 Build/Measure/Place).
     let before = phases.visits();
     assert!(themes.set_feel(&mut phases.lease(), wide_id));
@@ -3785,7 +3785,7 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
     assert_eq!(
         step.lane(PAINT),
         1,
-        "only the focused TextField reads Part::FieldRing; unfocused field must not repaint"
+        "only the focused TextField reads Part::FIELD_RING; unfocused field must not repaint"
     );
 
     let switched_ring = find_ring(&delta).expect("switched field focus ring quad");

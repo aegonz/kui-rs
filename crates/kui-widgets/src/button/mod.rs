@@ -186,7 +186,7 @@ where
         if !chassis::effects_play(look, feel) || cx.motion_mode() == MotionMode::Off {
             return;
         }
-        let Some(recipe) = fx.resolve(feel, Part::Key, finish, self.cue) else {
+        let Some(recipe) = fx.resolve(feel, Part::KEY, finish, self.cue) else {
             return;
         };
         // A node with no origin row plays nothing (review M3).
@@ -489,7 +489,7 @@ pub const fn button_state(
     }
 }
 
-/// The key button: a [`Part::Key`] in its finish with optional text label.
+/// The key button: a [`Part::KEY`] in its finish with optional text label.
 ///
 /// Runs `on_click` when activated by a click, Enter, Space, or a completed
 /// press-and-hold when built with [`Self::hold_ms`].
@@ -749,7 +749,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
     }
 
     /// Pin this button's key recipe (for the key body itself; the focus ring
-    /// still reads [`Part::FocusRing`] from the look), overriding both its
+    /// still reads [`Part::FOCUS_RING`] from the look), overriding both its
     /// subtree and window feel (inheritance chain step 1: instance > subtree >
     /// app).
     ///
@@ -760,12 +760,12 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
     ///
     /// # Panics
     ///
-    /// When `recipe` draws more layers in any state than [`Part::Key`]'s cap.
+    /// When `recipe` draws more layers in any state than [`Part::KEY`]'s cap.
     #[must_use]
     pub const fn recipe(mut self, recipe: &'static Recipe) -> Self {
         assert!(
-            recipe.most_layers() <= Part::Key.cap() as usize,
-            "a pinned button recipe draws past Part::Key's layer cap"
+            recipe.most_layers() <= Part::KEY.cap() as usize,
+            "a pinned button recipe draws past Part::KEY's layer cap"
         );
         assert!(
             recipe_motion_fits(recipe),
@@ -780,11 +780,11 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::Key`].
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::KEY`].
     #[must_use]
     pub const fn fx(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(Part::Key),
+            set.fits_part(Part::KEY),
             "a per-instance button EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Replace(set);
@@ -797,11 +797,11 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::Key`].
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::KEY`].
     #[must_use]
     pub const fn fx_also(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(Part::Key),
+            set.fits_part(Part::KEY),
             "a per-instance button EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Overlay(set);
@@ -864,7 +864,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
     fn spec(&self) -> MountSpec {
         let mut spec = control_spec(
             kinds::BUTTON,
-            Part::Key.chassis(),
+            Part::KEY.chassis(),
             u32::from(Hld::IS_HOLD),
             self.enabled,
             self.label.as_ref(),
@@ -1042,7 +1042,7 @@ impl<C, W: CueTrigger, Stg, Blk, Hld: HoldSpec> ButtonBody<C, W, Stg, Blk, Hld> 
         let feel = look.props_feel(rd, cx);
         if self.motion.note_feel(look, feel) || button.fx.is_override() {
             let target =
-                chassis::ControlTarget::new(look, Part::Key, button.finish, button.enabled);
+                chassis::ControlTarget::new(look, Part::KEY, button.finish, button.enabled);
             let state = self.interaction.state(button.enabled);
             let focused = self.interaction.ring(button.enabled);
             self.motion
@@ -1064,7 +1064,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
         self.motion.note_look(button.look);
         let layout = match button.recipe {
             Some(recipe) => recipe.0.layout,
-            None => button.look.layout(rd, Part::Key),
+            None => button.look.layout(rd, Part::KEY),
         };
         measure_labeled(cx, layout, 0.0, 0.0, button.label.as_ref())
     }
@@ -1077,10 +1077,10 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
                 look.assert_themed();
                 recipe.0
             }
-            None => look.recipe(rd, Part::Key, button.finish),
+            None => look.recipe(rd, Part::KEY, button.finish),
         };
         let ring = if self.interaction.ring(button.enabled) {
-            Part::Key.ring().map(|r| look.recipe(rd, r, button.finish))
+            Part::KEY.ring().map(|r| look.recipe(rd, r, button.finish))
         } else {
             None
         };
@@ -1193,7 +1193,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
             &mut self.motion,
             event,
             chassis::ReactSpec {
-                target: chassis::ControlTarget::new(look, Part::Key, finish, enabled),
+                target: chassis::ControlTarget::new(look, Part::KEY, finish, enabled),
                 pinned,
                 checked: None,
                 fx,

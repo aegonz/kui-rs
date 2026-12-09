@@ -10,7 +10,7 @@
 //!   modifier-sensitive rows (`Local`, `Latest`, `Shared`, `Lens` and `LensAt`).
 //! - Unmounted / closed `Clip` overlay reads `0` row memos (`Memo<ModText>` and
 //!   `Memo<KeymapState>`).
-//! - `Part::Hint` keycaps with distinct `Idle` vs `Disabled` looks, zero colour
+//! - `Part::HINT` keycaps with distinct `Idle` vs `Disabled` looks, zero colour
 //!   literals, `over_reserve == 0`, `chunk_moves == 0`, and `incremental == fresh`
 //!   across state, modifier, scale, and feel switches.
 
@@ -40,7 +40,7 @@ use kui_widgets::{
 };
 
 static TEST_HINT: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::Hint, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::HINT, Finish::Neutral);
     let mut states = base.states;
     states[State::Disabled as usize] = StateLook {
         border: Token::BezelRim,
@@ -52,7 +52,7 @@ static TEST_HINT: Recipe = {
 
 static TEST_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("keymap-test")
-    .part(Part::Hint, &TEST_HINT);
+    .part(Part::HINT, &TEST_HINT);
 
 const _: () = assert!(TEST_FEEL.fits(), "test feel must fit part caps");
 
@@ -337,7 +337,7 @@ fn keymap_state_change_repaints_only_that_row() {
         prev_y = y;
 
         let (qs, gs) = node_quads_and_glyphs(&delta, row);
-        assert!(!qs.is_empty(), "row draws Part::Hint keycap quad");
+        assert!(!qs.is_empty(), "row draws Part::HINT keycap quad");
         assert!(gs.len() >= 2, "row draws keycap + label glyphs");
         let max_q_x1 = qs.iter().map(|q| q.rect[2]).fold(0.0_f32, f32::max);
         let first_label_x = gs
@@ -381,7 +381,7 @@ fn keymap_state_change_repaints_only_that_row() {
     let (dis_quads, dis_glyphs) = node_quads_and_glyphs(&delta, row_nodes[2]);
     assert_ne!(
         dis_quads, ready_quads,
-        "Disabled state must draw Part::Hint State::Disabled recipe"
+        "Disabled state must draw Part::HINT State::Disabled recipe"
     );
     assert_ne!(
         dis_glyphs.last().unwrap().color(),
@@ -403,7 +403,7 @@ fn keymap_state_change_repaints_only_that_row() {
     let (blk_quads, blk_glyphs) = node_quads_and_glyphs(&delta, row_nodes[2]);
     assert_eq!(
         blk_quads, dis_quads,
-        "Blocked keycap uses Part::Hint State::Disabled look"
+        "Blocked keycap uses Part::HINT State::Disabled look"
     );
     assert_ne!(
         blk_glyphs.last().unwrap().color(),

@@ -36,7 +36,7 @@ impl Component for SteadyScreen {
                         ui.add(Button::new(()).finish(finish));
                     });
                 }
-                ui.surface(Elevation::Bay).show(|ui| {
+                ui.surface(Elevation::Sunken).show(|ui| {
                     ui.sized(SizedBox::fixed(Size::new(64.0, 24.0)))
                         .show(|_| {});
                 });

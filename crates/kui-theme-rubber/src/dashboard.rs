@@ -15,7 +15,7 @@ use crate::widgets::{
     PAD_PAL_NEUTRAL, SMOKED_NEG, SMOKED_POS, SMOKED_WARN, SmokedPalette, plain_part,
 };
 
-/// Two-sided table half-row channel (`Part::HalfRow`, prototype `:1997-2021`,
+/// Two-sided table half-row channel (`dashboard::HALF_ROW`, prototype `:1997-2021`,
 /// soft-rubber §5): radius 6; hover gradient with top `KeyLift` / bottom
 /// `Hairline` lines; pressed sunken `(0, 2, σ3)` + bottom `KeyLift`; selected
 /// sunken channel ending in `AccentPressLo` with side `(2, 0, σ2.5)` and 3 pt
@@ -82,7 +82,7 @@ const CENTER_IDLE: StateLook = StateLook {
     layers: &[Layer::Face(Fill::Flat(Token::RowAlt))],
 };
 
-/// Selected centre cell of a two-sided row (`Part::CenterCell`, prototype `:2032-2037`,
+/// Selected centre cell of a two-sided row (`dashboard::CENTER_CELL`, prototype `:2032-2037`,
 /// soft-rubber §5): sunken 180° `PressHi -> PressLo` with `(0, 2, σ3)` inset
 /// and bottom `KeyLift` line, Persimmon `Accent` numeral.
 pub(crate) static RUBBER_CENTER_CELL: Recipe = Recipe {
@@ -115,7 +115,7 @@ pub(crate) static RUBBER_CENTER_CELL: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-/// Action bay cushion (`Part::ActionBay`, prototype `:1523-1528`, soft-rubber
+/// Action bay cushion (`dashboard::ACTION_BAY`, prototype `:1523-1528`, soft-rubber
 /// §2 :68): radius 14, drop `(5, 6, σ7)`, lift `(-3.5, -3.5, σ4.5)`, inner
 /// `(1.5, 1.5, σ1.5, KeyLift)`.
 pub(crate) static RUBBER_ACTION_BAY: Recipe = plain_part(
@@ -219,7 +219,7 @@ static PAD_WARN_LAYERS: SmokedSegLayers = smoked_seg_layers(
     Shade::new(-3.0, -3.0, 4.0, Token::WarningSheen),
 );
 
-/// Action pads (`Part::ActionPad`, prototype `:1529-1552`, `:2150-2161`,
+/// Action pads (`dashboard::ACTION_PAD`, prototype `:1529-1552`, `:2150-2161`,
 /// soft-rubber §2 :77-80, MT-D6 §4, §8): radius 13, `seam_w: 1.0`, face-only
 /// hover, key-depth pressed/staged `(5, 6, σ6.5)` + `(-3, -3, σ4)`, solid
 /// recessed interlock when blocked, and interlock + 2 pt flush `Danger` ring

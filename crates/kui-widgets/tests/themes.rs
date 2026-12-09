@@ -29,40 +29,40 @@ const THEME: Theme = kui_widgets::probe::THEME;
 /// same layout.
 static SQUARE_KEY: Recipe = Recipe {
     radius: Corners::all(4.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 /// Soft Rubber but its neutral key.
 static SQUARE: Feel =
     kui_widgets::probe::FEEL
         .derive("square")
-        .with(Part::Key, Finish::Neutral, &SQUARE_KEY);
+        .with(Part::KEY, Finish::Neutral, &SQUARE_KEY);
 
 /// Soft Rubber's neutral key with half its corners.
 static ROUND_KEY: Recipe = Recipe {
     radius: Corners::all(8.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 /// Soft Rubber but its neutral key, another way.
 static ROUND: Feel =
     kui_widgets::probe::FEEL
         .derive("round")
-        .with(Part::Key, Finish::Neutral, &ROUND_KEY);
+        .with(Part::KEY, Finish::Neutral, &ROUND_KEY);
 
 /// Rubber's key room, another static of the same values.
 static SAME_ROOM: Layout = *kui_widgets::probe::FEEL
-    .recipe(Part::Key, Finish::Neutral)
+    .recipe(Part::KEY, Finish::Neutral)
     .layout;
 /// SQUARE's neutral key in that room.
 static SAME_ROOM_KEY: Recipe = Recipe {
     layout: &SAME_ROOM,
     radius: Corners::all(4.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 /// SQUARE with its key room at another address.
 static SAME_ROOM_FEEL: Feel =
     kui_widgets::probe::FEEL
         .derive("same room")
-        .with(Part::Key, Finish::Neutral, &SAME_ROOM_KEY);
+        .with(Part::KEY, Finish::Neutral, &SAME_ROOM_KEY);
 
 /// A larger room for the key.
 static WIDE_LAYOUT: Layout = Layout {
@@ -76,23 +76,23 @@ static WIDE_LAYOUT: Layout = Layout {
 };
 static WIDE_KEY: Recipe = Recipe {
     layout: &WIDE_LAYOUT,
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static WIDE_DOME: Recipe = Recipe {
     layout: &WIDE_LAYOUT,
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Primary)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Primary)
 };
 /// Soft Rubber with every key finish in the larger room.
 static WIDE: Feel = kui_widgets::probe::FEEL
     .derive("wide")
-    .part(Part::Key, &WIDE_KEY)
-    .with(Part::Key, Finish::Primary, &WIDE_DOME);
+    .part(Part::KEY, &WIDE_KEY)
+    .with(Part::KEY, Finish::Primary, &WIDE_DOME);
 
 /// Six faces: one over the key's cap.
 static OVER_LAYERS: [Layer; 6] = [Layer::Face(Fill::Flat(Token::KeyFaceHi)); 6];
 /// A key drawing past its part's cap.
 static OVER_KEY: Recipe = {
-    let base = kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral);
+    let base = kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral);
     let idle = StateLook {
         layers: &OVER_LAYERS,
         ..*base.look(State::Idle)
@@ -263,7 +263,7 @@ fn the_same_room_elsewhere_measures_nothing() {
     let same = themes.add_feel(&mut w.phases.lease(), &SAME_ROOM_FEEL);
     let room: &Layout = &SAME_ROOM;
     let rubber = kui_widgets::probe::FEEL
-        .recipe(Part::Key, Finish::Neutral)
+        .recipe(Part::KEY, Finish::Neutral)
         .layout;
     assert!(!std::ptr::eq(room, rubber), "the control: another address");
     assert!(themes.set_feel(&mut w.phases.lease(), same));
@@ -724,7 +724,7 @@ fn a_feel_that_does_not_fit_is_refused() {
     static OVER: Feel =
         kui_widgets::probe::FEEL
             .derive("over")
-            .with(Part::Key, Finish::Neutral, &OVER_KEY);
+            .with(Part::KEY, Finish::Neutral, &OVER_KEY);
     let mut w = Window::new(&THEME, &[], &[], 1.0);
     let themes = w.themes();
     themes.add_feel(&mut w.phases.lease(), &OVER);

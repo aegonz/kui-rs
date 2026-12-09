@@ -280,7 +280,7 @@ impl<C: Component> AppRoot<C> {
 impl<C: Component> Body for AppRoot<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let mut ui = Ui::new(cx.kids(), rd, self.look);
-        ui.surface(Elevation::Deck).show(|_| {});
+        ui.surface(Elevation::Base).show(|_| {});
         self.component.view(&mut ui);
     }
 

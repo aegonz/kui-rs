@@ -223,12 +223,12 @@ static LINEAR_240_KEY: Recipe = Recipe {
         Transition::INSTANT,
         Transition::INSTANT,
     ],
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 
 static LINEAR_240_FEEL: Feel = probe::FEEL
     .derive("linear-240")
-    .part(Part::Key, &LINEAR_240_KEY);
+    .part(Part::KEY, &LINEAR_240_KEY);
 const _: () = assert!(LINEAR_240_FEEL.fits());
 
 static FAST_180_KEY: Recipe = Recipe {
@@ -244,7 +244,7 @@ static FAST_180_KEY: Recipe = Recipe {
         Transition::INSTANT,
         Transition::INSTANT,
     ],
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 
 static SLOW_360_KEY: Recipe = Recipe {
@@ -260,15 +260,15 @@ static SLOW_360_KEY: Recipe = Recipe {
         Transition::INSTANT,
         Transition::INSTANT,
     ],
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 
 static FAST_180_FEEL: Feel = probe::FEEL
     .derive("fast-180")
-    .part(Part::Key, &FAST_180_KEY);
+    .part(Part::KEY, &FAST_180_KEY);
 static SLOW_360_FEEL: Feel = probe::FEEL
     .derive("slow-360")
-    .part(Part::Key, &SLOW_360_KEY);
+    .part(Part::KEY, &SLOW_360_KEY);
 const _: () = assert!(FAST_180_FEEL.fits());
 const _: () = assert!(SLOW_360_FEEL.fits());
 
@@ -293,7 +293,7 @@ static FADE_KEY: Recipe = Recipe {
         },
         Transition::INSTANT,
     ],
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 
 static FADE_RING: Recipe = Recipe {
@@ -308,13 +308,13 @@ static FADE_RING: Recipe = Recipe {
             sweep: Sweep::Fade(0b001),
         },
     ],
-    ..*probe::FEEL.recipe(Part::FocusRing, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::FOCUS_RING, Finish::Neutral)
 };
 
 static FADE_FEEL: Feel = probe::FEEL
     .derive("fade-probe")
-    .part(Part::Key, &FADE_KEY)
-    .part(Part::FocusRing, &FADE_RING);
+    .part(Part::KEY, &FADE_KEY)
+    .part(Part::FOCUS_RING, &FADE_RING);
 const _: () = assert!(FADE_FEEL.fits());
 
 /// A hover look whose inner shadows (layers 1 and 2) are a mirrored pair.
@@ -348,7 +348,7 @@ static SPLIT_FADE_KEY: Recipe = Recipe {
 
 static SPLIT_FADE_FEEL: Feel = FADE_FEEL
     .derive("split-fade-probe")
-    .part(Part::Key, &SPLIT_FADE_KEY);
+    .part(Part::KEY, &SPLIT_FADE_KEY);
 const _: () = assert!(SPLIT_FADE_FEEL.fits());
 
 /// [`FADE_KEY`] with a pressed ink of its own, so a press's release changes
@@ -364,7 +364,7 @@ static PRESS_INK_KEY: Recipe = Recipe {
 
 static PRESS_INK_FEEL: Feel = FADE_FEEL
     .derive("press-ink-probe")
-    .part(Part::Key, &PRESS_INK_KEY);
+    .part(Part::KEY, &PRESS_INK_KEY);
 const _: () = assert!(PRESS_INK_FEEL.fits());
 
 /// A tinted key as Soft Rubber draws its positive and negative keys
@@ -387,7 +387,7 @@ static TINT_KEY: Recipe = Recipe {
     ..FADE_KEY
 };
 
-static TINT_FEEL: Feel = FADE_FEEL.derive("tint-probe").part(Part::Key, &TINT_KEY);
+static TINT_FEEL: Feel = FADE_FEEL.derive("tint-probe").part(Part::KEY, &TINT_KEY);
 const _: () = assert!(TINT_FEEL.fits());
 
 /// Five layers, the key's cap, as Soft Rubber's tinted keys draw at rest and
@@ -415,11 +415,11 @@ static TINT5_KEY: Recipe = Recipe {
 /// (one ink in every state) to rebind to mid-ease.
 static TINT5_FEEL: Feel = TINT_FEEL
     .derive("tint5-probe")
-    .with(Part::Key, Finish::Neutral, &TINT5_KEY)
+    .with(Part::KEY, Finish::Neutral, &TINT5_KEY)
     .with(
-        Part::Key,
+        Part::KEY,
         Finish::Primary,
-        probe::FEEL.recipe(Part::Key, Finish::Primary),
+        probe::FEEL.recipe(Part::KEY, Finish::Primary),
     );
 const _: () = assert!(TINT5_FEEL.fits());
 
@@ -449,14 +449,14 @@ static REBIND_NEW_IDLE_KEY: Recipe = Recipe {
 };
 
 static REBIND_SAME_IDLE_FEEL: Feel = TINT_FEEL.derive("rebind-same-idle-probe").with(
-    Part::Key,
+    Part::KEY,
     Finish::Primary,
     &REBIND_SAME_IDLE_KEY,
 );
 const _: () = assert!(REBIND_SAME_IDLE_FEEL.fits());
 
 static REBIND_NEW_IDLE_FEEL: Feel = TINT_FEEL.derive("rebind-new-idle-probe").with(
-    Part::Key,
+    Part::KEY,
     Finish::Primary,
     &REBIND_NEW_IDLE_KEY,
 );
@@ -474,7 +474,7 @@ static HOVER_CLEAR_KEY: Recipe = Recipe {
 
 static HOVER_CLEAR_FEEL: Feel = TINT_FEEL
     .derive("hover-clear-probe")
-    .part(Part::Key, &HOVER_CLEAR_KEY);
+    .part(Part::KEY, &HOVER_CLEAR_KEY);
 const _: () = assert!(HOVER_CLEAR_FEEL.fits());
 
 /// Soft Rubber's two-ink key: hover and pressed share one ink, idle has
@@ -502,7 +502,7 @@ static TWO_INK_KEY: Recipe = Recipe {
 
 static TWO_INK_FEEL: Feel = FADE_FEEL
     .derive("two-ink-probe")
-    .part(Part::Key, &TWO_INK_KEY);
+    .part(Part::KEY, &TWO_INK_KEY);
 const _: () = assert!(TWO_INK_FEEL.fits());
 
 /// A hover motion that names `Sweep::Ink`, with one ink at rest and on hover:
@@ -524,7 +524,7 @@ static HOVER_SWEEP_INK_KEY: Recipe = Recipe {
 
 static HOVER_SWEEP_INK_FEEL: Feel = FADE_FEEL
     .derive("hover-sweep-ink-probe")
-    .part(Part::Key, &HOVER_SWEEP_INK_KEY);
+    .part(Part::KEY, &HOVER_SWEEP_INK_KEY);
 const _: () = assert!(HOVER_SWEEP_INK_FEEL.fits());
 
 static BOUNDARY_600_KEY: Recipe = Recipe {
@@ -539,11 +539,11 @@ static BOUNDARY_600_KEY: Recipe = Recipe {
         Transition::INSTANT,
         Transition::INSTANT,
     ],
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static BOUNDARY_600_FEEL: Feel = probe::FEEL
     .derive("boundary-600")
-    .part(Part::Key, &BOUNDARY_600_KEY);
+    .part(Part::KEY, &BOUNDARY_600_KEY);
 const _: () = assert!(BOUNDARY_600_FEEL.fits());
 
 static OVER_601_KEY: Recipe = Recipe {
@@ -558,22 +558,22 @@ static OVER_601_KEY: Recipe = Recipe {
         Transition::INSTANT,
         Transition::INSTANT,
     ],
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static OVER_601_FEEL: Feel = probe::FEEL
     .derive("over-601")
-    .part(Part::Key, &OVER_601_KEY);
+    .part(Part::KEY, &OVER_601_KEY);
 
 static BAD_SCALE_KEY: Recipe = Recipe {
     press: Press {
         scale: 0.0,
         dy: 0.0,
     },
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static BAD_SCALE_FEEL: Feel = probe::FEEL
     .derive("bad-scale")
-    .part(Part::Key, &BAD_SCALE_KEY);
+    .part(Part::KEY, &BAD_SCALE_KEY);
 
 // ---------------------------------------------------------------------------
 // 1. Cue / Cues bitset & Interaction cue matrix
@@ -1110,7 +1110,7 @@ fn hover_and_focus_fades_retarget_c0_without_overflowing_caps() {
     let btn_c = center_of(&phases, btn);
     let away = Point::new(220.0, 140.0);
 
-    // 1. HoverIn fades destination-state layer 0 on row(1) over 200 ms without exceeding Part::Key.cap().
+    // 1. HoverIn fades destination-state layer 0 on row(1) over 200 ms without exceeding Part::KEY.cap().
     send_and_sample(
         &mut phases,
         &mut pending,
@@ -1128,7 +1128,7 @@ fn hover_and_focus_fades_retarget_c0_without_overflowing_caps() {
         .map(<[QuadRec]>::len)
         .sum();
     assert!(
-        seg_quads <= Part::Key.cap() as usize,
+        seg_quads <= Part::KEY.cap() as usize,
         "destination-only layers <= cap"
     );
     assert_eq!(phases.paint_stats().over_reserve, 0);
@@ -2766,9 +2766,9 @@ fn toggle_select_shifts_pip_by_one_dy_only_and_scale_one_feel_skips_press_track(
             Transition::INSTANT,
             Transition::INSTANT,
         ],
-        ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+        ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
     };
-    static DY_ONLY_FEEL: Feel = probe::FEEL.derive("dy-only").part(Part::Key, &DY_ONLY_KEY);
+    static DY_ONLY_FEEL: Feel = probe::FEEL.derive("dy-only").part(Part::KEY, &DY_ONLY_KEY);
 
     let (mut p2, mut m2, b2) = mount_single(&DY_ONLY_FEEL, t0);
     let c2 = center_of(&p2, b2);
@@ -2897,7 +2897,7 @@ fn held_key_releases_c0_continuously_across_feel_switch() {
     };
     static DEEP_PRESS_FEEL: Feel = probe::FEEL
         .derive("deep-press")
-        .part(Part::Key, &DEEP_PRESS_KEY);
+        .part(Part::KEY, &DEEP_PRESS_KEY);
 
     static FLAT_PRESS_KEY: Recipe = Recipe {
         press: Press {
@@ -2908,7 +2908,7 @@ fn held_key_releases_c0_continuously_across_feel_switch() {
     };
     static FLAT_PRESS_FEEL: Feel = probe::FEEL
         .derive("flat-press")
-        .part(Part::Key, &FLAT_PRESS_KEY);
+        .part(Part::KEY, &FLAT_PRESS_KEY);
 
     let t0 = Instant::now();
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});

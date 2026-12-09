@@ -431,39 +431,39 @@ static READOUT_B_NEG: Recipe = readout_probe(
 
 static PROBE_FEEL_A: Feel = kui_widgets::probe::FEEL
     .derive("Probe A")
-    .with(Part::Chip, Finish::Neutral, &CHIP_A_NEUTRAL)
-    .with(Part::Chip, Finish::Primary, &CHIP_A_PRIMARY)
-    .with(Part::Chip, Finish::Positive, &CHIP_A_POS)
-    .with(Part::Chip, Finish::Negative, &CHIP_A_NEG)
-    .with(Part::Chip, Finish::Warning, &CHIP_A_WARN)
-    .with(Part::Led, Finish::Neutral, &LED_A_NEUTRAL)
-    .with(Part::Led, Finish::Primary, &LED_A_PRIMARY)
-    .with(Part::Led, Finish::Positive, &LED_A_POS)
-    .with(Part::Led, Finish::Negative, &LED_A_NEG)
-    .with(Part::Led, Finish::Warning, &LED_A_WARN)
-    .with(Part::Readout, Finish::Neutral, &READOUT_A_NEUTRAL)
-    .with(Part::Readout, Finish::Primary, &READOUT_A_NEUTRAL)
-    .with(Part::Readout, Finish::Positive, &READOUT_A_POS)
-    .with(Part::Readout, Finish::Negative, &READOUT_A_NEG)
-    .with(Part::Readout, Finish::Warning, &READOUT_A_NEUTRAL);
+    .with(Part::CHIP, Finish::Neutral, &CHIP_A_NEUTRAL)
+    .with(Part::CHIP, Finish::Primary, &CHIP_A_PRIMARY)
+    .with(Part::CHIP, Finish::Positive, &CHIP_A_POS)
+    .with(Part::CHIP, Finish::Negative, &CHIP_A_NEG)
+    .with(Part::CHIP, Finish::Warning, &CHIP_A_WARN)
+    .with(Part::LED, Finish::Neutral, &LED_A_NEUTRAL)
+    .with(Part::LED, Finish::Primary, &LED_A_PRIMARY)
+    .with(Part::LED, Finish::Positive, &LED_A_POS)
+    .with(Part::LED, Finish::Negative, &LED_A_NEG)
+    .with(Part::LED, Finish::Warning, &LED_A_WARN)
+    .with(Part::READOUT, Finish::Neutral, &READOUT_A_NEUTRAL)
+    .with(Part::READOUT, Finish::Primary, &READOUT_A_NEUTRAL)
+    .with(Part::READOUT, Finish::Positive, &READOUT_A_POS)
+    .with(Part::READOUT, Finish::Negative, &READOUT_A_NEG)
+    .with(Part::READOUT, Finish::Warning, &READOUT_A_NEUTRAL);
 
 static PROBE_FEEL_B: Feel = kui_widgets::probe::FEEL
     .derive("Probe B")
-    .with(Part::Chip, Finish::Neutral, &CHIP_B_NEUTRAL)
-    .with(Part::Chip, Finish::Primary, &CHIP_B_PRIMARY)
-    .with(Part::Chip, Finish::Positive, &CHIP_B_POS)
-    .with(Part::Chip, Finish::Negative, &CHIP_B_NEG)
-    .with(Part::Chip, Finish::Warning, &CHIP_B_WARN)
-    .with(Part::Led, Finish::Neutral, &LED_B_NEUTRAL)
-    .with(Part::Led, Finish::Primary, &LED_B_PRIMARY)
-    .with(Part::Led, Finish::Positive, &LED_B_POS)
-    .with(Part::Led, Finish::Negative, &LED_B_NEG)
-    .with(Part::Led, Finish::Warning, &LED_B_WARN)
-    .with(Part::Readout, Finish::Neutral, &READOUT_B_NEUTRAL)
-    .with(Part::Readout, Finish::Primary, &READOUT_B_NEUTRAL)
-    .with(Part::Readout, Finish::Positive, &READOUT_B_POS)
-    .with(Part::Readout, Finish::Negative, &READOUT_B_NEG)
-    .with(Part::Readout, Finish::Warning, &READOUT_B_NEUTRAL);
+    .with(Part::CHIP, Finish::Neutral, &CHIP_B_NEUTRAL)
+    .with(Part::CHIP, Finish::Primary, &CHIP_B_PRIMARY)
+    .with(Part::CHIP, Finish::Positive, &CHIP_B_POS)
+    .with(Part::CHIP, Finish::Negative, &CHIP_B_NEG)
+    .with(Part::CHIP, Finish::Warning, &CHIP_B_WARN)
+    .with(Part::LED, Finish::Neutral, &LED_B_NEUTRAL)
+    .with(Part::LED, Finish::Primary, &LED_B_PRIMARY)
+    .with(Part::LED, Finish::Positive, &LED_B_POS)
+    .with(Part::LED, Finish::Negative, &LED_B_NEG)
+    .with(Part::LED, Finish::Warning, &LED_B_WARN)
+    .with(Part::READOUT, Finish::Neutral, &READOUT_B_NEUTRAL)
+    .with(Part::READOUT, Finish::Primary, &READOUT_B_NEUTRAL)
+    .with(Part::READOUT, Finish::Positive, &READOUT_B_POS)
+    .with(Part::READOUT, Finish::Negative, &READOUT_B_NEG)
+    .with(Part::READOUT, Finish::Warning, &READOUT_B_NEUTRAL);
 
 const _: () = assert!(PROBE_FEEL_A.fits(), "PROBE_FEEL_A fits part caps");
 const _: () = assert!(PROBE_FEEL_B.fits(), "PROBE_FEEL_B fits part caps");
@@ -884,8 +884,8 @@ fn check_tone_mapping_under(name: &str, theme: &Theme, feel: &'static Feel) {
         let l_quads = quads_for(&delta, led_node);
 
         let finish = tone.finish();
-        let chip_recipe = feel.recipe(Part::Chip, finish);
-        let led_recipe = feel.recipe(Part::Led, finish);
+        let chip_recipe = feel.recipe(Part::CHIP, finish);
+        let led_recipe = feel.recipe(Part::LED, finish);
         let expected_chip_quads =
             chip_recipe.look(State::Idle).layers.len() + led_recipe.look(State::Idle).layers.len();
         assert_eq!(
@@ -1039,7 +1039,7 @@ fn chip_narrow_tier_shows_led_only_with_zero_glyphs() {
     assert_eq!(
         warn_led_quads.len(),
         2,
-        "narrow tier must draw Part::Led quads only"
+        "narrow tier must draw Part::LED quads only"
     );
 
     // Tone update while narrow still repaints LED in new finish with 0 B/M/P and 0 glyphs.

@@ -23,6 +23,8 @@ use kui_core::layout::{Axis, EdgeInsets, Size};
 use kui_core::node::NodeId;
 use kui_core::paint::CornerRadii;
 use kui_records::{Paint, QuadRec, QuadVariant, Record, RowIndex, flags};
+use kui_widgets::catalog::Shape;
+use kui_widgets::dashboard;
 use kui_widgets::feel::{
     Corners, Curve, FINISHES, Fill, GradientAngle, Layer, Layout, MOTIONS, PARTS, Position, Press,
     STATES, Shade, StateLook, Sweep, Transition,
@@ -71,7 +73,7 @@ const MOTION: [Transition; MOTIONS] = [Transition {
     sweep: Sweep::Ink,
 }; MOTIONS];
 
-/// A probe's layers for a 1-layer Deck part (face only).
+/// A probe's layers for a 1-layer BASE part (face only).
 const fn deck_look(s: f32, base: usize, state: usize) -> [Layer; 1] {
     let b = base + 7 * state;
     [Layer::Face(if state % 2 == 1 {
@@ -85,7 +87,7 @@ const fn deck_look(s: f32, base: usize, state: usize) -> [Layer; 1] {
     })]
 }
 
-/// A probe's layers for a 3-layer Bay part (face + 2 inner shadows).
+/// A probe's layers for a 3-layer SUNKEN part (face + 2 inner shadows).
 const fn bay_look(s: f32, base: usize, state: usize) -> [Layer; 3] {
     let k = state as f32;
     let b = base + 7 * state;
@@ -139,8 +141,8 @@ const fn table(
     let mut feel = kui_widgets::probe::FEEL.derive(name);
     let mut f = 0;
     while f < FINISHES {
-        feel = feel.with(Part::Key, Finish::ALL[f], key[f]).with(
-            Part::FocusRing,
+        feel = feel.with(Part::KEY, Finish::ALL[f], key[f]).with(
+            Part::FOCUS_RING,
             Finish::ALL[f],
             ring[f],
         );
@@ -168,8 +170,8 @@ const fn part_state_layers(
     let st_f = state as f32;
     let tok_base = base + 7 * state;
     let pad = Layer::Face(Fill::Flat(Token::Bg));
-    match part {
-        Part::FocusRing | Part::FieldRing => {
+    match part.shape() {
+        Shape::Ring => {
             let layer = Layer::Ring {
                 grow: rings.grow + 0.25 * (finish as f32),
                 width: rings.width + 0.25 * (finish as f32),
@@ -177,7 +179,7 @@ const fn part_state_layers(
             };
             [layer, pad, pad, pad, pad]
         }
-        Part::SegmentRing => {
+        Shape::FlushRing => {
             let layer = Layer::Ring {
                 grow: rings.seg_grow - 0.25 * (finish as f32),
                 width: rings.width + 0.25 * (finish as f32),
@@ -185,7 +187,7 @@ const fn part_state_layers(
             };
             [layer, pad, pad, pad, pad]
         }
-        Part::GroupSegment | Part::StripSegment => [
+        Shape::Box if part.is(Part::GROUP_SEGMENT) || part.is(Part::STRIP_SEGMENT) => [
             Layer::Face(if state % 2 == 1 {
                 Fill::Flat(token(tok_base, 0))
             } else {
@@ -202,7 +204,7 @@ const fn part_state_layers(
             },
             pad,
         ],
-        Part::ActionPad => [
+        Shape::Box if part.is(dashboard::ACTION_PAD) => [
             Layer::Outer(shade(seed, st_f, token(tok_base, 0))),
             Layer::Face(if state % 2 == 1 {
                 Fill::Flat(token(tok_base, 1))
@@ -219,7 +221,7 @@ const fn part_state_layers(
                 token: token(tok_base, 5),
             },
         ],
-        _ => match part.cap() {
+        Shape::Box => match part.cap() {
             1 => [deck_look(seed, base, state)[0], pad, pad, pad, pad],
             2 => [
                 Layer::Outer(shade(seed, st_f, token(tok_base, 0))),
@@ -294,7 +296,7 @@ const fn build_probe_recipes(
     while p < PARTS {
         let part = Part::ALL[p];
         let cap = part.cap() as usize;
-        let is_ring = matches!(part, Part::FocusRing | Part::FieldRing | Part::SegmentRing);
+        let is_ring = !matches!(part.shape(), Shape::Box);
         let mut f = 0;
         while f < FINISHES {
             let s = seeds[f];
@@ -467,7 +469,7 @@ fn swatches() -> Vec<Swatch> {
         for state in State::ALL {
             for ring in [false, true] {
                 out.push(Swatch {
-                    part: Part::Key,
+                    part: Part::KEY,
                     finish,
                     state,
                     ring,
@@ -475,13 +477,13 @@ fn swatches() -> Vec<Swatch> {
             }
         }
         out.push(Swatch {
-            part: Part::FocusRing,
+            part: Part::FOCUS_RING,
             finish,
             state: State::Idle,
             ring: false,
         });
     }
-    for part in [Part::Deck, Part::Bay, Part::Raised, Part::Float] {
+    for part in [Part::BASE, Part::SUNKEN, Part::RAISED, Part::FLOAT] {
         out.push(Swatch {
             part,
             finish: Finish::Neutral,
@@ -755,7 +757,7 @@ fn drawn(feel: &'static Feel) -> Vec<(Swatch, Vec<QuadRec>, Vec<QuadRec>)> {
             let recipe = feel.recipe(swatch.part, swatch.finish);
             let ring = swatch
                 .ring
-                .then(|| feel.recipe(Part::FocusRing, swatch.finish));
+                .then(|| feel.recipe(Part::FOCUS_RING, swatch.finish));
             let want = expected(look, recipe, swatch.state, ring, [x0, y0], row, row);
             (swatch, got, want)
         })
@@ -820,13 +822,13 @@ fn keys_drawn(feel: &'static Feel) -> Vec<(String, Vec<QuadRec>, Vec<QuadRec>)> 
             .body::<Root<common::Screen>>(w.phases.root())
             .expect("the root")
             .look();
-        let recipe = feel.recipe(Part::Key, finish);
+        let recipe = feel.recipe(Part::KEY, finish);
         let row = if state == State::Pressed && recipe.press.scale != 1.0 {
             RowIndex::new(chassis_row.index()).expect("chassis row index")
         } else {
             ring_row
         };
-        let ring = ring.then(|| feel.recipe(Part::FocusRing, finish));
+        let ring = ring.then(|| feel.recipe(Part::FOCUS_RING, finish));
         let want = expected(look, recipe, state, ring, [0.0, 0.0], row, ring_row);
         let what = format!("{} {finish:?} {state:?} ring {}", feel.name, ring.is_some());
         out.push((what, got, want));
@@ -976,10 +978,10 @@ fn a_derived_feel_keeps_its_base_but_what_it_names() {
     static ONE_KEY: Feel =
         kui_widgets::probe::FEEL
             .derive("one key")
-            .with(Part::Key, Finish::Primary, &A);
+            .with(Part::KEY, Finish::Primary, &A);
     static RINGS: Feel = kui_widgets::probe::FEEL
         .derive("rings")
-        .part(Part::FocusRing, &R1);
+        .part(Part::FOCUS_RING, &R1);
     let (base, a, r1): (&Feel, &Recipe, &Recipe) = (&kui_widgets::probe::FEEL, &A, &R1);
     assert_eq!((ONE_KEY.name, RINGS.name), ("one key", "rings"));
     for part in Part::ALL {
@@ -989,12 +991,12 @@ fn a_derived_feel_keeps_its_base_but_what_it_names() {
                 ONE_KEY.recipe(part, finish),
                 RINGS.recipe(part, finish),
             );
-            let named = (part, finish) == (Part::Key, Finish::Primary);
+            let named = (part, finish) == (Part::KEY, Finish::Primary);
             assert!(
                 std::ptr::eq(k, if named { a } else { b }),
                 "{part:?} {finish:?}"
             );
-            let ring = part == Part::FocusRing;
+            let ring = part == Part::FOCUS_RING;
             assert!(
                 std::ptr::eq(r, if ring { r1 } else { b }),
                 "{part:?} {finish:?}"
@@ -1002,7 +1004,7 @@ fn a_derived_feel_keeps_its_base_but_what_it_names() {
         }
     }
     assert!(
-        !std::ptr::eq(base.recipe(Part::Key, Finish::Primary), a),
+        !std::ptr::eq(base.recipe(Part::KEY, Finish::Primary), a),
         "the control: the base's own differs"
     );
 }
@@ -1020,22 +1022,22 @@ fn a_feel_over_a_cap_split_in_layout_or_with_a_face_for_a_ring_is_refused() {
     static SLAB_OVER_R: Recipe = with_layers(&FIVE, &probe_a::LAYOUT);
     static DECK_OVER: Feel = kui_widgets::probe::FEEL
         .derive("deck over")
-        .part(Part::Deck, &DECK_OVER_R);
+        .part(Part::BASE, &DECK_OVER_R);
     static BAY_OVER: Feel = kui_widgets::probe::FEEL
         .derive("bay over")
-        .part(Part::Bay, &BAY_OVER_R);
+        .part(Part::SUNKEN, &BAY_OVER_R);
     static RAISED_OVER: Feel = kui_widgets::probe::FEEL
         .derive("raised over")
-        .part(Part::Raised, &SLAB_OVER_R);
+        .part(Part::RAISED, &SLAB_OVER_R);
     static FLOAT_OVER: Feel = kui_widgets::probe::FEEL
         .derive("float over")
-        .part(Part::Float, &SLAB_OVER_R);
+        .part(Part::FLOAT, &SLAB_OVER_R);
     static FIELD_RING_OVER: Feel = kui_widgets::probe::FEEL
         .derive("field ring over")
-        .part(Part::FieldRing, &R2);
+        .part(Part::FIELD_RING, &R2);
     static FIELD_FACE_RING: Feel = kui_widgets::probe::FEEL
         .derive("field face ring")
-        .part(Part::FieldRing, &FACE);
+        .part(Part::FIELD_RING, &FACE);
     assert!(kui_widgets::probe::FEEL.fits());
     assert!(FIT.fits(), "the control");
     assert!(!KEY_OVER.fits(), "six layers on a key");
@@ -1141,10 +1143,10 @@ fn every_surface_record_and_layout_is_the_probes() {
                 at = nodes.node(cur).and_then(|n| n.parent());
             }
             let part = match elevation {
-                Elevation::Deck => Part::Deck,
-                Elevation::Bay => Part::Bay,
-                Elevation::Raised => Part::Raised,
-                Elevation::Float => Part::Float,
+                Elevation::Base => Part::BASE,
+                Elevation::Sunken => Part::SUNKEN,
+                Elevation::Raised => Part::RAISED,
+                Elevation::Float => Part::FLOAT,
             };
             let recipe = feel.recipe(part, Finish::Neutral);
             let want = expected(look, recipe, State::Idle, None, [x, y], row, row);
@@ -1218,7 +1220,7 @@ static SQUARE_FEEL: Feel = table("square", [&SQUARE; FINISHES], [&R1; FINISHES])
 #[test]
 fn a_ring_keeps_square_corners_square() {
     let swatch = Swatch {
-        part: Part::Key,
+        part: Part::KEY,
         finish: Finish::Neutral,
         state: State::Idle,
         ring: true,
@@ -1310,7 +1312,7 @@ fn wt_seam_part_chassis_and_theme_getters() {
 
     // 2. Button, Toggle, and TextField fold outer quads into a single quad run
     //    via ChassisSpec::with_extra_quads (WT-seam R4).
-    let key_chassis = Part::Key.chassis();
+    let key_chassis = Part::KEY.chassis();
     let btn_spec = Button::new(()).spec();
     assert_eq!(btn_spec.reserve, key_chassis.reserve);
     assert_eq!(btn_spec.rows, key_chassis.rows);
@@ -1359,9 +1361,9 @@ fn wt_seam_part_chassis_and_theme_getters() {
     let field_spec = TextField::new(field_state, style).spec();
     assert_eq!(
         field_spec.reserve,
-        Part::Bay
+        Part::SUNKEN
             .chassis()
-            .with_extra_quads(Part::FieldRing.cap())
+            .with_extra_quads(Part::FIELD_RING.cap())
             .records(KindId::Quad, 1)
             .glyph_run(kui_widgets::DEFAULT_FIELD_RESERVE)
             .records(KindId::Quad, 1)
@@ -1423,7 +1425,7 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
     impl Widget for LookProbeWidget {
         type Body = LookProbeBody;
         fn spec(&self) -> MountSpec {
-            let chassis = Part::Key.chassis();
+            let chassis = Part::KEY.chassis();
             MountSpec {
                 reserve: chassis.reserve,
                 rows: chassis.rows,
@@ -1437,12 +1439,12 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
     impl Body for LookProbeBody {
         fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
             let look = rd.widget::<LookProbeWidget>().look;
-            let via_look = look.layout(rd, Part::Key);
+            let via_look = look.layout(rd, Part::KEY);
             cx.constraints().constrain(via_look.min)
         }
         fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
             let look = rd.widget::<LookProbeWidget>().look;
-            let via_look = look.recipe(rd, Part::Key, Finish::Neutral);
+            let via_look = look.recipe(rd, Part::KEY, Finish::Neutral);
             let size = cx.size();
             let _ = paint_part(
                 cx,
@@ -1499,9 +1501,9 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
 // ---------------------------------------------------------------------------
 
 /// MT-D6 §11 test 1: `Feel::fits` enforces caps for all 26 `Part::ALL` entries,
-/// `SegmentRing` flush & ring-only rules, positive ring widths, finite geometry,
+/// `SEGMENT_RING` flush & ring-only rules, positive ring widths, finite geometry,
 /// seam placement / `seam_w` rules, and the `Refused` distinctness rule on
-/// `ActionPad` and `Readout`.
+/// `ACTION_PAD` and `READOUT`.
 #[allow(clippy::too_many_lines)]
 #[test]
 fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
@@ -1561,7 +1563,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
     // 1a. Loop over every part in Part::ALL: cap fits, cap + 1 is refused.
     for part in Part::ALL {
         let cap = part.cap();
-        let is_ring = matches!(part, Part::FocusRing | Part::FieldRing | Part::SegmentRing);
+        let is_ring = !matches!(part.shape(), Shape::Box);
         let ok_layers: &'static [Layer] = if is_ring {
             &FLUSH_RING_1
         } else {
@@ -1594,7 +1596,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         );
     }
 
-    // 1b. SegmentRing rules: grow > 0 refused, non-ring face refused, width <= 0 refused.
+    // 1b. SEGMENT_RING rules: grow > 0 refused, non-ring face refused, width <= 0 refused.
     static GROW_SEG_RING: Recipe = with_layers(&GROW_RING_1, &RING_LAYOUT);
     static FACE_SEG_RING: Recipe = with_layers(&FACE1, &RING_LAYOUT);
     static ZERO_W_RING: Recipe = with_layers(&ZERO_RING_1, &RING_LAYOUT);
@@ -1603,37 +1605,37 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
     assert!(
         !kui_widgets::probe::FEEL
             .derive("grow-seg-ring")
-            .part(Part::SegmentRing, &GROW_SEG_RING)
+            .part(Part::SEGMENT_RING, &GROW_SEG_RING)
             .fits()
     );
     assert!(
         !kui_widgets::probe::FEEL
             .derive("face-seg-ring")
-            .part(Part::SegmentRing, &FACE_SEG_RING)
+            .part(Part::SEGMENT_RING, &FACE_SEG_RING)
             .fits()
     );
     assert!(
         !kui_widgets::probe::FEEL
             .derive("zero-w-seg-ring")
-            .part(Part::SegmentRing, &ZERO_W_RING)
+            .part(Part::SEGMENT_RING, &ZERO_W_RING)
             .fits()
     );
     assert!(
         !kui_widgets::probe::FEEL
             .derive("zero-w-focus-ring")
-            .part(Part::FocusRing, &ZERO_W_RING)
+            .part(Part::FOCUS_RING, &ZERO_W_RING)
             .fits()
     );
     assert!(
         !kui_widgets::probe::FEEL
             .derive("nan-ring")
-            .part(Part::FocusRing, &NAN_RING)
+            .part(Part::FOCUS_RING, &NAN_RING)
             .fits()
     );
     assert!(
         !kui_widgets::probe::FEEL
             .derive("inf-shade")
-            .part(Part::Key, &INF_SHADE)
+            .part(Part::KEY, &INF_SHADE)
             .fits()
     );
 
@@ -1657,45 +1659,45 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
     assert!(
         !kui_widgets::probe::FEEL
             .derive("seam-on-key")
-            .part(Part::Key, &SEAM_ON_KEY)
+            .part(Part::KEY, &SEAM_ON_KEY)
             .fits()
     );
     assert!(
         !kui_widgets::probe::FEEL
             .derive("seam-w-on-key")
-            .part(Part::Key, &SEAM_W_ON_KEY)
+            .part(Part::KEY, &SEAM_W_ON_KEY)
             .fits()
     );
     assert!(
         !kui_widgets::probe::FEEL
             .derive("seam-zero-w")
-            .part(Part::GroupSegment, &SEAM_ZERO_W)
+            .part(Part::GROUP_SEGMENT, &SEAM_ZERO_W)
             .fits()
     );
     assert!(
         !kui_widgets::probe::FEEL
             .derive("seam-nan-w")
-            .part(Part::GroupSegment, &SEAM_NAN_W)
+            .part(Part::GROUP_SEGMENT, &SEAM_NAN_W)
             .fits()
     );
 
     // 1d. Refusal rules on ActionPad and Readout.
     // (i) ActionPad whose Refused copies Blocked in Finish::Warning only.
     static PAD_WARN_SAME: Recipe = {
-        let mut r = *kui_widgets::probe::FEEL.recipe(Part::ActionPad, Finish::Neutral);
+        let mut r = *kui_widgets::probe::FEEL.recipe(dashboard::ACTION_PAD, Finish::Neutral);
         r.states[State::Refused as usize] = r.states[State::Blocked as usize];
         r
     };
     assert!(
         !kui_widgets::probe::FEEL
             .derive("pad-warn-same")
-            .with(Part::ActionPad, Finish::Warning, &PAD_WARN_SAME)
+            .with(dashboard::ACTION_PAD, Finish::Warning, &PAD_WARN_SAME)
             .fits()
     );
 
     // (ii) Readout whose Refused differs in ink only.
     static READOUT_INK_ONLY: Recipe = {
-        let mut r = *kui_widgets::probe::FEEL.recipe(Part::Readout, Finish::Neutral);
+        let mut r = *kui_widgets::probe::FEEL.recipe(Part::READOUT, Finish::Neutral);
         r.states[State::Refused as usize] = StateLook {
             ink: Token::Danger,
             ..r.states[State::Idle as usize]
@@ -1705,13 +1707,13 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
     assert!(
         !kui_widgets::probe::FEEL
             .derive("readout-ink-only")
-            .part(Part::Readout, &READOUT_INK_ONLY)
+            .part(Part::READOUT, &READOUT_INK_ONLY)
             .fits()
     );
 
     // (iii) Readout whose Refused differs in border on a borderless recipe (border_w == 0).
     static READOUT_BORDERLESS_BORDER: Recipe = {
-        let mut r = *kui_widgets::probe::FEEL.recipe(Part::Readout, Finish::Neutral);
+        let mut r = *kui_widgets::probe::FEEL.recipe(Part::READOUT, Finish::Neutral);
         r.border_w = 0.0;
         r.states[State::Refused as usize] = StateLook {
             border: Token::Danger,
@@ -1722,7 +1724,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
     assert!(
         !kui_widgets::probe::FEEL
             .derive("readout-borderless-border")
-            .part(Part::Readout, &READOUT_BORDERLESS_BORDER)
+            .part(Part::READOUT, &READOUT_BORDERLESS_BORDER)
             .fits()
     );
 
@@ -1733,7 +1735,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         Layer::Inner(Shade::new(1.0, 1.0, 1.0, Token::Clear)),
     ];
     static READOUT_CLEAR_ONLY: Recipe = {
-        let mut r = *kui_widgets::probe::FEEL.recipe(Part::Readout, Finish::Neutral);
+        let mut r = *kui_widgets::probe::FEEL.recipe(Part::READOUT, Finish::Neutral);
         r.states[State::Refused as usize] = StateLook {
             layers: &READOUT_CLEAR_EXTRA,
             ..r.states[State::Idle as usize]
@@ -1743,7 +1745,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
     assert!(
         !kui_widgets::probe::FEEL
             .derive("readout-clear-only")
-            .part(Part::Readout, &READOUT_CLEAR_ONLY)
+            .part(Part::READOUT, &READOUT_CLEAR_ONLY)
             .fits()
     );
 
@@ -1759,7 +1761,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         },
     ];
     static PAD_EXTRA_SEAM: Recipe = {
-        let mut r = *kui_widgets::probe::FEEL.recipe(Part::ActionPad, Finish::Neutral);
+        let mut r = *kui_widgets::probe::FEEL.recipe(dashboard::ACTION_PAD, Finish::Neutral);
         r.states[State::Refused as usize] = StateLook {
             layers: &PAD_EXTRA_SEAM_LAYERS,
             ..r.states[State::Blocked as usize]
@@ -1769,7 +1771,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
     assert!(
         !kui_widgets::probe::FEEL
             .derive("pad-extra-seam")
-            .part(Part::ActionPad, &PAD_EXTRA_SEAM)
+            .part(dashboard::ACTION_PAD, &PAD_EXTRA_SEAM)
             .fits()
     );
 
@@ -1824,7 +1826,7 @@ fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
         fn spec(&self) -> MountSpec {
             MountSpec {
                 reserve: RecordReserve::NONE
-                    .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
+                    .records(KindId::Quad, Part::KEY.cap() + Part::FOCUS_RING.cap()),
                 ..MountSpec::new(NodeKind::of(CatalogId::TEST, 242)).segment(SegmentSpec {
                     overlay: false,
                     root: false,
@@ -2118,7 +2120,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
         fn spec(&self) -> MountSpec {
             MountSpec {
                 reserve: RecordReserve::NONE
-                    .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
+                    .records(KindId::Quad, Part::KEY.cap() + Part::FOCUS_RING.cap()),
                 ..MountSpec::new(NodeKind::of(CatalogId::TEST, 243)).segment(SegmentSpec {
                     overlay: false,
                     root: false,
@@ -2147,7 +2149,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
                     ui.look(look, |ui| {
                         ui.sized(fixed).key(999).show(|ui| {
                             ui.add(PartTile {
-                                part: Part::ActionPad,
+                                part: dashboard::ACTION_PAD,
                                 pos_state: Some(self.0),
                             });
                         });
@@ -2336,7 +2338,7 @@ fn tone_drives_chip_and_cell_inks() {
         fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
             let s = rd.widget::<ChipSwatch>();
             let finish = s.0.finish();
-            let recipe = s.look.recipe(rd, Part::Chip, finish);
+            let recipe = s.look.recipe(rd, Part::CHIP, finish);
             let size = cx.size();
             let returned = paint_part(
                 cx,
@@ -2355,7 +2357,7 @@ fn tone_drives_chip_and_cell_inks() {
         type Body = ChipSwatchBody;
         fn spec(&self) -> MountSpec {
             MountSpec {
-                reserve: Part::Chip.chassis().with_extra_quads(1),
+                reserve: Part::CHIP.chassis().with_extra_quads(1),
                 ..MountSpec::new(NodeKind::of(CatalogId::TEST, 244)).segment(SegmentSpec {
                     overlay: false,
                     root: false,
@@ -2438,7 +2440,7 @@ fn tone_drives_chip_and_cell_inks() {
             .collect();
         let want_chip_ink = if tone.finish() != Finish::Neutral {
             probe_a::FEEL
-                .recipe(Part::Chip, tone.finish())
+                .recipe(Part::CHIP, tone.finish())
                 .look(State::Idle)
                 .ink
         } else {

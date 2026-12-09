@@ -119,7 +119,7 @@ static DRIFT_FX: EffectSet = EffectSet::NONE.ambient(&DRIFT);
 /// Soft Rubber with a drift on its Neutral key.
 static DRIFT_FEEL: Feel = RUBBER
     .derive("bench drift")
-    .fx(Part::Key, Finish::Neutral, &DRIFT_FX);
+    .fx(Part::KEY, Finish::Neutral, &DRIFT_FX);
 
 const _: () = assert!(BURST_64.fits());
 const _: () = assert!(DRIFT.fits());

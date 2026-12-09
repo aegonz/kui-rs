@@ -325,7 +325,7 @@ impl Component for FormPanel {
 }
 
 /// Right-hand panel housing the clipped scrolling list of [`LIST_COUNT`] keyed
-/// [`ListRow`] components inside a recessed [`Elevation::Bay`] viewport.
+/// [`ListRow`] components inside a recessed [`Elevation::Sunken`] viewport.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ListPanel {
     scroll: StateId<ScrollState>,
@@ -341,7 +341,7 @@ impl Component for ListPanel {
                 ui.column().gap(10.0).stretch().show(|ui| {
                     ui.add(Label::text("Labels (1,000)", styles.caption).ink(Token::Muted));
                     ui.scroll(self.scroll)
-                        .chassis(Elevation::Bay)
+                        .chassis(Elevation::Sunken)
                         .flex(1)
                         .show(|ui| {
                             ui.padding(EdgeInsets::symmetric(10.0, 8.0)).show(|ui| {

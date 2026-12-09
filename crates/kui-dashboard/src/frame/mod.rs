@@ -47,10 +47,10 @@ pub(crate) const HANDLE: f32 = 6.0;
 
 /// The chassis's quads at most, at rest (Raised) or lifted (Float): a lift
 /// repaints once and never grows the node's records.
-const CHASSIS_CAP: u32 = if Part::Raised.cap() > Part::Float.cap() {
-    Part::Raised.cap()
+const CHASSIS_CAP: u32 = if Part::RAISED.cap() > Part::FLOAT.cap() {
+    Part::RAISED.cap()
 } else {
-    Part::Float.cap()
+    Part::FLOAT.cap()
 };
 
 /// A tile in the grid: its props are the app's tiles, its id and kind,
@@ -104,7 +104,7 @@ impl<A: Tiles> Component for TileContent<A> {
 
 /// The chassis's inset: what it holds sits inside its rim and corners.
 pub(crate) fn inset<L: lane::Lane>(rd: &Rd<'_, L>, look: Look) -> f32 {
-    chassis_inset(look.recipe(rd, Part::Raised, kui_widgets::Finish::Neutral))
+    chassis_inset(look.recipe(rd, Part::RAISED, kui_widgets::Finish::Neutral))
 }
 
 /// A frame's boxes in its own points: `[x, y, width, height]`.

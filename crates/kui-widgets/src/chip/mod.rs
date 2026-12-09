@@ -1,18 +1,18 @@
-//! Status [`Chip`] and [`Led`] widgets backed by [`Part::Chip`] and
-//! [`Part::Led`] (`RD §1.6`, `MT-D6 §2, §7`).
+//! Status [`Chip`] and [`Led`] widgets backed by [`Part::CHIP`] and
+//! [`Part::LED`] (`RD §1.6`, `MT-D6 §2, §7`).
 //!
 //! - [`Chip`] pre-shapes every word in its static word slice during `Measure`
 //!   and sizes its slot strictly to the widest word (plus optional LED chrome
 //!   and the part's layout insets), so writing a live [`ChipValue`] runs `0`
 //!   Build, `0` Measure, and `0` Place — repainting only that chip in `Paint`.
-//! - Face recipes come from `Part::Chip` and `Part::Led` in `tone.finish()`
+//! - Face recipes come from `Part::CHIP` and `Part::LED` in `tone.finish()`
 //!   (`Positive` → `Positive`, `Negative` → `Negative`, `Warning` → `Warning`,
 //!   `Accent` → `Primary`, `Plain`/`Muted` → `Neutral`). A toned chip face
 //!   draws the ink token returned by [`paint_part`]; a neutral face draws
 //!   `tone.ink()` (`MT-D6 §7`).
 //! - At the narrow tier (explicit [`Chip::narrow`], [`Chip::narrow_below`], or
 //!   a constrained parent narrower than the full slot when [`Chip::led`] is on)
-//!   only the [`Part::Led`] light shows (`0` glyphs drawn).
+//!   only the [`Part::LED`] light shows (`0` glyphs drawn).
 //! - [`Led`] is steady in shipped feels (no ambient timer, `0` idle renders).
 
 mod sources;
@@ -77,7 +77,7 @@ const fn max_word_bytes(words: &'static [&'static str]) -> u32 {
     }
 }
 
-/// A steady status light drawn through [`Part::Led`] in `tone.finish()`.
+/// A steady status light drawn through [`Part::LED`] in `tone.finish()`.
 ///
 /// Reads its [`ToneSource`] strictly in `Paint` (`0` Build, `0` Measure, `0`
 /// Place per tone change) and schedules no timer or ambient wake on its own.
@@ -114,7 +114,7 @@ impl<Src: ToneSource> Widget for Led<Src> {
     type Body = LedBody<Src>;
 
     fn spec(&self) -> MountSpec {
-        let chassis = Part::Led.chassis();
+        let chassis = Part::LED.chassis();
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: chassis.reserve,
@@ -134,7 +134,7 @@ pub struct LedBody<Src = Tone>(PhantomData<fn() -> Src>);
 impl<Src: ToneSource> Body for LedBody<Src> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let led = rd.widget::<Led<Src>>();
-        let layout = led.look.layout(rd, Part::Led);
+        let layout = led.look.layout(rd, Part::LED);
         cx.constraints().constrain(layout.min)
     }
 
@@ -146,7 +146,7 @@ impl<Src: ToneSource> Body for LedBody<Src> {
         let led = rd.widget::<Led<Src>>();
         let look = led.look;
         let finish = led.source.read_tone(rd).finish();
-        let recipe = look.recipe(rd, Part::Led, finish);
+        let recipe = look.recipe(rd, Part::LED, finish);
         let _ink = paint_part(
             cx,
             look,
@@ -155,8 +155,8 @@ impl<Src: ToneSource> Body for LedBody<Src> {
     }
 }
 
-/// A fixed-slot status chip drawn through [`Part::Chip`] (and optional
-/// [`Part::Led`]).
+/// A fixed-slot status chip drawn through [`Part::CHIP`] (and optional
+/// [`Part::LED`]).
 ///
 /// Pre-shapes every string in `words` during `Measure` and sizes its slot to
 /// the widest word, so writing the bound [`ChipValue`] cell runs `0` Build,
@@ -185,9 +185,9 @@ pub struct Chip<Src = ChipValue> {
     pub words: &'static [&'static str],
     /// Declared text style for the chip's word.
     pub style: StyleId,
-    /// Show a leading [`Part::Led`] pip beside the word (`false` by default).
+    /// Show a leading [`Part::LED`] pip beside the word (`false` by default).
     pub led: bool,
-    /// Force narrow-tier presentation: show only [`Part::Led`] (`0` glyphs).
+    /// Force narrow-tier presentation: show only [`Part::LED`] (`0` glyphs).
     pub narrow: bool,
     /// Optional available-width threshold (in logical points) below which the
     /// chip switches to narrow-tier LED-only presentation (`0.0` = disabled).
@@ -219,14 +219,14 @@ impl Chip<ChipValue> {
 }
 
 impl<Src> Chip<Src> {
-    /// Show or hide the leading status [`Part::Led`] pip beside the word.
+    /// Show or hide the leading status [`Part::LED`] pip beside the word.
     #[must_use]
     pub const fn led(mut self, show: bool) -> Self {
         self.led = show;
         self
     }
 
-    /// Put the chip in narrow-tier mode (`true`: show only the [`Part::Led`]
+    /// Put the chip in narrow-tier mode (`true`: show only the [`Part::LED`]
     /// light and hide the word).
     #[must_use]
     pub const fn narrow(mut self, narrow: bool) -> Self {
@@ -254,14 +254,14 @@ impl<Src: ChipSource> Widget for Chip<Src> {
     type Body = ChipBody<Src>;
 
     fn spec(&self) -> MountSpec {
-        // Reserve `Part::Chip` + `Part::Led` quads unconditionally so toggling
+        // Reserve `Part::CHIP` + `Part::LED` quads unconditionally so toggling
         // `.led()` or narrow-tier collapse in place never over-reserves or
         // moves a chunk.
-        let chassis = Part::Chip.chassis();
+        let chassis = Part::CHIP.chassis();
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: chassis
-                .with_extra_quads(Part::Led.cap())
+                .with_extra_quads(Part::LED.cap())
                 .glyph_run(self.reserve_glyphs),
             rows: chassis.rows,
             ..MountSpec::new(kinds::CHIP).segment(chassis.segment)
@@ -305,13 +305,13 @@ impl<Src: ChipSource> ChipBody<Src> {
         let explicit_narrow = chip.narrow
             || (chip.narrow_below > 0.0 && max_w.is_finite() && max_w < chip.narrow_below);
         if explicit_narrow {
-            let led_layout = look.layout(rd, Part::Led);
+            let led_layout = look.layout(rd, Part::LED);
             return cx.constraints().constrain(led_layout.min);
         }
 
-        let chip_layout = look.layout(rd, Part::Chip);
+        let chip_layout = look.layout(rd, Part::CHIP);
         let led_min = if chip.led {
-            look.layout(rd, Part::Led).min
+            look.layout(rd, Part::LED).min
         } else {
             Size::ZERO
         };
@@ -400,7 +400,7 @@ impl<Src: ChipSource> ChipBody<Src> {
                 && device_px(max_w, scale) < full_w_px);
 
         if led_only {
-            let led_recipe = look.recipe(rd, Part::Led, finish);
+            let led_recipe = look.recipe(rd, Part::LED, finish);
             let led_w = led_recipe.layout.min.width.min(size.width);
             let led_h = led_recipe.layout.min.height.min(size.height);
             let lx = (0.5 * (size.width - led_w)).max(0.0);
@@ -413,7 +413,7 @@ impl<Src: ChipSource> ChipBody<Src> {
             return;
         }
 
-        let chip_recipe = look.recipe(rd, Part::Chip, finish);
+        let chip_recipe = look.recipe(rd, Part::CHIP, finish);
         let face_ink = paint_part(
             cx,
             look,
@@ -428,7 +428,7 @@ impl<Src: ChipSource> ChipBody<Src> {
         let inner_h = (size.height - insets.top - insets.bottom).max(0.0);
 
         let led_extra_w = if chip.led {
-            let led_recipe = look.recipe(rd, Part::Led, finish);
+            let led_recipe = look.recipe(rd, Part::LED, finish);
             let led_w = led_recipe.layout.min.width.min(inner_w);
             let led_h = led_recipe.layout.min.height.min(inner_h);
             let lx = insets.left;

@@ -1,6 +1,6 @@
 //! Integration tests for `MT-20`: [`Segmented`] (`Variant::Strip`),
-//! windowing around selection, [`Part::Strip`] / [`Part::StripSegment`] /
-//! [`Part::StripKey`] (`‹` / `›`), zero wheel capture, and `MT-D6 §5`
+//! windowing around selection, [`Part::STRIP`] / [`Part::STRIP_SEGMENT`] /
+//! [`Part::STRIP_KEY`] (`‹` / `›`), zero wheel capture, and `MT-D6 §5`
 //! minimal-Paint & incremental-equals-fresh invariants.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +30,7 @@ use kui_widgets::{
 };
 
 static STRIP_CONTAINER_RECIPE: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::Strip, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::STRIP, Finish::Neutral);
     let mut states = base.states;
     states[kui_widgets::State::Idle as usize] = StateLook {
         border: Token::Hairline,
@@ -41,7 +41,7 @@ static STRIP_CONTAINER_RECIPE: Recipe = {
 };
 
 static STRIP_SEG_NEUTRAL: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::StripSegment, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::STRIP_SEGMENT, Finish::Neutral);
     let mut states = base.states;
     states[kui_widgets::State::Hover as usize] = StateLook {
         border: Token::Clear,
@@ -97,7 +97,7 @@ static STRIP_SEG_NEUTRAL: Recipe = {
 };
 
 static STRIP_KEY_RECIPE: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::StripKey, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::STRIP_KEY, Finish::Neutral);
     let mut states = base.states;
     states[kui_widgets::State::Hover as usize] = StateLook {
         border: Token::RaiseRimHover,
@@ -119,9 +119,9 @@ static STRIP_KEY_RECIPE: Recipe = {
 
 static STRIP_TEST_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("segmented-strip-test")
-    .part(Part::Strip, &STRIP_CONTAINER_RECIPE)
-    .with(Part::StripSegment, Finish::Neutral, &STRIP_SEG_NEUTRAL)
-    .part(Part::StripKey, &STRIP_KEY_RECIPE);
+    .part(Part::STRIP, &STRIP_CONTAINER_RECIPE)
+    .with(Part::STRIP_SEGMENT, Finish::Neutral, &STRIP_SEG_NEUTRAL)
+    .part(Part::STRIP_KEY, &STRIP_KEY_RECIPE);
 
 const _: () = assert!(STRIP_TEST_FEEL.fits(), "strip test feel must fit part caps");
 

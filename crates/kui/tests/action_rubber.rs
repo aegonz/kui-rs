@@ -25,8 +25,9 @@ use kui::core::phase::{Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, P
 use kui::core::time::FrameInstant;
 use kui::core::visits::Visits;
 use kui::records::{DeltaCapacity, FrameDelta, QuadRec};
+use kui::widgets::dashboard;
 use kui::widgets::{
-    ActionBay, ActionBayState, ActionPad, Component, Finish, Hold, Holds, Part, Ui, refuse,
+    ActionBay, ActionBayState, ActionPad, Component, Finish, Hold, Holds, Ui, refuse,
 };
 
 const CAP: DeltaCapacity = DeltaCapacity {
@@ -277,7 +278,7 @@ fn rubber_plus_pad_refused_and_hold_fill_fits_reserve_and_leaves_seam_visible() 
 
     let [_, _, bw, bh] = bounds_of(&phases, plus);
     let seam_w = kui::theme_rubber::RUBBER
-        .recipe(Part::ActionPad, Finish::Positive)
+        .recipe(dashboard::ACTION_PAD, Finish::Positive)
         .seam_w;
     assert_eq!(seam_w, 1.0);
     let plus_quads = segment_quads(&delta, plus);

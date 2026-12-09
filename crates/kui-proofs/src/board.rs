@@ -22,25 +22,25 @@ const PRIMARY_EVERY: usize = 10;
 /// Rubber's neutral key with squarer corners (same layout statics as `RUBBER`).
 static SWITCH_KEY: Recipe = Recipe {
     radius: Corners::all(6.0),
-    ..*RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*RUBBER.recipe(Part::KEY, Finish::Neutral)
 };
 /// Rubber's primary dome with squarer corners.
 static SWITCH_DOME: Recipe = Recipe {
     radius: Corners::all(6.0),
-    ..*RUBBER.recipe(Part::Key, Finish::Primary)
+    ..*RUBBER.recipe(Part::KEY, Finish::Primary)
 };
 /// Rubber's focus ring with squarer corners.
 static SWITCH_RING: Recipe = Recipe {
     radius: Corners::all(6.0),
-    ..*RUBBER.recipe(Part::FocusRing, Finish::Neutral)
+    ..*RUBBER.recipe(Part::FOCUS_RING, Finish::Neutral)
 };
 
 /// Second feel differing in every key/ring recipe with identical layout statics.
 pub static SWITCH: Feel = RUBBER
     .derive("window proof switch")
-    .part(Part::Key, &SWITCH_KEY)
-    .with(Part::Key, Finish::Primary, &SWITCH_DOME)
-    .part(Part::FocusRing, &SWITCH_RING);
+    .part(Part::KEY, &SWITCH_KEY)
+    .with(Part::KEY, Finish::Primary, &SWITCH_DOME)
+    .part(Part::FOCUS_RING, &SWITCH_RING);
 
 /// The 1,000-key board (25 rows × 40 keys, ~1,356 × 846 points).
 #[derive(PartialEq)]

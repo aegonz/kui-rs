@@ -1,5 +1,5 @@
-//! W1a-2a layout & chrome tests: `Spacer`, `Divider`, `Surface` (`Deck`,
-//! `Bay`, `Raised`, `Float`), and `ui.grid` (`GridLayout` / `Tracks`).
+//! W1a-2a layout & chrome tests: `Spacer`, `Divider`, `Surface` (`Base`,
+//! `Sunken`, `Raised`, `Float`), and `ui.grid` (`GridLayout` / `Tracks`).
 //!
 //! Covers:
 //! - Layout geometry at 1x, 1.5x and 2x (including bit-for-bit parity with
@@ -59,11 +59,11 @@ const TEAL: Palette = kui_widgets::probe::PALETTE
 
 static SHARP_RAISED: Recipe = Recipe {
     radius: kui_widgets::feel::Corners::all(3.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::RAISED, Finish::Neutral)
 };
 static SHARP_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("sharp raised")
-    .part(Part::Raised, &SHARP_RAISED);
+    .part(Part::RAISED, &SHARP_RAISED);
 
 static WIDE_BAY_LAYOUT: Layout = Layout {
     insets: EdgeInsets::all(16.0),
@@ -71,11 +71,11 @@ static WIDE_BAY_LAYOUT: Layout = Layout {
 };
 static WIDE_BAY: Recipe = Recipe {
     layout: &WIDE_BAY_LAYOUT,
-    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::SUNKEN, Finish::Neutral)
 };
 static WIDE_BAY_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("wide bay")
-    .part(Part::Bay, &WIDE_BAY);
+    .part(Part::SUNKEN, &WIDE_BAY);
 
 fn lanes(v: Visits) -> [u64; 4] {
     [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)]
@@ -527,7 +527,7 @@ fn divider_horizontal_and_vertical_records_snapping_and_pixels() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Surface (Deck / Bay / Raised / Float)
+// 3. Surface (Base / Sunken / Raised / Float)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -701,7 +701,7 @@ fn surface_elevations_records_layout_pixels_and_in_place_switching() {
         let (st, themes) = {
             let mut lease = unrooted.lease();
             let st = lease.insert_state(|cx| SurfaceModel {
-                dynamic: cx.local(Elevation::Deck),
+                dynamic: cx.local(Elevation::Base),
                 custom_pad: cx.local(None),
             });
             let themes = THEME.install(&mut lease);
@@ -740,10 +740,10 @@ fn surface_elevations_records_layout_pixels_and_in_place_switching() {
 
         let dyn_node = surfaces[4];
         for (elev, want_quads) in [
-            (Elevation::Bay, 3),
+            (Elevation::Sunken, 3),
             (Elevation::Raised, 3),
             (Elevation::Float, 3),
-            (Elevation::Deck, 1),
+            (Elevation::Base, 1),
         ] {
             phases
                 .lease()
@@ -789,10 +789,10 @@ impl Component for MixedBoard {
     fn view(&self, ui: &mut Ui<'_>) {
         let scoped = *ui.read(&ui.state(self.0.expect("st")).scoped);
         ui.column().gap(8.0).show(|ui| {
-            ui.surface(Elevation::Deck).show(|ui| {
+            ui.surface(Elevation::Base).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
-            ui.surface(Elevation::Bay).show(|ui| {
+            ui.surface(Elevation::Sunken).show(|ui| {
                 ui.add(Spacer::square(10.0));
             });
             ui.surface(Elevation::Raised).show(|ui| {
@@ -830,7 +830,7 @@ fn surface_feel_and_scheme_switches_visit_only_affected_lanes() {
     phases.frame(false, &mut delta);
     delta.reset();
 
-    // Paint-only feel override on Part::Raised repaints ONLY the 1 Raised surface.
+    // Paint-only feel override on Part::RAISED repaints ONLY the 1 Raised surface.
     let sharp = themes.add_feel(&mut phases.lease(), &SHARP_FEEL);
     assert!(themes.set_feel(&mut phases.lease(), sharp));
     let before = phases.visits();
@@ -839,10 +839,10 @@ fn surface_feel_and_scheme_switches_visit_only_affected_lanes() {
     assert_eq!(
         lanes(phases.visits().since(before)),
         [0, 0, 0, 1],
-        "only Raised repaints; Deck/Bay/Float/Divider/Spacer/Button stay untouched"
+        "only Raised repaints; Base/Sunken/Float/Divider/Spacer/Button stay untouched"
     );
 
-    // Layout-changing feel override on Part::Bay runs Measure+Place without Build.
+    // Layout-changing feel override on Part::SUNKEN runs Measure+Place without Build.
     let wide_bay = themes.add_feel(&mut phases.lease(), &WIDE_BAY_FEEL);
     assert!(themes.set_feel(&mut phases.lease(), wide_bay));
     let before = phases.visits();
@@ -862,7 +862,7 @@ fn surface_feel_and_scheme_switches_visit_only_affected_lanes() {
     assert_eq!(
         phases.rect(bay_child).expect("rect")[..2],
         [16.0, 16.0],
-        "Bay child moved to new feel insets"
+        "Sunken child moved to new feel insets"
     );
 
     // Scheme switch runs ZERO lanes.
@@ -1440,7 +1440,7 @@ impl Component for OracleScreen {
                     ui.grid(tracks).gap(spec.grid_gap).show(|ui| {
                         for &id in &spec.order {
                             let elev = if id % 2 == 0 {
-                                Elevation::Bay
+                                Elevation::Sunken
                             } else {
                                 Elevation::Raised
                             };
@@ -1697,9 +1697,9 @@ fn oracle_steps() -> Vec<OracleStep> {
             Box::new(|s| s.outer_elev = Elevation::Float),
         ),
         (
-            "outer custom padding + Bay",
+            "outer custom padding + Sunken",
             Box::new(|s| {
-                s.outer_elev = Elevation::Bay;
+                s.outer_elev = Elevation::Sunken;
                 s.outer_pad = Some(EdgeInsets::all(16.0));
             }),
         ),
@@ -1752,9 +1752,9 @@ fn oracle_steps() -> Vec<OracleStep> {
             }),
         ),
         (
-            "outer elevation -> Deck + restore scheme/feel",
+            "outer elevation -> Base + restore scheme/feel",
             Box::new(|s| {
-                s.outer_elev = Elevation::Deck;
+                s.outer_elev = Elevation::Base;
                 s.outer_pad = None;
                 s.scheme_idx = 0;
                 s.feel_idx = 0;

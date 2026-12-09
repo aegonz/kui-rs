@@ -183,13 +183,13 @@ fn a_warm_build_allocates_nothing() {
 /// Soft Rubber's neutral key with squarer corners.
 static SQUARE_KEY: Recipe = Recipe {
     radius: kui_widgets::feel::Corners::all(4.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 /// Soft Rubber but its neutral key.
 static SQUARE: Feel =
     kui_widgets::probe::FEEL
         .derive("square")
-        .with(Part::Key, Finish::Neutral, &SQUARE_KEY);
+        .with(Part::KEY, Finish::Neutral, &SQUARE_KEY);
 
 /// What [`switches`] switches between.
 #[derive(Clone, Copy)]
@@ -330,11 +330,11 @@ fn a_switch_recorded_for_a_renderer_writes_every_key() {
 
 static PINNED_BTN_KEY: Recipe = Recipe {
     radius: kui_widgets::feel::Corners::all(2.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static SEALED_ALLOC_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("sealed alloc")
-    .part(Part::Key, &PINNED_BTN_KEY);
+    .part(Part::KEY, &PINNED_BTN_KEY);
 
 const fn make_light_scheme(name: &'static str, bg: u32) -> Scheme {
     kui_widgets::probe::SCHEME
@@ -492,11 +492,11 @@ static ALLOC_MOTION_KEY: Recipe = Recipe {
         kui_widgets::feel::Transition::INSTANT,
         kui_widgets::feel::Transition::INSTANT,
     ],
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static ALLOC_MOTION_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("alloc-motion")
-    .part(Part::Key, &ALLOC_MOTION_KEY);
+    .part(Part::KEY, &ALLOC_MOTION_KEY);
 
 #[derive(PartialEq)]
 struct ThousandMotionBoard;

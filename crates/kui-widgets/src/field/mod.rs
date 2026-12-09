@@ -17,14 +17,14 @@
 //!   through private tracked `Local` cells on [`FieldState`], keeping
 //!   `Frame::deferred == 0`.
 //! - **Size boundary:** [`TextFieldBody::measure`]
-//!   depends only on constraints, `Part::Bay` layout insets/min, optional
+//!   depends only on constraints, `Part::SUNKEN` layout insets/min, optional
 //!   preferred [`TextField::width`], and the declared style's single-line
 //!   `line_box` height — never on the typed string's width. Typing or deleting
 //!   never resizes the field or triggers parent relayout.
 //! - **Segment root + clipped scroll row:** mounted with
 //!   `SegmentSpec { root: true, overlay: false }` and `rows: 1` (giving an
-//!   `origin_row` plus owned inner content row `0`). The recessed `Part::Bay`
-//!   chassis and the feel's [`Part::FieldRing`] focus ring (shown on both
+//!   `origin_row` plus owned inner content row `0`). The recessed `Part::SUNKEN`
+//!   chassis and the feel's [`Part::FIELD_RING`] focus ring (shown on both
 //!   pointer and keyboard focus per `w-design.md` §6) paint on `origin_row`; selection highlight, text/placeholder glyphs, and
 //!   non-blinking caret paint inside `PaintCx::group(inner_row, ...)` clipped
 //!   to the field's inner content rect and horizontally scrolled by
@@ -90,7 +90,7 @@ const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 pub const DEFAULT_FIELD_WIDTH: f32 = 200.0;
 
 /// Minimum logical height of a [`TextField`] so single-line inputs match
-/// control row heights (`Part::Key` minimum height).
+/// control row heights (`Part::KEY` minimum height).
 pub const MIN_FIELD_HEIGHT: f32 = 30.0;
 
 /// Default glyph reserve for [`TextField`] text runs, sized so typical
@@ -1080,13 +1080,13 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             .as_ref()
             .map_or(0, |p| u32::try_from(p.len()).unwrap_or(u32::MAX));
         let glyphs = self.reserve_glyphs.max(placeholder_len);
-        // Reserve chassis quads (from `Part::Bay.chassis()`) + focus ring,
+        // Reserve chassis quads (from `Part::SUNKEN.chassis()`) + focus ring,
         // inner selection quad, inner glyph run, and inner caret quad so
         // focus/selection/typing transitions stay within reserve with
         // over_reserve == 0 and chunk_moves == 0.
-        let chassis = Part::Bay.chassis();
+        let chassis = Part::SUNKEN.chassis();
         let reserve = chassis
-            .with_extra_quads(Part::FieldRing.cap())
+            .with_extra_quads(Part::FIELD_RING.cap())
             .records(KindId::Quad, 1)
             .glyph_run(glyphs)
             .records(KindId::Quad, 1);
@@ -2177,10 +2177,10 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     }
 }
 
-/// Read the active feel's `Part::Bay` insets untracked for event hit-testing.
+/// Read the active feel's `Part::SUNKEN` insets untracked for event hit-testing.
 fn bay_insets(lease: &Lease<'_>, look: crate::Look) -> EdgeInsets {
     look.feel_untracked(lease).map_or(EdgeInsets::ZERO, |feel| {
-        feel.recipe(Part::Bay, Finish::Neutral).layout.insets
+        feel.recipe(Part::SUNKEN, Finish::Neutral).layout.insets
     })
 }
 
@@ -2249,7 +2249,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             "TextField requires a single-line StyleId that is never cut \
              (`TextStyle::default().max_lines(1).overflow(TextOverflow::Visible)`)"
         );
-        let layout = field.look.layout(rd, Part::Bay);
+        let layout = field.look.layout(rd, Part::SUNKEN);
         let insets = layout.insets;
         // Size boundary: measure only the style's empty single-line box —
         // never read `FieldState::value` so typing/editing cannot resize the
@@ -2299,7 +2299,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
         let look = field.look;
-        let recipe = look.recipe(rd, Part::Bay, Finish::Neutral);
+        let recipe = look.recipe(rd, Part::SUNKEN, Finish::Neutral);
         let value = field.source.read(rd).read(rd);
 
         if !field.enabled && !cx.is_recheck() {
@@ -2311,7 +2311,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let scale = cx.scale();
         let state = self.visual_state(field.enabled);
         let focused = self.focused && field.enabled;
-        let ring = focused.then(|| look.recipe(rd, Part::FieldRing, Finish::Neutral));
+        let ring = focused.then(|| look.recipe(rd, Part::FIELD_RING, Finish::Neutral));
         let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
         let _ink = paint_part(cx, look, part);
 
@@ -2438,7 +2438,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let state = field.source.read(rd);
         let placement = *rd.local(&state.placement);
         let shown_scroll = *rd.local(&state.shown_scroll_x);
-        let insets = field.look.layout(rd, Part::Bay).insets;
+        let insets = field.look.layout(rd, Part::SUNKEN).insets;
         let Some(inner_row) = cx.row(0) else {
             return;
         };

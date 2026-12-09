@@ -30,6 +30,7 @@ use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, PresentTime, RowWrite};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
+use crate::catalog::Shape;
 use crate::chassis::CH_PRESS;
 use crate::feel::{
     Curve, FINISHES, Feel, Finish, Layer, MOTION_MS, PARTS, Part, PartDraw, Position, Press,
@@ -56,30 +57,30 @@ const VIEW: (u32, u32) = (2_048, 2_048);
 /// Probe key with squarer corners: another recipe in the same layout.
 static SWITCH_KEY: Recipe = Recipe {
     radius: Corners::all(6.0),
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 /// Probe Primary key with squarer corners.
 static SWITCH_DOME: Recipe = Recipe {
     radius: Corners::all(6.0),
-    ..*probe::FEEL.recipe(Part::Key, Finish::Primary)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Primary)
 };
 /// Probe focus ring with squarer corners.
 static SWITCH_RING: Recipe = Recipe {
     radius: Corners::all(6.0),
-    ..*probe::FEEL.recipe(Part::FocusRing, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::FOCUS_RING, Finish::Neutral)
 };
 /// Probe feel with another recipe in every part and finish, each in the same
 /// layout: a switch to it repaints every key and measures none.
 static SWITCH: Feel = probe::FEEL
     .derive("bench switch")
-    .part(Part::Key, &SWITCH_KEY)
-    .with(Part::Key, Finish::Primary, &SWITCH_DOME)
-    .part(Part::FocusRing, &SWITCH_RING);
+    .part(Part::KEY, &SWITCH_KEY)
+    .with(Part::KEY, Finish::Primary, &SWITCH_DOME)
+    .part(Part::FOCUS_RING, &SWITCH_RING);
 /// Probe feel with its Primary key alone overridden.
 static OVERRIDE: Feel =
     probe::FEEL
         .derive("bench override")
-        .with(Part::Key, Finish::Primary, &SWITCH_DOME);
+        .with(Part::KEY, Finish::Primary, &SWITCH_DOME);
 /// Probe scheme with another background and pressed low: a switch to it
 /// writes every token of both ambient blocks.
 const NIGHT: Scheme = probe::SCHEME
@@ -642,12 +643,12 @@ static EASE_KEY: Recipe = Recipe {
         Transition::INSTANT,
         Transition::INSTANT,
     ],
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 
 static EASE_FEEL: Feel = probe::FEEL
     .derive("bench release ease")
-    .part(Part::Key, &EASE_KEY);
+    .part(Part::KEY, &EASE_KEY);
 
 /// `widgets/release_ease_1k` (`WM1 P2`): one key easing its press-release
 /// scale among 1,000 mounted keys (`3,000+` live rows).
@@ -895,7 +896,7 @@ static SWITCH_DRIFT_FX: EffectSet = EffectSet::NONE.ambient(&SWITCH_DRIFT);
 static AMBIENT_SWITCH_FEEL: Feel =
     probe::FEEL
         .derive("bench ambient switch")
-        .fx(Part::Key, Finish::Primary, &SWITCH_DRIFT_FX);
+        .fx(Part::KEY, Finish::Primary, &SWITCH_DRIFT_FX);
 
 const _: () = assert!(AMBIENT_SWITCH_FEEL.fits());
 
@@ -1437,15 +1438,15 @@ const ALT_FLUSH_RING: &[Layer] = &[Layer::Ring {
 
 #[allow(clippy::large_stack_arrays)]
 static PARTS_SWITCH_RECIPES: [[Recipe; FINISHES]; PARTS] = {
-    let mut out = [[*probe::FEEL.recipe(Part::Key, Finish::Neutral); FINISHES]; PARTS];
+    let mut out = [[*probe::FEEL.recipe(Part::KEY, Finish::Neutral); FINISHES]; PARTS];
     let mut p = 0;
     while p < PARTS {
         let part = Part::ALL[p];
         let mut f = 0;
         while f < FINISHES {
             let mut r = *probe::FEEL.recipe(part, Finish::ALL[f]);
-            match part {
-                Part::FocusRing | Part::FieldRing => {
+            match part.shape() {
+                Shape::Ring => {
                     r.radius = Corners::all(5.0);
                     let mut s = 0;
                     while s < r.states.len() {
@@ -1453,7 +1454,7 @@ static PARTS_SWITCH_RECIPES: [[Recipe; FINISHES]; PARTS] = {
                         s += 1;
                     }
                 }
-                Part::SegmentRing => {
+                Shape::FlushRing => {
                     r.radius = Corners::all(5.0);
                     let mut s = 0;
                     while s < r.states.len() {
@@ -1461,7 +1462,7 @@ static PARTS_SWITCH_RECIPES: [[Recipe; FINISHES]; PARTS] = {
                         s += 1;
                     }
                 }
-                _ => {
+                Shape::Box => {
                     r.radius = Corners::all(7.0);
                     r.border_w = 1.5;
                     if part.positioned() {
@@ -1527,7 +1528,7 @@ impl Widget for PartBenchTile {
 
     fn spec(&self) -> MountSpec {
         MountSpec {
-            reserve: Part::Key.chassis().reserve,
+            reserve: Part::KEY.chassis().reserve,
             ..MountSpec::new(NodeKind::of(CatalogId::TEST, 250)).segment(SegmentSpec {
                 overlay: false,
                 root: false,

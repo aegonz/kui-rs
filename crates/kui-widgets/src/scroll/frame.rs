@@ -15,15 +15,15 @@ use super::{ScrollAxes, ScrollState, chassis_inset, clamp_offset, max_offset};
 
 /// Largest quad cap of any optional chassis [`Elevation`].
 const CHASSIS_MAX_CAP: u32 = {
-    let mut max = Part::Deck.cap();
-    if Part::Bay.cap() > max {
-        max = Part::Bay.cap();
+    let mut max = Part::BASE.cap();
+    if Part::SUNKEN.cap() > max {
+        max = Part::SUNKEN.cap();
     }
-    if Part::Raised.cap() > max {
-        max = Part::Raised.cap();
+    if Part::RAISED.cap() > max {
+        max = Part::RAISED.cap();
     }
-    if Part::Float.cap() > max {
-        max = Part::Float.cap();
+    if Part::FLOAT.cap() > max {
+        max = Part::FLOAT.cap();
     }
     max
 };

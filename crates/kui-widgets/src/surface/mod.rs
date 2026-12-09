@@ -1,4 +1,4 @@
-//! [`Surface`]: themed elevation panel wrapper (`Deck`, `Bay`, `Raised`,
+//! [`Surface`]: themed elevation panel wrapper (`Base`, `Sunken`, `Raised`,
 //! `Float`) drawn from the active [`crate::Feel`].
 
 use kui_core::layout::{EdgeInsets, Padding, Size, snap_up};
@@ -13,12 +13,12 @@ use crate::scroll::chassis_inset;
 
 /// Reserve across all four [`Elevation`] chassis specs so switching elevation
 /// in place never crosses a segment size class or remounts.
-const RESERVE: RecordReserve = Part::Deck
+const RESERVE: RecordReserve = Part::BASE
     .chassis()
     .reserve
-    .max(Part::Bay.chassis().reserve)
-    .max(Part::Raised.chassis().reserve)
-    .max(Part::Float.chassis().reserve);
+    .max(Part::SUNKEN.chassis().reserve)
+    .max(Part::RAISED.chassis().reserve)
+    .max(Part::FLOAT.chassis().reserve);
 
 const fn max_u8(a: u8, b: u8) -> u8 {
     if a > b { a } else { b }
@@ -27,40 +27,40 @@ const fn max_u8(a: u8, b: u8) -> u8 {
 /// Owned chassis row count across all four [`Elevation`] parts so switching
 /// elevation in place keeps mount flags invariant when motion adds rows.
 const ROWS: u8 = max_u8(
-    max_u8(Part::Deck.chassis().rows, Part::Bay.chassis().rows),
-    max_u8(Part::Raised.chassis().rows, Part::Float.chassis().rows),
+    max_u8(Part::BASE.chassis().rows, Part::SUNKEN.chassis().rows),
+    max_u8(Part::RAISED.chassis().rows, Part::FLOAT.chassis().rows),
 );
 
 /// A panel's elevation in the theme's depth hierarchy (w-design §6, ADR-055).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Elevation {
-    /// Depth 0: flat deck (`Part::Deck`, `Token::Bg`).
-    Deck,
-    /// Depth −2: recessed bay (`Part::Bay`, `Token::Bay` with `PressRim` and
+    /// Depth 0: flat base (`Part::BASE`, `Token::Bg`).
+    Base,
+    /// Depth −2: sunken bay (`Part::SUNKEN`, `Token::Bay` with `PressRim` and
     /// inset depth).
-    Bay,
-    /// Depth +1: raised slab (`Part::Raised`, outer drop/lift with `RaiseHi`
+    Sunken,
+    /// Depth +1: raised slab (`Part::RAISED`, outer drop/lift with `RaiseHi`
     /// face and `RaiseRim` border).
     #[default]
     Raised,
-    /// Depth +2: floating panel/popover (`Part::Float`, deep/tight drop with
+    /// Depth +2: floating panel/popover (`Part::FLOAT`, deep/tight drop with
     /// `FloatHi` face and `FloatRim` border).
     Float,
 }
 
 impl Elevation {
     /// Every elevation, in order.
-    pub const ALL: [Self; 4] = [Self::Deck, Self::Bay, Self::Raised, Self::Float];
+    pub const ALL: [Self; 4] = [Self::Base, Self::Sunken, Self::Raised, Self::Float];
 
     /// The feel [`Part`] this elevation draws from.
     #[must_use]
     pub const fn part(self) -> Part {
         match self {
-            Self::Deck => Part::Deck,
-            Self::Bay => Part::Bay,
-            Self::Raised => Part::Raised,
-            Self::Float => Part::Float,
+            Self::Base => Part::BASE,
+            Self::Sunken => Part::SUNKEN,
+            Self::Raised => Part::RAISED,
+            Self::Float => Part::FLOAT,
         }
     }
 }
@@ -100,20 +100,20 @@ impl Surface {
         }
     }
 
-    /// A depth-0 deck surface ([`Elevation::Deck`]), drawing a flat deck quad
+    /// A depth-0 deck surface ([`Elevation::Base`]), drawing a flat deck quad
     /// (`Token::Bg`): the window's ground, which [`crate::AppRoot`] names under
     /// an app's view (a window's clear colour follows a scheme switch only
     /// when the window binds a clear slot), or a deck-coloured region nested
     /// inside another surface.
     #[must_use]
     pub const fn deck() -> Self {
-        Self::new(Elevation::Deck)
+        Self::new(Elevation::Base)
     }
 
-    /// A depth-−2 recessed bay surface ([`Elevation::Bay`]).
+    /// A depth-−2 recessed bay surface ([`Elevation::Sunken`]).
     #[must_use]
     pub const fn bay() -> Self {
-        Self::new(Elevation::Bay)
+        Self::new(Elevation::Sunken)
     }
 
     /// A depth-+1 raised panel slab ([`Elevation::Raised`]).

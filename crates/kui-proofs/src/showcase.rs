@@ -88,7 +88,7 @@ static DRIFT_FX: EffectSet = EffectSet::NONE.ambient(&DRIFT);
 pub static DRIFT_FEEL: Feel =
     RUBBER
         .derive("Showcase Drift")
-        .fx(Part::Key, Finish::Primary, &DRIFT_FX);
+        .fx(Part::KEY, Finish::Primary, &DRIFT_FX);
 
 const _: () = assert!(DRIFT_FEEL.fits());
 
@@ -298,7 +298,7 @@ impl Component for Showcase {
                     ui.sized(SizedBox::fixed(Size::new(360.0, 70.0)))
                         .key(6)
                         .show(|ui| {
-                            ui.surface(Elevation::Bay)
+                            ui.surface(Elevation::Sunken)
                                 .padding(EdgeInsets::all(10.0))
                                 .show(|ui| {
                                     ui.row().gap(6.0).show(|ui| {

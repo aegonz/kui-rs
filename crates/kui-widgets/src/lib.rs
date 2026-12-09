@@ -93,11 +93,13 @@
 #[doc(hidden)]
 pub mod ab;
 mod button;
+pub mod catalog;
 pub mod chassis;
 mod chip;
 mod clip;
 mod container;
 mod control;
+pub mod dashboard;
 mod divider;
 pub mod feel;
 mod field;

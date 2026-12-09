@@ -1,9 +1,9 @@
 //! End-to-end headless GPU proof for M1 `W2a` (`kui-widgets` `Scroll` + 1,000
 //! `Label`s + interactive `Button` & `Toggle`):
 //!
-//! 1. 1,000 `Label`s + `Button` + `Toggle` inside `ui.scroll(st).chassis(Elevation::Bay).show(...)`
+//! 1. 1,000 `Label`s + `Button` + `Toggle` inside `ui.scroll(st).chassis(Elevation::Sunken).show(...)`
 //!    are cut pixel-exactly at the viewport's edges at `1x` and `2x`
-//!    (`OracleTolerance::EXACT`), while the `Elevation::Bay` chassis stays
+//!    (`OracleTolerance::EXACT`), while the `Elevation::Sunken` chassis stays
 //!    unscrolled/unclipped on `origin_row`.
 //! 2. Wheel scroll runs `0` Build/Measure/Place/Paint, `1` Props, `1` `RowWrite`,
 //!    `0` record bytes uploaded, `64 B` row bytes uploaded (scroll row alone;
@@ -133,7 +133,7 @@ impl Component for W2aScrollScreen {
             .show(|ui| {
                 let mut sc = ui.scroll(scroll);
                 if self.with_chrome {
-                    sc = sc.chassis(Elevation::Bay);
+                    sc = sc.chassis(Elevation::Sunken);
                 }
                 sc.show(|ui| {
                     ui.column().show(|ui| {
@@ -1541,17 +1541,17 @@ impl Component for R7BayScreen {
                 .show(|ui| {
                     if self.as_scroll {
                         let st = self.scroll.expect("scroll");
-                        ui.scroll(st).chassis(Elevation::Bay).show(|ui| {
+                        ui.scroll(st).chassis(Elevation::Sunken).show(|ui| {
                             // Full-viewport square Deck (CornerRadii::ZERO, bright green Token::Bg)
                             // that would immediately bleed over the Bay rim & 10 pt rounded corners
                             // if ScrollFrame did not inset ScrollPort by chassis_inset(Bay)!
                             ui.sized(SizedBox::fixed(Size::new(200.0, 400.0)))
                                 .show(|ui| {
-                                    ui.surface(Elevation::Deck).show(|_ui| {});
+                                    ui.surface(Elevation::Base).show(|_ui| {});
                                 });
                         });
                     } else {
-                        ui.surface(Elevation::Bay).show(|_ui| {});
+                        ui.surface(Elevation::Sunken).show(|_ui| {});
                     }
                 });
         });
@@ -1566,7 +1566,7 @@ fn run_r7_bay_rim_and_corners(scale: f32) {
     });
     let ref_px = ref_rig.verify_and_read("r7_empty_bay_ref");
 
-    // Subject: Scroll::chassis(Elevation::Bay) at [20, 30, 220, 170] with
+    // Subject: Scroll::chassis(Elevation::Sunken) at [20, 30, 220, 170] with
     // full-viewport bright-green Deck content.
     let scroll_rig = SimpleGpuRig::new(scale, (260, 200), &R7_THEME, |lease| {
         let st = lease.insert_state(ScrollState::new);

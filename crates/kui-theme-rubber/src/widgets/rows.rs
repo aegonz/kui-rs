@@ -31,7 +31,7 @@ pub(crate) const ROW_DIM: StateLook = StateLook {
     layers: &[Layer::Face(Fill::Flat(Token::RowBg))],
 };
 
-/// Generic table row well (`Part::Row`, prototype `:2171-2185`, soft-rubber §5):
+/// Generic table row well (`Part::ROW`, prototype `:2171-2185`, soft-rubber §5):
 /// radius 8, hover `RowHover`, pressed/selected 160° sunken well.
 pub(crate) static RUBBER_ROW: Recipe = Recipe {
     radius: Corners::all(8.0),
@@ -63,7 +63,7 @@ pub(crate) static RUBBER_ROW: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-/// Table row marks (`Part::RowMark`, MT-D6 §6, §8, Q3, Q4): Neutral = tint
+/// Table row marks (`Part::ROW_MARK`, MT-D6 §6, §8, Q3, Q4): Neutral = tint
 /// mark (`Hairline` deviation for 26% `Muted`), Primary = pivot edge
 /// (`Accent`), Warning = stale edge (`Warning`), sharing `MARK_LAYOUT`'s 2 pt
 /// width.
@@ -92,7 +92,7 @@ pub(crate) static RUBBER_MARK_STALE: Recipe = plain_part(
     &MARK_LAYOUT,
 );
 
-/// Scrolled sticky table-header drop shadow (`Part::TableHead`, prototype
+/// Scrolled sticky table-header drop shadow (`Part::TABLE_HEAD`, prototype
 /// `:1968`, soft-rubber §5): `(0, 8, σ7, spread -6, HeadShadow)`.
 pub(crate) static RUBBER_TABLE_HEAD: Recipe = Recipe::flat(
     &[Layer::Outer(

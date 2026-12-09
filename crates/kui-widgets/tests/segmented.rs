@@ -2,8 +2,8 @@
 //! [`SegmentedState`], and [`Hint`] keycap widgets.
 //!
 //! Covers the segmented group contract (`MT-D6 §5`):
-//! - One Tab stop, arrows (`←`/`→`) and `Home`/`End`, flush `Part::SegmentRing`
-//!   on the focused segment (no outer ring on `SegmentGroup`), 0 animations.
+//! - One Tab stop, arrows (`←`/`→`) and `Home`/`End`, flush `Part::SEGMENT_RING`
+//!   on the focused segment (no outer ring on `SEGMENT_GROUP`), 0 animations.
 //! - Pointer click selects without stealing keyboard focus.
 //! - Blocked segment takes press, fires `on_change` with blocked index, keeps
 //!   prior selection, and never runs Measure on mask flips.
@@ -49,7 +49,7 @@ use kui_widgets::{
 };
 
 static TEST_HINT: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::Hint, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::HINT, Finish::Neutral);
     let mut states = base.states;
     states[kui_widgets::State::Disabled as usize] = StateLook {
         border: Token::BezelRim,
@@ -60,7 +60,7 @@ static TEST_HINT: Recipe = {
 };
 
 const fn finish_segment_recipe(face: Token, ink: Token) -> Recipe {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::GroupSegment, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::GROUP_SEGMENT, Finish::Neutral);
     let mut states = base.states;
     states[kui_widgets::State::Idle as usize] = StateLook {
         border: Token::Clear,
@@ -90,7 +90,7 @@ const fn finish_segment_recipe(face: Token, ink: Token) -> Recipe {
 }
 
 static TEST_SEG_NEUTRAL: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::GroupSegment, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::GROUP_SEGMENT, Finish::Neutral);
     let mut states = base.states;
     states[kui_widgets::State::Hover as usize] = StateLook {
         border: Token::Clear,
@@ -151,11 +151,11 @@ static TEST_SEG_WARN: Recipe = finish_segment_recipe(Token::WarningHi, Token::Wa
 
 static TEST_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("segmented-test")
-    .part(Part::Hint, &TEST_HINT)
-    .with(Part::GroupSegment, Finish::Neutral, &TEST_SEG_NEUTRAL)
-    .with(Part::GroupSegment, Finish::Positive, &TEST_SEG_POS)
-    .with(Part::GroupSegment, Finish::Negative, &TEST_SEG_NEG)
-    .with(Part::GroupSegment, Finish::Warning, &TEST_SEG_WARN);
+    .part(Part::HINT, &TEST_HINT)
+    .with(Part::GROUP_SEGMENT, Finish::Neutral, &TEST_SEG_NEUTRAL)
+    .with(Part::GROUP_SEGMENT, Finish::Positive, &TEST_SEG_POS)
+    .with(Part::GROUP_SEGMENT, Finish::Negative, &TEST_SEG_NEG)
+    .with(Part::GROUP_SEGMENT, Finish::Warning, &TEST_SEG_WARN);
 
 const _: () = assert!(TEST_FEEL.fits(), "test feel must fit part caps");
 
@@ -551,11 +551,11 @@ fn tab_arrows_home_end_and_flush_segment_ring() {
     let focus_v = phases.visits().since(before_v);
     assert_eq!(phases.focused(), Some(focus_anchor));
     assert_eq!(frame.deferred, 0);
-    // MT-D6 test 9a: SegmentRing has instant motion -> 0 tracks, 0 Props.
+    // MT-D6 test 9a: SEGMENT_RING has instant motion -> 0 tracks, 0 Props.
     assert_eq!(phases.active_animations(), 0);
     assert_eq!(focus_v.lane(PROPS), 0);
 
-    // Flush SegmentRing is drawn strictly inside seg0's box (not on seg_parent!).
+    // Flush SEGMENT_RING is drawn strictly inside seg0's box (not on seg_parent!).
     let parent_quads = quads_for_node(&delta, seg_parent);
     assert!(
         parent_quads.is_empty(),
@@ -714,7 +714,7 @@ fn blocked_and_disabled_segments_and_zero_measure_on_mask_flip() {
     assert_eq!(read_desk_selected(&mut phases, st), 0);
 
     // Tab onto Segmented, press ArrowRight -> reports blocked index 1, keeps selection 0
-    // and keeps flush SegmentRing on seg0!
+    // and keeps flush SEGMENT_RING on seg0!
     let _ = send(
         &mut phases,
         &mut pending,
@@ -1004,7 +1004,7 @@ fn hint_standalone_disabled_look_and_cell_update_repaints_only_hint() {
     assert!(!dis_quads.is_empty());
     assert_ne!(
         idle_quads, dis_quads,
-        "Hint Disabled state must draw Part::Hint's Disabled look"
+        "Hint Disabled state must draw Part::HINT's Disabled look"
     );
 
     // Embedded hint 0 (fixed_chars(1)) cell update ("W" -> "K"): 0 B/M/P, 1 Paint (ONLY hint0)!
@@ -1871,7 +1871,7 @@ fn disable_while_focused_clears_focus_ring_on_blur_with_no_ghost() {
     );
     assert_ne!(phases.focused(), Some(focus_anchor));
 
-    // Re-enable Segmented WITHOUT focusing it: must draw 0 ghost SegmentRing!
+    // Re-enable Segmented WITHOUT focusing it: must draw 0 ghost SEGMENT_RING!
     let _ = phases.lease().update(st, |m, marks| {
         m.enabled.set(marks, true);
     });

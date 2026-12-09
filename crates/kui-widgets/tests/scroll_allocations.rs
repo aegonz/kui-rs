@@ -44,11 +44,11 @@ const TEAL: Palette = kui_widgets::probe::PALETTE
 
 static ALT_BAY: Recipe = Recipe {
     radius: kui_widgets::feel::Corners::all(10.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::SUNKEN, Finish::Neutral)
 };
 static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("scroll alloc alt")
-    .part(Part::Bay, &ALT_BAY);
+    .part(Part::SUNKEN, &ALT_BAY);
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 2 << 20,
@@ -103,7 +103,7 @@ impl Component for ThousandRowScreen {
         ui.sized(SizedBox::fixed(Size::new(280.0, viewport_h)))
             .show(|ui| {
                 ui.scroll(scroll)
-                    .chassis(Elevation::Bay)
+                    .chassis(Elevation::Sunken)
                     .scrollbar(self.scrollbar)
                     .show(|ui| {
                         ui.column().show(|ui| {

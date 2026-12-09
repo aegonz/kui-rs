@@ -45,11 +45,11 @@ const TEAL: Palette = kui_widgets::probe::PALETTE
 
 static ALT_BAY: Recipe = Recipe {
     radius: kui_widgets::feel::Corners::all(10.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::SUNKEN, Finish::Neutral)
 };
 static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("scroll alt")
-    .part(Part::Bay, &ALT_BAY)
+    .part(Part::SUNKEN, &ALT_BAY)
     .with_scroll_metrics(ScrollMetrics {
         thickness: 8.0,
         inset: 3.0,
@@ -306,7 +306,7 @@ impl Component for HitListScreen {
         .show(|ui| {
             ui.sized(SizedBox::fixed(Size::new(VP_SIZE[0], VP_SIZE[1])))
                 .show(|ui| {
-                    ui.scroll(scroll_st).chassis(Elevation::Bay).show(|ui| {
+                    ui.scroll(scroll_st).chassis(Elevation::Sunken).show(|ui| {
                         ui.column().show(|ui| {
                             for row in 0..HIT_ROWS {
                                 ui.keyed(u64::from(row), |ui| {
@@ -731,7 +731,7 @@ impl Component for ChromeScrollScreen {
             }
             ui.sized(SizedBox::fixed(Size::new(160.0, 60.0)))
                 .show(|ui| {
-                    ui.scroll(states[4]).chassis(Elevation::Bay).show(|ui| {
+                    ui.scroll(states[4]).chassis(Elevation::Sunken).show(|ui| {
                         ui.add(Label::text("Themed", self.style));
                     });
                 });
@@ -854,7 +854,7 @@ impl Component for ScaleScrollScreen {
         let content_h = *ui.read(&m.content_h);
         ui.sized(SizedBox::fixed(Size::new(220.0, vp_h)))
             .show(|ui| {
-                ui.scroll(scroll).chassis(Elevation::Bay).show(|ui| {
+                ui.scroll(scroll).chassis(Elevation::Sunken).show(|ui| {
                     ui.sized(SizedBox::fixed(Size::new(220.0, content_h)))
                         .show(|ui| {
                             ui.column().gap(4.0).show(|ui| {
@@ -961,7 +961,7 @@ fn scroll_f398_scale_invariance_two_to_one_to_two_and_resize_clamping() {
         scroll_node,
         &paint_nodes,
     );
-    // Bay chassis insets the inner port by 4.0 pt on each side (R7: rim + 10 pt corner arc).
+    // SUNKEN chassis insets the inner port by 4.0 pt on each side (R7: rim + 10 pt corner arc).
     assert_eq!(snap_2x_a.scroll_row.row_kind(), Some(RowKind::Scroll));
     assert_eq!(snap_2x_a.scroll_row.params, [0.0, 0.0, 212.0, 142.0]);
     assert_eq!(snap_2x_a.child_offset, [0.0, -120.5]);
@@ -1337,7 +1337,7 @@ fn build_fresh_world(p: WorldParams) -> FullWorldSnap {
 const ORACLE_STEPS: [WorldParams; 10] = [
     WorldParams {
         offset_y: 42.3,
-        chassis: Some(Elevation::Bay),
+        chassis: Some(Elevation::Sunken),
         scrollbar: false,
         vp_h: 140.0,
         content_h: 400.0,
@@ -1349,7 +1349,7 @@ const ORACLE_STEPS: [WorldParams; 10] = [
     // Mount foreground scrollbar + tall direct sibling + scroll deep into it.
     WorldParams {
         offset_y: 900.0,
-        chassis: Some(Elevation::Bay),
+        chassis: Some(Elevation::Sunken),
         scrollbar: true,
         vp_h: 140.0,
         content_h: 400.0,
@@ -1361,7 +1361,7 @@ const ORACLE_STEPS: [WorldParams; 10] = [
     // ONLY unmount the tall direct child (no offset/chassis/theme change): must reclamp & resize thumb!
     WorldParams {
         offset_y: 900.0,
-        chassis: Some(Elevation::Bay),
+        chassis: Some(Elevation::Sunken),
         scrollbar: true,
         vp_h: 140.0,
         content_h: 400.0,
@@ -1373,7 +1373,7 @@ const ORACLE_STEPS: [WorldParams; 10] = [
     // ONLY double content_h with scrollbar on (R2 missing oracle step): thumb shrinks cleanly!
     WorldParams {
         offset_y: 900.0,
-        chassis: Some(Elevation::Bay),
+        chassis: Some(Elevation::Sunken),
         scrollbar: true,
         vp_h: 140.0,
         content_h: 800.0,
@@ -1385,7 +1385,7 @@ const ORACLE_STEPS: [WorldParams; 10] = [
     // ONLY resize viewport with scrollbar on (R2-3 oracle step): bar track + thumb + clip match fresh!
     WorldParams {
         offset_y: 900.0,
-        chassis: Some(Elevation::Bay),
+        chassis: Some(Elevation::Sunken),
         scrollbar: true,
         vp_h: 100.0,
         content_h: 800.0,
@@ -1397,7 +1397,7 @@ const ORACLE_STEPS: [WorldParams; 10] = [
     // ONLY shrink content_h (no offset/chassis/theme change): must reclamp & resize thumb!
     WorldParams {
         offset_y: 900.0,
-        chassis: Some(Elevation::Bay),
+        chassis: Some(Elevation::Sunken),
         scrollbar: true,
         vp_h: 140.0,
         content_h: 180.0,
@@ -1420,7 +1420,7 @@ const ORACLE_STEPS: [WorldParams; 10] = [
     // Switch to ALT_FEEL (which also changes ScrollMetrics) with scrollbar on.
     WorldParams {
         offset_y: 180.75,
-        chassis: Some(Elevation::Bay),
+        chassis: Some(Elevation::Sunken),
         scrollbar: true,
         vp_h: 140.0,
         content_h: 400.0,
@@ -1432,7 +1432,7 @@ const ORACLE_STEPS: [WorldParams; 10] = [
     // Toggle scrollbar off cleanly.
     WorldParams {
         offset_y: 180.75,
-        chassis: Some(Elevation::Bay),
+        chassis: Some(Elevation::Sunken),
         scrollbar: false,
         vp_h: 140.0,
         content_h: 400.0,
@@ -1467,7 +1467,7 @@ fn scroll_incremental_equals_fresh_oracle() {
         let alt = themes.add_feel(&mut lease, &ALT_FEEL);
         let scroll = lease.insert_state(ScrollState::new);
         let model = lease.insert_state(|cx| OracleScrollModel {
-            chassis: cx.local(Some(Elevation::Bay)),
+            chassis: cx.local(Some(Elevation::Sunken)),
             scrollbar: cx.local(false),
             vp_h: cx.local(140.0),
             content_h: cx.local(400.0),
@@ -2133,12 +2133,12 @@ impl Component for BarContentScreen {
         let m = ui.state(self.model);
         let content_h = *ui.read(&m.content_h);
         let scrollbar = *ui.read(&m.scrollbar);
-        // Outer 228x148 with Bay chassis (4 pt R7 inset) gives an inner port
+        // Outer 228x148 with SUNKEN chassis (4 pt R7 inset) gives an inner port
         // of exactly 220x140 (track_len = 136 pt under &kui_widgets::probe::FEEL).
         ui.sized(SizedBox::fixed(Size::new(228.0, 148.0)))
             .show(|ui| {
                 ui.scroll(scroll)
-                    .chassis(Elevation::Bay)
+                    .chassis(Elevation::Sunken)
                     .scrollbar(scrollbar)
                     .show(|ui| {
                         ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, content_h)));

@@ -35,11 +35,11 @@ const DELTA: DeltaCapacity = DeltaCapacity {
 
 static SHARP_RAISED: Recipe = Recipe {
     radius: kui_widgets::feel::Corners::all(4.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::RAISED, Finish::Neutral)
 };
 static SHARP: Feel = kui_widgets::probe::FEEL
     .derive("alloc sharp")
-    .part(Part::Raised, &SHARP_RAISED);
+    .part(Part::RAISED, &SHARP_RAISED);
 
 static WIDE_BAY_LAYOUT: Layout = Layout {
     insets: EdgeInsets::all(16.0),
@@ -47,11 +47,11 @@ static WIDE_BAY_LAYOUT: Layout = Layout {
 };
 static WIDE_BAY: Recipe = Recipe {
     layout: &WIDE_BAY_LAYOUT,
-    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::SUNKEN, Finish::Neutral)
 };
 static WIDE: Feel = kui_widgets::probe::FEEL
     .derive("alloc wide")
-    .part(Part::Bay, &WIDE_BAY);
+    .part(Part::SUNKEN, &WIDE_BAY);
 
 const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("alloc slate")
@@ -105,10 +105,10 @@ impl Component for Screen {
         ui.surface(elev).show(|ui| {
             ui.column().gap(8.0).show(|ui| {
                 ui.grid(cols).gap(grid_gap).show(|ui| {
-                    ui.surface(Elevation::Deck).show(|ui| {
+                    ui.surface(Elevation::Base).show(|ui| {
                         ui.add(Spacer::width(spacer_w));
                     });
-                    ui.surface(Elevation::Bay).show(|ui| {
+                    ui.surface(Elevation::Sunken).show(|ui| {
                         ui.add(Button::new(()));
                     });
                     ui.surface(Elevation::Raised).show(|ui| {
@@ -220,8 +220,8 @@ impl AllocRig {
                 .update(self.st, |m, marks| m.tick.edit(marks, |t| *t += 1));
             self.step();
             for elev in [
-                Elevation::Deck,
-                Elevation::Bay,
+                Elevation::Base,
+                Elevation::Sunken,
                 Elevation::Float,
                 Elevation::Raised,
             ] {
@@ -293,8 +293,8 @@ fn warm_layout_chrome_rebuilds_edits_and_switches_allocate_nothing() {
     assert_eq!(v.lane(BUILD), 1);
 
     for elev in [
-        Elevation::Deck,
-        Elevation::Bay,
+        Elevation::Base,
+        Elevation::Sunken,
         Elevation::Float,
         Elevation::Raised,
     ] {

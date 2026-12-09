@@ -22,22 +22,22 @@ pub(crate) mod status;
 // Zero new tokens are added (MT-D6 Q3), every new recipe keeps instant motion
 // (`[Transition::INSTANT; MOTIONS]`) and `EffectSet::NONE` until S-anim
 // (MT-D6 §11 test 9). Recorded deviations for the owner's look (RA4):
-// - `MicroKey` hover keeps micro-scale shadows `(3, 4, σ4)` / `(-2, -2, σ2.5)`
+// - `MICRO_KEY` hover keeps micro-scale shadows `(3, 4, σ4)` / `(-2, -2, σ2.5)`
 //   rather than the CSS's doubled key-size hover shadows (soft-rubber §2 :60),
 //   and uses the recessed interlock when disabled (soft-rubber §3 :114).
-// - `GroupSegment` / `StripSegment` neutral hover uses `RaiseHoverHi -> Clear`
+// - `GROUP_SEGMENT` / `STRIP_SEGMENT` neutral hover uses `RaiseHoverHi -> Clear`
 //   instead of an unlisted 68% alpha-mix token (MT-D6 Q3).
-// - `HalfRow` hover uses `RaiseHoverHi -> RowHover` instead of an unlisted
+// - `HALF_ROW` hover uses `RaiseHoverHi -> RowHover` instead of an unlisted
 //   42% mix token (MT-D6 Q3).
-// - `Hint` disabled uses the recessed interlock tokens rather than 48% opacity
+// - `HINT` disabled uses the recessed interlock tokens rather than 48% opacity
 //   (MT-D6 Q3, RD:588).
-// - `RowMark` Neutral tint uses `Token::Hairline` instead of an unlisted 26%
+// - `ROW_MARK` Neutral tint uses `Token::Hairline` instead of an unlisted 26%
 //   `Muted` token (MT-D6 §8, Q3); `Primary` is `Accent` (pivot, Q4) and
 //   `Warning` is `Warning` (stale), sharing `MARK_LAYOUT`'s 2 pt width.
-// - `Readout` toned top edge uses `PositiveInk`/`NegativeInk` directly rather
+// - `READOUT` toned top edge uses `PositiveInk`/`NegativeInk` directly rather
 //   than an unlisted 70% alpha token (MT-D6 §8, Q3).
-// - `StripKey` hover/pressed/disabled, `Chip`/`Led` five-finish rows,
-//   `Warning` segment/pad columns, and `ActionPad`/`Readout` `Refused` (2 pt
+// - `STRIP_KEY` hover/pressed/disabled, `CHIP`/`LED` five-finish rows,
+//   `Warning` segment/pad columns, and `ACTION_PAD`/`READOUT` `Refused` (2 pt
 //   flush `Danger` ring clearing MT-D6 §11 test 4b) fill the §8 addendum items
 //   on existing tokens.
 // ---------------------------------------------------------------------------

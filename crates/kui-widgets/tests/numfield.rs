@@ -34,19 +34,19 @@ const CAP: DeltaCapacity = DeltaCapacity {
     ids: 256,
 };
 
-/// Distinct `Finish::Negative` recipe on `Part::FieldRing` using `Token::Danger`
-/// so tests prove error state resolves `(Part::FieldRing, Finish::Negative)`
-/// while focused non-error resolves `(Part::FieldRing, Finish::Neutral)` (`Token::Accent`).
+/// Distinct `Finish::Negative` recipe on `Part::FIELD_RING` using `Token::Danger`
+/// so tests prove error state resolves `(Part::FIELD_RING, Finish::Negative)`
+/// while focused non-error resolves `(Part::FIELD_RING, Finish::Neutral)` (`Token::Accent`).
 static NEGATIVE_FIELD_RING: Recipe = Recipe::ring(&[Layer::Ring {
     grow: 3.0,
     width: 2.0,
     token: Token::Danger,
 }]);
 
-/// Distinct `State::Blocked` ink (`Token::MutedDim`) on `Part::MicroKey` so
-/// tests verify `NumField::blocked` paints `Part::MicroKey` in `State::Blocked`.
+/// Distinct `State::Blocked` ink (`Token::MutedDim`) on `Part::MICRO_KEY` so
+/// tests verify `NumField::blocked` paints `Part::MICRO_KEY` in `State::Blocked`.
 static BLOCKABLE_MICRO_KEY: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::MicroKey, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::MICRO_KEY, Finish::Neutral);
     let mut states = base.states;
     states[State::Blocked as usize] = StateLook {
         ink: Token::MutedDim,
@@ -57,8 +57,8 @@ static BLOCKABLE_MICRO_KEY: Recipe = {
 
 static NUM_TEST_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("NumFieldTest")
-    .with(Part::FieldRing, Finish::Negative, &NEGATIVE_FIELD_RING)
-    .part(Part::MicroKey, &BLOCKABLE_MICRO_KEY);
+    .with(Part::FIELD_RING, Finish::Negative, &NEGATIVE_FIELD_RING)
+    .part(Part::MICRO_KEY, &BLOCKABLE_MICRO_KEY);
 
 const NUM_TEST_SCHEME: Scheme = kui_widgets::probe::SCHEME
     .derive("NumFieldScheme")
@@ -1212,7 +1212,7 @@ fn numfield_clamp_bounds_and_out_of_range_error() {
     );
     assert_eq!(rig.val(), fx(5, 2));
 
-    // Typing below min ("0.00") shows Negative FieldRing and refuses commit.
+    // Typing below min ("0.00") shows Negative FIELD_RING and refuses commit.
     let inputs = [
         cmd(Command::SelectAll),
         key_char(&mut rig.pending, "0"),
@@ -1226,7 +1226,7 @@ fn numfield_clamp_bounds_and_out_of_range_error() {
     assert_eq!(rig.val(), fx(5, 2));
     assert_eq!(rig.ring_paints(), vec![slot_of(rig.themes, Token::Danger)]);
 
-    // Typing above max ("5.10") shows Negative FieldRing and refuses commit.
+    // Typing above max ("5.10") shows Negative FIELD_RING and refuses commit.
     let inputs = [
         cmd(Command::SelectAll),
         key_char(&mut rig.pending, "5"),
@@ -1518,7 +1518,7 @@ fn numfield_paste_commas_malformed_and_refused_letters() {
     assert_eq!(rig.text(), "1234.50");
     assert_eq!(rig.committed(), vec![fx(123_450, 2)]);
 
-    // Paste malformed ("1.2.3") shows Negative FieldRing and refuses commit.
+    // Paste malformed ("1.2.3") shows Negative FIELD_RING and refuses commit.
     let inputs = [
         cmd(Command::SelectAll),
         paste_cmd(&mut rig.pending, "1.2.3"),
