@@ -24,4 +24,8 @@ impl AudioBackend for StubBackend {
     fn take_device_event(&mut self) -> Option<DeviceEvent> {
         None
     }
+
+    fn never_outputs(&self) -> bool {
+        true
+    }
 }
