@@ -46,10 +46,17 @@
 //! check: kui-proofs' `url_echo`). winit's application delegate is not
 //! touched.
 //!
-//! **Cost.** Nothing idle and nothing on the frame path. Per event: one
-//! lock, one string or path list (each event owns them: one allocation per
-//! string; events are rare), one wake; on the executor's pass one atomic
-//! load while none waits, and per event a send down the window's channel.
+//! **Cost.** No allocation, lock or atomic on the frame path. Idle, as
+//! measured on the host's headless timing rows against the loop before
+//! the route: while the window loop's event drain was inlined into its
+//! iteration, this variant's code there (`WindowEvent::App`'s arms and its
+//! string's and path list's drop) cost an idle refresh 7 instructions it
+//! never runs (661 to 668 per paced idle refresh, +1.06 %); with the drain
+//! out of line, an idle refresh reads 616 (-6.8 %), and the frame rows
+//! 0.1 % to 0.5 % less. Per event: one lock, one string or path list (each
+//! event owns them: one allocation per string; events are rare), one wake;
+//! on the executor's pass one atomic load while none waits, and per event
+//! a send down the window's channel.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
