@@ -64,7 +64,17 @@ fn stub_backend_builds_and_answers_no_output() {
     assert_eq!(tx.play(PLAT_ALERT), Sent::NoOutput);
     assert_eq!(tx.warm(), Sent::NoOutput);
     assert_eq!(tx.start_loop(PLAT_ALERT, Scope::App), Err(Sent::NoOutput));
-    assert!(audio.stats().no_output >= 3);
+    // No device will ever drain the stub's ring, so an `Always` loop answers
+    // `NoOutput` too, however many times it is tried: its commands never
+    // fill the ring (which would answer `Full`).
+    for _ in 0..300 {
+        assert_eq!(
+            tx.start_loop(PLAT_ALERT, Scope::Always),
+            Err(Sent::NoOutput)
+        );
+        tx.stop_loops(Scope::Always);
+    }
+    assert!(audio.stats().no_output >= 303);
 }
 
 // ---------------------------------------------------------------------------

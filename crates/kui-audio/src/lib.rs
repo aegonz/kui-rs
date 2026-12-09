@@ -149,6 +149,11 @@ pub(crate) trait AudioBackend: Send {
     }
     fn buffer_period(&self) -> Duration;
     fn take_device_event(&mut self) -> Option<DeviceEvent>;
+    /// Whether this backend can never output: no device will ever drain
+    /// the ring (the stub).
+    fn never_outputs(&self) -> bool {
+        false
+    }
 }
 
 /// State shared across `Audio`, every `SoundTx`, every `WindowSlot` and the IO
@@ -158,6 +163,9 @@ pub(crate) struct Shared {
     pub(crate) banks: BankStore,
     pub(crate) trace: TraceRing,
     pub(crate) output_latency: Mutex<OutputLatency>,
+    /// The backend can never output ([`AudioBackend::never_outputs`]): set
+    /// once at open, before any sender exists.
+    pub(crate) never_outputs: AtomicBool,
     #[cfg(target_os = "macos")]
     pub(crate) macos_diag: Arc<platform::macos::MacosDiag>,
 }
@@ -172,6 +180,7 @@ impl Shared {
                 sample_rate: sample_rate.max(1),
                 ..OutputLatency::default()
             }),
+            never_outputs: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             macos_diag: Arc::new(platform::macos::MacosDiag::new()),
         }
@@ -244,6 +253,9 @@ impl Audio {
 
         let shared = Arc::new(Shared::new(config.ring, RunState::NoOutput, 48_000));
         let (initial_state, backend) = make_backend(Arc::clone(&shared));
+        shared
+            .never_outputs
+            .store(backend.never_outputs(), Ordering::Relaxed);
         shared
             .protocol
             .run_state
@@ -476,7 +488,12 @@ impl SoundTx {
     ///   `always_refused`) while one is live, before the bank is looked up;
     ///   allowed during `NoOutput` (it claims and pushes without waking, so it
     ///   sounds once a device returns) and refused with `Err(Sent::NoOutput)`
-    ///   only when `Closed`.
+    ///   when `Closed` or on the no-output stub ([`Audio::open_stub`], and
+    ///   [`Audio::open`] where no output unit exists), which has no device to
+    ///   return. While a real device stays absent, each start waits in the
+    ///   ring for it, a stopped one too (a stop pushes nothing and frees no
+    ///   entry), so after as many starts as the ring holds a later send
+    ///   answers `Err(Sent::Full)` until the device returns and drains them.
     /// - Either scope: `Err(Sent::Unknown)` for an unloaded bank, and
     ///   `Err(Sent::Full)` when the ring was full. Neither leaves a slot
     ///   claimed.
@@ -497,7 +514,10 @@ impl SoundTx {
                 proto.start_app_loop_with_state(st, bank_addr, sound.slot(), bank_index)
             }
             Scope::Always => {
-                if st == RunState::Closed {
+                if st == RunState::Closed
+                    || (st == RunState::NoOutput
+                        && self.shared.never_outputs.load(Ordering::Relaxed))
+                {
                     proto.stats.no_output.fetch_add(1, Ordering::Relaxed);
                     return Err(Sent::NoOutput);
                 }
