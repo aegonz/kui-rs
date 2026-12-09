@@ -2673,13 +2673,17 @@ impl Pacer {
         let queued =
             self.skip_due > 0 || self.judge_from.is_some_and(|from| frame.target_ns < from);
         // A shallower landing waiting for its confirmation is not read yet:
-        // not by the floor, nor by the reserve.
-        let held = match self.shallow_guard(&frame, late, queued) {
-            Some(level) => {
-                self.window.push(presented, level);
-                false
-            }
-            None => true,
+        // not by the floor, nor by the reserve. With no run open and the
+        // reading not below the path's lowest, the guard has nothing to do:
+        // the steady reading goes straight to the floor window, and the
+        // guard's run stays out of line.
+        let held = if self.shallow.is_none()
+            && (frame.after_idle || self.base.is_none_or(|base| late >= base))
+        {
+            self.window.push(presented, late);
+            false
+        } else {
+            self.shallow_reading(&frame, presented, late, queued)
         };
         let read = self.window.floor();
         let floor = read.unwrap_or(late);
@@ -2758,6 +2762,22 @@ impl Pacer {
                 .gpu_ns
                 .map(|gpu| frame.submitted_ns.saturating_add(gpu)),
         })
+    }
+
+    /// [`Self::shallow_guard`] for a reading `late` of `frame`, presented at
+    /// `presented`, with a run open or the reading below the path's lowest:
+    /// the level it reads goes to the floor window. Whether the reading is
+    /// held. Out of line: the steady reading never comes here.
+    #[cold]
+    #[inline(never)]
+    fn shallow_reading(&mut self, frame: &Unread, presented: u64, late: i64, queued: bool) -> bool {
+        match self.shallow_guard(frame, late, queued) {
+            Some(level) => {
+                self.window.push(presented, level);
+                false
+            }
+            None => true,
+        }
     }
 
     /// The shallow-landing guard (rule 4) for a reading `late` of `frame`,
