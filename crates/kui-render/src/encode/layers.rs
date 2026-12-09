@@ -82,6 +82,8 @@ const S: usize = DRAWN.len();
 pub(crate) const ROOT: u32 = u32::MAX;
 /// No group: a root group's parent.
 const NO_GROUP: u32 = u32::MAX;
+/// No painter entry: the end of a row's list ([`Layering::row_entries`]).
+const NO_ENTRY: u32 = u32::MAX;
 /// Marks a group in an entry word.
 const GROUP: u32 = 1 << 31;
 /// A profile slot with no run of that kind.
@@ -644,6 +646,30 @@ pub(crate) struct LayerInput<'a> {
     pub(crate) reshaped: Option<&'a [(u32, u32)]>,
 }
 
+/// The painter entries of one row, in painter order
+/// ([`Layering::row_entries`]).
+#[derive(Debug, Clone)]
+pub(crate) struct RowEntries<'a> {
+    next: &'a [u32],
+    at: u32,
+}
+
+impl Iterator for RowEntries<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        let p = self.at;
+        if p == NO_ENTRY {
+            return None;
+        }
+        self.at = self.next[p as usize];
+        Some(p)
+    }
+}
+
+impl std::iter::FusedIterator for RowEntries<'_> {}
+
 /// The layering's state, kept between frames.
 #[derive(Debug, Default)]
 pub(crate) struct Layering {
@@ -663,10 +689,14 @@ pub(crate) struct Layering {
     pos_of: Vec<u32>,
     marks: Vec<u64>,
     seeds: Vec<u64>,
-    /// The painter entries by row (a counting sort on structural frames):
-    /// row `r`'s are `row_entries[row_first[r]..row_first[r + 1]]`.
-    row_first: Vec<u32>,
-    row_entries: Vec<u32>,
+    /// The painter entries by row, as lists written on structural frames
+    /// ([`Self::index_rows`]): row `r`'s first entry is `row_head[r]`
+    /// ([`NO_ENTRY`] for none), and entry `p`'s next on its row
+    /// `row_next[p]`, in painter order. `rows_used` holds the rows with an
+    /// entry, the only heads the next index resets.
+    row_head: Vec<u32>,
+    row_next: Vec<u32>,
+    rows_used: Vec<u32>,
     /// An incremental update's work, per group: seeds, the range of
     /// `touched` its pass filled, and whether it was layered whole.
     seed_count: Vec<u32>,
@@ -917,10 +947,12 @@ impl Layering {
         }
         for at in 0..self.containers.dirty_rows.len() {
             let row = self.containers.dirty_rows[at] as usize;
-            let (from, to) = (self.row_first[row], self.row_first[row + 1]);
-            for i in from..to {
-                let p = self.row_entries[i as usize] as usize;
-                self.seed_run(p, painter, runs, report);
+            // The row's list by hand, not `row_entries`: `seed_run` takes
+            // `self` mutably, so no borrow of `row_next` may be held.
+            let mut p = self.row_head.get(row).copied().unwrap_or(NO_ENTRY);
+            while p != NO_ENTRY {
+                self.seed_run(p as usize, painter, runs, report);
+                p = self.row_next[p as usize];
             }
         }
         // Without a structural change a footprint is vacated only by a run
@@ -1183,13 +1215,12 @@ impl Layering {
         self.settle(g, foot, top, bot, report);
     }
 
-    /// The painter entries of the runs on row `row`, as of the last
-    /// structural update (none past the row index).
-    pub(crate) fn row_entries(&self, row: u32) -> &[u32] {
-        let at = row as usize;
-        match (self.row_first.get(at), self.row_first.get(at + 1)) {
-            (Some(&from), Some(&to)) => &self.row_entries[from as usize..to as usize],
-            _ => &[],
+    /// The painter entries of the runs on row `row`, in painter order, as
+    /// of the last structural update (none past the row index).
+    pub(crate) fn row_entries(&self, row: u32) -> RowEntries<'_> {
+        RowEntries {
+            next: &self.row_next,
+            at: self.row_head.get(row as usize).copied().unwrap_or(NO_ENTRY),
         }
     }
 
@@ -1431,33 +1462,52 @@ impl Layering {
         self.vacated.reserve(entries / 4);
     }
 
-    /// The painter entries by row: a stable counting sort, keeping
-    /// `BARRIER` entries so moving an effect's row reaches its barrier in
-    /// O(1) without scanning the painter list.
+    /// The painter entries by row, as one list a row ([`Self::row_entries`]),
+    /// keeping `BARRIER` entries so moving an effect's row reaches its
+    /// barrier in O(1) without scanning the painter list. One pass from the
+    /// last entry back puts each entry at its row's head, so every list
+    /// reads in painter order; only the heads the last index set are reset
+    /// first, so nothing here walks the rows the table holds (F-764 C: the
+    /// counting sort's pass over them was most of its cost at 10,000 keys).
     fn index_rows(&mut self, painter: &[PRun], runs: &[RunInfo], max_rows: usize) {
-        self.row_first.clear();
-        self.row_first.resize(max_rows + 1, 0);
-        let row_of = |entry: &PRun| runs[entry.run as usize].row as usize;
-        for entry in painter {
-            if let Some(count) = self.row_first.get_mut(row_of(entry) + 1) {
-                *count += 1;
+        // A painter index is below `GROUP` (1 << 31), so `NO_ENTRY` can end
+        // a list.
+        debug_assert!(painter.len() < NO_ENTRY as usize);
+        if self.row_head.len() == max_rows {
+            for &row in &self.rows_used {
+                self.row_head[row as usize] = NO_ENTRY;
+            }
+        } else {
+            // The first index, or a new row capacity (fixed per window).
+            self.row_head.clear();
+            self.row_head.resize(max_rows, NO_ENTRY);
+        }
+        self.rows_used.clear();
+        self.rows_used.reserve(painter.len().min(max_rows));
+        // An entry whose row is past the table is on no list, so its slot
+        // is never read: only growth is filled.
+        if self.row_next.len() < painter.len() {
+            self.row_next.resize(painter.len(), NO_ENTRY);
+        }
+        for (p, entry) in painter.iter().enumerate().rev() {
+            let row = runs[entry.run as usize].row;
+            if let Some(head) = self.row_head.get_mut(row as usize) {
+                if *head == NO_ENTRY {
+                    self.rows_used.push(row);
+                }
+                self.row_next[p] = *head;
+                *head = p as u32;
             }
         }
-        for row in 0..max_rows {
-            self.row_first[row + 1] += self.row_first[row];
-        }
-        self.row_entries.clear();
-        self.row_entries
-            .resize(self.row_first[max_rows] as usize, 0);
-        // Each row's cursor, from its start; `stack` is free scratch here.
-        self.stack.clear();
-        self.stack.extend_from_slice(&self.row_first[..max_rows]);
-        for (p, entry) in painter.iter().enumerate() {
-            if let Some(cursor) = self.stack.get_mut(row_of(entry)) {
-                self.row_entries[*cursor as usize] = p as u32;
-                *cursor += 1;
-            }
-        }
+        // What the next index's reset relies on: every head set is a row
+        // used (a full walk, in debug builds only).
+        debug_assert_eq!(
+            self.row_head
+                .iter()
+                .filter(|&&head| head != NO_ENTRY)
+                .count(),
+            self.rows_used.len(),
+        );
     }
 
     /// Entry `e` as the passes read it, once per entry: its run's slot,
@@ -2454,6 +2504,63 @@ mod tests {
         }
     }
 
+    /// F-764 C: the row index kept across cuts (only the heads the last
+    /// cut set are reset) equals a fresh one after every cut: the painter
+    /// shrinking (the rows it left read empty, not stale), growing with an
+    /// entry past the table (on no list), and the row capacity shrinking and
+    /// growing; each list in painter order.
+    #[test]
+    fn a_row_index_reused_across_cuts_equals_a_fresh_one() {
+        use kui_records::KindId;
+
+        let run = |row| RunInfo {
+            kind: KindId::Quad,
+            row,
+            bounds: [0.0; 4],
+            pad: 0.0,
+            flags: 0,
+            count: 1,
+            foot: EMPTY,
+            layer: 0,
+            group: 0,
+            container: u32::MAX,
+            stale: true,
+            exact: false,
+        };
+        let mut layering = Layering::default();
+        for (max_rows, rows) in [
+            (8, &[3, 0, 3, 5, 3][..]),
+            (8, &[5, 1]),
+            (8, &[1, 9, 1, 7, 0, 0]),
+            (4, &[3, 2, 3]),
+            (8, &[6]),
+        ] {
+            let runs: Vec<RunInfo> = rows.iter().map(|&row| run(row)).collect();
+            let painter: Vec<PRun> = (0..rows.len() as u32)
+                .map(|p| PRun {
+                    seg: 0,
+                    run: p,
+                    slot: 0,
+                    first: p,
+                    count: 1,
+                    slim: true,
+                })
+                .collect();
+            layering.index_rows(&painter, &runs, max_rows);
+            for row in 0..max_rows as u32 + 2 {
+                let fresh: Vec<u32> = (0..rows.len() as u32)
+                    .filter(|&p| (row as usize) < max_rows && rows[p as usize] == row)
+                    .collect();
+                assert_eq!(
+                    layering.row_entries(row).collect::<Vec<_>>(),
+                    fresh,
+                    "{max_rows} rows, painter rows {rows:?}, row {row}"
+                );
+            }
+            assert_eq!(layering.row_entries(u32::MAX).next(), None);
+        }
+    }
+
     /// R5-3 (`r5-design.md:8`, F-264 ruling 6): effect-barrier entries stay
     /// indexed in `row_entries(row)` and have their cached `RunInfo.foot`
     /// computed on structural builds and refreshed on incremental row moves,
@@ -2529,7 +2636,11 @@ mod tests {
         rows.clear_geom_touched();
 
         assert_eq!(layering.epochs(), 2, "barrier splits epochs");
-        assert_eq!(layering.row_entries(1), &[1], "barrier in row_entries(1)");
+        assert_eq!(
+            layering.row_entries(1).collect::<Vec<_>>(),
+            [1],
+            "barrier in row_entries(1)"
+        );
         assert!(!runs[1].stale, "barrier footprint computed structurally");
         let pad = 2.0 + 1.0 / 64.0;
         assert_eq!(
