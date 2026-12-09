@@ -17,7 +17,16 @@ The bundle is written to `<target-dir>/<profile>/bundle/<Name>.app` (`debug`
 for the dev profile) and its path is the first line on stdout, printed once
 the bundle is checked and before any launch. Each run builds it from nothing,
 signs it, and checks it with `codesign --verify --strict` and `plutil -lint`;
-either check failing fails the run. `--help` lists the flags.
+either check failing fails the run. Then it registers the bundle with
+LaunchServices (`lsregister -f`), so its URL schemes and document types work at
+once: a link to a scheme of a bundle LaunchServices has never seen fails with
+-10814. `--help` lists the flags.
+
+**Not in a temporary folder** (F-680): macOS binds no URL scheme to an app in
+`/tmp`, `/var/folders` or `$TMPDIR`, even registered (`lsregister -dump` lists
+the scheme, and every link still fails with -10814). Build an app whose links
+you test elsewhere (`CARGO_TARGET_DIR`); the tool warns when the bundle is in
+one.
 
 Inside KUI's workspace `cargo kui-bundle` is an alias for `cargo run --locked
 -p kui-bundle --` (`.cargo/config.toml`), so it always runs the checkout's own
@@ -133,8 +142,8 @@ it.
   (relative paths are the tool's folder's). `--wait` waits for it to exit
   (`open -W`), but the app's exit code is not reported: `open -W` exits 0
   whatever the app returns (`--run` reports it). The app is the process
-  macOS asks about for privacy grants (Local Network): an ad hoc rebuild may
-  be asked again.
+  macOS asks about for privacy grants (Local Network); that grant follows the
+  bundle id and survives ad hoc rebuilds.
 - **`--run`**: runs `Contents/MacOS/<exe>` in this terminal, stdout and stderr
   in view, and fails if it exits with an error. It has the bundle's id, but
   the terminal is the process macOS asks about for privacy grants, so a LAN
@@ -175,9 +184,14 @@ it.
 identity. The bundle runs on the machine that built it; Gatekeeper refuses it
 elsewhere. An ad hoc signature names the code by its hash, which changes on
 every build that changes the binary, so the Keychain is expected to ask again
-for each rebuild's access to an item it made, and a privacy grant (Local
-Network) may be asked again too (`kui-host`'s `bundle_probe` example reads
-both). To keep those grants across rebuilds, sign with a
+for each rebuild's access to an item it made (`kui-host`'s `bundle_probe`
+example reads it). The Local Network grant is not keyed by the hash: it
+follows the bundle id and survives ad hoc rebuilds (B3's probe, arm 3). When
+checking it, use a LAN host that is not the default gateway (requests to the
+gateway need no grant, so a router check proves nothing); until the user
+answers the prompt, every connect fails at once with os error 65 (`No route to
+host`), a "not allowed yet" rather than a dead host. To keep the Keychain's
+access across rebuilds, sign with a
 stable identity: an Apple Development one if you have it, or a self-signed
 code-signing certificate made once in Keychain Access (Certificate Assistant,
 Create a Certificate: identity type Self Signed Root, certificate type Code

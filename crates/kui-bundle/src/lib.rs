@@ -29,9 +29,10 @@ pub use error::Error;
 
 /// Runs the tool on `args`, the arguments after the program's name.
 ///
-/// The bundle's path is printed on stdout once it is signed and checked,
-/// before any launch (a `--run` app's own output follows it); progress goes
-/// to stderr.
+/// The bundle's path is printed on stdout once it is signed, checked and
+/// registered with LaunchServices, before any launch (a `--run` app's own
+/// output follows it); progress goes to stderr, with a warning when the
+/// bundle is in a temporary folder ([`bundle::in_temporary_folder`]).
 pub fn run(args: &[String]) -> Result<(), Error> {
     let options = args::parse(args)?;
     if options.help {
@@ -45,10 +46,18 @@ pub fn run(args: &[String]) -> Result<(), Error> {
     }
     let built = bundle::bundle(&options)?;
     eprintln!(
-        "kui-bundle: {} ({}) signed and checked",
+        "kui-bundle: {} ({}) signed, checked and registered",
         built.app.display(),
         built.facts.id
     );
+    if bundle::in_temporary_folder(&built.app, &std::env::temp_dir()) {
+        eprintln!(
+            "kui-bundle: warning: {} is in a temporary folder, where macOS binds no URL scheme \
+             to an app even once registered: its links will not open it. Build it elsewhere \
+             (CARGO_TARGET_DIR, or the target-dir in a cargo config).",
+            built.app.display()
+        );
+    }
     println!("{}", built.app.display());
     let (env, app_args) = (&options.env, &options.app_args);
     match &options.launch {

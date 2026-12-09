@@ -76,6 +76,27 @@ fn bundle_path(output: &Output) -> PathBuf {
     PathBuf::from(stdout.lines().next().expect("a path on stdout"))
 }
 
+/// Takes the bundles the tool registered with LaunchServices (each run
+/// registers its bundle, `lsregister -f`) out of its database again, so the
+/// probe's scheme is not left claimed; then removes the probe crate.
+fn clean_up(dir: &Path) {
+    for profile in ["debug", "release"] {
+        let folder = dir.join("target").join(profile).join("bundle");
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for app in entries.flatten() {
+            let unregistered = Command::new(kui_bundle::bundle::LSREGISTER)
+                .arg("-u")
+                .arg(app.path())
+                .output()
+                .expect("run lsregister");
+            assert!(unregistered.status.success(), "{unregistered:?}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn tool(program: &str, args: &[&str], path: &Path) -> Output {
     Command::new(program)
         .args(args)
@@ -98,10 +119,16 @@ fn plist_value(plist: &Path, key: &str) -> String {
 fn a_headless_crate_bundles_signs_and_checks() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-e2e");
     probe_crate(&dir);
-    let app = bundle_path(&kui_bundle(&dir, &[]));
+    let first = kui_bundle(&dir, &[]);
+    let app = bundle_path(&first);
     assert_eq!(
         app,
         dir.join("target/debug/bundle").join(format!("{NAME}.app"))
+    );
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        stderr.contains("signed, checked and registered") && !stderr.contains("warning"),
+        "registered, outside a temporary folder: {stderr}"
     );
 
     let contents = app.join("Contents");
@@ -202,7 +229,7 @@ fn a_headless_crate_bundles_signs_and_checks() {
             .contains("kui-bundle-probe: [package.metadata.kui.bundle]: unknown key `url_schemez`"),
         "{stderr}"
     );
-    fs::remove_dir_all(&dir).unwrap();
+    clean_up(&dir);
 }
 
 /// `--run` runs the inner executable here, its output on the tool's stdout
@@ -364,5 +391,5 @@ fn the_launch_modes_work_for_a_headless_probe() {
     let record = fs::read_to_string(root.join(format!("{NAME}.launch.txt"))).expect("the record");
     assert!(record.contains("readings: 1 (the first only)"), "{record}");
     assert!(record.contains("verdict: PASS"), "{record}");
-    fs::remove_dir_all(&dir).unwrap();
+    clean_up(&dir);
 }

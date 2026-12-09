@@ -26,7 +26,7 @@ Options:
       --sign <identity>      codesign identity (default: -, ad hoc)
   -h, --help                 print this text
 
-Launching (optional, after the bundle is signed and checked):
+Launching (optional, after the bundle is signed, checked and registered):
       --open                 launch through LaunchServices, as a user would: open -n
       --stdout <file>        with --open: the app's stdout goes to this file
       --stderr <file>        with --open: the app's stderr goes to this file
@@ -45,8 +45,10 @@ Launching (optional, after the bundle is signed and checked):
 
 The bundle facts come from [package.metadata.kui.bundle] in the package's
 Cargo.toml (see crates/kui-bundle/README.md). The bundle is written to
-<target-dir>/<profile>/bundle/<Name>.app; its path is printed on stdout once
-the bundle is signed and checked, before any launch.";
+<target-dir>/<profile>/bundle/<Name>.app, signed, checked and registered with
+LaunchServices (lsregister -f) on every run; its path is printed on stdout
+then, before any launch. In a temporary folder (/tmp, /var/folders) macOS binds
+no URL scheme to it: the tool warns.";
 
 /// The argument cargo puts first when it runs this binary as the
 /// `kui-bundle` subcommand (`cargo kui-bundle ...` runs
