@@ -78,13 +78,13 @@ const OVER: TileKind = TileKind(9);
 /// where the probe's is 5.
 static THICK_RAISED: Recipe = Recipe {
     border_w: 3.0,
-    ..*FEEL.recipe(Part::Raised, Finish::Neutral)
+    ..*FEEL.recipe(Part::RAISED, Finish::Neutral)
 };
 
 /// The probe's Raised recipe with another rim colour: the same inset,
 /// another look.
 static TINTED_RAISED: Recipe = {
-    let probe = *FEEL.recipe(Part::Raised, Finish::Neutral);
+    let probe = *FEEL.recipe(Part::RAISED, Finish::Neutral);
     Recipe {
         states: [StateLook {
             border: Token::FloatRim,
@@ -105,7 +105,7 @@ const fn with_raised(raised: &'static Recipe) -> [[&'static Recipe; FINISHES]; P
     let mut out = [[raised; FINISHES]; PARTS];
     let mut p = 0;
     while p < PARTS {
-        if p != Part::Raised as usize {
+        if !Part::ALL[p].is(Part::RAISED) {
             let mut f = 0;
             while f < FINISHES {
                 out[p][f] = FEEL.recipe(Part::ALL[p], Finish::ALL[f]);
@@ -245,7 +245,7 @@ impl Body for SpyBody {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let spy = rd.widget::<Spy>();
         let c = cx.constraints();
-        let recipe = spy.look.recipe(rd, Part::Raised, Finish::Neutral);
+        let recipe = spy.look.recipe(rd, Part::RAISED, Finish::Neutral);
         INSET.with(|inset| inset.set(Some(chassis_inset(recipe))));
         MEASURED.with(|log| {
             log.borrow_mut().push(Seen {

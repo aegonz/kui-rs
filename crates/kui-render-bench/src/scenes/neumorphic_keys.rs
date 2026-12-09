@@ -107,7 +107,7 @@ fn palette() -> [PaletteEntry; TOKENS.len()] {
 /// points), in the order and form `kui_widgets::feel::paint_part` records
 /// them through kui-core's paint verbs, its colours by [`slot`].
 fn key_quads(rect: [f32; 4], out: &mut Vec<QuadRec>) {
-    let recipe = THEME.feel().recipe(Part::Key, Finish::Neutral);
+    let recipe = THEME.feel().recipe(Part::KEY, Finish::Neutral);
     let st = recipe.look(State::Idle);
     assert_eq!(
         st.border,

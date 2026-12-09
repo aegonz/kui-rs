@@ -391,8 +391,8 @@ impl Registry {
 /// use kui_widgets::{Feel, Token};
 ///
 /// // Start from a theme crate's bundle (such as from `kui-theme-rubber`).
-/// static DENSE_KEY: Recipe = *FEEL.recipe(Part::Key, Finish::Neutral);
-/// static DENSE: Feel = FEEL.derive("Dense").with(Part::Key, Finish::Neutral, &DENSE_KEY);
+/// static DENSE_KEY: Recipe = *FEEL.recipe(Part::KEY, Finish::Neutral);
+/// static DENSE: Feel = FEEL.derive("Dense").with(Part::KEY, Finish::Neutral, &DENSE_KEY);
 ///
 /// let mut phases = Phases::new(Config::default(), || {}, ());
 /// let mut lease = phases.lease();

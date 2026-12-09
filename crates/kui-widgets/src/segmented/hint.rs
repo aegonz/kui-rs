@@ -1,7 +1,7 @@
 //! [`Hint`]: a standalone or embedded keycap hint widget drawn through
-//! [`Part::Hint`].
+//! [`Part::HINT`].
 //!
-//! Draws the active theme feel's [`Part::Hint`] recipe (`State::Idle` by
+//! Draws the active theme feel's [`Part::HINT`] recipe (`State::Idle` by
 //! default, [`State::Disabled`] interlock look when its action is disabled per
 //! `MT-D6 Q3`) with text read from a static [`Text`], cell `Lens`/`LensAt`,
 //! or [`Memo`]. Cell updates repaint only the `Hint` node (and with
@@ -26,7 +26,7 @@ use crate::widget::Widget;
 
 use super::sources::BoolSource;
 
-/// Keycap hint widget: renders a compact key label inside [`Part::Hint`].
+/// Keycap hint widget: renders a compact key label inside [`Part::HINT`].
 ///
 /// Use standalone (`ui.add(Hint::of(cell, style))`) or pass a slice to
 /// [`super::Segmented::hints`].
@@ -99,7 +99,7 @@ impl Hint<Text, bool> {
 
 impl<Source, Dis> Hint<Source, Dis> {
     /// Mark the keycap disabled from a static `bool` or cell lens (`Local`,
-    /// `Latest`, or `Shared`), read in Paint only (`Part::Hint`'s
+    /// `Latest`, or `Shared`), read in Paint only (`Part::HINT`'s
     /// [`State::Disabled`] look).
     #[must_use]
     pub fn disabled<D: BoolSource>(self, disabled: D) -> Hint<Source, D> {
@@ -149,7 +149,7 @@ impl<Source: LabelSource, Dis: BoolSource> Widget for Hint<Source, Dis> {
     type Body = HintBody<Source, Dis>;
 
     fn spec(&self) -> MountSpec {
-        let chassis = Part::Hint.chassis();
+        let chassis = Part::HINT.chassis();
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: chassis.reserve.glyph_run(self.reserve_glyphs),
@@ -169,7 +169,7 @@ pub struct HintBody<Source = Text, Dis = bool>(PhantomData<fn() -> (Source, Dis)
 impl<Source: LabelSource, Dis: BoolSource> Body for HintBody<Source, Dis> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let hint = rd.widget::<Hint<Source, Dis>>();
-        let layout = hint.look.layout(rd, Part::Hint);
+        let layout = hint.look.layout(rd, Part::HINT);
         let measured = if hint.fixed_chars == 0 {
             hint.source.measure_source(rd, cx, hint.style)
         } else {
@@ -197,7 +197,7 @@ impl<Source: LabelSource, Dis: BoolSource> Body for HintBody<Source, Dis> {
         }
         let hint = rd.widget::<Hint<Source, Dis>>();
         let look = hint.look;
-        let recipe = look.recipe(rd, Part::Hint, Finish::Neutral);
+        let recipe = look.recipe(rd, Part::HINT, Finish::Neutral);
         let state = if hint.disabled.read_bool(rd) {
             State::Disabled
         } else {

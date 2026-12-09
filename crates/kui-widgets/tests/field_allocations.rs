@@ -67,12 +67,12 @@ const TEAL: Palette = kui_widgets::probe::PALETTE
 
 static ALT_BAY: Recipe = Recipe {
     radius: kui_widgets::feel::Corners::all(4.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::SUNKEN, Finish::Neutral)
 };
 
 static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("field alloc alt")
-    .part(Part::Bay, &ALT_BAY);
+    .part(Part::SUNKEN, &ALT_BAY);
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 256 << 10,

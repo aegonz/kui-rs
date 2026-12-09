@@ -218,7 +218,7 @@ impl<A: Tiles> Body for TileFrameBody<A> {
         let frame = rd.widget::<TileFrame<A>>();
         let look = frame.look;
         let size = cx.size();
-        let recipe = look.recipe(rd, Part::Raised, Finish::Neutral);
+        let recipe = look.recipe(rd, Part::RAISED, Finish::Neutral);
         if let Some(lift) = cx.row(usize::from(LIFT)) {
             cx.group(lift, |cx| {
                 let part = PartDraw::new(recipe, State::Idle, [0.0, 0.0, size.width, size.height]);

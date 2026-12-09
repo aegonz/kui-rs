@@ -49,11 +49,11 @@ const TEAL: Palette = kui_widgets::probe::PALETTE
 
 static ALT_KEY: Recipe = Recipe {
     radius: kui_widgets::feel::Corners::all(4.0),
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("controls alt")
-    .part(Part::Key, &ALT_KEY);
+    .part(Part::KEY, &ALT_KEY);
 
 static WIDE_KEY_LAYOUT: Layout = Layout {
     insets: EdgeInsets {
@@ -66,11 +66,11 @@ static WIDE_KEY_LAYOUT: Layout = Layout {
 };
 static WIDE_KEY: Recipe = Recipe {
     layout: &WIDE_KEY_LAYOUT,
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static WIDE_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("controls wide")
-    .part(Part::Key, &WIDE_KEY);
+    .part(Part::KEY, &WIDE_KEY);
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 256 << 10,
@@ -479,7 +479,7 @@ fn labeled_button_measures_insets_baseline_paints_ink_press_shift_and_rebind_res
         .width
         / 2.0;
     let insets = kui_widgets::probe::FEEL
-        .recipe(Part::Key, Finish::Neutral)
+        .recipe(Part::KEY, Finish::Neutral)
         .layout
         .insets;
     assert_eq!(r_un[2], 30.0);
@@ -760,7 +760,7 @@ fn toggle_latch_states_indicator_pip_ink_hover_outranking_and_keyboard_pointer()
     assert!(r_sib[1] > 0.0 && r_sib[1] + r_sib[3] < r_ta[1] + r_ta[3]);
     assert_ne!(r_sib[1], r_spc[1]);
     let insets = kui_widgets::probe::FEEL
-        .recipe(Part::Key, Finish::Neutral)
+        .recipe(Part::KEY, Finish::Neutral)
         .layout
         .insets;
     let auto_w = phases
@@ -841,7 +841,7 @@ fn toggle_latch_states_indicator_pip_ink_hover_outranking_and_keyboard_pointer()
     );
     let [_, py0, _, py1] = q_prim.last().unwrap().rect;
     let prim_rect = bounds_of(&phases, tp);
-    // Toggle mounts as a segment root (`Part::Key.chassis()`), so quad rects are in local points.
+    // Toggle mounts as a segment root (`Part::KEY.chassis()`), so quad rects are in local points.
     let expected_pip_cy = 0.5 * (prim_rect[3] - prim_rect[1]) + 1.5;
     assert!(((0.5 * (py0 + py1)) - expected_pip_cy).abs() <= 0.5);
     assert_eq!(g_prim[0].color(), look.paint(Token::AccentInk).word());
@@ -1143,7 +1143,7 @@ fn labeled_controls_have_zero_literal_colours_plus_planted_control() {
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut pending = Pending::new();
     step_frame(&mut phases, &mut delta, true);
-    // Focus the first button so FocusRing quads are also audited.
+    // Focus the first button so FOCUS_RING quads are also audited.
     send_inputs(&mut phases, &mut pending, &mut delta, &tab());
 
     let replay = replay_delta(&phases);
@@ -1387,13 +1387,13 @@ fn theme_scheme_palette_and_feel_switches_on_labeled_controls() {
     assert!(shown && lane_counts(v) == [0, 0, 0, 0]);
     assert!(delta.segments().is_empty() && !delta.palette_writes().is_empty());
 
-    // Feel switch changing Part::Key recipe only (same layout): 0 Measure, 2 Paints (Button + Toggle, NOT Label!).
+    // Feel switch changing Part::KEY recipe only (same layout): 0 Measure, 2 Paints (Button + Toggle, NOT Label!).
     themes.set_feel(&mut phases.lease(), alt);
     let (v, shown) = step_frame(&mut phases, &mut delta, false);
     assert!(shown);
     assert_eq!(lane_counts(v), [0, 0, 0, 2]);
 
-    // Feel switch changing Part::Key layout insets: re-measures and repaints Button + Toggle.
+    // Feel switch changing Part::KEY layout insets: re-measures and repaints Button + Toggle.
     themes.set_feel(&mut phases.lease(), wide);
     let (v, shown) = step_frame(&mut phases, &mut delta, false);
     assert!(shown);
@@ -1756,7 +1756,7 @@ fn assert_narrow_controls_at_scale(scale: f32) {
     }
 
     let insets = kui_widgets::probe::FEEL
-        .recipe(Part::Key, Finish::Neutral)
+        .recipe(Part::KEY, Finish::Neutral)
         .layout
         .insets;
     let (cfg, style) = text_config();

@@ -202,10 +202,10 @@ impl ScrollAxes {
 /// let st = phases.lease().insert_state(ScrollState::new);
 /// let sc = Scroll::new(st)
 ///     .axes(ScrollAxes::Both)
-///     .chassis(Elevation::Bay)
+///     .chassis(Elevation::Sunken)
 ///     .scrollbar(true);
 /// assert_eq!(sc.axes, ScrollAxes::Both);
-/// assert_eq!(sc.chassis, Some(Elevation::Bay));
+/// assert_eq!(sc.chassis, Some(Elevation::Sunken));
 /// assert!(sc.scrollbar);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,13 +474,13 @@ mod tests {
 
     #[test]
     fn chassis_inset_clears_rim_and_rounded_corners() {
-        let deck = probe::FEEL.recipe(Part::Deck, Finish::Neutral);
+        let deck = probe::FEEL.recipe(Part::BASE, Finish::Neutral);
         assert_eq!(chassis_inset(deck), 0.0);
 
-        let bay = probe::FEEL.recipe(Part::Bay, Finish::Neutral);
+        let bay = probe::FEEL.recipe(Part::SUNKEN, Finish::Neutral);
         let d = chassis_inset(bay);
         assert!(d >= bay.border_w);
-        // Corner of the inset port `(d, d)` lies strictly inside `Bay`'s inner
+        // Corner of the inset port `(d, d)` lies strictly inside `SUNKEN`'s inner
         // corner radius (`r - border_w = 9.0` centered at `(10.0, 10.0)`).
         let r = bay.radius.radii().top_left;
         let r_in = r - bay.border_w;

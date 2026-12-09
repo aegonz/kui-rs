@@ -87,7 +87,7 @@ impl Body for SwatchBody {
         let recipe = swatch.look.recipe(rd, swatch.part, swatch.finish);
         let ring = swatch
             .ring
-            .then(|| swatch.look.recipe(rd, Part::FocusRing, swatch.finish));
+            .then(|| swatch.look.recipe(rd, Part::FOCUS_RING, swatch.finish));
         let size = cx.size();
         let part = PartDraw::new(recipe, swatch.state, [0.0, 0.0, size.width, size.height]);
         let _ink = paint_part(cx, swatch.look, part.ring(ring));
@@ -100,7 +100,7 @@ impl Widget for Swatch {
     fn spec(&self) -> MountSpec {
         MountSpec {
             reserve: RecordReserve::NONE
-                .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
+                .records(KindId::Quad, Part::KEY.cap() + Part::FOCUS_RING.cap()),
             ..MountSpec::new(NodeKind::new(2)).segment(SegmentSpec {
                 overlay: false,
                 root: false,

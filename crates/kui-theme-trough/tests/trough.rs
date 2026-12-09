@@ -8,7 +8,7 @@
 //! - `CLOUD` dark Primary hover visibility (distinct hover face and dark rim).
 //! - Prototype sRGB color-mix values and rim-over-face alpha solving.
 //! - CNC [`TROUGH`] caps (`fits()`), bordered Positive/Negative finishes,
-//!   machined radii, flush `Part::FieldRing`, and scroll metrics distinct from
+//!   machined radii, flush `Part::FIELD_RING`, and scroll metrics distinct from
 //!   Soft Rubber and `probe::FEEL`.
 //! - Zero literal colours (`Paint::Literal` / `QUAD_AUX_LITERAL`) across all
 //!   parts, finishes, and states.
@@ -33,6 +33,7 @@ use kui_theme_trough::{
     CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PERSIMMON, PLUM, THEME_DARK, THEME_LIGHT,
     TROUGH, TROUGH_SCROLL_METRICS,
 };
+use kui_widgets::dashboard;
 use kui_widgets::feel::Press;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
 use kui_widgets::{
@@ -224,13 +225,13 @@ fn cloud_dark_primary_hover_contrasts_visibly_in_tokens_and_pixels() {
     let cloud_dark = Theme::new(MACHINED_DARK, CLOUD, &TROUGH);
     let swatches = [
         Swatch {
-            part: Part::Key,
+            part: Part::KEY,
             finish: Finish::Primary,
             state: State::Idle,
             ring: false,
         },
         Swatch {
-            part: Part::Key,
+            part: Part::KEY,
             finish: Finish::Primary,
             state: State::Hover,
             ring: false,
@@ -295,7 +296,7 @@ fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
     );
 
     // CNC Trough neutral key: 10 pt radius, hairline border, 0.5 pt vertical press.
-    let key = TROUGH.recipe(Part::Key, Finish::Neutral);
+    let key = TROUGH.recipe(Part::KEY, Finish::Neutral);
     assert_eq!(key.radius.radii().top_left, 10.0);
     assert_eq!(key.border_w, 1.0);
     assert_eq!(key.look(State::Idle).border, Token::Hairline);
@@ -311,7 +312,7 @@ fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
         }
     );
     for finish in Finish::ALL {
-        let r = TROUGH.recipe(Part::Key, finish);
+        let r = TROUGH.recipe(Part::KEY, finish);
         assert_eq!(r.motion[kui_widgets::feel::Motion::PressIn as usize].ms, 0);
         let rel = r.motion[kui_widgets::feel::Motion::Release as usize];
         assert!(rel.ms > 0 && rel.ms <= 160, "{finish:?}: rel.ms={}", rel.ms);
@@ -323,19 +324,19 @@ fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
         (Finish::Positive, Token::PositiveInk),
         (Finish::Negative, Token::NegativeInk),
     ] {
-        let r = TROUGH.recipe(Part::Key, finish);
+        let r = TROUGH.recipe(Part::KEY, finish);
         assert_eq!(r.radius.radii().top_left, 10.0);
         assert_eq!(r.border_w, 1.0);
         assert_eq!(r.look(State::Idle).border, Token::Hairline);
         assert_eq!(r.look(State::Idle).ink, expected_ink);
-        assert_ne!(r, RUBBER.recipe(Part::Key, finish));
-        assert_ne!(r, probe::FEEL.recipe(Part::Key, finish));
+        assert_ne!(r, RUBBER.recipe(Part::KEY, finish));
+        assert_ne!(r, probe::FEEL.recipe(Part::KEY, finish));
     }
 
     // Flush machined field ring differs from Soft Rubber's offset field ring.
     assert_ne!(
-        TROUGH.recipe(Part::FieldRing, Finish::Neutral),
-        RUBBER.recipe(Part::FieldRing, Finish::Neutral)
+        TROUGH.recipe(Part::FIELD_RING, Finish::Neutral),
+        RUBBER.recipe(Part::FIELD_RING, Finish::Neutral)
     );
 
     // Derived variants over exported consts stay valid.
@@ -381,7 +382,7 @@ impl Body for SwatchBody {
         let recipe = swatch.look.recipe(rd, swatch.part, swatch.finish);
         let ring = swatch
             .ring
-            .then(|| swatch.look.recipe(rd, Part::FocusRing, swatch.finish));
+            .then(|| swatch.look.recipe(rd, Part::FOCUS_RING, swatch.finish));
         let size = cx.size();
         let draw = PartDraw::new(recipe, swatch.state, [0.0, 0.0, size.width, size.height]);
         let _ink = paint_part(cx, swatch.look, draw.ring(ring));
@@ -394,7 +395,7 @@ impl Widget for Swatch {
     fn spec(&self) -> MountSpec {
         MountSpec {
             reserve: RecordReserve::NONE
-                .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
+                .records(KindId::Quad, Part::KEY.cap() + Part::FOCUS_RING.cap()),
             ..MountSpec::new(NodeKind::new(2)).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -582,7 +583,7 @@ fn trough_records_carry_zero_color_literals() {
                     part,
                     finish,
                     state,
-                    ring: matches!(part, Part::Key) && matches!(state, State::Idle),
+                    ring: part == Part::KEY && matches!(state, State::Idle),
                 });
             }
         }
@@ -603,8 +604,8 @@ fn trough_records_carry_zero_color_literals() {
                     ui.add(Button::new(()).finish(finish).key(i as u64));
                 }
                 for (i, elev) in [
-                    Elevation::Deck,
-                    Elevation::Bay,
+                    Elevation::Base,
+                    Elevation::Sunken,
                     Elevation::Raised,
                     Elevation::Float,
                 ]
@@ -699,14 +700,14 @@ fn oracle_pixels_across_parts_states_finishes_and_scales() {
                 part,
                 finish: Finish::Neutral,
                 state,
-                ring: matches!(part, Part::Key) && matches!(state, State::Selected),
+                ring: part == Part::KEY && matches!(state, State::Selected),
             });
         }
     }
     for finish in [Finish::Primary, Finish::Positive, Finish::Negative] {
         for state in State::ALL {
             swatches.push(Swatch {
-                part: Part::Key,
+                part: Part::KEY,
                 finish,
                 state,
                 ring: false,
@@ -830,7 +831,7 @@ impl Component for SwitchScreen {
                         ui.add(Button::new(()).finish(finish));
                     });
                 }
-                ui.surface(Elevation::Bay).show(|ui| {
+                ui.surface(Elevation::Sunken).show(|ui| {
                     ui.sized(SizedBox::fixed(Size::new(80.0, 24.0)))
                         .show(|_| {});
                 });
@@ -1038,25 +1039,25 @@ fn full_fidelity_gradients_bevel_catchlights_and_inset_cushions() {
 
     let swatches = [
         Swatch {
-            part: Part::Key,
+            part: Part::KEY,
             finish: Finish::Neutral,
             state: State::Idle,
             ring: false,
         },
         Swatch {
-            part: Part::Key,
+            part: Part::KEY,
             finish: Finish::Neutral,
             state: State::Pressed,
             ring: false,
         },
         Swatch {
-            part: Part::Key,
+            part: Part::KEY,
             finish: Finish::Positive,
             state: State::Selected,
             ring: false,
         },
         Swatch {
-            part: Part::Bay,
+            part: Part::SUNKEN,
             finish: Finish::Neutral,
             state: State::Idle,
             ring: false,
@@ -1130,10 +1131,10 @@ fn full_fidelity_gradients_bevel_catchlights_and_inset_cushions() {
 }
 
 /// MT-D6 §11 test 8: `TROUGH`'s `Refused` drawn records differ from every
-/// other state's in every finish of `ActionPad` and `Readout`.
+/// other state's in every finish of `ACTION_PAD` and `READOUT`.
 #[test]
 fn trough_refused_records_differ_from_every_other_state() {
-    for part in [Part::ActionPad, Part::Readout] {
+    for part in [dashboard::ACTION_PAD, Part::READOUT] {
         for finish in Finish::ALL {
             let swatches: Vec<Swatch> = State::ALL
                 .into_iter()
@@ -1197,7 +1198,7 @@ fn trough_refused_records_differ_from_every_other_state() {
 /// MT-D6 §11 tests 9 (data) & 10 (aliases): under both `RUBBER` and `TROUGH`,
 /// every new recipe has instant motion and `EffectSet::NONE`, non-toned
 /// columns alias `Neutral` by pointer, toned columns differ from `Neutral`,
-/// `RowMark`'s `Primary`/`Warning` differ from `Neutral`, and toned `Chip`
+/// `ROW_MARK`'s `Primary`/`Warning` differ from `Neutral`, and toned `CHIP`
 /// columns differ in ink from `Neutral`.
 #[test]
 fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
@@ -1223,15 +1224,15 @@ fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
                 );
             }
         }
-        // MicroKey scales under RUBBER (0.982) and keeps scale 1.0 under TROUGH; StripKey is NONE.
-        let micro_scale = feel.recipe(Part::MicroKey, Finish::Neutral).press.scale;
+        // MICRO_KEY scales under RUBBER (0.982) and keeps scale 1.0 under TROUGH; STRIP_KEY is NONE.
+        let micro_scale = feel.recipe(Part::MICRO_KEY, Finish::Neutral).press.scale;
         if std::ptr::eq(feel, &raw const RUBBER) {
             assert!(micro_scale < 1.0, "RUBBER MicroKey scales on press");
         } else {
             assert_eq!(micro_scale, 1.0, "TROUGH MicroKey has scale 1.0");
         }
         assert_eq!(
-            feel.recipe(Part::StripKey, Finish::Neutral).press,
+            feel.recipe(Part::STRIP_KEY, Finish::Neutral).press,
             Press::NONE,
             "{} StripKey has Press::NONE",
             feel.name
@@ -1264,20 +1265,20 @@ fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
             }
         }
         let mark_n = feel
-            .recipe(Part::RowMark, Finish::Neutral)
+            .recipe(Part::ROW_MARK, Finish::Neutral)
             .look(State::Idle);
         assert_ne!(
-            feel.recipe(Part::RowMark, Finish::Primary)
+            feel.recipe(Part::ROW_MARK, Finish::Primary)
                 .look(State::Idle),
             mark_n
         );
         assert_ne!(
-            feel.recipe(Part::RowMark, Finish::Warning)
+            feel.recipe(Part::ROW_MARK, Finish::Warning)
                 .look(State::Idle),
             mark_n
         );
         let chip_n_ink = feel
-            .recipe(Part::Chip, Finish::Neutral)
+            .recipe(Part::CHIP, Finish::Neutral)
             .look(State::Idle)
             .ink;
         for finish in [
@@ -1287,7 +1288,7 @@ fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
             Finish::Warning,
         ] {
             assert_ne!(
-                feel.recipe(Part::Chip, finish).look(State::Idle).ink,
+                feel.recipe(Part::CHIP, finish).look(State::Idle).ink,
                 chip_n_ink,
                 "{} Chip {finish:?} ink must differ from Neutral",
                 feel.name
@@ -1342,7 +1343,7 @@ impl Widget for RunSwatch {
     fn spec(&self) -> MountSpec {
         MountSpec {
             reserve: RecordReserve::NONE
-                .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
+                .records(KindId::Quad, Part::KEY.cap() + Part::FOCUS_RING.cap()),
             ..MountSpec::new(NodeKind::new(3)).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -1637,7 +1638,7 @@ fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
         let new_only: Vec<RunSwatch> = swatches
             .iter()
             .copied()
-            .filter(|s| (s.part as usize) >= 7 && s.state == State::Idle)
+            .filter(|s| s.part.id().local() >= 7 && s.state == State::Idle)
             .collect();
         let (_, new_t) = render_run_grid(
             &trough_light,
@@ -1695,7 +1696,11 @@ fn assert_positioned_runs_render_distinct_pixels(theme: &Theme) {
         (Position::First, Axis::Column),
         (Position::Last, Axis::Column),
     ];
-    for part in [Part::GroupSegment, Part::StripSegment, Part::ActionPad] {
+    for part in [
+        Part::GROUP_SEGMENT,
+        Part::STRIP_SEGMENT,
+        dashboard::ACTION_PAD,
+    ] {
         let pos_swatches: Vec<RunSwatch> = pos_cases
             .iter()
             .map(|&(position, axis)| RunSwatch {
@@ -1726,7 +1731,7 @@ fn assert_positioned_runs_render_distinct_pixels(theme: &Theme) {
 
 /// MT-D6 §11 test 4b: `Refused` differs from every other state in every finish
 /// and scheme by at least 32 pixels at 1x (scaled by `scale^2`) by >= 8/255 in
-/// one channel, at `Only`/`First`/`Last` for `ActionPad` and `Only` for `Readout`,
+/// one channel, at `Only`/`First`/`Last` for `ACTION_PAD` and `Only` for `READOUT`,
 /// plus a planted negative control that passes `fits()` and fails 4b.
 #[test]
 fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
@@ -1750,14 +1755,14 @@ fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
                 (Position::First, Axis::Column),
                 (Position::Last, Axis::Column),
             ] {
-                let diff = min_refused_diff_pixels(theme, Part::ActionPad, pos, axis, scale);
+                let diff = min_refused_diff_pixels(theme, dashboard::ACTION_PAD, pos, axis, scale);
                 assert!(
                     diff >= min_px,
                     "{label} ActionPad {pos:?}/{axis:?} at {scale}x: min_diff={diff} < {min_px}"
                 );
             }
             let diff =
-                min_refused_diff_pixels(theme, Part::Readout, Position::Only, Axis::Row, scale);
+                min_refused_diff_pixels(theme, Part::READOUT, Position::Only, Axis::Row, scale);
             assert!(
                 diff >= min_px,
                 "{label} Readout Only at {scale}x: min_diff={diff} < {min_px}"
@@ -1778,7 +1783,7 @@ fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
     static FAKE_REFUSED_LAYERS: [Layer; 1] = [Layer::Face(Fill::Flat(Token::PressLo))];
     static FAKE_IDLE_LAYERS: [Layer; 1] = [Layer::Face(Fill::Flat(Token::Bay))];
     static FAKE_READOUT: Recipe = {
-        let mut r = *TROUGH.recipe(Part::Readout, Finish::Neutral);
+        let mut r = *TROUGH.recipe(Part::READOUT, Finish::Neutral);
         let idle = StateLook {
             border: Token::BezelRim,
             ink: Token::Text,
@@ -1794,14 +1799,14 @@ fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
     };
     static FAKE_FEEL: Feel = TROUGH
         .derive("fake-refused-same-color")
-        .part(Part::Readout, &FAKE_READOUT);
+        .part(Part::READOUT, &FAKE_READOUT);
     assert!(
         FAKE_FEEL.fits(),
         "planted control must pass structural Feel::fits()"
     );
     let fake_theme = Theme::new(SAME_COLOR_SCHEME, PERSIMMON, &FAKE_FEEL);
     let fake_diff =
-        min_refused_diff_pixels(&fake_theme, Part::Readout, Position::Only, Axis::Row, 1.0);
+        min_refused_diff_pixels(&fake_theme, Part::READOUT, Position::Only, Axis::Row, 1.0);
     assert_eq!(
         fake_diff, 0,
         "planted control with equal scheme color must fail 4b (diff={fake_diff} < 32)"

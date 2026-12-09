@@ -6,7 +6,7 @@
 //! - Verifies a 1:1 layout-and-widget mirror of `kui_reference::Reference`
 //!   on `kui::App`'s root (`AppRoot`'s deck, `Surface::raised`, `Divider`,
 //!   `CounterPanel`, `FormPanel` with `GridLayout` + `TextField` + `Spacer`,
-//!   and `ListPanel` with `Scroll::new(st).chassis(Elevation::Bay)` + `1,000`
+//!   and `ListPanel` with `Scroll::new(st).chassis(Elevation::Sunken)` + `1,000`
 //!   keyed `ListRow`s) against `kui_oracle` under `OracleTolerance::SDF_EDGES`
 //!   (`0` interior diff) at `1x` and `2x`, with `0` exterior pixel bleed
 //!   outside the scroll viewport.
@@ -216,7 +216,7 @@ impl Component for FullRa0Scene {
                                 );
                                 ui.scroll(scroll)
                                     .flex(1)
-                                    .chassis(Elevation::Bay)
+                                    .chassis(Elevation::Sunken)
                                     .show(|ui| {
                                         ui.padding(EdgeInsets::symmetric(10.0, 8.0)).show(|ui| {
                                             ui.column().gap(4.0).hug().stretch().show(|ui| {

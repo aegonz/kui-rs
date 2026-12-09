@@ -243,27 +243,27 @@ static FX_CUE_ONLY: EffectSet = EffectSet::NONE.on(Cue::Activate, &CUE_BURST);
 
 static FEEL_DRIFT_A: Feel = PROBE_FEEL
     .derive("DriftA")
-    .fx(Part::Key, Finish::Neutral, &FX_DRIFT_A);
+    .fx(Part::KEY, Finish::Neutral, &FX_DRIFT_A);
 static FEEL_DRIFT_B: Feel = PROBE_FEEL
     .derive("DriftB")
-    .fx(Part::Key, Finish::Neutral, &FX_DRIFT_B);
+    .fx(Part::KEY, Finish::Neutral, &FX_DRIFT_B);
 static FEEL_DRIFT_SEL_FOCUS: Feel =
     PROBE_FEEL
         .derive("DriftSelFocus")
-        .fx(Part::Key, Finish::Neutral, &FX_DRIFT_SEL_FOCUS);
+        .fx(Part::KEY, Finish::Neutral, &FX_DRIFT_SEL_FOCUS);
 static FEEL_PULSE: Feel =
     PROBE_FEEL
         .derive("PulseOnly")
-        .fx(Part::Key, Finish::Neutral, &FX_PULSE_IDLE);
+        .fx(Part::KEY, Finish::Neutral, &FX_PULSE_IDLE);
 static FEEL_STILL_FROM_DRIFT: Feel = FEEL_DRIFT_A.derive("StillDrift").still();
 static FEEL_CLEARED_DRIFT: Feel =
     FEEL_DRIFT_A
         .derive("ClearedDrift")
-        .fx(Part::Key, Finish::Neutral, &EffectSet::NONE);
+        .fx(Part::KEY, Finish::Neutral, &EffectSet::NONE);
 static FEEL_CUE_ONLY: Feel =
     PROBE_FEEL
         .derive("CueOnly")
-        .fx(Part::Key, Finish::Neutral, &FX_CUE_ONLY);
+        .fx(Part::KEY, Finish::Neutral, &FX_CUE_ONLY);
 
 const _: () = assert!(PROBE_FEEL.fits() && PROBE_FEEL.idles());
 const _: () = assert!(FEEL_DRIFT_A.fits() && !FEEL_DRIFT_A.idles());
@@ -1317,7 +1317,7 @@ static FX_DRIFT_A_SLOW: EffectSet = EffectSet::NONE.ambient(&DRIFT_IDLE_A_SLOW);
 static FEEL_DRIFT_A_SLOW: Feel =
     PROBE_FEEL
         .derive("DriftASlow")
-        .fx(Part::Key, Finish::Neutral, &FX_DRIFT_A_SLOW);
+        .fx(Part::KEY, Finish::Neutral, &FX_DRIFT_A_SLOW);
 
 /// The burst drift's records under `feel`, after one full frame.
 fn drift_records_under(feel: &'static Feel) -> Vec<EmitterRec> {
@@ -1371,7 +1371,7 @@ const NS0: u64 = 7_000_000_000;
 static FEEL_DRIFT_A_PRIMARY: Feel =
     FEEL_DRIFT_A
         .derive("DriftAPrimary")
-        .fx(Part::Key, Finish::Primary, &FX_DRIFT_B);
+        .fx(Part::KEY, Finish::Primary, &FX_DRIFT_B);
 const _: () = assert!(FEEL_DRIFT_A_PRIMARY.fits() && !FEEL_DRIFT_A_PRIMARY.idles());
 
 /// A Neutral and a Primary button, both following the window's feel.
@@ -1909,7 +1909,7 @@ static FX_DRIFT_AND_CUES: EffectSet = EffectSet::NONE
 static FEEL_DRIFT_AND_CUES: Feel =
     PROBE_FEEL
         .derive("DriftAndCues")
-        .fx(Part::Key, Finish::Neutral, &FX_DRIFT_AND_CUES);
+        .fx(Part::KEY, Finish::Neutral, &FX_DRIFT_AND_CUES);
 static FEEL_DRIFT_AND_CUES_STILL: Feel = FEEL_DRIFT_AND_CUES.derive("DriftAndCuesStill").still();
 const _: () = assert!(FEEL_DRIFT_AND_CUES.fits() && FEEL_DRIFT_AND_CUES_STILL.fits());
 
@@ -2136,7 +2136,7 @@ fn fits_refuses_a_reach_overrun_an_undrawable_curve_and_a_pointer_drift() {
     static FEEL_PAST_REACH: Feel =
         PROBE_FEEL
             .derive("PastReach")
-            .fx(Part::Key, Finish::Neutral, &FX_PAST_REACH);
+            .fx(Part::KEY, Finish::Neutral, &FX_PAST_REACH);
     assert!(!FEEL_PAST_REACH.fits());
 }
 
@@ -2166,7 +2166,7 @@ static FX_DRIFT_DISABLED: EffectSet = EffectSet::NONE.ambient(&DRIFT_DISABLED);
 static FEEL_DRIFT_DISABLED: Feel =
     PROBE_FEEL
         .derive("DriftDisabled")
-        .fx(Part::Key, Finish::Neutral, &FX_DRIFT_DISABLED);
+        .fx(Part::KEY, Finish::Neutral, &FX_DRIFT_DISABLED);
 
 #[test]
 fn a_disabled_drift_starts_on_a_disabled_control_only() {

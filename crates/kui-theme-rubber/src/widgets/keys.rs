@@ -8,7 +8,7 @@ use kui_widgets::feel::{
 use crate::kernel::{INTERLOCK, KEY_PRESSED};
 use crate::widgets::{COMPACT_LAYOUT, HINT_LAYOUT, STRIP_KEY_LAYOUT};
 
-/// Micro button (`Part::MicroKey`, prototype `:1314-1355`, soft-rubber §2 :60):
+/// Micro button (`Part::MICRO_KEY`, prototype `:1314-1355`, soft-rubber §2 :60):
 /// radius 8, micro shadows `(3, 4, σ4)` / `(-2, -2, σ2.5)` / `(1, 1, σ1)` kept
 /// on hover (recorded deviation), key-depth pressed/selected with `scale 0.982`
 /// applied immediately on `row(0)` (instant motion until S-anim), and recessed
@@ -90,10 +90,10 @@ const STRIP_KEY_PRESSED: &[Layer] = &[
     Layer::Inner(Shade::new(-2.0, -2.0, 2.5, Token::ShadowInsetLight)),
 ];
 
-/// Windowed strip page key (`Part::StripKey`, prototype `:1954-1963`,
-/// soft-rubber §2 :66, MT-D6 §8, Q1): `Strip` cushion without under-shade at
+/// Windowed strip page key (`Part::STRIP_KEY`, prototype `:1954-1963`,
+/// soft-rubber §2 :66, MT-D6 §8, Q1): `STRIP` cushion without under-shade at
 /// idle (radius 11), `Press::NONE` (0 Props on press/release per Test 9b),
-/// outside `FocusRing`.
+/// outside `FOCUS_RING`.
 pub(crate) static RUBBER_STRIP_KEY: Recipe = Recipe {
     radius: Corners::all(11.0),
     border_w: 1.0,
@@ -177,7 +177,7 @@ const HINT_DISABLED: StateLook = StateLook {
     layers: INTERLOCK,
 };
 
-/// Recessed hint keycap socket (`Part::Hint`, prototype `:1262-1267`,
+/// Recessed hint keycap socket (`Part::HINT`, prototype `:1262-1267`,
 /// soft-rubber §2 :90, MT-D6 Q3): radius 4, 160° `PressHi -> PressLo`, 1 pt
 /// `PressRim` border, inner `(1.5, 2, σ2, ShadowInsetDark)` and 1 pt bottom
 /// `ShadowLift`; disabled uses the recessed interlock (no opacity fade).

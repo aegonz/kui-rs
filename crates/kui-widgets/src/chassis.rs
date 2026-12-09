@@ -721,7 +721,7 @@ impl ChassisMotion {
 pub(crate) struct ControlTarget {
     /// Resolved theme look scope.
     pub(crate) look: Look,
-    /// Theme part recipe (for example [`Part::Key`]).
+    /// Theme part recipe (for example [`Part::KEY`]).
     pub(crate) part: Part,
     /// Theme finish variant.
     pub(crate) finish: Finish,
@@ -1301,6 +1301,7 @@ mod tests {
     use kui_core::phase::{Body, Config, MeasureCx, Phases, Rd, lane};
     use kui_records::{FrameDelta, QuadRec, QuadVariant};
 
+    use crate::dashboard;
     use crate::feel::{Curve, MOTIONS, PartDraw, paint_part, paint_part_styled};
     use crate::look::{Theme, WidgetInput, WidgetProps};
     use crate::probe;
@@ -1331,7 +1332,7 @@ mod tests {
 
     static FADE_FOCUS_RING: Recipe = Recipe {
         motion: RING_FADE,
-        ..*probe::FEEL.recipe(Part::FocusRing, Finish::Neutral)
+        ..*probe::FEEL.recipe(Part::FOCUS_RING, Finish::Neutral)
     };
     static ANIM_KEY: Recipe = Recipe {
         press: Press {
@@ -1339,7 +1340,7 @@ mod tests {
             dy: 0.0,
         },
         motion: KEY_SCALE_RELEASE,
-        ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+        ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
     };
     static SCALED_MICRO: Recipe = Recipe {
         press: Press {
@@ -1347,7 +1348,7 @@ mod tests {
             dy: 0.0,
         },
         motion: [Transition::INSTANT; MOTIONS],
-        ..*probe::FEEL.recipe(Part::MicroKey, Finish::Neutral)
+        ..*probe::FEEL.recipe(Part::MICRO_KEY, Finish::Neutral)
     };
     static UNSCALED_MICRO: Recipe = Recipe {
         press: Press {
@@ -1355,25 +1356,25 @@ mod tests {
             dy: 0.5,
         },
         motion: [Transition::INSTANT; MOTIONS],
-        ..*probe::FEEL.recipe(Part::MicroKey, Finish::Neutral)
+        ..*probe::FEEL.recipe(Part::MICRO_KEY, Finish::Neutral)
     };
     static STRIP_KEY_RECIPE: Recipe = Recipe {
         press: Press::NONE,
         motion: [Transition::INSTANT; MOTIONS],
-        ..*probe::FEEL.recipe(Part::StripKey, Finish::Neutral)
+        ..*probe::FEEL.recipe(Part::STRIP_KEY, Finish::Neutral)
     };
     static SCALED_FEEL: Feel = probe::FEEL
         .derive("scaled-feel")
-        .part(Part::Key, &ANIM_KEY)
-        .part(Part::FocusRing, &FADE_FOCUS_RING)
-        .part(Part::MicroKey, &SCALED_MICRO)
-        .part(Part::StripKey, &STRIP_KEY_RECIPE);
+        .part(Part::KEY, &ANIM_KEY)
+        .part(Part::FOCUS_RING, &FADE_FOCUS_RING)
+        .part(Part::MICRO_KEY, &SCALED_MICRO)
+        .part(Part::STRIP_KEY, &STRIP_KEY_RECIPE);
     static UNSCALED_FEEL: Feel = probe::FEEL
         .derive("unscaled-feel")
-        .part(Part::Key, &ANIM_KEY)
-        .part(Part::FocusRing, &FADE_FOCUS_RING)
-        .part(Part::MicroKey, &UNSCALED_MICRO)
-        .part(Part::StripKey, &STRIP_KEY_RECIPE);
+        .part(Part::KEY, &ANIM_KEY)
+        .part(Part::FOCUS_RING, &FADE_FOCUS_RING)
+        .part(Part::MICRO_KEY, &UNSCALED_MICRO)
+        .part(Part::STRIP_KEY, &STRIP_KEY_RECIPE);
 
     #[derive(Clone, Copy, PartialEq)]
     struct PartControl {
@@ -1577,7 +1578,7 @@ mod tests {
         phases.dispatch(&mut pending, t4);
         phases.frame_sampled(false, t4, &mut delta);
         let rel_props = phases.visits().since(before_rel).lane(PROPS);
-        if part != Part::Key {
+        if part != Part::KEY {
             assert_eq!(phases.active_animations(), 0, "{part:?} release anims");
             assert!(!phases.wants_frame(), "{part:?} release wants_frame");
         }
@@ -1592,15 +1593,15 @@ mod tests {
     }
 
     /// MT-D6 §11 test 9: nothing animates on the new interactive parts except
-    /// the outside `FocusRing` on standalone `MicroKey` and `StripKey`.
+    /// the outside `FOCUS_RING` on standalone `MICRO_KEY` and `STRIP_KEY`.
     #[test]
     fn nothing_animates_but_the_outside_focus_ring() {
         for feel in [&SCALED_FEEL, &UNSCALED_FEEL] {
-            // (a) Segments and ActionPad: 0 tracks, 0 frames, 0 Props, flush SegmentRing inside box.
+            // (a) Segments and ACTION_PAD: 0 tracks, 0 frames, 0 Props, flush SEGMENT_RING inside box.
             for (part, checked) in [
-                (Part::GroupSegment, Some(false)),
-                (Part::StripSegment, Some(false)),
-                (Part::ActionPad, Some(false)),
+                (Part::GROUP_SEGMENT, Some(false)),
+                (Part::STRIP_SEGMENT, Some(false)),
+                (dashboard::ACTION_PAD, Some(false)),
             ] {
                 let (focus_anims, focus_wants, focus_props, press_props, rel_props, quads) =
                     drive_part(feel, part, checked);
@@ -1623,9 +1624,9 @@ mod tests {
                 );
             }
 
-            // (b) Standalone MicroKey and StripKey: FocusRing fade on focus-in, outside box;
-            // MicroKey under SCALED_FEEL dirties Props once on press & release (scale != 1.0).
-            for part in [Part::MicroKey, Part::StripKey] {
+            // (b) Standalone MICRO_KEY and STRIP_KEY: FOCUS_RING fade on focus-in, outside box;
+            // MICRO_KEY under SCALED_FEEL dirties Props once on press & release (scale != 1.0).
+            for part in [Part::MICRO_KEY, Part::STRIP_KEY] {
                 let (focus_anims, focus_wants, _focus_props, press_props, rel_props, quads) =
                     drive_part(feel, part, None);
                 assert_eq!(focus_anims, 1, "{} {part:?} FocusRing CH_FADE", feel.name);
@@ -1642,14 +1643,14 @@ mod tests {
                     "FocusRing grows outside box"
                 );
                 let expect_scale_props =
-                    std::ptr::eq(feel, &raw const SCALED_FEEL) && part == Part::MicroKey;
+                    std::ptr::eq(feel, &raw const SCALED_FEEL) && part == Part::MICRO_KEY;
                 let want = u64::from(expect_scale_props);
                 assert_eq!(press_props, want, "{} {part:?} press props", feel.name);
                 assert_eq!(rel_props, want, "{} {part:?} release props", feel.name);
             }
 
-            // Positive control: Key still starts its FocusRing fade.
-            let (key_anims, key_wants, ..) = drive_part(feel, Part::Key, None);
+            // Positive control: KEY still starts its FOCUS_RING fade.
+            let (key_anims, key_wants, ..) = drive_part(feel, Part::KEY, None);
             assert_eq!(key_anims, 1, "positive control: Key starts FocusRing fade");
             assert!(key_wants);
         }

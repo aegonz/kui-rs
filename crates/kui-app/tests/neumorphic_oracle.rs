@@ -24,7 +24,7 @@ struct NeumorphicShowcase;
 impl Component for NeumorphicShowcase {
     fn view(&self, ui: &mut Ui<'_>) {
         let key_box = SizedBox::fixed(Size::new(96.0, 34.0));
-        ui.surface(Elevation::Deck).show(|ui| {
+        ui.surface(Elevation::Base).show(|ui| {
             ui.padding(EdgeInsets::all(16.0)).show(|ui| {
                 ui.column().gap(14.0).show(|ui| {
                     ui.row().gap(14.0).show(|ui| {
@@ -38,7 +38,7 @@ impl Component for NeumorphicShowcase {
                             ui.add(Button::new(()).finish(Finish::Neutral).enabled(false));
                         });
                     });
-                    ui.surface(Elevation::Bay).show(|ui| {
+                    ui.surface(Elevation::Sunken).show(|ui| {
                         ui.sized(SizedBox::fixed(Size::new(280.0, 42.0)))
                             .show(|_| {});
                     });

@@ -687,9 +687,9 @@ fn the_cursor_says_whether_a_key_takes_the_click() {
 #[test]
 fn the_reserve_is_the_largest_list_not_a_sum() {
     let reserve =
-        RecordReserve::NONE.records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap());
+        RecordReserve::NONE.records(KindId::Quad, Part::KEY.cap() + Part::FOCUS_RING.cap());
     assert_eq!(
-        Part::Key.cap() + Part::FocusRing.cap(),
+        Part::KEY.cap() + Part::FOCUS_RING.cap(),
         6,
         "five layers and the ring"
     );

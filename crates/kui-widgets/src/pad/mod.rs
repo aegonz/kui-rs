@@ -1,10 +1,12 @@
 //! Action bay ([`ActionBay`]), action pads ([`ActionPad`]), press-and-hold
 //! state ([`Hold`], [`Holds`], [`HoldRecognizer`]), and refusal/staging helpers.
 //!
-//! [`ActionBay`] renders a raised bay cushion ([`Part::ActionBay`]) holding one or
-//! more equal-width [`ActionPad`] controls ([`Part::ActionPad`], positioned with
+//! [`ActionBay`] renders a raised bay cushion
+//! ([`dashboard::ACTION_BAY`](crate::dashboard::ACTION_BAY)) holding one or
+//! more equal-width [`ActionPad`] controls
+//! ([`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD), positioned with
 //! [`Corners::run`](crate::feel::Corners::run) and trailing [`Layer::Seam`](crate::feel::Layer::Seam),
-//! and flush [`Part::SegmentRing`] focus rings):
+//! and flush [`Part::SEGMENT_RING`] focus rings):
 //!
 //! - **Live updates in Paint only:** the live value (`line2_of` + `fixed_chars`),
 //!   staged (`State::Selected`), blocked (`State::Blocked`), refused
@@ -13,7 +15,7 @@
 //!   `0` Measure, `0` Place, and `0` allocations.
 //! - **Keys off by default:** [`ActionPad`] defaults to `.keys(false)` so a
 //!   focused pad ignores `Enter` and `Space` while remaining focusable (drawing
-//!   flush [`Part::SegmentRing`]) and responsive to pointer/accessible presses.
+//!   flush [`Part::SEGMENT_RING`]) and responsive to pointer/accessible presses.
 //! - **Blocked presses reach handlers:** `.blocked(...)` draws
 //!   [`State::Blocked`] while keeping the pad enabled so presses still fire
 //!   `on_press` (a click also raises [`Cue::Blocked`](crate::Cue::Blocked); a
@@ -56,11 +58,12 @@ use kui_text::StyleId;
 use crate::button::Interaction;
 use crate::chassis::{self, ChassisMotion};
 use crate::control::{chrome_px, control_cursor, press_dy};
+use crate::dashboard;
 use crate::feel::{
     Finish, Layout, Part, PartDraw, Position, Recipe, State, paint_part, paint_part_styled,
 };
 use crate::fx::{EffectSet, FxOverride};
-use crate::kinds::dashboard;
+use crate::kinds;
 use crate::label::{LabelCell, LabelLens, LabelSlot, LabelSource, LabelValue};
 use crate::look::{Look, Mute, Themed, WidgetInput, WidgetProps};
 use crate::segmented::{BoolSource, HINT_GAP, Hint, InlineList, zeros_num};
@@ -294,7 +297,7 @@ pub struct PadExtents {
 /// Action pad descriptor added to an [`ActionBay`] via [`ActionBay::pad`].
 ///
 /// Defaults to `.keys(false)` (`Enter` and `Space` ignored when focused, while
-/// staying focusable so Tab draws flush [`Part::SegmentRing`] and pointer or
+/// staying focusable so Tab draws flush [`Part::SEGMENT_RING`] and pointer or
 /// accessible presses fire `on_press`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionPad<L2 = (), Stg = (), Blk = (), Hld = (), Ref = (), Act = (), Hnt = ()> {
@@ -516,7 +519,7 @@ where
     }
 
     /// Attach always-visible line-2 [`Hint`] keycap badges drawn through
-    /// [`Part::Hint`].
+    /// [`Part::HINT`].
     #[must_use]
     pub fn hints<Source: LabelSource + Clone, Dis: BoolSource>(
         self,
@@ -767,11 +770,11 @@ where
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::ActionPad`].
+    /// When any recipe in `set` violates the `WFX1` budgets for [`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD).
     #[must_use]
     pub const fn fx(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(Part::ActionPad),
+            set.fits_part(dashboard::ACTION_PAD),
             "a per-instance ActionPad EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Replace(set);
@@ -783,11 +786,11 @@ where
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::ActionPad`].
+    /// When any recipe in `set` violates the `WFX1` budgets for [`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD).
     #[must_use]
     pub const fn fx_also(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(Part::ActionPad),
+            set.fits_part(dashboard::ACTION_PAD),
             "a per-instance ActionPad EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Overlay(set);
@@ -868,7 +871,7 @@ where
 }
 
 /// Measure the combined width and max height of a pad's line-2 hint row using
-/// `Part::Hint`'s layout (reading `zeros_num(fixed_chars)` when set).
+/// `Part::HINT`'s layout (reading `zeros_num(fixed_chars)` when set).
 fn measure_hint_row<Hnt: PadHints>(
     rd: &Rd<'_, lane::Measure>,
     cx: &mut MeasureCx<'_>,
@@ -879,7 +882,7 @@ fn measure_hint_row<Hnt: PadHints>(
     if count == 0 {
         return Size::ZERO;
     }
-    let hint_layout = look.layout(rd, Part::Hint);
+    let hint_layout = look.layout(rd, Part::HINT);
     let insets = hint_layout.insets;
     let scale = cx.scale();
     let mut total_w = 0.0_f32;
@@ -1018,7 +1021,9 @@ where
     }
 }
 
-/// Action bay container ([`Part::ActionBay`]) arranging equal-width [`ActionPad`]s.
+/// Action bay container
+/// ([`dashboard::ACTION_BAY`](crate::dashboard::ACTION_BAY)) arranging
+/// equal-width [`ActionPad`]s.
 ///
 /// Lays out pads in a contiguous horizontal row at normal widths, stacking
 /// vertically into [`Axis::Column`] at narrow widths and re-masking every pad's
@@ -1089,12 +1094,12 @@ impl<St: ActionBayStore, Pads: PadList> Widget for ActionBay<St, Pads> {
     type Body = ActionBayBody<St, Pads>;
 
     fn spec(&self) -> MountSpec {
-        let ch = Part::ActionBay.chassis();
+        let ch = dashboard::ACTION_BAY.chassis();
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: ch.reserve,
             rows: ch.rows,
-            ..MountSpec::new(dashboard::ACTION_BAY).segment(ch.segment)
+            ..MountSpec::new(kinds::dashboard::ACTION_BAY).segment(ch.segment)
         }
     }
 
@@ -1145,8 +1150,8 @@ impl<St: ActionBayStore, Pads: PadList> Body for ActionBayBody<St, Pads> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let bay = rd.widget::<ActionBay<St, Pads>>();
         let look = bay.look;
-        let bay_layout = look.layout(rd, Part::ActionBay);
-        let pad_layout = look.layout(rd, Part::ActionPad);
+        let bay_layout = look.layout(rd, dashboard::ACTION_BAY);
+        let pad_layout = look.layout(rd, dashboard::ACTION_PAD);
         let n = self.pad_count;
         let c = cx.constraints();
         let scale = cx.scale();
@@ -1233,7 +1238,7 @@ impl<St: ActionBayStore, Pads: PadList> Body for ActionBayBody<St, Pads> {
         if n == 0 {
             return;
         }
-        let bay_layout = bay.look.layout(rd, Part::ActionBay);
+        let bay_layout = bay.look.layout(rd, dashboard::ACTION_BAY);
         let insets = bay_layout.insets;
         let scale = cx.scale();
         let bay_size = cx.size();
@@ -1293,7 +1298,7 @@ impl<St: ActionBayStore, Pads: PadList> Body for ActionBayBody<St, Pads> {
         }
         let bay = rd.widget::<ActionBay<St, Pads>>();
         let look = bay.look;
-        let recipe = look.recipe(rd, Part::ActionBay, Finish::Neutral);
+        let recipe = look.recipe(rd, dashboard::ACTION_BAY, Finish::Neutral);
         let _ = paint_part(
             cx,
             look,
@@ -1325,10 +1330,10 @@ where
     type Body = ActionPadBody<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>;
 
     fn spec(&self) -> MountSpec {
-        let ch = Part::ActionPad.chassis();
+        let ch = dashboard::ACTION_PAD.chassis();
         // Reserve +1 extra quad unconditionally for hold progress fill so a
         // hold on a blocked or refused pad stays strictly inside reserve
-        // (`Part::ActionPad.cap() + SegmentRing + 1`, MT-D6 §5).
+        // (`dashboard::ACTION_PAD.cap() + SEGMENT_RING + 1`, MT-D6 §5).
         let mut reserve = ch.with_extra_quads(1);
         if let Some((ref text, _)) = self.pad.line1 {
             let max_len = match self.pad.short {
@@ -1359,7 +1364,7 @@ where
             flags,
             reserve,
             rows: ch.rows,
-            ..MountSpec::new(dashboard::ACTION_PAD).segment(ch.segment)
+            ..MountSpec::new(kinds::dashboard::ACTION_PAD).segment(ch.segment)
         }
     }
 
@@ -1630,7 +1635,7 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
         let feel = look.props_feel(rd, cx);
         if self.motion.note_feel(look, feel) || pad.fx.is_override() {
             let target =
-                chassis::ControlTarget::new(look, Part::ActionPad, pad.finish, pad.enabled);
+                chassis::ControlTarget::new(look, dashboard::ACTION_PAD, pad.finish, pad.enabled);
             let state = self.interaction.state(pad.enabled);
             let focused = self.interaction.ring(pad.enabled);
             self.motion
@@ -1679,7 +1684,7 @@ where
         let node = rd.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
         let look = node.look;
         self.motion.note_look(look);
-        let layout = look.layout(rd, Part::ActionPad);
+        let layout = look.layout(rd, dashboard::ACTION_PAD);
         let size = cx.constraints().constrain(layout.min);
 
         let l1_h = match node.pad.line1 {
@@ -1718,7 +1723,7 @@ where
             return;
         }
         let node = rd.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
-        let layout = node.look.layout(rd, Part::ActionPad);
+        let layout = node.look.layout(rd, dashboard::ACTION_PAD);
         let insets = layout.insets;
         let size = cx.size();
         let scale = cx.scale();
@@ -1776,9 +1781,9 @@ where
         let look = node.look;
         let pad = &node.pad;
         let slot = node.store.read_slot(rd, node.index);
-        let recipe = look.recipe(rd, Part::ActionPad, pad.finish);
+        let recipe = look.recipe(rd, dashboard::ACTION_PAD, pad.finish);
         let ring = if self.interaction.ring(pad.enabled) {
-            Part::ActionPad
+            dashboard::ACTION_PAD
                 .ring()
                 .map(|r| look.recipe(rd, r, pad.finish))
         } else {
@@ -1890,7 +1895,7 @@ where
             &mut self.motion,
             event,
             chassis::ReactSpec {
-                target: chassis::ControlTarget::new(look, Part::ActionPad, finish, enabled),
+                target: chassis::ControlTarget::new(look, dashboard::ACTION_PAD, finish, enabled),
                 pinned: None,
                 checked: None,
                 fx,
@@ -1924,7 +1929,7 @@ impl<Source: LabelSource, Dis: BoolSource, Stg: StagedSource> Widget
     type Body = PadHintBody<Source, Dis, Stg>;
 
     fn spec(&self) -> MountSpec {
-        let ch = Part::Hint.chassis();
+        let ch = Part::HINT.chassis();
         let flags = if self.staged_only && Stg::NEEDS_WAKE {
             NodeFlags::WAKES
         } else {
@@ -1934,7 +1939,7 @@ impl<Source: LabelSource, Dis: BoolSource, Stg: StagedSource> Widget
             flags,
             reserve: ch.reserve.glyph_run(self.hint.reserve_glyphs),
             rows: ch.rows,
-            ..MountSpec::new(dashboard::ACTION_PAD_HINT).segment(ch.segment)
+            ..MountSpec::new(kinds::dashboard::ACTION_PAD_HINT).segment(ch.segment)
         }
     }
 
@@ -1954,7 +1959,7 @@ impl<Source: LabelSource, Dis: BoolSource, Stg: StagedSource> Body
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let node = rd.widget::<PadHintNode<Source, Dis, Stg>>();
         let hint = &node.hint;
-        let layout = node.look.layout(rd, Part::Hint);
+        let layout = node.look.layout(rd, Part::HINT);
         let measured = if hint.fixed_chars == 0 {
             hint.source.measure_source(rd, cx, hint.style)
         } else {
@@ -1981,7 +1986,7 @@ impl<Source: LabelSource, Dis: BoolSource, Stg: StagedSource> Body
         }
         let hint = &node.hint;
         let look = node.look;
-        let recipe = look.recipe(rd, Part::Hint, Finish::Neutral);
+        let recipe = look.recipe(rd, Part::HINT, Finish::Neutral);
         let state = if hint.disabled.read_bool(rd) {
             State::Disabled
         } else {

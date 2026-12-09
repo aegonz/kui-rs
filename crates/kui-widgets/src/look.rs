@@ -151,7 +151,7 @@ impl Scope {
         part: Part,
         finish: Finish,
     ) -> &'static Recipe {
-        rd.local(&self.paint[part as usize * FINISHES + finish as usize])
+        rd.local(&self.paint[part.index() * FINISHES + finish as usize])
             .0
     }
 
@@ -160,7 +160,7 @@ impl Scope {
     /// keeps an equal layout ([`LayoutRef`]).
     #[must_use]
     pub fn layout<'f, L: Lane>(&'f self, rd: &Rd<'f, L>, part: Part) -> &'static Layout {
-        rd.local(&self.layouts[part as usize]).0
+        rd.local(&self.layouts[part.index()]).0
     }
 
     /// Scrollbar metrics for the held feel, read in `rd`'s lane: a feel switch

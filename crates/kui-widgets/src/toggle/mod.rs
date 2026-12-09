@@ -113,7 +113,7 @@ const fn indicator_token(finish: Finish, enabled: bool, checked: bool, blocked: 
     }
 }
 
-/// A latched boolean control: draws a [`Part::Key`] chassis, a theme-token
+/// A latched boolean control: draws a [`Part::KEY`] chassis, a theme-token
 /// indicator pip, and an optional text label in the active feel's state ink.
 ///
 /// When `checked` is `true` and `enabled` is `true`, the toggle draws in
@@ -231,11 +231,11 @@ impl<C: OnToggle, Blk: BoolSource> Toggle<C, Blk> {
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::Key`].
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::KEY`].
     #[must_use]
     pub const fn fx(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(Part::Key),
+            set.fits_part(Part::KEY),
             "a per-instance toggle EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Replace(set);
@@ -248,11 +248,11 @@ impl<C: OnToggle, Blk: BoolSource> Toggle<C, Blk> {
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::Key`].
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::KEY`].
     #[must_use]
     pub const fn fx_also(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(Part::Key),
+            set.fits_part(Part::KEY),
             "a per-instance toggle EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Overlay(set);
@@ -266,7 +266,7 @@ impl<C: OnToggle, Blk: BoolSource> Widget for Toggle<C, Blk> {
     fn spec(&self) -> MountSpec {
         control_spec(
             kinds::TOGGLE,
-            Part::Key.chassis(),
+            Part::KEY.chassis(),
             1,
             self.enabled,
             self.label.as_ref(),
@@ -408,7 +408,7 @@ impl<C, Blk> ToggleBody<C, Blk> {
         let feel = look.props_feel(rd, cx);
         if self.motion.note_feel(look, feel) || toggle.fx.is_override() {
             let target =
-                chassis::ControlTarget::new(look, Part::Key, toggle.finish, toggle.enabled);
+                chassis::ControlTarget::new(look, Part::KEY, toggle.finish, toggle.enabled);
             let state = toggle_state(self.interaction, toggle.enabled, toggle.checked);
             let focused = self.interaction.ring(toggle.enabled);
             self.motion
@@ -423,7 +423,7 @@ impl<C: OnToggle, Blk: BoolSource> Body for ToggleBody<C, Blk> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let toggle = rd.widget::<Toggle<C, Blk>>();
         self.motion.note_look(toggle.look);
-        let layout = toggle.look.layout(rd, Part::Key);
+        let layout = toggle.look.layout(rd, Part::KEY);
         let extra_w = if toggle.label.is_some() {
             INDICATOR_SIZE + INDICATOR_GAP
         } else {
@@ -435,9 +435,9 @@ impl<C: OnToggle, Blk: BoolSource> Body for ToggleBody<C, Blk> {
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let toggle = rd.widget::<Toggle<C, Blk>>();
         let look = toggle.look;
-        let recipe = look.recipe(rd, Part::Key, toggle.finish);
+        let recipe = look.recipe(rd, Part::KEY, toggle.finish);
         let ring = if self.interaction.ring(toggle.enabled) {
-            Part::Key.ring().map(|r| look.recipe(rd, r, toggle.finish))
+            Part::KEY.ring().map(|r| look.recipe(rd, r, toggle.finish))
         } else {
             None
         };
@@ -511,7 +511,7 @@ impl<C: OnToggle, Blk: BoolSource> Body for ToggleBody<C, Blk> {
             &mut self.motion,
             event,
             chassis::ReactSpec {
-                target: chassis::ControlTarget::new(look, Part::Key, finish, enabled),
+                target: chassis::ControlTarget::new(look, Part::KEY, finish, enabled),
                 pinned: None,
                 checked: Some(checked),
                 fx,

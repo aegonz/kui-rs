@@ -236,7 +236,7 @@ fn rubber_chip_and_led_all_tones_and_steady_idle() {
         assert_eq!(l_quads.len(), 2, "RUBBER Led = 2 quads for {tone:?}");
         assert!(!c_glyphs.is_empty());
 
-        let rubber_recipe = kui::theme_rubber::RUBBER.recipe(Part::Chip, tone.finish());
+        let rubber_recipe = kui::theme_rubber::RUBBER.recipe(Part::CHIP, tone.finish());
         assert_eq!(
             chip_word_ink(tone, rubber_recipe.look(State::Idle).ink),
             expected_tok

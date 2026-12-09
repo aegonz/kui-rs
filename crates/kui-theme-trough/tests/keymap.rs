@@ -2,13 +2,13 @@
 //! `TROUGH` (`kui-theme-trough`) and `RUBBER` (`kui-theme-rubber`), across dark
 //! and light schemes (`MACHINED_DARK`, `CERAMIC_FIELD`, `DARK_TITANIUM`):
 //! - Renders `Keymap` inside a `Clip` panel overlay AND `Legend` as an inline
-//!   strip using `Part::Hint` keycaps.
+//!   strip using `Part::HINT` keycaps.
 //! - Zero colour literals (`LIT0 | LIT1 | QUAD_AUX_LITERAL == 0`) in every
 //!   `(feel, scheme)` combination.
 //! - `State::Disabled` interlock look is distinct from `State::Idle` under both
 //!   `TROUGH` and `RUBBER`.
 //! - `TROUGH` (`r = 5 pt`) vs `RUBBER` (`r = 4 pt`) keycap geometry differs as
-//!   defined by each feel's `Part::Hint` recipe.
+//!   defined by each feel's `Part::HINT` recipe.
 //! - `incremental == fresh` across feel switches, dark/light scheme switches,
 //!   row state changes, and `Shift` modifier switches.
 
@@ -318,7 +318,7 @@ fn keymap_and_legend_draw_hint_keycaps_under_trough_and_rubber_dark_and_light() 
         let (_, snap_mixed) = build_fresh(&scheme, &palette, feel, Modifiers::NONE, base_states);
         assert_zero_literals(&snap_mixed, name);
 
-        // Verify Part::Hint keycap quads carry the active feel's corner radius (TROUGH 5.0 vs RUBBER 4.0).
+        // Verify Part::HINT keycap quads carry the active feel's corner radius (TROUGH 5.0 vs RUBBER 4.0).
         let expected_radii = QuadRec::new([0.0; 4], Paint::slot(0), RowIndex::ZERO)
             .with_radii([expected_hint_radius; 4])
             .radii;
@@ -329,14 +329,14 @@ fn keymap_and_legend_draw_hint_keycaps_under_trough_and_rubber_dark_and_light() 
             .count();
         assert!(
             hint_radius_quads >= 7,
-            "{name}: expected >= 7 Part::Hint quads at radius {expected_hint_radius}, got {hint_radius_quads}"
+            "{name}: expected >= 7 Part::HINT quads at radius {expected_hint_radius}, got {hint_radius_quads}"
         );
 
         // Verify Disabled state produces distinct records from all-Ready under this feel/scheme.
         let (_, snap_ready) = build_fresh(&scheme, &palette, feel, Modifiers::NONE, all_ready);
         assert_ne!(
             snap_mixed.quads, snap_ready.quads,
-            "{name}: Disabled row must change Part::Hint keycap quads"
+            "{name}: Disabled row must change Part::HINT keycap quads"
         );
         assert_ne!(
             snap_mixed.glyphs, snap_ready.glyphs,

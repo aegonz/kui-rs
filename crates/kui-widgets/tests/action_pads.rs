@@ -25,6 +25,7 @@ use kui_records::{
     DeltaCapacity, FrameDelta, GlyphKeyBits, GlyphRec, Paint32, QuadRec, Record, SlotRef,
 };
 use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextStyle};
+use kui_widgets::dashboard;
 use kui_widgets::feel::{
     Corners, Fill, GradientAngle, Layer, MOTIONS, Press, Recipe, StateLook, Transition,
 };
@@ -161,7 +162,7 @@ const fn flat_pad_recipe(
     staged_tok: Token,
     ink_tok: Token,
 ) -> Recipe {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::ActionPad, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(dashboard::ACTION_PAD, Finish::Neutral);
     let mut states = base.states;
     states[State::Idle as usize] = StateLook {
         border: Token::Clear,
@@ -253,7 +254,7 @@ static PAD_A_NEG: Recipe = flat_pad_recipe(
 
 /// Distinct Button/Toggle Key recipe where Selected != Blocked != Disabled != Idle.
 static KEY_A: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral);
     let mut states = base.states;
     states[State::Selected as usize] = StateLook {
         border: Token::Accent,
@@ -275,17 +276,17 @@ static KEY_A: Recipe = {
 
 static PROBE_FEEL_A: Feel = kui_widgets::probe::FEEL
     .derive("action-probe-a")
-    .part(Part::Key, &KEY_A)
-    .with(Part::ActionPad, Finish::Neutral, &PAD_A_NEUTRAL)
-    .with(Part::ActionPad, Finish::Primary, &PAD_A_NEUTRAL)
-    .with(Part::ActionPad, Finish::Positive, &PAD_A_POS)
-    .with(Part::ActionPad, Finish::Negative, &PAD_A_NEG)
-    .with(Part::ActionPad, Finish::Warning, &PAD_A_NEUTRAL);
+    .part(Part::KEY, &KEY_A)
+    .with(dashboard::ACTION_PAD, Finish::Neutral, &PAD_A_NEUTRAL)
+    .with(dashboard::ACTION_PAD, Finish::Primary, &PAD_A_NEUTRAL)
+    .with(dashboard::ACTION_PAD, Finish::Positive, &PAD_A_POS)
+    .with(dashboard::ACTION_PAD, Finish::Negative, &PAD_A_NEG)
+    .with(dashboard::ACTION_PAD, Finish::Warning, &PAD_A_NEUTRAL);
 
 /// Probe feel B: gradient faces, radius 13, seam 2 pt, distinct Selected/Blocked/Refused
 /// (fills cap 5 in Refused so hold-on-refused proves exact cap + 1 + ring reserve fit!).
 static PAD_B_POS: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(Part::ActionPad, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(dashboard::ACTION_PAD, Finish::Neutral);
     let mut states = base.states;
     states[State::Idle as usize] = StateLook {
         border: Token::Clear,
@@ -425,12 +426,12 @@ static PAD_B_NEG: Recipe = {
 
 static PROBE_FEEL_B: Feel = kui_widgets::probe::FEEL
     .derive("action-probe-b")
-    .part(Part::Key, &KEY_A)
-    .with(Part::ActionPad, Finish::Neutral, &PAD_B_POS)
-    .with(Part::ActionPad, Finish::Primary, &PAD_B_POS)
-    .with(Part::ActionPad, Finish::Positive, &PAD_B_POS)
-    .with(Part::ActionPad, Finish::Negative, &PAD_B_NEG)
-    .with(Part::ActionPad, Finish::Warning, &PAD_B_POS);
+    .part(Part::KEY, &KEY_A)
+    .with(dashboard::ACTION_PAD, Finish::Neutral, &PAD_B_POS)
+    .with(dashboard::ACTION_PAD, Finish::Primary, &PAD_B_POS)
+    .with(dashboard::ACTION_PAD, Finish::Positive, &PAD_B_POS)
+    .with(dashboard::ACTION_PAD, Finish::Negative, &PAD_B_NEG)
+    .with(dashboard::ACTION_PAD, Finish::Warning, &PAD_B_POS);
 
 const _: () = assert!(PROBE_FEEL_A.fits(), "PROBE_FEEL_A fits part caps");
 const _: () = assert!(PROBE_FEEL_B.fits(), "PROBE_FEEL_B fits part caps");
@@ -1006,7 +1007,7 @@ fn action_pad_staged_and_blocked_from_cells_under_both_probe_feels_zero_bmp() {
         );
         assert!(
             !segment_quads(&delta, hints[0]).is_empty(),
-            "{name}: line-2 Hint keycap draws Part::Hint while staged"
+            "{name}: line-2 Hint keycap draws Part::HINT while staged"
         );
 
         // Updating a hint's cell repaints ONLY that 1 hint child (0 B/M/P, 0 pad repaint)!
@@ -1102,7 +1103,7 @@ fn action_pad_live_value_tick_repaints_one_pad_with_zero_bmp() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: Focused ActionPad ignores Enter & Space and draws flush SegmentRing
+// Test 4: Focused ActionPad ignores Enter & Space and draws flush SEGMENT_RING
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1125,7 +1126,7 @@ fn focused_action_pad_ignores_enter_and_space_and_draws_flush_segment_ring() {
     assert_eq!(
         plus_focused.len(),
         plus_unfocused.len() + 1,
-        "focused pad draws flush Part::SegmentRing"
+        "focused pad draws flush Part::SEGMENT_RING"
     );
     // Flush ring stays inside pad box (grow == 0) with masked ADD corners [10, 0, 0, 10].
     let ring = plus_focused.last().expect("ring quad");
@@ -1174,7 +1175,7 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
         let idle_count = segment_quads(&delta, plus).len();
         let pad_w = bounds_of(&phases, plus)[2];
         let seam_w = PROBE_FEEL_A
-            .recipe(Part::ActionPad, Finish::Positive)
+            .recipe(dashboard::ACTION_PAD, Finish::Positive)
             .seam_w;
         let shrunk_w = pad_w - seam_w;
 
@@ -1261,7 +1262,7 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
         let fill_mid = qmid.last().expect("hold fill");
         let shrunk_w = bounds_of(&phases, plus)[2]
             - PROBE_FEEL_A
-                .recipe(Part::ActionPad, Finish::Positive)
+                .recipe(dashboard::ACTION_PAD, Finish::Positive)
                 .seam_w;
         assert!((fill_mid.rect[2] - shrunk_w * 0.5).abs() < 0.05);
         assert_eq!(read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)), 0);
@@ -1708,11 +1709,11 @@ fn hold_fill_keeps_square_trailing_corners_leaves_seam_visible_and_fits_reserve(
     let pad_w = bounds_of(&phases, plus)[2];
     let pad_h = bounds_of(&phases, plus)[3];
     let seam_w = PROBE_FEEL_B
-        .recipe(Part::ActionPad, Finish::Positive)
+        .recipe(dashboard::ACTION_PAD, Finish::Positive)
         .seam_w;
     assert_eq!(seam_w, 2.0);
 
-    // Focus ADD so SegmentRing is ALSO drawn (worst-case quad count: 5 + 1 ring + 1 hold = 7).
+    // Focus ADD so SEGMENT_RING is ALSO drawn (worst-case quad count: 5 + 1 ring + 1 hold = 7).
     send_key(&mut phases, NamedKey::Tab, true, false, t0);
     send_key(&mut phases, NamedKey::Tab, false, false, t0 + 2 * MS);
     assert_eq!(phases.focused(), Some(plus));
@@ -1752,7 +1753,7 @@ fn hold_fill_keeps_square_trailing_corners_leaves_seam_visible_and_fits_reserve(
         "ADD full-width hold fill must keep square trailing corners"
     );
 
-    // (b) Hold at full width on a REFUSED ADD pad (5 refused layers + 1 SegmentRing + 1 hold = 7).
+    // (b) Hold at full width on a REFUSED ADD pad (5 refused layers + 1 SEGMENT_RING + 1 hold = 7).
     let _ = phases.lease().update(st, |s, m| {
         refuse(
             &mut s.plus_refused,

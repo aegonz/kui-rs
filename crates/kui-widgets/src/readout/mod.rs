@@ -1,4 +1,4 @@
-//! Fixed-height [`Readout`] well widget backed by [`Part::Readout`] with
+//! Fixed-height [`Readout`] well widget backed by [`Part::READOUT`] with
 //! `State::Refused` as a Paint fact (`RD §1.6–§1.7`, `MT-D6 §2, §4, §7`).
 //!
 //! - Reserves a head line plus `N` uniform fixed-height rows at mount so a
@@ -10,7 +10,7 @@
 //! - Rows support single text, caption + figure pairs, dual values (caption +
 //!   figure + change), or caption + right-aligned [`Chip`] outcome badges.
 //! - `.refused(src, flash)` reuses [`crate::refuse`] and
-//!   [`crate::Timed`]: `Paint` draws `Part::Readout` in
+//!   [`crate::Timed`]: `Paint` draws `Part::READOUT` in
 //!   [`State::Refused`] (in its own finish) while
 //!   `sample_time < refused_at + flash` and schedules
 //!   `repaint_at(refused_at + flash)` (`1` Paint on, `1` Paint off; works
@@ -558,7 +558,7 @@ impl<Cap: RowTextSpec, CapT: ToneSource, Src: ChipSource> RowMount
     }
 }
 
-/// A fixed-height readout well widget drawn through [`Part::Readout`].
+/// A fixed-height readout well widget drawn through [`Part::READOUT`].
 ///
 /// Reserves a head line plus `fixed_rows` uniform rows at mount so a
 /// review or inline confirm panel never jumps height across content updates,
@@ -681,7 +681,7 @@ impl<Fin, Ref, Head, Blk, BlkT, Rows> Readout<Fin, Ref, Head, Blk, BlkT, Rows> {
     /// Bind a refusal timestamp source (shared with [`crate::ActionPad::refused`]
     /// and [`crate::refuse`]) and app-configured `flash` duration.
     ///
-    /// While `sample_time < refused_at + flash`, `Paint` draws `Part::Readout`
+    /// While `sample_time < refused_at + flash`, `Paint` draws `Part::READOUT`
     /// in [`State::Refused`] (in its own finish) and schedules
     /// `repaint_at(refused_at + flash)` (`1` Paint on, `1` Paint off, `0`
     /// Build/Measure/Place, works under [`crate::MotionMode::Off`]).
@@ -949,7 +949,7 @@ impl<
     type Body = ReadoutBody<Fin, Ref, Head, Blk, BlkT, Rows>;
 
     fn spec(&self) -> MountSpec {
-        let chassis = Part::Readout.chassis();
+        let chassis = Part::READOUT.chassis();
         MountSpec {
             flags: NodeFlags::WAKES,
             reserve: chassis.reserve,
@@ -970,7 +970,7 @@ type ReadoutMarker<Fin, Ref, Head, Blk, BlkT, Rows> =
 ///
 /// Reconciles the head and fixed row children in Build, reserves exact fixed
 /// height in Measure/Place without interior mutation, and paints
-/// [`Part::Readout`] (including [`State::Refused`]) in Paint.
+/// [`Part::READOUT`] (including [`State::Refused`]) in Paint.
 pub struct ReadoutBody<Fin = Finish, Ref = (), Head = (), Blk = (), BlkT = Tone, Rows = ()>(
     ReadoutMarker<Fin, Ref, Head, Blk, BlkT, Rows>,
 );
@@ -1012,7 +1012,7 @@ impl<
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let readout = rd.widget::<Readout<Fin, Ref, Head, Blk, BlkT, Rows>>();
-        let layout = readout.look.layout(rd, Part::Readout);
+        let layout = readout.look.layout(rd, Part::READOUT);
         let insets = layout.insets;
         let c = cx.constraints();
 
@@ -1103,7 +1103,7 @@ impl<
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let readout = rd.widget::<Readout<Fin, Ref, Head, Blk, BlkT, Rows>>();
-        let insets = readout.look.layout(rd, Part::Readout).insets;
+        let insets = readout.look.layout(rd, Part::READOUT).insets;
         let mut y = insets.top;
         let mut idx = 0usize;
         let mut cur = cx.first_child();
@@ -1130,7 +1130,7 @@ impl<
         let finish = readout.finish.read_finish(rd);
         let refused = readout.refused.read_refused(rd, cx);
         let state = if refused { State::Refused } else { State::Idle };
-        let recipe = look.recipe(rd, Part::Readout, finish);
+        let recipe = look.recipe(rd, Part::READOUT, finish);
         let _ink = paint_part(
             cx,
             look,

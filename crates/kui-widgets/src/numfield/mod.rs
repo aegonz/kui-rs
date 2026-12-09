@@ -28,9 +28,9 @@
 //!   committed. Outside entry mode a step commits at once, and only when it
 //!   moves the value or commits a draft (F-645).
 //! - **Zero literal colours:** every quad and glyph resolves through
-//!   [`crate::Look`] palette [`Token`]s, `Part::Bay`, `Part::FieldRing`
+//!   [`crate::Look`] palette [`Token`]s, `Part::SUNKEN`, `Part::FIELD_RING`
 //!   (`Finish::Neutral` for focus, `Finish::Negative` for error), and
-//!   `Part::MicroKey`.
+//!   `Part::MICRO_KEY`.
 
 mod parse;
 
@@ -847,7 +847,7 @@ pub struct NumField<
     pub steps: Stp,
     /// Optional inclusive `(min, max)` clamp bounds.
     pub clamp: Option<(Fixed, Fixed)>,
-    /// Whether to draw inline `−`/`+` [`Part::MicroKey`] stepper buttons when
+    /// Whether to draw inline `−`/`+` [`Part::MICRO_KEY`] stepper buttons when
     /// width permits.
     pub stepper: bool,
     /// Action fired with the committed [`Fixed`] value on valid Enter or step.
@@ -985,7 +985,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumField<Src, Stp, OnCom, Blk, Stl> {
         self
     }
 
-    /// Show inline `−`/`+` [`Part::MicroKey`] stepper buttons inside the field
+    /// Show inline `−`/`+` [`Part::MICRO_KEY`] stepper buttons inside the field
     /// whenever width permits (automatically hidden at narrow width while
     /// `↑`/`↓` still step).
     #[must_use]
@@ -1128,13 +1128,13 @@ where
         }
         // The reserve covers what `NumFieldBody::paint` draws, in order (the
         // allocation test holds `over_reserve` at 0):
-        // 1. origin_row quads: Bay + FieldRing + optional 2 * MicroKey
+        // 1. origin_row quads: SUNKEN + FIELD_RING + optional 2 * MICRO_KEY
         // 2. origin_row glyphs (when stepper): "-" run (1) + "+" run (1)
         // 3. inner_row: selection quad (1) + text glyph run (NUM_TEXT_CAP) + caret quad (1)
-        let chassis = Part::Bay.chassis();
-        let extra_quads = Part::FieldRing.cap()
+        let chassis = Part::SUNKEN.chassis();
+        let extra_quads = Part::FIELD_RING.cap()
             + if self.stepper {
-                2 * Part::MicroKey.cap()
+                2 * Part::MICRO_KEY.cap()
             } else {
                 0
             };
@@ -2026,7 +2026,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         }
     }
     /// Paint the inline `−` / `+` stepper micro keys on `origin_row` right
-    /// after `Part::Bay` + `Part::FieldRing` so all `origin_row` quads stay in
+    /// after `Part::SUNKEN` + `Part::FIELD_RING` so all `origin_row` quads stay in
     /// one contiguous run matching [`NumField::spec`]'s reserve.
     #[expect(
         clippy::too_many_arguments,
@@ -2270,8 +2270,8 @@ fn field_metrics(lease: &Lease<'_>, look: Look) -> (EdgeInsets, Size) {
     look.feel_untracked(lease)
         .map_or((EdgeInsets::ZERO, Size::ZERO), |feel| {
             (
-                feel.recipe(Part::Bay, Finish::Neutral).layout.insets,
-                feel.recipe(Part::MicroKey, Finish::Neutral).layout.min,
+                feel.recipe(Part::SUNKEN, Finish::Neutral).layout.insets,
+                feel.recipe(Part::MICRO_KEY, Finish::Neutral).layout.min,
             )
         })
 }
@@ -2323,8 +2323,8 @@ where
             "NumField requires a single-line StyleId that is never cut \
              (`TextStyle::default().max_lines(1).overflow(TextOverflow::Visible)`)"
         );
-        let bay = field.look.layout(rd, Part::Bay);
-        let micro = field.look.layout(rd, Part::MicroKey);
+        let bay = field.look.layout(rd, Part::SUNKEN);
+        let micro = field.look.layout(rd, Part::MICRO_KEY);
         let insets = bay.insets;
 
         // Size boundary: never read `NumFieldState`, `Steps`, `blocked`, or
@@ -2417,8 +2417,8 @@ where
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let field = rd.widget::<NumField<Src, Stp, OnCom, Blk, Stl>>();
         let look = field.look;
-        let bay_recipe = look.recipe(rd, Part::Bay, Finish::Neutral);
-        let micro_recipe = look.recipe(rd, Part::MicroKey, Finish::Neutral);
+        let bay_recipe = look.recipe(rd, Part::SUNKEN, Finish::Neutral);
+        let micro_recipe = look.recipe(rd, Part::MICRO_KEY, Finish::Neutral);
         let value = field.source.read(rd).read(rd);
         let steps = field.steps.read(rd);
         let blocked = field.blocked.read_bool(rd);
@@ -2436,9 +2436,9 @@ where
         let focused = self.focused && field.enabled;
         let live_error = validate_draft(value.text(), steps, field.clamp).err();
         let ring = if live_error.is_some() {
-            Some(look.recipe(rd, Part::FieldRing, Finish::Negative))
+            Some(look.recipe(rd, Part::FIELD_RING, Finish::Negative))
         } else if focused {
-            Some(look.recipe(rd, Part::FieldRing, Finish::Neutral))
+            Some(look.recipe(rd, Part::FIELD_RING, Finish::Neutral))
         } else {
             None
         };
@@ -2492,8 +2492,8 @@ where
         let state = field.source.read(rd);
         let placement = *rd.local(&state.placement);
         let shown_scroll = *rd.local(&state.shown_scroll_x);
-        let bay_insets = field.look.layout(rd, Part::Bay).insets;
-        let micro_min = field.look.layout(rd, Part::MicroKey).min;
+        let bay_insets = field.look.layout(rd, Part::SUNKEN).insets;
+        let micro_min = field.look.layout(rd, Part::MICRO_KEY).min;
         let Some(inner_row) = cx.row(0) else {
             return;
         };

@@ -4,9 +4,9 @@
 //! choices backed by window-scoped state cells (`Local`, `Latest`, or `Shared`,
 //! bound through a [`Lens`](kui_core::phase::Lens) or
 //! [`LensAt`](kui_core::phase::LensAt)) and themed exclusively through
-//! [`Part::SegmentGroup`], [`Part::GroupSegment`], [`Part::SegmentRing`],
-//! [`Part::Hint`], [`Part::Strip`], [`Part::StripSegment`], and
-//! [`Part::StripKey`]:
+//! [`Part::SEGMENT_GROUP`], [`Part::GROUP_SEGMENT`], [`Part::SEGMENT_RING`],
+//! [`Part::HINT`], [`Part::STRIP`], [`Part::STRIP_SEGMENT`], and
+//! [`Part::STRIP_KEY`]:
 //!
 //! - **Live updates in Paint only:** selection index, blocked mask, and
 //!   disabled mask cells are read in Paint (never Build, Measure, or Place), so
@@ -25,11 +25,11 @@
 //!   whose position changed plus the appended one.
 //! - **Keyboard & pointer input:** one Tab stop per control; clicking a segment
 //!   selects it without stealing keyboard focus; `←`/`→` and `Home`/`End` move
-//!   selection when focused and draw [`Part::SegmentRing`] flush on the focused
+//!   selection when focused and draw [`Part::SEGMENT_RING`] flush on the focused
 //!   segment (never an outer ring on the group); a blocked segment still takes
 //!   a press and fires `on_change` with its index while keeping the prior
 //!   selection.
-//! - **Standalone & embedded keycap hints:** [`Hint`] draws [`Part::Hint`] (in
+//! - **Standalone & embedded keycap hints:** [`Hint`] draws [`Part::HINT`] (in
 //!   [`State::Disabled`](crate::State::Disabled) when its action is disabled),
 //!   and cell updates repaint only the hint.
 
@@ -78,13 +78,13 @@ pub(crate) const MAX_SLOTS: usize = MAX_SEGMENTS + 1;
 /// Visual presentation variant of [`Segmented`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Variant {
-    /// Raised cushion shell ([`Part::SegmentGroup`](crate::Part::SegmentGroup)
-    /// + [`Part::GroupSegment`](crate::Part::GroupSegment)).
+    /// Raised cushion shell ([`Part::SEGMENT_GROUP`](crate::Part::SEGMENT_GROUP)
+    /// + [`Part::GROUP_SEGMENT`](crate::Part::GROUP_SEGMENT)).
     #[default]
     Group,
-    /// Flat windowed strip ([`Part::Strip`](crate::Part::Strip) +
-    /// [`Part::StripSegment`](crate::Part::StripSegment) +
-    /// [`Part::StripKey`](crate::Part::StripKey)) that overflows by windowing
+    /// Flat windowed strip ([`Part::STRIP`](crate::Part::STRIP) +
+    /// [`Part::STRIP_SEGMENT`](crate::Part::STRIP_SEGMENT) +
+    /// [`Part::STRIP_KEY`](crate::Part::STRIP_KEY)) that overflows by windowing
     /// with `‹`/`›` page keys and never captures the scroll wheel.
     Strip,
 }
@@ -115,7 +115,7 @@ impl Default for SlotLayout {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FocusState {
-    /// Whether the keyboard focus ring ([`Part::SegmentRing`](crate::Part::SegmentRing))
+    /// Whether the keyboard focus ring ([`Part::SEGMENT_RING`](crate::Part::SEGMENT_RING))
     /// is currently visible.
     pub(crate) visible: bool,
     /// Active focused segment index (`0..count` or [`CUSTOM_INDEX`]), used in

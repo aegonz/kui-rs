@@ -18,7 +18,7 @@
 //!   (and only by modifier-sensitive rows), switching text on `Shift` (or
 //!   other modifiers) with `0` Build, `0` Measure, `0` Place, and `0`
 //!   allocations.
-//! - **Theme-driven keycaps:** every keycap is drawn through [`Part::Hint`]
+//! - **Theme-driven keycaps:** every keycap is drawn through [`Part::HINT`]
 //!   (`State::Idle` when ready/active, `State::Disabled` when blocked or
 //!   disabled), with label ink from [`Token`] / [`Tone`] and zero colour or
 //!   geometry literals.
@@ -168,7 +168,7 @@ impl KeymapState {
         self
     }
 
-    /// [`Part::Hint`] state for this row's keycap (`Idle` or `Disabled`).
+    /// [`Part::HINT`] state for this row's keycap (`Idle` or `Disabled`).
     #[must_use]
     pub const fn hint_state(self) -> State {
         match self.status {
@@ -447,7 +447,7 @@ const fn clamp_chars(chars: u8) -> u8 {
 /// Vertical keymap sheet widget (`?` overlay or side-panel content).
 ///
 /// Renders each [`KeymapRow`] as an independent keyed leaf node with a
-/// [`Part::Hint`] keycap on the left and its action label beside it.
+/// [`Part::HINT`] keycap on the left and its action label beside it.
 ///
 /// ```
 /// use kui_text::{DeclaredStyles, TextStyle};
@@ -898,7 +898,7 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
 }
 
 /// Internal per-row / per-segment leaf widget mounted by [`KeymapBody`] and
-/// [`LegendBody`]. Each node owns its own [`Part::Hint`] keycap and label
+/// [`LegendBody`]. Each node owns its own [`Part::HINT`] keycap and label
 /// paint segment so updates stay strictly local to the affected row.
 #[derive(Debug, Clone, PartialEq)]
 struct RowEntry<L, St, Mods> {
@@ -935,7 +935,7 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Widget
     type Body = RowEntryBody<L, St, Mods>;
 
     fn spec(&self) -> MountSpec {
-        let chassis = Part::Hint.chassis();
+        let chassis = Part::HINT.chassis();
         #[expect(clippy::cast_possible_truncation, reason = "KEYCAP_CAP is 12")]
         let key_reserve = KEYCAP_CAP as u32;
         let label_reserve = self.effective_label_reserve();
@@ -976,7 +976,7 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
 {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let entry = rd.widget::<RowEntry<L, St, Mods>>();
-        let layout = entry.look.layout(rd, Part::Hint);
+        let layout = entry.look.layout(rd, Part::HINT);
         let scale = cx.scale();
 
         let key_measured = if entry.key_chars > 0 {
@@ -1065,7 +1065,7 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
         let key_y1 = (key_y0 + key_h).min(size.height);
         let key_rect = [0.0, key_y0, key_w, key_y1];
 
-        let hint_recipe = look.recipe(rd, Part::Hint, Finish::Neutral);
+        let hint_recipe = look.recipe(rd, Part::HINT, Finish::Neutral);
         if key_w > 0.0 && key_y1 > key_y0 {
             let hint_ink = paint_part(
                 cx,

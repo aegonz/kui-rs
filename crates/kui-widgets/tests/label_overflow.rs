@@ -452,11 +452,11 @@ static INSET_HALF: Layout = Layout {
 };
 static KEY_OFF: Recipe = Recipe {
     layout: &INSET_OFF,
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static KEY_HALF: Recipe = Recipe {
     layout: &INSET_HALF,
-    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 
 /// The controls' label: a glyph a character, its spaces too.
@@ -511,7 +511,7 @@ impl Controls {
             Control::Button(recipe) => recipe.layout.insets,
             Control::Toggle => {
                 kui_widgets::probe::FEEL
-                    .recipe(Part::Key, Finish::Neutral)
+                    .recipe(Part::KEY, Finish::Neutral)
                     .layout
                     .insets
             }
@@ -663,7 +663,7 @@ fn held_at_its_own_width(control: Control, scale: f32) {
     if matches!(control, Control::Toggle) {
         // The plain label starts at the window's edge, as the toggle does.
         let inset = kui_widgets::probe::FEEL
-            .recipe(Part::Key, Finish::Neutral)
+            .recipe(Part::KEY, Finish::Neutral)
             .layout
             .insets
             .left;

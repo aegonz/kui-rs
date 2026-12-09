@@ -7,6 +7,7 @@ use kui_core::node::{CatalogId, MountSpec, NodeKind, RecordReserve, SegmentSpec}
 use kui_core::phase::{Body, Config, PAINT, PaintCx, Phases, Rd, lane};
 use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint, QuadRec, QuadVariant};
 use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER, RUBBER_SCROLL_METRICS, THEME};
+use kui_widgets::dashboard;
 use kui_widgets::feel::{Fill, Layer, MOTIONS, Press, Shade, Transition};
 use kui_widgets::fx::EffectSet;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
@@ -95,16 +96,16 @@ fn rubber_fits_and_exposes_expected_recipes_and_bundle() {
     assert_eq!(RUBBER.scroll_metrics(), RUBBER_SCROLL_METRICS);
     assert_eq!(
         RUBBER
-            .recipe(Part::Key, Finish::Neutral)
+            .recipe(Part::KEY, Finish::Neutral)
             .radius
             .radii()
             .top_left,
         13.0
     );
-    assert_eq!(RUBBER.recipe(Part::Key, Finish::Primary).press.dy, 1.5);
+    assert_eq!(RUBBER.recipe(Part::KEY, Finish::Primary).press.dy, 1.5);
     assert_eq!(
         RUBBER
-            .recipe(Part::Key, Finish::Neutral)
+            .recipe(Part::KEY, Finish::Neutral)
             .look(State::Idle)
             .layers
             .len(),
@@ -112,7 +113,7 @@ fn rubber_fits_and_exposes_expected_recipes_and_bundle() {
     );
     // Positive and Negative have dedicated borderless Soft Rubber recipes matching
     // `2026-11-23-soft-rubber-translation.md` §2 (idle, hover glow, pressed sheen).
-    let neutral = RUBBER.recipe(Part::Key, Finish::Neutral);
+    let neutral = RUBBER.recipe(Part::KEY, Finish::Neutral);
     for (finish, expected_ink, expected_glow, expected_sheen) in [
         (
             Finish::Positive,
@@ -127,7 +128,7 @@ fn rubber_fits_and_exposes_expected_recipes_and_bundle() {
             Token::NegativeSheen,
         ),
     ] {
-        let r = RUBBER.recipe(Part::Key, finish);
+        let r = RUBBER.recipe(Part::KEY, finish);
         assert_ne!(r, neutral, "{finish:?} must not alias Neutral");
         assert_eq!(r.radius.radii().top_left, 13.0);
         assert_eq!(r.look(State::Idle).border, Token::Clear);
@@ -361,7 +362,7 @@ fn rubber_tactile_release_motion_eases_within_160ms_and_settles() {
     use std::time::{Duration, Instant};
 
     for finish in Finish::ALL {
-        let r = RUBBER.recipe(Part::Key, finish);
+        let r = RUBBER.recipe(Part::KEY, finish);
         assert_eq!(r.motion[Motion::PressIn as usize].ms, 0);
         let rel = r.motion[Motion::Release as usize];
         assert!(rel.ms > 0 && rel.ms <= 160, "{finish:?}: rel.ms={}", rel.ms);
@@ -443,17 +444,17 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
     // Cushion shells & keycaps (radii, borderless vs Hint border, shadow specs).
     assert_eq!(
         RUBBER
-            .recipe(Part::MicroKey, Finish::Neutral)
+            .recipe(Part::MICRO_KEY, Finish::Neutral)
             .radius
             .radii()
             .top_left,
         8.0
     );
-    let micro = RUBBER.recipe(Part::MicroKey, Finish::Neutral);
+    let micro = RUBBER.recipe(Part::MICRO_KEY, Finish::Neutral);
     assert_eq!(micro.press.scale, 0.982);
     assert_eq!(micro.look(State::Idle).layers.len(), 4);
     assert_eq!(micro.look(State::Hover).layers.len(), 4);
-    // Recorded deviation (soft-rubber §2 :60): MicroKey hover keeps micro shadows `(3,4,σ4)` / `(-2,-2,σ2.5)`.
+    // Recorded deviation (soft-rubber §2 :60): MICRO_KEY hover keeps micro shadows `(3,4,σ4)` / `(-2,-2,σ2.5)`.
     assert!(
         micro
             .look(State::Hover)
@@ -467,7 +468,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
             .contains(&Layer::Outer(Shade::new(-2.0, -2.0, 2.5, Token::KeyLift)))
     );
 
-    let seg_grp = RUBBER.recipe(Part::SegmentGroup, Finish::Neutral);
+    let seg_grp = RUBBER.recipe(Part::SEGMENT_GROUP, Finish::Neutral);
     assert_eq!(seg_grp.radius.radii().top_left, 13.0);
     assert_eq!(seg_grp.look(State::Idle).layers.len(), 5);
     assert!(
@@ -482,7 +483,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
             )))
     );
 
-    let seg_grp_row = RUBBER.recipe(Part::SegmentGroupInRow, Finish::Neutral);
+    let seg_grp_row = RUBBER.recipe(Part::SEGMENT_GROUP_IN_ROW, Finish::Neutral);
     assert_eq!(
         seg_grp_row.radius.radii().top_left,
         13.0,
@@ -495,7 +496,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
             .contains(&Layer::Outer(Shade::new(2.0, 3.0, 3.0, Token::ShadowDrop)))
     );
 
-    let strip = RUBBER.recipe(Part::Strip, Finish::Neutral);
+    let strip = RUBBER.recipe(Part::STRIP, Finish::Neutral);
     assert_eq!(strip.radius.radii().top_left, 11.0);
     assert!(
         strip
@@ -509,7 +510,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
             )))
     );
 
-    let strip_key = RUBBER.recipe(Part::StripKey, Finish::Neutral);
+    let strip_key = RUBBER.recipe(Part::STRIP_KEY, Finish::Neutral);
     assert_eq!(strip_key.radius.radii().top_left, 11.0);
     assert_eq!(strip_key.press, Press::NONE);
     assert_eq!(
@@ -518,12 +519,12 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
         "StripKey idle is Strip cushion without its under-shade"
     );
 
-    let action_bay = RUBBER.recipe(Part::ActionBay, Finish::Neutral);
+    let action_bay = RUBBER.recipe(dashboard::ACTION_BAY, Finish::Neutral);
     assert_eq!(action_bay.radius.radii().top_left, 14.0);
     assert_eq!(action_bay.look(State::Idle).layers.len(), 4);
 
     // Positioned segments & action pads.
-    let grp_n = RUBBER.recipe(Part::GroupSegment, Finish::Neutral);
+    let grp_n = RUBBER.recipe(Part::GROUP_SEGMENT, Finish::Neutral);
     assert_eq!((grp_n.radius.radii().top_left, grp_n.seam_w), (12.0, 1.0));
     assert!(
         grp_n
@@ -535,7 +536,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
         token: Token::KeySeam
     }));
     for finish in [Finish::Positive, Finish::Negative, Finish::Warning] {
-        let smoked = RUBBER.recipe(Part::GroupSegment, finish);
+        let smoked = RUBBER.recipe(Part::GROUP_SEGMENT, finish);
         assert!(
             !smoked
                 .look(State::Idle)
@@ -548,7 +549,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
         }));
     }
 
-    let strip_n = RUBBER.recipe(Part::StripSegment, Finish::Neutral);
+    let strip_n = RUBBER.recipe(Part::STRIP_SEGMENT, Finish::Neutral);
     assert_eq!(
         (strip_n.radius.radii().top_left, strip_n.seam_w),
         (11.0, 1.0)
@@ -572,7 +573,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
         Finish::Negative,
         Finish::Warning,
     ] {
-        let pad = RUBBER.recipe(Part::ActionPad, finish);
+        let pad = RUBBER.recipe(dashboard::ACTION_PAD, finish);
         assert_eq!((pad.radius.radii().top_left, pad.seam_w), (13.0, 1.0));
         assert_eq!(
             pad.look(State::Hover).ink,
@@ -602,13 +603,13 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
     }
 
     // Hint, Readout, Table parts.
-    let hint = RUBBER.recipe(Part::Hint, Finish::Neutral);
+    let hint = RUBBER.recipe(Part::HINT, Finish::Neutral);
     assert_eq!((hint.radius.radii().top_left, hint.border_w), (4.0, 1.0));
     assert_eq!(hint.look(State::Idle).border, Token::PressRim);
     assert_eq!(hint.look(State::Disabled).border, Token::Clear);
     assert_eq!(hint.look(State::Disabled).ink, Token::MutedDim);
 
-    let readout = RUBBER.recipe(Part::Readout, Finish::Neutral);
+    let readout = RUBBER.recipe(Part::READOUT, Finish::Neutral);
     assert_eq!(
         (readout.radius.radii().top_left, readout.border_w),
         (10.0, 0.0)
@@ -626,21 +627,21 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
     );
     assert!(
         RUBBER
-            .recipe(Part::Readout, Finish::Positive)
+            .recipe(Part::READOUT, Finish::Positive)
             .look(State::Idle)
             .layers
             .contains(&Layer::Inner(Shade::new(0.0, 2.0, 0.0, Token::PositiveInk)))
     );
     assert!(
         RUBBER
-            .recipe(Part::Readout, Finish::Negative)
+            .recipe(Part::READOUT, Finish::Negative)
             .look(State::Idle)
             .layers
             .contains(&Layer::Inner(Shade::new(0.0, 2.0, 0.0, Token::NegativeInk)))
     );
 
     let half_sel = RUBBER
-        .recipe(Part::HalfRow, Finish::Neutral)
+        .recipe(dashboard::HALF_ROW, Finish::Neutral)
         .look(State::Selected);
     assert_eq!(half_sel.layers.len(), 5);
     assert!(half_sel.layers.contains(&Layer::Face(Fill::Gradient {
@@ -655,7 +656,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
     );
     assert_eq!(
         RUBBER
-            .recipe(Part::CenterCell, Finish::Neutral)
+            .recipe(dashboard::CENTER_CELL, Finish::Neutral)
             .look(State::Selected)
             .layers
             .len(),
@@ -663,7 +664,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
     );
     assert_eq!(
         RUBBER
-            .recipe(Part::TableHead, Finish::Neutral)
+            .recipe(Part::TABLE_HEAD, Finish::Neutral)
             .look(State::Idle)
             .layers,
         &[Layer::Outer(
@@ -766,7 +767,7 @@ impl Widget for RubberSwatch {
     fn spec(&self) -> MountSpec {
         MountSpec {
             reserve: RecordReserve::NONE
-                .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
+                .records(KindId::Quad, Part::KEY.cap() + Part::FOCUS_RING.cap()),
             ..MountSpec::new(NodeKind::of(CatalogId::TEST, 247)).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -823,17 +824,17 @@ fn paint_rubber_swatches(swatches: &[RubberSwatch]) -> FrameDelta {
 }
 
 /// MT-D6 §11 (MT-11c gate): `RUBBER`'s `Refused` drawn records differ from
-/// every other state in every finish of `ActionPad` (across `Only`/`First`/`Last`
-/// in `Row` and `Column`) and `Readout` (`Only`).
+/// every other state in every finish of `ACTION_PAD` (across `Only`/`First`/`Last`
+/// in `Row` and `Column`) and `READOUT` (`Only`).
 #[test]
 fn rubber_refused_records_differ_from_every_other_state_when_drawn() {
     let cases = [
-        (Part::ActionPad, Position::Only, Axis::Row),
-        (Part::ActionPad, Position::First, Axis::Row),
-        (Part::ActionPad, Position::Last, Axis::Row),
-        (Part::ActionPad, Position::First, Axis::Column),
-        (Part::ActionPad, Position::Last, Axis::Column),
-        (Part::Readout, Position::Only, Axis::Row),
+        (dashboard::ACTION_PAD, Position::Only, Axis::Row),
+        (dashboard::ACTION_PAD, Position::First, Axis::Row),
+        (dashboard::ACTION_PAD, Position::Last, Axis::Row),
+        (dashboard::ACTION_PAD, Position::First, Axis::Column),
+        (dashboard::ACTION_PAD, Position::Last, Axis::Column),
+        (Part::READOUT, Position::Only, Axis::Row),
     ];
     for (part, position, axis) in cases {
         for finish in Finish::ALL {
@@ -904,10 +905,10 @@ fn rubber_refused_records_differ_from_every_other_state_when_drawn() {
 }
 
 /// MT-D6 §11 (MT-11c gate: test 9 & test 10): every new Soft Rubber recipe has
-/// instant motion and `EffectSet::NONE`, `MicroKey` scales on press (`0.982`)
-/// while `StripKey` and segments/pads use `Press::NONE`, non-toned finishes
-/// alias `Neutral` by pointer, toned finishes differ in `Idle`, `RowMark`
-/// distinguishes `Neutral`/`Primary`/`Warning`, and every toned `Chip` ink
+/// instant motion and `EffectSet::NONE`, `MICRO_KEY` scales on press (`0.982`)
+/// while `STRIP_KEY` and segments/pads use `Press::NONE`, non-toned finishes
+/// alias `Neutral` by pointer, toned finishes differ in `Idle`, `ROW_MARK`
+/// distinguishes `Neutral`/`Primary`/`Warning`, and every toned `CHIP` ink
 /// differs from `Neutral`'s.
 #[test]
 fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
@@ -924,7 +925,7 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
                 &EffectSet::NONE,
                 "RUBBER {part:?} {finish:?} must keep EffectSet::NONE"
             );
-            if part == Part::MicroKey {
+            if part == Part::MICRO_KEY {
                 assert_eq!(r.press.scale, 0.982);
             } else {
                 assert_eq!(
@@ -960,31 +961,31 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
     }
 
     let mark_n = RUBBER
-        .recipe(Part::RowMark, Finish::Neutral)
+        .recipe(Part::ROW_MARK, Finish::Neutral)
         .look(State::Idle);
     assert_ne!(
         RUBBER
-            .recipe(Part::RowMark, Finish::Primary)
+            .recipe(Part::ROW_MARK, Finish::Primary)
             .look(State::Idle),
         mark_n
     );
     assert_ne!(
         RUBBER
-            .recipe(Part::RowMark, Finish::Warning)
+            .recipe(Part::ROW_MARK, Finish::Warning)
             .look(State::Idle),
         mark_n
     );
     assert_ne!(
         RUBBER
-            .recipe(Part::RowMark, Finish::Primary)
+            .recipe(Part::ROW_MARK, Finish::Primary)
             .look(State::Idle),
         RUBBER
-            .recipe(Part::RowMark, Finish::Warning)
+            .recipe(Part::ROW_MARK, Finish::Warning)
             .look(State::Idle)
     );
 
     let chip_n_ink = RUBBER
-        .recipe(Part::Chip, Finish::Neutral)
+        .recipe(Part::CHIP, Finish::Neutral)
         .look(State::Idle)
         .ink;
     for finish in [
@@ -994,7 +995,7 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
         Finish::Warning,
     ] {
         assert_ne!(
-            RUBBER.recipe(Part::Chip, finish).look(State::Idle).ink,
+            RUBBER.recipe(Part::CHIP, finish).look(State::Idle).ink,
             chip_n_ink,
             "RUBBER Chip {finish:?} ink must differ from Neutral"
         );

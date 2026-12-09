@@ -85,7 +85,7 @@ static SEALED_KEY_LAYOUT: Layout = Layout {
 static SEALED_KEY: Recipe = Recipe {
     radius: Corners::all(3.0),
     layout: &SEALED_KEY_LAYOUT,
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static SEALED_RAISED_LAYOUT: Layout = Layout {
     insets: EdgeInsets::all(16.0),
@@ -94,7 +94,7 @@ static SEALED_RAISED_LAYOUT: Layout = Layout {
 static SEALED_RAISED: Recipe = Recipe {
     radius: Corners::all(5.0),
     layout: &SEALED_RAISED_LAYOUT,
-    ..*probe::FEEL.recipe(Part::Raised, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::RAISED, Finish::Neutral)
 };
 static SEALED_BAY_LAYOUT: Layout = Layout {
     insets: EdgeInsets::all(11.0),
@@ -103,13 +103,13 @@ static SEALED_BAY_LAYOUT: Layout = Layout {
 static SEALED_BAY: Recipe = Recipe {
     radius: Corners::all(4.0),
     layout: &SEALED_BAY_LAYOUT,
-    ..*probe::FEEL.recipe(Part::Bay, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::SUNKEN, Finish::Neutral)
 };
 static SEALED_FEEL: Feel = probe::FEEL
     .derive("SealedKit")
-    .part(Part::Key, &SEALED_KEY)
-    .part(Part::Bay, &SEALED_BAY)
-    .part(Part::Raised, &SEALED_RAISED)
+    .part(Part::KEY, &SEALED_KEY)
+    .part(Part::SUNKEN, &SEALED_BAY)
+    .part(Part::RAISED, &SEALED_RAISED)
     .with_scroll_metrics(ScrollMetrics {
         thickness: 10.0,
         inset: 3.0,
@@ -123,7 +123,7 @@ static ALT_KEY_LAYOUT: Layout = Layout {
 static ALT_KEY: Recipe = Recipe {
     radius: Corners::all(6.0),
     layout: &ALT_KEY_LAYOUT,
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static ALT_RAISED_LAYOUT: Layout = Layout {
     insets: EdgeInsets::all(14.0),
@@ -132,12 +132,12 @@ static ALT_RAISED_LAYOUT: Layout = Layout {
 static ALT_RAISED: Recipe = Recipe {
     radius: Corners::all(7.0),
     layout: &ALT_RAISED_LAYOUT,
-    ..*probe::FEEL.recipe(Part::Raised, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::RAISED, Finish::Neutral)
 };
 static ALT_FEEL: Feel = probe::FEEL
     .derive("AltWide")
-    .part(Part::Key, &ALT_KEY)
-    .part(Part::Raised, &ALT_RAISED);
+    .part(Part::KEY, &ALT_KEY)
+    .part(Part::RAISED, &ALT_RAISED);
 
 static INST_KEY_LAYOUT_A: Layout = Layout {
     insets: EdgeInsets::symmetric(22.0, 11.0),
@@ -146,7 +146,7 @@ static INST_KEY_LAYOUT_A: Layout = Layout {
 static INST_KEY_A: Recipe = Recipe {
     radius: Corners::all(1.5),
     layout: &INST_KEY_LAYOUT_A,
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static INST_KEY_LAYOUT_B: Layout = Layout {
     insets: EdgeInsets::symmetric(14.0, 7.0),
@@ -155,7 +155,7 @@ static INST_KEY_LAYOUT_B: Layout = Layout {
 static INST_KEY_B: Recipe = Recipe {
     radius: Corners::all(15.0),
     layout: &INST_KEY_LAYOUT_B,
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 
 static OVER_LAYERS: [Layer; 6] = [Layer::Face(Fill::Flat(Token::RaiseHi)); 6];
@@ -165,11 +165,11 @@ static OVER_KEY: Recipe = Recipe {
         ink: Token::TextStrong,
         layers: &OVER_LAYERS,
     }; STATES],
-    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::KEY, Finish::Neutral)
 };
 static OVER_FEEL: Feel = probe::FEEL
     .derive("OverCap")
-    .with(Part::Key, Finish::Neutral, &OVER_KEY);
+    .with(Part::KEY, Finish::Neutral, &OVER_KEY);
 
 const SEALED_CONST_LOOK: Look = Look::sealed(&SEALED_FEEL);
 

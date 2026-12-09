@@ -9,7 +9,7 @@ use kui_widgets::feel::{
 };
 
 /// A standalone CNC key's room: 12 pt across and 6 pt down, at least 30 pt
-/// square (shared by all four finishes of [`Part::Key`](kui_widgets::Part::Key)).
+/// square (shared by all four finishes of [`Part::KEY`](kui_widgets::Part::KEY)).
 pub(crate) static KEY_LAYOUT: Layout = Layout {
     insets: EdgeInsets {
         top: 6.0,

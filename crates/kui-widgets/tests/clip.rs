@@ -28,11 +28,11 @@ const THEME: Theme = kui_widgets::probe::THEME;
 /// The probe's raised recipe with a rim three points thick.
 static THICK_RAISED: Recipe = Recipe {
     border_w: 3.0,
-    ..*kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::RAISED, Finish::Neutral)
 };
 static THICK: Feel = kui_widgets::probe::FEEL
     .derive("clip thick")
-    .part(Part::Raised, &THICK_RAISED);
+    .part(Part::RAISED, &THICK_RAISED);
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 64 << 10,
@@ -115,7 +115,7 @@ impl Component for Screen {
                 Mode::Scroll => ui
                     .scroll(scroll)
                     .vertical()
-                    .chassis(Elevation::Bay)
+                    .chassis(Elevation::Sunken)
                     .show(|ui| {
                         // Width so the content has area: a box with none is
                         // never counted.
@@ -296,7 +296,7 @@ fn a_child_past_a_clip_still_counts() {
 /// from the clip row.
 #[test]
 fn a_clipped_surface_clips_inside_its_rim_at_each_scale() {
-    let raised = kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral);
+    let raised = kui_widgets::probe::FEEL.recipe(Part::RAISED, Finish::Neutral);
     for scale in [1.0_f32, 1.25, 1.5] {
         let mut rig = Rig::new(600, scale, Mode::Clipped, Size::new(160.0, 96.0));
         let surface = rig.held();
@@ -348,7 +348,7 @@ fn a_clipped_surface_clips_inside_its_rim_at_each_scale() {
 /// middle, a box with no area, and hides what it holds.
 #[test]
 fn a_clipped_surface_follows_a_resize_and_hides_what_it_holds_when_too_small() {
-    let raised = kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral);
+    let raised = kui_widgets::probe::FEEL.recipe(Part::RAISED, Finish::Neutral);
     let inset = snap_up(chassis_inset(raised), 1.0);
     assert!(inset > 0.0, "the probe's raised chassis has a rim");
     let mut rig = Rig::new(400, 1.0, Mode::Clipped, Size::new(160.0, 96.0));
@@ -398,7 +398,7 @@ fn a_feel_with_another_rim_moves_the_clip_box() {
     }
     rig.frame();
     let written = rig.written(clip).expect("written in the switch's frame");
-    let probe = kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral);
+    let probe = kui_widgets::probe::FEEL.recipe(Part::RAISED, Finish::Neutral);
     let inset = snap_up(chassis_inset(&THICK_RAISED), 1.0);
     assert!(inset > snap_up(chassis_inset(probe), 1.0), "a thicker rim");
     assert_eq!(written.params, [inset, inset, 160.0 - inset, 96.0 - inset]);
@@ -427,7 +427,7 @@ fn a_toggle_remounts_and_an_unclipped_surface_is_unchanged() {
     assert!(rig.phases.body::<ClippedSurfaceBody>(clipped).is_some());
     let node = rig.phases.nodes().node(clipped).expect("mounted");
     assert_eq!(node.child_row(), Some(rig.row(clipped, 0)));
-    let raised = kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral);
+    let raised = kui_widgets::probe::FEEL.recipe(Part::RAISED, Finish::Neutral);
     let written = rig
         .written(rig.row(clipped, 0))
         .expect("its clip row, written in the remount frame");

@@ -13,7 +13,7 @@ use crate::widgets::{
 
 // Cushion shells (in-row group, standalone group, windowed strip)
 
-/// In-row segmented group cushion (`Part::SegmentGroupInRow`, prototype `:1874`,
+/// In-row segmented group cushion (`Part::SEGMENT_GROUP_IN_ROW`, prototype `:1874`,
 /// soft-rubber §2 :67, MT-D6 §5/§8): keeps standalone group radius 13 with
 /// compact in-row shadows `(2, 3, σ3)` / `(-1.5, -1.5, σ2)` / `(±1, ±1, σ1)`.
 pub(crate) static RUBBER_SEG_GROUP_IN_ROW: Recipe = plain_part(
@@ -35,7 +35,7 @@ pub(crate) static RUBBER_SEG_GROUP_IN_ROW: Recipe = plain_part(
     &Layout::NONE,
 );
 
-/// Standalone segmented group cushion (`Part::SegmentGroup`, prototype
+/// Standalone segmented group cushion (`Part::SEGMENT_GROUP`, prototype
 /// `:1366-1370`, soft-rubber §2 :65): radius 13, drop `(3.5, 4.5, σ5)`, lift
 /// `(-2.5, -2.5, σ3.5)`, mirrored inners `(±1.5, ±1.5, σ1.5)`.
 pub(crate) static RUBBER_SEG_GROUP: Recipe = plain_part(
@@ -57,7 +57,7 @@ pub(crate) static RUBBER_SEG_GROUP: Recipe = plain_part(
     &Layout::NONE,
 );
 
-/// Windowed strip cushion (`Part::Strip`, prototype `:1929-1933`, soft-rubber
+/// Windowed strip cushion (`Part::STRIP`, prototype `:1929-1933`, soft-rubber
 /// §2 :66): radius 11, drop `(3, 4, σ4.5)`, lift `(-2, -2, σ3)`, mirrored
 /// inners `(±1.5, ±1.5, σ1.5)` with `KeyShadeStrip`.
 pub(crate) static RUBBER_STRIP: Recipe = plain_part(
@@ -79,7 +79,7 @@ pub(crate) static RUBBER_STRIP: Recipe = plain_part(
     &Layout::NONE,
 );
 
-/// Flush inside focus ring for segments and action pads (`Part::SegmentRing`,
+/// Flush inside focus ring for segments and action pads (`Part::SEGMENT_RING`,
 /// prototype `:1862-1864`, soft-rubber §3 :115): `grow: 0.0`, 2 pt `Accent`,
 /// instant motion.
 pub(crate) static RUBBER_SEGMENT_RING: Recipe = Recipe::ring(&[Layer::Ring {
@@ -122,7 +122,7 @@ const GROUP_SEG_NEUTRAL_PRESSED: &[Layer] = &[
     },
 ];
 
-/// Neutral group segment (`Part::GroupSegment`, prototype `:1372-1418`,
+/// Neutral group segment (`Part::GROUP_SEGMENT`, prototype `:1372-1418`,
 /// soft-rubber §2 :71-73): radius 12, transparent idle face with 1 pt left
 /// `KeyLiftSeam` catch-line and right `KeySeam`, hover gradient, and
 /// `(4.5, 5.5, σ5.5)` / `(-3, -3, σ3.5)` pressed/selected inners.
@@ -281,7 +281,7 @@ static GROUP_SEG_WARN_LAYERS: SmokedSegLayers = smoked_seg_layers(
     Shade::new(-2.5, -2.5, 3.0, Token::WarningSheen),
 );
 
-/// Smoked `GroupSegment` finishes (`Positive`, `Negative`, `Warning`;
+/// Smoked `GROUP_SEGMENT` finishes (`Positive`, `Negative`, `Warning`;
 /// prototype `:1450-1466`, `:1506-1520`, soft-rubber §2 :76): inner sheen
 /// `(1.5, 1.5, σ1.5)` replaces `KeyLiftSeam`, keeping `KeySeam` on trailing
 /// edges.
@@ -305,7 +305,7 @@ const STRIP_SEG_NEUTRAL_PRESSED: &[Layer] = &[
     },
 ];
 
-/// Neutral windowed strip segment (`Part::StripSegment`, prototype `:1934-1952`,
+/// Neutral windowed strip segment (`Part::STRIP_SEGMENT`, prototype `:1934-1952`,
 /// soft-rubber §2 :75): radius 11, `KeyLiftStrip` catch-line, and
 /// `(3, 4, σ4.5)` / `(-2, -2, σ2.5)` pressed/selected inners.
 pub(crate) static RUBBER_STRIP_SEG: Recipe = Recipe {

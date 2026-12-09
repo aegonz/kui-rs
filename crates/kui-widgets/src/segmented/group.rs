@@ -55,7 +55,7 @@ const CUSTOM_KEY: u64 = 100;
 /// Base key for embedded [`Hint`] children (`HINT_KEY_BASE + i`).
 const HINT_KEY_BASE: u64 = 200;
 
-/// Keys for `Variant::Strip`'s `‹` / `›` [`Part::StripKey`] page keys.
+/// Keys for `Variant::Strip`'s `‹` / `›` [`Part::STRIP_KEY`] page keys.
 const PREV_KEY: u64 = 300;
 const NEXT_KEY: u64 = 301;
 
@@ -140,8 +140,8 @@ impl<L> Seg<L> {
 }
 
 /// A segmented choice (or momentary nudge) control themed through
-/// [`Part::SegmentGroup`], [`Part::GroupSegment`], [`Part::SegmentRing`], and
-/// [`Part::Hint`].
+/// [`Part::SEGMENT_GROUP`], [`Part::GROUP_SEGMENT`], [`Part::SEGMENT_RING`], and
+/// [`Part::HINT`].
 ///
 /// Construct with [`Segmented::of`] (bound to a selection index cell) or
 /// [`Segmented::momentary_of`] (nudge pair with no kept selection), backed by
@@ -266,16 +266,16 @@ impl<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act>
     #[inline]
     const fn container_part(&self) -> Part {
         match self.variant {
-            Variant::Group => Part::SegmentGroup,
-            Variant::Strip => Part::Strip,
+            Variant::Group => Part::SEGMENT_GROUP,
+            Variant::Strip => Part::STRIP,
         }
     }
 
     #[inline]
     const fn segment_part(&self) -> Part {
         match self.variant {
-            Variant::Group => Part::GroupSegment,
-            Variant::Strip => Part::StripSegment,
+            Variant::Group => Part::GROUP_SEGMENT,
+            Variant::Strip => Part::STRIP_SEGMENT,
         }
     }
 
@@ -527,7 +527,7 @@ type Marker<T> = PhantomData<fn() -> T>;
 /// Mounts the Tab-stop anchor, segment children, and hint children, computes
 /// equal segment widths and narrow-tier transitions in `Measure`, commits
 /// per-slot layout cells via `PlaceCx::update` in `Place`, and paints the
-/// [`Part::SegmentGroup`] cushion shell.
+/// [`Part::SEGMENT_GROUP`] cushion shell.
 pub struct SegmentedBody<St, Sel, SegL, Cust, Cnt, Blk, Dis, Hnt, Act> {
     focus_node: Option<NodeId>,
     seg_nodes: [Option<NodeId>; MAX_SEGMENTS],
@@ -1938,8 +1938,8 @@ where
 /// Body of an individual segment inside [`Segmented`].
 ///
 /// Holds transient pointer [`Interaction`] and chassis motion state, paints
-/// [`Part::GroupSegment`] with positioned radii/seams and flush
-/// [`Part::SegmentRing`], and handles pointer clicks without stealing keyboard
+/// [`Part::GROUP_SEGMENT`] with positioned radii/seams and flush
+/// [`Part::SEGMENT_RING`], and handles pointer clicks without stealing keyboard
 /// focus.
 pub struct GroupSegmentBody<St, Sel, Blk, Dis, Act, L> {
     interaction: Interaction,

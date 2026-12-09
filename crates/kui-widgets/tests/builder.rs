@@ -137,7 +137,7 @@ impl Component for AllParents {
             // 5: ClippedSurface via `.clipped()` preserving padding and prior `.flex(1)`.
             ui.sized(SizedBox::width(100.0)).show(|ui| {
                 ui.row().show(|ui| {
-                    ui.surface(Elevation::Bay)
+                    ui.surface(Elevation::Sunken)
                         .padding(EdgeInsets::all(3.0))
                         .flex(1)
                         .clipped()
@@ -170,7 +170,7 @@ impl Component for AllParents {
                     .horizontal()
                     .vertical()
                     .axes(ScrollAxes::Vertical)
-                    .chassis(Elevation::Bay)
+                    .chassis(Elevation::Sunken)
                     .scrollbar(show_bar)
                     .show(|ui| {
                         ui.add(BoxLeaf(11));
