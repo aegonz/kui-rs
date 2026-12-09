@@ -430,10 +430,9 @@ fn window_text(
     Snapshot::now().since(before).allocs()
 }
 
-/// Struck prices and numeric amounts ticking (the amounts' underlines cut
-/// at the comma from held band extents) and underlined names painting
-/// again, their underline pieces as their shape keeps them: nothing
-/// allocates (no list, no buffer a call).
+/// Struck prices ticking and underlined names painting again, their
+/// underline pieces as their shape keeps them: nothing allocates (no
+/// list, no buffer a call).
 #[test]
 fn decorated_text_floor() {
     let allocs = decorated_text(120, ab::DecoratedTextLoad::frame);
@@ -472,6 +471,36 @@ fn plain_painted_text_floor_control() {
         ab::DecoratedTextLoad::frame_unseen,
     );
     assert_eq!(allocs, 0, "allocation floor: {allocs} allocations");
+}
+
+/// Settled and owed amounts ticking from their numeric table
+/// (`core/numeric_decorated_1k` and its 2x twin), the owed ones'
+/// underlines cut from extents held with their style: nothing allocates.
+#[test]
+fn numeric_decorated_floor() {
+    for scale in [1.0, 2.0] {
+        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let mut load = ab::NumericDecoratedLoad::new(fonts, scale);
+        for k in 1..=u64::from(ALLOC_WARM_UP).max(64) {
+            load.frame(k);
+        }
+        let before = Snapshot::now();
+        drop(std::hint::black_box(Box::new(0_u64)));
+        assert_eq!(
+            Snapshot::now().since(before).allocs(),
+            1,
+            "the counter counts"
+        );
+        let before = Snapshot::now();
+        for k in 1..=120 {
+            std::hint::black_box(load.frame(k));
+        }
+        let allocs = Snapshot::now().since(before).allocs();
+        assert_eq!(
+            allocs, 0,
+            "allocation floor at {scale}x: {allocs} allocations"
+        );
+    }
 }
 
 /// The paint floor's window: a chart-shaped desk of quads and lines

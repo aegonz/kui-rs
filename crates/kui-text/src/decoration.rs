@@ -520,6 +520,16 @@ mod tests {
         }
     }
 
+    /// Merged in place: sorted by their left ends, the ones that overlap
+    /// or touch made one, the rest kept apart.
+    #[test]
+    fn cuts_merge_in_place_when_they_touch() {
+        let mut cuts = [[6.0, 7.0], [0.0, 1.0], [1.0, 2.0], [3.0, 5.0], [4.0, 4.5]];
+        let kept = merge_cuts(&mut cuts);
+        assert_eq!(&cuts[..kept], [[0.0, 2.0], [3.0, 5.0], [6.0, 7.0]]);
+        assert_eq!(merge_cuts(&mut []), 0);
+    }
+
     #[test]
     fn pieces_skip_the_cuts_and_keep_the_rest() {
         let pieces = |extent, cuts: &[[f32; 2]]| underline_pieces(extent, cuts).collect::<Vec<_>>();
@@ -1229,18 +1239,18 @@ mod engine_tests {
         let line_y = table.baseline(size, size * style.shape.line_height);
         let mut out = vec![[0.0; 2]; room];
         engine
-            .numeric_underline_cuts(id, placed, size, scale, line_y, &mut out)
+            .numeric_underline_cuts(id, text.as_bytes(), placed, size, scale, line_y, &mut out)
             .to_vec()
     }
 
     /// A figure drawn from its numeric table cuts its underline where the
     /// same text shaped does, to the bit: the same glyphs at the same
-    /// positions, and the same extents, held by key and rows. The comma
-    /// and the brackets cut; the digits do not; commas close together cut
-    /// once. Held, a figure's cuts cost
-    /// no cut pass and no allocation. A list too short for every cut keeps
-    /// the first glyphs' cuts; a style with no table, or one unknown, cuts
-    /// nothing.
+    /// positions, and the same extents. The comma and the brackets cut;
+    /// the digits do not; commas close together cut once. Held with the
+    /// style, a figure's extents are not measured again, even after the
+    /// shared boxes and extents start again. A list too short for every
+    /// cut keeps the first ones; a style with no table, or one unknown,
+    /// cuts nothing.
     #[test]
     fn a_numeric_figure_cuts_where_its_shape_does() {
         let library = library();
@@ -1284,12 +1294,18 @@ mod engine_tests {
                 }
             }
         }
-        // Held: the figures above cut again from the held extents.
+        // Held: the figures above cut again from the extents held with
+        // their style, with the shared ones started again.
         let (style, id) = (&styles[1], ids[1]);
-        let measured = engine.bands_measured();
+        let held = engine.numeric_cuts_held();
+        assert_eq!(held, styles.len() * 5, "one a style and scale");
         let first = numeric_cuts(&mut engine, "(1,234.56)", id, style, 2.0, 48);
         assert_eq!(first.len(), 3, "the brackets and the comma: {first:?}");
-        assert_eq!(engine.bands_measured(), measured, "held extents");
+        engine.forget_glyph_bounds();
+        let again = numeric_cuts(&mut engine, "(1,234.56)", id, style, 2.0, 48);
+        assert_eq!(again, first);
+        assert_eq!(engine.bands_measured(), 0, "held with the style");
+        assert_eq!(engine.numeric_cuts_held(), held);
         // Short of room: the first glyphs' cuts, sorted.
         let short = numeric_cuts(&mut engine, "(1,234.56)", id, style, 2.0, 1);
         assert_eq!(short.len(), 1);
@@ -1304,10 +1320,16 @@ mod engine_tests {
         for id in [plain, crate::StyleId::at(999)] {
             assert!(
                 engine
-                    .numeric_underline_cuts(id, &placed, 13.0, 1.0, 12.0, &mut out)
+                    .numeric_underline_cuts(id, b"1,2", &placed, 13.0, 1.0, 12.0, &mut out)
                     .is_empty()
             );
         }
+        // Past 64 styles and scales the list starts again.
+        for step in 0..70_u16 {
+            let scale = 1.0 + f32::from(step) / 64.0;
+            numeric_cuts(&mut engine, "1,2", id, style, scale, 4);
+        }
+        assert!(engine.numeric_cuts_held() <= 64);
     }
 
     /// A colour glyph cuts nothing: an underlined "a😀gy" cuts as "agy"
