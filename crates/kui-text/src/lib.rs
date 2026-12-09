@@ -26,6 +26,7 @@ mod basic_fallback;
 mod buffer_cache;
 mod builder;
 mod color_glyph;
+mod color_png;
 #[cfg(test)]
 mod counters;
 mod decoration;

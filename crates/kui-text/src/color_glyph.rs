@@ -1,23 +1,29 @@
 //! Colour bitmap glyphs (sbix, CBDT): which strike draws a glyph, what an
 //! sbix record holds, and where the image goes.
 //!
-//! swash decodes the images (PNGs, and a coverage strike's raw bitmaps),
-//! at the strike's own size so it never resizes; KUI does the rest, for
-//! swash's own path asks no bound, truncates sizes, cuts origin
-//! offsets to 8 bits, reads no `flip` record (108 Apple Color Emoji glyphs
-//! a strike) and resizes on straight alpha with a ringing filter:
+//! KUI reads and decodes an sbix glyph's image itself: its record
+//! ([`Sbix`]), its PNG's header and its decode ([`crate::color_png`]), at
+//! the strike's own size. swash still decodes a CBDT glyph's image (a PNG,
+//! or a coverage strike's raw bitmap), at the strike's own size, until
+//! F-772's second part. KUI does the rest, for swash's own path asks no
+//! bound, truncates sizes, cuts origin offsets to 8 bits, reads no `flip`
+//! record (108 Apple Color Emoji glyphs a strike) and resizes on straight
+//! alpha with a ringing filter:
 //!
 //! - **The strike** ([`choose_strike`]): the smallest that holds the glyph
 //!   at or above the drawn side, `round(k × size)`, so 26.5 px picks 32,
 //!   not 26; else the largest that holds it. Strikes hold different glyph
-//!   sets, so each is asked.
-//! - **The record** ([`Sbix::resolve`]): `png ` (8 bits a channel), or
-//!   `dupe` and `flip` naming a `png ` glyph one level deep (`flip`
-//!   mirrors it); anything else fails, counted
+//!   sets, so each is asked. An sbix strike of ppem 0 holds nothing: it
+//!   has no scale to draw at.
+//! - **The record** ([`Sbix::resolve`]): `png ` with a header the PNG
+//!   spec allows ([`PngHeader::read`]: any colour type and bit depth,
+//!   interlaced or not), or `dupe` and `flip` naming a `png ` glyph one
+//!   level deep (`flip` mirrors it); anything else fails, counted
 //!   ([`crate::RasterError::ColorFailed`]). The PNG's size comes from its
-//!   own header; the origin offsets are 16 bits. A `dupe` record is placed
-//!   by its target's origin offsets (as swash and other readers place it),
-//!   a `flip` by its own (no reference reader reads `flip`).
+//!   own header, and its decode must give that size; the origin offsets
+//!   are 16 bits. A `dupe` record is placed by its target's origin offsets
+//!   (as swash and other readers place it), a `flip` by its own (no
+//!   reference reader reads `flip`).
 //! - **CBDT** ([`Cblc`]): KUI reads the strikes, their bit depths and the
 //!   image format of the glyph's index subtable before swash decodes
 //!   anything. A 32-bit strike draws PNG images (formats 17-19) only; a
@@ -35,21 +41,32 @@
 //! - **Bounds** ([`MAX_SIDE`]): an sbix image, or the box it draws into,
 //!   past [`MAX_SIDE`] pixels on a side fails, counted, before it is
 //!   decoded (both sizes come from the record); a CBDT image, or its box,
-//!   after its decode and before it is resampled (a PNG's header can name
-//!   any size, and swash allocates it to decode: F-772 reads it first).
-//!   KUI's readers clamp every count and offset to their table, so a
-//!   malformed table costs at most two walks of its own bytes a glyph. These bounds
-//!   hold for faces classed [`ColorClass::Bitmap`], the only faces whose
-//!   bitmaps draw: swash's colour bitmap path is never asked, so a COLR
-//!   face's bitmaps draw nothing (its glyphs draw from COLR or outlines).
-//!   swash's own reads of the CBDT data KUI hands it (the glyph's
-//!   location, a PNG's header, a raw bitmap's bytes) are not bounded here
-//!   (F-772): a PNG's declared size is allocated before KUI's check, a raw
-//!   bitmap shorter than its metrics, or one of no width in a 1, 2 or
-//!   4-bit strike (formats 1, 6), panics, and its sizes wrap in u32.
+//!   after its decode and before it is resampled. KUI's readers clamp
+//!   every count and offset to their table, so a malformed table costs at
+//!   most two walks of its own bytes a glyph. These bounds hold for faces
+//!   classed [`ColorClass::Bitmap`], the only faces whose bitmaps draw:
+//!   swash's colour bitmap path is never asked, so a COLR face's bitmaps
+//!   draw nothing (its glyphs draw from COLR or outlines).
+//!
+//! **The limit until F-772's second part.** swash locates and decodes CBDT
+//! images, and its reads of them are not bounded here: a PNG's declared
+//! size is allocated before KUI's check, a 16-bit PNG panics, a raw bitmap
+//! shorter than its metrics, or one of no width in a 1, 2 or 4-bit strike
+//! (formats 1, 6), panics, and its sizes wrap in u32. swash also picks its
+//! colour bitmap table by another rule than KUI's, so on a face whose
+//! table directory is malformed it decodes what KUI never read: an sbix
+//! table whose directory entry runs past the file, or a face with no
+//! `maxp`, is CBDT to KUI and sbix to swash, which then decodes the
+//! glyph's sbix record unchecked; an sbix entry at offset 0 is sbix to KUI
+//! and CBDT to swash, which then searches a CBLC index KUI never checked
+//! (a format 4 one never ends). Each needs a table directory no real font
+//! has; faces a library loads only through its gates (no user-installed
+//! face, no third-party colour font) until then.
 
 use swash::FontRef;
 use swash::tag_from_bytes;
+
+use crate::color_png::PngHeader;
 
 /// What colour a face's glyphs can draw in, as the rasterizer tries it
 /// (colour outlines first, as swash does).
@@ -200,15 +217,16 @@ pub(crate) fn drawable(bounds: [i32; 4]) -> Option<[u32; 2]> {
 /// What one sbix strike holds for a glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Record {
-    /// A PNG of this size (from its header).
-    Png { size: [u32; 2] },
+    /// A PNG of this size (from its header), its bytes at `body` in the
+    /// table (start, end).
+    Png { size: [u32; 2], body: [usize; 2] },
     /// The image of the glyph named.
     Dupe(u16),
     /// The image of the glyph named, mirrored left to right.
     Flip(u16),
-    /// A graphic type KUI does not read, a PNG too short for its header,
-    /// one of no pixels or past [`MAX_SIDE`] on a side, or one of other
-    /// than 8 bits a channel.
+    /// A graphic type KUI does not read, or a PNG whose header
+    /// [`PngHeader::read`] refuses: too short, of no pixels or past
+    /// [`MAX_SIDE`] on a side, or naming what the PNG spec does not.
     Other,
 }
 
@@ -224,6 +242,9 @@ pub(crate) struct Resolved {
     /// The origin offsets it is placed by, strike pixels (y up): the
     /// glyph's own record's, a `dupe`'s target's.
     pub(crate) origin: [i16; 2],
+    /// Where the PNG's bytes are in the table (start, end): the image
+    /// glyph's record's.
+    pub(crate) png: [usize; 2],
 }
 
 /// A face's sbix table, read raw.
@@ -285,21 +306,19 @@ impl<'a> Sbix<'a> {
         if end <= start {
             return None;
         }
-        let data = self
-            .table
-            .get(strike.checked_add(start as usize)?..strike.checked_add(end as usize)?)?;
+        let (from, to) = (
+            strike.checked_add(start as usize)?,
+            strike.checked_add(end as usize)?,
+        );
+        let data = self.table.get(from..to)?;
         let origin = [u16_at(data, 0)? as i16, u16_at(data, 2)? as i16];
         let body = data.get(8..).unwrap_or(&[]);
         let record = match data.get(4..8)? {
-            // swash's decoder overruns a row of 16-bit samples: 8 only.
-            b"png " => match (u32_at(body, 16), u32_at(body, 20), body.get(24)) {
-                (Some(w), Some(h), Some(8))
-                    if (1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h) =>
-                {
-                    Record::Png { size: [w, h] }
-                }
-                _ => Record::Other,
-            },
+            b"png " => PngHeader::read(body).map_or(Record::Other, |header| Record::Png {
+                size: header.size,
+                // `data` is 8 bytes or more: it holds the record header.
+                body: [from + 8, to],
+            }),
             b"dupe" => u16_at(body, 0).map_or(Record::Other, Record::Dupe),
             b"flip" => u16_at(body, 0).map_or(Record::Other, Record::Flip),
             _ => Record::Other,
@@ -316,12 +335,13 @@ impl<'a> Sbix<'a> {
             return Ok(None);
         };
         let (image_glyph, flip) = match record {
-            Record::Png { size } => {
+            Record::Png { size, body } => {
                 return Ok(Some(Resolved {
                     image_glyph: glyph,
                     flip: false,
                     size,
                     origin,
+                    png: body,
                 }));
             }
             Record::Dupe(named) => (named, false),
@@ -329,14 +349,21 @@ impl<'a> Sbix<'a> {
             Record::Other => return Err(()),
         };
         match self.record(strike, image_glyph) {
-            Some((target, Record::Png { size })) => Ok(Some(Resolved {
+            Some((target, Record::Png { size, body })) => Ok(Some(Resolved {
                 image_glyph,
                 flip,
                 size,
                 origin: if flip { origin } else { target },
+                png: body,
             })),
             _ => Err(()),
         }
+    }
+
+    /// The bytes of the PNG `resolved` names in this table.
+    pub(crate) fn png(&self, resolved: &Resolved) -> Option<&'a [u8]> {
+        let [start, end] = resolved.png;
+        self.table.get(start..end)
     }
 }
 
@@ -604,11 +631,18 @@ pub(crate) mod tests {
         let (ppem, strike) = sbix.strike(0).expect("a strike");
         assert_eq!(ppem, 20);
         assert_eq!(sbix.resolve(strike, 0), Ok(None), "no record");
+        let first = sbix.resolve(strike, 1).ok().flatten().expect("a PNG");
+        assert_eq!(
+            sbix.png(&first),
+            Some(&png_header(18, 19, 8)[..]),
+            "the record's body, its PNG"
+        );
         let png = Resolved {
             image_glyph: 1,
             flip: false,
             size: [18, 19],
             origin: [300, -4],
+            png: first.png,
         };
         assert_eq!(sbix.resolve(strike, 1), Ok(Some(png)), "16-bit offsets");
         assert_eq!(
@@ -630,7 +664,12 @@ pub(crate) mod tests {
             Ok(Some(png)),
             "a dupe, placed by its target's origin, not its own (5, 5)"
         );
-        assert_eq!(sbix.resolve(strike, 5), Err(()), "16 bits a channel");
+        assert_eq!(
+            sbix.resolve(strike, 5)
+                .map(|found| found.map(|found| found.size)),
+            Ok(Some([4, 4])),
+            "16 bits a channel, as the PNG spec allows"
+        );
         assert_eq!(
             sbix.resolve(strike, 6),
             Err(()),
@@ -659,8 +698,8 @@ pub(crate) mod tests {
     }
 
     /// Records too short for what they name are records KUI does not
-    /// draw: a PNG under its header's 25 bytes, a `dupe` or `flip` without
-    /// its glyph; one under the 8-byte record header is none.
+    /// draw: a PNG under its signature and header's 29 bytes, a `dupe` or
+    /// `flip` without its glyph; one under the 8-byte record header is none.
     #[test]
     fn a_short_record_is_one_kui_does_not_draw() {
         let full = png_header(4, 4, 8);

@@ -1636,6 +1636,7 @@ dependencies = [
  "kui-types",
  "libc",
  "parking_lot",
+ "png",
  "read-fonts",
  "rustc-hash 2.1.2",
  "swash",

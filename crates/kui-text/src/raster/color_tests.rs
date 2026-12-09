@@ -12,7 +12,7 @@ use crate::library::tests::{TUFFY, bundled};
 use crate::{FontLibrary, TextEngine, TextStyle};
 
 /// An OpenType file of `tables`, sorted by tag as readers search them.
-fn font_file(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+pub(super) fn font_file(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut tables = tables.to_vec();
     tables.sort_by_key(|(tag, _)| *tag);
     let count = tables.len() as u16;
@@ -36,7 +36,7 @@ fn font_file(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
 }
 
 /// The tables of the font file `data`.
-fn tables_of(data: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+pub(super) fn tables_of(data: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
     let be = |at: usize, n: usize| {
         data[at..at + n]
             .iter()
@@ -234,41 +234,13 @@ fn an_sbix_record_past_one_level_fails() {
 }
 
 /// A PNG of `w` × `h` texels, `texel(x, y)` each, 8 bits a channel RGBA,
-/// stored (not compressed). Its CRCs are zero: no reader KUI uses checks
-/// them.
+/// stored (not compressed), every chunk's CRC right: png checks them.
 fn png(w: u32, h: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
-    let mut raw = Vec::new();
-    for y in 0..h {
-        raw.push(0);
-        for x in 0..w {
-            raw.extend_from_slice(&texel(x, y));
-        }
-    }
-    let len = u16::try_from(raw.len()).expect("one stored block");
-    let mut zlib = vec![0x78, 0x01, 0x01];
-    zlib.extend_from_slice(&len.to_le_bytes());
-    zlib.extend_from_slice(&(!len).to_le_bytes());
-    zlib.extend_from_slice(&raw);
-    let (mut a, mut b) = (1_u32, 0_u32);
-    for &byte in &raw {
-        a = (a + u32::from(byte)) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-    let mut file = png_header(w, h, 8);
-    file.extend_from_slice(&[0; 4]);
-    file.extend_from_slice(&(zlib.len() as u32).to_be_bytes());
-    file.extend_from_slice(b"IDAT");
-    file.extend_from_slice(&zlib);
-    file.extend_from_slice(&[0; 4]);
-    file.extend_from_slice(&0_u32.to_be_bytes());
-    file.extend_from_slice(b"IEND");
-    file.extend_from_slice(&[0; 4]);
-    file
+    super::color_corpus::rgba8(w, h, texel)
 }
 
 /// Tuffy's glyph for `ch`.
-fn tuffy_glyph(ch: char) -> u16 {
+pub(super) fn tuffy_glyph(ch: char) -> u16 {
     FontRef::from_index(TUFFY, 0)
         .expect("Tuffy reads")
         .charmap()
@@ -277,7 +249,7 @@ fn tuffy_glyph(ch: char) -> u16 {
 
 /// An sbix table over Tuffy's glyphs, one 20 ppem strike: `records` by
 /// character, every other glyph without one.
-fn tuffy_sbix(records: &[(char, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn tuffy_sbix(records: &[(char, Vec<u8>)]) -> Vec<u8> {
     let count = FontRef::from_index(TUFFY, 0)
         .expect("Tuffy reads")
         .metrics(&[])
@@ -290,15 +262,15 @@ fn tuffy_sbix(records: &[(char, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// Opaque red in the left half, opaque blue in the right.
-const RED: [u8; 4] = [255, 0, 0, 255];
-const BLUE: [u8; 4] = [0, 0, 255, 255];
-fn red_blue(w: u32, h: u32) -> Vec<u8> {
+pub(super) const RED: [u8; 4] = [255, 0, 0, 255];
+pub(super) const BLUE: [u8; 4] = [0, 0, 255, 255];
+pub(super) fn red_blue(w: u32, h: u32) -> Vec<u8> {
     png(w, h, |x, _| if x < w / 2 { RED } else { BLUE })
 }
 
 /// What drawing `ch` at `size` px in the only face of `library` gives:
 /// the rasterizer's answer, its ink box and its image.
-fn draw(
+pub(super) fn draw(
     library: &FontLibrary,
     ch: char,
     size: f32,
@@ -321,7 +293,7 @@ fn draw(
 }
 
 /// The image's texels, four bytes each.
-fn texels(out: &RasterImage) -> Vec<[u8; 4]> {
+pub(super) fn texels(out: &RasterImage) -> Vec<[u8; 4]> {
     out.0
         .data
         .chunks_exact(4)
@@ -333,9 +305,10 @@ fn texels(out: &RasterImage) -> Vec<[u8; 4]> {
 /// rasterizer's own entry points, on every platform. A PNG draws at its
 /// strike's size as decoded, and at half by the resampler; a `flip`
 /// mirrors it, placed by its own origin; a `dupe` is placed by its
-/// target's. A header-only PNG fails, counted, at its decode but has its
-/// box (the box needs none); a `jpg `, a `dupe` of a `flip` and a 16-bit
-/// PNG fail and have none. A glyph with no record draws its outline.
+/// target's; a 16-bit PNG draws as 8 (KUI decodes every depth the PNG
+/// spec allows). A header-only PNG fails, counted, at its decode but has
+/// its box (the box needs none); a `jpg ` and a `dupe` of a `flip` fail
+/// and have none. A glyph with no record draws its outline.
 #[test]
 fn an_sbix_face_draws_through_the_rasterizer() {
     let file = font_file(&{
@@ -350,7 +323,20 @@ fn an_sbix_face_draws_through_the_rasterizer() {
                     'D',
                     record([0, 0], b"dupe", &tuffy_glyph('F').to_be_bytes()),
                 ),
-                ('E', record([0, 0], b"png ", &png_header(4, 4, 16))),
+                (
+                    'E',
+                    record(
+                        [0, 0],
+                        b"png ",
+                        &super::color_corpus::rgba16(4, 4, |x, _| {
+                            if x < 2 {
+                                [0xffff, 0, 0, 0xffff]
+                            } else {
+                                [0, 0, 0xffff, 0xffff]
+                            }
+                        }),
+                    ),
+                ),
                 (
                     'F',
                     record([0, 0], b"flip", &tuffy_glyph('A').to_be_bytes()),
@@ -397,7 +383,12 @@ fn an_sbix_face_draws_through_the_rasterizer() {
     assert!(out.0.data.is_empty());
     assert_eq!(ink, Some([0, -4, 4, 0]), "its box, from the record");
 
-    for ch in ['C', 'D', 'E'] {
+    let (drawn, ink, out) = draw(&library, 'E', 20.0);
+    assert_eq!(drawn, Ok(true), "16 bits a channel");
+    assert_eq!(ink, Some([0, -4, 4, 0]));
+    assert_eq!(texels(&out), [RED, RED, BLUE, BLUE].repeat(4));
+
+    for ch in ['C', 'D'] {
         let (drawn, ink, _) = draw(&library, ch, 20.0);
         assert_eq!((drawn, ink), (Err(ColorFailed), None), "{ch}");
     }
@@ -850,6 +841,56 @@ mod apple {
                 .any(|t| t[3] < 255 && t[..3].iter().any(|&c| c > t[3])),
             "straight, not premultiplied"
         );
+    }
+
+    /// Every `png ` record of every Apple Color Emoji strike decodes, by
+    /// KUI's decoder, to the bytes swash's decoder gives it (31,707 PNGs on
+    /// macOS 27: RGBA, grey with alpha and a palette). Re-run on any `png`
+    /// bump in Cargo.lock (F-772, acceptance 2).
+    #[test]
+    #[ignore = "every PNG: run on a png bump"]
+    fn every_apple_png_decodes_as_swash_decodes_it() {
+        let apple = Apple::new();
+        let swash = apple.font.as_swash();
+        let sbix = apple.sbix();
+        let mut context = ScaleContext::new();
+        let mut theirs = SwashImage::new();
+        let mut ours = Vec::new();
+        let mut pngs = 0;
+        for index in 0..sbix.strike_count() {
+            let (ppem, offset) = sbix.strike(index).unwrap();
+            let mut scaler = context
+                .builder(swash)
+                .size(f32::from(ppem))
+                .hint(false)
+                .build();
+            for glyph in 0..sbix.glyph_count() {
+                let Some((_, Record::Png { size, body })) = sbix.record(offset, glyph) else {
+                    continue;
+                };
+                let bytes = sbix.png(&crate::color_glyph::Resolved {
+                    image_glyph: glyph,
+                    flip: false,
+                    size,
+                    origin: [0, 0],
+                    png: body,
+                });
+                let decoded = bytes.is_some_and(|bytes| {
+                    crate::color_png::decode(bytes, crate::color_png::PngHeader { size }, &mut ours)
+                });
+                assert!(decoded, "strike {ppem}, glyph {glyph}");
+                assert!(scaler.scale_color_bitmap_into(
+                    glyph,
+                    StrikeWith::Index(index as u32),
+                    &mut theirs
+                ));
+                assert_eq!(size, [theirs.placement.width, theirs.placement.height]);
+                assert!(ours == theirs.data, "strike {ppem}, glyph {glyph}");
+                pngs += 1;
+            }
+        }
+        assert!(pngs > 30_000, "anchor: {pngs} PNGs");
+        eprintln!("{pngs} PNGs decode as swash decodes them");
     }
 
     /// 😀 four times at 13.3 px: pens in three subpixel bins, one key, each
