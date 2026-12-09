@@ -1983,6 +1983,7 @@ fn slot_of_ignores_no_key_and_tracks_live_slots() {
 
 #[derive(PartialEq)]
 struct HeadScreen {
+    cols: &'static [Col],
     source: Source<Shelf, Product>,
     figures: StyleId,
     text: StyleId,
@@ -1992,7 +1993,7 @@ struct HeadScreen {
 impl Component for HeadScreen {
     fn view(&self, ui: &mut Ui<'_>) {
         ui.add(
-            Table::new(&COLS, self.source, shelf_cell, shelf_ink)
+            Table::new(self.cols, self.source, shelf_cell, shelf_ink)
                 .words(&WORDS)
                 .styles(self.figures, self.text)
                 .head_height(self.head_h),
@@ -2008,10 +2009,15 @@ struct HeadMount {
     quads: usize,
 }
 
-/// A 20-point-row table whose header is `head_h` tall, its figures and text
-/// styles at `figures_pt` and `text_pt` (line height 1.25), mounted and laid
-/// out.
-fn mount_head_styled(head_h: f32, figures_pt: f32, text_pt: f32) -> HeadMount {
+/// A 20-point-row table over `cols` whose header is `head_h` tall, its
+/// figures and text styles at `figures_pt` and `text_pt` (line height 1.25),
+/// mounted and laid out.
+fn mount_head_styled(
+    cols: &'static [Col],
+    head_h: f32,
+    figures_pt: f32,
+    text_pt: f32,
+) -> HeadMount {
     let fonts = Arc::new(kui_text::testing::plex_sans());
     let mut declared = DeclaredStyles::new();
     let figures = declared.declare(
@@ -2054,6 +2060,7 @@ fn mount_head_styled(head_h: f32, figures_pt: f32, text_pt: f32) -> HeadMount {
     };
     let source = Source::new(Shelf::table(state), shelf_row);
     let mut phases = unrooted.root(themes.root(HeadScreen {
+        cols,
         source,
         figures,
         text,
@@ -2071,7 +2078,7 @@ fn mount_head_styled(head_h: f32, figures_pt: f32, text_pt: f32) -> HeadMount {
 
 /// [`mount_head_styled`] with both styles at 12 points (a 15-point line).
 fn mount_head(head_h: f32) -> HeadMount {
-    mount_head_styled(head_h, 12.0, 12.0)
+    mount_head_styled(&COLS, head_h, 12.0, 12.0)
 }
 
 /// F-644: the header checks its titles' line height (15 points here) against
@@ -2113,9 +2120,20 @@ fn a_zero_or_fitting_header_height_mounts_at_its_own_height() {
 /// (13.75-point line); the rows (20 points) hold both styles.
 #[test]
 fn a_header_is_not_checked_against_the_figures_style() {
-    let head = mount_head_styled(16.0, 15.0, 11.0);
+    let head = mount_head_styled(&COLS, 16.0, 15.0, 11.0);
     assert_eq!(head.rect[3], 16.0);
     assert!(head.glyphs > 0, "the header draws its titles");
+}
+
+/// A figures style taller than a row (a 25-point line in 20-point rows)
+/// stops a debug build when a column draws figures.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(
+    expected = "figures style's line height (25) exceeds the height it is drawn in (20)"
+)]
+fn a_figures_style_taller_than_a_row_stops_a_debug_build() {
+    let _ = mount_head_styled(&COLS, 16.0, 20.0, 12.0);
 }
 
 /// One narrow column, repeated to build tables at and past the column cap.

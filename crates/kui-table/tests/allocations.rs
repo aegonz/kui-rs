@@ -12,7 +12,7 @@
 //!    key sets allocate `0`.
 //! 4. `level_flips_and_a_first_overflow_mark_allocate_zero`: after one warm
 //!    tick and the first stale flip (whose new reader edges on the leading
-//!    mark's recipe are recorded, as in 3), every shown row turning blank
+//!    mark's recipe are recorded and bounded), every shown row turning blank
 //!    (dashes), live and stale again, and a figure's first overflow mark,
 //!    allocate `0`.
 
@@ -462,8 +462,8 @@ fn level_flips_and_a_first_overflow_mark_allocate_zero() {
         });
     };
 
-    // Warm one tick, so the delta's scratch has its tick capacity and no
-    // more: the flips below draw what a tick never does.
+    // Warm one tick, so a tick's own first-time costs are out of the count:
+    // the flips below draw what a tick never does.
     {
         let mut lease = phases.lease();
         lease.update(state, |s, marks| {
@@ -502,14 +502,20 @@ fn level_flips_and_a_first_overflow_mark_allocate_zero() {
     };
 
     // The first stale flip: each slot's first read of the leading mark's
-    // recipe cell is a new reader edge, so the edge arena grows once, as a
-    // first re-centre's does (test 3). Recorded, not gated.
+    // recipe cell is a new reader edge, so the edge store grows once, as a
+    // first re-centre's does (test 3). Read: 5 allocations, 1,152 bytes.
+    // Bounded well under one allocation a slot, so a cost that grows with
+    // the slots fails.
     let cold_start = Snapshot::now();
     flip(&mut phases, &mut delta, 1);
     let cold = Snapshot::now().since(cold_start).region(0);
     eprintln!(
         "first stale flip of 16 slots: allocs={}, alloc_bytes={}",
         cold.allocs, cold.alloc_bytes
+    );
+    assert!(
+        cold.allocs <= 8 && cold.alloc_bytes <= 4_096,
+        "the first stale flip grows the edge store once, not per slot: {cold:?}"
     );
 
     let start = Snapshot::now();
@@ -549,7 +555,7 @@ fn level_flips_and_a_first_overflow_mark_allocate_zero() {
     // live), blank rows draw dashes (fewer glyphs than live), the live
     // frames match, and the overflowing figure draws its mark.
     let [live_again, stale_rows, blank] = seen;
-    assert_eq!(live_again.1, live.1, "live frames draw the same quads");
+    assert_eq!(live_again, live, "live frames draw the same records");
     assert!(
         stale_rows.1 > live.1,
         "stale rows draw their mark: {stale_rows:?} vs {live:?}"
