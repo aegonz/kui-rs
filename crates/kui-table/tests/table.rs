@@ -2203,7 +2203,7 @@ fn the_timing_checks_tick_holds_its_asserts() {
 
 /// A column wider than 48 characters stops where its table is built: a
 /// track is sized from that many figure zeros, and a figure holds at most
-/// 48 bytes (G20).
+/// 48 bytes.
 #[test]
 #[should_panic(expected = "at most 48 characters a column")]
 fn a_column_over_48_characters_stops_where_it_is_built() {
@@ -2225,8 +2225,8 @@ fn a_column_of_48_characters_builds() {
 }
 
 /// A 20-point-row table over `COLS` with its figures and text styles
-/// declared as given, mounted and laid out (G13's checks run in its first
-/// Measure).
+/// declared as given, mounted and laid out (the style checks run in its
+/// first Measure).
 fn mount_with_styles(figures: TextStyle, text: TextStyle) {
     let fonts = Arc::new(kui_text::testing::plex_sans());
     let mut declared = DeclaredStyles::new();
@@ -2271,15 +2271,15 @@ fn style_12() -> TextStyle {
     TextStyle::default().font_size(12.0).line_height(1.25)
 }
 
-/// G13's control: the stack's own styles (numeric single-line figures,
+/// The control: the stack's own styles (numeric single-line figures,
 /// single-line text) mount.
 #[test]
 fn numeric_figures_and_single_line_text_mount() {
     mount_with_styles(style_12().numeric().single_line(), style_12().single_line());
 }
 
-/// G13: a text style that can wrap (`max_lines` 0, the default) would draw
-/// over the next row, so a debug build stops at the first Measure.
+/// A text style that can wrap (`max_lines` 0, the default) would draw over the
+/// next row, so a debug build stops at the first Measure.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "text style must be single-line")]
@@ -2287,8 +2287,8 @@ fn a_wrapping_text_style_stops_a_debug_build() {
     mount_with_styles(style_12().numeric().single_line(), style_12());
 }
 
-/// G13: a figures style that is not numeric would shape (and allocate) in
-/// a tick's Paint, so a debug build stops at the first Measure.
+/// A figures style that is not numeric would shape (and allocate) in a tick's
+/// Paint, so a debug build stops at the first Measure.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "figures style must be numeric")]
@@ -2296,8 +2296,8 @@ fn a_figures_style_that_is_not_numeric_stops_a_debug_build() {
     mount_with_styles(style_12().single_line(), style_12().single_line());
 }
 
-/// G13: an underlined figures style breaks the numeric glyph runs, so a
-/// debug build stops at the first Measure.
+/// An underlined figures style breaks the numeric glyph runs, so a debug build
+/// stops at the first Measure.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "figures style must be numeric")]
@@ -2307,10 +2307,10 @@ fn a_decorated_figures_style_stops_a_debug_build() {
     mount_with_styles(figures, style_12().single_line());
 }
 
-/// G12: at a row height whose device height is fractional (20.4 points at
-/// 1x), the slot boxes still tile `Rows`: each starts where the last ends
-/// (no 1-pixel dead strip, no overlap), every one is 20 or 21 pixels, and
-/// together they span the rows' snapped height.
+/// At a row height whose device height is fractional (20.4 points at 1x), the
+/// slot boxes still tile `Rows`: each starts where the last ends (no 1-pixel
+/// dead strip, no overlap), every one is 20 or 21 pixels, and together they
+/// span the rows' snapped height.
 #[test]
 fn slot_boxes_tile_at_a_fractional_row_height() {
     let (phases, _state, _, _, _delta) = mount_shelf(
@@ -2340,9 +2340,9 @@ fn slot_boxes_tile_at_a_fractional_row_height() {
     assert_eq!(rects[9][1] + rects[9][3], 204.0);
 }
 
-/// G3: flipping `.alerts()` on a mounted table remounts its slots (the flag
-/// decides their mount-fixed `WAKES` bit) instead of rebinding them, which
-/// stopped a debug build and dropped the alert wake in release.
+/// Flipping `.alerts()` on a mounted table remounts its slots (the flag decides
+/// their mount-fixed `WAKES` bit) instead of rebinding them, which stopped a
+/// debug build and dropped the alert wake in release.
 #[test]
 fn flipping_alerts_on_a_mounted_table_remounts_its_slots_with_wakes() {
     #[derive(PartialEq)]
@@ -2416,11 +2416,18 @@ fn flipping_alerts_on_a_mounted_table_remounts_its_slots_with_wakes() {
     assert_eq!(wakes(&phases), vec![false; 6]);
 
     for (bump, on) in [(1_u32, true), (2, false)] {
+        let before = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
         phases.lease().update(state, |s, marks| {
             s.parent_bump.set(marks, bump);
         });
         delta.reset();
         phases.frame(false, &mut delta);
+        let after = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+        assert_eq!(after.len(), before.len());
+        assert!(
+            before.iter().zip(&after).all(|(old, new)| old != new),
+            "alerts {on}: every slot is a new node, not a rebound one"
+        );
         assert_eq!(wakes(&phases), vec![on; 6], "alerts {on}");
     }
 }
