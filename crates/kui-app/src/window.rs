@@ -979,7 +979,9 @@ impl<'w> SetupCx<'w> {
     /// Check what it carries (an OAuth `state` value) and accept only the
     /// paths you expect. The route's limits: at most
     /// [`EVENT_BOUND`](kui_host::app::app_events::EVENT_BOUND) events wait
-    /// at once, a URL over
+    /// in the route at once, in the launch buffer and then for the host
+    /// executor's pass (after that pass they queue with the window's
+    /// input), a URL over
     /// [`MAX_URL_BYTES`](kui_host::app::app_events::MAX_URL_BYTES) is
     /// dropped, and a file list keeps its first
     /// [`MAX_FILES`](kui_host::app::app_events::MAX_FILES) paths.

@@ -677,10 +677,14 @@ where
     let ran = event_loop
         .run_app(&mut app)
         .map_err(|error| RunError::EventLoop(Box::new(error)));
-    // The signals' earlier actions come back once the loop has run, and the
-    // app events go back to having no handler.
-    drop(app.signals.take());
-    drop(app_events);
+    // The signals' earlier actions come back once the loop has run, and then
+    // the app events go back to having no handler. Each guard drops as its
+    // place is emptied or its binding ends, not through `drop(..)`: off
+    // macOS neither holds anything (`clippy::drop_non_drop`).
+    app.signals = None;
+    {
+        let _installed = app_events;
+    }
     ran?;
     app.result
 }

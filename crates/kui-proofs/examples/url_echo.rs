@@ -44,6 +44,21 @@
 //! 5. **Control:** a build with the route's direct install removed
 //!    (kui-host `app_events.rs`, `register_get_url` in `Installed::new`)
 //!    run as check 3 loses the launch URL, which shows the check can fail.
+//! 6. **Control:** a build whose launch observer does not set the
+//!    open-documents handler again (kui-host `app_events.rs`, the block in
+//!    `observe_launch` emptied) run as check 4 drops the file with no
+//!    error: AppKit's own handler, set as it finishes launching, takes the
+//!    event. The re-set is needed on a real launch.
+//! 7. **Two links back to back:** with the app running,
+//!    `open -a <bundle> 'kuiproof://a?n=1'; open -a <bundle>
+//!    'kuiproof://b?n=2'`: the record holds `a`, then `b`, once each (also
+//!    run with the two sent at the same moment: each arrives once).
+//! 8. **A file and a link at launch:** quit the app, then
+//!    `open -a <bundle> file.csv; open -a <bundle> 'kuiproof://c'`: the
+//!    record holds one `files=1` line and one `url=` line, nothing lost or
+//!    doubled.
+//!
+//! Checks 3 and 4 run again once the controls' builds are undone.
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
