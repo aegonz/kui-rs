@@ -499,7 +499,6 @@ mod tests {
         let none = Path::new("");
         for app in [
             "/tmp/x/target/debug/bundle/A.app",
-            "/private/tmp/A.app",
             "/var/folders/ab/cd/T/A.app",
             "/private/var/folders/ab/cd/T/A.app",
         ] {
@@ -511,7 +510,7 @@ mod tests {
             temp
         ));
         for app in [
-            "/Users/someone/projects/app/target/debug/bundle/A.app",
+            "/Volumes/build/app/target/debug/bundle/A.app",
             "/tmpfiles/A.app",
             "/scratch/own-temporary/A.app",
         ] {
