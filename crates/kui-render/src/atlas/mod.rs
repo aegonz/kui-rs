@@ -945,7 +945,9 @@ impl AtlasState {
 
     /// One CLOCK sweep of [`Self::evict_for`]: over RGBA entries only while
     /// they are over the budget (`color_only`, with its own cursor), or
-    /// over every entry.
+    /// over every entry. The RGBA-only sweep stops at the eviction that
+    /// brings them within the budget: it takes no second chance past it,
+    /// and its cursor keeps the word it reached.
     fn sweep(&mut self, bytes: u32, color: u64, color_only: bool) -> Option<u32> {
         let words = self.resident_bits.word_count();
         if words == 0 {
@@ -971,9 +973,6 @@ impl AtlasState {
                 }
                 let mut cold = unpinned & !self.referenced_bits.words[w];
                 while cold != 0 {
-                    if color_only && !self.over_budget(color) {
-                        return None;
-                    }
                     let bit = cold.trailing_zeros();
                     cold &= cold - 1;
                     let id = (w as u32) * 64 + bit;
@@ -981,14 +980,20 @@ impl AtlasState {
                         continue;
                     }
                     self.evict_entry(id);
+                    let next = if cold == 0 { (w + 1) % words } else { w };
                     if let Some(offset) = self.alloc.alloc(bytes) {
-                        let next = if cold == 0 { (w + 1) % words } else { w };
                         if color_only {
                             self.color_clock_word = next;
                         } else {
                             self.clock_word = next;
                         }
                         return Some(offset);
+                    }
+                    // `evict_for` checked the budget before the first
+                    // candidate, and only an eviction lowers the RGBA bytes.
+                    if color_only && !self.over_budget(color) {
+                        self.color_clock_word = next;
+                        return None;
                     }
                 }
                 if pass == 0 {
@@ -2967,6 +2972,67 @@ mod tests {
         assert!(!resident(&state, keys[0]));
         assert!(resident(&state, keys[128]) && resident(&state, keys[129]));
         assert!(new.iter().all(|&k| resident(&state, k)));
+    }
+
+    #[test]
+    fn once_within_the_budget_the_rgba_sweep_takes_no_second_chance() {
+        // A cold RGBA entry, a warm one (shown once), then two cold
+        // coverage entries: 64 bytes each, a budget of 100.
+        let mut state = budgeted(256, 100);
+        let [cold, warm, plain, last] = [1, 2, 3, 4].map(|n| key([306, n, 0, 0]));
+        place_raster(&mut state, cold, &rgba([4, 4]));
+        let warm_id = place_raster(&mut state, warm, &rgba([4, 4])).0;
+        place_raster(&mut state, plain, &raster([8, 8]));
+        place_raster(&mut state, last, &raster([8, 8]));
+        state.retain(warm_id);
+        state.release(warm_id);
+        // A 128-byte raster: the cold RGBA entry goes (64 bytes left,
+        // within the budget) but frees too little. The warm one keeps its
+        // second chance, so plain CLOCK takes both coverage entries.
+        let (_, at) = place_raster(&mut state, key([306, 9, 0, 0]), &raster([8, 16]));
+        assert_eq!(at, 128, "the coverage blocks, merged");
+        assert!(!resident(&state, cold) && resident(&state, warm));
+        assert!(!resident(&state, plain) && !resident(&state, last));
+        assert!(state.referenced_bits.get(warm_id), "its second chance");
+        assert_eq!((state.stats.evicted, state.stats.color_bytes), (3, 64));
+        state.alloc.check_invariants();
+    }
+
+    #[test]
+    fn an_rgba_sweep_stopped_at_the_budget_resumes_from_the_word_it_reached() {
+        // 16-byte blocks, the heap full, a budget of 32: coverage ids 0
+        // and 1, a warm RGBA id 2, coverage ids 3 to 63 (word 0); a cold
+        // RGBA id 64, coverage id 65 and a cold RGBA id 66 (word 1).
+        let mut state = budgeted(67 * 16, 32);
+        let keys: Vec<_> = (0..67).map(|n| key([307, n, 0, 0])).collect();
+        for (n, &k) in keys.iter().enumerate() {
+            let raster = if matches!(n, 2 | 64 | 66) {
+                rgba([2, 2])
+            } else {
+                raster([4, 4])
+            };
+            assert_eq!(place_raster(&mut state, k, &raster).0, n as u32);
+        }
+        state.retain(2);
+        state.release(2);
+        // A 32-byte coverage raster, 48 RGBA bytes: the RGBA sweep passes
+        // id 2 (its second chance spent) and stops at id 64, 32 bytes left,
+        // though that frees too little; plain CLOCK frees ids 0 and 1.
+        let (_, at) = place_raster(&mut state, key([307, 100, 0, 0]), &raster([4, 8]));
+        assert_eq!(at, 0);
+        assert!(!resident(&state, keys[64]) && resident(&state, keys[66]));
+        assert!(resident(&state, keys[2]) && !state.referenced_bits.get(2));
+        assert_eq!(state.color_clock_word, 1, "the word it reached");
+        // A filler takes id 64's room. The next RGBA raster takes the RGBA
+        // bytes past the budget again: the sweep goes on from word 1 and
+        // evicts id 66, not id 2, which it passed before.
+        place_raster(&mut state, key([307, 101, 0, 0]), &raster([4, 4]));
+        assert_eq!(state.stats.heap_used, 67 * 16);
+        let (_, at) = place_raster(&mut state, key([307, 102, 0, 0]), &rgba([2, 2]));
+        assert_eq!(at, 66 * 16);
+        assert!(resident(&state, keys[2]) && !resident(&state, keys[66]));
+        assert_eq!(state.stats.color_bytes, 32);
+        state.alloc.check_invariants();
     }
 
     #[test]
