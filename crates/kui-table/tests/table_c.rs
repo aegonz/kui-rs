@@ -551,6 +551,161 @@ fn enter_before_a_moved_row_paints_fires_nothing() {
     assert_eq!((hits[0].key, hits[0].stamp), (1, Stamp::at(enter_t)));
 }
 
+/// A press binds the row its slot last painted, as `Enter` does (release
+/// finding M14): after a `set_rows` moves another row into the pressed slot
+/// and before the slot paints it, a double click there selects, picks and
+/// activates nothing; after the frame the same double click does all three
+/// for the row now drawn.
+#[test]
+fn a_press_before_a_moved_row_paints_binds_nothing() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        16,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        true,
+        &kui_widgets::probe::THEME,
+    );
+    let t0 = Instant::now();
+    // Key 1 moves to slot 0, which last painted key 0; no frame yet.
+    phases.lease().update(st, |s, marks| {
+        let rows = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9].map(Slot::row);
+        s.table.set_rows(marks, rows, 10);
+    });
+    let slot_0 = Point::new(50.0, 30.0);
+    click_point(&mut phases, slot_0, t0);
+    click_point(&mut phases, slot_0, t0 + Duration::from_millis(100));
+    {
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert_eq!(shelf.table.slot_of(&lease, 1), Some(0));
+        assert_eq!(
+            shelf.table.cursor(&lease).key,
+            None,
+            "a press before the moved row paints must not select it"
+        );
+        assert!(shelf.picks.get(&lease).is_empty());
+        assert!(shelf.hits.get(&lease).is_empty());
+    }
+
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let t1 = t0 + Duration::from_secs(1);
+    click_point(&mut phases, slot_0, t1);
+    click_point(&mut phases, slot_0, t1 + Duration::from_millis(100));
+    let lease = phases.lease();
+    let shelf = lease.state(st).expect("shelf");
+    assert_eq!(shelf.table.cursor(&lease).key, Some(1));
+    assert_eq!(shelf.picks.get(&lease).len(), 1);
+    let hits = shelf.hits.get(&lease);
+    assert_eq!(
+        hits.len(),
+        1,
+        "the double click once the row painted activates it"
+    );
+    assert_eq!(hits[0].key, 1);
+}
+
+/// `End` reveals the last row at the scroll's end, and rows appended after it
+/// do not move the table (release finding I2, reveal path): the reveal stores
+/// no offset past the end, and `set_rows` keeps the top row's key.
+#[test]
+fn end_then_appends_keep_the_top_row() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        32,
+        24,
+        (0..20_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let slot_nodes = nodes_of::<SlotBody>(&phases);
+    phases.lease().update(st, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(0), 0), Shown::Yes(0));
+        assert_eq!(
+            s.table.nav(marks, Nav::End),
+            NavOutcome::Moved(Cursor {
+                key: Some(19),
+                band: 0
+            })
+        );
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 10);
+    for n in 21..=23_u32 {
+        phases.lease().update(st, |s, marks| {
+            s.table.set_rows(marks, (0..n).map(Slot::row), n);
+        });
+        delta.reset();
+        phases.frame(false, &mut delta);
+        assert_eq!(
+            top_visible_slot(&mut phases, &slot_nodes, 20.0),
+            10,
+            "append to {n} rows must keep key 10 at the top"
+        );
+    }
+}
+
+/// A reveal after a `set_rows` in the same update reads the rows as written,
+/// not as the port last placed them (release finding M6, reveal variant):
+/// 10 rows fill the viewport, then one update grows them to 30 and selects
+/// key 25, which lands with its full 2-row margin below (top slot 18), not
+/// flush with the old extent's clamp (top slot 16).
+#[test]
+fn a_reveal_after_set_rows_in_one_update_reads_the_new_rows() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        32,
+        32,
+        (0..10_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let slot_nodes = nodes_of::<SlotBody>(&phases);
+    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 0);
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, (0..30_u32).map(Slot::row), 30);
+        assert_eq!(s.table.select(marks, Some(25), 0), Shown::Yes(25));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 18);
+}
+
+/// A release build does not stop on a duplicated key: a step onto a later
+/// copy of the cursor's key resolves to the cursor's own slot, so it is an
+/// `Edge`, not a `Moved` that leaves the cursor where it was (gap G7).
+/// Positive control: the same step onto another key moves.
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_step_onto_a_later_copy_of_the_cursor_key_is_an_edge() {
+    let (mut phases, st, _, _) = mount_keyed(
+        16,
+        8,
+        [0, 0, 1].map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    phases.lease().update(st, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(0), 0), Shown::Yes(0));
+        assert_eq!(s.table.nav(marks, Nav::Down), NavOutcome::Edge);
+        s.table.set_rows(marks, [0, 2, 1].map(Slot::row), 3);
+        assert_eq!(
+            s.table.nav(marks, Nav::Down),
+            NavOutcome::Moved(Cursor {
+                key: Some(2),
+                band: 0
+            })
+        );
+    });
+}
+
 /// A pointer selection does not reveal: a click on the last visible row
 /// leaves the offset where it was, so a double click there activates the row
 /// it pressed. Positive control: `select` of that row from code reveals it
@@ -993,7 +1148,6 @@ fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
 #[allow(clippy::too_many_lines)]
 fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
     const CAP: u16 = 16;
-    const VISIBLE: usize = 5;
     let (mut phases, st, _, mut delta) = mount_keyed(
         64,
         CAP,
@@ -1183,16 +1337,13 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     "step {step}: no slot at the viewport's top ({before:?} -> {after:?})"
                 );
             }
-            // A moved top row runs the port's and its bar's Props. One known
-            // waste: kui-widgets' `reveal_y` stores the offset unclamped, so
-            // revealing either of the last 2 rows rewrites an offset past the
-            // end and runs them with the top row unchanged; allowed only
-            // there.
-            let at_end = after.is_some_and(|top| top + VISIBLE >= self.slots.len());
+            // A moved top row runs the port's and its bar's Props, and only
+            // a moved one: a reveal at the end stores no offset past it, so
+            // revealing either of the last 2 rows writes nothing new.
             let scrolled = 2 * u64::from(before != after);
             if reveals {
-                assert!(
-                    props == scrolled || (at_end && before == after && props == 2),
+                assert_eq!(
+                    props, scrolled,
                     "step {step}: {props} Props for a top row {before:?} -> {after:?}"
                 );
             } else {
@@ -1678,6 +1829,97 @@ fn nav_verbs_edge_lost_first_visible_and_skip_missing_band_keys() {
     assert_eq!(
         source.nav(&mut phases.lease(), Nav::Down),
         NavOutcome::Empty
+    );
+}
+
+/// The opted-in Page, Home/End and Side keys reach the table as key events
+/// (release finding M16): on a focused ladder with every group opted in,
+/// `PageDown`, `PageUp`, `End`, `Home`, `ArrowRight` and `ArrowLeft` each move
+/// the cursor (a page is the viewport's rows less one) and reveal it, fire
+/// one keyboard `on_pick`, and none reaches the ancestor `KEYS` node.
+#[test]
+fn opted_in_page_home_end_and_side_keys_move_the_cursor() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        64,
+        32,
+        (0..30_u32).map(|i| Slot::rung(2 * i, 2 * i + 1, Cell::Empty)),
+        (400, 220), // head 20 + 10 rows: a page is 9 rows
+        NavKeys::ARROWS | NavKeys::PAGE | NavKeys::HOME_END | NavKeys::SIDE,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let slot_nodes = nodes_of::<SlotBody>(&phases);
+    let t0 = Instant::now();
+    click_point(&mut phases, Point::new(50.0, 30.0), t0); // focuses, selects key 0
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let steps = [
+        (NamedKey::PageDown, (18, 0), 2), // slot 9 with its 2-row margin
+        (NamedKey::PageUp, (0, 0), 0),
+        (NamedKey::End, (58, 0), 20),
+        (NamedKey::Home, (0, 0), 0),
+        (NamedKey::ArrowRight, (1, 1), 0),
+        (NamedKey::ArrowLeft, (0, 0), 0),
+    ];
+    for (i, &(key, (want_key, want_band), top)) in steps.iter().enumerate() {
+        let at = t0 + Duration::from_millis(100 + 20 * u64::try_from(i).unwrap());
+        send_key(
+            &mut phases,
+            Key::Named(key),
+            true,
+            false,
+            Modifiers::NONE,
+            at,
+        );
+        send_key(
+            &mut phases,
+            Key::Named(key),
+            false,
+            false,
+            Modifiers::NONE,
+            at + Duration::from_millis(4),
+        );
+        {
+            let lease = phases.lease();
+            let shelf = lease.state(st).expect("shelf");
+            assert_eq!(
+                shelf.table.cursor(&lease),
+                Cursor {
+                    key: Some(want_key),
+                    band: want_band
+                },
+                "{key:?} must move the cursor"
+            );
+        }
+        delta.reset();
+        phases.frame(false, &mut delta);
+        assert_eq!(
+            top_visible_slot(&mut phases, &slot_nodes, 20.0),
+            top,
+            "top slot after {key:?}"
+        );
+    }
+    let lease = phases.lease();
+    let shelf = lease.state(st).expect("shelf");
+    assert!(
+        shelf.ancestor_keys.get(&lease).is_empty(),
+        "opted-in keys must not bubble"
+    );
+    let picks = shelf.picks.get(&lease);
+    let by: Vec<By> = picks.iter().map(|p| p.by).collect();
+    assert_eq!(
+        by,
+        [
+            By::Pointer,
+            By::Key,
+            By::Key,
+            By::Key,
+            By::Key,
+            By::Key,
+            By::Key
+        ],
+        "one on_pick per move"
     );
 }
 

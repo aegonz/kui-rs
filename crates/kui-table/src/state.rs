@@ -11,7 +11,7 @@ use kui_core::phase::{
     Action, Lease, Lens, LensAt, Marks, Rd, State, StateCx, StateId, Untracked, lane,
 };
 use kui_core::time::FrameInstant;
-use kui_widgets::{Finish, InlineText, ScrollAt, ScrollAxes, ScrollState, Tone};
+use kui_widgets::{Finish, InlineText, ScrollAt, ScrollState, Tone};
 
 /// The app's id for a row: a record, a list entry, an inventory item.
 ///
@@ -377,7 +377,9 @@ pub enum Pivot {
     /// No pivot line.
     #[default]
     None,
-    /// Above the slot showing this key.
+    /// Above the slot showing this key. The key must be live when the
+    /// pivot is set ([`TableState::set_rows`] first): one no live slot shows
+    /// clears the pivot.
     Above(RowKey),
     /// Below the last live slot.
     End,
@@ -550,6 +552,9 @@ kui_core::state! {
         more_cell: Local<u32>,
         has_more_cell: Local<bool>,
         cursor_cell: Local<Cursor>,
+        // The cursor's band, written by `select`. Nothing reads it yet: the
+        // contract keeps it for MT-17's single-band tier, which draws one
+        // band of a ladder.
         band: Local<u8>,
         scroll: ScrollState,
         sel_rect: Local<SlotRect>,
@@ -621,7 +626,10 @@ impl TableState {
     /// # Panics
     ///
     /// In debug builds, panics if the same non-[`NO_KEY`] row key appears twice
-    /// across the live slots.
+    /// across the live slots. A release build does not check: the selection,
+    /// [`Self::slot_of`] and [`Self::nav`] resolve a duplicated key to its
+    /// first slot (a step onto a later copy is a [`NavOutcome::Edge`]), and
+    /// the insert anchor holds the copy nearest where it was.
     pub fn set_rows(
         &mut self,
         marks: &mut Marks,
@@ -831,6 +839,10 @@ impl TableState {
 
     /// Place or clear the ladder's pivot line, updating `pivot_at` and only
     /// the slots whose pivot side or edge bits changed.
+    ///
+    /// A [`Pivot::Above`] key must be live: write the rows that show it
+    /// ([`Self::set_rows`]) first, since a key no live slot shows clears the
+    /// pivot rather than waiting for the key.
     pub fn set_pivot(&mut self, marks: &mut Marks, pivot: Pivot) {
         let count = *self.count_cell.current();
         let (pivot, pivot_at) = self.resolve_pivot(count, pivot);
@@ -903,6 +915,11 @@ impl TableState {
         let Some((next_key, next_band)) = target else {
             return NavOutcome::Edge;
         };
+        // A release build may show a key twice: a step onto a later copy
+        // resolves to the first, so the cursor would not move.
+        if next_key == cur_key && next_band == band {
+            return NavOutcome::Edge;
+        }
         let _ = self.select(marks, Some(next_key), next_band);
         NavOutcome::Moved(Cursor {
             key: Some(next_key),
@@ -1230,8 +1247,14 @@ impl TableState {
             // `ScrollState::reveal_y` clamps margin once viewport height lands.
             2.0 * row_h
         };
+        // Against the rows as written, not as the port last placed them:
+        // a `set_rows` earlier in this frame changed them.
+        let count = *self.count_cell.current();
+        let has_more = *self.has_more_cell.current();
+        let content_h = f32::from(count.saturating_add(u16::from(has_more))) * row_h;
         let top = row_y(slot, row_h);
-        self.scroll.reveal_y(marks, [top, top + row_h], margin);
+        self.scroll
+            .reveal_y_within(marks, [top, top + row_h], margin, content_h);
     }
 
     fn nav_select_first_visible(
@@ -1241,15 +1264,8 @@ impl TableState {
         preferred_band: u8,
     ) -> NavOutcome {
         let row_h = self.book.get_mut().row_h;
-        let more = *self.more_cell.current();
-        let vp_h = self.scroll.viewport_h();
-        let content_h = f32::from(count.saturating_add(u16::from(more > 0))) * row_h;
-        let max_y = if vp_h > 0.0 {
-            (content_h - vp_h).max(0.0)
-        } else {
-            content_h
-        };
-        let shown_y = self.scroll.shown_y(ScrollAxes::Vertical).clamp(0.0, max_y);
+        let has_more = *self.has_more_cell.current();
+        let shown_y = self.own_shown_y(count, has_more);
         let n = usize::from(count);
         #[expect(
             clippy::cast_possible_truncation,

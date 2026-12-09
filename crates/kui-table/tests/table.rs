@@ -17,8 +17,9 @@ use kui_core::phase::{
 };
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, Paint, Paint32, QuadRec};
 use kui_table::{
-    Cell, Col, Cursor, HoverBody, Level, MAX_SLOTS, NO_KEY, RowInk, RowKey, RowsBody, Shown, Slot,
-    SlotLook, SlotRowBody, Source, Table, TableBody, TableHeadBody, TableState, Tone,
+    Cell, Col, Cursor, HoverBody, Level, MAX_SLOTS, NO_KEY, RowInk, RowKey, RowsBody,
+    SelectionBody, Shown, Slot, SlotLook, SlotRowBody, Source, Table, TableBody, TableHeadBody,
+    TableState, Tone,
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::{
@@ -2341,6 +2342,43 @@ fn slot_boxes_tile_at_a_fractional_row_height() {
         assert!(r[3] == 20.0 || r[3] == 21.0, "slot height {}", r[3]);
     }
     assert_eq!(rects[9][1] + rects[9][3], 204.0);
+}
+
+/// G12: at the same fractional row height the selection draws over its
+/// slot's snapped box, not the unsnapped row (61.2 to 81.6 for slot 3).
+#[test]
+fn the_selection_covers_its_slots_snapped_box_at_a_fractional_row_height() {
+    let (mut phases, state, _, _, mut delta) = mount_shelf(
+        32,
+        16,
+        20.4,
+        (0..10_u32).map(Slot::row),
+        (500, 400),
+        &kui_widgets::probe::THEME,
+    );
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+    let selection = nodes_of::<SelectionBody<Shelf>>(&phases)[0];
+    phases.lease().update(state, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(3), 0), Shown::Yes(3));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let slot = phases.rect(slots[3]).expect("slot rect");
+    let quads = segment_quads(&delta, selection);
+    assert!(!quads.is_empty(), "the selection must paint");
+    let top = quads
+        .iter()
+        .map(|q| q.rect[1])
+        .fold(f32::INFINITY, f32::min);
+    let bottom = quads
+        .iter()
+        .map(|q| q.rect[3])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!(
+        [top, bottom],
+        [slot[1], slot[1] + slot[3]],
+        "the selection must cover slot 3's box {slot:?}"
+    );
 }
 
 /// Flipping `.alerts()` on a mounted table remounts its slots (the flag decides
