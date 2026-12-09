@@ -480,8 +480,10 @@ mod tests {
     /// again) reads as std's lossy decode of the same units, on the stack
     /// and on the heap, the start ending inside and at each edge of the
     /// 16-unit runs the heap's ASCII scan takes, with whole runs of ASCII
-    /// after the rest. On the heap it allocates twice, the units and
-    /// the text, the text reserved whole (no third allocation to grow it).
+    /// after the rest; and a rest of two-byte characters only (no pair whose
+    /// one byte over could make up for a two-byte character counted short).
+    /// On the heap it allocates twice, the units and the text, the text
+    /// reserved whole (no third allocation to grow it).
     #[test]
     fn an_ascii_start_reads_as_it_is_and_the_rest_decoded() {
         let tail: Vec<u16> = "\u{80}é水\u{1F600}z"
@@ -489,8 +491,9 @@ mod tests {
             .chain([0xDC00])
             .chain([0x7A; 40])
             .collect();
+        let two_bytes: Vec<u16> = "éñ".encode_utf16().cycle().take(20).collect();
         for ascii in [0, 1, 15, 16, 17, 31, 32, 33, 59, 64, 70, 200] {
-            for rest in [&[][..], &tail] {
+            for rest in [&[][..], &tail, &two_bytes] {
                 let mut units: Vec<u16> = (0..ascii)
                     .map(|at| u16::from(b'a' + (at % 26) as u8))
                     .collect();
