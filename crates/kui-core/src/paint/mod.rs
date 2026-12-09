@@ -737,15 +737,15 @@ fn kind_of(kind: u32) -> KindId {
     }
 }
 
-/// One stored run: its kind, its bounds and pad as stored (for a kind that
-/// does not carry its extent: the union of the bounds paint gave and the
-/// largest pad, floored at the fringe), its flags (such a kind's class,
-/// [`Run::SLIM`]; a quad's come from its records) and its records' blocks.
+/// One stored run: its kind, and for a kind that does not carry its
+/// extent its bounds and pad as stored (the union of the bounds paint gave
+/// and the largest pad, floored at the fringe) with its flags (its class,
+/// [`Run::SLIM`]); and its records' blocks. Only such a kind reads its
+/// header's flags word: a quad's flags come from its records.
 #[derive(Debug, Clone, Copy)]
 struct StoredRun<'a> {
     kind: KindId,
-    given: Option<([f32; 4], f32)>,
-    flags: u8,
+    given: Option<([f32; 4], f32, u8)>,
     blocks: &'a [Block],
 }
 
@@ -756,20 +756,20 @@ impl StoredRun<'_> {
         match (self.kind, self.given) {
             (KindId::Quad, None) => recorder.push::<QuadRec>(bytemuck::cast_slice(blocks)),
             (KindId::Line, None) => recorder.push::<LineRec>(bytemuck::cast_slice(blocks)),
-            (KindId::Glyph, Some((bounds, pad))) => recorder
+            (KindId::Glyph, Some((bounds, pad, flags))) => recorder
                 .push_with_bounds_flagged::<GlyphRec>(
                     bytemuck::cast_slice(blocks),
                     bounds,
                     pad,
-                    self.flags,
+                    flags,
                 )
                 .expect(ONE_ROW),
-            (KindId::SeriesDraw, Some((bounds, pad))) => recorder
+            (KindId::SeriesDraw, Some((bounds, pad, flags))) => recorder
                 .push_with_bounds_flagged::<SeriesDrawRec>(
                     bytemuck::cast_slice(blocks),
                     bounds,
                     pad,
-                    self.flags,
+                    flags,
                 )
                 .expect(ONE_ROW),
             (kind, _) => unreachable!("paint records no {kind:?} run"),
@@ -783,15 +783,20 @@ fn runs(mut blocks: &[Block]) -> impl Iterator<Item = StoredRun<'_>> {
         let [header, rest @ ..] = blocks else {
             return None;
         };
-        let [kind, count, pad, flags] = header.0;
+        let [kind, count, ..] = header.0;
         let kind = kind_of(kind);
         let (given, rest) = match kind {
             KindId::Glyph | KindId::SeriesDraw => {
                 let [bounds, rest @ ..] = rest else {
                     unreachable!("a run of given bounds holds its bounds block")
                 };
+                let [_, _, pad, flags] = header.0;
                 (
-                    Some((bounds.0.map(f32::from_bits), f32::from_bits(pad))),
+                    Some((
+                        bounds.0.map(f32::from_bits),
+                        f32::from_bits(pad),
+                        flags as u8,
+                    )),
                     rest,
                 )
             }
@@ -802,7 +807,6 @@ fn runs(mut blocks: &[Block]) -> impl Iterator<Item = StoredRun<'_>> {
         Some(StoredRun {
             kind,
             given,
-            flags: flags as u8,
             blocks: run,
         })
     })
@@ -1857,8 +1861,8 @@ impl Painter {
             clip_group: 0,
         });
         for mut run in runs(self.store.get(dir.chunk, dir.len)) {
-            if drop_bounds && let Some((_, pad)) = run.given {
-                run.given = Some(([0.0; 4], pad));
+            if drop_bounds && let Some((_, pad, flags)) = run.given {
+                run.given = Some(([0.0; 4], pad, flags));
             }
             run.push_into(&mut recorder);
         }
@@ -1982,7 +1986,7 @@ impl Painter {
                     .chunks(blocks_of(run.kind))
                     .map(|record| (run.kind, bytemuck::cast_slice(record).to_vec())),
             );
-            bounds.extend(run.given);
+            bounds.extend(run.given.map(|(bounds, pad, _)| (bounds, pad)));
         }
         Some(StoredSegment {
             key: dir.key,
