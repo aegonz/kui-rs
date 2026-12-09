@@ -5,8 +5,8 @@
 //! uses, and a first use no slot wants any more behind the wanted ones;
 //! terminal failures draw nothing and are counted by reason, and the
 //! worker outlives a source that panics; every raster gains an empty texel
-//! on each side, four bytes wide for an RGBA raster, which is placed and
-//! shown but draws nothing yet; a stop ends a window's wait, a stopped
+//! on each side, four bytes wide for an RGBA raster, which is placed,
+//! shown and drawn in its own colour; a stop ends a window's wait, a stopped
 //! worker returns and no window waits for it, nor for a worker dropped
 //! unstopped, and a worker's stopper stops no later worker. Needs the
 //! Metal adapter; never skipped.
@@ -645,7 +645,7 @@ fn terminal_failures_draw_nothing_and_are_counted_by_reason() {
 }
 
 #[test]
-fn an_rgba_raster_is_padded_by_whole_texels_placed_and_draws_nothing_yet() {
+fn an_rgba_raster_is_padded_by_whole_texels_placed_and_drawn_in_its_own_colour() {
     let rig = Rig::new(&DeviceOptions::default(), true);
     let mut window = rig.window(Duration::from_secs(5));
     let target = RetainedTarget::new(&rig.shared, 64, 32);
@@ -680,12 +680,20 @@ fn an_rgba_raster_is_padded_by_whole_texels_placed_and_draws_nothing_yet() {
         (1, 176),
         "{stats:?}"
     );
+    // The glyph run has no class, so the colour pipeline draws both: the
+    // RGBA raster exactly over its box (its border texels are clear), in
+    // its own orange under a white paint; the malformed one draws nothing.
     let pixels = target.read_pixels(&rig.shared);
+    let mut both = [covered([10, 20]), covered([30, 20])].concat();
+    both.sort_by_key(|&(x, y)| (y, x));
     assert_eq!(
         lit(&pixels, 64, [0, 0, 64, 32]),
-        covered([10, 20]),
-        "only the coverage raster draws"
+        both,
+        "the coverage and the RGBA raster draw"
     );
+    let rgba = common::to_rgba(pixels);
+    let at = |x: usize, y: usize| &rgba[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
+    assert_eq!(at(31, 17), [240, 120, 10, 255], "the raster's own colour");
 }
 
 #[test]

@@ -236,13 +236,31 @@ fn draw_glyph(canvas: &mut Canvas, scene: &Scene<'_>, glyphs: &Glyphs<'_>, glyph
     let Some(row) = scene.rows.get(glyph::row(glyph) as usize) else {
         return;
     };
-    let Some(mut coverage) = glyph::coverage(glyph, row, glyphs, canvas.area()) else {
+    let Some(drawn) = glyph::drawn(glyph, row, glyphs, canvas.area()) else {
         return;
     };
-    coverage.clip(row.clip_box);
     let literal = glyph.flags() & flags::LIT0 != 0;
     let color = paint_linear(glyph.color().decode(literal), scene.palette).map(|c| c * row.opacity);
-    canvas.paint(&coverage, color);
+    match drawn {
+        glyph::Drawn::Coverage(mut coverage) => {
+            coverage.clip(row.clip_box);
+            canvas.paint(&coverage, color);
+        }
+        // Its own colour, faded by the paint's alpha and the row's opacity
+        // (the paint's colour is not used), and by its share in the clip.
+        glyph::Drawn::Rgba(placed) => {
+            let area = placed.area().intersect(canvas.area());
+            for y in area.top..area.bottom {
+                for x in area.left..area.right {
+                    let share = clip_share(x, y, row.clip_box);
+                    let texel = placed.at(x, y);
+                    if share > 0.0 && texel[3] > 0.0 {
+                        canvas.blend_premultiplied(x, y, texel.map(|c| color[3] * c * share));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn draw_line(canvas: &mut Canvas, scene: &Scene<'_>, scale: f32, line: &LineRec) {

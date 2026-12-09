@@ -21,9 +21,11 @@
 //! **Slim and full.** Quads have two pipelines: a slim one for the quads
 //! most records are (rects with a flat fill, outer shadows: the renderer's
 //! paths before inset shadows and gradients), and a full one that draws
-//! every quad. A painter entry is slim when every record of its run is
-//! (`kui_records::Run::SLIM`); the other kinds' entries are, with one
-//! pipeline each. A sub-list or a direct unit is drawn slim when all its
+//! every quad. Glyphs have two as well: the plain one (coverage rasters,
+//! text's) as slim and the colour one (RGBA rasters too) as full. A painter
+//! entry is slim when every record of its run is
+//! (`kui_records::Run::SLIM`); lines' entries are, with one pipeline. A
+//! sub-list or a direct unit is drawn slim when all its
 //! entries are, else full. A bucket whose stretch between direct units
 //! holds a full entry is drawn full, but for each block of consecutive slim
 //! entries there of at least [`Split::slim_min`] records: such a block is

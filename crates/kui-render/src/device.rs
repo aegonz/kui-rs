@@ -165,11 +165,6 @@ pub struct DeviceOptions {
     /// quarter of the heap. It orders evictions only: an RGBA raster takes
     /// free heap space whatever the budget says.
     pub rgba_budget_bytes: Option<u64>,
-    /// Draw every glyph run with the colour glyph pipeline, which draws RGBA
-    /// rasters as well as coverage ones, instead of the plain one: what a
-    /// coverage glyph costs on it (a measurement arm; the product leaves it
-    /// off). `KUI_RENDER_GLYPHS_ON_COLOR=1` sets it in [`Self::from_env`].
-    pub glyphs_on_color: bool,
 }
 
 impl Default for DeviceOptions {
@@ -180,21 +175,17 @@ impl Default for DeviceOptions {
             force_no_adapter: false,
             glyph_heap_bytes: atlas::DEFAULT_HEAP_BYTES,
             rgba_budget_bytes: None,
-            glyphs_on_color: false,
         }
     }
 }
 
 impl DeviceOptions {
     /// The defaults, with `KUI_RENDER_UPLOAD=queue` forcing the queue-write
-    /// route, `KUI_RENDER_FORCE_NO_ADAPTER=1` refusing every adapter and
-    /// `KUI_RENDER_GLYPHS_ON_COLOR=1` drawing every glyph run with the colour
-    /// glyph pipeline.
+    /// route and `KUI_RENDER_FORCE_NO_ADAPTER=1` refusing every adapter.
     pub fn from_env() -> Self {
         Self {
             upload: upload_from_env(std::env::var("KUI_RENDER_UPLOAD").ok().as_deref()),
             force_no_adapter: std::env::var("KUI_RENDER_FORCE_NO_ADAPTER").is_ok_and(|v| v == "1"),
-            glyphs_on_color: std::env::var("KUI_RENDER_GLYPHS_ON_COLOR").is_ok_and(|v| v == "1"),
             ..Self::default()
         }
     }
@@ -524,7 +515,7 @@ impl DeviceShared {
         let max_texture_dimension_2d = device.limits().max_texture_dimension_2d.max(1);
         // Every render pipeline is made here, at device setup (the crate
         // docs' rule): wgpu-hal 31 compiles each Metal one twice.
-        let kinds = Kinds::new(&device, options.glyphs_on_color);
+        let kinds = Kinds::new(&device);
         let composite = composite::Pipelines::new(&device);
         let epochs = Arc::new(SubmissionEpochs::default());
         let atlas = GlyphAtlas::new(

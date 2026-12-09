@@ -44,6 +44,10 @@ enum Item {
         bounds: [f32; 4],
         pad: f32,
     },
+    /// A batch of one glyph in slot `slot` at `x`, pushed as the text
+    /// verbs push theirs, with the class `flags` (`Run::SLIM`: no glyph
+    /// from a colour face).
+    Classed { x: f32, slot: u32, flags: u8 },
     /// A series draw of range `range`, giving `bounds` grown by `pad`.
     Series {
         range: u32,
@@ -100,6 +104,14 @@ impl Body for Given {
                     let slot = SlotRef::new(slot, 1).expect("a slot");
                     let glyph = GlyphRec::new(origin, slot, Paint::slot(1), row);
                     cx.push_given(&glyph, bounds, pad);
+                }
+                Item::Classed { x, slot, flags } => {
+                    let slot = SlotRef::new(slot, 1).expect("a slot");
+                    let glyph = GlyphRec::new([x, 10.0], slot, Paint::slot(1), cx.row);
+                    let bounds = [x, 0.0, x + 8.0, 12.0];
+                    let once = std::iter::once(glyph);
+                    cx.scratch
+                        .push_glyph_run(cx.row, bounds, 0.0, 1, once, flags);
                 }
                 Item::Series { range, bounds, pad } => {
                     let draw = SeriesDrawRec::new(range, 0, [1, 2, 3, 4], cx.row, cx.row);
@@ -284,6 +296,40 @@ fn a_glyph_run_reaches_the_delta_with_the_union_of_its_bounds_and_the_largest_pa
         (run.count, run.bounds, run.pad),
         (2, [0.0, -1.0, 16.0, 14.0], 3.0)
     );
+}
+
+#[test]
+fn a_glyph_run_is_slim_only_when_every_push_into_it_is() {
+    // A batch with a glyph from a colour face makes the run it joins full
+    // (drawn by the colour glyph pipeline), whichever comes first; a push
+    // with no class (a given record) is full. The stored segment's replay
+    // keeps the class.
+    let classed = |x, flags| Item::Classed { x, slot: 1, flags };
+    let cases = [
+        (
+            [classed(0.0, Run::SLIM), classed(8.0, Run::SLIM)],
+            Run::SLIM,
+        ),
+        ([classed(0.0, Run::SLIM), classed(8.0, 0)], 0),
+        ([classed(0.0, 0), classed(8.0, Run::SLIM)], 0),
+        ([glyph(0.0, 1, LEFT, 0.0), classed(8.0, Run::SLIM)], 0),
+        ([classed(0.0, Run::SLIM), glyph(8.0, 1, RIGHT, 0.0)], 0),
+    ];
+    let mut w = Window::new();
+    for (items, flags) in cases {
+        let node = w.mount(RecordReserve::NONE.glyph_run(2), items.to_vec());
+        let runs = w.runs(node);
+        assert_eq!(
+            (runs.len(), runs[0].count, runs[0].flags),
+            (1, 2, flags),
+            "{items:?}"
+        );
+        assert_eq!(
+            replayed(&mut w, node)[0].flags,
+            flags,
+            "replayed: {items:?}"
+        );
+    }
 }
 
 #[test]

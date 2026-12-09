@@ -342,6 +342,7 @@ impl Body for Verbs {
             1.5,
             count,
             glyphs,
+            kui_records::Run::SLIM,
         );
         cx.fill_rect([0.0, 80.0, 64.0, 81.0], Paint::slot(1));
         let series = SeriesDrawRec::new(3, 0, [1, 2, 3, 4], row, row);

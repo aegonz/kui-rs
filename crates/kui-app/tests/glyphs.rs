@@ -14,8 +14,8 @@ use kui_app::Viewport;
 use kui_app::testing::{Env, Harness, Step, device};
 use kui_core::phase::{Body, Config, PaintCx, PropsCx, Rd, TextConfig, lane};
 use kui_records::{
-    AA_PAD_PX, GlyphKeyBits, GlyphRec, Layer, Paint, RowIndex, SegmentHeader, SegmentId, SlotRef,
-    flags,
+    AA_PAD_PX, GlyphKeyBits, GlyphRec, Layer, Paint, RowIndex, Run, SegmentHeader, SegmentId,
+    SlotRef, flags,
 };
 use kui_text::testing::{PLEX_SANS_FAMILY, plex_sans};
 use kui_text::{DeclaredStyles, FontLibrary, TextEngine, TextStyle};
@@ -103,8 +103,9 @@ impl Body for Word {
             clip_group: 0,
         });
         let bounds = [0.0, 0.0, VIEWPORT.width as f32, VIEWPORT.height as f32];
+        // Text with no colour face: the plain glyph pipeline.
         segment
-            .push_with_bounds(&records, bounds, AA_PAD_PX)
+            .push_with_bounds_flagged(&records, bounds, AA_PAD_PX, Run::SLIM)
             .expect("one row");
         segment.finish();
     }
