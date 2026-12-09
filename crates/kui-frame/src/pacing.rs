@@ -6102,6 +6102,71 @@ mod tests {
         );
     }
 
+    /// F-691 (b): a frame after idle lands where the display puts it, not
+    /// where the path does. Below the path's lowest it ends a run of
+    /// shallower landings, as a reading at the lowest does, and it opens
+    /// none. The same reading of a frame not after idle carries the run and
+    /// opens one (the positive control).
+    #[test]
+    fn a_frame_after_idle_below_the_lowest_is_not_a_shallower_landing() {
+        for after_idle in [true, false] {
+            let mut sim = dell_path();
+            while sim.now < BASE + 2_000 * MS {
+                sim.run(1);
+            }
+            assert_eq!(sim.pacer.base, Some(2));
+            let mut frame = sim
+                .pacer
+                .unread
+                .iter()
+                .flatten()
+                .copied()
+                .next()
+                .expect("a frame in flight");
+            frame.after_idle = after_idle;
+            let dropped = sim.pacer.counts().shallow_dropped;
+            sim.pacer.shallow = Some((1, 1));
+            let level = sim.pacer.shallow_guard(&frame, 1, false);
+            if after_idle {
+                assert_eq!((level, sim.pacer.shallow), (Some(1), None), "ends the run");
+                assert_eq!(sim.pacer.counts().shallow_dropped, dropped + 1);
+            } else {
+                assert_eq!((level, sim.pacer.shallow), (None, Some((1, 2))), "carried");
+            }
+            sim.pacer.shallow = None;
+            sim.pacer.judge_from = Some(frame.target_ns);
+            let level = sim.pacer.shallow_guard(&frame, 1, false);
+            assert_eq!(level, after_idle.then_some(1), "opens one: {}", !after_idle);
+        }
+    }
+
+    /// F-691 (b): a run of shallower landings lowers the floor to the
+    /// highest of its readings: 0, 1 and 0 under a lowest of 2 read 1 on the
+    /// [`FLOOR_DROP_READINGS`]th, not the last reading or the first.
+    #[test]
+    fn a_run_of_shallower_landings_lowers_the_floor_to_its_highest() {
+        let mut sim = dell_path();
+        while sim.now < BASE + 2_000 * MS {
+            sim.run(1);
+        }
+        assert_eq!(sim.pacer.base, Some(2));
+        let mut frame = sim
+            .pacer
+            .unread
+            .iter()
+            .flatten()
+            .copied()
+            .next()
+            .expect("a frame in flight");
+        frame.after_idle = false;
+        sim.pacer.shallow = None;
+        sim.pacer.judge_from = Some(frame.target_ns);
+        let levels = [0, 1, 0].map(|late| sim.pacer.shallow_guard(&frame, late, false));
+        assert_eq!(FLOOR_DROP_READINGS, 3);
+        assert_eq!(levels, [None, None, Some(1)]);
+        assert_eq!(sim.pacer.shallow, None);
+    }
+
     /// A reading the shallow guard holds is not at the floor: judged, it
     /// runs no probe rule. With floor 2's ladder done over a lowest of 1, a
     /// held reading neither makes 2 the path's lowest nor fires a probe;
@@ -6913,6 +6978,61 @@ mod tests {
         assert_eq!(moved.target_ns, start.target_ns + 2 * t);
         assert_eq!((pacer.skip_due, pacer.counts().acquire_moves), (0, 0));
         assert_eq!(pacer.judge_from, Some(moved.target_ns));
+    }
+
+    /// F-691 (b): a probe due when its frame's drawable comes late is spent
+    /// by the move, as `decide` spends it: a recheck's gap doubles, a
+    /// ladder probe's gap doubles and marks the floor probed, a
+    /// confirmation's time clears. Its skip goes with it, and the other
+    /// probes' state stays.
+    #[test]
+    fn a_move_spends_a_due_probe_as_decide_does() {
+        let t = LG.period_ns;
+        for kind in ["ladder", "confirm", "recheck"] {
+            let mut pacer = call_pacer();
+            pacer.follow(LG);
+            let PaceDecision::Start(start) = pacer.decide(BASE, WORK) else {
+                panic!("the first frame starts")
+            };
+            pacer.skip_due = 1;
+            pacer.probe_gap_ns = PROBE_FIRST_GAP_NS;
+            pacer.floor_probed = false;
+            pacer.confirm_at = Some(BASE);
+            pacer.recheck_gap_ns = Some(RECHECK_FIRST_GAP_NS);
+            match kind {
+                "ladder" => pacer.probe_due = true,
+                "confirm" => pacer.confirm_due = true,
+                _ => pacer.recheck_due = true,
+            }
+            let moved = pacer
+                .on_acquired(
+                    start.call_ns - WORK / 2,
+                    start.call_ns + PACED_CALL_SLACK_NS + 1,
+                )
+                .expect("moved");
+            assert_eq!(moved.target_ns, start.target_ns + t, "{kind}");
+            assert_eq!(pacer.skip_due, 0, "{kind}");
+            assert!(
+                !(pacer.probe_due || pacer.confirm_due || pacer.recheck_due),
+                "{kind}"
+            );
+            let ladder = kind == "ladder";
+            assert_eq!(
+                (pacer.probe_gap_ns, pacer.floor_probed),
+                (PROBE_FIRST_GAP_NS << u32::from(ladder), ladder),
+                "{kind}"
+            );
+            assert_eq!(
+                pacer.confirm_at,
+                (kind != "confirm").then_some(BASE),
+                "{kind}"
+            );
+            assert_eq!(
+                pacer.recheck_gap_ns,
+                Some(RECHECK_FIRST_GAP_NS << u32::from(kind == "recheck")),
+                "{kind}"
+            );
+        }
     }
 
     /// Rule 7 moves a frame only on a held drawable: its acquire after the
@@ -7918,6 +8038,8 @@ mod tests {
                     (None, PROBE_FIRST_GAP_NS, false, None),
                     "{name}"
                 );
+                // The full-screen path kept no lowest: nothing to recheck.
+                assert_eq!(sim.pacer.recheck_gap_ns, None, "{name}");
             }
             if name.starts_with("recheck") {
                 assert!(
