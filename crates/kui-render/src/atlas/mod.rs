@@ -62,10 +62,11 @@
 //!   lock.
 //!
 //! A raster that cannot be placed (the heap is full, it is larger than the
-//! heap, the raster source refused it as a colour glyph, its face is
-//! unknown) is counted once and its entry says so: every slot assigned to
-//! it draws nothing, with no retry. An RGBA raster is placed and shown as
-//! RGBA; the glyph kind draws nothing for it yet.
+//! heap, the raster source could not draw it as a colour glyph (counted
+//! [`GlyphUnplaced::ColorFailed`]), its face is unknown) is counted once
+//! and its entry says so: every slot assigned to it draws nothing, with no
+//! retry. An RGBA raster is placed and shown as RGBA, and draws on the
+//! colour pipeline.
 
 mod heap;
 mod slots;
