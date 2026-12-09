@@ -11,6 +11,9 @@
 //! - [`Shared<T>`]: a rare, large value written off the UI thread and read
 //!   in place, published like `ArcSwap` with its old values recycled.
 //!
+//! A table too large for a cell per row keeps its rows in a [`RowTable`]
+//! (any thread writes them) and shows them through a pool of slot cells.
+//!
 //! A write equal to the cell's value marks nothing (design.md §2): a
 //! `Local::set` and a `Latest` or `Shared` store compare before they mark,
 //! on the writer's own thread. [`ByPtr`] makes a shared payload's compare
@@ -42,6 +45,7 @@ mod changed;
 mod latest;
 mod local;
 mod marks;
+mod row_table;
 #[cfg(not(all(test, loom)))]
 mod rows;
 mod seqlock;
@@ -54,6 +58,9 @@ pub use changed::{CellId, Changes, Feed};
 pub use latest::{Latest, LatestTx, Word, Words};
 pub use local::Local;
 pub use marks::{MAX_WINDOWS, SubscribeError};
+pub use row_table::{
+    Capacity, NO_ROW, RowError, RowFeed, RowSlots, RowTable, RowTableTx, RowWorker,
+};
 #[cfg(not(all(test, loom)))]
 pub use rows::Rows;
 pub use seqlock::WordGroup;
