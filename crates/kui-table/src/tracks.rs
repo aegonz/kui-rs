@@ -157,7 +157,8 @@ impl TrackCache {
         &self.actions[..usize::from(self.actions_len)]
     }
 
-    /// Return the action id whose `[x0, x1)` range contains `x`, if any.
+    /// Return the action id whose `[x0, x1]` range contains `x`, if any (both
+    /// ends included: at an edge two keys share, the left key wins).
     #[inline]
     #[must_use]
     pub(crate) fn action_at(&self, x: f32) -> Option<u8> {
@@ -291,7 +292,6 @@ fn check_line_fit(cx: &mut MeasureCx<'_>, figures: StyleId, text: StyleId, fit: 
         );
     }
 }
-
 
 fn measure_action_widths(
     cx: &mut MeasureCx<'_>,

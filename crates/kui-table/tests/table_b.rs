@@ -20,9 +20,9 @@ use kui_core::phase::{
 use kui_core::time::FrameInstant;
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, QuadRec};
 use kui_table::{
-    By, Cell, Col, Cursor, HoverBody, Level, Picked, RowAct, RowAction, RowHit, RowInk, RowKey,
-    RowsBody, Slot, SlotRowBody, Source, Table, TableAction, TableBody, TableHeadBody, TableState,
-    Tone,
+    By, Cell, Col, Cursor, HoverBody, Level, NO_KEY, Picked, RowAct, RowAction, RowHit, RowInk,
+    RowKey, RowsBody, Slot, SlotRowBody, Source, Table, TableAction, TableBody, TableHeadBody,
+    TableState, Tone,
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::{
@@ -506,6 +506,19 @@ fn row_actions_and_row_hit_carry_down_stamp_and_blank_fires_neither() {
             by: By::Pointer,
         })
     );
+    // on_pick fires on a change only: rows 1, 2 and 3 were each pressed
+    // more than once, and each fired one pick.
+    let picked: Vec<Option<RowKey>> = shelf
+        .picks
+        .get(&lease)
+        .iter()
+        .map(|p| p.cursor.key)
+        .collect();
+    assert_eq!(
+        picked,
+        [Some(1), Some(2), Some(3)],
+        "a press on the selected row fires no pick"
+    );
 }
 
 /// MT-13 test 2: a press binds to its key across `set_rows` replacement,
@@ -727,14 +740,91 @@ fn pointer_stable_insert_anchor_scrolled_and_at_offset_zero() {
         Some(slots[5]),
         "scrolled down, inserting 3 rows above must grow offset by 60 pt (slot 2 -> slot 5)"
     );
+
+    // (d) The anchor's key (9, at the viewport's top) goes: nothing to hold,
+    // so the offset stays at 100 and slot 5 (now key 10) sits at the top.
+    phases.lease().update(st, |s, marks| {
+        let rows = (4..30_u32).filter(|&k| k != 9).map(Slot::row);
+        s.table.set_rows(marks, rows, 25);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[5]),
+        "a gone anchor key leaves the offset where it was"
+    );
 }
 
-/// MT-13 test 4: width sweep hides the lowest retention priorities first
-/// (priority 4, 3, 2, 1; priority 0 kept), a tier crossing runs 1 Build of
-/// `Table`, a resize inside a tier runs 0 Builds, and every child fits inside
-/// its parent with 0 overflows at every tier.
+/// The anchor holds at the bottom of a table that shows "+N more": the
+/// footer row makes the content one row taller than its `count` rows, and
+/// the anchor starts from the offset the port shows, not one cut to `count`
+/// rows (which would pin the row above the anchor).
 #[test]
-fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
+fn pointer_stable_insert_anchor_holds_at_the_bottom_beside_the_more_footer() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        60,
+        30,
+        (0..20_u32).map(Slot::row),
+        (400, 120), // head 20 + scroll viewport 100 (5 visible rows)
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    {
+        let lease = phases.lease();
+        let more = lease.state(st).expect("shelf").table.more(&lease);
+        assert_eq!(more, 40, "the table shows its \"+N more\" footer");
+    }
+    let slots = nodes_of::<
+        SlotRowBody<
+            Shelf,
+            Product,
+            Action<Shelf, (), Picked>,
+            Action<Shelf, (), RowHit>,
+            Action<Shelf, (), RowAct>,
+        >,
+    >(&phases);
+    let now = Instant::now();
+
+    // Scroll to the end with the pointer over the head: 20 rows and the
+    // footer are 420 points in a 100-point viewport, so the port shows 320,
+    // row 16 at the viewport's top (screen y 20..40).
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at: Point::new(50.0, 10.0),
+        stamp: Stamp::at(now),
+    });
+    pending.push(Input::Wheel {
+        delta: Point::new(0.0, -1_000.0),
+        phase: WheelPhase::None,
+        stamp: Stamp::at(now),
+    });
+    phases.dispatch(&mut pending, now);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[16]));
+
+    // One row inserted above: key 16 moves to slot 17 and the offset grows
+    // by one row (320 -> 340, inside the new 440-point content), so key 16
+    // stays at the top.
+    phases.lease().update(st, |s, marks| {
+        let rows = std::iter::once(Slot::row(59)).chain((0..20_u32).map(Slot::row));
+        s.table.set_rows(marks, rows, 61);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[17]),
+        "the anchored row (key 16, now slot 17) stays at the viewport's top"
+    );
+}
+
+/// A 6-row table of [`TIER_COLS`] with `actions`, at `width` x 200.
+fn mount_tiers(
+    actions: &'static [RowAction],
+    width: u32,
+) -> (Phases, NodeId, Vec<NodeId>, FrameDelta) {
     let styles = make_styles();
     let config = Config {
         nodes: 256,
@@ -743,7 +833,7 @@ fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
         ..Config::default()
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
-    unrooted.set_viewport(600, 200, 1.0);
+    unrooted.set_viewport(width, 200, 1.0);
     let (themes, st) = {
         let mut lease = unrooted.lease();
         let themes = kui_widgets::probe::THEME.install(&mut lease);
@@ -765,7 +855,7 @@ fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
     let mut phases = unrooted.root(themes.root(InteractiveScreen {
         source,
         cols: &TIER_COLS,
-        actions: &[],
+        actions,
         empty: "",
         figures: styles.figures,
         text: styles.text,
@@ -780,27 +870,53 @@ fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
     wait_for_numeric(&mut phases, styles.figures);
     delta.reset();
     phases.frame(false, &mut delta);
+    let table = nodes_of::<TableBody<Shelf, Product>>(&phases)[0];
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+    (phases, table, slots, delta)
+}
 
-    let table_node = nodes_of::<TableBody<Shelf, Product>>(&phases)[0];
-    let head_node = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
+fn tier_mask(phases: &Phases, table: NodeId) -> u32 {
+    phases
+        .body::<TableBody<Shelf, Product>>(table)
+        .expect("table")
+        .active_cols_mask()
+}
 
-    // Check child rects never overflow parent at any width.
-    let assert_no_overflow = |phases: &Phases, w: u32| {
-        let tr = phases.rect(table_node).expect("table rect");
-        let hr = phases.rect(head_node).expect("head rect");
-        assert!(
-            tr[2] <= w as f32 + 0.01 && hr[2] <= tr[2] + 0.01 && hr[0] >= 0.0 && hr[1] >= 0.0,
-            "overflow at width {w}: table={tr:?} head={hr:?}"
-        );
-    };
+/// Every glyph the rows draw starts inside the window's `w` points: a column
+/// kept past the width would draw its figures beyond it. (A figure that
+/// cannot fit its track draws the overflow mark inside the track.)
+fn assert_rows_fit(phases: &mut Phases, slots: &[NodeId], w: u32, delta: &mut FrameDelta) {
+    delta.reset();
+    phases.replay(delta);
+    let mut seen = 0;
+    for &slot in slots {
+        for g in segment_glyphs(delta, slot) {
+            seen += 1;
+            assert!(
+                g.origin[0] >= 0.0 && g.origin[0] < w as f32,
+                "a glyph at x {} lies outside the {w}-point width",
+                g.origin[0]
+            );
+        }
+    }
+    assert!(seen > 0, "the rows draw their figures at width {w}");
+}
+
+/// MT-13 test 4: width sweep hides the lowest retention priorities first
+/// (priority 4, 3, 2, 1; priority 0 kept) and widening brings them back in
+/// the reverse order; every tier crossing runs the same small number of
+/// Builds (the table's own, and the containers whose props carry the mask),
+/// a resize inside a tier runs 0 Builds, and the rows' figures stay inside
+/// the width at every step.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
+    let (mut phases, table_node, slots, mut delta) = mount_tiers(&[], 600);
 
     // Full width (600 pt): all 5 columns active (mask = 0b1_1111).
-    let mut prev_mask = phases
-        .body::<TableBody<Shelf, Product>>(table_node)
-        .expect("table")
-        .active_cols_mask();
+    let mut prev_mask = tier_mask(&phases, table_node);
     assert_eq!(prev_mask, 0b1_1111, "all 5 columns must fit at 600 pt");
-    assert_no_overflow(&phases, 600);
+    assert_rows_fit(&mut phases, &slots, 600, &mut delta);
 
     // Resize inside the widest tier (600 -> 580): 0 Builds!
     let before = phases.visits();
@@ -812,57 +928,100 @@ fn column_priority_tiers_hide_lowest_priority_first_with_zero_overflows() {
         0,
         "resize inside a tier must run 0 Builds"
     );
-    assert_no_overflow(&phases, 580);
+    assert_rows_fit(&mut phases, &slots, 580, &mut delta);
 
-    // Sweep width down from 560 to 60 in 10 pt steps and record every dropped bit.
+    // Sweep the width down from 560 to 60, then back up to 600, in 10 pt
+    // steps; record every dropped and every restored bit.
     let mut dropped_order: Vec<usize> = Vec::new();
-    for w in (60..=560_u32).rev().step_by(10) {
+    let mut restored_order: Vec<usize> = Vec::new();
+    let mut crossing_builds: Option<u64> = None;
+    let widths: Vec<u32> = (60..=560_u32)
+        .rev()
+        .step_by(10)
+        .chain((70..=600_u32).step_by(10))
+        .collect();
+    for w in widths {
         let before = phases.visits();
         phases.set_viewport(w, 200, 1.0);
         delta.reset();
         phases.frame(false, &mut delta);
-        let v = phases.visits().since(before);
-        let mask = phases
-            .body::<TableBody<Shelf, Product>>(table_node)
-            .expect("table")
-            .active_cols_mask();
-        assert_no_overflow(&phases, w);
+        let builds = phases.visits().since(before).lane(BUILD);
+        let mask = tier_mask(&phases, table_node);
+        assert_rows_fit(&mut phases, &slots, w, &mut delta);
         if mask == prev_mask {
             assert_eq!(
-                v.lane(BUILD),
-                0,
+                builds, 0,
                 "width {w} stayed in tier {mask:#b}: expected 0 Builds"
             );
-        } else {
-            // Tier crossing: Table builds once (plus Rows rebuilds its children for the new col_mask).
-            assert!(
-                v.lane(BUILD) >= 1,
-                "tier crossing at width {w} ({prev_mask:#b} -> {mask:#b}) must rebuild"
-            );
-            let diff = prev_mask & !mask;
-            for bit in 0..5 {
-                if (diff & (1 << bit)) != 0 {
-                    dropped_order.push(bit);
-                }
-            }
-            prev_mask = mask;
+            continue;
         }
+        let want = *crossing_builds.get_or_insert(builds);
+        assert!(
+            (1..=3).contains(&builds) && builds == want,
+            "tier crossing at width {w} ({prev_mask:#b} -> {mask:#b}) ran {builds} Builds, \
+             the first crossing ran {want}"
+        );
+        for bit in 0..5 {
+            if (prev_mask & !mask) & (1 << bit) != 0 {
+                dropped_order.push(bit);
+            }
+            if (mask & !prev_mask) & (1 << bit) != 0 {
+                restored_order.push(bit);
+            }
+        }
+        prev_mask = mask;
     }
     // TIER_COLS priorities: idx 0 -> p0, idx 1 -> p3, idx 2 -> p1, idx 3 -> p4, idx 4 -> p2.
-    // Must drop idx 3 (p4), idx 1 (p3), idx 4 (p2), idx 2 (p1), retaining idx 0 (p0)!
+    // Must drop idx 3 (p4), idx 1 (p3), idx 4 (p2), idx 2 (p1), retaining idx 0 (p0),
+    // and restore them in the reverse order.
     assert_eq!(
         dropped_order,
         vec![3, 1, 4, 2],
         "columns must drop strictly in descending priority order (p4, p3, p2, p1)"
     );
     assert_eq!(
-        prev_mask, 0b0_0001,
-        "highest-priority col 0 must stay visible"
+        restored_order,
+        vec![2, 4, 1, 3],
+        "widening must restore the columns in ascending priority order"
     );
+    assert_eq!(prev_mask, 0b1_1111, "600 pt shows every column again");
+}
+
+/// The row-action rail counts in the tier sum: at a width where every
+/// column fits without actions, a table with actions drops its lowest
+/// priority column first, and its figures stay inside the width.
+#[test]
+fn column_priority_tiers_count_the_row_action_rail() {
+    // Find the narrowest width (10 pt steps) that keeps all 5 columns without actions.
+    let (mut plain, plain_table, _, mut plain_delta) = mount_tiers(&[], 600);
+    let mut full_w = 600;
+    for w in (60..=600_u32).rev().step_by(10) {
+        plain.set_viewport(w, 200, 1.0);
+        plain_delta.reset();
+        plain.frame(false, &mut plain_delta);
+        if tier_mask(&plain, plain_table) != 0b1_1111 {
+            break;
+        }
+        full_w = w;
+    }
+    assert!(full_w < 600, "the sweep found a narrower full tier");
+
+    let (mut phases, table, slots, mut delta) = mount_tiers(&ACTIONS, full_w);
+    let mask = tier_mask(&phases, table);
+    // The dropped columns are a prefix of the priority order (p4, p3, p2, p1).
+    let order = [3_u32, 1, 4, 2];
+    let dropped = order.iter().take_while(|&&i| mask & (1 << i) == 0).count();
+    let rest: u32 = order[dropped..].iter().map(|&i| 1 << i).sum::<u32>() | 1;
+    assert!(
+        dropped >= 1 && mask == rest,
+        "with a rail, the lowest priority columns go first at {full_w} pt: mask {mask:#b}"
+    );
+    assert_rows_fit(&mut phases, &slots, full_w, &mut delta);
 }
 
 /// MT-13 test 5: count 0 shows the empty line, loading rows show `Dash` in
-/// `MutedDim`, and `total = 1,100` over `1,024` slots paints `"+76 more"`.
+/// `MutedDim`, `total = 1,100` over `1,024` slots paints `"+76 more"`, and a
+/// new total repaints the footer alone.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn empty_loading_and_row_cap_more_footer() {
@@ -1013,6 +1172,28 @@ fn empty_loading_and_row_cap_more_footer() {
         keys_of(&ref_d, &want_glyphs),
         "row cap footer must emit exact '+76 more' glyphs"
     );
+
+    // 4. A new total with the footer still showing repaints Rows (the new
+    // count) and measures nothing: Measure reads only whether a footer shows.
+    let before = phases.visits();
+    phases.lease().update(st, |s, marks| {
+        s.table
+            .set_rows(marks, (0..1_024_u32).map(Slot::row), 1_101);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(
+        (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE)),
+        (0, 0, 0),
+        "a new total builds, measures and places nothing"
+    );
+    assert_eq!(v.lane(PAINT), 1, "only Rows repaints, for the new count");
+    assert_eq!(
+        segment_glyphs(&delta, rows_node).len(),
+        want_glyphs.len(),
+        "'+77 more' is as many glyphs as '+76 more'"
+    );
 }
 
 /// MT-13 tests 6 & 9:
@@ -1110,7 +1291,7 @@ fn wheel_head_shadow_hover_isolation_and_outer_page_bubbling() {
     phases.frame(false, &mut delta);
 
     let head = nodes_of::<TableHeadBody<PageShelf>>(&phases)[0];
-    let hover = nodes_of::<HoverBody<PageShelf>>(&phases)[0];
+    let hover = nodes_of::<HoverBody<PageShelf, Product>>(&phases)[0];
     let slots = nodes_of::<SlotRowBody<PageShelf, Product>>(&phases);
     let now = Instant::now();
 
@@ -1488,6 +1669,7 @@ fn alert_fill_emits_exact_warning_soft_quad_on_selected_row() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 #[should_panic(expected = "ink returned alert_until on a table built without .alerts(true)")]
 fn alert_until_without_alerts_flag_panics_in_debug() {
     let (mut phases, st, _, _, mut delta) = mount_interactive(
@@ -1750,7 +1932,7 @@ fn hover_pressed_and_row_actions_match_both_probe_feels_byte_exact() {
             &theme,
             &ACTIONS,
         );
-        let hover = nodes_of::<HoverBody<Shelf>>(&phases)[0];
+        let hover = nodes_of::<HoverBody<Shelf, Product>>(&phases)[0];
         let now = Instant::now();
         let mut pending = Pending::new();
         // Hover over slot 1's first micro key ("DEL" at x=324, y=head 20 + slot 1*20 + 10 = 50).
@@ -1818,6 +2000,75 @@ fn hover_pressed_and_row_actions_match_both_probe_feels_byte_exact() {
         hov_a[1].fill(),
         hov_b[1].fill(),
         "probe_a vs probe_b MicroKey must differ"
+    );
+}
+
+/// A state made at a non-zero offset, with a start-up reveal of a span
+/// already in view: the reveal scrolls nothing, and the first Place still
+/// clears the vertical at-start flag.
+#[test]
+fn a_startup_reveal_that_needs_no_scroll_still_clears_at_start() {
+    kui_core::state! {
+        struct ScrollApp {
+            scroll: ScrollState,
+        }
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    struct Box400;
+    struct Box400Body;
+    impl Body for Box400Body {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(200.0, 400.0))
+        }
+    }
+    impl Widget for Box400 {
+        type Body = Box400Body;
+        fn spec(&self) -> MountSpec {
+            MountSpec::new(NodeKind::new(226))
+        }
+        fn make() -> Box400Body {
+            Box400Body
+        }
+    }
+    #[derive(PartialEq)]
+    struct Screen(kui_core::phase::Lens<ScrollApp, ScrollState>);
+    impl Component for Screen {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.scroll(self.0).vertical().show(|ui| {
+                ui.add(Box400);
+            });
+        }
+    }
+
+    let mut u = Phases::unrooted(Config::default(), || {}, |_| {});
+    u.set_viewport(200, 100, 1.0);
+    let (themes, st) = {
+        let mut lease = u.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| ScrollApp {
+            scroll: ScrollState::at(cx, 0.0, 200.0),
+        });
+        // [220, 240] with margin 10 sits inside [200, 300]: no scroll.
+        lease.update(st, |s, marks| {
+            s.scroll.reveal_y(marks, [220.0, 240.0], 10.0);
+        });
+        (themes, st)
+    };
+    let mut phases = u.root(themes.root(Screen(ScrollApp::scroll(st))));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    let lease = phases.lease();
+    let sy = ScrollState::shown_offset(&lease, ScrollApp::scroll(st), ScrollAxes::Vertical)[1];
+    let app = lease.state(st).expect("app");
+    let at_start = [
+        *app.scroll.at_start()[0].get(&lease),
+        *app.scroll.at_start()[1].get(&lease),
+    ];
+    assert_eq!(sy, 200.0, "the reveal needs no scroll");
+    assert_eq!(
+        at_start,
+        [true, false],
+        "scrolled 200 points down, the vertical axis is not at its start"
     );
 }
 
@@ -1966,4 +2217,119 @@ fn zero_height_head_draws_nothing() {
     let head = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
     assert!(segment_quads(&delta, head).is_empty());
     assert!(segment_glyphs(&delta, head).is_empty());
+}
+
+/// One action whose id is 255, and the same action at 254.
+static ACTION_255: [RowAction; 1] = [RowAction::new(255, "GO").width(36.0)];
+static ACTION_254: [RowAction; 1] = [RowAction::new(254, "GO").width(36.0)];
+
+/// The hover node's quads after the pointer moves to `at` over a 6-row
+/// table with `actions`.
+fn hover_quads_at(actions: &'static [RowAction], at: Point) -> Vec<QuadRec> {
+    let (mut phases, _st, _, _, mut delta) = mount_interactive(
+        10,
+        6,
+        (0..6_u32).map(Slot::row),
+        (400, 200),
+        &kui_widgets::probe::THEME,
+        actions,
+    );
+    let hover = nodes_of::<HoverBody<Shelf, Product>>(&phases)[0];
+    let now = Instant::now();
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at,
+        stamp: Stamp::at(now),
+    });
+    phases.dispatch(&mut pending, now);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    segment_quads(&delta, hover)
+}
+
+/// Any `u8` is an action id: an action with id 255 is drawn idle while the
+/// pointer is over the row body, as one with id 254 is.
+#[test]
+fn an_action_with_id_255_is_not_hovered_from_the_row_body() {
+    // Row 1's body (column 0), y = head 20 + 20 + 10.
+    let body = Point::new(20.0, 50.0);
+    let with_255 = hover_quads_at(&ACTION_255, body);
+    let with_254 = hover_quads_at(&ACTION_254, body);
+    assert!(
+        !with_255.is_empty(),
+        "the hovered row draws its hover and its key"
+    );
+    assert_eq!(with_255, with_254);
+}
+
+/// The hover node draws the hovered row's keys only while the row is not
+/// blank, read from the row now: a row that turns blank, or stops being
+/// blank, under a still pointer redraws its keys in that frame, and a
+/// `set_rows` that leaves the hovered slot keyless drops the hover.
+#[test]
+fn hovered_keys_follow_the_rows_level_and_key_under_a_still_pointer() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        10,
+        6,
+        (0..6_u32).map(Slot::row),
+        (400, 200),
+        &kui_widgets::probe::THEME,
+        &ACTIONS,
+    );
+    let hover = nodes_of::<HoverBody<Shelf, Product>>(&phases)[0];
+    let now = Instant::now();
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at: Point::new(20.0, 50.0),
+        stamp: Stamp::at(now),
+    });
+    phases.dispatch(&mut pending, now);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let live = segment_quads(&delta, hover);
+
+    let set_level = |phases: &mut Phases, delta: &mut FrameDelta, level: Level| {
+        phases.lease().update(st, |s, marks| {
+            s.rows[1].edit(marks, |r| r.level = level);
+        });
+        delta.reset();
+        phases.frame(false, delta);
+        segment_quads(delta, hover)
+    };
+    let blank = set_level(&mut phases, &mut delta, Level::Blank);
+    assert!(
+        !blank.is_empty() && blank.len() < live.len(),
+        "a blank row keeps its hover fill and loses its keys: {} of {} quads",
+        blank.len(),
+        live.len()
+    );
+    let live_again = set_level(&mut phases, &mut delta, Level::Live);
+    assert_eq!(live_again, live, "the keys come back with the row's level");
+
+    delta.reset();
+    phases.replay(&mut delta);
+    assert_eq!(
+        segment_quads(&delta, hover),
+        live,
+        "the replay holds the hover"
+    );
+
+    // Slot 1 shows no key after this write: the hover goes.
+    phases.lease().update(st, |s, marks| {
+        let rows = [
+            Slot::row(0),
+            Slot::row_with_head(NO_KEY, Cell::Dash),
+            Slot::row(2),
+        ];
+        s.table.set_rows(marks, rows, 3);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    // What the window holds now, every segment replayed.
+    delta.reset();
+    phases.replay(&mut delta);
+    assert!(
+        segment_quads(&delta, hover).is_empty(),
+        "a keyless slot under the pointer has no hover"
+    );
 }

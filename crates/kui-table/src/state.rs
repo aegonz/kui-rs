@@ -175,17 +175,16 @@ impl SlotLook {
 }
 
 /// What the table-owned hover or selection node draws over: a mounted slot
-/// index, band, pressed bit, hovered/pressed action id, and blank-row flag
+/// index, band, pressed bit, and hovered/pressed action id
 /// (never pixel coordinates). Crate-private.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SlotRect {
     pub(crate) slot: u16,
     pub(crate) band: u8,
     pub(crate) pressed: bool,
-    /// Active row-action id (`u8::MAX` when pointer is over the row body).
-    pub(crate) action: u8,
-    /// True when the hovered slot's last Paint was [`Level::Blank`].
-    pub(crate) blank: bool,
+    /// Hovered or pressed row action's id (`None` over the row body). Any
+    /// `u8` is a valid id, so no value stands for "none".
+    pub(crate) action: Option<u8>,
 }
 
 impl SlotRect {
@@ -193,8 +192,7 @@ impl SlotRect {
         slot: u16::MAX,
         band: 0,
         pressed: false,
-        action: u8::MAX,
-        blank: false,
+        action: None,
     };
 }
 
@@ -419,6 +417,7 @@ kui_core::state! {
         looks: Box<[Local<SlotLook>]>,
         count_cell: Local<u16>,
         more_cell: Local<u32>,
+        has_more_cell: Local<bool>,
         cursor_cell: Local<Cursor>,
         band: Local<u8>,
         scroll: ScrollState,
@@ -462,6 +461,7 @@ impl TableState {
             looks: look_cells,
             count_cell: cx.local(0),
             more_cell: cx.local(0),
+            has_more_cell: cx.local(false),
             cursor_cell: cx.local(Cursor::default()),
             band: cx.local(0),
             scroll: ScrollState::new(cx),
@@ -497,21 +497,15 @@ impl TableState {
         rows: impl IntoIterator<Item = Slot>,
         total: u32,
     ) {
-        // Capture pointer-stable insert anchor before mutating slots (MT-D3 §3.5):
-        // engage when the clamped shown offset is > 0 or the pointer is over a row.
+        // Capture pointer-stable insert anchor before mutating slots: engage
+        // when the shown offset is > 0 or the pointer is over a row.
+        // The offset the port shows, clamped to the placed extent: that
+        // extent holds the "+N more" footer row when there is one, so no
+        // clamp to `count` rows here (it would cut a bottom offset by a row).
         let old_count = *self.count_cell.current();
         let row_h = self.book.get_mut().row_h;
         let pointer_over = self.book.get_mut().pointer_slot.is_some();
-        let vp_h = self.scroll.viewport_h();
-        let old_content_h = f32::from(old_count) * row_h;
-        let shown_y = {
-            let sy = self.scroll.shown_y(ScrollAxes::Vertical);
-            if vp_h > 0.0 {
-                sy.clamp(0.0, (old_content_h - vp_h).max(0.0))
-            } else {
-                sy.clamp(0.0, old_content_h)
-            }
-        };
+        let shown_y = self.scroll.shown_y(ScrollAxes::Vertical);
         let anchor = if old_count > 0 && (shown_y > 0.0 || pointer_over) {
             #[expect(
                 clippy::cast_possible_truncation,
@@ -575,11 +569,21 @@ impl TableState {
         )]
         let count = written as u16;
         self.count_cell.set(marks, count);
-        self.more_cell
-            .set(marks, total.saturating_sub(u32::from(count)));
+        let more = total.saturating_sub(u32::from(count));
+        self.more_cell.set(marks, more);
+        // Rows' height reads only whether a footer row shows, so a new total
+        // repaints the footer and measures nothing.
+        self.has_more_cell.set(marks, more > 0);
 
-        // Drop stale hover if the hovered slot is no longer live.
-        if self.hover_rect.current().slot != u16::MAX && self.hover_rect.current().slot >= count {
+        // Drop the hover when its slot is no longer live or now shows no key
+        // in its band (a pointer over a keyless slot sets none either).
+        let hover = *self.hover_rect.current();
+        if hover.slot != u16::MAX
+            && (hover.slot >= count
+                || self.slots[usize::from(hover.slot)].current().keys
+                    [usize::from(hover.band.min(1))]
+                    == NO_KEY)
+        {
             self.set_hover(marks, SlotRect::NONE);
         }
         if self.book.get_mut().pointer_slot.is_some_and(|s| s >= count) {
@@ -598,6 +602,8 @@ impl TableState {
                     reason = "delta_slots is within -1024..=1024, exact in f32"
                 )]
                 let next_y = (shown_y + (delta_slots as f32) * row_h).max(0.0);
+                // The table's port scrolls vertically only: x is drawn as 0
+                // whatever is stored.
                 self.scroll.set_offset_in(marks, 0.0, next_y);
             }
         }
@@ -699,6 +705,10 @@ impl TableState {
 
     pub(crate) const fn more_local(&self) -> &Local<u32> {
         &self.more_cell
+    }
+
+    pub(crate) const fn has_more_local(&self) -> &Local<bool> {
+        &self.has_more_cell
     }
 
     pub(crate) const fn hover_rect_local(&self) -> &Local<SlotRect> {
@@ -806,8 +816,7 @@ impl TableState {
                     slot,
                     band,
                     pressed: false,
-                    action: u8::MAX,
-                    blank: false,
+                    action: None,
                 },
             );
         } else {
