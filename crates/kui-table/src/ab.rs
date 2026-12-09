@@ -1,9 +1,10 @@
 //! The table's tick: the timing check's `table/` frames (kui-render-bench's
-//! `ab`) and the perfcheck row `table/tick_256x50`, one definition for both.
-//! Not API.
+//! `ab`) and the perfcheck rows `table/tick_256x50*`, one definition for
+//! both. Not API.
 //!
 //! [`TickLoad`] mounts a 50-slot table over 256 keyed 128-byte product rows
-//! in 8 fixed numeric columns. Each [`TickLoad::step`] applies
+//! in 8 fixed numeric columns, built as its [`Arm`] says. Each
+//! [`TickLoad::step`] applies
 //! 256 `Local::edit_if` writes that each change their row, then runs the
 //! frame: Paint re-runs on exactly the 50 shown slots and nothing else runs.
 //! Each step asserts that (0 Build, Measure, Place and Props visits, 50
@@ -24,11 +25,12 @@ use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
     BUILD, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
 };
+use kui_core::time::FrameInstant;
 use kui_records::{DeltaCapacity, FrameDelta, KindId};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::{Component, Theme, Ui};
 
-use crate::{Cell, Col, Level, RowInk, RowKey, Slot, Source, Table, TableState, Tone};
+use crate::{Cell, Col, Level, RowAction, RowInk, RowKey, Slot, Source, Table, TableState, Tone};
 
 /// The keys the table names.
 const TOTAL_KEYS: usize = 256;
@@ -41,6 +43,33 @@ const ROW_H: f32 = 20.0;
 /// 2,155 by turns, repeating every four ticks). A slot that drew fewer
 /// cells, an overflow mark or dashes in place of figures draws fewer.
 const MIN_GLYPHS: u32 = 2_154;
+/// The glyphs each slot's row-action labels add in [`Arm::Actions`]
+/// ("EDIT", "UP", "DN").
+const ACTION_GLYPHS: u32 = 8;
+
+/// How the tick's table is built: one perfcheck row and one timing-check
+/// workload each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arm {
+    /// `table/tick_256x50`: no row actions, no alerts.
+    Plain,
+    /// `table/tick_256x50_actions`: three row actions (a key, then a group
+    /// of two), whose labels each slot draws flat in its row ink; no key
+    /// draws its recipe (no row is hovered).
+    Actions,
+    /// `table/tick_256x50_alerts`: built with `.alerts(true)`, one in five
+    /// shown rows alerting until an hour out, so each frame 10 slots draw
+    /// the alert fill and ask to paint again at its end. The plain row is
+    /// the arm with alerts off.
+    Alerts,
+}
+
+/// Three row actions with neutral labels.
+static ACTIONS: [RowAction; 3] = [
+    RowAction::new(0, "EDIT").width(40.0),
+    RowAction::new(1, "UP").width(28.0).group(0),
+    RowAction::new(2, "DN").width(28.0).group(0),
+];
 
 /// A 128-byte product row.
 #[repr(C)]
@@ -56,7 +85,9 @@ struct ProductRow {
     ratio_bps: i64,
     generation: u32,
     sign: i8,
-    _pad: [u8; 59],
+    /// Alerts in [`Arm::Alerts`] (one key in 25: one shown row in five).
+    alerting: bool,
+    _pad: [u8; 58],
 }
 
 const _: () = assert!(size_of::<ProductRow>() == 128);
@@ -74,7 +105,8 @@ impl ProductRow {
             ratio_bps: 5_000 - (seed % 400) * 5,
             generation: 1,
             sign: if seed % 2 == 0 { 1 } else { -1 },
-            _pad: [0; 59],
+            alerting: seed % 25 == 0,
+            _pad: [0; 58],
         }
     }
 }
@@ -84,6 +116,8 @@ kui_core::state! {
         table: TableState,
         rows: Box<[Local<ProductRow>]>,
         link_live: Local<bool>,
+        /// When an alerting row's alert ends: an hour after the mount.
+        alert_until: Local<FrameInstant>,
     }
 }
 
@@ -188,16 +222,32 @@ fn ink_fn(rd: &Rd<'_, lane::Paint>, state: &ShelfState, _row: &ProductRow) -> Ro
     }
 }
 
+/// [`ink_fn`], with an alert on the rows that alert ([`Arm::Alerts`]).
+#[inline(never)]
+fn ink_alerts(rd: &Rd<'_, lane::Paint>, state: &ShelfState, row: &ProductRow) -> RowInk {
+    let mut ink = ink_fn(rd, state, row);
+    if row.alerting {
+        ink.alert_until = Some(*rd.local(&state.alert_until));
+    }
+    ink
+}
+
 #[derive(PartialEq)]
 struct TickScreen {
     source: Source<ShelfState, ProductRow>,
     figures: StyleId,
     text: StyleId,
+    arm: Arm,
 }
 
 impl Component for TickScreen {
     fn view(&self, ui: &mut Ui<'_>) {
-        ui.add(Table::new(&COLS, self.source, cell_fn, ink_fn).styles(self.figures, self.text));
+        let table = match self.arm {
+            Arm::Plain => Table::new(&COLS, self.source, cell_fn, ink_fn),
+            Arm::Actions => Table::new(&COLS, self.source, cell_fn, ink_fn).row_actions(&ACTIONS),
+            Arm::Alerts => Table::new(&COLS, self.source, cell_fn, ink_alerts).alerts(true),
+        };
+        ui.add(table.styles(self.figures, self.text));
     }
 }
 
@@ -207,18 +257,29 @@ pub struct TickLoad {
     delta: FrameDelta,
     state: StateId<ShelfState>,
     tick: i64,
+    min_glyphs: u32,
 }
 
 impl TickLoad {
-    /// Mount the table under `theme` with `fonts`, run its first frame, and
-    /// wait (up to 10 s) for its figures' numeric table to land, so no step
-    /// measures that wait.
+    /// [`Self::with_arm`] for [`Arm::Plain`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::with_arm`].
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        Self::with_arm(theme, fonts, Arm::Plain)
+    }
+
+    /// Mount the table for `arm` under `theme` with `fonts`, run its first
+    /// frame, and wait (up to 10 s) for its figures' numeric table to land,
+    /// so no step measures that wait.
     ///
     /// # Panics
     ///
     /// If the numeric table does not land within 10 s.
     #[must_use]
-    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+    pub fn with_arm(theme: &Theme, fonts: Arc<FontLibrary>, arm: Arm) -> Self {
         let base = TextStyle::default().font_size(12.0).line_height(1.25);
         let mut declared = DeclaredStyles::new();
         let figures = declared.declare(&base.numeric().single_line());
@@ -241,6 +302,9 @@ impl TickLoad {
                     .map(|i| cx.local(ProductRow::new(i)))
                     .collect(),
                 link_live: cx.local(true),
+                alert_until: cx.local(FrameInstant::from_input(
+                    Instant::now() + Duration::from_hours(1),
+                )),
             });
             lease.update(st, |s: &mut ShelfState, marks: &mut Marks| {
                 // 50 shown slots spread across the 256 keys (0, 5, 10, ..., 245).
@@ -255,6 +319,7 @@ impl TickLoad {
             source,
             figures,
             text,
+            arm,
         }));
         let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
         phases.frame(true, &mut delta);
@@ -277,11 +342,17 @@ impl TickLoad {
         delta.reset();
         phases.frame(false, &mut delta);
 
+        let labels = if arm == Arm::Actions {
+            u32::from(VISIBLE_SLOTS) * ACTION_GLYPHS
+        } else {
+            0
+        };
         Self {
             phases,
             delta,
             state,
             tick: 1,
+            min_glyphs: MIN_GLYPHS + labels,
         }
     }
 
@@ -329,7 +400,8 @@ impl TickLoad {
     ///
     /// If the frame ran any Build, Measure, Place or Props visit, did not
     /// repaint exactly the 50 shown slots into 50 segments, or drew fewer
-    /// than `MIN_GLYPHS` glyphs.
+    /// than `MIN_GLYPHS` glyphs (and, with row actions, each slot's label
+    /// glyphs).
     #[inline]
     pub fn frame(&mut self) -> u64 {
         let before = self.phases.visits();
@@ -356,8 +428,9 @@ impl TickLoad {
             .map(|run| run.count)
             .sum();
         assert!(
-            glyphs >= MIN_GLYPHS,
-            "tick must draw every shown figure: {glyphs} glyphs, at least {MIN_GLYPHS}"
+            glyphs >= self.min_glyphs,
+            "tick must draw every shown figure: {glyphs} glyphs, at least {}",
+            self.min_glyphs
         );
         v.lane(PAINT)
     }

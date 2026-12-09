@@ -2219,6 +2219,26 @@ fn zero_height_head_draws_nothing() {
     assert!(segment_glyphs(&delta, head).is_empty());
 }
 
+/// Each timing-check arm's tick holds its own asserts (visits, segments,
+/// the glyph floor) over a few steps.
+#[test]
+fn the_timing_checks_tick_arms_hold_their_asserts() {
+    for arm in [
+        kui_table::ab::Arm::Plain,
+        kui_table::ab::Arm::Actions,
+        kui_table::ab::Arm::Alerts,
+    ] {
+        let mut load = kui_table::ab::TickLoad::with_arm(
+            &kui_theme_rubber::THEME,
+            Arc::new(kui_text::testing::plex_sans()),
+            arm,
+        );
+        for _ in 0..8 {
+            assert_eq!(load.step(), 50, "{arm:?}");
+        }
+    }
+}
+
 /// One action whose id is 255, and the same action at 254.
 static ACTION_255: [RowAction; 1] = [RowAction::new(255, "GO").width(36.0)];
 static ACTION_254: [RowAction; 1] = [RowAction::new(254, "GO").width(36.0)];

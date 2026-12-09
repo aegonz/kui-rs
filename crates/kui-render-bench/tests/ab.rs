@@ -169,7 +169,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/feel_switch_parts\n\
          widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
          widgets/declared_part_paint_1k_lent\n\
-         table/tick_256x50\n\
+         table/tick_256x50\ntable/tick_256x50_actions\ntable/tick_256x50_alerts\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
@@ -323,9 +323,9 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
     }
 }
 
-/// The table's tick, measured through the binary as the gate does: warm,
-/// 256 applies and a frame that repaints the 50 shown slots allocate
-/// nothing. Each frame asserts its own visits and segments, so a run that
+/// The table's ticks (plain, row actions on, alerts on), measured through
+/// the binary as the gate does: warm, 256 applies and a frame that repaints
+/// the 50 shown slots allocate nothing. Each frame asserts its own visits and segments, so a run that
 /// completes did each frame's work.
 #[test]
 fn the_table_workload_allocates_nothing_once_warm() {
@@ -341,7 +341,14 @@ fn the_table_workload_allocates_nothing_once_warm() {
     );
     let runs: Vec<WorkloadRun> = serde_json::from_slice(&output.stdout).unwrap();
     let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
-    assert_eq!(measured, ["table/tick_256x50"]);
+    assert_eq!(
+        measured,
+        [
+            "table/tick_256x50",
+            "table/tick_256x50_actions",
+            "table/tick_256x50_alerts"
+        ]
+    );
     for run in &runs {
         assert_eq!((run.frames, run.published), (2_400, 2_400), "{run:?}");
         assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
