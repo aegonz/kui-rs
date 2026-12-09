@@ -6,9 +6,16 @@
 //! thread holds only a cell per slot, and the slots show the rows in view.
 //! One lock orders every access, so a key's writes reach the UI thread and
 //! the data worker in one order. Nobody holds it long: a writer for at most
-//! a page of 1,024 rows, the worker for a batch of 256 keys, and the UI
-//! thread's drain never waits for it (a held lock defers the drain a
-//! frame).
+//! a page of 1,024 rows, the worker for a batch of 256 keys. The lock is
+//! not fair (a writer that lets it go takes it straight back), so the UI
+//! thread's blocking calls ([`RowSlots::assign`], [`RowSlots::free`], the
+//! drain's hand-back) raise a flag before they lock, and writers and the
+//! worker stand aside while it is up: the UI thread waits for the page or
+//! batch in hand (and one more from a writer that read the flag just
+//! before it rose), not for a whole bulk call. The drain itself never
+//! waits: it tries the lock, and a held lock defers it to a later frame
+//! (a writer writing page after page, or the worker taking a large burst,
+//! can defer it for the whole run).
 //!
 //! - **Keys** are dense `u32`s handed out by [`RowTableTx::insert`]. A
 //!   removed key keeps its last value until the UI thread frees it
@@ -16,11 +23,12 @@
 //!   its order dropped the key; only then is it handed out again. So a
 //!   selection by key never jumps to a new row, and a removed row shown in
 //!   a slot never flashes.
-//! - **Storage grows in chunks** of 1,024 keys, on the writer's thread: a
-//!   chunk is allocated and its pages written outside the lock (a spare
-//!   made ahead, or the page's chunks before an [`RowTableTx::extend`]
-//!   takes the lock), so a growth never holds the lock for an allocation
-//!   or a page fault the UI thread could wait on. The chunk list is
+//! - **Storage grows in chunks** of 1,024 keys, each allocated and its
+//!   pages written outside the lock: the hint's chunks and a first spare
+//!   with the table, then a spare made ahead on a writer's thread, or the
+//!   chunks an [`RowTableTx::extend`] needs before its pages' locks. So a
+//!   growth holds the lock for an allocation or a page fault only when two
+//!   writers' growths meet and one finds no chunk made. The chunk list is
 //!   reserved for the table's `max` keys.
 //! - **A write marks whoever shows or mirrors its key, and nobody else.**
 //!   An equal write marks nothing. Otherwise the key is set dirty for the
@@ -47,7 +55,7 @@
 //! lists and the drain's copies are sized for the pool. `tests/loom_cells.rs`
 //! models the hand-offs.
 
-use crate::cells::sync::{Arc, Condvar, Mutex, MutexGuard};
+use crate::cells::sync::{Arc, AtomicBool, Condvar, Mutex, MutexGuard, Ordering, yield_now};
 use crate::cells::{CellId, Changes, Feed, Mark};
 use crate::inbox::{Budget, Drained};
 
@@ -96,7 +104,9 @@ pub struct Capacity {
     /// the chunk list (a `Vec` header, 24 bytes, a chunk of 1,024 keys:
     /// 23 KB at 1,000,000).
     pub max: u32,
-    /// Keys whose storage is allocated with the table.
+    /// Keys whose storage is allocated with the table, its pages written
+    /// then (memory the table holds from the start), so no first write of
+    /// theirs faults a page under the lock.
     pub hint: u32,
 }
 
@@ -113,7 +123,10 @@ impl Capacity {
 pub enum RowError {
     /// The UI thread's end ([`RowFeed`]) was dropped.
     Closed,
-    /// The table holds [`Capacity::max`] keys.
+    /// The table has no room: [`Capacity::max`] keys are handed out
+    /// (a removed key counts until it is freed), or an
+    /// [`RowTableTx::extend`] in progress reserved the rest; for `extend`,
+    /// less room than its rows.
     Full,
     /// The key was never handed out, or is not in the state the call
     /// needs (live to write or remove; taken by the worker to free).
@@ -125,7 +138,7 @@ impl std::fmt::Display for RowError {
         f.write_str(match self {
             Self::Closed => "the row table's window end was dropped",
             Self::Full => "the row table holds its most keys",
-            Self::Unknown => "no live row has this key",
+            Self::Unknown => "the key is not in the state this call needs",
         })
     }
 }
@@ -315,20 +328,21 @@ impl<R: Copy> Table<R> {
 }
 
 /// A chunk for [`CHUNK`] keys whose pages are written here, outside the
-/// lock, so the growth that takes it faults no page under the lock.
-fn touched_chunk<R: Copy>(filler: R) -> Vec<Entry<R>> {
-    let mut chunk = Vec::with_capacity(CHUNK as usize);
-    chunk.resize(
-        CHUNK as usize,
-        Entry {
-            row: filler,
-            slot: NO_ROW,
-            state: State::Free,
-        },
-    );
+/// lock, so the growth that takes it faults no page under the lock. It
+/// writes a zeroed entry every 4 KiB and the last one, which reaches every
+/// page, and needs no row to write.
+fn touched_chunk<R>() -> Vec<Entry<R>> {
+    let mut chunk: Vec<Entry<R>> = Vec::with_capacity(CHUNK as usize);
+    let spare = chunk.spare_capacity_mut();
+    let step = (4_096 / size_of::<Entry<R>>()).max(1);
+    for entry in spare.iter_mut().step_by(step) {
+        *entry = std::mem::MaybeUninit::zeroed();
+    }
+    if let Some(last) = spare.last_mut() {
+        *last = std::mem::MaybeUninit::zeroed();
+    }
     // The writes are the point: keep them.
-    std::hint::black_box(chunk.as_slice());
-    chunk.clear();
+    std::hint::black_box(chunk.as_mut_ptr());
     chunk
 }
 
@@ -336,6 +350,10 @@ struct Shared<R> {
     table: Mutex<Table<R>>,
     /// The worker's wait.
     wake: Condvar,
+    /// The UI thread waits for the lock ([`Shared::lock_ui`]): writers and
+    /// the worker stand aside until it has it. A hint only (the lock
+    /// orders the data): a stale read lets one more page in.
+    ui_waits: AtomicBool,
     max: u32,
     pool: u32,
     /// The window's change set and the table's id there. The id's lifetime
@@ -345,7 +363,28 @@ struct Shared<R> {
 }
 
 impl<R> Shared<R> {
+    /// A writer's or the worker's lock: first stand aside while the UI
+    /// thread waits for it, since the lock is not fair and a writer
+    /// between two pages would take it straight back. Whoever holds the
+    /// lock meanwhile holds it for a page or a batch, and the UI thread
+    /// lowers the flag once it has the lock, so the wait ends.
     fn lock(&self) -> MutexGuard<'_, Table<R>> {
+        while self.ui_waits.load(Ordering::Acquire) {
+            yield_now();
+        }
+        self.lock_now()
+    }
+
+    /// The UI thread's blocking lock: the flag is up while it waits, so it
+    /// waits for the page or batch in hand, not for a whole bulk call.
+    fn lock_ui(&self) -> MutexGuard<'_, Table<R>> {
+        self.ui_waits.store(true, Ordering::Release);
+        let table = self.lock_now();
+        self.ui_waits.store(false, Ordering::Release);
+        table
+    }
+
+    fn lock_now(&self) -> MutexGuard<'_, Table<R>> {
         self.table
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -412,7 +451,7 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
         );
         let mut chunks = Vec::with_capacity(capacity.max.div_ceil(CHUNK) as usize);
         for _ in 0..capacity.hint.div_ceil(CHUNK) {
-            chunks.push(Vec::with_capacity(CHUNK as usize));
+            chunks.push(touched_chunk());
         }
         let mut table = Table {
             chunks,
@@ -432,12 +471,13 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             worker_gone: false,
         };
         if table.wants_spare(capacity.max) {
-            table.spare = Some(Vec::with_capacity(CHUNK as usize));
+            table.spare = Some(touched_chunk());
         }
         let mark = changes.register();
         let shared = Arc::new(Shared {
             table: Mutex::new(table),
             wake: Condvar::new(),
+            ui_waits: AtomicBool::new(false),
             max: capacity.max,
             pool,
             changes: changes.clone(),
@@ -496,15 +536,15 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         drop(table);
         self.shared.after_write(false, wake);
         if spare {
-            self.make_spare(row);
+            self.make_spare();
         }
         Ok(key)
     }
 
     /// Add each of `rows` under a new key, pushed to `keys` in order, a
     /// page of 1,024 rows per lock (F-128's lesson: one lock a page, not a
-    /// row; and a bounded one, since the UI thread's `assign` waits behind
-    /// it). The room for every row is reserved under the first lock, so a
+    /// row), standing aside between pages while the UI thread waits for the
+    /// lock. The room for every row is reserved under the first lock, so a
     /// concurrent writer cannot take it; the chunks it may need are
     /// allocated, and their pages written, before the pages' locks. Other
     /// writers' keys may land between two pages.
@@ -531,15 +571,19 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 return Err(RowError::Full);
             }
             table.reserved += count;
-            let past_free = count.saturating_sub(table.free_len);
+            // Every extend in progress takes free keys first, then keys
+            // from `next` on: count their room too, so two extends at once
+            // both have their chunks (one made twice is dropped outside
+            // the lock).
+            let past_free = table.reserved.saturating_sub(table.free_len);
             let keys = (u64::from(table.next) + u64::from(past_free)).div_ceil(u64::from(CHUNK));
             let have = table.chunks.len() as u64 + u64::from(table.spare.is_some());
             keys.saturating_sub(have)
         };
-        let Some(&filler) = rows.first() else {
+        if rows.is_empty() {
             return Ok(());
-        };
-        let mut fresh: Vec<Vec<Entry<R>>> = (0..need).map(|_| touched_chunk(filler)).collect();
+        }
+        let mut fresh: Vec<Vec<Entry<R>>> = (0..need).map(|_| touched_chunk()).collect();
         keys.reserve(rows.len());
         let mut left = count;
         let mut spare = false;
@@ -549,6 +593,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 table.reserved -= left;
                 return Err(RowError::Closed);
             }
+            // The page is the lock's bound: this guards the loop's shape.
             debug_assert!(page.len() <= PAGE, "a page past {PAGE} rows");
             let mut wake = false;
             for &row in page {
@@ -569,7 +614,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         }
         drop(fresh);
         if spare {
-            self.make_spare(filler);
+            self.make_spare();
         }
         Ok(())
     }
@@ -610,6 +655,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             if table.closed {
                 return Err(RowError::Closed);
             }
+            // The page is the lock's bound: this guards the loop's shape.
             debug_assert!(page.len() <= PAGE, "a page past {PAGE} pairs");
             let (mut ui_first, mut wake) = (false, false);
             for &(key, row) in page {
@@ -665,6 +711,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             if table.closed {
                 return Err(RowError::Closed);
             }
+            // The page is the lock's bound: this guards the loop's shape.
             debug_assert!(page.len() <= PAGE, "a page past {PAGE} keys");
             let mut wake = false;
             for &key in page {
@@ -718,11 +765,10 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         (ui_first, wake)
     }
 
-    /// Make the next growth's chunk outside the lock, its pages written
-    /// with `filler`.
+    /// Make the next growth's chunk outside the lock, its pages written.
     #[cold]
-    fn make_spare(&self, filler: R) {
-        let chunk = touched_chunk(filler);
+    fn make_spare(&self) {
+        let chunk = touched_chunk();
         let mut table = self.shared.lock();
         if table.spare.is_none() {
             table.spare = Some(chunk);
@@ -770,9 +816,12 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
     ///
     /// The drain never waits for the lock: if a writer's page or the
     /// worker's batch holds it, the drain applies nothing, marks the table
-    /// changed and reports one slot left, so the next frame drains (the
-    /// rows are read then, so the newest still wins). Only the hand-back
-    /// after a spent budget waits for the lock, on that cold path.
+    /// changed and reports one slot left, so a later frame drains (the rows
+    /// are read then, so the newest still wins). A writer writing page
+    /// after page, or the worker taking a large burst, holds the lock most
+    /// of the time, so drains can miss frame after frame for its whole run.
+    /// Only the hand-back after a spent budget waits for the lock, on that
+    /// cold path, and writers stand aside for it.
     ///
     /// If `apply` panics, the slots not yet applied stay as they were until
     /// their keys are written again.
@@ -827,7 +876,7 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
     /// first in line. Returns how many slots are dirty.
     #[cold]
     fn give_back(&self, from: usize) -> usize {
-        let mut table = self.shared.lock();
+        let mut table = self.shared.lock_ui();
         let before = table.dirty.len();
         for &(slot, _) in &self.staged[from..] {
             table.dirty_slot(slot);
@@ -845,7 +894,7 @@ impl<R> Drop for RowFeed<R> {
     /// Close the table and wake a waiting worker; then (with the fields)
     /// free its id.
     fn drop(&mut self) {
-        let mut table = self.shared.lock();
+        let mut table = self.shared.lock_ui();
         table.closed = true;
         drop(table);
         self.shared.wake.notify_all();
@@ -885,7 +934,10 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
     /// that already shows its key is left as it is. From the lock on, a
     /// write to a shown key marks its slot. A removed key may still be
     /// shown (the order on glass may hold it until the worker's next one).
-    /// If `apply` panics, call `assign` again for the same slots.
+    /// If `apply` panics, the table already names the new keys, so an
+    /// `assign` of the same pairs applies nothing: assign those slots
+    /// [`NO_ROW`], then their keys again (or their rows come with their
+    /// keys' next writes).
     ///
     /// # Errors
     ///
@@ -907,7 +959,7 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
         );
         self.staged.clear();
         {
-            let mut table = self.shared.lock();
+            let mut table = self.shared.lock_ui();
             let known = |key: u32| {
                 key == NO_ROW || table.entry(key).is_some_and(|e| e.state != State::Free)
             };
@@ -965,14 +1017,15 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
     /// with no take.
     ///
     /// Every key the worker reports as `None` must be freed once, or it
-    /// stays taken (it counts against [`Capacity::max`]) for good.
+    /// stays taken (it counts against [`Capacity::max`]) for good. A key
+    /// named twice in one call is freed once.
     ///
     /// # Errors
     ///
     /// [`RowError::Unknown`] if a key is live, free, or removed and not yet
     /// taken by a worker that is still there: then nothing changes.
     pub fn free(&mut self, keys: &[u32]) -> Result<(), RowError> {
-        let mut table = self.shared.lock();
+        let mut table = self.shared.lock_ui();
         let gone = table.worker_gone;
         let freeable =
             |e: &Entry<R>| e.state == State::Dropped || (gone && e.state == State::Removed);
@@ -1018,8 +1071,12 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
     /// "release this key": drop it from the order, and have the UI thread
     /// free it ([`RowSlots::free`]) once the order without it is shown.
     /// Returns how many. The dirty keys are swapped out under the lock,
-    /// then copied in batches of 256 under short locks: a write meanwhile
-    /// is in its batch's copy, or dirties its key again for the next take.
+    /// then copied in batches of 256 under short locks, standing aside
+    /// between batches while the UI thread waits for the lock: a write
+    /// meanwhile is in its batch's copy, or dirties its key again for the
+    /// next take. If `each` panics, the rest of its batch is lost: its
+    /// removals are taken and not reported again, so their keys are never
+    /// freed.
     pub fn take(&mut self, mut each: impl FnMut(u32, Option<&R>)) -> usize {
         std::mem::swap(&mut self.shared.lock().worker, &mut self.taken);
         let mut count = 0;
@@ -1480,6 +1537,35 @@ mod tests {
         assert_eq!(take(&mut worker), [(0, None), (2, None)]);
     }
 
+    /// The bulk writes go a page at a time, and a key that is not live in
+    /// the first of three pages stops nothing: every live key on every page
+    /// is written, then removed.
+    #[test]
+    fn the_bulk_writes_reach_every_page_past_a_skipped_key() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = table(&changes, 4_096, 2);
+        let rows: Vec<Row> = (0..2_049).map(|k| (k, 0)).collect();
+        let mut keys = Vec::new();
+        tx.extend(&rows, &mut keys).unwrap();
+        tx.remove(5).unwrap();
+        take(&mut worker);
+        let pairs: Vec<(u32, Row)> = keys.iter().map(|&k| (k, (k, 1))).collect();
+        assert_eq!(tx.upsert_all(&pairs), Err(RowError::Unknown));
+        let mut live = keys.iter().filter(|&&k| k != 5);
+        assert!(live.all(|&k| tx.get(k) == Some((k, 1))), "written");
+        assert_eq!(take(&mut worker).len(), 2_048);
+        assert_eq!(tx.remove_all(&keys), Err(RowError::Unknown));
+        assert!(keys.iter().all(|&k| tx.get(k).is_none()), "removed");
+        let removed = take(&mut worker);
+        assert_eq!(removed.len(), 2_048);
+        assert!(removed.iter().all(|(k, row)| *k != 5 && row.is_none()));
+    }
+
     /// A drain that finds the lock held applies nothing, marks the table
     /// and reports a slot left; the next drain applies the newest rows.
     #[test]
@@ -1572,6 +1658,14 @@ mod tests {
             assign(&mut slots, &[(3, 3), (4, 4), (1, 5)]),
             [(3, (3, 300)), (4, (4, 400)), (1, (5, 500))]
         );
+        // The panicking call's slots already name their keys: the same
+        // pairs apply nothing; `NO_ROW`, then the keys again, applies them.
+        assert_eq!(assign(&mut slots, &[(0, 0), (2, 2)]), [], "named");
+        assign(&mut slots, &[(0, NO_ROW), (2, NO_ROW)]);
+        assert_eq!(
+            assign(&mut slots, &[(0, 0), (2, 2)]),
+            [(0, (0, 0)), (2, (2, 200))]
+        );
     }
 
     /// Storage grows past the hint in chunks, a page under one lock; the
@@ -1631,6 +1725,69 @@ mod tests {
         tx.extend(&[(7, 7)], &mut keys).unwrap();
         assert_eq!(keys, [1]);
         assert_eq!(tx.insert((6, 6)), Err(RowError::Full));
+    }
+
+    /// The UI thread's blocking lock beside a writer that pages without a
+    /// break: the writer stands aside while `assign` waits, so a page or two
+    /// pass, not the whole bulk write (the lock alone is not fair, and lets
+    /// a writer take it back page after page). Counted, not timed: a row's
+    /// `==` counts the pairs the writer compares while `assign` runs; the
+    /// median of 41 assigns is read, so one preempted between its two
+    /// counts does not decide.
+    #[test]
+    fn an_assign_beside_a_paging_writer_waits_a_page_or_two() {
+        static COMPARED: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone, Copy, Debug)]
+        struct Counted(u64);
+        impl PartialEq for Counted {
+            fn eq(&self, other: &Self) -> bool {
+                COMPARED.fetch_add(1, Ordering::Relaxed);
+                self.0 == other.0
+            }
+        }
+        const KEYS: u32 = 16 * PAGE as u32;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut slots,
+            worker: _worker,
+        } = RowTable::<Counted>::new(&changes, Capacity::new(KEYS, KEYS), 2);
+        let mut keys = Vec::new();
+        tx.extend(&vec![Counted(0); KEYS as usize], &mut keys)
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (stop, keys) = (Arc::clone(&stop), keys.clone());
+            std::thread::spawn(move || {
+                let mut pairs = Vec::with_capacity(keys.len());
+                let mut value = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    value += 1;
+                    pairs.clear();
+                    pairs.extend(keys.iter().map(|&k| (k, Counted(value))));
+                    tx.upsert_all(&pairs).unwrap();
+                }
+            })
+        };
+        while COMPARED.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let mut passed = Vec::new();
+        for i in 0..41 {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            let before = COMPARED.load(Ordering::Relaxed);
+            slots.assign(&[(0, keys[i % 2])], |_, _| {}).unwrap();
+            passed.push(COMPARED.load(Ordering::Relaxed) - before);
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        passed.sort_unstable();
+        let median = passed[passed.len() / 2];
+        assert!(
+            median <= 2 * PAGE,
+            "{median} rows passed while the median assign waited: {passed:?}"
+        );
     }
 
     /// The worker's wait returns at once when keys are dirty or a nudge
