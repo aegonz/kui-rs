@@ -13,6 +13,13 @@
 //! with a free list per size, so a span that grows moves and rewrites
 //! nothing: a `back` is relative to its span's start. A node's six forward
 //! spans sit behind one index ([`Edges::head_of`]), made on its first read.
+//! A span is given back to its free list when its reader unmounts (the
+//! forward ones) or when a removal empties it (a reverse one), so a list
+//! that shows new rows, each reading a source no reader read before, takes
+//! the room the rows that left gave back and grows neither arena once
+//! warm. The per-source columns are sized for a state's ids when the state
+//! is inserted ([`Edges::reserve`]), in a lease, so a frame's first read of
+//! a source grows none of them either.
 //!
 //! **Commit.** A reader's call compares each read with its previous list
 //! at a cursor ([`super::Rd`]); the commit keeps the matched prefix,
@@ -451,7 +458,8 @@ impl Edges {
 
     /// Swap-remove `src`'s reverse entry at `at`. The moved entry's back
     /// pointer is fixed when its reader is there and names `src` there; an
-    /// entry whose reader is gone is removed too.
+    /// entry whose reader is gone is removed too. A span left empty goes
+    /// back to its free list, for the next source's first reader.
     fn take_rev(&mut self, table: &NodeTable, src: u32, at: u32) {
         let mut span = self.revs[src as usize];
         let mut moved = self.rev.swap_remove(&mut span, at);
@@ -472,17 +480,57 @@ impl Edges {
             }
             break;
         }
+        if span.len == 0 {
+            self.rev.release(&mut span);
+        }
         self.revs[src as usize] = span;
+    }
+
+    /// Size the per-source columns for every source id below `sources`,
+    /// and the memo spans for every memo slot below `memo_slots`: a
+    /// state's insert calls it, in a lease, so a frame that reads one of
+    /// the state's ids first grows nothing.
+    pub(crate) fn reserve(&mut self, sources: u32, memo_slots: u32) {
+        if self.revs.len() < sources as usize {
+            self.grow_sources(sources as usize);
+        }
+        if self.memos.len() < memo_slots as usize {
+            self.grow_memos(memo_slots as usize);
+        }
     }
 
     fn ensure_source(&mut self, src: u32) {
         let need = src as usize + 1;
         if self.revs.len() < need {
-            self.revs.resize(need, Span::EMPTY);
-            self.summary.resize(need, 0);
-            self.walked.resize(need, 0);
-            self.memo_of.resize(need, NONE);
+            self.grow_sources(need);
         }
+    }
+
+    /// Grow the per-source columns to `end` sources: a cell's id is in
+    /// them from the start and a local's or a memo's from its state's
+    /// insert ([`Self::reserve`]), so a frame comes here only for a source
+    /// made some other way.
+    #[cold]
+    #[inline(never)]
+    fn grow_sources(&mut self, end: usize) {
+        self.revs.resize(end, Span::EMPTY);
+        self.summary.resize(end, 0);
+        self.walked.resize(end, 0);
+        self.memo_of.resize(end, NONE);
+    }
+
+    /// Grow the memo spans to `end` slots ([`Self::reserve`]).
+    #[cold]
+    #[inline(never)]
+    fn grow_memos(&mut self, end: usize) {
+        self.memos.resize(
+            end,
+            MemoSpan {
+                key: None,
+                src: 0,
+                fwd: Span::EMPTY,
+            },
+        );
     }
 
     /// Commit `node`'s reads in `lane`: keep the first `keep`, then
@@ -560,14 +608,7 @@ impl Edges {
     ) -> bool {
         let at = key.index() as usize;
         if self.memos.len() <= at {
-            self.memos.resize(
-                at + 1,
-                MemoSpan {
-                    key: None,
-                    src: 0,
-                    fwd: Span::EMPTY,
-                },
-            );
+            self.grow_memos(at + 1);
         }
         if self.memos[at].key != Some(key) {
             debug_assert!(self.memos[at].key.is_none(), "a freed memo keeps its edges");
@@ -902,3 +943,6 @@ impl Edges {
         hasher.finish()
     }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests;

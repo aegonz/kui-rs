@@ -5926,13 +5926,18 @@ impl Lease<'_> {
     }
 
     /// A new state, made by `make`, whose locals and memos get the
-    /// window's source ids.
+    /// window's source ids. The read edges' columns are sized for those ids
+    /// here, so the frame that first reads one grows nothing.
     pub fn insert_state<S: Send + 'static>(
         &mut self,
         make: impl FnOnce(&mut StateCx<'_, S>) -> S,
     ) -> StateId<S> {
         let phases = &mut *self.phases;
-        phases.states.insert(&mut phases.memos, make)
+        let id = phases.states.insert(&mut phases.memos, make);
+        phases
+            .edges
+            .reserve(phases.states.sources_end(), phases.memos.slots_end());
+        id
     }
 
     /// Remove a state and drop it, with the inboxes and memos it owns (a
