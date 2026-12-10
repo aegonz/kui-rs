@@ -39,9 +39,10 @@
 //! it (within its budget), and a writer paused inside its copy delays only
 //! its own write. What a budget leaves is carried to a later drain, first
 //! in line. The window's wake is not lock-free: the first shown write since
-//! a drain sends it once its page or call lets the lock go, so a writer
-//! paused inside a page delays the wake for that page's shown rows and for
-//! the shown rows others write meanwhile (they find the table marked).
+//! a drain ends its page there (or its single-row call) and sends the wake
+//! once it lets the lock go, so the wake waits for no other row; a writer
+//! paused between that row and its wake delays the wake for every shown
+//! row written meanwhile (they find the table marked).
 //!
 //! - **Keys** are dense `u32`s handed out by [`RowTableTx::insert`]. A
 //!   removed key keeps its last value until the worker frees it
@@ -1043,10 +1044,11 @@ impl<R> Shared<R> {
     /// Past the lock: the first dirty slot since a drain marks the table's
     /// bit and tells the feed waker; the first dirty key since the worker's
     /// take unparks a waiting worker (`wake`, its thread taken under the
-    /// lock by [`Table::waker`]). The mark follows the page's or call's
-    /// lock, and later shown writes send none until the next drain (they
-    /// find the flag set), so a writer paused inside a page, or between its
-    /// unlock and this call, delays the window's wake for every shown row
+    /// lock by [`Table::waker`]). The first dirty slot ends its page
+    /// ([`RowTableTx::upsert_all`]), so the mark follows that row's lock,
+    /// not a page's later rows; later shown writes send none until the
+    /// next drain (they find the flag set), so a writer paused between
+    /// that lock and this call delays the window's wake for every shown row
     /// written meanwhile; their rows are in their cells already.
     fn after_write(&self, ui_first: bool, wake: Option<Thread>) {
         if ui_first {
@@ -1408,7 +1410,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
 
     /// Set each pair's row, at most a page of 1,024 pairs per lock (fewer
     /// while a UI end waits for it), as [`Self::upsert`] does: every live
-    /// key is written, and a key that is not live is skipped.
+    /// key is written, and a key that is not live is skipped. The first
+    /// write to a shown key since the window's drain ends its page there,
+    /// so the window's wake leaves with it, not after the page's last row.
     ///
     /// # Errors
     ///
@@ -1434,8 +1438,15 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                     continue;
                 }
                 let (ui, worker) = Self::write(&self.shared, &mut table, key, row);
-                ui_first |= ui;
                 wake |= worker;
+                if ui {
+                    // The window's first mark since its drain: end the page
+                    // here, so the wake leaves with this row, not after the
+                    // page's last (once a drain: later shown writes find
+                    // the table marked).
+                    ui_first = true;
+                    break;
+                }
             }
             rest = &rest[part.end(&self.shared)..];
             let wake = table.waker(wake);
@@ -3780,6 +3791,74 @@ mod tests {
              writer, in {rounds} rounds: {passed:?}",
             passed.len()
         );
+    }
+
+    /// The first shown write of an `upsert_all` since a drain ends its page
+    /// there: the window's wake leaves once that row is written, before the
+    /// page's later rows are compared, and a later shown write in the same
+    /// call (the table marked) ends nothing. So two pages of rows with a
+    /// shown key in the first make three holds, whether one key is shown or
+    /// two; with none, two. The rest of the call is written after the wake.
+    #[test]
+    fn a_shown_write_ends_its_page_and_wakes_at_once() {
+        /// Each `==` a write runs.
+        static TALLIED: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone, Copy, Debug)]
+        struct Tallied(u64);
+        impl PartialEq for Tallied {
+            fn eq(&self, other: &Self) -> bool {
+                TALLIED.fetch_add(1, Ordering::Relaxed);
+                self.0 == other.0
+            }
+        }
+        const KEYS: u32 = 2 * PAGE as u32;
+        for shown_at in [&[3][..], &[3, 500][..], &[][..]] {
+            let at_wake = Arc::new(AtomicUsize::new(usize::MAX));
+            let changes = {
+                let at_wake = Arc::clone(&at_wake);
+                Changes::new(8, move || {
+                    at_wake.store(TALLIED.load(Ordering::Relaxed), Ordering::Relaxed);
+                })
+            };
+            let RowTable {
+                tx,
+                feed: _feed,
+                mut slots,
+                worker: _worker,
+            } = RowTable::<Tallied>::new(&changes, Capacity::new(KEYS, KEYS), 2);
+            let mut keys = Vec::new();
+            tx.extend(&vec![Tallied(0); KEYS as usize], &mut keys)
+                .unwrap();
+            let pairs: Vec<(u32, u32)> = shown_at
+                .iter()
+                .enumerate()
+                .map(|(slot, &at)| (slot as u32, keys[at]))
+                .collect();
+            slots.assign(&pairs, |_, _| {}).unwrap();
+            changes.take(|_| {});
+            at_wake.store(usize::MAX, Ordering::Relaxed);
+            let holds = tx.shared.parts_ended.load(Ordering::Acquire);
+            let from = TALLIED.load(Ordering::Relaxed);
+            let rows: Vec<(u32, Tallied)> = keys.iter().map(|&key| (key, Tallied(1))).collect();
+            tx.upsert_all(&rows).unwrap();
+            let holds = tx.shared.parts_ended.load(Ordering::Acquire) - holds;
+            let woke = at_wake.load(Ordering::Relaxed);
+            assert!(
+                keys.iter()
+                    .all(|&key| tx.get(key).is_some_and(|row| row.0 == 1)),
+                "shown at {shown_at:?}: every row written"
+            );
+            if shown_at.is_empty() {
+                assert_eq!((holds, woke), (2, usize::MAX), "no shown key");
+            } else {
+                assert_eq!(holds, 3, "shown at {shown_at:?}: holds");
+                assert_eq!(
+                    woke - from,
+                    shown_at[0] + 1,
+                    "shown at {shown_at:?}: rows compared when the wake left"
+                );
+            }
+        }
     }
 
     /// The cap on a page's or batch's aside for single-row writes: with the
