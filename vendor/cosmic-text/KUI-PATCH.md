@@ -31,8 +31,10 @@
   KUI's own: no upstream issue asks for it, and upstream chose one fallback
   face for Basic shaping on purpose, to keep it cheap (PR 498, merged
   2026-04-04, in 0.19.0).
-- Four changes, each its own commit after the plain copy's, so `git show`
-  of each is exactly that change: F-321, F-688, F-713 and F-772, below.
+- Five changes, each its own commit after the plain copy's, so `git show`
+  of each is exactly that change: F-321, F-688, F-713, F-772 and F-740,
+  below. The fifth (F-740) is KUI's own too: it gives Basic shaping
+  Advanced shaping's advances and harfrust's stand-ins.
 
 ## The change (F-321)
 
@@ -182,15 +184,13 @@ One file differs for this change, `src/shape.rs`:
 
 What changes: a character the run's face lacks draws from the face Advanced
 shaping would draw it from, with the same flags (kui-text's
-`src/basic_fallback.rs` compares the two, character by character, on nine
-strings in four libraries, at 400 and 700, upright and italic), except
-where harfrust's normalizer keeps a character the face lacks in the run's
-face, which Basic shaping, one character at a time, cannot: a missing space
-character (U+00A0, U+2000-200A, U+202F, U+205F, U+3000) takes the face's
-space glyph under Advanced shaping and walks under Basic; U+2011 takes
-U+2010's glyph under Advanced shaping and walks under Basic; a precomposed
-letter Advanced shaping decomposes into a base and a mark the face has
-draws whole from another face under Basic. A cluster of several characters
+`src/basic_fallback.rs` compares the two, character by character, on
+thirteen strings in four libraries, at 400 and 700, upright and italic),
+except where harfrust's normalizer keeps a character the face lacks in the
+run's face, which Basic shaping, one character at a time, cannot: a
+precomposed letter Advanced shaping decomposes into a base and a mark the
+face has draws whole from another face under Basic. (A missing space
+character and U+2011 walked too, until F-740, below.) A cluster of several characters
 (a variation selector, a ZWJ emoji sequence, a skin tone, a flag, a keycap)
 draws one glyph per character under Basic shaping, where Advanced shaping
 draws the cluster from the first face that has all of it. A
@@ -220,6 +220,79 @@ it scans every match key and opens every monospaced face (Advanced shaping
 pays the same; KUI never asks for `Family::Monospace`). KUI's product code
 shapes nothing with Basic shaping today.
 
+## The change (F-740): Basic shaping's advances and stand-ins
+
+Upstream's Basic shaping reads each glyph's advance, and the run's ascent
+and descent, from swash at the face's default instance
+(`glyph_metrics(&[])`, `metrics(&[])`), while Advanced shaping shapes at the
+instance the face was opened at: the asked `wght`, clamped to the axis, the
+instance F-712's glyph keys draw. A bold ligature-free label in a variable
+face (`.SF NS`) drew 700 outlines on 400 advances, in the run's face and in
+every face the walk took. And a space character or U+2011 the face lacks,
+which harfrust's normalizer draws in the face, walked (F-713, above).
+
+Two files differ for this change, `src/font/mod.rs` and `src/shape.rs`:
+
+- `Font::advances` (new, `pub(crate)`) reads a glyph's advance as harfrust
+  does, through read-fonts: the `hmtx` advance, plus, when the instance is
+  not the default one, the `HVAR` delta (read-fonts' reader, the one
+  harfrust uses, computes it in whole units); Basic shaping divides it by
+  the units per em, as Advanced shaping divides harfrust's. Ascent and
+  descent come from `Font::metrics()`, the instance's, as Advanced shaping
+  reads them. Swash's glyph metrics are no longer read: they walked
+  `HVAR`'s item variation store for every glyph, even at the default
+  instance.
+- `font::stand_in` gives a character the face lacks harfrust's stand-in: a
+  space character in harfrust's `space_fallback` set (U+00A0, U+2000-200A,
+  U+202F, U+205F, U+3000) takes the face's space glyph at harfrust's width
+  for it (`_hb_ot_shape_fallback_spaces`: a fraction of the em, a digit's
+  or a full stop's advance, half the space's, or the space's own), EN QUAD
+  and EM QUAD first try EN SPACE's and EM SPACE's glyph (their canonical
+  decompositions), and U+2011 takes U+2010's glyph. Without the stand-in's
+  glyph the character walks, as under Advanced shaping.
+- `basic_glyph` maps a character alike for the run's face and for each face
+  the walk takes (a tab as a space, then the face's glyph, then the
+  stand-in), as a glyph and a `font::Width` rule, so a face the walk tries
+  reads its advances only once it has a character the walk looks for.
+
+What changes: on the strings kui-text's `src/basic_fallback.rs` compares,
+Basic shaping draws the glyphs Advanced shaping draws, with their advances,
+ascent and descent to the bit: every printable ASCII character alone and
+two kern-free words, in Tuffy, IBM Plex Sans, `.SF NS` and Apple SD Gothic
+Neo at eleven weights from 100 to 900; the stand-ins at 400 and 700; `⌘`
+walked to `.SF NS` at 400 and 700; U+2011 walked to a face whose stand-in
+draws it. A static face's advances move by at most one bit (Basic shaping
+multiplied by the reciprocal of the units per em); its ascent and descent
+now come from the reading Advanced shaping uses, which swash's
+default-instance values already equal on the faces compared. Still
+different, besides kerning and every other GSUB or GPOS feature and the
+clusters F-713 names: a singleton canonical decomposition other than the
+two quads' (KELVIN SIGN to `K`, OHM SIGN to `Ω`, U+037E to `;`, U+0387 to
+`·`, a CJK compatibility ideograph to its unified one) draws the face's
+glyph for it under Advanced shaping and walks under Basic; a combining
+mark alone takes no advance under Advanced shaping (harfrust zeroes a
+mark's width by its `GDEF` class) and its `hmtx` advance under Basic; a
+mirrored character in a right-to-left run (a parenthesis) is mirrored by
+harfrust when the face has no `rtlm` feature and drawn as is under Basic;
+and a variable face with no `HVAR` table varies its advances through
+`gvar`'s phantom points, which harfrust reads and Basic shaping does not.
+
+What it costs, per run and per face that draws (the run's, and each face
+the walk takes a character from): one table directory read and the
+`hhea` and `hmtx` lookups, and at an instance other than the default one
+the `HVAR` header; per glyph, one `hmtx` read, and away from the default
+instance one `HVAR` delta. Upstream built swash's metrics and glyph metrics
+for the run's face and for every face the walk tried, and swash walked
+`HVAR`'s store per glyph at every instance, so the default instance and
+the walk cost less than before. A missing space character reads its
+stand-in's glyphs from the character map (at most twelve lookups, for
+FIGURE SPACE in a face with no digits). Nothing allocates. Measured
+against the patch before it (`scripts/v2-ab-check.sh`, 106 rows):
+`core/layout_text_tofu_basic_resize_1k`, whose Basic shapes walk the host's
+faces, fell from 19.7 M to 11.5 M instructions a frame (-41.7 %, 908 to
+646 µs), the static-face resize rows 0.09 to 0.11 %, and every other row
+moved under 0.01 %.
+
 ## The change (F-772): no colour bitmap source
 
 cosmic-text's own rasterizer (`swash_image`, `src/swash.rs`) asks swash for
@@ -239,20 +312,22 @@ One file differs for this change, `src/swash.rs`.
 
 To check the tree against the registry:
 `diff -r ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0 vendor/cosmic-text`
-lists only `.cargo-ok`, the three folders left out, this file and the four
-files the changes name: `src/shape.rs`, `src/font/system.rs`,
-`src/font/fallback/mod.rs` and `src/swash.rs`.
+lists only `.cargo-ok`, the three folders left out, this file and the five
+files the changes name: `src/shape.rs`, `src/font/mod.rs`,
+`src/font/system.rs`, `src/font/fallback/mod.rs` and `src/swash.rs`.
 
 ## When to remove it
 
 Delete `vendor/cosmic-text` and its `[patch.crates-io]` entry when a
-cosmic-text release ships an equivalent of the first three changes, or of
-the first two once KUI stops using Basic shaping. F-772's change needs no
+cosmic-text release ships an equivalent of F-321, F-688, F-713 and F-740,
+or of the first two once KUI stops using Basic shaping. F-772's change needs no
 release: it only keeps swash's colour bitmap reader out of a path kui-text
 never takes outside its tests, and kui-text's source guard keeps that so
 (its `no_crate_rasters_through_cosmic_text` scan). For F-713: Basic shaping
 walks the fallback list for a missing character; kui-text's
-`basic_fallback` tests must still pass on the release. For F-688: the
+`basic_fallback` tests must still pass on the release. For F-740: Basic
+shaping draws Advanced shaping's advances at the face's instance and
+harfrust's stand-ins; the same tests cover it. For F-688: the
 asked family's nearest face wins over a fallback family (issue 241, PR 551);
 kui-text's `nearest_weight` tests must still pass on the release. For F-321:
 the font system's owner can size the plan cache (or it keeps enough plans)

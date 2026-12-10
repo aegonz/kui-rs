@@ -259,7 +259,8 @@ bytes = "1.10"
 #   its nearest face, not a fallback family (F-688, CSS Fonts 4 §5.2). And
 #   Basic shaping looks a missing character up down the fallback list
 #   Advanced shaping walks (F-713). And its own rasterizer asks swash for no
-#   colour bitmap (F-772).
+#   colour bitmap (F-772). And Basic shaping reads advances at the face's
+#   instance and draws harfrust's stand-ins, as Advanced shaping does (F-740).
 [patch.crates-io]
 wgpu-core = { path = "vendor/wgpu-core" }
 cosmic-text = { path = "vendor/cosmic-text" }
