@@ -229,7 +229,9 @@ struct Slot {
 /// probes dropped after idle).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Events {
-    /// Targets the drain rule skipped.
+    /// Targets the drain rule skipped, counted whole when the skip is
+    /// decided: the refreshes a frame's own target left empty count
+    /// among them, so they are not all repeats the pacer chose.
     skip: u8,
     /// Probes: one-target skips that test the floor.
     probe: u8,
@@ -244,8 +246,11 @@ struct Events {
     held: u8,
     /// Frames whose own build overran their call with a free drawable.
     overrun: u8,
-    /// Skips or probes due that a frame after idle dropped: no queue was
-    /// left for them, so they repeated no refresh.
+    /// Targets of skips or probes due that a frame after idle dropped, and
+    /// of probes a path change dropped: mostly no queue was left for them,
+    /// so they repeated no refresh; but a frame the skip itself moved past
+    /// the after-idle edge (plain, or a present deadline's) counts here
+    /// too, and the refreshes it was moved by were repeated.
     drop: u8,
 }
 
