@@ -4,7 +4,7 @@
 //!
 //! A large table keeps its rows here, not in one cell per row: the UI
 //! thread holds only a cell per slot, and the slots show the rows in view.
-//! One lock orders every access, so a key's writes reach the UI thread and
+//! One lock orders every write, so a key's writes reach the UI thread and
 //! the data worker in one order. Nobody holds it long: a writer for at most
 //! a page of 1,024 rows, the worker for a batch of 256 keys. The lock is
 //! not fair (a writer that lets it go takes it straight back), so the UI
@@ -16,11 +16,15 @@
 //! passed its check before the count rose, not for a whole bulk call. The
 //! other writers' calls do not count in, so one made on the UI thread
 //! ([`RowTableTx::get`] included) can still wait for another writer's
-//! whole bulk call. The drain never waits: it tries the lock once, a held
-//! lock defers it to a later frame (a writer writing page after page, or
-//! the worker taking a large burst, can defer it for the whole run), and
-//! what a spent budget leaves waits for a later drain with no second
-//! lock.
+//! whole bulk call.
+//!
+//! The shown slots' rows and dirty list sit behind a second, small lock,
+//! always taken inside the table's (a write to a shown key holds it for
+//! one row's copy; [`RowSlots::assign`] for its pairs). The drain takes
+//! only that one, with `try_lock`, once: it never waits, and it never meets
+//! a writer's page, the worker's batch or a growth, only another shown
+//! row's copy (a miss defers it to the next frame). What a spent budget
+//! leaves waits for a later drain with no second lock.
 //!
 //! - **Keys** are dense `u32`s handed out by [`RowTableTx::insert`]. A
 //!   removed key keeps its last value until the UI thread frees it
@@ -48,10 +52,10 @@
 //!   touches nothing of the UI thread and wakes no window.
 //! - **The UI thread's drain** ([`RowFeed::drain`], each frame's ingest
 //!   through `phase::Lease::own_row_table`) copies each dirty slot's row
-//!   under the lock, then applies the copies outside it. Its work is
-//!   bounded by the slots, never by the writes.
+//!   under the shown slots' lock, then applies the copies outside it. Its
+//!   work is bounded by the slots, never by the writes.
 //! - **Assigning a slot** ([`RowSlots::assign`], when the window moves)
-//!   sets the key's slot and copies its row under one lock. A write after
+//!   sets the key's slot and copies its row under both locks. A write after
 //!   the copy sees the slot and marks it dirty; a write before it is in
 //!   the copy. So a slot never shows an older row than the table holds
 //!   with no wake to follow, whatever writes a key had while out of view.
@@ -247,12 +251,6 @@ struct Table<R> {
     nudged: bool,
     /// Each slot's key, [`NO_ROW`] if none.
     slots: Box<[u32]>,
-    /// A bit per slot: dirty since the last drain.
-    dirty_bits: Box<[u64]>,
-    /// The dirty slots in first-write order (capacity: every slot).
-    dirty: Vec<u32>,
-    /// The table's bit was set since the last drain.
-    marked: bool,
     closed: bool,
     /// The worker's end was dropped: a removed key is freed with no take.
     worker_gone: bool,
@@ -282,25 +280,6 @@ impl<R: Copy> Table<R> {
     fn room(&self, max: u32) -> u32 {
         // `free_len <= next <= max` and `reserved` is at most the rest.
         max - self.next + self.free_len - self.reserved
-    }
-
-    /// Set `slot` dirty; whether this is the first mark since the drain.
-    fn dirty_slot(&mut self, slot: u32) -> bool {
-        let (word, bit) = (slot as usize / 64, slot % 64);
-        if self.dirty_bits[word] & (1 << bit) == 0 {
-            self.dirty_bits[word] |= 1 << bit;
-            // Below the pool's capacity: never grows.
-            self.dirty.push(slot);
-        }
-        !std::mem::replace(&mut self.marked, true)
-    }
-
-    /// Clear `slot`'s dirty bit; whether it was set.
-    fn take_dirty(&mut self, slot: u32) -> bool {
-        let (word, bit) = (slot as usize / 64, 1 << (slot % 64));
-        let was = self.dirty_bits[word] & bit != 0;
-        self.dirty_bits[word] &= !bit;
-        was
     }
 
     /// A key for `row`: a free one, or the next. `fresh` holds chunks
@@ -429,8 +408,49 @@ fn touched_vec<T>(len: usize) -> Vec<T> {
     vec
 }
 
+/// The shown slots' side of a row table, behind its own small lock: each
+/// slot's row and which slots are dirty, all the drain reads. A writer takes
+/// it inside the table's lock, for one row's copy, only when it writes a
+/// shown key; the UI thread's blocking calls take it inside theirs (the
+/// order is always the table's lock, then this one); the drain takes it
+/// alone, with `try_lock`. So the drain never meets a writer's page, the
+/// worker's batch or a growth: only another shown row's copy.
+struct Shown<R> {
+    /// Each slot's row, `None` while it shows no key.
+    rows: Box<[Option<R>]>,
+    /// A bit per slot: dirty since the last drain.
+    dirty_bits: Box<[u64]>,
+    /// The dirty slots in first-write order (capacity: every slot).
+    dirty: Vec<u32>,
+    /// The table's bit was set since the last drain.
+    marked: bool,
+}
+
+impl<R> Shown<R> {
+    /// Set `slot` dirty; whether this is the first mark since the drain.
+    fn dirty_slot(&mut self, slot: u32) -> bool {
+        let (word, bit) = (slot as usize / 64, slot % 64);
+        if self.dirty_bits[word] & (1 << bit) == 0 {
+            self.dirty_bits[word] |= 1 << bit;
+            // Below the pool's capacity: never grows.
+            self.dirty.push(slot);
+        }
+        !std::mem::replace(&mut self.marked, true)
+    }
+
+    /// Clear `slot`'s dirty bit; whether it was set.
+    fn take_dirty(&mut self, slot: u32) -> bool {
+        let (word, bit) = (slot as usize / 64, 1 << (slot % 64));
+        let was = self.dirty_bits[word] & bit != 0;
+        self.dirty_bits[word] &= !bit;
+        was
+    }
+}
+
 struct Shared<R> {
     table: Mutex<Table<R>>,
+    /// The shown slots' rows and dirty list, behind their own lock.
+    shown: Mutex<Shown<R>>,
     /// The worker's wait.
     wake: Condvar,
     /// The UI ends' calls waiting for the lock ([`Shared::lock_ui`]):
@@ -446,34 +466,40 @@ struct Shared<R> {
     id: CellId,
 }
 
-/// The table's lock, held. The unit tests' build wraps the guard to count
-/// the page faults taken while it is held (`tests::probe`).
+/// A lock of the table's, held. The unit tests' build wraps the guard to
+/// count the page faults taken while it is held (`tests::probe`).
 #[cfg(not(all(test, not(loom))))]
-type Locked<'a, R> = MutexGuard<'a, Table<R>>;
+type Probed<'a, T> = MutexGuard<'a, T>;
 #[cfg(all(test, not(loom)))]
-type Locked<'a, R> = tests::probe::Held<MutexGuard<'a, Table<R>>>;
+type Probed<'a, T> = tests::probe::Held<MutexGuard<'a, T>>;
+
+/// The table's lock, held.
+type Locked<'a, R> = Probed<'a, Table<R>>;
+
+/// The shown slots' lock, held.
+type ShownLocked<'a, R> = Probed<'a, Shown<R>>;
 
 #[cfg(not(all(test, not(loom))))]
 #[inline]
-const fn held<R>(guard: MutexGuard<'_, Table<R>>) -> Locked<'_, R> {
+const fn held<T>(guard: MutexGuard<'_, T>) -> Probed<'_, T> {
     guard
 }
 
 #[cfg(all(test, not(loom)))]
-fn held<R>(guard: MutexGuard<'_, Table<R>>) -> Locked<'_, R> {
+fn held<T>(guard: MutexGuard<'_, T>) -> Probed<'_, T> {
     tests::probe::Held::new(guard)
 }
 
 /// The guard itself, for the condition variable.
 #[cfg(not(all(test, not(loom))))]
 #[inline]
-const fn unheld<R>(table: Locked<'_, R>) -> MutexGuard<'_, Table<R>> {
-    table
+const fn unheld<T>(guard: Probed<'_, T>) -> MutexGuard<'_, T> {
+    guard
 }
 
 #[cfg(all(test, not(loom)))]
-fn unheld<R>(table: Locked<'_, R>) -> MutexGuard<'_, Table<R>> {
-    table.into_inner()
+fn unheld<T>(guard: Probed<'_, T>) -> MutexGuard<'_, T> {
+    guard.into_inner()
 }
 
 impl<R> Shared<R> {
@@ -508,13 +534,41 @@ impl<R> Shared<R> {
         )
     }
 
-    /// The lock if no one holds it: the UI thread's drain never waits.
-    fn try_lock(&self) -> Option<Locked<'_, R>> {
-        match self.table.try_lock() {
-            Ok(table) => Some(held(table)),
-            Err(std::sync::TryLockError::Poisoned(table)) => Some(held(table.into_inner())),
+    /// The shown slots' lock, taken inside the table's (or, by the drain,
+    /// alone with [`Self::try_shown`]). Its holders hold it for a row's copy
+    /// or the drain's staging, never across a page.
+    fn lock_shown(&self) -> ShownLocked<'_, R> {
+        held(
+            self.shown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// The shown slots' lock if no one holds it: the UI thread's drain
+    /// never waits.
+    fn try_shown(&self) -> Option<ShownLocked<'_, R>> {
+        match self.shown.try_lock() {
+            Ok(shown) => Some(held(shown)),
+            Err(std::sync::TryLockError::Poisoned(shown)) => Some(held(shown.into_inner())),
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
+    }
+
+    /// A write's copy of `row` to the slot showing its key, which is set
+    /// dirty: whether this is the first dirty slot since the drain. The
+    /// caller holds the table's lock.
+    fn show(&self, slot: u32, row: R) -> bool
+    where
+        R: Copy + PartialEq,
+    {
+        let mut shown = self.lock_shown();
+        shown.rows[slot as usize] = Some(row);
+        // A loom operation inside this hold (the models' rows yield in
+        // `==`), so a model's drain can find the lock held.
+        #[cfg(all(test, loom))]
+        std::hint::black_box(row == row);
+        shown.dirty_slot(slot)
     }
 
     /// Past the lock: the first dirty slot since a drain marks the table's
@@ -587,19 +641,23 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             worker_waiting: false,
             nudged: false,
             slots: vec![NO_ROW; pool as usize].into_boxed_slice(),
-            dirty_bits: vec![0; (pool as usize).div_ceil(64)].into_boxed_slice(),
-            dirty: touched_vec(pool as usize),
-            marked: false,
             closed: false,
             worker_gone: false,
         };
-        touch_zeroed(&mut table.dirty_bits);
+        let mut shown = Shown {
+            rows: vec![None; pool as usize].into_boxed_slice(),
+            dirty_bits: vec![0; (pool as usize).div_ceil(64)].into_boxed_slice(),
+            dirty: touched_vec(pool as usize),
+            marked: false,
+        };
+        touch_zeroed(&mut shown.dirty_bits);
         if table.wants_spare(capacity.max) {
             table.spare = Some(touched_chunk());
         }
         let mark = changes.register();
         let shared = Arc::new(Shared {
             table: Mutex::new(table),
+            shown: Mutex::new(shown),
             wake: Condvar::new(),
             ui_waiting: AtomicU64::new(0),
             max: capacity.max,
@@ -607,10 +665,13 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             changes: changes.clone(),
             id: mark.id(),
         });
-        // std's mutex is allocated on its first lock (on macOS): take it
+        // std's mutex is allocated on its first lock (on macOS): take both
         // once here, so not the UI thread's first drain or assign.
         #[cfg(not(loom))]
-        drop(shared.lock_now());
+        {
+            drop(shared.lock_now());
+            drop(shared.lock_shown());
+        }
         Self {
             tx: RowTableTx {
                 shared: Arc::clone(&shared),
@@ -790,7 +851,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         if !table.live(key) {
             return Err(RowError::Unknown);
         }
-        let (ui_first, wake) = Self::write(&mut table, key, row);
+        let (ui_first, wake) = Self::write(&self.shared, &mut table, key, row);
         drop(table);
         self.shared.after_write(ui_first, wake);
         Ok(())
@@ -820,7 +881,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                     skipped = true;
                     continue;
                 }
-                let (ui, worker) = Self::write(&mut table, key, row);
+                let (ui, worker) = Self::write(&self.shared, &mut table, key, row);
                 ui_first |= ui;
                 wake |= worker;
             }
@@ -932,8 +993,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         self.shared.after_write(false, wake);
     }
 
-    /// Store `row` at live `key`; what to tell past the lock.
-    fn write(table: &mut Table<R>, key: u32, row: R) -> (bool, bool) {
+    /// Store `row` at live `key`, and copy it to the slot showing the key;
+    /// what to tell past the lock.
+    fn write(shared: &Shared<R>, table: &mut Table<R>, key: u32, row: R) -> (bool, bool) {
         let Some(entry) = table.entry_mut(key) else {
             return (false, false);
         };
@@ -943,7 +1005,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         entry.row = row;
         let slot = entry.slot;
         let wake = table.worker_dirty(key);
-        let ui_first = slot != NO_ROW && table.dirty_slot(slot);
+        let ui_first = slot != NO_ROW && shared.show(slot, row);
         (ui_first, wake)
     }
 
@@ -992,18 +1054,20 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
         self.mark.is_in(changes)
     }
 
-    /// Apply each dirty slot's row, within `budget`: copied under the lock
-    /// in first-write order, then applied outside it; `apply` gets the slot
-    /// and its row. A dirty slot whose key was unassigned since is skipped.
+    /// Apply each dirty slot's row, within `budget`: copied under the shown
+    /// slots' lock in first-write order, then applied outside it; `apply`
+    /// gets the slot and its row. A dirty slot whose key was unassigned
+    /// since is skipped.
     ///
-    /// The drain never waits for the lock, and takes it at most once:
-    /// - If a writer's page or the worker's batch holds it, the drain
-    ///   applies nothing, marks the table changed, calls the feed waker
-    ///   (a covered window ingests on those alone) and reports at least
-    ///   one slot left, so a later frame drains (the rows are read then,
-    ///   so the newest still wins). A writer writing page after page, or
-    ///   the worker taking a large burst, holds the lock most of the time,
-    ///   so drains can miss frame after frame for its whole run.
+    /// The drain takes only the shown slots' lock, never the table's, and
+    /// never waits for it: it tries it once.
+    /// - A writer holds it only for one shown row's copy (never across a
+    ///   page; the worker and growth never take it), so a miss is rare: the
+    ///   drain lands inside such a copy, or a writer is paused inside one.
+    ///   Then it applies nothing, marks the table changed, calls the feed
+    ///   waker (a covered window ingests on those alone) and reports at
+    ///   least one slot left, so the next frame drains (the rows are read
+    ///   then, so the newest still wins).
     /// - A budget of events copies no more slots than it allows: the rest
     ///   stay dirty in the table, first in line, and the table marks
     ///   itself changed.
@@ -1016,7 +1080,7 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
     /// were until their keys are written again; slots still dirty or
     /// carried stay owed, and the table stays marked.
     pub fn drain(&mut self, budget: Budget, mut apply: impl FnMut(u32, &R)) -> Drained {
-        let Some(mut table) = self.shared.try_lock() else {
+        let Some(mut shown) = self.shared.try_shown() else {
             self.mark.set();
             // A covered window ingests on feed wakes alone, and until a
             // drain gets in, the table's writes send none (it is marked).
@@ -1027,8 +1091,8 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
             };
         };
         if budget.spent(0) {
-            let left = table.dirty.len() + self.carry.len();
-            drop(table);
+            let left = shown.dirty.len() + self.carry.len();
+            drop(shown);
             if left > 0 {
                 self.mark.set();
             }
@@ -1041,10 +1105,9 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
             // here, once: its bit is cleared, so the dirty list skips it.
             let carried = self.carry.len().min(cap);
             for &slot in &self.carry[..carried] {
-                table.take_dirty(slot);
-                let key = table.slots[slot as usize];
-                if let Some(entry) = table.entry(key) {
-                    self.staged.push((slot, entry.row));
+                shown.take_dirty(slot);
+                if let Some(row) = shown.rows[slot as usize] {
+                    self.staged.push((slot, row));
                 }
             }
             self.carry.drain(..carried);
@@ -1053,36 +1116,35 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
             // is empty, so a slot is never both carried and copied.
             let mut at = 0;
             if self.carry.is_empty() {
-                while let Some(&slot) = table.dirty.get(at) {
+                while let Some(&slot) = shown.dirty.get(at) {
                     if self.staged.len() >= cap {
                         break;
                     }
                     at += 1;
-                    if !table.take_dirty(slot) {
+                    if !shown.take_dirty(slot) {
                         continue;
                     }
-                    let key = table.slots[slot as usize];
-                    if let Some(entry) = table.entry(key) {
-                        self.staged.push((slot, entry.row));
+                    if let Some(row) = shown.rows[slot as usize] {
+                        self.staged.push((slot, row));
                     }
                 }
             }
-            table.dirty.drain(..at);
+            shown.dirty.drain(..at);
             // A carried slot that was dirty left a cleared entry: drop it.
             if carried > 0 {
-                let Table {
+                let Shown {
                     dirty, dirty_bits, ..
-                } = &mut *table;
+                } = &mut *shown;
                 dirty.retain(|&slot| dirty_bits[slot as usize / 64] & (1 << (slot % 64)) != 0);
             }
             // Slots still dirty or carried: this drain marks the table
             // (below), so a write sends no mark of its own until the next
             // drain. (A carry the apply below adds marks too; a write
             // before that next drain may then send a needless mark.)
-            table.marked = !table.dirty.is_empty() || !self.carry.is_empty();
-            let still_dirty = table.dirty.len();
-            let owed = table.marked;
-            drop(table);
+            shown.marked = !shown.dirty.is_empty() || !self.carry.is_empty();
+            let still_dirty = shown.dirty.len();
+            let owed = shown.marked;
+            drop(shown);
             // Sent before `apply` runs: a panicking `apply` leaves no table
             // marked with no mark sent.
             if owed {
@@ -1166,9 +1228,9 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
             .filter(|&k| k != NO_ROW)
     }
 
-    /// Show each pair's key in its slot ([`NO_ROW`]: show none), under one
-    /// lock, then give `apply` each newly shown slot and its row, outside
-    /// it. A key moved from another slot leaves that slot empty; a slot
+    /// Show each pair's key in its slot ([`NO_ROW`]: show none), under the
+    /// table's lock (and the shown slots' inside it), then give `apply` each
+    /// newly shown slot and its row, outside them. A key moved from another slot leaves that slot empty; a slot
     /// that already shows its key is left as it is. From the lock on, a
     /// write to a shown key marks its slot. A removed key may still be
     /// shown (the order on glass may hold it until the worker's next one).
@@ -1204,6 +1266,9 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
             if !pairs.iter().all(|&(_, key)| known(key)) {
                 return Err(RowError::Unknown);
             }
+            // Inside the table's lock: no writer holds it, and the drain
+            // runs on this thread, so it is free.
+            let mut shown = self.shared.lock_shown();
             for &(slot, key) in pairs {
                 let old = table.slots[slot as usize];
                 if old == key {
@@ -1214,14 +1279,17 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
                 }
                 table.slots[slot as usize] = key;
                 self.keys[slot as usize] = key;
+                shown.rows[slot as usize] = None;
                 let Some(entry) = table.entry_mut(key) else {
                     continue;
                 };
                 let moved = std::mem::replace(&mut entry.slot, slot);
                 let row = entry.row;
+                shown.rows[slot as usize] = Some(row);
                 if moved != NO_ROW {
                     table.slots[moved as usize] = NO_ROW;
                     self.keys[moved as usize] = NO_ROW;
+                    shown.rows[moved as usize] = None;
                 }
                 // At most one copy a slot (a slot named twice: its last key
                 // wins), so the copies fit the pool.
@@ -1273,6 +1341,7 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
         {
             return Err(RowError::Unknown);
         }
+        let mut shown = self.shared.lock_shown();
         for &key in keys {
             let head = table.free;
             let Some(entry) = table.entry_mut(key).filter(|e| freeable(e)) else {
@@ -1286,6 +1355,7 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
             if slot != NO_ROW {
                 table.slots[slot as usize] = NO_ROW;
                 self.keys[slot as usize] = NO_ROW;
+                shown.rows[slot as usize] = None;
             }
         }
         Ok(())
@@ -1891,8 +1961,9 @@ mod tests {
         assert!(removed.iter().all(|(k, row)| *k != 5 && row.is_none()));
     }
 
-    /// A drain that finds the lock held applies nothing, marks the table
-    /// and reports a slot left; the next drain applies the newest rows.
+    /// A drain that finds the shown slots' lock held applies nothing, marks
+    /// the table and reports a slot left; the next drain applies the newest
+    /// rows.
     #[test]
     fn a_drain_behind_a_held_lock_defers_to_the_next_frame() {
         let (changes, _) = counted();
@@ -1906,7 +1977,7 @@ mod tests {
         assign(&mut slots, &[(0, 0)]);
         tx.upsert(0, (0, 1)).unwrap();
         changes.take(|_| {});
-        let held = tx.shared.lock();
+        let held = tx.shared.lock_shown();
         let (seen, drained) = drain(&mut feed, Budget::UNLIMITED);
         drop(held);
         assert_eq!(
@@ -1924,9 +1995,48 @@ mod tests {
         assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, [(0, (0, 2))]);
     }
 
-    /// Hold the table's lock on another thread until told to let go, or two
-    /// seconds pass: whether the two seconds passed. Returns once the lock
-    /// is held, with the sender that lets it go.
+    /// The drain never waits for the table's lock, nor misses for it: with
+    /// the table's lock held on another thread (a writer's page, the
+    /// worker's batch), it still applies a shown row written before.
+    #[test]
+    fn a_drain_beside_a_held_table_lock_still_applies() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            ..
+        } = table(&changes, 4, 2);
+        tx.insert((0, 0)).unwrap();
+        assign(&mut slots, &[(0, 0)]);
+        tx.upsert(0, (0, 1)).unwrap();
+        let (held, now_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let shared = Arc::clone(&tx.shared);
+        let holder = std::thread::spawn(move || {
+            let _table = shared.lock_now();
+            held.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        now_held.recv().unwrap();
+        let (seen, drained) = drain(&mut feed, Budget::UNLIMITED);
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(
+            (seen, drained),
+            (
+                vec![(0, (0, 1))],
+                Drained {
+                    applied: 1,
+                    left: 0
+                }
+            )
+        );
+    }
+
+    /// Hold the shown slots' lock (the drain's) on another thread until
+    /// told to let go, or two seconds pass: whether the two seconds passed.
+    /// Returns once the lock is held, with the sender that lets it go.
     fn hold_until_released(
         shared: &Arc<Shared<Row>>,
     ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
@@ -1934,7 +2044,7 @@ mod tests {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let shared = Arc::clone(shared);
         let holder = std::thread::spawn(move || {
-            let _table = shared.lock_now();
+            let _shown = shared.lock_shown();
             held.send(()).unwrap();
             released
                 .recv_timeout(std::time::Duration::from_secs(2))
@@ -2219,6 +2329,67 @@ mod tests {
         assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, [(2, (2, 1))]);
     }
 
+    /// The drain beside a writer that pages `upsert_all` over every key of a
+    /// 100,000-row table back to back (the lock is not fair: the writer
+    /// takes it straight back between pages), 32 of its keys shown: the
+    /// drain misses at most one call in a row, and at most 2 % of its calls.
+    /// Counted per drain call, not per elapsed frame (a busy machine wakes
+    /// the drain late); progress floors for the writer and the drains.
+    #[test]
+    fn a_drain_beside_a_paging_writer_misses_at_most_one_call_in_a_row() {
+        const KEYS: u32 = 100_000;
+        const SHOWN: u32 = 32;
+        const DRAINS: usize = 200;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            ..
+        } = table(&changes, KEYS, SHOWN);
+        let rows: Vec<Row> = (0..KEYS).map(|k| (k, 0)).collect();
+        tx.extend(&rows, &mut Vec::new()).unwrap();
+        let pairs: Vec<(u32, u32)> = (0..SHOWN).map(|s| (s, s * (KEYS / SHOWN))).collect();
+        assign(&mut slots, &pairs);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (tx, stop) = (tx.clone(), Arc::clone(&stop));
+            // Two sweeps made up front, so the writer does nothing between
+            // its calls but call again.
+            let sweeps: [Vec<(u32, Row)>; 2] =
+                [1, 2].map(|v| (0..KEYS).map(|k| (k, (k, v))).collect());
+            std::thread::spawn(move || {
+                let mut done = 0_usize;
+                while !stop.load(Ordering::Relaxed) {
+                    tx.upsert_all(&sweeps[done % 2]).unwrap();
+                    done += 1;
+                }
+                done
+            })
+        };
+        let (mut run, mut longest, mut misses, mut applied) = (0, 0, 0, 0);
+        for _ in 0..DRAINS {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let drained = feed.drain(Budget::UNLIMITED, |_, _| {});
+            if drained.applied == 0 && drained.left > 0 {
+                misses += 1;
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+            applied += usize::from(drained.applied > 0);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let sweeps = writer.join().unwrap();
+        assert!(
+            longest <= 1 && misses <= DRAINS / 50,
+            "{misses} of {DRAINS} drains missed, {longest} in a row ({sweeps} sweeps)"
+        );
+        assert!(sweeps >= 3, "the writer made {sweeps} sweeps");
+        assert!(applied >= 10, "{applied} of {DRAINS} drains applied rows");
+    }
+
     /// A drain that misses the lock calls the feed waker as well as marking
     /// the table: a covered window ingests on feed wakes alone, and the
     /// table sends no other until a drain gets in.
@@ -2245,7 +2416,7 @@ mod tests {
         assign(&mut slots, &[(0, 0)]);
         tx.upsert(0, (0, 1)).unwrap();
         assert_eq!(fed.load(Ordering::Relaxed), 1, "the first write");
-        let held = tx.shared.lock_now();
+        let held = tx.shared.lock_shown();
         let (seen, _) = drain(&mut feed, Budget::UNLIMITED);
         drop(held);
         assert!(seen.is_empty(), "missed");
