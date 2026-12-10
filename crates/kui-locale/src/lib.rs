@@ -16,15 +16,29 @@
 //! what is derived from raw facts is checked against the OS's own output
 //! on any platform.
 //!
+//! A [`Locale`] is derived from raw facts ([`Locale::from_raw`]) or set
+//! field by field ([`Locale::builder`]); [`Locale::ascii`] is the one a
+//! window starts with. [`Fmt`] describes a formatted number (a plain
+//! number, money in the currency's decimals, accounting, a percentage, a
+//! compact axis value) and writes it into a [`Figure`] with no allocation:
+//! a body of one-byte codes the numeric fast path draws, a prefix and a
+//! suffix, rounded exactly (half-even unless told otherwise) on integers.
+//!
 //! **std only.** The crate depends on nothing, KUI's or another's, and has
 //! no platform code, so everything here runs and is tested on any platform.
 //! kui-core's dependency gate (`tests/dependency_gate.rs`) holds it to that.
 
+mod facts;
+mod figure;
 mod fixed;
+mod fmt;
 mod raw;
 pub mod samples;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use facts::{Currency, CurrencyInfo, Fallbacks, Locale, LocaleBuilder};
+pub use figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, UTF8_MAX, codes};
 pub use fixed::{Fixed, MAX_SCALE};
+pub use fmt::{Fmt, Round, Sign};
 pub use raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};

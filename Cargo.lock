@@ -1516,7 +1516,10 @@ dependencies = [
 name = "kui-locale"
 version = "0.32.1"
 dependencies = [
+ "criterion",
+ "kui-counters",
  "kui-locale",
+ "kui-perf-schema",
 ]
 
 [[package]]
