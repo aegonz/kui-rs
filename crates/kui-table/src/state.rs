@@ -426,9 +426,10 @@ pub enum NavOutcome {
 ///.
 ///
 /// Defaults to [`Self::NONE`]: the table is not focusable, and a click on
-/// it focuses nothing (it clears a focused entry field's focus, as a click
-/// on empty space does). When non-empty, a pointer press on the table takes
-/// the focus, and the table takes only the keys enabled here,
+/// it focuses nothing (a primary click clears a focused entry field's
+/// focus, as one on empty space does). When non-empty, a pointer press of
+/// any button on the table takes the focus, and the table takes only the
+/// keys enabled here,
 /// unmodified, repeats included; everything else returns `Handled::No`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct NavKeys(u8);

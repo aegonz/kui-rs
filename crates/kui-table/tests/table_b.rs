@@ -2020,7 +2020,7 @@ fn hover_pressed_and_row_actions_match_both_probe_feels_byte_exact() {
             "hovered row + micro keys must match probe feel byte-exact"
         );
 
-        // Press down on slot 1's first micro key: Row -> Pressed, MicroKey -> Pressed!
+        // Press down on slot 1's first micro key: Row -> Pressed, MICRO_KEY -> Pressed!
         pending.push(Input::Down {
             button: PointerButton::Primary,
             at: Point::new(324.0, 50.0),
@@ -2061,7 +2061,7 @@ fn hover_pressed_and_row_actions_match_both_probe_feels_byte_exact() {
     assert_ne!(
         hov_a[1].fill(),
         hov_b[1].fill(),
-        "probe_a vs probe_b MicroKey must differ"
+        "probe_a vs probe_b MICRO_KEY must differ"
     );
 }
 
