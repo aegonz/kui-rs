@@ -881,6 +881,33 @@ fn writer_verdict(
     }
 }
 
+/// A writer arm's verdict: over the line it fails whatever its contended
+/// calls; under it, too few contended calls more than the no-writer arm
+/// leave it inconclusive, and enough pass it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_writer_arm_over_the_line_fails_whatever_its_floor() {
+    use std::time::Duration;
+    let quiet = vec![Duration::from_micros(1); 1_000];
+    let mut over: Vec<Duration> = std::iter::repeat_n(Duration::from_micros(1), 1_000)
+        .chain(std::iter::repeat_n(Duration::from_millis(2), 5))
+        .collect();
+    let mut under_few = vec![Duration::from_micros(1); 1_000];
+    let mut under_many = vec![Duration::from_micros(20); 1_000];
+    for (name, waits, verdict) in [
+        ("over the line, 5 contended", &mut over, "FAIL"),
+        (
+            "under the line, none contended",
+            &mut under_few,
+            "INCONCLUSIVE",
+        ),
+        ("under the line, 1,000 contended", &mut under_many, "PASS"),
+    ] {
+        let read = writer_verdict(waits, &quiet, under_the_line);
+        assert!(read.starts_with(verdict), "{name}: {read}");
+    }
+}
+
 /// A measurement's build check: a debug build's times say nothing of
 /// the product's, so it stops the run as INVALID.
 #[cfg(target_os = "macos")]
@@ -903,7 +930,8 @@ const SPINNERS: usize = 12;
 /// 0.25 ms and the max at most 1 ms (the one-slot and the 16-slot assign
 /// alike); in the donation arm (a writer whose each write holds the lock
 /// for 200 µs of its CPU time), the max at most 0.5 ms. 20,000 calls an
-/// arm, 2 ms apart, in blocks of 1,000 (ABBA: no writer, writer).
+/// arm, 2 ms apart, in blocks of 1,000 (ABBA: no writer, writer); each
+/// assign is judged over its 10,000 calls that went first.
 ///
 /// Valid only under `at-owner-priority.sh` (the process's role `UI_FOCAL`):
 /// the UI thread's base priority 47, the writer's and the worker's below
