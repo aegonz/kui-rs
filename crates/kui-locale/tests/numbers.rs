@@ -666,7 +666,7 @@ fn locales_and_their_facts() {
         ),
         ("CA$", "Canadian Dollar", 2, true, [false, true])
     );
-    assert_eq!(en.currency_info(Currency::code(*b"QQQ")), None);
+    assert_eq!(en.currency_info(Currency::code(*b"ZZZ")), None);
     assert_eq!(en.currencies().len(), fixture("en_US").raw.currencies.len());
     assert!(en.currencies().map(|c| c.code).is_sorted());
     assert_eq!(

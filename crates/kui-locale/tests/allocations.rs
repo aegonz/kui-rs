@@ -25,7 +25,7 @@ fn nothing_allocates() {
     .into();
     let ascii = Locale::ascii();
     let codes = [
-        *b"USD", *b"EUR", *b"JPY", *b"KWD", *b"CHF", *b"INR", *b"QQQ",
+        *b"USD", *b"EUR", *b"JPY", *b"KWD", *b"CHF", *b"INR", *b"ZZZ",
     ]
     .map(Currency::code);
     let mut out = [0_u8; UTF8_MAX];
