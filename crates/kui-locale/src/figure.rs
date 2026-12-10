@@ -23,9 +23,9 @@ pub const UTF8_MAX: usize = 2 * AFFIX_MAX + 3 * BODY_MAX;
 
 /// The body's codes for the marks that are not ASCII.
 ///
-/// kui-text's numeric table defines the same four codes for its alphabet;
-/// a kui-core test holds the two lists equal. An ASCII mark (`.`, `,`,
-/// `'`, a space) is its own byte.
+/// An ASCII mark (`.`, `,`, `'`, a space) is its own byte. L5 gives
+/// kui-text's numeric table the same four codes for its alphabet, and a
+/// kui-core test (`mark_codes_agree`) will hold the two lists equal.
 pub mod codes {
     /// U+00A0 NO-BREAK SPACE (grouping in fi, ru, sv; de_AT's numbers).
     pub const NBSP: u8 = 0x80;
@@ -163,8 +163,11 @@ impl DigitSystem {
 /// `Copy`, `Eq` and `Hash`, 101 bytes, made with no allocation
 /// ([`Fmt::figure`](crate::Fmt::figure)). [`Display`](fmt::Display) and
 /// [`Self::write_utf8`] write it as the locale writes it. Two figures are
-/// equal when they show the same: the bytes past each part's length are
-/// not compared.
+/// equal when their body, prefix, suffix, digit system and decimal mark's
+/// index are: en_US's `1,500` (no decimals) and de_DE's `1.500` at three
+/// decimals both write `1,500` in ASCII digits, but differ in where the
+/// decimal mark is, which decimal alignment reads. The bytes past each
+/// part's length are not compared.
 #[derive(Clone, Copy)]
 pub struct Figure {
     body: [u8; BODY_MAX],
@@ -220,13 +223,23 @@ impl Figure {
     /// The text before the body.
     #[must_use]
     pub fn prefix(&self) -> &str {
-        std::str::from_utf8(&self.prefix[..usize::from(self.prefix_len)]).unwrap_or_default()
+        std::str::from_utf8(self.prefix_bytes()).unwrap_or_default()
     }
 
     /// The text after the body.
     #[must_use]
     pub fn suffix(&self) -> &str {
-        std::str::from_utf8(&self.suffix[..usize::from(self.suffix_len)]).unwrap_or_default()
+        std::str::from_utf8(self.suffix_bytes()).unwrap_or_default()
+    }
+
+    /// The prefix's UTF-8, unchecked: the formatter writes only text.
+    fn prefix_bytes(&self) -> &[u8] {
+        &self.prefix[..usize::from(self.prefix_len)]
+    }
+
+    /// The suffix's UTF-8, as [`Self::prefix_bytes`].
+    fn suffix_bytes(&self) -> &[u8] {
+        &self.suffix[..usize::from(self.suffix_len)]
     }
 
     /// The digit system the body's codes are written in.
@@ -242,17 +255,18 @@ impl Figure {
         self.decimal as usize
     }
 
-    /// The figure as the locale writes it, in `out`.
+    /// The figure as the locale writes it, in `out`: the parts copied as
+    /// bytes, checked once as a whole.
     pub fn write_utf8<'b>(&self, out: &'b mut [u8; UTF8_MAX]) -> &'b str {
         let mut len = 0;
-        let prefix = self.prefix();
-        out[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        let prefix = self.prefix_bytes();
+        out[..prefix.len()].copy_from_slice(prefix);
         len += prefix.len();
         for &code in self.body() {
             len += self.digits.char(code).encode_utf8(&mut out[len..]).len();
         }
-        let suffix = self.suffix();
-        out[len..len + suffix.len()].copy_from_slice(suffix.as_bytes());
+        let suffix = self.suffix_bytes();
+        out[len..len + suffix.len()].copy_from_slice(suffix);
         len += suffix.len();
         std::str::from_utf8(&out[..len]).unwrap_or_default()
     }
@@ -279,8 +293,8 @@ impl Figure {
 impl PartialEq for Figure {
     fn eq(&self, other: &Self) -> bool {
         self.body() == other.body()
-            && self.prefix() == other.prefix()
-            && self.suffix() == other.suffix()
+            && self.prefix_bytes() == other.prefix_bytes()
+            && self.suffix_bytes() == other.suffix_bytes()
             && self.digits == other.digits
             && self.decimal == other.decimal
     }
@@ -291,8 +305,8 @@ impl Eq for Figure {}
 impl std::hash::Hash for Figure {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.body().hash(state);
-        self.prefix().hash(state);
-        self.suffix().hash(state);
+        self.prefix_bytes().hash(state);
+        self.suffix_bytes().hash(state);
         self.digits.hash(state);
         self.decimal.hash(state);
     }

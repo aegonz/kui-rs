@@ -54,11 +54,15 @@ enum Kind {
     Nothing,
 }
 
-/// What stands in a money style's `¤` slot.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Slot {
+/// What money shows in its currency's place.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum CurrencyDisplay {
+    /// The currency's symbol, as the locale writes it (`$1,234.50`).
+    #[default]
     Symbol,
+    /// The ISO code (`USD 1,234.50`).
     Code,
+    /// No currency, the spaces beside its place dropped (`1,234.50`).
     Hidden,
 }
 
@@ -84,7 +88,7 @@ pub struct Fmt {
     sign: Sign,
     round: Round,
     accounting: bool,
-    symbol: Slot,
+    display: CurrencyDisplay,
 }
 
 impl Fmt {
@@ -97,7 +101,7 @@ impl Fmt {
             sign: Sign::Negative,
             round: Round::HalfEven,
             accounting: false,
-            symbol: Slot::Symbol,
+            display: CurrencyDisplay::Symbol,
         }
     }
 
@@ -189,18 +193,11 @@ impl Fmt {
         self
     }
 
-    /// Money with its ISO code in place of the symbol (`USD 1,234.50`).
+    /// What money shows in its currency's place: the symbol (the
+    /// default), the ISO code, or nothing.
     #[must_use]
-    pub const fn code(mut self) -> Self {
-        self.symbol = Slot::Code;
-        self
-    }
-
-    /// Money with its symbol (on by default) or with none, the spaces
-    /// beside the symbol's place dropped.
-    #[must_use]
-    pub const fn symbol(mut self, on: bool) -> Self {
-        self.symbol = if on { Slot::Symbol } else { Slot::Hidden };
+    pub const fn currency_display(mut self, display: CurrencyDisplay) -> Self {
+        self.display = display;
         self
     }
 
@@ -301,7 +298,7 @@ impl Fmt {
             s,
             affixes,
             currency,
-            self.symbol,
+            self.display,
             letter,
         );
         figure
@@ -383,11 +380,9 @@ fn compact_digits(
             own.clamp(min, max)
         };
         let mut signed = rounded_wide(raw, own, shown, round)?;
-        // A carry into the next thousand (999.95K is 1M).
-        if k > 0
-            && k < 4
-            && u128::from(signed.unsigned_abs()) >= 1000 * 10_u128.pow(u32::from(shown))
-        {
+        // A carry into the next thousand (999.95K is 1M; 999.6 at no
+        // decimals is 1K).
+        if k < 4 && u128::from(signed.unsigned_abs()) >= 1000 * 10_u128.pow(u32::from(shown)) {
             k += 1;
             continue;
         }
@@ -461,18 +456,19 @@ fn put_affixes(
     style: &Style,
     affixes: &[Affix; 2],
     currency: Option<(Currency, Option<&Entry>)>,
-    symbol: Slot,
+    display: CurrencyDisplay,
     letter: Option<&str>,
 ) {
     let letters = currency.map(|(code, _)| code.letters());
+    // A code that is no text shows as `Currency`'s `Display` does.
     let code = letters
         .as_ref()
-        .and_then(|l| std::str::from_utf8(l).ok())
+        .map(|l| std::str::from_utf8(l).unwrap_or("???"))
         .unwrap_or_default();
-    let shown = match (currency, symbol) {
+    let shown = match (currency, display) {
         (None, _) => None,
-        (Some(_), Slot::Hidden) => Some(("", [true, true])),
-        (Some((_, entry)), Slot::Symbol) if !style.iso => {
+        (Some(_), CurrencyDisplay::Hidden) => Some(("", [true, true])),
+        (Some((_, entry)), CurrencyDisplay::Symbol) if !style.iso => {
             Some(entry.map_or((code, [false, false]), |e| (locale.text(e.symbol), e.edges)))
         }
         (Some(_), _) => Some((code, [false, false])),

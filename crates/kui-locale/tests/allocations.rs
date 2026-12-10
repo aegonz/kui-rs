@@ -1,12 +1,14 @@
 //! Test 12, the numbers' part (design note §9): formatting allocates
-//! nothing. 100,000 figures (numbers, money, accounting, percentages,
-//! compact values, in seven locales, with every option) and their UTF-8,
-//! after the locales are made, count 0 allocations on this thread. And
-//! §6.1's memory row: a locale's heap stays within 24 KB.
+//! nothing. 100,000 figures and their UTF-8, after the locales are made,
+//! count 0 allocations on this thread: numbers, money, accounting,
+//! percentages, compact values and floats, in seven locales and `ascii`
+//! (every locale with every case), both signs, 1 to 19 digits, every sign,
+//! rounding and currency display, rounded zeros and compact values under a
+//! thousand. And §6.1's memory row: a locale's heap stays within 24 KB.
 
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_locale::testing::{FIXTURE_IDS, fixture};
-use kui_locale::{Currency, Fixed, Fmt, Locale, Round, Sign, UTF8_MAX};
+use kui_locale::{Currency, CurrencyDisplay, Fixed, Fmt, Locale, Round, Sign, UTF8_MAX};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -31,6 +33,7 @@ fn nothing_allocates() {
     .map(Currency::code);
     let mut out = [0_u8; UTF8_MAX];
     let mut written = 0;
+    let (mut negatives, mut rounded_zeros, mut small_compacts) = (0, 0, 0);
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
 
     let start = Snapshot::now();
@@ -38,27 +41,54 @@ fn nothing_allocates() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        let value = Fixed::new((seed >> 4) as i64 % 10_000_000_000_000, (seed % 5) as u8);
-        let locale = locales.get(i % 8).unwrap_or(&ascii);
-        let currency = codes[i % codes.len()];
-        let fmt = match i % 6 {
+        // The width, the digits, the sign and the scale from separate bits.
+        let width = 1 + (seed % 19) as u32;
+        let magnitude = (seed.rotate_left(17) % 10_u64.pow(width)).min(i64::MAX as u64) as i64;
+        let raw = if (seed >> 40) & 1 == 1 {
+            -magnitude
+        } else {
+            magnitude
+        };
+        let value = Fixed::new(raw, ((seed >> 50) % 5) as u8);
+        // Every locale meets every case: 8 locales by 6 cases.
+        let locale = locales.get((i / 6) % 8).unwrap_or(&ascii);
+        let currency = codes[(i / 48) % codes.len()];
+        let display = [
+            CurrencyDisplay::Symbol,
+            CurrencyDisplay::Code,
+            CurrencyDisplay::Hidden,
+        ][(i / 48) % 3];
+        let case = i % 6;
+        let fmt = match case {
             0 => Fmt::number(value).decimals(0, 3).sign(Sign::Always),
-            1 => Fmt::money(value, currency),
+            1 => Fmt::money(value, currency)
+                .sign(Sign::Never)
+                .round(Round::Down)
+                .currency_display(display),
             2 => Fmt::money(value, currency)
                 .accounting()
-                .round(Round::HalfUp),
-            3 => Fmt::percent(value).code(),
+                .round(Round::HalfUp)
+                .currency_display(display),
+            3 => Fmt::percent(value).decimals(0, 0).round(Round::Up),
             4 => Fmt::compact(value),
+            _ if i % 2 == 0 => Fmt::from_f64(raw as f64 / 1e4, (i / 6 % 5) as u8),
             _ => Fmt::money(value, currency)
-                .code()
-                .symbol(i % 2 == 0)
+                .currency_display(display)
                 .grouping(false),
         };
         let figure = std::hint::black_box(fmt.figure(locale));
         written += figure.write_utf8(&mut out).len();
+        let zero_body = figure.body().iter().all(|c| !(b'1'..=b'9').contains(c));
+        negatives += usize::from(raw < 0 && case != 1 && !zero_body);
+        rounded_zeros += usize::from(raw != 0 && zero_body && figure.body() != b"--");
+        small_compacts += usize::from(case == 4 && raw != 0 && magnitude < 1000);
     }
     let counts = Snapshot::now().since(start);
     assert!(written > 100_000, "every figure was written");
+    assert!(
+        negatives > 1000 && rounded_zeros > 100 && small_compacts > 100,
+        "{negatives} negatives, {rounded_zeros} rounded zeros, {small_compacts} compacts under 1,000"
+    );
     assert_eq!(
         (counts.allocs(), counts.deallocs()),
         (0, 0),

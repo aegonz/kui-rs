@@ -11,8 +11,8 @@ use std::sync::Arc;
 use kui_locale::samples::{MONEY, MONEY_CODES, NUMBERS, PERCENTS};
 use kui_locale::testing::{FIXTURE_IDS, fixture};
 use kui_locale::{
-    Currency, DigitSystem, Fallbacks, Figure, Fixed, Fmt, Locale, NumberStyle, RawFacts, Round,
-    Sign,
+    Currency, CurrencyDisplay, DigitSystem, Fallbacks, Figure, Fixed, Fmt, Locale, NumberStyle,
+    RawFacts, Round, Sign, UTF8_MAX,
 };
 
 const USD: Currency = Currency::code(*b"USD");
@@ -21,6 +21,7 @@ const JPY: Currency = Currency::code(*b"JPY");
 const KWD: Currency = Currency::code(*b"KWD");
 const CHF: Currency = Currency::code(*b"CHF");
 const CAD: Currency = Currency::code(*b"CAD");
+const INR: Currency = Currency::code(*b"INR");
 
 const fn fx(raw: i64, scale: u8) -> Fixed {
     Fixed::new(raw, scale)
@@ -103,8 +104,15 @@ impl Rng {
 
 /// The body's whole digits are grouped as the raw facts say: `primary`
 /// next to the decimal mark, `secondary` (or `primary`) further out, and
-/// only when there are at least `primary + minimum` of them.
-fn check_groups(body: &[u8], grouping: u8, raw: &RawFacts, style: NumberStyle, what: &str) {
+/// only when there are at least `primary + minimum` of them. `what` names
+/// the case, built only when a check fails.
+fn check_groups(
+    body: &[u8],
+    grouping: u8,
+    raw: &RawFacts,
+    style: NumberStyle,
+    what: &dyn Fn() -> String,
+) {
     let facts = &raw.styles[style as usize];
     let (primary, secondary) = (facts.grouping_size as usize, facts.secondary_grouping_size);
     let secondary = if secondary == 0 {
@@ -112,30 +120,31 @@ fn check_groups(body: &[u8], grouping: u8, raw: &RawFacts, style: NumberStyle, w
     } else {
         secondary as usize
     };
-    let groups: Vec<&[u8]> = body.split(|&c| c == grouping).collect();
-    let digits: usize = groups.iter().map(|g| g.len()).sum();
+    let groups = || body.split(|&c| c == grouping);
+    let digits = body.len() + 1 - groups().count();
     let minimum = raw.minimum_grouping_digits.max(1) as usize;
     if digits < primary + minimum {
-        assert_eq!(groups.len(), 1, "{what}: grouped below the minimum");
+        assert_eq!(groups().count(), 1, "{}: grouped below the minimum", what());
         return;
     }
-    let last = groups.len() - 1;
-    for (i, group) in groups.iter().enumerate() {
+    let last = groups().count() - 1;
+    for (i, group) in groups().enumerate() {
         let size = if i == last { primary } else { secondary };
         if i == 0 {
-            assert!((1..=size).contains(&group.len()), "{what}: first group");
+            assert!((1..=size).contains(&group.len()), "{}: first group", what());
         } else {
-            assert_eq!(group.len(), size, "{what}: group {i}");
+            assert_eq!(group.len(), size, "{}: group {i}", what());
         }
     }
 }
 
-/// Test 2, the formatting half: in every fixture and style, 20,000 random
-/// values (scale 0 to 4, up to 15 digits, both signs) shown at their own
-/// decimals write a body whose digits decode back to the value, grouped as
-/// the raw facts say, with the decimal mark where the figure says, the
-/// affixes of the value's sign, and, written out, the raw facts' own digits
-/// and marks. L2's parser closes the loop with 100,000 a fixture.
+/// Test 2, the formatting half: in every fixture and style, 100,000 random
+/// values (scale 0 to 4, up to 19 digits within `i64`, both signs) shown
+/// at their own decimals write a body whose digits decode back to the
+/// value, grouped as the raw facts say, with the decimal mark where the
+/// figure says, the affixes of the value's sign, and, written out, the raw
+/// facts' own digits and marks; a percentage past `i64` once in hundredths
+/// is `--`. L2's parser closes the loop with as many a fixture and style.
 #[test]
 fn format_round_trip() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -170,10 +179,12 @@ fn format_round_trip() {
                 (&raw.decimal, &raw.grouping)
             };
             let grouping_code = figure_code(&locale, money);
-            for _ in 0..20_000 {
-                let digits = 1 + rng.below(15) as u32;
-                let magnitude =
-                    10_i64.pow(digits - 1) + rng.below(9 * 10_u64.pow(digits - 1)) as i64;
+            let mut want = String::new();
+            let mut out = [0_u8; UTF8_MAX];
+            for _ in 0..100_000 {
+                let digits = 1 + rng.below(19) as u32;
+                let low = 10_u64.pow(digits - 1);
+                let magnitude = (low + rng.below(9 * low)).min(i64::MAX as u64) as i64;
                 let magnitude = if rng.below(8) == 0 { 0 } else { magnitude };
                 let raw_value = if rng.below(2) == 0 {
                     -magnitude
@@ -182,7 +193,16 @@ fn format_round_trip() {
                 };
                 let value = fx(raw_value, rng.below(5) as u8);
                 let figure = make(value).figure(&locale);
-                let what = format!("{id} {style:?} {value:?} {figure:?}");
+                // Built only when a check fails.
+                let what = || format!("{id} {style:?} {value:?} {figure:?}");
+                if style == NumberStyle::Percent
+                    && raw_value
+                        .checked_mul(10_i64.pow(u32::from(2 - value.scale.min(2))))
+                        .is_none()
+                {
+                    assert_eq!(figure, Figure::PLACEHOLDER, "{}", what());
+                    continue;
+                }
                 let body = figure.body();
 
                 // The decimal mark where the figure says, the whole digits
@@ -197,7 +217,8 @@ fn format_round_trip() {
                 assert_eq!(
                     fraction.len(),
                     if shown > 0 { 1 + shown as usize } else { 0 },
-                    "{what}"
+                    "{}",
+                    what()
                 );
                 check_groups(whole, grouping_code, raw, style, &what);
 
@@ -211,18 +232,20 @@ fn format_round_trip() {
                 if style == NumberStyle::Percent && value.scale < 2 {
                     expect *= 10_i128.pow(u32::from(2 - value.scale));
                 }
-                assert_eq!(decoded, expect, "{what}");
+                assert_eq!(decoded, expect, "{}", what());
 
                 // The affixes of the value's sign.
                 let sign = usize::from(raw_value >= 0);
                 assert_eq!(
                     (figure.prefix(), figure.suffix()),
                     (signs[sign].0.as_str(), signs[sign].1.as_str()),
-                    "{what}"
+                    "{}",
+                    what()
                 );
 
                 // Written out: the raw facts' digits and marks.
-                let mut want = figure.prefix().to_owned();
+                want.clear();
+                want.push_str(figure.prefix());
                 for &c in body {
                     match c {
                         b'0'..=b'9' => want.push_str(&raw.digits[usize::from(c - b'0')]),
@@ -231,7 +254,7 @@ fn format_round_trip() {
                     }
                 }
                 want.push_str(figure.suffix());
-                assert_eq!(figure.to_string(), want, "{what}");
+                assert_eq!(figure.write_utf8(&mut out), want, "{}", what());
             }
         }
     }
@@ -456,22 +479,71 @@ fn signs_and_symbols() {
         "1,234.5"
     );
     // The ISO code in place of the symbol, spaced as letters are.
-    assert_eq!(text(Fmt::money(v, USD).code(), &en), "USD\u{a0}1,234.50");
-    assert_eq!(text(Fmt::money(v, EUR).code(), &de), "1.234,50\u{a0}EUR");
+    assert_eq!(
+        text(
+            Fmt::money(v, USD).currency_display(CurrencyDisplay::Code),
+            &en
+        ),
+        "USD\u{a0}1,234.50"
+    );
+    assert_eq!(
+        text(
+            Fmt::money(v, EUR).currency_display(CurrencyDisplay::Code),
+            &de
+        ),
+        "1.234,50\u{a0}EUR"
+    );
     assert_eq!(
         text(Fmt::money(fx(-12_345, 1), CHF), &de_ch),
         "CHF-1'234.50"
     );
     assert_eq!(text(Fmt::money(v, CHF), &en), "CHF\u{a0}1,234.50");
-    // No symbol: the spaces beside its place go too.
-    assert_eq!(text(Fmt::money(v, EUR).symbol(false), &de), "1.234,50");
+    // One choice: the code stays the code until another is made.
     assert_eq!(
-        text(Fmt::money(fx(-12_345, 1), USD).symbol(false), &en),
+        text(
+            Fmt::money(v, USD)
+                .currency_display(CurrencyDisplay::Code)
+                .grouping(false),
+            &en
+        ),
+        "USD\u{a0}1234.50"
+    );
+    assert_eq!(
+        text(
+            Fmt::money(v, USD)
+                .currency_display(CurrencyDisplay::Code)
+                .currency_display(CurrencyDisplay::Symbol),
+            &en
+        ),
+        "$1,234.50"
+    );
+    // A code that is no text shows as `Currency`'s `Display` does.
+    let odd = Currency::code([0xff, 0xfe, 0xfd]);
+    assert_eq!(odd.to_string(), "???");
+    assert_eq!(
+        text(Fmt::money(fx(-12_345, 1), odd), &Locale::ascii()),
+        "-??? 1,234.50"
+    );
+    // No symbol: the spaces beside its place go too.
+    assert_eq!(
+        text(
+            Fmt::money(v, EUR).currency_display(CurrencyDisplay::Hidden),
+            &de
+        ),
+        "1.234,50"
+    );
+    assert_eq!(
+        text(
+            Fmt::money(fx(-12_345, 1), USD).currency_display(CurrencyDisplay::Hidden),
+            &en
+        ),
         "-1,234.50"
     );
     assert_eq!(
         text(
-            Fmt::money(fx(-12_345, 1), CAD).accounting().symbol(false),
+            Fmt::money(fx(-12_345, 1), CAD)
+                .accounting()
+                .currency_display(CurrencyDisplay::Hidden),
             &fr_ca
         ),
         "(1\u{a0}234,50)"
@@ -520,6 +592,14 @@ fn compact_values() {
         text(Fmt::compact(fx(1_000_000, 0)).decimals(1, 1), &en),
         "1.0M"
     );
+    // A value under a thousand that rounds to one carries, as 1,000 does.
+    assert_eq!(text(Fmt::compact(fx(9_996, 1)).decimals(0, 0), &en), "1K");
+    assert_eq!(
+        text(Fmt::compact(fx(99_996, 2)).decimals(0, 1), &en),
+        "1.0K"
+    );
+    assert_eq!(text(Fmt::compact(fx(1_000, 0)).decimals(0, 0), &en), "1K");
+    assert_eq!(text(Fmt::compact(fx(9_994, 1)).decimals(0, 0), &en), "999");
     for id in ["en_CA", "en_AU"] {
         let raw = RawFacts {
             region: id[3..].to_owned(),
@@ -536,6 +616,8 @@ fn compact_values() {
         ("de_DE", "1.234.567,5"),
         ("en_IN", "12,34,567.5"),
         ("en_DE", "1.234.567,5"),
+        // A CA region in another language.
+        ("fr_CA", "1\u{a0}234\u{a0}567,5"),
     ] {
         assert_eq!(compact(12_345_675, 1, &locale(id)), want, "{id}");
     }
@@ -634,15 +716,135 @@ fn digit_systems_and_fallbacks() {
     assert_eq!(taken, Fallbacks::ACCOUNTING | Fallbacks::PERCENT);
     assert_eq!(text(Fmt::money(v, USD).accounting(), &forced), "-$1,234.50");
     assert_eq!(text(Fmt::percent(fx(-125, 3)), &forced), "-12.5%");
-    let (forced, _) = Locale::from_raw_with(&fixture("ar_EG").raw, Fallbacks::DECIMAL);
+    // A locale has one digit system: the decimal fallback's ASCII digits
+    // are every style's, reported as the digits' fallback too.
+    let (forced, taken) = Locale::from_raw_with(&fixture("ar_EG").raw, Fallbacks::DECIMAL);
+    assert_eq!(taken, Fallbacks::DECIMAL | Fallbacks::DIGITS);
     assert_eq!(
         text(Fmt::number(fx(-12_345, 1)), &forced),
         "\u{61c}-1٬234٫5"
     );
+    let own = text(Fmt::money(fx(-12_345, 1), EUR), &locale("ar_EG"));
+    let ascii_digits: String = own
+        .chars()
+        .map(|c| match c {
+            '\u{660}'..='\u{669}' => char::from(b'0' + (u32::from(c) - 0x660) as u8),
+            _ => c,
+        })
+        .collect();
+    assert_eq!(text(Fmt::money(fx(-12_345, 1), EUR), &forced), ascii_digits);
+    assert_eq!(
+        text(Fmt::percent(fx(125, 3)), &forced),
+        text(Fmt::percent(fx(125, 3)), &locale("ar_EG"))
+            .replace('\u{661}', "1")
+            .replace('\u{662}', "2")
+            .replace('\u{665}', "5")
+    );
+    let (_, taken) = Locale::from_raw_with(&en, Fallbacks::DECIMAL);
+    assert_eq!(taken, Fallbacks::DECIMAL, "ASCII digits already");
     let (forced, _) = Locale::from_raw_with(&fixture("en_IN").raw, Fallbacks::DECIMAL);
     assert_eq!(text(Fmt::number(fx(1_234_567, 0)), &forced), "1,234,567");
     let names: Vec<&str> = (Fallbacks::DIGITS | Fallbacks::CURRENCY).names().collect();
     assert_eq!(names, ["digits", "currency"]);
+}
+
+/// One mark pair a body cannot hold borrows the other's; the currency and
+/// percent fallbacks keep the decimal style's grouping; affixes that would
+/// drop a minus take the fallback.
+#[test]
+fn mark_pairs_and_style_fallbacks() {
+    // One pair a body cannot hold takes the other's marks: pt_CV, kea_CV
+    // and en_CV report `$` as money's decimal mark.
+    let (cv, fallbacks) = Locale::builder()
+        .marks(',', '\u{a0}')
+        .money_marks('$', '\u{a0}')
+        .build();
+    assert_eq!(fallbacks, Fallbacks::MARKS);
+    assert_eq!(text(Fmt::number(fx(12_345, 1)), &cv), "1\u{a0}234,5");
+    assert_eq!(
+        text(Fmt::money(fx(12_345, 1), USD), &cv),
+        "USD 1\u{a0}234,50"
+    );
+    let (money_only, fallbacks) = Locale::builder()
+        .marks('$', '\u{a0}')
+        .money_marks(',', '.')
+        .build();
+    assert_eq!(fallbacks, Fallbacks::MARKS);
+    assert_eq!(text(Fmt::number(fx(12_345, 1)), &money_only), "1.234,5");
+    let (neither, fallbacks) = Locale::builder()
+        .marks('$', ' ')
+        .money_marks('\u{b7}', ' ')
+        .build();
+    assert_eq!(fallbacks, Fallbacks::MARKS);
+    assert_eq!(
+        text(Fmt::money(fx(12_345, 1), USD), &neither),
+        "USD 1,234.50"
+    );
+    // An Arabic pair lends its marks too, swapped in as before.
+    let mut raw = fixture("ar_EG").raw;
+    raw.currency_decimal = "$".to_owned();
+    let (ar_money, fallbacks) = Locale::from_raw(&raw);
+    assert_eq!(fallbacks, Fallbacks::MARKS);
+    assert!(ar_money.digits().arabic_marks());
+    assert_eq!(
+        text(Fmt::money(fx(-12_345, 1), EUR), &ar_money),
+        text(Fmt::money(fx(-12_345, 1), EUR), &locale("ar_EG"))
+    );
+    // The currency and percent fallbacks keep the decimal style's grouping.
+    let (forced, taken) = Locale::from_raw_with(&fixture("en_IN").raw, Fallbacks::CURRENCY);
+    assert_eq!(taken, Fallbacks::CURRENCY);
+    assert_eq!(
+        text(Fmt::money(fx(123_456_700, 2), INR), &forced),
+        "INR\u{a0}12,34,567.00"
+    );
+    let (forced, _) = Locale::from_raw_with(&fixture("en_IN").raw, Fallbacks::PERCENT);
+    assert_eq!(text(Fmt::percent(fx(1_234_567, 2)), &forced), "12,34,567%");
+    // Negative affixes that are the positive ones: the fallback's minus.
+    let (bare, taken) = Locale::from_raw(&RawFacts::default());
+    assert!(
+        taken.contains(Fallbacks::DECIMAL | Fallbacks::PERCENT),
+        "{taken:?}"
+    );
+    assert_eq!(text(Fmt::number(fx(-5, 0)), &bare), "-5");
+    assert_eq!(text(Fmt::percent(fx(-125, 3)), &bare), "-12.5%");
+}
+
+/// The builder's signs reach the affixes, its marks take back what
+/// `grouping` reports, and a currency's decimals are clamped once.
+#[test]
+fn builder_signs_marks_and_decimals() {
+    // The signs reach the affixes: a new minus is written, and the plus
+    // takes its place.
+    let de = kui_locale::LocaleBuilder::from_raw(fixture("de_DE").raw)
+        .signs("\u{2212}", "+")
+        .build()
+        .0;
+    assert_eq!(text(Fmt::number(fx(-5, 0)), &de), "\u{2212}5");
+    assert_eq!(
+        text(Fmt::money(fx(-12_345, 1), EUR), &de),
+        "\u{2212}1.234,50\u{a0}€"
+    );
+    assert_eq!(
+        text(Fmt::money(fx(12_345, 1), EUR).sign(Sign::Always), &de),
+        "+1.234,50\u{a0}€"
+    );
+    // U+0000, as `grouping` reports it, groups nothing.
+    let (plain, fallbacks) = Locale::builder().marks(',', '\0').build();
+    assert_eq!(fallbacks, Fallbacks::NONE);
+    assert_eq!((plain.decimal(), plain.grouping()), (',', '\0'));
+    assert_eq!(text(Fmt::number(fx(1_234_567, 1)), &plain), "123456,7");
+    let again = Locale::builder()
+        .marks(plain.decimal(), plain.grouping())
+        .build()
+        .0;
+    assert!(again.same_facts(&plain));
+    // A currency's decimals, clamped once where the table is made.
+    let wide = Locale::builder()
+        .add_currency(CAD, "$", 20, [false, false])
+        .build()
+        .0;
+    assert_eq!(wide.currency_digits(CAD), 18);
+    assert_eq!(wide.currency_info(CAD).map(|c| c.digits), Some(18));
 }
 
 /// `ascii`, the builder, the currency table and equality.
@@ -688,7 +890,7 @@ fn locales_and_their_facts() {
     assert_eq!(swiss.currency(), CHF);
 
     // A symbol too long for the affix: the ISO code in its place, spaced
-    // as letters are, and the figure equals the one `.code()` makes.
+    // as letters are, and the figure equals the one the code makes.
     let long = Locale::builder()
         .affixes(NumberStyle::Currency, ["¤", ""], ["-¤", ""])
         .add_currency(CAD, &"$".repeat(23), 2, [false, false])
@@ -696,14 +898,23 @@ fn locales_and_their_facts() {
         .0;
     let by_symbol = Fmt::money(fx(1, 0), CAD).figure(&long);
     assert_eq!(by_symbol.to_string(), "CAD\u{a0}1.00");
-    assert_eq!(by_symbol, Fmt::money(fx(1, 0), CAD).code().figure(&long));
+    assert_eq!(
+        by_symbol,
+        Fmt::money(fx(1, 0), CAD)
+            .currency_display(CurrencyDisplay::Code)
+            .figure(&long)
+    );
     let hash = |f: &Figure| {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
         BuildHasherDefault::<DefaultHasher>::default().hash_one(f)
     };
     assert_eq!(
         hash(&by_symbol),
-        hash(&Fmt::money(fx(1, 0), CAD).code().figure(&long))
+        hash(
+            &Fmt::money(fx(1, 0), CAD)
+                .currency_display(CurrencyDisplay::Code)
+                .figure(&long)
+        )
     );
 
     // The default decimals of a code a locale does not list: the common
