@@ -887,9 +887,12 @@ impl StartRetry {
 /// device, or the budget spent, the thread parks until a device
 /// notification, a live want or the drop wakes it.
 fn no_output_step(proto: &Protocol, backend: &mut dyn AudioBackend, retry: &mut StartRetry) {
-    // Pairs with the wakers' store, `fence(SeqCst)`, state load: a want
-    // stored before the waker read `NoOutput` is seen here, whether or not
-    // its unpark came before this thread's last park.
+    // Pairs with the wakers' store, `fence(SeqCst)`, state load. The case it
+    // adds: a waker that read `Running`, before this thread stored
+    // `NoOutput`, unparked no one; its want, stored before that read, is
+    // seen here (with a fence on both sides, one of the two reads sees the
+    // other's store). A waker that read `NoOutput` unparked this thread,
+    // and the park token keeps that wake whether or not it came first.
     fence(Ordering::SeqCst);
     let epoch = proto.start_epoch.load(Ordering::Relaxed);
     let live = proto.live_wanted();

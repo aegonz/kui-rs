@@ -67,6 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
+use crate::app::host_seam::drop_payload;
 use crate::app::ime_slot::ImeWake;
 
 /// What the OS asks of the app as a whole, sent to its owner window
@@ -427,12 +428,13 @@ impl AppEvents {
 
 /// Hand `event` to `sink`. A panic in it is caught and logged: it runs in
 /// the executor's run-loop callback or the runner's setup, where an unwind
-/// would abort; the event is lost.
+/// would abort; the event is lost. The panic's payload drops inside a catch
+/// of its own ([`drop_payload`]): the run goes on, so a forgotten payload
+/// would leak for the rest of it.
 fn deliver(sink: &mut AppEventSink, event: AppEvent) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| sink(event))) {
+        drop_payload(payload);
         tracing::error!("the app event sink panicked; the event is lost");
-        // Its drop could panic too.
-        std::mem::forget(payload);
     }
 }
 
@@ -491,7 +493,8 @@ mod mac {
         NSAppleEventManager, NSNotification, NSNotificationCenter, NSObject, NSString, NSURL,
     };
 
-    use super::{AppEvent, AppEventRoute, MAX_FILES, MAX_URL_BYTES};
+    use super::{AppEvent, AppEventRoute, MAX_FILES, MAX_URL_BYTES, drop_payload};
+    use crate::ns_string::utf8_of;
 
     /// `kInternetEventClass` and `kAEGetURL`, both `'GURL'`.
     pub(super) const GET_URL: (u32, u32) =
@@ -541,7 +544,9 @@ mod mac {
     /// if any, inside an autorelease pool (a self-sent event runs on the
     /// sending thread, which may have none). A panic is caught and logged:
     /// unwinding on through the Apple Event Manager's frames is not
-    /// defined. Its payload is never dropped (its drop could panic).
+    /// defined. Its payload drops inside a catch of its own
+    /// ([`drop_payload`]), so a payload whose drop panics does not unwind
+    /// either.
     fn receive(event: Option<&AnyObject>, read: fn(&AnyObject) -> Option<AppEvent>) {
         let Some(route) = active().clone() else {
             return;
@@ -554,7 +559,7 @@ mod mac {
             });
         }));
         if let Err(payload) = caught {
-            std::mem::forget(payload);
+            drop_payload(payload);
             tracing::error!("reading an app's Apple Event panicked; the event is lost");
         }
     }
@@ -577,22 +582,18 @@ mod mac {
 
     /// The GetURL event's URL: its direct object's string, at most
     /// [`MAX_URL_BYTES`] (a longer one is dropped here, before it is
-    /// copied). An empty string, or one with no UTF-8 form, is nothing.
+    /// copied). An empty string, or one with no UTF-8 form (a lone UTF-16
+    /// surrogate, which a raw Apple Event can carry), is nothing: read
+    /// through [`utf8_of`], which never converts it.
     fn read_url(event: &AnyObject) -> Option<AppEvent> {
         let direct = direct_object(event)?;
         // SAFETY: a descriptor's `stringValue`: no argument, a string or
         // nil (coerced from the descriptor's text).
         let string: Option<Retained<NSString>> = unsafe { msg_send![&*direct, stringValue] };
         let string = string?;
-        // Its UTF-8 length, 0 also when it has no UTF-8 form (a lone UTF-16
-        // surrogate, which a raw Apple Event can carry): `UTF8String` is
-        // NULL then, and the conversion below would make a slice from it
-        // unchecked. So it never runs on a length of 0.
+        // Its UTF-8 length, counted with no copy (0 for a string with no
+        // UTF-8 form, which the read below turns away).
         let bytes = string.len();
-        if bytes == 0 {
-            tracing::debug!("an app event's URL is empty or has no UTF-8 form: dropped");
-            return None;
-        }
         if bytes > MAX_URL_BYTES {
             tracing::warn!(
                 bytes,
@@ -601,7 +602,11 @@ mod mac {
             );
             return None;
         }
-        Some(AppEvent::OpenUrl(string.to_string()))
+        let Some(url) = utf8_of(&string, str::to_owned) else {
+            tracing::debug!("an app event's URL is empty or has no UTF-8 form: dropped");
+            return None;
+        };
+        Some(AppEvent::OpenUrl(url))
     }
 
     /// The open-documents event's files: each item of its direct object's
@@ -1030,6 +1035,40 @@ mod tests {
         events.route().push(url(2));
         events.pump();
         assert_eq!(*seen.borrow(), [url(2)]);
+    }
+
+    /// A panicking sink's payload is dropped, not leaked for the rest of
+    /// the run, and one whose own drop panics does not unwind out of the
+    /// pass either: the events after them still go.
+    #[test]
+    fn a_panicking_sinks_payload_drops_inside_a_catch() {
+        struct Payload(Arc<AtomicUsize>, bool);
+
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                assert!(!self.1, "the planted panic in a payload's drop");
+            }
+        }
+
+        let (events, _) = route();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let seen = Seen::default();
+        let (into, payloads) = (std::rc::Rc::clone(&seen), Arc::clone(&drops));
+        events.ready(Some(Box::new(move |event| {
+            for (n, panics_again) in [(1, false), (2, true)] {
+                if event == url(n) {
+                    std::panic::panic_any(Payload(Arc::clone(&payloads), panics_again));
+                }
+            }
+            into.borrow_mut().push(event);
+        })));
+        for n in 1..=3 {
+            events.route().push(url(n));
+        }
+        events.pump();
+        assert_eq!(*seen.borrow(), [url(3)]);
+        assert_eq!(drops.load(Ordering::Relaxed), 2, "both payloads dropped");
     }
 
     /// A pass inside the sink (a nested run loop under it) delivers

@@ -604,7 +604,9 @@ impl ImeWake for NoWake {
 }
 
 /// Drop a caught panic's payload, catching a panic in its drop (whose own
-/// payload is leaked): nothing unwinds into the run loop.
+/// payload is leaked): nothing unwinds into the run loop, nor out of the
+/// exit's steps ([`answer_each`]), nor out of the app event route's
+/// delivery and Apple Event handlers.
 pub(crate) fn drop_payload(payload: Box<dyn std::any::Any + Send>) {
     if let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(again);
@@ -1710,9 +1712,10 @@ mod seam_tests {
     }
 
     /// A job that runs a nested loop, in which the source's callback runs
-    /// again, gets one nested callback per signal: it only sets `again`,
-    /// never signals; the outer pass then runs what the nested callback
-    /// was for, after the job, in order. A request queued behind the
+    /// again, gets one nested callback per signal: it sets `again` (and
+    /// would make a worker thread a frame-path request owed, none here),
+    /// runs no job and never signals; the outer pass then runs what the
+    /// nested callback was for, after the job, in order. A request queued behind the
     /// running job (the process queue, still being popped) owes no wake at
     /// all: the outer pass reaches it.
     #[test]
@@ -2311,8 +2314,9 @@ mod seam_tests {
 
     /// A job that runs a nested run loop (a modal panel's) on the real
     /// source: a window's request handed off inside it signals once, the
-    /// nested turn runs the callback once (it only sets `again`), the
-    /// nested turns after it run nothing (no signal, so no busy loop), and
+    /// nested turn runs the callback once (it sets `again` and runs no job;
+    /// no worker request is owed here), the nested turns after it run
+    /// nothing (no signal, so no busy loop), and
     /// the outer pass runs the request after the job.
     #[cfg(target_os = "macos")]
     #[test]
