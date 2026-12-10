@@ -2445,9 +2445,11 @@ impl Default for KeyRouteLoad {
 /// [`KeyRouteLoad`]'s window, whose focused leaf holds a deadline an hour
 /// away ([`Lease::arm_deadline`]). Each frame dispatches a pointer move over
 /// the leaf (to one of two spots, so it moves every frame) and the same
-/// unhandled key press and release. A held deadline keeps the window armed,
-/// so every dispatch checks the deadline table before each input and at
-/// its end, and none is due: the deadline never fires.
+/// unhandled key press and release, then reads the window's next deadline
+/// as the host does after each dispatch to plan its wake. A held deadline
+/// keeps the window armed, so every dispatch checks the deadline table
+/// before each input and at its end, and none is due: the deadline never
+/// fires. A dispatch with no input, or a re-arm, is not measured here.
 pub struct KeyRouteDeadlineLoad {
     route: KeyRouteLoad,
 }
@@ -2481,15 +2483,18 @@ impl KeyRouteDeadlineLoad {
     }
 
     /// Frame `k`: a pointer move over the leaf, then [`KeyRouteLoad::frame`]'s
-    /// key press and release, in one dispatch; returns the root's
-    /// cumulative key count.
+    /// key press and release, in one dispatch, then the next deadline's
+    /// read ([`Phases::next_deadline`]); returns the root's cumulative key
+    /// count.
     #[inline]
     pub fn frame(&mut self, k: u64) -> u64 {
         self.route.pending.push(Input::Move {
             at: Point::new(2.0 + (k % 2) as f32 * 4.0, 5.0),
             stamp: Stamp::at(self.route.now),
         });
-        self.route.frame(k)
+        let keys = self.route.frame(k);
+        std::hint::black_box(self.route.phases.next_deadline());
+        keys
     }
 }
 
