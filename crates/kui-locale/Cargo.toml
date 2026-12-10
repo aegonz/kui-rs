@@ -27,5 +27,15 @@ workspace = true
 testing = []
 
 [dev-dependencies]
-# This crate's own tests read the fixtures too.
+# This crate's own tests and bench rows read the fixtures too.
 kui-locale = { path = ".", features = ["testing"] }
+# The allocation test's and the bench rows' counting allocator.
+kui-counters.workspace = true
+# The bench rows' `[alloc-totals]` lines.
+kui-perf-schema.workspace = true
+criterion.workspace = true
+
+# `locale/format_*` for `cargo perfcheck`: one figure written, per call.
+[[bench]]
+name = "locale"
+harness = false

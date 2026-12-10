@@ -1,0 +1,337 @@
+//! [`Figure`]: a formatted number as a body of codes and two affixes.
+//!
+//! The body is what the numeric fast path draws: digits, grouping marks and
+//! the decimal mark, one byte each. A digit is its ASCII code whatever the
+//! locale writes; the figure's [`DigitSystem`] turns it into the locale's
+//! digit when the figure is written out. A mark is its ASCII byte or one of
+//! [`codes`]' four codes for the non-ASCII marks. The prefix and the suffix
+//! (sign, currency symbol, percent sign, parentheses and the spaces between
+//! them and the body) are UTF-8 as the locale writes them.
+
+use std::fmt;
+
+/// The most codes a body holds: an `i64`'s 19 digits, their grouping marks
+/// and the decimal mark fit with room to spare.
+pub const BODY_MAX: usize = 48;
+
+/// The most UTF-8 bytes a prefix or a suffix holds.
+pub const AFFIX_MAX: usize = 24;
+
+/// The most UTF-8 bytes [`Figure::write_utf8`] writes: both affixes, and a
+/// body whose every code takes three bytes.
+pub const UTF8_MAX: usize = 2 * AFFIX_MAX + 3 * BODY_MAX;
+
+/// The body's codes for the marks that are not ASCII.
+///
+/// kui-text's numeric table defines the same four codes for its alphabet;
+/// a kui-core test holds the two lists equal. An ASCII mark (`.`, `,`,
+/// `'`, a space) is its own byte.
+pub mod codes {
+    /// U+00A0 NO-BREAK SPACE (grouping in fi, ru, sv; de_AT's numbers).
+    pub const NBSP: u8 = 0x80;
+    /// U+202F NARROW NO-BREAK SPACE (grouping in fr_FR).
+    pub const NNBSP: u8 = 0x81;
+    /// U+2019 RIGHT SINGLE QUOTATION MARK (a Swiss grouping mark).
+    pub const RSQUO: u8 = 0x82;
+    /// U+2212 MINUS SIGN (Finnish and Swedish minus).
+    pub const MINUS: u8 = 0x83;
+
+    /// The code of a mark a body may hold: the ASCII marks of the numeric
+    /// alphabet, and the four above.
+    #[must_use]
+    pub const fn of(mark: char) -> Option<u8> {
+        match mark {
+            '.' | ',' | '\'' | ' ' | '-' | '+' | '%' | ':' | '(' | ')' | '/' => Some(mark as u8),
+            '\u{a0}' => Some(NBSP),
+            '\u{202f}' => Some(NNBSP),
+            '\u{2019}' => Some(RSQUO),
+            '\u{2212}' => Some(MINUS),
+            _ => None,
+        }
+    }
+
+    /// The character a mark's code stands for, `None` for a byte that is
+    /// no mark (a digit, a letter, or a byte past the four codes).
+    #[must_use]
+    pub const fn mark(code: u8) -> Option<char> {
+        match code {
+            b'.' | b',' | b'\'' | b' ' | b'-' | b'+' | b'%' | b':' | b'(' | b')' | b'/' => {
+                Some(code as char)
+            }
+            NBSP => Some('\u{a0}'),
+            NNBSP => Some('\u{202f}'),
+            RSQUO => Some('\u{2019}'),
+            MINUS => Some('\u{2212}'),
+            _ => None,
+        }
+    }
+}
+
+/// The zero of each digit system KUI writes, by id: decimal systems whose
+/// ten digits are consecutive code points.
+const ZEROS: [char; 26] = [
+    '0',        // Latin
+    '\u{660}',  // Arabic-Indic
+    '\u{6f0}',  // Extended Arabic-Indic (Persian, Urdu)
+    '\u{7c0}',  // N'Ko
+    '\u{966}',  // Devanagari
+    '\u{9e6}',  // Bengali
+    '\u{a66}',  // Gurmukhi
+    '\u{ae6}',  // Gujarati
+    '\u{b66}',  // Oriya
+    '\u{be6}',  // Tamil
+    '\u{c66}',  // Telugu
+    '\u{ce6}',  // Kannada
+    '\u{d66}',  // Malayalam
+    '\u{de6}',  // Sinhala
+    '\u{e50}',  // Thai
+    '\u{ed0}',  // Lao
+    '\u{f20}',  // Tibetan
+    '\u{1040}', // Myanmar
+    '\u{17e0}', // Khmer
+    '\u{1810}', // Mongolian
+    '\u{1946}', // Limbu
+    '\u{19d0}', // New Tai Lue
+    '\u{1b50}', // Balinese
+    '\u{a9d0}', // Javanese
+    '\u{aa50}', // Cham
+    '\u{ff10}', // Fullwidth
+];
+
+/// The id bit that swaps the body's `.` and `,` for the Arabic decimal and
+/// grouping marks (U+066B, U+066C) when a figure is written out.
+const ARABIC_MARKS: u8 = 0x80;
+
+/// The ten digits a locale writes, named by its zero, and whether it swaps
+/// in the Arabic marks (`٫` and `٬`, as ar_EG writes them).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct DigitSystem(u8);
+
+impl DigitSystem {
+    /// ASCII digits and ASCII marks.
+    pub const LATIN: Self = Self(0);
+
+    /// The system whose zero is `zero`, if KUI writes it.
+    #[must_use]
+    pub fn from_zero(zero: char) -> Option<Self> {
+        ZEROS.iter().position(|&z| z == zero).map(|i| Self(i as u8))
+    }
+
+    /// The same digits, with the body's `.` and `,` written as U+066B and
+    /// U+066C.
+    #[must_use]
+    pub const fn with_arabic_marks(self) -> Self {
+        Self(self.0 | ARABIC_MARKS)
+    }
+
+    /// The zero digit.
+    #[must_use]
+    pub const fn zero(self) -> char {
+        ZEROS[(self.0 & !ARABIC_MARKS) as usize]
+    }
+
+    /// Whether `.` and `,` are written as U+066B and U+066C.
+    #[must_use]
+    pub const fn arabic_marks(self) -> bool {
+        self.0 & ARABIC_MARKS != 0
+    }
+
+    /// Whether the digits are ASCII and the marks are not swapped: the
+    /// body's codes are what is drawn.
+    #[must_use]
+    pub const fn is_latin(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The character a body code stands for in this system.
+    #[must_use]
+    pub fn char(self, code: u8) -> char {
+        match code {
+            b'0'..=b'9' => {
+                let zero = u32::from(self.zero());
+                char::from_u32(zero + u32::from(code - b'0')).unwrap_or('?')
+            }
+            b'.' if self.arabic_marks() => '\u{66b}',
+            b',' if self.arabic_marks() => '\u{66c}',
+            _ => codes::mark(code).unwrap_or('?'),
+        }
+    }
+}
+
+/// A formatted number: a body of codes, a prefix and a suffix.
+///
+/// `Copy`, `Eq` and `Hash`, 101 bytes, made with no allocation
+/// ([`Fmt::figure`](crate::Fmt::figure)). [`Display`](fmt::Display) and
+/// [`Self::write_utf8`] write it as the locale writes it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Figure {
+    body: [u8; BODY_MAX],
+    prefix: [u8; AFFIX_MAX],
+    suffix: [u8; AFFIX_MAX],
+    body_len: u8,
+    prefix_len: u8,
+    suffix_len: u8,
+    digits: DigitSystem,
+    decimal: u8,
+}
+
+impl Figure {
+    /// The figure of a value KUI cannot show (past `i64` once rounded, a
+    /// scale past [`MAX_SCALE`](crate::MAX_SCALE)): `--`, as kui-core's
+    /// `Num` writes it.
+    pub const PLACEHOLDER: Self = {
+        let mut body = [0; BODY_MAX];
+        body[0] = b'-';
+        body[1] = b'-';
+        Self {
+            body,
+            prefix: [0; AFFIX_MAX],
+            suffix: [0; AFFIX_MAX],
+            body_len: 2,
+            prefix_len: 0,
+            suffix_len: 0,
+            digits: DigitSystem::LATIN,
+            decimal: 2,
+        }
+    };
+
+    /// An empty figure the formatter fills.
+    pub(crate) const fn empty(digits: DigitSystem) -> Self {
+        Self {
+            body: [0; BODY_MAX],
+            prefix: [0; AFFIX_MAX],
+            suffix: [0; AFFIX_MAX],
+            body_len: 0,
+            prefix_len: 0,
+            suffix_len: 0,
+            digits,
+            decimal: 0,
+        }
+    }
+
+    /// The body: digit codes (`b'0'..=b'9'`) and mark codes.
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.body[..usize::from(self.body_len)]
+    }
+
+    /// The text before the body.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        std::str::from_utf8(&self.prefix[..usize::from(self.prefix_len)]).unwrap_or_default()
+    }
+
+    /// The text after the body.
+    #[must_use]
+    pub fn suffix(&self) -> &str {
+        std::str::from_utf8(&self.suffix[..usize::from(self.suffix_len)]).unwrap_or_default()
+    }
+
+    /// The digit system the body's codes are written in.
+    #[must_use]
+    pub const fn digits(&self) -> DigitSystem {
+        self.digits
+    }
+
+    /// The index of the decimal mark in the body, or the body's length when
+    /// it has none: where decimal alignment lines figures up.
+    #[must_use]
+    pub const fn decimal_at(&self) -> usize {
+        self.decimal as usize
+    }
+
+    /// The figure as the locale writes it, in `out`.
+    pub fn write_utf8<'b>(&self, out: &'b mut [u8; UTF8_MAX]) -> &'b str {
+        let mut len = 0;
+        let prefix = self.prefix();
+        out[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        len += prefix.len();
+        for &code in self.body() {
+            len += self.digits.char(code).encode_utf8(&mut out[len..]).len();
+        }
+        let suffix = self.suffix();
+        out[len..len + suffix.len()].copy_from_slice(suffix.as_bytes());
+        len += suffix.len();
+        std::str::from_utf8(&out[..len]).unwrap_or_default()
+    }
+
+    /// Sets the body and its decimal mark's index; the formatter keeps
+    /// within [`BODY_MAX`].
+    pub(crate) fn set_body(&mut self, codes: &[u8], decimal: usize) {
+        self.body[..codes.len()].copy_from_slice(codes);
+        self.body_len = codes.len() as u8;
+        self.decimal = decimal as u8;
+    }
+
+    /// The prefix's buffer and length, for the formatter to fill.
+    pub(crate) const fn prefix_mut(&mut self) -> (&mut [u8; AFFIX_MAX], &mut u8) {
+        (&mut self.prefix, &mut self.prefix_len)
+    }
+
+    /// The suffix's buffer and length, for the formatter to fill.
+    pub(crate) const fn suffix_mut(&mut self) -> (&mut [u8; AFFIX_MAX], &mut u8) {
+        (&mut self.suffix, &mut self.suffix_len)
+    }
+}
+
+impl fmt::Display for Figure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = [0; UTF8_MAX];
+        f.write_str(self.write_utf8(&mut out))
+    }
+}
+
+impl fmt::Debug for Figure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Figure({:?})", self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_figure_is_101_bytes() {
+        assert_eq!(std::mem::size_of::<Figure>(), 101);
+    }
+
+    #[test]
+    fn codes_round_trip() {
+        for c in [
+            '.', ',', '\'', ' ', '\u{a0}', '\u{202f}', '\u{2019}', '\u{2212}',
+        ] {
+            let code = codes::of(c).unwrap();
+            assert_eq!(codes::mark(code), Some(c));
+        }
+        assert_eq!(codes::of('€'), None);
+        assert_eq!(codes::of('5'), None);
+        assert_eq!(codes::mark(b'5'), None);
+    }
+
+    #[test]
+    fn digit_systems_write_their_digits_and_marks() {
+        let arab = DigitSystem::from_zero('\u{660}').unwrap();
+        assert_eq!(arab.char(b'7'), '\u{667}');
+        assert_eq!(arab.char(b'.'), '.');
+        let arab = arab.with_arabic_marks();
+        assert_eq!((arab.char(b'.'), arab.char(b',')), ('\u{66b}', '\u{66c}'));
+        assert!(!arab.is_latin() && arab.arabic_marks());
+        let deva = DigitSystem::from_zero('\u{966}').unwrap();
+        assert_eq!(deva.char(b'9'), '\u{96f}');
+        assert_eq!(deva.char(codes::NBSP), '\u{a0}');
+        assert_eq!(DigitSystem::from_zero('A'), None);
+        assert!(DigitSystem::LATIN.is_latin());
+        // Every zero starts ten digits.
+        for zero in ZEROS {
+            let nine = char::from_u32(u32::from(zero) + 9).unwrap();
+            assert!(nine.is_numeric(), "{zero:?}");
+        }
+    }
+
+    #[test]
+    fn the_placeholder_writes_two_dashes() {
+        assert_eq!(Figure::PLACEHOLDER.to_string(), "--");
+        assert_eq!(Figure::PLACEHOLDER.body(), b"--");
+    }
+}
