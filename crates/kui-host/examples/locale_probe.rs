@@ -8,13 +8,34 @@
 //! cargo run -p kui-host --example locale_probe [-- <seconds> | --once | --time-cold]
 //! ```
 //!
-//! It runs the main run loop for `<seconds>` (150 by default), then prints
-//! how many of each notification came; `--once` prints the facts and the
-//! warm read times and exits; `--time-cold` times a fresh process's first
-//! raw read.
-//! Opens no window: an unbundled binary, so `currentLocale` is the one an
-//! app with no localization of its own gets. Each line starts with the
-//! seconds since it started.
+//! It runs the main run loop for `<seconds>` by the wall clock (150 by
+//! default), then prints how many of each notification came; `--once`
+//! prints the facts and the warm read times and exits; `--time-cold` times
+//! a fresh process's first raw read. Each line starts with the wall-clock
+//! time in UTC and the seconds since the process started; that count stops
+//! while the Mac sleeps, the wall clock does not.
+//!
+//! Opens no window and changes no setting. It prints the main bundle's
+//! preferred and development localizations beside the locale, since an
+//! app's locale may take its language from them: run unbundled, the binary
+//! has none of its own; copied into a bundle with only an English
+//! localization, it reads as such an app does. macOS reads `-Key value`
+//! arguments as settings for that one process only, so a German user of
+//! such an app is one run, with no setting changed:
+//!
+//! ```text
+//! locale_probe --once -AppleLanguages '(de-DE)' -AppleLocale de_DE
+//! ```
+//!
+//! `id = de_DE` there is the user's locale as it is; `id = en_DE`, the
+//! app's language with the user's region.
+//!
+//! Overnight, for the day change after a sleep across midnight: run
+//! `locale_probe 43200 >> overnight.log` before bed and close the lid past
+//! midnight. A wake keeps the probe listening 10 s more, and so does a
+//! deadline that passed while the Mac slept, so a day-change notification
+//! that follows the wake is still logged; the stamps show the sleep and
+//! the midnight it crossed.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -28,11 +49,12 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+    use std::fmt::Display;
     use std::ptr::NonNull;
     use std::rc::Rc;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use block2_06::RcBlock;
     use kui_host::app::locale_source::{os_version, read_goldens, read_probes, read_raw};
@@ -41,10 +63,58 @@ mod mac {
         NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
     };
     use objc2_foundation_03::{
-        NSCalendarDayChangedNotification, NSCurrentLocaleDidChangeNotification, NSDate, NSLocale,
-        NSNotification, NSNotificationCenter, NSNotificationName, NSOperationQueue, NSRunLoop,
-        NSSystemClockDidChangeNotification, NSSystemTimeZoneDidChangeNotification,
+        NSArray, NSBundle, NSCalendarDayChangedNotification, NSCurrentLocaleDidChangeNotification,
+        NSDate, NSLocale, NSNotification, NSNotificationCenter, NSNotificationName,
+        NSOperationQueue, NSRunLoop, NSString, NSSystemClockDidChangeNotification,
+        NSSystemTimeZoneDidChangeNotification, NSTimeZone,
     };
+
+    /// How long the probe keeps listening after a wake, or after a deadline
+    /// that passed during a sleep: long enough for the day-change post that
+    /// follows a wake past midnight.
+    const AFTER_WAKE: f64 = 10.0;
+
+    /// Seconds since 1970 by the wall clock, which runs on through a sleep.
+    fn wall() -> f64 {
+        (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0.0, |d| d.as_secs_f64())
+    }
+
+    /// A wall-clock time in UTC, `2026-12-10 05:12:33Z`.
+    fn utc(seconds: f64) -> String {
+        let whole = seconds.floor() as i64;
+        let (days, time) = (whole.div_euclid(86_400), whole.rem_euclid(86_400));
+        // Civil from days (H. Hinnant): years from March.
+        let shifted = days + 719_468;
+        let era = shifted.div_euclid(146_097);
+        let day_of_era = shifted - era * 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let month_from_march = (5 * day_of_year + 2) / 153;
+        let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+        let month = if month_from_march < 10 {
+            month_from_march + 3
+        } else {
+            month_from_march - 9
+        };
+        let year = year_of_era + era * 400 + i64::from(month <= 2);
+        format!(
+            "{year}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
+            time / 3_600,
+            time / 60 % 60,
+            time % 60
+        )
+    }
+
+    /// One line of the log: the wall-clock time, the seconds since `start`,
+    /// then `text`.
+    fn say(start: Instant, text: impl Display) {
+        println!(
+            "{}  {:8.3}  {text}",
+            utc(wall()),
+            start.elapsed().as_secs_f64()
+        );
+    }
 
     /// The facts a settings change may move, by name: the raw facts' marks,
     /// patterns and words, a few of the OS's outputs and its answers.
@@ -125,7 +195,7 @@ mod mac {
     /// `read_raw` in this process was inside `summary`, so these are warm
     /// reads; a cold one is the first line of a fresh process
     /// (`--time-cold`).
-    fn timings() {
+    fn timings(start: Instant) {
         let ms = |f: &dyn Fn()| {
             let at = Instant::now();
             f();
@@ -134,15 +204,68 @@ mod mac {
         let raw = ms(&|| drop(read_raw(None)));
         let goldens = ms(&|| drop(read_goldens(None)));
         let probes = ms(&|| drop(read_probes(None)));
-        println!(
-            "time.warm read_raw {raw:.2} ms, read_goldens {goldens:.2} ms, read_probes {probes:.2} ms"
+        say(
+            start,
+            format_args!(
+                "time.warm read_raw {raw:.2} ms, read_goldens {goldens:.2} ms, read_probes {probes:.2} ms"
+            ),
         );
     }
 
-    fn print_all(at: f64, facts: &BTreeMap<String, String>) {
+    fn print_all(start: Instant, facts: &BTreeMap<String, String>) {
         for (key, value) in facts {
-            println!("{at:8.3}  {key} = {value}");
+            say(start, format_args!("{key} = {value}"));
         }
+    }
+
+    /// What the process's locale is read from: the OS, the time zone, the
+    /// languages and the main bundle's localizations.
+    fn print_context(start: Instant) {
+        say(start, format_args!("os = {}", os_version()));
+        let zone = NSTimeZone::localTimeZone();
+        let offset = zone.secondsFromGMT();
+        let (sign, offset) = (if offset < 0 { '-' } else { '+' }, offset.unsigned_abs());
+        say(
+            start,
+            format_args!(
+                "time_zone = {} (UTC{sign}{:02}:{:02})",
+                zone.name(),
+                offset / 3_600,
+                offset / 60 % 60
+            ),
+        );
+        let auto = NSLocale::autoupdatingCurrentLocale().localeIdentifier();
+        say(start, format_args!("autoupdating_locale = {auto}"));
+        let words = |list: &NSArray<NSString>| {
+            list.iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        say(
+            start,
+            format_args!(
+                "preferred_languages = {}",
+                words(&NSLocale::preferredLanguages())
+            ),
+        );
+        let bundle = NSBundle::mainBundle();
+        say(
+            start,
+            format_args!(
+                "bundle.preferred_localizations = {}",
+                words(&bundle.preferredLocalizations())
+            ),
+        );
+        say(
+            start,
+            format_args!(
+                "bundle.development_localization = {}",
+                bundle
+                    .developmentLocalization()
+                    .map_or_else(|| "(none)".to_owned(), |l| l.to_string())
+            ),
+        );
     }
 
     pub fn main() {
@@ -155,7 +278,10 @@ mod mac {
             let warm = Instant::now();
             drop(read_raw(None));
             let warm = warm.elapsed().as_secs_f64() * 1e3;
-            println!("time.cold read_raw {cold:.2} ms, then {warm:.2} ms");
+            say(
+                start,
+                format_args!("time.cold read_raw {cold:.2} ms, then {warm:.2} ms"),
+            );
             return;
         }
         let once = std::env::args().nth(1).is_some_and(|a| a == "--once");
@@ -163,43 +289,42 @@ mod mac {
             .filter(|_| !once)
             .and_then(|a| a.parse().ok())
             .unwrap_or(150.0);
-        println!("{:8.3}  os = {}", 0.0, os_version());
-        let auto = NSLocale::autoupdatingCurrentLocale().localeIdentifier();
-        println!("{:8.3}  autoupdating_locale = {auto}", 0.0);
-        let languages: Vec<String> = NSLocale::preferredLanguages()
-            .iter()
-            .map(|l| l.to_string())
-            .collect();
-        println!("{:8.3}  preferred_languages = {}", 0.0, languages.join(" "));
+        print_context(start);
         let facts = Rc::new(RefCell::new(summary()));
-        print_all(start.elapsed().as_secs_f64(), &facts.borrow());
+        print_all(start, &facts.borrow());
         if once {
-            timings();
+            timings(start);
             return;
         }
 
         let counts: Rc<RefCell<BTreeMap<String, u32>>> = Rc::default();
         let queue = NSOperationQueue::mainQueue();
         let mut observers = Vec::new();
+        // The run's end by the wall clock; a wake may move it later.
+        let deadline = Rc::new(Cell::new(wall() + seconds));
         // SAFETY: each name is an immutable Foundation or AppKit static.
-        let names: [(&NSNotificationName, bool, bool); 6] = unsafe {
+        // Each is (name, on the workspace's center, re-read, a wake).
+        let names: [(&NSNotificationName, bool, bool, bool); 6] = unsafe {
             [
-                (NSCurrentLocaleDidChangeNotification, false, true),
-                (NSSystemTimeZoneDidChangeNotification, false, true),
-                (NSCalendarDayChangedNotification, false, true),
-                (NSSystemClockDidChangeNotification, false, true),
-                (NSWorkspaceWillSleepNotification, true, false),
-                (NSWorkspaceDidWakeNotification, true, true),
+                (NSCurrentLocaleDidChangeNotification, false, true, false),
+                (NSSystemTimeZoneDidChangeNotification, false, true, false),
+                (NSCalendarDayChangedNotification, false, true, false),
+                (NSSystemClockDidChangeNotification, false, true, false),
+                (NSWorkspaceWillSleepNotification, true, false, false),
+                (NSWorkspaceDidWakeNotification, true, true, true),
             ]
         };
-        for (name, workspace, reread) in names {
+        for (name, workspace, reread, wake) in names {
             let label = name.to_string();
             let facts = Rc::clone(&facts);
             let counts = Rc::clone(&counts);
+            let deadline = Rc::clone(&deadline);
             let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-                let at = start.elapsed().as_secs_f64();
                 *counts.borrow_mut().entry(label.clone()).or_default() += 1;
-                println!("{at:8.3}  NOTIFICATION {label}");
+                say(start, format_args!("NOTIFICATION {label}"));
+                if wake {
+                    deadline.set(deadline.get().max(wall() + AFTER_WAKE));
+                }
                 if reread {
                     let now = summary();
                     let mut old = facts.borrow_mut();
@@ -207,14 +332,11 @@ mod mac {
                     for (key, value) in &now {
                         let before = old.get(key).map_or("(none)", String::as_str);
                         if before != value {
-                            println!("{at:8.3}    {key}: {before} -> {value}");
+                            say(start, format_args!("  {key}: {before} -> {value}"));
                             changed += 1;
                         }
                     }
-                    println!(
-                        "{:8.3}    re-read: {changed} changed",
-                        start.elapsed().as_secs_f64()
-                    );
+                    say(start, format_args!("  re-read: {changed} changed"));
                     *old = now;
                 }
             });
@@ -236,19 +358,38 @@ mod mac {
             };
             observers.push((center, observer));
         }
-        println!(
-            "{:8.3}  listening for {seconds} s",
-            start.elapsed().as_secs_f64()
-        );
-        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
+        say(start, format_args!("listening for {seconds} s"));
+        let mut slept_past = false;
+        loop {
+            let until = deadline.get();
+            NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSince1970(until));
+            let now = wall();
+            if now < deadline.get() {
+                // A wake moved the end.
+                continue;
+            }
+            // The run loop's wait counts no sleep: an end far past the
+            // deadline means it passed while the Mac slept.
+            if !slept_past && now - until > 2.0 {
+                slept_past = true;
+                deadline.set(now + AFTER_WAKE);
+                say(
+                    start,
+                    format_args!(
+                        "the deadline passed during a sleep: listening {AFTER_WAKE} s more"
+                    ),
+                );
+                continue;
+            }
+            break;
+        }
         for (center, observer) in observers {
             // SAFETY: `observer` is the token this center returned.
             unsafe { center.removeObserver(observer.as_ref()) };
         }
-        println!(
-            "{:8.3}  done; notifications: {:?}",
-            start.elapsed().as_secs_f64(),
-            counts.borrow()
+        say(
+            start,
+            format_args!("done; notifications: {:?}", counts.borrow()),
         );
     }
 }

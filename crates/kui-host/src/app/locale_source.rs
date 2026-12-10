@@ -277,10 +277,7 @@ impl Reader {
 
     /// The OS's output for each range sample, by skeleton.
     fn ranges(&self) -> Vec<(String, Vec<String>)> {
-        let f = NSDateIntervalFormatter::new();
-        f.setLocale(Some(&self.locale));
-        f.setCalendar(Some(&self.calendar));
-        f.setTimeZone(Some(&self.utc));
+        let f = self.intervals();
         (samples::RANGE_SKELETONS.iter())
             .map(|&skeleton| {
                 f.setDateTemplate(Some(&NSString::from_str(skeleton)));
@@ -290,6 +287,15 @@ impl Reader {
                 (skeleton.to_owned(), outputs)
             })
             .collect()
+    }
+
+    /// An interval formatter in the locale, its Gregorian calendar and UTC.
+    fn intervals(&self) -> Retained<NSDateIntervalFormatter> {
+        let f = NSDateIntervalFormatter::new();
+        f.setLocale(Some(&self.locale));
+        f.setCalendar(Some(&self.calendar));
+        f.setTimeZone(Some(&self.utc));
+        f
     }
 
     fn goldens(&self) -> Vec<(String, String)> {
@@ -345,6 +351,16 @@ impl Reader {
             let f = self.dates();
             f.setLocalizedDateFormatFromTemplate(&NSString::from_str(template));
             push_dates(&mut out, &format!("tpl.{template}"), &f);
+        }
+        let f = self.intervals();
+        for skeleton in samples::RANGE_SKELETONS {
+            f.setDateTemplate(Some(&NSString::from_str(skeleton)));
+            for (i, &(a, b)) in samples::HELD_OUT_RANGES.iter().enumerate() {
+                out.push((
+                    format!("range.{skeleton}.{i}"),
+                    f.stringFromDate_toDate(&date(a), &date(b)).to_string(),
+                ));
+            }
         }
         out
     }
@@ -588,18 +604,34 @@ mod tests {
         assert_eq!(goldens["date.short.2"], "09.03.26");
     }
 
+    /// An [`os_version`] up to its minor number (`macOS 27.2`): the release
+    /// whose locale data a fixture holds. A patch update (27.2.1) keeps it.
+    fn release(os: &str) -> &str {
+        os.match_indices('.').nth(1).map_or(os, |(at, _)| &os[..at])
+    }
+
+    #[test]
+    fn a_patch_update_keeps_the_release() {
+        assert_eq!(release("macOS 27.2.1"), release("macOS 27.2.0"));
+        assert_eq!(release("macOS 27.2.0"), "macOS 27.2");
+        assert_ne!(release("macOS 27.3.0"), release("macOS 27.2.0"));
+        assert_ne!(release("macOS 28.2.0"), release("macOS 27.2.0"));
+        assert_eq!(release(&os_version()).matches('.').count(), 1);
+    }
+
     /// Each checked-in fixture against what this OS reads now. On the OS
-    /// version that captured it, any difference fails: a stale or
-    /// hand-edited fixture. On another version the differences are drift,
-    /// printed by fixture (`cargo test -- --nocapture` shows them; the
-    /// `locale_capture` example and a diff are the full report).
+    /// release that captured it (major and minor: a patch update keeps it),
+    /// any difference fails: a stale or hand-edited fixture. On another
+    /// release the differences are drift, printed by fixture (`cargo test
+    /// -- --nocapture` shows them; the `locale_capture` example and a diff
+    /// are the full report).
     #[test]
     fn the_fixtures_are_this_os_read_again() {
         use kui_locale::testing::{FIXTURE_IDS, Fixture, fixture};
         let os = os_version();
         for id in FIXTURE_IDS {
             let was = fixture(id);
-            let same_os = was.os == os;
+            let same_os = release(&was.os) == release(&os);
             let now = Fixture {
                 os: was.os.clone(),
                 raw: read_raw(Some(id)),

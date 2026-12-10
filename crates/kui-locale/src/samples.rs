@@ -15,9 +15,10 @@
 //! `golden.accounting.<code>.<i>` ([`MONEY`] in each of [`MONEY_CODES`] and
 //! the locale's own currency, at the currency's own decimals), and
 //! `golden.<form>.<i>` ([`DATES`] in each form of [`DATE_STYLES`] and
-//! `tpl.<template>` of [`TEMPLATES`]), `<i>` counting from 0. A later
-//! sample is added at a list's end, so the keys before it keep their
-//! meaning.
+//! `tpl.<template>` of [`TEMPLATES`]) and `golden.range.<skeleton>.<i>`
+//! ([`HELD_OUT_RANGES`] in each of [`RANGE_SKELETONS`]), `<i>` counting
+//! from 0. A later sample is added at a list's end, so the keys before it
+//! keep their meaning.
 
 use crate::Fixed;
 
@@ -67,9 +68,12 @@ pub const NUMBERS: [NumberSample; 20] = [
 ];
 
 /// The percent style's samples, as ratios (0.125 shows as 12.5 %), with
-/// the decimals of the percentage shown; the last rounds (12.346 % at one
-/// decimal). No ties: the OS multiplies a double by 100 first.
-pub const PERCENTS: [NumberSample; 7] = [
+/// the decimals of the percentage shown.
+///
+/// The last two round (12.346 % at one decimal, and 123,456.78 %, grouped
+/// twice where a secondary group size differs). No ties: the OS multiplies
+/// a double by 100 first.
+pub const PERCENTS: [NumberSample; 8] = [
     n(0, 0, 0),
     n(125, 3, 1),
     n(-5, 1, 0),
@@ -77,17 +81,20 @@ pub const PERCENTS: [NumberSample; 7] = [
     n(12_345, 3, 1),
     n(525, 4, 2),
     n(12_346, 5, 1),
+    n(12_345_678, 4, 1),
 ];
 
 /// The money styles' samples, each shown at its currency's own decimals:
-/// 1234.5 is a tie at none (the yen), 1.126 rounds at two and none.
-pub const MONEY: [Fixed; 6] = [
+/// 1234.5 is a tie at none (the yen), 1.126 rounds at two and none, and
+/// the last has 15 significant digits (1,234,567,890,123.45).
+pub const MONEY: [Fixed; 7] = [
     Fixed::new(0, 0),
     Fixed::new(12_345, 1),
     Fixed::new(-12_345, 1),
     Fixed::new(1_000_000, 0),
     Fixed::new(-75, 2),
     Fixed::new(1_126, 3),
+    Fixed::new(123_456_789_012_345, 2),
 ];
 
 /// The currencies the money samples are shown in, besides the locale's
@@ -141,9 +148,12 @@ const fn at(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> 
     }
 }
 
-/// The dates every date and time form is sampled at: every month, every
-/// weekday, one- and two-digit days and months, mornings and evenings.
-pub const DATES: [Civil; 12] = [
+/// The dates every date and time form is sampled at.
+///
+/// Every month, every weekday, one- and two-digit days and months,
+/// mornings and evenings, and a year whose last two digits start with a
+/// zero (2005), so a two-digit year shows its padding.
+pub const DATES: [Civil; 13] = [
     at(2026, 1, 15, 9, 5, 7),
     at(2026, 2, 1, 21, 45, 30),
     at(2026, 3, 9, 0, 0, 0),
@@ -156,6 +166,7 @@ pub const DATES: [Civil; 12] = [
     at(2026, 10, 3, 6, 7, 8),
     at(2026, 11, 24, 15, 16, 17),
     at(2026, 12, 27, 10, 20, 40),
+    at(2005, 8, 6, 7, 3, 9),
 ];
 
 /// A date or time style of the OS's formatters.
@@ -212,16 +223,42 @@ pub const RELATIVE_DAYS: [i8; 60] = {
     out
 };
 
-/// The interval skeletons whose OS output is read for [`RANGES`].
+/// The interval skeletons whose OS output is read for [`RANGES`] and
+/// [`HELD_OUT_RANGES`].
 pub const RANGE_SKELETONS: [&str; 3] = ["yMMMd", "yMd", "MMMd"];
 
-/// The date ranges read: within one month, one year, and across years,
-/// the last from just after midnight to just before (UTC), so a range read
-/// in any other zone shows another day.
+/// The date ranges whose OS output the raw facts keep: the ones interval
+/// patterns are recovered from.
+///
+/// Within one month, one year, and across years, the last from just after
+/// midnight to just before (UTC), so a range read in any other zone shows
+/// another day. Every day and month is one digit, and within a pair the
+/// days differ from each other and from the months, so the output shows
+/// whether each is padded and which is which; the months
+/// are ones whose Russian short forms differ between a date and a name
+/// alone (`марта`, `март`), so it shows which form a pattern takes.
 pub const RANGES: [(Civil, Civil); 3] = [
+    (at(2026, 3, 2, 12, 0, 0), at(2026, 3, 9, 12, 0, 0)),
+    (at(2026, 5, 4, 12, 0, 0), at(2026, 7, 8, 12, 0, 0)),
+    (at(2025, 7, 3, 0, 30, 0), at(2026, 6, 8, 23, 30, 0)),
+];
+
+/// Date ranges the raw facts do not keep, whose OS output is a golden
+/// (`golden.range.<skeleton>.<i>`).
+///
+/// What patterns recovered from [`RANGES`] are checked against. Two-digit
+/// days and months, the three
+/// kinds of [`RANGES`] again (the last across midnight in UTC), one day
+/// (the OS shows a single date), one-digit months with two-digit days, and
+/// years in the 2000s.
+pub const HELD_OUT_RANGES: [(Civil, Civil); 7] = [
     (at(2026, 1, 15, 12, 0, 0), at(2026, 1, 20, 12, 0, 0)),
     (at(2026, 1, 15, 12, 0, 0), at(2026, 3, 9, 12, 0, 0)),
     (at(2025, 12, 27, 0, 30, 0), at(2026, 1, 15, 23, 30, 0)),
+    (at(2026, 6, 5, 9, 0, 0), at(2026, 6, 5, 17, 0, 0)),
+    (at(2026, 3, 21, 12, 0, 0), at(2026, 5, 30, 12, 0, 0)),
+    (at(2026, 10, 1, 12, 0, 0), at(2026, 11, 30, 12, 0, 0)),
+    (at(2008, 9, 1, 12, 0, 0), at(2009, 2, 3, 12, 0, 0)),
 ];
 
 #[cfg(test)]
@@ -232,10 +269,17 @@ mod tests {
     /// is exact in binary, and no percent tie at all.
     #[test]
     fn numbers_keep_the_sample_rule() {
-        for s in NUMBERS.iter().chain(&PERCENTS) {
-            let digits = s.value.raw.unsigned_abs().to_string().len();
-            assert!(digits <= 15, "{s:?}");
+        let values = NUMBERS.iter().chain(&PERCENTS).map(|s| s.value);
+        for value in values.chain(MONEY) {
+            let digits = value.raw.unsigned_abs().to_string().len();
+            assert!(digits <= 15, "{value:?}");
         }
+        // The largest of each kind has 15 digits.
+        let most = |list: &mut dyn Iterator<Item = Fixed>| {
+            list.map(|v| v.raw.unsigned_abs().to_string().len()).max()
+        };
+        assert_eq!(most(&mut NUMBERS.iter().map(|s| s.value)), Some(15));
+        assert_eq!(most(&mut MONEY.iter().copied()), Some(15));
         // Money at none, two and three decimals: the currencies sampled.
         let money = [0, 2, 3].into_iter().flat_map(|decimals| {
             MONEY
@@ -290,6 +334,39 @@ mod tests {
         weekdays.sort_unstable();
         weekdays.dedup();
         assert_eq!(weekdays, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    /// The kept ranges show each field's width and which field it is: one
+    /// digit at both ends, days that differ from each other and from the
+    /// months, two months when the pair spans months, months whose Russian
+    /// date and name forms differ (3, 5, 6 and 7), and an end in another
+    /// day for any zone but UTC. A date in the 2000s pads its short year.
+    #[test]
+    fn ranges_show_widths_and_forms() {
+        for (a, b) in RANGES {
+            let fields = [a.day, a.month, b.day, b.month];
+            assert!(fields.iter().all(|&f| f < 10), "{a:?} {b:?}");
+            assert_ne!(a.day, b.day, "{a:?} {b:?}");
+            for day in [a.day, b.day] {
+                assert!(![a.month, b.month].contains(&day), "{a:?} {b:?}");
+            }
+            assert!(
+                [a.month, b.month]
+                    .iter()
+                    .all(|m| (3..=7).contains(m) && *m != 4)
+            );
+            assert!(a.unix_seconds() < b.unix_seconds());
+        }
+        assert_eq!(RANGES[0].0.month, RANGES[0].1.month, "within one month");
+        for (a, b) in &RANGES[1..] {
+            assert_ne!(a.month, b.month, "{a:?} {b:?}");
+        }
+        let across = RANGES[2];
+        assert!(across.0.year < across.1.year);
+        assert_eq!((across.0.hour, across.1.hour), (0, 23));
+        // The held-out pairs are other pairs.
+        assert!(HELD_OUT_RANGES.iter().all(|pair| !RANGES.contains(pair)));
+        assert!((DATES.iter()).any(|d| (2000..2010).contains(&d.year)));
     }
 
     #[test]
