@@ -16,10 +16,15 @@
 //! A span goes back to its free list when it moves to a larger class,
 //! when its reader unmounts or its memo is removed (the forward ones),
 //! and when a removal empties it or its source is freed (a reverse one).
-//! So a list that shows new rows, each reading a source no reader read
-//! before, takes the room the rows that left gave back: once the arenas
-//! hold room for the most spans live at once, a step or a jump grows
-//! neither. The free lists are linked through the free spans themselves
+//! A span is taken from and given back to its own size class only: no
+//! class splits, merges or lends to another. So a list that shows new
+//! rows, each reading a source no reader read before, takes the room the
+//! rows that left gave back in the same class: once each class holds room
+//! for its most spans live at once, a step or a jump grows neither arena.
+//! Rows of another shape (a row that reads three per-row sources where the
+//! warm rows read five) start a class of their own and grow its arena
+//! until that class's peak, so a zero-allocation check warms on every row
+//! shape the list shows. The free lists are linked through the free spans themselves
 //! (a free span's first entry holds the next one's start), and the free
 //! heads through their first lane, so giving a span or a head back, or
 //! taking a free one, never allocates: an arena takes room only where it
@@ -995,6 +1000,9 @@ impl Edges {
         }
         for (index, memo) in self.memos.iter().enumerate() {
             let Some(key) = memo.key else {
+                if memo.fwd.len != 0 || memo.fwd.class != NO_CLASS {
+                    return Err(format!("removed memo {index} holds a span {:?}", memo.fwd));
+                }
                 continue;
             };
             if self.memo_of.get(memo.src as usize) != Some(&(index as u32)) {
@@ -1042,13 +1050,20 @@ impl Edges {
         }
         // Every span is held or on its free list, once, and every head is
         // in use or free, once: a leak or a double release fails here. A
-        // free head's spans and a removed memo's are empty.
+        // free head's spans are empty (`check_heads`), as a removed memo's
+        // are (above).
         let room = |span: &Span| span.room() as usize;
         let fwd = self.heads.iter().flatten().map(room).sum::<usize>()
             + self.memos.iter().map(|memo| room(&memo.fwd)).sum::<usize>();
         let rev = self.revs.iter().map(room).sum();
         self.fwd.check_room(fwd, "forward")?;
         self.rev.check_room(rev, "reverse")?;
+        self.check_heads()
+    }
+
+    /// Every head is in use or on the free list, once, and a free head
+    /// holds no span: a head leaked or freed twice fails it.
+    fn check_heads(&self) -> Result<(), String> {
         let used = self.head_of.iter().filter(|&&head| head != NONE).count();
         let mut free = 0;
         let mut at = self.free_head;

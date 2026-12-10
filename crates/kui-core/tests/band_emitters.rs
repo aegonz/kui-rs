@@ -6,6 +6,13 @@
 //! perceptual-step loop wakes, `MotionMode` + `set_motion_cap`, and zero
 //! steady-frame allocations).
 
+#[allow(
+    dead_code,
+    reason = "a feature set that compiles out a size bound leaves its constant unread"
+)]
+#[path = "support/phases_size.rs"]
+mod phases_size;
+
 use std::time::{Duration, Instant};
 
 use kui_core::anim::{
@@ -948,8 +955,9 @@ fn steady_band_frames_allocate_nothing_with_planted_box_control() {
     // The overflow counter's count and last offender are test-only.
     #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert!(
-        std::mem::size_of::<Phases>() <= 3424,
-        "Phases grew past 3424 B: {}",
+        std::mem::size_of::<Phases>() <= phases_size::PHASES_BYTES,
+        "Phases grew past {} B: {}",
+        phases_size::PHASES_BYTES,
         std::mem::size_of::<Phases>()
     );
 

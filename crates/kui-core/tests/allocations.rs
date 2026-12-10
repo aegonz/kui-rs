@@ -21,14 +21,16 @@ use kui_core::layout::{
     Align2, AlignSelf, BoxProps, Constraints, Cross, EdgeInsets, Flex, Main, ParentData, SelfAlign,
     Size, Stack, StackFit, Wrap,
 };
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
+use kui_core::node::{
+    LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
+};
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, PROPS, PaintCx, Phases, Rd, StateId,
-    TextConfig, lane,
+    BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, Memo, PAINT, PROPS, PaintCx, Phases, Rd,
+    StateId, TextConfig, lane,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_records::{DeltaCapacity, FrameDelta};
+use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint};
 use kui_text::{DeclaredStyles, StyleId, TextStyle};
 
 #[global_allocator]
@@ -644,6 +646,224 @@ fn a_first_nested_index_build_allocates() {
     let (mut phases, mut delta) = nested_window();
     let first = allocations(|| reverse_nested(&mut phases, &mut delta));
     assert!(first > 0, "{first}");
+}
+
+kui_core::state! {
+    /// A list's model: a value a row, and four memos over the first four
+    /// values, which the rows read by turns.
+    struct ListModel {
+        values: Box<[Local<u64>]>,
+        m0: Memo<u64>,
+        m1: Memo<u64>,
+        m2: Memo<u64>,
+        m3: Memo<u64>,
+    }
+}
+
+/// The model's values: past every row a test shows, so each new row reads
+/// a value no row read before.
+const LIST_VALUES: usize = 4_096;
+
+fn value_memo<const I: usize>(rd: &Rd<'_, lane::Memo>, st: StateId<ListModel>) -> u64 {
+    *rd.local(&rd.state(st).values[I])
+}
+
+/// The rows a [`ListRoot`] shows at once.
+const LIST_ROWS: u64 = 16;
+
+/// A list's root: its Build names the rows `first..first + LIST_ROWS`,
+/// each keyed by its index, so a scroll remounts rows (as a list keyed by
+/// identity does) and a row never rebinds.
+struct ListRoot {
+    st: StateId<ListModel>,
+    first: u64,
+    /// Every row reads value 0 and memo 0: the control list, whose edges
+    /// never take a new source.
+    fixed: bool,
+    /// Every row also reads the next [`WIDE_READS`] rows' values: a row
+    /// of another shape.
+    wide: bool,
+    /// The rows its last Build named, in order (room for them all, so a
+    /// Build allocates nothing for it).
+    rows: Vec<NodeId>,
+}
+
+impl Body for ListRoot {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let (st, first, fixed, wide) = (self.st, self.first, self.fixed, self.wide);
+        let rows = &mut self.rows;
+        rows.clear();
+        cx.children(|kids| {
+            for k in first..first + LIST_ROWS {
+                let index = if fixed { 0 } else { k as usize % LIST_VALUES };
+                let row = kids
+                    .child_with(k, list_row_spec(), (), || ListRow { st, index, wide })
+                    .expect("a row mounts");
+                rows.push(row);
+            }
+        });
+    }
+}
+
+/// The extra values a wide row reads: its Paint's reads move from a
+/// two-entry span class to a sixteen-entry one, and each value's readers
+/// to one past the warm rows' too, past what the arenas hold room for.
+const WIDE_READS: usize = 12;
+
+/// A list row's mount: a segment and room for its quad, so its Paint runs.
+fn list_row_spec() -> MountSpec {
+    MountSpec {
+        reserve: RecordReserve::NONE.records(KindId::Quad, 1),
+        ..MountSpec::new(NodeKind::new(1))
+    }
+    .segment(SegmentSpec::default())
+}
+
+/// A list row: its Paint reads its value and one memo (by turns), and a
+/// wide row the next [`WIDE_READS`] rows' values too.
+struct ListRow {
+    st: StateId<ListModel>,
+    index: usize,
+    wide: bool,
+}
+
+impl Body for ListRow {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let model = rd.state(self.st);
+        let mut width = *rd.local(&model.values[self.index]);
+        width += *rd.memo(match self.index % 4 {
+            0 => &model.m0,
+            1 => &model.m1,
+            2 => &model.m2,
+            _ => &model.m3,
+        });
+        if self.wide {
+            for next in 1..=WIDE_READS {
+                width += *rd.local(&model.values[(self.index + next) % LIST_VALUES]);
+            }
+        }
+        cx.fill_rect([0.0, 0.0, 1.0 + width as f32, 1.0], Paint::slot(1));
+    }
+}
+
+/// A window holding a [`ListRoot`] over a fresh model, past its first
+/// frame, and the list's node.
+fn list_window(fixed: bool) -> (Phases, FrameDelta, NodeId) {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(800, 600, 1.0);
+    let st = phases.lease().insert_state(|cx| ListModel {
+        values: (0..LIST_VALUES).map(|_| cx.local(1)).collect(),
+        m0: cx.memo(value_memo::<0>),
+        m1: cx.memo(value_memo::<1>),
+        m2: cx.memo(value_memo::<2>),
+        m3: cx.memo(value_memo::<3>),
+    });
+    let mut lease = phases.lease();
+    let root = lease.root();
+    let list = lease
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(1)),
+            ListRoot {
+                st,
+                first: 0,
+                fixed,
+                wide: false,
+                rows: Vec::with_capacity(LIST_ROWS as usize),
+            },
+        )
+        .expect("the list mounts");
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    (phases, delta, list)
+}
+
+/// Scroll the list by `rows` (rows leave at the top, as many show at the
+/// bottom; `LIST_ROWS` or more is a jump), optionally widening the rows
+/// shown from then on, and run a frame.
+fn scroll_list(phases: &mut Phases, delta: &mut FrameDelta, list: NodeId, rows: u64, wide: bool) {
+    let mut lease = phases.lease();
+    let body = lease.body_mut::<ListRoot>(list).expect("a list root");
+    body.first += rows;
+    body.wide = wide;
+    lease.dirty(list, LaneBits::from_bits(1 << BUILD));
+    phases.frame(false, delta);
+    delta.reset();
+}
+
+/// How many reads each of the list's rows made in its last Paint.
+fn row_reads(phases: &Phases, list: NodeId) -> Vec<usize> {
+    let root = phases.body::<ListRoot>(list).expect("a list root");
+    root.rows
+        .iter()
+        .map(|&row| phases.reads(row, PAINT).count())
+        .collect()
+}
+
+/// Steps of 4 rows and two jumps past the list's height, then the same
+/// again measured: the allocations of the measured part.
+fn scrolled_list(fixed: bool) -> u64 {
+    let (mut phases, mut delta, list) = list_window(fixed);
+    let pass = |phases: &mut Phases, delta: &mut FrameDelta| {
+        for _ in 0..24 {
+            scroll_list(phases, delta, list, 4, false);
+        }
+        scroll_list(phases, delta, list, LIST_ROWS, false);
+        scroll_list(phases, delta, list, 2 * LIST_ROWS, false);
+        phases.check_edges().expect("the edges agree");
+    };
+    pass(&mut phases, &mut delta);
+    let measured = allocations(|| pass(&mut phases, &mut delta));
+    assert_eq!(
+        row_reads(&phases, list),
+        [2; LIST_ROWS as usize],
+        "every row's Paint read its value and a memo"
+    );
+    measured
+}
+
+/// K-edges (1.5) at the window's level: once warm, a list whose rows each
+/// read a value no row read before (and a memo by turns) allocates what
+/// the same list whose rows all read one value allocates, stepping and
+/// jumping. The read edges' arenas take the room the rows that left gave
+/// back, so the edges add no allocation to a scroll. What both lists
+/// still allocate is the rows' mounts (each row's body box), which is
+/// not the edges'.
+#[test]
+fn a_scrolled_lists_new_reads_allocate_no_more_than_one_value_read() {
+    let per_row = scrolled_list(false);
+    let fixed = scrolled_list(true);
+    assert_eq!(
+        per_row, fixed,
+        "a scroll over rows reading new values allocates as one over a fixed value"
+    );
+}
+
+/// The control: after the same warm-up, rows of another shape (each also
+/// reading the next [`WIDE_READS`] rows' values) take span classes the
+/// warm rows never used, past the arenas' room, and the count sees them
+/// grow: the equal counts above are a reading.
+#[test]
+fn a_scrolled_lists_new_row_shape_grows_the_edges() {
+    let (mut phases, mut delta, list) = list_window(false);
+    for _ in 0..24 {
+        scroll_list(&mut phases, &mut delta, list, 4, false);
+    }
+    scroll_list(&mut phases, &mut delta, list, 2 * LIST_ROWS, false);
+    let same = allocations(|| scroll_list(&mut phases, &mut delta, list, 2 * LIST_ROWS, false));
+    assert_eq!(row_reads(&phases, list), [2; LIST_ROWS as usize]);
+    let wide = allocations(|| scroll_list(&mut phases, &mut delta, list, 2 * LIST_ROWS, true));
+    assert_eq!(
+        row_reads(&phases, list),
+        [2 + WIDE_READS; LIST_ROWS as usize],
+        "every wide row read its value, a memo and the next rows' values"
+    );
+    assert!(
+        wide > same,
+        "a jump to wide rows allocates past a jump to rows like the warm ones: {wide} <= {same}"
+    );
 }
 
 /// A label for the text floors: its number formatted into the window's
