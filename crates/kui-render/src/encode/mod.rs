@@ -102,12 +102,27 @@ pub const DIRECT_MIN: u32 = 4096;
 /// a glyph), +0.4 % turned and +5.7 % for the labels over quads (a quiet
 /// window, 8 rounds, 2026-12-08). That is the price plain text pays inside
 /// an emoji layer: a plain block there stays in the colour draw unless it
-/// holds `SLIM_MIN` records. At about 0.45 µs a cut, glyphs break even
-/// near 26 records on the snapped root row (17.6 ns saved a glyph) but only
-/// near 690 to 1,381 on a turned or zoomed row (+0.4 %: 0.3 to 0.7 ns a
-/// glyph), where 1,024 is already near the best. So a per-kind minimum
-/// must be measured on a turned or zoomed emoji row as well as on
-/// `render/glyphs_emoji_tick`, which is root-row and snapped only.
+/// holds `SLIM_MIN` records.
+///
+/// Glyphs keep 1,024 (5 rounds, 2026-12-10; builds held, the machine not
+/// quiet: load 3 to 25, WindowServer 41 to 51 %). 2,000 labels, an emoji
+/// label every 2nd to 256th (plain blocks of 8 to 2,040 records), on the
+/// snapped root row and turned, offscreen at 120 Hz, every block cut
+/// against none cut, GPU p50. The rule set beforehand asked for a win in
+/// unchanged and in changing frames and found none, but its control failed:
+/// a run reads the scene's own time, repeating to 0.01 ms, or that plus up
+/// to 1.31 ms (the same on every scene and arm; cause not found), and the
+/// changing root-row frames were mostly the second kind. Unchanged frames,
+/// on the repeating time: on the root row a cut costs 14 %, 9 %, 4 % and
+/// 2 % at 8, 24, 72 and 248 records and saves 13 % and 15 % at 1,016 and
+/// 2,040 (1.58 ms kept, 1.30 ms for plain text alone); turned it never
+/// pays (+14 % to +16 % up to 248, +3 % at 1,016, +1 % at 2,040). So the
+/// 26 records the 0.45 µs cut predicts do not hold for glyphs: the root
+/// row breaks even between 248 and 1,016 records, a turned row past 2,040,
+/// and 1,024 sits between. A cheaper colour shader (one weighted filter
+/// for both formats) read -20 % on the root row and +9 % turned, and was
+/// dropped. A lower minimum needs blocks between 248 and 1,016 measured,
+/// and changing frames read without the added 1.31 ms.
 pub const SLIM_MIN: u32 = 1024;
 
 /// Regions of the order ring.
