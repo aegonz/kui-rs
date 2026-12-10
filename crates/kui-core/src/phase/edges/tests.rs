@@ -23,12 +23,23 @@ struct List {
     /// Each row's node and its child.
     rows: VecDeque<(NodeId, NodeId)>,
     next: u32,
+    /// The one source every row reads, if the rows share one.
+    shared: Option<u32>,
 }
 
 impl List {
     const SOURCES: u32 = 4_096;
 
     fn new(rows: usize) -> Self {
+        Self::reading(rows, None)
+    }
+
+    /// A list whose rows all read `src`, as rows over one app value do.
+    fn shared(rows: usize, src: u32) -> Self {
+        Self::reading(rows, Some(src))
+    }
+
+    fn reading(rows: usize, shared: Option<u32>) -> Self {
         let mut table = NodeTable::new();
         let root = table
             .mount(None, At::End, MountSpec::new(NodeKind::new(1)))
@@ -43,6 +54,7 @@ impl List {
             root,
             rows: VecDeque::new(),
             next: 0,
+            shared,
         };
         list.show(rows);
         list
@@ -65,7 +77,7 @@ impl List {
     fn mount_rows(&mut self, rows: usize) -> Vec<(NodeId, NodeId, u32)> {
         (0..rows)
             .map(|_| {
-                let src = self.next;
+                let src = self.shared.unwrap_or(self.next);
                 self.next += 1;
                 assert!(src < Self::SOURCES, "the sources run out");
                 let row = self.mount(self.root);
@@ -222,6 +234,92 @@ fn a_list_stepped_in_reconcile_order_grows_no_edge_storage_once_warm() {
         list.edges.head_of.len() > 25,
         "the jump held old and new rows' nodes at once: {}",
         list.edges.head_of.len()
+    );
+}
+
+/// A list whose rows all read one source, stepped and jumped, plain and
+/// in a reconcile's order, grows nothing once warm: the source's span
+/// shrinks and grows within its room on a step, and a jump, whose leaving
+/// rows empty it, gives it back before the new rows take it again
+/// (K-edges' owed shared-source jump).
+#[test]
+fn a_list_reading_one_source_steps_and_jumps_in_its_room() {
+    const SRC: u32 = 7;
+    let mut list = List::shared(16, SRC);
+    for _ in 0..4 {
+        list.step(4);
+    }
+    list.step(16);
+    list.reconciled_step(16);
+    let warm = list.storage();
+    for _ in 0..48 {
+        list.step(4);
+    }
+    assert_eq!(list.storage(), warm, "48 steps of 4 rows over one source");
+    for jump in 0..4 {
+        list.step(16);
+        assert_eq!(list.storage(), warm, "jump {jump}");
+        list.reconciled_step(16);
+        assert_eq!(list.storage(), warm, "reconciled jump {jump}");
+    }
+    assert_eq!(
+        list.edges.revs[SRC as usize].len, 32,
+        "each row and its child read the source"
+    );
+    assert_ne!(list.edges.summary(SRC), 0);
+}
+
+/// A source whose last reader leaves gives its span back and clears its
+/// summary there and then, with no walk: a change to it wakes no lane
+/// (K-edges' F5). A source that keeps a reader keeps its lanes.
+#[test]
+fn a_source_whose_readers_left_has_no_summary() {
+    let mut list = List::new(2);
+    assert_ne!(
+        list.edges.summary(0),
+        0,
+        "row 0 and its child read source 0"
+    );
+    list.leave(1);
+    list.check();
+    assert_eq!(list.edges.revs[0], Span::EMPTY);
+    assert_eq!(list.edges.summary(0), 0, "no reader, no lane");
+    assert_ne!(list.edges.summary(1), 0, "row 1 still reads source 1");
+}
+
+/// The push-down's work list has room for each memo slot from the
+/// state's insert ([`Edges::reserve`]), and holds memos only: a first read
+/// of a memo over a hundred plain sources pushes its lane down to each
+/// of them and grows no list, and a memo over a memo pushes through it.
+#[test]
+fn a_memos_first_reader_pushes_down_in_the_lists_room() {
+    let mut list = List::new(0);
+    list.edges.reserve(List::SOURCES, 4);
+    let room = list.edges.push.capacity();
+    assert!(room >= 4, "room for the memos: {room}");
+    let (outer, inner) = (Handle::for_test(0), Handle::for_test(1));
+    let plain: Vec<u32> = (200..300).collect();
+    assert!(
+        list.edges
+            .commit_memo(&list.table, inner, 101, &plain, &mut list.visits)
+    );
+    assert!(
+        list.edges
+            .commit_memo(&list.table, outer, 100, &[101, 300], &mut list.visits)
+    );
+    let node = list.mount(list.root);
+    list.edges
+        .commit(&list.table, node, PAINT, 0, &[100], &mut list.visits);
+    list.check();
+    let lane = list.edges.summary(100);
+    assert_ne!(lane, 0);
+    for src in [101, 300].into_iter().chain(plain) {
+        assert_eq!(list.edges.summary(src), lane, "source {src}");
+    }
+    assert_eq!(
+        list.edges.push.capacity(),
+        room,
+        "a hundred and one inputs pushed down in the list's room"
     );
 }
 

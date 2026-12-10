@@ -3516,6 +3516,7 @@ impl Phases {
         self.layout.fit(slots);
         self.tree.paint.fit(slots);
         self.queue.fit(crate::paint::props_asks(slots));
+        self.edges.fit(slots);
     }
 
     /// The Place→Paint boundary's wake work, in a window with a wake
