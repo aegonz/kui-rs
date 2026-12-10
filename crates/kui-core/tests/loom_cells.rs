@@ -7,7 +7,7 @@
 //! the latest map, the row table (a slot assigned while its row is
 //! written, two writers beside the UI thread and the worker, the worker's
 //! wait and a write waking it, a removal racing the worker's take, a free
-//! racing it, the drain's hand-back racing a writer, a drain that finds
+//! racing it, the drain's carry racing a writer, a drain that finds
 //! the lock held, an insert between two pages of an extend, an extend the
 //! close meets, two extends at once, an extend whose chunks another
 //! extend's growth used, the close meeting its top-up, and an assign
@@ -1319,42 +1319,58 @@ fn a_free_racing_the_workers_take_reports_only_the_new_row() {
     });
 }
 
-/// The drain's hand-back racing a writer. Two shown slots are dirty; the
-/// UI thread drains with a budget of one while a writer writes the second
-/// slot's key. Once the writer is done, the slots show the table's rows or
-/// the table's bit is set (the hand-back and the write both keep the
-/// wake), and a last drain ends on the table's rows.
+/// The drain's carry racing a writer. Seventeen shown slots are dirty; the
+/// UI thread drains with a timed budget already spent (it applies
+/// `Budget::CLOCK_EVERY`, 16, then carries the 17th, with no lock) while a
+/// writer writes the 17th slot's key. Once the writer is done, the slots
+/// show the table's rows or the table's bit is set (the carry and the
+/// write both keep the wake), and a last drain ends on the table's rows,
+/// the 17th slot applied once.
 #[test]
-fn the_hand_back_racing_a_writer_keeps_the_newest_and_its_wake() {
-    model_counted("row table hand-back", || {
+fn the_carry_racing_a_writer_keeps_the_newest_and_its_wake() {
+    const SHOWN: usize = 17;
+    model_counted("row table carry", || {
         let (changes, _) = counted_changes();
         let RowTable {
             tx,
             mut feed,
             mut slots,
             worker: _worker,
-        } = RowTable::<u32>::new(&changes, Capacity::new(2, 2), 2);
-        let a = tx.insert(0).expect("room");
-        let b = tx.insert(0).expect("room");
-        let mut shown = [u32::MAX; 2];
+        } = RowTable::<u32>::new(&changes, Capacity::new(17, 17), 17);
+        let mut pairs = [(0, 0); SHOWN];
+        for (slot, pair) in pairs.iter_mut().enumerate() {
+            *pair = (slot as u32, tx.insert(0).expect("room"));
+        }
+        let mut shown = [u32::MAX; SHOWN];
         slots
-            .assign(&[(0, a), (1, b)], |slot, row| shown[slot as usize] = *row)
+            .assign(&pairs, |slot, row| shown[slot as usize] = *row)
             .expect("known");
-        tx.upsert(a, 1).expect("open");
-        tx.upsert(b, 1).expect("open");
+        for &(_, key) in &pairs {
+            tx.upsert(key, 1).expect("open");
+        }
         changes.take(|_| {});
+        let last = pairs[SHOWN - 1].1;
         let writer = thread::spawn(move || {
-            tx.upsert(b, 2).expect("open");
+            tx.upsert(last, 2).expect("open");
             tx
         });
-        feed.drain(Budget::events(1), |slot, row| shown[slot as usize] = *row);
+        feed.drain(Budget::until(std::time::Instant::now()), |slot, row| {
+            shown[slot as usize] = *row;
+        });
         let _tx = writer.join().expect("writer");
+        let mut newest = [1; SHOWN];
+        newest[SHOWN - 1] = 2;
         assert!(
-            shown == [1, 2] || changes.take(|_| {}),
+            shown == newest || changes.take(|_| {}),
             "the slots show {shown:?} with no wake to follow"
         );
-        feed.drain(Budget::UNLIMITED, |slot, row| shown[slot as usize] = *row);
-        assert_eq!(shown, [1, 2]);
+        let mut lasts = 0;
+        feed.drain(Budget::UNLIMITED, |slot, row| {
+            shown[slot as usize] = *row;
+            lasts += usize::from(slot as usize == SHOWN - 1);
+        });
+        assert_eq!(shown, newest);
+        assert!(lasts <= 1, "the 17th slot applied {lasts} times");
     });
 }
 
