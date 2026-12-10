@@ -840,6 +840,10 @@ struct Shared<R> {
     /// yet holding the lock (the unit tests park one on it).
     #[cfg(all(test, not(loom)))]
     past_aside: std::sync::atomic::AtomicUsize,
+    /// The time from a shown write's first mark since a drain to its
+    /// wake, kept once a measurement sets it (`tests::MarkLags`).
+    #[cfg(all(test, not(loom)))]
+    mark_lags: std::sync::OnceLock<tests::MarkLags>,
     max: u32,
     pool: u32,
     /// The window's change set and the table's id there. The id's lifetime
@@ -1028,7 +1032,12 @@ impl<R> Shared<R> {
         R: Copy + PartialEq,
     {
         self.shown.publish(backs, slot, Some(row));
-        self.shown.dirty_slot(slot)
+        let first = self.shown.dirty_slot(slot);
+        #[cfg(all(test, not(loom)))]
+        if first && let Some(lags) = self.mark_lags.get() {
+            lags.published();
+        }
+        first
     }
 
     /// Past the lock: the first dirty slot since a drain marks the table's
@@ -1041,6 +1050,10 @@ impl<R> Shared<R> {
     /// written meanwhile; their rows are in their cells already.
     fn after_write(&self, ui_first: bool, wake: Option<Thread>) {
         if ui_first {
+            #[cfg(all(test, not(loom)))]
+            if let Some(lags) = self.mark_lags.get() {
+                lags.woke();
+            }
             // Past the lock, the UI end may have closed the table and
             // freed the id: a spurious change at most.
             self.changes.mark(self.id);
@@ -1149,6 +1162,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             parts_ended: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, not(loom)))]
             past_aside: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, not(loom)))]
+            mark_lags: std::sync::OnceLock::new(),
             max: capacity.max,
             pool,
             changes: changes.clone(),
@@ -2140,6 +2155,98 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
+
+    /// The time from a shown write's first mark since a drain (taken under
+    /// the table's lock) to its wake (past it), for the measurement that
+    /// sets it on a table ([`a_shown_write_wakes_the_window_beside_spinners`]).
+    pub(super) struct MarkLags {
+        published: std::sync::Mutex<Option<std::time::Instant>>,
+        /// Room set up front: a full list keeps no more.
+        lags: std::sync::Mutex<Vec<std::time::Duration>>,
+    }
+
+    impl MarkLags {
+        fn with_room(room: usize) -> Self {
+            Self {
+                published: std::sync::Mutex::new(None),
+                lags: std::sync::Mutex::new(Vec::with_capacity(room)),
+            }
+        }
+
+        /// A shown write marked the table first since a drain.
+        pub(super) fn published(&self) {
+            *self.published.lock().unwrap() = Some(std::time::Instant::now());
+        }
+
+        /// Its wake left.
+        pub(super) fn woke(&self) {
+            let Some(at) = self.published.lock().unwrap().take() else {
+                return;
+            };
+            let lag = at.elapsed();
+            let mut lags = self.lags.lock().unwrap();
+            if lags.len() < lags.capacity() {
+                lags.push(lag);
+            }
+        }
+    }
+
+    /// The kernel and C library calls the measurements share (macOS).
+    #[cfg(target_os = "macos")]
+    mod measure {
+        // SAFETY: the C library's and the kernel's calls, which every
+        // process links.
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+            fn mach_thread_self() -> u32;
+            fn thread_info(port: u32, flavor: u32, info: *mut i32, count: *mut u32) -> i32;
+            fn getloadavg(loads: *mut f64, count: i32) -> i32;
+        }
+
+        /// `QOS_CLASS_UTILITY`.
+        pub(super) const UTILITY: u32 = 0x11;
+        /// `QOS_CLASS_DEFAULT`.
+        pub(super) const DEFAULT: u32 = 0x15;
+        /// `QOS_CLASS_USER_INTERACTIVE`.
+        pub(super) const INTERACTIVE: u32 = 0x21;
+
+        /// Set the calling thread's QoS class.
+        pub(super) fn set_qos(class: u32) {
+            // SAFETY: sets the calling thread's own QoS class.
+            assert_eq!(unsafe { pthread_set_qos_class_self_np(class, 0) }, 0);
+        }
+
+        /// The calling thread's port.
+        pub(super) fn this_thread() -> u32 {
+            // SAFETY: names the calling thread; nothing is borrowed.
+            unsafe { mach_thread_self() }
+        }
+
+        /// A thread's base and current priority (`THREAD_EXTENDED_INFO`,
+        /// 28 words: base priority at 10, current at 9).
+        pub(super) fn priority(port: u32) -> (i32, i32) {
+            let (mut info, mut count) = ([0_i32; 28], 28_u32);
+            // SAFETY: `info` holds the 28 words asked for.
+            let status = unsafe { thread_info(port, 5, info.as_mut_ptr(), &raw mut count) };
+            assert_eq!(status, 0);
+            (info[10], info[9])
+        }
+
+        /// The one-minute load average.
+        pub(super) fn load() -> f64 {
+            let mut loads = [0.0_f64; 3];
+            // SAFETY: `loads` has room for the 3 samples asked for.
+            assert_eq!(unsafe { getloadavg(loads.as_mut_ptr(), 3) }, 3);
+            loads[0]
+        }
+
+        /// A measurement's build check: a debug build's times say nothing
+        /// of the product's.
+        pub(super) fn refuse_a_debug_build() {
+            let debug = std::hint::black_box(cfg!(debug_assertions));
+            assert!(!debug, "a measurement: run the release build");
+        }
+    }
 
     /// The page faults taken while the table's lock is held, counted when
     /// a test turns the count on. The count is the process's, so only a
@@ -3866,6 +3973,159 @@ mod tests {
             waits[waits.len() - 1],
             waits.len()
         );
+    }
+
+    /// The time from a shown write's first mark since a drain to the
+    /// window's wake, beside 12 spinners at default QoS: a writer at
+    /// utility QoS pages `upsert_all` over 100,000 rows of 128 bytes in a
+    /// scattered order, back to back, 48 of them shown, while the UI thread
+    /// (the test's, at user-interactive QoS: run the release test binary
+    /// under `tools/at-owner-priority.sh` for the owner's priority, base 47)
+    /// drains every 2 ms, so each drain
+    /// lets one shown write mark again. Prints the lags' spread and every
+    /// thread's priority at the start and the end, and fails as INVALID
+    /// unless the UI thread's base priority is 47, the writer's below 31 and
+    /// each spinner's 31, the same at the end. Measured, not bounded (opt-in,
+    /// in release): `at-owner-priority.sh <the release lib test binary>
+    /// --ignored --nocapture --test-threads=1 --exact
+    /// cells::row_table::tests::a_shown_write_wakes_the_window_beside_spinners`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "a measurement: run alone, in release, with --ignored --nocapture"]
+    #[allow(clippy::too_many_lines)]
+    fn a_shown_write_wakes_the_window_beside_spinners() {
+        const ROWS: u32 = 100_000;
+        const SPINNERS: usize = 12;
+        const DRAINS: usize = 10_000;
+        measure::refuse_a_debug_build();
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            worker: _worker,
+        } = RowTable::<[u64; 16]>::new(&changes, Capacity::new(ROWS, ROWS), 64);
+        let mut keys = Vec::new();
+        tx.extend(&vec![[0; 16]; ROWS as usize], &mut keys).unwrap();
+        let spacing = ROWS / 48;
+        let shown: Vec<(u32, u32)> = (0..48)
+            .map(|slot| (slot, keys[(slot * spacing) as usize]))
+            .collect();
+        slots.assign(&shown, |_, _| {}).unwrap();
+        assert!(
+            tx.shared
+                .mark_lags
+                .set(MarkLags::with_room(2 * DRAINS))
+                .is_ok(),
+            "one measurement a table"
+        );
+        let mut order = keys.clone();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for at in (1..order.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            order.swap(at, usize::try_from(seed % (at as u64 + 1)).unwrap());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ports, port) = std::sync::mpsc::channel();
+        let spinners: Vec<_> = (0..SPINNERS)
+            .map(|_| {
+                let (stop, port) = (Arc::clone(&stop), ports.clone());
+                std::thread::spawn(move || {
+                    measure::set_qos(measure::DEFAULT);
+                    port.send(measure::this_thread()).unwrap();
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        drop(ports);
+        let (writer_ports, writer_port) = std::sync::mpsc::channel();
+        let writer = {
+            let (stop, tx) = (Arc::clone(&stop), tx.clone());
+            std::thread::spawn(move || {
+                measure::set_qos(measure::UTILITY);
+                writer_ports.send(measure::this_thread()).unwrap();
+                let mut pairs = Vec::with_capacity(order.len());
+                let mut pass = 0_u64;
+                while !stop.load(Ordering::Relaxed) {
+                    pass += 1;
+                    pairs.clear();
+                    pairs.extend(order.iter().map(|&key| (key, [pass; 16])));
+                    tx.upsert_all(&pairs).unwrap();
+                }
+                pass
+            })
+        };
+        let threads: Vec<u32> = (0..SPINNERS).map(|_| port.recv().unwrap()).collect();
+        let writer_thread = writer_port.recv().unwrap();
+        measure::set_qos(measure::INTERACTIVE);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ui = measure::this_thread();
+        let at_start: Vec<(i32, i32)> = threads.iter().map(|&t| measure::priority(t)).collect();
+        let (ui_start, writer_start) = (measure::priority(ui), measure::priority(writer_thread));
+        println!(
+            "a shown write's wake beside {SPINNERS} spinners: release build, load {:.1}; UI \
+             thread base/current {ui_start:?}, the writer (utility QoS) {writer_start:?}, \
+             spinners {at_start:?}",
+            measure::load()
+        );
+        for _ in 0..DRAINS {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            feed.drain(Budget::UNLIMITED, |_, _| {});
+        }
+        let at_end: Vec<(i32, i32)> = threads.iter().map(|&t| measure::priority(t)).collect();
+        let (ui_end, writer_end) = (measure::priority(ui), measure::priority(writer_thread));
+        stop.store(true, Ordering::Relaxed);
+        let passes = writer.join().unwrap();
+        for spinner in spinners {
+            spinner.join().unwrap();
+        }
+        let mut lags = tx
+            .shared
+            .mark_lags
+            .get()
+            .unwrap()
+            .lags
+            .lock()
+            .unwrap()
+            .clone();
+        lags.sort_unstable();
+        let at = |per_mille: usize| lags[(lags.len() * per_mille / 1_000).min(lags.len() - 1)];
+        println!(
+            "  at the end (load {:.1}): UI thread {ui_end:?}, the writer {writer_end:?}, \
+             spinners {at_end:?}; the writer's passes {passes}",
+            measure::load()
+        );
+        assert!(lags.len() >= DRAINS / 4, "{} wakes", lags.len());
+        println!(
+            "  publish to wake over {ROWS} rows: p50 {:?}, p99 {:?}, p99.9 {:?}, max {:?} ({} \
+             wakes)",
+            at(500),
+            at(990),
+            at(999),
+            lags[lags.len() - 1],
+            lags.len()
+        );
+        let valid = ui_start.0 == 47
+            && ui_end.0 == 47
+            && writer_start.0 < 31
+            && writer_end.0 == writer_start.0
+            && at_start
+                .iter()
+                .chain(&at_end)
+                .all(|spinner| spinner.0 == 31);
+        println!(
+            "a shown write's wake: {}",
+            if valid {
+                "VALID"
+            } else {
+                "INVALID (priorities)"
+            }
+        );
+        assert!(valid, "INVALID: run under at-owner-priority.sh");
     }
 
     /// The steps of the cycle the pager in [`holds_while_a_ui_end_waits`]
