@@ -3285,6 +3285,63 @@ mod tests {
         assert_eq!(controller.reserve_ns(), Some(signed(100 * US)));
     }
 
+    /// A cold frame with its G-time predicted, on a learned key whose E is
+    /// not anchored yet, is led no shorter than the warm lead its first
+    /// warm frame would plan, E being the one that frame would anchor
+    /// (F-508 council C-2): predicted 3.0 ms over a recent median of
+    /// 1.0 ms, E = 1.5 − 1.0 ms = 500 us and the lead 3.5 ms, not the
+    /// 1.5 ms start; no margin, held. The warm frame then anchors E at
+    /// 500 us, and cold again the lead is the same, its margin E. So a
+    /// parked present deadline's solve before the start anchors E and the
+    /// one after it agree.
+    #[test]
+    fn a_cold_lead_before_e_is_anchored_is_the_warm_lead_it_would_anchor() {
+        let mut controller = ReserveController::new();
+        assert!(!controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120)));
+        let first = controller.schedule(None, false, None).expect("the ceiling");
+        controller.observe(&gpu_frame(0, first, 0, None, 0), Some(0));
+        assert!(controller.learned());
+        let heavy = Some(GpuPrediction {
+            predicted_ns: 3_000 * US,
+            recent_median_ns: 1_000 * US,
+        });
+        let cold = Scheduled {
+            lead_ns: signed(3_500 * US),
+            margin_ns: None,
+            held: true,
+            held_at_minimum: false,
+        };
+        assert_eq!(
+            controller.scheduled(heavy, true, None),
+            Some(cold),
+            "no write"
+        );
+        assert_eq!(
+            controller.schedule(heavy, true, None),
+            Some(cold),
+            "the warm lead E would give, not the 1.5 ms start"
+        );
+        assert_eq!(
+            controller.schedule(heavy, false, None),
+            Some(Scheduled {
+                lead_ns: signed(3_500 * US),
+                margin_ns: Some(signed(500 * US)),
+                held: false,
+                held_at_minimum: false,
+            }),
+            "the first warm frame anchors E at 1.5 - 1.0 ms"
+        );
+        assert_eq!(controller.reserve_ns(), Some(signed(500 * US)));
+        assert_eq!(
+            controller.schedule(heavy, true, None),
+            Some(Scheduled {
+                margin_ns: Some(signed(500 * US)),
+                ..cold
+            }),
+            "anchored: the same lead"
+        );
+    }
+
     /// E steps down 50 us a 120 clean frames, through zero, and a miss
     /// judged on the GPU end steps it up 100 us, added (not max(0.25 ms,
     /// E/4), which means nothing for a negative E); a frame planned with
